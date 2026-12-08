@@ -14,12 +14,13 @@
 # limitations under the License.
 from unittest.mock import AsyncMock, MagicMock
 
+import pytest
 from fastapi.testclient import TestClient
 from pytest import MonkeyPatch
 
 from nemo_gym.client import NeMoGymAsyncOpenAI, ServerClient
 from nemo_gym.models import CaptureStore
-from nemo_gym.observability.model_calls import read_model_call_records
+from nemo_gym.rollouts import read_model_call_records
 from responses_api_models.inference_provider.app import (
     InferenceProvider,
     InferenceProviderConfig,
@@ -425,7 +426,7 @@ class TestResponses:
         assert data["status"] == "completed"
         [record] = read_model_call_records(CaptureStore(tmp_path), "0-0")
         assert record.response_status == "completed"
-        assert record.finish_reason is None
+        assert record.finish_reason == "stop"
         assert len(data["output"]) == 1
         assert data["output"][0]["type"] == "message"
         assert data["output"][0]["content"][0]["text"] == "Hello from the model!"
@@ -785,3 +786,49 @@ class TestConcurrency:
     async def test_semaphore_limits_concurrency(self, monkeypatch: MonkeyPatch) -> None:
         server = _make_server(num_concurrent_requests=2)
         assert server._semaphore._value == 2
+
+
+@pytest.mark.parametrize(
+    ("finish_reason", "recorded"),
+    [("stop", "stop"), ("tool_calls", "tool_calls"), ("length", "max_output_tokens")],
+)
+async def test_responses_note_the_finish_reason_for_the_model_call_record(finish_reason, recorded) -> None:
+    from types import SimpleNamespace
+
+    from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
+    from nemo_gym.trajectory import build_model_call_record
+
+    server = _make_server()
+    server._client = MagicMock(spec=NeMoGymAsyncOpenAI)
+    server._client.create_chat_completion = AsyncMock(return_value=_mock_chat_response(finish_reason=finish_reason))
+    request = MagicMock(state=SimpleNamespace())
+
+    response = await server.responses(request, NeMoGymResponseCreateParamsNonStreaming(input="hi"))
+
+    exchange = {"response": response.model_dump(mode="json"), **request.state.nemo_gym_model_execution}
+    assert build_model_call_record(exchange, call_index=0).finish_reason == recorded
+
+
+class TestRequestBounds:
+    def test_the_provider_call_is_unbounded_by_default(self) -> None:
+        client = _make_server()._client
+
+        assert client.request_timeout_seconds is None
+        assert client.max_connection_retries is None
+        assert client.connection_retry_timeout_s is None
+
+    def test_configured_bounds_reach_the_client(self) -> None:
+        client = _make_server(
+            request_timeout_seconds=30.0, max_connection_retries=3, connection_retry_timeout_s=15.0
+        )._client
+
+        assert client.request_timeout_seconds == 30.0
+        assert client.max_connection_retries == 3
+        assert client.connection_retry_timeout_s == 15.0
+
+    @pytest.mark.parametrize(
+        "field", ["request_timeout_seconds", "max_connection_retries", "connection_retry_timeout_s"]
+    )
+    def test_a_bound_of_zero_is_rejected(self, field: str) -> None:
+        with pytest.raises(ValueError):
+            _make_server(**{field: 0})

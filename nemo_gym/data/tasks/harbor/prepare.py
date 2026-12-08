@@ -34,8 +34,10 @@ import yaml
 
 from nemo_gym import component_search_roots
 from nemo_gym._moved_paths import moved_names_getattr
+from nemo_gym.config.global_config import ABSOLUTE_IP_ROUTE_FALLBACK_KEY_NAME, FORWARD_CONFIGURATION_REFUSALS_KEY_NAME
 from nemo_gym.data.tasks.harbor.build_options import (
     BuildOptions,
+    _block_from_overrides,
 )
 from nemo_gym.data.tasks.harbor.build_plan import (
     DEFAULT_PLATFORM,
@@ -81,6 +83,8 @@ from nemo_gym.data.tasks.harbor.manifest import (
     report_rewrite,
 )
 from nemo_gym.data.tasks.harbor.materialize import (
+    ENVIRONMENT_SERVER_INSTANCE,
+    agent_instance,
     run_config,
     write_rows,
 )
@@ -100,8 +104,15 @@ from nemo_gym.sandbox.compose_fields import DEFAULT_PLATFORM
 logger = logging.getLogger(__name__)
 
 DEFAULT_OUTPUT_ROOT = Path("results/harbor")
+# The command-line setting that moves a task TARGET's rows, run config and skipped list elsewhere than
+# ``DEFAULT_OUTPUT_ROOT``. A submitted run sets it to a folder in its job directory: the driver works in a fresh
+# checkout on every allocation, so a default relative to the working directory would put the rows at a different
+# absolute path each time, and the run config that names them would no longer match a saved run.
+HARBOR_OUTPUT_ROOT_KEY = "harbor_output_root"
 IMAGES_FILE = "images.json"
 ENVIRONMENT_SERVER_CONFIG = "environment_servers/harbor/configs/harbor.yaml"
+# The benchmark config key that hands `gym eval prepare/run --benchmark` to a Harbor target (see `harbor_benchmark`).
+HARBOR_TARGET_KEY = "harbor_target"
 ORACLE_AGENT = "harbor_oracle_agent"
 # A harness that calls the Gym model server from inside the task sandbox, where 127.0.0.1 is the container
 # itself, needs the model server to advertise the node's IP (`use_absolute_ip`). The harness declares that on
@@ -115,7 +126,18 @@ CALLS_MODEL_FROM_SANDBOX_KEY = "calls_model_from_sandbox"
 USE_ABSOLUTE_IP_KEY = "use_absolute_ip"
 ABSOLUTE_IP_SERVER_TYPES_KEY = "absolute_ip_server_types"
 SANDBOX_REACHABLE_SERVER_TYPES = ("responses_api_models",)
+# Harnesses whose `report_outcome` passes on the provider's refusal text. For them a task-folder run sets
+# `forward_configuration_refusals`: `openai_model` forwards a 400 that names invalid run settings (an output limit
+# above the model's cap, a parameter the model does not accept), and the harness reports it as an ungraded
+# `model_request_rejected`. Any other harness, and any other run (a Harbor-backed `--benchmark` run included), handles
+# that refusal as it always has.
+CONFIGURATION_REFUSAL_HARNESSES = frozenset({"opencode_agent", "pi_agent"})
 SANDBOX_PROVIDER_CONFIG = "nemo_gym/sandbox/providers/{provider}/configs/{provider}.yaml"
+# `--max-output-tokens` sets `responses_create_params.max_output_tokens`, which a materialized task row cannot take:
+# the harness sends its own requests. A task-folder run hands the value to the harness's own output limit instead,
+# for harnesses whose config declares one (such as OpenCode, Pi, Kilo and OpenClaw).
+MAX_OUTPUT_TOKENS_OVERRIDE = "responses_create_params.max_output_tokens"
+HARNESS_OUTPUT_LIMIT_FIELD = "max_output_tokens"
 # Harness-specific settings a Harbor run needs; keyed by the agent implementation folder.
 AGENT_OVERRIDES: dict[str, dict[str, Any]] = {
     # Hermes borrows the task sandbox and drives it through its terminal toolset. vLLM-only
@@ -126,11 +148,10 @@ AGENT_OVERRIDES: dict[str, dict[str, Any]] = {
         "enabled_toolsets": ["terminal"],
         "chat_template_kwargs_enabled": False,
     },
-    # Episode sessions are process-local, so the harness must run as one worker. Its shipped template
-    # leaves `resources_server.name` unset for benchmark composition; here the environment server
-    # drives it, so the generated instance declares none (and is not a composition source).
+    # Without a resources server, its episode sessions are process-local, so the harness must run as one worker.
+    # Its shipped template leaves `resources_server.name` unset for benchmark composition;
+    # here the environment server drives it, so the generated instance declares none (and is not a composition source).
     "terminus_2_sandboxed_agent": {"num_workers": 1, "resources_server": None},
-    "miniswe_sandboxed_agent": {"num_workers": 1},
 }
 
 
@@ -171,6 +192,13 @@ class AgentSelection:
     impl_name: str
     # The harness calls the model server from inside the task sandbox (see ``runs_in_sandbox``).
     runs_in_sandbox: bool = False
+    # The harness's config declares ``max_output_tokens`` (see ``declares_config_field``).
+    has_output_limit: bool = False
+    # A Harbor-backed benchmark's own top-level settings besides its agent instance: the shipped
+    # ``harbor_environment_server`` instance's settings (such as a longer episode bound), ``builds:`` and sandbox
+    # blocks, and the keys they interpolate. ``build_run`` loads them after the server's and the sandbox provider's
+    # own configs, whichever harness runs.
+    benchmark_settings: dict[str, Any] | None = field(default=None, hash=False)
 
 
 def _write_skipped(output_dir: Path, errors: dict[str, HarborTaskError]) -> None:
@@ -873,6 +901,53 @@ def runs_in_sandbox(impl_name: str, impl_config: Any) -> bool:
     return False
 
 
+def declares_config_field(impl_name: str, impl_config: Any, field: str) -> bool:
+    """Whether a class in the harness's entrypoint declares ``field`` (``field: int = ...``), read from source."""
+    import ast
+
+    config = impl_config if isinstance(impl_config, dict) else {}
+    entrypoint = config.get("entrypoint") or "app.py"
+    for root in component_search_roots():
+        path = root / "responses_api_agents" / impl_name / entrypoint
+        if not path.is_file():
+            continue
+        try:
+            tree = ast.parse(path.read_text())
+        except (OSError, SyntaxError, UnicodeDecodeError):
+            return False
+        return any(
+            isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name) and item.target.id == field
+            for node in tree.body
+            if isinstance(node, ast.ClassDef)
+            for item in node.body
+        )
+    return False
+
+
+def harness_output_limit(overrides: list[str], agent: AgentSelection) -> int | None:
+    """The ``--max-output-tokens`` value for the harness's own limit, or ``None`` when the command sets none.
+
+    Raises ``ValueError`` for a value that is not a positive integer, or for a harness with no such setting. The
+    command line merges the last override of a key last, and puts a flag's translation before the raw overrides, so
+    the effective limit is the last one given.
+    """
+    value = _override_value(list(reversed(overrides)), MAX_OUTPUT_TOKENS_OVERRIDE)
+    if value is None or agent.impl_name == ORACLE_AGENT:
+        return None
+    try:
+        limit = int(value)
+    except ValueError:
+        limit = 0
+    if limit <= 0:
+        raise ValueError(f"--max-output-tokens must be a positive integer; got {value!r}")
+    if not agent.has_output_limit:
+        raise ValueError(
+            f"--max-output-tokens: {agent.impl_name} has no `{HARNESS_OUTPUT_LIMIT_FIELD}` setting, so its "
+            "output limit cannot be set for a task-folder run; set the limit in the harness's own config"
+        )
+    return limit
+
+
 def select_tasks(
     tasks: list[HarborTask], exclude: list[str], only: list[str] | None = None
 ) -> tuple[list[HarborTask], list[tuple[str, str]]]:
@@ -934,6 +1009,138 @@ def resolve_agent(agent: str) -> AgentSelection:
         instance_name=instances[0],
         impl_name=impls[0],
         runs_in_sandbox=runs_in_sandbox(impls[0], impls_config[impls[0]]),
+        has_output_limit=declares_config_field(impls[0], impls_config[impls[0]], HARNESS_OUTPUT_LIMIT_FIELD),
+    )
+
+
+def _includes_set_harbor_target(path: Path) -> bool:
+    """Whether a config that does not set ``harbor_target`` itself includes one that does. A config whose includes
+    cannot be loaded counts as not, so the composed-server path reports it as before."""
+    from nemo_gym.config.config_types import ConfigError
+    from nemo_gym.config.global_config import GlobalConfigDictParser
+
+    try:
+        _, closure = GlobalConfigDictParser().load_extra_config_paths([str(path.resolve())])
+    except (ConfigError, OSError, yaml.YAMLError):
+        return False
+    return any(HARBOR_TARGET_KEY in entry for entry in closure)
+
+
+@dataclass(frozen=True)
+class HarborBenchmark:
+    """A benchmark config backed by a Harbor target: ``gym eval run --benchmark`` runs ``target`` with ``agent``."""
+
+    config_path: Path
+    target: str
+    agent: AgentSelection
+
+
+def harbor_benchmark(config_path: str | Path) -> HarborBenchmark | None:
+    """Read a benchmark config's ``harbor_target``; ``None`` for a benchmark that composes its own servers.
+
+    A Harbor-backed benchmark config names its target (a task folder, a committed entry such as
+    ``terminal_bench_4``, or a ``harbor:`` reference) and, with the configs its ``config_paths`` include, defines
+    exactly one agent instance: the harness the benchmark runs by default, with its benchmark settings. The run
+    config's agent inherits that instance, as it inherits the shipped config ``--agent`` names, so the instance
+    is defined directly (an ``_inherit_from`` instance is refused: the run's agent would inherit an unresolved
+    source). The other top-level keys of the file and the configs it includes are the agent's
+    ``benchmark_settings``, such as the shipped ``harbor_environment_server`` instance's settings, which also apply
+    to a harness ``--agent-type`` swaps in; keys only a config that defines the agent instance contributes (the
+    harness's shipped config, not an included Harbor-backed benchmark) stay with that harness. Another resources or environment server instance, in the file
+    or any config it includes, would start beside the taskset's and is refused. ``harbor_target`` is read from the
+    file itself: a config whose includes set it but which does not is refused, so a variant of a Harbor-backed
+    preset repeats it rather than falling through to the composed-server path.
+    """
+    from omegaconf import OmegaConf
+
+    from nemo_gym.config.global_config import (
+        CONFIG_PATHS_KEY_NAME,
+        INHERIT_FROM_KEY_NAME,
+        ConfigPathNotFoundError,
+        GlobalConfigDictParser,
+    )
+
+    path = Path(config_path)
+    config = yaml.safe_load(path.read_text()) or {}
+    if not isinstance(config, dict):
+        return None
+    if HARBOR_TARGET_KEY not in config:
+        if config.get(CONFIG_PATHS_KEY_NAME) and _includes_set_harbor_target(path):
+            raise ValueError(
+                f"{path} includes a config that sets `{HARBOR_TARGET_KEY}`, but does not set it itself; set "
+                f"`{HARBOR_TARGET_KEY}` in the benchmark file itself (a variant of a Harbor-backed preset repeats it)"
+            )
+        return None
+    target = config[HARBOR_TARGET_KEY]
+    if not isinstance(target, str) or not target.strip():
+        raise ValueError(f"{path}: `{HARBOR_TARGET_KEY}` must name a Harbor task folder, entry or reference")
+    # The file with every config it includes, merged as the run merges them (an includer wins), unresolved.
+    try:
+        _, closure = GlobalConfigDictParser().load_extra_config_paths([str(path.resolve())])
+    except ConfigPathNotFoundError as error:
+        raise ValueError(f"{path}: {error}") from error
+    effective = OmegaConf.to_container(OmegaConf.merge(*closure), resolve=False)
+    # The file is merged last (an includer follows everything it pulled in).
+    included = [OmegaConf.to_container(entry, resolve=False) for entry in closure[:-1]]
+    agents = [name for name, value in effective.items() if isinstance(value, dict) and "responses_api_agents" in value]
+    if len(agents) != 1:
+        raise ValueError(
+            f"{path} sets `{HARBOR_TARGET_KEY}`, so it and the configs it includes must define exactly one "
+            f"responses_api_agents instance (the harness the benchmark runs); found {len(agents)}"
+        )
+    servers = [
+        name
+        for name, value in effective.items()
+        if isinstance(value, dict)
+        and name != ENVIRONMENT_SERVER_INSTANCE
+        and any(key in value for key in ("resources_servers", "environment_servers"))
+    ]
+    if servers:
+        raise ValueError(
+            f"{path} sets `{HARBOR_TARGET_KEY}`: the run composes the Harbor environment server, so it and the "
+            f"configs it includes cannot define {', '.join(servers)}"
+        )
+    instance = effective[agents[0]]
+    if INHERIT_FROM_KEY_NAME in instance:
+        raise ValueError(
+            f"{path}: the agent instance `{agents[0]}` sets `{INHERIT_FROM_KEY_NAME}`; define it directly instead "
+            "(include the harness's shipped config and set its settings under the shipped instance name)"
+        )
+    impls = instance["responses_api_agents"]
+    if not isinstance(impls, dict) or len(impls) != 1:
+        raise ValueError(f"{path} must define exactly one agent implementation under {agents[0]}")
+    impl_name, impl_config = next(iter(impls.items()))
+    server_settings = effective.get(ENVIRONMENT_SERVER_INSTANCE)
+    if server_settings is not None and not isinstance(server_settings, dict):
+        raise ValueError(f"{path}: `{ENVIRONMENT_SERVER_INSTANCE}` must be a mapping of the server's settings")
+    # A key only the harness's shipped config sets (a config that also defines the agent instance) is the harness's,
+    # not the benchmark's; every other key, from the file or an include, travels with whichever harness runs. An
+    # included Harbor-backed benchmark (it sets `harbor_target`) also defines the agent, but its settings are the
+    # benchmark's: a variant that includes a preset keeps the preset's server settings.
+    harnesses = [entry for entry in included if agents[0] in entry and HARBOR_TARGET_KEY not in entry]
+    benchmark_sources = [
+        config,
+        *(entry for entry in included if agents[0] not in entry or HARBOR_TARGET_KEY in entry),
+    ]
+    harness_only = {
+        key for entry in harnesses for key in entry if not any(key in source for source in benchmark_sources)
+    }
+    settings = {
+        key: value
+        for key, value in effective.items()
+        if key not in (HARBOR_TARGET_KEY, CONFIG_PATHS_KEY_NAME, agents[0]) and key not in harness_only
+    }
+    return HarborBenchmark(
+        config_path=path.resolve(),
+        target=target.strip(),
+        agent=AgentSelection(
+            config_path=path.resolve(),
+            instance_name=agents[0],
+            impl_name=impl_name,
+            runs_in_sandbox=runs_in_sandbox(impl_name, impl_config),
+            has_output_limit=declares_config_field(impl_name, impl_config, HARNESS_OUTPUT_LIMIT_FIELD),
+            benchmark_settings=settings or None,
+        ),
     )
 
 
@@ -958,6 +1165,20 @@ def _has_override(overrides: list[str], key: str) -> bool:
     return _override_value(overrides, key) is not None
 
 
+def output_root_from_overrides(overrides: list[str]) -> Path:
+    """Where a task TARGET's output goes: ``+harbor_output_root=...`` when the command sets it, else ``results/harbor``.
+
+    Read as the other settings the command names are (:func:`_block_from_overrides`), so a Hydra-quoted value
+    (``'/tmp/prepared rows'``) is the path it spells and not a name that includes its quotes.
+    """
+    value = _block_from_overrides(overrides, HARBOR_OUTPUT_ROOT_KEY)
+    if value is None or value == "":
+        return DEFAULT_OUTPUT_ROOT
+    if not isinstance(value, str):
+        raise ValueError(f"`{HARBOR_OUTPUT_ROOT_KEY}` must be a path string")
+    return Path(value)
+
+
 def _override_value(overrides: list[str], key: str) -> str | None:
     for token in overrides:
         name, _, value = token.lstrip("+").partition("=")
@@ -972,8 +1193,11 @@ def build_run(
     *,
     sandbox: str | None,
     overrides: list[str],
+    benchmark_run: bool = False,
 ) -> tuple[Path, list[str]]:
     """Write ``run_config.yaml`` and return it with the Hydra overrides for collection.
+
+    The files and their order are :func:`write_run_configs`'; this adds the command-line overrides and the split.
 
     The dataset's ``[gym]`` table sets the run's defaults: the split the collector runs is the entry's
     ``type`` (``+split=`` on the command line still wins), and the run config's top-level ``num_repeats``
@@ -990,12 +1214,64 @@ def build_run(
     block's harness against it at dispatch. The oracle plays the reference solution, not a model, and is
     always admitted (``prepare_target`` checks no agent for it), so its run config carries the entry without
     the list: the list speaks of model harnesses, and the guard would otherwise refuse the validation run.
+
+    A task-folder run on a laptop also falls back to the default route's address for the model server
+    (``absolute_ip_route_fallback``) and asks for a harness's configuration refusals
+    (``forward_configuration_refusals``). A Harbor-backed ``--benchmark`` run (``benchmark_run``) sets neither and
+    behaves as any other benchmark run; a run ``gym eval submit`` sends to a cluster turns both off on its command line
+    (``render_target_args``).
+    """
+    output_limit = harness_output_limit(overrides, agent)
+    config_path, config_paths = write_run_configs(
+        prepared, agent, sandbox=sandbox, benchmark_run=benchmark_run, output_limit=output_limit
+    )
+    split = prepared.dataset.effective_type
+    # Later config files win: explicit user overlays must follow component/provider defaults.
+    tokens = [f"+config_paths=[{','.join(json.dumps(str(path), ensure_ascii=False) for path in config_paths)}]"]
+    if output_limit is not None:
+        # A config-file overlay loads after the generated YAML above and would replace the limit there; a command-line
+        # override is merged last, so the requested limit wins over an overlay's value. It comes before the raw
+        # overrides below, as every translated flag does, so an explicit override of the generated agent's own limit
+        # still wins over the flag.
+        tokens.append(
+            f"++{agent_instance(prepared.taskset)}.responses_api_agents.{agent.impl_name}."
+            f"{HARNESS_OUTPUT_LIMIT_FIELD}={output_limit}"
+        )
+    # The output root was read above (`output_root_from_overrides`); it is not a run setting. The harness got the
+    # output limit above; the collector refuses request overrides for task rows.
+    tokens += [
+        token
+        for token in overrides
+        if not token.startswith("+agent_name=")
+        and token.lstrip("+").partition("=")[0] not in (HARBOR_OUTPUT_ROOT_KEY, MAX_OUTPUT_TOKENS_OVERRIDE)
+    ]
+    if not _has_override(tokens, "split"):
+        tokens.append(f"+split={split}")
+    return config_path, tokens
+
+
+def write_run_configs(
+    prepared: PreparedTaskset,
+    agent: AgentSelection,
+    *,
+    sandbox: str | None,
+    benchmark_run: bool,
+    output_limit: int | None = None,
+) -> tuple[Path, list[Path]]:
+    """Write the run config (and the benchmark settings file, when the agent has some) of a prepared taskset.
+
+    Returns the run config's path and the configuration files that start the run, in the order they merge: the
+    run config, the agent's config, the Harbor environment server's, the sandbox provider's when ``sandbox`` is
+    given, and the benchmark settings. Later files win. See :func:`build_run` for what the run config holds,
+    `benchmark_run` included; `output_limit` is the harness's output limit the command line asked for, if any.
     """
     refuse_example_dataset(prepared.dataset)
-    split = prepared.dataset.effective_type
     dataset = prepared.dataset
     if agent.impl_name == ORACLE_AGENT and dataset.allowed_agents is not None:
         dataset = dataset.model_copy(update={"allowed_agents": None})
+    agent_overrides = dict(AGENT_OVERRIDES.get(agent.impl_name) or {})
+    if output_limit is not None:
+        agent_overrides[HARNESS_OUTPUT_LIMIT_FIELD] = output_limit
     config = run_config(
         taskset=prepared.taskset,
         folder=prepared.folder,
@@ -1003,7 +1279,7 @@ def build_run(
         rows_path=prepared.rows_path,
         agent_instance_name=agent.instance_name,
         agent_impl=agent.impl_name,
-        agent_overrides=AGENT_OVERRIDES.get(agent.impl_name),
+        agent_overrides=agent_overrides or None,
         dataset_digest=prepared.dataset_digest,
         dataset_toml_digest=prepared.dataset_toml_digest,
         dataset=dataset,
@@ -1014,6 +1290,10 @@ def build_run(
     if agent.runs_in_sandbox:
         config[USE_ABSOLUTE_IP_KEY] = True
         config[ABSOLUTE_IP_SERVER_TYPES_KEY] = list(SANDBOX_REACHABLE_SERVER_TYPES)
+        if not benchmark_run:
+            config[ABSOLUTE_IP_ROUTE_FALLBACK_KEY_NAME] = True
+    if not benchmark_run and agent.impl_name in CONFIGURATION_REFUSAL_HARNESSES:
+        config[FORWARD_CONFIGURATION_REFUSALS_KEY_NAME] = True
     # One file per agent, so a validate and an eval run on the same taskset do not overwrite each other.
     config_path = prepared.output_dir / f"run_config_{agent.instance_name}.yaml"
     config_path.write_text(yaml.safe_dump(config, sort_keys=False))
@@ -1021,12 +1301,13 @@ def build_run(
     config_paths = [config_path.resolve(), agent.config_path, _config_path(ENVIRONMENT_SERVER_CONFIG)]
     if sandbox is not None:
         config_paths.append(resolve_sandbox_config(sandbox))
-    # Later config files win: explicit user overlays must follow component/provider defaults.
-    tokens = [f"+config_paths=[{','.join(json.dumps(str(path), ensure_ascii=False) for path in config_paths)}]"]
-    tokens += [token for token in overrides if not token.startswith("+agent_name=")]
-    if not _has_override(tokens, "split"):
-        tokens.append(f"+split={split}")
-    return config_path, tokens
+    if agent.benchmark_settings:
+        # The server's and the provider's own configs follow the agent's and would override a benchmark's settings
+        # for them; a swapped-in harness's config does not carry them at all.
+        settings_path = prepared.output_dir / f"benchmark_settings_{agent.instance_name}.yaml"
+        settings_path.write_text(yaml.safe_dump(agent.benchmark_settings, sort_keys=False))
+        config_paths.append(settings_path.resolve())
+    return config_path, config_paths
 
 
 # Names that moved to other modules stay importable from here until their removal release; see nemo_gym/_moved_paths.py.

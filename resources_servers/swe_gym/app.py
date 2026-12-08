@@ -30,18 +30,16 @@ agent against it measures noise. ``apply_golden_patch.py`` runs it over the trai
 """
 
 import asyncio
-import sys
 from pathlib import Path
-from shlex import quote
 from time import time
-from traceback import format_exc
-from typing import Any
+from typing import Any, ClassVar
 
 from fastapi import Request
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, JsonValue
 
 from nemo_gym.client import SESSION_ID_KEY
 from nemo_gym.config import get_global_config_dict
+from nemo_gym.core import SESSION_LOST, VERIFIER_ERROR
 from nemo_gym.sandbox import (
     AsyncSandbox,
     SandboxResources,
@@ -56,7 +54,10 @@ from nemo_gym.server_runtime import (
     BaseSeedSessionResponse,
     BaseVerifyRequest,
     BaseVerifyResponse,
-    SimpleResourcesServer,
+    ResourcesSeedSessionRequest,
+    ResourcesSeedSessionResponse,
+    ResourcesSessionConflictError,
+    lost_session_verification,
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from resources_servers.swe_gym.swebench_specs import spec_for
@@ -71,12 +72,20 @@ from resources_servers.swe_gym.verification import (
     run_verification,
     verification_files,
 )
+from resources_servers.swebench.agent_network import AgentNetworkConfig
 from resources_servers.swebench.anti_cheat import apply_anti_cheat_setup
 from resources_servers.swebench.patch_capture import (
+    CaptureCommandError,
     PatchCapture,
     PatchCaptureMode,
     capture_model_patch,
     prepare_git_for_commits,
+)
+from resources_servers.swebench.repo_task_sessions import (
+    RepoTaskSessionFields,
+    RepoTaskSessionResourcesServer,
+    loaded_capture,
+    saved_capture,
 )
 
 
@@ -91,7 +100,7 @@ TESTBED_ENV = {
 }
 
 
-class SWEGymResourcesServerConfig(BaseResourcesServerConfig):
+class SWEGymResourcesServerConfig(RepoTaskSessionFields, BaseResourcesServerConfig, AgentNetworkConfig):
     is_verifying_golden_patch: bool = False
     # "worktree" (diff of the working tree) or "committed" (committed work only); see swebench/patch_capture.py.
     patch_capture_mode: PatchCaptureMode = "worktree"
@@ -162,13 +171,15 @@ class SWEGymVerifyResponse(BaseVerifyResponse):
     model_patch_sha256: str = ""
 
 
-class SWEGymResourcesServer(SimpleResourcesServer):
+class SWEGymResourcesServer(RepoTaskSessionResourcesServer):
     config: SWEGymResourcesServerConfig
+    task_model: ClassVar[type[BaseModel]] = SWEGymInstanceRequest
 
     def model_post_init(self, context: Any, /) -> None:
         super().model_post_init(context)
+        if self.config.enforce_agent_no_network:
+            self.config.check_agent_network_provider(get_global_config_dict())
         self._session_id_to_sandbox: dict[str, AsyncSandbox] = {}
-        self._session_id_to_pristine_untracked: dict[str, frozenset[str]] = {}
 
     def _inputs(self, body: SWEGymInstanceRequest, patch: str) -> VerificationInputs:
         return VerificationInputs(
@@ -182,7 +193,14 @@ class SWEGymResourcesServer(SimpleResourcesServer):
             pass_to_pass=as_list(body.PASS_TO_PASS),
         )
 
-    async def _create_sandbox(self, body: SWEGymInstanceRequest, files: dict[str, str] | None = None) -> AsyncSandbox:
+    async def _create_sandbox(
+        self,
+        body: SWEGymInstanceRequest,
+        files: dict[str, str] | None = None,
+        *,
+        session_id: str | None = None,
+        verifier_session_id: str | None = None,
+    ) -> AsyncSandbox:
         global_config_dict = get_global_config_dict()
         provider_config = resolve_provider_config(self.config.sandbox_provider, global_config_dict)
         provider_metadata = resolve_provider_metadata(self.config.sandbox_provider, global_config_dict)
@@ -211,68 +229,77 @@ class SWEGymResourcesServer(SimpleResourcesServer):
                 "language": body.language[:63],
             },
             resources=sandbox_resources,
-            provider_options=self.config.sandbox_config.get("provider_options", {}),
+            provider_options=self.config.sandbox_provider_options(provider_config, for_agent=session_id is not None),
         )
-        sandbox = AsyncSandbox(provider_config)
+        if session_id is not None:
+            # On the provider every task sandbox shares, and registered for the session and its checkpoints before
+            # it starts, so ownership is kept even if start raises after the provider has allocated a sandbox.
+            sandbox = self.new_task_sandbox(session_id, spec)
+        else:
+            sandbox = AsyncSandbox(provider_config)
+        if verifier_session_id is not None:
+            self._verifier_sandboxes[verifier_session_id] = sandbox
         await sandbox.start(spec)
         return sandbox
 
-    async def _stop_sandbox(self, sandbox: AsyncSandbox | None) -> None:
-        if sandbox is None:
-            return
-        try:
-            await sandbox.stop()
-        except Exception:
-            print("Failed to stop SWE-Gym sandbox", format_exc(), file=sys.stderr)
-
-    async def _pristine_untracked_files(self, sandbox: AsyncSandbox, workdir: str) -> frozenset[str]:
-        """Files ``workdir`` holds untracked before the agent touches it (excluded from its patch)."""
-        try:
-            result = await sandbox.exec(f"git -C {quote(workdir)} ls-files --others --exclude-standard")
-            if result.return_code != 0:
-                print(f"Failed to list pristine untracked files: {result.stderr}", file=sys.stderr)
-                return frozenset()
-            return frozenset(line.strip() for line in (result.stdout or "").splitlines() if line.strip())
-        except Exception:
-            print("Failed to list pristine untracked files", format_exc(), file=sys.stderr)
-            return frozenset()
-
     async def _extract_model_patch(self, session_id: str, workdir: str, base_commit: str) -> PatchCapture:
-        """Capture the agent's patch per ``config.patch_capture_mode``, then stop its sandbox."""
-        original_sandbox = self._session_id_to_sandbox.pop(session_id)
-        pristine_untracked = self._session_id_to_pristine_untracked.pop(session_id, frozenset())
-        try:
-            return await capture_model_patch(
-                original_sandbox,
-                workdir,
-                base_commit,
-                mode=self.config.patch_capture_mode,
-                pristine_untracked=pristine_untracked,
-                drop_sections=drop_patch_sections,
-            )
-        finally:
-            await self._stop_sandbox(original_sandbox)
+        """Capture the patch while retaining ownership until the shared lifecycle stops the sandbox."""
+        return await capture_model_patch(
+            self._session_id_to_sandbox[session_id],
+            workdir,
+            base_commit,
+            mode=self.config.patch_capture_mode,
+            pristine_untracked=self._session_id_to_pristine_untracked.get(session_id, frozenset()),
+            drop_sections=drop_patch_sections,
+        )
 
-    async def seed_session(self, request: Request, body: SWEGymSeedSessionRequest) -> SWEGymSeedSessionResponse:
+    async def seed_session(
+        self, request: Request, body: SWEGymSeedSessionRequest | ResourcesSeedSessionRequest
+    ) -> SWEGymSeedSessionResponse | ResourcesSeedSessionResponse:
         """Start the instance's image so an agent can work in it.
+
+        An Environment Server seeds an episode session and gets the sandbox back as ``sandbox_access``; an
+        agent's ``/run`` seeds with the row and gets the sandbox handle.
+        """
+        if isinstance(body, ResourcesSeedSessionRequest):
+            return await self.seed_task_sandbox_session(request, body, SWEGymInstanceRequest)
+        session_id = request.session[SESSION_ID_KEY]
+        async with self._locked_task_session(session_id) as record:
+            if record.seed is not None or self._task_session_fences.get(session_id) is not None:
+                raise ResourcesSessionConflictError("An agent-run seed cannot replace an episode session")
+            await self._stop_task_sandbox(session_id)
+            try:
+                await self._start_task_sandbox(session_id, body)
+            except BaseException:
+                await self._stop_failed_seed_sandbox(session_id)
+                raise
+            return SWEGymSeedSessionResponse(
+                sandbox_handle=str(self._session_id_to_sandbox[session_id]._handle.sandbox_id), workdir=REPO_DIRECTORY
+            )
+
+    async def _start_task_sandbox(self, session_id: str, body: SWEGymInstanceRequest) -> str:
+        """Start the task sandbox for ``session_id`` and return the directory the agent works in.
 
         The sandbox gets no files from the row. The git scrub drops every ref but HEAD and prunes the
         objects behind them: SWE-bench images clone the whole upstream history, so without it the fix
         commit and every later release tag sit in ``.git`` within a ``git log --all`` of the agent.
         """
-        session_id = request.session[SESSION_ID_KEY]
-        await self._stop_sandbox(self._session_id_to_sandbox.pop(session_id, None))
-        self._session_id_to_pristine_untracked.pop(session_id, None)
-        sandbox = await self._create_sandbox(body)
+        self._forget_task_sandbox_state(session_id)
+        sandbox = await self._create_sandbox(body, session_id=session_id)
+        # Own the sandbox before preparing it, so a failed seed can still stop it.
+        self._session_id_to_sandbox[session_id] = sandbox
         if self.config.apply_anti_cheating:
-            await apply_anti_cheat_setup(sandbox, REPO_DIRECTORY, body.instance_id, "swe_gym")
+            required = self.config.anti_cheat_required
+            await apply_anti_cheat_setup(sandbox, REPO_DIRECTORY, body.instance_id, "swe_gym", required=required)
         # The anti-cheat scrub leaves no committer identity, so the agent's `git commit` would fail.
         await prepare_git_for_commits(sandbox, REPO_DIRECTORY, "swe_gym")
         self._session_id_to_pristine_untracked[session_id] = await self._pristine_untracked_files(
             sandbox, REPO_DIRECTORY
         )
-        self._session_id_to_sandbox[session_id] = sandbox
-        return SWEGymSeedSessionResponse(sandbox_handle=str(sandbox._handle.sandbox_id), workdir=REPO_DIRECTORY)
+        return REPO_DIRECTORY
+
+    def _forget_task_sandbox_state(self, session_id: str) -> None:
+        self._session_id_to_pristine_untracked.pop(session_id, None)
 
     def _response(self, body: SWEGymVerifyRequest, **fields: Any) -> SWEGymVerifyResponse:
         # Spread the request: BaseVerifyResponse extends BaseVerifyRequest, so responses_create_params
@@ -289,36 +316,71 @@ class SWEGymResourcesServer(SimpleResourcesServer):
         )
 
     async def verify(self, request: Request, body: SWEGymVerifyRequest) -> SWEGymVerifyResponse:
+        """Serialize task ownership and replay the verdict for an identical episode session retry."""
+        return await self.verify_task_sandbox_session(
+            request,
+            body,
+            verify=lambda: self._verify(request, body),
+            lost_response=lambda reason, failure_kind: self._lost_session_response(
+                body, reason, failure_kind=failure_kind
+            ),
+            allow_seedless=self.config.is_verifying_golden_patch,
+        )
+
+    def _lost_session_response(
+        self, body: SWEGymVerifyRequest, reason: str, *, failure_kind: str = SESSION_LOST
+    ) -> SWEGymVerifyResponse:
+        return self._response(
+            body,
+            **lost_session_verification(reason, failure_kind=failure_kind),
+            evaluation_completed=False,
+            resolved=False,
+            patch_applied=False,
+            test_results=None,
+            test_output="",
+            error=reason,
+            eval_sandbox_start_time_taken=0.0,
+            patch_verification_time_taken=0.0,
+        )
+
+    async def _verify(self, request: Request, body: SWEGymVerifyRequest) -> SWEGymVerifyResponse:
         session_id = request.session[SESSION_ID_KEY]
         extraction_error = None
         mode = self.config.patch_capture_mode
         if self.config.is_verifying_golden_patch:
             capture = PatchCapture.static(body.patch, mode, "golden")
         else:
-            try:
-                capture = await self._extract_model_patch(session_id, REPO_DIRECTORY, body.base_commit)
-            except Exception as exc:
-                capture = PatchCapture.static("", mode, "none")
-                extraction_error = f"Failed to extract model patch: {exc}"
+
+            async def capture_or_fallback() -> dict[str, JsonValue]:
+                try:
+                    capture = await self._extract_model_patch(session_id, REPO_DIRECTORY, body.base_commit)
+                    return saved_capture(capture, None, False)
+                except CaptureCommandError as exc:
+                    # Git itself exiting non-zero can reflect a repository the agent damaged, so that keeps its
+                    # empty-patch grading. Execution the provider could not complete is the infrastructure's.
+                    incomplete = exc.error_type is not None or not isinstance(exc.return_code, int)
+                    error = f"Failed to extract model patch: {exc}"
+                    return saved_capture(PatchCapture.static("", mode, "none"), error, incomplete)
+                except Exception as exc:
+                    error = f"Failed to extract model patch: {exc}"
+                    return saved_capture(PatchCapture.static("", mode, "none"), error, True)
+
+            # The fallback is saved with the session too, so a retry after the task sandbox stopped grades it again.
+            # Saved as a JSON value, so a checkpoint can export it.
+            capture, extraction_error, capture_incomplete = loaded_capture(
+                await self.capture_task_sandbox_patch(session_id, capture_or_fallback)
+            )
+            await self.stop_task_sandbox_after_capture(session_id)
+            if capture_incomplete:
+                # An unavailable patch is not evidence that the agent submitted an empty one.
+                return self._incomplete_response(body, extraction_error, capture)
         patch = capture.patch
 
         # Resolve the spec before spending a sandbox: a (repo, version) without one can never be graded.
         try:
             spec_for(body.repo, str(body.version))
         except KeyError as exc:
-            return self._response(
-                body,
-                reward=0.0,
-                evaluation_completed=False,
-                resolved=False,
-                patch_applied=False,
-                test_results=None,
-                test_output="",
-                error=str(exc),
-                eval_sandbox_start_time_taken=0.0,
-                patch_verification_time_taken=0.0,
-                **capture.response_fields(self.config.include_model_patch_in_response),
-            )
+            return self._incomplete_response(body, str(exc), capture)
 
         inputs = self._inputs(body, patch)
         log_dir = Path(__file__).parent / "logs" / body.instance_id
@@ -331,7 +393,7 @@ class SWEGymResourcesServer(SimpleResourcesServer):
             sandbox: AsyncSandbox | None = None
             started = time()
             try:
-                sandbox = await self._create_sandbox(body, files=files)
+                sandbox = await self._create_sandbox(body, files=files, verifier_session_id=session_id)
                 start_time_taken = time() - started
                 verification_started = time()
                 result = await run_verification(
@@ -343,7 +405,6 @@ class SWEGymResourcesServer(SimpleResourcesServer):
                 # surfaced from inside the sandbox client -- a long test run tripping an inner timeout -- is
                 # an infrastructure verdict about this attempt, not a reason to drop the whole request.
                 if asyncio.current_task().cancelling():
-                    await self._stop_sandbox(sandbox)
                     raise
                 start_time_taken = time() - started
                 verification_time_taken = 0.0
@@ -355,7 +416,9 @@ class SWEGymResourcesServer(SimpleResourcesServer):
                 verification_time_taken = 0.0
                 result = VerificationResult(False, False, False, None, "", f"Verification failed: {exc}")
             finally:
-                await self._stop_sandbox(sandbox)
+                # A retry needs a clean sandbox; final cleanup follows the cached verdict in the shared wrapper.
+                if not result.completed and attempt < attempts:
+                    await self._stop_verifier_sandbox(session_id)
             if result.completed:
                 break
             if attempt < attempts:
@@ -365,20 +428,49 @@ class SWEGymResourcesServer(SimpleResourcesServer):
                     flush=True,
                 )
 
+        error = extraction_error or result.error
         return self._response(
             body,
-            # An unresolved-but-completed run is a real 0. An incomplete run is also 0, but
-            # evaluation_completed distinguishes them so a broken row is not read as a hard task.
+            # An unresolved-but-completed run is a real 0. An incomplete run (no verdict) is masked, so a broken row
+            # or a verifier outage is not trained as a hard task. A test run that hit evaluation_timeout stays a
+            # trained 0: a test the patch made hang is the patch's fault. It is reported as completed, as the sibling
+            # SWE servers report a timeout, so Gym's eval recovery reads it as a measured 0 and not as masked.
             reward=1.0 if result.resolved else 0.0,
-            evaluation_completed=result.completed,
+            evaluation_completed=result.completed or result.timed_out,
+            **(
+                {"mask_sample": True, "failure_kind": VERIFIER_ERROR, "failure_reason": result.error or "No verdict"}
+                if not result.completed and not result.timed_out
+                else {}
+            ),
             resolved=result.resolved,
             patch_applied=result.patch_applied,
             test_results=result.test_results,
             test_output=result.test_output[-100_000:],
-            error=extraction_error or result.error,
+            error=error,
             eval_sandbox_start_time_taken=start_time_taken,
             patch_verification_time_taken=verification_time_taken,
             test_patch_failed=result.test_patch_failed,
+            **capture.response_fields(self.config.include_model_patch_in_response),
+        )
+
+    def _incomplete_response(
+        self, body: SWEGymVerifyRequest, reason: str, capture: PatchCapture
+    ) -> SWEGymVerifyResponse:
+        """A verification that produced no verdict: masked, so it is neither trained nor read as a hard task."""
+        return self._response(
+            body,
+            reward=0.0,
+            evaluation_completed=False,
+            mask_sample=True,
+            failure_kind=VERIFIER_ERROR,
+            failure_reason=reason,
+            resolved=False,
+            patch_applied=False,
+            test_results=None,
+            test_output="",
+            error=reason,
+            eval_sandbox_start_time_taken=0.0,
+            patch_verification_time_taken=0.0,
             **capture.response_fields(self.config.include_model_patch_in_response),
         )
 

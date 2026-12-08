@@ -19,7 +19,9 @@ Tools-only reuse of Vals's finance-agent-v2: the upstream ``finance_agent.tools.
 classes are imported (never reimplemented) and each is exposed as an HTTP endpoint.
 The public release ships no official grader — Vals's is privately licensed and not
 reproduced — so ``/verify`` uses our own: each ``rubric`` criterion is judged
-separately and decided by majority vote.
+separately and decided by majority vote. With ``frontier_finance_grader`` set, the
+official FrontierFinance grader scores the row's ``rubrics`` instead (see
+``frontier_finance_grading.py``).
 
 Upstream tool surface (``finance_agent.tools``):
   - web_search (TavilyWebSearch)              — needs Tavily key
@@ -35,17 +37,21 @@ Tools implement ``async execute(args, state, logger)`` and share a per-session
 """
 
 import asyncio
+import fcntl
+import hashlib
 import json
 import logging
 import os
+import shutil
 import time
+from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, ClassVar, Dict, List, Literal, NamedTuple, Optional, Sequence
+from typing import Any, ClassVar, Dict, List, Literal, NamedTuple, Optional, Sequence, Union
 
 import yaml
 from fastapi import Body, FastAPI
 
-# Upstream Vals finance-agent-v2 tool classes (installed via requirements.txt).
+# Upstream Vals finance-agent-v2 tool classes (installed from pyproject.toml and uv.lock).
 from finance_agent.tools import (
     MAX_END_DATE,
     Calculator,
@@ -62,6 +68,7 @@ from starlette.requests import Request
 from nemo_gym.client import SESSION_ID_KEY, get_response_json
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import (
+    VERIFIER_ERROR,
     NeMoGymEasyInputMessage,
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
@@ -76,9 +83,20 @@ from nemo_gym.server_runtime import (
     ReverifyMode,
     SimpleResourcesServer,
 )
+from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
+from nemo_gym.verification import JudgeError
+from resources_servers.finance_agent_v2.frontier_finance_grading import (
+    FrontierFinanceGrader,
+    FrontierFinanceGraderConfig,
+    FrontierFinanceVerifyResponse,
+    frontier_finance_key_metrics,
+    frontier_finance_metrics,
+    frontier_finance_repeat_metrics,
+)
 from resources_servers.finance_agent_v2.local_tools import LocalEDGARSearch, LocalParseHtmlPage, LocalPriceHistory
+from resources_servers.finance_agent_v2.task_data import AsOfDateField, FrontierFinanceTaskFields
 from resources_servers.sec_local_index.cache import ToolCache
-from resources_servers.sec_local_index.local_edgar_search import LocalEdgarSearch
+from resources_servers.sec_local_index.local_edgar_search import LocalEdgarSearch, default_sidecar_path
 
 
 # Support both package import (tests: resources_servers.finance_agent_v2.app) and flat
@@ -99,6 +117,91 @@ except ImportError:  # pragma: no cover - exercised only under flat entrypoint e
 
 logger = logging.getLogger(__name__)
 
+
+# Shared locks on the staged generation folders that this process reads. They stay open for the life of the process,
+# so no stager removes a generation while this server can still open a connection to it. The lock is on the folder
+# itself, so no file inside it can be removed and recreated under a live lock, and systemd-tmpfiles skips it.
+_STAGED_GENERATIONS_IN_USE: list[int] = []
+
+
+def _stage_fingerprint(path: Path) -> str:
+    """Identity of a source file version: a rebuild, a replacement or an in-place rewrite changes at least one part."""
+    stat = path.stat()
+    return f"{path.name}:{stat.st_ino}:{stat.st_size}:{stat.st_mtime_ns}:{stat.st_ctime_ns}"
+
+
+def _stage_generation(sources: list[Path]) -> str:
+    return hashlib.sha256("|".join(_stage_fingerprint(s) for s in sources).encode()).hexdigest()[:16]
+
+
+def stage_local_edgar_files(index_path: str, metadata_path: str | None, stage_dir: str) -> tuple[str, str | None]:
+    """Copy the local EDGAR index and its metadata sidecar into a generation folder under stage_dir; return its paths.
+
+    A runtime SQLite database should not be read in place on shared storage, so the server reads a node-local copy.
+    Each source index gets its own subfolder of stage_dir, named by a hash of its absolute path, so two indexes with
+    the same file name never overwrite each other's copy. In that subfolder, each version of the index and sidecar
+    gets its own generation folder, named by a hash of their inode, size, modification time and change time. A
+    generation folder never changes after it is staged: a new version goes into a new folder, through a ``.partial``
+    folder and a rename, under a lock on the subfolder, so concurrent server processes on a node copy it once. A
+    server that reads a generation holds a shared lock on it for its whole life. A later start removes the
+    generations that no process holds. The index (and a configured sidecar) must exist.
+    """
+    index = Path(index_path)
+    if not index.is_file():
+        raise FileNotFoundError(f"Local EDGAR index not found: {index}")
+    sidecar = Path(metadata_path) if metadata_path else default_sidecar_path(index)
+    if metadata_path and not sidecar.is_file():
+        raise FileNotFoundError(f"Local EDGAR metadata sidecar not found: {sidecar}")
+    sources = [source for source in (index, sidecar) if source.is_file()]
+    source_dir = Path(stage_dir) / hashlib.sha256(os.path.abspath(index_path).encode()).hexdigest()[:16]
+    source_dir.mkdir(parents=True, exist_ok=True)
+    with open(source_dir / ".stage.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        generation = _stage_generation(sources)
+        stage = source_dir / generation
+        if not stage.is_dir():
+            partial = source_dir / f"{generation}.partial"
+            shutil.rmtree(partial, ignore_errors=True)
+            partial.mkdir()
+            try:
+                for source in sources:
+                    started = time.monotonic()
+                    shutil.copy2(source, partial / source.name)
+                    logger.info(
+                        "edgar_search: staged %s to %s in %.0f s",
+                        source,
+                        stage / source.name,
+                        time.monotonic() - started,
+                    )
+                if _stage_generation(sources) != generation:
+                    raise RuntimeError(
+                        f"Local EDGAR index or its sidecar changed while it was copied; start again: {index}"
+                    )
+                os.replace(partial, stage)
+            finally:
+                shutil.rmtree(partial, ignore_errors=True)
+        in_use = os.open(stage, os.O_RDONLY | os.O_DIRECTORY)
+        fcntl.flock(in_use, fcntl.LOCK_SH)
+        _STAGED_GENERATIONS_IN_USE.append(in_use)
+        for old in source_dir.iterdir():
+            if old == stage or not old.is_dir():
+                continue
+            if old.name.endswith(".partial"):
+                shutil.rmtree(old, ignore_errors=True)
+                continue
+            old_fd = os.open(old, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                try:
+                    fcntl.flock(old_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    continue  # a running server still reads this generation
+                shutil.rmtree(old, ignore_errors=True)
+                logger.info("edgar_search: removed unused staged generation %s", old)
+            finally:
+                os.close(old_fd)
+    return str(stage / index.name), (str(stage / sidecar.name) if metadata_path else None)
+
+
 # Ceiling on the escalated judge output budget (see _judge_attempt). A correct judge
 # never reaches it: gpt-5.2 answers this prompt in ~200 output tokens at effort=high.
 _JUDGE_MAX_OUTPUT_TOKENS_CAP = 32768
@@ -106,6 +209,8 @@ _JUDGE_MAX_OUTPUT_TOKENS_CAP = 32768
 # along in every rollout row.
 _MAX_FAILED_REPLY_SAMPLES = 3
 _FAILED_REPLY_SAMPLE_CHARS = 600
+_SUBMIT_TOOL = "submit_final_result"
+_DATE_CAPPED_TOOLS = frozenset({"web_search", "edgar_search", "price_history"})
 
 
 class FinanceAgentV2ResourcesServerConfig(BaseResourcesServerConfig):
@@ -133,6 +238,14 @@ class FinanceAgentV2ResourcesServerConfig(BaseResourcesServerConfig):
         description="Metadata sidecar for the local index, built by "
         "resources_servers/sec_local_index/scripts/build_local_edgar_metadata.py. Defaults to the index path "
         "plus '.metadata' when that file exists. Searches are far slower without it.",
+    )
+    local_edgar_stage_dir: str | None = Field(
+        default=None,
+        description="Node-local directory to copy the local index (and its metadata sidecar) into once at "
+        "startup; the server then reads the copy. Each source index gets its own subfolder of this directory, and "
+        "each version of it its own generation folder in that subfolder. For an index on shared storage, where a "
+        "runtime database should not be read in place. Must be on a node-local disk: on NFS or Lustre, file locks "
+        "can cover only one node. Copies for other index paths are never removed automatically.",
     )
     sec_dump_path: Optional[str] = Field(
         default=None,
@@ -162,9 +275,10 @@ class FinanceAgentV2ResourcesServerConfig(BaseResourcesServerConfig):
         default=None,
         description="Inline retrieval system prompt. Takes priority over retrieval_system_prompt_fpath.",
     )
-    retrieval_system_prompt_fpath: str = Field(
+    retrieval_system_prompt_fpath: Optional[str] = Field(
         default="prompt_templates/finance_agent_v2_retrieval.yaml",
-        description="Fallback file path for retrieval system prompt.",
+        description="Fallback file path for retrieval system prompt. Null, with no inline prompt, sends "
+        "the retrieval request without a system message, as the upstream Vals tool does.",
     )
     retrieval_max_output_tokens: Optional[int] = Field(
         default=None,
@@ -235,10 +349,31 @@ class FinanceAgentV2ResourcesServerConfig(BaseResourcesServerConfig):
         description="Per-rollout wall-clock budget in seconds. When exceeded, tool calls return an "
         "error asking the model to submit immediately. None disables.",
     )
+    max_tool_calls: Optional[int] = Field(
+        default=None,
+        gt=0,
+        description="Tool calls allowed per rollout, or null for no limit. Past it, every tool except "
+        "submit_final_result returns an error asking the model to submit.",
+    )
+    max_tool_time_seconds: Optional[float] = Field(
+        default=None,
+        gt=0,
+        description="Wall-clock seconds of tool calling allowed per rollout (time during which at least one "
+        "tool call is running), or null for no limit. Model generation time does not count. Past it, every tool except submit_final_result returns an error "
+        "asking the model to submit.",
+    )
     max_end_date: Optional[str] = Field(
         default="2026-03-01",
         description="Informational only. The upstream finance_agent tools self-clamp dates to their "
-        "own MAX_END_DATE (2026-03-01); this server does not re-clamp.",
+        "own MAX_END_DATE (2026-03-01); this server does not re-clamp. A row's as_of_date caps "
+        "web_search, edgar_search and price_history dates further.",
+    )
+
+    # --- FrontierFinance grading ---------------------------------------------
+    frontier_finance_grader: Optional[FrontierFinanceGraderConfig] = Field(
+        default=None,
+        description="When set, /verify grades each row's `rubrics` with the official FrontierFinance "
+        "grader and judge panel instead of grading `rubric` with judge_model_server.",
     )
 
 
@@ -247,11 +382,16 @@ class FinanceAgentV2ResourcesServerConfig(BaseResourcesServerConfig):
 # ============================================================================
 
 
-class FinanceAgentV2RunRequest(BaseRunRequest):
+class FinanceAgentV2SeedSessionRequest(AsOfDateField, BaseSeedSessionRequest):
+    pass
+
+
+class FinanceAgentV2RunRequest(FrontierFinanceTaskFields, BaseRunRequest):
     """Run request with question and (optional) expected answer.
 
     ``expected_answer`` / ``rubric`` are optional to support an unlabeled
     dry-run that exercises the agent + tools path before labels are available.
+    The FrontierFinance fields are unused unless ``frontier_finance_grader`` is set.
     """
 
     question: str = ""
@@ -275,8 +415,7 @@ class RubricJudgement(BaseModel):
     """Per-criterion verdict plus everything needed to audit it.
 
     ``score`` is None when the judge never produced enough parsable verdicts. That is
-    a judge failure, not a "not met": reward drops to 0.0 but ``judge_error`` is set
-    so those rows stay filterable.
+    a judge failure, not a "not met": verify() masks the row instead of scoring it.
     """
 
     criteria: str
@@ -304,13 +443,25 @@ class RubricJudgement(BaseModel):
     error: Optional[str] = None
 
 
+def cap_tool_dates(args: Dict[str, Any], as_of_date: str) -> Dict[str, Any]:
+    """Return ``args`` with ``end_date`` and ``start_date`` no later than ``as_of_date`` (YYYY-MM-DD)."""
+    capped = dict(args)
+    end_date = capped.get("end_date")
+    if not isinstance(end_date, str) or not end_date or end_date > as_of_date:
+        capped["end_date"] = as_of_date
+    start_date = capped.get("start_date")
+    if isinstance(start_date, str) and start_date > as_of_date:
+        capped["start_date"] = as_of_date
+    return capped
+
+
 def aggregate_rubric_scores(judgements: Sequence[RubricJudgement]) -> Dict[str, Any]:
     """Aggregate per-criterion verdicts into Vals's Partial Credit and friends.
 
     Partial Credit is the severity-weighted pass fraction, forced to 0.0 when any
     ``must_pass`` criterion failed. Only an affirmative pass counts, so an unresolved
-    criterion weighs as a miss and gates like one; verify() flags those rows with
-    ``judge_error`` rather than dropping them, which would inflate broken runs.
+    criterion weighs as a miss and gates like one here; verify() never returns such a
+    score, it masks the row as a judge failure.
 
     Kept module-level and free of server state so stored verdicts can be rescored
     offline through this exact code rather than a second implementation that drifts.
@@ -381,8 +532,8 @@ class FinanceAgentV2VerifyResponse(BaseVerifyResponse):
     rubric_weight_passed: Optional[float] = None
     rubric_dealbreakers_total: Optional[int] = None
     rubric_dealbreakers_failed: Optional[int] = None
-    # Set when scoring could not complete (no rubric, or an unresolved criterion), so
-    # a judge failure is filterable rather than read as a genuine miss.
+    # Set when scoring could not complete (no rubric, no judge); such rows are also
+    # masked, so they never read as a genuine miss.
     judge_error: Optional[str] = None
 
 
@@ -426,6 +577,17 @@ class FinanceAgentV2ResourcesServer(SimpleResourcesServer):
         # parse_html_page / retrieve_information tools read and write.
         self._data_storage: Dict[str, Dict[str, str]] = {}
         self._session_start_times: Dict[str, float] = {}
+        self._as_of_dates: Dict[str, str] = {}
+        self._tool_call_counts: Dict[str, int] = {}
+        self._tool_seconds: Dict[str, float] = {}
+        self._tools_running: Dict[str, int] = {}
+        self._tools_busy_since: Dict[str, float] = {}
+        self._tool_limits_hit: Dict[str, str] = {}
+        self._frontier_finance_grader: Optional[FrontierFinanceGrader] = (
+            FrontierFinanceGrader(self, self.config.frontier_finance_grader)
+            if self.config.frontier_finance_grader
+            else None
+        )
 
         # Shared disk cache for pricing / edgar / SEC docs (disabled when use_cache is False).
         self._cache = ToolCache(self.config.cache_dir, use_cache=self.config.use_cache, app_name="finance_agent_v2")
@@ -433,9 +595,10 @@ class FinanceAgentV2ResourcesServer(SimpleResourcesServer):
             logger.info("Tool response cache enabled at %s", self._cache.root)
 
         # Retrieval system prompt (inline takes priority over file).
+        self._retrieval_system_prompt: Optional[str] = None
         if self.config.retrieval_system_prompt:
             self._retrieval_system_prompt = self.config.retrieval_system_prompt.strip()
-        else:
+        elif self.config.retrieval_system_prompt_fpath is not None:
             with open(self.config.retrieval_system_prompt_fpath, "r") as f:
                 self._retrieval_system_prompt = yaml.safe_load(f)["retrieval_system_prompt"].strip()
 
@@ -453,14 +616,19 @@ class FinanceAgentV2ResourcesServer(SimpleResourcesServer):
                     "edgar_search_mode is 'local' but local_edgar_index_path is not set. Local mode serves "
                     "edgar_search entirely from that index; without it every search would fail mid-rollout."
                 )
+            index_path, metadata_path = self.config.local_edgar_index_path, self.config.local_edgar_metadata_path
+            if self.config.local_edgar_stage_dir:
+                index_path, metadata_path = stage_local_edgar_files(
+                    index_path, metadata_path, self.config.local_edgar_stage_dir
+                )
             self._local_edgar = LocalEdgarSearch(
-                self.config.local_edgar_index_path,
+                index_path,
                 max_end_date=MAX_END_DATE,
-                metadata_path=self.config.local_edgar_metadata_path,
+                metadata_path=metadata_path,
             )
             logger.info(
                 "edgar_search: local mode, index %s (coverage %s)",
-                self.config.local_edgar_index_path,
+                index_path,
                 self._local_edgar.coverage,
             )
         elif not self.config.sec_api_key:
@@ -596,9 +764,65 @@ class FinanceAgentV2ResourcesServer(SimpleResourcesServer):
             )
         return None
 
-    async def seed_session(self, request: Request, body: BaseSeedSessionRequest) -> BaseSeedSessionResponse:
-        """Reset per-question data storage for this session."""
+    def _tool_limit_error(self, session_id: str) -> Optional[str]:
+        used_calls = self._tool_call_counts.get(session_id, 0)
+        max_calls = self.config.max_tool_calls
+        if max_calls is not None and used_calls >= max_calls:
+            limit = "max_tool_calls"
+            reason = f"Tool call limit reached ({used_calls} / {max_calls})"
+        else:
+            used_seconds = self._tool_time_used(session_id)
+            max_seconds = self.config.max_tool_time_seconds
+            if max_seconds is None or used_seconds < max_seconds:
+                return None
+            limit = "max_tool_time_seconds"
+            reason = f"Tool time limit reached ({used_seconds:.0f}s / {max_seconds:.0f}s)"
+        if session_id in self._tool_call_counts:
+            self._tool_limits_hit.setdefault(session_id, limit)
+        return json.dumps(
+            {
+                "error": f"{reason}. No further tool calls will be executed. Call submit_final_result "
+                "immediately with your best answer."
+            }
+        )
+
+    def _end_session(self, session_id: str) -> None:
+        for state in (
+            self._data_storage,
+            self._session_start_times,
+            self._as_of_dates,
+            self._tool_call_counts,
+            self._tool_seconds,
+            self._tools_running,
+            self._tools_busy_since,
+            self._tool_limits_hit,
+        ):
+            state.pop(session_id, None)
+
+    def _tool_usage(self, session_id: str) -> Dict[str, Any]:
+        if session_id not in self._tool_call_counts:
+            return {}
+        return {
+            "tool_calls_used": self._tool_call_counts[session_id],
+            "tool_seconds_used": self._tool_time_used(session_id),
+            "tool_limit_hit": self._tool_limits_hit.get(session_id),
+        }
+
+    async def seed_session(self, request: Request, body: FinanceAgentV2SeedSessionRequest) -> BaseSeedSessionResponse:
+        """Start per-question state for this session. A repeat seed of a live session changes nothing.
+
+        The agent forwards any tool name the model emits, so the model can reach this endpoint mid-rollout.
+        """
         session_id = request.session[SESSION_ID_KEY]
+        if session_id in self._tool_call_counts:
+            logger.warning("seed_session: session %s is already seeded; keeping its state", session_id)
+            return await super().seed_session(body)
+        if body.as_of_date:
+            self._as_of_dates[session_id] = body.as_of_date
+        else:
+            self._as_of_dates.pop(session_id, None)
+        self._tool_call_counts[session_id] = 0
+        self._tool_seconds[session_id] = 0.0
         self._data_storage[session_id] = {}
         self._session_start_times[session_id] = time.monotonic()
         logger.debug("seed_session: reset data storage for session %s", session_id)
@@ -640,6 +864,46 @@ class FinanceAgentV2ResourcesServer(SimpleResourcesServer):
         if timeout_msg := self._check_time_budget(session_id):
             return {"results": timeout_msg}
 
+        if tool_name == _SUBMIT_TOOL:
+            return await self._run_tool(tool_name, session_id, args)
+        if limit_error := self._tool_limit_error(session_id):
+            return {"results": limit_error}
+        if session_id in self._tool_call_counts:
+            self._tool_call_counts[session_id] += 1
+        as_of_date = self._as_of_dates.get(session_id)
+        if as_of_date and tool_name in _DATE_CAPPED_TOOLS and isinstance(args, dict):
+            args = cap_tool_dates(args, as_of_date)
+        self._tool_started(session_id)
+        try:
+            return await self._run_tool(tool_name, session_id, args)
+        finally:
+            self._tool_finished(session_id)
+
+    def _tool_started(self, session_id: str) -> None:
+        if session_id not in self._tool_seconds:
+            return
+        if not self._tools_running.get(session_id):
+            self._tools_busy_since[session_id] = time.monotonic()
+        self._tools_running[session_id] = self._tools_running.get(session_id, 0) + 1
+
+    def _tool_finished(self, session_id: str) -> None:
+        running = self._tools_running.get(session_id)
+        if not running or session_id not in self._tool_seconds:
+            return
+        if running > 1:
+            self._tools_running[session_id] = running - 1
+            return
+        del self._tools_running[session_id]
+        self._tool_seconds[session_id] += time.monotonic() - self._tools_busy_since.pop(session_id)
+
+    def _tool_time_used(self, session_id: str) -> float:
+        """Wall-clock seconds during which at least one of the session's tool calls was running."""
+        used = self._tool_seconds.get(session_id, 0.0)
+        if self._tools_running.get(session_id):
+            used += time.monotonic() - self._tools_busy_since[session_id]
+        return used
+
+    async def _run_tool(self, tool_name: str, session_id: str, args: Any) -> Dict[str, str]:
         tool = self._tools.get(tool_name)
         if tool is None:
             return {
@@ -677,11 +941,12 @@ class FinanceAgentV2ResourcesServer(SimpleResourcesServer):
         retrieval_params = (
             self.config.retrieval_responses_create_params or NeMoGymResponseCreateParamsNonStreaming(input=[])
         ).model_copy(deep=True)
-        retrieval_params.input = [
-            NeMoGymEasyInputMessage(role="system", content=self._retrieval_system_prompt),
-            NeMoGymEasyInputMessage(role="user", content=prompt),
-        ]
-        if retrieval_params.max_output_tokens is None:
+        retrieval_params.input = [NeMoGymEasyInputMessage(role="user", content=prompt)]
+        if self._retrieval_system_prompt is not None:
+            retrieval_params.input.insert(
+                0, NeMoGymEasyInputMessage(role="system", content=self._retrieval_system_prompt)
+            )
+        if retrieval_params.max_output_tokens is None and self.config.retrieval_max_output_tokens is not None:
             retrieval_params.max_output_tokens = self.config.retrieval_max_output_tokens
 
         llm_response = await self.server_client.post(
@@ -1000,18 +1265,26 @@ class FinanceAgentV2ResourcesServer(SimpleResourcesServer):
                 return payload
         return {}
 
-    async def verify(self, request: Request, body: FinanceAgentV2VerifyRequest) -> FinanceAgentV2VerifyResponse:
+    async def verify(
+        self, request: Request, body: FinanceAgentV2VerifyRequest
+    ) -> Union[FinanceAgentV2VerifyResponse, FrontierFinanceVerifyResponse]:
         """Score the agent's answer against the dataset's rubric criteria.
 
         Each criterion is judged independently by majority vote, then aggregated into
-        Partial Credit, which becomes the reward. An unresolved criterion counts as
-        not passed and gates like one, but also sets ``judge_error`` so a judge outage
-        never reads as a model failure.
+        Partial Credit, which becomes the reward. A criterion the judge never resolved
+        (call failures, no parseable verdict, or a reply cut at its token limit) raises
+        JudgeError, so judge_failsafe masks the row: a judge outage is not the model's
+        fault. A rollout with no submission scores 0, unmasked, even when the agent
+        stopped on a failed policy call or an aborted tool. With ``frontier_finance_grader``
+        set, the FrontierFinance grader scores ``rubrics`` instead.
         """
         session_id = request.session.get(SESSION_ID_KEY)
+        tool_usage = self._tool_usage(session_id) if session_id else {}
         if session_id:
-            self._data_storage.pop(session_id, None)
-            self._session_start_times.pop(session_id, None)
+            self._end_session(session_id)
+
+        if self._frontier_finance_grader is not None:
+            return await self._frontier_finance_grader.verify(body, tool_usage)
 
         question = ""
         for msg in body.responses_create_params.input or []:
@@ -1052,19 +1325,31 @@ class FinanceAgentV2ResourcesServer(SimpleResourcesServer):
                 rubric_total=len(criteria),
             )
 
+        if len(generated_answer) > 50_000:
+            generated_answer = generated_answer[:50_000] + "\n[answer truncated]"
+
+        # Missing task data or judge configuration is not the model's fault: mask.
         if not criteria:
+            reason = "no usable rubric criteria — unlabeled dry run, not scorable"
             return FinanceAgentV2VerifyResponse(
                 **body.model_dump(),
                 reward=0.0,
-                judge_error="no usable rubric criteria — unlabeled dry run, not scorable",
+                judge_error=reason,
+                mask_sample=True,
+                failure_kind=VERIFIER_ERROR,
+                failure_reason=reason,
             )
 
         if not self.config.judge_model_server:
+            reason = "no judge_model_server configured — cannot score the rubric"
             return FinanceAgentV2VerifyResponse(
                 **body.model_dump(),
                 reward=0.0,
                 rubric_total=len(criteria),
-                judge_error="no judge_model_server configured — cannot score the rubric",
+                judge_error=reason,
+                mask_sample=True,
+                failure_kind=VERIFIER_ERROR,
+                failure_reason=reason,
             )
 
         # Criteria are independent; a question is ~9 criteria x 3-10 calls, so judge
@@ -1077,20 +1362,19 @@ class FinanceAgentV2ResourcesServer(SimpleResourcesServer):
 
         judgements = await asyncio.gather(*(judge_one(c) for c in criteria))
 
+        # An unresolved criterion is a judge failure, so the row has no valid reward.
+        # judge_failsafe masks it as judge_failed; the message keeps the first cause.
+        unresolved = [j for j in judgements if j.score is None]
+        if unresolved:
+            logger.error("Unresolved criteria, failed judge replies: %s", [j.failed_reply_samples for j in unresolved])
+            raise JudgeError(f"{len(unresolved)}/{len(judgements)} criteria unresolved (e.g. {unresolved[0].error})")
+
         scores = aggregate_rubric_scores(judgements)
 
-        judge_error = None
-        if scores["rubric_unresolved"]:
-            first = next(j for j in judgements if j.score is None)
-            judge_error = (
-                f"{scores['rubric_unresolved']}/{scores['rubric_total']} criteria unresolved (e.g. {first.error})"
-            )
-
         logger.info(
-            "Rubric verdict: %d/%d passed, %d unresolved, %d/%d dealbreakers failed, partial_credit=%.3f",
+            "Rubric verdict: %d/%d passed, %d/%d dealbreakers failed, partial_credit=%.3f",
             scores["rubric_passed"],
             scores["rubric_total"],
-            scores["rubric_unresolved"],
             scores["rubric_dealbreakers_failed"],
             scores["rubric_dealbreakers_total"],
             scores["rubric_partial_credit"],
@@ -1101,7 +1385,6 @@ class FinanceAgentV2ResourcesServer(SimpleResourcesServer):
             reward=scores["rubric_partial_credit"],
             rubric_judgements=list(judgements),
             **scores,
-            judge_error=judge_error,
         )
 
     # ------------------------------------------------------------------
@@ -1124,6 +1407,8 @@ class FinanceAgentV2ResourcesServer(SimpleResourcesServer):
         rollouts = [r for task in tasks for r in task]
         if not rollouts:
             return {}
+        if self._frontier_finance_grader is not None:
+            return frontier_finance_metrics(rollouts)
 
         # Gave up: nothing was judged and the judge did not fail either. A
         # pre-weighting rollout also carries no judgements, but it does carry a
@@ -1204,19 +1489,20 @@ class FinanceAgentV2ResourcesServer(SimpleResourcesServer):
 
     def compute_repeat_metrics(self, tasks: List[List[Dict[str, Any]]]) -> Dict[str, Any]:
         """Apply the full-run rubric scoring rules to each repeat's means."""
+        if self._frontier_finance_grader is not None:
+            return frontier_finance_repeat_metrics(self.compute_metrics(tasks))
         return {name: value for name, value in self.compute_metrics(tasks).items() if name.startswith("mean/")}
 
     def get_key_metrics(self, agent_metrics: Dict[str, Any]) -> Dict[str, Any]:
-        """Headline metrics: the usual mean/* plus judge-health counters.
+        """Headline metrics: the usual mean/* plus the submission and dealbreaker counters.
 
-        The counters are promoted deliberately — a run whose judge failed on a
-        third of its criteria should not be read as a low score, and that is only
-        obvious if the failure count sits next to the score.
+        A judge failure does not reach these metrics: verify() masks the row, so it
+        leaves the score, and Gym reports it as a masked failure.
         """
+        if self._frontier_finance_grader is not None:
+            return frontier_finance_key_metrics(agent_metrics)
         key = {k: v for k, v in agent_metrics.items() if k.startswith("mean/")}
         for k in (
-            "rubric/criteria_unresolved",
-            "rubric/rollouts_with_judge_error",
             "rubric/rollouts_without_submission",
             "rubric/dealbreakers_failed",
         ):
@@ -1225,9 +1511,17 @@ class FinanceAgentV2ResourcesServer(SimpleResourcesServer):
         return key
 
 
-if __name__ == "__main__":
+def _configure_logging() -> None:
     # Root stays at WARNING: at INFO the HTTP client logs a line per model call.
     logging.basicConfig(level=logging.WARNING)
     for _logger_name in (__name__, "resources_servers"):
         logging.getLogger(_logger_name).setLevel(os.environ.get("NEMO_GYM_LOG_LEVEL", "INFO").upper())
+
+
+if __name__ == "__main__":
+    _configure_logging()
     FinanceAgentV2ResourcesServer.run_webserver()
+elif is_nemo_gym_fastapi_entrypoint(__file__):
+    # With num_workers > 1, uvicorn imports this module in each worker and serves its module-level `app`.
+    _configure_logging()
+    app = FinanceAgentV2ResourcesServer.run_webserver()  # noqa: F401

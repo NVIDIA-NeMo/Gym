@@ -4,8 +4,6 @@ description: "Supported trajectories, preserved evidence, and limitations of str
 position: 6
 ---
 
-# ATIF Export
-
 For command options and an example, see [`gym eval export`](/main/reference/cli-commands#gym-eval-export).
 
 `gym eval export atif` converts the supported `ng_trajectory` version `1.0` subset into ATIF v1.7 without loading
@@ -16,6 +14,10 @@ pair. It rejects later user/system turns and source records when their status, e
 structure, tool correlation, or provider completion evidence would require dropping or guessing information. This strict
 boundary means an accepted conversion is complete for the supported source profile; it does not claim that the original
 agent harness observed every action outside Gym.
+
+Rows collected with `model_call_payloads: reference` name each turn's question by its capture line instead of copying
+it, and export refuses them. Restore their `ng_trajectory` first with
+`nemo_gym.rollouts.resolve_model_call_payloads(trajectory, model_call_capture_dir)`.
 
 Responses message `phase` values such as `commentary` and `final_answer` are rejected because ATIF v1.7 has no equivalent
 field. Namespaced Responses function calls are also rejected because the standard ATIF tool-call fields cannot retain the

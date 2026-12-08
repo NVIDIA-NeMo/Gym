@@ -3,18 +3,43 @@
 
 """Agent-reported causes, independent of environment grading and retry policy."""
 
-from enum import StrEnum
-from typing import TYPE_CHECKING, Annotated
+from typing import TYPE_CHECKING, Annotated, ClassVar
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, ValidationInfo, field_validator, model_validator
+from aiohttp import ClientResponseError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
+from nemo_gym.client.openai_client import MODEL_RESPONSE_TIMEOUT_REASON
 from nemo_gym.core.failure_kinds import (
     AGENT_INVALID_OUTPUT,
     AGENT_LIMIT,
     FAILURE_KINDS,
+    MODEL_POLICY_RESPONSE_TIMEOUT,
     MODEL_REQUEST_ERROR,
+    MODEL_REQUEST_REJECTED,
+    MODEL_SERVER_QUEUE_TIMEOUT,
     MODEL_TRANSPORT_ERROR,
+    PROVIDER_COMMAND_OUTCOME_UNKNOWN,
+    PROVIDER_INTERNAL_ERROR,
+    PROVIDER_IO_TIMEOUT,
+    PROVIDER_OOM_KILLED,
+    PROVIDER_PROTOCOL_ERROR,
+    PROVIDER_PTY_UNAVAILABLE,
+    PROVIDER_REQUEST_FAILED,
+    PROVIDER_STATUS_UNAVAILABLE,
+    PROVIDER_UNAVAILABLE,
+    FailureClassificationConfig,
+    classify_failure,
+    is_configuration_refusal,
 )
+from nemo_gym.core.failure_records import FailureBoundary, FailureEvent, FailureReport, ModelFailureDetails
+from nemo_gym.core.failure_transport import FailureHeader
+
+# Compatibility imports for existing agent/environment policy consumers.
+from nemo_gym.core.outcome_policy import OutcomeAction as OutcomeAction
+from nemo_gym.core.outcome_policy import OutcomePolicyConfig as OutcomePolicyConfig
+from nemo_gym.core.outcome_policy import choose_action as choose_action
+from nemo_gym.core.outcome_policy import failure_outcome_policy as failure_outcome_policy
+from nemo_gym.core.typed_exceptions import NgFailureEvent
 from nemo_gym.server_runtime.base_environment_server import is_retryable_dependency_status
 
 
@@ -23,12 +48,18 @@ if TYPE_CHECKING:
 
 
 AGENT_OUTCOME_METADATA_KEY = "ng_agent_outcome"
+# Response metadata a harness adapter sets to "true" when the last prompt made at least as many model calls as the
+# harness's own step limit allows. The harness may only ask for a final answer at that limit (OpenCode adds a note and
+# still offers the tools), so the mark says the limit was reached, not how the model answered. The environment decides
+# whether a marked answer is scored.
+HARNESS_STEP_LIMIT_METADATA_KEY = "harness_step_limit_reached"
 
 
 class AgentOutcome(BaseModel):
     """Additional evidence distinguishing causes of a failed agent response.
 
-    Ordinary completion and limits already use response.status. HTTP status here
+    Ordinary completion and limits already use response.status. A context-limit stop is the exception: its
+    ``incomplete`` response states ``model_context_limit`` (``report_context_limit``). HTTP status here
     belongs to the upstream model request, not the agent endpoint's HTTP 200.
     """
 
@@ -52,29 +83,77 @@ class AgentOutcome(BaseModel):
         return self
 
 
-class OutcomeAction(StrEnum):
-    """Mutually exclusive grading or episode-failure action."""
+def reject_configuration_refusal(outcome: AgentOutcome, *, error_message: str) -> AgentOutcome:
+    """``model_request_rejected`` for an HTTP 400 whose message says the run's own settings are invalid, else ``outcome``.
 
-    VERIFY = "verify"
-    RETRY = "retry"
-    FAIL = "fail"
-
-
-class AgentOutcomePolicyConfig(BaseModel):
-    """Route classified failed responses; HTTP status rules take precedence over failure-kind rules.
-
-    Supplied entries override matching defaults; omitted entries keep their defaults.
-    Unmatched failures use default_action.
-    Retry means an ungraded episode failure eligible for the collector's bounded retries.
+    An output limit above the model's cap, or a parameter the model does not accept, is refused on every call whatever
+    the conversation holds: the run's configuration is at fault, so the attempt is not graded. Any other 400 stays
+    ``model_request_error`` and graded, and so does a refusal that names the context window, the model's own limit.
     """
+    if (
+        outcome.failure_kind == MODEL_REQUEST_ERROR
+        and outcome.status_code == 400
+        and is_configuration_refusal(error_message)
+    ):
+        return AgentOutcome(failure_kind=MODEL_REQUEST_REJECTED)
+    return outcome
 
-    model_config = ConfigDict(extra="forbid")
+
+def report_rejected_request(report: FailureReport) -> FailureReport:
+    """``report`` selecting a ``model_request_rejected`` failure caused by the HTTP 400 it selected, else ``report``.
+
+    ``reject_configuration_refusal`` changes only the outcome, and an Environment Server fails a reply whose selected
+    failure disagrees with its outcome, whatever its policy. So a report that selects that model request error gains
+    an agent-boundary rejection caused by it, and selects the rejection. Every original event keeps its id; a report
+    that selects nothing, or something else, is unchanged.
+    """
+    selected = report.events.get(report.failure_id) if report.failure_id is not None else None
+    if selected is None or selected.failure_kind != MODEL_REQUEST_ERROR or selected.http_status != 400:
+        return report
+    rejection = FailureEvent(
+        boundary=FailureBoundary.AGENT,
+        failure_kind=MODEL_REQUEST_REJECTED,
+        failure_reason="The model endpoint refused the run's own request settings",
+        stage=selected.stage,
+        cause_id=selected.event_id,
+    )
+    return FailureReport(
+        failure_id=rejection.event_id, events={**report.events, rejection.event_id: rejection}, omitted=report.omitted
+    )
+
+
+class AgentOutcomePolicyConfig(OutcomePolicyConfig):
+    """Existing Environment Server defaults for classified failed agent responses."""
+
+    supported_actions: ClassVar[frozenset[OutcomeAction]] = frozenset(
+        {OutcomeAction.VERIFY, OutcomeAction.RETRY, OutcomeAction.FAIL}
+    )
+    classification: FailureClassificationConfig = Field(default_factory=FailureClassificationConfig)
 
     by_failure_kind: dict[str, OutcomeAction] = Field(
         default_factory=lambda: {
             AGENT_INVALID_OUTPUT: OutcomeAction.VERIFY,
             AGENT_LIMIT: OutcomeAction.VERIFY,
             MODEL_TRANSPORT_ERROR: OutcomeAction.RETRY,
+            MODEL_SERVER_QUEUE_TIMEOUT: OutcomeAction.RETRY,
+            # Transient sandbox-provider failures reported by an agent: the episode runs again, which is not a
+            # replay of the uncertain operation inside the provider.
+            **dict.fromkeys(
+                (
+                    PROVIDER_UNAVAILABLE,
+                    PROVIDER_IO_TIMEOUT,
+                    PROVIDER_STATUS_UNAVAILABLE,
+                    PROVIDER_COMMAND_OUTCOME_UNKNOWN,
+                    PROVIDER_PROTOCOL_ERROR,
+                    PROVIDER_REQUEST_FAILED,
+                    PROVIDER_INTERNAL_ERROR,
+                    PROVIDER_PTY_UNAVAILABLE,
+                ),
+                OutcomeAction.RETRY,
+            ),
+            # A request the endpoint refused as invalid never reached the model: not graded, not retried.
+            MODEL_REQUEST_REJECTED: OutcomeAction.FAIL,
+            PROVIDER_OOM_KILLED: OutcomeAction.VERIFY,
             "unknown": OutcomeAction.RETRY,
         }
     )
@@ -86,41 +165,160 @@ class AgentOutcomePolicyConfig(BaseModel):
     )
     default_action: OutcomeAction = OutcomeAction.FAIL
 
-    @field_validator("by_failure_kind", "by_status_code")
-    @classmethod
-    def merge_default_rules(
-        cls, value: dict[str | int, OutcomeAction], info: ValidationInfo
-    ) -> dict[str | int, OutcomeAction]:
-        """Merge validated overrides so JSON status keys are normalized before replacing defaults."""
-        return cls.model_fields[info.field_name].get_default(call_default_factory=True) | value
 
-    @field_validator("by_failure_kind")
-    @classmethod
-    def require_registered_kinds(cls, value: dict[str, OutcomeAction]) -> dict[str, OutcomeAction]:
-        """Reject misspelled failure names at configuration load, before starting an evaluation."""
-        invalid = value.keys() - FAILURE_KINDS - {"unknown"}
-        if invalid:
-            raise ValueError(f"Unregistered failure kinds: {sorted(invalid)}")
-        return value
+def reported_agent_outcome(response: "NeMoGymResponse") -> AgentOutcome | None:
+    """The outcome that the agent stated in ``response``, or ``None`` when it stated none or a malformed one.
+
+    An agent states its outcome as JSON under ``ng_agent_outcome`` in the response's metadata. In a ``failed``
+    response the outcome names the cause of the failure, which ``report_outcome`` and ``report_sandbox_oom`` write.
+    In an ``incomplete`` response it names the limit that ended the turn: ``report_context_limit`` writes
+    ``model_context_limit``.
+    """
+    try:
+        return AgentOutcome.model_validate_json((response.metadata or {}).get(AGENT_OUTCOME_METADATA_KEY, ""))
+    except ValidationError:
+        return None
+
+
+# Statuses with which a model endpoint refuses the caller's credentials.
+CREDENTIAL_REJECTION_STATUS_CODES = frozenset({401, 403})
+
+
+def agent_outcome_credentials_rejected(response: "NeMoGymResponse") -> bool:
+    """Whether a failed reply's outcome is a model endpoint that refused the credentials (HTTP 401 or 403).
+
+    The outcome is a plain ``model_request_error`` with a status, and the default policy ends the episode on it like
+    any other unretryable status. No retry can succeed until the credentials are fixed, so the environment reports
+    ``PROVIDER_CREDENTIALS_REJECTED`` for it: the kind that makes the collector stop the evaluation with the recover
+    hint (``gym eval resubmit --recover``), instead of masking the remaining tasks one by one.
+    """
+    outcome = reported_agent_outcome(response)
+    if response.status != "failed" or outcome is None:
+        return False
+    return outcome.failure_kind == MODEL_REQUEST_ERROR and outcome.status_code in CREDENTIAL_REJECTION_STATUS_CODES
 
 
 def agent_outcome_policy(
-    response: "NeMoGymResponse", *, config: AgentOutcomePolicyConfig | None = None
+    response: "NeMoGymResponse",
+    *,
+    config: AgentOutcomePolicyConfig | None = None,
+    classification: FailureClassificationConfig | None = None,
 ) -> OutcomeAction:
     """Apply configured grading/retry rules to a classified failed response.
 
     Unclassified legacy responses retain their existing grading behavior; malformed
     metadata is an ungraded, nonretryable failure regardless of configuration.
     """
-    raw = (response.metadata or {}).get(AGENT_OUTCOME_METADATA_KEY)
-    if response.status != "failed" or raw is None:
+    if response.status != "failed" or (response.metadata or {}).get(AGENT_OUTCOME_METADATA_KEY) is None:
         return OutcomeAction.VERIFY
-    try:
-        outcome = AgentOutcome.model_validate_json(raw)
-    except ValidationError:
+    outcome = reported_agent_outcome(response)
+    if outcome is None:
         # Keep malformed classification in the partial response for diagnosis, not scoring.
         return OutcomeAction.FAIL
     config = config or AgentOutcomePolicyConfig()
-    return config.by_status_code.get(
-        outcome.status_code, config.by_failure_kind.get(outcome.failure_kind, config.default_action)
+    return choose_action(
+        failure_kind=outcome.failure_kind,
+        http_status=outcome.status_code,
+        config=config,
+        failure_class=classify_failure(
+            failure_kind=outcome.failure_kind,
+            http_status=outcome.status_code,
+            config=classification or config.classification,
+        ),
     )
+
+
+def confirmed_policy_response_timeout(report: FailureReport | None) -> bool:
+    """Whether the selected model operation timed out after upload on every observed attempt.
+
+    Unidentified, mixed, omitted or connecting attempts do not establish a final response timeout.
+    """
+    if report is None or report.omitted or report.failure_id is None:
+        return False
+    final = report.events.get(report.failure_id)
+    if (
+        final is None
+        or final.boundary != FailureBoundary.MODEL
+        or final.operation != "model_request"
+        or not final.operation_id
+        or not final.attempt_id
+    ):
+        return False
+    observed = [
+        event
+        for event in report.events.values()
+        if event.boundary == FailureBoundary.MODEL and event.operation == "model_request"
+    ]
+    # An unidentified attempt cannot be proven to belong to an earlier operation instead of the final one.
+    if any(not event.operation_id or not event.attempt_id for event in observed):
+        return False
+    attempts = [event for event in observed if event.operation_id == final.operation_id]
+    return (
+        bool(attempts)
+        and len({event.attempt_id for event in attempts}) == len(attempts)
+        and all(
+            event.attempt_id
+            and isinstance(event.details, ModelFailureDetails)
+            and event.details.request_upload_complete is True
+            and event.failure_reason == MODEL_RESPONSE_TIMEOUT_REASON
+            for event in attempts
+        )
+    )
+
+
+def queued_policy_response_timeout(report: FailureReport | None) -> bool:
+    """Whether a confirmed policy response timeout (``confirmed_policy_response_timeout``) waited in the model
+    server's queue: every attempt recorded the server's queue at its timeout, with requests waiting.
+
+    An attempt without a queue reading, or with an empty queue, keeps the timeout the model's.
+    """
+    if not confirmed_policy_response_timeout(report):
+        return False
+    final = report.events[report.failure_id]
+    attempts = [
+        event
+        for event in report.events.values()
+        if event.boundary == FailureBoundary.MODEL
+        and event.operation == "model_request"
+        and event.operation_id == final.operation_id
+    ]
+    return all(
+        isinstance(event.details, ModelFailureDetails)
+        and event.details.server_requests_waiting is not None
+        and event.details.server_requests_waiting > 0
+        for event in attempts
+    )
+
+
+# The classified policy-request timeout whose outcome an agent boundary selects.
+POLICY_TIMEOUT_OPERATION = "agent.policy_request"
+
+
+def policy_timeout_failure(error: ClientResponseError) -> NgFailureEvent | None:
+    """The agent's policy-timeout failure for a failed model reply, or ``None``.
+
+    The kind is ``MODEL_SERVER_QUEUE_TIMEOUT`` when every attempt waited in the model server's queue
+    (``queued_policy_response_timeout``), else ``MODEL_POLICY_RESPONSE_TIMEOUT``.
+
+    The reply's report must show that the final model call timed out after its upload on every attempt
+    (``confirmed_policy_response_timeout``). The failure is caused by ``error``, so its reply keeps the model's
+    attempts; raise it ``from error``.
+    """
+    report = FailureHeader.decode(error.headers)
+    if not confirmed_policy_response_timeout(report):
+        return None
+    # Waiting in the model server's queue is that server's capacity, not the model's answer.
+    queued = queued_policy_response_timeout(report)
+    failure = NgFailureEvent(
+        boundary=FailureBoundary.AGENT,
+        failure_kind=MODEL_SERVER_QUEUE_TIMEOUT if queued else MODEL_POLICY_RESPONSE_TIMEOUT,
+        failure_reason=(
+            "Policy model request timed out on every attempt while the model server queued requests"
+            if queued
+            else "Policy model request timed out on every attempt"
+        ),
+        operation=POLICY_TIMEOUT_OPERATION,
+        operation_id=report.events[report.failure_id].operation_id,
+    )
+    failure.__cause__ = error
+    return failure

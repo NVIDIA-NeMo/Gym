@@ -12,6 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+from collections.abc import Mapping
 from typing import (
     Annotated,
     Any,
@@ -25,6 +26,7 @@ from typing import (
     Union,
     get_args,
 )
+from urllib.parse import urlsplit
 
 from openai.types.chat import (
     ChatCompletion,
@@ -59,6 +61,9 @@ from openai.types.chat.completion_create_params import (
     ReasoningEffort,
     ResponseFormat,
     WebSearchOptions,
+)
+from openai.types.chat.completion_create_params import (
+    PromptCacheOptions as ChatPromptCacheOptions,
 )
 from openai.types.responses import (
     ApplyPatchToolParam,
@@ -119,10 +124,17 @@ from openai.types.responses.response_create_params import (
     ResponsesModel,
     ResponseTextConfigParam,
     StreamOptions,
+    ToolChoiceSpecificProgrammaticToolCallingParam,
+)
+from openai.types.responses.response_create_params import PromptCacheOptions as ResponsesPromptCacheOptions
+from openai.types.responses.response_function_call_output_item_list_param import (
+    ResponseFunctionCallOutputItemListParam as ResponseFunctionCallOutputItemListParam,
 )
 from openai.types.responses.response_function_call_output_item_list_param import (
-    ResponseFunctionCallOutputItemListParam,
+    ResponseFunctionCallOutputItemParam,
 )
+from openai.types.responses.response_function_tool_call import Caller as FunctionToolCallCaller
+from openai.types.responses.response_function_tool_call_output_item import OutputOutputContentList
 from openai.types.responses.response_function_web_search import ActionFind, ActionOpenPage, ActionSearch
 from openai.types.responses.response_input_content_param import ResponseInputContentParam
 from openai.types.responses.response_input_item import (
@@ -135,6 +147,7 @@ from openai.types.responses.response_input_item import (
     McpApprovalResponse,
     ResponseCustomToolCallOutput,
 )
+from openai.types.responses.response_input_param import FunctionCallOutputCaller
 from openai.types.responses.response_output_item import (
     AdditionalTools as OutputAdditionalTools,
 )
@@ -144,6 +157,8 @@ from openai.types.responses.response_output_item import (
     McpApprovalRequest,
     McpCall,
     McpListTools,
+    Program,
+    ProgramOutput,
 )
 from openai.types.responses.response_output_item import (
     LocalShellCallOutput as OutputLocalShellCallOutput,
@@ -167,6 +182,7 @@ from openai.types.responses.tool_param import (
     ImageGeneration,
     LocalShell,
     Mcp,
+    ProgrammaticToolCalling,
 )
 from openai.types.shared.chat_model import ChatModel
 from openai.types.shared_params import ComparisonFilter, CompoundFilter, FunctionDefinition
@@ -179,6 +195,7 @@ from pydantic import (
     JsonValue,
     Tag,
     field_serializer,
+    field_validator,
     model_serializer,
     model_validator,
 )
@@ -369,6 +386,57 @@ NeMoGymResponseInputContentPart: TypeAlias = Annotated[
 NeMoGymResponseInputContentList: TypeAlias = List[NeMoGymResponseInputContentPart]
 
 
+def _tool_video_source(source: object) -> str:
+    url = source.get("url") if isinstance(source, dict) else source
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError("A tool video requires a non-empty URL")
+    # Validate the transport envelope without reading a local file or decoding/copying the media.
+    if url.startswith("data:"):
+        comma = url.find(",")
+        if (
+            not url.startswith("data:video/")
+            or comma < 0
+            or not url.endswith(";base64", 0, comma)
+            or comma + 1 == len(url)
+        ):
+            raise ValueError("A tool video data URL requires a video MIME type and a base64 payload")
+    elif url.startswith("file:"):
+        parts = urlsplit(url)
+        if parts.netloc not in ("", "localhost") or not parts.path.startswith("/") or parts.path == "/":
+            raise ValueError("A tool video file URL requires an absolute local file path")
+    return url
+
+
+def chat_content_part_to_responses(value: dict) -> dict:
+    """Map Chat text and media parts to their Responses spelling for replay."""
+    if value.get("type") == "text":
+        return {**value, "type": "input_text"}
+    if value.get("type") == "image_url":
+        image = value.get("image_url")
+        if not isinstance(image, dict) or not isinstance(image.get("url"), str) or not image["url"].strip():
+            raise ValueError("image_url requires a non-empty URL")
+        return {"type": "input_image", "image_url": image["url"], "detail": image.get("detail", "auto")}
+    if value.get("type") == "video_url":
+        source = value.get("video_url")
+        return {"type": "input_video", "video_url": source.get("url") if isinstance(source, dict) else source}
+    return value
+
+
+def _normalize_tool_output_part(value: object) -> object:
+    if not isinstance(value, dict):
+        return value
+    value = chat_content_part_to_responses(value)
+    if value.get("type") == "input_video":
+        _validate_input_video_part(value)
+        _tool_video_source(value.get("video_url", value.get("video")))
+    return value
+
+
+type _ToolOutputPart[SDKPart] = Annotated[
+    SDKPart | NeMoGymInputVideoPart, BeforeValidator(_normalize_tool_output_part)
+]
+
+
 class NeMoGymEasyInputMessage(BaseModel):
     content: Union[str, NeMoGymResponseInputContentList]
     role: Literal["user", "assistant", "system", "developer"]
@@ -391,13 +459,15 @@ class NeMoGymFunctionCallOutput(BaseModel):
     """
 
     call_id: str
-    output: Union[str, ResponseFunctionCallOutputItemListParam]
+    caller: Optional[FunctionCallOutputCaller] = None
+    output: str | list[_ToolOutputPart[ResponseFunctionCallOutputItemParam]]
     type: Literal["function_call_output"] = "function_call_output"
     id: Optional[str] = None
     status: Optional[Literal["in_progress", "completed", "incomplete"]] = None
 
 
 class NeMoGymResponseFunctionToolCall(BaseModel):
+    caller: Optional[FunctionToolCallCaller] = None
     arguments: str
     call_id: str
     name: str
@@ -507,6 +577,14 @@ class NeMoGymImageGenerationCall(ImageGenerationCall):
 
 class NeMoGymResponseCodeInterpreterToolCall(ResponseCodeInterpreterToolCall):
     """A hosted code-interpreter call (OpenAI Responses ``code_interpreter_call`` output item)."""
+
+
+class NeMoGymResponseProgram(Program):
+    """An OpenAI `program` item, kept with its opaque fingerprint for replay."""
+
+
+class NeMoGymResponseProgramOutput(ProgramOutput):
+    """The result of an OpenAI `program` item."""
 
 
 class NeMoGymLocalShellCall(LocalShellCall):
@@ -646,9 +724,9 @@ RESPONSES_TO_TRAIN = {
 #   web_search_call, file_search_call, code_interpreter_call, image_generation_call,
 #   mcp_call, computer_call, local_shell_call.
 #
-# training_variant_of() is reached only from ResponsesConverter.postprocess_assistant_message_dict,
-# which passes response_output[-1].
-# That list is local to the function.
+# training_variant_of() is reached only from the chat converter's _attach_token_information, which passes
+# response_output[-1].
+# That list is built by ChatCompletionsConverter._lift_assistant_message.
 # It holds only NeMoGymResponseReasoningItem, NeMoGymResponseOutputMessage,
 # NeMoGymResponseFunctionToolCall or NeMoGymResponseCustomToolCall (the
 # function bridge's lift), all registered above.
@@ -847,6 +925,8 @@ NeMoGymResponseInputItem = Annotated[
         Annotated[NeMoGymResponseComputerToolCall, Tag("computer_call")],
         Annotated[NeMoGymImageGenerationCall, Tag("image_generation_call")],
         Annotated[NeMoGymResponseCodeInterpreterToolCall, Tag("code_interpreter_call")],
+        Annotated[NeMoGymResponseProgram, Tag("program")],
+        Annotated[NeMoGymResponseProgramOutput, Tag("program_output")],
         Annotated[NeMoGymLocalShellCall, Tag("local_shell_call")],
         Annotated[NeMoGymResponseCustomToolCall, Tag("custom_tool_call")],
         Annotated[NeMoGymComputerCallOutput, Tag("computer_call_output")],
@@ -882,6 +962,10 @@ NeMoGymResponseInput: TypeAlias = List[NeMoGymResponseInputItem]
 def _normalize_output_item_for_replay(item: Any) -> Any:
     """Convert a provider output item for request replay."""
     if isinstance(item, BaseModel):
+        # Only these two need rewriting; dumping any other typed item without its unset defaults drops its
+        # type and role tags, and the bare remainder validates as a different item.
+        if getattr(item, "type", None) not in {"additional_tools", "computer_call_output"}:
+            return item
         item = item.model_dump(exclude_unset=True)
     if not isinstance(item, dict):
         return item
@@ -966,6 +1050,7 @@ NeMoGymToolParam: TypeAlias = Union[
     WebSearchToolParam,
     Mcp,
     NeMoGymCodeInterpreterToolParam,
+    ProgrammaticToolCalling,
     ImageGeneration,
     LocalShell,
     NeMoGymFunctionShellToolParam,
@@ -989,6 +1074,7 @@ NeMoGymToolChoice: TypeAlias = Union[
     ToolChoiceFunctionParam,
     ToolChoiceMcpParam,
     ToolChoiceCustomParam,
+    ToolChoiceSpecificProgrammaticToolCallingParam,
     ToolChoiceApplyPatchParam,
     ToolChoiceShellParam,
 ]
@@ -1041,6 +1127,7 @@ class NeMoGymResponseCreateParamsNonStreaming(BaseModel):
     moderation: Optional[Moderation] = None
     prompt_cache_key: Optional[str] = None
     prompt_cache_retention: Optional[Literal["in_memory", "24h"]] = None
+    prompt_cache_options: Optional[ResponsesPromptCacheOptions] = None
     safety_identifier: Optional[str] = None
     stream_options: Optional[StreamOptions] = None
     temperature: Optional[float] = None
@@ -1070,6 +1157,8 @@ def _require_response_output_item_type(value: Any) -> Any:
 class NeMoGymResponseFunctionCallOutput(ResponseFunctionToolCallOutputItem):
     """Provider output for a function call result."""
 
+    output: str | list[_ToolOutputPart[OutputOutputContentList]]
+
 
 NeMoGymResponseOutputItem = Annotated[
     Union[
@@ -1085,6 +1174,8 @@ NeMoGymResponseOutputItem = Annotated[
         Annotated[NeMoGymResponseComputerToolCall, Tag("computer_call")],
         Annotated[NeMoGymImageGenerationCall, Tag("image_generation_call")],
         Annotated[NeMoGymResponseCodeInterpreterToolCall, Tag("code_interpreter_call")],
+        Annotated[NeMoGymResponseProgram, Tag("program")],
+        Annotated[NeMoGymResponseProgramOutput, Tag("program_output")],
         Annotated[NeMoGymLocalShellCall, Tag("local_shell_call")],
         Annotated[NeMoGymResponseCustomToolCall, Tag("custom_tool_call")],
         Annotated[NeMoGymResponseComputerCallOutput, Tag("computer_call_output")],
@@ -1120,6 +1211,7 @@ _register_item_tags(NeMoGymResponseOutputItem, _RESPONSE_OUTPUT_ITEM_TAG_BY_CLAS
 
 class NeMoGymResponseInputTokensDetails(ResponseInputTokensDetails):
     cached_tokens: Optional[int]
+    cache_write_tokens: Optional[int] = None
 
 
 class NeMoGymResponseOutputTokensDetails(ResponseOutputTokensDetails):
@@ -1127,32 +1219,33 @@ class NeMoGymResponseOutputTokensDetails(ResponseOutputTokensDetails):
 
 
 class NeMoGymResponseUsage(ResponseUsage):
+    """Token usage of a response; for an agent, the sum over its policy-model responses that finished.
+
+    A detail such as ``input_tokens_details.cached_tokens`` (cache reads) is the count the model or
+    harness reported. When it reported none, or reported a zero that only stands for "absent", set
+    None: consumers read 0 as a measured "no cache hits". Use 0 only for a known zero, such as a
+    response that made no model call, and say why in a comment. Use ``accumulate_response_usage``
+    or ``sum_from_list`` to add usages; they keep an unknown detail unknown.
+    """
+
     input_tokens_details: NeMoGymResponseInputTokensDetails
     output_tokens_details: NeMoGymResponseOutputTokensDetails
 
     @classmethod
-    def sum_from_list(cls, usages: "NeMoGymResponseUsage") -> "NeMoGymResponseUsage":
-        final_usage = NeMoGymResponseUsage(
+    def sum_from_list(cls, usages: List["NeMoGymResponseUsage"]) -> "NeMoGymResponseUsage":
+        total = None
+        for usage in usages:
+            total = accumulate_response_usage(total, usage)
+        if total is not None:
+            return total
+        # The sum over no responses is a known zero, details included.
+        return cls(
             input_tokens=0,
-            input_tokens_details=NeMoGymResponseInputTokensDetails(cached_tokens=0),
+            input_tokens_details=NeMoGymResponseInputTokensDetails(cached_tokens=0, cache_write_tokens=0),
             output_tokens=0,
             output_tokens_details=NeMoGymResponseOutputTokensDetails(reasoning_tokens=0),
             total_tokens=0,
         )
-        for usage in usages:
-            final_usage.input_tokens += usage.input_tokens
-            final_usage.input_tokens_details.cached_tokens = _add_optional_token_counts(
-                final_usage.input_tokens_details.cached_tokens,
-                usage.input_tokens_details.cached_tokens,
-            )
-            final_usage.output_tokens += usage.output_tokens
-            final_usage.output_tokens_details.reasoning_tokens = _add_optional_token_counts(
-                final_usage.output_tokens_details.reasoning_tokens,
-                usage.output_tokens_details.reasoning_tokens,
-            )
-            final_usage.total_tokens += usage.total_tokens
-
-        return final_usage
 
 
 def _add_optional_token_counts(left: Optional[int], right: Optional[int]) -> Optional[int]:
@@ -1176,6 +1269,10 @@ def accumulate_response_usage(
     result.output_tokens += additional.output_tokens
     result.total_tokens += additional.total_tokens
     if result.input_tokens_details is not None and additional.input_tokens_details is not None:
+        result.input_tokens_details.cache_write_tokens = _add_optional_token_counts(
+            result.input_tokens_details.cache_write_tokens,
+            additional.input_tokens_details.cache_write_tokens,
+        )
         result.input_tokens_details.cached_tokens = _add_optional_token_counts(
             result.input_tokens_details.cached_tokens,
             additional.input_tokens_details.cached_tokens,
@@ -1242,12 +1339,35 @@ NeMoGymChatCompletionOutputMessage: TypeAlias = Annotated[
 class NeMoGymChoice(Choice):
     message: NeMoGymChatCompletionOutputMessage
 
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_repetition_finish_reason(cls, value: Any) -> Any:
+        """Retain vLLM's repetition cause while using the SDK's stop category."""
+        if isinstance(value, dict) and value.get("finish_reason") == "repetition":
+            return {**value, "finish_reason": "stop", "native_finish_reason": "repetition"}
+        return value
+
 
 class NeMoGymChatCompletion(ChatCompletion):
     choices: List[NeMoGymChoice]
     metrics: Optional[Dict[str, JsonValue]] = None
     # Providers can return deployment-specific tiers. Accept any string.
     service_tier: Optional[str] = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def keep_malformed_cache_write_unknown(cls, value: Any) -> Any:
+        """Treat a reported ``cache_write_tokens`` that is not an integer as unreported.
+
+        The SDK field would coerce ``true`` to 1 or ``"60"`` to 60, a count the model-call record of the same payload
+        rejects, and a coerced value would hide a valid count in another spelling.
+        """
+        usage = value.get("usage") if isinstance(value, dict) else None
+        details = usage.get("prompt_tokens_details") if isinstance(usage, dict) else None
+        written = details.get("cache_write_tokens") if isinstance(details, dict) else None
+        if written is None or type(written) is int:
+            return value
+        return {**value, "usage": {**usage, "prompt_tokens_details": {**details, "cache_write_tokens": None}}}
 
 
 ########################################
@@ -1314,6 +1434,15 @@ class NeMoGymChatCompletionContentPartVideoUrlParam(TypedDict, total=False):
     type: Required[Literal["video_url"]]
 
 
+def _tool_video_url(value: object) -> object:
+    if isinstance(value, dict) and value.get("type") == "video_url":
+        source = value.get("video_url")
+        url = _tool_video_source(source)
+        if isinstance(source, str):
+            return {**value, "video_url": {"url": url}}
+    return value
+
+
 NeMoGymChatCompletionContentPartParam = Union[
     NeMoGymChatCompletionContentPartTextParam,
     NeMoGymChatCompletionContentPartImageParam,
@@ -1360,20 +1489,29 @@ NeMoGymChatCompletionMessageToolCallUnionParam = Annotated[
 ]
 
 
+# Outer tool-call keys that agents replay from a model response but that carry no meaning in a request:
+# - "name" duplicates the nested function.name or custom.name.
+# - "index" is a position in a streamed response, which some providers also return on non-streaming tool calls.
+_REDUNDANT_OUTER_TOOL_CALL_KEYS = ("name", "index")
+
+
 def _strip_outer_tool_call_names(value: Any) -> Any:
-    """Copy tool calls carrying a redundant outer name and remove only that field."""
+    """Copy tool calls carrying a redundant outer key and remove only those keys.
+
+    Every other unknown key stays a validation error, so provider state an agent needs to replay is never dropped.
+    """
     if not isinstance(value, list):
         return value
 
     normalized = None
     for index, tool_call in enumerate(value):
-        if not isinstance(tool_call, dict) or "name" not in tool_call:
+        if not isinstance(tool_call, dict) or tool_call.keys().isdisjoint(_REDUNDANT_OUTER_TOOL_CALL_KEYS):
             continue
         if normalized is None:
             normalized = list(value)
-        normalized_tool_call = dict(tool_call)
-        del normalized_tool_call["name"]
-        normalized[index] = normalized_tool_call
+        normalized[index] = {
+            key: field for key, field in tool_call.items() if key not in _REDUNDANT_OUTER_TOOL_CALL_KEYS
+        }
 
     return value if normalized is None else normalized
 
@@ -1390,6 +1528,9 @@ class NeMoGymChatCompletionAssistantMessageParam(ChatCompletionAssistantMessageP
     tool_calls: Optional[NeMoGymChatCompletionMessageToolCallsParam] = None
     # Some harnesses replay reasoning on assistant history in Chat Completions.
     reasoning_content: str | None
+    reasoning: str | None
+    # Provider-signed thinking (LiteLLM's Anthropic `thinking_blocks`), replayed verbatim.
+    thinking_blocks: List[Dict[str, Any]]
 
 
 class NeMoGymChatCompletionAssistantMessageForTrainingParam(
@@ -1399,13 +1540,13 @@ class NeMoGymChatCompletionAssistantMessageForTrainingParam(
 
 
 class NeMoGymChatCompletionToolMessageParam(ChatCompletionToolMessageParam):
-    # Override the iterable which is annoying to work with. Unlike the OpenAI SDK type, the content may also hold image
-    # parts: a vision tool may return the image it loaded for a vision-capable model to see, and vLLM parses a tool
-    # message's content parts like any other message's, leaving their rendering to the chat template.
+    # Engines with multimodal tool templates can render these parts inside their own tool result.
     content: Required[
-        Union[
-            str,
-            List[Union[NeMoGymChatCompletionContentPartTextParam, NeMoGymChatCompletionContentPartImageParam]],
+        str
+        | list[
+            NeMoGymChatCompletionContentPartTextParam
+            | NeMoGymChatCompletionContentPartImageParam
+            | Annotated[NeMoGymChatCompletionContentPartVideoUrlParam, BeforeValidator(_tool_video_url)]
         ]
     ]
     # Not in the OpenAI SDK type. OpenHands' Message serializer includes name
@@ -1417,18 +1558,39 @@ class NeMoGymFunctionToolParam(FunctionToolParam):
     pass
 
 
+def _discriminate_chat_message(value: Any) -> Optional[str]:
+    """Pick the chat message member from its role, and the training variant when token metadata is present.
+
+    Without a discriminator Pydantic validates each message against every member of the union to find
+    the best match; the role already decides it. For a ``dict`` message, ``_validate_atomic_token_metadata``
+    has run first, so one token field means all the required ones are present. Any other mapping skips
+    that check and is still rejected by the training member's own required fields.
+    """
+    if not isinstance(value, Mapping):
+        return None
+    role = value.get("role")
+    if role == "assistant" and "prompt_token_ids" in value:
+        return "assistant__training"
+    return role if isinstance(role, str) else None
+
+
 NeMoGymChatCompletionMessageParam: TypeAlias = Annotated[
     Union[
-        NeMoGymChatCompletionDeveloperMessageParam,
-        NeMoGymChatCompletionSystemMessageParam,
-        NeMoGymChatCompletionUserMessageParam,
-        NeMoGymChatCompletionAssistantMessageParam,
-        NeMoGymChatCompletionToolMessageParam,
+        Annotated[NeMoGymChatCompletionDeveloperMessageParam, Tag("developer")],
+        Annotated[NeMoGymChatCompletionSystemMessageParam, Tag("system")],
+        Annotated[NeMoGymChatCompletionUserMessageParam, Tag("user")],
+        Annotated[NeMoGymChatCompletionAssistantMessageParam, Tag("assistant")],
+        Annotated[NeMoGymChatCompletionToolMessageParam, Tag("tool")],
         # Keep deprecated function messages out of this union.
         # NeMoGymChatCompletionFunctionMessageParam,
         # Training variants.
-        NeMoGymChatCompletionAssistantMessageForTrainingParam,
+        Annotated[NeMoGymChatCompletionAssistantMessageForTrainingParam, Tag("assistant__training")],
     ],
+    Discriminator(
+        _discriminate_chat_message,
+        custom_error_type="chat_message_role",
+        custom_error_message="Chat message needs a 'role' of developer, system, user, assistant or tool",
+    ),
     BeforeValidator(_validate_atomic_token_metadata),
 ]
 
@@ -1472,24 +1634,113 @@ class NeMoGymChatCompletionCreateParamsNonStreaming(BaseModel):
 
     @model_validator(mode="before")
     @classmethod
-    def drop_litellm_provider_specific_fields(cls, value: Any) -> Any:
-        """Drop ``provider_specific_fields`` from replayed assistant history.
+    def drop_empty_assistant_annotations(cls, value: Any) -> Any:
+        """Accept response history replayed by Copilot without a response-only empty field.
 
-        litellm's ``Message.model_dump()`` emits that key on every assistant turn
-        (holding response fields it does not model, such as ``refusal``), and
-        harnesses built on litellm replay the dump verbatim. It carries nothing
-        a model server needs, and the strict message schema would reject it.
+        The SDK serializes absent Chat Completion annotations as null, and providers may
+        return an empty list. Copilot replays the entire message; annotations are not a
+        Chat request field. Non-empty values still fail strict validation instead of
+        silently losing citation information.
         """
         if not isinstance(value, dict) or not isinstance(value.get("messages"), list):
             return value
-        value = value.copy()
-        value["messages"] = [
-            {k: v for k, v in message.items() if k != "provider_specific_fields"}
-            if isinstance(message, dict)
-            else message
+        return {
+            **value,
+            "messages": [
+                {key: item for key, item in message.items() if key != "annotations"}
+                if isinstance(message, dict) and message.get("role") == "assistant" and not message.get("annotations")
+                else message
+                for message in value["messages"]
+            ],
+        }
+
+    @model_validator(mode="before")
+    @classmethod
+    def drop_copilot_message_source(cls, value: object) -> object:
+        """Remove Copilot's client-only provenance from replayed messages.
+
+        Copilot attaches this UI metadata to background tool results. It is not
+        Chat Completion model input; retain the tool content and call identity.
+        """
+        if not isinstance(value, dict) or not isinstance(value.get("messages"), list):
+            return value
+        return {
+            **value,
+            "messages": [
+                {key: item for key, item in message.items() if key != "__copilotMessageSource"}
+                if isinstance(message, dict)
+                else message
+                for message in value["messages"]
+            ],
+        }
+
+    @model_validator(mode="before")
+    @classmethod
+    def drop_harness_message_hints(cls, value: Any) -> Any:
+        """Drop ``provider_specific_fields`` and ``cache_control`` from message history.
+
+        litellm's ``Message.model_dump()`` emits ``provider_specific_fields`` on every
+        assistant turn (holding response fields it does not model, such as ``refusal``),
+        and harnesses built on litellm replay the dump verbatim. Harnesses such as NOOA
+        also mark messages and content parts with Anthropic ``cache_control`` prompt-caching
+        hints. Neither carries anything an OpenAI-compatible model server needs, and the
+        strict message schema would reject both.
+        """
+        if not isinstance(value, dict) or not isinstance(value.get("messages"), list):
+            return value
+        # Copy only when some message carries a hint, so a clean request is not rebuilt.
+        if not any(
+            isinstance(message, dict)
+            and (
+                "provider_specific_fields" in message
+                or "cache_control" in message
+                or (
+                    isinstance(message.get("content"), list)
+                    and any(isinstance(part, dict) and "cache_control" in part for part in message["content"])
+                )
+            )
             for message in value["messages"]
-        ]
+        ):
+            return value
+        value = value.copy()
+        messages = []
+        for message in value["messages"]:
+            if isinstance(message, dict):
+                message = {k: v for k, v in message.items() if k not in ("provider_specific_fields", "cache_control")}
+                if isinstance(message.get("content"), list):
+                    message["content"] = [
+                        {k: v for k, v in part.items() if k != "cache_control"} if isinstance(part, dict) else part
+                        for part in message["content"]
+                    ]
+            messages.append(message)
+        value["messages"] = messages
         return value
+
+    @field_validator("messages")
+    @classmethod
+    def order_parallel_video_results(
+        cls, messages: list[NeMoGymChatCompletionMessageParam]
+    ) -> list[NeMoGymChatCompletionMessageParam]:
+        """Templates can identify parallel results by position even when tools finish out of order."""
+        for i, message in enumerate(messages):
+            calls = message.get("tool_calls") if message["role"] == "assistant" else None
+            if not calls:
+                continue
+            end = i + 1
+            while end < len(messages) and messages[end]["role"] == "tool":
+                end += 1
+            results = messages[i + 1 : end]
+            if not any(
+                isinstance(result["content"], list) and any(part["type"] == "video_url" for part in result["content"])
+                for result in results
+            ):
+                continue
+            order = {call["id"]: index for index, call in enumerate(calls)}
+            ids = [result["tool_call_id"] for result in results]
+            if len(order) != len(calls) or len(set(ids)) != len(ids) or any(call_id not in order for call_id in ids):
+                raise ValueError("Parallel video tool results must reference distinct declared tool calls")
+            messages[i + 1 : end] = sorted(results, key=lambda result: order[result["tool_call_id"]])
+        return messages
 
     messages: List[NeMoGymChatCompletionMessageParam]
     model: Optional[Union[str, ChatModel]] = None
@@ -1508,6 +1759,7 @@ class NeMoGymChatCompletionCreateParamsNonStreaming(BaseModel):
     presence_penalty: Optional[float] = None
     prompt_cache_key: Optional[str] = None
     prompt_cache_retention: Optional[Literal["in_memory", "24h"]] = None
+    prompt_cache_options: Optional[ChatPromptCacheOptions] = None
     reasoning_effort: Optional[ReasoningEffort] = None
     response_format: Optional[ResponseFormat] = None
     seed: Optional[int] = None

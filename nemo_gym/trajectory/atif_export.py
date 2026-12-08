@@ -61,6 +61,13 @@ from nemo_gym.trajectory.atif_v1_7 import (
     AtifToolCall,
     AtifTrajectoryV1_7,
 )
+from nemo_gym.trajectory.row_media import (
+    NG_ROW_MEDIA_KEY,
+    RowMediaUnavailable,
+    referenced_paths,
+    restore_row_media,
+    row_media_dirs,
+)
 from nemo_gym.trajectory.trajectory_record import ModelCallRef, TrajectoryModelCall, TrajectoryRecord
 
 
@@ -75,6 +82,13 @@ class ExportAtifConfig(RunExportConfig):
     output_dirpath: Path
     session_id: str = Field(min_length=1)
     agent_version: str = Field(min_length=1)
+    model_call_capture_dir: Path | None = Field(
+        default=None,
+        description=(
+            "The run's model-call capture directory, where rows written with row_media: reference keep their images. "
+            "Defaults to the one in the run's saved config next to the rollouts file."
+        ),
+    )
 
     @field_validator("session_id", "agent_version")
     @classmethod
@@ -206,6 +220,8 @@ def _preflight_conversation(conversation: Any, *, path: str) -> None:
             raise _path_error(f"{item_path}.type", "expected a non-empty supported conversation item type")
         if item_type not in {"message", "reasoning", "function_call", "function_call_output"}:
             raise _path_error(f"{item_path}.type", f"unsupported conversation item type {item_type!r}")
+        if item.get("caller") is not None:
+            raise _path_error(f"{item_path}.caller", "Responses tool callers are not representable in ATIF v1.7")
         if item_type == "message" and item.get("role") == "assistant":
             _reject_unknown_fields(
                 item,
@@ -246,7 +262,7 @@ def _preflight_conversation(conversation: Any, *, path: str) -> None:
         elif item_type == "function_call":
             _reject_unknown_fields(
                 item,
-                frozenset({"arguments", "call_id", "name", "type", "id", "status", "namespace"})
+                frozenset({"arguments", "call_id", "name", "type", "id", "status", "namespace", "caller"})
                 | _TRAINING_METADATA_FIELDS,
                 path=item_path,
             )
@@ -258,7 +274,7 @@ def _preflight_conversation(conversation: Any, *, path: str) -> None:
         elif item_type == "function_call_output":
             _reject_unknown_fields(
                 item,
-                frozenset({"call_id", "output", "type", "id", "status"}),
+                frozenset({"call_id", "output", "type", "id", "status", "caller"}),
                 path=item_path,
             )
             _preflight_parts(item.get("output"), path=f"{item_path}.output", supported_fields=input_part_fields)
@@ -795,7 +811,10 @@ def _apply_turns(trajectory: TrajectoryRecord, groups: list[_AgentGroup]) -> set
                     path,
                     f"Messages stop reason {finish_reason!r} does not prove a completed response",
                 )
-        if group.step.tool_calls and normalized_finish_reason in {"stop", "end_turn", "stop_sequence"}:
+        # A named or forced tool call finishes with "stop" on the chat backend, and a Responses call carries that
+        # backend reason; truncation still reports its own reason and is rejected above.
+        contradicting_reasons = {"end_turn", "stop_sequence"} | ({"stop"} if dialect != "responses" else set())
+        if group.step.tool_calls and normalized_finish_reason in contradicting_reasons:
             raise _path_error(path, f"finish reason {finish_reason!r} contradicts the captured tool calls")
         if not group.step.tool_calls and normalized_finish_reason in {"tool_calls", "tool_use", "function_call"}:
             raise _path_error(path, f"finish reason {finish_reason!r} contradicts the captured text-only output")
@@ -927,7 +946,25 @@ def gym_rollout_to_atif(rollout: dict[str, Any], *, session_id: str, agent_versi
     if not isinstance(agent_version, str) or not agent_version.strip():
         raise _path_error("agent_version", "expected a non-empty string")
     _validate_json_value(rollout, path="rollout")
+    try:
+        referenced = referenced_paths(rollout, ("ng_trajectory",))
+    except RowMediaUnavailable as exc:
+        raise _path_error(NG_ROW_MEDIA_KEY, str(exc)) from exc
+    if referenced:
+        raise _path_error(
+            ".".join(str(step) for step in referenced[0]),
+            f"{len(referenced)} image(s) of this row are stored by reference (row_media: reference); restore them "
+            "with nemo_gym.trajectory.restore_row_media before exporting",
+        )
     raw_trajectory = rollout.get("ng_trajectory")
+    turns = raw_trajectory.get("turns") if isinstance(raw_trajectory, dict) else None
+    for index, turn in enumerate(turns if isinstance(turns, list) else []):
+        if isinstance(turn, dict) and turn.get("payload_ref") is not None and turn.get("question") is None:
+            raise _path_error(
+                f"ng_trajectory.turns[{index}].question",
+                "only referenced (model_call_payloads: reference); restore it with "
+                "nemo_gym.rollouts.resolve_model_call_payloads before exporting",
+            )
     _preflight_raw_trajectory(raw_trajectory)
     try:
         trajectory = TrajectoryRecord.model_validate(raw_trajectory, strict=True)
@@ -1032,6 +1069,8 @@ def export_rollouts_to_atif(config: ExportAtifConfig) -> AtifExportResult:
 
     keys: set[tuple[int, int]] = set()
     agent_names: set[str] = set()
+    # Rows written with ``row_media: reference`` keep their images in the run's blob directories.
+    media_capture_dirs: list[Path] | None = None
     output.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=f".{output.name}.tmp-", dir=output.parent))
     try:
@@ -1048,6 +1087,19 @@ def export_rollouts_to_atif(config: ExportAtifConfig) -> AtifExportResult:
                         raise _path_error(f"line {line_no}", "invalid JSON") from exc
                     if not isinstance(row, dict):
                         raise _path_error(f"line {line_no}", "expected a JSON object")
+                    if row.get(NG_ROW_MEDIA_KEY) is not None:
+                        if media_capture_dirs is None:
+                            media_capture_dirs = (
+                                [config.model_call_capture_dir.expanduser()]
+                                if config.model_call_capture_dir is not None
+                                else row_media_dirs(source)[0]
+                            )
+                        try:
+                            row = restore_row_media(
+                                row, capture_dirs=media_capture_dirs, rollouts_dir=source.parent, in_place=True
+                            )
+                        except RowMediaUnavailable as exc:
+                            raise _path_error(f"line {line_no}.{NG_ROW_MEDIA_KEY}", str(exc)) from exc
                     task_index = _index(row, TASK_INDEX_KEY_NAME, path=f"line {line_no}.{TASK_INDEX_KEY_NAME}")
                     rollout_index = _index(
                         row,

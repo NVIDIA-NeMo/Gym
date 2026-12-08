@@ -20,7 +20,7 @@ from nemo_gym.models.token_capture.protocols import (
     TokenCaptureRetiredError,
     TokenCaptureSnapshot,
 )
-from nemo_gym.models.token_capture.records import TokenEntry
+from nemo_gym.models.token_capture.records import CallIdentity, TokenEntry
 from nemo_gym.models.token_capture.store import TokenCaptureStore
 
 
@@ -67,24 +67,24 @@ class _MemorySink:
 
     async def put(self, entry: TokenEntry) -> None:
         backend = self.backend
-        if entry.rollout_id in backend.retired:
+        if entry.capture_key in backend.retired:
             raise TokenCaptureRetiredError("retired")
-        if entry.rollout_id in backend.frozen:
-            backend.versions[entry.rollout_id] = backend.versions.get(entry.rollout_id, 0) + 1
+        if entry.capture_key in backend.frozen:
+            backend.versions[entry.capture_key] = backend.versions.get(entry.capture_key, 0) + 1
             raise RuntimeError("frozen")
-        rollout = backend.entries.setdefault(entry.rollout_id, {})
+        rollout = backend.entries.setdefault(entry.capture_key, {})
         previous = rollout.get(entry.model_call_id)
         if previous is not None:
             if previous != entry:
-                backend.incomplete.add(entry.rollout_id)
-                backend.versions[entry.rollout_id] = backend.versions.get(entry.rollout_id, 0) + 1
+                backend.incomplete.add(entry.capture_key)
+                backend.versions[entry.capture_key] = backend.versions.get(entry.capture_key, 0) + 1
                 raise ValueError("conflicting payload")
             return
         rollout[entry.model_call_id] = entry
-        backend.versions[entry.rollout_id] = backend.versions.get(entry.rollout_id, 0) + 1
+        backend.versions[entry.capture_key] = backend.versions.get(entry.capture_key, 0) + 1
         await backend.lineage.put(entry)
 
-    async def mark_incomplete(self, rollout_id: str, model_call_id: str = "") -> None:
+    async def mark_incomplete(self, rollout_id: str, model_call_id: str = "", *, identity=None) -> None:
         if rollout_id in self.backend.retired:
             raise TokenCaptureRetiredError("retired")
         self.backend.incomplete.add(rollout_id)
@@ -105,7 +105,7 @@ class _MemorySource:
             backend.frozen[rollout_id] = (f"snap-{rollout_id}", backend.versions[rollout_id])
         snapshot_id, version = backend.frozen[rollout_id]
         return TokenCaptureSnapshot(
-            rollout_id=rollout_id,
+            capture_key=rollout_id,
             entries=tuple(backend.entries.get(rollout_id, {}).values()),
             incomplete=rollout_id in backend.incomplete,
             snapshot_id=snapshot_id,
@@ -136,8 +136,8 @@ class _MemoryLineage:
     def __init__(self, backend):
         self.backend = backend
 
-    async def resolve(self, rollout_id: str, request_items: list[dict]):
-        return await self.backend.lineage.resolve(rollout_id, request_items)
+    async def resolve(self, rollout_id: str, request_items: list[dict], *, identity=None):
+        return await self.backend.lineage.resolve(rollout_id, request_items, identity=identity)
 
     def is_process_shared(self) -> bool:
         return False
@@ -222,7 +222,7 @@ def test_kit_rejects_a_broken_backend(tmp_path):
 class _LateMarkSink(_MemorySink):
     """Lets a late ``mark_incomplete`` through after retire, which resurrects the rollout's capture state."""
 
-    async def mark_incomplete(self, rollout_id: str, model_call_id: str = "") -> None:
+    async def mark_incomplete(self, rollout_id: str, model_call_id: str = "", *, identity=None) -> None:
         self.backend.incomplete.add(rollout_id)
         self.backend.versions[rollout_id] = self.backend.versions.get(rollout_id, 0) + 1
 
@@ -231,7 +231,7 @@ class _UntypedLateWriteSink(_MemorySink):
     """Rejects a late write with a plain error, which the capture sink would report as a capture failure."""
 
     async def put(self, entry: TokenEntry) -> None:
-        if entry.rollout_id in self.backend.retired:
+        if entry.capture_key in self.backend.retired:
             raise RuntimeError("retired")
         await super().put(entry)
 
@@ -255,7 +255,7 @@ class _FrozenNotRetiredSink(_MemorySink):
     """Rejects a late write as frozen, not retired, contrary to ``TokenSource.retire``."""
 
     async def put(self, entry: TokenEntry) -> None:
-        if entry.rollout_id in self.backend.retired:
+        if entry.capture_key in self.backend.retired:
             raise TokenCaptureFrozenError("frozen")
         await super().put(entry)
 
@@ -317,10 +317,10 @@ class _IntentOnlySink:
     async def put(self, entry: TokenEntry) -> None:
         await self._store.put(entry)
 
-    async def mark_incomplete(self, rollout_id: str, model_call_id: str = "") -> None:
+    async def mark_incomplete(self, rollout_id: str, model_call_id: str = "", *, identity=None) -> None:
         await self._store.mark_incomplete(rollout_id, model_call_id)
 
-    async def begin_call(self, rollout_id: str, model_call_id: str) -> None:
+    async def begin_call(self, rollout_id: str, model_call_id: str, *, identity=None) -> None:
         await self._store.begin_call(rollout_id, model_call_id)
 
     async def close(self) -> None:
@@ -342,3 +342,63 @@ def test_kit_warns_when_a_sink_registers_intents_but_cannot_record_a_refusal(tmp
     assert warning.check_name == "engine_refusal_resolution"
     assert "_IntentOnlySink implements begin_call but not record_engine_refusal" in warning.detail
     assert "the rollout is masked" in warning.detail
+
+
+def test_kit_rejects_a_sink_whose_begin_call_takes_no_identity(tmp_path):
+    class _BeginCallWithoutIdentity(TokenCaptureStore):
+        async def begin_call(self, rollout_id: str, model_call_id: str) -> None:
+            await super().begin_call(rollout_id, model_call_id)
+
+    with pytest.raises(ConformanceError) as info:
+        asyncio.run(run_conformance(lambda: _BeginCallWithoutIdentity(tmp_path), lambda: TokenCaptureStore(tmp_path)))
+    assert info.value.check_name == "unconditional_retirement"
+
+
+def test_kit_rejects_a_sink_whose_mark_incomplete_takes_no_identity(tmp_path):
+    class _MarkIncompleteWithoutIdentity(TokenCaptureStore):
+        async def mark_incomplete(self, capture_key: str, model_call_id: str = "") -> None:
+            await super().mark_incomplete(capture_key, model_call_id)
+
+    with pytest.raises(ConformanceError) as info:
+        asyncio.run(
+            run_conformance(lambda: _MarkIncompleteWithoutIdentity(tmp_path), lambda: TokenCaptureStore(tmp_path))
+        )
+    assert info.value.check_name == "mark_incomplete_durability"
+
+
+def test_kit_rejects_a_lineage_resolver_whose_resolve_takes_no_identity(tmp_path):
+    class _ResolveWithoutIdentity(FileLineageStore):
+        async def resolve(self, rollout_id: str, request_items: list[dict]):
+            return await super().resolve(rollout_id, request_items, identity=CallIdentity())
+
+    with pytest.raises(ConformanceError) as info:
+        asyncio.run(
+            run_conformance(
+                lambda: TokenCaptureStore(tmp_path),
+                lambda: TokenCaptureStore(tmp_path),
+                lambda: _ResolveWithoutIdentity(tmp_path),
+            )
+        )
+    assert info.value.check_name == "lineage_visibility"
+    assert "TypeError" in info.value.detail
+
+
+def test_kit_rejects_a_lineage_resolver_that_resolves_across_agent_instances(tmp_path):
+    class _ResolveIgnoringTheRequester(FileLineageStore):
+        """Search the calls of whichever agent instance made the rollout's first call."""
+
+        async def resolve(self, rollout_id: str, request_items: list[dict], *, identity=None):
+            entries = TokenCaptureStore(tmp_path).read_entries(rollout_id)
+            pooled = CallIdentity(agent_instance=entries[0].agent_instance, model_ref=entries[0].model_ref)
+            return await super().resolve(rollout_id, request_items, identity=pooled)
+
+    with pytest.raises(ConformanceError) as info:
+        asyncio.run(
+            run_conformance(
+                lambda: TokenCaptureStore(tmp_path),
+                lambda: TokenCaptureStore(tmp_path),
+                lambda: _ResolveIgnoringTheRequester(tmp_path),
+            )
+        )
+    assert info.value.check_name == "lineage_visibility"
+    assert "another agent instance" in info.value.detail

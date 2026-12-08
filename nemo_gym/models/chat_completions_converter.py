@@ -19,9 +19,13 @@ and the Chat Completions API format. It is used by model servers that need to
 convert between the two formats (e.g. vllm_model, inference_provider).
 """
 
+import base64
 import json
 import logging
 import re
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+from itertools import groupby
 from typing import Any, ClassVar, Collection, Dict, List, Literal, Optional, Tuple
 from uuid import uuid4
 
@@ -29,11 +33,14 @@ from openai.types.completion_usage import CompletionUsage
 from openai.types.responses.response_create_params import ToolParam
 from pydantic import BaseModel, Field
 
+from nemo_gym._moved_paths import moved_names_getattr
 from nemo_gym.core.responses_api_types import (
+    TOKEN_METADATA_FIELDS,
     NeMoGymChatCompletion,
     NeMoGymChatCompletionAssistantMessageForTrainingParam,
     NeMoGymChatCompletionAssistantMessageParam,
     NeMoGymChatCompletionContentPartImageParam,
+    NeMoGymChatCompletionContentPartVideoUrlParam,
     NeMoGymChatCompletionCreateParamsNonStreaming,
     NeMoGymChatCompletionDeveloperMessageParam,
     NeMoGymChatCompletionMessageParam,
@@ -64,8 +71,10 @@ from nemo_gym.core.responses_api_types import (
     Reasoning,
     TokenIDLogProbMixin,
     _validate_atomic_token_metadata,
+    chat_content_part_to_responses,
     training_variant_of,
 )
+from nemo_gym.trajectory.model_call_record import extract_cache_write_tokens
 
 
 logger = logging.getLogger(__name__)
@@ -140,7 +149,11 @@ def chat_completion_usage_to_response_usage(usage: Optional[CompletionUsage]) ->
     )
     return NeMoGymResponseUsage(
         input_tokens=usage.prompt_tokens,
-        input_tokens_details=NeMoGymResponseInputTokensDetails(cached_tokens=cached_tokens),
+        input_tokens_details=NeMoGymResponseInputTokensDetails(
+            cached_tokens=cached_tokens,
+            # The model-call record's lookup, so the raw call and its converted usage record the same count.
+            cache_write_tokens=extract_cache_write_tokens(usage.model_dump()),
+        ),
         output_tokens=usage.completion_tokens,
         output_tokens_details=NeMoGymResponseOutputTokensDetails(reasoning_tokens=reasoning_tokens),
         # Provider totals can use accounting that differs from prompt + completion.
@@ -148,14 +161,23 @@ def chat_completion_usage_to_response_usage(usage: Optional[CompletionUsage]) ->
     )
 
 
-class ResponsesConverterState(BaseModel):
+@dataclass
+class ChatCompletionsConverterState:
+    """Buffers of one request conversion.
+
+    A plain dataclass: the converter updates these buffers once or more per input item, and every
+    field holds values the converter built itself, so validated assignment would only add cost.
+    """
+
     return_token_id_information: bool
 
-    messages: List[NeMoGymChatCompletionMessageParam] = Field(default_factory=list)
+    messages: List[NeMoGymChatCompletionMessageParam] = field(default_factory=list)
 
     content_buffer: str = ""
     refusal_buffer: str = ""
-    tool_calls_buffer: List[NeMoGymChatCompletionMessageToolCallParam] = Field(default_factory=list)
+    tool_calls_buffer: List[NeMoGymChatCompletionMessageToolCallParam] = field(default_factory=list)
+    # Provider-signed thinking blocks replayed onto the next assistant message (preserve_thinking_blocks).
+    thinking_blocks_buffer: List[Dict[str, Any]] = field(default_factory=list)
     assistant_item_buffered: bool = False
 
     token_information: Optional[TokenIDLogProbMixin] = None
@@ -174,11 +196,13 @@ class ResponsesConverterState(BaseModel):
             shared_params["tool_calls"] = self.tool_calls_buffer
         if self.refusal_buffer:
             shared_params["refusal"] = self.refusal_buffer
+        if self.thinking_blocks_buffer:
+            shared_params["thinking_blocks"] = self.thinking_blocks_buffer
 
         if self.return_token_id_information and self.token_information is not None:
             message = NeMoGymChatCompletionAssistantMessageForTrainingParam(
                 **shared_params,
-                **self.token_information.model_dump(exclude_none=True),
+                **_token_metadata_fields(self.token_information),
             )
         else:
             message = NeMoGymChatCompletionAssistantMessageParam(**shared_params)
@@ -188,6 +212,7 @@ class ResponsesConverterState(BaseModel):
         self.content_buffer = ""
         self.refusal_buffer = ""
         self.tool_calls_buffer = []
+        self.thinking_blocks_buffer = []
         self.assistant_item_buffered = False
         self.token_information = None
 
@@ -198,6 +223,47 @@ def _token_information_from_mapping(value: Dict[str, Any]) -> Optional[TokenIDLo
     if "prompt_token_ids" not in value:
         return None
     return TokenIDLogProbMixin.model_validate(value)
+
+
+def _token_metadata_fields(token_information: TokenIDLogProbMixin) -> Dict[str, Any]:
+    """The set token metadata fields, as ``model_dump(exclude_none=True)`` would give them, without copying.
+
+    The values are the validated lists themselves. On the request side the final
+    ``NeMoGymChatCompletionCreateParamsNonStreaming`` validation copies them; on the reply side the
+    training variant's validation does. Neither result shares lists with the converter's input.
+    """
+    fields = {name: getattr(token_information, name, None) for name in TokenIDLogProbMixin.model_fields}
+    return {name: value for name, value in fields.items() if value is not None}
+
+
+def _attach_token_information(
+    response_output: List[NeMoGymResponseOutputItem], token_information: TokenIDLogProbMixin
+) -> None:
+    """Replace the last lifted item with its training variant carrying ``token_information``."""
+    last_response_output_item = response_output[-1]
+    train_cls = training_variant_of(last_response_output_item.__class__)
+    response_output[-1] = train_cls(
+        **last_response_output_item.model_dump(),
+        **_token_metadata_fields(token_information),
+    )
+
+
+def _input_item_token_information(item: Any) -> Optional[TokenIDLogProbMixin]:
+    """The token metadata a Responses input item carries, without dumping the item.
+
+    A training variant was validated with its metadata, so it is returned as is. An item type without
+    a training variant can still carry the fields as extras; ``model_dump(exclude_none=True)`` would
+    drop null extras, so they are dropped here too before validation. A raw dict placed in ``input``
+    after the request was validated is dumped as is, null values included, so it is validated whole.
+    """
+    if isinstance(item, TokenIDLogProbMixin):
+        return item
+    if isinstance(item, BaseModel):
+        extras = item.model_extra or {}
+        return _token_information_from_mapping({key: value for key, value in extras.items() if value is not None})
+    if isinstance(item, dict):
+        return _token_information_from_mapping(item)
+    return None
 
 
 def _chat_logprobs_to_responses(logprobs: Any) -> Optional[List[Dict[str, Any]]]:
@@ -264,12 +330,70 @@ CustomToolStrategy = Literal["passthrough", "function_bridge"]
 # so an unguarded warning would repeat each turn.
 _BRIDGE_GRAMMAR_DROP_WARNED: set = set()
 
+# The JSON types that `tool_parameter_types` can name for a tool parameter.
+ToolParameterType = Literal["integer", "boolean"]
 
-class ResponsesConverter(BaseModel):
+
+def _retype_tool_arguments(arguments: Any, parameter_types: Optional[Dict[str, ToolParameterType]]) -> Any:
+    """Convert string parameters of one tool call to the JSON types in `parameter_types`.
+
+    `arguments` is the JSON text of the call's arguments, and `parameter_types`
+    maps a parameter name to its type. A parameter is converted only when its
+    value is a string that spells a whole number of at most 18 ASCII digits,
+    which every 64-bit integer type holds (for `integer`), or `true` or `false`
+    in any letter case (for `boolean`). Whitespace and quote characters around
+    the value are ignored, because a model also writes `"1000"` or `False`.
+    Every other value is kept, and arguments that are not the text of a JSON
+    object are returned unchanged. When nothing was converted the same text is
+    returned, so a call that the backend already typed is not rewritten.
+    """
+    if not parameter_types or not isinstance(arguments, str):
+        return arguments
+    try:
+        parsed = json.loads(arguments)
+    except ValueError:
+        return arguments
+    if not isinstance(parsed, dict):
+        return arguments
+    changed = False
+    for key, kind in parameter_types.items():
+        value = parsed.get(key)
+        if not isinstance(value, str):
+            continue
+        text = value.strip().strip("\"'").strip()
+        if kind == "integer" and re.fullmatch(r"-?[0-9]{1,18}", text):
+            parsed[key] = int(text)
+            changed = True
+        elif kind == "boolean" and text.lower() in ("true", "false"):
+            parsed[key] = text.lower() == "true"
+            changed = True
+    return json.dumps(parsed) if changed else arguments
+
+
+def _input_items_with_video_results(items: list[dict]) -> Iterator[tuple[dict, bool]]:
+    """Keep screenshots returned beside a video, including from a sibling parallel call in the same turn."""
+    for is_tool_result, group in groupby(items, key=lambda item: item.get("type") == "function_call_output"):
+        if is_tool_result:
+            group = list(group)
+            has_video = any(
+                isinstance(item["output"], list) and any(part["type"] == "input_video" for part in item["output"])
+                for item in group
+            )
+        else:
+            has_video = False
+        for item in group:
+            yield item, has_video
+
+
+class ChatCompletionsConverter(BaseModel):
     """Converts between OpenAI Responses API and Chat Completions API formats."""
 
     return_token_id_information: bool
     uses_reasoning_parser: bool = True
+    # Carry a Chat Completions provider's signed thinking blocks (LiteLLM's `thinking_blocks` for Anthropic models)
+    # through the Responses side: they ride in the reasoning item's encrypted_content, which a Responses client
+    # (Codex) returns verbatim, and go back on the next assistant message, so the model sees its own earlier thinking.
+    preserve_thinking_blocks: bool = False
     # How a Responses `custom` (free-form) tool crosses a Chat Completions
     # backend that admits function tools only (vLLM's chat schema).
     # "passthrough" keeps the historical behavior: the definition converts to a
@@ -286,8 +410,27 @@ class ResponsesConverter(BaseModel):
     # default: OpenAI's chat tool messages carry text only, so such an output fails the conversion, or
     # becomes a text placeholder with ``drop_unrepresentable_request_fields``.
     inline_tool_output_images: bool = False
+    # The JSON type of tool parameters, by tool name and then parameter name.
+    # A backend's tool parser types a parameter from the schema that the
+    # request declares, so it returns every parameter of a tool that the
+    # request did not declare as a string. A harness that runs such a call all
+    # the same needs the types back: a returned function call to a tool named
+    # here has the listed parameters converted (`_retype_tool_arguments`).
+    # Empty leaves every call as the backend returned it.
+    tool_parameter_types: Dict[str, Dict[str, ToolParameterType]] = Field(default_factory=dict)
 
     THINK_TAG_PATTERN: ClassVar = re.compile(r"<think>(.*?)</think>", re.DOTALL)
+    THINKING_BLOCKS_PREFIX: ClassVar[str] = "gym.thinking_blocks.v1:"
+
+    @classmethod
+    def encode_thinking_blocks(cls, blocks: List[Dict[str, Any]]) -> str:
+        return cls.THINKING_BLOCKS_PREFIX + base64.urlsafe_b64encode(json.dumps(blocks).encode()).decode()
+
+    @classmethod
+    def decode_thinking_blocks(cls, encrypted_content: Any) -> Optional[List[Dict[str, Any]]]:
+        if not isinstance(encrypted_content, str) or not encrypted_content.startswith(cls.THINKING_BLOCKS_PREFIX):
+            return None
+        return json.loads(base64.urlsafe_b64decode(encrypted_content[len(cls.THINKING_BLOCKS_PREFIX) :]))
 
     @staticmethod
     def _wrap_reasoning_in_think_tags(texts: List[str]) -> str:
@@ -319,10 +462,22 @@ class ResponsesConverter(BaseModel):
         ``reasoning.generate_summary``, a ``reasoning.context`` of ``auto`` or ``all_turns`` (see
         ``_DROPPABLE_REASONING_CONTEXTS``), and a message ``phase``. An image part in a tool's output
         becomes the text placeholder ``_IMAGE_OUTPUT_PLACEHOLDER``, which does replace that part
-        of the prompt, unless ``inline_tool_output_images`` keeps it as an image. Every other
+        of the prompt, unless ``inline_tool_output_images`` keeps it as an image. A tool result
+        batch containing a video retains its media in the corresponding tool messages. Every other
         unrepresentable field, a ``current_turn`` reasoning context included, is still refused.
         """
-        responses_create_params = responses_create_params.model_dump(exclude_none=True, exclude_unset=True)
+        # Token metadata is the bulk of a long training transcript, and validating the request already
+        # checked it. The dump leaves it out and the loop below reads it from the input models.
+        # The exclusion itself slows the dump, so it applies only when an item carries the metadata.
+        input_models = responses_create_params.input
+        carries_token_metadata = not isinstance(input_models, str) and any(
+            isinstance(item, TokenIDLogProbMixin) for item in input_models
+        )
+        responses_create_params = responses_create_params.model_dump(
+            exclude_none=True,
+            exclude_unset=True,
+            exclude={"input": {"__all__": TOKEN_METADATA_FIELDS}} if carries_token_metadata else None,
+        )
         if responses_create_params.get("include") == []:
             del responses_create_params["include"]
 
@@ -360,7 +515,7 @@ class ResponsesConverter(BaseModel):
                 "server that passes Responses through."
             )
 
-        state = ResponsesConverterState(return_token_id_information=self.return_token_id_information)
+        state = ChatCompletionsConverterState(return_token_id_information=self.return_token_id_information)
 
         response_input = responses_create_params.pop("input")
         if isinstance(response_input, str):
@@ -377,8 +532,13 @@ class ResponsesConverter(BaseModel):
             input_messages = [wrapped_input]
         else:
             input_messages = response_input
+            # Local tools often construct their result with the default discriminator.
+            # exclude_unset omits it even though the input union already identified the item.
+            for item, wire in zip(input_models, input_messages):
+                if isinstance(item, NeMoGymFunctionCallOutput):
+                    wire.setdefault("type", "function_call_output")
 
-        for m in input_messages:
+        for index, (m, video_results) in enumerate(_input_items_with_video_results(input_messages)):
             if not m.get("type") and m.get("role"):
                 m["type"] = "message"
 
@@ -393,7 +553,10 @@ class ResponsesConverter(BaseModel):
                     self._format_function_call(m, state)
                 case "function_call_output":
                     self._format_function_call_output(
-                        m, state, drop_unrepresentable_request_fields=drop_unrepresentable_request_fields
+                        m,
+                        state,
+                        inline_images=self.inline_tool_output_images or video_results,
+                        drop_unrepresentable_request_fields=drop_unrepresentable_request_fields,
                     )
                 case "custom_tool_call" if self.custom_tool_strategy == "function_bridge":
                     self._format_custom_tool_call(m, state)
@@ -401,7 +564,9 @@ class ResponsesConverter(BaseModel):
                     # The wire shape matches a function result: a call_id plus a
                     # string or structured-content output.
                     self._format_function_call_output(
-                        m, state, drop_unrepresentable_request_fields=drop_unrepresentable_request_fields
+                        m,
+                        state,
+                        drop_unrepresentable_request_fields=drop_unrepresentable_request_fields,
                     )
                 case _:
                     # This fires mid-rollout, on whichever model server downconverts.
@@ -417,7 +582,9 @@ class ResponsesConverter(BaseModel):
                     )
 
             if self.return_token_id_information:
-                token_information = _token_information_from_mapping(m)
+                token_information = (
+                    None if isinstance(input_models, str) else _input_item_token_information(input_models[index])
+                )
                 if token_information is not None:
                     state.token_information = token_information
 
@@ -517,6 +684,12 @@ class ResponsesConverter(BaseModel):
             responses_create_params["tools"] = []
             for tool_dict in tools:
                 tool_type = tool_dict.get("type")
+                if tool_dict.get("allowed_callers") is not None:
+                    raise NotImplementedError(
+                        "Responses tool caller eligibility has no Chat Completions representation."
+                    )
+                if tool_dict.get("output_schema") is not None:
+                    raise NotImplementedError("Responses tool output schema has no Chat Completions representation.")
                 if tool_type not in {"function", "custom"}:
                     raise NotImplementedError(
                         f"Responses tool type {tool_type!r} has no implemented Chat Completions conversion."
@@ -564,10 +737,13 @@ class ResponsesConverter(BaseModel):
     def _format_function_call_output(
         self,
         m: dict,
-        state: ResponsesConverterState,
+        state: ChatCompletionsConverterState,
         *,
+        inline_images: bool | None = None,
         drop_unrepresentable_request_fields: bool = False,
     ) -> None:
+        if (m.get("caller") or {}).get("type", "direct") != "direct":
+            raise NotImplementedError("Responses function caller metadata has no Chat Completions representation.")
         state.flush_assistant()
 
         assert "call_id" in m
@@ -575,13 +751,10 @@ class ResponsesConverter(BaseModel):
         if isinstance(output, str):
             content = output
         elif isinstance(output, list):
-            # Chat tool messages carry text only in OpenAI's API, so every other part type fails the
-            # conversion. Image parts are the exception: `inline_tool_output_images` keeps each one as an
-            # image part, which engines such as vLLM accept, and otherwise
-            # `drop_unrepresentable_request_fields` replaces it with a text placeholder that keeps its
-            # position in the tool's output.
-            representable_types = {"input_text"}
-            if self.inline_tool_output_images or drop_unrepresentable_request_fields:
+            if inline_images is None:
+                inline_images = self.inline_tool_output_images
+            representable_types = {"input_text", "input_video"}
+            if inline_images or drop_unrepresentable_request_fields:
                 representable_types.add("input_image")
             unsupported_types = sorted(
                 {part.get("type", "<missing>") for part in output if part.get("type") not in representable_types}
@@ -593,19 +766,29 @@ class ResponsesConverter(BaseModel):
                     "Chat tool messages cannot represent content part type(s) "
                     f"{', '.join(repr(part_type) for part_type in unsupported_types)}"
                 )
-            if not self.inline_tool_output_images and any(part["type"] == "input_image" for part in output):
+            if not inline_images and any(part["type"] == "input_image" for part in output):
                 # Debug, like the other drops: the conversion re-converts the whole transcript on
                 # every later turn, so one returned image would otherwise warn on every turn after it.
                 logger.debug(
                     "Rendering the image output of call %r as a text placeholder: chat tool messages carry text only.",
                     m["call_id"],
                 )
-            content = [
-                {"type": "text", "text": part["text"]}
-                if part["type"] == "input_text"
-                else self._tool_output_image_to_chat(part)
-                for part in output
-            ]
+            content = []
+            for part in output:
+                match part["type"]:
+                    case "input_text":
+                        content.append({"type": "text", "text": part["text"]})
+                    case "input_video":
+                        content.append(self._input_video_to_chat(part))
+                    case "input_image":
+                        if inline_images:
+                            content.append(
+                                self._tool_output_image_to_chat(
+                                    part, drop_unrepresentable_request_fields=drop_unrepresentable_request_fields
+                                )
+                            )
+                        else:
+                            content.append({"type": "text", "text": _IMAGE_OUTPUT_PLACEHOLDER})
         else:  # pragma: no cover - guarded by NeMoGymFunctionCallOutput validation
             raise TypeError(
                 "Responses function_call_output must be a string or a list of structured content parts, "
@@ -619,15 +802,29 @@ class ResponsesConverter(BaseModel):
         )
         state.messages.append(converted)
 
-    def _tool_output_image_to_chat(self, part: dict) -> dict:
+    def _tool_output_image_to_chat(self, part: dict, *, drop_unrepresentable_request_fields: bool) -> dict:
         """What the chat tool message carries for an ``input_image`` part of a tool call output."""
-        if not self.inline_tool_output_images:
+        image_url = part.get("image_url")
+        if isinstance(image_url, dict):
+            image_url = image_url.get("url")
+        if not image_url and drop_unrepresentable_request_fields:
+            # A file_id or an empty URL has nothing to inline. Dropping keeps its place as the placeholder;
+            # raising would fail every later turn too, since the whole transcript is converted each turn.
             return {"type": "text", "text": _IMAGE_OUTPUT_PLACEHOLDER}
         if part.get("detail") == "original":
             # Chat has no "original" detail (full resolution). The Codex CLI sends it when the model
             # asks view_image for it; "high" is the closest chat level.
             part = {**part, "detail": "high"}
         return self._input_image_to_chat(part)
+
+    @staticmethod
+    def _input_video_to_chat(part: dict) -> NeMoGymChatCompletionContentPartVideoUrlParam:
+        source_key = "video_url" if "video_url" in part else "video"
+        source = part[source_key]
+        url = source.get("url") if isinstance(source, dict) else source
+        if not url:
+            raise ValueError(f"input_video.{source_key} requires a non-empty URL")
+        return {"type": "video_url", "video_url": {"url": url}}
 
     @staticmethod
     def _input_image_to_chat(part_param: dict) -> NeMoGymChatCompletionContentPartImageParam:
@@ -650,7 +847,7 @@ class ResponsesConverter(BaseModel):
     def _format_message(
         self,
         m: dict,
-        state: ResponsesConverterState,
+        state: ChatCompletionsConverterState,
         *,
         drop_unrepresentable_request_fields: bool = False,
     ) -> None:
@@ -672,13 +869,9 @@ class ResponsesConverter(BaseModel):
                     case "input_image":
                         converted_parts.append(self._input_image_to_chat(part_param))
                     case "input_video":
-                        source_key = "video_url" if "video_url" in part_param else "video"
-                        video_url = part_param[source_key]
-                        if isinstance(video_url, dict):
-                            video_url = video_url.get("url", "")
-                        if not video_url:
-                            raise ValueError(f"input_video.{source_key} requires a non-empty URL")
-                        converted_parts.append({"type": "video_url", "video_url": {"url": video_url}})
+                        converted_parts.append(self._input_video_to_chat(part_param))
+                    case "text" | "image_url" | "video_url" if m["role"] == "tool":
+                        converted_parts.append(part_param)
                     case _:
                         raise NotImplementedError(f"Unsupported part param type: {part_param['type']}")
             content = converted_parts
@@ -787,7 +980,7 @@ class ResponsesConverter(BaseModel):
     def _format_reasoning(
         self,
         m: dict,
-        state: ResponsesConverterState,
+        state: ChatCompletionsConverterState,
     ) -> None:
         """
         Collects text from 'reasoning' messages in responses api and appends it to a buffer.
@@ -797,6 +990,12 @@ class ResponsesConverter(BaseModel):
         See: https://docs.nvidia.com/nemo/gym/main/infrastructure/engineering-notes/responses-api-evolution
         for background on reasoning in the Responses API.
         """
+        blocks = self.decode_thinking_blocks(m.get("encrypted_content")) if self.preserve_thinking_blocks else None
+        if blocks is not None and not m.get("content"):
+            # The signed blocks carry the thinking; the summary is their readable copy and is not replayed.
+            state.assistant_item_buffered = True
+            state.thinking_blocks_buffer.extend(blocks)
+            return
         if m.get("encrypted_content") or m.get("content"):
             raise NotImplementedError(
                 "Responses reasoning content/encrypted_content cannot be preserved by this Chat Completions "
@@ -810,8 +1009,10 @@ class ResponsesConverter(BaseModel):
     def _format_function_call(
         self,
         m: dict,
-        state: ResponsesConverterState,
+        state: ChatCompletionsConverterState,
     ) -> None:
+        if (m.get("caller") or {}).get("type", "direct") != "direct":
+            raise NotImplementedError("Responses function caller metadata has no Chat Completions representation.")
         state.assistant_item_buffered = True
         assert "call_id" in m
         if m.get("namespace") is not None:
@@ -829,7 +1030,7 @@ class ResponsesConverter(BaseModel):
     def _format_custom_tool_call(
         self,
         m: dict,
-        state: ResponsesConverterState,
+        state: ChatCompletionsConverterState,
     ) -> None:
         """Replay a custom tool call in its function-bridged form.
 
@@ -842,6 +1043,8 @@ class ResponsesConverter(BaseModel):
         ``{"input": "<raw text>"}``, a different object from the one the model
         generated.
         """
+        if (m.get("caller") or {}).get("type", "direct") != "direct":
+            raise NotImplementedError("Responses custom tool caller metadata has no Chat Completions representation.")
         state.assistant_item_buffered = True
         assert "call_id" in m
         if m.get("namespace") is not None:
@@ -1052,6 +1255,7 @@ class ResponsesConverter(BaseModel):
             parallel_tool_calls=chat_completion_create_params.parallel_tool_calls,
             prompt_cache_key=chat_completion_create_params.prompt_cache_key,
             prompt_cache_retention=chat_completion_create_params.prompt_cache_retention,
+            prompt_cache_options=chat_completion_create_params.prompt_cache_options,
             reasoning=Reasoning(effort=chat_completion_create_params.reasoning_effort)
             if chat_completion_create_params.reasoning_effort is not None
             else None,
@@ -1077,36 +1281,106 @@ class ResponsesConverter(BaseModel):
     # =======================================================
 
     def postprocess_chat_response(
-        self, choice: NeMoGymChoice, *, custom_tool_names: Collection[str] = ()
+        self, choice: NeMoGymChoice, *, custom_tool_names: Collection[str] = (), structured_output: bool = False
     ) -> List[NeMoGymResponseOutputItem]:
-        return self.postprocess_assistant_message_dict(
-            choice.message.model_dump(exclude_none=True),
+        """Lift a chat choice; structured output permits only leading reasoning blocks."""
+        message = choice.message
+        if not isinstance(message, TokenIDLogProbMixin):
+            return self.postprocess_assistant_message_dict(
+                message.model_dump(exclude_none=True),
+                logprobs=_chat_logprobs_to_responses(choice.logprobs),
+                custom_tool_names=custom_tool_names,
+                structured_output=structured_output,
+            )
+        # Validating the choice already checked the message's token metadata. The lift reads it
+        # from the model instead of dumping it and validating the dump again.
+        response_output = self._lift_assistant_message(
+            message.model_dump(exclude_none=True, exclude=TOKEN_METADATA_FIELDS),
             logprobs=_chat_logprobs_to_responses(choice.logprobs),
             custom_tool_names=custom_tool_names,
+            structured_output=structured_output,
         )
+        if self.return_token_id_information:
+            _attach_token_information(response_output, message)
+        return response_output
 
     def postprocess_assistant_message_dict(
-        self, message_dict: Dict[str, Any], *, logprobs: Any = None, custom_tool_names: Collection[str] = ()
+        self,
+        message_dict: Dict[str, Any],
+        *,
+        logprobs: Any = None,
+        custom_tool_names: Collection[str] = (),
+        structured_output: bool = False,
+    ) -> List[NeMoGymResponseOutputItem]:
+        """Lift assistant content without interpreting tags inside a structured final answer.
+
+        ``postprocess_chat_response`` calls this for a reply without token metadata only. A reply that
+        carries token metadata was already validated, so it goes to ``_lift_assistant_message`` and
+        ``_attach_token_information`` directly; an override of this method does not see it.
+        """
+        response_output = self._lift_assistant_message(
+            message_dict,
+            logprobs=logprobs,
+            custom_tool_names=custom_tool_names,
+            structured_output=structured_output,
+        )
+        token_information = _token_information_from_mapping(message_dict) if self.return_token_id_information else None
+        if token_information is not None:
+            _attach_token_information(response_output, token_information)
+        return response_output
+
+    def _lift_assistant_message(
+        self,
+        message_dict: Dict[str, Any],
+        *,
+        logprobs: Any,
+        custom_tool_names: Collection[str],
+        structured_output: bool,
     ) -> List[NeMoGymResponseOutputItem]:
         response_output = []
 
         content = message_dict.get("content") or ""
         refusal = message_dict.get("refusal") or ""
         if self.uses_reasoning_parser:
-            reasoning_matches, content = self._extract_reasoning_from_content(content)
+            if structured_output:
+                # A JSON string can contain literal think tags. Only completed
+                # leading blocks are reasoning; never rewrite the JSON payload,
+                # including malformed/truncated JSON that the caller must reject.
+                matches = []
+                offset = 0
+                while True:
+                    while offset < len(content) and content[offset].isspace():
+                        offset += 1
+                    match = self.THINK_TAG_PATTERN.match(content, offset)
+                    if match is None:
+                        break
+                    matches.append(match)
+                    offset = match.end()
+                removed = [match.span() for match in matches]
+                reasoning_matches = [match.group(1) for match in matches]
+                for start, end in reversed(removed):
+                    content = content[:start] + content[end:]
+            else:
+                reasoning_matches, content = self._extract_reasoning_from_content(content)
+                removed = [m.span() for m in self.THINK_TAG_PATTERN.finditer(message_dict.get("content") or "")]
             if reasoning_matches:
                 original = message_dict.get("content") or ""
-                removed = [m.span() for m in self.THINK_TAG_PATTERN.finditer(original)]
                 logprobs = _align_logprobs_to_text(logprobs, original, removed)
         else:
             reasoning_matches = []
-        if reasoning_matches:
+        thinking_blocks = None
+        if self.preserve_thinking_blocks:
+            thinking_blocks = message_dict.get("thinking_blocks") or (
+                message_dict.get("provider_specific_fields") or {}
+            ).get("thinking_blocks")
+        if reasoning_matches or thinking_blocks:
             reasoning_item = NeMoGymResponseReasoningItem(
                 id=f"rs_{uuid4().hex}",
                 type="reasoning",
                 summary=[
                     NeMoGymSummary(text=reasoning_text, type="summary_text") for reasoning_text in reasoning_matches
                 ],
+                encrypted_content=self.encode_thinking_blocks(thinking_blocks) if thinking_blocks else None,
                 status="completed",
             )
             response_output.append(reasoning_item)
@@ -1179,7 +1453,9 @@ class ResponsesConverter(BaseModel):
                 response_output.append(
                     NeMoGymResponseFunctionToolCall(
                         name=tc["function"]["name"],
-                        arguments=tc["function"]["arguments"],
+                        arguments=_retype_tool_arguments(
+                            tc["function"]["arguments"], self.tool_parameter_types.get(tc["function"]["name"])
+                        ),
                         call_id=tc["id"],
                         type="function_call",
                         status="completed",
@@ -1187,27 +1463,10 @@ class ResponsesConverter(BaseModel):
                     )
                 )
 
-        token_information = _token_information_from_mapping(message_dict) if self.return_token_id_information else None
-        if token_information is not None:
-            last_response_output_item = response_output[-1]
-            train_cls = training_variant_of(last_response_output_item.__class__)
-            response_output[-1] = train_cls(
-                **last_response_output_item.model_dump(),
-                **token_information.model_dump(exclude_none=True),
-            )
-
         return response_output
 
     def _extract_reasoning_from_content(self, content: str) -> Tuple[List[str], str]:
         return self._parse_think_tags(content)
-
-    @staticmethod
-    def _chat_tool_content_part_to_responses(part: Dict[str, Any]) -> Dict[str, Any]:
-        """A Chat tool message's text or image part as the matching ``function_call_output`` part."""
-        if part["type"] == "image_url":
-            image_url = part["image_url"]
-            return {"type": "input_image", "image_url": image_url["url"], "detail": image_url.get("detail", "auto")}
-        return {"type": "input_text", "text": part["text"]}
 
     def chat_completions_messages_to_responses_items(
         self, messages: List[Dict[str, Any]]
@@ -1217,19 +1476,23 @@ class ResponsesConverter(BaseModel):
         for message in messages:
             role = message["role"]
             if role in ("user", "system", "developer"):
-                if message["content"] is None:
-                    message["content"] = ""
+                content = message["content"]
+                if isinstance(content, list):
+                    message = {**message, "content": [chat_content_part_to_responses(part) for part in content]}
+                elif content is None:
+                    message = {**message, "content": ""}
                 output_items.append(NeMoGymEasyInputMessage.model_validate(message))
             elif role == "assistant":
                 output_items.extend(self.postprocess_assistant_message_dict(message))
             elif role == "tool":
                 content = message["content"]
                 if isinstance(content, list):
-                    content = [self._chat_tool_content_part_to_responses(part) for part in content]
+                    content = [chat_content_part_to_responses(part) for part in content]
                 output_items.append(
                     NeMoGymFunctionCallOutput(
                         call_id=message["tool_call_id"],
                         output=content,
+                        type="function_call_output",
                         status="completed",
                     )
                 )
@@ -1254,8 +1517,17 @@ class ResponsesConverter(BaseModel):
                 for tool in (responses_create_params.tools or [])
                 if isinstance(tool, dict) and tool.get("type") == "custom" and tool.get("name")
             )
-        response_output = self.postprocess_chat_response(choice, custom_tool_names=custom_tool_names)
-        response_output_dicts = [item.model_dump() for item in response_output]
+        text_format = (responses_create_params.text or {}).get("format") or {}
+        response_output = self.postprocess_chat_response(
+            choice,
+            custom_tool_names=custom_tool_names,
+            structured_output=text_format.get("type") in {"json_schema", "json_object"},
+        )
+        # The lifted items are validated models, so the response takes them as they are. Every field is
+        # marked set, as rebuilding the items from their full dump did, so a later ``exclude_unset``
+        # dump (request replay, for one) keeps the null fields it has always carried.
+        for item in response_output:
+            item.__pydantic_fields_set__ = set(type(item).model_fields)
 
         usage = chat_completion_usage_to_response_usage(chat_completion.usage)
 
@@ -1269,6 +1541,9 @@ class ResponsesConverter(BaseModel):
         provider_metadata = (
             {"native_finish_reason": str(native_finish_reason)} if native_finish_reason is not None else {}
         )
+        native_stop_reason = getattr(choice, "stop_reason", None)
+        if native_stop_reason is not None:
+            provider_metadata["native_stop_reason"] = native_stop_reason
 
         # Chat Completion -> Response
         return NeMoGymResponse(
@@ -1283,7 +1558,7 @@ class ResponsesConverter(BaseModel):
             created_at=chat_completion.created,
             model=responses_create_params.model,
             object="response",
-            output=response_output_dicts,
+            output=response_output,
             tool_choice=responses_create_params.tool_choice
             if responses_create_params.tool_choice is not None
             else "auto",
@@ -1322,6 +1597,7 @@ class ResponsesConverter(BaseModel):
 _RESPONSE_OUTPUT_BOUNDARY_TYPES = frozenset(
     {
         "code_interpreter_call",
+        "program",
         "computer_call",
         "custom_tool_call",
         "file_search_call",
@@ -1353,6 +1629,7 @@ _RESPONSE_NON_BOUNDARY_TYPES: frozenset[str] = frozenset(
         "computer_call_output",
         "custom_tool_call_output",
         "function_call_output",
+        "program_output",
         "local_shell_call_output",
         "mcp_approval_response",
         "shell_call_output",
@@ -1384,6 +1661,5 @@ def split_responses_input_output_items(
     return items[:split_at], items[split_at:]
 
 
-# Backward-compatible aliases
-VLLMConverter = ResponsesConverter
-VLLMConverterResponsesToChatCompletionsState = ResponsesConverterState
+# Names this module had before the converter was renamed ChatCompletionsConverter, with a warning.
+__getattr__ = moved_names_getattr(__name__)

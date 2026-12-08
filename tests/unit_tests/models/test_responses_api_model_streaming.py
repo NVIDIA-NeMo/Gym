@@ -49,7 +49,7 @@ from nemo_gym.models.base_responses_api_model import (
     BaseResponsesAPIModelConfig,
     SimpleResponsesAPIModel,
 )
-from nemo_gym.models.chat_completions_converter import ResponsesConverter
+from nemo_gym.models.chat_completions_converter import ChatCompletionsConverter
 from nemo_gym.models.model_call_capture import CaptureStore
 from nemo_gym.models.responses_streaming import (
     flatten_namespace_tools,
@@ -60,6 +60,7 @@ from nemo_gym.models.responses_streaming import (
     synthesize_responses_sse,
     validate_streaming_responses_params,
 )
+from nemo_gym.models.streaming import is_keepalive_chunk
 
 
 def _build_response(output: list) -> NeMoGymResponse:
@@ -180,6 +181,20 @@ ITEM_FIXTURES: dict[str, dict] = {
         "container_id": "cntr_1",
         "outputs": None,
     },
+    "program": {
+        "type": "program",
+        "id": "program_1",
+        "call_id": "program_call_1",
+        "code": "return 1;",
+        "fingerprint": "opaque-synthetic-fingerprint",
+    },
+    "program_output": {
+        "type": "program_output",
+        "id": "program_output_1",
+        "call_id": "program_call_1",
+        "result": "1",
+        "status": "completed",
+    },
     "mcp_call": {
         "type": "mcp_call",
         "id": "mcp_1",
@@ -287,12 +302,14 @@ ITEM_FIXTURES: dict[str, dict] = {
 
 
 # These Responses item types have no Chat Completions representation.
-# ``ResponsesConverter.responses_to_chat_completion_create_params`` raises ``NotImplementedError`` for them.
+# ``ChatCompletionsConverter.responses_to_chat_completion_create_params`` raises ``NotImplementedError`` for them.
 #
 # ``openai_model`` passes Responses requests through without conversion.
 # ``vllm_model`` and ``inference_provider`` convert requests to Chat Completions.
 CHAT_INCONVERTIBLE_TYPES = frozenset(
     {
+        "program",
+        "program_output",
         "code_interpreter_call",
         "computer_call",
         "custom_tool_call",
@@ -337,6 +354,33 @@ NAMESPACE_TOOL = {
     ],
 }
 
+# A message between two Codex agents, in the two forms the CLI sends: the task of a spawned subagent, whose
+# payload is the model's tool-call argument in an `encrypted_content` part, and a subagent's answer to its parent.
+AGENT_TASK = {
+    "type": "agent_message",
+    "id": "amsg_1",
+    "author": "/root",
+    "recipient": "/root/check",
+    "content": [
+        {"type": "input_text", "text": "Message Type: NEW_TASK\nTask name: /root/check\nSender: /root\nPayload:\n"},
+        {"type": "encrypted_content", "encrypted_content": "Check the result."},
+    ],
+}
+AGENT_TASK_TEXT = "Message Type: NEW_TASK\nTask name: /root/check\nSender: /root\nPayload:\nCheck the result."
+AGENT_ANSWER_TEXT = "Message Type: FINAL_ANSWER\nTask name: /root\nSender: /root/check\nPayload:\nThe result holds."
+AGENT_ANSWER = {
+    "type": "agent_message",
+    "id": "amsg_2",
+    "author": "/root/check",
+    "recipient": "/root",
+    "content": [{"type": "input_text", "text": AGENT_ANSWER_TEXT}],
+}
+
+
+def _user_message(text: str) -> dict:
+    """Return a user message that holds ``text`` in one ``input_text`` part."""
+    return {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}
+
 
 class TestSanitizeStreamingBody:
     @pytest.mark.parametrize("missing_id", [False, True])
@@ -368,9 +412,9 @@ class TestSanitizeStreamingBody:
         assert actual["id"].startswith("msg_") if missing_id else actual["id"] == "msg_original"
         assert body == original
         params = validate_streaming_responses_params(cleaned)
-        converted = ResponsesConverter(return_token_id_information=False).responses_to_chat_completion_create_params(
-            params
-        )
+        converted = ChatCompletionsConverter(
+            return_token_id_information=False
+        ).responses_to_chat_completion_create_params(params)
         assert converted.messages == [
             {"role": "user", "content": "before"},
             {"role": "assistant", "content": text},
@@ -391,7 +435,9 @@ class TestSanitizeStreamingBody:
         assert actual == message
         # Chat cannot express phase; preserving it must keep that explicit error.
         with pytest.raises(NotImplementedError, match="phase has no Chat Completions representation"):
-            ResponsesConverter(return_token_id_information=False).responses_to_chat_completion_create_params(params)
+            ChatCompletionsConverter(return_token_id_information=False).responses_to_chat_completion_create_params(
+                params
+            )
 
     @pytest.mark.parametrize("provided_id", [None, "rs_original"])
     def test_codex_reasoning_replay_survives_validation_and_chat_conversion(self, provided_id) -> None:
@@ -414,9 +460,9 @@ class TestSanitizeStreamingBody:
         params = validate_streaming_responses_params(cleaned)
         assert params.input[1].id == provided_id
         assert params.input[1].summary[0].text == summary
-        converted = ResponsesConverter(return_token_id_information=False).responses_to_chat_completion_create_params(
-            params
-        )
+        converted = ChatCompletionsConverter(
+            return_token_id_information=False
+        ).responses_to_chat_completion_create_params(params)
         assert [message["role"] for message in converted.messages] == ["user", "assistant", "tool"]
         assert converted.messages[1]["content"] == f"<think>{summary}</think>"
         assert converted.messages[1]["tool_calls"][0]["id"] == call["call_id"]
@@ -607,6 +653,58 @@ class TestSanitizeStreamingBody:
         assert [i["type"] for i in cleaned["input"]] == ["message"]
         NeMoGymResponseCreateParamsNonStreaming.model_validate(cleaned)
 
+    @pytest.mark.parametrize(
+        "item, text",
+        [
+            (AGENT_TASK, AGENT_TASK_TEXT),
+            (AGENT_ANSWER, AGENT_ANSWER_TEXT),
+            # The text is the sender's: white space at its start and end stays.
+            ({**AGENT_ANSWER, "content": [{"type": "input_text", "text": "\n  indented\n\n"}]}, "\n  indented\n\n"),
+        ],
+        ids=["task", "answer", "white-space"],
+    )
+    def test_agent_message_becomes_a_user_message_in_place(self, item, text) -> None:
+        call = {"type": "function_call", "name": "wait_agent", "arguments": "{}", "call_id": "call_1"}
+        output = {"type": "function_call_output", "call_id": "call_1", "output": "{}"}
+        cleaned, _ = sanitize_streaming_responses_body(
+            {"stream": True, "input": [_user_message("hi"), call, output, item, _user_message("go on")]}
+        )
+        assert cleaned["input"] == [_user_message("hi"), call, output, _user_message(text), _user_message("go on")]
+        NeMoGymResponseCreateParamsNonStreaming.model_validate(cleaned)
+
+    @pytest.mark.parametrize(
+        "content",
+        [
+            None,
+            "Check the result.",
+            # Codex writes at least one part, and its own trace reader rejects an item without one.
+            [],
+            [None],
+            [{"type": "input_text"}],
+            [{"type": "input_text", "text": None}],
+            [{"type": "encrypted_content", "text": "Check the result."}],
+            # Codex's parts of an agent message are `input_text` and `encrypted_content` only.
+            [{"type": "output_text", "text": "Check the result."}],
+            [
+                {"type": "input_text", "text": "Look at "},
+                {"type": "input_image", "image_url": "data:image/png;base64,"},
+            ],
+            [{"type": ["input_text"], "text": "Check the result."}],
+        ],
+    )
+    def test_agent_message_with_other_content_is_kept_for_the_request_error(self, content) -> None:
+        item = {**AGENT_TASK, "content": content}
+        cleaned, _ = sanitize_streaming_responses_body({"stream": True, "input": [item]})
+        assert cleaned["input"] == [item]
+        with pytest.raises(ValidationError) as refusal:
+            validate_streaming_responses_params(cleaned)
+        (error,) = refusal.value.errors()
+        assert (error["type"], error["loc"], error["input"]) == (
+            "agent_message_content",
+            ("input", 0, "content"),
+            content,
+        )
+
     def test_additional_tools_carrier_functions_hoisted_into_tools(self) -> None:
         # Codex's code mode ships tools inside an `additional_tools` input item; plain and
         # namespaced function tools are hoisted into `tools`, non-function tools are dropped.
@@ -744,6 +842,35 @@ class TestSynthesizeSSE:
         assert len(completed["output"]) == 1
 
     @pytest.mark.parametrize(
+        "cache_write", [{}, {"cache_write_tokens": None}, {"cache_write_tokens": 0}, {"cache_write_tokens": 7}]
+    )
+    @pytest.mark.parametrize("status", ["completed", "incomplete", "failed"])
+    def test_cache_write_usage_omits_only_unknown_on_created_and_terminal_wire(self, cache_write, status) -> None:
+        reasoning = {**ITEM_FIXTURES["reasoning"], "encrypted_content": "opaque-synthetic-ciphertext"}
+        response = _build_response([reasoning]).model_dump(mode="json")
+        response["status"] = status
+        response["usage"]["input_tokens_details"] = {"cached_tokens": None, **cache_write}
+        response["usage"]["output_tokens_details"]["reasoning_tokens"] = None
+        original = json.loads(json.dumps(response))
+        expected_usage = json.loads(json.dumps(response["usage"]))
+        expected_usage["input_tokens_details"]["cached_tokens"] = 0
+        expected_usage["output_tokens_details"]["reasoning_tokens"] = 0
+        if expected_usage["input_tokens_details"].get("cache_write_tokens") is None:
+            expected_usage["input_tokens_details"].pop("cache_write_tokens", None)
+
+        events = self._events("".join(synthesize_responses_sse(response)))
+
+        assert events[0]["type"] == "response.created"
+        assert events[-1]["type"] == f"response.{status}"
+        assert events[0]["response"]["usage"] == expected_usage
+        assert events[-1]["response"]["usage"] == expected_usage
+        assert events[1]["item"] == original["output"][0]
+        assert events[-1]["response"]["output"] == original["output"]
+        assert response == original
+        assert response["usage"]["input_tokens_details"]["cached_tokens"] is None
+        assert response["usage"]["output_tokens_details"]["reasoning_tokens"] is None
+
+    @pytest.mark.parametrize(
         "status,details,error",
         [
             ("incomplete", {"reason": "max_output_tokens"}, None),
@@ -765,7 +892,9 @@ class TestSynthesizeSSE:
         ]
         assert events[1]["item"] == response["output"][0]
         assert events[2]["item"]["status"] == "incomplete"
-        assert events[-1]["response"] == response
+        expected = json.loads(json.dumps(response))
+        expected["usage"]["input_tokens_details"].pop("cache_write_tokens", None)
+        assert events[-1]["response"] == expected
         assert response == original
 
     @pytest.mark.parametrize(
@@ -1084,6 +1213,29 @@ class TestAnthropicReasoningReplayRoute:
 
 
 class TestResponsesDispatchRoute:
+    @pytest.mark.parametrize(
+        "include_created, expected_types",
+        [
+            (True, ["response.created", "response.output_item.done", "response.completed"]),
+            (False, ["response.output_item.done", "response.completed"]),
+        ],
+    )
+    def test_created_snapshot_can_be_disabled_without_losing_output_or_usage(
+        self, include_created, expected_types
+    ) -> None:
+        client, server = _client(_EchoModel)
+        server.config.include_response_created = include_created
+
+        response = client.post("/v1/responses", json={"stream": True, "input": "task"})
+
+        assert response.status_code == 200
+        events = _sse_payloads(response.text)
+        assert [event["type"] for event in events] == expected_types
+        item = next(event["item"] for event in events if event["type"] == "response.output_item.done")
+        assert item["content"][0]["text"] == "hi"
+        assert events[-1]["response"]["output"] == [item]
+        assert events[-1]["response"]["usage"]["total_tokens"] == 10
+
     @pytest.mark.parametrize("phase", ["commentary", "final_answer"])
     def test_streaming_message_keeps_id_annotations_and_phase(self, phase) -> None:
         client, server = _client(_EchoModel)
@@ -1119,6 +1271,29 @@ class TestResponsesDispatchRoute:
         assert response.status_code == 422
         assert server.last_params is None
         assert response.json()["detail"][0]["loc"][0] == "body"
+
+    def test_streaming_agent_messages_reach_the_backend_as_user_messages(self) -> None:
+        client, server = _client(_EchoModel)
+        response = client.post(
+            "/v1/responses", json={"stream": True, "input": [_user_message("hi"), AGENT_TASK, AGENT_ANSWER]}
+        )
+        assert response.status_code == 200
+        assert [item.model_dump(mode="json", exclude_none=True) for item in server.last_params.input] == [
+            _user_message("hi"),
+            _user_message(AGENT_TASK_TEXT),
+            _user_message(AGENT_ANSWER_TEXT),
+        ]
+
+    def test_malformed_streaming_agent_message_fails_before_backend(self) -> None:
+        client, server = _client(_EchoModel)
+        item = {**AGENT_TASK, "content": [{"type": "input_image", "image_url": "data:image/png;base64,"}]}
+        response = client.post("/v1/responses", json={"stream": True, "input": [_user_message("hi"), item]})
+        assert response.status_code == 422
+        assert server.last_params is None
+        (error,) = response.json()["detail"]
+        assert (error["type"], error["loc"]) == ("agent_message_content", ["body", "input", 1, "content"])
+        # The error names the parts that an item may hold, not an unknown item type.
+        assert "input_text" in error["msg"] and "encrypted_content" in error["msg"]
 
     def test_streaming_model_length_limit_is_not_a_completed_event(self) -> None:
         client, _ = _client(_IncompleteModel)
@@ -1189,7 +1364,10 @@ class TestResponsesDispatchRoute:
         events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
         assert events[-1]["response"]["usage"]["input_tokens_details"] == {"cached_tokens": 0}
         [exchange] = CaptureStore(tmp_path).read("r-0")
-        assert exchange["response"]["usage"]["input_tokens_details"] == {"cached_tokens": None}
+        assert exchange["response"]["usage"]["input_tokens_details"] == {
+            "cached_tokens": None,
+            "cache_write_tokens": None,
+        }
         assert exchange["response"]["usage"]["output_tokens_details"] == {"reasoning_tokens": None}
 
     def test_non_streaming_request_returns_plain_json(self) -> None:
@@ -1314,6 +1492,12 @@ class _SlowFailingModel(_EchoModel):
         raise RuntimeError("backend exploded late")
 
 
+class _SlowHTTPExceptionModel(_EchoModel):
+    async def responses(self, body: NeMoGymResponseCreateParamsNonStreaming = Body()) -> NeMoGymResponse:
+        await asyncio.sleep(_SLOW_CALL_S)
+        raise HTTPException(status_code=429, detail="rate limited")
+
+
 def _upstream_error(status: int, message: str, body: bytes) -> ClientResponseError:
     request_info = MagicMock(real_url="http://vllm.test/v1/chat/completions?api-key=secret-value")
     error = ClientResponseError(request_info, (), status=status, message=message)
@@ -1406,6 +1590,19 @@ class TestResponsesStreamKeepalive:
 
     STREAM_BODY = {"stream": True, "input": [{"role": "user", "content": "hi"}]}
 
+    def test_disabling_created_snapshot_preserves_minimal_keepalive(self) -> None:
+        client, server = _keepalive_client(_SlowEchoModel)
+        server.config.include_response_created = False
+
+        response = client.post("/v1/responses", json=self.STREAM_BODY)
+
+        assert response.status_code == 200
+        events = _sse_payloads(response.text)
+        created = [event for event in events if event["type"] == "response.created"]
+        assert len(created) == 1
+        assert events[0]["type"] == "response.created"
+        assert events[-1]["type"] == "response.completed"
+
     def test_off_by_default(self) -> None:
         config = BaseResponsesAPIModelConfig(host="0.0.0.0", port=8099, entrypoint="", name="")
         assert config.stream_keepalive_s is None
@@ -1474,7 +1671,10 @@ class TestResponsesStreamKeepalive:
         assert events[1]["type"] == "response.in_progress", "keepalives opened the stream"
         assert events[-1]["response"]["usage"]["input_tokens_details"] == {"cached_tokens": 0}
         [exchange] = CaptureStore(tmp_path).read("r-0")
-        assert exchange["response"]["usage"]["input_tokens_details"] == {"cached_tokens": None}
+        assert exchange["response"]["usage"]["input_tokens_details"] == {
+            "cached_tokens": None,
+            "cache_write_tokens": None,
+        }
         assert exchange["response"]["usage"]["output_tokens_details"] == {"reasoning_tokens": None}
 
     def test_fast_call_keeps_the_buffered_stream(self) -> None:
@@ -1547,6 +1747,139 @@ class TestResponsesStreamKeepalive:
             resp = client.post("/v1/responses", json=self.STREAM_BODY)
         assert resp.status_code == 429
         assert resp.content == error.response_content
+
+    @pytest.mark.parametrize(
+        ("path", "backend", "body"),
+        [
+            ("/v1/responses", "responses", STREAM_BODY),
+            ("/v1/chat/completions", "chat_completions", {"stream": True, "messages": []}),
+            ("/v1/messages", "responses", {"stream": True, "max_tokens": 8, "messages": []}),
+        ],
+    )
+    @pytest.mark.parametrize("phase", ["first_interval", "before_first_chunk", "after_keepalive"])
+    @pytest.mark.parametrize("spec_version", ["2.0", "2.4"])
+    async def test_disconnect_waits_for_backend_cleanup(
+        self, monkeypatch, path, backend, body, phase, spec_version
+    ) -> None:
+        keepalive_s = 30.0 if phase == "first_interval" else _KEEPALIVE_S
+        monkeypatch.setattr("nemo_gym.models.base_responses_api_model._CHAT_KEEPALIVE_SECONDS", keepalive_s)
+        client, server = _keepalive_client(_EchoModel, keepalive_s=keepalive_s)
+        server.setup_cancellation_middleware(client.app)
+        started, cleanup_started = asyncio.Event(), asyncio.Event()
+        cleanup_release, cleanup_complete = asyncio.Event(), asyncio.Event()
+        backend_tasks: list[asyncio.Task] = []
+
+        async def blocked(*args, **kwargs):
+            task = asyncio.current_task()
+            assert task is not None
+            backend_tasks.append(task)
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cleanup_started.set()
+                await cleanup_release.wait()
+                cleanup_complete.set()
+
+        # The model's external backend is held; invocation, streaming and disconnect handling stay real.
+        monkeypatch.setattr(_EchoModel, backend, blocked)
+        incoming: asyncio.Queue[dict] = asyncio.Queue()
+        await incoming.put({"type": "http.request", "body": json.dumps(body).encode(), "more_body": False})
+        phase_reached = asyncio.Event()
+
+        async def send(message: dict) -> None:
+            if phase == "before_first_chunk" and message["type"] == "http.response.start":
+                phase_reached.set()
+                await asyncio.Event().wait()
+            elif phase == "after_keepalive" and message["type"] == "http.response.body":
+                chunk = message.get("body", b"")
+                if is_keepalive_chunk(chunk):
+                    phase_reached.set()
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": spec_version},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": path,
+            "raw_path": path.encode(),
+            "query_string": b"",
+            "root_path": "",
+            "headers": [(b"content-type", b"application/json")],
+            "client": ("127.0.0.1", 50000),
+            "server": ("testserver", 80),
+        }
+
+        async def request() -> tuple[bool, bool, bool]:
+            await client.app(scope, incoming.get, send)
+            task = backend_tasks[0]
+            return cleanup_complete.is_set(), task.done(), task.cancelled()
+
+        call = asyncio.create_task(request())
+        try:
+            await asyncio.wait_for(started.wait(), 5)
+            if phase != "first_interval":
+                await asyncio.wait_for(phase_reached.wait(), 5)
+            await incoming.put({"type": "http.disconnect"})
+            await asyncio.wait_for(cleanup_started.wait(), 5)
+            assert not call.done(), "the request must wait for the backend's asynchronous cleanup"
+            cleanup_release.set()
+            assert await asyncio.wait_for(call, 5) == (True, True, True)
+        finally:
+            cleanup_release.set()
+            if not call.done():
+                call.cancel()
+            for task in backend_tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(call, *backend_tasks, return_exceptions=True)
+
+    @staticmethod
+    def _blocked_backend(monkeypatch) -> tuple[asyncio.Event, asyncio.Event]:
+        started, cancelled = asyncio.Event(), asyncio.Event()
+
+        async def blocked(*args, **kwargs):
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+
+        monkeypatch.setattr(_EchoModel, "_invoke_responses", blocked)
+        return started, cancelled
+
+    async def test_cancel_during_the_first_interval_cancels_the_backend(self, monkeypatch) -> None:
+        _, server = _keepalive_client(_EchoModel, keepalive_s=30.0)
+        started, cancelled = self._blocked_backend(monkeypatch)
+        dispatch = asyncio.create_task(server.responses_dispatch(MagicMock(), dict(self.STREAM_BODY)))
+        await asyncio.wait_for(started.wait(), 5)
+        dispatch.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await dispatch
+        assert cancelled.is_set()
+
+    async def test_closing_the_stream_after_keepalives_cancels_the_backend(self, monkeypatch) -> None:
+        _, server = _keepalive_client(_EchoModel)
+        started, cancelled = self._blocked_backend(monkeypatch)
+        response = await server.responses_dispatch(MagicMock(), dict(self.STREAM_BODY))
+        assert "response.created" in await anext(response.body_iterator)
+        assert started.is_set()
+        await response.body_iterator.aclose()
+        assert cancelled.is_set()
+
+    def test_http_exception_after_keepalives_ends_with_response_failed(self) -> None:
+        client, _ = _keepalive_client(_SlowHTTPExceptionModel)
+        resp = client.post("/v1/responses", json=self.STREAM_BODY)
+
+        assert resp.status_code == 200
+        events = _sse_payloads(resp.text)
+        assert [event["type"] for event in events[:2]] == ["response.created", "response.in_progress"]
+        assert [event["type"] for event in events].count("response.failed") == 1
+        failed = events[-1]
+        assert failed["type"] == "response.failed"
+        assert failed["response"]["error"] == {"code": "server_error", "message": "HTTP 429: rate limited"}
+        assert {event["response"]["id"] for event in events} == {events[0]["response"]["id"]}
 
 
 class TestUnionItemTypesThroughDispatch:
@@ -1661,7 +1994,7 @@ class TestUnionItemTypesThroughDispatch:
         The converter supports a subset of those item types.
         Unsupported types raise ``NotImplementedError`` during conversion.
         """
-        converter = ResponsesConverter(return_token_id_information=False)
+        converter = ChatCompletionsConverter(return_token_id_information=False)
         params = NeMoGymResponseCreateParamsNonStreaming(input=[ITEM_FIXTURES[tag]])
         try:
             converter.responses_to_chat_completion_create_params(params)
