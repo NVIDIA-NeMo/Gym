@@ -438,7 +438,7 @@ def test_session_of_an_exited_worker_gets_an_explicit_error(deployment: Deployme
             async with aiohttp.ClientSession(
                 connector=aiohttp.UnixConnector(path), cookie_jar=aiohttp.DummyCookieJar()
             ) as client:
-                for _ in range(2):
+                for _ in range(EPISODES // WORKERS):
                     cookies = await _seed(client, url, len(sessions))
                     assert deployment.claimant(_session_id(cookies)) == Path(path).stem
                     sessions.append(cookies)
@@ -458,7 +458,7 @@ def test_session_of_an_exited_worker_gets_an_explicit_error(deployment: Deployme
     owners = Counter(owner_of.values())
     assert len(owners) == WORKERS, owners
     # uvicorn replaces the worker; the replacement does not hold the killed worker's sessions.
-    victim_owner = owners.most_common(1)[0][0]
+    victim_owner = next(iter(owners))
     victim = deployment.resources_worker_of(victim_owner)
     victim.send_signal(signal.SIGKILL)
     # Uvicorn may be in its 30-second health check when the worker dies; only its parent can reap it.
@@ -470,7 +470,9 @@ def test_session_of_an_exited_worker_gets_an_explicit_error(deployment: Deployme
     assert {r.status for r in responses} == {200, 410}
     # Every session of a live worker still verifies correctly.
     assert rewards and set(rewards) == {1.0}
-    assert all(
-        r.status == (410 if owner_of[_session_id(cookies)] == victim_owner else 200)
+    mismatches = [
+        (owner_of[_session_id(cookies)], r.status)
         for cookies, r in zip(sessions, responses)
-    )
+        if r.status != (410 if owner_of[_session_id(cookies)] == victim_owner else 200)
+    ]
+    assert not mismatches, mismatches
