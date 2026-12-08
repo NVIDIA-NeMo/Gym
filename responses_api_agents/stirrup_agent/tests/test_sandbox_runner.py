@@ -753,6 +753,18 @@ class TestLocalShell:
 
         assert (result.exit_code, result.stdout) == (0, "artifact\n")
 
+    def test_a_command_that_cannot_be_read_fails_without_running(self, shell, tmp_path, monkeypatch):
+        tools = tmp_path / "tools"
+        tools.mkdir()
+        (tools / "cat").write_text("#!/bin/sh\nexit 1\n")
+        (tools / "cat").chmod(0o755)
+        monkeypatch.setenv("PATH", f"{tools}{os.pathsep}{os.environ['PATH']}")
+
+        result = self._run(shell, "touch ran")
+
+        assert (result.exit_code, result.stderr) == (126, "bash: could not read the command\n")
+        assert not (tmp_path / "root" / "ran").exists()
+
     def test_the_command_sees_what_bash_c_would_show(self, shell):
         result = self._run(shell, 'echo "$0 $#"; ls /proc/self/fd/3 2>/dev/null; foo_not_a_cmd')
 

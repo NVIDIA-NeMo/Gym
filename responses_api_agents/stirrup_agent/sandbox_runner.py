@@ -78,7 +78,8 @@ class LocalShell(CodeExecToolProvider):
         timeout = timeout or self._shell_timeout
         # The command reaches bash through a file: as an argument, one over 128 KiB fails with E2BIG before bash
         # starts. bash -c evaluates it, so $0 and runtime errors read as with bash -c, and fd 3 closes before it runs.
-        # The trailing x keeps the command's final newlines, which a command substitution would strip.
+        # The trailing x keeps the command's final newlines, which a command substitution would strip. A failed read
+        # exits 126 instead of evaluating an empty command as a success.
         with (
             tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=self._scratch, suffix=".sh") as command,
             # Files, not pipes: a background process keeps a pipe open after the command returns.
@@ -87,7 +88,10 @@ class LocalShell(CodeExecToolProvider):
         ):
             command.write(cmd)
             command.flush()
-            evaluate = shlex.quote('__gym_command=$(cat <&3; printf x); exec 3<&-; eval "${__gym_command%x}"')
+            evaluate = shlex.quote(
+                '__gym_command=$(cat <&3 && printf x) || { echo "bash: could not read the command" >&2; exit 126; }; '
+                'exec 3<&-; eval "${__gym_command%x}"'
+            )
             script = (
                 f"cd {shlex.quote(self._workdir)} && "
                 f"( timeout -k 10 {timeout} bash -c {evaluate} 3< {shlex.quote(command.name)} )"
