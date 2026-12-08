@@ -30,7 +30,7 @@ from benchmarks.medxpertqa_text.prepare import FIELDS, convert
 from nemo_gym.client import ServerClient
 from nemo_gym.config import ModelServerRef, ResourcesServerRef
 from nemo_gym.core import NeMoGymResponse
-from nemo_gym.data.prompt import load_prompt_config
+from nemo_gym.data import load_prompt_config
 from resources_servers.medxpertqa.app import (
     MedXpertQAResourcesServer,
     MedXpertQAResourcesServerConfig,
@@ -435,9 +435,11 @@ class TestTaskData:
         assert _fields_consumed_by("verify", "metrics", "provenance", "prompt") == set(FIELDS)
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("null", [False, True], ids=["missing", "null"])
     @pytest.mark.parametrize("field", sorted(_fields_consumed_by("verify")))
-    async def test_a_row_without_a_graded_field_is_refused_by_schema_and_server(self, field: str) -> None:
-        server, row = _server(), {key: value for key, value in _row().items() if key != field}
+    async def test_a_row_without_a_graded_field_is_refused_by_schema_and_server(self, field: str, null: bool) -> None:
+        row = {key: value for key, value in _row().items() if key != field} | ({field: None} if null else {})
+        server = _server()
         with pytest.raises(ValidationError, match=field):
             TaskData.model_validate(row)
         await server.reset(row, "sid")
