@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
+from fastapi.testclient import TestClient
 
 from nemo_gym.client import ServerClient
 from nemo_gym.core import NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming
@@ -64,6 +65,44 @@ def _export_response(result: dict) -> NeMoGymResponse:
     return _adapter()._response_from_result(
         body=NeMoGymResponseCreateParamsNonStreaming(input=[]), result=result, model_name="model", n_input=1
     )
+
+
+def test_inline_tokens_survive_before_and_after_a_repaired_tool_turn(monkeypatch):
+    agent = _adapter()
+    agent.config.enabled_toolsets = ["terminal"]
+    agent.config.terminal_backend = "local"
+    agent.config.max_turns = 5
+    agent.server_client.global_config_dict = {
+        "model": {"responses_api_models": {"vllm_model": {"return_token_id_information": True}}}
+    }
+    replies = []
+    for index, name in enumerate(("terminal", "termnal", "terminal", None), start=1):
+        message = {
+            "content": "done" if name is None else None,
+            "prompt_token_ids": [10] + list(range(1, index)),
+            "generation_token_ids": [index],
+            "generation_log_probs": [-0.125 * index],
+        }
+        if name is not None:
+            message["tool_calls"] = [
+                {
+                    "id": f"call-{index}",
+                    "type": "function",
+                    "function": {"name": name, "arguments": json.dumps({"command": f"printf {index}"})},
+                }
+            ]
+        replies.append(_completion(message))
+    with _ModelServer(replies) as model:
+        monkeypatch.setattr(HermesAgent, "resolve_model_base_url", lambda *args, **kwargs: model.base_url)
+        with TestClient(agent.setup_webserver()) as client:
+            response = client.post("/v1/responses", json={"input": "Run the tools and finish."})
+        assert response.status_code == 200, response.text
+        assert len(model.requests) == 4
+    items = response.json()["output"]
+    assert [item["name"] for item in items if item["type"] == "function_call"] == ["terminal"] * 3
+    turns = [item for item in items if item["type"] == "message"]
+    assert [t["generation_token_ids"] for t in turns] == [[1], [], [3], [4]]
+    assert [t["generation_log_probs"] for t in turns] == [[-0.125], [], [-0.375], [-0.5]]
 
 
 @pytest.mark.parametrize("emitted_name", ["termnal", "TERMINAL"])

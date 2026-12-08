@@ -76,7 +76,7 @@ def test_standalone_runner_loads_shared_helper_without_gym_on_path(tmp_path):
     assert "ImportError" not in completed.stderr
 
 
-@pytest.mark.parametrize("rewrite", [None, "name", "id", "arguments", "drop"])
+@pytest.mark.parametrize("rewrite", [None, "name", "id", "arguments", "drop", "order"])
 def test_only_unchanged_tool_history_keeps_sampled_token_arrays(tmp_path, rewrite):
     """Use the pinned normalizer/serializer without a server or modifying Hermes's history policy."""
     import os
@@ -87,7 +87,10 @@ def test_only_unchanged_tool_history_keeps_sampled_token_arrays(tmp_path, rewrit
     completion = _completion(
         {
             "content": None,
-            "tool_calls": [{"id": "call-one", "type": "function", "function": {"name": "termnal", "arguments": "{}"}}],
+            "tool_calls": [
+                {"id": "call-one", "type": "function", "function": {"name": "termnal", "arguments": "{}"}},
+                {"id": "call-two", "type": "function", "function": {"name": "other", "arguments": "{}"}},
+            ],
             "generation_token_ids": [5],
             "generation_log_probs": [-0.1],
         }
@@ -101,10 +104,10 @@ from model_kwargs import configure_model_calls
 agent = AIAgent(base_url='http://127.0.0.1:9/v1', api_key='gym', model='policy_model', provider='custom',
     api_mode='chat_completions', quiet_mode=True, enabled_toolsets=[], skip_memory=True,
     skip_context_files=True, skip_background_review=True, max_iterations=1)
-configure_model_calls(agent, preserve_reasoning_history=False)
+rewrite = json.loads(sys.argv[3])
+configure_model_calls(agent, preserve_reasoning_history=False, retain_inline_tokens_on_tool_id_change=rewrite != 'id')
 response = ChatCompletion.model_validate(json.loads(sys.argv[2]))
 normalized = agent._get_transport().normalize_response(response)
-rewrite = json.loads(sys.argv[3])
 if rewrite == 'name':
     normalized.tool_calls[0].name = 'terminal'
 elif rewrite == 'id':
@@ -112,7 +115,9 @@ elif rewrite == 'id':
 elif rewrite == 'arguments':
     normalized.tool_calls[0].arguments = '{"command":"true"}'
 elif rewrite == 'drop':
-    normalized.tool_calls = []
+    normalized.tool_calls.pop()
+elif rewrite == 'order':
+    normalized.tool_calls.reverse()
 message = agent._build_assistant_message(normalized, 'stop')
 pathlib.Path(sys.argv[4]).write_text(json.dumps({'message': message, 'raw': response.model_dump(mode='json')}))
 """
