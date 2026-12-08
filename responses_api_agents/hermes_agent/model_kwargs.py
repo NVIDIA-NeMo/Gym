@@ -39,9 +39,12 @@ def retained_terminal_response_id(agent: Any, result: dict[str, Any]) -> str | N
     return response_id if declared in (None, response_id) else None
 
 
-def _tool_turn_keeps_text(sampled_content: str | None, saved: dict[str, Any]) -> bool:
+def _tool_turn_keeps_text(sampled: dict[str, Any], saved: dict[str, Any]) -> bool:
     from agent.conversation_loop import _STALE_MARKER_RE
 
+    if any(saved.get(key) != value for key, value in sampled.items() if key != "content" and value):
+        return False
+    sampled_content = sampled.get("content")
     visible = saved.get("content") or ""
     # The pinned tool-round handler removes bare markers after building the message.
     if _STALE_MARKER_RE.fullmatch(visible.strip()):
@@ -186,7 +189,9 @@ def configure_model_calls(
             normalized.provider_data = {
                 **(normalized.provider_data or {}),
                 "gym_training": bundle,
-                "gym_sampled_content": raw.content,
+                "gym_sampled_text": raw.model_dump(exclude={"role", "tool_calls", *fields}, exclude_none=True)
+                if raw.tool_calls
+                else {},
                 "gym_sampled_tool_ids": [call.id for call in getattr(raw, "tool_calls", None) or []],
                 "gym_sampled_functions": [
                     {"name": call.function.name, "arguments": call.function.arguments}
@@ -230,7 +235,7 @@ def configure_model_calls(
         if (
             (ids_match or retain_inline_tokens_on_tool_id_change)
             and functions == provider_data.get("gym_sampled_functions", [])
-            and (not calls or _tool_turn_keeps_text(provider_data.get("gym_sampled_content"), message))
+            and (not calls or _tool_turn_keeps_text(provider_data.get("gym_sampled_text", {}), message))
         ):
             message.update(provider_data.get("gym_training", {}))
         remember_message(message, provider_data.get("gym_response_id"))

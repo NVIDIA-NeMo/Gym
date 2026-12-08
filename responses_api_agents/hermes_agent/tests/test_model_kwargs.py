@@ -76,7 +76,7 @@ def test_standalone_runner_loads_shared_helper_without_gym_on_path(tmp_path):
     assert "ImportError" not in completed.stderr
 
 
-@pytest.mark.parametrize("rewrite", [None, "name", "id", "arguments", "drop", "order"])
+@pytest.mark.parametrize("rewrite", [None, "name", "id", "arguments", "drop", "order", "reasoning_content", "reasoning_details"])
 def test_only_unchanged_tool_history_keeps_sampled_token_arrays(tmp_path, rewrite):
     """Use the pinned normalizer/serializer without a server or modifying Hermes's history policy."""
     import os
@@ -95,6 +95,11 @@ def test_only_unchanged_tool_history_keeps_sampled_token_arrays(tmp_path, rewrit
             "generation_log_probs": [-0.1],
         }
     )
+    raw = completion["choices"][0]["message"]
+    raw["reasoning_content"] = "I will call the tools."
+    if rewrite in ("reasoning_content", "reasoning_details"):
+        text = "Authorization: Bearer " + "x" * 40
+        raw[rewrite] = text if rewrite == "reasoning_content" else [{"type": "reasoning.text", "text": text}]
     probe = """
 import json, pathlib, sys
 sys.path.insert(0, sys.argv[1])
@@ -144,6 +149,8 @@ pathlib.Path(sys.argv[4]).write_text(json.dumps({'message': message, 'raw': resp
     raw = result["raw"]["choices"][0]["message"]
     assert raw["tool_calls"] == completion["choices"][0]["message"]["tool_calls"]
     assert raw["generation_token_ids"] == [5]
+    if rewrite in ("reasoning_content", "reasoning_details"):
+        assert result["message"].get(rewrite) != raw[rewrite]
     if rewrite is None:
         assert result["message"]["generation_token_ids"] == [5]
         assert result["message"]["generation_log_probs"] == [-0.1]
