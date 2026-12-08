@@ -76,7 +76,9 @@ def test_standalone_runner_loads_shared_helper_without_gym_on_path(tmp_path):
     assert "ImportError" not in completed.stderr
 
 
-@pytest.mark.parametrize("rewrite", [None, "name", "id", "arguments", "drop", "order", "reasoning_content", "reasoning_details"])
+@pytest.mark.parametrize(
+    "rewrite", [None, "name", "id", "arguments", "drop", "order", "reasoning_content", "reasoning_details"]
+)
 def test_only_unchanged_tool_history_keeps_sampled_token_arrays(tmp_path, rewrite):
     """Use the pinned normalizer/serializer without a server or modifying Hermes's history policy."""
     import os
