@@ -10,6 +10,7 @@ a ``bird_pytest_reader`` user, and drop the database afterwards.
 import asyncio
 import importlib.util
 import os
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
@@ -219,3 +220,63 @@ def test_load_sql_script_loads_a_mysqldump():
             with conn.cursor() as cur:
                 cur.execute(f"DROP DATABASE IF EXISTS `{db_id}`")
                 cur.execute("DELETE FROM `_bird_meta`.loaded WHERE db_id = %s", (db_id,))
+
+
+def _runner(monkeypatch):
+    """The sandbox runner as the sandbox imports it: its helper modules are uploaded next to it, as top-level modules."""
+    server_dir = Path(__file__).parent.parent
+    monkeypatch.syspath_prepend(str(server_dir))
+    spec = importlib.util.spec_from_file_location("sandbox_runner", server_dir / "sandbox" / "sandbox_runner.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _mysql_data(root: Path) -> Path:
+    """A directory laid out like a MySQL data directory that holds the databases ``shop-a`` and ``other``."""
+    data = root / "mysql"
+    for name in ("mysql", "sys", "performance_schema", "_bird_meta", "#innodb_redo", "shop@002da", "other"):
+        (data / name).mkdir(parents=True)
+        (data / name / "t.ibd").write_text(name)
+    (data / "ibdata1").write_text("system")
+    return data
+
+
+def test_runner_names_a_database_directory_as_mysql_does(monkeypatch) -> None:
+    runner = _runner(monkeypatch)
+    assert runner._mysql_directory_name("plain_1") == "plain_1"
+    assert runner._mysql_directory_name("T12-L3-shop.a") == "T12@002dL3@002dshop@002ea"
+
+
+def test_runner_copies_the_server_files_and_one_database(tmp_path, monkeypatch) -> None:
+    runner = _runner(monkeypatch)
+    monkeypatch.setattr(runner, "_MYSQL_PRIVATE_DATA", str(tmp_path / "copy"))
+    monkeypatch.setattr(runner.os, "geteuid", lambda: 1000)  # no `mysql` user to hand the copy to on a test host
+    data = _mysql_data(tmp_path)
+    (tmp_path / "copy").mkdir()
+    (tmp_path / "copy" / "left_over").write_text("from an earlier start")
+
+    copy = Path(runner._private_mysql_data(str(data), "shop-a"))
+
+    assert sorted(p.name for p in copy.iterdir()) == [
+        "#innodb_redo",
+        "_bird_meta",
+        "ibdata1",
+        "mysql",
+        "performance_schema",
+        "shop@002da",
+        "sys",
+    ]
+    assert (copy / "shop@002da" / "t.ibd").read_text() == "shop@002da"
+    assert (data / "other" / "t.ibd").exists()  # the image's files are left as they were
+
+
+def test_runner_copies_everything_when_the_database_directory_is_not_found(tmp_path, monkeypatch) -> None:
+    runner = _runner(monkeypatch)
+    monkeypatch.setattr(runner, "_MYSQL_PRIVATE_DATA", str(tmp_path / "copy"))
+    monkeypatch.setattr(runner.os, "geteuid", lambda: 1000)
+    data = _mysql_data(tmp_path)
+
+    copy = Path(runner._private_mysql_data(str(data), "not-in-the-image"))
+
+    assert sorted(p.name for p in copy.iterdir()) == sorted(p.name for p in data.iterdir())

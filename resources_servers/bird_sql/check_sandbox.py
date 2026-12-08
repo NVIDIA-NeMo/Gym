@@ -146,7 +146,10 @@ async def run_check(
                     **(dialect_settings or {}),
                 )
             except SandboxVerificationError as e:
-                out["sandbox_failure"] = f"{e.failure_kind}: {str(e)[:300]}"
+                # The cause is at the end of a runner's log, so keep the end when the text is long.
+                text = str(e)
+                text = text if len(text) <= 1500 else f"{text[:200]} ... {text[-1200:]}"
+                out["sandbox_failure"] = f"{e.failure_kind}: {text}"
             out["seconds"] = time.monotonic() - start
         if host_databases_dir is not None:
             host_db = host_databases_dir / row["db_id"] / f"{row['db_id']}.sqlite"

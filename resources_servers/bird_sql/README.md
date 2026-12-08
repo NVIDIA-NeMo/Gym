@@ -26,6 +26,7 @@ To trigger the download manually:
 
 ```python
 from resources_servers.bird_sql.setup_bird_sql import ensure_bird_sql
+
 ensure_bird_sql()
 ```
 
@@ -170,6 +171,10 @@ With `sandbox_provider` set:
   If the last attempt fails too, the row gets `mask_sample: true`, `failure_reason: sandbox_error` and `failure_kind`
   `provider_unavailable` (the sandbox could not start) or `verifier_error` (the runner failed or returned no valid
   result). It is never scored 0. Whether training skips masked rows is up to the trainer.
+- For MySQL, the runner starts the server on a copy of its own files and the row's database, made inside the sandbox
+  (`/tmp/bird_sql_mysql_data`), not on the image's data directory. MySQL reads its data files with direct I/O, which
+  an image layer that the runtime loads lazily (nydus, on OpenSandbox) rejects. The other databases are not copied,
+  so the copy stays small and their tables cannot be read from that sandbox.
 - The default `sandbox_config.provider_options.network_policy` is an OpenSandbox option that denies all egress. Other
   providers need their own setting (Docker's `network: none`), and Daytona, E2B and OpenShell reject the key, so
   remove it for them.

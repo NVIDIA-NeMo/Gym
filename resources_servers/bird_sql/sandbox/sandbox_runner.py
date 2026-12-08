@@ -14,7 +14,8 @@ engines and the databases.
   this runner starts on its local socket. The server holds one schema per ``db_id``.
 - ``spark``: the gold query runs on the SQLite file and the model's query on a local Spark session over the
   image's Parquet copy of the database.
-- ``mysql``: both queries run on the image's MySQL server, which this runner starts on loopback.
+- ``mysql``: both queries run on a MySQL server this runner starts on loopback, over a copy of the image's data
+  for the one database.
 
 With ``gold_on_server`` (a dataset whose gold queries are written per dialect) the gold query runs on the same
 PostgreSQL or MySQL server as the model's query, and no SQLite file is needed.
@@ -31,6 +32,7 @@ import asyncio
 import contextlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -43,6 +45,9 @@ _MISSING = {"match": False, "error": "database_missing"}
 _POSTGRES_LOG = "/tmp/bird_sql_postgres.log"
 _POSTGRES_START_TIMEOUT_S = 120
 _MYSQL_START_TIMEOUT_S = 120
+_MYSQL_PRIVATE_DATA = "/tmp/bird_sql_mysql_data"
+# Directories of the server itself, and the record of what the image holds; every other directory is a database.
+_MYSQL_SERVER_DIRECTORIES = ("mysql", "sys", "performance_schema", "_bird_meta")
 
 
 def _start_postgres(data_dir: str) -> None:
@@ -90,12 +95,51 @@ def _stored_gold_rows(path: str | None) -> list | None:
     return rows
 
 
-def _start_mysql(data_dir: str, dsn: str) -> None:
-    """Start the image's MySQL server on loopback and wait until the reader login connects."""
+def _mysql_directory_name(db_id: str) -> str:
+    """The name MySQL gives a database's directory: letters, digits and ``_`` as they are, other ASCII as ``@`` and
+    four hex digits. (MySQL encodes some non-ASCII letters differently; such a name is then not found, see below.)"""
+    return "".join(c if c.isascii() and (c.isalnum() or c == "_") else f"@{ord(c):04x}" for c in db_id)
+
+
+def _private_mysql_data(data_dir: str, db_id: str) -> str:
+    """Copy the server's own files and ``db_id``'s database out of the image, and return the copy's directory.
+
+    The server cannot run on the image's files where they are. It reads every data file it opens with direct I/O, and
+    an image layer that the container runtime loads lazily (nydus, on OpenSandbox) answers such a read with EINVAL,
+    so the server stops during startup. Files written inside the sandbox do not have that limit. The other databases
+    are left out: the copy stays small however many databases the image holds, and their tables cannot be read from
+    this sandbox. If ``db_id``'s directory is not found under its expected name, everything is copied.
+    """
+    source = Path(data_dir)
+    wanted = source / _mysql_directory_name(db_id)
+    target = Path(_MYSQL_PRIVATE_DATA)
+    if target.exists():
+        subprocess.run(["rm", "-rf", str(target)], check=True)
+    if wanted.is_dir():
+        keep = {wanted.name, *_MYSQL_SERVER_DIRECTORIES}
+        # The server's own directories also include the ones InnoDB names with a leading `#` (redo log, temporary files).
+        entries = [e for e in source.iterdir() if not e.is_dir() or e.name in keep or e.name.startswith("#")]
+        command = ["cp", "-a", *(str(e) for e in entries), str(target)]
+    else:
+        command = ["cp", "-a", f"{source}/.", str(target)]
+    target.mkdir(parents=True)
+    copied = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if copied.returncode != 0:
+        raise RuntimeError(f"Copying the MySQL data failed (exit {copied.returncode}): {copied.stdout[-2000:]}")
+    if os.geteuid() == 0:
+        # `cp -a` keeps the files' owner; the new directory itself has to belong to the server's user too.
+        shutil.chown(target, user="mysql", group="mysql")
+    return str(target)
+
+
+def _start_mysql(data_dir: str, dsn: str, db_id: str) -> None:
+    """Start a MySQL server on loopback over a private copy of ``db_id``'s data and wait until the reader login
+    connects."""
     import time
 
     from resources_servers.bird_sql.setup_bird_mysql import connect
 
+    data_dir = _private_mysql_data(data_dir, db_id)
     command = [
         "mysqld",
         f"--datadir={data_dir}",
@@ -106,6 +150,8 @@ def _start_mysql(data_dir: str, dsn: str) -> None:
         # The kernel's asynchronous I/O contexts are one pool for the whole host (fs.aio-max-nr), shared by every
         # sandbox on it. With native AIO a server that finds the pool used up fails to start.
         "--innodb-use-native-aio=OFF",
+        # The copy holds one database; do not look for the files of the others the data dictionary lists.
+        "--innodb-validate-tablespace-paths=OFF",
         "--skip-log-bin",
         "--socket=/tmp/bird_sql_mysql.sock",
         "--pid-file=/tmp/bird_sql_mysqld.pid",
@@ -169,7 +215,7 @@ async def _grade(request: dict) -> dict:
 
         from resources_servers.bird_sql.setup_bird_mysql import check_mysql_loaded
 
-        _start_mysql(request["mysql_data_dir"], request["mysql_dsn"])
+        _start_mysql(request["mysql_data_dir"], request["mysql_dsn"], request["db_id"])
         if request["db_id"] not in check_mysql_loaded(request["mysql_dsn"]):
             return _MISSING
         queries.pop("gold_rows")  # a stored gold result is a SQLite result; this gold is MySQL
