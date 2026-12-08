@@ -695,11 +695,17 @@ class TerminalBench4ResourcesServer(SimpleResourcesServer):
         result = session.result or {}
         verifier_result = result.get("verifier_result") or {}
         rewards = verifier_result.get("rewards") or {}
-        completed = "reward" in rewards
+        verifier_timed_out = (
+            "reward" not in rewards
+            and session.termination.reason != "infrastructure_error"
+            and _scored_verifier_failure(session.diagnostics) == "VerifierTimeoutError"
+        )
+        # Exhausting the verifier's own allowance is a definitive benchmark zero, even without a reward file.
+        completed = "reward" in rewards or verifier_timed_out
         counts = VerifierTestCounts.model_validate(verifier_result)
         # Like the reward, 0 when the evaluation did not complete, so the two means share a denominator.
         partial_credit = 0.0
-        if completed:
+        if "reward" in rewards:
             # Never below the official grade: a passing run with skipped tests keeps full
             # credit, and without usable test counts the official reward is the finest signal.
             fraction = 0.0
@@ -719,9 +725,9 @@ class TerminalBench4ResourcesServer(SimpleResourcesServer):
                 failure_type = failure
         elif session.termination.reason == "infrastructure_error" and not result.get("sandbox_resource_limit"):
             failure = session.termination.detail or "Agent infrastructure failure"
-        if result.get("sandbox_resource_limit"):
-            # The sandbox's limit death is the graded result: the harness's failure events (a cleanup the dead
-            # sandbox could not confirm) stay as observations, and none is selected as the row's failure.
+        if result.get("sandbox_resource_limit") or verifier_timed_out:
+            # These protocol zeros are graded results. Failure events remain as observations, with none selected
+            # as the row's failure; the native verifier deadline and sandbox limit evidence remain in diagnostics.
             extra = {key: value for key, value in extra.items() if key != FailureReportRow.FAILURE_ID}
         failure_reason = failure or verifier_failure
         if failure and session.termination.reason == "infrastructure_error" and session.termination.detail:

@@ -94,29 +94,72 @@ def test_a_verifier_outcome_terminal_bench_never_retries_scores_zero(tmp_path, e
         diagnostics,
     )
 
-    assert (verified["reward"], verified["evaluation_completed"], verified["mask_sample"]) == (0.0, False, False)
-    assert (verified["failure_kind"], verified["failure_reason"]) == ("verifier_error", exception_type)
+    timed_out = exception_type == "VerifierTimeoutError"
+    assert (
+        verified["reward"],
+        verified["partial_credit"],
+        verified["evaluation_completed"],
+        verified["mask_sample"],
+    ) == (0.0, 0.0, timed_out, False)
+    assert (verified["failure_kind"], verified["failure_reason"]) == (
+        (None, None) if timed_out else ("verifier_error", exception_type)
+    )
+    assert verified["verifier_diagnostics"] == diagnostics
     assert verified["infrastructure_error"] is None
     assert "_ng_failure_class" not in verified and "_ng_failure_type" not in verified
 
 
+@pytest.mark.parametrize("legacy", [False, True])
 @pytest.mark.parametrize(
     "exception_type",
     ["VerifierTimeoutError", "RewardFileNotFoundError", "RewardFileEmptyError", "VerifierOutputParseError"],
 )
-def test_an_agent_infrastructure_failure_stays_one_whatever_its_verifier_did(tmp_path, exception_type):
+def test_an_agent_infrastructure_failure_stays_one_whatever_its_verifier_did(tmp_path, exception_type, legacy):
     """Harbor decides a retry from the trial's first exception, here the agent's infrastructure failure."""
     verified = _verified(
         tmp_path,
         {"exception_info": {"exception_type": "AgentInfrastructureError"}},
         AgentTermination(reason="infrastructure_error", detail="model provider unavailable"),
         [_diagnostic(None, "AgentInfrastructureError"), _diagnostic("verifier_execution", exception_type)],
+        legacy=legacy,
     )
 
-    assert verified["_ng_failure_class"] == "infrastructure_error"
-    assert verified["_ng_failure_type"] == "AgentInfrastructureError"
+    assert verified["evaluation_completed"] is False
+    assert verified["mask_sample"] is not legacy
+    if legacy:
+        assert verified["_ng_failure_class"] == "infrastructure_error"
+        assert verified["_ng_failure_type"] == "AgentInfrastructureError"
     assert verified["infrastructure_error"] == "AgentInfrastructureError"
     assert verified["failure_kind"] == "infrastructure_error"
+
+
+@pytest.mark.parametrize("subphase", ["verifier_setup", "quiesce", None])
+def test_a_timeout_outside_verifier_execution_is_not_a_completed_zero(tmp_path, subphase):
+    verified = _verified(
+        tmp_path,
+        {"exception_info": {"exception_type": "VerifierTimeoutError"}},
+        AgentTermination(reason="completed"),
+        [_diagnostic(subphase, "VerifierTimeoutError")],
+        legacy=False,
+    )
+    assert verified["evaluation_completed"] is False
+    assert verified["mask_sample"] is True
+    assert verified["failure_kind"] == "verifier_error"
+
+
+def test_a_native_verifier_timeout_keeps_diagnostics_without_selecting_a_failure(tmp_path):
+    diagnostics = [_diagnostic("verifier_execution", "VerifierTimeoutError")]
+    metadata = {FailureReportRow.FAILURE_ID: "observed-timeout", FailureReportRow.EVENTS: []}
+    verified = _verified(
+        tmp_path, {}, AgentTermination(reason="completed"), diagnostics, legacy=False, harness_metadata=metadata
+    )
+    assert verified["evaluation_completed"] is True
+    assert verified["mask_sample"] is False
+    assert verified["failure_kind"] is None
+    assert verified["failure_reason"] is None
+    assert FailureReportRow.FAILURE_ID not in verified
+    assert verified[FailureReportRow.EVENTS] == []
+    assert verified["verifier_diagnostics"] == diagnostics
 
 
 def test_a_sidecar_setup_failure_has_a_kind_recovery_can_retry(tmp_path):
