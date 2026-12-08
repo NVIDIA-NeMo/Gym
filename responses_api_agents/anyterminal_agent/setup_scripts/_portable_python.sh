@@ -18,16 +18,18 @@ if [ -z "${ARCH:-}" ]; then
 fi
 
 install_portable_python() {
-    # Reuse the prefix only when it holds the requested patch release; otherwise extract over it.
-    local patchlevel="$DEPS_DIR/include/python${PYTHON_VERSION%.*}/patchlevel.h"
-    if [ -x "$DEPS_DIR/bin/python3" ] && grep -qsF "\"${PYTHON_VERSION}\"" "$patchlevel"; then
+    # Reuse the prefix only when a completed install of the requested build marked it; otherwise extract over it.
+    local marker="$DEPS_DIR/.portable-python" build="${PYTHON_VERSION}+${PBS_RELEASE}-${ARCH}"
+    if [ -x "$DEPS_DIR/bin/python3" ] && [ "$(cat "$marker" 2>/dev/null)" = "$build" ]; then
         echo "Portable python ${PYTHON_VERSION} already present at $DEPS_DIR/bin/python3"
         return 0
     fi
     local url="https://github.com/astral-sh/python-build-standalone/releases/download/${PBS_RELEASE}/cpython-${PYTHON_VERSION}+${PBS_RELEASE}-${ARCH}-install_only.tar.gz"
     echo "Downloading portable python: $url"
     # Tarball extracts to python/{bin,lib}.
-    curl -fsSL "$url" | tar xz -C "$DEPS_DIR" --strip-components=1
+    rm -f "$marker"
+    curl -fsSL "$url" | tar xz -C "$DEPS_DIR" --strip-components=1 || return 1
+    echo "$build" > "$marker"
     if portable_python_can_run; then
         install_python_packages --upgrade pip
     fi

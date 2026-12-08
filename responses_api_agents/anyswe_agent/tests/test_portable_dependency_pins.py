@@ -177,23 +177,40 @@ def test_portable_opencode_selects_the_release_package(tmp_path, version, packag
 
 
 @pytest.mark.parametrize("agent", ["anyswe_agent", "anyterminal_agent", "cvdp_agent"])
-@pytest.mark.parametrize("installed,reused", [("3.13.14", False), ("3.13.18", True)])
-def test_portable_python_prefix_is_reused_only_for_the_requested_release(tmp_path, agent, installed, reused):
+@pytest.mark.parametrize(
+    "marker,reused",
+    [
+        ("3.13.18+20261026-x86_64-unknown-linux-gnu", True),
+        ("3.13.14+20260805-x86_64-unknown-linux-gnu", False),
+        # No marker: a prefix from before the marker existed, or an extraction that did not finish.
+        (None, False),
+    ],
+)
+def test_portable_python_prefix_is_reused_only_for_a_completed_install_of_the_requested_build(
+    tmp_path, agent, marker, reused
+):
     helper = ROOT / "responses_api_agents" / agent / "setup_scripts" / "_portable_python.sh"
     python = tmp_path / "bin" / "python3"
     python.parent.mkdir()
     python.write_text("#!/bin/sh\n")
     python.chmod(0o755)
-    header = tmp_path / "include" / "python3.13" / "patchlevel.h"
-    header.parent.mkdir(parents=True)
-    header.write_text(f'#define PY_VERSION "{installed}"\n')
+    if marker is not None:
+        (tmp_path / ".portable-python").write_text(marker + "\n")
 
     result = subprocess.run(
-        ["bash", "-c", f'source "{helper}"; curl() {{ echo fetched; return 1; }}; install_portable_python'],
-        env={"PATH": os.environ["PATH"], "DEPS_DIR": str(tmp_path), "PYTHON_VERSION": "3.13.18"},
+        ["bash", "-c", f'source "{helper}"; curl() {{ return 1; }}; install_portable_python'],
+        env={
+            "PATH": os.environ["PATH"],
+            "DEPS_DIR": str(tmp_path),
+            "PYTHON_VERSION": "3.13.18",
+            "PBS_RELEASE": "20261026",
+            "ARCH": "x86_64-unknown-linux-gnu",
+        },
         capture_output=True,
         text=True,
     )
 
     assert ("already present" in result.stdout) is reused
     assert (result.returncode == 0) is reused
+    # A failed download leaves no marker, so the next run downloads again.
+    assert (tmp_path / ".portable-python").exists() is reused
