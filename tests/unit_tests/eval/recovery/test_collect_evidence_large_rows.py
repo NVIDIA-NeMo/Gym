@@ -103,6 +103,24 @@ WHOLE = ("BIG_LINE = 16 << 20", "BIG_LINE = 1 << 40")
 PRUNED = ("BIG_LINE = 16 << 20", "BIG_LINE = 1024")
 
 
+def _fingerprints(collected: dict[str, Any]) -> dict[tuple[int, int], str | None]:
+    """Each captured call's request fingerprint, removed from ``collected``, by (task, call position)."""
+    found = {}
+    for row in collected["results"]:
+        for position, call in enumerate((row.get("ng_trial_observations") or {}).get("model_calls") or []):
+            found[(row["_ng_task_index"], position)] = call.pop("request_sha256")
+    return found
+
+
+def _assert_pruning_only_withholds_fingerprints(pruned: dict[str, Any], whole: dict[str, Any]) -> None:
+    # A pruned row's elided request has no fingerprint; everything else the collector reports is unchanged.
+    withheld, read = _fingerprints(pruned), _fingerprints(whole)
+    assert pruned == whole
+    assert withheld.keys() == read.keys()
+    assert all(len(value) == 64 for value in read.values())
+    assert all(withheld[key] in (None, read[key]) for key in read)
+
+
 def _script(*swaps: tuple[str, str]) -> str:
     script = COLLECT_SCRIPT
     for old, new in swaps:
@@ -133,7 +151,52 @@ def test_the_row_limit_does_not_change_what_the_collector_reports(tmp_path: Path
     _write_store(tmp_path, big_row_calls=3)
     whole = _collect(tmp_path, script=COLLECT_SCRIPT.replace("BIG_LINE = 16 << 20", "BIG_LINE = 1 << 40"))
     pruned = _collect(tmp_path, script=COLLECT_SCRIPT.replace("BIG_LINE = 16 << 20", "BIG_LINE = 1024"))
-    assert pruned == whole
+    _assert_pruning_only_withholds_fingerprints(pruned, whole)
+
+
+def _retry_trajectory(task_id: str, requests: list[dict[str, Any]]) -> bytes:
+    calls = [
+        {"model_call_id": f"m{n}", "client_session_id": "root", "started_at": 1.0 + n, "completed_at": 1.5 + n}
+        | {"request": request, "response": {"output": []}}
+        for n, request in enumerate(requests)
+    ]
+    head = json.loads(_trajectory_head(0) + "]}")
+    return json.dumps(head | {"task_id": task_id, "model_calls": calls}).encode()
+
+
+def test_a_request_fingerprint_is_the_whole_request_and_absent_when_the_row_is_pruned(tmp_path: Path) -> None:
+    text = "x" * 4000
+    request = {"input": [{"type": "message", "role": "user", "content": text}], "temperature": 1.0, "top_p": 0.95}
+    request["max_output_tokens"] = 65536
+    other_text = {**request, "input": [{"type": "message", "role": "user", "content": "y" * 4000}]}
+    rows = [
+        _retry_trajectory("a", [request, dict(request)]),
+        _retry_trajectory("b", [request | {"temperature": 0.6}, request | {"max_output_tokens": 1024}, other_text]),
+        _retry_trajectory("c", [{}, {"temperature": 1.0}, {"input": []}, {"input": ""}]),
+    ]
+    turn = {"invocation_id": "i0", "turn_no": 1, "timestamp": 0.5, "step_count": 0, "model_calls": []}
+    rows[0] = json.dumps(json.loads(rows[0]) | {"turns": [turn]}).encode()
+    _write_rows(tmp_path, rows)
+    whole = _collect(tmp_path, script=_script(WHOLE))
+    by_task = {row["_ng_task_index"]: row["ng_trial_observations"]["model_calls"] for row in whole["results"]}
+    # A request without input records nothing to compare: it has no fingerprint.
+    assert [call["request_sha256"] for call in by_task[2]] == [None] * 4
+    [observed_turn] = next(r for r in whole["results"] if r["_ng_task_index"] == 0)["ng_trial_observations"]["turns"]
+    assert observed_turn["timestamp"] == 0.5
+    same = [call["request_sha256"] for call in by_task[0]]
+    changed = [call["request_sha256"] for call in by_task[1]]
+    assert same[0] == same[1] and len(same[0]) == 64
+    assert len({same[0], *changed}) == 4  # sampling, output budget and input each change the fingerprint
+    assert [call["client_session_id"] for call in by_task[0]] == ["root", "root"]
+    assert [call["completed_at"] for call in by_task[0]] == [1.5, 2.5]
+    # Pruned, the long inputs are elided alike: no fingerprint, so the two different inputs never look equal.
+    pruned = _collect(tmp_path, script=_script(PRUNED))
+    assert all(
+        call["request_sha256"] is None
+        for row in pruned["results"]
+        for call in row["ng_trial_observations"]["model_calls"]
+    )
+    assert not any(text in json.dumps(result) for result in (whole, pruned))  # no request text leaves the host
 
 
 def test_a_truncated_last_row_is_still_recognised_in_bounded_memory(tmp_path: Path) -> None:
@@ -185,7 +248,7 @@ def test_a_long_identity_survives_pruning_and_distinct_long_identities_stay_dist
     _write_rows(tmp_path, [_trajectory(task_id, b"x" * 4000, call_id=task_id) for task_id in ids])
     whole = _collect(tmp_path, script=_script(WHOLE))
     pruned = _collect(tmp_path, script=_script(PRUNED))
-    assert pruned == whole
+    _assert_pruning_only_withholds_fingerprints(pruned, whole)
     # Pruning reaches only ng_trajectory, so what is hashed from the saved answer and score is unchanged.
     assert all(len(row["_ng_collected_grading_binding"]) == 64 for row in pruned["results"])
     observed = [row["ng_trial_observations"] for row in sorted(pruned["results"], key=lambda r: r["_ng_task_index"])]
@@ -232,7 +295,7 @@ def test_valid_escapes_and_characters_split_across_chunks_are_accepted_alike(tmp
         tmp_path,
         script=_script(PRUNED, ("CHUNK = 4 << 20", f"CHUNK = {chunk}"), ("VALIDATE = 1 << 20", "VALIDATE = 9")),
     )
-    assert pruned == whole
+    _assert_pruning_only_withholds_fingerprints(pruned, whole)
     assert sorted(row["_ng_task_index"] for row in pruned["results"]) == [0, 1]
 
 
@@ -291,7 +354,7 @@ def test_a_payload_field_named_like_an_identity_is_not_capped_when_pruning_is_tr
     _write_rows(tmp_path, [trajectory, _trajectory("b", b"z")])
     whole = _collect(tmp_path, script=_script(WHOLE))
     pruned = _collect(tmp_path, script=_script(PRUNED))
-    assert pruned == whole
+    _assert_pruning_only_withholds_fingerprints(pruned, whole)
 
 
 def test_an_identity_above_the_cap_still_fails_loudly(tmp_path: Path) -> None:
@@ -324,7 +387,7 @@ def test_a_payload_under_an_escaped_key_is_pruned_not_capped(tmp_path: Path, key
     _write_rows(tmp_path, [_tool_call_trajectory(output), _trajectory("b", b"z")])
     whole = _collect(tmp_path, script=_script(WHOLE))
     pruned = _collect(tmp_path, script=_script(PRUNED))
-    assert pruned == whole
+    _assert_pruning_only_withholds_fingerprints(pruned, whole)
 
 
 def test_an_identity_written_with_escapes_is_still_kept_when_pruning(tmp_path: Path) -> None:

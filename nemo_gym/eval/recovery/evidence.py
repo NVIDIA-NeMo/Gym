@@ -198,6 +198,17 @@ def trial_metadata(value):
                        if isinstance(event, dict) else None for event_id, event in report["events"].items()}}
     return result
 import hashlib
+def request_sha256(value, pruned):
+    # A digest of the whole captured request (input, sampling, output budget), so two calls can be shown to send the
+    # same request without the request leaving the run host. None when the row was pruned: an elided request would
+    # hash like another elided one, and when the request records no input.
+    if pruned or not isinstance(value, dict) or not isinstance(value.get("input"), (list, str)) or not value["input"]:
+        return None
+    try:
+        text = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    except (TypeError, ValueError, RecursionError):
+        return None
+    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
 def finite(value):
     return value if type(value) in (int, float) and math.isfinite(value) else None
 def boolean(value):
@@ -699,14 +710,16 @@ class Pruner:
         # record is not mistaken for a truncated last line.
         return data + b"\n" if newline and not data.endswith(b"\n") else data
 def lines(fh, digest):
-    # Each line with its number; a line longer than BIG_LINE comes back pruned. Every byte read goes into the digest.
+    # Each line with its number and whether it was pruned: a line longer than BIG_LINE comes back pruned. Every byte
+    # read goes into the digest.
     number = 0
     while True:
         line = fh.readline(BIG_LINE + 1)
         if not line:
             return
         digest.update(line)
-        if len(line) > BIG_LINE and not line.endswith(b"\n"):
+        pruned = len(line) > BIG_LINE and not line.endswith(b"\n")
+        if pruned:
             pruner = Pruner()
             pruner.feed(line)
             last = line
@@ -720,7 +733,7 @@ def lines(fh, digest):
             line = pruner.result(last.endswith(b"\n"))
             # The rebuilt row is the only copy that stays alive while it is parsed.
             del pruner
-        yield number, line
+        yield number, line, pruned
         number += 1
 def rows(name, skip=0):
     p = os.path.join(a, name)
@@ -736,7 +749,7 @@ def rows(name, skip=0):
         unreadable.add(os.path.relpath(p, d))
         return None
     with source as fh:
-        for i, line in lines(fh, read):
+        for i, line, pruned in lines(fh, read):
             if i < skip or not line.strip():
                 continue
             try:
@@ -865,14 +878,16 @@ def rows(name, skip=0):
                                     if isinstance(item, dict) else None for item in trajectory.get("invocations")] if isinstance(trajectory.get("invocations"), list) else None,
                     "verifier_invocations": [({k: item.get(k) for k in ("invocation_id", "status", "failure_kind")} | {"model_calls": trial_refs(item.get("model_calls")), "grading_operations": trial_grading(item.get("grading_operations")), "grading_record": {k: item["grading_record"].get(k) for k in ("verifier", "score", "verdict", "result_binding_sha256")} if isinstance(item.get("grading_record"), dict) else None, "sandbox_observations": [{k: fact.get(k) for k in ("role", "provider", "sandbox_id", "outcome", "exit_code", "teardown_confirmed", "error_type")} if isinstance(fact, dict) else None for fact in item["sandbox_observations"]] if isinstance(item.get("sandbox_observations"), list) else item.get("sandbox_observations")})
                                             if isinstance(item, dict) else None for item in trajectory.get("verifier_invocations")] if isinstance(trajectory.get("verifier_invocations"), list) else None,
-                    "model_calls": [{"model_call_id": item.get("model_call_id"), "started_at": finite(item.get("started_at")), "response_metadata": trial_metadata(item.get("response_metadata")), "repetition_stop": repetition_stop(item),
+                    "model_calls": [{"model_call_id": item.get("model_call_id"), "started_at": finite(item.get("started_at")), "completed_at": finite(item.get("completed_at")),
+                                     "client_session_id": item["client_session_id"] if isinstance(item.get("client_session_id"), str) and len(item["client_session_id"]) <= 256 else None,
+                                     "request_sha256": request_sha256(item.get("request"), pruned), "response_metadata": trial_metadata(item.get("response_metadata")), "repetition_stop": repetition_stop(item),
                                      "output_items": trial_items(item.get("response"), "output", ("type", "role", "status", "call_id", "name")),
                                      "input_items": trial_items(item.get("request"), "input", ("type", "call_id")),
                                      # A request the row only names (model_call_payloads reference or none) stays in
                                      # the capture: its input items are unknown here, not missing.
                                      "request_referenced": item.get("request") is None and isinstance(item.get("payload_ref"), dict)}
                                     if isinstance(item, dict) else None for item in trajectory.get("model_calls")] if isinstance(trajectory.get("model_calls"), list) else None,
-                    "turns": [({k: item.get(k) for k in ("invocation_id", "task_id", "rollout_id", "turn_no", "step_count")} | {"model_calls": trial_refs(item.get("model_calls"))}) if isinstance(item, dict) else None for item in trajectory.get("turns")] if isinstance(trajectory.get("turns"), list) else None,
+                    "turns": [({k: item.get(k) for k in ("invocation_id", "task_id", "rollout_id", "turn_no", "step_count")} | {"timestamp": finite(item.get("timestamp")), "model_calls": trial_refs(item.get("model_calls"))}) if isinstance(item, dict) else None for item in trajectory.get("turns")] if isinstance(trajectory.get("turns"), list) else None,
                     "tool_calls": [{k: item.get(k) for k in ("invocation_id", "tool_call_id", "tool_name", "status", "error_type")}
                                    if isinstance(item, dict) else None for item in trajectory.get("tool_calls")] if isinstance(trajectory.get("tool_calls"), list) else None,
                     "tool_call_count": len(trajectory["tool_calls"]) if isinstance(trajectory.get("tool_calls"), list) else None,
