@@ -4330,7 +4330,7 @@ requires-dist = [
 ]
 
 [[package]]
-name = "gym-environment-servers-osworld-desktops"
+name = "osworld-resources-server"
 version = "0.0.0"
 source = { editable = "." }
 dependencies = [
