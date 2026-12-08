@@ -2516,6 +2516,56 @@ async def test_session_rollouts_are_copied_to_the_logs_dir(tmp_path):
 
 
 @requires_timeout
+@pytest.mark.parametrize("dangling", [False, True])
+async def test_rollout_capture_refuses_a_linked_destination(tmp_path, dangling):
+    logs = tmp_path / "logs"
+    state = collecting_session(tmp_path / "session", logs_dir=str(logs))
+    outside = tmp_path / "outside"
+    if not dangling:
+        outside.mkdir()
+        (outside / "sentinel").write_text("trusted")
+    logs.mkdir()
+    target = logs / "sessions"
+    target.symlink_to(outside, target_is_directory=True)
+
+    assert await state.collect_artifacts() == events()
+
+    assert target.is_symlink()
+    assert not (outside / "2026").exists()
+    if dangling:
+        assert not outside.exists()
+    else:
+        assert (outside / "sentinel").read_text() == "trusted"
+
+
+@requires_timeout
+@pytest.mark.parametrize("dangling", [False, True])
+async def test_rollout_capture_replaces_linked_files_and_preserves_source_links(tmp_path, dangling):
+    logs = tmp_path / "logs"
+    state = collecting_session(tmp_path / "session", logs_dir=str(logs))
+    outside = tmp_path / "outside.jsonl"
+    if not dangling:
+        outside.write_text("trusted")
+    source = Path(state.session.session_dir) / "home/.codex/sessions/2026/10/16"
+    (source / "link.jsonl").symlink_to(outside)
+    target = logs / "sessions/2026/10/16"
+    target.mkdir(parents=True)
+    rollout = target / ROLLOUT
+    rollout.symlink_to(outside)
+
+    assert await state.collect_artifacts() == events()
+
+    assert rollout.read_text() == (source / ROLLOUT).read_text()
+    assert not rollout.is_symlink()
+    assert (target / "link.jsonl").is_symlink()
+    assert (target / "link.jsonl").readlink() == outside
+    if dangling:
+        assert not outside.exists()
+    else:
+        assert outside.read_text() == "trusted"
+
+
+@requires_timeout
 async def test_session_rollout_copy_ends_in_the_sandbox_before_the_capture_does(tmp_path, monkeypatch):
     # A cp that is still running when the capture budget ends, and that would write after it.
     late, pid = tmp_path / "late", tmp_path / "pid"
