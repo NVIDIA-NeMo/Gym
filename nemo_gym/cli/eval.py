@@ -890,22 +890,22 @@ def _collect_and_rejudge(
     except IncompleteEvaluationError as rejected:
         if not config.require_complete or _terminated:
             raise
-        settled = _settled_count(output)
         if not _rejudge_saved_judge_failures(global_config_dict, output, config, complete_only=True):
-            raise _settled_rejection(output, rejected, settled_before=settled) from None
+            stop_after = getattr(config, "judge_access_denied_stop_after", 0)
+            raise _settled_rejection(output, rejected, stop_after=stop_after) from None
         return
     _rejudge_saved_judge_failures(global_config_dict, output, config)
 
 
-def _settled_rejection(output: Path, rejected: BaseException, *, settled_before: int | None = None) -> BaseException:
+def _settled_rejection(output: Path, rejected: BaseException, *, stop_after: int = 0) -> BaseException:
     """The rejection of a strict run as its settled state decides it, after the saved-answer pass.
 
     Whether unfinished work remains retryable is read from the Store again, so a pass that settled rows decides the
     retry, not the state before it. The collection's own progress still counts. Unreadable evidence keeps the
     original rejection, and so does a provider stop whose cause the settled run still shows: its exit code and
     message say what the operator must fix before another attempt can help. A provider stop the pass met instead
-    (a refused judge whose quota is now spent, say) ends the run with its own kind. ``settled_before`` is the
-    settled count before the pass, so grades the pass made show a judge that answers again.
+    (a refused judge whose quota is now spent, say) ends the run with its own kind. ``stop_after`` is the run's
+    ``judge_access_denied_stop_after``.
     """
     from nemo_gym.rollouts import IncompleteEvaluationError, RolloutStore
     from nemo_gym.rollouts.rollout_recovery import unsettled_masked_note
@@ -913,8 +913,7 @@ def _settled_rejection(output: Path, rejected: BaseException, *, settled_before:
     try:
         store = RolloutStore.read(output, import_legacy=False)
         coverage = store.coverage() if store is not None else None
-        graded = coverage is not None and settled_before is not None and coverage["settled"] > settled_before
-        stops = _current_provider_stops(store.failures(), graded=graded) if coverage is not None else []
+        stops = _current_provider_stops(store.failures(), stop_after=stop_after) if coverage is not None else []
     except Exception:
         return rejected
     if coverage is None:
@@ -945,11 +944,11 @@ def _settled_rejection(output: Path, rejected: BaseException, *, settled_before:
 _PROVIDER_STOP_KINDS = (PROVIDER_CREDENTIALS_REJECTED, PROVIDER_QUOTA_EXHAUSTED)
 
 
-def _current_provider_stops(failures: Sequence[Mapping[str, Any]], *, graded: bool) -> list[BaseException]:
+def _current_provider_stops(failures: Sequence[Mapping[str, Any]], *, stop_after: int) -> list[BaseException]:
     """The provider stops the settled run shows after the saved-answer pass, whichever stop ended its collection.
 
-    A judge refusal counts only while the pass graded none of the saved answers: one grade shows the judge answers
-    again, and a refusal left over is a per-call failure.
+    Judge refusals stop the run as in the collector: only ``stop_after`` or more saved answers still refused, and
+    never with ``stop_after`` 0. Fewer are per-call failures, whatever else the pass graded.
     """
     from nemo_gym.rollouts.rollout_collection import (
         _credentials_rejected_stop,
@@ -958,24 +957,13 @@ def _current_provider_stops(failures: Sequence[Mapping[str, Any]], *, graded: bo
         _quota_exhausted_stop,
     )
 
-    denied = [status for row in failures if (status := _judge_access_denied_status(row))]
+    denied = [status for row in failures if (status := _judge_access_denied_status(row))] if stop_after else []
     stops = (
         _quota_exhausted_stop(failures),
         _credentials_rejected_stop(failures),
-        _judge_access_denied_stop(denied) if denied and not graded else None,
+        _judge_access_denied_stop(denied) if stop_after and len(denied) >= stop_after else None,
     )
     return [stop for stop in stops if stop is not None]
-
-
-def _settled_count(output: Path) -> int | None:
-    """How many rollouts the saved run has settled; ``None`` when its Store cannot be read."""
-    from nemo_gym.rollouts import RolloutStore
-
-    try:
-        store = RolloutStore.read(output, import_legacy=False)
-        return store.coverage()["settled"] if store is not None else None
-    except Exception:  # unreadable evidence: no grade can be credited to the pass
-        return None
 
 
 def _saved_run_complete(output: Path) -> bool:

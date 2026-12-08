@@ -2516,6 +2516,7 @@ def _judge_failed_row(status: int, *, cause: BaseException | None = None) -> dic
         pytest.param("dfddddd", 3, 5, True, id="another-judge-failure-resets-the-count"),
         pytest.param("doooooo", 3, 7, False, id="one-denied-call-stays-a-per-call-failure"),
         pytest.param("ddddddd", 0, 7, False, id="off"),
+        pytest.param("d" * 40, 0, 40, False, id="off-over-a-long-streak"),
     ],
 )
 async def test_a_judge_that_denies_every_call_stops_the_run(
@@ -2539,6 +2540,9 @@ async def test_a_judge_that_denies_every_call_stops_the_run(
         return FakeResponse(200, _judge_failed_row(403 if reply == "d" else 500))
 
     install_fake_server_client(monkeypatch, AsyncMock(side_effect=post))
+    checked = []
+    detector = collection._judge_access_denied_status
+    monkeypatch.setattr(collection, "_judge_access_denied_status", lambda row: checked.append(row) or detector(row))
     try:
         await RolloutCollectionHelper().run_from_config(runner_config)
         error = None
@@ -2546,6 +2550,7 @@ async def test_a_judge_that_denies_every_call_stops_the_run(
         error = raised
 
     assert len(calls) == dispatched
+    assert bool(checked) is bool(stop_after)  # a disabled stop does not track refusals at all
     if stopped:
         assert error is not None and error.failure_kind == "provider_credentials_rejected" and error.exit_code == 76
         assert "denied access (HTTP 403) to the last 3 judge calls in a row" in str(error)

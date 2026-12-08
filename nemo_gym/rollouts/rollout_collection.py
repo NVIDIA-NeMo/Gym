@@ -5302,9 +5302,10 @@ executions → not run again (left to recovery)
                     and server_violations[dispatch_name] == server_answers[dispatch_name]
                 ):
                     raise _protocol_violation_stop(dispatch_name, server_answers[dispatch_name])
-                denied_status = _judge_access_denied_status(result)
-                denied_in_a_row = [*denied_in_a_row, denied_status] if denied_status else []
                 denied_stop_after = config.judge_access_denied_stop_after
+                # Only the last denied_stop_after statuses decide the stop; a disabled stop tracks none.
+                denied_status = _judge_access_denied_status(result) if denied_stop_after else None
+                denied_in_a_row = [*denied_in_a_row, denied_status][-denied_stop_after:] if denied_status else []
                 if provider_stop is None and (
                     _status_failure_kind(result) == PROVIDER_QUOTA_EXHAUSTED
                     or (denied_stop_after and len(denied_in_a_row) >= denied_stop_after)
