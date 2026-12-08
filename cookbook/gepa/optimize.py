@@ -22,10 +22,12 @@ from nemo_gym.environment import TaskRunner
 _RECIPE = Path(__file__).resolve().parent
 
 
-def optimize(*, reflection_lm: str | Callable[[str], str], output_dir: Path) -> Path:
+def optimize(
+    *, reflection_lm: str | Callable[[str], str], output_dir: Path, registry_server: BaseServerConfig
+) -> Path:
     """Run one GEPA proposal and save the selected prompt and search result.
 
-    Policy calls use Gym servers already running on the default local registry.
+    Policy calls use the already running Gym deployment at ``registry_server``.
     A callable reflector lets the same loop run without paid model calls in tests.
     """
     prompt = load_prompt_config(str(_RECIPE / "prompt.yaml"))
@@ -34,7 +36,7 @@ def optimize(*, reflection_lm: str | Callable[[str], str], output_dir: Path) -> 
     train = [json.loads(line) for line in (_RECIPE / "data/train.jsonl").read_text().splitlines()]
     validation = [json.loads(line) for line in (_RECIPE / "data/validation.jsonl").read_text().splitlines()]
     output_dir.mkdir(parents=True, exist_ok=False)
-    registry = BaseServerConfig(host="127.0.0.1", port=11000)
+    # Insert the candidate as a value so its braces stay literal.
     template = PromptConfig(system="{_candidate}", user=prompt.user)
 
     with asyncio.Runner() as loop:
@@ -44,11 +46,14 @@ def optimize(*, reflection_lm: str | Callable[[str], str], output_dir: Path) -> 
             row.pop("_candidate")
             row["task_id"] = example["id"]
             row["agent_ref"] = {"name": "house_style_dates_simple_agent"}
-            task = TaskRunner([row], registry_server=registry)
+            task = TaskRunner([row], registry_server=registry_server)
             outcome = loop.run(task.run_task(task.task_ids()[0]))
             score = outcome.reward
             if outcome.failure or outcome.masked or score is None or not math.isfinite(score):
-                raise RuntimeError(f"Task {example['id']} has no valid score: {outcome.failure}")
+                raise RuntimeError(
+                    f"Task {example['id']} has no valid score: "
+                    f"score={score!r}, masked={outcome.masked}, failure={outcome.failure!r}"
+                )
             return score, {
                 "input": example["date_text"],
                 "output": outcome.output,
@@ -88,5 +93,6 @@ if __name__ == "__main__":
         optimize(
             reflection_lm=os.environ["GEPA_REFLECTION_MODEL"],
             output_dir=Path("results/gepa-house-style-dates/search"),
+            registry_server=BaseServerConfig(host="127.0.0.1", port=11000),
         )
     )

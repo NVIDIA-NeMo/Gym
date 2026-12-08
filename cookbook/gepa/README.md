@@ -1,10 +1,10 @@
 # Optimize a prompt with GEPA
 
-A small `optimize_anything` example: apply a system prompt, run a Gym date task,
-and return the verifier's score plus feedback. The whole integration is in
-[optimize.py](optimize.py).
+Run [optimize.py](optimize.py) to improve a date-normalization prompt with GEPA's
+`optimize_anything`. Its evaluator runs each candidate through Gym and returns the
+verifier's score plus feedback.
 
-## 1. Start Gym
+## Run
 
 Activate the environment containing Gym and this recipe, then install:
 
@@ -12,13 +12,12 @@ Activate the environment containing Gym and this recipe, then install:
 uv pip install 'gepa==0.1.4' 'litellm==1.91.5'
 ```
 
-Put your **policy API key** in your local `env.yaml`:
+Start Gym in terminal 1:
 
-```yaml
-openai_api_key: "<policy API key>"
-```
+<details>
+<summary>Policy server setup</summary>
 
-In terminal 1, start Gym with an explicit policy model and endpoint:
+Put your policy key in local `env.yaml` as `openai_api_key`, then run:
 
 ```sh
 gym env start --config cookbook/gepa/config.yaml \
@@ -28,11 +27,13 @@ gym env start --config cookbook/gepa/config.yaml \
   +policy_model.responses_api_models.openai_model.request_overrides.max_output_tokens=128
 ```
 
-These flags override the model defaults in `env.yaml`. They apply to search and evaluation.
+These model flags override `env.yaml` defaults. Check the head server's unprefixed
+`Uvicorn running on ...` line for its address; 11000 is the default, but can change.
 
-## 2. Optimize
+</details>
 
-In terminal 2, configure the **reflection model** separately:
+Match `registry_server` at the bottom of `optimize.py` to that running server.
+In terminal 2, configure reflection and run the optimizer:
 
 ```sh
 export OPENAI_BASE_URL='https://api.openai.com/v1'
@@ -41,49 +42,35 @@ export GEPA_REFLECTION_MODEL='openai/<reflection-model-id>'
 python -m cookbook.gepa.optimize
 ```
 
-For reflection through an OpenAI-compatible gateway, use its URL, key and model ID;
-keep the `openai/` prefix. The optimizer connects to Gym at `127.0.0.1:11000` and
-runs one proposal using train/validation tasks. Test tasks stay out of search.
+For an OpenAI-compatible reflection gateway, substitute its URL, key and model ID.
+The script runs one proposal on train/validation tasks; test tasks stay held out.
 
-The result is `results/gepa-house-style-dates/search/best_prompt.yaml`, alongside
-`search_history.json`. For another run, choose a fresh `output_dir` in `optimize.py`.
+## Output
 
-## 3. Compare
+The run writes to `results/gepa-house-style-dates/search/`:
 
-Keep Gym running. Evaluate the original and selected prompts on the same 48 test
-tasks, twice each, then compare:
+- `best_prompt.yaml`: the selected prompt for `gym eval run --prompt-config`.
+- `search_history.json`: GEPA's candidates and validation scores.
 
-```sh
-gym eval run --no-serve --agent house_style_dates_simple_agent \
-  --input cookbook/gepa/data/test.jsonl --num-repeats 2 \
-  --prompt-config cookbook/gepa/prompt.yaml \
-  --output results/gepa-house-style-dates/baseline.jsonl
+For another run, change `output_dir` at the bottom of `optimize.py` to a fresh path.
+Stop Gym with Ctrl-C in terminal 1 when finished.
 
-gym eval run --no-serve --agent house_style_dates_simple_agent \
-  --input cookbook/gepa/data/test.jsonl --num-repeats 2 \
-  --prompt-config results/gepa-house-style-dates/search/best_prompt.yaml \
-  --output results/gepa-house-style-dates/optimized.jsonl
-
-gym eval compare --agent house_style_dates_simple_agent \
-  --baseline results/gepa-house-style-dates/baseline.jsonl \
-  --candidates results/gepa-house-style-dates/optimized.jsonl \
-  --output-dir results/gepa-house-style-dates/comparison
-```
-
-Use fresh output paths when repeating the comparison. Stop Gym with Ctrl-C in terminal 1.
-
-The bundled [reference prompt](best_prompt.yaml) scored **95/96**, versus **29/96**
-for the baseline, with GPT-4.1 mini. A fresh search can retain the baseline; results vary.
-For scheduled/release checks, also compare the bundled reference: require all 96 outcomes
-per prompt to be graded without failures or masks, at least 90/96 reference successes
-(including 23/24 unambiguous dates), and at least 48 more successes than the baseline.
-
-## CPU check
+## Validate
 
 ```sh
 python -m pytest --pyargs cookbook.gepa -q -o addopts=''
 ```
 
-This runs real GEPA with synthetic policy answers and a stub reflector; no paid calls.
-To adapt the recipe, replace the row preparation and feedback dictionary in `evaluate`.
+These CPU tests use real GEPA, synthetic policy answers and a stub reflector; no paid calls.
+For a separate held-out evaluation, use `cookbook/gepa/data/test.jsonl` and follow Gym's
+[comparison guide](https://github.com/NVIDIA-NeMo/Gym/blob/main/fern/versions/latest/pages/evaluation/compare-results.mdx).
+Use `--agent house_style_dates_simple_agent`. If the registry address is nondefault,
+append `++head_server.host=<host> ++head_server.port=<port>` to both collections.
+
+The bundled [reference prompt](best_prompt.yaml) scored **95/96**, versus **29/96**
+for the baseline with GPT-4.1 mini. A fresh search may retain the baseline; results vary.
+For scheduled/release checks, require 96 graded outcomes per prompt without failures
+or masks, at least 90/96 reference successes (23/24 unambiguous), and a gain of at least 48.
+
+To adapt the example, replace the row preparation and feedback dictionary in `evaluate`.
 Code and fixture data: Apache-2.0.
