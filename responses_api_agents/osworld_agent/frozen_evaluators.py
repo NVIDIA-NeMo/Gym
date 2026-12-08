@@ -8,7 +8,9 @@ task-local helpers relatively or by bare name, so they are loaded as files with 
 directory on the import path. Every function they define is set on
 ``desktop_env.evaluators.getters`` / ``.metrics``, replacing a built-in of the same
 name as the snapshot's own evaluator did. ``clear_frozen_evaluators`` undoes all of it
-before a Ray worker runs another task.
+before a Ray worker runs another task. This uses process-wide import and evaluator state:
+only one task may be active per process. Bare names share one cache across getters and
+metrics; use relative imports when both roles have helpers with the same name.
 
 Snapshot tasks may also set ``metadata.binary_final_reward``: only a full score counts
 (``apply_task_reward_contract``).
@@ -32,7 +34,8 @@ _MISSING = object()
 _ATTRIBUTES: list[tuple[ModuleType, str, object]] = []
 _PACKAGE_PATHS: list[tuple[ModuleType, list[str]]] = []
 _SYS_PATH_ENTRIES: list[str] = []
-_MODULE_NAMES: list[str] = []
+_MODULE_ROOTS: set[str] = set()
+_SHADOWED_MODULES: dict[str, ModuleType | None] = {}
 
 
 def install_run_command_compat() -> None:
@@ -75,14 +78,39 @@ def install_run_command_compat() -> None:
     PythonController.run_command = run_command
 
 
+def _is_module_under(name: str, roots: set[str]) -> bool:
+    # Include descendants so a cached package's children cannot bypass the task's package.
+    while name:
+        if name in roots:
+            return True
+        name = name.rpartition(".")[0]
+    return False
+
+
+def _shadow_task_helpers(role_root: Path, package: ModuleType) -> None:
+    names = {path.stem for path in role_root.glob("*.py") if path.is_file() and path.name != "__init__.py"}
+    names.update(path.parent.name for path in role_root.glob("*/__init__.py") if path.is_file())
+    roots = names | {f"{package.__name__}.{name}" for name in names}
+    new_roots = roots - _MODULE_ROOTS
+    for name in list(sys.modules):
+        if _is_module_under(name, new_roots):
+            _SHADOWED_MODULES[name] = sys.modules.pop(name)
+    _MODULE_ROOTS.update(new_roots)
+    # ``from . import helper`` can resolve via the package attribute without checking sys.modules.
+    for name in names:
+        _ATTRIBUTES.append((package, name, vars(package).pop(name, _MISSING)))
+
+
 def _load_module(path: Path, package: ModuleType, task_id: str) -> list[str]:
     module_name = f"{package.__name__}._rlvr_{hashlib.sha256(str(path).encode()).hexdigest()[:16]}"
     spec = importlib.util.spec_from_file_location(module_name, path)
     if spec is None or spec.loader is None:
         raise ImportError(f"{task_id}: cannot load evaluator module {path}")
     module = importlib.util.module_from_spec(spec)
+    if module_name in sys.modules:
+        _SHADOWED_MODULES[module_name] = sys.modules[module_name]
     sys.modules[module_name] = module
-    _MODULE_NAMES.append(module_name)
+    _MODULE_ROOTS.add(module_name)
     spec.loader.exec_module(module)
     exported = []
     for name, value in vars(module).items():
@@ -96,7 +124,7 @@ def _load_module(path: Path, package: ModuleType, task_id: str) -> list[str]:
 
 
 def register_frozen_evaluators(task_config: Mapping[str, Any], root: str) -> list[str]:
-    """Install one task's frozen evaluators; the caller clears them in its task-level finally."""
+    """Install one task's frozen evaluators, rolling back partial registration on failure."""
 
     task_id = task_config.get("id")
     if not isinstance(task_id, str) or not task_id:
@@ -114,13 +142,14 @@ def register_frozen_evaluators(task_config: Mapping[str, Any], root: str) -> lis
 
     install_run_command_compat()
     packages = {"getters": getters, "metrics": metrics}
-    modules_before = set(sys.modules)
     loaded: list[str] = []
     try:
         for role, package in packages.items():
             role_root = task_root / role
-            _PACKAGE_PATHS.append((package, list(getattr(package, "__path__", []))))
-            package.__path__ = [str(role_root), *getattr(package, "__path__", [])]
+            _shadow_task_helpers(role_root, package)
+            original_path = package.__path__
+            _PACKAGE_PATHS.append((package, original_path))
+            package.__path__ = [str(role_root), *original_path]
             sys.path.insert(0, str(role_root))
             _SYS_PATH_ENTRIES.append(str(role_root))
             # Task bundles may carry validation scripts next to the evaluators.
@@ -131,24 +160,22 @@ def register_frozen_evaluators(task_config: Mapping[str, Any], root: str) -> lis
             )
             for path in paths:
                 loaded.extend(f"{role}:{name}" for name in _load_module(path, package, task_id))
-    finally:
-        for name in set(sys.modules) - modules_before:
-            module_file = getattr(sys.modules[name], "__file__", None)
-            if module_file and Path(module_file).resolve().is_relative_to(task_root):
-                _MODULE_NAMES.append(name)
-    if not loaded:
-        raise FileNotFoundError(f"{task_id}: frozen evaluator modules not found")
+        if not loaded:
+            raise FileNotFoundError(f"{task_id}: frozen evaluator modules not found")
 
-    metadata = task_config.get("metadata")
-    routes = metadata.get("evaluator_routes") if isinstance(metadata, Mapping) else None
-    for record in routes if isinstance(routes, list) else []:
-        route = record.get("route") if isinstance(record, Mapping) else None
-        if not isinstance(route, str) or ":" not in route:
-            raise ValueError(f"{task_id}: invalid frozen evaluator route record")
-        role, symbol = route.split(":", 1)
-        package = packages.get(role)
-        if package is None or not callable(getattr(package, symbol, None)):
-            raise ImportError(f"{task_id}: selected evaluator route was not loaded: {route}")
+        metadata = task_config.get("metadata")
+        routes = metadata.get("evaluator_routes") if isinstance(metadata, Mapping) else None
+        for record in routes if isinstance(routes, list) else []:
+            route = record.get("route") if isinstance(record, Mapping) else None
+            if not isinstance(route, str) or ":" not in route:
+                raise ValueError(f"{task_id}: invalid frozen evaluator route record")
+            role, symbol = route.split(":", 1)
+            package = packages.get(role)
+            if package is None or not callable(getattr(package, symbol, None)):
+                raise ImportError(f"{task_id}: selected evaluator route was not loaded: {route}")
+    except BaseException:
+        clear_frozen_evaluators()
+        raise
     return loaded
 
 
@@ -166,24 +193,16 @@ def clear_frozen_evaluators() -> None:
     for entry in _SYS_PATH_ENTRIES:
         if entry in sys.path:
             sys.path.remove(entry)
-    for name, module in list(sys.modules.items()) if _SYS_PATH_ENTRIES else ():
-        try:
-            module_file = getattr(module, "__file__", None)
-        except Exception:  # noqa: BLE001 - lazy loaders may raise on attribute access
-            continue
-        if name in _MODULE_NAMES or (
-            isinstance(module_file, str)
-            and any(Path(module_file).is_relative_to(entry) for entry in _SYS_PATH_ENTRIES)
-        ):
-            del sys.modules[name]
-            parent_name, _, child = name.rpartition(".")
-            parent = sys.modules.get(parent_name)
-            if parent is not None and getattr(parent, child, None) is module:
-                delattr(parent, child)
+    if _MODULE_ROOTS:
+        for name in list(sys.modules):
+            if _is_module_under(name, _MODULE_ROOTS):
+                sys.modules.pop(name, None)
+        sys.modules.update(_SHADOWED_MODULES)
     _ATTRIBUTES.clear()
     _PACKAGE_PATHS.clear()
     _SYS_PATH_ENTRIES.clear()
-    _MODULE_NAMES.clear()
+    _MODULE_ROOTS.clear()
+    _SHADOWED_MODULES.clear()
 
 
 def apply_task_reward_contract(task_config: Mapping[str, Any], score: Any) -> float:

@@ -90,6 +90,68 @@ def test_task_modules_replace_builtins_and_import_task_helpers(fake_desktop_env,
     assert metrics.compare_csv is builtin_compare_csv
 
 
+def test_task_helpers_win_over_cached_bare_and_relative_modules(fake_desktop_env, tmp_path, monkeypatch):
+    getters, metrics, _ = fake_desktop_env
+    bare = types.ModuleType("rows_helper")
+    bare.expected_rows = lambda: 7
+    relative_name = f"{getters.__name__}.file_helper"
+    relative = types.ModuleType(relative_name)
+    relative.label = lambda: "builtin"
+    monkeypatch.setitem(sys.modules, bare.__name__, bare)
+    monkeypatch.setitem(sys.modules, relative_name, relative)
+    monkeypatch.setattr(getters, "file_helper", relative, raising=False)
+    write_task(
+        tmp_path,
+        "task-a",
+        {
+            **TASK_FILES,
+            "getters/vm_file.py": (
+                "from . import file_helper\n\ndef get_vm_file(env, config):\n    return file_helper.label()\n"
+            ),
+        },
+    )
+
+    register_frozen_evaluators({"id": "task-a"}, str(tmp_path))
+
+    assert metrics.check_rows(3, None) == 1.0
+    assert getters.get_vm_file(None, {}) == "frozen"
+    clear_frozen_evaluators()
+    clear_frozen_evaluators()
+    assert sys.modules[bare.__name__] is bare
+    assert sys.modules[relative_name] is getters.file_helper is relative
+
+
+def test_late_task_helpers_shadow_cached_package_submodules(fake_desktop_env, tmp_path, monkeypatch):
+    _, metrics, _ = fake_desktop_env
+    package = types.ModuleType("row_tools")
+    package.__path__ = []
+    child = types.ModuleType("row_tools.counts")
+    child.expected_rows = lambda: 7
+    package.counts = child
+    monkeypatch.setitem(sys.modules, package.__name__, package)
+    monkeypatch.setitem(sys.modules, child.__name__, child)
+    write_task(
+        tmp_path,
+        "task-a",
+        {
+            "metrics/rows.py": (
+                "def check_rows(result, expected):\n"
+                "    from row_tools.counts import expected_rows\n"
+                "    return float(result == expected_rows())\n"
+            ),
+            "metrics/row_tools/__init__.py": "",
+            "metrics/row_tools/counts.py": "def expected_rows():\n    return 3\n",
+        },
+    )
+
+    register_frozen_evaluators({"id": "task-a"}, str(tmp_path))
+
+    assert metrics.check_rows(3, None) == 1.0
+    clear_frozen_evaluators()
+    assert sys.modules[package.__name__] is package
+    assert sys.modules[child.__name__] is package.counts is child
+
+
 def test_clear_restores_packages_import_path_and_module_cache(fake_desktop_env, tmp_path):
     getters, metrics, _ = fake_desktop_env
     write_task(tmp_path, "task-a", TASK_FILES)
@@ -199,23 +261,36 @@ def test_module_without_functions_fails(fake_desktop_env, tmp_path):
         register_frozen_evaluators({"id": "task-a"}, str(tmp_path))
 
 
-def test_failed_import_is_cleared(fake_desktop_env, tmp_path):
-    getters, _, _ = fake_desktop_env
-    write_task(
-        tmp_path,
-        "task-a",
-        {
-            "getters/vm_file.py": TASK_FILES["getters/vm_file.py"],
-            "getters/file_helper.py": TASK_FILES["getters/file_helper.py"],
-            "metrics/broken.py": "import does_not_exist\n",
-        },
-    )
+@pytest.mark.parametrize(
+    ("extra_files", "routes", "error"),
+    [
+        ({"metrics/zz_broken.py": "import missing_row_dependency\n"}, [], "missing_row_dependency"),
+        ({}, [{"route": "metrics:check_columns"}], "metrics:check_columns"),
+    ],
+)
+def test_failed_registration_restores_shadowed_helpers(
+    fake_desktop_env, tmp_path, monkeypatch, extra_files, routes, error
+):
+    getters, metrics, _ = fake_desktop_env
+    prior = types.ModuleType("rows_helper")
+    prior.expected_rows = lambda: 7
+    monkeypatch.setitem(sys.modules, prior.__name__, prior)
+    write_task(tmp_path, "task-a", {**TASK_FILES, **extra_files})
+    # Warm up the controller compatibility import before snapshotting module names.
+    install_run_command_compat()
+    modules_before = set(sys.modules)
+    sys_path_before = list(sys.path)
 
-    with pytest.raises(ImportError):
-        register_frozen_evaluators({"id": "task-a"}, str(tmp_path))
-    clear_frozen_evaluators()
+    with pytest.raises(ImportError, match=error):
+        register_frozen_evaluators({"id": "task-a", "metadata": {"evaluator_routes": routes}}, str(tmp_path))
 
+    assert sys.modules[prior.__name__] is prior
     assert getters.get_vm_file is builtin_vm_file
+    assert not hasattr(getters, "file_helper")
+    assert not hasattr(metrics, "check_rows")
+    assert getters.__path__ == ["/osworld/getters"] and metrics.__path__ == ["/osworld/metrics"]
+    assert sys.path == sys_path_before
+    assert set(sys.modules) == modules_before
 
 
 @pytest.mark.parametrize("task_id", ["", None, "../outside"])
