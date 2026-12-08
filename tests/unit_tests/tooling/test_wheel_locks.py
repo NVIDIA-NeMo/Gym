@@ -21,6 +21,8 @@ def test_wheel_retains_installer_locks_and_archives_component_locks(tmp_path: Pa
         Path("resources_servers/chemcotbench/molopt/uv.lock"),
         Path("responses_api_agents/osworld_agent/runtime/uv.lock"),
         Path("responses_api_agents/simple_agent/uv.lock"),
+        Path("environment_servers/terminal_bench_4/uv.lock"),
+        Path("resources_servers/terminal_bench_4/uv.lock"),
     )
     for relative in paths:
         destination = tmp_path / relative
