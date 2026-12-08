@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from environment_servers.swe_together import app
+from environment_servers.swe_together import app, submission
 from environment_servers.swe_together.app import SWETEnvironmentServer
 from environment_servers.swe_together.evaluation import JudgeMeasurementError
 from environment_servers.swe_together.tests.test_environment import activation, server, state
@@ -47,6 +47,18 @@ def kept_runtime(target_bytes: bytes = ARCHIVE) -> SimpleNamespace:
     return SimpleNamespace(keep_submission=AsyncMock(side_effect=keep))
 
 
+def sealing(restore_error: Exception | None = None):
+    """``replicate_submission`` that seals the archive, then restores it or fails to."""
+
+    async def replicate(*args, sealed: dict, **kwargs) -> dict:
+        sealed.update(MANIFEST)
+        if restore_error is not None:
+            raise restore_error
+        return {"archive_sha256": SHA}
+
+    return replicate
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("judge_error", [None, JudgeMeasurementError("judge_no_verdict", "401 from the judge model")])
 async def test_only_a_judge_failure_after_the_seal_keeps_the_archive_with_the_run(tmp_path, monkeypatch, judge_error):
@@ -57,7 +69,7 @@ async def test_only_a_judge_failure_after_the_seal_keeps_the_archive_with_the_ru
     environment = server(tmp_path)
     environment.server_client = SimpleNamespace()
     monkeypatch.setattr(SWETEnvironmentServer, "_new_sandbox", AsyncMock())
-    monkeypatch.setattr(app, "replicate_submission", AsyncMock(return_value={"archive_sha256": SHA}))
+    monkeypatch.setattr(app, "replicate_submission", sealing())
     verdict = {"judge_score": 1.0}
     monkeypatch.setattr(app, "run_judge", AsyncMock(side_effect=judge_error, return_value=verdict))
     monkeypatch.setattr(app, "interaction_metrics", AsyncMock(return_value={}))
@@ -73,6 +85,53 @@ async def test_only_a_judge_failure_after_the_seal_keeps_the_archive_with_the_ru
     else:
         assert result["failure_kind"] == app.JUDGE_FAILED and "submission_keep_error" not in result
         assert kept.read_bytes() == ARCHIVE
+
+
+@pytest.mark.asyncio
+async def test_a_restore_that_fails_after_the_seal_still_keeps_the_archive(tmp_path, monkeypatch):
+    value, _ = state(tmp_path, [])
+    value.snapshots = SimpleNamespace(capture=AsyncMock(), final_patch="x" * 100, baseline=[])
+    value.runtime = kept_runtime()
+    environment = server(tmp_path)
+    environment.server_client = SimpleNamespace()
+    monkeypatch.setattr(SWETEnvironmentServer, "_new_sandbox", AsyncMock())
+    restore = JudgeMeasurementError("submission_killed", "restore killed")
+    monkeypatch.setattr(app, "replicate_submission", sealing(restore_error=restore))
+    monkeypatch.setattr(app, "interaction_metrics", AsyncMock(return_value={}))
+    monkeypatch.setattr(app, "AuxiliaryModel", lambda *args, **kwargs: SimpleNamespace(calls=[]))
+    initial = app.NeMoGymResponseCreateParamsNonStreaming(input=[{"role": "user", "content": "task"}])
+
+    result = await environment._verify(value, initial, [activation()])
+
+    assert result["failure_kind"] == app.JUDGE_FAILED and "submission" not in result
+    assert (tmp_path / "submission" / "state.tar.gz").read_bytes() == ARCHIVE
+
+
+@pytest.mark.asyncio
+async def test_replication_reports_the_seal_before_a_restore_fails(tmp_path, monkeypatch):
+    async def transfer(sandbox, command, *, action, artifact_dir):
+        if action == "restore":
+            raise JudgeMeasurementError("submission_killed", "restore killed")
+
+    monkeypatch.setattr(submission, "run_transfer", transfer)
+    monkeypatch.setattr(submission, "read_text", AsyncMock(return_value=json.dumps(MANIFEST)))
+    sandbox = SimpleNamespace(upload=AsyncMock(), exec=AsyncMock(side_effect=RuntimeError("no cleanup")))
+    storage = SimpleNamespace(seal_submission=AsyncMock())
+    sealed = {}
+
+    with pytest.raises(JudgeMeasurementError):
+        await submission.replicate_submission(
+            sandbox,
+            sandbox,
+            roots=MANIFEST["roots"],
+            artifact_dir=tmp_path,
+            storage=storage,
+            session_id="session",
+            sealed=sealed,
+        )
+
+    storage.seal_submission.assert_awaited_once_with("session", MANIFEST)
+    assert sealed == MANIFEST
 
 
 @pytest.mark.asyncio
@@ -104,7 +163,7 @@ async def test_a_kept_archive_that_differs_from_the_seal_is_not_kept(tmp_path, m
     environment = server(tmp_path)
     environment.server_client = SimpleNamespace()
     monkeypatch.setattr(SWETEnvironmentServer, "_new_sandbox", AsyncMock())
-    monkeypatch.setattr(app, "replicate_submission", AsyncMock(return_value={"archive_sha256": SHA}))
+    monkeypatch.setattr(app, "replicate_submission", sealing())
     monkeypatch.setattr(app, "run_judge", AsyncMock(side_effect=JudgeMeasurementError("judge_no_verdict", "none")))
     monkeypatch.setattr(app, "interaction_metrics", AsyncMock(return_value={}))
     monkeypatch.setattr(app, "AuxiliaryModel", lambda *args, **kwargs: SimpleNamespace(calls=[]))
@@ -196,11 +255,9 @@ async def test_verify_judges_the_saved_answer_again_from_the_kept_archive(tmp_pa
         and judged["artifact_dir"].parent == episode
     )
     assert (episode / "judge-close.json").read_text() == "the first judge's receipt"
+    # A settled row keeps none of the fresh judge's calls, so its invocation names none; they stay in its folder.
     invocation = VerifierInvocation.model_validate(result["ng_verifier_invocations"][0])
-    assert invocation.status == "completed" and [call.model_call_id for call in invocation.model_calls] == [
-        "call-1",
-        "call-2",
-    ]
+    assert invocation.status == "completed" and invocation.model_calls == []
     calls.stop.assert_awaited_once()
     calls.runtime.release.assert_awaited_once_with(session)
     calls.access.revoke.assert_awaited_once()
@@ -236,6 +293,24 @@ async def test_a_failed_rejudge_is_a_new_judge_failure_and_still_releases_everyt
     calls.stop.assert_awaited_once()
     calls.runtime.release.assert_awaited_once()
     calls.access.revoke.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_judge_sandbox_that_did_not_stop_keeps_its_bundle_for_the_shutdown_sweep(tmp_path, monkeypatch):
+    _, body = saved_episode(tmp_path)
+    environment, calls = rejudge_server(tmp_path, monkeypatch, judge=AsyncMock(return_value={"judge_score": 0.9}))
+    calls.stop.side_effect = [TimeoutError(), TimeoutError(), None]
+
+    result = await environment.verify(body)
+
+    assert result["judge_score"] == 0.9
+    calls.runtime.release.assert_not_awaited()
+    calls.access.revoke.assert_awaited_once()
+
+    await environment.finish_running_cleanups()
+
+    assert calls.stop.await_count == 3
+    calls.runtime.release.assert_awaited_once()
 
 
 @pytest.mark.asyncio

@@ -107,8 +107,12 @@ async def replicate_submission(
     artifact_dir: Path,
     storage: RuntimeProvisioner,
     session_id: str,
+    sealed: dict | None = None,
 ) -> dict:
-    """Freeze after agent close, seal through shared storage, and restore in a fresh sandbox."""
+    """Freeze after agent close, seal through shared storage, and restore in a fresh sandbox.
+
+    ``sealed`` receives the manifest once the archive is sealed, so a caller whose restore fails can still keep it.
+    """
     roots = task_roots(roots)
     artifact_dir.mkdir(parents=True, exist_ok=True)
     remote = "/tmp/gym-swet-submission-" + uuid4().hex + ".py"
@@ -124,6 +128,8 @@ async def replicate_submission(
             raise ValueError("Frozen submission roots differ from the requested task roots")
         (artifact_dir / "manifest.json").write_text(raw)
         await storage.seal_submission(session_id, manifest)
+        if sealed is not None:
+            sealed.update(manifest)
         return await _restore(judge, remote, manifest, artifact_dir)
     finally:
         # Per-episode shared directories are removed by their owner after both sandboxes stop.

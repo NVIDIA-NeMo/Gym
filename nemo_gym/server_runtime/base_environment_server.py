@@ -616,6 +616,24 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
 
         app.router.lifespan_context = lifespan
 
+    @asynccontextmanager
+    async def saved_episode_cleanup(self, episode_id: EpisodeId) -> AsyncIterator[CleanupContext]:
+        """Cleanups for work on a saved episode outside its ``/run``, such as a re-judge in ``verify``.
+
+        They run when the block exits, as an episode's do. One that fails stays tracked for the shutdown sweep.
+        """
+        cleanup = CleanupContext(
+            episode_id=episode_id, cleanup_timeout_seconds=float(self.config.cleanup_timeout_seconds)
+        )
+        self._running_cleanups[id(cleanup)] = cleanup
+        try:
+            yield cleanup
+        finally:
+            with CancelScope(shield=True):
+                await cleanup.aclose()
+                if not any(entry.active for entry in cleanup._cleanups):
+                    self._running_cleanups.pop(id(cleanup), None)
+
     async def finish_running_cleanups(self) -> None:
         """Finish the cleanups of every episode still running; the server runs this when it shuts down.
 

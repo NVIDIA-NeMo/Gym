@@ -73,6 +73,7 @@ from nemo_gym.eval.rollout_reverification import (
     _rs_for_row,
     _run_verification_payloads,
     _seed_output_with_successes,
+    _self_judging_environment_servers,
     _yield_inputs_and_rollouts_paired,
     summarize_cache_usage,
 )
@@ -356,6 +357,33 @@ class TestBuildAgentToResourcesServerMapping:
         mapping = _build_agent_to_resources_server_mapping(config)
         row = {"_ng_environment_server": "relay", AGENT_REF_KEY_NAME: {"name": "agent"}}
         assert _rs_for_row(row, mapping, config) == "math"
+
+    def test_a_self_judging_row_beside_another_benchmark_goes_to_its_own_environment_server(self) -> None:
+        """A config without agent bindings sends every other row to its one resources server, but not this one."""
+        config = self._self_judging_config() | {
+            "math": {"resources_servers": {"math_with_judge": {}}},
+            "math_environment": {
+                "environment_servers": {
+                    "single_agent_turn": {"resources_server": {"name": "math"}, "agent_server": {"name": "candidate"}}
+                }
+            },
+        }
+        with pytest.warns(UserWarning, match="routing EVERY rollout agent name"):
+            mapping = _build_agent_to_resources_server_mapping(config)
+        rows = [
+            {"_ng_environment_server": "swe_together", AGENT_REF_KEY_NAME: {"name": "candidate"}},
+            {"_ng_environment_server": "swe_together"},
+            {"_ng_environment_server": "math_environment", AGENT_REF_KEY_NAME: {"name": "candidate"}},
+        ]
+        assert [_rs_for_row(row, mapping, config) for row in rows] == ["swe_together", "swe_together", "math"]
+
+    def test_only_an_environment_server_whose_agent_binds_nothing_judges_itself(self) -> None:
+        config = self._self_judging_config() | {
+            "agent": {"responses_api_agents": {"simple_agent": {"resources_server": {"name": "math"}}}},
+            "math": {"resources_servers": {"math_with_judge": {}}},
+            "relay": {"environment_servers": {"legacy_agent": {"agent_server": {"name": "agent"}}}},
+        }
+        assert _self_judging_environment_servers(config) == ["swe_together"]
 
     def test_a_row_without_a_verifier_still_names_its_agent(self) -> None:
         config = self._self_judging_config()
@@ -2673,6 +2701,19 @@ class TestGuardReverifyMode:
         await _guard_reverify_mode(self._make_config(tmp_path))
 
         assert captured == [{"agent_a": "rs_a", "agent_b": "rs_b"}]
+
+    @pytest.mark.parametrize("force", [False, True])
+    async def test_an_environment_server_that_judges_itself_refuses_rescoring_every_row(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, force: bool
+    ) -> None:
+        """It keeps what a re-judge needs only for a judge failure, so only --judge-failed-only reaches it."""
+        mock_client = MagicMock()
+        mock_client.global_config_dict = TestBuildAgentToResourcesServerMapping._self_judging_config()
+        monkeypatch.setattr("nemo_gym.eval.rollout_reverification.setup_server_client", lambda: mock_client)
+
+        with pytest.raises(ConfigError, match=r"\['swe_together'\].*--judge-failed-only"):
+            await _guard_reverify_mode(self._make_config(tmp_path, force=force))
+        assert await _guard_reverify_mode(self._make_config(tmp_path, judge_failed_only=True)) is None
 
 
 class TestRolloutReverificationRunFromConfig:

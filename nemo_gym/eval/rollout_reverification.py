@@ -378,9 +378,9 @@ def _rs_for_row(
 
     A task_source naming a resources server is authoritative (it is the declaring instance the
     dataset was stamped with — no agent indirection needed). A row stamped with an environment server goes to the
-    resources server it binds. Otherwise fall back to the rollout's agent_ref via the config's agent->rs edges, and
-    last to the stamped environment server: it binds no resources server and its agent names none, so it judges its
-    own episodes (``BaseEnvironmentServer.verify``).
+    resources server it binds. Otherwise the rollout's agent_ref decides, via the config's agent->rs edges. A stamped
+    environment server that binds no resources server, for an agent that names none, judges its own episodes
+    (``BaseEnvironmentServer.verify``), before the one resources server of a config without agent bindings.
     """
     ts = row.get(TASK_SOURCE_KEY_NAME)
     if ts is not None:
@@ -397,11 +397,12 @@ def _rs_for_row(
                 return str(resources_ref["name"])
         self_judging = str(server)
     agent_name = (row.get(AGENT_REF_KEY_NAME) or {}).get("name")
+    # `in` reads only real bindings: the fallback of a config without agent bindings answers every lookup.
+    if self_judging is not None and agent_name not in agent_to_rs:
+        return self_judging
     try:
         return agent_to_rs[agent_name]
     except KeyError:
-        if self_judging is not None:
-            return self_judging
         raise ConfigError(
             f"reverify: cannot find a resources server for row (agent_ref.name={agent_name!r}, "
             f"task_source={ts!r}). Known agents: {sorted(agent_to_rs)}."
@@ -420,6 +421,23 @@ def _build_agent_to_resources_server_mapping(
     ):
         return {}  # Environment servers that judge their own episodes; each row routes by its stamp (_rs_for_row).
     return _agent_to_rs_mapping_from_resources_only_config(global_config_dict)
+
+
+def _self_judging_environment_servers(global_config_dict: dict[str, Any] | DictConfig) -> list[str]:
+    """Environment servers that judge their own episodes: neither they nor their agent bind a resources server."""
+    bound_agents = _agent_to_rs_mapping_from_agent_blocks(global_config_dict)
+    names = []
+    for name, block in global_config_dict.items():
+        servers = block.get("environment_servers") if isinstance(block, (dict, DictConfig)) else None
+        if not servers:
+            continue
+        if not any(
+            ((server or {}).get("resources_server") or {}).get("name")
+            or ((server or {}).get("agent_server") or {}).get("name") in bound_agents
+            for server in servers.values()
+        ):
+            names.append(str(name))
+    return names
 
 
 def _selected_atif_resources_server_routes(
@@ -1099,6 +1117,13 @@ async def _guard_reverify_mode(config: RolloutReverificationConfig) -> Optional[
     if config.judge_failed_only:
         return None
     server_client = setup_server_client()
+    # Such a server keeps what a re-judge needs only for a judge failure; forcing cannot score its other rows.
+    self_judging = _self_judging_environment_servers(server_client.global_config_dict)
+    if self_judging:
+        raise ConfigError(
+            f"Environment server(s) {self_judging} judge again only their saved judge failures, not every row. "
+            "Pass --judge-failed-only."
+        )
     agent_to_rs = _build_agent_to_resources_server_mapping(server_client.global_config_dict)
     non_stateless_rs = await _check_reverify_mode(server_client, agent_to_rs)
     if not non_stateless_rs:

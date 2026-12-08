@@ -23,7 +23,7 @@ from environment_servers.swe_together.context import INCREMENTAL_NOTICE, project
 from environment_servers.swe_together.egress import DependencyAccess, install_trust_bundle
 from environment_servers.swe_together.evaluation import PASS_THRESHOLD, interaction_metrics, run_judge
 from environment_servers.swe_together.guidance import session_analysis
-from environment_servers.swe_together.judge_evidence import collect_judge_evidence, judge_model_calls
+from environment_servers.swe_together.judge_evidence import collect_judge_evidence
 from environment_servers.swe_together.metrics import aggregate
 from environment_servers.swe_together.model_client import AuxiliaryModel, error_evidence
 from environment_servers.swe_together.repo_config import discover_repo_config_files
@@ -778,6 +778,7 @@ class SWETEnvironmentServer(BaseEnvironmentServer[SWETRequest, SWETResponse]):
         }
         deadline = monotonic() + self.config.grading_timeout_seconds
         grading = asyncio.timeout(self.config.grading_timeout_seconds)
+        sealed: dict = {}
         try:
             async with grading:
                 await state.snapshots.capture(state.sandbox, len(activations))
@@ -798,12 +799,14 @@ class SWETEnvironmentServer(BaseEnvironmentServer[SWETRequest, SWETResponse]):
                         artifact_dir=state.directory / "submission",
                         storage=state.runtime,
                         session_id=state.session_id,
+                        sealed=sealed,
                     )
                     await self._judge(state, sandbox, patch, result, deadline)
         except Exception as error:
             self._judge_failed(error, result, grading)
-            if "submission" in result:
-                await self._keep_submission(state, result)
+            # A restore that fails after the seal leaves an answer to judge again, too.
+            if sealed:
+                await self._keep_submission(state, sealed, result)
         auxiliary = AuxiliaryModel(self.server_client, self.config.interaction_model.name, cookies={}, temperature=0)
         try:
             async with asyncio.timeout(max(0, deadline - monotonic())):
@@ -890,14 +893,14 @@ class SWETEnvironmentServer(BaseEnvironmentServer[SWETRequest, SWETResponse]):
             **FailureReportRow.fields(report_for_current_request(failure)),
         )
 
-    async def _keep_submission(self, state: Episode, result: dict) -> None:
+    async def _keep_submission(self, state: Episode, manifest: dict, result: dict) -> None:
         """Keep the sealed archive with the run, so judge-only recovery can judge this answer again (``verify``)."""
         target = state.directory / "submission" / KEPT_ARCHIVE
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
             async with asyncio.timeout(TRANSFER_TIMEOUT_S):
                 await state.runtime.keep_submission(state.session_id, target)
-            if await asyncio.to_thread(file_sha256, target) != result["submission"]["archive_sha256"]:
+            if await asyncio.to_thread(file_sha256, target) != manifest["archive_sha256"]:
                 target.unlink()
                 raise ValueError("Kept submission archive checksum differs")
         except Exception as error:
@@ -938,31 +941,46 @@ class SWETEnvironmentServer(BaseEnvironmentServer[SWETRequest, SWETResponse]):
         deadline = monotonic() + self.config.grading_timeout_seconds
         grading = asyncio.timeout(self.config.grading_timeout_seconds)
         leased = False
-        try:
-            with verifier_invocation_context(invocation.invocation_id):
-                async with grading:
-                    manifest = await kept_submission(episode / "submission")
-                    state.runtime = self._runtime_provisioner()
-                    await state.runtime.prepare(state.session_id)
-                    archive = episode / "submission" / KEPT_ARCHIVE
-                    await state.runtime.restore_submission(state.session_id, archive, manifest)
-                    sandbox = await self._new_sandbox(state, judge=True)
-                    policy = json.loads((episode / "dependency-policy.json").read_text())
-                    await state.dependency_access.lease(state.dependency_token, policy)
-                    leased = True
-                    result["submission"] = await restore_submission(
-                        sandbox, manifest=manifest, artifact_dir=state.directory / "submission"
-                    )
-                    patch = (episode / "patches" / "final.patch").read_text().removesuffix("\n")
-                    await self._judge(state, sandbox, patch, result, deadline)
-            result.update(mask_sample=False, failure_kind=None, failure_reason=None)
-            invocation.status = "completed"
-        except Exception as error:
-            self._judge_failed(error, result, grading)
-            invocation.status, invocation.failure_kind = "failed", JUDGE_FAILED
-        finally:
-            await self._release_rejudge(state, leased=leased)
-            result["rejudge_cleanup_receipts"] = state.cleanup_receipts
+
+        async def revoke_dependency_access() -> None:
+            if leased:
+                await state.dependency_access.revoke(state.dependency_token)
+
+        async def release_runtime() -> None:
+            # The sandbox uses the bundle: a stop that fails keeps the bundle for the shutdown sweep to retry.
+            await judge_cleanup.close()
+            if state.runtime is not None:
+                await state.runtime.release(state.session_id)
+
+        async with self.saved_episode_cleanup(request.episode_id) as cleanup:
+            cleanup.register_cleanup("dependency access", revoke_dependency_access)
+            cleanup.register_cleanup("runtime bundle", release_runtime)
+            judge_cleanup = cleanup.register_cleanup(
+                "judge sandbox", partial(self._stop_owned_sandbox, state, "judge")
+            )
+            try:
+                with verifier_invocation_context(invocation.invocation_id):
+                    async with grading:
+                        manifest = await kept_submission(episode / "submission")
+                        state.runtime = self._runtime_provisioner()
+                        await state.runtime.prepare(state.session_id)
+                        archive = episode / "submission" / KEPT_ARCHIVE
+                        await state.runtime.restore_submission(state.session_id, archive, manifest)
+                        sandbox = await self._new_sandbox(state, judge=True)
+                        policy = json.loads((episode / "dependency-policy.json").read_text())
+                        await state.dependency_access.lease(state.dependency_token, policy)
+                        leased = True
+                        result["submission"] = await restore_submission(
+                            sandbox, manifest=manifest, artifact_dir=state.directory / "submission"
+                        )
+                        patch = (episode / "patches" / "final.patch").read_text().removesuffix("\n")
+                        await self._judge(state, sandbox, patch, result, deadline)
+                result.update(mask_sample=False, failure_kind=None, failure_reason=None)
+                invocation.status = "completed"
+            except Exception as error:
+                self._judge_failed(error, result, grading)
+                invocation.status, invocation.failure_kind = "failed", JUDGE_FAILED
+        result["rejudge_cleanup_receipts"] = state.cleanup_receipts
         if result.get("judge_capture_episode"):
             await collect_judge_evidence(
                 TrajectoryRecord(task_id=task.task_id, rollout_id=episode.name),
@@ -970,25 +988,9 @@ class SWETEnvironmentServer(BaseEnvironmentServer[SWETRequest, SWETResponse]):
                 self.server_client.global_config_dict,
                 state.directory,
             )
-        invocation.model_calls = judge_model_calls(result.get("judge_close"))
         result["ng_verifier_invocations"] = [invocation.model_dump(mode="json")]
         (state.directory / "verification.json").write_text(json.dumps(result, indent=2, default=str))
         return result
-
-    async def _release_rejudge(self, state: Episode, *, leased: bool) -> None:
-        # The sandbox uses the bundle and the lease, so it stops first.
-        releases = [("judge sandbox", partial(self._stop_owned_sandbox, state, "judge"))]
-        if state.runtime is not None:
-            releases.append(("runtime bundle", partial(state.runtime.release, state.session_id)))
-        if leased:
-            releases.append(("dependency access", partial(state.dependency_access.revoke, state.dependency_token)))
-        for name, release in releases:
-            try:
-                await release()
-            except Exception as error:
-                # Each owner's expiry bounds a leak; the verdict stands.
-                LOGGER.exception("SWE-Together re-judge cleanup failed: %s", name)
-                state.cleanup_receipts[name.replace(" ", "_") + "_error"] = f"{type(error).__name__}: {error}"[:2000]
 
     def _runtime_provisioner(self) -> RuntimeProvisioner:
         if self._runtime is None:

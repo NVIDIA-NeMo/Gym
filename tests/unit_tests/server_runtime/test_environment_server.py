@@ -952,6 +952,30 @@ async def test_shutdown_retries_a_cleanup_that_failed_when_its_episode_ended() -
     assert sandbox.stopped and sandbox.stops_started == 1
 
 
+async def test_a_saved_episodes_cleanups_run_at_exit_and_one_that_failed_waits_for_shutdown() -> None:
+    """Work on a saved episode outside /run, such as a re-judge, releases what it took as an episode does."""
+    server = _environment_server(cleanup_timeout_seconds=1)
+    released, sandbox = _Sandbox(), _Sandbox()
+    failures = [RuntimeError("provider returned 503")]
+
+    async def stop() -> None:
+        if failures:
+            raise failures.pop()
+        await sandbox.stop()
+
+    async with server.saved_episode_cleanup(_request().episode_id) as cleanup:
+        cleanup.register_cleanup("sandbox", released.stop)
+    assert released.stopped and server._running_cleanups == {}
+
+    async with server.saved_episode_cleanup(_request().episode_id) as cleanup:
+        cleanup.register_cleanup("sandbox", stop)
+    assert not sandbox.stopped and len(server._running_cleanups) == 1
+
+    await server.finish_running_cleanups()
+
+    assert sandbox.stopped and sandbox.stops_started == 1
+
+
 async def test_shutdown_during_an_interrupted_stop_waits_for_it_in_uvicorns_order() -> None:
     """Uvicorn cancels /run once, then exits the lifespan while the request's own cleanup still stops the sandbox."""
     server, sandbox, started = _sandbox_server(hold=True)
