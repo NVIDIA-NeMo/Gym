@@ -41,6 +41,7 @@ if TYPE_CHECKING:
         record_rejected_judge_reply,
         reraise_judge_errors,
     )
+    from nemo_gym.verification.python_verifier import PythonGraderError, PythonVerifier, VerifierSetupError
     from nemo_gym.verification.sandbox_verification import (
         RUNNER_FILE,
         SandboxVerificationConfig,
@@ -53,6 +54,7 @@ if TYPE_CHECKING:
         exercise_verifier_fixture,
         load_verifier_fixture,
     )
+    from nemo_gym.verification.verifier_sandbox_pool import VerifierSandboxPool
 
 
 # What code outside the library, such as servers, imports from this package. Each name's submodule loads
@@ -61,10 +63,14 @@ _PUBLIC_API = {
     "JUDGE_FAILURES": "judge",
     "JudgeError": "judge",
     "JudgeGrading": "judge",
+    "PythonGraderError": "python_verifier",
+    "PythonVerifier": "python_verifier",
     "RUNNER_FILE": "sandbox_verification",
     "SandboxVerificationConfig": "sandbox_verification",
     "SandboxVerificationError": "sandbox_verification",
     "VerifierFixture": "verifier_fixture",
+    "VerifierSandboxPool": "verifier_sandbox_pool",
+    "VerifierSetupError": "python_verifier",
     "call_judge": "judge",
     "exercise_verifier_fixture": "verifier_fixture",
     "is_judge_failure": "judge",

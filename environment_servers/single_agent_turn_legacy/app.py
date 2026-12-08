@@ -59,6 +59,7 @@ class SingleAgentTurnLegacyEnvironmentServer(SingleAgentTurnEnvironmentServer):
         self.setup_environment_checkpoint(app)
         self.setup_shutdown_sweep(app)
         app.post("/run")(self.run_legacy)
+        app.post("/reverify")(self.reverify)
         app.post("/aggregate_metrics")(self.aggregate_metrics)
         return app
 

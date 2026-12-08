@@ -17,6 +17,7 @@ from nemo_gym.agents import (
     HARNESS_RUNNER_FAILED,
     HARNESS_RUNNER_FILE,
     HARNESS_RUNNER_SCRIPT,
+    AgentSeedRejectedError,
     AgentSessionState,
     SandboxCommand,
     SandboxSession,
@@ -131,6 +132,7 @@ class KiloSandboxSession(AgentSessionState):
 
     session: SandboxSession[KiloArtifacts]
     runtime_dir: str | None = None
+    preinstalled_runtime_dir: str | None = None
     required_mcp_servers: tuple[str, ...] = ()
     mcp_header_values: tuple[str, ...] = ()
     provider_name: str | None = None
@@ -161,7 +163,7 @@ class KiloSandboxSession(AgentSessionState):
     @property
     def kilo_argv(self) -> list[str]:
         """Invoke the CLI through the private Node, so the task's PATH stays untouched."""
-        runtime = f"{self.directory}/runtime"
+        runtime = self.preinstalled_runtime_dir or f"{self.directory}/runtime"
         return [f"{runtime}/node/bin/node", f"{runtime}/kilo/node_modules/@kilocode/cli/bin/kilo"]
 
     @property
@@ -170,7 +172,7 @@ class KiloSandboxSession(AgentSessionState):
         return PurePosixPath(self.directory, TASK_ENVIRONMENT_PLUGIN_FILE).as_uri()
 
     async def install_runtime(self, *, version: str, timeout: float) -> None:
-        """Install pinned Node and Kilo into the session directory with the bundled installer."""
+        """Check the image runtime or install pinned Node and Kilo, then stage the session runner."""
         directory = self.directory
         sandbox = self.session.sandbox
         prepared = await sandbox.exec(
@@ -179,20 +181,36 @@ class KiloSandboxSession(AgentSessionState):
         if prepared.return_code != 0 or prepared.error_type:
             details = "\n".join(part for part in (prepared.stderr, prepared.stdout) if part)
             raise RuntimeError(f"Cannot prepare the Kilo session (exit {prepared.return_code}): {details[-16000:]}")
-        installer = f"{directory}/{RUNTIME_INSTALLER_FILE}"
-        await sandbox.upload(RUNTIME_INSTALLER_SOURCE, installer)
-        installed = await sandbox.exec(
-            f"bash {quote(installer)} {quote(directory + '/runtime')} {quote(version)}",
-            cwd=self.session.workdir,
-            timeout_s=timeout,
-        )
-        if installed.return_code != 0 or installed.error_type:
-            # Background execution can leave only a generic message in stderr; keep both streams.
-            details = "\n".join(part for part in (installed.stderr, installed.stdout) if part)
-            raise RuntimeError(
-                f"Kilo sandbox installation failed (exit {installed.return_code}, "
-                f"error_type={installed.error_type}): {details[-16000:]}"
+        if self.preinstalled_runtime_dir:
+            node, cli = map(quote, self.kilo_argv)
+            checked = await sandbox.exec(
+                f'node_version=$({node} --version) && test "$node_version" = v22.19.0 && {node} {cli} --version',
+                cwd=self.session.workdir,
+                timeout_s=timeout,
             )
+            if checked.error_type or checked.return_code not in (0, 1, 126, 127):
+                raise RuntimeError(
+                    f"Could not check the preinstalled Kilo runtime: {checked.error_type or checked.return_code}"
+                )
+            if checked.return_code != 0 or checked.stdout.strip() != version:
+                raise AgentSeedRejectedError(
+                    f"Preinstalled Kilo in {self.preinstalled_runtime_dir} must provide Node 22.19.0 and Kilo {version}"
+                )
+        else:
+            installer = f"{directory}/{RUNTIME_INSTALLER_FILE}"
+            await sandbox.upload(RUNTIME_INSTALLER_SOURCE, installer)
+            installed = await sandbox.exec(
+                f"bash {quote(installer)} {quote(directory + '/runtime')} {quote(version)}",
+                cwd=self.session.workdir,
+                timeout_s=timeout,
+            )
+            if installed.return_code != 0 or installed.error_type:
+                # Background execution can leave only a generic message in stderr; keep both streams.
+                details = "\n".join(part for part in (installed.stderr, installed.stdout) if part)
+                raise RuntimeError(
+                    f"Kilo sandbox installation failed (exit {installed.return_code}, "
+                    f"error_type={installed.error_type}): {details[-16000:]}"
+                )
         await sandbox.upload(HARNESS_RUNNER_SCRIPT, f"{directory}/{HARNESS_RUNNER_FILE}")
         await sandbox.upload(
             ASSISTANT_MESSAGE_PLUGIN_SOURCE,

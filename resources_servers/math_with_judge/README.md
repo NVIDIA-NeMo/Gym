@@ -14,8 +14,21 @@ The following are example commands for running this resources server, along with
 gym env start \
     --model-type openai_model \
     --resources-server math_with_judge \
+    --config nemo_gym/sandbox/providers/docker/configs/docker.yaml \
     +math_with_judge.resources_servers.math_with_judge.judge_model_server.name=policy_model
 ```
+
+The tool-free Simple Agent and LangGraph math pairings call the model directly. Their Environment Server
+lends the Resources Server a network-disabled verifier sandbox for each episode. Training and evaluation
+receive each reward as soon as its answer is graded. By default an idle sandbox can serve up to 16
+requests sequentially. Concurrent requests can start additional sandboxes. The owner stops a sandbox when it
+reaches this limit, after a failed or masked verification, or at server shutdown. Each library check runs in a new process
+and removes its request files. The installed runtime and the rest of the container filesystem persist between uses.
+Set `verifier_sandbox_max_uses: 1` on the Resources Server when answers need a fresh container each time.
+
+Select a provider named `sandbox` that enforces `no_network`, such as Docker or OpenSandbox.
+For saved answers, run `gym eval reverify` with the same Environment Server configuration. It lends the
+verifier sandbox for the saved response and skips agent execution. A direct `/verify` call must supply a loan.
 
 The OpenMathReasoning download below and `--download` under "Prepare for trajectory collection" fetch from the
 GitLab model registry. They need the `mlflow` extra (`uv sync --extra mlflow`) and `mlflow_tracking_uri` and
@@ -51,6 +64,13 @@ gym dataset collate \
     --mode train_preparation \
     --download
 ```
+
+# Verifier limits
+
+In the sandbox, each check runs in a forked child that is killed after `library_verifier_timeout_seconds`, which
+bounds the time an answer can take, such as `9^9^9`. The child may also map at most `library_verifier_memory_limit_mb`
+(default 4096) beyond what it inherits, so an answer that asks for a huge object, such as
+`\operatorname{eye}(1000000000)`, fails in its child and scores 0; `null` removes the cap.
 
 # Licensing information
 Code: Apache 2.0<br>

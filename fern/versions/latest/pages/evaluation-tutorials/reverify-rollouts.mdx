@@ -3,7 +3,7 @@ title: "Reverify Rollouts"
 description: "Recompute rewards from existing rollouts without re-running model inference."
 ---
 
-`gym eval reverify` replays stored rollouts through a resources server's `/verify` endpoint to produce new rewards. Use it when you want to change a verifier parameter — a grading mode, a threshold, a judge prompt — and measure the effect on the **same trajectories** you already collected, without paying for model inference again.
+`gym eval reverify` grades the saved responses from a rollout with the configured verifier. Use it when you want to change a verifier parameter — a grading mode, a threshold, a judge prompt — and measure the effect on the **same trajectories** you already collected, without running the policy model again.
 
 ## When to use
 
@@ -81,7 +81,7 @@ Gym never joins a trajectory to a task by filename or row order.
 
 ## Step 1 — Run reverification
 
-`gym eval reverify` starts the resources server automatically from the config you provide. It does **not** need a model server or an agent — pass a resources-server-only config to avoid starting inference infrastructure you don't need.
+`gym eval reverify` starts the resources server automatically from the config you provide. A verifier that grades entirely in the resources server can use a resources-server-only config. For `math_with_judge`, its sandboxed derivatives, and `code_gen`, pass the environment pairing and sandbox provider used for collection. The environment server seeds a verifier session, lends a sandbox, grades the saved response, and closes the session. Reverification skips the agent and its tools. A configured judge may still call its model.
 
 ```yaml
 # my_resources_server.yaml
@@ -107,7 +107,7 @@ The command:
 1. Starts the resources server from the provided config.
 2. Loads both input files and joins rows on `(_ng_task_index, _ng_rollout_index)`.
 3. Checks that the resources server supports reverification (see [ReverifyMode](#reverifymode) below).
-4. POSTs each joined row to `/verify` — no model calls.
+4. Sends each joined row to the paired single-agent environment's `/reverify` endpoint when it manages sandbox placement. Verifiers that grade in their resources server receive `/verify` directly.
 5. Writes recomputed rollouts to `--output` and aggregate metrics to `<output>_aggregate_metrics.json`.
 
 ## Reverify a Relay ATIF trajectory
@@ -154,7 +154,7 @@ gym eval reverify \
 ```
 
 <Note>
-A benchmark/agent config's agent references a model server, so a model config must also be present for that reference to resolve — pass `--model-type` (or the model config you used at collection time). The trade-off of this convenience: reverify then starts **all** the servers in the config (agent and model included), even though it only calls the resources server's `/verify`.
+A benchmark/agent config's agent references a model server, so a model config must also be present for that reference to resolve — pass `--model-type` (or the model config you used at collection time). The trade-off of this convenience: reverify then starts **all** the servers in the config (agent and model included), although it skips the policy and agent steps.
 </Note>
 
 ## Output files

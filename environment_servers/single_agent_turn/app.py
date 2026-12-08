@@ -8,13 +8,15 @@ import functools
 import json
 import logging
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import nullcontext
 from pathlib import Path
 from time import time
 from typing import Any, ClassVar, Literal
 from uuid import uuid4
 
 from aiohttp import ClientConnectorError, ConnectionTimeoutError
-from fastapi import Body
+from fastapi import Body, FastAPI, HTTPException
+from fastapi.exceptions import RequestValidationError
 from omegaconf import DictConfig, OmegaConf
 from pydantic import BaseModel, ConfigDict, Field, PositiveInt, TypeAdapter, ValidationError, model_validator
 
@@ -62,6 +64,7 @@ from nemo_gym.core import (
     MODEL_REQUEST_ERROR,
     SAVED_FAILURE_REPORT_KEY,
     SESSION_LOST,
+    EpisodeId,
     FailureBoundary,
     FailureReport,
     FailureReportRow,
@@ -75,12 +78,15 @@ from nemo_gym.core import (
     observe_scored_despite_failure,
     rebuild_failure,
     restore_saved_failure_report,
+    rollout_context,
     with_saved_failure_report,
 )
 from nemo_gym.core.failure_kinds import PROVIDER_CREDENTIALS_REJECTED
+from nemo_gym.data import materialize_task
 from nemo_gym.metrics import add_perf_metrics
 from nemo_gym.sandbox import SandboxAccess
 from nemo_gym.server_runtime import (
+    AGENT_CONTEXT_KEY_NAME,
     ATTEMPT_SANDBOX_BLOCKS,
     CHECKPOINT_CLOSE_FOLLOWS_HEADER,
     NG_SANDBOX_ACCESS_KEY,
@@ -565,6 +571,61 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
             )
         return [server.name for server in servers]
 
+    def setup_webserver(self) -> FastAPI:
+        app = super().setup_webserver()
+        app.post("/reverify")(self.reverify)
+        return app
+
+    async def reverify(self, row: dict[str, Any]) -> dict[str, Any]:
+        """Grade a saved response through this environment's verifier placement, without starting an agent."""
+        body = {key: value for key, value in row.items() if key not in (NG_SANDBOX_ACCESS_KEY, AGENT_CONTEXT_KEY_NAME)}
+        if isinstance(body.get("task_data"), dict):
+            body["task_data"] = {
+                key: value
+                for key, value in body["task_data"].items()
+                if key not in (NG_SANDBOX_ACCESS_KEY, AGENT_CONTEXT_KEY_NAME)
+            }
+        try:
+            response = NeMoGymResponse.model_validate(body.get("response"))
+            task = materialize_task(
+                {key: value for key, value in body.items() if key != "response"},
+                taskset=self.config.resources_server.name,
+                task_index=0,
+            )
+            request = SingleAgentTurnRequest(episode_id=EpisodeId(rollout_id=f"reverify-{uuid4().hex}"), task=task)
+        except ValidationError as error:
+            raise RequestValidationError(error.errors(include_url=False)) from None
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from None
+
+        handles = SessionHandles.new()
+        key = self._attempt_sandbox_key(handles)
+        with rollout_context(request.episode_id.capture_key):
+            async with self._admission or nullcontext():
+                cleanup = self._start_cleanup(request.episode_id)
+                cleanup.register_cleanup("verifier sandbox", lambda: self.stop_attempt_sandbox(key))
+                cleanup.register_cleanup("resources session", lambda: self._close_resources(request, handles))
+                try:
+                    async with asyncio.timeout(await self.episode_timeout_seconds(request)):
+                        seed = await self._seed_resources(request, handles, checkpoint=False)
+                        if seed.verifier_mode == "shared" or seed.sandbox_access is not None:
+                            raise HTTPException(
+                                422, "This verifier needs the original task workspace to grade a saved response"
+                            )
+                        handles.attempt_sandbox = self.plan_attempt_sandbox(
+                            key=key,
+                            group=seed.sandbox_group,
+                            verifier_group=seed.verifier_group,
+                            verifier_mode=seed.verifier_mode,
+                            resources_server=self.config.resources_server.name,
+                        )
+                        result = await self._verify(request, handles, response, None, saved_body=body)
+                finally:
+                    await self._finish_cleanup(cleanup)
+                return FailureReportRow.merged_into(
+                    result.model_dump(mode="json", exclude_unset=True), cleanup.failure_report
+                )
+
     async def aggregate_metrics(self, body: AggregateMetricsRequest = Body()) -> AggregateMetrics:
         """Combine the resources server's benchmark metrics with performance metrics for the whole batch.
 
@@ -999,7 +1060,7 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
         await self.seed_episode_sessions(request, handles)
 
     async def _seed_resources(
-        self, request: SingleAgentTurnRequest, handles: "SessionHandles"
+        self, request: SingleAgentTurnRequest, handles: "SessionHandles", *, checkpoint: bool = True
     ) -> ResourcesSeedSessionResponse:
         task_input = request.task.task_input
         try:
@@ -1021,7 +1082,7 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
             await raise_boundary_failure(seed_http_response)
             handles.resources_cookies = _cookies(seed_http_response)
             handles.resources_verify_step_type = seed_verify_step_type(seed_http_response.headers)
-            if seed_restarts(seed_http_response.headers):
+            if checkpoint and seed_restarts(seed_http_response.headers):
                 await self.checkpoint_restart(request)
             if not handles.resources_cookies:
                 raise ValueError("Resources seed did not establish a session cookie")
@@ -1527,9 +1588,9 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
         agent_response: NeMoGymResponse,
         observations: AgentObservationBundle | None,
         trajectory: TrajectoryRecord | None = None,
+        *,
+        saved_body: dict[str, Any] | None = None,
     ) -> SingleAgentTurnResult:
-        verifier_invocations = None
-        sandbox_field = {}
         attempt = handles.attempt_sandbox
         verify_headers = {CHECKPOINT_CLOSE_FOLLOWS_HEADER: "1"}
         if handles.tool_sidecar_url is not None and handles.collect_tool_sidecar_state and attempt is not None:
@@ -1549,23 +1610,53 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
                 raise dependency_failure(
                     error, stage="verification", terminal=False, name_error_type=True, **evidence
                 ) from error
-        # The attempt's sandbox group, lent to the verifier now that the agent has closed (NG_SANDBOX_ACCESS_KEY): the
-        # one the agent borrowed (shared), or one started now for the verifier alone (separate).
-        access = await self.verifier_sandbox_access(
+        async with self.verifier_checkout(
             request,
-            handles.attempt_sandbox,
+            attempt,
             partial_response=agent_response,
             agent_observations=observations,
             trajectory=trajectory,
-        )
+        ) as (access, use):
+            result = await self._post_verify(
+                request,
+                handles,
+                agent_response,
+                observations,
+                trajectory,
+                access,
+                pooled=use is not None,
+                verify_headers=verify_headers,
+                saved_body=saved_body,
+            )
+            if use is not None:
+                use.reusable = not result.mask_sample
+            return result
+
+    async def _post_verify(
+        self,
+        request: SingleAgentTurnRequest,
+        handles: "SessionHandles",
+        agent_response: NeMoGymResponse,
+        observations: AgentObservationBundle | None,
+        trajectory: TrajectoryRecord | None,
+        access: SandboxAccess | None,
+        *,
+        pooled: bool,
+        verify_headers: dict[str, str],
+        saved_body: dict[str, Any] | None = None,
+    ) -> SingleAgentTurnResult:
+        verifier_invocations = None
+        sandbox_field = {}
         if access is not None:
             sandbox_field = {NG_SANDBOX_ACCESS_KEY: access.model_dump(mode="json")}
         try:
             verify_http_response = await self.server_client.post(
                 server_name=self.config.resources_server.name,
                 url_path="/verify",
+                # After a disconnect the first borrower might still be running. Retire that container before retry.
+                _resend_after_disconnect=not pooled and saved_body is None,
                 # The session cookie identifies the episode.
-                json=self._verify_body(request, agent_response)
+                json=(saved_body if saved_body is not None else self._verify_body(request, agent_response))
                 | verification_failure_fields(agent_response)
                 | sandbox_field
                 | (

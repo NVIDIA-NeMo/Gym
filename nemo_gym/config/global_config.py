@@ -1264,6 +1264,7 @@ Duplicate config paths:
         Those agents either do not implement agent sessions or are in HOST_RUN_SWAP_AGENT_TYPES, whose swap template
         runs on the host through /run, so single_agent_turn_legacy would fail every episode.
         The relay calls the agent's own /run, as the environment did before it moved to agent sessions.
+        It cannot lend an attempt or verifier sandbox, so a server that configures one is refused here.
         """
         for instance_name, instance in global_config_dict.items():
             if not isinstance(instance, DictConfig):
@@ -1281,6 +1282,12 @@ Duplicate config paths:
                 raise ConfigError(
                     f"Environment server '{instance_name}' configures an attempt sandbox, but the legacy_agent relay "
                     f"for '{agent_name}' cannot lend it. Choose a session agent that accepts the sandbox."
+                )
+            if server.get("verifier_sandbox") is not None:
+                raise ConfigError(
+                    f"Environment server '{instance_name}' configures a verifier_sandbox, but the legacy_agent relay "
+                    f"for '{agent_name}' cannot lend it to /verify, so every rollout would fail there. Choose a "
+                    f"session agent this environment supports."
                 )
             logger.info(
                 f"Environment server '{instance_name}' runs '{agent_name}' through a legacy_agent relay: "

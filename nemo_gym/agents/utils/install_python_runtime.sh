@@ -42,5 +42,4 @@ if not usable:
         os.rename(runtime, f"{setup_dir}/replaced")
     os.rename(f"{setup_dir}/python", runtime)'
 "$fresh/bin/python3" -I -c "$publish" "$runtime_dir" "$setup_dir" "$import_check"
-# Reports why the runtime in place fails, if it does.
-"$runtime_dir/python/bin/python3" -I -c "$import_check"
+# The runtime in place has just passed the check: the fresh one above, or the one the publish step kept.
