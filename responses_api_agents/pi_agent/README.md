@@ -77,7 +77,7 @@ definition unchanged. Check tool grants, task-image/runtime support, model API, 
 benchmark's declared `allowed_agents` before running a new pairing.
 
 Use this explicit composition for now. `--agent` selects a configured agent; it does not
-install or rebind one. The existing `--agent-type` swap and automatic benchmark-data lookup
+install or rebind one. The existing `--agent` swap and automatic benchmark-data lookup
 still depend on legacy Agent-to-Resources bindings; they are not equivalent to this workflow.
 A new pairing does not need another combined preset.
 

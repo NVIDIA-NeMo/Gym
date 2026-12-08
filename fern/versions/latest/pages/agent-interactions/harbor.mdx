@@ -90,7 +90,7 @@ declares its own MCP servers needs a harness that can take them; see
 A benchmark config can hand `gym eval run --benchmark` to a task target: it sets `harbor_target` (any target above)
 in the config file itself and defines the one agent instance the benchmark runs by default, with its benchmark
 settings. The run is the target's run with that harness: the per-taskset Environment Server, rows and outputs are the
-same, and `--sandbox`, `--only-tasks`, `--exclude-tasks`, `--skip-unloadable` and `--agent-type` apply as above.
+same, and `--sandbox`, `--only-tasks`, `--exclude-tasks`, `--skip-unloadable` and `--agent` apply as above.
 `gym eval prepare --benchmark` writes the rows of every task for the benchmark's own harness; it takes none of those
 flags.
 
@@ -107,18 +107,18 @@ mini_swe_agent:
 
 ```bash
 gym eval run --benchmark my_benchmark --sandbox opensandbox --model-type vllm_model --model <model> --model-url <url>
-gym eval run --benchmark my_benchmark --agent-type hermes_agent --sandbox opensandbox ...
+gym eval run --benchmark my_benchmark --agent hermes_agent --sandbox opensandbox ...
 ```
 
-`--agent-type NAME[/FLAVOR]` runs another harness's shipped config on the same tasks, without the benchmark's harness
-settings; the dataset's `[gym] allowed_agents` still decides whether it may. `--agent` is refused here: it names the
-harness of a positional target. The agent instance is defined directly, under the shipped instance name of the
+`--agent NAME[/FLAVOR]` runs another harness's shipped config on the same tasks, without the benchmark's harness
+settings; the dataset's `[gym] allowed_agents` still decides whether it may. Naming the benchmark's own agent
+instance runs the benchmark's harness with its settings, as with no `--agent`. The agent instance is defined directly, under the shipped instance name of the
 config it includes (an `_inherit_from` instance is refused). Besides it the config, and the configs it includes, may
 set top-level keys: the shipped `harbor_environment_server` instance's settings (for example a longer
 `default_episode_timeout_seconds`), `builds:` and sandbox blocks, and the keys they interpolate; keys that only the
 harness's shipped config sets stay with that harness. Preparation reads them before any `--config` overlay, and the
 run writes them to `benchmark_settings_<agent>.yaml` and loads it after the server's and the sandbox provider's own
-configs, whichever harness runs, including one `--agent-type` swaps in; `--config` overlays and command-line
+configs, whichever harness runs, including one `--agent` swaps in; `--config` overlays and command-line
 overrides still win. A variant that includes a Harbor-backed config repeats `harbor_target` in its own file, and a
 Harbor-backed config passed with `--config` instead of `--benchmark` is refused. Another resources or environment
 server instance, in the config or any config it includes, is refused, since it would start beside the taskset's. Such a benchmark runs on its own (not

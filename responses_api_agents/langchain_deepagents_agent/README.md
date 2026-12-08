@@ -63,13 +63,13 @@ gym env start --resources-server tavily_search/tavily_search_langchain_deepagent
 ```
 
 To use this agent with an existing resources-server config, select the generic
-[`configs/langchain_deepagents_agent.yaml`](configs/langchain_deepagents_agent.yaml) via `--agent-type`.
+[`configs/langchain_deepagents_agent.yaml`](configs/langchain_deepagents_agent.yaml) via `--agent`.
 For example:
 
 ```bash
 gym env start --resources-server reasoning_gym \
     --model-type inference_provider/openrouter \
-    --agent-type langchain_deepagents_agent
+    --agent langchain_deepagents_agent
 ```
 
 Replace `reasoning_gym` with your resources-server config. Gym replaces its bundled agent with DeepAgents
@@ -80,7 +80,8 @@ extra agent without an environment server, causing configuration validation to f
 ### Run the agent
 
 For the prebundled `reasoning_gym` combo above, use the command below. If you launched with the generic
-`--agent-type` example instead, use `--agent reasoning_gym_langchain_deepagents_agent`.
+example that selects the agent to run instead, collect from the composed instance with
+`--agent reasoning_gym_langchain_deepagents_agent`.
 
 ```bash
 gym eval run --no-serve --agent reasoning_gym_langchain_deepagents_agent_model_server \
@@ -100,7 +101,7 @@ session, and then calls `/verify`. The agent's side of that contract:
 
 - **Seed** refuses any *required* tool grant with HTTP 422, because the graph runs only its own tools; an
   optional grant is skipped. Keep `resources_tool_transports: []`, including on a `single_agent_turn_legacy`
-  Environment Server you swap this agent into with `--agent-type`.
+  Environment Server you swap this agent into with `--agent`.
 - **Task sandbox.** Seed refuses `sandbox_access` with HTTP 422: the graph runs in the agent server, its files
   live in graph state, and it has no `execute` tool. Use the [builtin profile](#sandboxed-execution-tool_profile-builtin)
   for a benchmark that lends its task sandbox.

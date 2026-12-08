@@ -26,8 +26,8 @@ resource setup, verification and cleanup. Use a checked-in pairing, such as
 `--resources-server reasoning_gym/reflection_agent`, then select its configured
 agent name with `gym eval run --agent reasoning_gym_langgraph_agent`.
 
-To run a benchmark with a flavor, use `--agent-type`, for example
-`gym eval run --benchmark aime24 --agent-type langgraph_agent/orchestrator_agent --model-type vllm_model`.
+To run a benchmark with a flavor, use `--agent`, for example
+`gym eval run --benchmark aime24 --agent langgraph_agent/orchestrator_agent --model-type vllm_model`.
 This replaces the benchmark's agent, preserves its model, resources and dataset
 bindings, and disables tool grants for the model-only graph. Loading a flavor
 with `--config` keeps its `resources_server: null` for custom session wiring.
