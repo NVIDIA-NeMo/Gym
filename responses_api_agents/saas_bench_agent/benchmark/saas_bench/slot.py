@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Modifications Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 # Source: https://github.com/UniPat-AI/SaaS-Bench/blob/48c22deb18b98c0ed78f81e7f3be82bc162de2c8/saas_bench/slot.py
 # Original license: Apache-2.0; Copyright: SaaS-Bench Authors; see bundled licenses.
@@ -89,7 +89,7 @@ def _wait_podman_health(name: str, test: list[str], timeout: float = 240) -> Non
 def _nrt_nofile_args() -> list[str]:
     """Return an explicit container descriptor limit for rootless Podman.
 
-    The cpu_short launcher raises and records ``SAAS_NRT_NOFILE`` before
+    The CPU partition launcher raises and records ``SAAS_NRT_NOFILE`` before
     starting Podman.  Passing it explicitly prevents compose services from
     falling back to a lower Podman/systemd default than the batch shell.
     """
