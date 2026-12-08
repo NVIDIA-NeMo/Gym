@@ -82,7 +82,12 @@ from nemo_gym.core.episode_context import (
     skips_token_capture,
 )
 from nemo_gym.core.episode_types import EpisodeId, TaskId
-from nemo_gym.core.failure_kinds import MODEL_REQUEST_REJECTED, PROVIDER_OOM_KILLED, FailureStage
+from nemo_gym.core.failure_kinds import (
+    MODEL_CONTEXT_LIMIT,
+    MODEL_REQUEST_REJECTED,
+    PROVIDER_OOM_KILLED,
+    FailureStage,
+)
 from nemo_gym.core.failure_records import FailureBoundary, FailureReport
 from nemo_gym.core.model_call_sampling import (
     MODEL_SAMPLING_NULL,
@@ -1770,6 +1775,25 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
         if not isinstance(global_config, Mapping):
             return False
         return bool(global_config.get(FORWARD_CONFIGURATION_REFUSALS_KEY_NAME, False))
+
+    def report_context_limit(self, response: NeMoGymResponse) -> NeMoGymResponse:
+        """``response`` with ``model_context_limit`` as the agent's outcome.
+
+        An adapter calls it on the reply of a turn that ended because a model request exceeded the model's context
+        window. The adapter returns such a turn ``incomplete`` and without an error, so the Environment Server
+        verifies its partial work. ``report_outcome`` states the cause of a ``failed`` response only. The adapter
+        decides from the harness's own evidence that the turn ended this way.
+        """
+        return response.model_copy(
+            update={
+                "metadata": {
+                    **(response.metadata or {}),
+                    AGENT_OUTCOME_METADATA_KEY: AgentOutcome(failure_kind=MODEL_CONTEXT_LIMIT).model_dump_json(
+                        exclude_none=True
+                    ),
+                }
+            }
+        )
 
     def report_rollout_stop(self, response: NeMoGymResponse, session: SandboxSession) -> NeMoGymResponse:
         """Mark the response of a run that ``POST /rollouts/{rollout_id}/stop`` ended.

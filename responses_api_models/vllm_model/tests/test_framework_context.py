@@ -24,7 +24,7 @@ from nemo_gym.models import (
     DYNAMO_GYM_EXTRAS_ANNOTATION_PREFIX,
     DYNAMO_SESSION_ID_HEADER,
     dynamo_capture_refusal_suffix,
-    is_responses_lifecycle_chunk,
+    is_keepalive_chunk,
 )
 from nemo_gym.models.model_call_capture import _CaptureMiddleware, _reconstruct_streamed_response
 from nemo_gym.models.token_capture import (
@@ -945,8 +945,8 @@ async def test_checkpoint_gate_keeps_framework_capture_pending_until_delivery(
         await deliver(ticket)
 
     def answer(body) -> bool:
-        # Keep-alive comments and Responses lifecycle events are liveness: they may leave before the row.
-        return bool(body) and body != SSE_KEEPALIVE and not is_responses_lifecycle_chunk(body)
+        # Keepalive events may leave before the row.
+        return bool(body) and not is_keepalive_chunk(body)
 
     async def observe(message):
         if answer(message.get("body")):

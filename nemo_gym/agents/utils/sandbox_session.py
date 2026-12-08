@@ -118,6 +118,8 @@ class SandboxCommand:
     """Harness argv, run under the bash process supervisor."""
 
     argv: list[str]
+    # Linux Python interpreter used to adopt and reap even descendants in their own process groups.
+    subreaper_python: str | None = None
 
 
 def shell_assignments(values: Mapping[str, str | Sequence[str] | Mapping[str, str]]) -> str:
@@ -491,6 +493,7 @@ class SandboxSession[Artifacts]:
             command_line = supervised_launch_command(
                 session_dir=self.session_dir,
                 command=command.argv,
+                subreaper_python=command.subreaper_python,
                 timeout=remaining,
                 cleanup_timeout=cleanup_timeout,
                 pausable=self.pausable,

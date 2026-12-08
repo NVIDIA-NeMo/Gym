@@ -27,6 +27,15 @@ if TYPE_CHECKING:
         build_model_call_record,
         extract_cache_write_tokens,
     )
+    from nemo_gym.trajectory.row_media import (
+        NG_ROW_MEDIA_KEY,
+        RowMediaReferences,
+        RowMediaUnavailable,
+        reference_row_media,
+        restore_row_media,
+        rollouts_media_location,
+        row_media_dirs,
+    )
     from nemo_gym.trajectory.tool_timing import normalize_operation_timing, normalize_tool_calls, tool_attempt_id
     from nemo_gym.trajectory.trajectory_format import project_bundle_v1, project_trajectory_v1
     from nemo_gym.trajectory.trajectory_record import (
@@ -75,9 +84,12 @@ _PUBLIC_API = {
     "ModelCallRef": "trajectory_record",
     "NG_AGENT_OBSERVATIONS_KEY": "trajectory_record",
     "NG_AGENT_SANDBOX_OBSERVATION_KEY": "trajectory_record",
+    "NG_ROW_MEDIA_KEY": "row_media",
     "NG_TRAJECTORY_KEY": "trajectory_record",
     "NG_VERIFIER_INVOCATIONS_KEY": "trajectory_record",
     "ObservationGap": "trajectory_record",
+    "RowMediaReferences": "row_media",
+    "RowMediaUnavailable": "row_media",
     "SandboxObservation": "trajectory_record",
     "ToolCallObservation": "trajectory_record",
     "TrajectoryModelCall": "trajectory_record",
@@ -94,6 +106,10 @@ _PUBLIC_API = {
     "grading_result_binding": "trajectory_record",
     "join_agent_model_calls": "trajectory_record",
     "join_assistant_message_calls": "trajectory_record",
+    "reference_row_media": "row_media",
+    "restore_row_media": "row_media",
+    "rollouts_media_location": "row_media",
+    "row_media_dirs": "row_media",
     "transcript_to_atif": "atif_export",
 }
 __getattr__, __dir__ = lazy_exports(__name__, _PUBLIC_API)

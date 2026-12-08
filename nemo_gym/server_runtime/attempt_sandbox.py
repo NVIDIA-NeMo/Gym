@@ -82,6 +82,9 @@ class SandboxGroupSidecar(BaseModel):
     egress_hosts: list[str] = Field(default_factory=list)
     tools_port: int | None = Field(default=None, ge=1, le=65535)
 
+    # Older seed declarations collect by default. Stateless tools opt out of the pre-verification transfer.
+    collect_tool_state: bool = Field(default=True, exclude_if=lambda value: value is True)
+
     @field_validator("resources")
     @classmethod
     def _known_resources(cls, resources: dict[str, Any]) -> dict[str, Any]:

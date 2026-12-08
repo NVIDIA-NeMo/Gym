@@ -101,6 +101,14 @@ class SandboxRuntimeInstallError(RuntimeError):
         self.error_type = error_type
 
 
+class SandboxPythonRequirementsError(RuntimeError):
+    """The declared Python dependencies cannot resolve or provide the required imports."""
+
+
+class _SandboxRuntimeImportError(SandboxRuntimeInstallError, SandboxPythonRequirementsError):
+    """An import check inside the sandbox diagnosed a missing dependency."""
+
+
 @dataclass(frozen=True)
 class SandboxPlatform:
     """The sandbox's CPU architecture and C library, which select the Python build and the wheels."""
@@ -246,7 +254,7 @@ def _source_built(requirements: Iterable[str]) -> list[str]:
     return [parsed.name for parsed in map(Requirement, requirements) if parsed.url]
 
 
-async def _run(argv: list[str], *, cwd: Path) -> None:
+async def _run_uv_install(argv: list[str], *, cwd: Path) -> None:
     process = await asyncio.create_subprocess_exec(
         *argv, cwd=cwd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
     )
@@ -259,7 +267,24 @@ async def _run(argv: list[str], *, cwd: Path) -> None:
         raise
     if process.returncode != 0:
         output = (stderr or stdout).decode(errors="replace")
-        raise RuntimeError(f"{argv[0]} exited with {process.returncode}: {output[-4000:]}")
+        message = f"{argv[0]} exited with {process.returncode}: {output[-4000:]}"
+        # uv also reports "no solution" when an offline cache or an inaccessible index hid candidates.
+        index_unavailable = any(
+            hint in output for hint in ("network was disabled", "401 Unauthorized", "403 Forbidden")
+        )
+        unsatisfiable = "No solution found when resolving" in output and not index_unavailable
+        # A fetch can fail transiently. These diagnostics come from Git when the requested ref is missing.
+        missing_ref = any(
+            diagnostic in output
+            for diagnostic in (
+                "couldn't find remote ref ",
+                "not our ref ",
+                "does not allow request for unadvertised object ",
+            )
+        )
+        if unsatisfiable or missing_ref:
+            raise SandboxPythonRequirementsError(message)
+        raise RuntimeError(message)
 
 
 async def _discard(sandbox: AsyncSandbox, path: str) -> None:
@@ -349,7 +374,7 @@ class SandboxPythonRuntime:
         ``RuntimeError``, when the platform is unsupported or a command in the sandbox fails, such as the runtime's
         import check; its ``error_type`` names a transport failure, and otherwise ``return_code`` is the command's exit
         status. Raises ``RuntimeError`` when the host build or download fails, and ``TimeoutError`` when ``timeout_s``
-        runs out.
+        runs out. A diagnosed dependency failure raises ``SandboxPythonRequirementsError``.
         """
         try:
             async with asyncio.timeout(timeout_s):
@@ -390,12 +415,20 @@ class SandboxPythonRuntime:
                 f"Installing the {self.harness} Python runtime took longer than {timeout_s} s"
             ) from error
         if result.return_code != 0 or result.error_type is not None:
-            raise SandboxRuntimeInstallError(
+            message = (
                 f"Installing the {self.harness} Python runtime failed with {result.error_type or result.return_code}: "
-                f"{(result.stderr or '')[-2000:]}{(result.stdout or '')[-2000:]}",
-                return_code=result.return_code,
-                error_type=result.error_type,
+                f"{(result.stderr or '')[-2000:]}{(result.stdout or '')[-2000:]}"
             )
+            # The installer also unpacks and publishes the archives. Only a missing import in its Python
+            # check establishes a dependency failure. Some providers combine stderr into stdout.
+            last_line = (result.stderr or result.stdout or "").rstrip().rsplit("\n", 1)[-1]
+            if (
+                result.error_type is None
+                and result.return_code == 1
+                and last_line.startswith(("ModuleNotFoundError: No module named ", "ImportError: cannot import name "))
+            ):
+                raise _SandboxRuntimeImportError(message, return_code=result.return_code)
+            raise SandboxRuntimeInstallError(message, return_code=result.return_code, error_type=result.error_type)
 
     async def archives(self, platform: SandboxPlatform) -> tuple[Path, Path]:
         """Return the host-cache paths to the Python and package archives for ``platform``, building them if needed.
@@ -451,7 +484,7 @@ class SandboxPythonRuntime:
                 argv += ["--overrides", str(overrides)]
             for name in _source_built(self.requirements):
                 argv += ["--no-binary", name]
-            await _run([*argv, *self.requirements], cwd=scratch)
+            await _run_uv_install([*argv, *self.requirements], cwd=scratch)
             archive = scratch / "site-packages.tar.gz"
             await asyncio.to_thread(_write_archive, scratch / "python", archive)
             os.replace(archive, destination)
