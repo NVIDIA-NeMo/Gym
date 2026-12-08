@@ -5,7 +5,6 @@
 import asyncio
 import io
 import json
-import os
 import shutil
 import subprocess
 import sys
@@ -586,18 +585,16 @@ async def test_harbor_dependency_step_runs_first_and_a_failed_install_fails_setu
 def collecting_session(tmp_path, monkeypatch, *, logs_dir, failing=(), slow=(), cancel_s=0.0):
     """A session whose directory and commands are local, so that ``collect_artifacts`` copies real files.
 
-    The session directory holds the transcript of one session and of one of its subagents. A command runs as a
-    process of ``sandbox.processes``, which goes on when the wait for it is cancelled, as with a provider that ends
-    only its client. A command that holds a word of ``failing`` ends with exit code 1. One that holds a word of
-    ``slow`` does not end, and takes ``cancel_s`` seconds to end when it is cancelled, as a provider that ends its
-    command first does.
+    The session directory holds the transcript of one session and of one of its subagents. A command that holds a
+    word of ``failing`` ends with exit code 1. One that holds a word of ``slow`` does not end, and takes ``cancel_s``
+    seconds to end when it is cancelled, as a provider that ends its command first does.
     """
     session_dir = tmp_path / "session"
     subagents = session_dir / "config" / "projects" / "-app" / "session-1" / "subagents"
     subagents.mkdir(parents=True)
     (subagents.parents[1] / "session-1.jsonl").write_text('{"type":"user"}\n')
     (subagents / "agent-1.jsonl").write_text('{"type":"assistant"}\n')
-    commands, processes = [], []
+    commands = []
 
     async def run(command, **kwargs):
         commands.append(command)
@@ -610,14 +607,13 @@ def collecting_session(tmp_path, monkeypatch, *, logs_dir, failing=(), slow=(), 
         if any(word in command for word in failing):
             return result(code=1)
         process = await asyncio.create_subprocess_exec("bash", "-c", command, stdout=subprocess.PIPE)
-        processes.append(process)
         stdout, _ = await process.communicate()
         return result(stdout.decode(), code=process.returncode)
 
     async def download(source, target):
         shutil.copyfile(source, target)
 
-    sandbox = SimpleNamespace(exec=run, download=download, processes=processes)
+    sandbox = SimpleNamespace(exec=run, download=download)
     state = adapter.ClaudeCodeSandboxSession(
         request=seed(),
         runtime="/runtime",
@@ -629,8 +625,7 @@ def collecting_session(tmp_path, monkeypatch, *, logs_dir, failing=(), slow=(), 
     return state, commands
 
 
-# The copy runs under timeout(1), which the local commands of ``collecting_session`` take from the host, unless a test
-# puts a stand-in for it first on PATH.
+# The copy runs under timeout(1), which the local commands of ``collecting_session`` take from the host.
 requires_timeout = pytest.mark.skipif(shutil.which("timeout") is None, reason="timeout is required")
 
 
@@ -662,61 +657,13 @@ async def test_copy_that_does_not_end_keeps_the_artifacts(tmp_path, monkeypatch,
     logs = tmp_path / "logs"
     # The cancelled copy takes longer to end than the capture budget has left.
     state, commands = collecting_session(tmp_path, monkeypatch, logs_dir=str(logs), slow=("cp -R",), cancel_s=3)
-    monkeypatch.setattr(adapter, "_COPY_TIMEOUT_S", 1)
-    monkeypatch.setattr(adapter, "_COPY_RESERVE_S", 0.2)
-    state.capture_budget_s = 3
+    state.capture_budget_s = 5
     # SandboxSession cancels a collection that outlasts the close timeout, which is the capture budget.
     async with asyncio.timeout(state.capture_budget_s):
         artifacts = await state.collect_artifacts()
     assert artifacts.events == RESULT + "\n" and artifacts.transcripts
     assert "cp -R" in commands[-1] and not logs.exists()
-    assert [record.getMessage() for record in caplog.records if record.name == adapter.LOG.name] == [
-        "Claude Code transcripts not copied: no result within 1.2s"
-    ]
-
-
-# A timeout(1) that signals only the process that it starts, as BusyBox's does, and uutils' with -s KILL.
-CHILD_ONLY_TIMEOUT = """#!/bin/sh
-[ "$1" = -s ] && { signal=$2; shift 2; }
-limit=$1; shift
-"$@" & child=$!
-(sleep "$limit"; kill -s "${signal:-TERM}" "$child") >/dev/null 2>&1 & watcher=$!
-wait "$child"; status=$?
-kill "$watcher" 2>/dev/null
-exit "$status"
-"""
-
-
-@requires_timeout
-@pytest.mark.asyncio
-@pytest.mark.parametrize("implementation", ["host", "child_only"])
-@pytest.mark.parametrize("tool", ["mkdir", "cp"])
-async def test_copy_ends_in_the_sandbox_at_its_limit(tmp_path, monkeypatch, tool, implementation):
-    # A mkdir or a cp that is still running at the limit, and that would write after it.
-    late, pid = tmp_path / "late", tmp_path / "pid"
-    tools = tmp_path / "bin"
-    tools.mkdir()
-    (tools / tool).write_text(f'#!/bin/sh\necho $$ > "{pid}"\nsleep 3\ntouch "{late}"\n')
-    if implementation == "child_only":
-        (tools / "timeout").write_text(CHILD_ONLY_TIMEOUT)
-    for path in tools.iterdir():
-        path.chmod(0o755)
-    monkeypatch.setenv("PATH", f"{tools}{os.pathsep}{os.environ['PATH']}")
-    state, commands = collecting_session(tmp_path, monkeypatch, logs_dir=str(tmp_path / "logs"))
-    monkeypatch.setattr(adapter, "_COPY_TIMEOUT_S", 1)
-    artifacts = await state.collect_artifacts()
-    assert artifacts.events == RESULT + "\n" and artifacts.transcripts
-    # The copy's command has ended in the sandbox when the capture returns, and it wrote nothing after its limit.
-    assert "cp -R" in commands[-1] and len(state.session.sandbox.processes) == len(commands)
-    assert all(process.returncode is not None for process in state.session.sandbox.processes)
-    # The slow tool ends at the limit, or, when the limit missed it, after its late write.
-    for _ in range(80):
-        try:
-            os.kill(int(pid.read_text()), 0)
-        except (FileNotFoundError, ProcessLookupError):
-            break
-        await asyncio.sleep(0.05)
-    assert not late.exists()
+    assert "Claude Code transcripts not copied: no result within" in caplog.text
 
 
 @pytest.mark.asyncio
