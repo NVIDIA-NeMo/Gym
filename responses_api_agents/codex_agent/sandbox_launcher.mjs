@@ -21,6 +21,15 @@ const MAX_RATE_LIMIT_RETRIES = 2;
 // Adapter-chosen memory cap for helper evidence, not a Codex protocol limit.
 // Larger responses still forward in full; only the buffered evidence is dropped.
 const MAX_COMPACTION_RESPONSE_BYTES = 8 * 1024 * 1024;
+// Adapter-chosen memory cap on one SSE event read for the served response's identity. A larger event still
+// forwards in full; its stream then names no served response.
+const MAX_SERVED_EVENT_BYTES = 8 * 1024 * 1024;
+// The terminal events of a Responses stream, with the status each one reports when its response states none.
+const TERMINAL_EVENT_STATUS = {
+    "response.completed": "completed",
+    "response.incomplete": "incomplete",
+    "response.failed": "failed",
+};
 // Codex gets only these inherited variables, plus the adapter's own.
 const INHERITED = [
     "PATH",
@@ -73,24 +82,111 @@ function messageText(content) {
         .join("");
 }
 
-/** Whether a Responses request body is Codex's compaction helper, by its native turn metadata. */
-export function compactionRequest(body) {
+/** The `request_kind` of a Responses request body's native Codex turn metadata, such as "turn" or "compaction". */
+export function requestKind(body) {
     let payload;
     try {
         payload = parseJson(body);
     } catch {
-        return false;
+        return null;
     }
     // Tested compaction formats and upstream sources are documented in observability.py.
     const clientMetadata = isObject(payload) ? payload.client_metadata : undefined;
     const metadata = isObject(clientMetadata) ? clientMetadata["x-codex-turn-metadata"] : undefined;
-    if (typeof metadata !== "string") return false;
+    if (typeof metadata !== "string") return null;
     try {
         const turn = JSON.parse(metadata);
-        return isObject(turn) && turn.request_kind === "compaction";
+        return isObject(turn) && typeof turn.request_kind === "string" ? turn.request_kind : null;
     } catch {
-        return false;
+        return null;
     }
+}
+
+/** Whether a Responses request body is Codex's compaction helper, by its native turn metadata. */
+export function compactionRequest(body) {
+    return requestKind(body) === "compaction";
+}
+
+/**
+ * Read which response a Responses SSE stream served, one event at a time, without changing the stream.
+ *
+ * `feed` takes each forwarded chunk. `result` gives `{ response_id, status }` when every event that names a
+ * response names the same id and exactly one terminal event ends the stream; otherwise null. Only the current
+ * event is held, up to MAX_SERVED_EVENT_BYTES; a larger event is skipped, so a stream ended by one names nothing.
+ */
+export function servedResponseReader() {
+    const ids = new Set();
+    const statuses = [];
+    let parts = [];
+    let size = 0;
+    let endsWithNewline = false;
+    let afterCarriageReturn = false;
+    let skipping = false;
+    const read = (frame) => {
+        const data = frame
+            .split("\n")
+            .filter((line) => line.startsWith("data:"))
+            .map((line) => line.slice(5).replace(/^ +/, ""))
+            .join("\n");
+        let event;
+        try {
+            event = parseJson(Buffer.from(data, "latin1"));
+        } catch {
+            return;
+        }
+        const response = isObject(event) ? event.response : undefined;
+        if (!isObject(response)) return;
+        if (typeof response.id === "string" && response.id) ids.add(response.id);
+        if (TERMINAL_EVENT_STATUS[event.type]) {
+            statuses.push(typeof response.status === "string" ? response.status : TERMINAL_EVENT_STATUS[event.type]);
+        }
+    };
+    const finish = (tail) => {
+        const frame = parts.join("") + tail;
+        parts = [];
+        size = 0;
+        const oversized = skipping || frame.length > MAX_SERVED_EVENT_BYTES;
+        skipping = false;
+        if (!oversized) read(frame);
+    };
+    return {
+        feed(chunk) {
+            // latin1 keeps one character per byte, so frames split exactly as the bytes do; data decodes as UTF-8.
+            let text = chunk.toString("latin1");
+            // A CRLF split across chunks: its CR already ended the line.
+            if (afterCarriageReturn && text.startsWith("\n")) text = text.slice(1);
+            if (text) afterCarriageReturn = text.endsWith("\r");
+            text = text.replaceAll("\r\n", "\n").replaceAll("\r", "\n");
+            let start = 0;
+            let ended = false;
+            if (endsWithNewline && text.startsWith("\n")) {
+                finish("");
+                start = 1;
+                ended = true;
+            }
+            for (let end = text.indexOf("\n\n", start); end !== -1; end = text.indexOf("\n\n", start)) {
+                finish(text.slice(start, end));
+                start = end + 2;
+                ended = true;
+            }
+            const rest = text.slice(start);
+            if (ended) endsWithNewline = false;
+            if (!rest) return;
+            endsWithNewline = rest.endsWith("\n");
+            if (skipping) return;
+            parts.push(rest);
+            size += rest.length;
+            if (size > MAX_SERVED_EVENT_BYTES) {
+                parts = [];
+                size = 0;
+                skipping = true;
+            }
+        },
+        result() {
+            if (ids.size !== 1 || statuses.length !== 1) return null;
+            return { response_id: [...ids][0], status: statuses[0] };
+        },
+    };
 }
 
 /** Read one completed helper's identity and text without changing the forwarded SSE. */
@@ -182,7 +278,8 @@ async function forward(incoming, outgoing, url, invocationId, record, timeoutMs,
     const chunks = [];
     for await (const chunk of incoming) chunks.push(chunk);
     const body = Buffer.concat(chunks);
-    const compacting = compactionRequest(body);
+    const kind = requestKind(body);
+    const compacting = kind === "compaction";
     const headers = {};
     for (let index = 0; index < incoming.rawHeaders.length; index += 2) {
         const name = incoming.rawHeaders[index].toLowerCase();
@@ -196,16 +293,19 @@ async function forward(incoming, outgoing, url, invocationId, record, timeoutMs,
     }
     headers["content-length"] = wire.length;
     headers["x-session-id"] = invocationForRequest(body, invocationId);
+    // Each attempt records its request's Codex thread scope and request kind, so the adapter can name the root
+    // thread's last call.
+    const requestRecord = { invocation_id: headers["x-session-id"], ...(kind === null ? {} : { request_kind: kind }) };
     for (let attempt = 0; ; attempt++) {
         let upstream;
         try {
             upstream = await post(url, headers, wire, timeoutMs);
         } catch (error) {
-            record({ status: null, error: error.message });
+            record({ status: null, error: error.message, ...requestRecord });
             outgoing.writeHead(502, "Upstream model connection failed", { Connection: "close" }).end();
             return;
         }
-        const attemptRecord = { status: upstream.statusCode };
+        const attemptRecord = { status: upstream.statusCode, ...requestRecord };
         if (upstream.statusCode === 429 && attempt < MAX_RATE_LIMIT_RETRIES) {
             // A cut-short or stalled body must not escape this request, and its attempt is still recorded.
             let error = null;
@@ -228,11 +328,13 @@ async function forward(incoming, outgoing, url, invocationId, record, timeoutMs,
             }
         }
         outgoing.writeHead(upstream.statusCode, [...responseHeaders, "Connection", "close"]);
-        // Keep only bounded helper evidence. Policy response bodies are never buffered here; the shared model
-        // capture owns those.
+        // Keep only bounded helper evidence and the served response's identity. Policy response bodies are never
+        // buffered here; the shared model capture owns those.
         let evidence = compacting && upstream.statusCode === 200 ? [] : null;
         let evidenceBytes = 0;
+        const served = upstream.statusCode === 200 ? servedResponseReader() : null;
         const error = await relay(upstream, outgoing, (chunk) => {
+            served?.feed(chunk);
             if (evidence && evidenceBytes + chunk.length <= MAX_COMPACTION_RESPONSE_BYTES) {
                 evidence.push(chunk);
                 evidenceBytes += chunk.length;
@@ -241,6 +343,8 @@ async function forward(incoming, outgoing, url, invocationId, record, timeoutMs,
             }
         });
         if (error) attemptRecord.transport_error = error;
+        const servedResponse = served && !error ? served.result() : null;
+        if (servedResponse) attemptRecord.served_response = servedResponse;
         const helper = evidence && !error ? compactionResponse(Buffer.concat(evidence)) : null;
         if (helper) attemptRecord.compaction_response = helper;
         record(attemptRecord);

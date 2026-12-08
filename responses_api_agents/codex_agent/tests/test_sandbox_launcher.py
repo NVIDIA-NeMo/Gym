@@ -20,6 +20,7 @@ import pytest
 
 from nemo_gym.agents import REQUEST_GZIP_SCRIPT
 from responses_api_agents.codex_agent.sandbox import LAUNCHER_FILE
+from responses_api_agents.codex_agent.tests.served_response_cases import CASES, COMPLETED, CREATED, chunkings
 
 
 LAUNCHER = Path(__file__).parents[1] / LAUNCHER_FILE
@@ -155,6 +156,80 @@ def test_forwarder_retains_only_completed_compaction_identity_without_changing_s
     assert attempt.get("compaction_response") == (
         {"response_id": "helper-id", "summary": "Summary café"} if damage is None else None
     )
+
+
+def test_reader_names_one_served_response_like_the_local_forwarder(tmp_path):
+    # One Node process reads every case at every chunking; the local forwarder's reader is held to the same table.
+    streams = tmp_path / "streams.json"
+    streams.write_text(
+        json.dumps(
+            {name: [base64.b64encode(stream).decode(), chunkings(stream)] for name, (stream, _) in CASES.items()}
+        )
+    )
+    script = """
+const { readFileSync } = await import("node:fs");
+const { servedResponseReader } = await import(process.argv[1]);
+const results = {};
+for (const [name, [encoded, sizes]] of Object.entries(JSON.parse(readFileSync(process.argv[2], "utf8")))) {
+    const stream = Buffer.from(encoded, "base64");
+    results[name] = sizes.map((size) => {
+        const reader = servedResponseReader();
+        for (let start = 0; start < stream.length; start += size) reader.feed(stream.subarray(start, start + size));
+        return reader.result();
+    });
+}
+console.log(JSON.stringify(results));
+"""
+    read = subprocess.run(
+        ["node", "--input-type=module", "-e", script, LAUNCHER.as_uri(), str(streams)],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=60,
+    )
+    results = json.loads(read.stdout)
+    for name, (stream, expected) in CASES.items():
+        assert results[name] == [expected] * len(chunkings(stream)), name
+
+
+@pytest.mark.parametrize("thread", ["root", "child"])
+def test_forwarder_records_the_served_response_with_its_thread_and_request_kind(tmp_path, thread):
+    stream = CREATED + COMPLETED
+
+    class Upstream(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            for start in range(0, len(stream), 9):
+                self.wfile.write(stream[start : start + 9])
+                self.wfile.flush()
+
+    body = json.dumps(
+        {
+            "client_metadata": {
+                "session_id": "root",
+                "thread_id": thread,
+                "x-codex-turn-metadata": json.dumps({"request_kind": "turn"}),
+            }
+        }
+    ).encode()
+    attempts_path = tmp_path / "attempts.jsonl"
+    with upstream_server(Upstream) as upstream, rate_limit_proxy(upstream, attempts_path, timeout=10) as proxy:
+        with urlopen(Request(f"{proxy}/responses", data=body)) as forwarded:
+            assert forwarded.read() == stream
+    assert [json.loads(line) for line in attempts_path.read_text().splitlines()] == [
+        {
+            "status": 200,
+            "invocation_id": "invocation" if thread == "root" else "invocation.child",
+            "request_kind": "turn",
+            "served_response": {"response_id": "resp_1", "status": "completed"},
+        }
+    ]
 
 
 @pytest.mark.parametrize(
@@ -432,7 +507,9 @@ def test_codex_hanging_up_before_the_response_cancels_the_upstream_stream(tmp_pa
         time.sleep(0.3)
         hung_up.set()
         assert upstream_closed.wait(3)
-    assert [json.loads(line) for line in attempts_path.read_text().splitlines()] == [{"status": 200}]
+    assert [json.loads(line) for line in attempts_path.read_text().splitlines()] == [
+        {"status": 200, "invocation_id": "invocation.unattributed"}
+    ]
 
 
 def test_snapshot_joins_native_sessions_in_path_order(tmp_path):
