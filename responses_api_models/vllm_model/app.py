@@ -276,13 +276,9 @@ _PROMPT_TOKEN_FLOOR = re.compile(r"prompt contains at least (\d+) input tokens|u
 # Tokens a refitted request leaves unused in the window, against small differences between the prompt count the
 # server obtains and the one the engine checks.
 _REFIT_MARGIN_TOKENS = 16
-# Where ``_refit_output_budget`` leaves its ``/tokenize`` count of a refused call's prompt on the refusal, so that
-# ``_length_refusal_category`` can tell a prompt that fills the window from a budget that does when the refusal states
-# no prompt length.
-_MEASURED_PROMPT_TOKENS_ATTRIBUTE = "nemo_gym_measured_prompt_tokens"
-# Where ``_refit_output_budget`` marks a refusal it kept, with a refit enabled for the call, because the prompt leaves
-# the window no output token past the margin. Only a shorter prompt can then make the call fit, as when the prompt
-# alone fills the window.
+# Where ``_refit_output_budget`` marks a refusal it kept, with a refit enabled for the call, because the prompt, by
+# its stated length, vLLM's lower bound on it or a ``/tokenize`` count, leaves the window no output token past the
+# margin. Only a shorter prompt can then make the call fit, as when the prompt alone fills the window.
 _PROMPT_LEAVES_NO_REFIT_ROOM_ATTRIBUTE = "nemo_gym_prompt_leaves_no_refit_room"
 
 # The output budget keys the engine reads, in precedence order: chat takes ``max_completion_tokens`` before
@@ -421,20 +417,16 @@ def _prompt_is_at_fault(error: ClientResponseError, message: str) -> bool:
     would make the call fit.
 
     Either the prompt alone fills the window ``message`` names, by its length or vLLM's lower bound on it in
-    ``message`` or by the ``/tokenize`` count ``_refit_output_budget`` took of it, or that method found, with a refit
-    enabled for the call, that the prompt leaves no output token past the refit's margin.
+    ``message``, or ``_refit_output_budget`` found, with a refit enabled for the call, that the prompt leaves no output
+    token past the refit's margin. That covers a ``/tokenize`` count that fills the window.
     """
     window = _CONTEXT_WINDOW_SIZE.search(message)
     if window is None:
         return False
     if getattr(error, _PROMPT_LEAVES_NO_REFIT_ROOM_ATTRIBUTE, False):
         return True
-    prompt_counts = [
-        count
-        for count in (_prompt_tokens_floor(message), getattr(error, _MEASURED_PROMPT_TOKENS_ATTRIBUTE, None))
-        if count is not None
-    ]
-    return bool(prompt_counts) and max(prompt_counts) >= int(window.group(1))
+    prompt_tokens = _prompt_tokens_floor(message)
+    return prompt_tokens is not None and prompt_tokens >= int(window.group(1))
 
 
 def _length_refusal_category(
@@ -1271,10 +1263,10 @@ class VLLMModel(SimpleResponsesAPIModel):
         frontend, which has no ``/tokenize``, a refusal that states no prompt length is left alone too.
 
         A refusal whose stated prompt length, or vLLM's lower bound on it, already leaves no output token past the
-        margin is not counted with ``/tokenize``. A ``/tokenize`` count is left on ``error``, and so is a mark when the
-        prompt leaves no output token past the margin, for ``_length_refusal_category`` and the propagated code: such
-        a refusal is recorded, and propagated, as the prompt's overflow, since only a shorter prompt would let the
-        refit fit the call.
+        margin is not counted with ``/tokenize``. A prompt, stated, bounded or counted, that leaves no output token past
+        the margin marks ``error`` for ``_length_refusal_category`` and the propagated code: such a refusal is
+        recorded, and propagated, as the prompt's overflow, since only a shorter prompt would let the refit fit the
+        call.
         """
         if not (
             self.config.refit_output_budget_to_window or self.config.refit_output_budget_to_prompt
@@ -1310,7 +1302,6 @@ class VLLMModel(SimpleResponsesAPIModel):
             prompt_tokens = await self._count_prompt_tokens(client, tokenize_body())
             if prompt_tokens is None:
                 return False
-            setattr(error, _MEASURED_PROMPT_TOKENS_ATTRIBUTE, prompt_tokens)
         applied = window_tokens - prompt_tokens - _REFIT_MARGIN_TOKENS
         if applied < 1:
             setattr(error, _PROMPT_LEAVES_NO_REFIT_ROOM_ATTRIBUTE, True)
