@@ -16,6 +16,7 @@
 from typing import ClassVar
 
 import pytest
+from omegaconf import OmegaConf
 from pytest import MonkeyPatch
 
 import nemo_gym.orchestration.submit as submit_module
@@ -199,14 +200,16 @@ def test_any_reference_omegaconf_resolves_is_followed(reference):
 
 
 @pytest.mark.parametrize(
-    "unresolvable",
+    "unresolvable,reported",
     [
-        pytest.param("${_loop}", id="cycle-through-a-parent"),
-        pytest.param("${_a}", id="cycle-through-siblings"),
-        pytest.param("${oc.decode:${oc.env:COUNT,'4'}}", id="resolver-that-cannot-take-a-mark"),
+        pytest.param("${_loop}", [], id="cycle-through-a-parent"),
+        pytest.param("${_a}", [], id="cycle-through-siblings"),
+        pytest.param(
+            "${oc.decode:${oc.env:COUNT,'4'}}", [("x", "COUNT", False, False)], id="resolver-that-cannot-take-a-mark"
+        ),
     ],
 )
-def test_a_value_that_does_not_resolve_leaves_the_others_checked(unresolvable):
+def test_a_value_that_does_not_resolve_leaves_the_others_checked(unresolvable, reported):
     raw = {
         "_loop": {"child": "${_loop}"},
         "_a": {"b": "${_c}"},
@@ -214,7 +217,67 @@ def test_a_value_that_does_not_resolve_leaves_the_others_checked(unresolvable):
         "driver": {"benchmarks": {"b": {"run": {"x": unresolvable, "judge.api_key": "${oc.env:NEUTRAL}"}}}},
     }
 
-    assert [(value.variable, value.secret) for value in submit_module.host_resolved_values(raw)] == [("NEUTRAL", True)]
+    values = submit_module.host_resolved_values(raw)
+
+    assert [(value.path[-1], value.variable, value.secret, value.followed) for value in values] == [
+        *reported,
+        ("judge.api_key", "NEUTRAL", True, True),
+    ]
+
+
+def test_a_resolver_name_built_by_interpolation_is_traced_without_reading_the_environment(monkeypatch: MonkeyPatch):
+    monkeypatch.setenv("NEUTRAL", "value-of-neutral")
+    raw = {"_resolver": "env", "run": {"payload": "${oc.env:${oc.${_resolver}:NEUTRAL},harmless}"}}
+
+    [value] = submit_module.host_resolved_values(raw)
+
+    assert (value.variable, value.secret, value.followed) == ("${oc.env:NEUTRAL}", True, True)
+    assert "value-of-neutral" not in repr(value)
+
+
+@pytest.mark.parametrize(
+    "run,variable,secret",
+    [
+        pytest.param(
+            {"judge.api_key": "${_values.${oc.env:CHOICE,first}}"},
+            "CHOICE",
+            True,
+            id="reference-path-under-a-credential",
+        ),
+        pytest.param(
+            {"judge": "${oc.select:${oc.env:CHOICE,_judge},null}"}, "CHOICE", False, id="mapping-chosen-by-it"
+        ),
+        pytest.param({"limit": "${oc.coerce:int,${oc.env:COUNT,4}}"}, "COUNT", False, id="converted-by-a-resolver"),
+    ],
+)
+def test_a_variable_used_where_the_check_cannot_follow_it_is_reported_as_not_followed(run, variable, secret):
+    raw = {"_values": {"first": "${oc.env:NEUTRAL}"}, "_judge": {"api_key": "${oc.env:NEUTRAL}"}, "run": run}
+
+    [value] = submit_module.host_resolved_values(raw)
+
+    assert (value.variable, value.secret, value.followed) == (variable, secret, False)
+
+
+@pytest.mark.parametrize(
+    "key,value,reported",
+    [
+        ("judge.api_key", "Bearer ${oc.env:NEUTRAL}", [("NEUTRAL", True)]),
+        ("judge.header", "Bearer ${oc.env:JUDGE_API_KEY}", [("JUDGE_API_KEY", True)]),
+        ("judge.base_url", "http://${oc.env:HOST}:8000", []),
+    ],
+)
+def test_a_secret_inside_a_longer_value_is_reported(key, value, reported):
+    values = submit_module.host_resolved_values({"run": {key: value}})
+
+    assert [(entry.variable, entry.secret) for entry in values] == reported
+
+
+def test_oc_env_reads_the_environment_again_after_the_check(monkeypatch: MonkeyPatch):
+    monkeypatch.setenv("NEUTRAL", "value-of-neutral")
+
+    submit_module.host_resolved_values({"run": {"x": "${oc.env:NEUTRAL}", "y": "${oc.decode:${oc.env:COUNT}}"}})
+
+    assert OmegaConf.create({"x": "${oc.env:NEUTRAL}"}).x == "value-of-neutral"
 
 
 @pytest.mark.parametrize(

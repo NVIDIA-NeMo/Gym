@@ -858,6 +858,15 @@ class TestEvalSubmitHostResolvedValues:
                 None,
                 id="next-to-a-decoded-number",
             ),
+            pytest.param(
+                {"judge.api_key": "${oc.env:${oc.${_resolver}:GYM_TEST_API_KEY},harmless}"},
+                None,
+                id="resolver-name-built-by-interpolation",
+            ),
+            pytest.param(
+                {"judge.api_key": "${_choice.${oc.env:GYM_TEST_UNSET,first}}"}, None, id="variable-in-a-reference-path"
+            ),
+            pytest.param({"judge.api_key": "Bearer ${oc.env:GYM_TEST_VALUE}"}, None, id="inside-a-longer-value"),
         ],
     )
     @pytest.mark.parametrize("resolve_only", [False, True])
@@ -869,6 +878,7 @@ class TestEvalSubmitHostResolvedValues:
         config_path.write_text(
             config_path.read_text()
             + "_judge:\n  key: ${oc.env:GYM_TEST_VALUE}\n_alias: ${_judge}\n_values:\n- ${oc.env:GYM_TEST_VALUE}\n"
+            + "_resolver: env\n_choice:\n  first: ${oc.env:GYM_TEST_VALUE}\n"
         )
 
         with pytest.raises(SystemExit):
@@ -877,6 +887,26 @@ class TestEvalSubmitHostResolvedValues:
         out = " ".join(capsys.readouterr().out.split())
         assert "reads secrets from this machine's environment" in out and "host:VAR" in out
         assert "${oc.env:GYM_TEST_" in out and self.SECRET not in out
+        assert captured == {}
+
+    @pytest.mark.parametrize(
+        "run",
+        [
+            pytest.param({"judge": "${oc.select:${oc.env:GYM_TEST_UNSET,_judge},null}"}, id="mapping-chosen-by-it"),
+            pytest.param({"limit": "${oc.decode:${oc.env:GYM_TEST_UNSET,'4'}}"}, id="decoded-by-a-resolver"),
+        ],
+    )
+    def test_a_variable_used_where_submit_cannot_follow_it_is_refused(self, tmp_path, monkeypatch, capsys, run):
+        captured = _capture_submit(monkeypatch)
+        config_path = _config_with(tmp_path, run=run)
+        config_path.write_text(config_path.read_text() + "_judge:\n  key: ${oc.env:GYM_TEST_VALUE}\n")
+
+        with pytest.raises(SystemExit):
+            _eval_submit(_args(config_path), overrides=[])
+
+        out = " ".join(capsys.readouterr().out.split())
+        assert "submit cannot tell what it writes" in out and "(${oc.env:GYM_TEST_UNSET})" in out
+        assert self.SECRET not in out
         assert captured == {}
 
     def test_a_secret_given_as_an_override_is_refused(self, tmp_path, monkeypatch, capsys):

@@ -489,7 +489,7 @@ def _reject_scratch_namespace_additions(overrides: list[str]) -> None:
 
 def _check_host_resolved_values(raw: object, select: str | None, config_path: Path) -> None:
     """Refuse a secret that submit would read from this machine's environment and write into the run's shareable
-    record; note any other value read that way."""
+    record, and a value whose use of that environment it cannot follow; note any other value read that way."""
     from nemo_gym.config.config_types import ConfigError
     from nemo_gym.orchestration.submit import host_resolved_values
 
@@ -499,17 +499,26 @@ def _check_host_resolved_values(raw: object, select: str | None, config_path: Pa
     def describe(values: list) -> str:
         return ", ".join(f"{'.'.join(value.path)} (${{oc.env:{value.variable}}})" for value in values)
 
-    if secrets := [value for value in found if value.secret]:
+    secrets = [value for value in found if value.secret]
+    unfollowed = [value for value in found if not value.secret and not value.followed]
+    if secrets or unfollowed:
+        problems = [f"reads secrets from this machine's environment: {describe(secrets)}"] if secrets else []
+        if unfollowed:
+            problems.append(
+                "uses this machine's environment where submit cannot tell what it writes, such as in a reference "
+                f"path or through a resolver like `oc.decode`: {describe(unfollowed)}"
+            )
         raise ConfigError(
-            f"Submit config '{config_path}' reads secrets from this machine's environment: {describe(secrets)}. "
+            f"Submit config '{config_path}' {'; it also '.join(problems)}. "
             "Submit would write their values into the run's shareable record. Pass each one by reference instead. "
             "In an `env` mapping, write `host:VAR`. In a benchmark's `run`, `prepare` or reverify `overrides`, add "
-            "`VAR: host:VAR` to `driver.env` and write `\\${oc.env:VAR}`, which the job resolves. Anywhere else, such "
+            "`VAR: host:VAR` to `driver.env` and write `\\${oc.env:VAR}`, which the job resolves; escape a longer "
+            "expression the same way, as `\\${...}`. Anywhere else, such "
             "as a service's arguments or an export setting, add `VAR: host:VAR` to the `env` of the service or the "
             "driver that uses it, so its process reads `VAR` from its environment, and leave the value out of the "
             "field."
         )
-    if others := [value for value in found if not value.secret]:
+    if others := [value for value in found if not value.secret and value.followed]:
         print(
             "Note: these values are read from this machine's environment and written into the run's shareable record: "
             f"{describe(others)}. If one is a secret, pass it as `host:VAR` in an `env` mapping instead.",

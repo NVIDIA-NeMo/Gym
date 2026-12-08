@@ -25,6 +25,7 @@ from typing import Any, NamedTuple
 
 from omegaconf import DictConfig, ListConfig, OmegaConf
 from omegaconf.errors import OmegaConfBaseException
+from omegaconf.resolvers.oc import env as _oc_env
 from pydantic import ValidationError
 
 from nemo_gym.config.secret_utils import looks_like_credential_key
@@ -81,16 +82,15 @@ _EXECUTORS_BY_NAME = {executor.name: executor for executor in _EXECUTORS.values(
 
 # A variable named like a secret: KEY, TOKEN, SECRET or PASSWORD as a word of its name.
 _SECRET_VARIABLE = re.compile(r"(?:^|_)(?:KEY|TOKEN|SECRET|PASSWORD)(?:_|$)")
-# The copy of the config the check resolves reads each `${oc.env:VAR}` through this resolver instead, which returns a
-# mark naming VAR and every variable nested in its name or default, without reading the environment.
-_TRACED_ENV = "gym_submit_traced_env"
+# While the check resolves a config, `oc.env` returns a mark naming its variable and every variable nested in its name
+# or default, instead of reading the environment.
 _ENV_MARK = re.compile("\x1fenv:([^\x1f]*)\x1f")
 _MARK_NAMES = "\x1e"
-_ENV_RESOLVER = re.compile(r"(?<!\\)\$\{(\s*)oc\.env(\s*):")
+_UNRESOLVED = object()
 
 
 class HostResolvedValue(NamedTuple):
-    """A value of a submit config that `gym eval submit` reads from this machine's environment."""
+    """A value of a submit config that `gym eval submit` resolves with this machine's environment."""
 
     # Where the value lands in the submitted config.
     path: tuple[str, ...]
@@ -98,6 +98,9 @@ class HostResolvedValue(NamedTuple):
     # Its key, its parent's key, or a variable it reads is named like a credential, or a variable's name is itself
     # read from the environment, so it could be any variable.
     secret: bool
+    # False when the value uses the variable in a way the check cannot follow, such as in a reference path or through
+    # a resolver like `oc.decode`, so what lands there is unknown.
+    followed: bool = True
 
 
 def _marked_names(node: object) -> list[str]:
@@ -110,37 +113,27 @@ def _marked_names(node: object) -> list[str]:
     return []
 
 
-def _traced_env(key: object, default: object = None) -> str:
+def _env_mark(key: object, default: object = None) -> str:
     # A variable whose name is itself read from the environment is named `${oc.env:NAME}`.
     variable = _ENV_MARK.sub(lambda mark: f"${{oc.env:{mark[1].split(_MARK_NAMES)[0]}}}", str(key))
     names = [variable, *_marked_names(key), *_marked_names(default)]
     return f"\x1fenv:{_MARK_NAMES.join(names)}\x1f"
 
 
-def _with_traced_env(node: object) -> object:
-    if isinstance(node, dict):
-        return {key: _with_traced_env(value) for key, value in node.items()}
-    if isinstance(node, list):
-        return [_with_traced_env(item) for item in node]
-    if isinstance(node, str):
-        return _ENV_RESOLVER.sub(lambda match: f"${{{match[1]}{_TRACED_ENV}{match[2]}:", node)
-    return node
-
-
-def _resolved_strings(
-    node: DictConfig | ListConfig, path: tuple[str, ...], ancestors: frozenset[int]
-) -> Iterator[tuple[tuple[str, ...], str]]:
-    # Each value resolves on its own, so one that does not (a cycle, or a resolver that cannot take a mark) is
-    # skipped without hiding the rest; submit's own resolution reports it.
+def _resolved_values(
+    node: DictConfig | ListConfig, path: tuple[str, ...], ancestors: frozenset[int], reads: list[str]
+) -> Iterator[tuple[tuple[str, ...], object, set[str]]]:
+    # Each value resolves on its own, with the variables its resolution read, so one that does not resolve (a cycle,
+    # or a resolver that cannot take a mark) does not hide the rest.
     for key in node.keys() if isinstance(node, DictConfig) else range(len(node)):
+        reads.clear()
         try:
             value = node[key]
         except (OmegaConfBaseException, RecursionError):
-            continue
+            value = _UNRESOLVED
+        yield (*path, str(key)), value, set(reads)
         if isinstance(value, (DictConfig, ListConfig)) and id(value) not in ancestors:
-            yield from _resolved_strings(value, (*path, str(key)), ancestors | {id(value)})
-        elif isinstance(value, str):
-            yield (*path, str(key)), value
+            yield from _resolved_values(value, (*path, str(key)), ancestors | {id(value)}, reads)
 
 
 def _named_like_credential(path: tuple[str, ...]) -> bool:
@@ -148,27 +141,45 @@ def _named_like_credential(path: tuple[str, ...]) -> bool:
 
 
 def host_resolved_values(raw: object, *, selected: set[str] | None = None) -> list[HostResolvedValue]:
-    """Each value of the submitted config that would be one whole `${oc.env:VAR}` read on this machine, where it lands.
+    """Each value of the submitted config that `gym eval submit` would resolve with this machine's environment.
 
-    OmegaConf resolves a copy of `raw` whose `${oc.env:...}` return marks, so every reference form it supports is
-    followed as it would be. Scratch namespaces (root keys starting with `_`) and benchmarks left out by `selected` are
-    not submitted. A value that does not resolve (a cycle, say) is skipped: submit's own resolution reports it.
+    `oc.env` returns marks while OmegaConf resolves `raw`, so every way a value reaches it (any reference form, or a
+    resolver name built by interpolation) is followed as submit follows it, and nothing is read from the environment.
+    A value that is one whole read is reported with its variable. A value that uses a variable any other way is
+    reported when it may be a secret, or when the check cannot follow the use. Scratch namespaces (root keys starting
+    with `_`) and benchmarks left out by `selected` are not submitted.
     """
-    OmegaConf.register_resolver(_TRACED_ENV, _traced_env, replace=True)
-    traced = OmegaConf.create(_with_traced_env(raw))
-    found = []
-    for path, value in _resolved_strings(traced, (), frozenset({id(traced)})):
-        left_out = (
-            selected is not None and path[:2] == ("driver", "benchmarks") and path[2:3] and path[2] not in selected
-        )
-        if path[0].startswith("_") or left_out or not (mark := _ENV_MARK.fullmatch(value)):
-            continue
-        variables = mark[1].split(_MARK_NAMES)
-        secret = _named_like_credential(path) or any(
-            "${oc.env:" in variable or _SECRET_VARIABLE.search(variable) for variable in variables
-        )
-        found.append(HostResolvedValue(path, variables[0], secret))
-    return found
+    reads: list[str] = []
+
+    def traced_env(key: object, default: object = None) -> str:
+        mark = _env_mark(key, default)
+        reads.extend(_marked_names(mark))
+        return mark
+
+    OmegaConf.register_resolver("oc.env", traced_env, replace=True, annotation_validation="off")
+    try:
+        traced = OmegaConf.create(raw)
+        found = []
+        for path, value, read in _resolved_values(traced, (), frozenset({id(traced)}), reads):
+            left_out = (
+                selected is not None and path[:2] == ("driver", "benchmarks") and path[2:3] and path[2] not in selected
+            )
+            if not read or path[0].startswith("_") or left_out:
+                continue
+            shown = _marked_names(value) if isinstance(value, str) else []
+            consumed = sorted(read.difference(shown))
+            secret = _named_like_credential(path) or any(
+                "${oc.env:" in name or _SECRET_VARIABLE.search(name) for name in read
+            )
+            if consumed:
+                found.append(HostResolvedValue(path, consumed[0], secret, followed=False))
+            elif mark := _ENV_MARK.fullmatch(value):
+                found.append(HostResolvedValue(path, mark[1].split(_MARK_NAMES)[0], secret))
+            elif secret:
+                found.append(HostResolvedValue(path, shown[0], secret))
+        return found
+    finally:
+        OmegaConf.register_resolver("oc.env", _oc_env, replace=True, annotation_validation="off")
 
 
 @experimental
