@@ -151,8 +151,8 @@ jobs:
     env:
       NEMO_GYM_TEST_DATA_ROOT: /mnt/s3-data-ro/nemo-fw/TestData/nemo_gym/v1
       NLTK_DATA: /mnt/s3-data-ro/nemo-fw/TestData/nemo_gym/v1/nltk_data
-      # The install step allows unprivileged user namespaces only for this job, and the real-bwrap tests fail
-      # here instead of skipping when bwrap or user namespaces are missing.
+      # Only this job's install step allows unprivileged user namespaces, and the real-bwrap tests fail here
+      # instead of skipping when bwrap or user namespaces are missing.
       NEMO_GYM_REQUIRE_BWRAP: "1"
     steps:
       - name: Checkout repository
