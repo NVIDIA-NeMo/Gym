@@ -23,6 +23,9 @@ bird_sql_sandbox_spark_resources_server:
     bird_sql:
       dialect: spark
       sandbox_provider: sandbox
+      # Per query. Above the server's default of 30 s: a sandbox runs on one CPU and reads its database from the
+      # image, and some BIRD train gold queries need 30 to 60 s there.
+      sql_execution_timeout_s: 120.0
       # A JVM and a local Spark session per verification.
       sandbox_config:
         resources:

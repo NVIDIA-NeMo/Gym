@@ -2,9 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Gold results stored ahead of time, so a verification runs only the model's query.
 
-A gold query's result on its SQLite database never changes, so the sandbox image can hold it as a file
+A gold query's result on its SQLite database does not change, so the sandbox image can hold it as a file
 (``build_sandbox_image.py --gold-queries``) instead of every verification running the query again. That removes
-the gold query's time, and makes a gold query usable that needs longer than a verification's time limit.
+the gold query's time, and makes a gold query usable that needs longer than a verification's time limit. The
+exception is a query that reads the clock or draws random numbers (``result_can_change``): its result is not
+stored, and one an older image stored is not used.
 
 A file holds exactly the rows ``eval_utils.execute_sqlite`` returned: ``None``, ``int``, ``float``, ``str`` and
 ``bytes`` values, each decoded back to the same type and value, so comparing against a stored result gives the
@@ -16,12 +18,31 @@ import base64
 import hashlib
 import json
 import math
+import re
 from typing import Any
 
 
 ResultRow = tuple[Any, ...]
 
 _NON_FINITE = {"nan": math.nan, "inf": math.inf, "-inf": -math.inf}
+
+# SQLite's ways to read the clock or draw random numbers. The date and time functions also mean "now" when called
+# without a time value: ``date()``, ``strftime('%Y')``.
+_CLOCK_OR_RANDOM = re.compile(
+    r"""'now'|"now"|\bcurrent_(?:date|time|timestamp)\b|\brandom(?:blob)?\s*\("""
+    r"""|\b(?:date|time|datetime|julianday|unixepoch)\s*\(\s*\)|\bstrftime\s*\(\s*(?:'[^']*'|"[^"]*")\s*\)""",
+    re.IGNORECASE,
+)
+
+
+def result_can_change(gold_sql: str) -> bool:
+    """Whether the query reads the clock or draws random numbers, so its result differs from one run to another.
+
+    BIRD has such gold queries (``strftime('%Y', 'now') - ...``): a result stored when the image was built is
+    wrong on a later day. Matching is on the text, so a query that only mentions one of these in a string is also
+    counted; it then runs on every verification, which costs time and nothing else.
+    """
+    return _CLOCK_OR_RANDOM.search(gold_sql) is not None
 
 
 def gold_result_path(gold_results_dir: str, db_id: str, gold_sql: str) -> str:

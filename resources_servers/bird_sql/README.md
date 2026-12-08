@@ -6,6 +6,11 @@ Binary reward: `1.0` if the predicted SQL produces the same result set as the
 ground-truth query on the per-`db_id` SQLite database, `0.0` otherwise. No LLM
 judge.
 
+The databases are read-only in every dialect: a model statement that writes
+(`DROP TABLE`, `DELETE`, `INSERT`, ...) fails like any other failing query and scores
+`0.0`, and the data stays as it was for the next task. A statement that returns no result
+set (`BEGIN`, `SET ...`) fails the same way; it is not a query that returned no rows.
+
 ## Dataset
 
 - **1534 tasks** across 11 SQLite databases from the BIRD dev split
@@ -167,10 +172,15 @@ With `sandbox_provider` set:
   image's locations are `sandbox_spark_warehouse_dir`, `sandbox_postgres_data_dir` and `sandbox_postgres_dsn`.
 - The reward is unchanged: the sandbox runs the same `eval_utils.execute_and_compare` with the same
   `sql_execution_timeout_s`, and a response without a SQL block still scores 0 without starting a sandbox.
-  One difference: the runner opens SQLite files read-only, so a model statement that writes (`DROP TABLE`,
-  `DELETE`, ...) fails as a query error. On the host it runs, returns no rows, and so matches a gold query that
-  returns no rows. Opened for writing, a database file of the image is first copied whole into the sandbox's
-  writable layer (several GB for the largest BIRD train databases), and many sandboxes doing that at once time out.
+  SQLite files are opened read-only here as on the host. That matters more in a sandbox: opened for writing, a
+  database file of the image is first copied whole into the sandbox's writable layer (several GB for the largest
+  BIRD train databases), and many sandboxes doing that at once time out.
+- The `bird_sql_sandbox_*.yaml` configs set `sql_execution_timeout_s` to 120 s, not the server's default of 30 s.
+  A sandbox runs on one CPU, and when measured on OpenSandbox a few BIRD train gold queries (on `donor` and
+  `bike_share_1`) needed between 30 and 60 s. The limit applies to the gold and to the model's query alike.
+- A stored gold result is not used for a gold query that reads the clock or draws random numbers
+  (`strftime('%Y', 'now')`, `CURRENT_TIMESTAMP`, `RANDOM()`; BIRD train and dev both have some). Such a query
+  runs on every verification, as on the host, because yesterday's result is not today's.
 - A failure of the sandbox itself, not of a query, is retried in a new sandbox `sandbox_retries` times (default 2).
   If the last attempt fails too, the row gets `mask_sample: true`, `failure_reason: sandbox_error` and `failure_kind`
   `provider_unavailable` (the sandbox could not start) or `verifier_error` (the runner failed or returned no valid

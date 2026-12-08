@@ -22,7 +22,13 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from resources_servers.bird_sql.eval_utils import execute_sqlite
-from resources_servers.bird_sql.gold_results import decode_rows, encode_rows, gold_result_path, same_rows
+from resources_servers.bird_sql.gold_results import (
+    decode_rows,
+    encode_rows,
+    gold_result_path,
+    result_can_change,
+    same_rows,
+)
 
 
 _WORKERS = 8
@@ -33,6 +39,8 @@ def precompute_one(databases_dir: Path, gold_results_dir: Path, db_id: str, gold
     db_path = databases_dir / db_id / f"{db_id}.sqlite"
     if not db_path.is_file():
         return "database_missing"
+    if result_can_change(gold_sql):
+        return "result_can_change"
     try:
         rows = execute_sqlite(db_path, gold_sql, timeout_s)
     except TimeoutError:

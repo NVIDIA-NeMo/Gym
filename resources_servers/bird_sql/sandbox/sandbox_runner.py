@@ -39,7 +39,7 @@ import time
 from pathlib import Path
 
 from eval_utils import execute_and_compare, execute_and_compare_postgres, execute_and_compare_spark
-from gold_results import decode_rows
+from gold_results import decode_rows, result_can_change
 
 
 _MISSING = {"match": False, "error": "database_missing"}
@@ -140,16 +140,17 @@ async def _postgres_has(dsn: str, db_id: str) -> bool:
         return await cur.fetchone() is not None
 
 
-def _stored_gold_rows(path: str | None) -> list | None:
+def _stored_gold_rows(path: str | None, gold_sql: str) -> list | None:
     """The gold query's stored rows, or ``None`` when the image holds none for it (the gold query then runs).
 
-    The file is removed once read: it holds this task's answer, and model-written Spark SQL can read files.
+    The file is removed once read: it holds this task's answer, and model-written Spark SQL can read files. Rows
+    stored for a query whose result changes with the clock are not used: they were right on the day they were stored.
     """
     if not path or not Path(path).is_file():
         return None
     rows = decode_rows(Path(path).read_text(encoding="utf-8"))
     Path(path).unlink()
-    return rows
+    return None if result_can_change(gold_sql) else rows
 
 
 def _mysql_directory_name(db_id: str) -> str:
@@ -247,10 +248,7 @@ async def _grade(request: dict) -> dict:
         # One verification per sandbox, so the two queries never wait on each other.
         "semaphore": asyncio.Semaphore(1),
         "timeout_s": request["timeout_s"],
-        "gold_rows": _stored_gold_rows(request.get("gold_result_path")),
-        # The databases are files of the image. Opened for writing, each would first be copied whole into the
-        # sandbox's writable layer (several GB for the largest), and many sandboxes doing that at once stall.
-        "sqlite_read_only": True,
+        "gold_rows": _stored_gold_rows(request.get("gold_result_path"), request["gold_sql"]),
     }
 
     # One budget for reading this row's database files before its queries are timed (see `_read_once`).

@@ -11,7 +11,13 @@ from pathlib import Path
 import pytest
 
 from resources_servers.bird_sql.eval_utils import execute_sqlite, result_sets_match
-from resources_servers.bird_sql.gold_results import decode_rows, encode_rows, gold_result_path, same_rows
+from resources_servers.bird_sql.gold_results import (
+    decode_rows,
+    encode_rows,
+    gold_result_path,
+    result_can_change,
+    same_rows,
+)
 
 
 def _precompute():
@@ -66,6 +72,34 @@ class TestFormat:
         assert path != gold_result_path("/data/gold", "movies", "SELECT 1 ")
         assert path != gold_result_path("/data/gold", "shops", "SELECT 1")
 
+    @pytest.mark.parametrize(
+        "gold_sql",
+        [
+            "SELECT strftime('%Y', 'now') - strftime('%Y', born) FROM t",
+            "SELECT STRFTIME('%Y', CURRENT_TIMESTAMP) - year FROM t",
+            "SELECT julianday(DATE('now', 'localtime')) - julianday(born) FROM t",
+            "SELECT x FROM t WHERE day < current_date",
+            "SELECT x FROM t WHERE day < date()",
+            "SELECT strftime( '%Y' ) - year FROM t",
+            "SELECT x FROM t ORDER BY RANDOM() LIMIT 1",
+            'SELECT datetime("now")',
+        ],
+    )
+    def test_a_query_that_reads_the_clock_or_draws_random_numbers_can_change(self, gold_sql) -> None:
+        assert result_can_change(gold_sql)
+
+    @pytest.mark.parametrize(
+        "gold_sql",
+        [
+            "SELECT x FROM t",
+            "SELECT strftime('%Y', born), date(born), julianday(born) FROM t",
+            "SELECT current_date_of_visit, randomized, nowhere FROM t",
+            "SELECT time FROM t WHERE date (day) > '2020-01-01'",
+        ],
+    )
+    def test_other_queries_do_not(self, gold_sql) -> None:
+        assert not result_can_change(gold_sql)
+
 
 class TestPrecompute:
     def test_stored_rows_are_the_rows_the_query_returns(self, tmp_path, databases_dir) -> None:
@@ -86,6 +120,7 @@ class TestPrecompute:
             {"db_id": "TestDB", "gt_sql": "SELECT x FROM t"},  # a repeat is computed once
             {"db_id": "TestDB", "gt_sql": "SELECT nope FROM t"},
             {"db_id": "TestDB", "gt_sql": runaway},
+            {"db_id": "TestDB", "gt_sql": "SELECT x, date('now') FROM t"},
             {"db_id": "NoSuchDB", "gt_sql": "SELECT 1"},
         ]
         queries.write_text("".join(json.dumps(row) + "\n" for row in rows))
@@ -93,7 +128,14 @@ class TestPrecompute:
 
         counts = _precompute().main(databases_dir, queries, gold_dir, 0.3)
 
-        assert counts == {"queries": 4, "stored": 1, "error": 1, "timeout": 1, "database_missing": 1}
+        assert counts == {
+            "queries": 5,
+            "stored": 1,
+            "error": 1,
+            "timeout": 1,
+            "result_can_change": 1,
+            "database_missing": 1,
+        }
         assert json.loads((gold_dir / "SUMMARY.json").read_text()) == counts
         assert len(list(gold_dir.rglob("*.json"))) == 2  # the one stored result and the summary
         assert not (databases_dir / "NoSuchDB").exists()

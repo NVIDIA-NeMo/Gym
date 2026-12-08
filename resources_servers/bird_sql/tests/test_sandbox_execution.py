@@ -203,6 +203,8 @@ class TestLocalProvider:
             ("SELECT NULL", "SELECT NULL", 10.0),
             ("SELECT 'a'", "SELECT x'61'", 10.0),
             ("SELECT x FROM t", "SELECT x FROM t; SELECT 1", 10.0),
+            ("SELECT x FROM t", "DROP TABLE t", 10.0),
+            ("SELECT x FROM t WHERE x > 99", "DELETE FROM t", 10.0),
             ("SELECT x FROM t", "", 10.0),
             ("SELECT x FROM t", "SELECT nope FROM t", 10.0),
             ("SELECT nope FROM t", "SELECT x FROM t", 10.0),
@@ -215,16 +217,16 @@ class TestLocalProvider:
         match, _gold, _pred, error = await execute_and_compare(
             db_path, gold_sql=gold_sql, pred_sql=pred_sql, semaphore=asyncio.Semaphore(1), timeout_s=timeout_s
         )
-        db_path.write_bytes(untouched)  # a query such as DROP TABLE changes the file: grade both from the same one
         assert await self._grade_locally(
             tmp_path, databases_dir, pred_sql, gold_sql=gold_sql, timeout_s=timeout_s
         ) == (match, error)
+        assert db_path.read_bytes() == untouched
 
     @pytest.mark.parametrize("pred_sql", ["DROP TABLE t", "DELETE FROM t", "CREATE TABLE u AS SELECT x FROM t"])
     async def test_a_statement_that_writes_fails_and_leaves_the_database_as_it_was(
         self, tmp_path, databases_dir, pred_sql
     ) -> None:
-        # The runner opens the database read-only. On the host such a statement runs and returns no rows.
+        # The database is opened read-only, as on the host.
         db_path = Path(sandbox_db_path(str(databases_dir), "TestDB"))
         untouched = db_path.read_bytes()
         assert await self._grade_locally(tmp_path, databases_dir, pred_sql) == (False, "pred_sql_error")
@@ -258,6 +260,19 @@ class TestLocalProvider:
         )
         assert outcome == expected
         # Removed before the model's query ran: it holds this task's answer.
+        assert not stored.exists()
+
+    async def test_a_stored_result_is_not_used_for_a_gold_query_that_reads_the_clock(
+        self, tmp_path, databases_dir
+    ) -> None:
+        gold_sql = "SELECT x, strftime('%Y', 'now') FROM t"
+        stored = Path(gold_result_path(str(tmp_path / "gold"), "TestDB", gold_sql))
+        stored.parent.mkdir(parents=True)
+        stored.write_text(encode_rows([(1, "1999"), (2, "1999"), (3, "1999")]))  # right in 1999
+        outcome = await self._grade_locally(
+            tmp_path, databases_dir, gold_sql, gold_sql=gold_sql, gold_result_path=str(stored)
+        )
+        assert outcome == (True, None)
         assert not stored.exists()
 
     async def test_without_a_stored_result_the_gold_query_runs(self, tmp_path, databases_dir) -> None:
