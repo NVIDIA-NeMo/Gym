@@ -89,6 +89,9 @@ class SandboxHermesObserver:
         # delegation is the call that spawns its children.
         self._running_delegations: dict[str, str] = {}
         self._child_index = 0
+        # Every agent a delegate_task call started, at any depth. Hermes keeps each one's token counters on the
+        # agent itself and leaves them out of the parent's.
+        self._children: list[Any] = []
         self._started_ticks: dict[tuple[str, str], float] = {}
         self._tools: dict[tuple[str, str], dict[str, Any]] = {}
         self._invocations: dict[str, dict[str, Any]] = {
@@ -403,7 +406,31 @@ class SandboxHermesObserver:
                 "messages": [],
                 "status": "unknown",
             }
+            self._children.append(child)
         self._instrument(child, invocation_id, wrap_conversation=True)
+
+    def add_delegated_usage(self, result: dict[str, Any]) -> dict[str, Any]:
+        """Add the token counts of delegated agents to the root agent's, so the result covers every model call.
+
+        Hermes reports the root agent's own model calls. The agents its delegate_task calls start send their
+        requests to the same model server, and each keeps its counts on itself. A count the result has stays unknown
+        when a delegated agent's is unreadable, as a sum that leaves one agent out is not the run's usage.
+        """
+        with self._lock:
+            children = list(self._children)
+        if not children:
+            return result
+        result = dict(result)
+        for field, counter in SESSION_TOKEN_COUNTERS.items():
+            if type(result.get(field)) is not int:
+                continue
+            counts = [getattr(child, counter, None) for child in children]
+            if all(type(count) is int and count >= 0 for count in counts):
+                result[field] += sum(counts)
+            else:
+                result[field] = None
+                self._gap("delegated_usage_unavailable", "root", field)
+        return result
 
     def _tool_started(self, invocation_id: str, call_id: Any, name: Any, args: Any) -> None:
         key = (invocation_id, str(call_id or ""))

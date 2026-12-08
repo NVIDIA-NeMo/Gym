@@ -149,6 +149,11 @@ carry the same reason but stay infrastructure failures. When Hermes stops
 continuing a truncated reply, Gym keeps each continuation fragment (with its token IDs) instead of the single
 stitched reply Hermes writes.
 
+The usage of a response counts every model call of the run: the root agent's, its context compression calls, and
+the calls of the agents its `delegate_task` calls start, which Hermes counts on each delegated agent and not on the
+root. When a delegated agent's count cannot be read, that count is reported as unknown and the worker records the
+gap `delegated_usage_unavailable`.
+
 Hermes retries a model call it dropped at its stale timeout, so a run can complete after one. The worker records
 each dropped call, and the response's failure report carries it as an observed harness failure
 (`model_transport_error`, operation `model_request`, stage `agent`) numbered within its invocation. It is an
