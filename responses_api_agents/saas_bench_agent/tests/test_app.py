@@ -334,7 +334,8 @@ async def test_cancellation_stops_detached_apps(agent, monkeypatch, tmp_path):
         "(o/'enroot-state').mkdir(exist_ok=True)\n"
         "p=subprocess.Popen(['sleep','600'],start_new_session=True)\n"
         "(o/'enroot-state/fixture.enroot.pid').write_text(str(p.pid))\n"
-        "(o/'app.pid').write_text(str(p.pid))\ntime.sleep(600)\n"
+        "(o/'app.pid.tmp').write_text(str(p.pid))\n"
+        "(o/'app.pid.tmp').replace(o/'app.pid')\ntime.sleep(600)\n"
     )
     monkeypatch.setattr(type(agent), "resolve_model_base_url", lambda *args: "http://localhost:9/v1")
     output = Path(agent.config.output_root) / hashlib.sha256(b"repeat-0").hexdigest()
@@ -344,9 +345,10 @@ async def test_cancellation_stops_detached_apps(agent, monkeypatch, tmp_path):
         while not (output / "app.pid").exists():
             await asyncio.sleep(0.05)
 
-    await asyncio.wait_for(wait_marker(), 20)
-    pid = int((output / "app.pid").read_text())
+    pid = None
     try:
+        await asyncio.wait_for(wait_marker(), 20)
+        pid = int((output / "app.pid").read_text())
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(task, 60)
@@ -354,9 +356,16 @@ async def test_cancellation_stops_detached_apps(agent, monkeypatch, tmp_path):
         assert not path.exists() or path.read_text().rpartition(")")[2].split()[0] == "Z"
     finally:
         try:
-            os.killpg(pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+            if not task.done():
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, 60)
+        finally:
+            if pid is not None:
+                try:
+                    os.killpg(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
 
 
 @pytest.mark.parametrize("harness", ["opencode", "browser_use"])
