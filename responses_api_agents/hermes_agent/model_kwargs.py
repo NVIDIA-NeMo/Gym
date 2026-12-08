@@ -143,7 +143,7 @@ def configure_model_calls(
                     kwargs[key] = configured
         return kwargs
 
-    summary_responses: list[tuple[dict[str, Any], str | None]] | None = None
+    summary_responses: list[tuple[str | None, dict[str, Any], str | None]] | None = None
     # Strong object references avoid ID reuse and never add adapter fields to native history.
     agent._gym_message_response_ids = []
 
@@ -181,7 +181,11 @@ def configure_model_calls(
                 ],
             }
         if summary_responses is not None:
-            summary_responses.append((bundle, response_id))
+            # Hermes keeps only plain summary text, even when the sampled reply also contained a tool call.
+            text = raw.content
+            if raw.tool_calls or getattr(raw, "reasoning_content", None) or getattr(normalized, "reasoning", None):
+                text = None
+            summary_responses.append((text, bundle, response_id))
         return normalized
 
     original_get_transport = agent._get_transport
@@ -231,9 +235,10 @@ def configure_model_calls(
         try:
             summary = original_handle_max_iterations(messages, api_call_count)
             if summary_responses and len(messages) > original_length and messages[-1].get("role") == "assistant":
-                bundle, response_id = summary_responses[-1]
-                messages[-1].update(bundle)
-                remember_message(messages[-1], response_id)
+                text, bundle, response_id = summary_responses[-1]
+                if isinstance(text, str) and text == messages[-1].get("content"):
+                    messages[-1].update(bundle)
+                    remember_message(messages[-1], response_id)
             return summary
         finally:
             summary_responses = None
