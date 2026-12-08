@@ -2147,10 +2147,15 @@ async def test_invalid_outcome_is_retained_without_grading_or_retry(raw: str) ->
     [{}, {"observation": None}, {"observation": ""}, {"observation": " \nReset prompt\t"}],
     ids=["missing", "null", "empty", "text"],
 )
-async def test_seed_observation_is_appended_only_to_the_agent_request(
-    authored, prefix: list, seed_fields: dict
+@pytest.mark.parametrize("seed_observation", [None, "append_to_input", "replace_input"])
+async def test_seed_observation_reaches_only_the_agent_request(
+    authored, prefix: list, seed_fields: dict, seed_observation: str | None
 ) -> None:
     environment, client = _environment_server()
+    if seed_observation is not None:
+        environment.config = environment.config.model_validate(
+            environment.config.model_dump() | {"seed_observation": seed_observation}
+        )
     client.responses[0] = _Response({"resources_session_id": "resources-session", **seed_fields})
     request = _request()
     params = NeMoGymResponseCreateParamsNonStreaming(
@@ -2165,7 +2170,9 @@ async def test_seed_observation_is_appended_only_to_the_agent_request(
     expected = params.model_dump(mode="json", exclude_unset=True)
     observation = seed_fields.get("observation")
     if observation:
-        expected["input"] = [*prefix, {"role": "user", "content": observation}]
+        # The observation follows the row's input, or stands alone under replace_input.
+        kept = [] if seed_observation == "replace_input" else prefix
+        expected["input"] = [*kept, {"role": "user", "content": observation}]
 
     result = await environment.run_request(request)
 
