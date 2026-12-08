@@ -196,7 +196,7 @@ REACHABLE_PROBE_TIMEOUT_S = 30.0
 REACHABLE_RETRY_DELAY_S = 1.0
 REACHABLE_RETRY_MAX_DELAY_S = 8.0
 
-# Restore refusals can be transient even when retrying immediately would fail again.
+# Restore WaitReady failures can be transient even when retrying immediately would fail again.
 _RESTORE_RETRY_DELAYS_S = (5.0, 15.0, 30.0)
 _FAILED_RESTORE_CLEANUP_TIMEOUT_S = 10.0
 _WAIT_READY_SANDBOX_RE = re.compile(
@@ -209,7 +209,7 @@ class E2BCreateError(SandboxCreateError):
 
 
 class _E2BWaitReadyError(E2BCreateError):
-    """An explicit readiness refusal naming the sandbox whose initialization failed."""
+    """A WaitReady failure naming the sandbox whose initialization failed."""
 
     status_code = 500
 
@@ -824,6 +824,10 @@ class E2BProvider:
 
         The sandbox resumes the snapshot's memory and processes, and with ``snapshots.keep_guest_clock`` its wall
         clock too. Raises ``SandboxSnapshotNotFoundError`` when the service has no such snapshot.
+
+        A matching WaitReady failure on the direct REST path permits up to four creates, each with its own
+        ready timeout. Cleanup runs after every matching failure, including the last: up to 40 seconds of cleanup
+        plus 50 seconds of backoff, in addition to the creates. Another create requires a DELETE 204 acknowledgment.
         """
         self._provider_options(spec)
         extension_params = self._create.custom_extension_params
@@ -839,13 +843,22 @@ class E2BProvider:
                     raise SandboxSnapshotNotFoundError(
                         f"E2B has no snapshot {snapshot_id!r}: {cause}", snapshot_id=snapshot_id
                     ) from error
-                # A stale gateway can report 404 for a running clone. Before replaying an explicit readiness
-                # refusal, require an acknowledged delete; absence from a lookup is not proof of cleanup.
-                if (
-                    not isinstance(cause, _E2BWaitReadyError)
-                    or attempt == len(_RESTORE_RETRY_DELAYS_S)
-                    or not await self._cleanup_failed_restore(cause.sandbox_id)
-                ):
+                if not isinstance(cause, _E2BWaitReadyError):
+                    raise
+                # A stale gateway can report 404 for a running sandbox. Clean up every matching failure,
+                # including the last; another create requires a delete acknowledgment, not a not-found lookup.
+                cleanup_confirmed = await self._cleanup_failed_restore(cause.sandbox_id)
+                if attempt == len(_RESTORE_RETRY_DELAYS_S):
+                    LOGGER.warning(
+                        "Not retrying E2B snapshot restore snapshot=%s: exhausted %d attempts; "
+                        "failed_sandbox=%s cleanup_confirmed=%s",
+                        snapshot_id,
+                        attempt + 1,
+                        cause.sandbox_id,
+                        cleanup_confirmed,
+                    )
+                    raise
+                if not cleanup_confirmed:
                     raise
                 delay = _RESTORE_RETRY_DELAYS_S[attempt]
                 LOGGER.warning(
@@ -861,17 +874,32 @@ class E2BProvider:
         raise AssertionError("unreachable restore retry loop")
 
     async def _cleanup_failed_restore(self, sandbox_id: str) -> bool:
-        """Only an acknowledged deletion permits another clone of the same snapshot."""
-        e2b = _require_e2b_sdk()
-        config = e2b.ConnectionConfig(**{**self._api_params(), "request_timeout": _FAILED_RESTORE_CLEANUP_TIMEOUT_S})
-        client = e2b.api.client_async.get_api_client(config).get_async_httpx_client()
+        """Require a DELETE acknowledgment before creating another sandbox from the same snapshot."""
         try:
+            e2b = _require_e2b_sdk()
+            config = e2b.ConnectionConfig(
+                **{**self._api_params(), "request_timeout": _FAILED_RESTORE_CLEANUP_TIMEOUT_S}
+            )
+            client = e2b.api.client_async.get_api_client(config).get_async_httpx_client()
             async with asyncio.timeout(_FAILED_RESTORE_CLEANUP_TIMEOUT_S):
                 response = await client.delete(f"/sandboxes/{sandbox_id}")
-        except Exception:  # noqa: BLE001 - an unknown cleanup outcome prohibits replay
+        except Exception as error:  # noqa: BLE001 - an unknown cleanup outcome prohibits replay
+            LOGGER.warning(
+                "Not retrying E2B snapshot restore: deleting failed sandbox %s raised %r; "
+                "the sandbox is left to its timeout",
+                sandbox_id,
+                error,
+            )
             return False
-        # E2B acknowledges a completed kill with 204. A 404 may come from a stale replica, and 202 only
-        # acknowledges acceptance, so neither is enough to safely create a second sandbox.
+        # Require the provider's 204 kill acknowledgment. A 404 may come from a stale replica, and 202 only
+        # acknowledges acceptance, so neither authorizes another create.
+        if response.status_code != 204:
+            LOGGER.warning(
+                "Not retrying E2B snapshot restore: deleting failed sandbox %s returned HTTP %d; "
+                "the sandbox is left to its timeout",
+                sandbox_id,
+                response.status_code,
+            )
         return response.status_code == 204
 
     async def _create_sandbox(
@@ -1056,9 +1084,9 @@ class E2BProvider:
             message = f"POST /sandboxes returned HTTP {response.status_code}: {response.text[:500]}"
             # Classify the full response before truncating its display text. Only snapshot restores consume this
             # refusal; ordinary creates and ambiguous transport failures are still never replayed.
-            failed_clone = _WAIT_READY_SANDBOX_RE.search(response.text)
-            if response.status_code == 500 and failed_clone and "Connection reset by peer" in response.text:
-                raise _E2BWaitReadyError(message, sandbox_id=failed_clone.group(1))
+            failed_sandbox = _WAIT_READY_SANDBOX_RE.search(response.text)
+            if response.status_code == 500 and failed_sandbox and "Connection reset by peer" in response.text:
+                raise _E2BWaitReadyError(message, sandbox_id=failed_sandbox.group(1))
             error = E2BCreateError(message)
             # Read by ``create_from_snapshot`` to tell a missing snapshot from another refusal.
             error.status_code = response.status_code
