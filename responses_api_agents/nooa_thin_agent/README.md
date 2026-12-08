@@ -13,6 +13,7 @@ The agent is configuration. `agent` is `module:Class` of a NOOA agent; `agent_kw
 ```yaml
 agent: nooa_bench.gym:ShellAgent          # a plain NOOA agent with one shell tool
 agent: nooa_atom.gym:AtomHarness          # Atom, one session per rollout
+agent: nooa_bench.gym:BenchAgentHarness   # NOOA's BenchAgent
 agent_kwargs: {turn_method: handle_batch}
 ```
 
@@ -23,6 +24,10 @@ receives `run_command` (a shell into the task workspace) and `workdir` when it n
 - **`AtomHarness`** runs under Atom's benchmark policy when `agent_kwargs` carries `benchmark_policy`,
   `experimental_done_reflection` and `benchmark_allow_session_titles`. The policy receipt is written next to the
   result.
+
+- **The final text.** A NOOA task agent ends with a structured `TaskResult`, not a message. The rollout's last
+  assistant message is that result's `value` (the exact output the task asked for), or its `report` when `value`
+  is empty, so a verifier that grades the final text finds the answer. A plain agent's text answer is used as it is.
 
 ## Policy model settings
 

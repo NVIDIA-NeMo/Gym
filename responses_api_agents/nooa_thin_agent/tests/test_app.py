@@ -817,6 +817,9 @@ def test_the_final_text_is_the_agents_report_not_a_dump_of_its_result():
         "report": "<REASONING>12 + 30</REASONING><FINAL_ANSWER>42</FINAL_ANSWER>",
     }
     assert _final_text(result) == "<REASONING>12 + 30</REASONING><FINAL_ANSWER>42</FINAL_ANSWER>"
+    # The exact output the task asked for wins over the report written around it.
+    assert _final_text({**result, "value": "<FINAL_ANSWER>42</FINAL_ANSWER>"}) == "<FINAL_ANSWER>42</FINAL_ANSWER>"
+    assert _final_text({**result, "value": ""}) == result["report"]
     assert _final_text(type("Result", (), {"report": "done: 42"})()) == "done: 42"
     # Anything without a report is given as it is: a plain agent's text answer, or another structure.
     assert _final_text("DONE") == "DONE"

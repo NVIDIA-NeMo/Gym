@@ -156,12 +156,16 @@ _REQUEST_SAMPLING_FIELDS = ("temperature", "top_p", "max_output_tokens", "reason
 def _final_text(value: Any) -> str:
     """The agent's answer as the rollout's last assistant text, which text verifiers grade.
 
-    NOOA's task agents return a structured result whose ``report`` field is what the requester reads; a
-    verifier that looks for an answer in the final text (a tag, a number) finds it there, not in a dump of
-    the whole structure. Any other return value is given as it is.
+    NOOA's task agents return a structured ``TaskResult``. Its ``value`` field is "the exact output the task
+    asks for, with nothing added", so a verifier that looks for an answer in the final text (a tag, a number)
+    finds it there. A result without one gives its ``report``, the text written for the requester. Any other
+    return value is given as it is.
     """
-    report = value.get("report") if isinstance(value, dict) else getattr(value, "report", None)
-    return report if isinstance(report, str) and report.strip() else str(value)
+    for name in ("value", "report"):
+        text = value.get(name) if isinstance(value, dict) else getattr(value, name, None)
+        if isinstance(text, str) and text.strip():
+            return text
+    return str(value)
 
 
 _MCP_ATTRIBUTE = re.compile(r"[A-Za-z][A-Za-z0-9_-]*")
