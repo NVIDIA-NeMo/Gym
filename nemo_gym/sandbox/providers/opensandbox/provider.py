@@ -4466,6 +4466,8 @@ class OpenSandboxProvider:
         self, handle: SandboxHandle, source_path: str, target_path: Path, *, max_bytes: int
     ) -> int:
         """Count streamed bytes before writing; keep the old destination on failure or cancellation."""
+        from nemo_gym.sandbox.providers.opensandbox._http_transport import bounded_file_download
+
         if not self.supports_bounded_downloads:
             raise NotImplementedError("Bounded downloads require the guarded HTTP transport")
         if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 0:
@@ -4479,20 +4481,24 @@ class OpenSandboxProvider:
             size = 0
             try:
                 try:
-                    chunks = await handle.raw.files.read_bytes_stream(source_path)
-                    async for chunk in chunks:
-                        if len(chunk) > max_bytes - size:
-                            raise SandboxDownloadLimitError(source_path, max_bytes)
-                        # The SDK yields bounded HTTP chunks. Synchronous writes keep cancellation from
-                        # unlinking a partial file while a detached write thread still owns it.
-                        out.write(chunk)
-                        size += len(chunk)
-                except BaseException:
+                    with bounded_file_download(source_path, max_bytes):
+                        chunks = await handle.raw.files.read_bytes_stream(source_path)
+                        async for chunk in chunks:
+                            if len(chunk) > max_bytes - size:
+                                raise SandboxDownloadLimitError(source_path, max_bytes)
+                            # The SDK yields bounded HTTP chunks. Synchronous writes keep cancellation from
+                            # unlinking a partial file while a detached write thread still owns it.
+                            out.write(chunk)
+                            size += len(chunk)
+                except BaseException as error:
                     # A cleanup error must not replace a limit violation or cancellation.
                     if chunks is not None:
                         with suppress(Exception):
                             await chunks.aclose()
                         chunks = None
+                    for cause in explicit_causes(error):
+                        if isinstance(cause, SandboxDownloadLimitError):
+                            raise cause from None
                     raise
                 finally:
                     out.close()

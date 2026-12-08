@@ -1505,40 +1505,37 @@ async def test_a_verify_that_arrives_while_a_close_is_stopping_the_sandbox_is_ma
     assert create_sandbox.await_count == 1  # the agent sandbox only: no verifier was allocated
 
 
-def _docker_download_sandbox(monkeypatch: MonkeyPatch, tmp_path: Path, stderr: str) -> AsyncMock:
-    """An agent sandbox whose tar command succeeds and whose download goes through the real Docker provider's
-    download_file, with `docker cp` failing with `stderr`."""
-    from nemo_gym.sandbox.providers.docker import provider as docker_provider
+def _bounded_download_sandbox(monkeypatch: MonkeyPatch, failure: Exception) -> AsyncMock:
+    """Run the real bounded OpenSandbox provider path with only its SDK network operation replaced."""
+    from types import SimpleNamespace
 
-    monkeypatch.setattr(docker_provider, "_require_docker", lambda: "/usr/bin/docker")
-    provider = docker_provider.DockerProvider(exec={"exec_shell": "sh"})
+    from nemo_gym.sandbox.providers.opensandbox.provider import OpenSandboxProvider
 
-    async def run(argv: list[str], *, timeout_s: float | None, stdin: bytes | None = None) -> tuple[int, str, str]:
-        return 1, "", stderr
-
-    monkeypatch.setattr(provider, "_run", run)
+    provider = OpenSandboxProvider(
+        connection={"transport_backend": "httpx", "disable_connection_pooling": True}, operations={"retries": 0}
+    )
     handle = SandboxHandle(
-        sandbox_id="nemo-gym-x",
-        provider_name="docker",
-        raw=docker_provider._DockerContainer(name="nemo-gym-x", image="img", shell="sh", env={}, published_ports=()),
+        sandbox_id="agent",
+        provider_name="opensandbox",
+        raw=SimpleNamespace(files=SimpleNamespace(read_bytes_stream=AsyncMock(side_effect=failure))),
     )
     sandbox = AsyncMock()
-    sandbox.serialize.return_value = {"sandbox_id": "nemo-gym-x"}
-    sandbox.exec.return_value = _collected(10)  # the tar command succeeded and the archive is in the sandbox
+    sandbox.exec.return_value = _collected(10)
 
-    async def download(remote: str, local: Path, *, max_bytes: int) -> None:
-        await provider.download_file(handle, remote, Path(local))
+    async def download(remote: str, local: Path, *, max_bytes: int) -> int:
+        return await provider.download_file_bounded(handle, remote, local, max_bytes=max_bytes)
 
     sandbox.download_bounded.side_effect = download
     return sandbox
 
 
-async def test_a_docker_daemon_outage_during_the_download_masks_the_row_and_allocates_no_verifier(
+async def test_a_bounded_provider_outage_during_download_masks_the_row_and_allocates_no_verifier(
     task_assets: Path, tmp_path: Path, monkeypatch: MonkeyPatch
 ) -> None:
     server, request, create_sandbox = await _seeded_server(task_assets, monkeypatch)
-    agent_sandbox = _docker_download_sandbox(
-        monkeypatch, tmp_path, "Cannot connect to the Docker daemon at unix:///var/run/docker.sock."
+    agent_sandbox = _bounded_download_sandbox(
+        monkeypatch,
+        ConnectionError("sandbox service unavailable"),
     )
     server._agent_sessions["test-session"].sandbox = agent_sandbox
     # _seeded_server stubs _collect_workspace; these tests exercise the real one.
@@ -1556,11 +1553,7 @@ async def test_a_download_that_fails_after_the_archive_was_confirmed_is_masked(
     task_assets: Path, tmp_path: Path, monkeypatch: MonkeyPatch
 ) -> None:
     server, request, create_sandbox = await _seeded_server(task_assets, monkeypatch)
-    agent_sandbox = _docker_download_sandbox(
-        monkeypatch,
-        tmp_path,
-        "Error response from daemon: Could not find the file /tmp/workspace.tar.gz in container nemo-gym-x",
-    )
+    agent_sandbox = _bounded_download_sandbox(monkeypatch, FileNotFoundError("archive disappeared after stat"))
     server._agent_sessions["test-session"].sandbox = agent_sandbox
     # _seeded_server stubs _collect_workspace; these tests exercise the real one.
     monkeypatch.setattr(server, "_collect_workspace", type(server)._collect_workspace.__get__(server))
@@ -1569,8 +1562,8 @@ async def test_a_download_that_fails_after_the_archive_was_confirmed_is_masked(
 
     # The collect command already confirmed a regular archive in the sandbox (a missing one fails there and is scored),
     # so a transfer that then fails is this server's: masked, never a scored 0.
-    assert response.mask_sample is True and response.failure_kind == "verifier_error"
-    assert "docker cp download" in (response.verifier_error or "")
+    assert response.mask_sample is True and response.failure_kind == "provider_request_failed"
+    assert "archive disappeared after stat" in (response.verifier_error or "")
     assert create_sandbox.await_count == 1
 
 
@@ -1626,7 +1619,8 @@ async def test_archive_swap_is_stopped_by_the_transfer_limit(task_assets, monkey
     sandbox.download_bounded.side_effect = SandboxDownloadLimitError("/tmp/workspace.tar.gz", 10)
     _use_real_collection(server, monkeypatch)
     response = await server.verify(request, NL2RepoBenchVerifyRequest.model_validate(_request()))
-    assert response.reward == 0.0 and not getattr(response, "mask_sample", False)
+    assert response.reward == 0.0 and response.mask_sample is True
+    assert response.failure_kind == "verifier_error"
     assert "exceeds workspace_tar_max_bytes" in response.verifier_error
     sandbox.download_bounded.assert_awaited_once()
     assert sandbox.download_bounded.await_args.kwargs == {"max_bytes": 10}
@@ -1669,3 +1663,45 @@ async def test_unbounded_only_provider_is_not_used_as_a_fallback(task_assets, mo
     assert response.mask_sample is True and response.failure_kind == "verifier_error"
     sandbox.download.assert_not_awaited()
     assert create.await_count == 1
+
+
+async def test_typed_seed_rejects_a_path_identifier_before_allocating(task_assets, monkeypatch):
+    server = NL2RepoBenchResourcesServer(config=_config(task_assets), server_client=MagicMock(spec=ServerClient))
+    create = AsyncMock()
+    monkeypatch.setattr(server, "_create_sandbox", create)
+    request = MagicMock()
+    request.session = {}
+    seed = ResourcesSeedSessionRequest(
+        resources_session_id="group/session",
+        episode_id=EpisodeId(rollout_id="0-0"),
+        task_id=TaskId(taskset="nl2repobench:benchmark", task_id="example-task"),
+        task_data={key: value for key, value in _request().items() if key != "response"},
+    )
+    with pytest.raises(ValueError, match="single path components"):
+        await server.seed_session(request, seed)
+    create.assert_not_awaited()
+    # Simulate a session allocated by an older server before this validation existed.
+    server, request, _ = await _seeded_server(task_assets, monkeypatch)
+    live = server._agent_sessions.pop("test-session")
+    server._agent_sessions["group/session"] = live
+    request.session[SESSION_ID_KEY] = "group/session"
+    with pytest.raises(ValueError, match="single path components"):
+        await server.verify(request, NL2RepoBenchVerifyRequest.model_validate(_request()))
+    live.sandbox.stop.assert_awaited_once()
+    assert "group/session" not in server._agent_sessions
+
+
+async def test_verify_refuses_a_sibling_artifact_symlink_and_releases_the_sandbox(task_assets, monkeypatch, tmp_path):
+    logs = tmp_path / "logs"
+    sibling = logs / "example-task" / "other-session"
+    sibling.mkdir(parents=True)
+    marker = sibling / "keep"
+    marker.write_text("other session")
+    (sibling.parent / "test-session").symlink_to(sibling, target_is_directory=True)
+    server, request, _ = await _seeded_server(task_assets, monkeypatch, logs_dir=logs)
+    sandbox = server._agent_sessions["test-session"].sandbox
+    with pytest.raises(ValueError, match="symlink"):
+        await server.verify(request, NL2RepoBenchVerifyRequest.model_validate(_request()))
+    assert marker.read_text() == "other session"
+    sandbox.stop.assert_awaited_once()
+    server._collect_workspace.assert_not_awaited()

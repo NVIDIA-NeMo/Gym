@@ -186,7 +186,7 @@ exit "$status"
 
 @requires_timeout
 @pytest.mark.parametrize("implementation", ["host", "child_only"])
-@pytest.mark.parametrize("tool", ["mkdir", "cp"])
+@pytest.mark.parametrize("tool", ["mkdir", "find", "cp"])
 async def test_copy_ends_in_the_sandbox_at_its_limit(tmp_path, source, monkeypatch, caplog, tool, implementation):
     # A mkdir or a cp that is still running at the limit, and that would write after it.
     late, pid = tmp_path / "late", tmp_path / "pid"
@@ -217,7 +217,7 @@ async def test_copy_ends_in_the_sandbox_at_its_limit(tmp_path, source, monkeypat
 
 
 @requires_timeout
-@pytest.mark.parametrize("location", ["target", "parent", "nested"])
+@pytest.mark.parametrize("location", ["target", "parent"])
 async def test_copy_refuses_destination_symlinks(tmp_path, source, caplog, location):
     outside = tmp_path / "outside"
     outside.mkdir()
@@ -230,9 +230,6 @@ async def test_copy_refuses_destination_symlinks(tmp_path, source, caplog, locat
     elif location == "parent":
         root.rmdir()
         root.symlink_to(outside, target_is_directory=True)
-    else:
-        target.mkdir()
-        (target / "2026").symlink_to(outside, target_is_directory=True)
     await copy_sandbox_directory(LocalSandbox(), str(source), str(target), time_left_s=None, name=NAME)
     assert (outside / "second.jsonl").read_text() == "keep"
     assert not (outside / "first.jsonl").exists()
@@ -249,4 +246,26 @@ async def test_copy_preserves_source_links_without_reading_their_targets(tmp_pat
     assert (target / "link").is_symlink()
     assert os.readlink(target / "link") == str(secret)
     assert (target / "first.jsonl").is_file()
+    assert not logged(caplog)
+
+
+@requires_timeout
+async def test_repeated_capture_replaces_destination_links_without_following_them(tmp_path, source, caplog):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "first.jsonl").write_text("keep")
+    (source / "link").symlink_to(outside, target_is_directory=True)
+    target = tmp_path / "logs"
+    sandbox = LocalSandbox()
+    await copy_sandbox_directory(sandbox, str(source), str(target), time_left_s=None, name=NAME)
+    (source / "later.jsonl").write_text("next transcript")
+    # A pre-existing destination directory link must be unlinked, not traversed by cp.
+    shutil.rmtree(target / "2026")
+    (target / "2026").symlink_to(outside, target_is_directory=True)
+    await copy_sandbox_directory(sandbox, str(source), str(target), time_left_s=None, name=NAME)
+    assert (target / "later.jsonl").read_text() == "next transcript"
+    assert (target / "2026" / "second.jsonl").is_file()
+    assert (outside / "first.jsonl").read_text() == "keep"
+    assert not (outside / "second.jsonl").exists()
+    assert (target / "link").is_symlink()
     assert not logged(caplog)

@@ -536,7 +536,12 @@ def _artifact_path(base_dir: Path, *components: str) -> Path:
         if not component or component in {".", ".."} or any(c in component for c in ("/", "\\", "\x00")):
             raise ValueError("Artifact identifiers must be single path components")
     base = _resolve_repo_path(base_dir)
-    path = base.joinpath(*components).resolve()
+    path = base
+    for component in components:
+        path = path / component
+        if path.is_symlink():
+            raise ValueError("Artifact path escapes its configured root through a symlink")
+    path = path.resolve()
     if not path.is_relative_to(base) or path == base:
         raise ValueError("Artifact path escapes its configured root")
     return path
@@ -1258,6 +1263,8 @@ class NL2RepoBenchResourcesServer(SimpleResourcesServer):
                 f"agent_network_mode={self.config.agent_network_mode!r} is not supported on agent sessions yet: use "
                 "agent_network_mode=official, or the relay preset (opencode_sandboxed_agent.yaml)"
             )
+        if isinstance(body, ResourcesSeedSessionRequest):
+            _artifact_path(self.config.logs_dir, body.resources_session_id)
         # The base binds the session, releases a previous run and calls initialize_session_state.
         response = await super().seed_session(body, request=request)
         session = self._agent_sessions.get(str(request.session[SESSION_ID_KEY]))
@@ -1321,11 +1328,11 @@ class NL2RepoBenchResourcesServer(SimpleResourcesServer):
                 await sandbox.download_bounded(
                     "/tmp/workspace.tar.gz", local_tar_path, max_bytes=self.config.workspace_tar_max_bytes
                 )
-            except SandboxDownloadLimitError:
-                return (
-                    None,
-                    f"Collected workspace tar exceeds workspace_tar_max_bytes ({self.config.workspace_tar_max_bytes} bytes)",
-                )
+            except SandboxDownloadLimitError as error:
+                # A post-stat change or an encoded response is inconclusive, like the existing size mismatch.
+                raise WorkspaceCollectionInfrastructureError(
+                    "Workspace transfer exceeds workspace_tar_max_bytes after collection"
+                ) from error
             tar_bytes = local_tar_path.read_bytes()
         if len(tar_bytes) != size:
             raise WorkspaceCollectionInfrastructureError(
@@ -1440,7 +1447,6 @@ class NL2RepoBenchResourcesServer(SimpleResourcesServer):
 
     async def verify(self, request: Request, body: NL2RepoBenchVerifyRequest) -> NL2RepoBenchVerifyResponse:
         session_id = str(request.session.get(SESSION_ID_KEY, "unknown"))
-        _artifact_path(self.config.logs_dir, session_id)
         # The base holds the session lock for the whole verification and keeps its result for the close retry window,
         # so a repeated /verify (a client replaying a request whose response was lost) waits for the first and returns
         # its score instead of grading again against a session the first already released.
@@ -1462,8 +1468,11 @@ class NL2RepoBenchResourcesServer(SimpleResourcesServer):
         task = _resolve_task(body, self._task_store, registry_template=self.config.task_image_registry_template)
         current_task_id = task_id(task)
         log_dir = _artifact_path(self.config.logs_dir, current_task_id, session_id)
-        if self.config.save_workspace_dir is not None:
+        workspace_save_path = (
             _artifact_path(self.config.save_workspace_dir, current_task_id, f"{session_id}.tar.gz")
+            if self.config.save_workspace_dir is not None
+            else None
+        )
         current_task_image = task_image(task, registry_template=self.config.task_image_registry_template)
         sandbox_handle = body.sandbox_handle
 
@@ -1541,14 +1550,9 @@ class NL2RepoBenchResourcesServer(SimpleResourcesServer):
         workspace_bytes = len(workspace_tar)
 
         saved_workspace_path: str | None = None
-        if self.config.save_workspace_dir is not None and workspace_error is None and workspace_tar:
-            workspace_save_path = _artifact_path(
-                self.config.save_workspace_dir, current_task_id, f"{session_id}.tar.gz"
-            )
+        if workspace_save_path is not None and workspace_error is None and workspace_tar:
             workspace_save_path.parent.mkdir(parents=True, exist_ok=True)
-            _artifact_path(self.config.save_workspace_dir, current_task_id, f"{session_id}.tar.gz").write_bytes(
-                workspace_tar
-            )
+            workspace_save_path.write_bytes(workspace_tar)
             saved_workspace_path = str(workspace_save_path)
 
         sandbox: AsyncSandbox | None = None
@@ -1612,10 +1616,10 @@ class NL2RepoBenchResourcesServer(SimpleResourcesServer):
         # log_dir is a nominal per-session path; clearing is a no-op unless something else wrote
         # into it (e.g. save_workspace_dir, which is a separate directory, unaffected by this).
         if self.config.clear_verifier_logs:
-            rmtree(str(_artifact_path(self.config.logs_dir, current_task_id, session_id)), ignore_errors=True)
+            rmtree(str(log_dir), ignore_errors=True)
             log_dir_str = ""
         else:
-            _artifact_path(self.config.logs_dir, current_task_id, session_id).mkdir(parents=True, exist_ok=True)
+            log_dir.mkdir(parents=True, exist_ok=True)
             log_dir_str = str(log_dir)
 
         clean_reward = _clean_reward_for(current_task_id, result, self.config.clean_exclude_tasks)
