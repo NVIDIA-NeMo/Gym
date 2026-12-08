@@ -830,8 +830,8 @@ A reward of `1` or an HTTP `200` response alone does not prove that an episode w
 
 #### Report a cause; let the environment decide
 
-`SimpleResponsesAPIAgent` provides `classify_outcome(native_result) -> AgentOutcome`
-and `report_outcome(response, native_result)`. The default classifier returns
+`SimpleResponsesAPIAgent` provides `classify_outcome(native_result) -> AgentOutcome`,
+`report_outcome(response, native_result)` and `report_context_limit(response)`. The default classifier returns
 `unknown`; override it using native evidence when available. Call `report_outcome`
 before returning a failed response; inheritance alone does not attach metadata.
 Keep text parsing in the classifier and document the tested runtime version.
@@ -866,9 +866,20 @@ Use `model_context_limit` only when a provider or harness explicitly reports tha
 model's context window was exceeded. HTTP 400 or 413 alone does not establish that
 cause. Report a context-limit stop as `status="incomplete"` with this reason: the
 partial work proceeds to verification without an automatic episode retry.
+`report_outcome` states the cause of a `failed` response only, so call
+`report_context_limit(response)` on the `incomplete` response of such a stop. The adapter
+decides from the harness's own evidence that the turn ended this way, and it sets the
+status and no error. The method adds `model_context_limit` to the response's metadata
+and changes nothing else. `codex_agent`, `claude_code_agent`, `droid_agent` and
+`opencode_agent` call it.
 
-The helper writes JSON to `response.metadata.ng_agent_outcome`; `status_code` is the
-upstream model request's status, not the agent endpoint's HTTP status. The
+`report_outcome` and `report_context_limit` write JSON to
+`response.metadata.ng_agent_outcome`; `status_code` is the
+upstream model request's status, not the agent endpoint's HTTP status. To read the
+outcome back from a response, call `reported_agent_outcome(response)` from
+`nemo_gym.agents`. It returns the `AgentOutcome`, or `None` when the response states no
+outcome or a malformed one. In an `incomplete` response the outcome names the limit that
+ended the turn, and in a `failed` response it names the cause of the failure. The
 `single_agent_turn` and `harbor` Environment Servers apply this default policy to classified
 failed responses after closing the agent:
 

@@ -4616,6 +4616,39 @@ def test_context_overflow_message_after_another_exit_code_stays_an_execution_err
         client.post("/v1/agent_sessions/close", json=close_body(session_id)).raise_for_status()
 
 
+@pytest.mark.parametrize("case", ["reported", "runner-error", "killed-after-reporting"])
+def test_context_overflow_cause_and_graded_agent_error_exclude_each_other(setup, case) -> None:
+    """Codex's last turn.failed is a context overflow, and verify_after_agent_error is set.
+
+    The overflow is the turn's cause only after exit code 1 without a runner error, and such a run has no error to
+    grade.
+    """
+    agent, sandbox = setup
+    sandbox.result["return_code"] = 128 + signal.SIGKILL if case == "killed-after-reporting" else 1
+    if case == "runner-error":
+        sandbox.result["error"] = "cleanup: Sandbox tool processes remain alive"
+    transcript = [{"type": "turn.started"}, MODEL_OUTPUT, *codex_error(CODEX_CONTEXT_OVERFLOW)]
+    result, _, probed = run_codex_transcript(agent, sandbox, transcript)
+    assert probed is (case == "killed-after-reporting")
+    if case == "runner-error":
+        # The runner's error is not graded: an execution error.
+        assert result.status_code == 502, result.text
+        return
+    assert result.status_code == 200, result.text
+    response = NeMoGymResponse.model_validate(result.json())
+    assert response.error is None
+    if case == "reported":
+        assert response.status == "incomplete"
+        assert "graded_agent_error" not in response.metadata
+        assert json.loads(response.metadata["ng_agent_outcome"]) == {"failure_kind": "model_context_limit"}
+    else:
+        assert response.status == "failed"
+        assert response.metadata["graded_agent_error"].startswith(f"exit {sandbox.result['return_code']}: ")
+        assert "ng_agent_outcome" not in response.metadata
+    # The Environment Server's outcome policy verifies both responses.
+    assert agent_outcome_policy(response) == OutcomeAction.VERIFY
+
+
 @pytest.mark.parametrize("case", ["budget", "operator", "unknown_kill", "cleanup_failed"])
 async def test_stopped_response_keeps_its_outcome_through_collection_and_resume(setup, tmp_path, monkeypatch, case):
     """An acknowledged stop marks the response; actual verification and failures still decide its outcome."""

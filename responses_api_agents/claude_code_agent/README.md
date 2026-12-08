@@ -409,7 +409,10 @@ reply and three that answered its request to resume. The activation is returned 
 `incomplete_details.reason` `max_output_tokens`. It states no cause, and the Environment Server verifies it.
 
 A turn that ended on a request above the model's context window is returned `incomplete`, without an error, with the
-cause `model_context_limit` in `metadata.ng_agent_outcome`. The Environment Server verifies an `incomplete` response,
+cause `model_context_limit` in `metadata.ng_agent_outcome`. `SimpleResponsesAPIAgent.report_context_limit` writes that
+cause: see
+[Report a cause; let the environment decide](../../fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx#report-a-cause-let-the-environment-decide).
+The Environment Server verifies an `incomplete` response,
 whatever its `agent_outcome_policy` holds. The agent recognizes two `result` events of Claude Code 2.1.312. In one,
 Claude Code names the overflow itself with the terminal reason `prompt_too_long`. In the other, vLLM refused the
 request with the status 400 and a message that names the maximum context length or the maximum model length, such as
