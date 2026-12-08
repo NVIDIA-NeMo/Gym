@@ -82,8 +82,9 @@ mmmu_pro_mcqa_simple_agent:
   `expected_answer` letter and `options` in the MCQA format `[{"A": "text"}, ...]`
   with non-null values for every valid choice. Match screenshot rows to the
   standard split by upstream ID and check the gold letter and option count.
-  Keep the choices and gold answer outside the screenshot model input. Cache
-  prepared data by revision and mode so stale data cannot satisfy a new pin.
+  Keep the gold answer outside both model inputs and the choices outside the
+  screenshot input. Key the preparation cache by dataset revision, mode, and
+  prompt and renderer versions.
 - Preserve every `<image N>` occurrence in the standard question and ordered
   options. The same image can occur more than once, and some standard requests
   need up to 35 image blocks. Reject missing referenced images during
@@ -112,11 +113,14 @@ mmmu_pro_mcqa_simple_agent:
   or judge credentials. Keep prepared data out of Git.
 - Check the 1,730-row counts and unique IDs, image ordering and repeats, the
   largest standard request, and the absence of transcribed question text from
-  the vision model input.
-- Replay fixed responses covering correct, incorrect, ambiguous, and unparsed
-  answers. Document grading differences against the authors’ evaluator.
+  the vision model input. Compare rendered examples with the authors' input
+  construction in both modes.
+- Replay correct, incorrect, ambiguous, and unparsed answers, including earlier
+  answer lines, leading letters in prose, and boxed answers. Document grading
+  differences against the authors' evaluator.
 - Run a real smoke evaluation in both modes, including the 35-image standard
   request. Make sure the endpoint allows that many image blocks and enough
-  context for the prompt and answer. Track serving failures and truncated or
-  empty replies separately from unparseable answers. Verify per-mode scores
-  and their mean on full runs.
+  context for the prompt and answer. Record serving refusals as infrastructure
+  failures and retry after correcting the endpoint limits. Report truncated or
+  empty model replies separately from parse misses. Require full runs with no
+  unresolved serving failures before reporting per-mode scores or their mean.
