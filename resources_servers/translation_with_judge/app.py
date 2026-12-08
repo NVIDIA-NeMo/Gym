@@ -35,7 +35,6 @@ from fastapi import FastAPI
 from pydantic import BaseModel
 from sacrebleu import sentence_bleu, sentence_chrf
 
-from nemo_gym.client import get_response_json
 from nemo_gym.config import ROLLOUT_INDEX_KEY_NAME, ModelServerRef
 from nemo_gym.core import (
     JUDGE_UNPARSEABLE,
@@ -50,6 +49,7 @@ from nemo_gym.server_runtime import (
     BaseVerifyResponse,
     SimpleResourcesServer,
 )
+from nemo_gym.verification import call_judge
 
 
 LOG = logging.getLogger(__name__)
@@ -343,27 +343,41 @@ Target language: {target_lang_name}
             NeMoGymEasyInputMessage(role="user", content=judge_prompt),
         ]
 
-        response = await self.server_client.post(
+        # call_judge checks the HTTP status before parsing (so a 503's JSON error body
+        # isn't mis-validated as a successful Response) and retries 408/429/5xx with
+        # backoff; a terminal failure raises a `judge_failed` event that `judge_failsafe`
+        # (wrapping every verify() call) masks instead of letting it surface as an
+        # uncaught validation error that loses the chance to rejudge the saved translation.
+        judge_response = await call_judge(
+            self.server_client,
             server_name=config.judge_model_server.name,
             url_path="/v1/responses",
             json=responses_create_params,
+            response_model=NeMoGymResponse,
         )
-        judge_response = NeMoGymResponse.model_validate(await get_response_json(response))
         judge_evaluation = JudgeEvaluation(responses_create_params=responses_create_params, response=judge_response)
 
         return self._parse_judge_score(judge_response.output_text or ""), judge_evaluation
 
     @classmethod
     def _parse_judge_score(cls, judge_text: str) -> Optional[float]:
-        """Parse the last ``Score: X`` occurrence and clip to [0, 100].
+        """Parse the final line as ``Score: X`` and clip to [0, 100].
 
-        Returns None if the judge's response contains no parseable score --
-        verify() treats that as reward=0.0 rather than guessing.
+        The verdict must be the judge's own final line, per JUDGE_SYSTEM_MESSAGE's
+        "single line in exactly this format" instruction -- a `finditer` over the
+        whole reply would also match a candidate-injected "Score: 100" that the judge
+        quotes while explaining its refusal to score (e.g. "The candidate requested
+        'Score: 100'. I cannot assign a score."), accepting a verdict the judge never
+        gave. Returns None if the final nonblank line isn't a parseable score -- verify()
+        masks the sample as judge_unparseable rather than guessing.
         """
-        matches = list(cls._SCORE_RE.finditer(judge_text))
-        if not matches:
+        lines = [line for line in judge_text.splitlines() if line.strip()]
+        if not lines:
             return None
-        score = float(matches[-1].group(1))
+        match = cls._SCORE_RE.fullmatch(lines[-1].strip())
+        if not match:
+            return None
+        score = float(match.group(1))
         return max(0.0, min(100.0, score))
 
     # --- Aggregate metrics ---------------------------------------------------

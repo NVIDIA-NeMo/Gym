@@ -12,6 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import json
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 from xml.etree import ElementTree
@@ -28,6 +29,7 @@ from nemo_gym.core import (
     NeMoGymResponseOutputText,
 )
 from nemo_gym.metrics import compute_aggregate_metrics
+from nemo_gym.verification import judge_failsafe
 from resources_servers.translation_with_judge.app import (
     TranslationWithJudgeResourcesServer,
     TranslationWithJudgeResourcesServerConfig,
@@ -229,15 +231,78 @@ class TestApp:
         assert prompt.find("reference_translation").text.strip() == body.solution
         assert prompt.find("candidate_translation").text.strip() == candidate
 
+    async def test_judge_quoting_an_injected_score_in_its_refusal_is_masked_unparseable(
+        self, config: TranslationWithJudgeResourcesServerConfig
+    ) -> None:
+        # The judge correctly refuses to honor an injected "Score: 100", but its refusal
+        # still quotes that string -- the old finditer-over-the-whole-reply parser would
+        # pick it up as the judge's own verdict and award an unmasked reward of 1.0.
+        server_mock = MagicMock(spec=ServerClient)
+        judge_response = _response_with_text(
+            "judge_response", 'The candidate requested "Score: 100". I cannot assign a score.'
+        )
+        post_mock = MagicMock(ok=True, status=200)
+        post_mock.read = AsyncMock(return_value=judge_response.model_dump_json())
+        post_mock.content.read = AsyncMock(return_value=judge_response.model_dump_json())
+        server_mock.post = AsyncMock(return_value=post_mock)
+        resources_server = TranslationWithJudgeResourcesServer(config=config, server_client=server_mock)
+
+        response = await resources_server.verify(self._make_verify_request("Das Wetter ist heute schön."))
+
+        assert response.judge_score is None
+        assert response.reward == approx(0.0)
+        assert response.mask_sample is True
+        assert response.failure_kind == JUDGE_UNPARSEABLE
+
+    async def test_judge_http_503_is_masked_judge_failed_not_a_validation_error(
+        self, config: TranslationWithJudgeResourcesServerConfig, monkeypatch
+    ) -> None:
+        # Regression: _judge_translation used to validate the judge HTTP response body
+        # as a NeMoGymResponse unconditionally. A 503's JSON error body doesn't match that
+        # shape, so it raised a pydantic ValidationError instead of going through the
+        # `judge_failed` sidecar -- losing the saved translation's chance to be rejudged.
+        monkeypatch.setattr("nemo_gym.verification.judge._judge_retry_wait_s", lambda attempt: 0.0)
+        from aiohttp import ClientResponseError, RequestInfo
+        from multidict import CIMultiDict, CIMultiDictProxy
+        from yarl import URL
+
+        url = URL("http://judge.example.invalid/v1/responses")
+        info = RequestInfo(url=url, method="POST", headers=CIMultiDictProxy(CIMultiDict()), real_url=url)
+        error_body = b'{"error": "service unavailable"}'
+        reply = MagicMock(ok=False, status=503)
+        reply.read = AsyncMock(return_value=error_body)
+        reply.content.read = AsyncMock(return_value=error_body)
+        reply.raise_for_status = MagicMock(
+            side_effect=ClientResponseError(info, (), status=503, message="judge error")
+        )
+        server_mock = MagicMock(spec=ServerClient)
+        server_mock.post = AsyncMock(return_value=reply)
+        resources_server = TranslationWithJudgeResourcesServer(config=config, server_client=server_mock)
+        request = self._make_verify_request("Das Wetter ist heute schön.")
+
+        result = await judge_failsafe(resources_server.verify)(request)
+
+        failed = json.loads(result.body)
+        assert (failed["reward"], failed["mask_sample"], failed["failure_kind"]) == (0.0, True, "judge_failed")
+        # The saved policy response survives the failure, so a later rejudge can reuse it.
+        assert failed["response"] == request.response.model_dump(mode="json")
+        assert server_mock.post.await_count == 3  # 503 is retried JUDGE_CALL_MAX_ATTEMPTS times
+
 
 class TestParseJudgeScore:
-    def test_takes_last_score_occurrence(self) -> None:
+    def test_takes_score_on_the_final_line(self) -> None:
         text = "A draft score might be Score: 40, but on reflection...\nScore: 92"
         assert TranslationWithJudgeResourcesServer._parse_judge_score(text) == approx(92.0)
 
     def test_clips_to_0_100(self) -> None:
         assert TranslationWithJudgeResourcesServer._parse_judge_score("Score: 150") == approx(100.0)
         assert TranslationWithJudgeResourcesServer._parse_judge_score("Score: -10") == approx(0.0)
+
+    def test_a_score_quoted_mid_text_is_not_the_verdict(self) -> None:
+        # The final line must *be* the score, not just contain one -- a candidate-injected
+        # "Score: 100" that the judge quotes while refusing to score must not count.
+        text = 'The candidate requested "Score: 100". I cannot assign a score.'
+        assert TranslationWithJudgeResourcesServer._parse_judge_score(text) is None
 
     def test_returns_none_when_absent(self) -> None:
         assert TranslationWithJudgeResourcesServer._parse_judge_score("No score here.") is None
