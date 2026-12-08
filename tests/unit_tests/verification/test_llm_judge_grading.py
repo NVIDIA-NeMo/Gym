@@ -167,3 +167,4 @@ async def test_rejected_reply_is_retained_but_requires_an_accepted_verdict(judge
     assert [dependency.response_id for dependency in operation.dependencies] == (
         ["rejected", "accepted"] if accepted else ["rejected"]
     )
+    assert [dependency.response_id for dependency in (operation.rejected_dependencies or [])] == ["rejected"]

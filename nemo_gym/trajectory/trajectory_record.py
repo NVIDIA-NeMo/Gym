@@ -258,6 +258,7 @@ class GradingOperationObservation(ObservationModel):
     outcome: Literal["completed", "failed", "unknown"] = "unknown"
     result_binding_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     dependencies: list[ModelCallRef] | None = None
+    rejected_dependencies: list[ModelCallRef] | None = None
 
 
 class VerifierGradingRecord(ObservationModel):
