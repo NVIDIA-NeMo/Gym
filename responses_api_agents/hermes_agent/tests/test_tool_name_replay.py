@@ -146,16 +146,17 @@ def test_repaired_tool_matches_pinned_history_without_misattributed_tokens(tmp_p
 
 
 @pytest.mark.parametrize(
-    "source_ids,first_name,retain_tokens",
+    "source_ids,first_name,retain_tokens,content",
     [
-        (("chatcmpl-tool-a", "chatcmpl-tool-b"), "terminal", False),
-        (("chatcmpl-tool-a", "chatcmpl-tool-b"), "terminal", True),
-        (("chatcmpl-tool-a", "chatcmpl-tool-b"), "termnal", True),
-        (("same", "same"), "termnal", True),
+        (("chatcmpl-tool-a", "chatcmpl-tool-b"), "terminal", False, None),
+        (("chatcmpl-tool-a", "chatcmpl-tool-b"), "terminal", True, None),
+        (("chatcmpl-tool-a", "chatcmpl-tool-b"), "terminal", True, "[memory]"),
+        (("chatcmpl-tool-a", "chatcmpl-tool-b"), "termnal", True, None),
+        (("same", "same"), "termnal", True, None),
     ],
 )
 def test_repaired_parallel_calls_keep_upstream_aliases_and_duplicate_id_repair(
-    tmp_path, source_ids, first_name, retain_tokens
+    tmp_path, source_ids, first_name, retain_tokens, content
 ):
     calls = [
         {
@@ -165,7 +166,7 @@ def test_repaired_parallel_calls_keep_upstream_aliases_and_duplicate_id_repair(
         }
         for index, (source_id, name) in enumerate(zip(source_ids, (first_name, "terminal"), strict=True))
     ]
-    first = _completion({"content": None, "tool_calls": calls, "generation_token_ids": [31, 32]})
+    first = _completion({"content": content, "tool_calls": calls, "generation_token_ids": [31, 32]})
     first["id"] = "sample-batch"
     final = _completion({"content": "done"})
     final["id"] = "sample-final"
@@ -178,7 +179,8 @@ def test_repaired_parallel_calls_keep_upstream_aliases_and_duplicate_id_repair(
         assert output["result"]["completed"]
         assert len(model.requests) == 2
         histories.append([request["messages"] for request in model.requests])
-    if first_name == "terminal" and retain_tokens:
+    expect_tokens = first_name == "terminal" and retain_tokens and content is None
+    if expect_tokens:
         # Gym echoes the original model tokens alongside the retained tool calls for inline training.
         expected = next(message for message in histories[0][1] if message.get("tool_calls"))
         expected["generation_token_ids"] = [31, 32]
@@ -194,7 +196,7 @@ def test_repaired_parallel_calls_keep_upstream_aliases_and_duplicate_id_repair(
     calls = [item for item in response.output if item.type == "function_call"]
     assert [item.call_id for item in calls] == observed_ids
     tool_message = next(item for item in response.output if item.type == "message")
-    assert tool_message.generation_token_ids == ([31, 32] if first_name == "terminal" and retain_tokens else [])
+    assert tool_message.generation_token_ids == ([31, 32] if expect_tokens else [])
 
 
 def test_delegated_tool_repair_keeps_child_history_and_observations_scoped(tmp_path):

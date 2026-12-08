@@ -181,10 +181,9 @@ def configure_model_calls(
                 ],
             }
         if summary_responses is not None:
-            # Hermes keeps only plain summary text, even when the sampled reply also contained a tool call.
-            text = raw.content
-            if raw.tool_calls or getattr(raw, "reasoning_content", None) or getattr(normalized, "reasoning", None):
-                text = None
+            # The summary handler keeps only plain text, discarding other sampled fields.
+            other_fields = raw.model_dump(exclude={"role", "content", *fields}, exclude_none=True)
+            text = None if any(other_fields.values()) else raw.content
             summary_responses.append((text, bundle, response_id))
         return normalized
 
@@ -216,7 +215,14 @@ def configure_model_calls(
         if (ids_match or retain_inline_tokens_on_tool_id_change) and functions == provider_data.get(
             "gym_sampled_functions", []
         ):
-            message.update(provider_data.get("gym_training", {}))
+            bundle = provider_data.get("gym_training", {})
+            if calls and bundle and assistant_message.content:
+                # The pinned tool-round handler drops these markers after _build_assistant_message returns.
+                from agent.conversation_loop import _STALE_MARKER_RE
+
+                if _STALE_MARKER_RE.fullmatch(assistant_message.content.strip()):
+                    bundle = {}
+            message.update(bundle)
         remember_message(message, provider_data.get("gym_response_id"))
         return message
 

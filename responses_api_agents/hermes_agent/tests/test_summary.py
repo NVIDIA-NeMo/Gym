@@ -130,6 +130,8 @@ pathlib.Path(sys.argv[3]).write_text(json.dumps(agent._build_assistant_message(n
         {},
         {"tool_calls": [{"type": "function", "id": "tool", "function": {"name": "terminal", "arguments": "{}"}}]},
         {"reasoning_content": "working"},
+        {"reasoning_details": [{"type": "reasoning.text", "text": "working"}]},
+        {"refusal": "declined"},
     ],
 )
 def test_summary_retry_attaches_only_the_final_attempt_tokens(tmp_path, extra):
