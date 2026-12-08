@@ -17,6 +17,14 @@ from responses_api_agents.hermes_agent.runtime import host_python
 from responses_api_agents.hermes_agent.tests.test_sandbox_runner import _completion, _ModelServer, _payload, _run
 
 
+@pytest.fixture(autouse=True)
+def isolated_working_directory(monkeypatch, tmp_path):
+    # Hermes snapshots the current Git workspace into its system prompt at each worker launch.
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.chdir(workspace)
+
+
 def _run_vanilla(payload: dict, session: Path) -> dict:
     """Use the pinned worker with Gym's model-response hooks disabled, retaining identical runtime settings."""
     input_path, output_path = session / "vanilla-input.json", session / "vanilla-output.json"
