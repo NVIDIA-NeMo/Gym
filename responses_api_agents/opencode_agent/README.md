@@ -74,7 +74,8 @@ It requires `resources_server` and refuses sandbox-session `/run` calls.
 New configurations should use the default `app.py` and agent sessions below.
 
 A local run that OpenCode ends with a nonzero exit is reported as a sandbox session reports it. The response is
-`failed`, with the endpoint's HTTP status when OpenCode recorded one; a context overflow leaves it `incomplete`.
+`failed`, with the endpoint's HTTP status when OpenCode recorded one; a context overflow leaves it `incomplete`,
+with the cause `model_context_limit`.
 This entry point verifies only the responses the agent outcome policy grades: an endpoint outage or an unexplained
 exit fails the rollout with HTTP 502 and no reward instead of scoring 0, while a rejected request (400, 413, 422)
 and a context overflow are graded.
@@ -316,6 +317,11 @@ SSE error whose message starts with `HTTP <status>: `. The adapter classifies th
 like an API error, with and without `verify_after_agent_error`: the response is `failed` and states the outcome
 `model_request_error` with that status. The refusal of a request above the context window states no status in its
 message and is not classified this way.
+A turn that OpenCode ended with its own context overflow error (`ContextOverflowError`) is returned `incomplete`,
+without an error, with the cause `model_context_limit` in `metadata.ng_agent_outcome`.
+`SimpleResponsesAPIAgent.report_context_limit` writes that cause: see
+[Report a cause; let the environment decide](../../fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx#report-a-cause-let-the-environment-decide).
+The Environment Server verifies an `incomplete` response under every outcome policy.
 For training, enable run-level and agent-level `token_id_capture`: Gym records each call's
 prompt token IDs, generated token IDs and log probabilities at the model server, and a call whose backend returns
 none leaves the capture incomplete. OpenCode’s session store supplies turn and tool evidence. On 1.19.6 and 2.3.2 the

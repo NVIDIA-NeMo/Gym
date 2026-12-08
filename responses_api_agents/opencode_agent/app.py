@@ -1541,6 +1541,8 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             if fields["failure_report"] is not None:
                 response = response.model_copy(update=fields)
             response = self.report_outcome(response, failure.native_result)
+        elif failure is not None and failure.error_type == "context_limit":
+            response = self.report_context_limit(response)
         if trajectory is not None:
             response = response.model_copy(update={_INTERNAL_TRAJECTORY_KEY: trajectory.model_dump(mode="json")})
         return AgentEpisode(response=response, observations=observations)
@@ -3878,6 +3880,8 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             if self.classify_outcome(native_result).failure_kind == MODEL_REQUEST_ERROR:
                 return self.report_outcome(response, native_result)
             return response
+        if context_limit:
+            return self.report_context_limit(response)
         return self.report_outcome(response, native_result)
 
     async def _gradable_agent_error(

@@ -712,6 +712,7 @@ def test_reported_error_retains_continuation_evidence(
             }
         else:
             assert result["error"] is None
+            assert json.loads(result["metadata"]["ng_agent_outcome"]) == {"failure_kind": "model_context_limit"}
         [invocation] = roots(result["_ng_agent_observations"])
         assert invocation["activation_id"] == 2
         assert (invocation["status"], invocation["error_type"]) == (expected_status, expected_error_type)
