@@ -26,20 +26,34 @@ files, grade FAIL_TO_PASS/PASS_TO_PASS from the output.
 
 Set ``is_verifying_golden_patch: true`` to grade the dataset's own patch instead of an agent's,
 the dataset-health check: a row whose golden patch does not resolve is a broken row.
+
+An episode session keeps its first verification and replays it to an identical retry. A verification that
+produced no verdict is masked with a ``failure_kind``.
+
+Episode sessions run on the shared session base (``resources_servers/swebench/sandbox_sessions.py``) and take part in
+partial-rollout checkpoints like the other repository-task servers
+(``resources_servers/swebench/repo_task_sessions.py``): a commit snapshots the agent's sandbox, or after verify
+captured the patch, saves the capture alone. Seed, verify and close follow the base; ``ScaleSWEResourcesServer``
+lists what this server adds.
 """
 
+import asyncio
+import logging
+import re
 import shlex
 import sys
+from dataclasses import replace
 from pathlib import Path
 from time import time
 from traceback import format_exc
-from typing import Any
+from typing import Any, ClassVar
 
-from fastapi import Request
-from pydantic import BaseModel, ConfigDict
+from fastapi import HTTPException, Request
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError
 
 from nemo_gym.client import SESSION_ID_KEY
 from nemo_gym.config import get_global_config_dict
+from nemo_gym.core import PROVIDER_UNAVAILABLE, SESSION_LOST, VERIFIER_ERROR
 from nemo_gym.sandbox import (
     AsyncSandbox,
     SandboxResources,
@@ -54,7 +68,10 @@ from nemo_gym.server_runtime import (
     BaseSeedSessionResponse,
     BaseVerifyRequest,
     BaseVerifyResponse,
-    SimpleResourcesServer,
+    ResourcesSeedSessionRequest,
+    ResourcesSeedSessionResponse,
+    ResourcesSessionConflictError,
+    lost_session_verification,
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from resources_servers.scale_swe.verification import (
@@ -64,19 +81,35 @@ from resources_servers.scale_swe.verification import (
     clean_commands,
     drop_patch_sections,
     drop_test_patch_files,
+    infrastructure_failure,
     run_verification,
     verification_files,
 )
+from resources_servers.swebench.agent_network import AgentNetworkConfig
 from resources_servers.swebench.anti_cheat import apply_anti_cheat_setup
 from resources_servers.swebench.patch_capture import (
+    CaptureCommandError,
     PatchCapture,
     PatchCaptureMode,
     capture_model_patch,
     prepare_git_for_commits,
 )
+from resources_servers.swebench.repo_task_sessions import (
+    RepoTaskSessionFields,
+    RepoTaskSessionResourcesServer,
+    loaded_capture,
+    saved_capture,
+)
+from resources_servers.swebench.sandbox_sessions import STOP_TIMEOUT_S, _TaskSession
 
 
-class ScaleSWEResourcesServerConfig(BaseResourcesServerConfig):
+LOG = logging.getLogger(__name__)
+
+# What `git rev-parse HEAD` prints for a commit: a SHA-1 or SHA-256 object name.
+_COMMIT_ID = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+
+
+class ScaleSWEResourcesServerConfig(RepoTaskSessionFields, BaseResourcesServerConfig, AgentNetworkConfig):
     is_verifying_golden_patch: bool = False
     # "worktree" (diff of the working tree) or "committed" (committed work only); see swebench/patch_capture.py.
     patch_capture_mode: PatchCaptureMode = "worktree"
@@ -86,6 +119,16 @@ class ScaleSWEResourcesServerConfig(BaseResourcesServerConfig):
     # is not evidence about the patch.
     inconclusive_verification_retries: int = 1
     apply_anti_cheating: bool = True
+    sandbox_stop_timeout_seconds: float = Field(
+        default=120,
+        gt=0,
+        allow_inf_nan=False,
+        description=(
+            "Deprecated and ignored: sandbox stops and shutdown follow the shared session base, where each stop "
+            "waits for the provider's own stop and a stop that fails stays with the session for close to retry. "
+            "Still accepted, so configs that set it keep loading."
+        ),
+    )
     sandbox_provider: str
     sandbox_config: dict[str, Any]
 
@@ -146,14 +189,49 @@ class ScaleSWEVerifyResponse(BaseVerifyResponse):
     model_patch: str | None = None
 
 
-class ScaleSWEResourcesServer(SimpleResourcesServer):
+class _PatchCaptureError(Exception):
+    """The agent's patch could not be read for a reason outside the agent's control, so there is no verdict."""
+
+    def __init__(self, failure_kind: str, message: str) -> None:
+        super().__init__(message)
+        self.failure_kind = failure_kind
+
+
+class _UnreadablePatchError(Exception):
+    """Git failed on the repository the agent left, so its patch cannot be read: a measured 0, not a lost verdict."""
+
+
+class ScaleSWEResourcesServer(RepoTaskSessionResourcesServer):
+    """Scale-SWE episode sessions on the shared session base, with checkpoints; see the module docstring.
+
+    The base supplies the session record, its lock, seed, verify and close, the close fences, the expiry of a session
+    that is never closed, and the checkpoint export and restore. This server adds:
+
+    - an episode seed is refused in golden-patch mode (422), for task data that is not a row (422, without the
+      values), during shutdown (503), and when the prepared checkout has no base commit (503);
+    - each grading attempt's verifier sandbox stays with the session until its stop succeeds, since a verification
+      that retries on a fresh sandbox can start several.
+
+    The cookie path of an agent's ``/run`` keeps its seed; its task sandbox is created on the shared provider
+    (``new_task_sandbox``), so a checkpointing server says its episode restarts.
+    """
+
     config: ScaleSWEResourcesServerConfig
+    task_model: ClassVar[type[BaseModel]] = ScaleSWEInstanceRequest
 
     def model_post_init(self, context: Any, /) -> None:
         super().model_post_init(context)
-        self._session_id_to_sandbox: dict[str, AsyncSandbox] = {}
-        self._session_id_to_pristine_untracked: dict[str, frozenset[str]] = {}
-        self._session_id_to_base_commit: dict[str, str] = {}
+        self.config.check_agent_network_provider(get_global_config_dict())
+        if "sandbox_stop_timeout_seconds" in self.config.model_fields_set:
+            LOG.warning("%s: sandbox_stop_timeout_seconds is deprecated and ignored", self.config.name)
+        # Verifier sandboxes of episode sessions whose stop has not succeeded yet.
+        self._session_id_to_verifier_sandboxes: dict[str, list[AsyncSandbox]] = {}
+        self._shutting_down = False
+
+    async def shutdown(self) -> None:
+        """Refuse new episode seeds, then stop what sessions hold as the base does."""
+        self._shutting_down = True
+        await super().shutdown()
 
     def _inputs(self, body: ScaleSWEInstanceRequest, patch: str) -> VerificationInputs:
         return VerificationInputs(
@@ -168,8 +246,18 @@ class ScaleSWEResourcesServer(SimpleResourcesServer):
         )
 
     async def _create_sandbox(
-        self, body: ScaleSWEInstanceRequest, files: dict[str, str] | None = None
+        self,
+        body: ScaleSWEInstanceRequest,
+        files: dict[str, str] | None = None,
+        *,
+        for_agent: bool = False,
+        session_id: str | None = None,
     ) -> AsyncSandbox:
+        """Start a sandbox from the row's image; with ``session_id``, the session's task sandbox.
+
+        A task sandbox is created with ``new_task_sandbox``, before it starts, so a failed setup still stops it and,
+        for an episode session, a checkpoint can snapshot it. A grading sandbox is not session state.
+        """
         global_config_dict = get_global_config_dict()
         provider_config = resolve_provider_config(self.config.sandbox_provider, global_config_dict)
         provider_metadata = resolve_provider_metadata(self.config.sandbox_provider, global_config_dict)
@@ -199,9 +287,13 @@ class ScaleSWEResourcesServer(SimpleResourcesServer):
                 "instance_id": body.instance_id[:63],
             },
             resources=sandbox_resources,
-            provider_options=self.config.sandbox_config.get("provider_options", {}),
+            provider_options=self.config.sandbox_provider_options(provider_config, for_agent=for_agent),
         )
-        sandbox = AsyncSandbox(provider_config)
+        if session_id is not None:
+            # On the provider every task sandbox shares, and registered for the session and its checkpoints.
+            sandbox = self.new_task_sandbox(session_id, spec)
+        else:
+            sandbox = AsyncSandbox(provider_config)
         await sandbox.start(spec)
         return sandbox
 
@@ -212,6 +304,52 @@ class ScaleSWEResourcesServer(SimpleResourcesServer):
             await sandbox.stop()
         except Exception:
             print("Failed to stop Scale-SWE sandbox", format_exc(), file=sys.stderr)
+
+    async def _stop_verifier_sandbox(self, session_id: str) -> None:
+        """Stop the verifier sandboxes of the session whose stop failed during its verification."""
+        held = list(self._session_id_to_verifier_sandboxes.get(session_id, []))
+        outcomes = await asyncio.gather(
+            *(sandbox.stop(timeout_s=STOP_TIMEOUT_S) for sandbox in held), return_exceptions=True
+        )
+        for sandbox, outcome in zip(held, outcomes):
+            if not isinstance(outcome, BaseException):
+                self._forget_verifier_sandbox(session_id, sandbox)
+        for outcome in outcomes:
+            if isinstance(outcome, BaseException):
+                raise outcome
+
+    def _forget_verifier_sandbox(self, session_id: str, sandbox: AsyncSandbox) -> None:
+        """Drop a verifier sandbox whose stop succeeded from what the session holds."""
+        verifiers = self._session_id_to_verifier_sandboxes.get(session_id, [])
+        if any(held is sandbox for held in verifiers):
+            verifiers[:] = [held for held in verifiers if held is not sandbox]
+            if not verifiers:
+                del self._session_id_to_verifier_sandboxes[session_id]
+
+    async def _stop_attempt_verifier_sandbox(
+        self, session_id: str, sandbox: AsyncSandbox | None, *, another_attempt_follows: bool
+    ) -> None:
+        """Keep one grading attempt's verifier sandbox with the session, and stop it now if another attempt follows.
+
+        As on the other repository-task servers, the last attempt's sandbox is left to the one stop the shared verify
+        wrapper makes when verify ends, so a stop that hangs delays the reply once. The sandbox is recorded before
+        any stop, so even a cancelled verification leaves it for close and shutdown; one whose stop fails stays too.
+        """
+        if sandbox is None:
+            return
+        self._session_id_to_verifier_sandboxes.setdefault(session_id, []).append(sandbox)
+        if not another_attempt_follows:
+            return
+        try:
+            await sandbox.stop(timeout_s=STOP_TIMEOUT_S)
+        except Exception:
+            LOG.warning("Verifier sandbox of Scale-SWE session %s did not stop; close retries", session_id)
+        else:
+            self._forget_verifier_sandbox(session_id, sandbox)
+
+    def _forget_task_sandbox_state(self, session_id: str) -> None:
+        self._session_id_to_pristine_untracked.pop(session_id, None)
+        self._session_id_to_base_commit.pop(session_id, None)
 
     async def _ensure_git_repo(self, sandbox: AsyncSandbox, workdir: str) -> None:
         """Some images ship with no git history at all. Init one fresh, but only when missing, so
@@ -229,47 +367,191 @@ class ScaleSWEResourcesServer(SimpleResourcesServer):
         if result.return_code != 0:
             print(f"Failed to init git repo at {workdir}: {result.stdout}\n{result.stderr}", file=sys.stderr)
 
-    async def _pristine_untracked_files(self, sandbox: AsyncSandbox, workdir: str) -> frozenset[str]:
-        """List of files ``workdir`` holds untracked before the agent touches it."""
-        try:
-            result = await sandbox.exec(f"git -C {shlex.quote(workdir)} ls-files --others --exclude-standard")
-            if result.return_code != 0:
-                print(f"Failed to list pristine untracked files: {result.stderr}", file=sys.stderr)
-                return frozenset()
-            return frozenset(line.strip() for line in (result.stdout or "").splitlines() if line.strip())
-        except Exception:
-            print("Failed to list pristine untracked files", format_exc(), file=sys.stderr)
-            return frozenset()
+    async def _capture_model_patch(self, session_id: str, workdir: str) -> PatchCapture:
+        """Capture the agent's patch per ``config.patch_capture_mode``, then stop its sandbox.
 
-    async def _extract_model_patch(self, session_id: str, workdir: str, base_commit: str) -> PatchCapture:
-        """Capture the agent's patch per ``config.patch_capture_mode``, then stop its sandbox."""
-        original_sandbox = self._session_id_to_sandbox.pop(session_id)
+        Raises ``_UnreadablePatchError`` when git fails on the repository the agent left, and ``_PatchCaptureError``
+        when the capture failed for any other reason. The patch is graded in a fresh sandbox, so the agent's sandbox
+        is stopped either way (``stop_task_sandbox_after_capture``); a stop that fails or runs long fails the verify and
+        leaves the sandbox with the session, and a retry grades the saved capture.
+
+        The outcome, failure included, is saved with the session as a JSON value (``capture_task_sandbox_patch``), so
+        a checkpoint can store it and a verify after a restore grades the same patch without capturing it again.
+        An agent's ``/run`` has no episode session; see ``_capture_cookie_patch``.
+        """
+        record = self._task_sessions.get(session_id)
+        if record is None or record.seed is None:
+            return await self._capture_cookie_patch(session_id, workdir)
+        mode = self.config.patch_capture_mode
+
+        async def capture() -> dict[str, JsonValue]:
+            failure_kind = None
+            try:
+                patch, error, incomplete = (
+                    await self._read_model_patch(
+                        self._session_id_to_sandbox.get(session_id),
+                        workdir,
+                        self._session_id_to_base_commit.get(session_id, ""),
+                        self._session_id_to_pristine_untracked.get(session_id, frozenset()),
+                    ),
+                    None,
+                    False,
+                )
+            except _PatchCaptureError as failure:
+                patch, error, incomplete = PatchCapture.static("", mode, "none"), str(failure), True
+                failure_kind = failure.failure_kind
+            except _UnreadablePatchError as failure:
+                patch, error, incomplete = PatchCapture.static("", mode, "none"), str(failure), False
+            # With the failure kind, so a verify after a restore masks a lost capture as the first verify did.
+            return saved_capture(patch, error, incomplete) | {"failure_kind": failure_kind}
+
+        saved = await self.capture_task_sandbox_patch(session_id, capture)
+        await self.stop_task_sandbox_after_capture(session_id)
+        patch, error, incomplete = loaded_capture(saved)
+        if error is None:
+            return patch
+        if incomplete:
+            raise _PatchCaptureError(saved.get("failure_kind") or VERIFIER_ERROR, error)
+        raise _UnreadablePatchError(error)
+
+    async def _capture_cookie_patch(self, session_id: str, workdir: str) -> PatchCapture:
+        """Capture the patch of an agent's ``/run``, then stop its sandbox; raises as ``_capture_model_patch`` says.
+
+        A cookie session has no close, so the sandbox and its state leave the session before the capture: a new
+        ``/seed_session`` with the same cookie then keeps its own sandbox. A stop that fails leaves the captured
+        sandbox to the provider's TTL.
+        """
+        sandbox = self._session_id_to_sandbox.pop(session_id, None)
+        base_commit = self._session_id_to_base_commit.pop(session_id, "")
         pristine_untracked = self._session_id_to_pristine_untracked.pop(session_id, frozenset())
         try:
+            return await self._read_model_patch(sandbox, workdir, base_commit, pristine_untracked)
+        finally:
+            if sandbox is not None:
+                try:
+                    await sandbox.stop(timeout_s=STOP_TIMEOUT_S)
+                except Exception:
+                    LOG.exception("Failed to stop Scale-SWE task sandbox %s after patch capture", session_id)
+
+    async def _read_model_patch(
+        self,
+        sandbox: AsyncSandbox | None,
+        workdir: str,
+        base_commit: str,
+        pristine_untracked: frozenset[str],
+    ) -> PatchCapture:
+        """Read the agent's patch from its task sandbox; raises as ``_capture_model_patch`` says."""
+        if sandbox is None:
+            raise _PatchCaptureError(
+                SESSION_LOST,
+                "Failed to extract model patch: no task sandbox for this session "
+                "(seed_session did not run, or an earlier verification already used it)",
+            )
+        if not base_commit:
+            raise _PatchCaptureError(
+                VERIFIER_ERROR, "Failed to extract model patch: seed_session recorded no base commit"
+            )
+        try:
             return await capture_model_patch(
-                original_sandbox,
+                sandbox,
                 workdir,
                 base_commit,
                 mode=self.config.patch_capture_mode,
                 pristine_untracked=pristine_untracked,
                 drop_sections=drop_patch_sections,
             )
-        finally:
-            await self._stop_sandbox(original_sandbox)
+        except CaptureCommandError as error:
+            if error.error_type is None:
+                # Git itself exited non-zero on the repository the agent left, such as a stale .git/index.lock
+                # from an interrupted git command, a deleted .git, or a pruned base commit.
+                raise _UnreadablePatchError(
+                    f"Failed to extract model patch: git exited {error.return_code}: {error}"
+                ) from error
+            # The provider ended the command without an exit status. A timeout counts as infrastructure too:
+            # it can come from an overloaded sandbox as well as from the repository, and only a git exit is
+            # evidence about the repository.
+            raise _PatchCaptureError(
+                VERIFIER_ERROR, f"Failed to extract model patch ({error.error_type}): {error}"
+            ) from error
+        except Exception as error:
+            # The command never ran or never answered: the agent's sandbox could not be reached.
+            raise _PatchCaptureError(VERIFIER_ERROR, f"Failed to extract model patch: {error}") from error
 
-    async def seed_session(self, request: Request, body: ScaleSWESeedSessionRequest) -> ScaleSWESeedSessionResponse:
+    async def seed_session(
+        self, request: Request, body: ScaleSWESeedSessionRequest | ResourcesSeedSessionRequest
+    ) -> ScaleSWESeedSessionResponse | ResourcesSeedSessionResponse:
         """Start the instance's image, then run ``pre_commands`` so the agent sees the prepared
         checkout (parent_commit, fix-commit history scrubbed) rather than the image's raw,
         unprepared state -- ``pre_commands`` used to only run inside the eval script at /verify
         time, which left an agent's own working session never actually checked out to the right
         commit at all.
-        """
-        session_id = request.session[SESSION_ID_KEY]
-        await self._stop_sandbox(self._session_id_to_sandbox.pop(session_id, None))
-        self._session_id_to_pristine_untracked.pop(session_id, None)
-        self._session_id_to_base_commit.pop(session_id, None)
 
-        sandbox = await self._create_sandbox(body)
+        An Environment Server seeds with a ``ResourcesSeedSessionRequest`` whose ``task_data`` is the row, gets the
+        sandbox as ``sandbox_access``, verifies through the session cookie and closes with ``/close_session``.
+        """
+        if isinstance(body, ResourcesSeedSessionRequest):
+            return await self._seed_resources_session(request, body)
+        session_id = request.session[SESSION_ID_KEY]
+        # Under the session's lock, as every seed: another seed for the same ID, such as a retry, waits until this one
+        # is done, so a failed setup's cleanup only reaches its own sandbox.
+        async with self._locked_task_session(session_id) as record:
+            if record.seed is not None or session_id in self._task_session_fences:
+                raise ResourcesSessionConflictError("An agent-run seed cannot replace an episode session")
+            try:
+                return await self._seed_session(session_id, body)
+            except BaseException:
+                # A sandbox whose setup failed is never graded: forget what the capture would read, then stop it. A
+                # stop that fails keeps it registered, so a later seed or shutdown stops it.
+                self._forget_task_sandbox_state(session_id)
+                await self._stop_failed_seed_sandbox(session_id)
+                raise
+
+    async def _seed_resources_session(
+        self, request: Request, body: ResourcesSeedSessionRequest
+    ) -> ResourcesSeedSessionResponse:
+        if self.config.is_verifying_golden_patch:
+            # Golden-patch mode grades the row's own patch, so an agent's sandbox would go unused.
+            raise HTTPException(422, "Golden-patch mode cannot be used with episode sessions")
+        try:
+            ScaleSWESeedSessionRequest.model_validate(body.task_data)
+        except ValidationError as error:
+            raise HTTPException(422, detail=error.errors(include_input=False)) from error
+        if self._shutting_down:
+            raise HTTPException(503, "Scale-SWE server is shutting down")
+        return await self.seed_task_sandbox_session(request, body, ScaleSWEInstanceRequest)
+
+    async def _start_task_sandbox(self, session_id: str, task: ScaleSWEInstanceRequest) -> str:
+        """Start and prepare an episode session's task sandbox, under the session's lock; see ``_seed_session``.
+
+        A shutdown that began meanwhile fails the seed, which then stops the sandbox.
+        """
+        self._raise_if_shutting_down()
+        await self._seed_session(session_id, task)
+        if not _COMMIT_ID.fullmatch(self._session_id_to_base_commit.get(session_id, "")):
+            # Without a base commit the agent's patch could never be captured: fail the seed instead, so the episode
+            # is retried.
+            raise HTTPException(503, "git rev-parse HEAD did not name a commit in the task sandbox; retry the episode")
+        self._raise_if_shutting_down()
+        return task.workdir
+
+    async def _task_sandbox_response(self, session_id: str, record: _TaskSession) -> ResourcesSeedSessionResponse:
+        response = await super()._task_sandbox_response(session_id, record)
+        # Serializing the sandbox awaits the provider, and the server may have begun shutting down meanwhile.
+        self._raise_if_shutting_down()
+        return response
+
+    def _raise_if_shutting_down(self) -> None:
+        """Refuse to lend a sandbox once the server's shutdown began during setup."""
+        if self._shutting_down:
+            raise HTTPException(503, "Scale-SWE server is shutting down")
+
+    async def _seed_session(self, session_id: str, body: ScaleSWEInstanceRequest) -> ScaleSWESeedSessionResponse:
+        """Start the session's task sandbox and prepare its checkout, for an episode seed and an agent's ``/run``."""
+        await self._stop_sandbox(self._session_id_to_sandbox.pop(session_id, None))
+        self._forget_task_sandbox_state(session_id)
+
+        # Registered for the session before its setup runs, so a failed setup can still stop it.
+        sandbox = await self._create_sandbox(body, for_agent=True, session_id=session_id)
 
         pre = clean_commands(body.pre_commands)
         if pre:
@@ -283,7 +565,8 @@ class ScaleSWEResourcesServer(SimpleResourcesServer):
 
         await self._ensure_git_repo(sandbox, body.workdir)
         if self.config.apply_anti_cheating:
-            await apply_anti_cheat_setup(sandbox, body.workdir, body.instance_id, "scale_swe")
+            required = self.config.anti_cheat_required
+            await apply_anti_cheat_setup(sandbox, body.workdir, body.instance_id, "scale_swe", required=required)
         # The anti-cheat scrub leaves no committer identity, so the agent's `git commit` would fail.
         await prepare_git_for_commits(sandbox, body.workdir, "scale_swe")
 
@@ -292,26 +575,74 @@ class ScaleSWEResourcesServer(SimpleResourcesServer):
         self._session_id_to_pristine_untracked[session_id] = await self._pristine_untracked_files(
             sandbox, body.workdir
         )
-        self._session_id_to_sandbox[session_id] = sandbox
         return ScaleSWESeedSessionResponse(sandbox_handle=str(sandbox._handle.sandbox_id))
 
     async def verify(self, request: Request, body: ScaleSWEVerifyRequest) -> ScaleSWEVerifyResponse:
+        """Grade the agent's patch in a fresh sandbox; an episode session's retry gets its saved verdict back."""
         session_id = request.session[SESSION_ID_KEY]
+
+        async def grade() -> ScaleSWEVerifyResponse:
+            record = self._task_sessions.get(session_id)
+            episode = record is not None and record.seed is not None
+            return await self._verify(session_id, body, resources_session=episode)
+
+        return await self.verify_task_sandbox_session(
+            request,
+            body,
+            verify=grade,
+            lost_response=lambda reason, kind: self._lost_response(body, reason, kind),
+            allow_seedless=self.config.is_verifying_golden_patch,
+        )
+
+    def _lost_response(self, body: ScaleSWEVerifyRequest, reason: str, failure_kind: str) -> ScaleSWEVerifyResponse:
+        """The masked reply for a session this server no longer holds, such as one it closed when it expired."""
+        return ScaleSWEVerifyResponse.model_validate(
+            body.model_dump()
+            | {
+                "evaluation_completed": False,
+                "resolved": False,
+                "patch_applied": False,
+                "instance_id": body.instance_id,
+                "language": body.language,
+                "test_results": None,
+                "test_output": "",
+                "error": reason,
+                "eval_sandbox_start_time_taken": 0.0,
+                "patch_verification_time_taken": 0.0,
+            }
+            | lost_session_verification(reason, failure_kind=failure_kind)
+        )
+
+    async def _verify(
+        self, session_id: str, body: ScaleSWEVerifyRequest, *, resources_session: bool
+    ) -> ScaleSWEVerifyResponse:
+        """Capture the agent's patch (or take the golden one) and grade it.
+
+        On both the episode-session path (``resources_session``) and the cookie path (an Agent's ``/run``):
+
+        - A patch lost to infrastructure is not graded, since an empty patch would read as a completed 0.
+        - A repository git cannot read is the agent's doing and scores a completed 0.
+        - A verification without a verdict, including a verifier run that never tested the patch, is masked with a
+          registered failure_kind.
+
+        Only an episode session keeps a verifier sandbox whose stop failed for close, and replays its verdict; the
+        cookie path replays nothing.
+        """
         extraction_error = None
+        unreadable_patch = None
+        failure_kind = VERIFIER_ERROR
         mode = self.config.patch_capture_mode
         if self.config.is_verifying_golden_patch:
             capture = PatchCapture.static(body.patch, mode, "golden")
         else:
-            base_commit = self._session_id_to_base_commit.pop(session_id, "")
-            if not base_commit:
+            try:
+                capture = await self._capture_model_patch(session_id, body.workdir)
+            except _PatchCaptureError as error:
                 capture = PatchCapture.static("", mode, "none")
-                extraction_error = "Failed to extract model patch: no base commit recorded (seed_session did not run for this session)"
-            else:
-                try:
-                    capture = await self._extract_model_patch(session_id, body.workdir, base_commit)
-                except Exception as exc:
-                    capture = PatchCapture.static("", mode, "none")
-                    extraction_error = f"Failed to extract model patch: {exc}"
+                extraction_error, failure_kind = str(error), error.failure_kind
+            except _UnreadablePatchError as error:
+                capture = PatchCapture.static("", mode, "none")
+                unreadable_patch = str(error)
         patch = capture.patch
 
         inputs = self._inputs(body, patch)
@@ -319,6 +650,9 @@ class ScaleSWEResourcesServer(SimpleResourcesServer):
 
         files = verification_files(inputs)
         attempts = 1 + max(self.config.inconclusive_verification_retries, 0)
+        if extraction_error or unreadable_patch:
+            # Nothing was captured, so there is nothing to grade.
+            attempts = 0
         start_time_taken = 0.0
         verification_time_taken = 0.0
         result = VerificationResult(
@@ -329,9 +663,19 @@ class ScaleSWEResourcesServer(SimpleResourcesServer):
             test_output="",
             error="unattempted",
         )
+        if unreadable_patch:
+            result = VerificationResult(
+                completed=True,
+                resolved=False,
+                patch_applied=False,
+                test_results=None,
+                test_output="",
+                error=unreadable_patch,
+            )
         for attempt in range(1, attempts + 1):
             sandbox: AsyncSandbox | None = None
             started = time()
+            failure_kind = VERIFIER_ERROR
             try:
                 sandbox = await self._create_sandbox(body, files=files)
                 start_time_taken = time() - started
@@ -343,7 +687,12 @@ class ScaleSWEResourcesServer(SimpleResourcesServer):
                     log_dir=log_dir,
                 )
                 verification_time_taken = time() - verification_started
+                if (reason := infrastructure_failure(result)) is not None:
+                    # The run never tested the patch, so it is no verdict and is retried on a fresh sandbox.
+                    result = replace(result, completed=False, resolved=False, error=reason)
             except Exception as exc:
+                # A verifier sandbox that never started is the provider's failure.
+                failure_kind = PROVIDER_UNAVAILABLE if sandbox is None else VERIFIER_ERROR
                 start_time_taken = time() - started
                 verification_time_taken = 0.0
                 result = VerificationResult(
@@ -355,7 +704,12 @@ class ScaleSWEResourcesServer(SimpleResourcesServer):
                     error=f"Verification failed: {exc}",
                 )
             finally:
-                await self._stop_sandbox(sandbox)
+                if resources_session:
+                    await self._stop_attempt_verifier_sandbox(
+                        session_id, sandbox, another_attempt_follows=not result.completed and attempt < attempts
+                    )
+                else:
+                    await self._stop_sandbox(sandbox)
             if result.completed:
                 break
             if attempt < attempts:
@@ -365,6 +719,13 @@ class ScaleSWEResourcesServer(SimpleResourcesServer):
                     flush=True,
                 )
 
+        error = extraction_error or result.error
+        diagnosis = {}
+        if not result.completed:
+            diagnosis = {"mask_sample": True, "failure_kind": failure_kind, "failure_reason": error or "No verdict"}
+        elif unreadable_patch:
+            # A measured 0, so it stays unmasked; the reason says why the patch could not be read.
+            diagnosis = {"failure_reason": unreadable_patch}
         return ScaleSWEVerifyResponse.model_validate(
             body.model_dump()
             | {
@@ -378,12 +739,13 @@ class ScaleSWEResourcesServer(SimpleResourcesServer):
                 "language": body.language,
                 "test_results": result.test_results,
                 "test_output": result.test_output[-100_000:],
-                "error": extraction_error or result.error,
+                "error": error,
                 "eval_sandbox_start_time_taken": start_time_taken,
                 "patch_verification_time_taken": verification_time_taken,
                 "test_patch_failed": result.test_patch_failed,
                 **capture.response_fields(self.config.include_model_patch_in_response),
             }
+            | diagnosis
         )
 
 

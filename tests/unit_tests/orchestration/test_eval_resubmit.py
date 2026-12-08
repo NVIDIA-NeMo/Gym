@@ -18,6 +18,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
@@ -26,26 +27,29 @@ import pytest
 import yaml
 from omegaconf import OmegaConf
 
-from nemo_gym.cli.main import COMMANDS, _eval_resubmit
+from nemo_gym.cli.main import COMMANDS, _eval_resubmit, _job_resubmit
 from nemo_gym.orchestration.api import SAVED_CONFIG, ResumeConfig, SubmitConfig
 from nemo_gym.orchestration.executors.base import BaseExecutor, UnsupportedOperationError
+from nemo_gym.orchestration.executors.capabilities import Resubmittable
 from nemo_gym.orchestration.executors.connection import LocalConnection
 from nemo_gym.orchestration.executors.kubernetes import KubernetesExecutor
-from nemo_gym.orchestration.executors.otel import render_collector_config
-from nemo_gym.orchestration.executors.resume_script import RETRY_FILE_NAME, render_resume_prologue
+from nemo_gym.orchestration.executors.otel import COLLECTOR_PORTS_MARKER, render_collector_config
 from nemo_gym.orchestration.executors.slurm import SlurmExecutor
-from nemo_gym.orchestration.executors.slurm_script import build_sbatch_script
+from nemo_gym.orchestration.executors.slurm.resume_script import RETRY_FILE_NAME, render_resume_prologue
+from nemo_gym.orchestration.executors.slurm.script import COLLECTOR_LOCAL_DIR_MARKER, build_sbatch_script
 from nemo_gym.orchestration.jobs import (
     INDEX_RESTORE_JOURNAL_NAME,
     MANIFEST_NAME,
     RESOLVED_CONFIG_NAME,
     BenchmarkJob,
+    LogSource,
     SubmissionRecord,
     load_submission_record,
     local_index_dir,
     restore_index_entry,
 )
-from nemo_gym.orchestration.submit import _EXECUTORS_BY_NAME, resubmit
+from nemo_gym.orchestration.submit import _EXECUTORS_BY_NAME, inspect_recovery, recover, resubmit
+from tests.helpers.recovery_store_runs import provider_failures_jsonl
 
 
 # Rendered by this Gym, so it carries the line a resubmitted job uses to resume.
@@ -73,7 +77,13 @@ def _local_index(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
 
 
-def _staged_run(tmp_path: Path, *, executor: str = "slurm", config: SubmitConfig | None = None) -> Path:
+def _staged_run(
+    tmp_path: Path,
+    *,
+    executor: str = "slurm",
+    config: SubmitConfig | None = None,
+    log_sources: list[LogSource] | None = None,
+) -> Path:
     """A submitted run as `persist()` leaves it: local index, manifest and resolved config."""
     run_dir = tmp_path / "gym-job-x"
     job_dir = run_dir / "gsm8k"
@@ -88,7 +98,7 @@ def _staged_run(tmp_path: Path, *, executor: str = "slurm", config: SubmitConfig
         executor=executor,
         submitted_by="me",
         benchmarks=[
-            BenchmarkJob(benchmark="gsm8k", job_dir=str(job_dir), job_id="100"),
+            BenchmarkJob(benchmark="gsm8k", job_dir=str(job_dir), job_id="100", log_sources=log_sources or []),
             BenchmarkJob(benchmark="mmlu", job_dir=str(run_dir / "mmlu"), job_id="101"),
         ],
     )
@@ -168,6 +178,17 @@ def test_resubmit_queues_job_sh_from_its_job_dir_and_records_the_new_id(tmp_path
         assert [(b.benchmark, b.job_id) for b in record.benchmarks] == [("gsm8k", "4242"), ("mmlu", "101")]
 
 
+def test_resubmit_keeps_the_log_sources_planned_at_submit(tmp_path: Path, slurm_bin: Path) -> None:
+    sources = [LogSource(name="driver", kind="driver", location="logs/driver-{job_id}.log")]
+    job_dir = _staged_run(tmp_path, log_sources=sources)
+
+    job = resubmit(*_handle(job_dir))
+
+    assert job.job_id == "4242"
+    assert job.log_sources == sources
+    assert _record(job_dir).benchmark_job("gsm8k").log_sources == sources
+
+
 def test_the_record_is_found_by_its_id_and_benchmark_through_the_local_index(tmp_path: Path, slurm_bin: Path) -> None:
     job_dir = _staged_run(tmp_path)
     # The run dir is not on this machine (a remote cluster): only the local index knows the submission.
@@ -190,23 +211,95 @@ def test_the_cli_takes_a_gym_job_id_and_a_benchmark(
     assert "Slurm" not in COMMANDS["eval resubmit"].summary
 
 
+def _cli_args(job_dir: Path) -> argparse.Namespace:
+    return argparse.Namespace(gym_job_id=job_dir.parent.name, benchmark="gsm8k")
+
+
+def test_gym_job_resubmit_takes_an_id_and_a_benchmark_and_prints_the_new_job_id(
+    tmp_path: Path, slurm_bin: Path, capsys: pytest.CaptureFixture
+) -> None:
+    job_dir = _staged_run(tmp_path)
+
+    _job_resubmit(_cli_args(job_dir), [])
+
+    assert capsys.readouterr().out == "4242\n"
+    assert "Slurm" not in COMMANDS["job resubmit"].summary
+
+
+def _option_flags(command: str) -> set[str]:
+    parser = argparse.ArgumentParser()
+    for flag in COMMANDS[command].flags:
+        flag.register(parser)
+    return {option for action in parser._actions for option in action.option_strings} - {"-h", "--help"}
+
+
+def test_gym_job_resubmit_offers_no_recovery_options_and_gym_eval_resubmit_still_does() -> None:
+    assert _option_flags("job resubmit") == set()
+    assert {"--recover", "--inspect", "--repin", "--max-walltime"} <= _option_flags("eval resubmit")
+
+
+def test_gym_job_resubmit_says_in_its_summary_that_it_is_plain_and_where_recovery_is() -> None:
+    summary = COMMANDS["job resubmit"].summary
+
+    assert "no recovery" in summary and "gym eval resubmit --recover" in summary
+    assert len(summary) <= 96, "a summary is one line of the command listing"
+
+
+@pytest.mark.parametrize("entry_point", [resubmit, recover, inspect_recovery])
+def test_the_entry_points_behind_both_resubmit_commands_warn_that_they_are_experimental(
+    entry_point, capsys: pytest.CaptureFixture
+) -> None:
+    with pytest.raises(ValueError):
+        entry_point("gym-job-unknown", "gsm8k")
+
+    assert "is experimental" in capsys.readouterr().err
+
+
+def test_gym_job_resubmit_refuses_a_stray_override_and_lets_the_verbose_one_through(
+    tmp_path: Path, slurm_bin: Path, capsys: pytest.CaptureFixture
+) -> None:
+    job_dir = _staged_run(tmp_path)
+
+    _job_resubmit(_cli_args(job_dir), ["+verbose=true"])
+    assert capsys.readouterr().out == "4242\n"
+
+    args = _cli_args(job_dir)
+    args._parser = argparse.ArgumentParser()
+    with pytest.raises(SystemExit):
+        _job_resubmit(args, ["foo=bar"])
+    assert "job resubmit does not accept Hydra overrides" in capsys.readouterr().err
+
+
+def test_gym_job_resubmit_says_when_the_executor_cannot_resubmit(
+    tmp_path: Path, slurm_bin: Path, capsys: pytest.CaptureFixture
+) -> None:
+    job_dir = _staged_run(tmp_path, executor=KubernetesExecutor.name)
+
+    with pytest.raises(SystemExit) as stopped:
+        _job_resubmit(_cli_args(job_dir), [])
+
+    assert stopped.value.code == 1
+    assert "kubernetes executor does not support resubmit" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize(("executor", "supported"), [(SlurmExecutor, True), (KubernetesExecutor, False)])
 def test_which_executors_support_resubmit(tmp_path: Path, slurm_bin: Path, executor: type, supported: bool) -> None:
     job_dir = _staged_run(tmp_path, executor=executor.name)
 
+    assert issubclass(executor, Resubmittable) is supported
     if supported:
         assert resubmit(*_handle(job_dir)).job_id == "4242"
     else:
-        with pytest.raises(UnsupportedOperationError, match="Kubernetes executor does not support resubmit"):
+        with pytest.raises(UnsupportedOperationError, match="kubernetes executor does not support resubmit"):
             resubmit(*_handle(job_dir))
-    assert "resubmit" in BaseExecutor.__abstractmethods__
+    assert BaseExecutor.__abstractmethods__ == {"run"}
     assert set(_EXECUTORS_BY_NAME) == {"slurm", "kubernetes"}
 
 
 def test_recover_on_an_executor_without_a_collector_stops_with_every_recovery_control(
     tmp_path: Path, slurm_bin: Path
 ) -> None:
-    from nemo_gym.orchestration.recovery import RecoveryAction
+    from nemo_gym.eval.recovery.decision import RecoveryAction
     from nemo_gym.orchestration.submit import recover
 
     job_dir = _staged_run(tmp_path, executor=KubernetesExecutor.name)
@@ -284,12 +377,36 @@ def test_an_existing_index_entry_is_kept_and_not_journaled(tmp_path: Path, capsy
 
     assert restore_index_entry(job_dir.parent.name, job_dir.parent).gym_job_id == job_dir.parent.name
     assert capsys.readouterr().err == ""
-    # A stale entry that names another run directory is kept too, and the unused directory is named.
-    elsewhere = tmp_path / "copy" / job_dir.parent.name
-    elsewhere.mkdir(parents=True)
-    restore_index_entry(job_dir.parent.name, elsewhere)
-    assert f"{elsewhere} was not used" in capsys.readouterr().err
 
+    assert index.read_text() == before and not (local_index_dir() / INDEX_RESTORE_JOURNAL_NAME).exists()
+
+
+def test_a_copy_of_an_indexed_run_is_refused_and_nothing_is_queued(
+    tmp_path: Path, slurm_bin: Path, capsys: pytest.CaptureFixture
+) -> None:
+    job_dir = _staged_run(tmp_path)
+    gym_job_id = job_dir.parent.name
+    index = local_index_dir() / f"{gym_job_id}.json"
+    before = index.read_text()
+    # A copy keeps the submission id; its record is pointed at the copy, as an operator copying a run does.
+    copy = tmp_path / "copy" / gym_job_id
+    shutil.copytree(job_dir.parent, copy)
+    payload = json.loads((copy / MANIFEST_NAME).read_text())
+    payload["run_dir"] = str(copy)
+    for job in payload["benchmarks"]:
+        job["job_dir"] = str(copy / job["benchmark"])
+    (copy / MANIFEST_NAME).write_text(json.dumps(payload))
+
+    with pytest.raises(
+        ValueError, match=re.escape(f"has submission {gym_job_id!r} in {job_dir.parent}, not in {copy}")
+    ):
+        restore_index_entry(gym_job_id, copy)
+    with pytest.raises(SystemExit) as refused:
+        _eval_resubmit(argparse.Namespace(gym_job_id=gym_job_id, benchmark="gsm8k", run_dir=copy), [])
+
+    assert refused.value.code == 1 and "nothing was done" in capsys.readouterr().err
+    # Neither the indexed run nor the copy was queued, and the index is as it was.
+    assert not (slurm_bin / "cwd").exists()
     assert index.read_text() == before and not (local_index_dir() / INDEX_RESTORE_JOURNAL_NAME).exists()
 
 
@@ -759,12 +876,86 @@ def test_a_saved_policy_key_that_differs_from_the_policy_model_is_still_refused(
         SubmitConfig.model_validate(raw, context={SAVED_CONFIG: True})
 
 
-def test_policy_keys_written_by_hand_still_conflict_with_the_policy_model(tmp_path: Path) -> None:
-    raw = _policy_config(tmp_path, {})
-    raw["driver"]["benchmarks"]["gsm8k"] = {"run": {"policy_model_name": "org/model"}}
+def test_a_config_that_went_through_submit_validates_again_unchanged(tmp_path: Path) -> None:
+    """A config SubmitConfig already validated carries the derived policy keys; validating it again, without the
+    saved-config context, accepts them as they are."""
+    config = SubmitConfig.model_validate(_policy_config(tmp_path, {}))
 
-    with pytest.raises(ValueError, match="driver.policy_model is also set"):
+    again = SubmitConfig.model_validate(config.model_dump(mode="json"))
+
+    assert again.driver.benchmarks == config.driver.benchmarks
+    assert again.driver.benchmarks["gsm8k"].run == {
+        "policy_base_url": "http://localhost:8000/v1",
+        "policy_model_name": "org/model",
+        "policy_api_key": "dummy",  # pragma: allowlist secret
+    }
+
+
+def test_a_policy_key_written_by_hand_with_the_derived_value_is_accepted(tmp_path: Path) -> None:
+    raw = _policy_config(tmp_path, {})
+    raw["driver"]["benchmarks"]["gsm8k"] = {"run": {"policy_model_name": "org/model", "split": "test"}}
+
+    config = SubmitConfig.model_validate(raw)
+
+    assert config.driver.benchmarks["gsm8k"].run["policy_model_name"] == "org/model"
+    assert config.driver.benchmarks["gsm8k"].run["split"] == "test"
+
+
+@pytest.mark.parametrize(
+    ("run", "named"),
+    [
+        (
+            {"policy_model_name": "another/model"},
+            "policy_model_name='another/model' in the run, 'org/model' from driver.policy_model",
+        ),
+        (
+            {"policy_api_key": "my-key"},  # pragma: allowlist secret
+            "policy_api_key=<redacted> in the run, <redacted> from driver.policy_model",
+        ),
+    ],
+    ids=["model_name", "api_key"],
+)
+def test_a_policy_key_that_differs_from_the_policy_model_is_refused_with_both_values(
+    tmp_path: Path, run: dict, named: str
+) -> None:
+    raw = _policy_config(tmp_path, {})
+    raw["driver"]["benchmarks"]["gsm8k"] = {"run": run}
+
+    with pytest.raises(ValueError, match="driver.policy_model is also set") as refused:
         SubmitConfig.model_validate(raw)
+
+    assert f"already sets {list(run)}" in str(refused.value)
+    assert named in str(refused.value)
+    assert "my-key" not in str(refused.value)
+
+
+@pytest.mark.parametrize(
+    ("url", "shown"),
+    [
+        ("https://gateway.example/v1?api_key=SECRET", "'https://gateway.example/v1?api_key=****'"),
+        (
+            "https://user:SECRET@gateway.example/v1",  # pragma: allowlist secret
+            "'https://user:****@gateway.example/v1'",
+        ),
+        (
+            [
+                "https://gateway.example/v1?region=a&token=SECRET",
+                "https://user:SECRET@other.example/v1",  # pragma: allowlist secret
+            ],
+            "['https://gateway.example/v1?region=****&token=****', 'https://user:****@other.example/v1']",
+        ),
+    ],
+    ids=["query_value", "password", "list"],
+)
+def test_a_conflicting_policy_url_is_shown_without_its_credentials(tmp_path: Path, url, shown: str) -> None:
+    raw = _policy_config(tmp_path, {})
+    raw["driver"]["benchmarks"]["gsm8k"] = {"run": {"policy_base_url": url}}
+
+    with pytest.raises(ValueError, match="driver.policy_model is also set") as refused:
+        SubmitConfig.model_validate(raw)
+
+    assert f"policy_base_url={shown} in the run" in str(refused.value)
+    assert "SECRET" not in str(refused.value)
 
 
 # --- A command benchmark reads the policy from its run keys, as NEMO_GYM_POLICY_* -----------------------------
@@ -820,6 +1011,35 @@ def test_a_saved_command_without_a_policy_model_still_refuses_run(tmp_path: Path
 def test_a_hand_written_command_with_run_is_still_refused(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="sets both `command` and `run`"):
         SubmitConfig.model_validate(_command_policy_config(tmp_path, dict(_DERIVED_POLICY_RUN)))
+
+
+def test_resubmit_points_the_collector_files_where_the_queued_job_sh_expects_them(
+    tmp_path: Path, slurm_bin: Path, ssh_like_shell: None
+) -> None:
+    job_dir = _staged_run(tmp_path, config=_config(tmp_path, otel={"remote_export": False}))
+    collector_path = job_dir / "otel" / "collector.yaml"
+
+    def file_paths() -> set[str]:
+        exporters = yaml.safe_load(collector_path.read_text())["exporters"]
+        return {exporter["path"] for name, exporter in exporters.items() if name.startswith("file/")}
+
+    def http_endpoint() -> str:
+        return yaml.safe_load(collector_path.read_text())["receivers"]["otlp"]["protocols"]["http"]["endpoint"]
+
+    # A job.sh from before the node-local copy never moves files into the job dir, so its collector writes there.
+    assert resubmit(*_handle(job_dir)).job_id == "4242"
+    assert file_paths() == {str(job_dir / "otel" / f"{signal}.jsonl") for signal in ("metrics", "traces", "logs")}
+
+    (job_dir / "job.sh").write_text(_JOB_SH + f"sh -c '{COLLECTOR_LOCAL_DIR_MARKER}\"$dir\"' &\n")
+    assert resubmit(*_handle(job_dir)).job_id == "4242"
+    assert file_paths() == {f"${{env:GYM_OTEL_LOCAL_DIR}}/{signal}.jsonl" for signal in ("metrics", "traces", "logs")}
+    # That job.sh still sends to the fixed collector ports; one that picks its own ports gets them in the config.
+    assert http_endpoint() == "0.0.0.0:4318"
+    (job_dir / "job.sh").write_text(
+        _JOB_SH + f"{COLLECTOR_PORTS_MARKER}$GYM_OTEL_PORT_BASE\nsh -c '{COLLECTOR_LOCAL_DIR_MARKER}\"$dir\"' &\n"
+    )
+    assert resubmit(*_handle(job_dir)).job_id == "4242"
+    assert http_endpoint() == "0.0.0.0:${env:GYM_OTEL_HTTP_PORT}"
 
 
 def test_resubmit_without_auth_updates_the_collector_and_can_restore_remote_export(
@@ -947,34 +1167,6 @@ def test_recover_refuses_a_job_sh_that_would_reset_the_budget(tmp_path: Path, sl
     assert (job_dir / RETRY_FILE_NAME).read_text() == "2\n"
 
 
-def _provider_failures(task: int, attempts: int, cap: int) -> str:
-    rows = [
-        {
-            "_ng_task_index": task,
-            "_ng_rollout_index": 0,
-            "_ng_attempt_index": attempt,
-            "failure_kind": "provider_unavailable",
-            "_ng_failure_class": "provider_unavailable",
-            "_ng_failure_terminal": False,
-            "_ng_failure_max_attempts": cap,
-            "_ng_failure_id": f"f{task}-{attempt}",
-            "_ng_failure_events": {
-                f"f{task}-{attempt}": {
-                    "event_id": f"f{task}-{attempt}",
-                    "boundary": "model",
-                    "failure_kind": "provider_unavailable",
-                    "operation": "model_request",
-                    "operation_id": f"op{task}",
-                    "attempt_id": f"a{task}-{attempt}",
-                    "cause_id": None,
-                }
-            },
-        }
-        for attempt in range(attempts)
-    ]
-    return "".join(json.dumps(row) + "\n" for row in rows)
-
-
 def _core_pending(job_dir: Path, monkeypatch: pytest.MonkeyPatch, cap: int) -> list[tuple[int, int]]:
     """The inputs rollout collection's resume would run (`_load_from_cache`), as a resume without resubmit loads it."""
     from types import SimpleNamespace
@@ -999,7 +1191,7 @@ def test_recover_queues_nothing_when_every_unscored_identity_used_its_attempts(
     from nemo_gym.orchestration.submit import recover
 
     job_dir, _, _ = _resumable_run(tmp_path)
-    (job_dir / "artifacts" / "rollouts_failures.jsonl").write_text(_provider_failures(1, attempts=2, cap=2))
+    (job_dir / "artifacts" / "rollouts_failures.jsonl").write_text(provider_failures_jsonl(1, attempts=2, cap=2))
 
     out = recover(*_handle(job_dir))
 
@@ -1017,7 +1209,7 @@ def test_recover_queues_a_mixed_run_and_the_resume_runs_only_the_eligible_identi
     artifacts = job_dir / "artifacts"
     rows = [{"_ng_task_index": t, "_ng_rollout_index": 0} for t in range(3)]
     (artifacts / "rollouts_materialized_inputs.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
-    (artifacts / "rollouts_failures.jsonl").write_text(_provider_failures(1, attempts=2, cap=2))
+    (artifacts / "rollouts_failures.jsonl").write_text(provider_failures_jsonl(1, attempts=2, cap=2))
 
     out = recover(*_handle(job_dir))
 
@@ -1071,7 +1263,7 @@ def test_recovery_does_not_reconstruct_an_unknown_manual_budget_epoch(tmp_path, 
 
 
 def test_recover_refuses_unbounded_saved_prologue_before_dispatch(tmp_path, slurm_bin):
-    from nemo_gym.orchestration.executors.resume_script import BOUNDED_BUDGET_MARKER
+    from nemo_gym.orchestration.executors.slurm.resume_script import BOUNDED_BUDGET_MARKER
     from nemo_gym.orchestration.submit import recover
 
     job_dir, script, _ = _resumable_run(tmp_path)
@@ -1087,7 +1279,7 @@ def test_resubmit_refuses_a_chain_without_scheduler_cause_admission_before_dispa
     tmp_path: Path, slurm_bin: Path, recover_budget: bool
 ) -> None:
     # A job.sh rendered before scheduler-cause admission retries FAILED, OUT_OF_MEMORY and DEADLINE jobs.
-    from nemo_gym.orchestration.executors.resume_script import SCHEDULER_CAUSE_MARKER
+    from nemo_gym.orchestration.executors.slurm.resume_script import SCHEDULER_CAUSE_MARKER
     from nemo_gym.orchestration.submit import recover
 
     job_dir, script, _ = _resumable_run(tmp_path)
@@ -1114,7 +1306,7 @@ def test_recover_keeps_an_eligible_infrastructure_retry_and_spent_budgets(tmp_pa
 
 @pytest.mark.parametrize("recover_budget", [True, False])
 def test_resubmit_refuses_old_allocation_accounting_capability(tmp_path, slurm_bin, recover_budget):
-    from nemo_gym.orchestration.executors.resume_script import ALLOCATION_ACCOUNTING_MARKER
+    from nemo_gym.orchestration.executors.slurm.resume_script import ALLOCATION_ACCOUNTING_MARKER
     from nemo_gym.orchestration.submit import recover
 
     job_dir, script, _ = _resumable_run(tmp_path)

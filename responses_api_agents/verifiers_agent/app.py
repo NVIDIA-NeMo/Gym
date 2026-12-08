@@ -22,21 +22,37 @@ import re
 import traceback
 from collections.abc import Callable, Mapping
 from contextvars import ContextVar
+from dataclasses import dataclass
 from http.cookiejar import CookieJar
-from time import time
+from time import perf_counter, time
 from typing import Any, Optional
 from uuid import uuid4
 
 import verifiers as vf
 from fastapi import Body, Request, Response
-from openai import DEFAULT_TIMEOUT, AsyncOpenAI, DefaultAsyncHttpxClient, Timeout
-from pydantic import ConfigDict, Field
+from openai import (
+    DEFAULT_TIMEOUT,
+    APIConnectionError,
+    APIStatusError,
+    APITimeoutError,
+    AsyncOpenAI,
+    DefaultAsyncHttpxClient,
+    Timeout,
+)
+from pydantic import ConfigDict, Field, field_validator, model_validator
 from verifiers.clients import NeMoRLChatCompletionsClient
 
 from nemo_gym.agents import BaseResponsesAPIAgentConfig, SimpleResponsesAPIAgent
+from nemo_gym.artifacts import NG_NO_GENERATION_METADATA
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import (
+    MODEL_REQUEST_ERROR,
+    MODEL_TRANSPORT_ERROR,
     VERIFIER_ERROR,
+    FailureBoundary,
+    FailureHeader,
+    FailureReportRow,
+    ModelFailureDetails,
     NeMoGymEasyInputMessage,
     NeMoGymFunctionCallOutput,
     NeMoGymResponse,
@@ -49,22 +65,93 @@ from nemo_gym.core import (
     NeMoGymResponseOutputText,
     NeMoGymResponseOutputTokensDetails,
     NeMoGymResponseUsage,
+    NgFailureEvent,
+    OutcomeAction,
+    StageOutcomePolicyConfig,
     accumulate_response_usage,
+    applied_outcome_fields,
+    choose_stage_outcome,
+    current_model_sampling_segment,
+    failure_report_for,
+    observe_failure,
+    rebuild_failure,
+    sdk_error_details,
 )
-from nemo_gym.server_runtime import BaseRunRequest, BaseVerifyResponse, observe_verifier
+from nemo_gym.core.outcome_policy import declare_action_kind
+from nemo_gym.server_runtime import (
+    BaseRunRequest,
+    BaseVerifyResponse,
+    is_retryable_dependency_status,
+    observe_verifier,
+)
 from nemo_gym.trajectory import (
     AgentInvocation,
     AgentObservationBundle,
     ModelCallRef,
     ObservationGap,
     TrajectoryRecord,
+    TrajectoryToolCall,
     TrajectoryTurn,
 )
+from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 
 
 logger = logging.getLogger(__name__)
 
 _EMPTY_OUTPUT_ITEM_ID = "msg_empty"
+
+
+@dataclass
+class _ToolCallTiming:
+    """One tool call as verifiers ran it: its wall-clock start and end, duration and outcome."""
+
+    tool_name: str
+    started_at: float
+    completed_at: float
+    duration_ms: float
+    status: str
+    error_type: Optional[str]
+
+
+# The tool calls of the rollout this task runs, by tool call ID. Each rollout sets its own collector, so rollouts that
+# run concurrently on one cached environment record only their own calls.
+_TOOL_CALL_TIMINGS: ContextVar[Optional[dict[str, _ToolCallTiming]]] = ContextVar("_TOOL_CALL_TIMINGS", default=None)
+
+
+def _time_tool_calls(vf_env: Any) -> None:
+    """Time each call of a verifiers tool environment where it runs the tool, once per environment.
+
+    verifiers' tool environments run every tool call of a turn through ``call_tool``; the timing covers the tool
+    itself, in this process. An exception is a failed call; verifiers then turns it into the tool message.
+    """
+    call_tool = getattr(vf_env, "call_tool", None)
+    if call_tool is None or getattr(call_tool, "_nemo_gym_timed", False):
+        return
+
+    @functools.wraps(call_tool)
+    async def timed_call_tool(tool_name: str, tool_args: dict, tool_call_id: str, **kwargs: Any) -> Any:
+        timings = _TOOL_CALL_TIMINGS.get()
+        if timings is None:
+            return await call_tool(tool_name, tool_args, tool_call_id, **kwargs)
+        started_at, started = time(), perf_counter()
+        status, error_type = "completed", None
+        try:
+            return await call_tool(tool_name, tool_args, tool_call_id, **kwargs)
+        except BaseException as error:
+            status, error_type = "failed", type(error).__name__
+            raise
+        finally:
+            timings[tool_call_id] = _ToolCallTiming(
+                tool_name=tool_name,
+                started_at=started_at,
+                completed_at=max(started_at, time()),
+                duration_ms=(perf_counter() - started) * 1000,
+                status=status,
+                error_type=error_type,
+            )
+
+    timed_call_tool._nemo_gym_timed = True  # type: ignore[attr-defined]
+    vf_env.call_tool = timed_call_tool
 
 
 def _as_dict(msg: Any) -> dict:
@@ -192,7 +279,7 @@ def _as_response_usage(usage: Any) -> Optional[NeMoGymResponseUsage]:
     return NeMoGymResponseUsage(
         input_tokens=usage.prompt_tokens,
         input_tokens_details=NeMoGymResponseInputTokensDetails(
-            cached_tokens=getattr(prompt_details, "cached_tokens", None) or 0
+            cached_tokens=getattr(prompt_details, "cached_tokens", None)
         ),
         output_tokens=usage.completion_tokens,
         output_tokens_details=NeMoGymResponseOutputTokensDetails(
@@ -202,7 +289,72 @@ def _as_response_usage(usage: Any) -> Optional[NeMoGymResponseUsage]:
     )
 
 
-class _ResponseIdRecordingClient(NeMoRLChatCompletionsClient):
+@dataclass
+class _ModelCallOutcome:
+    """How the model calls of one rollout last ended: the failure the latest call raised, else None."""
+
+    last_failure: Optional[NgFailureEvent] = None
+
+
+# Set by ``run`` around one rollout; the clients record into it because verifiers keeps only a serialized error.
+_MODEL_CALL_OUTCOME: ContextVar[Optional[_ModelCallOutcome]] = ContextVar(
+    "verifiers_agent_model_call_outcome", default=None
+)
+
+
+def _model_call_failure(error: Exception) -> Optional[NgFailureEvent]:
+    """The model boundary's failure for an error of the policy client's SDK, from what the SDK reports; else None.
+
+    An HTTP reply names its status and nothing else, and a call that got no reply is a transport failure whose
+    delivery is unknown: neither is classified from message text, and no policy is applied here. The SDK's text is
+    not copied, only its type and status. A Gym server's own failure report on the reply is linked as the cause.
+    """
+    if isinstance(error, APIStatusError):
+        kind, status, upload = MODEL_REQUEST_ERROR, error.status_code, True
+        reason = f"HTTP {status} from the model server"
+    elif isinstance(error, APIConnectionError):
+        kind, status, upload = MODEL_TRANSPORT_ERROR, None, None
+        reason = "Model request timed out" if isinstance(error, APITimeoutError) else "Model request transport failed"
+    else:
+        return None
+    failure = NgFailureEvent(
+        boundary=FailureBoundary.MODEL,
+        failure_kind=kind,
+        failure_reason=reason,
+        operation="model_request",
+        stage="agent",
+        http_status=status,
+        details=ModelFailureDetails(request_upload_complete=upload),
+        foreign_error=sdk_error_details(error, message=""),
+    )
+    forwarded = FailureHeader.decode(getattr(getattr(error, "response", None), "headers", None))
+    failure.__cause__ = rebuild_failure(forwarded) or error
+    return failure
+
+
+class _ModelFailureObservingClient(NeMoRLChatCompletionsClient):
+    """Records each policy-model call that fails in the SDK as a failure event.
+
+    verifiers wraps the SDK error in its own and keeps only a serialized form on the rollout, so the SDK error is
+    only available here, where the call is made.
+    """
+
+    async def get_native_response(self, *args: Any, **kwargs: Any) -> Any:
+        outcome = _MODEL_CALL_OUTCOME.get()
+        if outcome is not None:
+            outcome.last_failure = None
+        try:
+            return await super().get_native_response(*args, **kwargs)
+        except Exception as error:
+            failure = _model_call_failure(error)
+            if failure is not None:
+                observe_failure(failure)
+                if outcome is not None:
+                    outcome.last_failure = failure
+            raise
+
+
+class _ResponseIdRecordingClient(_ModelFailureObservingClient):
     """Records the id of every model response verifiers receives.
 
     `simple_agent` builds its `ModelCallRef`s from `model_response.id` because it
@@ -231,7 +383,7 @@ class _ResponseIdRecordingClient(NeMoRLChatCompletionsClient):
 
 # Names in a rollout error's class chain (verifiers.errors and the transport errors they wrap) and the kind each
 # suggests, first match wins: a transport timeout or connection error inside a ModelError or a ToolError is named
-# as such. A candidate only: it is recorded for counting and changes no score.
+# as such. A candidate only: it is recorded for counting and never decides a score, a mask or a retry.
 _ROLLOUT_ERROR_KIND_CANDIDATES = (
     ("OverlongPromptError", "overlong_prompt"),
     ("Timeout", "timeout"),
@@ -406,9 +558,45 @@ class _NoStoreCookieJar(CookieJar):
         return None
 
 
+def _default_outcome_policy() -> StageOutcomePolicyConfig:
+    """What a rollout that ended on a failed policy-model call becomes, by the call's observed status and kind.
+
+    A model-side rejection (400, 413, 422) is the model's result and is counted as a zero. A reply that is worth
+    another attempt, and a call that got no reply, are retried by the collector while the rollout holds no answer.
+    Anything else leaves the rollout ungraded.
+    """
+    return StageOutcomePolicyConfig(
+        by_stage={
+            "agent": {
+                "by_failure_kind": {MODEL_TRANSPORT_ERROR: OutcomeAction.RETRY},
+                "by_status_code": {
+                    **dict.fromkeys(filter(is_retryable_dependency_status, range(400, 600)), OutcomeAction.RETRY),
+                    **dict.fromkeys((400, 413, 422), OutcomeAction.COUNT_AS_ZERO),
+                },
+            }
+        }
+    )
+
+
 class VerifiersAgentConfig(BaseResponsesAPIAgentConfig):
     model_server: ModelServerRef
+    outcome_policy: StageOutcomePolicyConfig = Field(default_factory=_default_outcome_policy)
     model_name: str = Field(default="", description="Model name")
+
+    @model_validator(mode="before")
+    @classmethod
+    def declare_masked_metric_kinds(cls, data: object) -> object:
+        """Let outcome_policy action rules name a masked metric's kind, such as verifiers_agent:requester_failed."""
+        if isinstance(data, Mapping):
+            for metric in data.get("mask_sample_metrics") or ():
+                declare_action_kind(f"verifiers_agent:{metric}")
+        return data
+
+    @field_validator("outcome_policy", mode="before")
+    @classmethod
+    def keep_untouched_default_rules(cls, value: object) -> object:
+        """A partial override changes only the rules it names; the others keep this agent's defaults."""
+        return StageOutcomePolicyConfig.overlay(_default_outcome_policy(), value)
 
     vf_env_id: str = Field(default="", description="Verifiers environment ID")
     vf_env_args: dict = Field(default_factory=dict, description="Verifiers environment arguments")
@@ -416,6 +604,11 @@ class VerifiersAgentConfig(BaseResponsesAPIAgentConfig):
         default_factory=list,
         description="Extra verifiers State keys (JSON-serializable) copied into response.exported_state, e.g. "
         "['assertion_results'] for AutomationBench per-assertion verdicts. Empty leaves rollouts unchanged.",
+    )
+    mask_sample_metrics: list[str] = Field(
+        default_factory=list,
+        description="Rubric metrics that flag an environment or infrastructure failure, e.g. ['requester_failed']: "
+        "a rollout with any of them above 0 returns mask_sample=True, so its reward is not counted as a measurement.",
     )
 
     max_tokens: int = Field(default=8192, description="Max tokens for generation")
@@ -470,6 +663,7 @@ class VerifiersAgent(SimpleResponsesAPIAgent):
         if vf_env_id not in self.envs_cache:
             env = vf.load_environment(vf_env_id, **self.config.vf_env_args)
             self.programmatic_rubrics[vf_env_id] = _programmatic_rubric(env)
+            _time_tool_calls(env)
             self.envs_cache[vf_env_id] = env
         return self.envs_cache[vf_env_id]
 
@@ -548,7 +742,9 @@ class VerifiersAgent(SimpleResponsesAPIAgent):
         shares the cached client's transport, so calls remain correlated without
         accumulating a connection pool per rollout. ``rollout_id_from_run``
         returns ``None`` when capture is disabled, preserving the shared
-        unprefixed client path.
+        unprefixed client path, unless the rollout carries a training
+        framework's sampling values: its copy's URL carries them, and the
+        shared URL, built for every rollout, carries none.
 
         The per-run client BORROWS that transport rather than owning it, so it
         must never be closed: ``Client.close()`` closes the underlying httpx
@@ -572,11 +768,11 @@ class VerifiersAgent(SimpleResponsesAPIAgent):
                 http_client=DefaultAsyncHttpxClient(cookies=_NoStoreCookieJar()),
                 **self._policy_client_options(),
             )
-            self.client_cache[cache_key] = NeMoRLChatCompletionsClient(openai_client)
+            self.client_cache[cache_key] = _ModelFailureObservingClient(openai_client)
 
         shared_client = self.client_cache[cache_key]
         rollout_id = self._rollout_id_for(body, request)
-        if rollout_id is None:
+        if rollout_id is None and current_model_sampling_segment() is None:
             return shared_client
 
         model_server_url = self.resolve_model_base_url(self.config.model_server.name, rollout_id)
@@ -663,6 +859,7 @@ class VerifiersAgent(SimpleResponsesAPIAgent):
         response_ids: list[str],
         conversation: list,
         status: str,
+        tool_timings: Mapping[str, _ToolCallTiming],
     ) -> TrajectoryRecord:
         """Project the verifiers rollout into turns the health checks can read.
 
@@ -671,6 +868,10 @@ class VerifiersAgent(SimpleResponsesAPIAgent):
         call it came from, which is what `_canonical_model_call_references`
         needs -- an invocation-level list is not enough, since the BOUND_CALLS
         checks read `turns[*].model_calls`.
+
+        Each function call becomes a tool call of the turn that requested it, with the timing verifiers' tool
+        environment recorded where it ran the tool and the result the model saw. A call it never ran, such as one
+        with unparseable arguments, has no timing and a ``tool_timing_unavailable`` gap.
         """
         gaps: list[ObservationGap] = []
         model_calls = [ModelCallRef(model_ref=self.config.model_server, response_id=rid) for rid in response_ids]
@@ -678,6 +879,34 @@ class VerifiersAgent(SimpleResponsesAPIAgent):
             gaps.append(ObservationGap(code="model_call_reference_unavailable", invocation_id=invocation_id))
 
         groups = _assistant_turn_groups(output)
+        results = {item.get("call_id"): item for item in output if item.get("type") == "function_call_output"}
+        tool_calls: list[TrajectoryToolCall] = []
+        for index, items in enumerate(groups):
+            ref = model_calls[index] if index < len(model_calls) else None
+            for item in items:
+                if item.get("type") != "function_call":
+                    continue
+                call_id = item["call_id"]
+                timing = tool_timings.get(call_id)
+                if timing is None:
+                    gaps.append(
+                        ObservationGap(code="tool_timing_unavailable", invocation_id=invocation_id, detail=call_id)
+                    )
+                tool_calls.append(
+                    TrajectoryToolCall(
+                        invocation_id=invocation_id,
+                        tool_call_id=call_id,
+                        tool_name=item.get("name") or None,
+                        model_call_ref=ref,
+                        started_at=timing.started_at if timing else None,
+                        completed_at=timing.completed_at if timing else None,
+                        duration_ms=timing.duration_ms if timing else None,
+                        timing_source="executor" if timing else None,
+                        status=timing.status if timing else ("completed" if call_id in results else "incomplete"),
+                        error_type=timing.error_type if timing else None,
+                        output=results[call_id].get("output") if call_id in results else None,
+                    )
+                )
         turns: list[TrajectoryTurn] = []
         now = time()
         step_count = 0
@@ -712,6 +941,7 @@ class VerifiersAgent(SimpleResponsesAPIAgent):
                 )
             ],
             turns=turns,
+            tool_calls=tool_calls,
             gaps=gaps,
         )
 
@@ -756,13 +986,18 @@ class VerifiersAgent(SimpleResponsesAPIAgent):
                 "top_p": getattr(body.responses_create_params, "top_p", None) or self.config.top_p,
             }
             extra_columns = [c for c in self.config.export_state_columns if c != "trajectory"]
-            outputs = await vf_env.run_group(
-                group_inputs=[rollout_input],
-                client=client,
-                model=self.config.model_name,
-                sampling_args=sampling_args,
-                state_columns=["trajectory", *extra_columns],
-            )
+            tool_timings: dict[str, _ToolCallTiming] = {}
+            timings_token = _TOOL_CALL_TIMINGS.set(tool_timings if invocation_id is not None else None)
+            try:
+                outputs = await vf_env.run_group(
+                    group_inputs=[rollout_input],
+                    client=client,
+                    model=self.config.model_name,
+                    sampling_args=sampling_args,
+                    state_columns=["trajectory", *extra_columns],
+                )
+            finally:
+                _TOOL_CALL_TIMINGS.reset(timings_token)
 
             rollout_output = outputs[0]
             reward = rollout_output.get("reward", 0.0) or 0.0
@@ -784,10 +1019,14 @@ class VerifiersAgent(SimpleResponsesAPIAgent):
                     response_ids=response_ids,
                     conversation=list(body.responses_create_params.input or []),
                     status="completed" if response_ids else "incomplete",
+                    tool_timings=tool_timings,
                 )
                 observations = AgentObservationBundle(source="verifiers", records=list(trajectory.invocations))
 
             return VerifiersNeMoGymResponse(
+                # A rollout with no assistant turn holds only the training placeholder: say so, so that a reader
+                # does not take it for a generated answer that a rerun would replace.
+                metadata=None if _assistant_turn_groups(output) else dict(NG_NO_GENERATION_METADATA),
                 ng_trajectory=trajectory,
                 ng_agent_observations=observations,
                 id=f"verifiers-{vf_env_id}-{task_idx}",
@@ -815,27 +1054,71 @@ class VerifiersAgent(SimpleResponsesAPIAgent):
         body: VerifiersAgentRunRequest = Body(),
     ) -> VerifiersAgentVerifyResponse:
         failures: list[str] = []
+        model_calls = _ModelCallOutcome()
         token = _RUBRIC_FAILURES.set(failures)
+        outcome_token = _MODEL_CALL_OUTCOME.set(model_calls)
         try:
             resp = await self.responses(request, response, body)
         finally:
             _RUBRIC_FAILURES.reset(token)
+            _MODEL_CALL_OUTCOME.reset(outcome_token)
+        metrics = resp.metrics or {}
+        if missing := [m for m in self.config.mask_sample_metrics if m not in metrics]:
+            logger.warning(f"Task {body.task_idx}: mask_sample_metrics {missing} not among the rollout's metrics")
+        failed = [m for m in self.config.mask_sample_metrics if metrics.get(m, 0) > 0]
+        if failed:
+            logger.warning(f"Task {body.task_idx}: masked, the environment reported {failed}")
 
         async def scored() -> VerifiersAgentVerifyResponse:
-            result = VerifiersAgentVerifyResponse(
+            row: dict[str, Any] = {}
+            call_failure = model_calls.last_failure if resp.rollout_error else None
+            if failures:
+                # verifiers scored each reward function that raised as 0.0; that zero is no grade of the answer.
+                row = {
+                    "mask_sample": True,
+                    "failure_kind": VERIFIER_ERROR,
+                    "failure_reason": f"reward function raised: {', '.join(sorted(set(failures)))}",
+                }
+            elif call_failure is not None:
+                # The rollout ended on a policy-model call the SDK reported failing. The event says what was
+                # observed; the configured agent-stage policy says whether the zero is counted or the row is not
+                # graded, and the row keeps both for its readers.
+                decision = choose_stage_outcome(
+                    failure_kind=call_failure.failure_kind,
+                    http_status=call_failure.http_status,
+                    stage="agent",
+                    config=self.config.outcome_policy,
+                )
+                row = {
+                    "mask_sample": decision.action != OutcomeAction.COUNT_AS_ZERO,
+                    "failure_kind": call_failure.failure_kind,
+                    "failure_reason": call_failure.failure_reason,
+                    "failure_outcome_action": decision.action,
+                    "failure_outcome_attribution": decision.attribution,
+                    **FailureReportRow.fields(failure_report_for(call_failure)),
+                }
+            elif failed:
+                # namespaced kind ('<server>:<kind>'): the metric name says which environment failure it was
+                kind = f"verifiers_agent:{failed[0]}"
+                row = {
+                    "mask_sample": True,
+                    "failure_kind": kind,
+                    "failure_reason": f"environment reported {', '.join(failed)}",
+                }
+                # Only a kind the policy names gets an action, so rollout recovery reruns it (e.g. requester_failed).
+                agent_rules = self.config.outcome_policy.by_stage.get("agent")
+                if agent_rules is not None and kind in agent_rules.by_failure_kind:
+                    row |= applied_outcome_fields(failure_kind=kind, stage="agent", config=self.config.outcome_policy)
+            return VerifiersAgentVerifyResponse(
                 ng_trajectory=resp.ng_trajectory,
                 ng_agent_observations=resp.ng_agent_observations,
                 responses_create_params=body.responses_create_params,
                 response=resp,
-                reward=resp.reward,
+                # A selected zero is the result, whatever the rubric scored the rollout that errored.
+                reward=0.0 if row.get("failure_outcome_action") == OutcomeAction.COUNT_AS_ZERO else resp.reward,
                 rollout_error=resp.rollout_error,
+                **row,
             )
-            if failures:
-                # verifiers scored each reward function that raised as 0.0; that zero is no grade of the answer.
-                result.mask_sample = True
-                result.failure_kind = VERIFIER_ERROR
-                result.failure_reason = f"reward function raised: {', '.join(sorted(set(failures)))}"
-            return result
 
         # This agent is its own verifier: the rubric graded inside the rollout above. Its result is its grading
         # record when every reward function is synchronous (no model asked), observed like a resources server's.
@@ -850,3 +1133,6 @@ class VerifiersAgent(SimpleResponsesAPIAgent):
 
 if __name__ == "__main__":
     VerifiersAgent.run_webserver()
+elif is_nemo_gym_fastapi_entrypoint(__file__):
+    # With num_workers > 1, uvicorn imports this module in each worker and serves its module-level `app`.
+    app = VerifiersAgent.run_webserver()  # noqa: F401

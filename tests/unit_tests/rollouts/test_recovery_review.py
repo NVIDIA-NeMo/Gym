@@ -8,11 +8,13 @@ import copy
 import multiprocessing
 import os
 import signal
+import time
 from pathlib import Path
 from unittest.mock import AsyncMock
 
 import orjson
 import pytest
+from omegaconf import OmegaConf
 
 import nemo_gym.cli.eval as cli_eval
 import nemo_gym.rollouts.rollout_collection as collection
@@ -21,6 +23,7 @@ from nemo_gym.cli.utils import exit_cleanly_on_config_error
 from nemo_gym.config.config_types import ConfigError
 from nemo_gym.core.episode_types import EpisodeId
 from nemo_gym.core.failure_records import EpisodeFailure
+from nemo_gym.core.typed_exceptions import NgFailureEvent
 from nemo_gym.rollouts.rollout_outcomes import RolloutFailureRecord
 from nemo_gym.rollouts.rollout_records import (
     coverage_path_for,
@@ -670,9 +673,9 @@ def test_batch_reservations_are_durable_before_dispatch(prepared_run, monkeypatc
         original_write = RunManifest.write
         writes = []
 
-        def write(manifest, path):
+        def write(manifest, path, **kwargs):
             writes.append(dict(manifest.next_attempt))
-            original_write(manifest, path)
+            original_write(manifest, path, **kwargs)
 
         monkeypatch.setattr(RunManifest, "write", write)
         store.record_dispatches(rows)
@@ -691,7 +694,7 @@ def test_failed_batch_reservation_changes_neither_memory_nor_disk(prepared_run, 
         original_rows = [dict(row) for row in rows]
         before = snapshot(output)
 
-        def fail(*args):
+        def fail(*args, **kwargs):
             raise OSError("disk full")
 
         monkeypatch.setattr(RunManifest, "write", fail)
@@ -779,9 +782,9 @@ async def test_production_dispatch_batches_reservations_before_http(runner_confi
     writes = []
     original = RunManifest.write
 
-    def write(manifest, path):
+    def write(manifest, path, **kwargs):
         writes.append(dict(manifest.next_attempt))
-        original(manifest, path)
+        original(manifest, path, **kwargs)
 
     monkeypatch.setattr(RunManifest, "write", write)
 
@@ -796,6 +799,43 @@ async def test_production_dispatch_batches_reservations_before_http(runner_confi
     assert writes == [{}, {"0-0": 1, "1-0": 1, "2-0": 1}]
 
 
+async def test_production_dispatch_reserves_before_http_when_the_write_is_delayed(runner_config, monkeypatch):
+    # More rows than slots: a row admitted within the interval waits for a later write, still before its request.
+    from tests.unit_tests.rollouts.test_rollout_collection import failing_row
+
+    output = Path(runner_config.output_jsonl_fpath)
+    Path(runner_config.input_jsonl_fpath).write_bytes(
+        b"".join(orjson.dumps(failing_row(task) | {"task": task}) + b"\n" for task in range(5))
+    )
+    runner_config.num_samples_in_parallel = 2
+    runner_config.dispatch_reservation_interval_s = 0.1
+    writes = []
+    original = RunManifest.write
+
+    def write(manifest, path, **kwargs):
+        writes.append((time.monotonic(), dict(manifest.next_attempt)))
+        original(manifest, path, **kwargs)
+
+    monkeypatch.setattr(RunManifest, "write", write)
+    posted = []
+
+    async def post(**kwargs):
+        row = kwargs["json"]
+        saved = RunManifest.model_validate_json(manifest_path_for(output).read_bytes())
+        assert saved.next_attempt[collection.logical_rollout_id(row)] > row["_ng_attempt_index"]
+        posted.append(row["task"])
+        return FakeResponse(200, {"response": {}, "reward": 1.0})
+
+    install_fake_server_client(monkeypatch, AsyncMock(side_effect=post))
+    await collection.RolloutCollectionHelper().run_from_config(runner_config)
+
+    assert sorted(posted) == list(range(5))
+    reservations = [(at, attempts) for at, attempts in writes if attempts]
+    assert len(reservations) > 1 and reservations[-1][1] == {f"{task}-0": 1 for task in range(5)}
+    gaps = [later - earlier for (earlier, _), (later, _) in zip(reservations, reservations[1:])]
+    assert min(gaps) >= 0.08, "reservation writes must keep the configured interval apart"
+
+
 async def test_invalid_reply_without_routing_explains_how_to_continue(runner_config, monkeypatch):
     runner_config.route_failures_to_sidecar = False
     install_fake_server_client(monkeypatch, AsyncMock(return_value=FakeResponse(200, {"reward": 1.0})))
@@ -807,10 +847,10 @@ async def test_invalid_reply_without_routing_explains_how_to_continue(runner_con
 async def test_reservation_write_failure_prevents_http_dispatch(runner_config, monkeypatch):
     original = RunManifest.write
 
-    def write(manifest, path):
+    def write(manifest, path, **kwargs):
         if manifest.next_attempt:
             raise OSError("reservation disk unavailable")
-        original(manifest, path)
+        original(manifest, path, **kwargs)
 
     monkeypatch.setattr(RunManifest, "write", write)
     client = install_fake_server_client(monkeypatch, AsyncMock())
@@ -1715,3 +1755,119 @@ def test_h_collect_rollouts_cli_reads_real_coverage_writer(prepared_run, monkeyp
         with pytest.raises(SystemExit) as error:
             cli_eval.collect_rollouts()
         assert error.value.code == 75
+
+
+def _flat_reply_row() -> dict:
+    return {
+        "_ng_task_index": 0,
+        "_ng_rollout_index": 0,
+        "task_id": {"taskset": "native", "task_id": "0"},
+        "task_input": {},
+    }
+
+
+@pytest.mark.parametrize("reply", [{"reward": 1.0, "agent_ref": {"name": "a"}}, [], None])
+def test_reply_without_episode_result_or_failure_carries_a_typed_cause(reply):
+    with pytest.raises(collection.InvalidRolloutResult) as error:
+        collection._native_episode_record(_flat_reply_row(), reply)
+    cause = error.value.__cause__
+    assert isinstance(cause, NgFailureEvent)
+    assert cause.failure_kind == "environment_protocol_violation"
+    assert cause.boundary == "collection"
+    if isinstance(reply, dict):
+        assert "['agent_ref', 'reward']" in cause.failure_reason
+        assert "1.0" not in cause.failure_reason
+    else:
+        assert type(reply).__name__ in cause.failure_reason
+
+
+async def test_flat_reply_to_an_episode_request_becomes_a_typed_failure_row(runner_config, monkeypatch):
+    runner_config.route_failures_to_sidecar = True
+    Path(runner_config.input_jsonl_fpath).write_text(
+        orjson.dumps({"task_id": {"taskset": "native", "task_id": "0"}, "task_input": {}}).decode() + "\n"
+    )
+    runner_config.environment_server_routes = {"native": "environment"}
+    client = install_fake_server_client(
+        monkeypatch, AsyncMock(return_value=FakeResponse(200, {"reward": 1.0, "agent_ref": {"name": "a"}}))
+    )
+    client.global_config_dict = OmegaConf.create({"environment": {"environment_servers": {"custom": {}}}})
+    with pytest.raises((IncompleteEvaluationError, RuntimeError)):
+        await collection.RolloutCollectionHelper().run_from_config(runner_config)
+    rows = RolloutStore.read(Path(runner_config.output_jsonl_fpath)).failures()
+    assert rows
+    for row in rows:
+        assert row["_ng_failure_record"]["failure"]["failure_kind"] == "environment_protocol_violation"
+        events = row["_ng_failure_events"].values()
+        assert any(
+            event["boundary"] == "collection" and "['agent_ref', 'reward']" in event["failure_reason"]
+            for event in events
+        )
+
+
+def _native_run(runner_config, monkeypatch, tasks, reply_for):
+    runner_config.route_failures_to_sidecar = True
+    Path(runner_config.input_jsonl_fpath).write_text(
+        "".join(
+            orjson.dumps({"task_id": {"taskset": "native", "task_id": str(i)}, "task_input": {}}).decode() + chr(10)
+            for i in range(tasks)
+        )
+    )
+    runner_config.environment_server_routes = {"native": "environment"}
+    runner_config.num_samples_in_parallel = 1
+
+    async def post(**kwargs):
+        return FakeResponse(200, reply_for(kwargs["json"]))
+
+    client = install_fake_server_client(monkeypatch, AsyncMock(side_effect=post))
+    client.global_config_dict = OmegaConf.create({"environment": {"environment_servers": {"custom": {}}}})
+    return client
+
+
+def _flat(request):
+    return {"reward": 1.0}
+
+
+def _episode_reply(request):
+    return {"episode_id": request["episode_id"], "task_id": request["task"]["task_id"], "result": {"reward": 1.0}}
+
+
+async def test_every_reply_unusable_stops_the_run_after_the_configured_count(runner_config, monkeypatch):
+    client = _native_run(runner_config, monkeypatch, 6, _flat)
+    with pytest.raises(IncompleteEvaluationError) as error:
+        await collection.RolloutCollectionHelper().run_from_config(runner_config)
+    stop = error.value
+    assert stop.failure_kind == "environment_protocol_violation" and stop.exit_code == 76
+    assert "EVAL STOPPED: the environment server environment answered 3 of 3 requests" in str(stop)
+    assert "producer bug, retrying cannot help" in str(stop) and "gym eval submit" in str(stop)
+    assert client.post.await_count == 3
+    rows = RolloutStore.read(Path(runner_config.output_jsonl_fpath)).failures()
+    assert len(rows) == 3
+    assert all(
+        row["_ng_failure_record"]["failure"]["failure_kind"] == "environment_protocol_violation" for row in rows
+    )
+
+
+async def test_fewer_tasks_than_the_count_stop_once_all_answered_unusably(runner_config, monkeypatch):
+    _native_run(runner_config, monkeypatch, 2, _flat)
+    with pytest.raises(IncompleteEvaluationError) as error:
+        await collection.RolloutCollectionHelper().run_from_config(runner_config)
+    assert "answered 2 of 2 requests" in str(error.value)
+
+
+async def test_one_unusable_reply_among_good_rows_is_a_typed_row_and_no_stop(runner_config, monkeypatch):
+    def reply(request):
+        return _flat(request) if request["task"]["task_id"]["task_id"] == "1" else _episode_reply(request)
+
+    client = _native_run(runner_config, monkeypatch, 5, reply)
+    await collection.RolloutCollectionHelper().run_from_config(runner_config)
+    assert client.post.await_count == 5
+    rows = RolloutStore.read(Path(runner_config.output_jsonl_fpath)).failures()
+    assert [row["_ng_failure_record"]["failure"]["failure_kind"] for row in rows] == ["environment_protocol_violation"]
+
+
+async def test_the_stop_can_be_turned_off(runner_config, monkeypatch):
+    runner_config.environment_protocol_violation_stop_after = 0
+    client = _native_run(runner_config, monkeypatch, 5, _flat)
+    with pytest.raises(IncompleteEvaluationError) as error:
+        await collection.RolloutCollectionHelper().run_from_config(runner_config)
+    assert "EVAL STOPPED" not in str(error.value) and client.post.await_count == 5

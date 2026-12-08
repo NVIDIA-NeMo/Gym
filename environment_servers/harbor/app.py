@@ -38,8 +38,9 @@ score, which is their sum, and the result names them as ``reward_components`` (k
 ``failure_kind``. Only a Gym-side failure (sandbox lost, transfer failed) masks the sample. A
 failed agent response whose harness classified the cause (``ng_agent_outcome``) goes through
 ``agent_outcome_policy`` before verification, as on ``single_agent_turn``: by default a
-transport or unknown cause is retried ungraded instead of scoring 0. A task that cannot be set up is a handled episode failure:
-terminal when the task itself is at fault (unknown task, changed folder, unsupported
+transport or unknown cause is retried ungraded instead of scoring 0, and a request the endpoint refused for
+invalid run settings fails as ``model_request_rejected``. A task that cannot be set up is a handled episode
+failure: terminal when the task itself is at fault (unknown task, changed folder, unsupported
 settings), retryable when the sandbox provider failed.
 """
 
@@ -90,12 +91,15 @@ from nemo_gym.agents import (
     AgentCloseSessionRequest,
     AgentCloseSessionResponse,
     AgentContinuationRequirements,
+    AgentOutcome,
     AgentOutcomePolicyConfig,
     AgentSeedSessionRequest,
     AgentSeedSessionResponse,
     AgentSessionCapabilitiesResponse,
     OutcomeAction,
+    agent_outcome_credentials_rejected,
     agent_outcome_policy,
+    reported_agent_outcome,
 )
 from nemo_gym.client import get_response_json, raise_boundary_failure, raise_for_status
 from nemo_gym.config import (
@@ -109,13 +113,16 @@ from nemo_gym.config import (
 )
 from nemo_gym.core import (
     EPISODE_FAILED,
+    MODEL_REQUEST_REJECTED,
     BaseEpisodeRequest,
     BaseEpisodeResponse,
     FailureBoundary,
+    ModelCallSampling,
     NeMoGymResponse,
     NgFailureEvent,
     TaskId,
     failure_kinds,
+    model_sampling_path_segment,
     sdk_error_details,
 )
 from nemo_gym.data.tasks.harbor import (
@@ -394,6 +401,13 @@ class HarborEnvironmentServerConfig(BaseEnvironmentServerConfig):
     # of it, so the agent keeps its conversation across steps (Harbor's `--resume-trajectory`); refused before any
     # sandbox for a harness without multi-turn continuation, as Harbor refuses an agent without SUPPORTS_RESUME.
     turn_sessions: Literal["fresh", "continue"] = "fresh"
+    # For a training framework that writes its sampling values into each row's request instead of sending them with
+    # the rollout (`_ng_model_sampling`). On: a turn's `temperature`, `top_p` and `max_output_tokens` leave the
+    # request the harness receives and become the sampling values of the turn's model calls, exactly as values the
+    # episode carries do. Sandbox harnesses refuse those request fields, because a harness cannot put them on every
+    # model call it makes; the model server can. An episode that carries sampling values keeps them, and its
+    # requests are sent as they are. Off: requests are sent as they are.
+    request_sampling_to_model_calls: bool = False
     # Values for the `${NAME}` references a task's Compose file leaves to the deployment, such as a sidecar's
     # model endpoint and key. Resolved at seed; the task and Harbor's own variables take precedence.
     compose_variables: dict[str, ComposeVariable] = Field(default_factory=dict)
@@ -535,6 +549,7 @@ class HarborEnvironmentServer(
     config: HarborEnvironmentServerConfig
     request_model = HarborEpisodeRequest
     response_model = HarborEpisodeResponse
+    applies_model_sampling = True
 
     def model_post_init(self, context: Any, /) -> None:
         super().model_post_init(context)
@@ -907,6 +922,7 @@ class HarborEnvironmentServer(
         # when the harness did not honour the `[agent].timeout_sec` it was handed.
         budget = self._post_seed_budget_s(session.task) if self.config.enforce_task_timeouts else None
         task_deadline = asyncio.timeout(budget) if budget is not None else None
+        session.deadline = task_deadline.when() if task_deadline is not None else None
         progress = _TurnProgress()
         try:
             async with task_deadline if task_deadline is not None else nullcontext():
@@ -1266,11 +1282,21 @@ class HarborEnvironmentServer(
         of a continuation session, named in the header the agent-session contract requires. A failed activation
         closes the session for its evidence and raises the staged episode failure."""
         progress.stage, progress.response = "agent", None
+        turn_sampling = None
+        if self.config.request_sampling_to_model_calls and request.model_sampling is None:
+            try:
+                responses_create_params, turn_sampling = _split_request_sampling(responses_create_params)
+            except ValueError as error:
+                raise self._failure(
+                    stage="agent",
+                    failure_reason=f"The request's sampling values cannot be carried on model calls: {error}",
+                    terminal=True,
+                ) from error
         headers = {AGENT_ACTIVATION_HEADER: str(activation)} if activation is not None else None
         try:
             agent_http_response = await self.server_client.post(
                 server_name=self.config.agent_server.name,
-                url_path=self._agent_responses_path(request),
+                url_path=self._agent_responses_path(request, turn_sampling),
                 json=_harness_params(responses_create_params),
                 cookies=handle.cookies,
                 **({"headers": headers} if headers else {}),
@@ -1353,9 +1379,14 @@ class HarborEnvironmentServer(
         """A failed response whose harness classified the cause is routed by the deployment's policy before any
         grading: a transport or unknown cause is retried ungraded, as on ``single_agent_turn``, instead of
         handing test.sh a half-finished sandbox and recording a real 0. In a multi-step task this ends the
-        episode at the turn that failed; a verify cause is graded as before."""
+        episode at the turn that failed; a verify cause is graded as before.
+
+        A request the endpoint refused for invalid run settings names ``model_request_rejected`` as its failure kind,
+        so the run summary and the dropped-rollout line say why the episode was not graded; any other cause stays
+        the environment-side failure it always was."""
         action = agent_outcome_policy(agent_response, config=self.config.agent_outcome_policy)
         if action != OutcomeAction.VERIFY:
+            cause = _reported_cause(agent_response)
             raise self._failure(
                 stage="agent",
                 failure_reason=agent_response.error.message if agent_response.error else "Agent reported failure",
@@ -1363,6 +1394,13 @@ class HarborEnvironmentServer(
                 partial_response=agent_response,
                 agent_observations=handle.observations,
                 trajectory=handle.trajectory,
+                failure_kind=(
+                    failure_kinds.PROVIDER_CREDENTIALS_REJECTED
+                    if agent_outcome_credentials_rejected(agent_response)
+                    else MODEL_REQUEST_REJECTED
+                    if cause is not None and cause.failure_kind == MODEL_REQUEST_REJECTED
+                    else None
+                ),
             )
 
     async def _require_turn_continuation(self) -> None:
@@ -1982,11 +2020,22 @@ class HarborEnvironmentServer(
             # name a uid resolved to, or the integer uid when it names no user (OpenSandbox's native `uid=` exec
             # path, where the string the task wrote would be looked up as an account name and fail).
             session.agent_user = sandbox.default_user
-            image_user = await self._image_user_name(sandbox, task, names)
+            # The task healthcheck uses main's container user, independently of the later agent.
+            image_user = None
+            if compose is not None and task.config.environment.healthcheck is not None:
+                image_user = compose.document["services"]["main"].get("user")
+            if image_user in (None, ""):
+                image_user = await self._image_user_name(sandbox, task, names)
+            elif isinstance(image_user, str) and image_user.isdecimal():
+                image_user = int(image_user)
             # The working directory and /logs exist before the entrypoint starts, as Harbor's bind mounts do. For a
             # Compose group the adapter already created the /logs paths main bound, before its command; this mkdir
             # is idempotent there and still makes the whole tree.
             session.workdir = await self._prepare_workdir(sandbox, task, task.workdir)
+            # The task's skills are in place before its entrypoint, healthcheck and agent, as a Dockerfile `COPY`
+            # would leave them. A Compose group's main was already started by the adapter (command and image
+            # healthcheck included), so there they reach the agent only.
+            await self._upload_task_skills(sandbox, task, session.workdir)
             # A Compose group's main was started by the adapter, its entrypoint run and its image healthcheck waited.
             managed = compose is not None
             launch = session.entrypoint = await self._start_entrypoint(
@@ -1997,7 +2046,7 @@ class HarborEnvironmentServer(
             await self._wait_healthy(
                 sandbox, task, launch, user=image_user, workdir=session.workdir, compose_managed=managed
             )
-            await self._write_task_context(sandbox, task)
+            await self._write_task_context(sandbox, task, session.workdir)
             if launch is not None:
                 # The last look before the hand-over: an entrypoint that died during the seed's remaining steps
                 # (a setup script failing after its first lines) is a seed failure, not a rollout on an empty task.
@@ -2062,17 +2111,28 @@ class HarborEnvironmentServer(
         self._sessions[episode_key] = session
         return session
 
-    def _agent_responses_path(self, request: HarborEpisodeRequest) -> str:
+    def _agent_responses_path(
+        self, request: HarborEpisodeRequest, turn_sampling: ModelCallSampling | None = None
+    ) -> str:
+        """The agent's activation path for one turn. ``turn_sampling`` is the sampling values taken from the turn's
+        request (``request_sampling_to_model_calls``), used when the episode carries none."""
         block = self.server_client.global_config_dict.get(TOKEN_CAPTURE_BLOCK) or {}
         agent_config = get_first_server_config_dict(
             self.server_client.global_config_dict,
             self.config.agent_server.name,
         )
-        token_capture = bool(block.get("enabled", False)) and (
-            bool(block.get("all_agents", False)) or bool(agent_config.get("token_id_capture", False))
+        # A request whose rollout skips capture (a validation rollout) activates the agent without the tag.
+        token_capture = (
+            not request.skip_token_capture
+            and bool(block.get("enabled", False))
+            and (bool(block.get("all_agents", False)) or bool(agent_config.get("token_id_capture", False)))
         )
         capture_segment = f"/{TOKEN_CAPTURE_PATH_SEGMENT}" if token_capture else ""
-        return f"/ng-rollout/{request.episode_id.capture_key}{capture_segment}/v1/responses"
+        # The agent is the one the training framework trains, so its model calls carry the episode's values.
+        if request.model_sampling is None and turn_sampling is not None:
+            request = request.model_copy(update={"model_sampling": turn_sampling})
+        sampling_segment = model_sampling_path_segment(self.model_sampling_segment(request, trained=True))
+        return f"/ng-rollout/{request.episode_id.capture_key}{capture_segment}{sampling_segment}/v1/responses"
 
     @staticmethod
     def _failure(
@@ -2102,6 +2162,13 @@ class HarborEnvironmentServer(
         )
 
 
+def _reported_cause(response: NeMoGymResponse) -> AgentOutcome | None:
+    """The registered cause a failed response's harness reported (``ng_agent_outcome``), or ``None`` when it
+    reported none, an ``unknown`` one, or malformed metadata."""
+    outcome = reported_agent_outcome(response)
+    return outcome if outcome is not None and failure_kinds.is_registered(outcome.failure_kind) else None
+
+
 def _opensandbox_message(exc: Exception) -> str | None:
     """The message an OpenSandbox SDK error was constructed with, or ``None`` to use the SDK's ``message``.
 
@@ -2118,6 +2185,39 @@ def _turns_verifier_mode(turns: list[HarborTurnResult]) -> Literal["shared", "se
     if not modes:
         return None
     return next(iter(modes)) if len(modes) == 1 else "mixed"
+
+
+# The request fields a training framework's sampling values cover (``ModelCallSampling``).
+_REQUEST_SAMPLING_FIELDS = ("temperature", "top_p", "max_output_tokens")
+
+
+def _split_request_sampling(responses_create_params: Any) -> tuple[Any, ModelCallSampling | None]:
+    """A turn's request without its sampling fields, and those fields as the sampling values of its model calls.
+
+    Returns the request unchanged and ``None`` when it sets none of them. The row's request is not modified: the
+    result records it as the row gave it. Raises ``ValueError`` for values a model call cannot carry.
+    """
+    is_mapping = isinstance(responses_create_params, dict)
+    found = {
+        name: value
+        for name in _REQUEST_SAMPLING_FIELDS
+        if (value := responses_create_params.get(name) if is_mapping else getattr(responses_create_params, name, None))
+        is not None
+    }
+    if not found:
+        return responses_create_params, None
+    # ModelCallSampling is strict; a row written from YAML or JSON may give a whole number for a float field.
+    for name in ("temperature", "top_p"):
+        if isinstance(found.get(name), int) and not isinstance(found[name], bool):
+            found[name] = float(found[name])
+    sampling = ModelCallSampling.model_validate(found)
+    if is_mapping:
+        stripped = {key: value for key, value in responses_create_params.items() if key not in found}
+    else:
+        stripped = responses_create_params.model_copy(update=dict.fromkeys(found))
+        # Unset, not null: the request is serialized with only the fields the row set.
+        stripped.model_fields_set.difference_update(found)
+    return stripped, sampling
 
 
 def _harness_params(responses_create_params: Any) -> Any:

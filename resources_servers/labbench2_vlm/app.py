@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import nullcontext
-from typing import Any, Dict, List, Optional
+from typing import Any, ClassVar, Dict, List, Optional
 
 from pydantic import BaseModel, ConfigDict
 
@@ -44,8 +44,10 @@ from nemo_gym.server_runtime import (
     BaseResourcesServerConfig,
     BaseVerifyRequest,
     BaseVerifyResponse,
+    ReverifyMode,
     SimpleResourcesServer,
 )
+from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from nemo_gym.verification import JUDGE_FAILURES, call_judge, is_judge_failure
 
 
@@ -67,6 +69,9 @@ class LabbenchVLMConfig(BaseResourcesServerConfig):
 
     # Limit concurrent calls to the judge model. Set to None to disable.
     judge_endpoint_max_concurrency: Optional[int] = 64
+
+    # verify() grades only the saved response and verifier_metadata, so recovery can re-judge saved answers.
+    REVERIFY_MODE: ClassVar[ReverifyMode] = ReverifyMode.STATELESS
 
 
 # ---------------------------------------------------------------------------
@@ -294,3 +299,6 @@ class LabbenchVLMResourcesServer(SimpleResourcesServer):
 
 if __name__ == "__main__":
     LabbenchVLMResourcesServer.run_webserver()
+elif is_nemo_gym_fastapi_entrypoint(__file__):
+    # With num_workers > 1, uvicorn imports this module in each worker and serves its module-level `app`.
+    app = LabbenchVLMResourcesServer.run_webserver()  # noqa: F401

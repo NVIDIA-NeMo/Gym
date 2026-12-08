@@ -3,34 +3,50 @@
 
 import asyncio
 import logging
+from dataclasses import dataclass
+from typing import Any, Optional
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Response
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
-from pydantic import ValidationError
+from pydantic import BaseModel, ConfigDict, ValidationError
 
 from nemo_gym.agents.agent_activation_types import AgentContinuationCapabilities
 from nemo_gym.agents.base_responses_api_agent import (
+    AGENT_OWNED_SANDBOX_ID_HEADER,
     ROLLOUT_STOP_METADATA_KEY,
+    ROLLOUT_STOP_TIMEOUT_SECONDS,
     AgentCloseSessionRequest,
     AgentCloseSessionResponse,
     AgentSeedRejectedError,
     AgentSeedSessionRequest,
     AgentSeedSessionResponse,
     AgentSessionCapabilitiesResponse,
+    AgentSessionConflictError,
     AgentSessionState,
     RolloutStopRequest,
     RolloutStopResponse,
     SimpleResponsesAPIAgent,
 )
 from nemo_gym.agents.testing.agent_session_conformance import check_agent_seed_rejected
-from nemo_gym.agents.utils.sandbox_session import ExpiryUnsupportedError
+from nemo_gym.agents.utils.sandbox_session import ExpiryUnsupportedError, SandboxSession
 from nemo_gym.core.episode_types import EpisodeId, TaskId
 from nemo_gym.core.responses_api_types import NeMoGymResponse
+from nemo_gym.sandbox.api import AsyncSandbox
+from nemo_gym.sandbox.providers.base import SandboxHandle, SandboxSpec
+from nemo_gym.sandbox.providers.docker.provider import DockerProvider
+from nemo_gym.sandbox.providers.registry import get_provider_class
+from nemo_gym.server_runtime.agent_context import AgentContext, AgentContextArtifact
 from nemo_gym.server_runtime.tool_access import DirectHTTPToolAccess, MCPStreamableHTTPConnection, MCPToolAccess
-from nemo_gym.trajectory.trajectory_record import TrajectoryRecord, TrajectoryTurn
+from nemo_gym.trajectory.trajectory_record import (
+    AgentInvocation,
+    AgentObservationBundle,
+    SandboxObservation,
+    TrajectoryRecord,
+    TrajectoryTurn,
+)
 
 
 class _Agent(SimpleResponsesAPIAgent):
@@ -41,12 +57,13 @@ class _Agent(SimpleResponsesAPIAgent):
         raise NotImplementedError
 
 
-def _seed_request(*, tool_accesses=None) -> AgentSeedSessionRequest:
+def _seed_request(*, tool_accesses=None, agent_context=None) -> AgentSeedSessionRequest:
     return AgentSeedSessionRequest(
         agent_session_id="agent-session",
         episode_id=EpisodeId(rollout_id="rollout", attempt=2),
         task_id=TaskId(taskset="test", task_id="task"),
         tool_accesses=tool_accesses or [],
+        agent_context=agent_context,
     )
 
 
@@ -172,7 +189,15 @@ def test_a_rejected_seed_is_still_a_value_error() -> None:
     assert rejected.detail == "unsupported"
 
 
-def test_an_unsupported_seed_fails_with_a_final_422_and_keeps_no_session() -> None:
+def test_an_agent_session_conflict_is_a_409_and_still_a_value_error() -> None:
+    conflict = AgentSessionConflictError("episode_id does not match the seeded agent session")
+
+    assert isinstance(conflict, HTTPException) and isinstance(conflict, ValueError)
+    assert conflict.status_code == 409
+    assert conflict.detail == "episode_id does not match the seeded agent session"
+
+
+def test_an_unsupported_seed_fails_with_a_terminal_422_and_keeps_no_session() -> None:
     agent = _GrantCheckingAgent.model_construct(config=MagicMock(num_workers=1), server_client=MagicMock())
     app = agent.setup_webserver()
 
@@ -206,13 +231,13 @@ def test_a_refused_seed_logs_its_reason_once(caplog, agent_class, detail) -> Non
 def test_the_check_catches_a_seed_refusal_that_would_be_retried() -> None:
     agent = _PlainValueErrorAgent.model_construct(config=MagicMock(num_workers=1), server_client=MagicMock())
 
-    with pytest.raises(AssertionError, match="final 422 from AgentSeedRejectedError, got 500"):
+    with pytest.raises(AssertionError, match="terminal 422 from AgentSeedRejectedError, got 500"):
         check_agent_seed_rejected(agent.setup_webserver(), _seed_request(tool_accesses=_REQUIRED_GRANT))
 
 
 def test_the_check_requires_a_422_with_a_string_detail() -> None:
     # An app without the session route answers 404, which is final but is not a refusal.
-    with pytest.raises(AssertionError, match="final 422 from AgentSeedRejectedError, got 404"):
+    with pytest.raises(AssertionError, match="terminal 422 from AgentSeedRejectedError, got 404"):
         check_agent_seed_rejected(FastAPI(), _seed_request())
 
     # A request validation error is also 422, but its detail is a list of errors, not the agent's reason.
@@ -265,6 +290,65 @@ def test_seed_response_carries_the_harness_task_tool_context_declaration() -> No
     assert AgentSeedSessionResponse.model_validate({"agent_session_id": "x"}).supports_task_tool_context is False
 
 
+@pytest.mark.parametrize(
+    "provider_name, owned, started, controller_on_state, reports_id",
+    [
+        ("docker", True, True, False, True),
+        ("docker", True, True, True, True),
+        ("local", True, True, True, False),
+        ("custom", True, True, True, False),
+        ("docker", False, True, False, False),
+        ("docker", True, False, False, False),
+    ],
+    ids=["rollout controller", "seeded controller", "local", "custom Docker wrapper", "borrowed", "unstarted"],
+)
+async def test_agent_seed_identifies_its_own_isolated_harness_sandbox(
+    monkeypatch: pytest.MonkeyPatch,
+    provider_name: str,
+    owned: bool,
+    started: bool,
+    controller_on_state: bool,
+    reports_id: bool,
+) -> None:
+    monkeypatch.setattr("nemo_gym.sandbox.providers.docker.provider._require_docker", lambda: "docker")
+
+    class WrappedDocker(DockerProvider):
+        pass
+
+    provider = WrappedDocker() if provider_name == "custom" else get_provider_class(provider_name)()
+    sandbox = AsyncSandbox(provider)
+    if started:
+        # Return a concrete provider handle without invoking Docker or launching a process.
+        handle = SandboxHandle(provider_name=provider_name, sandbox_id="id/1", raw=None)
+        monkeypatch.setattr(provider, "create", AsyncMock(return_value=handle))
+        await sandbox.start(SandboxSpec())
+    session = SandboxSession(
+        sandbox=sandbox, owns_sandbox=owned, workdir="/app", session_dir="/session", harness="test"
+    )
+
+    class Agent(_GrantCheckingAgent):
+        def _rollout_sandbox_session(self, state: AgentSessionState) -> SandboxSession:
+            return session
+
+    @dataclass
+    class SandboxState(AgentSessionState):
+        session: SandboxSession
+
+    class AgentWithoutRolloutStop(_GrantCheckingAgent):
+        calls_model_from_sandbox = True
+
+        async def _seed_agent_session_state(self, body: AgentSeedSessionRequest) -> AgentSessionState:
+            return SandboxState(request=body, session=session)
+
+    agent_class = AgentWithoutRolloutStop if controller_on_state else Agent
+    agent = agent_class.model_construct(config=MagicMock(num_workers=1), server_client=MagicMock())
+    request = MagicMock(session={})
+    for _ in range(2):
+        response = Response()
+        await agent.seed_agent_session(request, _seed_request(), response)
+        assert response.headers.get(AGENT_OWNED_SANDBOX_ID_HEADER) == ("id%2F1" if reports_id else None)
+
+
 def test_agent_session_seed_carries_the_tasks_agent_timeout() -> None:
     """The environment server hands the task's `[agent].timeout_sec` to the harness in the seed."""
     seed = _seed_request()
@@ -273,6 +357,182 @@ def test_agent_session_seed_carries_the_tasks_agent_timeout() -> None:
     assert timed.agent_timeout_sec == 900.0
     with pytest.raises(ValidationError):
         AgentSeedSessionRequest.model_validate({**seed.model_dump(mode="json"), "agent_timeout_sec": 0})
+
+
+class _MediaContext(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    media: AgentContextArtifact
+    tag: str = ""
+
+
+@dataclass
+class _MediaState(AgentSessionState):
+    context: _MediaContext | None = None
+
+
+class _MediaAgent(_Agent):
+    """Declares the context it reads: a required media artifact and an optional tag."""
+
+    agent_context_model = _MediaContext
+
+    async def _seed_agent_session_state(self, body: AgentSeedSessionRequest) -> AgentSessionState:
+        return _MediaState(request=body, context=self.parse_agent_context(body))
+
+
+def _context_agent(agent_class: type[_Agent]) -> _Agent:
+    return agent_class.model_construct(config=MagicMock(num_workers=1), server_client=MagicMock())
+
+
+def test_a_seed_without_agent_context_keeps_its_wire_form() -> None:
+    without_context = _seed_request().model_dump(mode="json")
+    assert "agent_context" not in without_context
+    # An agent server that predates agent_context forbids the key, so an empty context is sent as none.
+    assert _seed_request(agent_context=AgentContext()).model_dump(mode="json") == without_context
+    seed = _seed_request(agent_context=AgentContext(values={"tag": "figqa2"}))
+    assert AgentSeedSessionRequest.model_validate(seed.model_dump(mode="json")) == seed
+
+
+def test_an_agent_that_declares_no_context_refuses_one() -> None:
+    agent = _context_agent(_GrantCheckingAgent)
+    app = agent.setup_webserver()
+
+    detail = check_agent_seed_rejected(
+        app, _seed_request(agent_context=AgentContext(artifacts={"media": {"path": "figs/1"}}))
+    )
+
+    assert detail == "This agent does not accept agent_context; it was sent ['media']"
+    assert agent._session_records == {}
+    # An empty context sends nothing, so the agent still seeds.
+    seed = _seed_request(agent_context=AgentContext())
+    assert TestClient(app).post("/v1/agent_sessions", json=seed.model_dump(mode="json")).status_code == 200
+
+
+def test_an_agent_reads_the_context_it_declares() -> None:
+    agent = _context_agent(_MediaAgent)
+    seed = _seed_request(agent_context=AgentContext(values={"tag": "figqa2"}, artifacts={"media": {"path": "figs/1"}}))
+
+    response = TestClient(agent.setup_webserver()).post("/v1/agent_sessions", json=seed.model_dump(mode="json"))
+
+    assert response.status_code == 200
+    state = agent._session_state("agent-session")
+    assert state.context == _MediaContext(media=AgentContextArtifact(path="figs/1"), tag="figqa2")
+
+
+def test_sessions_in_one_episode_keep_their_own_context() -> None:
+    agent = _context_agent(_MediaAgent)
+    client = TestClient(agent.setup_webserver())
+    seeds = [
+        _seed_request(
+            agent_context=AgentContext(values={"tag": role}, artifacts={"media": {"path": f"figs/{role}"}})
+        ).model_copy(update={"agent_session_id": role})
+        for role in ("user", "assistant")
+    ]
+    for seed in seeds:
+        assert client.post("/v1/agent_sessions", json=seed.model_dump(mode="json")).status_code == 200
+
+    # Seeding another participant must not replace the first participant's context or break its retry.
+    assert client.post("/v1/agent_sessions", json=seeds[0].model_dump(mode="json")).status_code == 200
+    for seed in seeds:
+        state = agent._session_state(seed.agent_session_id)
+        assert state.request.episode_id == seeds[0].episode_id
+        assert state.context == _MediaContext(
+            media=AgentContextArtifact(path=f"figs/{seed.agent_session_id}"), tag=seed.agent_session_id
+        )
+    changed = seeds[0].model_copy(update={"agent_context": seeds[1].agent_context})
+    assert client.post("/v1/agent_sessions", json=changed.model_dump(mode="json")).status_code == 409
+    assert agent._session_state("user").context.tag == "user"
+    assert agent._session_state("assistant").context.tag == "assistant"
+
+
+@pytest.mark.parametrize(
+    ("context", "detail"),
+    [
+        (None, "agent_context does not satisfy _MediaContext: media: Field required"),
+        (
+            AgentContext(values={"tag": "figqa2"}),
+            "agent_context does not satisfy _MediaContext: media: Field required",
+        ),
+        (
+            AgentContext(values={"dpi": 170}, artifacts={"media": {"path": "figs/1"}}),
+            "This agent does not accept agent_context keys ['dpi']",
+        ),
+        (
+            AgentContext(values={"tag": 123}, artifacts={"media": {"path": "figs/1"}}),
+            "agent_context does not satisfy _MediaContext: tag: Input should be a valid string",
+        ),
+        (
+            AgentContext(values={"media": "figs/1"}),
+            "agent_context field 'media' must be supplied through artifacts",
+        ),
+    ],
+)
+def test_an_agent_refuses_missing_unknown_or_mistyped_context(context, detail) -> None:
+    agent = _context_agent(_MediaAgent)
+
+    assert check_agent_seed_rejected(agent.setup_webserver(), _seed_request(agent_context=context)) == detail
+    assert agent._session_records == {}
+
+
+@pytest.mark.parametrize(
+    "annotation", [AgentContextArtifact, AgentContextArtifact | None, Optional[AgentContextArtifact]]
+)
+def test_artifact_fields_require_the_artifacts_channel(annotation) -> None:
+    class Context(BaseModel):
+        media: annotation = None
+
+    class Agent(_MediaAgent):
+        agent_context_model = Context
+
+    agent = _context_agent(Agent)
+    assert agent.parse_agent_context(_seed_request()).media is None
+    seed = _seed_request(agent_context=AgentContext(artifacts={"media": {"path": "figs/1"}}))
+    assert agent.parse_agent_context(seed).media == AgentContextArtifact(path="figs/1")
+    detail = check_agent_seed_rejected(
+        agent.setup_webserver(),
+        _seed_request(agent_context=AgentContext(values={"media": {"path": "figs/1"}})),
+    )
+    assert detail == "agent_context field 'media' must be supplied through artifacts"
+    assert agent._session_records == {}
+
+
+def test_inline_json_keeps_its_channel_and_cannot_mutate_the_saved_seed() -> None:
+    class Context(BaseModel):
+        payload: Any
+
+    class Agent(_MediaAgent):
+        agent_context_model = Context
+
+    agent = _context_agent(Agent)
+    client = TestClient(agent.setup_webserver())
+    seed = _seed_request(agent_context=AgentContext(values={"payload": {"path": "ordinary-json", "items": [1]}}))
+    assert client.post("/v1/agent_sessions", json=seed.model_dump(mode="json")).status_code == 200
+    state = agent._session_state("agent-session")
+    state.context.payload["items"].append(2)
+    assert state.request.agent_context == seed.agent_context
+    assert client.post("/v1/agent_sessions", json=seed.model_dump(mode="json")).status_code == 200
+
+    other = _context_agent(Agent)
+    detail = check_agent_seed_rejected(
+        other.setup_webserver(), _seed_request(agent_context=AgentContext(artifacts={"payload": {"path": "figs/1"}}))
+    )
+    assert detail == "agent_context field 'payload' must be supplied through values"
+    assert other._session_records == {}
+
+
+def test_mixed_artifact_value_unions_are_rejected() -> None:
+    class Context(BaseModel):
+        media: AgentContextArtifact | str
+
+    class Agent(_MediaAgent):
+        agent_context_model = Context
+
+    agent = _context_agent(Agent)
+    detail = check_agent_seed_rejected(
+        agent.setup_webserver(), _seed_request(agent_context=AgentContext(artifacts={"media": {"path": "figs/1"}}))
+    )
+    assert "cannot mix artifact and value types" in detail
+    assert agent._session_records == {}
 
 
 class _StoppableAgent(_Agent):
@@ -292,7 +552,9 @@ class _StoppableAgent(_Agent):
 def _stoppable_agent(expired: list[bool]) -> _StoppableAgent:
     agent = _StoppableAgent.model_construct(config=MagicMock(num_workers=1), server_client=MagicMock())
     agent._installed = asyncio.Event()
-    agent._sandbox_session = MagicMock(expire=AsyncMock(side_effect=lambda *, timeout, reason: expired.pop(0)))
+    agent._sandbox_session = MagicMock(
+        expire=AsyncMock(side_effect=lambda *, timeout, reason, completed: expired.pop(0))
+    )
     return agent
 
 
@@ -318,6 +580,35 @@ def test_rollout_stop_expires_the_running_harness_once() -> None:
     assert first == RolloutStopResponse(rollout_id="rollout-a2", stopped=True)
     assert second == RolloutStopResponse(rollout_id="rollout-a2", stopped=False)
     assert [call.kwargs["reason"] for call in agent._sandbox_session.expire.await_args_list] == ["budget", None]
+    assert [call.kwargs["completed"] for call in agent._sandbox_session.expire.await_args_list] == [False, False]
+
+
+@pytest.mark.parametrize("during_install", [False, True])
+def test_a_stop_for_an_ended_task_reaches_the_harness_as_completed(during_install: bool) -> None:
+    """An environment server that ends an episode once its task has ended stops the run as completed, whether the
+    harness runs or still installs."""
+
+    async def scenario():
+        agent = _stoppable_agent([True])
+        seeding = asyncio.create_task(agent.seed_agent_session(MagicMock(session={}), _seed_request()))
+        if not during_install:
+            agent._installed.set()
+            await seeding
+        else:
+            await asyncio.sleep(0)
+        stop = await agent.stop_rollout("rollout-a2", RolloutStopRequest(reason="task_ended", completed=True))
+        agent._installed.set()
+        await seeding
+        return agent, stop
+
+    agent, stop = asyncio.run(scenario())
+    assert stop.stopped
+    agent._sandbox_session.expire.assert_awaited_once()
+    assert agent._sandbox_session.expire.await_args.kwargs == {
+        "timeout": ROLLOUT_STOP_TIMEOUT_SECONDS,
+        "reason": "task_ended",
+        "completed": True,
+    }
 
 
 def test_rollout_stop_answers_501_when_the_sandbox_cannot_stop_a_running_harness() -> None:
@@ -375,6 +666,48 @@ def test_rollout_stop_after_close_is_unknown() -> None:
     assert asyncio.run(scenario()) == 404
 
 
+@pytest.mark.parametrize(("expired", "completed", "root"), [(True, True, "completed"), (True, False, "incomplete")])
+def test_the_close_of_a_run_stopped_as_completed_says_its_invocation_completed(
+    expired: bool, completed: bool, root: str
+) -> None:
+    """A run whose stop said its task had ended answers as completed (report_rollout_stop), and its close says the same
+    of its top-level invocation; the sandbox keeps the supervisor's timeout, and a child invocation its own status."""
+    observations = AgentObservationBundle(
+        source="harness",
+        records=[
+            AgentInvocation(invocation_id="rollout-a2", status="incomplete", error_type="timeout"),
+            AgentInvocation(invocation_id="child", parent_invocation_id="rollout-a2", status="incomplete"),
+            SandboxObservation(role="agent", provider="local", sandbox_id="box", outcome="timeout"),
+        ],
+    )
+
+    class Agent(_StoppableAgent):
+        async def _close_agent_session_state(self, state: AgentSessionState) -> AgentCloseSessionResponse:
+            return AgentCloseSessionResponse(
+                agent_session_id=state.request.agent_session_id, agent_observations=observations
+            )
+
+    async def scenario() -> AgentCloseSessionResponse:
+        agent = Agent.model_construct(config=MagicMock(num_workers=1), server_client=MagicMock())
+        agent._installed = asyncio.Event()
+        agent._installed.set()
+        agent._sandbox_session = MagicMock(expired=expired, expire_completed=completed)
+        await agent.seed_agent_session(MagicMock(session={}), _seed_request())
+        return await agent.close_agent_session(
+            MagicMock(session={}),
+            AgentCloseSessionRequest(
+                agent_session_id="agent-session", episode_id=EpisodeId(rollout_id="rollout", attempt=2)
+            ),
+        )
+
+    records = asyncio.run(scenario()).agent_observations.records
+    assert [(record.status, record.error_type) for record in records[:2]] == [
+        (root, None if root == "completed" else "timeout"),
+        ("incomplete", None),
+    ]
+    assert records[2].outcome == "timeout"
+
+
 @pytest.mark.parametrize(
     "status, expired, marked",
     [("incomplete", True, True), ("incomplete", False, False), ("failed", True, False), ("completed", True, False)],
@@ -393,10 +726,71 @@ def test_rollout_stop_marks_only_the_timeout_shaped_response_it_ended(status: st
         status=status,
         metadata={"existing": "retained"},
     )
-    reported = agent.report_rollout_stop(response, MagicMock(expired=expired, expire_reason="budget"))
+    reported = agent.report_rollout_stop(
+        response, MagicMock(expired=expired, expire_reason="budget", expire_completed=False)
+    )
     if marked:
         # A stop is not a failure: the marker replaces any failure kind, and the status stays ``incomplete``.
         assert reported.metadata == {"existing": "retained", ROLLOUT_STOP_METADATA_KEY: '{"reason":"budget"}'}
         assert reported.model_dump(exclude={"metadata"}) == response.model_dump(exclude={"metadata"})
     else:
         assert reported is response
+
+
+@pytest.mark.parametrize("status, expired, completed", [("incomplete", True, True), ("failed", True, False)])
+def test_a_stop_for_an_ended_task_answers_as_completed(status: str, expired: bool, completed: bool):
+    """A run stopped because its task had ended answers as completed, marked, with no incomplete details; a run the
+    stop did not end as a timeout keeps its answer."""
+    agent = _Agent.model_construct(config=MagicMock(num_workers=1), server_client=MagicMock())
+    response = NeMoGymResponse(
+        id="response",
+        created_at=0,
+        model="model",
+        object="response",
+        output=[],
+        tool_choice="auto",
+        parallel_tool_calls=True,
+        tools=[],
+        status=status,
+        incomplete_details={"reason": "max_output_tokens"} if status == "incomplete" else None,
+        metadata={"existing": "retained"},
+    )
+    session = MagicMock(expired=expired, expire_reason="task_ended", expire_completed=True)
+    reported = agent.report_rollout_stop(response, session)
+    if completed:
+        assert (reported.status, reported.incomplete_details) == ("completed", None)
+        assert reported.metadata == {
+            "existing": "retained",
+            ROLLOUT_STOP_METADATA_KEY: '{"reason":"task_ended","completed":true}',
+        }
+    else:
+        assert reported is response
+
+
+def test_session_detection_distinguishes_base_stubs_and_inherited_implementations():
+    class LegacyAgent(SimpleResponsesAPIAgent):
+        pass
+
+    class SeedOnlyAgent(LegacyAgent):
+        async def _seed_agent_session_state(self, body):
+            raise RuntimeError("setup failed")
+
+    class SessionAgent(SeedOnlyAgent):
+        async def _close_agent_session_state(self, state):
+            raise RuntimeError("cleanup failed")
+
+    class InheritedSessionAgent(SessionAgent):
+        pass
+
+    class PublicSessionAgent(LegacyAgent):
+        async def seed_agent_session(self, body, request):
+            raise RuntimeError("setup failed")
+
+        async def close_agent_session(self, body, request):
+            raise RuntimeError("cleanup failed")
+
+    assert not LegacyAgent.supports_agent_sessions()
+    assert not SeedOnlyAgent.supports_agent_sessions()
+    assert SessionAgent.supports_agent_sessions()
+    assert InheritedSessionAgent.supports_agent_sessions()
+    assert PublicSessionAgent.supports_agent_sessions()

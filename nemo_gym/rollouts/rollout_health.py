@@ -38,12 +38,15 @@ from nemo_gym.rollouts.health.checks import (
     _ROLLOUT_SPECS,
     _TASK_SPECS,
     CHECK_REGISTRY,
+    REFERENCED_CONVERSATION_HEADS,
+    PayloadUnavailable,
     _bind_policy_call_views,
     _canonical_trajectory,
     _ended_on_failed_call,
     _is_failed,
     _is_failed_attempt,
     _is_length_refusal,
+    _is_repetition_stop,
     _is_successful,
     _normalized_trajectory_calls,
     _replay_identity,
@@ -143,7 +146,53 @@ def _read_record(line: _LineSlice) -> tuple[dict[str, Any], str | None]:
 
 def _worker(payload: _WorkerInput) -> RolloutDigest:
     record, parse_error = _read_record(payload.line)
-    return evaluate_record(record, payload.ignored_checks, line=payload.line, parse_error=parse_error)
+    return evaluate_record(
+        record, payload.ignored_checks, line=payload.line, parse_error=parse_error, capture_dirs=payload.capture_dirs
+    )
+
+
+def _referenced_conversation_heads(capture_dirs: Sequence[Path]) -> Any:
+    """Read the opening keys (`_conversation_head`) of the requests ``payload_ref`` entries name.
+
+    Only opening keys are read (``CaptureStore.iter_openings``): no history is rebuilt, no blob is read, and each
+    line keeps only its key. Each capture file is read once, on the first reference into it, in each capture dir
+    that holds it until the line holds the named call.
+    """
+    # Lazy: the capture store pulls in the model-server stack, which health workers do not need otherwise.
+    from nemo_gym.models.capture_format import OPENING_KEY
+    from nemo_gym.rollouts.model_calls import capture_file_stores, iter_capture_requests
+
+    stores: dict[str, list[Any]] = {}
+    # Per capture file and position in ``stores``: each line's model call id and opening key; None when unreadable.
+    heads: dict[tuple[str, int], dict[int, tuple[str | None, str | None]] | None] = {}
+
+    def heads_in(capture_file: str, position: int) -> dict[int, tuple[str | None, str | None]] | None:
+        if (capture_file, position) not in heads:
+            store, rollout_id = stores[capture_file][position]
+            try:
+                heads[capture_file, position] = {
+                    index: (model_call_id, request.get(OPENING_KEY) if isinstance(request, dict) else None)
+                    for index, model_call_id, request in iter_capture_requests(store, rollout_id, openings=True)
+                }
+            except OSError as error:
+                # As for any capture read here: an unreadable capture leaves the check unobserved, not the report.
+                logger.debug("Could not read capture %s in %s: %s", capture_file, store.root, error)
+                heads[capture_file, position] = None
+        return heads[capture_file, position]
+
+    def read(ref: dict[str, Any]) -> Any:
+        capture_file, call_index = ref.get("capture_file"), ref.get("call_index")
+        if not isinstance(capture_file, str) or type(call_index) is not int:
+            raise PayloadUnavailable("malformed payload_ref")
+        if capture_file not in stores:
+            stores[capture_file] = list(capture_file_stores(capture_dirs, capture_file))
+        for position in range(len(stores[capture_file])):
+            found = (heads_in(capture_file, position) or {}).get(call_index)
+            if found is not None and ref.get("model_call_id") in (None, found[0]):
+                return found[1]
+        raise PayloadUnavailable(f"capture line {capture_file}:{call_index} is not readable")
+
+    return read
 
 
 def evaluate_record(
@@ -152,12 +201,29 @@ def evaluate_record(
     *,
     line: _LineSlice | None = None,
     parse_error: str | None = None,
+    capture_dirs: Sequence[Path] = (),
 ) -> RolloutDigest:
     """Evaluate every rollout-level check on one rollout record.
 
     The one code path behind both the post-run report (which reads ``record`` from a JSONL ``line``)
-    and live emission (which passes the in-memory result, so ``line`` is ``None``).
+    and live emission (which passes the in-memory result, so ``line`` is ``None``). ``capture_dirs`` lets the
+    checks read requests a row only references (``model_call_payloads: reference``); without them, a check that
+    needs such a request is unobserved.
     """
+    token = REFERENCED_CONVERSATION_HEADS.set(_referenced_conversation_heads(capture_dirs) if capture_dirs else None)
+    try:
+        return _evaluate_record(record, ignored_checks, line=line, parse_error=parse_error)
+    finally:
+        REFERENCED_CONVERSATION_HEADS.reset(token)
+
+
+def _evaluate_record(
+    record: dict[str, Any],
+    ignored_checks: frozenset[str],
+    *,
+    line: _LineSlice | None,
+    parse_error: str | None,
+) -> RolloutDigest:
     unreadable_identity = (
         f"__unreadable_record__:input-{line.source_index}:line-{line.line_number}" if line is not None else None
     )
@@ -166,7 +232,11 @@ def evaluate_record(
     )
     rollout_index = record.get(ROLLOUT_INDEX_KEY, 0)
     trajectory = record.get("ng_trajectory")
-    trajectory_rollout_id = trajectory.get("rollout_id") if isinstance(trajectory, dict) else None
+    trajectory_rollout_id = (
+        trajectory.get("capture_key" if trajectory.get("schema_version") == "2.0" else "rollout_id")
+        if isinstance(trajectory, dict)
+        else None
+    )
     rollout_id = str(record.get(ROLLOUT_ID_KEY) or trajectory_rollout_id or f"{task_index}-{rollout_index}")
     subject = _subject(task_index, rollout_index)
 
@@ -251,9 +321,13 @@ def evaluate_record(
             for call in bindings.matched_calls
         ):
             unobserved.append(spec.id)
-            continue
         try:
             findings.extend(_ROLLOUT_CHECKS[spec.id](record, trajectory, bindings, subject))
+        except PayloadUnavailable as error:
+            # The check needs a request the row only references and no capture provides: what it concluded without
+            # it stands, and the check is not fully observed.
+            findings.extend(error.findings)
+            unobserved.append(spec.id)
         except Exception as exc:
             unobserved.append(spec.id)
             if "check_execution_error" not in ignored_checks:
@@ -277,6 +351,9 @@ def evaluate_record(
     identities = [identity for call in calls if (identity := _replay_identity(call)) is not None]
     duplicated = sum(count - 1 for count in Counter(identities).values() if count > 1)
     transcript_prompt, transcript_completion, _ = _transcript_tokens(record)
+    # Counted only where `rollout_ended_on_failed_model_call` could judge: a model whose conversations cannot be
+    # compared leaves that check unobserved, and the count leaves it out (`_ended_on_failed_call`).
+    ended_on_error = model_calls_observed and _ended_on_failed_call(calls)
 
     return RolloutDigest(
         task_index=task_index,
@@ -305,7 +382,7 @@ def evaluate_record(
             for call in failed
         ),
         errors_by_status=dict(errors_by_status),
-        ended_on_error=model_calls_observed and _ended_on_failed_call(calls),
+        ended_on_error=ended_on_error,
         context_window_exceeded=_context_window_exceeded(record),
         verification_skipped=(
             record.get("verification_skipped") if isinstance(record.get("verification_skipped"), bool) else None
@@ -523,8 +600,8 @@ def _response_population(scope_complete: bool, bindings: Any) -> dict[str, list[
     Selected means bound to an agent turn of a complete call scope. A bound call that failed is a trial matter and
     is left out. Every other bound call must carry an explicit 2xx/3xx status, a raw response and a call id, or the
     population is unknown. A fault is judged from the raw output itself: a length-limited finish that is not a
-    length refusal (truncated), or an output with nothing usable (`_response_has_usable_output`: empty, reasoning
-    only or malformed). Token counts alone are never a fault.
+    length refusal (truncated), an explicit provider repetition stop, or an output with nothing usable
+    (`_response_has_usable_output`: empty, reasoning only or malformed). Token counts alone are never a fault.
     """
     if not scope_complete or not bindings.complete:
         return None
@@ -549,7 +626,7 @@ def _response_population(scope_complete: bool, bindings: Any) -> dict[str, list[
             return None
         selected.append(identity)
         truncated = call.get("finish_reason") in _LENGTH_LIMIT_FINISH_REASONS and not _is_length_refusal(call)
-        if truncated or not _response_has_usable_output(call["response"]):
+        if truncated or _is_repetition_stop(call) or not _response_has_usable_output(call["response"]):
             faulted.append(identity)
     return {"selected": sorted(selected), "faulted": sorted(faulted)}
 
@@ -973,7 +1050,7 @@ def _with_captured_calls(rows: Iterable[dict[str, Any]], capture_dirs: Sequence[
         return
     # Lazy: the capture store pulls in the model-server stack, which health workers do not need.
     from nemo_gym.core.episode_context import maybe_rollout_id_from_run_body
-    from nemo_gym.models.model_call_capture import _PENDING_SUFFIX, CaptureStore
+    from nemo_gym.models.model_call_capture import CaptureStore, _pending_marker_rollout_id
     from nemo_gym.rollouts.model_calls import read_available_model_call_records
 
     listings = []
@@ -987,10 +1064,8 @@ def _with_captured_calls(rows: Iterable[dict[str, Any]], capture_dirs: Sequence[
                 stacklevel=2,
             )
             continue
-        # A claimed write is named `<rollout id>.<call token>.capture.pending`; the token has no dot.
-        pending = {
-            name.removesuffix(_PENDING_SUFFIX).rsplit(".", 1)[0] for name in names if name.endswith(_PENDING_SUFFIX)
-        }
+        # Earlier Gym versions claimed each write with its own pending marker.
+        pending = {rollout_id for name in names if (rollout_id := _pending_marker_rollout_id(name)) is not None}
         listings.append((CaptureStore(directory, create=False), names, pending))
     for row in rows:
         calls = None
@@ -998,10 +1073,14 @@ def _with_captured_calls(rows: Iterable[dict[str, Any]], capture_dirs: Sequence[
             try:
                 rollout_id = maybe_rollout_id_from_run_body(row)
                 for store, names, pending in listings:
-                    if rollout_id in pending or store.incomplete_path_for(rollout_id).name in names:
+                    if (
+                        rollout_id in pending
+                        or store.incomplete_path_for(rollout_id).name in names
+                        or (store.claims_path_for(rollout_id).name in names and store.has_pending(rollout_id))
+                    ):
                         break
                     if store.path_for(rollout_id).name in names:
-                        records, unreadable = read_available_model_call_records(store, rollout_id)
+                        records, unreadable = read_available_model_call_records(store, rollout_id, payloads=False)
                         if not unreadable:
                             calls = [
                                 record.model_dump(exclude={"request", "response", "request_raw", "response_raw"})
@@ -1077,6 +1156,7 @@ def run_health_checks(
         _WorkerInput(
             line=line,
             ignored_checks=ignored,
+            capture_dirs=tuple(model_call_capture_dirs),
         )
         for line in lines
     ]
@@ -1350,13 +1430,21 @@ def _mlflow_configured(config: Mapping[str, Any]) -> bool | None:
     return all(state == "set" for state in states)
 
 
+def _provenance_reference_name(reference: object, expected_kind: str) -> str | None:
+    if not isinstance(reference, dict) or reference.get("type", expected_kind) != expected_kind:
+        return None
+    value = reference.get("name")
+    return value if isinstance(value, str) and value and "${" not in value else None
+
+
 def run_provenance(rollout_path: Path) -> dict[str, Any]:
     """Facts about how the run was configured, read from the resolved config saved beside the rollouts.
 
     Only values the config states are reported: ``route_failures_to_sidecar`` and each agent's ``skip_verification``
     are booleans when written as booleans and ``None`` otherwise, never a default. Each top-level server entry
     reports its kind (``responses_api_agents``, ``resources_servers`` or ``environment_servers``), its implementation
-    key and, for an agent, the resources server it names. No values beyond these names and flags are copied.
+    key and the agent/resources bindings used to attribute verification. No values beyond these names and flags
+    are copied.
     """
     import yaml
 
@@ -1378,12 +1466,37 @@ def run_provenance(rollout_path: Path) -> dict[str, Any]:
             if not isinstance(block, dict) or len(block) != 1:
                 continue
             [(implementation, settings)] = block.items()
+            settings_malformed = not isinstance(settings, dict)
             settings = settings if isinstance(settings, dict) else {}
             fact: dict[str, Any] = {"kind": kind, "implementation": str(implementation)}
             if kind == "responses_api_agents":
                 resources = settings.get("resources_server")
                 fact["resources_server"] = resources.get("name") if isinstance(resources, dict) else None
                 fact["skip_verification"] = _flag(settings.get("skip_verification"))
+            elif kind == "environment_servers":
+                # Match routing attribution: an explicit agent_server, otherwise the only typed agent reference.
+                # Malformed or ambiguous references prove no binding; never choose an agent from the run at large.
+                agents = [
+                    _provenance_reference_name(reference, "responses_api_agents")
+                    for reference in settings.values()
+                    if isinstance(reference, dict) and reference.get("type") == "responses_api_agents"
+                ]
+                primary = settings.get("agent_server")
+                if primary is not None:
+                    fact["agent_server"] = _provenance_reference_name(primary, "responses_api_agents")
+                else:
+                    fact["agent_server"] = agents[0] if len(agents) == 1 else None
+                resources = settings.get("resources_server")
+                fact["resources_server"] = _provenance_reference_name(resources, "resources_servers")
+                # An absent/ambiguous primary leaves an explicit row agent authoritative. A malformed declared
+                # reference must remain distinguishable so that compatibility path cannot hide a bad binding.
+                if (
+                    settings_malformed
+                    or any(agent is None for agent in agents)
+                    or (primary is not None and fact["agent_server"] is None)
+                    or (resources is not None and fact["resources_server"] is None)
+                ):
+                    fact["bindings_malformed"] = True
             servers[str(name)] = fact
     return {
         "resolved_config": "read",
@@ -1501,9 +1614,29 @@ def _resolve_rollout_path(run_dir: Path, rollout_file: str | Path | None) -> Pat
     return rollout_path
 
 
+def _limit_text(value: float | None) -> str:
+    return "none" if value is None else f"{value * 100:g}%"
+
+
+def _run_health_line(artifacts: dict[str, Any]) -> str:
+    """Run health: failed rollouts against the configured limits, and the coverage reasons."""
+    healthy = artifacts.get("healthy")
+    parts = ["not evaluated" if healthy is None else "healthy" if healthy else "UNHEALTHY"]
+    if (failed := artifacts.get("failed")) is not None:
+        parts.append(
+            f"failed {failed['final']} final, {failed['not_final']} not final of {artifacts.get('expected')} expected"
+        )
+    limits = artifacts.get("limits") or {}
+    parts.append(
+        f"limit final {_limit_text(limits.get('max_final_failure_fraction'))}, "
+        f"not final {_limit_text(limits.get('max_not_final_failure_fraction'))}"
+    )
+    parts.extend(artifacts.get("unhealthy_reasons") or [])
+    return "run health (failures vs limit): " + "; ".join(parts)
+
+
 def format_health_report(result: HealthCheckResult) -> str:
     verdicts = result.summary["run"]["verdicts"]
-    checked = sum(verdicts.values())
     ignored = result.summary["run"].get("ignored_checks", [])
     ignored_note = f" (ignored: {', '.join(ignored)})" if ignored else ""
     responses = result.summary["run"].get("stats", {}).get("responses")
@@ -1515,8 +1648,9 @@ def format_health_report(result: HealthCheckResult) -> str:
             f"{responses['duplicated']} duplicate call IDs\n"
         )
     return (
-        f"Rollout checks: {checked} checked, {verdicts['healthy']} passed, "
-        f"{verdicts['unhealthy']} flagged, {verdicts['unobserved']} unobserved{ignored_note}\n"
+        f"{_run_health_line(result.summary['run'].get('artifacts') or {})}\n"
+        f"rollout quality: {verdicts['healthy']} healthy / {verdicts['unhealthy']} unhealthy / "
+        f"{verdicts['unobserved']} unobserved{ignored_note}\n"
         f"{response_note}"
         f"Quality summary: {result.summary_path}"
     )

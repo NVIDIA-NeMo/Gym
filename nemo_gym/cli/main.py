@@ -27,9 +27,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from types import FrameType
 
-from nemo_gym import NEMO_GYM_EXTRA_ROOTS_ENV_VAR_NAME, _augment_sys_path, component_search_roots
+from nemo_gym import NEMO_GYM_EXTRA_ROOTS_ENV_VAR_NAME, _augment_sys_path
+from nemo_gym._moved_paths import moved_names_getattr
 from nemo_gym.artifacts.exporter_registry import DEFAULT_RUN_EXPORTER, RUN_EXPORTERS
-from nemo_gym.cli.utils import exit_cleanly_on_config_error
+from nemo_gym.cli.utils import exit_cleanly_on_config_error, exit_cleanly_on_job_error
+from nemo_gym.environment.assets import asset_config_path
+from nemo_gym.package_info import __description__
 from nemo_gym.utils.text import did_you_mean
 from nemo_gym.utils.text import hydra_quote as _hydra_quote
 
@@ -371,117 +374,6 @@ REWARD_DIRECTION = Flag(
 )
 
 
-# Asset selector flag -> (parent dir, configs subdir, default config flavor). All accept `name` or `name/flavor`,
-# resolving to `<parent>/<server>/[<subdir>/]<flavor>.yaml`. A None default flavor falls back to the server name.
-_ASSETS = {
-    "benchmark": ("benchmarks", "", "config"),
-    "environment": ("environments", "", "config"),
-    "resources-server": ("resources_servers", "configs", None),
-    "model-type": ("responses_api_models", "configs", None),
-    "agent-type": ("responses_api_agents", "configs", None),
-}
-
-
-def _asset_config_path(flag: str, value: str) -> str:
-    """Map a named asset (`name` or `name/flavor`) to its config path.
-
-    Searches the roots from :func:`~nemo_gym.environment.discovery.component_search_roots` (``NEMO_GYM_EXTRA_ROOTS`` +
-    cwd + install root), the same helper that backs `gym list`/`gym search`, so config resolution and
-    discovery agree on where components live. On a name collision across roots the highest-priority root wins
-    (as in `gym list`), with a warning. ``--search-dir`` reaches here via ``NEMO_GYM_EXTRA_ROOTS`` (set
-    in ``main``). Searching the install root is what lets built-ins resolve by name from an arbitrary cwd
-    (e.g. a wheel install), not just inside the repo checkout.
-    """
-    parent, subdir, default_flavor = _ASSETS[flag]
-    server_name, _, config_flavor = value.partition("/")
-    config_flavor = config_flavor or default_flavor or server_name
-    config_dir = f"{parent}/{server_name}/{subdir}".rstrip("/")
-    path = f"{config_dir}/{config_flavor}.yaml"
-
-    roots = component_search_roots()
-    matches: list[Path] = []
-
-    if "/" in value and flag in {"benchmark", "environment"}:
-        nested_matches: list[Path] = []
-        for root in roots:
-            candidate = root / parent / value / "config.yaml"
-            resolved = candidate.resolve()
-            if candidate.is_file() and resolved not in nested_matches:
-                nested_matches.append(resolved)
-        if nested_matches:
-            if len(nested_matches) > 1:
-                shadowed = ", ".join(f"`{path}`" for path in nested_matches[1:])
-                logger.warning(
-                    f"`--{flag} {value}` matches multiple configs; using `{nested_matches[0]}` from the "
-                    f"highest-priority root and ignoring {shadowed}. Pass `--config <path>` to select a different one."
-                )
-            return str(nested_matches[0])
-
-    for root in roots:
-        candidate = root / path
-        if candidate.exists():
-            resolved = candidate.resolve()
-            if resolved not in matches:
-                matches.append(resolved)
-
-    if len(matches) > 1:
-        shadowed = ", ".join(f"`{m}`" for m in matches[1:])
-        logger.warning(
-            f"`--{flag} {value}` matches multiple configs; using `{matches[0]}` from the highest-priority root "
-            f"and ignoring {shadowed}. Pass `--config <path>` to select a different one."
-        )
-    if matches:
-        return str(matches[0])
-
-    # No match: build a "did you mean?" hint and the roots searched
-    if flag == "benchmark":
-        # Benchmarks need special handling because some use non-standard config paths (arbitrary nesting), so
-        # the generic one-level flavor/sibling search below can't see them.
-        # Enumerate their real config names (the same values `gym list benchmarks` prints) instead.
-        from nemo_gym.environment.benchmarks import _benchmark_config_name, _benchmark_config_paths
-
-        config_names = {
-            _benchmark_config_name(p.relative_to(root / parent))
-            for root in roots
-            for p in _benchmark_config_paths(root / parent)
-        }
-        # A bare directory that only groups benchmarks (e.g. `livecodebench`) is not itself selectable, so point
-        # at the config names under it; otherwise fall back to a fuzzy match across every token.
-        under_dir = sorted(config_name for config_name in config_names if config_name.startswith(f"{value}/"))
-        hint = f" Did you mean `{min(under_dir, key=len)}`?" if under_dir else did_you_mean(value, config_names)
-        available = ", ".join(sorted(f"`{(root / parent).resolve()}`" for root in roots if (root / parent).is_dir()))
-    else:
-        # Suggest the closest real name across all roots: a config flavor when the server exists, else a server
-        # name, reporting the full paths that were searched in each case.
-        available = ", ".join(
-            set(f"`{(root / config_dir).resolve()}`" for root in roots if (root / config_dir).is_dir())
-        )
-        typo = config_flavor
-        candidates = [p.stem for root in roots for p in (root / config_dir).glob("*.yaml")]
-
-        if len(candidates) == 0:
-            available = ", ".join(set(f"`{(root / parent).resolve()}`" for root in roots if (root / parent).is_dir()))
-            typo = server_name
-            candidates = [
-                child.name
-                for root in roots
-                if (root / parent).is_dir()
-                for child in (root / parent).iterdir()
-                if child.is_dir()
-            ]
-            if server_name in candidates:
-                # The folder exists but has no YAML configs, so the problem is the missing config,
-                # not the name. Suggesting a different server here would point the user elsewhere.
-                candidates = []
-
-        hint = did_you_mean(typo, candidates)
-
-    raise ValueError(
-        f"`--{flag} {value}` was specified which implies config `{path}`, which does not exist.{hint} "
-        f"See available {flag} configs in {available}."
-    )
-
-
 def _asset_selector(flag: str, *, repeatable: bool = False) -> Flag:
     """A `--<flag> NAME` selector that resolves the named asset to a config and adds it to +config_paths.
 
@@ -494,7 +386,7 @@ def _asset_selector(flag: str, *, repeatable: bool = False) -> Flag:
         if not selected:
             return []
         names = selected if isinstance(selected, list) else [selected]
-        return [f"+config_paths=[{','.join(_asset_config_path(flag, name) for name in names)}]"]
+        return [f"+config_paths=[{','.join(asset_config_path(flag, name) for name in names)}]"]
 
     return Flag(
         register=lambda p: p.add_argument(
@@ -541,7 +433,11 @@ def _translate_agent_type(args: argparse.Namespace) -> list[str]:
             "`--agent-type` chooses which agent runs the task, which is settled once the servers are "
             "running, so it cannot be combined with `--no-serve`. Use `--agent` to name one of them."
         )
-    return [f"+config_paths=[{_asset_config_path('agent-type', name)}]"]
+    config_path = asset_config_path("agent-type", name)
+    # The parser reads the selected config to compose its LangGraph agent (null-bound LangGraph configs also serve
+    # independently wired session agents, so only an explicit selection replaces the workload's agent), and to refuse
+    # a selection the composed config would not run, such as a session agent the workload's routes never bind.
+    return [f"+config_paths=[{config_path}]", f"+_selected_agent_config={_hydra_quote(config_path)}"]
 
 
 # `--search-dir`: extra component-search roots. `main()` folds these into the `NEMO_GYM_EXTRA_ROOTS` env
@@ -603,7 +499,7 @@ def _eval_submit(args: argparse.Namespace, overrides: list[str]) -> None:
 
     from nemo_gym.config.config_types import ConfigError
     from nemo_gym.orchestration.api import HOST_ENV_REFS, SubmitConfig
-    from nemo_gym.orchestration.submit import submit
+    from nemo_gym.orchestration.submit import is_inspectable, submit
 
     _reject_scratch_namespace_additions(overrides)
     config_path = Path(args.config).resolve()
@@ -691,6 +587,9 @@ def _eval_submit(args: argparse.Namespace, overrides: list[str]) -> None:
                     f"[green]submitted[/green] {benchmark.benchmark} → {executor_label} "
                     f"[bold]{benchmark.job_id}[/bold]"
                 )
+        if any(benchmark.job_id for benchmark in record.benchmarks) and is_inspectable(record):
+            # Plain print: rich would wrap a long id at 80 columns when stdout is not a terminal.
+            print("\n".join(_next_steps(record.gym_job_id)))
 
     if record.failed:
         names = ", ".join(b.benchmark for b in record.failed)
@@ -707,11 +606,29 @@ def _raise_keyboard_interrupt_on_sigterm() -> None:
     signal.signal(signal.SIGTERM, _on_sigterm)
 
 
+def _next_steps(gym_job_id: str) -> list[str]:
+    """What to type after a submit: the id the other `gym job` commands take, and where to find them."""
+    return [
+        f"Submission: {gym_job_id}",
+        f"Check on it: gym job status {gym_job_id}",
+        "All job commands: gym job --help",
+    ]
+
+
+def _queue_again(args: argparse.Namespace) -> None:
+    """Queue one benchmark of a submitted run again and print the new job id: the plain resubmit that
+    `gym job resubmit` and `gym eval resubmit` share."""
+    from nemo_gym.orchestration.submit import resubmit
+
+    print(resubmit(args.gym_job_id, args.benchmark).job_id)
+
+
 def _eval_resubmit(args: argparse.Namespace, overrides: list[str]) -> None:
     if overrides:
         args._parser.error("resubmit does not accept Hydra overrides")
-    from nemo_gym.orchestration.executors.slurm import RemoteReaderInterrupted
-    from nemo_gym.orchestration.submit import inspect_recovery, load_original_submission_record, recover, resubmit
+    from nemo_gym.eval.recovery.gate import operator_verdict_line
+    from nemo_gym.orchestration.executors.slurm.reader import RemoteReaderInterrupted
+    from nemo_gym.orchestration.submit import inspect_recovery, load_original_submission_record, recover
 
     _raise_keyboard_interrupt_on_sigterm()
 
@@ -873,6 +790,8 @@ def _eval_resubmit(args: argparse.Namespace, overrides: list[str]) -> None:
                 print(json.dumps(payload))
             else:
                 print(outcome.model_dump_json(exclude={"decision": {"evidence"}}))
+            if outcome.operator_verdict is not None:
+                print(operator_verdict_line(outcome.operator_verdict), file=sys.stderr)
             requested_gate = inspect_only or any(
                 getattr(args, name, None) is not None
                 for name in (
@@ -892,13 +811,135 @@ def _eval_resubmit(args: argparse.Namespace, overrides: list[str]) -> None:
             if not outcome.ok or gate_not_accepted:
                 sys.exit(1)
             return
-        print(resubmit(args.gym_job_id, args.benchmark).job_id)
+        _queue_again(args)
     except RemoteReaderInterrupted as error:
         print(f"Error: {error}", file=sys.stderr)
         sys.exit(128 + (signal.SIGTERM if "SIGTERM" in str(error) else signal.SIGINT))
     except (OSError, ValueError, RuntimeError) as error:
         print(f"Error: {error}", file=sys.stderr)
         sys.exit(1)
+
+
+def _harbor_benchmark(args: argparse.Namespace):
+    """The Harbor-backed benchmark `--benchmark` selects, if any (refused with a usage error when it cannot run)."""
+    if not getattr(args, "benchmark", None):
+        return None
+    from yaml import YAMLError
+
+    from nemo_gym.cli.eval import harbor_benchmark_from_args
+    from nemo_gym.config.config_types import ConfigError
+
+    try:
+        return harbor_benchmark_from_args(args)
+    except (ValueError, OSError, YAMLError, ConfigError) as exc:
+        args._parser.error(str(exc))
+
+
+def _eval_prepare(args: argparse.Namespace, overrides: list[str]) -> None:
+    benchmark = _harbor_benchmark(args)
+    if benchmark is not None:
+        # The benchmark's config names a Harbor target: prepare its tasks as `gym eval run` would.
+        from nemo_gym.cli.eval import prepare_harbor_benchmark
+
+        prepare_harbor_benchmark(args, overrides, benchmark)
+        return
+    dispatch("nemo_gym.cli.eval:prepare_benchmark", overrides)
+
+
+# `gym job` commands print JSON themselves, so they do not take the shared flag that also translates to a
+# Hydra override.
+JOB_JSON = Flag(
+    register=lambda p: p.add_argument(
+        "--json", action="store_true", default=argparse.SUPPRESS, help="Output as machine-readable JSON."
+    ),
+)
+
+
+def _reject_overrides(args: argparse.Namespace, overrides: list[str], command: str) -> None:
+    # `-v` reaches every command as a `+verbose=true` override; anything else is a stray Hydra override.
+    if [override for override in overrides if override != "+verbose=true"]:
+        args._parser.error(f"{command} does not accept Hydra overrides")
+
+
+def _split_names(value: str | None) -> list[str] | None:
+    names = [name.strip() for name in value.split(",") if name.strip()] if value else []
+    return names or None
+
+
+def _add_limit_or_all(parser: argparse.ArgumentParser) -> None:
+    how_many = parser.add_mutually_exclusive_group()
+    how_many.add_argument(
+        "--limit", type=int, default=10, metavar="N", help="With no ids, show the newest N submissions (default 10)."
+    )
+    how_many.add_argument("--all", action="store_true", help="With no ids, show every submission.")
+
+
+def _job_list(args: argparse.Namespace, overrides: list[str]) -> None:
+    _reject_overrides(args, overrides, "job list")
+    from nemo_gym.orchestration import job_commands
+
+    job_commands.list_command(limit=args.limit, as_json=getattr(args, "json", False))
+
+
+@exit_cleanly_on_job_error
+def _job_status(args: argparse.Namespace, overrides: list[str]) -> None:
+    _reject_overrides(args, overrides, "job status")
+    from nemo_gym.orchestration import job_commands
+
+    job_commands.status_command(
+        args.gym_job_ids,
+        benchmarks=_split_names(args.benchmark),
+        limit=None if args.all else args.limit,
+        as_json=getattr(args, "json", False),
+    )
+
+
+@exit_cleanly_on_job_error
+def _job_cancel(args: argparse.Namespace, overrides: list[str]) -> None:
+    _reject_overrides(args, overrides, "job cancel")
+    if args.all and args.benchmark:
+        args._parser.error("give a benchmark or --all, not both")
+    if not args.all and not args.benchmark:
+        args._parser.error("give a benchmark, or --all to cancel every benchmark of the submission")
+    if args.confirm is not None and not args.all:
+        args._parser.error("--confirm only applies to --all")
+    from nemo_gym.orchestration import job_commands
+
+    code = job_commands.cancel_command(
+        args.gym_job_id,
+        args.benchmark,
+        everything=args.all,
+        confirm=args.confirm,
+        as_json=getattr(args, "json", False),
+    )
+    if code:
+        sys.exit(code)
+
+
+@exit_cleanly_on_job_error
+def _job_logs(args: argparse.Namespace, overrides: list[str]) -> None:
+    _reject_overrides(args, overrides, "job logs")
+    from nemo_gym.orchestration import job_commands
+
+    job_commands.logs_command(
+        args.gym_job_id, args.benchmark, source=args.source, instance=args.instance, tail=args.tail
+    )
+
+
+@exit_cleanly_on_job_error
+def _job_resubmit(args: argparse.Namespace, overrides: list[str]) -> None:
+    _reject_overrides(args, overrides, "job resubmit")
+    _queue_again(args)
+
+
+@exit_cleanly_on_job_error
+def _job_info(args: argparse.Namespace, overrides: list[str]) -> None:
+    _reject_overrides(args, overrides, "job info")
+    from nemo_gym.orchestration import job_commands
+
+    job_commands.info_command(
+        args.gym_job_id, benchmark=args.benchmark, show_config=args.config, as_json=getattr(args, "json", False)
+    )
 
 
 def _eval_run(args: argparse.Namespace, overrides: list[str]) -> None:
@@ -909,11 +950,28 @@ def _eval_run(args: argparse.Namespace, overrides: list[str]) -> None:
 
         run_target(args, overrides)
         return
+    benchmark = _harbor_benchmark(args)
+    if benchmark is not None:
+        # The benchmark's config names a Harbor target: run it like `gym eval run <target>` with its harness.
+        from nemo_gym.cli.eval import run_target
+
+        run_target(args, overrides, benchmark=benchmark)
+        return
     if getattr(args, "only_tasks", None) or getattr(args, "exclude_tasks", None):
         # Register-only flags: without a TARGET nothing consumes them, and a silently ignored selection
         # would run every task.
         args._parser.error(
-            "--only-tasks and --exclude-tasks apply to a task TARGET; pass a Harbor task folder or harbor: reference"
+            "--only-tasks and --exclude-tasks apply to a task TARGET; pass a Harbor task folder or harbor: reference, "
+            "or a --benchmark whose config names one"
+        )
+    from nemo_gym.cli.eval import harbor_config_from_overrides
+
+    if (harbor := harbor_config_from_overrides(overrides)) is not None:
+        # Collection would start the config's bare agent with no Harbor environment server or rows.
+        path, harbor_target = harbor
+        args._parser.error(
+            f"{path} sets `harbor_target` ({harbor_target!r}); run it with `--benchmark <name>`, which composes its "
+            f"Harbor environment server, or as `gym eval run {harbor_target} --agent <harness>`"
         )
     target = "nemo_gym.cli.eval:collect_rollouts" if args.no_serve else "nemo_gym.cli.eval:e2e_rollout_collection"
     dispatch(target, overrides)
@@ -994,10 +1052,25 @@ def _eval_status(args: argparse.Namespace, overrides: list[str]) -> None:
     if overrides != expected_overrides:
         args._parser.error("status does not accept Hydra overrides")
     from nemo_gym.cli.eval import eval_status
+    from nemo_gym.orchestration.jobs import benchmark_artifact_dirs
 
     try:
-        eval_status(args.run, json_output=args.json)
+        eval_status(args.run, json_output=args.json, job_artifact_dirs=benchmark_artifact_dirs)
     except (OSError, ValueError) as exc:
+        args._parser.error(str(exc))
+
+
+def _eval_lustre_stats(args: argparse.Namespace, overrides: list[str]) -> None:
+    expected_overrides = ["+verbose=true"] if args.verbose else []
+    if args.json:
+        expected_overrides.append("+json=true")
+    if overrides != expected_overrides:
+        args._parser.error("lustre-stats does not accept Hydra overrides")
+    from nemo_gym.orchestration.executors.slurm.lustre_md_stats import print_lustre_md_stats
+
+    try:
+        print_lustre_md_stats(Path(args.target), json_output=args.json)
+    except OSError as exc:
         args._parser.error(str(exc))
 
 
@@ -1170,6 +1243,7 @@ GROUPS = {
     "dataset": "Manage datasets.",
     "env": "Develop and run environments.",
     "eval": "Run evaluations.",
+    "job": "Look at, stop and read the logs of the runs `gym eval submit` queued.",
     "dev": "Contributor helpers.",
 }
 
@@ -1546,7 +1620,7 @@ COMMANDS = {
     ),
     "env status": Command(target="nemo_gym.cli.env:status", summary="Print the server status.", flags=(JSON,)),
     "eval prepare": Command(
-        target="nemo_gym.cli.eval:prepare_benchmark",
+        target=_eval_prepare,
         summary="Prepare benchmark data and dump it to disk.",
         flags=(CONFIG, BENCHMARK, SEARCH_DIR),
     ),
@@ -1599,6 +1673,15 @@ COMMANDS = {
             _value_flag("input", "input_jsonl_fpath", "Input tasks JSONL file.", aliases=("-i",)),
             _value_flag("output", "output_jsonl_fpath", "Output rollouts JSONL file.", aliases=("-o",)),
             _value_flag("limit", "limit", "Maximum number of tasks to run."),
+            _comma_list_flag(
+                "task-ids", "task_ids", "Only run these task ids (comma-separated): a subset.", metavar="ID[,ID...]"
+            ),
+            _value_flag(
+                "task-ids-file",
+                "task_ids_fpath",
+                "File of task ids to run, one per line (# comments allowed).",
+                quote=True,
+            ),
             _value_flag("num-repeats", "num_repeats", "Number of rollouts per task."),
             _bool_flag(
                 "interleave-repeats",
@@ -1679,6 +1762,11 @@ COMMANDS = {
         target=_eval_status,
         summary="Show saved progress for a run directory or Gym job ID.",
         flags=(Flag(register=lambda p: p.add_argument("run", metavar="RUN_DIR_OR_JOB_ID")), JSON),
+    ),
+    "eval lustre-stats": Command(
+        target=_eval_lustre_stats,
+        summary="Summarize the Lustre metadata requests a submitted Slurm job made, per phase (lustre_md_stats).",
+        flags=(Flag(register=lambda p: p.add_argument("target", metavar="BENCHMARK_DIR_OR_TSV")), JSON),
     ),
     "eval health-check": Command(
         target=_eval_health_check,
@@ -1935,7 +2023,7 @@ COMMANDS = {
                     help="The submission's run directory: when this machine's job index lacks the submission, its "
                     "entry is restored from the run's gym-job.json (checked to be this submission's and this "
                     "directory's) and the restore is journaled in the index. This writes the index, also with "
-                    "--inspect.",
+                    "--inspect. When the index has the submission in another run directory, the command is refused.",
                 ),
             ),
             Flag(
@@ -2115,7 +2203,7 @@ COMMANDS = {
                     "--max-unhealthy-fraction",
                     type=float,
                     metavar="FRACTION",
-                    help="With --recover: the per-rollout health criterion, reported in warnings; it does not change the verdict.",
+                    help="With --recover: the rollout quality criterion, reported in warnings; it does not change the verdict.",
                 ),
             ),
             Flag(
@@ -2163,7 +2251,7 @@ COMMANDS = {
     ),
     "eval compare": Command(
         target="nemo_gym.cli.eval:compare",
-        summary="Compare a baseline eval run against candidate runs.",
+        summary="Compare baseline and candidate runs, optionally pooling independent repeats.",
         flags=(
             _value_flag(
                 "baseline",
@@ -2177,6 +2265,18 @@ COMMANDS = {
                 "Candidate run's rollouts JSONL. Comma-separated list; one candidate is supported today.",
                 metavar="PATH[,PATH...]",
             ),
+            _comma_list_flag(
+                "baseline-runs",
+                "baseline_rollouts_jsonl_fpaths",
+                "Pool independent baseline runs into one repeat sample. Use instead of --baseline.",
+                metavar="PATH[,PATH...]",
+            ),
+            _comma_list_flag(
+                "candidate-runs",
+                "pooled_candidate_rollouts_jsonl_fpaths",
+                "Pool independent candidate runs into one repeat sample. Use instead of --candidates.",
+                metavar="PATH[,PATH...]",
+            ),
             _value_flag(
                 "baseline-agg-metrics",
                 "baseline_aggregate_metrics_fpath",
@@ -2184,9 +2284,15 @@ COMMANDS = {
                 quote=True,
             ),
             _comma_list_flag(
+                "baseline-runs-agg-metrics",
+                "baseline_aggregate_metrics_fpaths",
+                "Aggregate-metrics overrides, one per --baseline-runs source in the same order.",
+                metavar="PATH[,PATH...]",
+            ),
+            _comma_list_flag(
                 "candidates-agg-metrics",
                 "candidate_aggregate_metrics_fpaths",
-                "Candidates' aggregate-metrics JSON, in --candidates order, when not siblings of --candidates.",
+                "Candidate aggregate-metrics overrides, in --candidates or --candidate-runs order.",
                 metavar="PATH[,PATH...]",
             ),
             _value_flag("agent", "agent_name", "Agent to compare on both sides (default: all shared agents)."),
@@ -2194,19 +2300,25 @@ COMMANDS = {
                 "confidence-level",
                 "confidence_level",
                 "Delta confidence level as a fraction between 0 and 1 (default: 0.95). "
-                "Baseline/candidate intervals remain the recorded 95%% intervals.",
+                "Side intervals stay at 95%% and are recomputed for pooled sides.",
             ),
             _value_flag("baseline-agent", "baseline_agent_name", "Agent to read from the baseline's metrics."),
             _comma_list_flag(
+                "baseline-agents",
+                "baseline_agent_names",
+                "Agent to read from each pooled baseline source, in --baseline-runs order.",
+                metavar="NAME[,NAME...]",
+            ),
+            _comma_list_flag(
                 "candidate-agents",
                 "candidate_agent_names",
-                "Agent to read from each candidate's metrics, in --candidates order.",
+                "Agent to read from each candidate source, in --candidates or --candidate-runs order.",
                 metavar="NAME[,NAME...]",
             ),
             _value_flag(
                 "output-dir",
                 "output_dirpath",
-                "Where to write the report (default: the candidate run's own directory).",
+                "Where to write the report (default: the last candidate source's directory).",
                 aliases=("-o",),
                 quote=True,
             ),
@@ -2216,6 +2328,184 @@ COMMANDS = {
                 "Report artifacts to write (default: both).",
                 choices=("md", "json", "both"),
             ),
+        ),
+    ),
+    "eval compare-suite": Command(
+        target="nemo_gym.cli.eval:compare_suite",
+        summary="Compare baseline and candidate runs across a configured benchmark and model suite.",
+        flags=(
+            _value_flag("suite", "suite_fpath", "Path to the benchmark and model suite YAML (required).", quote=True),
+            _value_flag(
+                "confidence-level",
+                "confidence_level",
+                "Two-sided confidence level as a fraction between 0 and 1 (default: 0.95).",
+            ),
+            _value_flag(
+                "output-dir",
+                "output_dirpath",
+                "Where to write the reports (default: the suite YAML's directory).",
+                aliases=("-o",),
+                quote=True,
+            ),
+            _value_flag(
+                "report-format",
+                "report_format",
+                "Report artifacts to write (default: both).",
+                choices=("md", "json", "both"),
+            ),
+        ),
+    ),
+    "eval plan-repeats": Command(
+        target="nemo_gym.cli.eval:plan_repeats",
+        summary="Plan fixed benchmark, model, or suite repeats from normalized standard deviations.",
+        flags=(
+            _value_flag(
+                "plan", "repeat_plan_fpath", "Path to the direct-input repeat-planning YAML (required).", quote=True
+            ),
+            _value_flag(
+                "output-dir",
+                "output_dirpath",
+                "Where to write the reports (default: the plan YAML's directory).",
+                aliases=("-o",),
+                quote=True,
+            ),
+            _value_flag(
+                "report-format",
+                "report_format",
+                "Report artifacts to write (default: both).",
+                choices=("md", "json", "both"),
+            ),
+        ),
+    ),
+    "job list": Command(
+        target=_job_list,
+        summary="List the submissions in this machine's job index (offline).",
+        flags=(
+            Flag(
+                register=lambda p: p.add_argument(
+                    "--limit", type=int, metavar="N", help="Show only the newest N submissions."
+                ),
+            ),
+            JOB_JSON,
+        ),
+    ),
+    "job status": Command(
+        target=_job_status,
+        summary="Show what is happening to submitted runs; the only job command that asks the scheduler.",
+        flags=(
+            Flag(
+                register=lambda p: p.add_argument(
+                    "gym_job_ids",
+                    nargs="*",
+                    metavar="ID",
+                    help="Submission ids, as printed by `gym eval submit`. With none, the newest submissions.",
+                ),
+            ),
+            Flag(
+                register=lambda p: p.add_argument(
+                    "--benchmark",
+                    metavar="NAME[,NAME...]",
+                    help="Only these benchmarks. With ids, a submission that lacks one is an error; "
+                    "without ids, only submissions that have all of them are shown.",
+                ),
+            ),
+            Flag(register=lambda p: _add_limit_or_all(p)),
+            JOB_JSON,
+        ),
+    ),
+    "job info": Command(
+        target=_job_info,
+        summary="Describe one submission and where its parts are.",
+        flags=(
+            Flag(
+                register=lambda p: p.add_argument(
+                    "gym_job_id", metavar="ID", help="The submission's id, as printed by `gym eval submit`."
+                ),
+            ),
+            Flag(
+                register=lambda p: p.add_argument(
+                    "benchmark", nargs="?", metavar="BENCHMARK", help="Describe only this benchmark."
+                ),
+            ),
+            Flag(
+                register=lambda p: p.add_argument(
+                    "--config", action="store_true", help="Also print the resolved config the run was submitted with."
+                ),
+            ),
+            JOB_JSON,
+        ),
+    ),
+    "job cancel": Command(
+        target=_job_cancel,
+        summary="Stop a benchmark of a submitted run, or every benchmark of it with --all.",
+        flags=(
+            Flag(
+                register=lambda p: p.add_argument(
+                    "gym_job_id", metavar="ID", help="The submission's id, as printed by `gym eval submit`."
+                ),
+            ),
+            Flag(
+                register=lambda p: p.add_argument(
+                    "benchmark", nargs="?", metavar="BENCHMARK", help="The benchmark to stop."
+                ),
+            ),
+            Flag(
+                register=lambda p: p.add_argument(
+                    "--all",
+                    action="store_true",
+                    help="Stop every live benchmark of the submission. Its id has to be typed to confirm.",
+                ),
+            ),
+            Flag(
+                register=lambda p: p.add_argument(
+                    "--confirm",
+                    metavar="ID",
+                    help="With --all, the submission's id, so there is no prompt. There is no --yes.",
+                ),
+            ),
+            JOB_JSON,
+        ),
+    ),
+    "job logs": Command(
+        target=_job_logs,
+        summary="Print one of a benchmark's logs.",
+        flags=(
+            Flag(
+                register=lambda p: p.add_argument(
+                    "gym_job_id", metavar="ID", help="The submission's id, as printed by `gym eval submit`."
+                ),
+            ),
+            Flag(register=lambda p: p.add_argument("benchmark", metavar="BENCHMARK", help="The benchmark to read.")),
+            Flag(
+                register=lambda p: p.add_argument(
+                    "--source",
+                    default="driver",
+                    metavar="NAME",
+                    help="Which log: the driver (default) or a service. `gym job info` lists them.",
+                ),
+            ),
+            Flag(
+                register=lambda p: p.add_argument(
+                    "--instance", metavar="ID", help="Which instance, for a service that runs several."
+                ),
+            ),
+            Flag(
+                register=lambda p: p.add_argument(
+                    "--tail", type=int, metavar="N", help="Print only the last N lines (a log can be large)."
+                ),
+            ),
+        ),
+    ),
+    "job resubmit": Command(
+        target=_job_resubmit,
+        summary="Plain resubmit of one benchmark, no recovery; for a decision use `gym eval resubmit --recover`.",
+        flags=(
+            Flag(
+                register=lambda p: p.add_argument(
+                    "gym_job_id", metavar="ID", help="The submission's id, as printed by `gym eval submit`."
+                ),
+            ),
+            Flag(register=lambda p: p.add_argument("benchmark", metavar="BENCHMARK", help="The benchmark to queue.")),
         ),
     ),
     "dev test": Command(target="nemo_gym.cli.dev:dev_test", summary="Run NeMo Gym's unit tests."),
@@ -2283,7 +2573,7 @@ def _add_leaf(subparsers: argparse._SubParsersAction, name: str, command: Comman
 
 def build_parser() -> argparse.ArgumentParser:
     # _GymArgumentParser propagates to every subparser (argparse defaults parser_class to type(self)).
-    parser = _GymArgumentParser(prog="gym", add_help=True)
+    parser = _GymArgumentParser(prog="gym", description=__description__, add_help=True)
     parser.add_argument("--version", action="store_true", help="Show the NeMo Gym version and exit.")
     # Also registered on every command that emits JSON, so `--json` is accepted before or after the subcommand.
     parser.add_argument(
@@ -2485,3 +2775,6 @@ def main() -> None:
                 dispatch(command.target, overrides)
         except ValidationError as exc:
             _handle_pydantic_validation_error(exc, getattr(args, "_parser", parser))
+
+
+__getattr__ = moved_names_getattr(__name__)

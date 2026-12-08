@@ -10,6 +10,7 @@ from dataclasses import dataclass
 
 from jsonschema import Draft202012Validator
 
+from nemo_gym.trajectory.row_media import require_inline_media
 from nemo_gym.trajectory.trajectory_record import NG_AGENT_OBSERVATIONS_KEY
 
 from .checks import SchemaCheck, SemanticCheck
@@ -117,6 +118,22 @@ def _missing_content(value: object) -> bool:
                     unavailable = True
         return bool(unavailable) or any(_missing_content(item) for item in value.values())
     return False
+
+
+def _missing_request_content(value: object) -> bool:
+    """Inspect payloads while treating declared function parameters as JSON Schema."""
+    if not isinstance(value, dict) or not isinstance(value.get("tools"), list):
+        return _missing_content(value)
+    tools = []
+    for tool in value["tools"]:
+        if isinstance(tool, dict) and tool.get("type") == "function":
+            tool = dict(tool)
+            if isinstance(tool.get("function"), dict):
+                tool["function"] = {k: v for k, v in tool["function"].items() if k != "parameters"}
+            else:
+                tool.pop("parameters", None)
+        tools.append(tool)
+    return _missing_content({**value, "tools": tools})
 
 
 def _resolve(reference: dict, calls: list[dict]) -> list[int]:
@@ -461,7 +478,8 @@ class Inspector:
                 location="$.ng_trajectory.model_calls",
                 reason="external, encrypted or invalid media is unavailable to this reader",
                 predicate=lambda: not any(
-                    (_missing_content(c.get(k)) for c in self.calls for k in ("request", "response"))
+                    _missing_request_content(c.get("request")) or _missing_request_content(c.get("response"))
+                    for c in self.calls
                 ),
                 available=self.available,
                 depends_on=("model_calls.present", "calls.request", "calls.response"),
@@ -497,7 +515,8 @@ class Inspector:
         )
 
     def structure(self) -> None:
-        for field in ("task_id", "rollout_id"):
+        capture_field = "capture_key" if self.trajectory.get("schema_version") == "2.0" else "rollout_id"
+        for field in ("task_id", capture_field):
             self.results.run(
                 SchemaCheck(
                     id="trajectory." + field,
@@ -801,7 +820,9 @@ class Inspector:
                 value=self.trajectory.get("tool_calls"),
                 schema={
                     "type": "array",
-                    "items": required_object(status={"enum": ["completed", "failed", "timeout", "cancelled"]}),
+                    "items": required_object(
+                        status={"enum": ["completed", "failed", "timeout", "cancelled", "incomplete"]}
+                    ),
                 },
                 depends_on=("tool_calls.present",),
                 applies=self.scope.tools,
@@ -816,7 +837,22 @@ class Inspector:
                 location="$.ng_trajectory.tool_calls",
                 reason="required evidence does not match its schema",
                 value=self.trajectory.get("tool_calls"),
-                schema={"type": "array", "items": required_object(output={"type": ["string", "array", "object"]})},
+                schema={
+                    "type": "array",
+                    "items": {
+                        "anyOf": [
+                            required_object(output={"type": ["string", "array", "object"]}),
+                            {
+                                "type": "object",
+                                "required": ["status"],
+                                "properties": {
+                                    "status": {"const": "incomplete"},
+                                    "output": {"type": ["string", "array", "object", "null"]},
+                                },
+                            },
+                        ]
+                    },
+                },
                 depends_on=("tool_calls.present",),
                 applies=self.scope.tools,
                 available=self.available,
@@ -1284,8 +1320,43 @@ class Inspector:
         }
 
 
+class PayloadsUnresolved(ValueError):
+    """A row keeps model-call requests only by reference, and they were not resolved before inspection."""
+
+
+def unresolved_payload_refs(record: dict | None) -> list[str]:
+    """The ``capture_file:call_index`` lines whose request a row's trajectory names but does not hold.
+
+    ``model_call_payloads: reference`` (and ``none``) leave ``model_calls[*].request`` and collector-built
+    ``turns[*].question`` empty with a ``payload_ref``; ``resolve_model_call_payloads`` fills them back in.
+    """
+    trajectory = _mapping(_mapping(record).get("ng_trajectory"))
+    lines: dict[str, None] = {}
+    for entries, field in ((trajectory.get("model_calls"), "request"), (trajectory.get("turns"), "question")):
+        for entry in _objects(entries):
+            ref = entry.get("payload_ref")
+            if isinstance(ref, dict) and entry.get(field) is None:
+                lines[f"{ref.get('capture_file')}:{ref.get('call_index')}"] = None
+    return list(lines)
+
+
 def inspect_record(record: dict | None, *, source: str = "record", scope: EvidenceScope = EvidenceScope()) -> dict:
-    """Validate designated fields; absent required input fails applicable checks."""
+    """Validate designated fields; absent required input fails applicable checks.
+
+    A row that keeps model-call requests by reference is refused with ``PayloadsUnresolved``: its empty requests
+    would read as failed request, media and previous-response checks. ``content.media`` validates image data, so a
+    row that stores its images by reference (``row_media: reference``) is refused with ``RowMediaUnavailable``.
+    ``inspect_bundle`` resolves and restores such rows from the run first.
+    """
+    unresolved = unresolved_payload_refs(record)
+    if unresolved:
+        raise PayloadsUnresolved(
+            f"this row keeps {len(unresolved)} model-call request(s) only by reference (model_call_payloads), at "
+            f"capture lines {', '.join(unresolved[:5])}{', ...' if len(unresolved) > 5 else ''}; pass --capture-dir "
+            "with the run's model_call_capture_dir, or resolve the rows first with "
+            "nemo_gym.rollouts.resolve_model_call_payloads"
+        )
+    require_inline_media(record, reader="Harness conformance (content.media)")
     inspector = Inspector(record, scope)
     inspector.model_calls()
     inspector.structure()

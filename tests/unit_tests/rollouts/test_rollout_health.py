@@ -1,8 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import base64
+import gc
+import hashlib
 import json
+import os
 import sys
+import tracemalloc
 from asyncio import Future
 from copy import deepcopy
 from pathlib import Path
@@ -16,12 +21,17 @@ import nemo_gym.cli.main as cli_main
 import nemo_gym.rollouts.health.checks as health_checks
 import nemo_gym.rollouts.rollout_collection as rollout_collection
 import nemo_gym.rollouts.rollout_health as health
+from nemo_gym.core.failure_kinds import VERIFIER_ERROR
+from nemo_gym.core.responses_api_types import NeMoGymChatCompletion, NeMoGymResponseCreateParamsNonStreaming
+from nemo_gym.metrics.reward_profile import compute_aggregate_metrics
+from nemo_gym.models.capture_format import opening_key
+from nemo_gym.models.chat_completions_converter import ChatCompletionsConverter
 from nemo_gym.rollouts import trajectory_builder
 from nemo_gym.rollouts.rollout_collection import RolloutCollectionConfig, RolloutCollectionHelper, _CompletedRollout
 from nemo_gym.rollouts.rollout_health import CHECK_REGISTRY, RolloutStore, run_health_checks
 from nemo_gym.rollouts.rollout_recovery import RunManifest
 from nemo_gym.trajectory.model_call_record import build_model_call_record
-from nemo_gym.trajectory.trajectory_record import TrajectoryRecord
+from nemo_gym.trajectory.trajectory_record import AgentInvocation, TrajectoryModelCall, TrajectoryRecord
 
 
 MODEL_CALL_CHECKS = {
@@ -266,6 +276,21 @@ def test_task_no_successful_model_calls_remains_turn_bound(tmp_path: Path) -> No
     assert "task_no_successful_model_calls" in result.summary["tasks"]["8"]["flags"]
 
 
+def _scored_despite_failure_events(*kinds: str) -> dict:
+    """Saved failure events as a server leaves them where it carried on past a failure, one per kind."""
+    return {
+        f"event-{index}": {
+            "event_id": f"event-{index}",
+            "boundary": "resources_server",
+            "failure_kind": kind,
+            "failure_reason": f"{kind} reason",
+            "operation": "scored_despite_failure",
+            "stage": "verification",
+        }
+        for index, kind in enumerate(kinds)
+    }
+
+
 def test_all_registered_semantic_checks_fire_on_synthetic_artifacts(tmp_path: Path) -> None:
     rows = [
         (_record(0, 0, include_turn=False, include_response_output=False), [_call()]),
@@ -294,6 +319,11 @@ def test_all_registered_semantic_checks_fire_on_synthetic_artifacts(tmp_path: Pa
         {"invocation_id": "root", "tool_call_id": "t1", "output": "ripgrep execution failed: x", "tool_name": "grep"}
     ]
     rows.append((failed_tool, [_call()]))
+    scored_despite_failure = _record(10, 0)
+    scored_despite_failure["_ng_failure_events"] = _scored_despite_failure_events("judge_failed")
+    rows.append((scored_despite_failure, [_call()]))
+    verifier_error = _record(11, 0) | {"failure_kind": VERIFIER_ERROR, "mask_sample": True}
+    rows.append((verifier_error, [_call()]))
     rows.append(deepcopy(rows[0]))
     rollout_path = _write_fixture(tmp_path, rows)
 
@@ -415,7 +445,9 @@ async def test_health_on_and_off_leave_collection_and_metrics_byte_identical(
                 futures.append(future)
             return futures
 
-        async def _call_aggregate_metrics(self, results, rows, output_fpath, *, raise_on_error: bool = True):
+        async def _call_aggregate_metrics(
+            self, results, rows, output_fpath, *, raise_on_error: bool = True, export: bool = True, timeout_s=None
+        ):
             metrics_path = output_fpath.with_stem(output_fpath.stem + "_aggregate_metrics").with_suffix(".json")
             metrics_path.write_bytes(orjson.dumps([{"key_metrics": {"reward": 1.0}}]))
             return metrics_path
@@ -452,7 +484,7 @@ async def test_health_on_and_off_leave_collection_and_metrics_byte_identical(
 
         if not disabled:
             assert stdout.rstrip().endswith(str(run_dir / "quality_summary.json"))
-            assert stdout.index("Finished rollout collection") < stdout.index("Rollout checks")
+            assert stdout.index("Finished rollout collection") < stdout.index("run health (failures vs limit)")
             assert not caplog.records
 
     assert artifacts[False] == artifacts[True]
@@ -1200,6 +1232,10 @@ _REASONING_ONLY = {
     "responses": {"output": [{"type": "reasoning", "summary": [{"type": "summary_text", "text": "partial"}]}]},
     "chat": {"choices": [{"message": {"content": "", "reasoning_content": "partial"}}]},
     "messages": {"content": [{"type": "thinking", "thinking": "partial"}]},
+    "messages_redacted": {"content": [{"type": "redacted_thinking", "data": "opaque"}]},
+    "messages_signature_only": {"content": [{"type": "thinking", "thinking": "", "signature": "sig"}]},
+    # A chat content part typed as thinking is reasoning too, never an answer.
+    "chat_thinking_part": {"choices": [{"message": {"content": [{"type": "thinking", "thinking": "partial"}]}}]},
 }
 _ACTIONABLE = {
     "responses_function_call": {
@@ -1259,6 +1295,221 @@ def test_a_length_limited_call_with_only_reasoning_is_a_runaway_generation(
     assert flagged_calls == (["clipped"] if flagged else [])
 
 
+@pytest.mark.parametrize("dialect", ["chat", "responses"])
+@pytest.mark.parametrize(
+    ("output_kind", "stop_reason", "runaway", "faulted"),
+    [
+        *((kind, "repetition_detected", True, True) for kind in ("reasoning", "answer", "tool")),
+        ("reasoning", None, False, True),
+        ("answer", 0, False, False),
+        ("tool", 11, False, False),
+        ("answer", "stop_sequence", False, False),
+    ],
+)
+def test_provider_stop_reason_drives_runaway_health_and_response_faults(
+    tmp_path: Path,
+    output_kind: str,
+    dialect: str,
+    stop_reason: str | int | None,
+    runaway: bool,
+    faulted: bool,
+) -> None:
+    message = {"role": "assistant", "content": None}
+    if output_kind == "reasoning":
+        message["reasoning"] = "Repeated consideration."
+    elif output_kind == "answer":
+        message["content"] = "Retained partial answer."
+    else:
+        message["tool_calls"] = [
+            {"id": "tool-1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
+        ]
+    response = {
+        "id": "stopped",
+        "created": 0,
+        "object": "chat.completion",
+        "model": "test",
+        "choices": [{"index": 0, "finish_reason": "stop", "stop_reason": stop_reason, "message": message}],
+        "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5},
+    }
+    if dialect == "responses":
+        completion = NeMoGymChatCompletion.model_validate(response)
+        if output_kind == "reasoning":
+            completion.choices[0].message.content = "<think>Repeated consideration.</think>"
+        response = (
+            ChatCompletionsConverter(return_token_id_information=False)
+            .chat_completion_to_response(
+                NeMoGymResponseCreateParamsNonStreaming(model="test", input="question"), completion
+            )
+            .model_dump(mode="json")
+        )
+        assert [item["type"] for item in response["output"]] == [
+            {"reasoning": "reasoning", "answer": "message", "tool": "function_call"}[output_kind]
+        ]
+        if output_kind == "reasoning":
+            assert response["output"][0]["summary"][0]["text"] == "Repeated consideration."
+        elif output_kind == "answer":
+            assert response["output"][0]["content"][0]["text"] == "Retained partial answer."
+        else:
+            assert response["output"][0]["name"] == "lookup"
+            assert response["output"][0]["call_id"] == "tool-1"
+    call = build_model_call_record(
+        {"model_call_id": "c1", "status_code": 200, "response": response, "finish_reason": "stop"},
+        call_index=0,
+    ).model_dump(mode="json")
+    record = _record(0, 0, usage={"input_tokens": 3, "output_tokens": 2})
+    rollout_path = _write_fixture(tmp_path, [(record, [call])])
+
+    [digest] = run_health_checks(rollout_path, workers=1).rollouts
+
+    findings = [item for item in digest.findings if item.check == "model_call_runaway_generation"]
+    assert [finding.detail for finding in findings] == (
+        [{"finish_reason": "stop", "native_stop_reason": "repetition_detected"}] if runaway else []
+    )
+    assert digest.verdict == ("unhealthy" if runaway else "healthy")
+    assert digest.responses == {"selected": ["c1"], "faulted": ["c1"] if faulted else []}
+    assert (call["tokens_in"], call["tokens_out"]) == (3, 2)
+
+
+@pytest.mark.parametrize(
+    ("finish_reason", "response", "evidence"),
+    [
+        (
+            "repetition",
+            {"choices": [{"finish_reason": "repetition", "message": {"content": "Retained answer."}}]},
+            {"native_finish_reason": "repetition"},
+        ),
+        (
+            "stop",
+            {
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "native_finish_reason": "repetition",
+                        "message": {"content": "Retained answer."},
+                    }
+                ]
+            },
+            {"native_finish_reason": "repetition"},
+        ),
+        (
+            "stop",
+            {"output_text": "Retained answer.", "native_finish_reason": "repetition"},
+            {"native_finish_reason": "repetition"},
+        ),
+        ("repetition", None, {"native_finish_reason": "repetition"}),
+        ("stop", {"output_text": "Retained answer.", "native_finish_reason": "refusal"}, {}),
+    ],
+    ids=["raw-chat", "normalized-chat", "responses", "missing-body", "refusal-control"],
+)
+def test_native_repetition_finish_is_health_evidence(
+    tmp_path: Path, finish_reason: str, response: dict | None, evidence: dict
+) -> None:
+    call = _call(finish_reason=finish_reason, response=response)
+    record = _record(0, 0, usage={"input_tokens": 3, "output_tokens": 2})
+    rollout_path = _write_fixture(tmp_path, [(record, [call])])
+
+    [digest] = run_health_checks(rollout_path, workers=1).rollouts
+
+    findings = [item for item in digest.findings if item.check == "model_call_runaway_generation"]
+    assert [finding.detail for finding in findings] == (
+        [{"finish_reason": finish_reason, **evidence}] if evidence else []
+    )
+    assert digest.verdict == ("unhealthy" if evidence else "healthy")
+    assert digest.responses == (
+        None if response is None else {"selected": ["c1"], "faulted": ["c1"] if evidence else []}
+    )
+
+
+_MESSAGES_TURN_CONTENT = {
+    "thinking": ([{"type": "thinking", "thinking": "inspect first", "signature": ""}], False),
+    "redacted_thinking": ([{"type": "redacted_thinking", "data": "opaque"}], False),
+    "signature_only": ([{"type": "thinking", "thinking": "", "signature": "sig"}], False),
+    "text": ([{"type": "text", "text": "Answer: 18"}], False),
+    "tool_use": ([{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "ls"}}], False),
+    "no_content": ([], True),
+    "empty_thinking": ([{"type": "thinking", "thinking": "", "signature": ""}], True),
+    "empty_redacted_thinking": ([{"type": "redacted_thinking", "data": ""}], True),
+}
+
+
+@pytest.mark.parametrize(
+    ("content", "hollow"), list(_MESSAGES_TURN_CONTENT.values()), ids=list(_MESSAGES_TURN_CONTENT)
+)
+def test_a_messages_turn_with_only_thinking_is_not_hollow(tmp_path: Path, content: list[dict], hollow: bool) -> None:
+    """A turn built from a captured Anthropic Messages call counts its thinking blocks as content, the way a
+    Responses reasoning item counts; only a turn with nothing in it is hollow."""
+    response = {"type": "message", "role": "assistant", "content": content, "stop_reason": "end_turn"}
+    call = TrajectoryModelCall.model_validate(
+        {
+            "model_call_id": "c1",
+            "started_at": 1.0,
+            "request": {"messages": [{"role": "user", "content": "question"}]},
+            "response": response,
+            "response_metadata": {"response_id": "r1", "status_code": 200, "response_status": "completed"},
+        }
+    )
+    root = AgentInvocation.model_validate({"invocation_id": "root", "model_calls": [{"model_call_id": "c1"}]})
+    turns = trajectory_builder._turns_from_model_calls("0", "0-0", [root], [call], resolved=True)
+    [turn] = turns
+    # The turn keeps the captured blocks: thinking is its reasoning, never its answer.
+    thinking = [block for block in content if block["type"] in ("thinking", "redacted_thinking")]
+    assert turn.reasoning_content == (thinking or None)
+    record = _record(0, 0)
+    record["ng_trajectory"]["turns"] = [turn.model_dump(mode="json")]
+    rollout_path = _write_fixture(tmp_path, [(record, [_call(response=response, finish_reason="stop")])])
+
+    [digest] = run_health_checks(rollout_path, workers=1).rollouts
+
+    assert any(finding.check == "agent_turn_hollow" for finding in digest.findings) is hollow
+
+
+@pytest.mark.parametrize(
+    ("finish_reason", "response", "evidence", "runaway"),
+    [
+        (
+            "stop",
+            {"output_text": "kept", "native_stop_reason": "repetition_detected"},
+            {"native_stop_reason": "repetition_detected"},
+            True,
+        ),
+        (
+            "stop",
+            {"output_text": "kept", "native_finish_reason": "repetition"},
+            {"native_finish_reason": "repetition"},
+            True,
+        ),
+        ("length", {"output": [{"type": "reasoning", "summary": []}]}, {}, True),
+        ("stop", {"output_text": "kept"}, {}, False),
+    ],
+    ids=["explicit-stop", "native-finish", "saved-reasoning-cap", "usable-control"],
+)
+def test_missing_response_retains_conclusive_runaway_evidence(
+    tmp_path: Path, finish_reason: str, response: dict, evidence: dict, runaway: bool
+) -> None:
+    known = _call(model_call_id="known", response_id="r-known", finish_reason=finish_reason, response=response)
+    unknown = _call(
+        call_index=1, model_call_id="unknown", response_id="r-unknown", finish_reason="length", response=None
+    )
+    record = _record(
+        0,
+        0,
+        refs=[{"model_call_id": "known"}, {"model_call_id": "unknown"}],
+        usage={"input_tokens": 6, "output_tokens": 4},
+    )
+    rollout_path = _write_fixture(tmp_path, [(record, [known, unknown])])
+
+    [digest] = run_health_checks(rollout_path, workers=1).rollouts
+
+    findings = [finding for finding in digest.findings if finding.check == "model_call_runaway_generation"]
+    assert [finding.locator["call_id"] for finding in findings] == (["known"] if runaway else [])
+    assert [finding.detail for finding in findings] == (
+        [{"finish_reason": finish_reason, **evidence}] if runaway else []
+    )
+    assert "model_call_runaway_generation" in digest.unobserved
+    assert digest.verdict == ("unhealthy" if runaway else "unobserved")
+    assert digest.responses is None
+
+
 def test_runaway_generation_is_unobserved_without_a_saved_response(tmp_path: Path) -> None:
     rollout_path = _write_fixture(
         tmp_path,
@@ -1300,6 +1551,8 @@ def test_malformed_records_and_check_failures_become_findings(tmp_path: Path, mo
         "rollout_token_count_mismatch",
         "model_call_runaway_generation",
         "rollout_tool_call_failed",
+        "rollout_verifier_error",
+        "rollout_scored_despite_failure",
     }
 
     # A malformed line must not be grouped with a valid rollout whose numeric
@@ -1411,7 +1664,7 @@ def test_process_pool_success_path_and_explicit_rollout_file(
     result = health.health_check_run_dir(run_dir, workers=2)
 
     assert len(result.rollouts) == 2
-    assert "2 checked" in capsys.readouterr().out
+    assert "rollout quality: 0 healthy / 2 unhealthy / 0 unobserved" in capsys.readouterr().out
 
     custom_path = run_dir / "custom-name.jsonl"
     rollout_path.rename(custom_path)
@@ -1960,6 +2213,59 @@ def test_another_models_answer_does_not_excuse_an_overflow(tmp_path):
     assert "rollout_ended_on_failed_model_call" in {finding.check for finding in digest.findings}
 
 
+@pytest.mark.parametrize("read", ["in memory", "from JSONL"])
+@pytest.mark.parametrize("session", [None, "session-1"], ids=["no session", "one session"])
+@pytest.mark.parametrize("openings", ["different", "identical"])
+def test_referenced_image_openings_compare_as_their_images(tmp_path, openings, session, read):
+    """With ``row_media: reference`` a request's images are null in the row. Two conversations that open with
+    different images are still two conversations, so an overflow in one is not excused by an answer in the other;
+    two that open with the same image are one, as with the images inline."""
+    from nemo_gym.rollouts.rollout_health import evaluate_record
+    from nemo_gym.trajectory.row_media import NG_ROW_MEDIA_KEY, reference_row_media, rollouts_media_location
+
+    def opening(seed: str) -> dict:
+        image = {"type": "input_image", "image_url": "data:image/png;base64," + seed * 2000, "detail": "auto"}
+        return {"role": "user", "content": [image]}
+
+    answered = _call(
+        model_call_id="first",
+        started_at=1.0,
+        model_ref=_POLICY_REF,
+        client_session_id=session,
+        request={"input": [opening("QUFB")]},
+    )
+    overflow = _call(
+        model_call_id="last",
+        started_at=2.0,
+        tokens_in=None,
+        tokens_out=0,
+        model_ref=_POLICY_REF,
+        client_session_id=session,
+        request={"input": [opening("QkJC" if openings == "different" else "QUFB"), {"role": "user", "content": "go"}]},
+        **CONTEXT_OVERFLOWS["propagated"],
+    )
+    inline = _owned_attempts(answered, overflow)
+    inline["ng_trajectory"]["model_calls"] = [_trajectory_call(call) for call in (answered, overflow)]
+    referenced = deepcopy(inline)
+    rollout_path = tmp_path / "rollouts.jsonl"
+    assert reference_row_media(referenced, rollouts_media_location(rollout_path, "0-0")).references == 2
+    assert referenced["ng_trajectory"]["model_calls"][1]["request"]["input"][0]["content"][0]["image_url"] is None
+
+    def checks(record: dict) -> tuple[set[str], list[str]]:
+        if read == "in memory":
+            digest = evaluate_record(record, frozenset())
+        else:
+            rollout_path.write_bytes(orjson.dumps(record, option=orjson.OPT_APPEND_NEWLINE))
+            [digest] = run_health_checks(rollout_path, workers=1).rollouts
+        return {finding.check for finding in digest.findings}, digest.unobserved
+
+    found, unobserved = checks(referenced)
+    assert (found, unobserved) == checks(inline)
+    assert ("rollout_ended_on_failed_model_call" in found) is (openings == "different")
+    assert "rollout_ended_on_failed_model_call" not in unobserved
+    assert NG_ROW_MEDIA_KEY in referenced  # the checks read the row without changing it
+
+
 def _conversation(dialect: str, opening: str, *messages: str) -> dict:
     """A chat or Responses request whose conversation opens with `opening`."""
     turns = [{"role": "user", "content": message} for message in messages]
@@ -1991,6 +2297,362 @@ def test_an_overflow_after_an_answer_in_the_same_conversation_is_not_flagged(tmp
     [digest] = run_health_checks(rollout_path, workers=1).rollouts
 
     assert "rollout_ended_on_failed_model_call" not in {finding.check for finding in digest.findings}
+
+
+def _referenced_overflow_fixture(tmp_path: Path, answered_opening: str, *, capture_format: str) -> Path:
+    """A rollout written with ``model_call_payloads: reference``: an answer, then a context overflow.
+
+    Its requests are only in the capture; the row names each one's capture line.
+    """
+    from nemo_gym.models.model_call_capture import CaptureStore
+
+    answered = _call(
+        model_call_id="first",
+        started_at=1.0,
+        model_ref=_POLICY_REF,
+        request=_conversation("responses", answered_opening, "task"),
+    )
+    overflow = _call(
+        model_call_id="last",
+        call_index=1,
+        started_at=2.0,
+        tokens_in=None,
+        tokens_out=0,
+        model_ref=_POLICY_REF,
+        request=_conversation("responses", "You are an agent.", "task", "next step"),
+        **CONTEXT_OVERFLOWS["propagated"],
+    )
+    store = CaptureStore(tmp_path / "model-calls", capture_format=capture_format)
+    for call in (answered, overflow):
+        store.record("0-0", {"model_call_id": call["model_call_id"], "request": call["request"]})
+    stored = deepcopy(_owned_attempts(answered, overflow))
+    stored["ng_trajectory"]["model_calls"] = [
+        {
+            **_trajectory_call(call),
+            "request": None,
+            "payload_ref": {
+                "capture_file": "0-0.capture.jsonl",
+                "call_index": index,
+                "model_call_id": call["model_call_id"],
+            },
+        }
+        for index, call in enumerate((answered, overflow))
+    ]
+    rollout_path = tmp_path / "rollouts.jsonl"
+    rollout_path.write_bytes(orjson.dumps(stored, option=orjson.OPT_APPEND_NEWLINE))
+    return rollout_path
+
+
+@pytest.mark.parametrize("capture_format", ["full", "delta"])
+def test_a_referenced_request_is_read_from_the_capture(tmp_path: Path, capture_format: str) -> None:
+    """With ``model_call_payloads: reference`` the checks compare conversations through the capture."""
+    rollout_path = _referenced_overflow_fixture(tmp_path, "You are an agent.", capture_format=capture_format)
+
+    result = run_health_checks(rollout_path, workers=1, model_call_capture_dirs=[tmp_path / "model-calls"])
+    [digest] = result.rollouts
+
+    assert "rollout_ended_on_failed_model_call" not in {finding.check for finding in digest.findings}
+    assert "rollout_ended_on_failed_model_call" not in digest.unobserved
+    assert result.summary["run"]["stats"]["model_call_errors"]["ended_on_error"] == 0
+
+
+def test_a_referenced_request_of_another_conversation_still_flags_the_overflow(tmp_path: Path) -> None:
+    rollout_path = _referenced_overflow_fixture(tmp_path, "You play the customer.", capture_format="delta")
+
+    [digest] = run_health_checks(rollout_path, workers=1, model_call_capture_dirs=[tmp_path / "model-calls"]).rollouts
+
+    assert "rollout_ended_on_failed_model_call" in {finding.check for finding in digest.findings}
+
+
+@pytest.mark.parametrize("captures", ["not given", "deleted", "not readable"])
+def test_an_unreadable_referenced_request_leaves_its_check_unobserved(tmp_path: Path, captures: str) -> None:
+    """Without the capture the conversations cannot be compared: the check says nothing rather than guess."""
+    rollout_path = _referenced_overflow_fixture(tmp_path, "You are an agent.", capture_format="delta")
+    capture_dirs = [] if captures == "not given" else [tmp_path / "model-calls"]
+    if captures == "deleted":
+        (tmp_path / "model-calls" / "0-0.capture.jsonl").unlink()
+    if captures == "not readable":
+        _make_unreadable(tmp_path / "model-calls" / "0-0.capture.jsonl")
+
+    result = run_health_checks(rollout_path, workers=1, model_call_capture_dirs=capture_dirs)
+    [digest] = result.rollouts
+
+    assert "rollout_ended_on_failed_model_call" not in {finding.check for finding in digest.findings}
+    assert "rollout_ended_on_failed_model_call" in digest.unobserved
+    assert "check_execution_error" not in {finding.check for finding in digest.findings}
+    # `ended_on_error` counts what that check would flag; an unobserved check flags nothing, so it is left out.
+    assert digest.ended_on_error is False
+    assert result.summary["run"]["stats"]["model_call_errors"]["ended_on_error"] == 0
+
+
+def test_a_referenced_line_that_now_holds_another_call_leaves_the_check_unobserved(tmp_path: Path) -> None:
+    from nemo_gym.models.model_call_capture import CaptureStore
+
+    rollout_path = _referenced_overflow_fixture(tmp_path, "You are an agent.", capture_format="delta")
+    store = CaptureStore(tmp_path / "model-calls", capture_format="delta")
+    store.delete("0-0")
+    for call_id in ("other-0", "other-1"):
+        store.record("0-0", {"model_call_id": call_id, "request": {"instructions": "You are an agent.", "input": []}})
+
+    [digest] = run_health_checks(rollout_path, workers=1, model_call_capture_dirs=[tmp_path / "model-calls"]).rollouts
+
+    assert "rollout_ended_on_failed_model_call" in digest.unobserved
+
+
+def test_a_referenced_rollout_that_recovered_from_a_failure_needs_no_capture(tmp_path: Path) -> None:
+    """Only an overflow compares conversations: a chain that ended on success is judged without reading requests."""
+    failed = _call(model_call_id="first", started_at=1.0, model_ref=_POLICY_REF, **FAILED_ATTEMPTS["http_500"])
+    answered = _call(model_call_id="last", call_index=1, started_at=2.0, model_ref=_POLICY_REF)
+    stored = _owned_attempts(failed, answered)
+    stored["ng_trajectory"]["model_calls"] = [
+        {
+            **_trajectory_call(call),
+            "request": None,
+            "payload_ref": {
+                "capture_file": "0-0.capture.jsonl",
+                "call_index": index,
+                "model_call_id": call["model_call_id"],
+            },
+        }
+        for index, call in enumerate((failed, answered))
+    ]
+    rollout_path = tmp_path / "rollouts.jsonl"
+    rollout_path.write_bytes(orjson.dumps(stored, option=orjson.OPT_APPEND_NEWLINE))
+
+    [digest] = run_health_checks(rollout_path, workers=1).rollouts
+
+    assert "rollout_ended_on_failed_model_call" not in digest.unobserved
+    assert digest.ended_on_error is False
+
+
+def _make_unreadable(path: Path) -> None:
+    path.chmod(0)
+    if os.access(path, os.R_OK):
+        pytest.skip("this user reads files without read permission")
+
+
+def _referenced_call(call: dict, index: int) -> dict:
+    """A trajectory model call whose request the row only references, as ``model_call_payloads: reference`` writes."""
+    return {
+        **_trajectory_call(call),
+        "request": None,
+        "payload_ref": {
+            "capture_file": "0-0.capture.jsonl",
+            "call_index": index,
+            "model_call_id": call["model_call_id"],
+        },
+    }
+
+
+_SIMULATOR_REF = {"type": "responses_api_models", "name": "user_simulator"}
+
+
+def test_an_unavailable_comparison_keeps_another_models_failure(tmp_path: Path) -> None:
+    """The policy ended on an HTTP 500; the user simulator ended on an overflow whose conversations cannot be
+    compared without the capture. The 500 is conclusive on its own: it is reported and the rollout is unhealthy, and
+    only the check's coverage is incomplete."""
+    failed = _call(
+        model_call_id="policy",
+        started_at=2.0,
+        tokens_in=None,
+        tokens_out=None,
+        model_ref=_POLICY_REF,
+        **FAILED_ATTEMPTS["http_500"],
+    )
+    answered = _call(
+        model_call_id="simulator-answer",
+        call_index=1,
+        started_at=1.0,
+        model_ref=_SIMULATOR_REF,
+        request=_conversation("responses", "You play the customer.", "hi"),
+    )
+    overflow = _call(
+        model_call_id="simulator-overflow",
+        call_index=2,
+        started_at=3.0,
+        tokens_in=None,
+        tokens_out=0,
+        model_ref=_SIMULATOR_REF,
+        request=_conversation("responses", "You play the customer.", "hi", "more"),
+        **CONTEXT_OVERFLOWS["propagated"],
+    )
+    stored = deepcopy(_owned_attempts(failed, answered, overflow))
+    stored["ng_trajectory"]["model_calls"] = [
+        _trajectory_call(failed),
+        _referenced_call(answered, 1),
+        _referenced_call(overflow, 2),
+    ]
+    rollout_path = tmp_path / "rollouts.jsonl"
+    rollout_path.write_bytes(orjson.dumps(stored, option=orjson.OPT_APPEND_NEWLINE))
+
+    [digest] = run_health_checks(rollout_path, workers=1).rollouts
+
+    ended = [finding for finding in digest.findings if finding.check == "rollout_ended_on_failed_model_call"]
+    assert [finding.detail["model_ref"] for finding in ended] == ["responses_api_models/policy_model"]
+    assert digest.verdict == "unhealthy"
+    assert "rollout_ended_on_failed_model_call" in digest.unobserved
+
+
+def test_an_unavailable_comparison_keeps_another_turns_hollow_finding(tmp_path: Path) -> None:
+    """Turn 1 ends on an overflow that only a comparison of referenced requests could excuse; turn 2 is empty
+    after an ordinary call. Turn 2 is hollow whatever the comparison says."""
+    answered = _call(
+        model_call_id="c0",
+        response_id="r0",
+        started_at=1.0,
+        model_ref=_POLICY_REF,
+        request=_conversation("responses", "You are an agent.", "task"),
+    )
+    overflow = _call(
+        model_call_id="c1",
+        response_id="r1",
+        call_index=1,
+        started_at=2.0,
+        tokens_in=None,
+        tokens_out=0,
+        model_ref=_POLICY_REF,
+        request=_conversation("responses", "You are an agent.", "task", "next"),
+        **CONTEXT_OVERFLOWS["propagated"],
+    )
+    empty = _call(model_call_id="c2", response_id="r2", call_index=2, started_at=3.0, tokens_out=0, response={})
+    record = _record(0, 0, answer=None, refs=[{"model_call_id": "c1"}], include_response_output=False)
+    second_turn = dict(record["ng_trajectory"]["turns"][0])
+    second_turn.update(turn_no=2, timestamp=2.0, model_calls=[{"model_call_id": "c2"}])
+    record["ng_trajectory"]["turns"].append(second_turn)
+    record["ng_trajectory"]["model_calls"] = [
+        _referenced_call(answered, 0),
+        _referenced_call(overflow, 1),
+        _trajectory_call(empty),
+    ]
+    rollout_path = tmp_path / "rollouts.jsonl"
+    rollout_path.write_bytes(orjson.dumps(record, option=orjson.OPT_APPEND_NEWLINE))
+
+    [digest] = run_health_checks(rollout_path, workers=1).rollouts
+
+    hollow = [finding.locator for finding in digest.findings if finding.check == "agent_turn_hollow"]
+    assert hollow == [{"turn": 2}]
+    assert digest.verdict == "unhealthy"
+    assert "agent_turn_hollow" in digest.unobserved
+
+
+def test_a_referenced_request_is_found_in_whichever_capture_dir_holds_its_call(tmp_path: Path) -> None:
+    """A resubmitted run's capture dirs can each hold ``0-0.capture.jsonl`` for other calls; the order they are
+    given in must not decide whether the row's call is found."""
+    from nemo_gym.models.model_call_capture import CaptureStore
+
+    rollout_path = _referenced_overflow_fixture(tmp_path, "You are an agent.", capture_format="delta")
+    other = CaptureStore(tmp_path / "other-run", capture_format="delta")
+    for call_id in ("other-0", "other-1"):
+        other.record("0-0", {"model_call_id": call_id, "request": _conversation("responses", "You play.", "x")})
+    orders = ([tmp_path / "other-run", tmp_path / "model-calls"], [tmp_path / "model-calls", tmp_path / "other-run"])
+
+    digests = [run_health_checks(rollout_path, workers=1, model_call_capture_dirs=dirs).rollouts[0] for dirs in orders]
+
+    for digest in digests:
+        assert "rollout_ended_on_failed_model_call" not in digest.unobserved
+        assert "rollout_ended_on_failed_model_call" not in {finding.check for finding in digest.findings}
+    assert digests[0].verdict == digests[1].verdict and digests[0].findings == digests[1].findings
+
+
+def _screenshot(seed: int, size: int) -> str:
+    payload = hashlib.sha256(str(seed).encode()).digest() * (size // 32)
+    return "data:image/png;base64," + base64.b64encode(payload).decode()
+
+
+def _screenshot_session(directory: Path, calls: int) -> dict:
+    """A delta capture of one agent conversation that opens with a screenshot; each call adds a large tool output
+    and another screenshot. Returns the conversation's opening message."""
+    from nemo_gym.models.model_call_capture import CaptureStore
+
+    store = CaptureStore(directory, capture_format="delta")
+    opening = {"role": "user", "content": [{"type": "input_image", "image_url": _screenshot(0, 16_384)}]}
+    history: list = [opening]
+    for index in range(calls):
+        output = [
+            {"type": "input_text", "text": f"{index} " + "o" * 65_536},
+            {"type": "input_image", "image_url": _screenshot(index + 1, 16_384)},
+        ]
+        history = history + [{"type": "function_call_output", "call_id": f"t{index}", "output": output}]
+        store.record("0-0", {"model_call_id": f"c{index}", "model_ref": _POLICY_REF, "request": {"input": history}})
+    return opening
+
+
+def _traced_peak(function) -> tuple[int, object]:
+    gc.collect()
+    tracemalloc.start()
+    try:
+        value = function()
+        return tracemalloc.get_traced_memory()[1], value
+    finally:
+        tracemalloc.stop()
+
+
+def test_reading_a_referenced_opening_does_not_rebuild_other_histories(tmp_path: Path) -> None:
+    """The overflow comparison needs only each call's opening: whether the early or the late call is referenced,
+    memory does not grow with the histories and screenshots the capture holds."""
+    from nemo_gym.models.model_call_capture import CaptureStore
+    from nemo_gym.rollouts.model_calls import iter_capture_requests
+
+    def heads(directory: Path, calls: int) -> tuple[int, object]:
+        read = health._referenced_conversation_heads([directory])
+        refs = [
+            {"capture_file": "0-0.capture.jsonl", "call_index": index, "model_call_id": f"c{index}"}
+            for index in (0, calls - 1)
+        ]
+        return _traced_peak(lambda: [read(ref) for ref in refs])
+
+    def rebuilt(directory: Path) -> int:
+        """The baseline: rebuilding every request, as the merge does when the row keeps its payloads."""
+        return _traced_peak(lambda: list(iter_capture_requests(CaptureStore(directory), "0-0")))[0]
+
+    opening = _screenshot_session(tmp_path / "short", 40)
+    assert _screenshot_session(tmp_path / "long", 80) == opening
+    short_peak, short_heads = heads(tmp_path / "short", 40)
+    long_peak, long_heads = heads(tmp_path / "long", 80)
+
+    key = opening_key({"input": [opening]})
+    assert short_heads == long_heads == [key, key]
+    # 40 more calls add about 3.3 MB of history and screenshots; their openings add well under 1% of that.
+    history_growth = rebuilt(tmp_path / "long") - rebuilt(tmp_path / "short")
+    assert history_growth > 3_000_000
+    assert long_peak - short_peak < history_growth / 100
+
+
+def test_reading_referenced_openings_keeps_none_of_the_first_messages(tmp_path: Path) -> None:
+    """Each call opens its own conversation with a large first message and a screenshot, under the same short
+    instructions, which are the opening the comparison uses. Scanning the capture keeps only a key per call."""
+    from nemo_gym.models.model_call_capture import CaptureStore
+
+    def capture(directory: Path, calls: int) -> None:
+        store = CaptureStore(directory, capture_format="delta")
+        for index in range(calls):
+            first = {
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": f"{index} " + "m" * 131_072},
+                    {"type": "input_image", "image_url": _screenshot(index + 1, 16_384)},
+                ],
+            }
+            request = {"instructions": "agent", "input": [first]}
+            store.record("0-0", {"model_call_id": f"c{index}", "model_ref": _POLICY_REF, "request": request})
+
+    def heads(directory: Path, calls: int) -> tuple[int, object]:
+        read = health._referenced_conversation_heads([directory])
+        refs = [
+            {"capture_file": "0-0.capture.jsonl", "call_index": index, "model_call_id": f"c{index}"}
+            for index in (0, calls - 1)
+        ]
+        return _traced_peak(lambda: [read(ref) for ref in refs])
+
+    capture(tmp_path / "short", 160)
+    capture(tmp_path / "long", 320)
+    short_peak, short_heads = heads(tmp_path / "short", 160)
+    long_peak, long_heads = heads(tmp_path / "long", 320)
+
+    key = opening_key({"instructions": "agent"})
+    assert short_heads == long_heads == [key, key]
+    # The 160 more first messages hold over 23 MB; reading their openings adds only their keys.
+    assert long_peak - short_peak < 1_000_000
 
 
 @pytest.mark.parametrize("dialect", ["chat", "responses"])
@@ -2574,6 +3236,17 @@ def test_usage_still_reports_incorrect_invocation_total(tmp_path: Path) -> None:
         "capture_prompt": 8,
         "capture_completion": 5,
     }
+
+
+def test_a_rollout_without_response_usage_leaves_the_token_comparison_unobserved(tmp_path: Path) -> None:
+    # An agent that cannot determine its usage reports none, along with a gap, rather than a partial sum. The captured
+    # calls still have token counts, but there is nothing to compare them against.
+    record = _record(0, 0)
+    record["ng_trajectory"]["gaps"] = [{"code": "model_call_usage_unavailable", "detail": "msg_2: step stopped"}]
+    calls = [_call(), _call(model_call_id="c2", response_id="r2", tokens_in=5, tokens_out=3)]
+    [digest] = run_health_checks(_write_fixture(tmp_path, [(record, calls)]), workers=1).rollouts
+    assert "rollout_token_count_mismatch" not in {finding.check for finding in digest.findings}
+    assert "rollout_token_count_mismatch" in digest.unobserved
 
 
 def test_health_cli_reports_config_error_without_traceback(monkeypatch, capsys):
@@ -3612,10 +4285,101 @@ def test_run_provenance_reports_only_what_the_resolved_config_states(tmp_path: P
                 "skip_verification": None,
             },
             "bench_resources": {"kind": "resources_servers", "implementation": "scicode"},
-            "bench_environment": {"kind": "environment_servers", "implementation": "bench_env"},
+            "bench_environment": {
+                "kind": "environment_servers",
+                "implementation": "bench_env",
+                "agent_server": None,
+                "resources_server": None,
+            },
         },
         "mlflow": {"configured": False, "tracking_required": None},
     }
+
+
+@pytest.mark.parametrize(
+    "bindings,agent,resources,malformed",
+    [
+        ({"agent_server": {"name": "policy"}, "resources_server": {"name": "grader"}}, "policy", "grader", False),
+        ({"assistant": {"type": "responses_api_agents", "name": "policy"}}, "policy", None, False),
+        (
+            {
+                "agent_server": {"name": "policy"},
+                "user": {"type": "responses_api_agents", "name": "user"},
+            },
+            "policy",
+            None,
+            False,
+        ),
+        (
+            {
+                "assistant": {"type": "responses_api_agents", "name": "policy"},
+                "user": {"type": "responses_api_agents", "name": "user"},
+            },
+            None,
+            None,
+            False,
+        ),
+        ({"agent_server": {"type": "resources_servers", "name": "grader"}}, None, None, True),
+        ({"agent_server": {"name": 1}}, None, None, True),
+        ({"agent_server": {"name": "${oc.env:AGENT}"}}, None, None, True),
+        (
+            {"agent_server": {"name": "policy"}, "resources_server": {"type": "responses_api_models", "name": "m"}},
+            "policy",
+            None,
+            True,
+        ),
+        ({"agent_server": None}, None, None, False),
+        (
+            {"agent_server": None, "assistant": {"type": "responses_api_agents", "name": "policy"}},
+            "policy",
+            None,
+            False,
+        ),
+        (
+            {"agent_server": {"name": "policy"}, "user": {"type": "responses_api_agents", "name": 1}},
+            "policy",
+            None,
+            True,
+        ),
+        ([], None, None, True),
+    ],
+    ids=[
+        "bound",
+        "single-agent",
+        "primary-agent",
+        "ambiguous",
+        "wrong-kind",
+        "wrong-name",
+        "unresolved",
+        "bad-resource",
+        "unset-primary",
+        "unset-primary-single-agent",
+        "bad-auxiliary-agent",
+        "bad-settings",
+    ],
+)
+def test_run_provenance_records_only_unambiguous_environment_bindings(tmp_path, bindings, agent, resources, malformed):
+    import yaml
+
+    from nemo_gym.rollouts.rollout_health import run_provenance
+
+    rollout_path = tmp_path / "rollouts.jsonl"
+    if isinstance(bindings, dict):
+        bindings = {**bindings, "prompt": "private prompt", "api_key": "private credential"}
+    (tmp_path / "rollouts_resolved_config.yaml").write_text(
+        yaml.safe_dump({"environment": {"environment_servers": {"single_agent_turn": bindings}}})
+    )
+    provenance = run_provenance(rollout_path)
+    expected = {
+        "kind": "environment_servers",
+        "implementation": "single_agent_turn",
+        "agent_server": agent,
+        "resources_server": resources,
+    }
+    if malformed:
+        expected["bindings_malformed"] = True
+    assert provenance["servers"] == {"environment": expected}
+    assert "private" not in json.dumps(provenance)
 
 
 @pytest.mark.parametrize(("content", "state"), [(None, "absent"), ("- a list", "unreadable"), ("a: [", "unreadable")])
@@ -3903,8 +4667,8 @@ def test_console_distinguishes_rollout_checks_from_response_population(responses
     report = health.format_health_report(
         SimpleNamespace(summary=summary, summary_path=tmp_path / "quality_summary.json")
     )
-    assert "Rollout checks: 1600 checked, 1599 passed, 1 flagged, 0 unobserved" in report
-    assert "Rollout health:" not in report
+    assert "rollout quality: 1599 healthy / 1 unhealthy / 0 unobserved" in report
+    assert "run health (failures vs limit): not evaluated; limit final none, not final none" in report
     if responses is None:
         assert "Model responses:" not in report
     else:
@@ -3912,6 +4676,30 @@ def test_console_distinguishes_rollout_checks_from_response_population(responses
         assert f"{responses['unknown']} rollout scopes unobserved" in report
         assert f"{responses['duplicated']} duplicate call IDs" in report
     assert summary == original
+
+
+@pytest.mark.parametrize(
+    ("healthy", "reasons", "status"),
+    [(True, [], "healthy"), (False, ["final failures 3 of 100 (3.0%), limit 2%"], "UNHEALTHY")],
+)
+def test_console_reports_failure_counts_and_the_two_limits(healthy, reasons, status, tmp_path):
+    from types import SimpleNamespace
+
+    artifacts = {
+        "healthy": healthy,
+        "expected": 100,
+        "failed": {"final": 3, "not_final": 5},
+        "limits": {"max_final_failure_fraction": 0.02, "max_not_final_failure_fraction": 0.1},
+        "unhealthy_reasons": reasons,
+    }
+    summary = {
+        "run": {"verdicts": {"healthy": 100, "unhealthy": 0, "unobserved": 0}, "stats": {}, "artifacts": artifacts}
+    }
+    report = health.format_health_report(
+        SimpleNamespace(summary=summary, summary_path=tmp_path / "quality_summary.json")
+    )
+    expected = f"run health (failures vs limit): {status}; failed 3 final, 5 not final of 100 expected; limit final 2%, not final 10%"
+    assert expected + ("; " + reasons[0] if reasons else "") in report
 
 
 @pytest.mark.parametrize("mode", ["enabled", "disabled", "missing", "relative"])
@@ -3996,7 +4784,11 @@ def _tool_call_failed_findings(tmp_path: Path, tool_calls: list[dict], **record_
 
 def test_tool_outputs_that_report_the_harness_tool_could_not_run_are_one_counted_finding(tmp_path: Path) -> None:
     failed = [_tool_call(i, "ripgrep execution failed: spawn rg ENOENT") for i in range(129)]
-    ok = [_tool_call(1000, "3 matches"), _tool_call(1001, None), _tool_call(1002, "the ripgrep execution failed")]
+    ok = [
+        _tool_call(1000, "3 matches") | {"tool_name": "bash"},
+        _tool_call(1001, None),
+        _tool_call(1002, "the ripgrep execution failed") | {"tool_name": "bash"},
+    ]
 
     record, findings = _tool_call_failed_findings(tmp_path, [*failed, *ok], reward=0.0)
 
@@ -4022,6 +4814,58 @@ def test_a_completed_tool_call_that_prints_the_marker_is_not_a_tool_failure(tmp_
     _, findings = _tool_call_failed_findings(tmp_path, [completed, failed, other_tool])
     [finding] = findings
     assert finding.detail["count"] == 1
+
+
+def test_a_marked_search_next_to_a_search_that_ran_is_not_a_tool_failure(tmp_path: Path) -> None:
+    # OpenCode returns the marker when a search names a path that does not exist; a search that returned
+    # output in the same rollout shows ripgrep runs, so the marked call is a model path error.
+    bad_path = _tool_call(1, "ripgrep execution failed: no such file or directory") | {"status": "failed"}
+    matches = _tool_call(2, "src/app.py:3: def main()") | {"status": "completed"}
+    glob_ok = _tool_call(3, "src/app.py") | {"tool_name": "glob", "status": "completed"}
+
+    _, findings = _tool_call_failed_findings(tmp_path, [bad_path])
+    assert [finding.detail["count"] for finding in findings] == [1]
+
+    _, findings = _tool_call_failed_findings(tmp_path, [bad_path, matches])
+    assert findings == []
+
+    _, findings = _tool_call_failed_findings(tmp_path, [glob_ok, bad_path])
+    assert findings == []
+
+
+@pytest.mark.parametrize("marked_first", [True, False])
+@pytest.mark.parametrize(
+    "unsuccessful",
+    [
+        _tool_call(2, "ripgrep: permission denied") | {"status": "failed"},
+        _tool_call(2, "Tool execution aborted") | {"status": "cancelled"},
+        _tool_call(2, "src/app.py") | {"tool_name": "glob"},
+    ],
+    ids=["failed", "cancelled", "no-status"],
+)
+def test_a_search_that_did_not_complete_does_not_show_the_search_tool_runs(
+    tmp_path: Path, unsuccessful: dict, marked_first: bool
+) -> None:
+    # OpenCode keeps the error text of a failed or cancelled call as its output, so only a completed search
+    # shows that ripgrep runs.
+    marked = _tool_call(1, "ripgrep execution failed: spawn rg ENOENT") | {"status": "failed"}
+    calls = [marked, unsuccessful] if marked_first else [unsuccessful, marked]
+
+    _, findings = _tool_call_failed_findings(tmp_path, calls)
+
+    assert [finding.detail["count"] for finding in findings] == [1]
+
+
+def test_a_search_with_no_output_or_another_tool_does_not_show_the_search_tool_runs(tmp_path: Path) -> None:
+    failed = [_tool_call(i, "ripgrep execution failed: spawn rg ENOENT") | {"status": "failed"} for i in range(3)]
+    no_output = [_tool_call(10, None), _tool_call(11, "  "), _tool_call(12, {"unrelated": "x"})]
+    other_tool = _tool_call(13, "3 matches") | {"tool_name": "bash", "status": "completed"}
+    completed_marker = _tool_call(14, "ripgrep execution failed: quoted") | {"status": "completed"}
+
+    _, findings = _tool_call_failed_findings(tmp_path, [*failed, *no_output, other_tool, completed_marker])
+
+    [finding] = findings
+    assert finding.detail["count"] == 3
 
 
 def test_a_trajectory_without_failed_tool_outputs_has_no_tool_call_failed_finding(tmp_path: Path) -> None:
@@ -4072,6 +4916,35 @@ def test_missing_agent_turns_names_the_resource_limit_that_ended_the_sandbox(tmp
     }
 
 
+@pytest.mark.parametrize(("error_type", "timed_out"), [("timeout", 1), ("UnknownError", 0), (None, 0)])
+def test_opencode_timeout_is_reported_without_changing_grade_or_verdict(
+    tmp_path: Path, error_type: str | None, timed_out: int
+) -> None:
+    record = _record(0, 0, usage={"input_tokens": 3, "output_tokens": 2, "total_tokens": 5})
+    record.update(
+        reward=0.0,
+        opencode_failed=True,
+        opencode_finished=False,
+        opencode_export_found=True,
+        opencode_exit_code=124 if timed_out else 1,
+        opencode_error_type=error_type,
+    )
+    record["ng_trajectory"]["invocations"] = [
+        {"kind": "agent_invocation", "invocation_id": "root", "status": "incomplete", "model_calls": []}
+    ]
+    rollout_path = _write_fixture(tmp_path, [(record, [_call()])])
+    saved_rollout = rollout_path.read_bytes()
+
+    result = run_health_checks(rollout_path, workers=1)
+
+    timeouts = result.summary["run"]["stats"]["timeouts"]
+    assert timeouts["timed_out"] == timed_out
+    assert timeouts["by_evidence"] == {"typed": 0, "legacy": timed_out}
+    assert timeouts["by_limit"] == ({"opencode_error_type=timeout": 1} if timed_out else {})
+    assert result.summary["run"]["verdicts"] == {"healthy": 1, "unhealthy": 0, "unobserved": 0}
+    assert rollout_path.read_bytes() == saved_rollout
+
+
 @pytest.mark.parametrize("limit", [None, {}, {"detail": "no resource"}, {"resource": ""}, "storage"])
 def test_missing_agent_turns_detail_is_unchanged_without_a_named_resource_limit(tmp_path: Path, limit) -> None:
     updates = {} if limit is None else {"sandbox_resource_limit": limit}
@@ -4079,3 +4952,112 @@ def test_missing_agent_turns_detail_is_unchanged_without_a_named_resource_limit(
     finding = _missing_turns_finding(tmp_path, **updates)
 
     assert finding.detail == {"reason": "no agent turn with model activity"}
+
+
+@pytest.mark.parametrize("schema,key", [("1.0", "rollout_id"), ("2.0", "capture_key")])
+@pytest.mark.parametrize("outer", [None, "outer"])
+def test_health_identity_falls_back_to_schema_capture_identity(schema, key, outer):
+    record = {"ng_trajectory": {"schema_version": schema, "task_id": "task", key: "capture"}}
+    if outer:
+        record[health.ROLLOUT_ID_KEY] = outer
+    assert health.evaluate_record(record, frozenset()).rollout_id == (outer or "capture")
+
+
+@pytest.mark.parametrize("status", ["timeout", "cancelled", "incomplete"])
+def test_interrupted_tool_label_preserves_failure_marker_health(tmp_path, status):
+    _, findings = _tool_call_failed_findings(
+        tmp_path,
+        [_tool_call(1, "ripgrep execution failed: spawn rg ENOENT") | {"status": status}],
+    )
+    assert len(findings) == 1
+    assert findings[0].detail["count"] == 1
+
+
+def test_verifier_error_is_unhealthy_while_its_reward_is_masked(tmp_path: Path) -> None:
+    usage = {"input_tokens": 3, "output_tokens": 2}
+    passing = _record(0, 0, usage=usage) | {"reward": 1.0}
+    scored_zero = _record(0, 1, usage=usage) | {"reward": 0.0}
+    verifier_error = _record(0, 2, usage=usage) | {
+        "reward": 0.0,
+        "mask_sample": True,
+        "failure_kind": VERIFIER_ERROR,
+        "failure_reason": "reward function raised: check_answer",
+    }
+    records = [passing, scored_zero, verifier_error]
+    rollout_path = _write_fixture(tmp_path, [(record, [_call()]) for record in records])
+
+    metrics = compute_aggregate_metrics(records)
+    assert metrics.key_metrics["mean/reward"] == 0.5
+    assert metrics.key_metrics["coverage/masked_rollouts"] == 1
+
+    result = run_health_checks(rollout_path, workers=1)
+    assert result.summary["run"]["artifacts"]["completed"] == 3
+    assert result.summary["run"]["artifacts"]["scored"] == 2
+
+    verdicts = [json.loads(line) for line in result.verdicts_path.read_text().splitlines()]
+    assert [row["verdict"] for row in verdicts] == ["healthy", "healthy", "unhealthy"]
+    [finding] = verdicts[2]["findings"]
+    assert verdicts[2]["_ng_rollout_index"] == 2
+    assert finding["check"] == "rollout_verifier_error"
+    assert finding["detail"]["failure_reason"] == verifier_error["failure_reason"]
+
+
+class TestScoredDespiteFailureCheck:
+    """`rollout_scored_despite_failure` counts only the events a server recorded while carrying on past a failure."""
+
+    def _findings(self, tmp_path: Path, events) -> list:
+        record = _record(0, 0)
+        if events is not None:
+            record["_ng_failure_events"] = events
+        result = run_health_checks(_write_fixture(tmp_path, [(record, [_call()])]), workers=1)
+        return [
+            finding for finding in result.rollouts[0].findings if finding.check == "rollout_scored_despite_failure"
+        ]
+
+    def test_a_recorded_failure_that_was_carried_past_is_a_finding_with_its_detail(self, tmp_path: Path) -> None:
+        findings = self._findings(
+            tmp_path, _scored_despite_failure_events("judge_failed", "judge_failed", "agent_limit")
+        )
+
+        assert len(findings) == 1
+        assert findings[0].detail["count"] == 3
+        assert findings[0].detail["failure_kinds"] == {"agent_limit": 1, "judge_failed": 2}
+        assert findings[0].detail["first_failure_reason"] == "judge_failed reason"
+
+    def test_the_rollout_is_unhealthy_though_its_reward_stands(self, tmp_path: Path) -> None:
+        record = _record(0, 0)
+        record["_ng_failure_events"] = _scored_despite_failure_events("judge_failed")
+        result = run_health_checks(_write_fixture(tmp_path, [(record, [_call()])]), workers=1)
+
+        assert result.rollouts[0].verdict == "unhealthy"
+
+    def test_the_attempts_of_a_model_call_that_a_retry_recovered_are_not_counted(self, tmp_path: Path) -> None:
+        recovered_attempt = {
+            "attempt-1": {
+                "event_id": "attempt-1",
+                "boundary": "model",
+                "failure_kind": "model_request_error",
+                "failure_reason": "HTTP 503 from the model server",
+                "operation": "model_request",
+            }
+        }
+
+        assert self._findings(tmp_path, recovered_attempt) == []
+
+    def test_a_row_without_failure_events_has_no_finding(self, tmp_path: Path) -> None:
+        assert self._findings(tmp_path, None) == []
+
+    @pytest.mark.parametrize("events", ["not a mapping", {"a": "not an event"}, {}])
+    def test_a_malformed_events_field_is_ignored_rather_than_raised(self, tmp_path: Path, events) -> None:
+        assert self._findings(tmp_path, events) == []
+
+    def test_the_check_can_be_ignored_like_any_other(self, tmp_path: Path) -> None:
+        record = _record(0, 0)
+        record["_ng_failure_events"] = _scored_despite_failure_events("judge_failed")
+        result = run_health_checks(
+            _write_fixture(tmp_path, [(record, [_call()])]),
+            workers=1,
+            ignored_checks=("rollout_scored_despite_failure",),
+        )
+
+        assert all(finding.check != "rollout_scored_despite_failure" for finding in result.rollouts[0].findings)

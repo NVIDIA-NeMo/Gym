@@ -27,13 +27,14 @@ from nemo_gym.models._checkpoint import (
     ledger_removal_refusal,
     note_generation_backend,
 )
+from nemo_gym.models.anthropic_converter import ANTHROPIC_PING_SSE
 from nemo_gym.models.model_call_capture import _CaptureMiddleware
 from nemo_gym.models.responses_streaming import synthesize_responses_keepalive_sse
 from nemo_gym.models.token_capture.control_routes import install_rollout_control_routes
 from nemo_gym.models.token_capture.external_capture import VLLMWorkerCaptureHandler
 from nemo_gym.models.token_capture.lineage import FileLineageStore
 from nemo_gym.models.token_capture.protocols import CaptureAdmissionError, RolloutRetiredError
-from nemo_gym.models.token_capture.records import ParentResolutionStatus
+from nemo_gym.models.token_capture.records import CallIdentity, ParentResolutionStatus
 from nemo_gym.models.token_capture.sink import NG_COMMIT_COORDS_FIELD, CaptureContext, current_capture_context
 from nemo_gym.models.token_capture.staging.records import (
     INVALID_COMMIT_COORDS_REASON,
@@ -58,6 +59,7 @@ from nemo_gym.server_runtime._checkpoint.generation_cut import (
     GenerationCutReceipt,
 )
 from nemo_gym.server_runtime.request_handling.rollout_context import RolloutContextMiddleware
+from tests.unit_tests.models.test_streaming import KEEPALIVE_EVENTS
 from tests.unit_tests.models.test_token_capture_ledger import (
     ASSISTANT_1,
     ASSISTANT_2,
@@ -430,7 +432,7 @@ async def test_restored_ledger_lets_the_next_attempt_resolve_its_parent(tmp_path
 
     restored_ledger, restored, restored_controller = await _ledger_participant(tmp_path / "after")
     await restored_controller.restore(_restore_request("r1", tmp_path / "ckpt", [{"rollout_id": "r"}]))
-    resolution = await restored_ledger.resolve("r-a1", [USER_1, ASSISTANT_1, USER_2])
+    resolution = await restored_ledger.resolve("r-a1", [USER_1, ASSISTANT_1, USER_2], identity=CallIdentity())
     manifest = RolloutManifest.model_validate(await restored_ledger.manifest("r-a1"))
 
     assert commit["manifest"]["record_count"] == 1 and commit["episode_ids"] == ["r"]
@@ -486,7 +488,7 @@ async def test_restore_refuses_a_model_server_that_has_served_calls(tmp_path: Pa
             _restore_request("r1", tmp_path / "ckpt", [{"rollout_id": "r"}, {"rollout_id": "s"}])
         )
 
-    assert not await restored_ledger.has_rows("r-a1")
+    assert not await restored_ledger.has_rows("r-a1", identity=CallIdentity())
 
 
 def _held_call(participant: PolicyModelParticipant, capture_key: str, model_call_id: str, request_items: list) -> None:
@@ -561,7 +563,7 @@ async def test_undelivered_call_is_cut_and_continued_by_the_reissued_call(tmp_pa
     assert hook(other_request, admission).generation_cut is None
     continued = hook(reissued, admission).generation_cut
     assert (continued.source_model_call_id, continued.staging_keys) == ("c2", ("__generation_cut__/c2",))
-    # The cut is kept until the call delivers its response, then freed.
+    # The cut is kept until the call delivers its response, then released.
     await restored.gate.deliver_response(ticket)
     await restored.gate.exit(ticket)
     later = restored.gate.enter("r-a1")
@@ -645,6 +647,77 @@ async def test_undelivered_rows_are_excluded_on_any_capture_path(tmp_path: Path)
     assert live_rows == ["c1", "c2"]
     assert commit["manifest"]["record_count"] == 1
     assert '"c1"' in rows and '"c2"' not in rows
+
+
+async def test_a_call_that_ends_while_held_is_left_out_of_the_commit_and_deleted_at_resume(tmp_path: Path) -> None:
+    """A call ends while admission is closed, before its response starts (here its client leaves).
+    The ledger has rows for it (here a committed row the stand-in handler wrote early; with the capture middleware,
+    an intent row and sometimes a failure row). The commit leaves them out and the resume deletes them from the
+    live ledger, so neither the restored attempt nor the continued one carries a call no client got an answer for."""
+    ledger = FileLineageStore(tmp_path / "store")
+    await ledger.record(_commit(_call_record("c1"), [USER_1], [ASSISTANT_1], rollout_id="r", staging_chain=("r/c1",)))
+    participant = PolicyModelParticipant(ledger)
+    controller = ParticipantControlPlane(participant, instance_name="policy", lease_grace_seconds=60)
+    release = asyncio.Event()
+    app = _captured_app(participant, ledger, release)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://m") as client:
+        call = asyncio.create_task(client.post("/ng-rollout/r/v1/chat/completions"))
+        # The call has recorded its row and is held before the checkpoint opens.
+        await wait_until(lambda: [row["model_call_id"] for row in ledger.export_rows("r")] == ["c1", "c2"])
+        await controller.prepare(CheckpointRequest(**control()))
+        # The client goes away while the response is held.
+        call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await call
+        await wait_until(lambda: participant.gate.disconnected == {"c2": "r"})
+        live_rows = [row["model_call_id"] for row in ledger.export_rows("r")]
+        snapshot = participant.gate.snapshot()
+        commit = await controller.commit(_commit_request("c1", tmp_path / "ckpt", [{"rollout_id": "r"}]))
+        await controller.resume(CheckpointRequest(**control()))
+        await wait_until(lambda: [row["model_call_id"] for row in ledger.export_rows("r")] == ["c1"])
+        after_resume = [row["model_call_id"] for row in ledger.export_rows("r")]
+
+    rows = (tmp_path / "ckpt" / "gym" / "model" / "policy" / commit["manifest"]["records_file"]).read_text()
+    assert live_rows == ["c1", "c2"], "the disconnected call's row was in the live ledger"
+    assert snapshot.disconnected == {"c2": "r"} and participant.gate.tickets == set()
+    assert '"c1"' in rows and '"c2"' not in rows, "the commit left the disconnected call out"
+    assert after_resume == ["c1"], "the resume deleted it from the live ledger"
+    assert participant.gate.disconnected == {}, "cleared for the next checkpoint"
+
+
+async def test_only_a_held_call_that_ends_while_admission_is_closed_is_recorded_as_disconnected() -> None:
+    gate = PolicyModelParticipant().gate
+
+    def entered(model_call_id: str | None):
+        ticket = gate.enter("r")
+        if model_call_id is not None:
+            ticket.capture = CaptureContext(
+                capture_key="r", model_call_id=model_call_id, token_sink=None, request_items=[]
+            )
+        return ticket
+
+    await gate.exit(entered("ended-before"))
+    streaming, uncaptured, held = entered("streaming"), entered(None), entered("held")
+    streaming.response_started = True
+    await gate.close(CheckpointRequest(**control()))
+    for ticket in (streaming, uncaptured, held):
+        await gate.exit(ticket)
+
+    # Not a call that ended before the checkpoint, one whose response had started, or one without a capture.
+    assert gate.snapshot().disconnected == {"held": "r"}
+    assert gate.take_disconnected() == {"held": "r"} and gate.disconnected == {}
+    gate.open()
+
+
+async def test_deleting_calls_the_ledger_does_not_hold_leaves_it_untouched(tmp_path: Path) -> None:
+    ledger = FileLineageStore(tmp_path / "store")
+    await ledger.record(_commit(_call_record("c1"), [USER_1], [ASSISTANT_1], rollout_id="r", staging_chain=("r/c1",)))
+    before = ledger.export_rows("r")
+
+    assert ledger.delete_calls("r", ["c9"]) == 0
+    assert ledger.export_rows("r") == before
+    assert ledger.delete_calls("r", ["c1", "c9"]) == 1
+    assert ledger.export_rows("r") == []
 
 
 async def test_each_model_server_continues_only_its_own_restored_cut() -> None:
@@ -1032,9 +1105,9 @@ async def test_retiring_an_attempt_retires_the_ledgers_of_it_and_every_earlier_a
     # A retired ledger has no rows and refuses reads, so a reader cannot mistake it for an empty live one.
     for key in ("r", "r-a1"):
         with pytest.raises(RolloutRetiredError):
-            await ledger.has_rows(key)
+            await ledger.has_rows(key, identity=CallIdentity())
     assert (tmp_path / "r.lineage.retired").exists() and (tmp_path / "r-a1.lineage.retired").exists()
-    assert await ledger.has_rows("r-a2")
+    assert await ledger.has_rows("r-a2", identity=CallIdentity())
 
 
 async def test_a_restore_retires_the_ledgers_of_the_attempts_it_continues(tmp_path: Path) -> None:
@@ -1047,10 +1120,10 @@ async def test_a_restore_retires_the_ledgers_of_the_attempts_it_continues(tmp_pa
     restored_ledger, _, restored = await _ledger_participant(tmp_path / "ledger")
     await restored.restore(_restore_request("r1", tmp_path / "ckpt", [{"rollout_id": "r"}]))
 
-    # Attempt 0 continues as attempt 1, so attempt 0's ledger is freed and fenced against late rows.
+    # Attempt 0 continues as attempt 1, so attempt 0's ledger is released and fenced against late rows.
     assert [row["model_call_id"] for row in restored_ledger.export_rows("r-a1")] == ["c1"]
     with pytest.raises(RolloutRetiredError):
-        await restored_ledger.has_rows("r")
+        await restored_ledger.has_rows("r", identity=CallIdentity())
     assert (tmp_path / "ledger" / "r.lineage.retired").exists()
 
 
@@ -1401,6 +1474,10 @@ RESPONSES_LIFECYCLE_EVENTS = tuple(
 RESPONSE_COMPLETED_EVENT = (
     b'event: response.completed\ndata: {"type": "response.completed", "response": {"id": "resp_r"}}\n\n'
 )
+# What a Messages stream with ``stream_keepalive_s`` sends while generation still runs, and the first event of its
+# message.
+MESSAGES_PING_EVENT = ANTHROPIC_PING_SSE.encode()
+MESSAGE_START_EVENT = b'event: message_start\ndata: {"type": "message_start"}\n\n'
 
 
 def _staged_call(
@@ -1412,14 +1489,18 @@ def _staged_call(
     finalized: Optional[asyncio.Event] = None,
     answer: Optional[asyncio.Event] = None,
     lifecycle: Optional[asyncio.Event] = None,
+    liveness_events: tuple[bytes, ...] = RESPONSES_LIFECYCLE_EVENTS,
+    answer_event: bytes = RESPONSE_COMPLETED_EVENT,
+    route: str = "chat/completions",
 ) -> asyncio.Task:
     """A policy call of rollout r through the gate and the model server's capture middleware.
 
     Its worker staged the tokens, so the call finalizes its capture before it responds.
     It then sends headers and a keep-alive comment, and its answer once ``answer`` is set.
-    With ``lifecycle``, the call instead opens its stream with Responses lifecycle events, as
+    With ``lifecycle``, the call instead opens its stream with ``liveness_events``, as
     ``stream_keepalive_s`` does before generation finishes, and finalizes its capture and sends
-    its terminal event once ``lifecycle`` is set.
+    ``answer_event`` once ``lifecycle`` is set. The defaults are the lifecycle events and the terminal event of a
+    Responses stream. ``route`` is the generation route that the call requests.
     """
 
     async def app(scope, receive, send):
@@ -1452,7 +1533,7 @@ def _staged_call(
             await send(
                 {"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"text/event-stream")]}
             )
-            for event in RESPONSES_LIFECYCLE_EVENTS:
+            for event in liveness_events:
                 await send({"type": "http.response.body", "body": event, "more_body": True})
             await lifecycle.wait()
         handler = VLLMWorkerCaptureHandler()
@@ -1461,7 +1542,7 @@ def _staged_call(
         if finalized is not None:
             finalized.set()
         if lifecycle is not None:
-            await send({"type": "http.response.body", "body": RESPONSE_COMPLETED_EVENT, "more_body": False})
+            await send({"type": "http.response.body", "body": answer_event, "more_body": False})
             return
         await send(
             {"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"text/event-stream")]}
@@ -1488,7 +1569,7 @@ def _staged_call(
     scope = {
         "type": "http",
         "method": "POST",
-        "path": "/ng-rollout/r/training-token-capture/v1/chat/completions",
+        "path": f"/ng-rollout/r/training-token-capture/v1/{route}",
         "headers": [],
     }
     return asyncio.create_task(PolicyAdmissionMiddleware(capture, gate)(scope, receive, send))
@@ -1572,6 +1653,78 @@ async def test_responses_lifecycle_events_are_liveness_not_the_answer(tmp_path: 
     assert contexts[0].committed
 
 
+async def test_messages_ping_events_are_liveness_not_the_answer(tmp_path: Path) -> None:
+    """``stream_keepalive_s`` opens a Messages stream with ``ping`` events long before generation finishes.
+
+    A ping starts no answer: a checkpoint holds the call instead of waiting for it, and the call's ledger row is
+    published before the first event of its message leaves.
+    """
+    ledger = FileLineageStore(tmp_path / "ledger")
+    participant = PolicyModelParticipant(ledger)
+    controller = ParticipantControlPlane(participant, instance_name="policy", lease_grace_seconds=60)
+    sent, contexts, generated = [], [], asyncio.Event()
+    delivering = watch_delivery(participant.gate)
+    published = []
+    publish = participant.gate.publish
+
+    async def recording_publish(ticket) -> None:
+        await publish(ticket)
+        # What the client has received and which rows the ledger holds once the gate has published the call.
+        published.append((len(sent), [row["model_call_id"] for row in ledger.export_rows("r")]))
+
+    participant.gate.publish = recording_publish
+    call = _staged_call(
+        participant.gate,
+        ledger,
+        sent,
+        contexts=contexts,
+        lifecycle=generated,
+        liveness_events=(MESSAGES_PING_EVENT,),
+        answer_event=MESSAGE_START_EVENT,
+        route="messages",
+    )
+    try:
+        await wait_until(lambda: len(sent) == 2)
+        assert not delivering.is_set()
+        prepared = await asyncio.wait_for(controller.prepare(CheckpointRequest(**control())), timeout=5)
+        assert prepared["phase"] == "prepared"
+        assert prepared["report"]["counts"]["held"] == 1
+        generated.set()
+        await asyncio.wait_for(delivering.wait(), timeout=5)
+        assert len(sent) == 2, "the message waits for resume"
+        assert ledger.export_rows("r") == [], "the ledger holds no row of a call that the checkpoint holds"
+        await controller.resume(CheckpointRequest(**control()))
+        await asyncio.wait_for(call, timeout=5)
+    finally:
+        await controller.resume(CheckpointRequest(**control()))
+        call.cancel()
+        await asyncio.gather(call, return_exceptions=True)
+
+    assert [message.get("body") for message in sent[1:]] == [MESSAGES_PING_EVENT, MESSAGE_START_EVENT]
+    assert published == [(2, [contexts[0].model_call_id])], "one row, published before the message leaves"
+    assert contexts[0].committed
+
+
+@pytest.mark.parametrize("chunk", KEEPALIVE_EVENTS.values(), ids=KEEPALIVE_EVENTS)
+async def test_a_response_that_is_no_event_stream_starts_its_answer_at_its_first_chunk(chunk: bytes) -> None:
+    """Only an event stream has keepalive events: the same bytes in another response are its answer."""
+    participant = PolicyModelParticipant()
+    delivering = watch_delivery(participant.gate)
+
+    async def app(scope, receive, send):
+        await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"application/json")]})
+        await send({"type": "http.response.body", "body": chunk, "more_body": False})
+
+    async def send(message):
+        pass
+
+    await PolicyAdmissionMiddleware(app, participant.gate)(
+        {"type": "http", "path": "/ng-rollout/r/v1/chat/completions"}, None, send
+    )
+
+    assert delivering.is_set()
+
+
 async def test_a_call_that_leaves_before_its_response_starts_leaves_no_row_and_is_not_poisoned(tmp_path: Path) -> None:
     ledger = FileLineageStore(tmp_path / "ledger")
     participant = PolicyModelParticipant(ledger)
@@ -1611,7 +1764,11 @@ async def test_a_failed_publication_poisons_the_call_and_sends_no_answer(tmp_pat
     assert isinstance(outcome, OSError)
     assert _answers(sent) == []
     assert ledger.export_rows("r") == [
-        {"model_call_id": contexts[0].model_call_id, "failure_reason": INVALID_COMMIT_COORDS_REASON}
+        {
+            "model_call_id": contexts[0].model_call_id,
+            "failure_reason": INVALID_COMMIT_COORDS_REASON,
+            **contexts[0].identity.columns(),
+        }
     ]
     assert not participant.gate.tickets
 

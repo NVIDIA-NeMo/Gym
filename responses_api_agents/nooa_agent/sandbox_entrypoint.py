@@ -38,6 +38,7 @@ from nemo_gym.client import (
 from nemo_gym.core import NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming, rollout_context
 from nemo_gym.trajectory import AgentEpisode, AgentObservationBundle, ObservationGap, TrajectoryRecord
 from responses_api_agents.nooa_agent.invocation import NOOAInvocationConfig
+from responses_api_agents.nooa_agent.policy_settings import PolicySettings
 from responses_api_agents.nooa_agent.result import finalize_run_result, is_transient_infrastructure_error
 from responses_api_agents.nooa_agent.runner import InProcessNOOARunner, NOOARunFailure, NOOARunRequest, NOOARunResult
 from responses_api_agents.nooa_agent.termination import NOOATerminationReason
@@ -55,7 +56,10 @@ class SandboxInput(BaseModel):
     model_base_url: AnyHttpUrl
     model_server_name: str
     max_policy_calls: int | None = Field(default=None, gt=0)
-    context_window: int | None = Field(default=None, gt=0)
+    policy: PolicySettings | None = None
+    trace_dir: str | None = Field(
+        default=None, description="Sandbox directory for NOOA's OTLP JSONL trace files; None disables tracing."
+    )
 
 
 class RunnerError(BaseModel):
@@ -74,6 +78,7 @@ class SandboxResult(BaseModel):
     resource_cookies: dict[str, str]
     termination_reason: NOOATerminationReason | None = None
     termination_error: str | None = None
+    model_status_code: int | None = Field(default=None, ge=400, le=599, strict=True)
     error: RunnerError | None = None
 
     def run_result(self) -> NOOARunResult:
@@ -87,6 +92,7 @@ class SandboxResult(BaseModel):
             resource_cookies=self.resource_cookies,
             termination_reason=self.termination_reason,
             termination_error=self.termination_error,
+            model_status_code=self.model_status_code,
             trajectory=self.trajectory,
         )
 
@@ -131,6 +137,7 @@ def _checkpoint_snapshot(result: NOOARunResult) -> SandboxCheckpoint:
         ),
         model_cookies=result.model_cookies,
         resource_cookies=result.resource_cookies,
+        model_status_code=result.model_status_code,
     ).model_copy(deep=True)
 
 
@@ -217,13 +224,18 @@ async def execute(
     result = None
     error = None
     try:
+        if payload.trace_dir is not None:
+            try:
+                enable_trace_export(payload.trace_dir)
+            except Exception:
+                logger.warning("NOOA trace export could not be enabled in %s", payload.trace_dir, exc_info=True)
         runner = InProcessNOOARunner(
             invocation=payload.invocation,
             server_client=_ModelClient(str(payload.model_base_url)),
             model_server_name=payload.model_server_name,
             max_policy_calls=payload.max_policy_calls,
             on_progress=on_progress,
-            context_window=payload.context_window,
+            policy=payload.policy,
         )
         with rollout_context(payload.request.rollout_id):
             result = await runner.run(payload.request)
@@ -249,8 +261,40 @@ async def execute(
         resource_cookies=payload.request.resource_cookies,
         termination_reason=result.termination_reason if result else None,
         termination_error=result.termination_error if result else None,
+        model_status_code=result.model_status_code if result else None,
         error=error,
     )
+
+
+def enable_trace_export(trace_dir: str) -> None:
+    """Route NOOA's OpenTelemetry spans to OTLP JSONL files, one per NOOA session, under ``trace_dir``."""
+    from nooa.tracing import enable_tracing, exporters
+
+    Path(trace_dir).mkdir(parents=True, exist_ok=True)
+    enable_tracing(exporters=[exporters.jsonl(trace_dir)])
+
+
+def collect_trace_export(trace_dir: str, output: Path) -> int:
+    """Flush the exporters and join the per-session JSONL files into ``output``; return the line count.
+
+    Each line is a complete OTLP ``TracesData`` object that carries its ``session.id`` attribute, so joining the
+    files loses nothing and the controller reads one known file. Best effort: a missing directory yields 0 lines.
+    """
+    try:
+        from nooa.tracing import flush_traces
+
+        flush_traces()
+    except Exception:  # noqa: BLE001 - tracing is diagnostics; never fail the result for it
+        logger.warning("NOOA trace flush failed", exc_info=True)
+    files = sorted(Path(trace_dir).glob("*.jsonl")) if Path(trace_dir).is_dir() else []
+    lines = 0
+    with output.open("w", encoding="utf-8") as joined:
+        for file in files:
+            for line in file.read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.strip():
+                    joined.write(line + "\n")
+                    lines += 1
+    return lines
 
 
 async def _main(input_path: Path, output_path: Path) -> None:
@@ -265,6 +309,14 @@ async def _main(input_path: Path, output_path: Path) -> None:
             result = await task
         finally:
             await writer.close()
+            if payload.trace_dir is not None:
+                # Written before the result so a collector that sees result.json also sees the trace.
+                try:
+                    await asyncio.to_thread(
+                        collect_trace_export, payload.trace_dir, output_path.with_name("traces.jsonl")
+                    )
+                except Exception:  # noqa: BLE001 - diagnostics must not displace the result
+                    logger.warning("NOOA trace collection failed", exc_info=True)
         # Final evidence takes precedence only after it has been fully published.
         await _join_write(asyncio.create_task(asyncio.to_thread(_write_json, output_path, result)))
     finally:

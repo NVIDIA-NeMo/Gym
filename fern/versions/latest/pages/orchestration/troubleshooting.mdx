@@ -1,7 +1,7 @@
 ---
 title: "Troubleshooting"
 description: "Errors you may hit with gym eval submit, what they mean, and common questions."
-position: 7
+position: 8
 ---
 
 Most problems are caught while the config is validated, before anything touches the cluster, so `gym eval submit -c <file> --resolve-only` is the fastest way to iterate. Error messages below are quoted in part; the parts in angle brackets vary.
@@ -70,9 +70,9 @@ Multi-node data parallelism places an equal share of replicas on each node. Chan
 
 ### Policy settings given twice
 
-**Error:** `Benchmark '<name>' run config already sets ['policy_base_url', ...] but driver.policy_model is also set`
+**Error:** `Benchmark '<name>' run config already sets ['policy_base_url', ...] but driver.policy_model is also set (...)`
 
-Remove either those keys from `run` or `driver.policy_model`. Submit does not choose between them.
+`run` sets a policy key to a value other than the one `driver.policy_model` gives; the message names each key with both values (an API key is shown as `<redacted>`, and a URL without its password or query values). Remove either those keys from `run` or `driver.policy_model`. Submit does not choose between them. A key set to the same value is accepted.
 
 ### A custom command combined with run or resumable
 
@@ -215,7 +215,7 @@ No. `compute` takes one entry. Submit once per cluster.
 
 ### Where is the status of my run?
 
-Use Slurm's own tools with the job IDs from the output or the manifest (`squeue`, `sacct`). The record tells you where the logs and artifacts are; there is no Gym command that tracks status for you.
+Use `gym job status ID` for one submission, or `gym job status` for the newest submissions in this machine's index. `gym job info ID` shows directories and planned logs. See [Job Management](/main/orchestration/job-management). Slurm's `squeue` and `sacct` remain available for scheduler details.
 
 ### Can I preview what will be queued?
 

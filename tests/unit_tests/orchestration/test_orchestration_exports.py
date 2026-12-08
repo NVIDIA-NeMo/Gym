@@ -26,7 +26,7 @@ from pydantic import ValidationError
 
 from nemo_gym.orchestration.api import SubmitConfig
 from nemo_gym.orchestration.executors.script_templates import render_driver_entrypoint, render_export_tail
-from nemo_gym.orchestration.executors.slurm_script import build_sbatch_script
+from nemo_gym.orchestration.executors.slurm.script import build_sbatch_script
 from nemo_gym.orchestration.exports import effective_exports, export_install_extras, export_run_settings
 
 
@@ -299,8 +299,8 @@ class TestSbatchScript:
 
     @staticmethod
     def _install_extras(script: str) -> list[str]:
-        """Read the extras requested by the driver's locked sync command."""
-        match = re.search(r"\buv sync --locked([^\n]*)", script)
+        """Read the extras the driver install requests; it drops those the checkout does not declare."""
+        match = re.search(r"_gym_declared_extras((?: --extra [\w-]+)+)\)", script)
         return re.findall(r"--extra ([\w-]+)", match.group(1)) if match else []
 
     def test_in_process_exporters_add_their_extra_to_the_gym_install_once(self) -> None:
@@ -558,7 +558,7 @@ def test_the_arguments_of_a_submitted_export_validate_against_the_exporters_own_
 
 @pytest.mark.parametrize(
     "settings",
-    [{"tags": [{"a": 1}]}, {"bad key": "x"}, {"meta": {"a=b": "x"}}, {"": "x"}],
+    [{"tags": [{"null": 1}]}, {"bad key": "x"}, {"meta": {"a=b": "x"}}, {"": "x"}],
 )
 def test_export_settings_that_cannot_be_written_as_overrides_are_refused(settings: dict[str, Any]) -> None:
     from nemo_gym.orchestration.executors.utils import flatten_export_args

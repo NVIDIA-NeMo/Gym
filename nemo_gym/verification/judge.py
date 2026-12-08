@@ -24,15 +24,13 @@ aggregate``), and retained on resume without regenerating its answer. Judge-only
 recovery requires a supported reverification path; manifest-backed runs currently
 reject reverification.
 
-Boundary: a failed *call* (transport/timeout/auth/HTTP) → ``judge_failed`` event → sidecar; a
-*received-but-unparseable* response is a legitimate wrong answer (let the parser
-score it, don't raise), unless the benchmark explicitly treats an invalid judge
-verdict as an unusable grade. FrontierScience Research uses that exception for
-missing/invalid final numeric rubric verdicts: retry through the judge-failure
-sidecar rather than assign zero points to the model answer; ordinary resume does
-not regenerate that answer. Completion checks
-must still reject a partial evaluation. Empty output is a per-benchmark call,
-so servers differ.
+Boundary: a failed *call* (transport/timeout/auth/HTTP) → ``judge_failed`` event → sidecar. A judge that
+answered without a valid verdict on every attempt failed too: the parser raises
+``JudgeError(..., failure_kind="judge_unparseable")``, and the row is masked and judged again from its saved answer.
+Score an unclear reply instead only where the benchmark defines it as a grade. FrontierScience Research sends
+missing/invalid final numeric rubric verdicts through the judge-failure sidecar rather than assign zero points to
+the model answer; ordinary resume does not regenerate that answer. Completion checks must still reject a partial
+evaluation. Empty output is a per-benchmark call, so servers differ.
 
 Wrap the call, not the scoring around it: ``reraise_judge_errors`` relabels every
 exception it sees, so covering a whole ``verify()`` would misfile ordinary bugs
@@ -63,6 +61,9 @@ from nemo_gym.core.episode_context import (
 )
 from nemo_gym.core.failure_kinds import (
     JUDGE_FAILED,
+    JUDGE_UNPARSEABLE,
+    PROVIDER_CREDENTIALS_REJECTED,
+    PROVIDER_QUOTA_EXHAUSTED,
 )
 from nemo_gym.core.failure_records import FailureBoundary, SdkErrorDetails
 from nemo_gym.core.failure_transport import FailureReportRow, observe_failure, report_for_current_request
@@ -78,6 +79,7 @@ class JudgeGrading:
     dependencies: list[ModelCallRef] = field(default_factory=list)
     unidentified_calls: int = 0
     parsed_dependencies: set[int] = field(default_factory=set)
+    rejected_dependencies: set[int] = field(default_factory=set)
 
 
 _judge_grading: ContextVar[JudgeGrading | None] = ContextVar("judge_grading", default=None)
@@ -94,6 +96,17 @@ def record_parsed_judge_verdict() -> None:
         grading.parsed_dependencies.add(len(grading.dependencies) - 1)
 
 
+def record_rejected_judge_reply() -> None:
+    """Account for a received reply rejected by the parser before retrying the same rubric.
+
+    The reply remains a dependency of the final grade, but cannot count as a parsed verdict.
+    A successful grading still requires a later accepted, parsed reply.
+    """
+    grading = _judge_grading.get()
+    if grading is not None and grading.dependencies:
+        grading.rejected_dependencies.add(len(grading.dependencies) - 1)
+
+
 ResponseT = TypeVar("ResponseT", bound=BaseModel)
 
 
@@ -107,7 +120,19 @@ def normalize_math_judge_verdict(text: str) -> str:
 
 
 class JudgeError(Exception):
-    """A parser-declared judge failure; judge_failsafe routes the row to the failures sidecar."""
+    """A parser-declared judge failure; judge_failsafe routes the row to the failures sidecar.
+
+    ``failure_kind`` is ``judge_failed``, or ``judge_unparseable`` for a judge that answered without a valid verdict
+    on every attempt; both are masked and re-judged from the saved answer.
+    """
+
+    failure_kind: str = JUDGE_FAILED
+
+    def __init__(self, *args: object, failure_kind: str = JUDGE_FAILED) -> None:
+        if failure_kind not in (JUDGE_FAILED, JUDGE_UNPARSEABLE):
+            raise ValueError(f"not a parser judge failure kind: {failure_kind!r}")
+        super().__init__(*args)
+        self.failure_kind = failure_kind
 
 
 def judge_call_failed(
@@ -118,11 +143,13 @@ def judge_call_failed(
     operation_id: str | None = None,
     attempt_id: str | None = None,
     http_status: int | None = None,
+    failure_kind: str = JUDGE_FAILED,
 ) -> NgFailureEvent:
-    """The resources server boundary's ``judge_failed``; what was observed stays on the explicit cause."""
+    """The resources server boundary's ``judge_failed`` (or a parser's ``judge_unparseable``); what was observed
+    stays on the explicit cause."""
     return NgFailureEvent(
         boundary=FailureBoundary.RESOURCES_SERVER,
-        failure_kind=JUDGE_FAILED,
+        failure_kind=failure_kind,
         failure_reason=bounded_text(message, 2000),
         operation=operation,
         operation_id=operation_id,
@@ -134,12 +161,44 @@ def judge_call_failed(
     )
 
 
+JUDGE_PROVIDER_STOP_KINDS = (PROVIDER_QUOTA_EXHAUSTED, PROVIDER_CREDENTIALS_REJECTED)
+"""The kinds of a judge provider that cannot grade until an operator acts: its quota resets or its key is fixed."""
+
+
+def judge_provider_stopped(message: str, *, failure_kind: str, operation: str) -> NgFailureEvent:
+    """The resources server boundary's stop of a judge provider that refuses to grade (quota or credentials).
+
+    ``judge_failsafe`` routes it like a judge failure, so the row keeps its saved answer and recovery grades it again
+    from that answer; the kind tells recovery and the run that no attempt can succeed until the operator acts.
+    """
+    if failure_kind not in JUDGE_PROVIDER_STOP_KINDS:
+        raise ValueError(f"not a judge provider stop kind: {failure_kind!r}")
+    return NgFailureEvent(
+        boundary=FailureBoundary.RESOURCES_SERVER,
+        failure_kind=failure_kind,
+        failure_reason=bounded_text(message, 2000),
+        operation=operation,
+        stage="verification",
+        message_args=(message,),
+    )
+
+
+def is_judge_provider_stop(error: BaseException) -> bool:
+    """Whether ``error`` is a ``judge_provider_stopped`` event."""
+    return (
+        isinstance(error, NgFailureEvent)
+        and error.boundary == FailureBoundary.RESOURCES_SERVER
+        and error.failure_kind in JUDGE_PROVIDER_STOP_KINDS
+    )
+
+
 def is_judge_failure(error: BaseException) -> bool:
-    """Whether ``error`` is a judge failure: the ``JudgeError`` a parser raises, or a ``judge_failed`` event."""
+    """Whether ``error`` is a judge failure: the ``JudgeError`` a parser raises, or a ``judge_failed`` or
+    ``judge_unparseable`` event."""
     return isinstance(error, JudgeError) or (
         isinstance(error, NgFailureEvent)
         and error.boundary == FailureBoundary.RESOURCES_SERVER
-        and error.failure_kind == JUDGE_FAILED
+        and error.failure_kind in (JUDGE_FAILED, JUDGE_UNPARSEABLE)
     )
 
 
@@ -157,6 +216,11 @@ def _judge_error(
     each of its attempts with ``operation_id`` and ``attempt_id`` and records the reply's status.
     """
     message = f"{type(error).__name__}: {error}"
+    content = getattr(error, "response_content", None)
+    if content:
+        # The reply's own body names the upstream cause (a rejected credential, say), bounded like the reason.
+        text = content.decode(errors="replace") if isinstance(content, bytes) else str(content)
+        message += f"; reply: {bounded_text(text, 500)}"
     return judge_call_failed(
         message,
         operation="judge.request",
@@ -231,6 +295,7 @@ async def call_judge(
     json: Any,
     response_model: Type[ResponseT],
     timeout: ClientTimeout | None = None,
+    max_attempts: int = JUDGE_CALL_MAX_ATTEMPTS,
 ) -> ResponseT:
     """POST to a judge model server and parse the reply; report failure as a ``judge_failed`` event.
 
@@ -242,7 +307,8 @@ async def call_judge(
     calls and retries share that identity. Standalone calls do not invent a verifier execution.
 
     A 408, 429 or 5xx reply, a timeout or a lost connection is tried again, up to
-    ``JUDGE_CALL_MAX_ATTEMPTS`` attempts with full-jitter exponential backoff, before the
+    ``max_attempts`` attempts (default ``JUDGE_CALL_MAX_ATTEMPTS``; 1 for a caller that owns its retry loop)
+    with full-jitter exponential backoff, before the
     failure masks the row; other 4xx replies and unparseable replies fail at once. Each failed
     attempt is observed as its own ``judge_failed`` event (one ``operation_id`` per call, the
     attempt in ``attempt_id``, the reply's ``http_status``), so a row a retry scored and a row a
@@ -273,7 +339,7 @@ async def call_judge(
         return parsed
 
     operation_id = uuid.uuid4().hex
-    for attempt in range(1, JUDGE_CALL_MAX_ATTEMPTS):
+    for attempt in range(1, max_attempts):
         try:
             return await _reraise_judge_errors(
                 _call(), operation_id=operation_id, attempt_id=f"{operation_id}-{attempt}"
@@ -282,14 +348,18 @@ async def call_judge(
             if not _is_retryable_judge_error(failure.__cause__ or failure):
                 raise
         await asyncio.sleep(_judge_retry_wait_s(attempt))
-    return await _reraise_judge_errors(
-        _call(), operation_id=operation_id, attempt_id=f"{operation_id}-{JUDGE_CALL_MAX_ATTEMPTS}"
-    )
+    return await _reraise_judge_errors(_call(), operation_id=operation_id, attempt_id=f"{operation_id}-{max_attempts}")
 
 
-def judge_failsafe(verify_fn: Callable) -> Callable:
-    """Wrap verify() so a judge failure returns a sidecar-routed row (reward 0.0, the
-    routing keys, the request's ``response`` carried) instead of propagating.
+def judge_failsafe(verify_fn: Callable, *, placeholder_reward: float = 0.0) -> Callable:
+    """Wrap verify() so a judge failure returns a sidecar-routed row (reward ``placeholder_reward``,
+    the routing keys, the request's ``response`` carried) instead of propagating.
+    The row is masked, so a trainer that honors ``mask_sample`` adds no loss for it. Gym leaves the row out of its
+    aggregates, unless a run counts its class with ``count_failure_classes_as_zero``. A trainer that reads the
+    ``/run`` reply gets the placeholder as the row's reward. Under NeMo RL's default
+    ``masked_reward_policy: exclude_infra``, a judge failure is not a policy fault, so the row leaves the group
+    baseline and the placeholder does not change the other rollouts' advantages. It counts in the baseline only under
+    ``include``, or when a recipe adds the judge's failure kind to ``policy_failure_kinds``.
     functools.wraps keeps verify's signature so FastAPI injects the same params
     (``body``, and ``request`` for servers that take it); ``*args, **kwargs`` pass
     them straight through."""
@@ -299,8 +369,10 @@ def judge_failsafe(verify_fn: Callable) -> Callable:
         try:
             return await verify_fn(*args, **kwargs)
         except JUDGE_FAILURES as e:
-            if not is_judge_failure(e):
+            if not (is_judge_failure(e) or is_judge_provider_stop(e)):
                 raise
+            # A provider stop, a parser's JudgeError and a judge failure event each carry their own judge kind.
+            kind = e.failure_kind
             body = kwargs.get("body") or next(
                 (a for a in (*kwargs.values(), *args) if hasattr(a, "model_dump") and hasattr(a, "response")),
                 None,
@@ -311,10 +383,10 @@ def judge_failsafe(verify_fn: Callable) -> Callable:
             data = body.model_dump()
             instance_config = data.get("instance_config")
             data |= {
-                "reward": 0.0,
+                "reward": placeholder_reward,
                 "mask_sample": True,
                 # The judge owns this boundary; more specific diagnostics stay on the explicit cause.
-                "failure_kind": JUDGE_FAILED,
+                "failure_kind": kind,
                 "failure_reason": error,
                 # Keep older NeMo RL consumers working during top-level field migration.
                 "instance_config": {
@@ -326,8 +398,8 @@ def judge_failsafe(verify_fn: Callable) -> Callable:
             }
             # Legacy/parser JudgeErrors also need a judge-owned event, rather than borrowing an inner kind.
             failure = e
-            if not (isinstance(e, NgFailureEvent) and e.failure_kind == JUDGE_FAILED):
-                failure = judge_call_failed(error, operation="judge.verify")
+            if not (isinstance(e, NgFailureEvent) and e.failure_kind == kind):
+                failure = judge_call_failed(error, operation="judge.verify", failure_kind=kind)
                 failure.__cause__ = e
             data |= FailureReportRow.fields(report_for_current_request(failure))
             return JSONResponse(content=jsonable_encoder(data))

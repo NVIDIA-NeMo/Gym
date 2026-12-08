@@ -12,26 +12,31 @@ from unittest.mock import AsyncMock, MagicMock, Mock
 
 import orjson
 import pytest
-from aiohttp import ClientPayloadError
+from aiohttp import ClientPayloadError, ClientResponseError
 
+from nemo_gym.agents.utils.verify_call import masked_verify_failure, verify_route_failure
 from nemo_gym.config.config_types import ConfigError
 from nemo_gym.core.failure_transport import FailureReportRow
 from nemo_gym.core.typed_exceptions import NgFailureEvent, agent_route_failure, failure_report_for
-from nemo_gym.eval.rollout_reverification import bind_judge_failures, due_judge_failures, rejudge_saved_judge_failures
-from nemo_gym.orchestration.recovery import (
-    COLLECT_SCRIPT,
-    CollectedEvidence,
+from nemo_gym.eval.recovery.decision import (
     IdentityState,
     RecoveryAction,
-    decide_from_collected,
-    decide_recovery,
+)
+from nemo_gym.eval.recovery.evidence import (
+    COLLECT_SCRIPT,
+    CollectedEvidence,
+)
+from nemo_gym.eval.recovery.grading import (
     reverification_cause,
     saved_row_evidence,
 )
+from nemo_gym.eval.recovery.planner import decide_from_collected
+from nemo_gym.eval.recovery.rows import decide_recovery
+from nemo_gym.eval.rollout_reverification import bind_judge_failures, due_judge_failures, rejudge_saved_judge_failures
 from nemo_gym.rollouts.rollout_records import logical_rollout_id, rejudge_predecessor_id
 from nemo_gym.rollouts.rollout_recovery import RunManifest
 from nemo_gym.rollouts.rollout_store import RolloutStore
-from tests.unit_tests.orchestration.test_eval_recovery_gate import OK_BUDGET, ident, infra_failure, inventory, scored
+from tests.unit_tests.eval.recovery.test_eval_recovery_gate import OK_BUDGET, ident, infra_failure, inventory, scored
 
 
 ANSWER = {
@@ -61,6 +66,17 @@ def verify_transport_masked(task: int = 0) -> dict:
         response=ANSWER,
         **_route_failure_fields(ClientPayloadError("Response payload is not completed")),
     )
+
+
+def verify_http_error_masked(task: int = 0) -> dict:
+    """The row an agent returns from /run when the verifier answered 500: the saved answer, masked by the agent's helper."""
+    error = ClientResponseError(
+        MagicMock(real_url="http://verifier/verify"), (), status=500, message="Internal Server Error"
+    )
+    failure = verify_route_failure(error, operation_id="op", attempt=1)
+    failure.__cause__ = error
+    row = masked_verify_failure({"response": ANSWER}, failure)
+    return ident(task, **row, **{k: v for k, v in _route_failure_fields(error).items() if k.startswith("_ng")})
 
 
 def verifier_unmeasurable(task: int = 0) -> dict:
@@ -138,6 +154,13 @@ def test_the_selector_takes_judge_and_verify_transport_masks_and_ungraded_result
     # No saved answer, or a failures-sidecar row: never selected here.
     assert reverification_cause(saved_row_evidence(verify_transport_masked() | {"response": None})) is None
     assert reverification_cause(saved_row_evidence(verify_transport_masked() | {"_ng_failure_class": "x"})) is None
+
+
+def test_a_masked_verify_http_error_with_a_saved_answer_is_selected() -> None:
+    row = verify_http_error_masked()
+
+    assert row["failure_kind"] == "judge_failed" and row["mask_sample"] is True
+    assert reverification_cause(saved_row_evidence(row)) == "judge"
 
 
 def test_a_saved_grading_record_artifact_or_settlement_is_recorded_grading() -> None:
@@ -254,10 +277,10 @@ def test_the_recover_outcome_names_the_reverify_part_of_a_mixed_resubmit() -> No
 # --- completion: settled into the source run ---------------------------------------------------------------------
 
 
-def _run(tmp_path: Path, outcomes: list[dict], *, not_started: int = 0) -> Path:
+def _run(tmp_path: Path, outcomes: list[dict], *, not_started: int = 0, task_fields: dict | None = None) -> Path:
     """A managed run with one rollout per outcome, each recorded as its attempt 0, and ``not_started`` more."""
     rows = [
-        {"_ng_task_index": i, "_ng_rollout_index": 0, "agent_ref": {"name": "agent"}}
+        {"_ng_task_index": i, "_ng_rollout_index": 0, "agent_ref": {"name": "agent"}, **(task_fields or {})}
         for i in range(len(outcomes) + not_started)
     ]
     source = tmp_path / "source.jsonl"
@@ -329,6 +352,17 @@ async def test_a_verify_transport_masked_result_is_reverified_and_settled_at_com
     assert await rejudge_saved_judge_failures({"output_jsonl_fpath": str(output)}, output) == 0
 
 
+async def test_a_masked_verify_http_error_is_settled_by_verify_alone(tmp_path, verifier) -> None:
+    output = _run(tmp_path, [verify_http_error_masked()])
+    (identity,) = due_judge_failures(output)
+
+    assert await rejudge_saved_judge_failures({"output_jsonl_fpath": str(output)}, output) == 1
+
+    assert verifier["posted"] == [("rs", "/verify")]  # the saved answer graded again; no policy call
+    settled = _selected(output)[0][identity]
+    assert settled["reward"] == 1.0 and not settled.get("mask_sample") and settled["response"] == ANSWER
+
+
 async def test_an_ungraded_result_is_reverified_and_one_with_a_grading_artifact_is_not(tmp_path, verifier) -> None:
     output = _run(tmp_path, [ungraded(0), ungraded(1, judge_response="A")])
     assert len(due_judge_failures(output)) == 1  # the row with a saved grading artifact is not due
@@ -338,10 +372,185 @@ async def test_an_ungraded_result_is_reverified_and_one_with_a_grading_artifact_
     assert rewards == [0.5, 1.0] and len(verifier["posted"]) == 1
 
 
-async def test_a_reverification_that_fails_again_leaves_the_saved_result_as_it_was(tmp_path, verifier) -> None:
+def _asked_a_model(row: dict, metadata: dict | None, **extra) -> dict:
+    """``row``'s verifier asked one model, whose call the row saved with ``metadata`` (None: no call saved)."""
+    trajectory = row["ng_trajectory"]
+    trajectory["verifier_invocations"][0]["model_calls"] = [{"model_call_id": "judge-0"}]
+    if metadata is not None:
+        trajectory["model_calls"] = [{"model_call_id": "judge-0", "response_metadata": metadata}]
+    return row | extra
+
+
+ANSWERED = {"status_code": 200, "response_status": "completed"}
+TEXT_ANSWER = ANSWER | {
+    "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "42"}]}]
+}
+
+
+async def test_a_result_the_judge_answered_without_a_grading_record_is_not_graded_again(tmp_path, verifier) -> None:
+    """A verifier that does not observe its judge records no grading however often it is asked again; a grade the
+    judge gave is never replaced, so the pass leaves the row as saved: no second judge call, no second row."""
+    output = _run(tmp_path, [_asked_a_model(ungraded(0), ANSWERED), ungraded(1)])
+    before = output.read_bytes()
+
+    assert len(due_judge_failures(output)) == 1  # only the row whose verifier asked no model
+    assert await rejudge_saved_judge_failures({"output_jsonl_fpath": str(output)}, output) == 1
+    rows = [json.loads(line) for line in output.read_bytes().splitlines()]
+    assert len(rows) == 3 and len({logical_rollout_id(row) for row in rows}) == 2
+    assert output.read_bytes().startswith(before) and len(verifier["posted"]) == 1
+    assert due_judge_failures(output) == []
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"status_code": 504, "response_status": None},
+        {"status_code": 500, "response_status": "failed"},
+        {"status_code": None, "response_status": None},
+        {"status_code": 200, "response_status": "incomplete"},
+        None,
+    ],
+    ids=["timeout", "server_error", "no_response", "incomplete", "call_not_saved"],
+)
+async def test_a_result_scored_after_every_judge_call_failed_is_graded_again(tmp_path, verifier, metadata) -> None:
+    output = _run(tmp_path, [_asked_a_model(ungraded(0), metadata)])
+    assert len(due_judge_failures(output)) == 1
+    assert await rejudge_saved_judge_failures({"output_jsonl_fpath": str(output)}, output) == 1
+
+
+async def test_one_answered_judge_call_among_failed_ones_keeps_the_grade(tmp_path) -> None:
+    row = _asked_a_model(ungraded(0), {"status_code": 504, "response_status": None})
+    row["ng_trajectory"]["verifier_invocations"][0]["model_calls"].append({"model_call_id": "judge-1"})
+    row["ng_trajectory"]["model_calls"].append({"model_call_id": "judge-1", "response_metadata": ANSWERED})
+    assert due_judge_failures(_run(tmp_path, [row])) == []
+
+
+async def test_a_result_naming_a_judge_error_is_graded_again_even_after_a_200(tmp_path) -> None:
+    row = _asked_a_model(ungraded(0), ANSWERED, failure_kind="judge_invalid")
+    assert len(due_judge_failures(_run(tmp_path, [row]))) == 1
+
+
+@pytest.mark.parametrize(
+    "finish",
+    ["length", "content_filter"],
+)
+async def test_a_chat_judge_reply_cut_at_its_cap_is_graded_again(tmp_path, finish) -> None:
+    """FrontierScience's non-research verifier saves no verdict, reward 0.0 and a clean invalid flag on a cut reply."""
+    metadata = {"status_code": 200, "response_status": None, "dialect": "chat", "finish_reason": finish}
+    row = _asked_a_model(
+        ungraded(0), metadata, verdict=None, reward=0.0, invalid_judge_response=False, response=TEXT_ANSWER
+    )
+    assert len(due_judge_failures(_run(tmp_path, [row]))) == 1
+
+
+async def test_a_chat_judge_reply_that_stopped_normally_keeps_the_grade(tmp_path) -> None:
+    metadata = {"status_code": 200, "response_status": None, "dialect": "chat", "finish_reason": "stop"}
+    row = _asked_a_model(
+        ungraded(0), metadata, verdict=None, reward=0.0, invalid_judge_response=False, response=TEXT_ANSWER
+    )
+    assert due_judge_failures(_run(tmp_path, [row])) == []
+
+
+async def test_a_partial_reward_with_a_saved_judge_error_message_is_graded_again(tmp_path) -> None:
+    """Finance Agent V2: an answered judge call, reward 0.5 and a nonempty judge_error for unresolved criteria."""
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    row = _asked_a_model(ungraded(0), ANSWERED, reward=0.5, judge_error="criteria 2, 3 unresolved")
+    assert len(due_judge_failures(_run(tmp_path / "a", [row]))) == 1
+    empty = _asked_a_model(ungraded(0), ANSWERED, reward=0.5, judge_error="")
+    assert due_judge_failures(_run(tmp_path / "b", [empty])) == []
+
+
+async def test_an_invalid_judge_response_inside_the_rubric_facts_is_graded_again(tmp_path) -> None:
+    row = _asked_a_model(ungraded(0), ANSWERED, rubric_score=0.0, scoring_threshold=1.0, invalid_judge_response=True)
+    assert len(due_judge_failures(_run(tmp_path, [row]))) == 1
+
+
+@pytest.mark.parametrize("task_mask", [False, True])
+async def test_rejudgment_keeps_superseded_grade_only_in_prior_observations(tmp_path, verifier, task_mask):
+    from nemo_gym.rollouts.rollout_records import REJUDGED_OBSERVATIONS_KEY
+
+    archived = {"correctness": False, "verdict": "no", "library_reward": 0.0}
+    row = verify_transport_masked() | archived | {"instance_config": {"source": "archive", "mask_sample": True}}
+    task_fields = {"instance_config": {"source": "archive", "mask_sample": True}} if task_mask else {}
+    output = _run(tmp_path, [row], task_fields=task_fields)
+    (identity,) = due_judge_failures(output)
+    verifier["grade"] = lambda request: {
+        k: v for k, v in request.items() if k not in archived and k != "instance_config"
+    } | {
+        "reward": 1.0,
+        "judge_evaluations": [{"verdict_label": "Judgement: yes"}],
+    }
+    assert await rejudge_saved_judge_failures({"output_jsonl_fpath": str(output)}, output) == 1
+    saved = _selected(output)[0][identity]
+    assert saved["reward"] == 1 and saved["judge_evaluations"] == [{"verdict_label": "Judgement: yes"}]
+    assert saved["instance_config"] == task_fields.get("instance_config", {"source": "archive"})
+    assert archived.keys().isdisjoint(saved)
+    assert saved[REJUDGED_OBSERVATIONS_KEY]["instance_config"]["mask_sample"] is True
+    assert {k: saved[REJUDGED_OBSERVATIONS_KEY][k] for k in archived} == archived
+
+
+@pytest.mark.parametrize("initial", ["judge_unparsed", "judge_failed"])
+@pytest.mark.parametrize("structured", [False, True], ids=["line", "json"])
+async def test_rejudged_abstention_stops_retries_on_the_saved_attempt(tmp_path, verifier, initial, structured):
+    row = ungraded(0) | {"reward": 0.0, "mask_sample": True, "evaluation_completed": False, "correctness": None}
+    if initial == "judge_failed":
+        row.update(_ng_failure_class="judge_failed", _ng_failure_id="judge-outage", failure_kind="judge_failed")
+    else:
+        row.update(grading_status="judge_unparsed", failure_kind="judge_unparseable")
+    output = _run(tmp_path, [row])
+    (identity,) = due_judge_failures(output)
+    attempts = RolloutStore.read(output).manifest.next_attempt.copy()
+    evaluation = {"verdict_label": "Judgement: unresolved"}
+    if structured:
+        evaluation["judgment"] = {
+            "verdict": "unresolved",
+            "reason_code": "conflicting_reference",
+            "evidence": "The reference contradicts itself.",
+        }
+    verifier["grade"] = lambda request: request | {
+        "reward": 0.0,
+        "mask_sample": True,
+        "evaluation_completed": True,
+        "failure_kind": None,
+        "grading_status": "judge_unresolved",
+        "verdict": "unresolved",
+        "correctness": None,
+        "judge_evaluations": [evaluation],
+    }
+
+    for settled in (1, 0, 0):
+        assert await rejudge_saved_judge_failures({"output_jsonl_fpath": str(output)}, output) == settled
+
+    selected, store = _selected(output)  # Reopen from the source run.
+    saved = selected[identity]
+    assert saved["response"] == row["response"] and saved["_ng_attempt_index"] == 0
+    assert saved["grading_status"] == "judge_unresolved" and saved["judge_evaluations"] == [evaluation]
+    assert saved["correctness"] is None and saved["mask_sample"] is True and store.settled(saved)
+    assert store.manifest.next_attempt == attempts and not store.manifest.pending_rejudge
+    assert due_judge_failures(output) == [] and verifier["posted"] == [("rs", "/verify")]
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        {},
+        {
+            "grading_status": "judge_unparsed",
+            "verdict": "unresolved",
+            "correctness": None,
+            "failure_kind": "judge_unparseable",
+            "evaluation_completed": False,
+            "judge_evaluations": [{"verdict_label": None}],
+        },
+    ],
+)
+async def test_a_reverification_that_fails_again_leaves_the_saved_result_as_it_was(
+    tmp_path, verifier, outcome
+) -> None:
     output = _run(tmp_path, [verify_transport_masked()])
     before = output.read_bytes()
-    verifier["grade"] = lambda json: json | {"reward": 0.0, "mask_sample": True}
+    verifier["grade"] = lambda json: json | {"reward": 0.0, "mask_sample": True} | outcome
 
     assert await rejudge_saved_judge_failures({"output_jsonl_fpath": str(output)}, output) == 0
 
@@ -350,6 +559,56 @@ async def test_a_reverification_that_fails_again_leaves_the_saved_result_as_it_w
     assert list(selected.values())[0]["mask_sample"] is True
     assert store.manifest.pending_rejudge == {}  # the admission is withdrawn, so a later pass may try again
     assert len(due_judge_failures(output)) == 1
+
+
+async def test_a_result_scored_in_a_separate_rescoring_output_is_still_settled_into_its_run(
+    tmp_path, verifier, monkeypatch
+) -> None:
+    """A rescore of the run into a separate output (``gym eval reverify`` on a managed run) scores the saved answer
+    there and leaves the run as it was; the run's own settle still grades that answer and settles it, once."""
+    import nemo_gym.eval.rollout_reverification as reverify
+    from nemo_gym.rollouts.rollout_records import RUN_ID_KEY, materialized_path_for, read_records
+
+    monkeypatch.setattr(reverify, "get_exporters", list)
+    output = _run(tmp_path, [verify_transport_masked()])
+    (identity,) = due_judge_failures(output)
+    run_bytes = output.read_bytes()
+    rescored = tmp_path / "rescored" / "rollouts.jsonl"
+    await reverify.RolloutReverificationHelper().run_from_config(
+        reverify.RolloutReverificationConfig(
+            materialized_inputs_jsonl_fpath=str(materialized_path_for(output)),
+            rollouts_jsonl_fpath=str(output),
+            output_jsonl_fpath=str(rescored),
+            disable_aggregation=True,
+            upload_rollouts=False,
+        )
+    )
+    [row] = list(read_records(rescored))
+    assert row["reward"] == 1.0 and row["response"] == ANSWER and RUN_ID_KEY not in row
+    assert row["_ng_reverification_source_run_id"] == RolloutStore.read(output).manifest.run_id
+    # The rescoring output is a separate grading artifact: the run itself is untouched and still due.
+    assert output.read_bytes() == run_bytes and due_judge_failures(output) == [due_judge_failures(output)[0]]
+
+    assert await rejudge_saved_judge_failures({"output_jsonl_fpath": str(output)}, output) == 1
+
+    settled = _selected(output)[0][identity]
+    assert settled["reward"] == 1.0 and not settled.get("mask_sample") and settled["response"] == ANSWER
+    assert "_ng_reverification_source_run_id" not in settled
+    assert due_judge_failures(output) == [] and list(read_records(rescored)) == [row]
+
+    # Settlement changed the grade but kept the same attempt and answer. Its separate re-score stays reusable.
+    posted = list(verifier["posted"])
+    await reverify.RolloutReverificationHelper().run_from_config(
+        reverify.RolloutReverificationConfig(
+            materialized_inputs_jsonl_fpath=str(materialized_path_for(output)),
+            rollouts_jsonl_fpath=str(output),
+            output_jsonl_fpath=str(rescored),
+            resume_from_cache=True,
+            disable_aggregation=True,
+            upload_rollouts=False,
+        )
+    )
+    assert verifier["posted"] == posted and list(read_records(rescored)) == [row]
 
 
 async def test_an_unsupported_verifier_is_never_asked_to_reverify(tmp_path, verifier) -> None:
@@ -484,7 +743,11 @@ async def test_a_pairwise_result_with_a_game_lacking_its_verdict_is_replaced_who
 async def test_a_rejudgment_that_again_lacks_a_game_verdict_settles_once_and_the_gate_still_counts_it(
     tmp_path, verifier
 ) -> None:
-    from nemo_gym.orchestration.recovery import _scored_fault, reverification_cause, saved_row_evidence
+    from nemo_gym.eval.recovery.grading import (
+        reverification_cause,
+        saved_row_evidence,
+    )
+    from nemo_gym.eval.recovery.trials import _scored_fault
 
     output = _run(tmp_path, [pairwise_partial()])
     (identity,) = due_judge_failures(output)

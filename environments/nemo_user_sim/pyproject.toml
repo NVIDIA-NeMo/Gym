@@ -6,7 +6,7 @@ name = "gym-usersim-preparation"
 version = "0.0.0"
 requires-python = ">=3.13.14"
 dependencies = [
-    "nemo-usersim @ git+https://github.com/NVIDIA-NeMo/UserSim.git@a5f676bf6dc5a73914c8a0860f97c10dd2c214ee"
+    "usersim @ git+https://github.com/NVIDIA-NeMo/UserSim.git@ab06fd5c873c341e238561c32c690e33df09c6ea"
 ]
 
 [tool.uv]

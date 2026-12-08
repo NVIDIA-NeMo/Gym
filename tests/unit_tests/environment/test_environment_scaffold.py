@@ -6,6 +6,7 @@ from __future__ import annotations
 import runpy
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -17,8 +18,14 @@ from nemo_gym.config.global_config import (
     ERROR_ON_AGENT_WITHOUT_ENVIRONMENT_SERVER_KEY_NAME,
     GlobalConfigDictParser,
     GlobalConfigDictParserConfig,
+    environment_servers_by_agent,
 )
-from nemo_gym.environment.manifest import EnvironmentKind, IntegrationProfile, load_manifest
+from nemo_gym.environment.manifest import (
+    EnvironmentKind,
+    IntegrationProfile,
+    ManifestRequirements,
+    load_manifest,
+)
 from nemo_gym.environment.scaffold import (
     ScaffoldConflictError,
     ScaffoldError,
@@ -26,8 +33,39 @@ from nemo_gym.environment.scaffold import (
     scaffold_resources_server,
 )
 from nemo_gym.environment.validation import validate_environment
-from nemo_gym.rollouts.rollout_collection import _environment_servers_by_agent
 from nemo_gym.verification.verifier_fixture import exercise_verifier_fixture
+
+
+@pytest.mark.parametrize("installed_version", ["0.7.0", "0.7.0rc0", "0.7.0rc0+local"])
+def test_scaffolds_pin_installed_gym_without_a_checkout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, installed_version: str
+) -> None:
+    def installed_gym_version(distribution: str) -> str:
+        assert distribution == "nemo-gym"
+        return installed_version
+
+    monkeypatch.setattr("nemo_gym.environment.scaffold.version", installed_gym_version)
+    scaffold_resources_server(directory=tmp_path / "resources_servers/standalone")
+    scaffold_environment(root=tmp_path, kind="environment", name="sample", profile="custom-gym-agent-loop")
+
+    projects = sorted(tmp_path.rglob("pyproject.toml"))
+    assert len(projects) == 3  # Standalone server, manifest server, and custom agent.
+    for project in projects:
+        metadata = tomllib.loads(project.read_text())
+        assert metadata["project"]["dependencies"] == [f"nemo-gym[dev]=={installed_version}"]
+        assert "nemo-gym" not in metadata["tool"]["uv"].get("sources", {})
+
+
+def test_checkout_scaffold_keeps_editable_gym_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def unexpected_version_lookup(distribution: str) -> str:
+        pytest.fail("An editable checkout must not depend on an installed Gym distribution")
+
+    monkeypatch.setattr("nemo_gym.environment.scaffold.version", unexpected_version_lookup)
+    scaffold_resources_server(directory=tmp_path / "resources_servers/sample", checkout_root=tmp_path)
+
+    metadata = tomllib.loads((tmp_path / "resources_servers/sample/pyproject.toml").read_text())
+    assert metadata["project"]["dependencies"] == ["nemo-gym[dev]"]
+    assert metadata["tool"]["uv"]["sources"]["nemo-gym"] == {"path": "../..", "editable": True}
 
 
 @pytest.mark.parametrize("kind", list(EnvironmentKind))
@@ -45,6 +83,15 @@ def test_scaffolds_and_validates_every_kind_and_profile(
     assert manifest.kind == kind
     assert manifest.integration_profile == profile
     assert manifest.determinism.value == "unknown"
+    # Every selection field is written out, so the author sees it; "unknown" is valid until someone knows.
+    assert manifest.maintainers == ["TODO"]
+    benchmark = kind == EnvironmentKind.BENCHMARK
+    assert manifest.requirements is not None
+    # Every requirement is written out, including any added to ManifestRequirements later.
+    assert manifest.requirements.model_dump() == dict.fromkeys(ManifestRequirements.model_fields, "unknown")
+    assert (manifest.requirements.gpu, manifest.requirements.network) == ("unknown", "unknown")
+    assert manifest.primary_metric == ("TODO" if benchmark else None)
+    assert (manifest.capabilities, manifest.domains) == ("unknown", "unknown")
     report = validate_environment(asset / "manifest.yaml")
     if profile in {IntegrationProfile.CUSTOM_GYM_AGENT_LOOP, IntegrationProfile.EXTERNAL_AGENT_LOOP}:
         assert report.inferred_profile == "unknown"
@@ -269,6 +316,21 @@ def test_rejects_unsafe_or_unknown_requests_without_writes(tmp_path: Path, kwarg
 
     assert not (tmp_path / "environments").exists()
     assert not (tmp_path / "benchmarks").exists()
+
+
+@pytest.mark.parametrize(("kind", "other_tree"), [("environment", "benchmarks"), ("benchmark", "environments")])
+def test_refuses_a_name_the_other_catalog_tree_has(tmp_path: Path, kind: str, other_tree: str) -> None:
+    # The other tree's folder has no manifest: a config alone makes the folder path a catalog name.
+    other_config = tmp_path / other_tree / "sample" / "config.yaml"
+    other_config.parent.mkdir(parents=True)
+    other_config.write_text("{}\n", encoding="utf-8")
+    tree = "benchmarks" if kind == "benchmark" else "environments"
+
+    with pytest.raises(ScaffoldError, match=f"{other_tree}/sample already exists.*only one of benchmarks/ and"):
+        scaffold_environment(root=tmp_path, kind=kind, name="sample")
+
+    assert not (tmp_path / tree).exists()
+    assert other_config.read_text(encoding="utf-8") == "{}\n"
 
 
 def test_rejects_unsafe_root_paths(tmp_path: Path) -> None:
@@ -528,7 +590,7 @@ def test_reuse_supports_a_bundled_default_agent(tmp_path: Path) -> None:
     validate_environment(result.asset_dir / "manifest.yaml")
     # The reused config fronts no agent, so the scaffold declares a fresh server for the renamed one.
     resolved = _resolve_workloads(tmp_path, result.asset_dir)
-    assert _environment_servers_by_agent(resolved) == {"reused_agent": ["reused_environment_server"]}
+    assert environment_servers_by_agent(resolved) == {"reused_agent": ["reused_environment_server"]}
 
 
 @pytest.mark.parametrize(
@@ -560,7 +622,7 @@ def test_reuse_moves_the_bundled_environment_server_with_its_agent(tmp_path: Pat
     validate_environment(result.asset_dir / "manifest.yaml")
     resolved = _resolve_workloads(tmp_path, result.asset_dir)
     # Rollout collection needs exactly one server per agent; the moved agent and server leave no stale names.
-    assert _environment_servers_by_agent(resolved) == {"reused_agent": ["reused_environment_server"]}
+    assert environment_servers_by_agent(resolved) == {"reused_agent": ["reused_environment_server"]}
     assert "shared_agent" not in resolved
     assert "shared_environment_server" not in resolved
 
@@ -586,7 +648,7 @@ def test_reuse_inherits_under_a_catalog_name_when_the_workload_is_named_after_it
     assert "shared_environment_server" not in config
     validate_environment(result.asset_dir / "manifest.yaml")
     resolved = _resolve_workloads(tmp_path, result.asset_dir)
-    assert _environment_servers_by_agent(resolved) == {"shared_catalog_agent": ["shared_catalog_environment_server"]}
+    assert environment_servers_by_agent(resolved) == {"shared_catalog_agent": ["shared_catalog_environment_server"]}
 
 
 def test_workloads_reusing_one_scorer_each_keep_their_own_environment_server(tmp_path: Path) -> None:
@@ -606,7 +668,7 @@ def test_workloads_reusing_one_scorer_each_keep_their_own_environment_server(tmp
     # Every config inherits the same scorer server in one run; none may take over another's agent,
     # including the workload named after the scorer.
     resolved = _resolve_workloads(tmp_path, *asset_dirs)
-    assert _environment_servers_by_agent(resolved) == {
+    assert environment_servers_by_agent(resolved) == {
         "shared_catalog_agent": ["shared_catalog_environment_server"],
         "first_agent": ["first_environment_server"],
         "second_agent": ["second_environment_server"],
@@ -649,7 +711,7 @@ def test_reuse_moves_a_server_named_like_the_workload_under_a_catalog_name(tmp_p
     config = yaml.safe_load(result.asset_dir.joinpath("config.yaml").read_text(encoding="utf-8"))
     assert config["reused_catalog_environment_server"]["_inherit_from"] == "reused_environment_server"
     resolved = _resolve_workloads(tmp_path, result.asset_dir)
-    assert _environment_servers_by_agent(resolved) == {"reused_agent": ["reused_catalog_environment_server"]}
+    assert environment_servers_by_agent(resolved) == {"reused_agent": ["reused_catalog_environment_server"]}
 
 
 def test_reuse_rejects_a_workload_name_whose_server_names_are_both_taken(tmp_path: Path) -> None:
@@ -759,7 +821,7 @@ def test_reuse_of_a_shipped_scorer_validates_and_routes(tmp_path: Path, scorer: 
     assert config["reused_environment_server"]["_inherit_from"] == f"{scorer}_environment_server"
     validate_environment(result.asset_dir / "manifest.yaml")
     resolved = _resolve_workloads(tmp_path, result.asset_dir)
-    assert _environment_servers_by_agent(resolved) == {"reused_agent": ["reused_environment_server"]}
+    assert environment_servers_by_agent(resolved) == {"reused_agent": ["reused_environment_server"]}
     assert f"{scorer}_simple_agent" not in resolved
     assert f"{scorer}_environment_server" not in resolved
 
@@ -809,8 +871,14 @@ def test_wheel_workflow_checks_scaffold_project_and_creates_lock(tmp_path):
     """The wheel smoke workflow must exercise the same lock-before-setup scaffold contract."""
     root = Path(__file__).resolve().parents[3]
     workflow = yaml.safe_load((root / ".github/workflows/full-test-suite.yml").read_text())
-    steps = [step for job in workflow["jobs"].values() for step in job.get("steps", [])]
-    command = next(step["run"] for step in steps if step.get("name") == "Test ng_init_resources_server")
+    job = workflow["jobs"]["test-wheel-install"]
+    assert job["env"]["UV_EXTRA_INDEX_URL"] == "http://127.0.0.1:8888/"
+    assert job["env"]["UV_INDEX_URL"] == "https://pypi.org/simple/"
+    build = next(
+        step["run"] for step in job["steps"] if step.get("name") == "Build wheel and serve as local PyPI index"
+    )
+    assert "env -u UV_EXTRA_INDEX_URL uv build" in build
+    command = next(step["run"] for step in job["steps"] if step.get("name") == "Test ng_init_resources_server")
     server = tmp_path / "resources_servers/hello_world"
     scaffold_resources_server(directory=server)
     assert (server / "pyproject.toml").is_file()
@@ -820,6 +888,10 @@ def test_wheel_workflow_checks_scaffold_project_and_creates_lock(tmp_path):
     assert "uv lock --project resources_servers/hello_world" in command
     assert "uv lock --check --project resources_servers/hello_world" in command
     assert "test -f resources_servers/hello_world/uv.lock" in command
+    assert "uv sync --locked --project resources_servers/hello_world" in command
+    assert "resources_servers/hello_world/.venv/bin/python" in command
+    assert "import nemo_gym.server_runtime" in command
+    assert "assert version('nemo-gym') == sys.argv[1]" in command
 
 
 def test_onboarding_docs_generate_lock_before_first_test():

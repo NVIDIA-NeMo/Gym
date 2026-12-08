@@ -15,9 +15,13 @@
 
 import asyncio
 import builtins
+import functools
 import gc
+import importlib.metadata
 import logging
-from dataclasses import dataclass, field
+import shlex
+from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -27,7 +31,12 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
-from nemo_gym.sandbox.providers.base import SandboxResources, SandboxSpec, SandboxStatus
+from nemo_gym.sandbox.providers.base import (
+    SandboxExecArgvUnsupportedError,
+    SandboxResources,
+    SandboxSpec,
+    SandboxStatus,
+)
 
 
 pytestmark = pytest.mark.sandbox
@@ -35,7 +44,28 @@ pytestmark = pytest.mark.sandbox
 
 pytest.importorskip("tenacity", reason="tenacity optional sandbox dependency is not installed")
 
+from nemo_gym.core.failure_kinds import (
+    PROVIDER_COMMAND_OUTCOME_UNKNOWN,
+    PROVIDER_CREATE_PENDING,
+    PROVIDER_CREATE_TIMEOUT,
+    PROVIDER_IO_TIMEOUT,
+    PROVIDER_OOM_KILLED,
+    PROVIDER_REQUEST_FAILED,
+    PROVIDER_STATUS_UNAVAILABLE,
+    PROVIDER_UNAVAILABLE,
+)
+from nemo_gym.core.failure_transport import RequestFailureLog
+from nemo_gym.core.typed_exceptions import NgFailureEvent
+from nemo_gym.sandbox.failures import sandbox_failure
 from nemo_gym.sandbox.providers.opensandbox import provider as opensandbox_provider
+from nemo_gym.utils import network_policy
+
+
+@contextmanager
+def raises_failure(kind, **kwargs):
+    with pytest.raises(NgFailureEvent, **kwargs) as caught:
+        yield caught
+    assert caught.value.failure_kind == kind
 
 
 TEST_REGISTRY_PASSWORD = "secret"  # pragma: allowlist secret
@@ -104,6 +134,38 @@ async def test_session_execution_releases_session_before_cancelling(outcome: str
     await asyncio.sleep(0)
     gc.collect()
     assert unhandled_errors == []
+
+
+@pytest.mark.parametrize("failure_phase", ["create", "run", "delete"])
+async def test_session_provider_request_timeout_preserves_unknown_outcome(failure_phase: str) -> None:
+    calls: list[str] = []
+
+    class Commands:
+        async def create_session(self, **kwargs: Any) -> str:
+            calls.append("create")
+            if failure_phase == "create":
+                raise TimeoutError("session create request expired")
+            return "session-1"
+
+        async def run_in_session(self, session_id: str, command: str, **kwargs: Any) -> Any:
+            calls.append("run")
+            if failure_phase == "run":
+                raise TimeoutError("session run request expired")
+            return SimpleNamespace(logs=SimpleNamespace(stdout=[], stderr=[]), exit_code=0, error=None)
+
+        async def delete_session(self, session_id: str) -> None:
+            calls.append("delete")
+            if failure_phase == "delete":
+                raise TimeoutError("session delete request expired")
+
+    provider = opensandbox_provider.OpenSandboxProvider(connection={"request_timeout_s": 1})
+    handle = opensandbox_provider.SandboxHandle("session-timeout", "opensandbox", SimpleNamespace(commands=Commands()))
+
+    with raises_failure(PROVIDER_IO_TIMEOUT, match="failed") as caught:
+        await provider.exec_with_background_services(handle, "echo completed", timeout_s=5)
+
+    assert not isinstance(caught.value, TimeoutError)
+    assert calls == (["create"] if failure_phase == "create" else ["create", "run", "delete"])
 
 
 @pytest.mark.parametrize("user", [None, "root", "runner 'quoted'", 1000])
@@ -188,7 +250,7 @@ async def test_tb4_create_timeout_retries_with_jitter(monkeypatch, recovers, tim
         create=environment["sandbox_provider"]["opensandbox"]["create"]
     )
     errors = {
-        "client": opensandbox_provider.OpenSandboxCreateTimeoutError("create timeout"),
+        "client": sandbox_failure(operation="create", failure_kind="provider_create_timeout", reason="create timeout"),
         "server": SandboxApiException("POD_READY_TIMEOUT: BATCHSANDBOX_PENDING", status_code=504),
         "readiness": SandboxReadyTimeoutException("readiness timeout"),
     }
@@ -217,11 +279,150 @@ async def test_tb4_create_timeout_retries_with_jitter(monkeypatch, recovers, tim
     if recovers:
         assert await provider.create(SandboxSpec(image="task")) is handle
     else:
-        with pytest.raises(type(errors[timeout_kind])):
+        with pytest.raises(NgFailureEvent) as caught:
             await provider.create(SandboxSpec(image="task"))
+        assert caught.value.failure_kind == (
+            "provider_unavailable" if timeout_kind == "server" else "provider_create_timeout"
+        )
     assert provider._create_once.await_count == 6
     assert [call.args[0] for call in sleep.await_args_list] == [2.5, 5, 10, 20, 30]
     assert bounds[:5] == [(0, 5), (0, 10), (0, 20), (0, 40), (0, 60)]
+
+
+@pytest.mark.parametrize("abandon", ["timeout", "cancel"])
+async def test_create_deletes_the_sandbox_of_an_abandoned_request(
+    monkeypatch: pytest.MonkeyPatch, abandon: str
+) -> None:
+    """A create the caller gave up on before the server answered still finishes, and its sandbox is deleted."""
+    server_answers = asyncio.Event()
+    killed: list[str] = []
+
+    class SlowSandbox(FakeSandbox):
+        @classmethod
+        async def create(cls, **_kwargs: Any) -> "FakeSandbox":
+            await server_answers.wait()
+            return cls("late-sandbox")
+
+        async def kill(self) -> None:
+            killed.append(self.id)
+
+    monkeypatch.setattr(
+        opensandbox_provider,
+        "_require_opensandbox_sdk",
+        lambda: (SlowSandbox, FakeConnectionConfig, object, FakePlatformSpec, object),
+    )
+    create = {"retries": 0}
+    if abandon == "timeout":
+        create["timeout_s"] = 0.01
+    provider = opensandbox_provider.OpenSandboxProvider(create=create, probe={"command": None})
+    sweeps: list[dict[str, str]] = []
+
+    async def server_has_not_listed_it(metadata: dict[str, str], _attempt_key: str) -> list[dict[str, Any]]:
+        sweeps.append(metadata)
+        return []
+
+    # The attempt-key sweep runs first and finds nothing: the server has not recorded the sandbox yet.
+    monkeypatch.setattr(provider, "_reap_orphaned_create", server_has_not_listed_it)
+
+    if abandon == "timeout":
+        with raises_failure(PROVIDER_CREATE_TIMEOUT):
+            await provider.create(SandboxSpec(image="image:tag"))
+    else:
+        task = asyncio.create_task(provider.create(SandboxSpec(image="image:tag")))
+        await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    # The caller is released before the server answers; nothing is deleted yet.
+    assert len(sweeps) == 1
+    assert killed == []
+    assert len(provider._abandoned_creates) == 1
+
+    server_answers.set()
+    await provider.aclose()
+    assert killed == ["late-sandbox"]
+    assert provider._abandoned_creates == set()
+
+
+@pytest.mark.parametrize("abandon", ["timeout", "cancel"])
+async def test_create_stops_waiting_once_the_sweep_deleted_its_sandbox(
+    monkeypatch: pytest.MonkeyPatch, abandon: str
+) -> None:
+    """The server never answers a create whose Pending sandbox was deleted, so its request is cancelled."""
+    request_cancelled = asyncio.Event()
+
+    class HungSandbox(FakeSandbox):
+        @classmethod
+        async def create(cls, **_kwargs: Any) -> "FakeSandbox":
+            try:
+                await asyncio.get_running_loop().create_future()
+            except asyncio.CancelledError:
+                request_cancelled.set()
+                raise
+            return cls()
+
+    monkeypatch.setattr(
+        opensandbox_provider,
+        "_require_opensandbox_sdk",
+        lambda: (HungSandbox, FakeConnectionConfig, object, FakePlatformSpec, object),
+    )
+    create = {"retries": 0}
+    if abandon == "timeout":
+        create["timeout_s"] = 0.01
+    provider = opensandbox_provider.OpenSandboxProvider(create=create, probe={"command": None})
+
+    async def sweep_deletes_it(_metadata: dict[str, str], _attempt_key: str) -> list[dict[str, Any]]:
+        return [{"id": "pending-sandbox", "state": "Pending", "reason": "CREATING", "message": None}]
+
+    monkeypatch.setattr(provider, "_reap_orphaned_create", sweep_deletes_it)
+
+    if abandon == "timeout":
+        with raises_failure(PROVIDER_CREATE_PENDING):
+            await provider.create(SandboxSpec(image="image:tag"))
+    else:
+        task = asyncio.create_task(provider.create(SandboxSpec(image="image:tag")))
+        await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    await asyncio.wait_for(request_cancelled.wait(), timeout=1)
+    await asyncio.wait_for(asyncio.gather(*provider._abandoned_creates), timeout=1)
+    assert provider._abandoned_creates == set()
+
+
+async def test_aclose_cancels_abandoned_creates_the_server_never_answers(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    cancelled: list[bool] = []
+
+    class HungSandbox(FakeSandbox):
+        @classmethod
+        async def create(cls, **_kwargs: Any) -> "FakeSandbox":
+            try:
+                await asyncio.get_running_loop().create_future()
+            except asyncio.CancelledError:
+                cancelled.append(True)
+                raise
+            return cls()
+
+    monkeypatch.setattr(
+        opensandbox_provider,
+        "_require_opensandbox_sdk",
+        lambda: (HungSandbox, FakeConnectionConfig, object, FakePlatformSpec, object),
+    )
+    provider = opensandbox_provider.OpenSandboxProvider(
+        create={"timeout_s": 0.01, "retries": 0},
+        operations={"close_timeout_s": 0.05},
+        probe={"command": None},
+    )
+    with raises_failure(PROVIDER_CREATE_TIMEOUT):
+        await provider.create(SandboxSpec(image="image:tag"))
+
+    with caplog.at_level(logging.WARNING):
+        await asyncio.wait_for(provider.aclose(), timeout=5)
+    assert cancelled == [True]
+    assert provider._abandoned_creates == set()
+    assert "Cancelling 1 abandoned OpenSandbox creates" in caplog.text
 
 
 async def test_create_does_not_retry_rejected_credentials():
@@ -229,8 +430,10 @@ async def test_create_does_not_retry_rejected_credentials():
 
     provider = opensandbox_provider.OpenSandboxProvider(create={"retries": 5})
     provider._create_once = AsyncMock(side_effect=SandboxApiException("unauthorized", status_code=401))
-    with pytest.raises(SandboxApiException):
+    with pytest.raises(NgFailureEvent) as caught:
         await provider.create(SandboxSpec(image="task"))
+    assert caught.value.failure_kind == "provider_credentials_rejected"
+    assert caught.value.http_status == 401
     provider._create_once.assert_awaited_once()
 
 
@@ -282,14 +485,17 @@ async def test_renewal_failure_surfaces_and_still_allows_cleanup(fake_opensandbo
     handle.raw.kill = AsyncMock()
     handle.raw.close = AsyncMock()
     task = provider._renewals[handle.sandbox_id]
-    with pytest.raises(RuntimeError, match="renewal rejected"):
+    with pytest.raises(NgFailureEvent) as observed_failure:
         await asyncio.wait_for(asyncio.shield(task), timeout=1)
+    assert observed_failure.value.failure_kind == "provider_request_failed"
     operation = AsyncMock()
-    with pytest.raises(RuntimeError, match="lifetime renewal failed"):
+    with pytest.raises(NgFailureEvent, match="lifetime renewal failed") as observed_failure:
         await provider._await_sdk_operation(operation, operation="get_info", sandbox_id=handle.sandbox_id, timeout_s=1)
+    assert observed_failure.value.failure_kind == "provider_unavailable"
     operation.assert_not_awaited()
-    with pytest.raises(RuntimeError, match="lifetime renewal failed"):
+    with pytest.raises(NgFailureEvent, match="lifetime renewal failed") as observed_failure:
         await provider.close(handle)
+    assert observed_failure.value.failure_kind == "provider_unavailable"
     handle.raw.kill.assert_awaited_once()
     handle.raw.close.assert_awaited_once()
     await provider.aclose()
@@ -304,6 +510,426 @@ async def test_provider_shutdown_cancels_renewal_without_terminating_sandbox(fak
     assert task.cancelled()
     assert not provider._renewals
     handle.raw.kill.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("create", "match"),
+    [
+        ({"renew_ttl_s": 1200}, "renew_ttl_s requires a shorter"),
+        ({"renew_ttl_s": 300, "renew_interval_s": 300}, "renew_ttl_s requires a shorter"),
+        ({"renew_ttl_s": 0, "renew_interval_s": 1}, "renew_ttl_s must be finite"),
+        ({"renew_ttl_s": float("inf"), "renew_interval_s": 1}, "renew_ttl_s must be finite"),
+        ({"renew_timeout_s": 0}, "renew_timeout_s must be finite"),
+        ({"renew_timeout_s": float("nan")}, "renew_timeout_s must be finite"),
+    ],
+)
+def test_lease_settings_are_validated(create: dict[str, float], match: str) -> None:
+    with pytest.raises(ValueError, match=match):
+        opensandbox_provider.OpenSandboxCreateConfig(**create)
+
+
+async def test_a_lease_caps_the_spec_ttl_at_create_and_in_every_renewal(
+    fake_opensandbox_sdk: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    provider = opensandbox_provider.OpenSandboxProvider(
+        create={"renew_ttl_s": 1200, "renew_interval_s": 0.01, "renew_timeout_s": 7}, probe={"command": None}
+    )
+    budgets: list[float | None] = []
+    await_operation = provider._await_sdk_operation
+
+    async def recording(factory: Any, **kwargs: Any) -> Any:
+        if kwargs["operation"] == "renew":
+            budgets.append(kwargs["timeout_s"])
+        return await await_operation(factory, **kwargs)
+
+    monkeypatch.setattr(provider, "_await_sdk_operation", recording)
+    # Without a spec TTL the lease is the only lifetime; with a longer one the lease still caps each extension.
+    for ttl_s in (None, 18000):
+        handle = await provider.create(SandboxSpec(image="example", ttl_s=ttl_s))
+        assert FakeSandbox.created_kwargs["timeout"] == timedelta(seconds=1200)
+        durations: list[timedelta] = []
+        renewed = asyncio.Event()
+
+        async def renew(duration: timedelta) -> None:
+            durations.append(duration)
+            if len(durations) >= 2:
+                renewed.set()
+
+        handle.raw.renew = renew
+        handle.raw.kill = AsyncMock()
+        handle.raw.close = AsyncMock()
+        await asyncio.wait_for(renewed.wait(), timeout=1)
+        await provider.close(handle)
+        assert set(durations) == {timedelta(seconds=1200)}
+    assert budgets and set(budgets) == {7}
+    await provider.aclose()
+
+
+async def test_a_spec_ttl_within_the_lease_is_used_as_is_and_never_renewed(fake_opensandbox_sdk: None) -> None:
+    provider = opensandbox_provider.OpenSandboxProvider(
+        create={"renew_ttl_s": 1200, "renew_interval_s": 0.01}, probe={"command": None}
+    )
+    handle = await provider.create(SandboxSpec(image="example", ttl_s=600))
+    assert FakeSandbox.created_kwargs["timeout"] == timedelta(seconds=600)
+    assert handle.sandbox_id not in provider._renewals
+    await provider.aclose()
+
+
+async def test_a_lease_is_never_renewed_past_the_spec_lifetime(fake_opensandbox_sdk: None) -> None:
+    provider = opensandbox_provider.OpenSandboxProvider(
+        create={"renew_ttl_s": 0.2, "renew_interval_s": 0.05}, probe={"command": None}
+    )
+    handle = await provider.create(SandboxSpec(image="example", ttl_s=0.5))
+    durations: list[float] = []
+
+    async def renew(duration: timedelta) -> None:
+        durations.append(duration.total_seconds())
+
+    handle.raw.renew = renew
+    task = provider._renewals[handle.sandbox_id]
+    # The loop ends by itself once the spec's lifetime is used up; the service then ends the sandbox at its TTL.
+    await asyncio.wait_for(asyncio.shield(task), timeout=2)
+    assert durations and all(0 < duration <= 0.2 for duration in durations)
+    assert min(durations) < 0.2, "the last extensions are cut to what is left of the spec's lifetime"
+    await provider.aclose()
+
+
+async def test_a_failed_lease_renewal_is_logged_and_the_next_one_tries_again(
+    fake_opensandbox_sdk: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    provider = opensandbox_provider.OpenSandboxProvider(
+        create={"renew_ttl_s": 1200, "renew_interval_s": 0.01}, probe={"command": None}, operations={"retries": 0}
+    )
+    handle = await provider.create(SandboxSpec(image="example", ttl_s=28800))
+    attempts: list[int] = []
+    renewed = asyncio.Event()
+
+    async def flaky_renew(duration: timedelta) -> None:
+        attempts.append(len(attempts))
+        if len(attempts) <= 2:
+            raise RuntimeError("renewal rejected")
+        renewed.set()
+
+    handle.raw.renew = flaky_renew
+    handle.raw.kill = AsyncMock()
+    handle.raw.close = AsyncMock()
+    task = provider._renewals[handle.sandbox_id]
+    with caplog.at_level(logging.WARNING):
+        await asyncio.wait_for(renewed.wait(), timeout=1)
+    assert not task.done(), "the loop survives failed renewals"
+    assert "lifetime renewal failed" in caplog.text
+    # Other operations and the close are not held hostage by earlier renewal failures.
+    operation = AsyncMock(return_value="ok")
+    assert (
+        await provider._await_sdk_operation(operation, operation="get_info", sandbox_id=handle.sandbox_id, timeout_s=1)
+        == "ok"
+    )
+    await provider.close(handle)
+    assert task.cancelled()
+    handle.raw.kill.assert_awaited_once()
+    await provider.aclose()
+
+
+def _skip_sleeps(monkeypatch: pytest.MonkeyPatch) -> Any:
+    """Make every sleep move the event loop's clock forward instead of waiting; returns the real sleep."""
+    loop = asyncio.get_running_loop()
+    real_time, real_sleep = loop.time, asyncio.sleep
+    skipped = 0.0
+
+    async def skipping_sleep(delay: float) -> None:
+        nonlocal skipped
+        skipped += delay
+        await real_sleep(0)
+
+    monkeypatch.setattr(loop, "time", lambda: real_time() + skipped)
+    monkeypatch.setattr(asyncio, "sleep", skipping_sleep)
+    return real_sleep
+
+
+async def test_the_spec_lifetime_is_counted_from_the_create_request_not_from_when_renewal_starts(
+    fake_opensandbox_sdk: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lease_s, interval_s, lifetime_s, startup_s = 200, 50, 1000, 120
+    monkeypatch.setattr(opensandbox_provider.random, "uniform", lambda low, high: high)
+    real_sleep = _skip_sleeps(monkeypatch)
+    loop = asyncio.get_running_loop()
+    provider = opensandbox_provider.OpenSandboxProvider(
+        create={"renew_ttl_s": lease_s, "renew_interval_s": interval_s}, probe={"command": None}
+    )
+    sdk_create = FakeSandbox.create.__func__
+
+    async def slow_create(cls: Any, *args: Any, **kwargs: Any) -> Any:
+        await asyncio.sleep(startup_s)
+        return await sdk_create(cls, *args, **kwargs)
+
+    monkeypatch.setattr(FakeSandbox, "create", classmethod(slow_create))
+    ends_at: list[float] = []
+
+    async def renew(self: Any, duration: timedelta) -> None:
+        ends_at.append(loop.time() - created_at + duration.total_seconds())
+
+    monkeypatch.setattr(FakeSandbox, "renew", renew, raising=False)
+
+    created_at = loop.time()
+    handle = await provider.create(SandboxSpec(image="example", ttl_s=lifetime_s))
+    task = provider._renewals[handle.sandbox_id]
+    for _ in range(5000):
+        if task.done():
+            break
+        await real_sleep(0)
+    assert task.done() and task.exception() is None, "the loop ends once the spec's lifetime is used up"
+    await provider.aclose()
+
+    # No renewal extends the sandbox past the spec's ttl_s from its create request, whatever the startup took.
+    assert max(ends_at) == pytest.approx(lifetime_s, abs=5)
+    assert all(end <= lifetime_s + 1 for end in ends_at)
+
+
+async def test_a_failed_lease_renewal_is_retried_before_the_lease_runs_out(
+    fake_opensandbox_sdk: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every try times out while the API is down from just before the first renewal until 150 s before the lease
+    ends. A full interval's wait after each failure would put the next try after the expiry."""
+    lease_s, interval_s, timeout_s, outage_ends_s = 1200, 300, 30, 1050
+    monkeypatch.setattr(opensandbox_provider.random, "uniform", lambda low, high: high)
+    real_sleep = _skip_sleeps(monkeypatch)
+    loop = asyncio.get_running_loop()
+    provider = opensandbox_provider.OpenSandboxProvider(
+        create={"renew_ttl_s": lease_s, "renew_interval_s": interval_s, "renew_timeout_s": timeout_s},
+        probe={"command": None},
+        operations={"retries": 0},
+    )
+    tried_at: list[float] = []
+    renewed_at: list[float] = []
+
+    async def renew(self: Any, duration: timedelta) -> None:
+        tried_at.append(loop.time() - created_at)
+        if tried_at[-1] < outage_ends_s:
+            await asyncio.sleep(timeout_s)
+            raise RuntimeError("renew timed out")
+        renewed_at.append(tried_at[-1])
+
+    monkeypatch.setattr(FakeSandbox, "renew", renew, raising=False)
+
+    created_at = loop.time()
+    await provider.create(SandboxSpec(image="example"))
+    for _ in range(5000):
+        if len(renewed_at) >= 2:
+            break
+        await real_sleep(0)
+    await provider.aclose()
+
+    assert tried_at[0] == pytest.approx(interval_s, abs=5)
+    assert len([at for at in tried_at if at < outage_ends_s]) >= 3
+    assert outage_ends_s <= renewed_at[0] < lease_s, "renewed before the lease taken at create would expire"
+    gaps = [later - earlier for earlier, later in zip(tried_at, tried_at[1:])]
+    assert max(gaps) <= interval_s + timeout_s + 5, "a retry never waits longer than the interval"
+    assert renewed_at[1] - renewed_at[0] == pytest.approx(interval_s, abs=5), "then the interval is kept again"
+
+
+@pytest.mark.parametrize(
+    ("remaining_s", "expected_s"),
+    [(870, 300), (540, 255), (255, 112.5), (31, 1.0), (10, 1.0), (0, 300), (-60, 300)],
+    ids=["far", "nearer", "near", "floor", "inside-one-timeout", "expired", "long-expired"],
+)
+def test_a_renewal_retry_waits_half_of_what_is_left_of_the_lease_and_never_past_the_interval(
+    remaining_s: float, expected_s: float, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(opensandbox_provider.random, "uniform", lambda low, high: high)
+    assert opensandbox_provider._renewal_retry_delay(remaining_s, interval_s=300, timeout_s=30) == expected_s
+
+
+def test_a_renewal_retry_is_jittered_down_to_half_its_wait_but_not_below_the_floor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Sandboxes created in one burst fail their renewals together; without jitter they would retry in step."""
+    bounds: list[tuple[float, float]] = []
+
+    def lowest(low: float, high: float) -> float:
+        bounds.append((low, high))
+        return low
+
+    monkeypatch.setattr(opensandbox_provider.random, "uniform", lowest)
+    delay = functools.partial(opensandbox_provider._renewal_retry_delay, interval_s=300, timeout_s=30)
+
+    assert delay(870) == 150 and delay(540) == 127.5, "half of the unjittered 300 and 255"
+    assert delay(31) == opensandbox_provider.RENEW_RETRY_MIN_S, "the floor holds under jitter"
+    assert set(bounds) == {(0.5, 1.0)}
+
+    monkeypatch.undo()
+    delays = {delay(540) for _ in range(50)}
+    assert len(delays) > 1 and all(127.5 <= value <= 255 for value in delays), "the waits differ between sandboxes"
+
+
+def _sandbox_gone() -> RuntimeError:
+    gone = RuntimeError("Renew sandbox failed: [KUBERNETES::SANDBOX_NOT_FOUND]")
+    gone.status_code = 404  # type: ignore[attr-defined]
+    return gone
+
+
+async def test_a_lease_renewal_that_finds_the_sandbox_gone_ends_quietly(
+    fake_opensandbox_sdk: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    provider = opensandbox_provider.OpenSandboxProvider(
+        create={"renew_ttl_s": 1200, "renew_interval_s": 0.01}, probe={"command": None}, operations={"retries": 0}
+    )
+    handle = await provider.create(SandboxSpec(image="example", ttl_s=28800))
+    handle.raw.renew = AsyncMock(side_effect=_sandbox_gone())
+    handle.raw.kill = AsyncMock()
+    handle.raw.close = AsyncMock()
+    task = provider._renewals[handle.sandbox_id]
+
+    with caplog.at_level(logging.WARNING, logger=opensandbox_provider.__name__):
+        await asyncio.wait_for(asyncio.shield(task), timeout=1)
+        await asyncio.sleep(0)  # let the task's done callback run
+
+    assert task.exception() is None and handle.raw.renew.await_count == 1
+    assert "lifetime renewal failed" not in caplog.text
+    # A stopped or deleted sandbox is not a renewal failure: later operations and the close go ahead.
+    await provider.close(handle)
+    await provider.aclose()
+
+
+async def test_a_renewal_without_a_lease_that_finds_the_sandbox_gone_fails_the_sandbox(
+    fake_opensandbox_sdk: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    provider = opensandbox_provider.OpenSandboxProvider(
+        create={"renew_interval_s": 0.01}, probe={"command": None}, operations={"retries": 0}
+    )
+    handle = await provider.create(SandboxSpec(image="example", ttl_s=28800))
+    gone = _sandbox_gone()
+    handle.raw.renew = AsyncMock(side_effect=gone)
+    task = provider._renewals[handle.sandbox_id]
+
+    # Without a lease nothing but this loop keeps the sandbox alive, so losing it is reported, not passed over.
+    with caplog.at_level(logging.ERROR, logger=opensandbox_provider.__name__):
+        with pytest.raises(NgFailureEvent) as ended:
+            await asyncio.wait_for(asyncio.shield(task), timeout=1)
+        await asyncio.sleep(0)  # let the task's done callback run
+
+    assert ended.value.__cause__ is gone and handle.raw.renew.await_count == 1
+    [record] = [record for record in caplog.records if "lifetime renewal failed" in record.getMessage()]
+    assert record.levelno == logging.ERROR and repr(handle.sandbox_id) in record.getMessage()
+    operation = AsyncMock()
+    with pytest.raises(NgFailureEvent, match="lifetime renewal failed"):
+        await provider._await_sdk_operation(operation, operation="get_info", sandbox_id=handle.sandbox_id, timeout_s=1)
+    operation.assert_not_awaited()
+    await provider.aclose()
+
+
+@pytest.mark.parametrize(
+    ("request_s", "setup_s", "first_renewal_s"),
+    [(0, 250, 300), (0, 700, 700), (250, 0, 300), (700, 0, 700), (200, 200, 400)],
+    ids=[
+        "setup-within-one-interval",
+        "setup-longer-than-one-interval",
+        "create-request-within-one-interval",
+        "create-request-longer-than-one-interval",
+        "create-request-and-setup-longer-than-one-interval",
+    ],
+)
+async def test_the_first_renewal_counts_the_time_since_the_create_request_was_sent(
+    fake_opensandbox_sdk: None,
+    monkeypatch: pytest.MonkeyPatch,
+    request_s: float,
+    setup_s: float,
+    first_renewal_s: float,
+) -> None:
+    """The server starts the TTL when it receives the create request and answers once the sandbox is ready, so
+    the time the request stays open (placement, image pull) is spent from the lease like the setup after it."""
+    lease_s, interval_s = 320, 300
+    monkeypatch.setattr(opensandbox_provider.random, "uniform", lambda low, high: high)
+    # The event loop's clock, which every sleep moves forward instead of waiting.
+    loop = asyncio.get_running_loop()
+    real_time, real_sleep = loop.time, asyncio.sleep
+    skipped = 0.0
+
+    async def skipping_sleep(delay: float) -> None:
+        nonlocal skipped
+        skipped += delay
+        await real_sleep(0)
+
+    monkeypatch.setattr(loop, "time", lambda: real_time() + skipped)
+    monkeypatch.setattr(asyncio, "sleep", skipping_sleep)
+    provider = opensandbox_provider.OpenSandboxProvider(
+        create={"renew_ttl_s": lease_s, "renew_interval_s": interval_s}, probe={"command": None}
+    )
+
+    async def slow_setup(handle: Any) -> None:
+        await asyncio.sleep(setup_s)
+
+    monkeypatch.setattr(provider, "_run_setup_commands", slow_setup)
+    sdk_create = FakeSandbox.create.__func__
+
+    async def slow_create(cls: Any, *args: Any, **kwargs: Any) -> Any:
+        await asyncio.sleep(request_s)
+        return await sdk_create(cls, *args, **kwargs)
+
+    monkeypatch.setattr(FakeSandbox, "create", classmethod(slow_create))
+    renewed_at: list[float] = []
+
+    async def renew(self: Any, duration: timedelta) -> None:
+        renewed_at.append(loop.time() - created_at)
+
+    monkeypatch.setattr(FakeSandbox, "renew", renew, raising=False)
+
+    created_at = loop.time()
+    await provider.create(SandboxSpec(image="example"))
+    for _ in range(1000):
+        if len(renewed_at) >= 2:
+            break
+        await real_sleep(0)
+    await provider.aclose()
+
+    # The lease has been running since the create request was sent, not since it returned or the setup ended.
+    assert renewed_at[0] == pytest.approx(first_renewal_s, abs=5)
+    if request_s + setup_s < interval_s:
+        assert renewed_at[0] < lease_s, "renewed before the lease taken at create would expire"
+    assert renewed_at[1] - renewed_at[0] == pytest.approx(interval_s, abs=5), "later renewals keep the interval"
+
+
+@pytest.mark.parametrize(
+    ("create", "ttl_s", "interval_s"),
+    [
+        ({"renew_ttl_s": 1200, "renew_interval_s": 300}, None, 300),
+        # A TTL barely above the interval: a renewal later than the interval could miss it.
+        ({"renew_interval_s": 95}, 100, 95),
+    ],
+    ids=["lease", "spec-ttl-just-above-the-interval"],
+)
+async def test_the_renewal_interval_is_jittered_by_up_to_ten_percent_earlier_and_never_later(
+    fake_opensandbox_sdk: None,
+    monkeypatch: pytest.MonkeyPatch,
+    create: dict[str, Any],
+    ttl_s: int | None,
+    interval_s: int,
+) -> None:
+    bounds: list[tuple[float, float]] = []
+    monkeypatch.setattr(opensandbox_provider.random, "uniform", lambda low, high: bounds.append((low, high)) or high)
+    sleeps: list[float] = []
+    real_sleep = asyncio.sleep
+
+    async def recording_sleep(delay: float) -> None:
+        sleeps.append(delay)
+        await real_sleep(0)
+
+    # Patched before create, so the renewal loop's first wait is recorded too, and returns at once.
+    monkeypatch.setattr(asyncio, "sleep", recording_sleep)
+    provider = opensandbox_provider.OpenSandboxProvider(create=create, probe={"command": None})
+    handle = await provider.create(SandboxSpec(image="example", ttl_s=ttl_s))
+    handle.raw.renew = AsyncMock()
+    handle.raw.kill = AsyncMock()
+    handle.raw.close = AsyncMock()
+    async with asyncio.timeout(1):
+        while handle.raw.renew.await_count < 3:
+            await real_sleep(0)
+    await provider.close(handle)
+    await provider.aclose()
+
+    assert bounds and set(bounds) == {(0.9, 1.0)}
+    # The longest wait the jitter allows is the interval itself; the first is shorter by what the create took.
+    assert sleeps.count(interval_s) >= 2
+    assert max(sleeps) == interval_s
 
 
 @dataclass(frozen=True)
@@ -423,7 +1049,7 @@ def test_sdk_import_helpers_and_retry_classification() -> None:
 
     assert opensandbox_provider._exception_status_code(StatusCodeError("rate limited")) == 429
     assert opensandbox_provider._is_retryable_create_error(
-        opensandbox_provider.OpenSandboxCreateError("create failed")
+        sandbox_failure(operation="create", failure_kind="provider_internal_error", reason="create failed")
     )
 
     from opensandbox.exceptions import (  # noqa: PLC0415
@@ -443,7 +1069,7 @@ def test_sdk_import_helpers_and_retry_classification() -> None:
     nonretryable_api_error = SandboxApiException("not found")
     nonretryable_api_error.status_code = 404
     assert opensandbox_provider._is_retryable_create_error(nonretryable_api_error) is False
-    assert opensandbox_provider._is_retryable_create_error(SandboxException("gateway timeout")) is True
+    assert opensandbox_provider._is_retryable_create_error(SandboxException("gateway timeout")) is False
 
     status_only_not_found = SandboxApiException("gone")
     status_only_not_found.status_code = 404
@@ -488,7 +1114,7 @@ def test_missing_optional_dependency_import_helpers(monkeypatch: pytest.MonkeyPa
         opensandbox_provider._require_tenacity()
 
     block_imports("opensandbox.exceptions")
-    assert opensandbox_provider._is_retryable_create_error(RuntimeError("gateway timeout")) is True
+    assert opensandbox_provider._is_retryable_create_error(RuntimeError("gateway timeout")) is False
 
 
 async def test_provider_conversion_helpers(
@@ -529,7 +1155,10 @@ async def test_direct_create_passes_platform_to_sdk_create(
         os="linux",
         arch="amd64",
     )
-    assert "network_policy" not in FakeSandbox.created_kwargs
+    assert FakeSandbox.created_kwargs["network_policy"].model_dump(by_alias=True, exclude_none=True) == {
+        "defaultAction": "deny",
+        "egress": [],
+    }
 
 
 async def test_direct_create_passes_network_policy_to_sdk_create(fake_opensandbox_sdk: None) -> None:
@@ -542,6 +1171,65 @@ async def test_direct_create_passes_network_policy_to_sdk_create(fake_opensandbo
     await provider.create(SandboxSpec(image="image:tag", provider_options={"network_policy": policy}))
 
     assert FakeSandbox.created_kwargs["network_policy"].model_dump(by_alias=True, exclude_none=True) == policy
+
+
+async def test_the_inherit_rule_sends_no_network_policy(fake_opensandbox_sdk: None) -> None:
+    provider = opensandbox_provider.OpenSandboxProvider(create={"network_rule": "inherit"}, probe={"command": None})
+
+    await provider.create(SandboxSpec(image="image:tag"))
+
+    assert "network_policy" not in FakeSandbox.created_kwargs
+
+
+@pytest.mark.parametrize(
+    ("create", "targets"),
+    [
+        ({}, ["10.0.0.7"]),
+        ({"allowed_hosts": ["pypi.org", "10.0.0.7"]}, ["10.0.0.7", "pypi.org"]),
+        ({"network_rule": "hosts_only", "allowed_hosts": ["pypi.org"]}, ["pypi.org"]),
+        ({"network_rule": "no_network"}, []),
+    ],
+    ids=["model_only", "model_only-with-hosts", "hosts_only", "no_network"],
+)
+async def test_the_default_rule_allows_its_hosts_and_a_sandboxes_own_policy_is_sent_as_given(
+    fake_opensandbox_sdk: None, monkeypatch: pytest.MonkeyPatch, create: dict[str, object], targets: list[str]
+) -> None:
+    monkeypatch.setattr(network_policy, "model_server_hosts", lambda: ["10.0.0.7"])
+    provider = opensandbox_provider.OpenSandboxProvider(create=create, probe={"command": None})
+
+    def sent() -> dict[str, object]:
+        return FakeSandbox.created_kwargs["network_policy"].model_dump(by_alias=True, exclude_none=True)
+
+    await provider.create(SandboxSpec(image="image:tag"))
+    assert sent() == {"defaultAction": "deny", "egress": [{"action": "allow", "target": t} for t in targets]}
+
+    own = {"defaultAction": "allow", "egress": []}
+    await provider.create(SandboxSpec(image="image:tag", provider_options={"network_policy": own}))
+    assert sent() == own
+
+
+@pytest.mark.parametrize(
+    ("create", "message"),
+    [
+        ({"network_rule": "model_and_tools"}, "create.network_rule must be one of"),
+        ({"network_rule": "deny"}, "create.network_rule must be one of"),
+        ({"allowed_hosts": "pypi.org"}, "create.allowed_hosts must be a list"),
+        ({"allowed_hosts": [""]}, "create.allowed_hosts entries must be non-empty strings"),
+    ],
+)
+def test_an_invalid_default_network_is_refused(create: dict[str, object], message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        opensandbox_provider.OpenSandboxProvider(create=create, probe={"command": None})
+
+
+def test_shipped_opensandbox_config_defaults_to_the_model_only_rule() -> None:
+    import yaml
+
+    config_path = Path(__file__).parents[3] / "nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml"
+    shipped = yaml.safe_load(config_path.read_text())["sandbox"]["opensandbox"]["create"]
+    assert (shipped["network_rule"], shipped["allowed_hosts"]) == ("model_only", [])
+    config = opensandbox_provider.OpenSandboxCreateConfig(**shipped)
+    assert (config.network_rule, config.allowed_hosts) == ("model_only", ())
 
 
 async def test_direct_create_passes_resource_requests_to_sdk_create(
@@ -818,6 +1506,8 @@ def test_provider_validation_and_retry_helpers() -> None:
         opensandbox_provider.OpenSandboxProvider(**{"batch_" + "create_retries": 1})
     with pytest.raises(TypeError):
         opensandbox_provider.OpenSandboxProvider(connection=object())
+    with pytest.raises(TypeError, match="diagnostics.inspect_oom must be a bool"):
+        opensandbox_provider.OpenSandboxProvider(diagnostics={"inspect_oom": "true"})
 
     assert opensandbox_provider._exception_status_code(RuntimeError("HTTP status code: 503")) == 503
     assert opensandbox_provider._exception_status_code(RuntimeError("plain error")) is None
@@ -968,7 +1658,7 @@ async def test_connection_transport_is_shared_and_closed_by_provider(fake_opensa
     assert provider._connection_config().kwargs["transport"] is transport
 
     await provider.aclose()
-    assert transport.aclosed
+    assert transport._transport.aclosed
     assert provider._transport is None
 
 
@@ -1003,9 +1693,9 @@ async def test_connection_tls_is_independent_of_pool_settings(
         else:
             transport = config.kwargs["transport"]
             if backend == "aiohttp":
-                assert transport.verify is verify
+                assert transport._transport.verify is verify
             else:
-                context = transport._pool._ssl_context
+                context = transport._transport._pool._ssl_context
                 assert context.verify_mode == (ssl.CERT_REQUIRED if verify else ssl.CERT_NONE)
                 assert context.check_hostname is verify
             assert provider._connection_config().kwargs["transport"] is transport
@@ -1037,33 +1727,60 @@ def test_connection_config_disable_pooling_sets_fresh_transport(fake_opensandbox
         connection={"transport_backend": "httpx", "domain": "sandbox.example"}
     )
     pooled_transport = pooled._connection_config().kwargs["transport"]
-    assert isinstance(pooled_transport, httpx.AsyncHTTPTransport)
-    assert pooled_transport._pool._max_keepalive_connections > 0
+    assert isinstance(pooled_transport._transport, httpx.AsyncHTTPTransport)
+    assert pooled_transport._transport._pool._max_keepalive_connections > 0
 
     # disable_connection_pooling -> same transport plumbing, but no reuse.
     fresh = opensandbox_provider.OpenSandboxProvider(
         connection={"transport_backend": "httpx", "domain": "sandbox.example", "disable_connection_pooling": True}
     )
     transport = fresh._connection_config().kwargs.get("transport")
-    assert isinstance(transport, httpx.AsyncHTTPTransport)
-    assert transport._pool._max_keepalive_connections == 0
+    assert isinstance(transport._transport, httpx.AsyncHTTPTransport)
+    assert transport._transport._pool._max_keepalive_connections == 0
 
 
 @pytest.mark.parametrize(
     ("execution", "expected"),
     [
         (SimpleNamespace(exit_code=3, error=None, complete=None), (3, None, None)),
-        (SimpleNamespace(exit_code=None, error=SimpleNamespace(), complete=None), (125, "sandbox", None)),
+        (SimpleNamespace(exit_code=3, error=SimpleNamespace(), complete=None), (3, None, None)),
         (SimpleNamespace(exit_code=None, error=None, complete=SimpleNamespace()), (0, None, None)),
     ],
-    ids=["exit-code", "error-without-code", "completed"],
+    ids=["exit-code", "explicit-nonzero-with-error", "completed"],
 )
 def test_execution_outcome_maps_sdk_results(execution: Any, expected: tuple[int, str | None, str | None]) -> None:
-    assert opensandbox_provider._execution_outcome(execution) == expected
+    assert opensandbox_provider._execution_outcome(execution, operation="exec", sandbox_id="sb") == expected
 
 
-async def test_exec_without_final_status_is_not_success(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A stream cut short (no exit code, error or completion event) must not read as exit 0."""
+@pytest.mark.parametrize(
+    ("execution", "message"),
+    [
+        (SimpleNamespace(exit_code=None, error=SimpleNamespace(), complete=None), "error without an exit code"),
+        (SimpleNamespace(exit_code=0, error=SimpleNamespace(), complete=None), "exit code 0 and an error"),
+        (SimpleNamespace(exit_code=None, error=None, complete=None), "without an exit code"),
+    ],
+)
+def test_execution_outcome_rejects_unknown_or_contradictory_status(execution: Any, message: str) -> None:
+    with pytest.raises(NgFailureEvent, match=message) as exc_info:
+        opensandbox_provider._execution_outcome(execution, operation="exec", sandbox_id="sb")
+    assert exc_info.value.failure_kind == PROVIDER_COMMAND_OUTCOME_UNKNOWN
+    assert exc_info.value.boundary == "sandbox"
+    assert exc_info.value.operation == "exec"
+    assert exc_info.value.details.sandbox_id == "sb"
+
+
+@pytest.mark.parametrize(
+    ("exit_code", "error", "message"),
+    [
+        (None, None, "without an exit code"),
+        (None, SimpleNamespace(name="CommandError", value="lost"), "error without an exit code"),
+        (0, SimpleNamespace(name="CommandError", value="lost"), "exit code 0 and an error"),
+    ],
+)
+async def test_exec_rejects_unknown_or_contradictory_stream_status(
+    monkeypatch: pytest.MonkeyPatch, exit_code: int | None, error: Any, message: str
+) -> None:
+    """Partial output and inconsistent SDK fields cannot turn provider loss into a scored command result."""
 
     class FakeRunCommandOpts:
         def __init__(self, **kwargs: Any) -> None:
@@ -1072,8 +1789,8 @@ async def test_exec_without_final_status_is_not_success(monkeypatch: pytest.Monk
     async def run(_command: str, *, opts: FakeRunCommandOpts, handlers: Any = None) -> Any:
         return SimpleNamespace(
             logs=SimpleNamespace(stdout=[SimpleNamespace(text="partial")], stderr=[]),
-            error=None,
-            exit_code=None,
+            error=error,
+            exit_code=exit_code,
             complete=None,
         )
 
@@ -1086,12 +1803,8 @@ async def test_exec_without_final_status_is_not_success(monkeypatch: pytest.Monk
     raw = SimpleNamespace(commands=SimpleNamespace(run=run))
     handle = opensandbox_provider.SandboxHandle(sandbox_id="sandbox-1", provider_name="opensandbox", raw=raw)
 
-    result = await provider.exec(handle, "pytest", timeout_s=30)
-
-    assert result.return_code == 125
-    assert result.error_type == "sandbox"
-    assert result.stdout == "partial"
-    assert result.stderr == "Command ended without a final status: no exit code, error or completion event"
+    with raises_failure(PROVIDER_COMMAND_OUTCOME_UNKNOWN, match=message):
+        await provider.exec(handle, "pytest", timeout_s=30)
 
 
 async def test_exec_file_operations_and_reference_validation(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -1113,7 +1826,7 @@ async def test_exec_file_operations_and_reference_validation(monkeypatch: pytest
                 return SimpleNamespace(
                     logs=SimpleNamespace(stdout=[], stderr=[FakeLog("stderr")]),
                     error=SimpleNamespace(name="CommandError", value="failed"),
-                    exit_code=None,
+                    exit_code=3,
                 )
             return SimpleNamespace(
                 logs=SimpleNamespace(stdout=[FakeLog("stdout")], stderr=[]),
@@ -1126,8 +1839,10 @@ async def test_exec_file_operations_and_reference_validation(monkeypatch: pytest
         def __init__(self) -> None:
             self.writes: list[tuple[str, str | bytes]] = []
 
-        async def write_file(self, target_path: str, data: str | bytes) -> None:
-            self.writes.append((target_path, data))
+        async def write_file(self, target_path: str, data: Any) -> None:
+            if isinstance(data, (str, bytes)):
+                raise TypeError("write_file needs a stream")
+            self.writes.append((target_path, data.read()))
 
         async def read_bytes_stream(self, source_path: str) -> Any:
             async def chunks() -> Any:
@@ -1176,8 +1891,8 @@ async def test_exec_file_operations_and_reference_validation(monkeypatch: pytest
     }
 
     result = await provider.exec(handle, "fail", user="agent")
-    assert result.return_code == 125
-    assert result.error_type == "sandbox"
+    assert result.return_code == 3
+    assert result.error_type is None
     assert result.stderr == "stderr\nCommandError: failed"
     assert raw.commands.calls[1][0] == "su -s /bin/sh -c fail agent"
 
@@ -1306,17 +2021,131 @@ async def test_exec_background_polls_status_and_logs(monkeypatch: pytest.MonkeyP
     assert raw.commands.log_calls == ["exec-42"]
 
 
+class _ArgvCommands:
+    """The SDK's command service, recording what ``commands.run`` receives and printing its argv's last item."""
+
+    def __init__(self) -> None:
+        self.run_calls: list[tuple[Any, dict[str, Any]]] = []
+
+    async def run(self, command: Any, *, opts: Any, handlers: Any = None) -> Any:
+        self.run_calls.append((command, opts.kwargs))
+        if opts.kwargs.get("background"):
+            return SimpleNamespace(id="exec-argv")
+        return SimpleNamespace(
+            logs=SimpleNamespace(stdout=[SimpleNamespace(text=command[-1])], stderr=[]),
+            error=None,
+            exit_code=0,
+        )
+
+    async def get_command_status(self, execution_id: str) -> Any:
+        return SimpleNamespace(running=False, exit_code=0, error=None)
+
+    async def get_background_command_logs(self, execution_id: str) -> Any:
+        return SimpleNamespace(content=self.run_calls[-1][0][-1], cursor=None)
+
+
+def _argv_provider(
+    monkeypatch: pytest.MonkeyPatch, *, background_exec: bool = False, sdk_sends_argv: bool = True
+) -> tuple[Any, Any, _ArgvCommands]:
+    class FakeRunCommandOpts:
+        def __init__(self, **kwargs: Any) -> None:
+            self.kwargs = kwargs
+
+    monkeypatch.setattr(
+        opensandbox_provider, "_require_opensandbox_sdk", lambda: (object, object, FakeRunCommandOpts, object, object)
+    )
+    monkeypatch.setattr(opensandbox_provider, "_sdk_sends_argv", lambda: sdk_sends_argv)
+    monkeypatch.setattr(asyncio, "sleep", _no_sleep)
+    provider = opensandbox_provider.OpenSandboxProvider(
+        connection={"request_timeout_s": 5},
+        probe={"command": None},
+        operations={"background_exec": background_exec, "background_poll_interval_s": 0.01},
+    )
+    commands = _ArgvCommands()
+    handle = opensandbox_provider.SandboxHandle(
+        sandbox_id="sandbox-argv", provider_name="opensandbox", raw=SimpleNamespace(commands=commands)
+    )
+    return provider, handle, commands
+
+
+@pytest.mark.parametrize("background_exec", [False, True])
+@pytest.mark.parametrize("user, uid", [(None, None), ("root", 0), (0, 0), (1000, 1000)])
+async def test_exec_sends_an_argument_list_to_execd_as_argv(
+    monkeypatch: pytest.MonkeyPatch, background_exec: bool, user: Any, uid: int | None
+) -> None:
+    provider, handle, commands = _argv_provider(monkeypatch, background_exec=background_exec)
+    assert provider.exec_takes_argv()
+
+    result = await provider.exec(handle, ("printf", "%s", "a;b $HOME"), cwd="/repo", timeout_s=2, user=user)
+
+    assert (result.return_code, result.stdout) == (0, "a;b $HOME")
+    [(command, opts)] = commands.run_calls
+    # The SDK gets the list itself (it sends a list as execd's `argv`), never a `bash -c` or `su -c` string.
+    assert command == ["printf", "%s", "a;b $HOME"] and type(command) is list
+    assert opts.get("uid") == uid
+    # A background command's execd timer is a backstop, set half the headroom after Gym's own deadline.
+    execd_timeout_s = 2 + provider._operations.command_timeout_headroom_s / 2 if background_exec else 2
+    assert opts["working_directory"] == "/repo" and opts["timeout"] == timedelta(seconds=execd_timeout_s)
+    assert opts.get("background", False) is background_exec
+
+
+@pytest.mark.parametrize(
+    "sdk_sends_argv, user, message",
+    [
+        (True, "agent", "switches to a user name only through su"),
+        (False, None, r"opensandbox>=1\.1\.0"),
+    ],
+)
+async def test_exec_refuses_an_argument_list_it_cannot_send_without_a_shell(
+    monkeypatch: pytest.MonkeyPatch, sdk_sends_argv: bool, user: Any, message: str
+) -> None:
+    provider, handle, commands = _argv_provider(monkeypatch, sdk_sends_argv=sdk_sends_argv)
+    # The capability answer follows the SDK, so AsyncSandbox.exec hands no list to a provider that would refuse all.
+    assert provider.exec_takes_argv() is sdk_sends_argv
+
+    with pytest.raises(SandboxExecArgvUnsupportedError, match=message):
+        await provider.exec(handle, ["id"], user=user)
+
+    assert commands.run_calls == []
+    # Shell text still switches to a user name through su.
+    await provider.exec(handle, "id", user="agent")
+    assert commands.run_calls[0][0] == "su -s /bin/sh -c id agent"
+
+
+@pytest.mark.parametrize(
+    "installed, sends_argv", [("0.1.15", False), ("1.1.0", True), ("1.2.0", True), ("1.1.2.dev20261020", True)]
+)
+def test_sdk_sends_argv_from_the_first_sdk_that_takes_an_argument_list(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, installed: str, sends_argv: bool
+) -> None:
+    monkeypatch.setattr("importlib.metadata.version", lambda name: installed)
+    with caplog.at_level(logging.WARNING, logger=opensandbox_provider.__name__):
+        assert opensandbox_provider._sdk_sends_argv.__wrapped__() is sends_argv
+    # An older SDK is named with the requirement, which the refusal through AsyncSandbox.exec does not carry.
+    requirement_logged = f"opensandbox {installed} cannot send an exec argument list" in caplog.text
+    assert requirement_logged is not sends_argv
+    assert (opensandbox_provider.ARGV_SDK_REQUIREMENT in caplog.text) is not sends_argv
+
+
+def test_sdk_sends_no_argv_without_the_sdk(monkeypatch: pytest.MonkeyPatch) -> None:
+    def missing(name: str) -> str:
+        raise importlib.metadata.PackageNotFoundError(name)
+
+    monkeypatch.setattr("importlib.metadata.version", missing)
+    assert opensandbox_provider._sdk_sends_argv.__wrapped__() is False
+
+
 # execd reports the kill at a command's timeout like any signal death: exit code -1, "signal: killed".
 @pytest.mark.parametrize(
     "exit_code,ran_s,timeout_s,expected",
     [
-        (-1, 30.0, 30, (124, "timeout")),  # killed at its timeout
+        (-1, 30.0, 30, (-1, None)),  # killed at its timeout
         (-1, 1.0, 30, (-1, None)),  # killed before its deadline, e.g. by the OOM killer
         (7, 30.0, 30, (7, None)),  # exited on its own at the deadline
         (-1, 30.0, 0, (-1, None)),  # a zero timeout enforces none
     ],
 )
-async def test_exec_background_reports_a_kill_at_the_timeout_as_a_timeout(
+async def test_exec_background_does_not_infer_timeout_from_signal_and_elapsed_time(
     monkeypatch: pytest.MonkeyPatch, exit_code: int, ran_s: float, timeout_s: int, expected: tuple
 ) -> None:
     started_at = datetime(2026, 10, 23, 17, 9, 8, 950131, tzinfo=timezone.utc)
@@ -1389,9 +2218,8 @@ def _background_provider(
     )
 
 
-# Without execd's timestamps the client times a background command from the submit that ran to the status that
-# showed it finished. Submit retries before it and log reads after it are not the command's time.
-async def test_exec_background_without_timestamps_leaves_out_submit_retries_and_log_reads(
+# An uncertain submission must not be repeated, regardless of eventual command timing.
+async def test_background_submit_failure_is_not_replayed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     class Backend502Error(Exception):
@@ -1417,14 +2245,95 @@ async def test_exec_background_without_timestamps_leaves_out_submit_retries_and_
     commands = FakeCommands()
     provider, handle = _background_provider(monkeypatch, commands, retries=3, retry_delay_s=0.01)
 
-    result = await provider.exec(handle, "bash solve.sh", timeout_s=0.25)
+    with raises_failure(PROVIDER_UNAVAILABLE):
+        await provider.exec(handle, "bash solve.sh", timeout_s=0.25)
+    assert commands.submits == 1
 
+
+def _sdk_transport_failure(*chain: BaseException) -> Exception:
+    """``chain`` (outermost first) wrapped the way the OpenSandbox SDK wraps its HTTP client's error."""
+    from opensandbox.exceptions import SandboxInternalException
+
+    for outer, inner in zip(chain, chain[1:]):
+        outer.__cause__ = inner
+    return SandboxInternalException("Network connectivity error", cause=chain[0])
+
+
+def _aiohttp_connect_timeout() -> list[BaseException]:
+    import aiohttp
+
+    os_error = TimeoutError(110, "Connection timed out")
+    connector = aiohttp.ClientConnectorError(SimpleNamespace(host="sandbox.invalid", port=80, ssl="default"), os_error)
+    return [httpx.ConnectError(str(connector)), connector, os_error]
+
+
+def _aiohttp_reset_after_send() -> list[BaseException]:
+    import aiohttp
+
+    client_error = aiohttp.ClientOSError(104, "Connection reset by peer")
+    return [httpx.ConnectError(str(client_error)), client_error, ConnectionResetError(104, "Connection reset by peer")]
+
+
+@pytest.mark.parametrize(
+    ("chain", "resent"),
+    [
+        pytest.param(lambda: [httpx.ConnectError("[Errno 110] Connection timed out")], True, id="connect"),
+        pytest.param(lambda: [httpx.ConnectTimeout("connect")], True, id="connect-timeout"),
+        pytest.param(lambda: [httpx.PoolTimeout("pool")], True, id="pool-timeout"),
+        pytest.param(_aiohttp_connect_timeout, True, id="aiohttp-connect"),
+        pytest.param(_aiohttp_reset_after_send, False, id="aiohttp-reset-after-send"),
+        pytest.param(lambda: [httpx.ReadTimeout("read")], False, id="read-timeout"),
+        pytest.param(lambda: [httpx.RemoteProtocolError("disconnected")], False, id="dropped"),
+    ],
+)
+async def test_background_submit_is_sent_again_only_when_it_never_left_the_client(
+    monkeypatch: pytest.MonkeyPatch, chain: Any, resent: bool
+) -> None:
+    class FakeCommands:
+        submits = 0
+
+        async def run(self, command: str, *, opts: Any) -> Any:
+            self.submits += 1
+            if self.submits == 1:
+                raise _sdk_transport_failure(*chain())
+            return SimpleNamespace(id="exec-42")
+
+        async def get_command_status(self, execution_id: str) -> Any:
+            return SimpleNamespace(running=False, exit_code=0, error=None)
+
+        async def get_background_command_logs(self, execution_id: str) -> Any:
+            return SimpleNamespace(content="done", cursor=None)
+
+    commands = FakeCommands()
+    provider, handle = _background_provider(monkeypatch, commands, retries=3, retry_delay_s=0, retry_max_delay_s=0)
+
+    if resent:
+        result = await provider.exec(handle, "bash solve.sh", timeout_s=5)
+        assert result.return_code == 0
+        assert commands.submits == 2
+    else:
+        with pytest.raises(NgFailureEvent):
+            await provider.exec(handle, "bash solve.sh", timeout_s=5)
+        assert commands.submits == 1
+
+
+async def test_unsent_submit_stops_at_the_operation_retry_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    class FakeCommands:
+        submits = 0
+
+        async def run(self, command: str, *, opts: Any) -> Any:
+            self.submits += 1
+            raise _sdk_transport_failure(httpx.ConnectError("[Errno 110] Connection timed out"))
+
+    commands = FakeCommands()
+    provider, handle = _background_provider(monkeypatch, commands, retries=2, retry_delay_s=0, retry_max_delay_s=0)
+
+    with raises_failure(PROVIDER_UNAVAILABLE):
+        await provider.exec(handle, "bash solve.sh", timeout_s=5)
     assert commands.submits == 3
-    assert (result.return_code, result.error_type) == (-1, None)
-    assert (result.stdout, result.stderr) == ("partial output", "signal: killed")
 
 
-async def test_exec_background_without_timestamps_reports_a_command_that_ran_to_its_timeout(
+async def test_background_signal_exit_near_deadline_keeps_unknown_cause(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     class FakeCommands:
@@ -1443,8 +2352,115 @@ async def test_exec_background_without_timestamps_reports_a_command_that_ran_to_
 
     result = await provider.exec(handle, "bash solve.sh", timeout_s=0.25)
 
+    assert (result.return_code, result.error_type) == (-1, None)
+    assert result.stderr == "signal: killed"
+
+
+class _DeadlineCommands:
+    """A background command that runs until it is interrupted, or for ``runs_s`` on its own."""
+
+    def __init__(self, *, runs_s: float = 60.0, interrupt_error: Exception | None = None) -> None:
+        self.runs_s = runs_s
+        self.interrupt_error = interrupt_error
+        self.interrupts: list[str] = []
+        self.opts: Any = None
+        self.killed = False
+
+    async def run(self, command: str, *, opts: Any) -> Any:
+        self.opts = opts
+        self.submitted = asyncio.get_running_loop().time()
+        return SimpleNamespace(id="exec-42")
+
+    async def interrupt(self, execution_id: str) -> None:
+        self.interrupts.append(execution_id)
+        if self.interrupt_error is not None:
+            raise self.interrupt_error
+        self.killed = True
+
+    async def get_command_status(self, execution_id: str) -> Any:
+        if self.killed:
+            return SimpleNamespace(running=False, exit_code=-1, error="signal: killed")
+        if asyncio.get_running_loop().time() - self.submitted < self.runs_s:
+            return SimpleNamespace(running=True, exit_code=None, error=None)
+        return SimpleNamespace(running=False, exit_code=-1, error="signal: killed")
+
+    async def get_background_command_logs(self, execution_id: str) -> Any:
+        return SimpleNamespace(content="partial output", cursor=None)
+
+
+# execd reports its own timeout kill only as a signal death, so Gym enforces the deadline and owns the outcome.
+async def test_background_command_running_at_gym_deadline_is_interrupted_and_times_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    commands = _DeadlineCommands()
+    provider, handle = _background_provider(monkeypatch, commands, command_timeout_headroom_s=2.0)
+
+    result = await provider.exec(handle, "bash solve.sh", timeout_s=0.2)
+
+    assert commands.interrupts == ["exec-42"]
+    # execd's own timer is a backstop past Gym's deadline.
+    assert commands.opts.kwargs["timeout"] == timedelta(seconds=1.2)
     assert (result.return_code, result.error_type) == (124, "timeout")
-    assert result.stderr == "signal: killed\nCommand timed out after 0.25s; OpenSandbox execd killed it"
+    assert result.stdout == "partial output"
+    assert result.stderr == "signal: killed\nCommand timed out after 0.2s; Gym interrupted it"
+
+
+async def test_background_command_finishing_before_gym_deadline_is_not_interrupted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    commands = _DeadlineCommands(runs_s=0.05)
+    provider, handle = _background_provider(monkeypatch, commands)
+
+    result = await provider.exec(handle, "bash solve.sh", timeout_s=5)
+
+    assert commands.interrupts == []
+    assert (result.return_code, result.error_type) == (-1, None)
+    assert result.stderr == "signal: killed"
+
+
+# A status outage that spans Gym's deadline keeps the polling cadence and backoff; it does not busy-poll.
+async def test_background_status_outage_across_gym_deadline_keeps_polling_cadence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class Backend503Error(Exception):
+        status_code = 503
+
+    class OutageCommands(_DeadlineCommands):
+        status_calls = 0
+
+        async def get_command_status(self, execution_id: str) -> Any:
+            self.status_calls += 1
+            if asyncio.get_running_loop().time() - self.submitted >= 0.08:
+                raise Backend503Error("Get command status failed. Status code: 503")
+            return await super().get_command_status(execution_id)
+
+    commands = OutageCommands()
+    provider, handle = _background_provider(
+        monkeypatch,
+        commands,
+        command_timeout_headroom_s=0.5,
+        status_recovery_timeout_s=0.2,
+        retry_delay_s=0.01,
+    )
+
+    with pytest.raises(NgFailureEvent):
+        await provider.exec(handle, "bash solve.sh", timeout_s=0.1)
+
+    assert commands.interrupts == []
+    # ~0.2 s of outage at the 0.01-0.02 s cadence is a few dozen reads at most, not thousands.
+    assert commands.status_calls < 60
+
+
+# A refused interrupt (e.g. the command finished just before it) proves nothing; the reported exit is kept.
+async def test_background_refused_interrupt_keeps_the_reported_exit(monkeypatch: pytest.MonkeyPatch) -> None:
+    commands = _DeadlineCommands(runs_s=0.4, interrupt_error=RuntimeError("Interrupt command failed: 404"))
+    provider, handle = _background_provider(monkeypatch, commands, command_timeout_headroom_s=2.0)
+
+    result = await provider.exec(handle, "bash solve.sh", timeout_s=0.2)
+
+    assert commands.interrupts == ["exec-42"]
+    assert (result.return_code, result.error_type) == (-1, None)
+    assert result.stderr == "signal: killed"
 
 
 # execd's init and error stamps (ms) for commands run with `timeout_s` on an OpenSandbox cell (2026-10-28).
@@ -1454,13 +2470,13 @@ LIVE_INIT_MS = 1793227333925
 @pytest.mark.parametrize(
     "command,exit_code,ran_ms,timeout_s,expected",
     [
-        ("sleep 30", -1, 2999, 3, (124, "timeout")),
+        ("sleep 30", -1, 2999, 3, (-1, None)),
         ("kill -9 $$", -1, 0, 3, (-1, None)),
         ("sleep 1; kill -9 $$", -1, 1001, 3, (-1, None)),
         ("exit 7", 7, 1, 3, (7, None)),
-        ("sleep 30", -1, 499, 0.5, (124, "timeout")),
+        ("sleep 30", -1, 499, 0.5, (-1, None)),
         ("kill -9 $$", -1, 0, 0.5, (-1, None)),
-        ("sleep 30", -1, 201, 0.2, (124, "timeout")),
+        ("sleep 30", -1, 201, 0.2, (-1, None)),
         ("kill -9 $$", -1, 1, 0.2, (-1, None)),
         ("sleep 30", -1, 2999, None, (-1, None)),  # no timeout, so execd killed it for another reason
     ],
@@ -1482,9 +2498,7 @@ async def test_exec_times_a_command_with_execd_stamps(
     class FakeCommands:
         async def run(self, command: str, *, opts: FakeRunCommandOpts, handlers: Any = None) -> Any:
             await asyncio.sleep(submit_delay_s)
-            await handlers.on_init(SimpleNamespace(id="exec-1", timestamp=LIVE_INIT_MS))
             error = SimpleNamespace(name="CommandExecError", value=str(exit_code), timestamp=LIVE_INIT_MS + ran_ms)
-            await handlers.on_error(error)
             return SimpleNamespace(
                 logs=SimpleNamespace(stdout=[SimpleNamespace(text="partial output")], stderr=[]),
                 error=error,
@@ -1508,7 +2522,7 @@ async def test_exec_times_a_command_with_execd_stamps(
     assert result.stderr == f"CommandExecError: {exit_code}{note}"
 
 
-@pytest.mark.parametrize("ran_s,expected", [(0.25, (124, "timeout")), (0.0, (-1, None))])
+@pytest.mark.parametrize("ran_s,expected", [(0.25, (-1, None)), (0.0, (-1, None))])
 async def test_exec_without_execd_stamps_times_the_command_by_its_events(
     monkeypatch: pytest.MonkeyPatch, ran_s: float, expected: tuple
 ) -> None:
@@ -1519,10 +2533,8 @@ async def test_exec_without_execd_stamps_times_the_command_by_its_events(
     class FakeCommands:
         async def run(self, command: str, *, opts: FakeRunCommandOpts, handlers: Any = None) -> Any:
             await asyncio.sleep(0.3)  # before execd started it
-            await handlers.on_init(SimpleNamespace(id="exec-1"))
             await asyncio.sleep(ran_s)
             error = SimpleNamespace(name="CommandExecError", value="-1")
-            await handlers.on_error(error)
             return SimpleNamespace(
                 logs=SimpleNamespace(stdout=[], stderr=[]), error=error, exit_code=-1, complete=None
             )
@@ -1538,23 +2550,6 @@ async def test_exec_without_execd_stamps_times_the_command_by_its_events(
     result = await provider.exec(handle, "bash solve.sh", timeout_s=0.25)
 
     assert (result.return_code, result.error_type) == expected
-
-
-@pytest.mark.parametrize(
-    "elapsed_s,timeout_s,expected",
-    [
-        (0.001, 0.1, False),  # died at once under a short timeout
-        (0.1, 0.1, True),
-        (0.095, 0.1, True),  # within a tenth of the timeout
-        (29.8, 30, True),
-        (29.7, 30, False),  # the allowance stays 0.25 s for long timeouts
-        (1.0, 30, False),
-    ],
-)
-def test_the_timeout_allowance_is_at_most_a_tenth_of_the_timeout(
-    elapsed_s: float, timeout_s: float, expected: bool
-) -> None:
-    assert opensandbox_provider._killed_at_timeout(-1, elapsed_s, timeout_s) is expected
 
 
 DELETED_OUTPUT_LOG_ERROR = (
@@ -1623,14 +2618,16 @@ async def test_exec_background_keeps_exit_status_when_the_command_deleted_its_ou
             error_type=None,
         )
     else:
-        with pytest.raises(SandboxApiException, match="combined output file|HTTP 500"):
+        with raises_failure(PROVIDER_REQUEST_FAILED) as caught:
             await provider.exec(handle, "/tests/test.sh", timeout_s=30)
+        assert isinstance(caught.value.__cause__, SandboxApiException)
+        assert caught.value.http_status == 500
     # A deleted output file cannot come back, so it is read once; other 500s keep their retries.
     assert commands.log_calls == (1 if log_error == DELETED_OUTPUT_LOG_ERROR else 3)
 
 
 @pytest.mark.asyncio
-async def test_exec_background_reports_oom_status_after_502(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_exec_background_preserves_unattributed_oom_reason_after_502(monkeypatch: pytest.MonkeyPatch) -> None:
     class Backend502Error(Exception):
         status_code = 502
 
@@ -1645,10 +2642,10 @@ async def test_exec_background_reports_oom_status_after_502(monkeypatch: pytest.
         def __init__(self) -> None:
             self.commands = FakeCommands()
             self.statuses = [
-                SimpleNamespace(state="Running", reason=None, message=None),
+                SimpleNamespace(state="Running", reason="OOMKilled", message="not terminal yet"),
                 SimpleNamespace(
                     state="Failed",
-                    reason="FAILED",
+                    reason="OOMKilled",
                     message="container sandbox terminated with OOMKilled (exit code 137); " + "x" * 1000,
                 ),
             ]
@@ -1671,21 +2668,392 @@ async def test_exec_background_reports_oom_status_after_502(monkeypatch: pytest.
     raw = FakeRaw()
     handle = opensandbox_provider.SandboxHandle(sandbox_id="sandbox-oom", provider_name="opensandbox", raw=raw)
 
-    with pytest.raises(opensandbox_provider.SandboxBackendUnreachableError) as exc_info:
+    with raises_failure(PROVIDER_UNAVAILABLE) as exc_info:
         await provider.exec(handle, "allocate memory", timeout_s=30)
 
+    assert exc_info.value.details.sandbox_id == "sandbox-oom"
     message = str(exc_info.value)
-    assert "OOM-killed" in message
+    assert "is unavailable" in message
     assert "SandboxResources.memory_mib" not in message
-    assert "reason='FAILED'" in message
+    assert "reason='OOMKilled'" in message
     assert len(message) < 800
-    assert isinstance(exc_info.value.__cause__, Backend502Error)
+    assert isinstance(exc_info.value.__cause__.__cause__, Backend502Error)
     assert raw.info_calls == 2
 
-    raw.statuses = [SimpleNamespace(state="Failed", reason="FAILED", message="sandbox node was drained")]
-    raw.info_calls = 0
-    with pytest.raises(Backend502Error, match="Get command status failed"):
-        await provider.exec(handle, "retry after non-OOM failure", timeout_s=30)
+
+@pytest.mark.parametrize(
+    ("inspect", "oom_confirmed"),
+    [
+        (
+            "Pod Name: sandbox-pod\nContainers:\n  sandbox:\n"
+            "    State:          Terminated (exit=137, reason=OOMKilled)\n",
+            True,
+        ),
+        (
+            "Pod Name: sandbox-pod\nContainers:\n  sandbox:\n"
+            "    State:          Terminated (exit=137, reason=Error)\n"
+            "  egress:\n    State:          Terminated (exit=137, reason=OOMKilled)\n",
+            False,
+        ),
+    ],
+)
+@pytest.mark.parametrize("control_status", ["unavailable", "container_failed"])
+async def test_exec_background_retries_timed_out_status_then_checks_ended_sandbox(
+    monkeypatch: pytest.MonkeyPatch, inspect: str, oom_confirmed: bool, control_status: str
+) -> None:
+    """A read timeout keeps the submitted command alive; a later 410 needs current-container OOM proof."""
+    from nemo_gym.client import http_client
+
+    class Backend410Error(Exception):
+        status_code = 410
+
+    class Backend502Error(Exception):
+        status_code = 502
+
+    class FakeCommands:
+        def __init__(self) -> None:
+            self.run_calls = 0
+            self.status_calls: list[str] = []
+            self.log_calls = 0
+
+        async def run(self, command: str, *, opts: Any) -> Any:
+            self.run_calls += 1
+            return SimpleNamespace(id="exec-oom")
+
+        async def get_command_status(self, execution_id: str) -> Any:
+            self.status_calls.append(execution_id)
+            if len(self.status_calls) == 1:
+                raise TimeoutError("Timed out during OpenSandbox command status after 10s")
+            if len(self.status_calls) == 2:
+                raise Backend502Error("HTTP 502 [BACKEND_CONNECTION_FAILED] backend connection failed")
+            raise Backend410Error("HTTP 410 [SANDBOX::ENDED] Sandbox sandbox-oom has ended (OOMKilled)")
+
+        async def get_background_command_logs(self, execution_id: str) -> Any:
+            self.log_calls += 1
+            return SimpleNamespace(content="unexpected", cursor=None)
+
+    class FakeConnectionConfig:
+        def __init__(self, **kwargs: Any) -> None:
+            self.kwargs = kwargs
+
+        def get_base_url(self) -> str:
+            return "https://sandbox.example/v1"
+
+        def get_api_key(self) -> str:
+            return "key"
+
+    class FakeResponse:
+        def __init__(self, status: int, body: str) -> None:
+            self.status = status
+            self.content = SimpleNamespace(read=AsyncMock(return_value=body.encode()))
+
+        async def __aenter__(self) -> Any:
+            return self
+
+        async def __aexit__(self, exc_type: Any, exc: Any, traceback: Any) -> None:
+            return None
+
+    no_oom = FakeResponse(200, "Pod Name: sandbox-pod\nContainers:\n  sandbox:\n    State: Running\n")
+    request = AsyncMock(side_effect=[no_oom, no_oom, FakeResponse(200, inspect)])
+    monkeypatch.setattr(http_client, "request", request)
+    monkeypatch.setattr(
+        opensandbox_provider,
+        "_require_opensandbox_sdk",
+        lambda: (object, FakeConnectionConfig, dict, object, object),
+    )
+    monkeypatch.setattr(asyncio, "sleep", _no_sleep)
+    provider = opensandbox_provider.OpenSandboxProvider(
+        diagnostics={"inspect_oom": True},
+        connection={"domain": "sandbox.example", "api_key": "key", "request_timeout_s": 5},
+        probe={"command": None},
+        operations={"background_exec": True, "retries": 0},
+    )
+    commands = FakeCommands()
+    get_info = (
+        AsyncMock(side_effect=RuntimeError("status unavailable"))
+        if control_status == "unavailable"
+        else AsyncMock(
+            side_effect=[
+                SimpleNamespace(status=SimpleNamespace(state="Running", reason=None)),
+                SimpleNamespace(status=SimpleNamespace(state="Running", reason=None)),
+                SimpleNamespace(status=SimpleNamespace(state="Failed", reason="ContainerFailed", message="ended")),
+            ]
+        )
+    )
+    raw = SimpleNamespace(commands=commands, get_info=get_info)
+    handle = opensandbox_provider.SandboxHandle(sandbox_id="sandbox-oom", provider_name="opensandbox", raw=raw)
+
+    if oom_confirmed:
+        with raises_failure(PROVIDER_OOM_KILLED, match="inspect confirms") as exc_info:
+            await provider.exec(handle, "allocate memory", timeout_s=30)
+        assert (
+            isinstance(exc_info.value.__cause__.__cause__, Backend410Error)
+            if oom_confirmed
+            else isinstance(exc_info.value.__cause__, Backend410Error)
+        )
+        assert exc_info.value.details.sandbox_id == "sandbox-oom"
+        assert exc_info.value.details.provider_status_reason == (
+            "ContainerFailed" if control_status == "container_failed" else None
+        )
+        assert exc_info.value.details.provider == "opensandbox"
+    else:
+        with raises_failure(PROVIDER_UNAVAILABLE) as exc_info:
+            await provider.exec(handle, "allocate memory", timeout_s=30)
+        if control_status == "container_failed":
+            assert exc_info.value.details.provider_status_reason == "ContainerFailed"
+            assert isinstance(exc_info.value.__cause__.__cause__, Backend410Error)
+        else:
+            assert isinstance(exc_info.value.__cause__, Backend410Error)
+
+    assert commands.run_calls == 1
+    assert commands.status_calls == ["exec-oom", "exec-oom", "exec-oom"]
+    assert commands.log_calls == 0
+    assert request.await_count == 3
+    assert request.await_args.args[1].endswith("/sandboxes/sandbox-oom/diagnostics/inspect")
+
+
+@pytest.mark.parametrize(
+    ("inspect", "oom_confirmed"),
+    [
+        (
+            "Pod Name: sandbox-pod\nContainers:\n  sandbox:\n"
+            "    State:          Terminated (exit=137, reason=OOMKilled)\n",
+            True,
+        ),
+        (
+            "Pod Name: sandbox-pod\nContainers:\n  sandbox:\n    State:          Running\n",
+            False,
+        ),
+        (
+            "Pod Name: sandbox-pod\nContainers:\n  sandbox:\n"
+            "    State:          Terminated (exit=137, reason=Error)\n"
+            "  egress:\n    State:          Terminated (exit=137, reason=OOMKilled)\n",
+            False,
+        ),
+    ],
+)
+async def test_exec_background_inspects_current_container_after_persistent_status_timeout(
+    monkeypatch: pytest.MonkeyPatch, inspect: str, oom_confirmed: bool
+) -> None:
+    """A status-only timeout can prove an OOM when get_info is unavailable, but cannot infer one."""
+    from nemo_gym.client import http_client
+
+    class FakeCommands:
+        def __init__(self) -> None:
+            self.run_calls = 0
+            self.status_calls: list[str] = []
+            self.log_calls = 0
+
+        async def run(self, command: str, *, opts: Any) -> Any:
+            self.run_calls += 1
+            return SimpleNamespace(id="exec-timeout")
+
+        async def get_command_status(self, execution_id: str) -> Any:
+            self.status_calls.append(execution_id)
+            raise TimeoutError("command status route timed out")
+
+        async def get_background_command_logs(self, execution_id: str) -> Any:
+            self.log_calls += 1
+            pytest.fail("logs cannot be fetched without a final status")
+
+    class FakeConnectionConfig:
+        def __init__(self, **kwargs: Any) -> None:
+            self.kwargs = kwargs
+
+        def get_base_url(self) -> str:
+            return "https://sandbox.example/v1"
+
+        def get_api_key(self) -> str:
+            return "key"
+
+    class FakeResponse:
+        status = 200
+
+        def __init__(self) -> None:
+            self.content = SimpleNamespace(read=AsyncMock(return_value=inspect.encode()))
+
+        async def __aenter__(self) -> Any:
+            return self
+
+        async def __aexit__(self, exc_type: Any, exc: Any, traceback: Any) -> None:
+            return None
+
+    request = AsyncMock(return_value=FakeResponse())
+    monkeypatch.setattr(http_client, "request", request)
+    monkeypatch.setattr(
+        opensandbox_provider,
+        "_require_opensandbox_sdk",
+        lambda: (object, FakeConnectionConfig, dict, object, object),
+    )
+    provider = opensandbox_provider.OpenSandboxProvider(
+        diagnostics={"inspect_oom": True},
+        connection={"domain": "sandbox.example", "api_key": "key", "request_timeout_s": 5},
+        probe={"command": None},
+        operations={"background_exec": True, "retries": 0, "background_poll_interval_s": 0.001},
+    )
+    provider._operations = replace(provider._operations, status_recovery_timeout_s=0.02)
+    commands = FakeCommands()
+    raw = SimpleNamespace(commands=commands, get_info=AsyncMock(side_effect=RuntimeError("status unavailable")))
+    handle = opensandbox_provider.SandboxHandle(sandbox_id="sandbox-timeout", provider_name="opensandbox", raw=raw)
+
+    if oom_confirmed:
+        with raises_failure(PROVIDER_OOM_KILLED, match="inspect confirms") as exc_info:
+            await provider.exec(handle, "agent command", timeout_s=10_800)
+        assert isinstance(exc_info.value.__cause__.__cause__, TimeoutError)
+        assert exc_info.value.details.sandbox_id == "sandbox-timeout"
+    else:
+        with raises_failure(PROVIDER_STATUS_UNAVAILABLE, match="unavailable beyond"):
+            await provider.exec(handle, "agent command", timeout_s=10_800)
+        assert len(commands.status_calls) >= 2
+
+    assert commands.run_calls == 1
+    assert set(commands.status_calls) == {"exec-timeout"}
+    assert commands.log_calls == 0
+    assert request.await_count >= 1
+    assert request.await_args.args[1].endswith("/sandboxes/sandbox-timeout/diagnostics/inspect")
+
+
+@pytest.mark.parametrize(
+    ("inspect", "status_code", "evidence"),
+    [
+        (
+            "Pod Name: sandbox-pod\nContainers:\n  sandbox:\n"
+            "    State:          Terminated (exit=137, reason=OOMKilled)\n"
+            "  egress:\n    State:          Running (since today)\n",
+            200,
+            "sandbox State: Terminated (exit=137, reason=OOMKilled)",
+        ),
+        (
+            "Container ID: abc123\nRunning: False\nOOMKilled: True\nExit Code: 137\n",
+            200,
+            "Docker OOMKilled: True",
+        ),
+        (
+            "Pod Name: sandbox-pod\nContainers:\n  sandbox:\n"
+            "    State:          Terminated (exit=137, reason=Error)\n"
+            "    Last State:     Terminated (exit=137, reason=OOMKilled)\n",
+            200,
+            None,
+        ),
+        (
+            "Pod Name: sandbox-pod\nContainers:\n  sandbox:\n"
+            "    State:          Terminated (exit=137, reason=Error)\n"
+            "  egress:\n    State:          Terminated (exit=137, reason=OOMKilled)\n"
+            "Init Containers:\n  setup:\n    State:          Terminated (exit=137, reason=OOMKilled)\n",
+            200,
+            None,
+        ),
+        (
+            "Pod Name: sandbox-pod\nContainers:\n  sandbox:\n"
+            "    State:          Terminated (exit=137, reason=Error)\n"
+            "    Message:        not OOMKilled; exit=137\n",
+            200,
+            None,
+        ),
+        (
+            "Pod Name: sandbox-pod\nContainers:\n  sandbox:\n"
+            "    State:          Terminated (exit=137, reason=OOMKilled)\n"
+            "    State:          Terminated (exit=137, reason=Error)\n",
+            200,
+            None,
+        ),
+        (
+            "Pod Name: sandbox-pod\nContainers:\n  sandbox:\n"
+            "    State:          Terminated (exit=137, reason=OOMKilled)\n",
+            404,
+            None,
+        ),
+    ],
+)
+@pytest.mark.parametrize("lifecycle_reason", ["ContainerFailed", "OOMKilled"])
+@pytest.mark.asyncio
+async def test_exec_background_inspect_confirms_only_current_sandbox_oom_after_terminal_502(
+    monkeypatch: pytest.MonkeyPatch, inspect: str, status_code: int, evidence: str | None, lifecycle_reason: str
+) -> None:
+    from nemo_gym.client import http_client
+
+    class Backend502Error(Exception):
+        status_code = 502
+
+    class FakeCommands:
+        async def run(self, command: str, *, opts: Any) -> Any:
+            return SimpleNamespace(id="exec-oom")
+
+        async def get_command_status(self, execution_id: str) -> Any:
+            raise Backend502Error("Get command status failed: HTTP 502")
+
+    class FakeConnectionConfig:
+        def __init__(self, **kwargs: Any) -> None:
+            self.kwargs = kwargs
+
+        def get_base_url(self) -> str:
+            return f"{self.kwargs['protocol']}://{self.kwargs['domain']}/v1"
+
+        def get_api_key(self) -> str:
+            return self.kwargs["api_key"]
+
+    class FakeResponse:
+        def __init__(self) -> None:
+            self.status = status_code
+            self.content = SimpleNamespace(read=AsyncMock(return_value=inspect.encode()))
+
+        async def __aenter__(self) -> Any:
+            return self
+
+        async def __aexit__(self, exc_type: Any, exc: Any, traceback: Any) -> None:
+            return None
+
+    request = AsyncMock(return_value=FakeResponse())
+    monkeypatch.setattr(http_client, "request", request)
+    monkeypatch.setattr(
+        opensandbox_provider,
+        "_require_opensandbox_sdk",
+        lambda: (object, FakeConnectionConfig, dict, object, object),
+    )
+    provider = opensandbox_provider.OpenSandboxProvider(
+        diagnostics={"inspect_oom": True},
+        connection={
+            "domain": "https://sandbox.example/prefix/",
+            "api_key": "configured-key",
+            "tls_verify": False,
+            "request_timeout_s": 5,
+        },
+        probe={"command": None},
+        operations={"background_exec": True, "retries": 0},
+    )
+    provider._operations = replace(provider._operations, status_recovery_timeout_s=0.02)
+    monkeypatch.setattr(provider, "_get_transport", lambda: object())
+    raw = SimpleNamespace(
+        commands=FakeCommands(),
+        get_info=AsyncMock(
+            return_value=SimpleNamespace(
+                status=SimpleNamespace(state="Failed", reason=lifecycle_reason, message="container identity unknown")
+            )
+        ),
+    )
+    handle = opensandbox_provider.SandboxHandle(sandbox_id="sandbox-oom", provider_name="opensandbox", raw=raw)
+
+    if evidence is not None:
+        with raises_failure(PROVIDER_OOM_KILLED, match="inspect confirms") as exc_info:
+            await provider.exec(handle, "allocate memory", timeout_s=30)
+        assert isinstance(exc_info.value.__cause__.__cause__, Backend502Error)
+        assert evidence in str(exc_info.value)
+        assert exc_info.value.details.provider_status_reason == lifecycle_reason
+    else:
+        with raises_failure(PROVIDER_UNAVAILABLE) as exc_info:
+            await provider.exec(handle, "allocate memory", timeout_s=30)
+        assert exc_info.value.failure_kind != PROVIDER_OOM_KILLED
+        assert exc_info.value.details.provider_status_reason == lifecycle_reason
+        assert isinstance(exc_info.value.__cause__.__cause__, Backend502Error)
+
+    assert raw.get_info.await_count >= 1
+    assert request.await_count >= 1
+    args, kwargs = request.await_args
+    assert args == ("GET", "https://sandbox.example/prefix/v1/sandboxes/sandbox-oom/diagnostics/inspect")
+    assert kwargs["headers"] == {"OPEN-SANDBOX-API-KEY": "configured-key"}
+    assert kwargs["ssl"] is False
+    assert 0 < kwargs["timeout"].total <= provider._operations.status_recovery_timeout_s
+    assert kwargs["_max_num_tries"] == 1
 
 
 @pytest.mark.parametrize(
@@ -1725,12 +3093,51 @@ async def test_exec_background_rejects_status_missing_a_field(
         sandbox_id="sandbox-bg", provider_name="opensandbox", raw=SimpleNamespace(commands=FakeCommands())
     )
 
-    with pytest.raises(RuntimeError, match=missing):
+    with raises_failure(PROVIDER_COMMAND_OUTCOME_UNKNOWN, match=missing):
         await provider.exec(handle, "make build", timeout_s=30)
 
 
+@pytest.mark.parametrize(
+    ("status", "error_message", "expected_log_reads"),
+    [
+        (SimpleNamespace(running=None, exit_code=0, error=None), "missing or invalid", 0),
+        (SimpleNamespace(running=False, exit_code=None, error=None), "without an exit code", 1),
+        (SimpleNamespace(running=False, exit_code=None, error="provider lost status"), "without an exit code", 1),
+        (SimpleNamespace(running=False, exit_code=0, error="provider lost status"), "exit code 0 and an error", 1),
+    ],
+)
+@pytest.mark.asyncio
+async def test_exec_background_rejects_unknown_outcome_with_readable_logs(
+    monkeypatch: pytest.MonkeyPatch, status: Any, error_message: str, expected_log_reads: int
+) -> None:
+    """Readable output cannot establish success when the SDK omits a terminal outcome."""
+    commands = SimpleNamespace(
+        run=AsyncMock(return_value=SimpleNamespace(id="exec-42")),
+        get_command_status=AsyncMock(return_value=status),
+        get_background_command_logs=AsyncMock(return_value=SimpleNamespace(content="command output", cursor=None)),
+    )
+    monkeypatch.setattr(
+        opensandbox_provider, "_require_opensandbox_sdk", lambda: (object, object, dict, object, object)
+    )
+    provider = opensandbox_provider.OpenSandboxProvider(
+        connection={"request_timeout_s": 5},
+        probe={"command": None},
+        operations={"background_exec": True, "background_poll_interval_s": 0.01},
+    )
+    handle = opensandbox_provider.SandboxHandle(
+        sandbox_id="sandbox-bg", provider_name="opensandbox", raw=SimpleNamespace(commands=commands)
+    )
+
+    with raises_failure(PROVIDER_COMMAND_OUTCOME_UNKNOWN, match=error_message):
+        await provider.exec(handle, "make build", timeout_s=30)
+
+    commands.run.assert_awaited_once()
+    commands.get_command_status.assert_awaited_once_with("exec-42")
+    assert commands.get_background_command_logs.await_count == expected_log_reads
+
+
 async def test_exec_hard_cap_labels_genuinely_wedged_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A wedged exec (hard wall-clock cap tripping) surfaces as the hard-cap TimeoutError.
+    """A wedged exec has an unknown outcome, distinct from a command timeout.
 
     The cap formula floors the real duration at minutes, so the test shrinks it
     by patching asyncio.timeout to ignore the requested duration — the genuine
@@ -1761,11 +3168,114 @@ async def test_exec_hard_cap_labels_genuinely_wedged_dispatch(monkeypatch: pytes
     provider = opensandbox_provider.OpenSandboxProvider(
         connection={"request_timeout_s": 5},
         probe={"command": None},
+        diagnostics={"inspect_oom": False},
     )
     handle = opensandbox_provider.SandboxHandle(sandbox_id="sandbox-wedge", provider_name="opensandbox", raw=FakeRaw())
 
-    with pytest.raises(TimeoutError, match="hard cap"):
+    with raises_failure(PROVIDER_IO_TIMEOUT, match="hard cap") as caught:
         await provider.exec(handle, "sleep 999", timeout_s=30)
+    assert not isinstance(caught.value, TimeoutError)
+
+
+async def test_inspect_setup_failure_preserves_provider_io_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    class FakeCommands:
+        async def run(self, command: str, *, opts: dict[str, Any]) -> None:
+            raise TimeoutError("command submit request expired")
+
+    monkeypatch.setattr(
+        opensandbox_provider,
+        "_require_opensandbox_sdk",
+        lambda: (object, object, dict, object, object),
+    )
+    provider = opensandbox_provider.OpenSandboxProvider(probe={"command": None})
+    handle = opensandbox_provider.SandboxHandle(
+        sandbox_id="unreachable-inspect", provider_name="opensandbox", raw=SimpleNamespace(commands=FakeCommands())
+    )
+
+    with raises_failure(PROVIDER_IO_TIMEOUT, match="command run") as caught:
+        await provider.exec(handle, "echo unknown", timeout_s=30)
+
+    assert not isinstance(caught.value, TimeoutError)
+
+
+async def test_foreground_command_request_timeout_is_ungraded_provider_loss(monkeypatch: pytest.MonkeyPatch) -> None:
+    class FakeCommands:
+        def __init__(self) -> None:
+            self.run_calls = 0
+
+        async def run(self, command: str, *, opts: Any) -> Any:
+            self.run_calls += 1
+            raise TimeoutError("command run request timed out")
+
+    monkeypatch.setattr(
+        opensandbox_provider, "_require_opensandbox_sdk", lambda: (object, object, dict, object, object)
+    )
+    commands = FakeCommands()
+    provider = opensandbox_provider.OpenSandboxProvider(diagnostics={"inspect_oom": False})
+    handle = opensandbox_provider.SandboxHandle(
+        sandbox_id="foreground-timeout", provider_name="opensandbox", raw=SimpleNamespace(commands=commands)
+    )
+
+    with raises_failure(PROVIDER_IO_TIMEOUT, match="command run") as caught:
+        await provider.exec(handle, "bash /tests/test.sh", timeout_s=60)
+
+    assert not isinstance(caught.value, TimeoutError)
+    assert isinstance(caught.value.__cause__, TimeoutError)
+    assert commands.run_calls == 1
+
+
+@pytest.mark.parametrize("operation", ["upload", "download"])
+async def test_file_transfer_request_timeout_is_ungraded_provider_loss(tmp_path: Path, operation: str) -> None:
+    files = SimpleNamespace(
+        write_file=AsyncMock(side_effect=TimeoutError("write request timed out")),
+        read_bytes_stream=AsyncMock(side_effect=TimeoutError("read request timed out")),
+    )
+    provider = opensandbox_provider.OpenSandboxProvider(operations={"retry_delay_s": 0})
+    handle = opensandbox_provider.SandboxHandle(
+        sandbox_id="transfer-timeout", provider_name="opensandbox", raw=SimpleNamespace(files=files)
+    )
+    path = tmp_path / "artifact"
+    if operation == "upload":
+        path.write_bytes(b"artifact")
+        transfer = provider.upload_file(handle, path, "/artifact")
+    else:
+        transfer = provider.download_file(handle, "/artifact", path)
+
+    with raises_failure(PROVIDER_IO_TIMEOUT) as caught:
+        await transfer
+
+    assert not isinstance(caught.value, TimeoutError)
+    assert isinstance(caught.value.__cause__, TimeoutError)
+    assert files.write_file.await_count + files.read_bytes_stream.await_count == (1 if operation == "upload" else 4)
+    if operation == "download":
+        assert path.read_bytes() == b""
+
+
+async def test_upload_retry_restarts_the_stream_from_byte_zero(tmp_path: Path) -> None:
+    class Backend502Error(Exception):
+        status_code = 502
+
+    writes: list[bytes] = []
+
+    async def write_file(target_path: str, data: Any) -> None:
+        assert hasattr(data, "read")
+        if not writes:
+            writes.append(data.read(2))
+            raise Backend502Error("Failed to write file. Status code: 502")
+        writes.append(data.read())
+
+    provider = opensandbox_provider.OpenSandboxProvider(operations={"retry_delay_s": 0})
+    handle = opensandbox_provider.SandboxHandle(
+        sandbox_id="upload-retry",
+        provider_name="opensandbox",
+        raw=SimpleNamespace(files=SimpleNamespace(write_file=write_file)),
+    )
+    path = tmp_path / "artifact"
+    path.write_bytes(b"artifact")
+
+    await provider.upload_file(handle, path, "/artifact")
+
+    assert writes == [b"ar", b"artifact"]
 
 
 async def test_exec_hard_cap_does_not_relabel_inner_timeouts(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1784,9 +3294,11 @@ async def test_exec_hard_cap_does_not_relabel_inner_timeouts(monkeypatch: pytest
 
     class FakeCommands:
         def __init__(self) -> None:
+            self.run_calls = 0
             self.status_calls = 0
 
         async def run(self, command: str, *, opts: FakeRunCommandOpts) -> Any:
+            self.run_calls += 1
             return SimpleNamespace(id="exec-slowpolls")
 
         async def get_command_status(self, execution_id: str) -> Any:
@@ -1801,7 +3313,6 @@ async def test_exec_hard_cap_does_not_relabel_inner_timeouts(monkeypatch: pytest
         "_require_opensandbox_sdk",
         lambda: (object, object, FakeRunCommandOpts, object, object),
     )
-    monkeypatch.setattr(asyncio, "sleep", _no_sleep)
 
     provider = opensandbox_provider.OpenSandboxProvider(
         connection={"request_timeout_s": 120},
@@ -1813,22 +3324,225 @@ async def test_exec_hard_cap_does_not_relabel_inner_timeouts(monkeypatch: pytest
             "background_poll_interval_s": 0.01,
         },
     )
+    provider._operations = replace(provider._operations, command_timeout_headroom_s=0.0)
+    monkeypatch.setattr(provider, "_sandbox_death_evidence", AsyncMock(return_value=None))
     commands = FakeCommands()
     handle = opensandbox_provider.SandboxHandle(
         sandbox_id="sandbox-slowpolls", provider_name="opensandbox", raw=SimpleNamespace(commands=commands)
     )
 
-    with pytest.raises(TimeoutError) as exc_info:
-        await provider.exec(handle, "echo ok", timeout_s=30)
+    with raises_failure(PROVIDER_COMMAND_OUTCOME_UNKNOWN) as exc_info:
+        await provider.exec(handle, "echo ok", timeout_s=0.01)
 
-    # The poll-budget failure surfaced with its own message (after using its
-    # retry budget), not relabeled as the wall-clock hard cap tripping.
-    assert commands.status_calls == 2
-    assert "command status" in str(exc_info.value)
+    # The client deadline ends the wait before status recovery could finish;
+    # keep the failed read as its cause, without claiming the hard cap tripped.
+    assert commands.status_calls >= 1
+    assert commands.run_calls == 1
+    assert exc_info.value.operation == "command status"
+    assert "client wait expired" in exc_info.value.failure_reason
+    assert exc_info.value.__cause__.failure_kind == PROVIDER_IO_TIMEOUT
     assert "hard cap" not in str(exc_info.value)
 
 
-@pytest.mark.parametrize("request_timeout_s", [None, 5])
+async def test_status_loss_recovery_ends_before_long_agent_command_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    class FakeCommands:
+        def __init__(self) -> None:
+            self.run_calls = 0
+            self.status_calls: list[str] = []
+
+        async def run(self, command: str, *, opts: Any) -> Any:
+            self.run_calls += 1
+            return SimpleNamespace(id="one-execution")
+
+        async def get_command_status(self, execution_id: str) -> Any:
+            self.status_calls.append(execution_id)
+            raise TimeoutError("command status route is unavailable")
+
+        async def get_background_command_logs(self, execution_id: str) -> Any:
+            pytest.fail("logs cannot be fetched without a final status")
+
+    monkeypatch.setattr(
+        opensandbox_provider,
+        "_require_opensandbox_sdk",
+        lambda: (object, object, dict, object, object),
+    )
+    provider = opensandbox_provider.OpenSandboxProvider(
+        connection={"request_timeout_s": 5},
+        probe={"command": None},
+        operations={"background_exec": True, "retries": 0, "background_poll_interval_s": 0.001},
+    )
+    provider._operations = replace(provider._operations, status_recovery_timeout_s=0.02)
+    inspect = AsyncMock(return_value=None)
+    monkeypatch.setattr(provider, "_control_plane_inspect_oom_evidence", inspect)
+    commands = FakeCommands()
+    handle = opensandbox_provider.SandboxHandle(
+        sandbox_id="sandbox-status-loss", provider_name="opensandbox", raw=SimpleNamespace(commands=commands)
+    )
+
+    with raises_failure(PROVIDER_STATUS_UNAVAILABLE, match="unavailable beyond"):
+        await provider.exec(handle, "long agent command", timeout_s=10_800)
+
+    assert commands.run_calls == 1
+    assert len(commands.status_calls) >= 2
+    assert set(commands.status_calls) == {"one-execution"}
+    assert inspect.await_count == 0  # deprecated route is disabled by default
+
+
+@pytest.mark.parametrize("evidence_source", ["lifecycle", "inspect", "pending"])
+async def test_background_rechecks_late_death_evidence_within_original_recovery_budget(
+    monkeypatch: pytest.MonkeyPatch, evidence_source: str
+) -> None:
+    """Evidence arriving after the first diagnostic slice must still be read without replay."""
+    from opensandbox.exceptions import SandboxApiException
+
+    loop = asyncio.get_running_loop()
+    now = loop.time()
+    started = now
+    diagnostic_reads: list[float] = []
+
+    async def advance(delay: float) -> None:
+        nonlocal now
+        now += delay
+
+    async def get_info() -> Any:
+        diagnostic_reads.append(now)
+        oom = evidence_source == "lifecycle" and len(diagnostic_reads) >= 2
+        return SimpleNamespace(
+            status=SimpleNamespace(state="Failed" if oom else "Pending", reason="OOMKilled" if oom else None)
+        )
+
+    inspect_reads: list[float] = []
+
+    async def inspect(handle: Any, *, deadline: float) -> str | None:
+        inspect_reads.append(now)
+        assert now < deadline <= started + 0.08
+        return "current sandbox container: OOMKilled" if len(inspect_reads) >= 2 else None
+
+    monkeypatch.setattr(loop, "time", lambda: now)
+    monkeypatch.setattr(asyncio, "sleep", advance)
+    monkeypatch.setattr(
+        opensandbox_provider, "_require_opensandbox_sdk", lambda: (object, object, dict, object, object)
+    )
+    provider = opensandbox_provider.OpenSandboxProvider(
+        diagnostics={"timeout_s": 0.005, "inspect_oom": evidence_source == "inspect"},
+        operations={
+            "background_exec": True,
+            "background_poll_initial_s": 0.02,
+            "background_poll_interval_s": 0.02,
+            "status_recovery_timeout_s": 0.08,
+        },
+    )
+    monkeypatch.setattr(provider, "_control_plane_inspect_oom_evidence", inspect)
+    commands = SimpleNamespace(
+        run=AsyncMock(return_value=SimpleNamespace(id="one-command")),
+        get_command_status=AsyncMock(side_effect=SandboxApiException("backend unreachable", status_code=502)),
+        get_background_command_logs=AsyncMock(),
+    )
+    handle = opensandbox_provider.SandboxHandle(
+        "late-evidence", "opensandbox", SimpleNamespace(commands=commands, get_info=AsyncMock(side_effect=get_info))
+    )
+
+    expected = {
+        "pending": PROVIDER_STATUS_UNAVAILABLE,
+        "lifecycle": PROVIDER_UNAVAILABLE,
+        "inspect": PROVIDER_OOM_KILLED,
+    }[evidence_source]
+    with RequestFailureLog.capture() as log, raises_failure(expected) as caught:
+        await provider.exec(handle, "agent command", timeout_s=3600)
+
+    commands.run.assert_awaited_once()
+    commands.get_background_command_logs.assert_not_awaited()
+    assert len(diagnostic_reads) >= 2
+    assert diagnostic_reads[1] - diagnostic_reads[0] > provider._diagnostics.timeout_s
+    assert now <= started + 0.08
+    assert caught.value.__cause__.http_status == 502
+    assert isinstance(caught.value.__cause__.__cause__, SandboxApiException)
+    assert len(log.report.events) == commands.get_command_status.await_count
+    assert all(event.http_status == 502 for event in log.report.events.values())
+    if evidence_source == "pending":
+        assert now == pytest.approx(started + 0.08)
+        assert inspect_reads == []
+    else:
+        assert commands.get_command_status.await_count == 2
+    assert all(call.args == ("one-command",) for call in commands.get_command_status.await_args_list)
+
+
+async def test_background_diagnostic_retries_share_active_io_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Polling gaps preserve unused I/O time, but repeated diagnostic requests cannot replenish it."""
+    loop = asyncio.get_running_loop()
+    now = loop.time()
+    started = now
+    slices: list[float] = []
+
+    async def advance(delay: float) -> None:
+        nonlocal now
+        now += delay
+
+    async def diagnose(handle: Any, *, deadline: float, poll: bool) -> None:
+        nonlocal now
+        assert poll is False
+        assert deadline <= started + 0.08
+        if (remaining := deadline - now) > 0:
+            slices.append(remaining)
+            now += min(0.002, remaining)
+
+    monkeypatch.setattr(loop, "time", lambda: now)
+    monkeypatch.setattr(asyncio, "sleep", advance)
+    monkeypatch.setattr(
+        opensandbox_provider, "_require_opensandbox_sdk", lambda: (object, object, dict, object, object)
+    )
+    provider = opensandbox_provider.OpenSandboxProvider(
+        diagnostics={"timeout_s": 0.005},
+        operations={
+            "background_exec": True,
+            "background_poll_initial_s": 0.01,
+            "background_poll_interval_s": 0.01,
+            "status_recovery_timeout_s": 0.08,
+        },
+    )
+    monkeypatch.setattr(provider, "_sandbox_death_evidence", diagnose)
+    commands = SimpleNamespace(
+        run=AsyncMock(return_value=SimpleNamespace(id="one-command")),
+        get_command_status=AsyncMock(side_effect=TimeoutError("status unavailable")),
+    )
+    handle = opensandbox_provider.SandboxHandle("budget", "opensandbox", SimpleNamespace(commands=commands))
+
+    with RequestFailureLog.capture() as log, raises_failure(PROVIDER_STATUS_UNAVAILABLE):
+        await provider.exec(handle, "agent command", timeout_s=3600)
+
+    assert slices == pytest.approx([0.005, 0.003, 0.001])
+    assert now == pytest.approx(started + 0.08)
+    assert commands.get_command_status.await_count > len(slices)
+    assert len(log.report.events) == commands.get_command_status.await_count
+    commands.run.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "reason,message,expected",
+    [
+        ("ContainerFailed", "sandbox out of memory", PROVIDER_UNAVAILABLE),
+        ("ContainerFailed", "not OOMKilled; exit 137", PROVIDER_UNAVAILABLE),
+        ("OOMKilled", "", PROVIDER_UNAVAILABLE),
+    ],
+)
+async def test_exec_and_pty_never_classify_oom_from_lifecycle_reason_alone(reason, message, expected):
+    provider = opensandbox_provider.OpenSandboxProvider()
+    raw = SimpleNamespace(
+        get_info=AsyncMock(
+            return_value=SimpleNamespace(status=SimpleNamespace(state="Failed", reason=reason, message=message))
+        )
+    )
+    handle = opensandbox_provider.SandboxHandle("sandbox-1", "opensandbox", raw)
+    evidence = await provider._sandbox_death_evidence(handle, deadline=asyncio.get_running_loop().time() + 1)
+    assert evidence.failure_kind == expected
+    assert evidence.provider_status_reason == reason
+    failure = await provider._pty_failure(handle, ConnectionError("socket lost"))
+    assert failure.failure_kind == expected
+    assert failure.details.provider_status_reason == reason
+    assert "lifecycle status" in failure.failure_reason
+
+
+@pytest.mark.parametrize("request_timeout_s", [120, None])
 async def test_exec_background_without_timeout_skips_hard_cap(
     monkeypatch: pytest.MonkeyPatch, request_timeout_s: int | None
 ) -> None:
@@ -1910,8 +3624,9 @@ async def test_provider_create_probe_and_close_error_paths(monkeypatch: pytest.M
 
     monkeypatch.setattr(opensandbox_provider.asyncio, "sleep", no_sleep)
     monkeypatch.setattr(provider, "_exec", bad_probe)
-    with pytest.raises(opensandbox_provider.OpenSandboxCreateVerificationError):
+    with pytest.raises(NgFailureEvent) as failure_info:
         await provider._verify_created_handle(handle)
+    assert failure_info.value.failure_kind == "provider_not_ready"
 
     provider = opensandbox_provider.OpenSandboxProvider(
         probe={"command": "probe", "expected_stdout": None, "stable_count": 2, "stable_delay_s": 0.01},
@@ -1969,7 +3684,7 @@ async def test_provider_create_probe_and_close_error_paths(monkeypatch: pytest.M
         async def close(self) -> None:
             raise RuntimeError("close failed")
 
-    with pytest.raises(RuntimeError, match="stop failed"):
+    with pytest.raises(NgFailureEvent) as observed_failure:
         await provider.close(
             opensandbox_provider.SandboxHandle(
                 sandbox_id="sandbox-2",
@@ -1977,6 +3692,7 @@ async def test_provider_create_probe_and_close_error_paths(monkeypatch: pytest.M
                 raw=StopAndCloseFailRaw(),
             ),
         )
+    assert observed_failure.value.failure_kind == "provider_request_failed"
 
     class StopFailsCloseSucceedsRaw:
         async def kill(self) -> None:
@@ -1985,7 +3701,7 @@ async def test_provider_create_probe_and_close_error_paths(monkeypatch: pytest.M
         async def close(self) -> None:
             return None
 
-    with pytest.raises(RuntimeError, match="stop failed"):
+    with pytest.raises(NgFailureEvent) as observed_failure:
         await provider.close(
             opensandbox_provider.SandboxHandle(
                 sandbox_id="sandbox-3",
@@ -1993,6 +3709,7 @@ async def test_provider_create_probe_and_close_error_paths(monkeypatch: pytest.M
                 raw=StopFailsCloseSucceedsRaw(),
             ),
         )
+    assert observed_failure.value.failure_kind == "provider_request_failed"
 
 
 async def test_close_treats_missing_sandbox_as_terminated_without_retry(caplog: pytest.LogCaptureFixture) -> None:
@@ -2047,11 +3764,34 @@ async def test_close_recovers_an_early_lost_delete_reply(already_deleted: bool) 
         probe={"command": None},
     )
 
-    await provider.close(handle)
+    with RequestFailureLog.capture() as log:
+        await provider.close(handle)
+        report = log.reply_report(None)
+    assert [event.failure_kind for event in report.events.values()] == [PROVIDER_IO_TIMEOUT]
 
     assert raw.kill.await_count == 2
     raw.close.assert_awaited_once_with()
     assert handle.raw is raw
+
+
+async def test_delete_recovery_respects_configured_fail_action() -> None:
+    from opensandbox.exceptions import SandboxApiException
+
+    error = SandboxApiException("temporarily unavailable", status_code=503)
+    raw = SimpleNamespace(kill=AsyncMock(side_effect=[error, None]), close=AsyncMock())
+    provider = opensandbox_provider.OpenSandboxProvider(
+        operations={"retries": 3, "outcome_policy": {"by_status_code": {503: "fail"}}},
+        probe={"command": None},
+    )
+    handle = opensandbox_provider.SandboxHandle("sandbox-1", "opensandbox", raw)
+
+    with raises_failure(PROVIDER_UNAVAILABLE) as caught:
+        await provider.close(handle)
+
+    assert caught.value.http_status == 503
+    assert caught.value.__cause__ is error
+    raw.kill.assert_awaited_once_with()
+    raw.close.assert_not_awaited()
 
 
 @pytest.mark.parametrize("after_timeout", [False, True], ids=["first-attempt", "after-lost-reply"])
@@ -2075,10 +3815,16 @@ async def test_delete_recovery_keeps_permission_and_cancellation_terminal(failur
         probe={"command": None},
     )
 
-    with pytest.raises(type(error)) as caught:
+    with pytest.raises(asyncio.CancelledError if failure == "cancelled" else NgFailureEvent) as caught:
         await provider.close(handle)
 
-    assert caught.value is error
+    if failure == "cancelled":
+        assert caught.value is error
+    else:
+        assert caught.value.__cause__ is error
+        assert caught.value.failure_kind == (
+            "provider_credentials_rejected" if failure in ("unauthorized", "forbidden") else "provider_request_failed"
+        )
     assert raw.kill.await_count == 1 + after_timeout
     raw.close.assert_not_awaited()
     assert handle.raw is raw
@@ -2113,10 +3859,11 @@ async def test_delete_recovery_keeps_wrapped_terminal_errors(failure: str, after
         probe={"command": None},
     )
 
-    with pytest.raises(type(error)) as caught:
+    with pytest.raises(NgFailureEvent) as caught:
         await provider.close(handle)
 
-    assert caught.value is error
+    assert caught.value.__cause__ is error
+    assert caught.value.failure_kind == "provider_internal_error"
     assert raw.kill.await_count == 1 + after_timeout
     raw.close.assert_not_awaited()
     assert handle.raw is raw
@@ -2135,10 +3882,10 @@ async def test_delete_terminal_error_check_handles_cyclic_causes(terminal: bool)
         probe={"command": None},
     )
 
-    with pytest.raises(ValueError) as caught:
+    with raises_failure(PROVIDER_REQUEST_FAILED) as caught:
         await provider.close(handle)
 
-    assert caught.value is error
+    assert caught.value.__cause__ is error
     raw.kill.assert_awaited_once_with()
     raw.close.assert_not_awaited()
     assert handle.raw is raw
@@ -2153,7 +3900,7 @@ async def test_delete_recovery_exhaustion_keeps_the_handle_available_for_owner_r
         probe={"command": None},
     )
 
-    with pytest.raises(TimeoutError):
+    with raises_failure(PROVIDER_IO_TIMEOUT):
         await provider.close(handle)
 
     assert raw.kill.await_count == 3
@@ -2217,7 +3964,7 @@ async def test_delete_recovery_attempts_share_one_close_deadline() -> None:
         probe={"command": None},
     )
 
-    with pytest.raises(TimeoutError):
+    with raises_failure(PROVIDER_IO_TIMEOUT):
         await asyncio.wait_for(provider.close(handle), 1)
 
     assert entered.is_set() and cancelled.is_set()
@@ -2257,8 +4004,10 @@ async def test_delete_recovery_backoff_shares_the_deadline_and_allows_cancellati
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
         assert done, "DELETE deadline must interrupt retry backoff before the outer test guard"
-    with pytest.raises(asyncio.CancelledError if cancel_caller else TimeoutError):
+    with pytest.raises(asyncio.CancelledError if cancel_caller else NgFailureEvent) as caught:
         await asyncio.wait_for(task, 1)
+    if not cancel_caller:
+        assert caught.value.failure_kind == PROVIDER_IO_TIMEOUT
 
     raw.kill.assert_awaited_once_with()
     raw.close.assert_not_awaited()
@@ -2298,10 +4047,12 @@ async def test_delete_timeout_recovery_does_not_enable_disabled_create_retries()
         create={"retries": 0}, operations={"retries": 3}, probe={"command": None}
     )
     provider._create_once = AsyncMock(
-        side_effect=opensandbox_provider.OpenSandboxCreateTimeoutError("ambiguous create")
+        side_effect=sandbox_failure(
+            operation="create", failure_kind="provider_create_timeout", reason="ambiguous create"
+        )
     )
 
-    with pytest.raises(opensandbox_provider.OpenSandboxCreateTimeoutError):
+    with raises_failure("provider_create_timeout"):
         await provider.create(SandboxSpec(image="task"))
 
     provider._create_once.assert_awaited_once()
@@ -2324,7 +4075,7 @@ async def test_non_terminate_operation_still_raises_on_missing_sandbox() -> None
             get_info_calls += 1
             raise not_found
 
-    with pytest.raises(SandboxApiException, match="not found"):
+    with pytest.raises(NgFailureEvent) as observed_failure:
         await provider.status(
             opensandbox_provider.SandboxHandle(
                 sandbox_id="sandbox-1",
@@ -2332,6 +4083,7 @@ async def test_non_terminate_operation_still_raises_on_missing_sandbox() -> None
                 raw=MissingRaw(),
             ),
         )
+    assert observed_failure.value.failure_kind == "provider_request_failed"
 
     assert get_info_calls == 1
 
@@ -2395,11 +4147,12 @@ async def test_create_once_and_connect_after_create_error_paths(
         return None
 
     monkeypatch.setattr(opensandbox_provider.asyncio, "sleep", no_sleep)
-    with pytest.raises(opensandbox_provider.OpenSandboxCreateTimeoutError):
+    with pytest.raises(NgFailureEvent) as failure_info:
         await provider._connect_after_create(
             opensandbox_provider.SandboxHandle(sandbox_id="sandbox-1", provider_name="opensandbox", raw=None),
             SandboxSpec(image="image:tag"),
         )
+    assert failure_info.value.failure_kind == "provider_create_timeout"
 
     class CancelledConnectSandbox(FakeSandbox):
         @classmethod
@@ -2431,11 +4184,12 @@ async def test_create_once_and_connect_after_create_error_paths(
         lambda: (NonRetryableConnectSandbox, FakeConnectionConfig, object, FakePlatformSpec, object),
     )
     provider = opensandbox_provider.OpenSandboxProvider(probe={"command": None})
-    with pytest.raises(ValueError, match="bad connection request"):
+    with pytest.raises(NgFailureEvent) as observed_failure:
         await provider._connect_after_create(
             opensandbox_provider.SandboxHandle(sandbox_id="sandbox-1", provider_name="opensandbox", raw=None),
             SandboxSpec(image="image:tag", ready_timeout_s=1),
         )
+    assert observed_failure.value.failure_kind == "provider_request_failed"
 
     monkeypatch.setattr(
         opensandbox_provider,
@@ -2465,8 +4219,9 @@ async def test_create_once_and_connect_after_create_error_paths(
         create={"timeout_s": 0.01},
         probe={"command": None},
     )
-    with pytest.raises(opensandbox_provider.OpenSandboxCreateTimeoutError):
+    with pytest.raises(NgFailureEvent) as failure_info:
         await provider._create_once(SandboxSpec(image="image:tag"))
+    assert failure_info.value.failure_kind == "provider_create_timeout"
 
     class EmptyCreateSandbox(FakeSandbox):
         @classmethod
@@ -2479,7 +4234,7 @@ async def test_create_once_and_connect_after_create_error_paths(
         lambda: (EmptyCreateSandbox, FakeConnectionConfig, object, FakePlatformSpec, object),
     )
     provider = opensandbox_provider.OpenSandboxProvider(probe={"command": None})
-    with pytest.raises(RuntimeError, match="returned no sandbox handle"):
+    with pytest.raises(NgFailureEvent, match="returned no sandbox handle"):
         await provider._create_once(SandboxSpec(image="image:tag"))
 
     monkeypatch.setattr(
@@ -2510,20 +4265,6 @@ async def test_retry_classification_and_await_sdk_helpers(monkeypatch: pytest.Mo
     )
     assert await provider.aclose() is None
     assert await provider._await_sdk_call(_return_value("ok"), operation="op", sandbox_id="sandbox-1", timeout_s=None)
-    assert opensandbox_provider._is_retryable_sdk_operation_error(TimeoutError("command timeout")) is False
-    assert opensandbox_provider._is_retryable_sdk_operation_error(ConnectionError("connection failed")) is True
-    wrapped = RuntimeError("wrapper")
-    wrapped.__cause__ = ConnectionError("connection reset")
-    assert opensandbox_provider._is_retryable_sdk_operation_error(wrapped) is True
-    wrapped.__cause__ = wrapped
-    assert opensandbox_provider._is_retryable_sdk_operation_error(wrapped) is False
-
-    from opensandbox.exceptions import SandboxApiException  # noqa: PLC0415
-
-    cyclic_api_error = SandboxApiException("proxy failed")
-    cyclic_api_error.status_code = 500
-    cyclic_api_error.__cause__ = cyclic_api_error
-    assert opensandbox_provider._is_retryable_sdk_operation_error(cyclic_api_error) is True
 
     async def cancelled() -> None:
         raise asyncio.CancelledError()
@@ -2562,7 +4303,7 @@ async def test_retry_loop_empty_iterator_guards(monkeypatch: pytest.MonkeyPatch)
             sandbox_id="sandbox-1",
             timeout_s=None,
         )
-    with pytest.raises(opensandbox_provider.OpenSandboxCreateError, match="create retry loop did not run"):
+    with pytest.raises(RuntimeError, match="create retry loop did not run"):
         await provider._create_with_retries(SandboxSpec(image="image:tag"))
 
 
@@ -2744,9 +4485,10 @@ async def test_connect_preserves_failure_when_cleanup_stalls(
         probe={"command": None},
     )
 
-    with pytest.raises(ConnectionError, match="readiness failed"):
+    with pytest.raises(NgFailureEvent) as observed_failure:
         async with asyncio.timeout(0.5):
             await provider.connect({"sandbox_id": "sandbox-9"})
+    assert observed_failure.value.failure_kind == "provider_unavailable"
     close.assert_awaited_once_with()
 
 
@@ -2780,8 +4522,9 @@ async def test_pause_failure_is_not_retried() -> None:
     )
     handle = opensandbox_provider.SandboxHandle("sandbox-paused", "opensandbox", raw)
 
-    with pytest.raises(ConnectionError, match="outcome is unknown"):
+    with pytest.raises(NgFailureEvent) as observed_failure:
         await provider.pause(handle)
+    assert observed_failure.value.failure_kind == "provider_unavailable"
 
     raw.pause.assert_awaited_once_with()
 
@@ -2807,8 +4550,9 @@ async def test_pause_timeout_bounds_the_full_transition() -> None:
     )
     handle = opensandbox_provider.SandboxHandle("sandbox-paused", "opensandbox", raw)
 
-    with pytest.raises(TimeoutError, match=r"waiting .* to pause after 0\.1s"):
+    with pytest.raises(NgFailureEvent, match="waiting .* to pause after 0\\.1s") as observed_failure:
         await asyncio.wait_for(provider.pause(handle), timeout=0.14)
+    assert observed_failure.value.failure_kind == "provider_io_timeout"
     assert status_started.is_set()
 
 
@@ -2820,8 +4564,9 @@ async def test_pause_preserves_a_shorter_request_timeout() -> None:
     raw = SimpleNamespace(pause=AsyncMock(side_effect=asyncio.Event().wait))
     handle = opensandbox_provider.SandboxHandle("sandbox-paused", "opensandbox", raw)
 
-    with pytest.raises(TimeoutError, match="OpenSandbox pause after 0.001s"):
+    with pytest.raises(NgFailureEvent) as observed_failure:
         await provider.pause(handle)
+    assert observed_failure.value.failure_kind == "provider_io_timeout"
 
 
 async def test_resume_rebuilds_the_sdk_handle_after_readiness(fake_opensandbox_sdk: None) -> None:
@@ -2861,8 +4606,9 @@ async def test_resume_failure_keeps_the_paused_handle(monkeypatch: pytest.Monkey
     raw = SimpleNamespace(close=AsyncMock())
     handle = opensandbox_provider.SandboxHandle("sandbox-paused", "opensandbox", raw)
 
-    with pytest.raises(ConnectionError, match="outcome is unknown"):
+    with pytest.raises(NgFailureEvent) as observed_failure:
         await provider.resume(handle)
+    assert observed_failure.value.failure_kind == "provider_unavailable"
 
     assert resume.await_count == 1
     raw.close.assert_not_awaited()
@@ -2888,8 +4634,11 @@ async def test_resume_timeout_bounds_the_full_lifecycle(monkeypatch: pytest.Monk
     raw = SimpleNamespace(close=AsyncMock())
     handle = opensandbox_provider.SandboxHandle("sandbox-paused", "opensandbox", raw)
 
-    with pytest.raises(TimeoutError, match=r"to resume after 0\.05s; reconnect and check status\(\)"):
+    with pytest.raises(
+        NgFailureEvent, match="to resume after 0\\.05s; reconnect and check status\\(\\)"
+    ) as observed_failure:
         await asyncio.wait_for(provider.resume(handle), timeout=1)
+    assert observed_failure.value.failure_kind == "provider_io_timeout"
 
     assert resume_started.is_set()
     assert handle.raw is raw
@@ -2925,8 +4674,9 @@ async def test_resume_timeout_closes_an_sdk_owned_transport(monkeypatch: pytest.
     )
     handle = opensandbox_provider.SandboxHandle("sandbox-paused", "opensandbox", SimpleNamespace(close=AsyncMock()))
 
-    with pytest.raises(TimeoutError, match=r"to resume after 0\.05s"):
+    with pytest.raises(NgFailureEvent, match="to resume after 0\\.05s") as observed_failure:
         await asyncio.wait_for(provider.resume(handle), timeout=1)
+    assert observed_failure.value.failure_kind == "provider_io_timeout"
 
     transport_close.assert_awaited_once_with()
 
@@ -2946,10 +4696,10 @@ async def test_resume_installs_the_new_handle_before_closing_the_old_one(fake_op
 
 
 @pytest.mark.asyncio
-async def test_exec_retries_backend_connect_502_despite_zero_command_retries(
+async def test_exec_never_replays_an_ambiguous_502_submission(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A proxy 502 means the command never started; it retries even with command_retries=0."""
+    """A 502 does not establish non-delivery, regardless of the retry setting."""
 
     class FakeRunCommandOpts:
         def __init__(self, **kwargs: Any) -> None:
@@ -2984,17 +4734,17 @@ async def test_exec_retries_backend_connect_502_despite_zero_command_retries(
     )
     handle = opensandbox_provider.SandboxHandle(sandbox_id="sb-flap", provider_name="opensandbox", raw=FakeRaw())
 
-    result = await provider.exec(handle, "echo ok", timeout_s=30)
-
-    assert result.return_code == 0
-    assert calls["n"] == 3  # two 502s absorbed, command never double-ran
+    with raises_failure(PROVIDER_UNAVAILABLE) as caught:
+        await provider.exec(handle, "echo ok", timeout_s=30)
+    assert caught.value.http_status == 502
+    assert calls["n"] == 1
 
 
 @pytest.mark.asyncio
 async def test_exec_persistent_502_raises_typed_backend_unreachable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """502s that outlive the budget mean a dead backend: fail fast and typed."""
+    """A 502 preserves unavailable-backend evidence without replay or inferred death."""
 
     class FakeRunCommandOpts:
         def __init__(self, **kwargs: Any) -> None:
@@ -3030,10 +4780,10 @@ async def test_exec_persistent_502_raises_typed_backend_unreachable(
     )
     handle = opensandbox_provider.SandboxHandle(sandbox_id="sb-dead", provider_name="opensandbox", raw=FakeRaw())
 
-    with pytest.raises(opensandbox_provider.SandboxBackendUnreachableError, match="likely dead"):
+    with raises_failure(PROVIDER_UNAVAILABLE, match="outcome is unknown"):
         await provider.exec(handle, "echo ok", timeout_s=30)
 
-    assert calls["n"] == 3  # operations.retries + 1 submissions, then typed failure
+    assert calls["n"] == 1  # no receipt that replay is safe
 
 
 @pytest.mark.parametrize(
@@ -3101,7 +4851,8 @@ async def test_exec_background_status_polls_use_dedicated_timeout(
     result = await provider.exec(handle, "echo ok", timeout_s=30)
 
     assert result.return_code == 0
-    assert recorded["command status"] == expected_status_timeout_s
+    assert 0 < recorded["command status"] <= expected_status_timeout_s
+    assert recorded["command status"] <= 90  # whole command budget also bounds this read
     # Everything else keeps its existing budget: submit gets timeout_s + 60
     # headroom, logs the shared request budget (payloads can be large).
     assert recorded["command run (background submit)"] == 90.0
@@ -3114,11 +4865,31 @@ async def test_exec_background_status_polls_use_dedicated_timeout(
 async def test_exec_background_retries_timed_out_reads(
     monkeypatch: pytest.MonkeyPatch, read_operation: str, failures: int
 ) -> None:
-    """Read retries are bounded and never resubmit an already-running command."""
+    """Status read retries preserve the submitted command; log reads use one retry batch."""
+    from nemo_gym.client import http_client
 
     class FakeRunCommandOpts:
         def __init__(self, **kwargs: Any) -> None:
             self.kwargs = kwargs
+
+    class FakeConnectionConfig:
+        def __init__(self, **kwargs: Any) -> None:
+            self.kwargs = kwargs
+
+        def get_base_url(self) -> str:
+            return "https://sandbox.example/v1"
+
+        def get_api_key(self) -> None:
+            return None
+
+    class FakeResponse:
+        status = 404
+
+        async def __aenter__(self) -> Any:
+            return self
+
+        async def __aexit__(self, exc_type: Any, exc: Any, traceback: Any) -> None:
+            return None
 
     class FakeCommands:
         def __init__(self) -> None:
@@ -3147,9 +4918,11 @@ async def test_exec_background_retries_timed_out_reads(
     monkeypatch.setattr(
         opensandbox_provider,
         "_require_opensandbox_sdk",
-        lambda: (object, object, FakeRunCommandOpts, object, object),
+        lambda: (object, FakeConnectionConfig, FakeRunCommandOpts, object, object),
     )
     monkeypatch.setattr(asyncio, "sleep", _no_sleep)
+    request = AsyncMock(return_value=FakeResponse())
+    monkeypatch.setattr(http_client, "request", request)
 
     provider = opensandbox_provider.OpenSandboxProvider(
         connection={"request_timeout_s": 120},
@@ -3166,8 +4939,8 @@ async def test_exec_background_retries_timed_out_reads(
         sandbox_id="sandbox-slowpoll", provider_name="opensandbox", raw=SimpleNamespace(commands=commands)
     )
 
-    if failures == 3:
-        with pytest.raises(TimeoutError, match=f"command {read_operation}"):
+    if failures == 3 and read_operation == "logs":
+        with raises_failure(PROVIDER_IO_TIMEOUT, match=f"command {read_operation}"):
             await provider.exec(handle, "echo ok", timeout_s=30)
     else:
         result = await provider.exec(handle, "echo ok", timeout_s=30)
@@ -3175,13 +4948,15 @@ async def test_exec_background_retries_timed_out_reads(
         assert result.stdout == "ok"
 
     assert commands.submissions == 1
-    expected_attempts = min(failures + 1, 3)
+    expected_attempts = failures + 1 if read_operation == "status" else min(failures + 1, 3)
     if read_operation == "status":
         assert commands.status_calls == ["exec-slowpoll"] * expected_attempts
-        assert commands.log_calls == (["exec-slowpoll"] if failures == 1 else [])
+        assert commands.log_calls == ["exec-slowpoll"]
+        assert request.await_count == 0  # inspect is opt-in
     else:
         assert commands.status_calls == ["exec-slowpoll"]
         assert commands.log_calls == ["exec-slowpoll"] * expected_attempts
+        assert request.await_count == 0  # inspect is opt-in
 
 
 def test_tls_verify_reaches_transports(fake_opensandbox_sdk: None) -> None:
@@ -3329,8 +5104,13 @@ async def test_direct_create_applies_the_provider_image_policy(fake_opensandbox_
     assert FakeSandbox.created_kwargs["image"] == "python:3.11"
 
 
+@pytest.mark.parametrize("return_code,error_type,exit_code", [(1, None, 1), (-1, "timeout", None)])
 async def test_direct_create_runs_setup_commands_as_root_and_a_failure_fails_the_create(
-    fake_opensandbox_sdk: None, monkeypatch: pytest.MonkeyPatch
+    fake_opensandbox_sdk: None,
+    monkeypatch: pytest.MonkeyPatch,
+    return_code: int,
+    error_type: str | None,
+    exit_code: int | None,
 ) -> None:
     provider = opensandbox_provider.OpenSandboxProvider(
         probe={"command": None},
@@ -3346,7 +5126,10 @@ async def test_direct_create_runs_setup_commands_as_root_and_a_failure_fails_the
     async def exec_(handle, command, **kwargs):
         calls.append((command, kwargs.get("user"), kwargs.get("timeout_s")))
         return opensandbox_provider.SandboxExecResult(
-            stdout="", stderr="boom" if command == "false" else "", return_code=int(command == "false")
+            stdout="",
+            stderr="boom" if command == "false" else "",
+            return_code=return_code if command == "false" else 0,
+            error_type=error_type if command == "false" else None,
         )
 
     async def cleanup(handle):
@@ -3354,8 +5137,11 @@ async def test_direct_create_runs_setup_commands_as_root_and_a_failure_fails_the
 
     monkeypatch.setattr(provider, "exec", exec_)
     monkeypatch.setattr(provider, "_cleanup_failed_create_handle", cleanup)
-    with pytest.raises(opensandbox_provider.OpenSandboxSetupError, match="setup command failed.*false"):
+    with pytest.raises(NgFailureEvent, match="setup command failed.*false") as failure_info:
         await provider.create(SandboxSpec(image="python:3.11", env={"A": "spec"}))
+    assert failure_info.value.failure_kind == "provider_setup_failed"
+    assert failure_info.value.details.exit_code is exit_code
+    assert failure_info.value.details.provider == "opensandbox"
     assert calls == [("apt-get update", "root", 12), ("false", "root", 12)]
     assert cleaned == ["sandbox-1"]
     # The provider's environment sits under the spec's own variables.
@@ -3382,14 +5168,16 @@ async def test_direct_create_does_not_retry_a_failed_setup_command(
 
     monkeypatch.setattr(provider, "exec", exec_)
     monkeypatch.setattr(provider, "_cleanup_failed_create_handle", cleanup)
-    # A setup failure stays a SandboxCreateError, so callers' `except SandboxCreateError` (anyswe_agent/app.py,
+    # Setup remains a sandbox observation and is not retried by default.
+    # Legacy callers must migrate their exception checks (anyswe_agent/app.py,
     # cvdp/testbench_runner.py) classify it as a sandbox failure, while the transient-looking stderr never re-runs
     # the create.
-    with pytest.raises(opensandbox_provider.SandboxCreateError) as info:
+    with pytest.raises(NgFailureEvent) as info:
         await provider.create(SandboxSpec(image="python:3.11"))
+    assert info.value.failure_kind == "provider_setup_failed"
     assert calls == ["false"] and cleaned == ["sandbox-1"]
-    assert isinstance(info.value, opensandbox_provider.OpenSandboxSetupError)
-    assert isinstance(info.value, opensandbox_provider.OpenSandboxCreateError)
+    assert info.value.failure_kind == "provider_setup_failed"
+    assert info.value.boundary.value == "sandbox"
 
 
 # The OpenSandbox runtime's refusal when the exec daemon runs as the image's non-root USER on a cell that drops
@@ -3401,9 +5189,171 @@ NO_ROOT_REFUSAL = (
 )
 
 
-@pytest.mark.parametrize("surfaced_as", ["result", "exception"])
+@pytest.mark.parametrize("caller", ["setup", "transfer", "background"])
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        NO_ROOT_REFUSAL,
+        "fork/exec /usr/bin/bash: operation not permitted",
+        "fork/exec /usr/bin/bash: operation not permitted (switching to uid=0 requires CAP_SETUID)",
+    ],
+)
+async def test_root_refusal_chooses_default_user_without_a_failure_event(caller: str, refusal: str) -> None:
+    from opensandbox.models.execd import Execution, ExecutionError
+
+    from nemo_gym.sandbox.transfer import exec_as_root
+
+    commands = SimpleNamespace(
+        run=AsyncMock(
+            side_effect=[
+                Execution(error=ExecutionError(name="CommandExecError", value=refusal, timestamp=0)),
+                Execution(exit_code=0),
+            ]
+        )
+    )
+    raw = SimpleNamespace(commands=commands, get_info=AsyncMock())
+    handle = opensandbox_provider.SandboxHandle("root-refusal", "opensandbox", raw)
+    provider = opensandbox_provider.OpenSandboxProvider(
+        operations={"background_exec": caller == "background"}, probe={"command": None}
+    )
+
+    class Sandbox:
+        async def exec(self, command, **kwargs):
+            return await provider.exec(handle, command, **kwargs)
+
+    with RequestFailureLog.capture() as log:
+        if caller == "setup":
+            result = await provider._exec_setup_command(handle, "true")
+        elif caller == "transfer":
+            result = await exec_as_root(Sandbox(), "true", timeout_s=1)
+        else:
+            result = await provider.exec(handle, "true", user="root", timeout_s=1)
+        assert not log.reply_report(None).events
+
+    assert result.error_type == ("user_switch_unavailable" if caller == "background" else None)
+    assert result.return_code == (125 if caller == "background" else 0)
+    assert [call.kwargs["opts"].uid for call in commands.run.await_args_list] == (
+        [0] if caller == "background" else [0, None]
+    )
+    raw.get_info.assert_not_awaited()
+
+
+@pytest.mark.parametrize("caller", ["setup", "transfer"])
+@pytest.mark.parametrize("refusal_at", ["submit", "status"])
+async def test_background_root_fallback_uses_runtime_launch_evidence(caller: str, refusal_at: str) -> None:
+    from opensandbox.models.execd import Execution, ExecutionError
+
+    from nemo_gym.sandbox.transfer import exec_as_root
+
+    refused = Execution(id="refused")
+    if refusal_at == "submit":
+        refused.error = ExecutionError(
+            name="RuntimeError",
+            value="error running commands failed to start commands: " + NO_ROOT_REFUSAL,
+            timestamp=0,
+        )
+
+    async def status(execution_id):
+        return SimpleNamespace(
+            running=False,
+            exit_code=255 if execution_id == "refused" else 0,
+            error=NO_ROOT_REFUSAL if execution_id == "refused" else None,
+        )
+
+    commands = SimpleNamespace(
+        run=AsyncMock(side_effect=[refused, Execution(id="ok")]),
+        get_command_status=AsyncMock(side_effect=status),
+        get_background_command_logs=AsyncMock(return_value=SimpleNamespace(content="ready")),
+    )
+    handle = opensandbox_provider.SandboxHandle("root-refusal", "opensandbox", SimpleNamespace(commands=commands))
+    provider = opensandbox_provider.OpenSandboxProvider(operations={"background_exec": True}, probe={"command": None})
+
+    class Sandbox:
+        async def exec(self, command, **kwargs):
+            return await provider.exec(handle, command, **kwargs)
+
+    with RequestFailureLog.capture() as log:
+        result = (
+            await provider._exec_setup_command(handle, "true")
+            if caller == "setup"
+            else await exec_as_root(Sandbox(), "true", timeout_s=1)
+        )
+        assert not log.reply_report(None).events
+    assert result.return_code == 0 and result.error_type is None
+    assert [call.kwargs["opts"].uid for call in commands.run.await_args_list] == [0, None]
+    commands.get_background_command_logs.assert_awaited_once_with("ok")
+
+
+async def test_background_exit_255_with_refusal_text_in_output_does_not_retry() -> None:
+    from opensandbox.models.execd import Execution
+
+    from nemo_gym.sandbox.transfer import exec_as_root
+
+    commands = SimpleNamespace(
+        run=AsyncMock(return_value=Execution(id="ran")),
+        get_command_status=AsyncMock(
+            return_value=SimpleNamespace(running=False, exit_code=255, error="exit status 255")
+        ),
+        get_background_command_logs=AsyncMock(return_value=SimpleNamespace(content=NO_ROOT_REFUSAL)),
+    )
+    handle = opensandbox_provider.SandboxHandle("already-ran", "opensandbox", SimpleNamespace(commands=commands))
+    provider = opensandbox_provider.OpenSandboxProvider(operations={"background_exec": True}, probe={"command": None})
+
+    class Sandbox:
+        async def exec(self, command, **kwargs):
+            return await provider.exec(handle, command, **kwargs)
+
+    result = await exec_as_root(Sandbox(), "echo side-effect", timeout_s=1)
+    assert result.return_code == 255 and result.error_type is None
+    commands.run.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "shape", ["stdout", "other-error", "process-exited", "timeout", "exception-text", "other-uid"]
+)
+async def test_root_fallback_does_not_replay_an_ambiguous_command(shape: str) -> None:
+    from opensandbox.models.execd import Execution, ExecutionError, ExecutionLogs, OutputMessage
+
+    from nemo_gym.sandbox.transfer import exec_as_root
+
+    if shape == "stdout":
+        execution = Execution(
+            exit_code=1, logs=ExecutionLogs(stderr=[OutputMessage(text=NO_ROOT_REFUSAL, timestamp=0)])
+        )
+    else:
+        execution = Execution(
+            error=ExecutionError(
+                name="OtherError" if shape == "other-error" else "CommandExecError",
+                value=NO_ROOT_REFUSAL,
+                timestamp=0,
+            ),
+            exit_code=1 if shape == "process-exited" else None,
+        )
+    error = TimeoutError(NO_ROOT_REFUSAL) if shape == "timeout" else RuntimeError(NO_ROOT_REFUSAL)
+    commands = SimpleNamespace(
+        run=AsyncMock(side_effect=error if shape in ("timeout", "exception-text") else None, return_value=execution)
+    )
+    handle = opensandbox_provider.SandboxHandle("uncertain", "opensandbox", SimpleNamespace(commands=commands))
+    provider = opensandbox_provider.OpenSandboxProvider(diagnostics={"timeout_s": 0.001}, probe={"command": None})
+
+    class Sandbox:
+        async def exec(self, command, **kwargs):
+            return await provider.exec(handle, command, **kwargs)
+
+    if shape in ("stdout", "process-exited"):
+        result = await exec_as_root(Sandbox(), "echo side-effect", timeout_s=1)
+        assert result.return_code == 1
+    else:
+        with pytest.raises(NgFailureEvent):
+            if shape == "other-uid":
+                await provider.exec(handle, "echo side-effect", user=5, timeout_s=1)
+            else:
+                await exec_as_root(Sandbox(), "echo side-effect", timeout_s=1)
+    commands.run.assert_awaited_once()
+
+
 async def test_setup_commands_run_as_the_images_user_in_a_sandbox_that_cannot_switch_to_root(
-    fake_opensandbox_sdk: None, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, surfaced_as: str
+    fake_opensandbox_sdk: None, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """A Compose sidecar whose image runs as a non-root ``USER`` (alibaba-ctf's ``softHash`` runtime image, ``User:
     ctf``) cannot switch identity on a cell that drops ``CAP_SETUID``: the runtime refuses the exec before the command
@@ -3416,13 +5366,13 @@ async def test_setup_commands_run_as_the_images_user_in_a_sandbox_that_cannot_sw
     async def exec_(handle, command, **kwargs):
         calls.append((command, kwargs.get("user")))
         if kwargs.get("user") == "root":
-            if surfaced_as == "exception":
-                raise RuntimeError(NO_ROOT_REFUSAL)
-            return opensandbox_provider.SandboxExecResult(stdout=None, stderr=NO_ROOT_REFUSAL, return_code=255)
+            return opensandbox_provider.SandboxExecResult(
+                stdout=None, stderr=NO_ROOT_REFUSAL, return_code=125, error_type="user_switch_unavailable"
+            )
         return opensandbox_provider.SandboxExecResult(stdout=None, stderr=None, return_code=0)
 
     monkeypatch.setattr(provider, "exec", exec_)
-    with caplog.at_level(logging.WARNING, logger="nemo_gym.sandbox.providers.opensandbox.provider"):
+    with caplog.at_level(logging.DEBUG, logger="nemo_gym.sandbox.providers.opensandbox.provider"):
         handle = await provider.create(SandboxSpec(image="quay.io/alibaba-aaig/alibaba-ctf-bench:runtime.softHash"))
     assert handle.sandbox_id == "sandbox-1"
     assert calls == [("true", "root"), ("true", None)]
@@ -3437,7 +5387,9 @@ async def test_a_setup_command_that_fails_as_the_images_user_still_fails_the_cre
 
     async def exec_(handle, command, **kwargs):
         if kwargs.get("user") == "root":
-            return opensandbox_provider.SandboxExecResult(stdout=None, stderr=NO_ROOT_REFUSAL, return_code=255)
+            return opensandbox_provider.SandboxExecResult(
+                stdout=None, stderr=NO_ROOT_REFUSAL, return_code=125, error_type="user_switch_unavailable"
+            )
         return opensandbox_provider.SandboxExecResult(stdout=None, stderr="sed: Permission denied", return_code=4)
 
     async def cleanup(handle):
@@ -3445,9 +5397,111 @@ async def test_a_setup_command_that_fails_as_the_images_user_still_fails_the_cre
 
     monkeypatch.setattr(provider, "exec", exec_)
     monkeypatch.setattr(provider, "_cleanup_failed_create_handle", cleanup)
-    with pytest.raises(opensandbox_provider.OpenSandboxSetupError, match=r"exit 4.*sed -i x\nsed: Permission denied"):
+    with pytest.raises(NgFailureEvent, match=r"exit 4.*sed -i x\nsed: Permission denied") as failure_info:
         await provider.create(SandboxSpec(image="python:3.11"))
+    assert failure_info.value.failure_kind == "provider_setup_failed"
+    assert failure_info.value.details.exit_code == 4
     assert cleaned == ["sandbox-1"]
+
+
+class _ImageWithoutWorkdir(FakeSandbox):
+    """A sandbox whose image has no directory but ``/``, behind an execd that refuses a command whose working
+    directory does not exist (the service answers 400) and runs ``mkdir -p`` for real."""
+
+    last: "_ImageWithoutWorkdir | None" = None
+
+    def __init__(self, sandbox_id: str = "sandbox-1") -> None:
+        super().__init__(sandbox_id)
+        self.dirs = {"/"}
+        self.runs: list[tuple[Any, dict[str, Any]]] = []
+        self.commands = SimpleNamespace(run=self._run)
+        type(self).last = self
+
+    async def _run(self, command: Any, *, opts: Any, handlers: Any = None) -> Any:
+        self.runs.append((command, opts.kwargs))
+        cwd = opts.kwargs.get("working_directory") or "/"
+        if cwd not in self.dirs:
+            raise RuntimeError(f"HTTP 400: working directory {cwd} does not exist")
+        words = shlex.split(command) if isinstance(command, str) else list(command)
+        if words[:2] == ["mkdir", "-p"]:
+            self.dirs.update(words[2:])
+        stdout = [SimpleNamespace(text=cwd)] if words == ["pwd"] else []
+        return SimpleNamespace(logs=SimpleNamespace(stdout=stdout, stderr=[]), error=None, exit_code=0)
+
+
+async def test_a_working_directory_the_image_lacks_is_created_before_the_sandbox_is_handed_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from nemo_gym.sandbox.api import AsyncSandbox
+
+    class RunCommandOpts:
+        def __init__(self, **kwargs: Any) -> None:
+            self.kwargs = kwargs
+
+    monkeypatch.setattr(
+        opensandbox_provider,
+        "_require_opensandbox_sdk",
+        lambda: (_ImageWithoutWorkdir, FakeConnectionConfig, RunCommandOpts, FakePlatformSpec, object),
+    )
+    provider = opensandbox_provider.OpenSandboxProvider(probe={"command": None})
+
+    sandbox = await AsyncSandbox(provider, SandboxSpec(image="python:3.13-slim", workdir="/my work")).start()
+    result = await sandbox.exec("pwd")
+
+    # A command that names no cwd runs in the spec's working directory, which now exists.
+    assert (result.return_code, result.stdout) == (0, "/my work")
+    raw = _ImageWithoutWorkdir.last
+    assert raw is not None and "/my work" in raw.dirs
+    # Created first, as root from `/`, with the path quoted.
+    command, opts = raw.runs[0]
+    assert command == "mkdir -p '/my work'"
+    assert (opts["working_directory"], opts["uid"]) == ("/", 0)
+
+
+@pytest.mark.parametrize("workdir", [None, "/"])
+async def test_no_working_directory_to_create_runs_nothing(
+    fake_opensandbox_sdk: None, monkeypatch: pytest.MonkeyPatch, workdir: str | None
+) -> None:
+    provider = opensandbox_provider.OpenSandboxProvider(probe={"command": None})
+    exec_ = AsyncMock()
+    monkeypatch.setattr(provider, "exec", exec_)
+
+    await provider.create(SandboxSpec(image="python:3.11", workdir=workdir))
+
+    exec_.assert_not_called()
+
+
+@pytest.mark.parametrize("return_code,error_type,exit_code", [(1, None, 1), (-1, "timeout", None)])
+async def test_a_working_directory_that_cannot_be_created_fails_the_create_and_deletes_the_sandbox(
+    fake_opensandbox_sdk: None,
+    monkeypatch: pytest.MonkeyPatch,
+    return_code: int,
+    error_type: str | None,
+    exit_code: int | None,
+) -> None:
+    provider = opensandbox_provider.OpenSandboxProvider(
+        probe={"command": None}, create={"retries": 3, "retry_delay_s": 0, "retry_max_delay_s": 0}
+    )
+    calls: list[str] = []
+    cleaned: list[str] = []
+
+    async def exec_(handle, command, **kwargs):
+        calls.append(command)
+        return opensandbox_provider.SandboxExecResult(
+            stdout="", stderr="mkdir: Read-only file system", return_code=return_code, error_type=error_type
+        )
+
+    async def cleanup(handle):
+        cleaned.append(handle.sandbox_id)
+
+    monkeypatch.setattr(provider, "exec", exec_)
+    monkeypatch.setattr(provider, "_cleanup_failed_create_handle", cleanup)
+    with pytest.raises(NgFailureEvent, match="cannot create its working directory '/srv/app'") as failure_info:
+        await provider.create(SandboxSpec(image="python:3.11", workdir="/srv/app"))
+    assert failure_info.value.failure_kind == "provider_setup_failed"
+    assert failure_info.value.details.exit_code is exit_code
+    # Not retried, like a failed setup command: the same image fails the same way.
+    assert calls == ["mkdir -p /srv/app"] and cleaned == ["sandbox-1"]
 
 
 async def test_a_cancelled_create_still_cleans_up_the_new_sandbox(
@@ -3480,8 +5534,13 @@ async def test_a_cancelled_create_still_cleans_up_the_new_sandbox(
 
 
 async def test_direct_create_clamps_requests_above_the_sandbox_limits(
-    fake_opensandbox_sdk: None, caplog: pytest.LogCaptureFixture
+    fake_opensandbox_sdk: None, caplog: pytest.LogCaptureFixture, monkeypatch
 ) -> None:
+    from nemo_gym.telemetry import _fallbacks
+
+    submitted = {}
+    monkeypatch.setattr(opensandbox_provider, "is_span_group_enabled", lambda group: True)
+    monkeypatch.setattr(_fallbacks, "safe_set_span_attributes", lambda span, values: submitted.update(values))
     provider = opensandbox_provider.OpenSandboxProvider(probe={"command": None})
     with caplog.at_level(logging.WARNING, logger=opensandbox_provider.LOGGER.name):
         await provider.create(
@@ -3496,6 +5555,14 @@ async def test_direct_create_clamps_requests_above_the_sandbox_limits(
         "cpu": "0.5",
         "memory": "512Mi",
         "ephemeral-storage": "4Gi",
+    }
+    assert submitted == {
+        "nemo.gym.sandbox.submitted.requests.cpu": 0.5,
+        "nemo.gym.sandbox.submitted.requests.memory_mib": 512,
+        "nemo.gym.sandbox.submitted.requests.disk_gib": 4,
+        "nemo.gym.sandbox.submitted.limits.cpu": 1,
+        "nemo.gym.sandbox.submitted.limits.memory_mib": 2048,
+        "nemo.gym.sandbox.submitted.limits.disk_gib": 4,
     }
     warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
     assert len(warnings) == 1 and "disk_gib=10" in warnings[0] and "limit 4" in warnings[0]
@@ -3633,9 +5700,10 @@ async def test_ready_timeout_caps_the_request_but_a_configured_attempt_budget_st
     )
     started = asyncio.get_running_loop().time()
     with caplog.at_level(logging.WARNING, logger=opensandbox_provider.LOGGER.name):
-        with pytest.raises(opensandbox_provider.OpenSandboxCreateTimeoutError, match="after 0.05s") as info:
+        with pytest.raises(NgFailureEvent, match="after 0.05s") as info:
             await provider._create_once(SandboxSpec(image="image:tag", ready_timeout_s=0.03))
-    assert not isinstance(info.value, opensandbox_provider.OpenSandboxCreatePendingError)
+        assert info.value.failure_kind == "provider_create_timeout"
+    assert not info.value.failure_kind == "provider_create_pending"
     assert asyncio.get_running_loop().time() - started < 5
     assert HangingCreateSandbox.created_kwargs["connection_config"].kwargs["request_timeout"] == timedelta(
         seconds=0.03
@@ -3645,21 +5713,24 @@ async def test_ready_timeout_caps_the_request_but_a_configured_attempt_budget_st
     warnings = [r.getMessage() for r in caplog.records if "create.timeout_s=0.05 is below" in r.getMessage()]
     assert len(warnings) == 1 and "0.03s plus the spec's ready_timeout_s of 0.03s" in warnings[0]
     caplog.clear()
-    with pytest.raises(opensandbox_provider.OpenSandboxCreateTimeoutError):
+    with pytest.raises(NgFailureEvent) as failure_info:
         await provider._create_once(SandboxSpec(image="image:tag", ready_timeout_s=0.03))
+    assert failure_info.value.failure_kind == "provider_create_timeout"
     # Nor by the next provider built for the same configuration: servers build one per sandbox.
-    with pytest.raises(opensandbox_provider.OpenSandboxCreateTimeoutError):
+    with pytest.raises(NgFailureEvent) as failure_info:
         await opensandbox_provider.OpenSandboxProvider(
             create={"timeout_s": 0.05, "request_timeout_s": 1200}, probe={"command": None}
         )._create_once(SandboxSpec(image="image:tag", ready_timeout_s=0.03))
+    assert failure_info.value.failure_kind == "provider_create_timeout"
     assert not [r for r in caplog.records if "create.timeout_s=0.05 is below" in r.getMessage()]
 
     # Without a ready timeout the create budget is the configured one, unchanged.
     provider = opensandbox_provider.OpenSandboxProvider(
         create={"timeout_s": 0.01, "request_timeout_s": 1200}, probe={"command": None}
     )
-    with pytest.raises(opensandbox_provider.OpenSandboxCreateTimeoutError, match="after 0.01s"):
+    with pytest.raises(NgFailureEvent, match="after 0.01s") as failure_info:
         await provider._create_once(SandboxSpec(image="image:tag"))
+    assert failure_info.value.failure_kind == "provider_create_timeout"
     assert HangingCreateSandbox.created_kwargs["connection_config"].kwargs["request_timeout"] == timedelta(
         seconds=1200
     )
@@ -3748,20 +5819,25 @@ async def test_timed_out_create_deletes_its_orphan_and_a_pending_one_is_retried_
     monkeypatch.setattr(provider, "_reap_orphaned_create", seed_orphans)
 
     with caplog.at_level(logging.WARNING, logger=opensandbox_provider.LOGGER.name):
-        with pytest.raises(opensandbox_provider.OpenSandboxCreatePendingError) as info:
+        with pytest.raises(NgFailureEvent) as info:
             await provider.create(SandboxSpec(image="image:tag", ready_timeout_s=0.05))
+        assert info.value.failure_kind == "provider_create_pending"
     message = str(info.value)
     assert "this-attempt" in message and "PENDING" in message and "BATCHSANDBOX_PENDING" in message
-    assert "after 0.05s" in message and "requests against its limits" in message
-    assert ("Not retrying" in message) is fail_fast
+    assert "after 0.05s" in message and "Pending alone does not distinguish" in message
+    assert "retry" not in message.lower()
     assert attempts == (1 if fail_fast else 3)  # the default retries a Pending orphan like any other timeout
     assert service.killed == ["this-attempt"] * attempts  # and deletes what each attempt left behind
     assert len(service.filters) == attempts
     assert set(service.filters[0].metadata) == {run_key, attempt_key}
     assert service.filters[0].page == 1 and service.filters[0].page_size == 100
     assert any("Deleted OpenSandbox sandbox this-attempt" in r.getMessage() for r in caplog.records)
-    assert opensandbox_provider._is_retryable_create_error(info.value) is (not fail_fast)
-    assert opensandbox_provider._is_retryable_create_error(opensandbox_provider.OpenSandboxCreateTimeoutError("x"))
+    assert opensandbox_provider._is_retryable_create_error(info.value, fail_fast_on_pending=fail_fast) is (
+        not fail_fast
+    )
+    assert opensandbox_provider._is_retryable_create_error(
+        sandbox_failure(operation="create", failure_kind="provider_create_timeout", reason="x")
+    )
 
 
 async def test_sdk_request_timeout_reaps_the_orphan_like_the_attempt_budget_does(
@@ -3799,8 +5875,9 @@ async def test_sdk_request_timeout_reaps_the_orphan_like_the_attempt_budget_does
     # The aiohttp transport's read timeout, as the SDK wraps it (SandboxInternalException with the httpx cause).
     read_timeout = httpx.ReadTimeout("Timeout on reading data from socket")
     failures.append(SandboxInternalException("Network connectivity error: read", cause=read_timeout))
-    with pytest.raises(opensandbox_provider.OpenSandboxCreatePendingError) as info:
+    with pytest.raises(NgFailureEvent) as info:
         await provider._create_once(SandboxSpec(image="image:tag", ready_timeout_s=1200))
+    assert info.value.failure_kind == "provider_create_pending"
     assert "left-behind" in str(info.value) and "CREATING" in str(info.value)
     assert "SDK's request timeout of 30s" in str(info.value)  # nothing configured: the SDK default
     assert isinstance(info.value.__cause__, SandboxInternalException) and service.killed == ["left-behind"]
@@ -3811,9 +5888,10 @@ async def test_sdk_request_timeout_reaps_the_orphan_like_the_attempt_budget_does
     provider = opensandbox_provider.OpenSandboxProvider(create={"request_timeout_s": 600}, probe={"command": None})
     monkeypatch.setattr(provider, "_reap_orphaned_create", seed)
     failures.append(SandboxInternalException("Network connectivity error: read", cause=httpx.ReadTimeout("read")))
-    with pytest.raises(opensandbox_provider.OpenSandboxCreateTimeoutError) as info:
+    with pytest.raises(NgFailureEvent) as info:
         await provider._create_once(SandboxSpec(image="image:tag", ready_timeout_s=1200))
-    assert not isinstance(info.value, opensandbox_provider.OpenSandboxCreatePendingError)
+    assert info.value.failure_kind == "provider_create_timeout"
+    assert not info.value.failure_kind == "provider_create_pending"
     assert "SDK's request timeout of 600s" in str(info.value) and service.killed == ["left-behind"] * 2
 
     # Other SDK failures are not request timeouts: no list, no reclassification. A connect timeout sent no
@@ -3846,9 +5924,10 @@ async def test_orphan_reap_failures_never_hide_the_create_timeout(
     install_lifecycle(monkeypatch, BrokenLifecycleService(sandboxes=[]))
     provider = opensandbox_provider.OpenSandboxProvider(create={"timeout_s": 0.05}, probe={"command": None})
     with caplog.at_level(logging.WARNING, logger=opensandbox_provider.LOGGER.name):
-        with pytest.raises(opensandbox_provider.OpenSandboxCreateTimeoutError) as info:
+        with pytest.raises(NgFailureEvent) as info:
             await provider._create_once(SandboxSpec(image="image:tag", ready_timeout_s=0.05))
-    assert not isinstance(info.value, opensandbox_provider.OpenSandboxCreatePendingError)
+        assert info.value.failure_kind == "provider_create_timeout"
+    assert not info.value.failure_kind == "provider_create_pending"
     assert any("Could not reap the sandbox" in r.getMessage() for r in caplog.records)
 
     # A delete that finds the sandbox already gone is success; any other delete failure is reported, not raised.
@@ -3861,8 +5940,9 @@ async def test_orphan_reap_failures_never_hide_the_create_timeout(
         return real_reap(metadata, attempt_key)
 
     monkeypatch.setattr(provider, "_reap_orphaned_create", seed)
-    with pytest.raises(opensandbox_provider.OpenSandboxCreatePendingError):
+    with pytest.raises(NgFailureEvent) as failure_info:
         await provider._create_once(SandboxSpec(image="image:tag", ready_timeout_s=0.05))
+    assert failure_info.value.failure_kind == "provider_create_pending"
     assert gone.killed == ["gone"]
 
 
@@ -3884,3 +5964,234 @@ async def test_cancelled_create_request_reaps_its_orphan(
         async with asyncio.timeout(0.05):
             await provider._create_once(SandboxSpec(image="image:tag", ready_timeout_s=100))
     assert service.killed == ["cancelled"]
+
+
+@pytest.mark.parametrize("operation", ["list", "kill"])
+@pytest.mark.parametrize("status", [429, 503, None])
+async def test_orphan_reap_retries_requests_and_retains_failures(monkeypatch, operation, status):
+    from opensandbox.exceptions import SandboxApiException
+
+    attempt_key = "create-attempt"
+    scope = {attempt_key: "owned"}
+    info = orphan("owned-id", scope)
+    page = SimpleNamespace(
+        sandbox_infos=[info, orphan("other-attempt", {attempt_key: "other"}), orphan("unrelated", {})],
+        pagination=SimpleNamespace(has_next_page=False),
+    )
+    error = (
+        TimeoutError("lost control-plane reply")
+        if status is None
+        else SandboxApiException("transient control-plane failure", status_code=status)
+    )
+    service = FakeLifecycleService(sandboxes=[])
+    service.list_sandboxes = AsyncMock(side_effect=[error, page] if operation == "list" else [page])
+    service.kill_sandbox = AsyncMock(side_effect=[error, None] if operation == "kill" else [None])
+    install_lifecycle(monkeypatch, service)
+    provider = opensandbox_provider.OpenSandboxProvider(
+        operations={"retries": 1, "retry_delay_s": 0, "retry_max_delay_s": 0},
+    )
+    with RequestFailureLog.capture() as log:
+        found = await provider._reap_orphaned_create(scope, attempt_key)
+    assert [item["id"] for item in found] == ["owned-id"]
+    assert service.list_sandboxes.await_count == (2 if operation == "list" else 1)
+    assert [call.args[0] for call in service.kill_sandbox.await_args_list] == ["owned-id"] * (
+        2 if operation == "kill" else 1
+    )
+    event = next(iter(log.report.events.values()))
+    assert event.http_status == status and event.boundary.value == "sandbox"
+    assert event.details.sandbox_id == (None if operation == "list" else "owned-id")
+    assert log.report.failure_id is None
+
+
+async def test_orphan_reap_retries_share_original_deadline(monkeypatch):
+    from functools import partial
+
+    from opensandbox.exceptions import SandboxApiException
+    from tenacity import wait_fixed
+
+    loop = asyncio.get_running_loop()
+    real_time = loop.time
+    elapsed = 0.0
+    waits = []
+    backoff_cancelled = asyncio.Event()
+
+    async def sleep(delay):
+        nonlocal elapsed
+        waits.append(float(delay))
+        elapsed += float(delay)
+        if len(waits) == 2:
+            try:
+                await asyncio.Event().wait()
+            finally:
+                backoff_cancelled.set()
+        await asyncio.sleep(0)
+
+    retrying, retry_if_exception, stop_after_attempt, _ = opensandbox_provider._require_tenacity()
+    # Replace the backoff factory with a fixed wait; keep real retry/cancellation behavior.
+    monkeypatch.setattr(
+        opensandbox_provider,
+        "_require_tenacity",
+        lambda: (
+            partial(retrying, sleep=sleep),
+            retry_if_exception,
+            stop_after_attempt,
+            lambda **_: wait_fixed(40),
+        ),
+    )
+    service = FakeLifecycleService(sandboxes=[])
+    service.list_sandboxes = AsyncMock(side_effect=SandboxApiException("busy", status_code=429))
+    install_lifecycle(monkeypatch, service)
+    monkeypatch.setattr(opensandbox_provider, "ORPHAN_REAP_TIMEOUT_S", 60)
+    provider = opensandbox_provider.OpenSandboxProvider(operations={"retries": 100})
+    # Advance through two backoffs: the second crosses the original cleanup
+    # deadline. Real asyncio cancellation must interrupt it before a third call.
+    with monkeypatch.context() as clock, RequestFailureLog.capture() as log:
+        clock.setattr(loop, "time", lambda: real_time() + elapsed)
+        assert await asyncio.wait_for(provider._reap_orphaned_create({"attempt": "owned"}, "attempt"), 90) == []
+    assert waits == [40, 40]
+    assert backoff_cancelled.is_set()
+    assert service.list_sandboxes.await_count == 2
+    assert any(event.http_status == 429 for event in log.report.events.values())
+
+
+@pytest.mark.parametrize("status", [401, 403, 404])
+async def test_orphan_delete_permission_and_missing_semantics(monkeypatch, status):
+    from opensandbox.exceptions import SandboxApiException
+
+    service = FakeLifecycleService(sandboxes=[orphan("owned-id", {"attempt": "owned"})])
+    # An auth error whose text says 'not found' must not be swallowed as a missing sandbox.
+    service.kill_sandbox = AsyncMock(side_effect=SandboxApiException("sandbox not found", status_code=status))
+    install_lifecycle(monkeypatch, service)
+    provider = opensandbox_provider.OpenSandboxProvider(operations={"retries": 3, "retry_delay_s": 0})
+    with RequestFailureLog.capture() as log:
+        result = await provider._reap_orphaned_create({"attempt": "owned"}, "attempt")
+    assert [item["id"] for item in result] == (["owned-id"] if status == 404 else [])
+    service.kill_sandbox.assert_awaited_once()
+    assert any(event.http_status == status for event in log.report.events.values()) is (status != 404)
+
+
+@pytest.mark.parametrize("read_case", ["running", "recovered", "client-deadline-read"])
+async def test_background_client_wait_expiry_preserves_last_running_observation(
+    monkeypatch: pytest.MonkeyPatch, read_case: str
+) -> None:
+    """A successful Running observation is not exhausted status-read recovery."""
+    clock = [0.0]
+    calls = []
+    real_sleep = asyncio.sleep
+
+    class Commands:
+        async def run(self, command, *, opts):
+            calls.append("submit")
+            return SimpleNamespace(id="still-running")
+
+        async def get_command_status(self, execution_id):
+            calls.append("status")
+            if read_case == "recovered" and calls.count("status") == 1:
+                raise TimeoutError("one failed read")
+            if read_case == "client-deadline-read" and calls.count("status") == 3:
+                # The real request timer clips this slow read at the client
+                # deadline, before a status-recovery window could run.
+                clock[0] = 0.05
+                await real_sleep(0)
+                await asyncio.Event().wait()
+            return SimpleNamespace(running=True, exit_code=None)
+
+        async def get_background_command_logs(self, execution_id):
+            pytest.fail("no logs without a final command status")
+
+    provider, handle = _background_provider(monkeypatch, Commands())
+    provider._operations = replace(
+        provider._operations,
+        command_timeout_headroom_s=0.0,
+        status_recovery_timeout_s=0.015 if read_case == "recovered" else 300.0,
+    )
+    monkeypatch.setattr(provider, "_sandbox_death_evidence", AsyncMock(return_value=None))
+    loop = asyncio.get_running_loop()
+
+    async def advance(delay):
+        clock[0] += delay
+
+    with monkeypatch.context() as timers:
+        timers.setattr(loop, "time", lambda: clock[0])
+        timers.setattr(asyncio, "sleep", advance)
+        with raises_failure(PROVIDER_COMMAND_OUTCOME_UNKNOWN) as caught:
+            await provider.exec(handle, "long command", timeout_s=0.05)
+
+    assert calls.count("submit") == 1
+    assert calls.count("status") >= 2
+    assert "client wait expired" in caught.value.failure_reason
+    assert "last observed running=True" in caught.value.failure_reason
+    if read_case == "client-deadline-read":
+        assert caught.value.__cause__.failure_kind == PROVIDER_IO_TIMEOUT
+        assert isinstance(caught.value.__cause__.__cause__, TimeoutError)
+    else:
+        assert caught.value.__cause__ is None  # A recovered read is not this expiry's cause.
+    assert clock[0] == pytest.approx(0.05)
+    assert caught.value.http_status is None
+    assert caught.value.details.execution_id == "still-running"
+
+
+@pytest.mark.parametrize("fail_on_probe_kind,expected_attempts", [(False, 3), (True, 1)])
+async def test_create_probe_policy_uses_current_kind_not_http_status_of_lifecycle_cause(
+    monkeypatch: pytest.MonkeyPatch, fail_on_probe_kind: bool, expected_attempts: int
+) -> None:
+    """Probe expiry is a distinct readiness observation above the failed request and lifecycle evidence."""
+
+    class Backend410Error(Exception):
+        status_code = 410
+
+    class DeadSandbox(FakeSandbox):
+        attempts = 0
+        request_errors = []
+
+        def __init__(self):
+            super().__init__(f"dead-{type(self).attempts}")
+            self.commands = SimpleNamespace(run=self.run)
+
+        @classmethod
+        async def create(cls, **kwargs):
+            cls.attempts += 1
+            return cls()
+
+        async def run(self, command, *, opts):
+            error = Backend410Error("sandbox has ended")
+            type(self).request_errors.append(error)
+            raise error
+
+        async def get_info(self):
+            return SimpleNamespace(status=SimpleNamespace(state="Failed", reason="ContainerFailed"))
+
+    monkeypatch.setattr(
+        opensandbox_provider,
+        "_require_opensandbox_sdk",
+        lambda: (DeadSandbox, FakeConnectionConfig, dict, FakePlatformSpec, object),
+    )
+    rules = {"by_status_code": {410: "fail"}}
+    if fail_on_probe_kind:
+        rules["by_failure_kind"] = {"provider_not_ready": "fail"}
+    provider = opensandbox_provider.OpenSandboxProvider(
+        create={
+            "retries": 2,
+            "retry_delay_s": 0,
+            "retry_max_delay_s": 0,
+            "connect_poll_s": 0.02,
+            "outcome_policy": rules,
+        },
+        probe={"command": "readiness", "deadline_s": 0.01},
+    )
+    cleanup = AsyncMock()
+    monkeypatch.setattr(provider, "_cleanup_failed_create_handle", cleanup)
+
+    with raises_failure("provider_not_ready") as caught:
+        await provider.create(SandboxSpec(image="image:tag"))
+
+    assert DeadSandbox.attempts == expected_attempts
+    assert cleanup.await_count == expected_attempts
+    probe = caught.value
+    lifecycle = probe.__cause__
+    request = lifecycle.__cause__
+    assert probe.http_status is None
+    assert lifecycle.failure_kind == PROVIDER_UNAVAILABLE
+    assert lifecycle.http_status is None
+    assert request.http_status == 410
+    assert request.__cause__ is DeadSandbox.request_errors[-1]

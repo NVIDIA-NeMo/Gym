@@ -46,7 +46,7 @@ elif is_nemo_gym_fastapi_entrypoint(__file__):
     app = MyServer.run_webserver()  # noqa: F401
 ```
 
-### Subprocess execution server (e.g. `code_gen`)
+### Subprocess execution server with Ray (e.g. `evalplus`)
 
 ```python
 from asyncio import Semaphore, get_running_loop
@@ -71,6 +71,8 @@ class MyVerifyResponse(BaseVerifyResponse):
     # ... benchmark-specific result fields
 
 class MyServer(SimpleResourcesServer):
+    # Required for any server that uses Ray: Gym starts Ray only for servers that declare it.
+    ray_enabled = True
     config: MyConfig
 
     def model_post_init(self, context):
@@ -105,6 +107,7 @@ class MyServer(SimpleResourcesServer):
 - Guard optional nested fields: `(body.verifier_metadata or {}).get("key", default)`
 - Use `asyncio.Semaphore` to bound concurrent subprocess/external calls
 - For Ray remote tasks: `result = await future` (Ray futures are directly awaitable). Never call `ray.get()` in async context.
+- A server that uses Ray must declare `ray_enabled = True` on the class its entrypoint runs and request `nemo-gym[ray]` in its own `pyproject.toml`; otherwise Gym doesn't start Ray for it and Ray calls fail with "Ray has not been started yet". For isolated code execution, use the Sandbox API instead of Ray.
 
 ---
 
@@ -211,7 +214,8 @@ my_benchmark_simple_agent:
       - name: my_dataset
         type: train
         jsonl_fpath: resources_servers/my_benchmark/data/my_dataset.jsonl
-        gitlab_identifier:
+        source:
+          type: gitlab
           dataset_name: my_benchmark
           version: 0.0.1
           artifact_fpath: my_dataset.jsonl
@@ -237,7 +241,8 @@ my_benchmark_eval_agent:
       - name: my_dataset
         type: train
         jsonl_fpath: resources_servers/my_benchmark/data/my_dataset.jsonl
-        gitlab_identifier:
+        source:
+          type: gitlab
           dataset_name: my_benchmark
           version: 0.0.1
           artifact_fpath: my_dataset.jsonl
@@ -253,10 +258,10 @@ my_benchmark_eval_agent:
 - The `verified: false` flag is auto-added by pre-commit hook. Set to `true` after baselining.
 - `license` is required for `train` and `validation` datasets.
 - Valid license values: `Apache 2.0`, `MIT`, `CC-BY-4.0`, etc.
-- `domain` should be one of: `coding`, `math`, `other`, or check `config_types.py` for current enum.
-- Dataset `type` must be one of: `train`, `validation`, `example`.
-- `gitlab_identifier` is required for `train`/`validation` datasets. `jsonl_fpath` is the local download path. Both fields coexist.
-- `example` datasets don't have `gitlab_identifier` — they're committed to git directly.
+- Choose a `domain` from the `Domain` enum in `nemo_gym/config/config_types.py`.
+- Use a supported `DatasetType` for the dataset.
+- Set `jsonl_fpath` to the local data path. Set `source` if Gym needs to download the data.
+- Commit example data with the server.
 
 ---
 
@@ -407,7 +412,7 @@ Handle these edge cases:
 
 ## Subprocess Execution with Ray
 
-For benchmarks that compile/run code:
+For benchmarks that compile/run code. Ray is optional: declare `ray_enabled = True` on the server class and add `nemo-gym[ray]` to the server's `pyproject.toml` dependencies, as in the subprocess execution server above. Without the declaration, Ray calls fail with "Ray has not been started yet". For isolated execution, prefer the Sandbox API (`nemo_gym.sandbox`).
 
 ```python
 import ray
@@ -542,7 +547,7 @@ Externalize system prompts to text files, pass via `--system-prompt` argument. M
 
 ### Dataset types and where they live
 
-| Type | Location | Committed to git? | `gitlab_identifier`? |
+| Type | Location | Committed to git? | Download `source` in this example |
 |------|----------|-------------------|---------------------|
 | `example` | `data/example.jsonl` | Yes | No |
 | `train` | GitLab dataset registry | No | Yes |
@@ -571,12 +576,13 @@ If your filename doesn't match (e.g. `my_eval.jsonl`), add a custom pattern (e.g
        --revision 0.0.1 \
        --input resources_servers/my_benchmark/data/my_dataset.jsonl
    ```
-3. **Add `gitlab_identifier`** to the dataset entry in YAML config:
+3. **Declare the GitLab `source`** to the dataset entry in YAML config:
    ```yaml
    - name: my_dataset
      type: train
      jsonl_fpath: resources_servers/my_benchmark/data/my_dataset.jsonl
-     gitlab_identifier:
+     source:
+       type: gitlab
        dataset_name: my_benchmark
        version: 0.0.1
        artifact_fpath: my_dataset.jsonl
@@ -707,7 +713,7 @@ Run the highest-scoring open-source model multiple times. Increase `num_repeats`
 
 ### Training environments
 
-If adding a training environment (not just a benchmark), additionally run training with NeMo RL:
+For an optional NeMo RL training run, one example setup is:
 - GRPO algorithm, 64 prompts per step, 16 rollouts per prompt (adjustable)
 - Train with both instruct and thinking models
 - Include W&B links and train/validation curve screenshots in the PR

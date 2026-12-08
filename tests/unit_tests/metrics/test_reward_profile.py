@@ -22,7 +22,7 @@ import orjson
 import pandas as pd
 import pytest
 
-from nemo_gym.config.global_config import ROLLOUT_INDEX_KEY_NAME, TASK_INDEX_KEY_NAME
+from nemo_gym.config.global_config import ROLLOUT_INDEX_KEY_NAME, TASK_INDEX_KEY_NAME, rollout_run_labels
 from nemo_gym.metrics.reward_profile import (
     RewardProfiler,
     compute_aggregate_metrics,
@@ -51,6 +51,29 @@ def _result(task_idx: int, rollout_idx: int, reward: float = 1.0, total_tokens: 
 
 
 class TestRewardProfile:
+    @pytest.mark.parametrize("values", [[-1.0e308, 1.0e308], [0.0, 1.0, float("inf")]])
+    def test_histogram_skips_nonfinite_ranges(self, values: list[float], caplog) -> None:
+        pytest.importorskip("wandb")
+        data = pd.Series(values, name="reward")
+        original = data.copy()
+
+        with caplog.at_level("WARNING", logger="nemo_gym.metrics.reward_profile"):
+            assert RewardProfiler().histogram(data) is None
+
+        assert any("Skipping histogram for column 'reward'" in record.message for record in caplog.records)
+        pd.testing.assert_series_equal(data, original)
+
+    def test_profile_from_data_survives_near_equal_repeat_rewards(self) -> None:
+        pytest.importorskip("wandb")
+        rewards = [0.32926325483301333, 0.32926325483301333, 0.3292632548330132]
+        rows = [_row(0, index) for index in range(3)]
+        results = [_result(0, index, reward=reward) for index, reward in enumerate(rewards)]
+
+        group_metrics, agent_metrics, _ = RewardProfiler().profile_from_data(rows, results)
+
+        assert len(group_metrics) == 1
+        assert agent_metrics[0]["mean/reward"] == pytest.approx(sum(rewards) / 3)
+
     def test_histogram_adjacent_floats(self) -> None:
         pytest.importorskip("wandb")
         data = pd.Series([1.0, np.nextafter(1.0, 2.0), float("nan")])
@@ -346,16 +369,21 @@ class TestRewardProfile:
             {"_ng_task_index": 0, "_ng_rollout_index": r, "_ng_environment_server": "environment"} for r in range(2)
         ]
         results = [
-            {"_ng_task_index": 0, "_ng_rollout_index": 0, "reward": 1.0, "response": {"usage": {"total_tokens": 3}}},
-            {"_ng_task_index": 0, "_ng_rollout_index": 1, "reward": 0.0},
+            {"_ng_task_index": 0, "_ng_rollout_index": 0, "reward": 1.0, "is_looping": True},
+            {"_ng_task_index": 0, "_ng_rollout_index": 1, "reward": 0.0, "is_looping": False},
         ]
+        results[0]["response"] = {"usage": {"total_tokens": 3}}
 
         _, agent_level_metrics, _ = RewardProfiler().profile_from_data(rows, results)
 
         assert [m["agent_ref"]["name"] for m in agent_level_metrics] == ["environment"]
         assert agent_level_metrics[0]["mean/reward"] == 0.5
+        coverage = coverage_by_agent(rows, results)
+        assert set(coverage) == {m["agent_ref"]["name"] for m in agent_level_metrics}
+        assert coverage["environment"]["looping/rate"] == 0.5
 
-    def test_profile_keeps_two_servers_that_front_one_agent_apart(self) -> None:
+    @pytest.mark.parametrize("mask_second", [False, True])
+    def test_profile_keeps_two_servers_that_front_one_agent_apart(self, mask_second: bool) -> None:
         rows = [
             {
                 "_ng_task_index": 0,
@@ -366,14 +394,26 @@ class TestRewardProfile:
             for r, server in enumerate(("hermes_relay", "hermes_turn"))
         ]
         results = [
-            {"_ng_task_index": 0, "_ng_rollout_index": 0, "reward": 1.0},
-            {"_ng_task_index": 0, "_ng_rollout_index": 1, "reward": 0.0},
+            {"_ng_task_index": 0, "_ng_rollout_index": 0, "reward": 1.0, "is_looping": False},
+            {"_ng_task_index": 0, "_ng_rollout_index": 1, "reward": 0.0, "is_looping": True},
         ]
+        results[1]["mask_sample"] = mask_second
 
-        _, agent_level_metrics, _ = RewardProfiler().profile_from_data(rows, results)
+        measured_rows, measured_results, _, _ = select_measured(rows, results)
+        _, agent_level_metrics, _ = RewardProfiler().profile_from_data(
+            measured_rows, measured_results, run_labels=rollout_run_labels(rows)
+        )
 
         rewards = {m["agent_ref"]["name"]: m["mean/reward"] for m in agent_level_metrics}
-        assert rewards == {"hermes_relay": 1.0, "hermes_turn": 0.0}
+        expected_rewards = {"hermes_relay": 1.0}
+        if not mask_second:
+            expected_rewards["hermes_turn"] = 0.0
+        assert rewards == expected_rewards
+        coverage = coverage_by_agent(rows, results)
+        assert {name: metrics["looping/rate"] for name, metrics in coverage.items()} == {
+            "hermes_relay": 0.0,
+            "hermes_turn": 1.0,
+        }
 
     def test_profile_from_data_series(self) -> None:
         rows = [
@@ -885,11 +925,23 @@ class TestTheTwoViewsAgree:
             "response": {},
         }
 
-    def test_the_same_rollouts_give_the_same_mean_either_way(self) -> None:
-        """One valid reward of 1 and one masked reward of 0 is a mean of 1, not 0.5."""
+    @pytest.mark.parametrize(
+        ("mask_fields", "expected_mean", "masked_count"), [({}, 0.5, 0), ({"mask_sample": True}, 1.0, 1)]
+    )
+    def test_the_same_rollouts_give_the_same_mean_either_way(
+        self, mask_fields: dict[str, bool], expected_mean: float, masked_count: int
+    ) -> None:
+        """Only a mask excludes an infrastructure zero from either mean."""
         verify_responses = [
             self._verify_response(0, 0, reward=1.0, masked=False),
-            self._verify_response(0, 1, reward=0.0, masked=True),
+            {
+                TASK_INDEX_KEY_NAME: 0,
+                ROLLOUT_INDEX_KEY_NAME: 1,
+                "reward": 0.0,
+                "response": {},
+                "evaluation_completed": False,
+                **mask_fields,
+            },
         ]
 
         aggregated = compute_aggregate_metrics(verify_responses)
@@ -906,10 +958,10 @@ class TestTheTwoViewsAgree:
         _, agent_level_metrics, _ = RewardProfiler().profile_from_data(measured_rows, measured_results)
 
         # The point is that the two views agree, not the scale either one uses.
-        assert aggregated.key_metrics["mean/reward"] == 1.0
+        assert aggregated.key_metrics["mean/reward"] == expected_mean
         assert agent_level_metrics[0]["mean/reward"] == aggregated.key_metrics["mean/reward"]
-        assert len(masked) == 1
-        assert coverage["coverage/masked_rollouts"] == 1
+        assert len(masked) == masked_count
+        assert coverage.get("coverage/masked_rollouts", 0) == masked_count
 
     def test_the_profiling_view_does_not_publish_the_flag_as_a_metric(self) -> None:
         measured_rows, measured_results, _, _ = select_measured(
@@ -1033,3 +1085,17 @@ class TestCoverageBelongsToTheAgentThatEarnedIt:
         results = [self._result(0, 0)]
 
         assert coverage_by_agent(rows, results) == {}
+
+
+def test_importing_reward_profile_loads_no_numpy_pandas_or_scipy() -> None:
+    """Every agent server imports this module for AggregateMetricsMixin, including a loop that runs in a sandbox."""
+    import subprocess
+
+    probe = (
+        "import sys\n"
+        "import nemo_gym.metrics.reward_profile\n"
+        "print(sorted({'numpy', 'pandas', 'scipy', 'pyarrow'} & {name.split('.')[0] for name in sys.modules}))\n"
+    )
+    loaded = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=True, timeout=120)
+
+    assert loaded.stdout.strip() == "[]"

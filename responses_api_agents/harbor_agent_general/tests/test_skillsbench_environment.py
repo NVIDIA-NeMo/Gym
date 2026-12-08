@@ -1,13 +1,19 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 import asyncio
+import subprocess
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 from harbor.models.task.config import NetworkMode, NetworkPolicy
 
-from benchmarks.skillsbench.environment import SkillsBenchSandboxEnvironment
+from benchmarks.skillsbench.environment import (
+    MAVEN_HTTP_MIRROR,
+    MAVEN_HTTP_MIRROR_TASKS,
+    MAVEN_MIRROR_SETTINGS,
+    SkillsBenchSandboxEnvironment,
+)
 from responses_api_agents.harbor_agent.tests.test_environment import _make_environment, _provider
 from responses_api_agents.harbor_agent.tests.test_environment import _reset_fake_provider as _reset_fake_provider
 
@@ -22,7 +28,9 @@ class TestSkillsBenchSkillModes:
 
     @pytest.mark.asyncio
     async def test_no_skill_failure_stops_sandbox(self, tmp_path):
-        env = _make_environment(tmp_path, environment_class=SkillsBenchSandboxEnvironment, skill_mode="no-skill")
+        env = _make_environment(
+            tmp_path, environment_class=SkillsBenchSandboxEnvironment, skill_mode="no-skill", maven_mirror=False
+        )
         env.exec = AsyncMock(return_value=SimpleNamespace(return_code=1, stderr="denied", stdout=""))
         with pytest.raises(RuntimeError, match="denied"):
             await env.start(force_build=False)
@@ -74,6 +82,72 @@ class TestSkillsBenchSkillModes:
                 await env.start(force_build=False)
         assert env._sandbox is not None
         await env.stop(delete=True)
+        assert _provider().closed_handles == ["sbx-123"]
+
+
+def _maven_mirror_commands():
+    return [call["command"] for call in _provider().exec_calls if "/root/.m2/settings.xml" in call["command"]]
+
+
+class TestSkillsBenchMavenMirror:
+    @pytest.mark.asyncio
+    async def test_installs_mirror_without_replacing_existing_settings(self, tmp_path):
+        env = _make_environment(tmp_path, environment_class=SkillsBenchSandboxEnvironment, skill_mode="no-skill")
+        await env.start(force_build=False)
+        await env.stop(delete=True)
+        [command] = _maven_mirror_commands()
+        assert "maven-central.storage-download.googleapis.com" in MAVEN_MIRROR_SETTINGS.read_text()
+
+        root = tmp_path / "root"
+        local = command.replace("/root/", f"{root}/")
+        subprocess.run(["bash", "-c", local], check=True)
+        settings = root / ".m2" / "settings.xml"
+        assert settings.read_text() == MAVEN_MIRROR_SETTINGS.read_text()
+
+        settings.write_text("<settings>task-owned</settings>")
+        subprocess.run(["bash", "-c", local], check=True)
+        assert settings.read_text() == "<settings>task-owned</settings>"
+
+    @pytest.mark.asyncio
+    async def test_opt_out_leaves_maven_alone(self, tmp_path):
+        env = _make_environment(
+            tmp_path, environment_class=SkillsBenchSandboxEnvironment, skill_mode="no-skill", maven_mirror=False
+        )
+        await env.start(force_build=False)
+        await env.stop(delete=True)
+        assert _maven_mirror_commands() == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("task", sorted(MAVEN_HTTP_MIRROR_TASKS))
+    async def test_http_mirror_task_adds_the_mirror_to_global_settings_once(self, tmp_path, task):
+        env = _make_environment(tmp_path, environment_class=SkillsBenchSandboxEnvironment, skill_mode="no-skill")
+        env.environment_name = task
+        await env.start(force_build=False)
+        await env.stop(delete=True)
+        assert _maven_mirror_commands() == []
+        [command] = [call["command"] for call in _provider().exec_calls if "conf/settings.xml" in call["command"]]
+
+        maven_home = tmp_path / "maven"
+        (maven_home / "bin").mkdir(parents=True)
+        (maven_home / "conf").mkdir()
+        (maven_home / "bin" / "mvn").write_text("#!/bin/sh\n")
+        (maven_home / "bin" / "mvn").chmod(0o755)
+        settings = maven_home / "conf" / "settings.xml"
+        settings.write_text("<settings>\n  <mirrors>\n  </mirrors>\n</settings>\n")
+        run = {"env": {"PATH": f"{maven_home / 'bin'}:/usr/bin:/bin"}, "check": True}
+        subprocess.run(["bash", "-c", command], **run)
+        subprocess.run(["bash", "-c", command], **run)
+        assert settings.read_text() == f"<settings>\n  <mirrors>{MAVEN_HTTP_MIRROR}\n  </mirrors>\n</settings>\n"
+
+        settings.write_text("<settings/>\n")
+        assert subprocess.run(["bash", "-c", command], env=run["env"]).returncode != 0
+
+    @pytest.mark.asyncio
+    async def test_install_failure_stops_sandbox(self, tmp_path):
+        env = _make_environment(tmp_path, environment_class=SkillsBenchSandboxEnvironment, skill_mode="no-skill")
+        env.exec = AsyncMock(return_value=SimpleNamespace(return_code=1, stderr="read-only", stdout=""))
+        with pytest.raises(RuntimeError, match="Maven mirror: read-only"):
+            await env.start(force_build=False)
         assert _provider().closed_handles == ["sbx-123"]
 
 

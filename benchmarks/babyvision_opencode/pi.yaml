@@ -1,0 +1,50 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# BabyVision (388 rows) with Pi in place of OpenCode: the rows, resources server, judge and Environment Server of
+# config.yaml, with pi_agent in the sandbox the resources server lends. The Pi agent writes the row's image into the
+# sandbox and attaches it, so the model can also open it with its tools.
+# See "Run another harness" in README.md for the sandbox image Pi needs.
+config_paths:
+  - benchmarks/babyvision_opencode/config.yaml
+  - responses_api_agents/pi_agent/configs/pi_agent.yaml
+
+# Drop the OpenCode agent; the Environment Server below runs Pi instead.
+visual_coding_opencode_agent: null
+
+visual_coding_pi_agent:
+  _inherit_from: pi_agent
+  responses_api_agents:
+    pi_agent:
+      # Loopback, as every server of this environment but the policy model: the lent sandbox may reach that host.
+      host: 127.0.0.1
+      # Named beside the rows, as on the OpenCode agent: preparation checks them against this server's schema.
+      # Episodes still come through the Environment Server; this server refuses a seed from the agent's own /run.
+      resources_server:
+        type: resources_servers
+        name: visual_coding_opencode
+      # OpenCode's limits in this benchmark: as many runs at once as the Environment Server admits, 1800 s per
+      # task, the same context window and output cap, and no compaction.
+      concurrency: 64
+      timeout: 1800
+      context_window: 131072
+      max_output_tokens: 32768
+      auto_compaction: false
+      image_input: true
+      # The sandbox image's Pi runtime. Required: the lent sandbox cannot download one.
+      sandbox_runtime_dir: ???
+      datasets:
+      - name: babyvision_opencode
+        type: benchmark
+        jsonl_fpath: benchmarks/babyvision_opencode/data/babyvision_opencode_benchmark.jsonl
+        prepare_script: benchmarks/babyvision_opencode/prepare.py
+        # prepare.py saves every image as a PNG with Pillow, which a dev install of Gym lacks.
+        prepare_dependencies: [pillow]
+        num_repeats: 1
+
+# Keep the benchmark's Environment Server and its routing name, with this harness as the agent.
+visual_coding_opencode_environment_server:
+  environment_servers:
+    single_agent_turn_legacy:
+      agent_server:
+        type: responses_api_agents
+        name: visual_coding_pi_agent

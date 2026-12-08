@@ -14,8 +14,11 @@
 # limitations under the License.
 import asyncio
 import json
+import sys
+import time
 from asyncio import Semaphore
 from collections import defaultdict
+from copy import deepcopy
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
@@ -63,6 +66,7 @@ from nemo_gym.eval.rollout_reverification import (
     _prepare_atif_payloads,
     _prepare_output_fpaths,
     _prepare_payloads,
+    _project_reverification_row,
     _recovery_rollout_predicate,
     _reject_multistage_recovery_source,
     _resources_server_exposes_tools_over_mcp,
@@ -77,6 +81,7 @@ from nemo_gym.rollouts.rollout_collection import NG_OMITTED_ROLLOUT_KEY, NG_TERM
 from nemo_gym.server_runtime.base_resources_server import ReverifyMode
 from nemo_gym.trajectory.atif_reverification import AtifProjectionError
 from nemo_gym.utils.path_utils import aggregation_sources_path_for
+from tests.helpers.reverification import build_reverification_payload
 
 
 _TOOL_TRAJECTORY_SHA256 = (
@@ -110,6 +115,13 @@ class TestRolloutReverificationConfig:
         """Omitting the field (None) means unbounded/no-limit; a positive value is kept."""
         assert getattr(RolloutReverificationConfig(**self._kwargs()), field) is None
         assert getattr(RolloutReverificationConfig(**self._kwargs(**{field: 4})), field) == 4
+
+    def test_verify_timeout_seconds_is_off_by_default_and_must_be_positive(self) -> None:
+        assert RolloutReverificationConfig(**self._kwargs()).verify_timeout_seconds is None
+        assert RolloutReverificationConfig(**self._kwargs(verify_timeout_seconds=90)).verify_timeout_seconds == 90
+        for bad_value in (0, -1):
+            with pytest.raises(ValidationError):
+                RolloutReverificationConfig(**self._kwargs(verify_timeout_seconds=bad_value))
 
     def test_resume_from_cache_defaults_to_false(self) -> None:
         """resume_from_cache is opt-in: default runs start fresh."""
@@ -799,6 +811,66 @@ class TestYieldInputsAndRolloutsPaired:
 
 
 class TestBuildVerifyPayload:
+    @pytest.mark.parametrize("errors", [[], ["service_error: HTTP 429"]])
+    def test_preserves_original_mcp_environment_without_reusing_its_grade(self, errors: list[str]) -> None:
+        pair = InputRolloutPair(
+            input={
+                "task_id": {"taskset": "mcp_atlas", "task_id": "a"},
+                "task_input": {"verifier_metadata": {"task_id": "a", "claims": ["A claim"]}},
+            },
+            rollout={
+                "response": {"output": []},
+                # The row's generic top-level metric names are not forwarded; another server may use them itself.
+                "service_errors": errors,
+                "tool_calls": 1,
+                "provenance": {"backend": "scale_live"},
+                "mcp_atlas_environment": {
+                    "service_errors": errors,
+                    "tool_calls": 1,
+                    "provenance": {"backend": "scale_live"},
+                },
+                "reward": 0.0,
+                "coverage": 0.0,
+                "mask_sample": True,
+                NG_FAILURE_CLASS_KEY: JUDGE_FAILED_FAILURE_CLASS,
+            },
+        )
+
+        assert build_reverification_payload(input_row=pair.input, saved_row=pair.rollout) == {
+            "verifier_metadata": {"task_id": "a", "claims": ["A claim"]},
+            "response": {"output": []},
+            "mcp_atlas_environment": {
+                "service_errors": errors,
+                "tool_calls": 1,
+                "provenance": {"backend": "scale_live"},
+            },
+        }
+
+    @pytest.mark.parametrize("forward", [None, False, True])
+    def test_saved_agent_evidence_requires_explicit_opt_in(self, forward):
+        evidence = {"schema_version": "2.0", "source": "opencode", "records": []}
+        trajectory = {"turns": [], "invocations": []}
+        pair = InputRolloutPair(
+            input={"responses_create_params": {"input": []}},
+            rollout={
+                "response": {"output": []},
+                "ng_trajectory": trajectory,
+                "ng_agent_observations": evidence,
+                "opencode_tool_reward": {"auxiliary_reward": 0.1},
+            },
+        )
+        options = {} if forward is None else {"forward_agent_evidence": forward}
+        payload = _build_verify_payload(pair, **options)
+        if forward:
+            assert payload["ng_trajectory"] == trajectory
+            assert payload["ng_agent_observations"] == evidence
+        else:
+            assert "ng_trajectory" not in payload
+            assert "ng_agent_observations" not in payload
+        assert pair.rollout["ng_trajectory"] == trajectory
+        assert pair.rollout["ng_agent_observations"] == evidence
+        assert "opencode_tool_reward" not in payload
+
     def test_keeps_the_environment_server_that_ran_the_rollout(self) -> None:
         """A flat materialized row names no Environment Server; the re-verified row keeps the one the run stamped."""
         pair = InputRolloutPair(
@@ -846,6 +918,19 @@ class TestBuildVerifyPayload:
             "responses_create_params": {"input": "q1"},
             "response": {"output": "hello"},
         }
+
+    @pytest.mark.parametrize("task_data", [None, []])
+    def test_materialized_task_data_must_be_an_object(self, task_data) -> None:
+        pair = InputRolloutPair(
+            input={"task_input": {"responses_create_params": {"input": "q1"}, "task_data": task_data}},
+            rollout={"response": {"output": "saved answer"}},
+        )
+        before = json.dumps({"input": pair.input, "rollout": pair.rollout}, sort_keys=True)
+
+        with pytest.raises(ConfigError, match="task_input.task_data must be an object"):
+            _build_verify_payload(pair)
+
+        assert json.dumps({"input": pair.input, "rollout": pair.rollout}, sort_keys=True) == before
 
     def test_generic_task_input_preserves_verifier_fields(self) -> None:
         fields = {"responses_create_params": {"input": "q1"}, "instance_id": "a", "verifier_metadata": {"answer": 42}}
@@ -941,6 +1026,23 @@ class TestBuildVerifyPayload:
         assert result["reference_ids"] == ["ref-b"]
         assert result["task"] == "q1"
         assert "reward" not in result and NG_FAILURE_CLASS_KEY not in result
+
+    def test_preserves_a_saved_source_and_its_binding(self) -> None:
+        """A verifier that grades a saved source again gets the source, its SHA256 and its binding."""
+        saved = {"source_artifact": "<svg/>", "source_sha256": "a" * 64, "source_binding_sha256": "b" * 64}
+        pair = InputRolloutPair(
+            input={"task": "q1"},
+            rollout={
+                "response": {"output": "x"},
+                "reward": 0.0,
+                NG_FAILURE_CLASS_KEY: JUDGE_FAILED_FAILURE_CLASS,
+                **saved,
+            },
+        )
+
+        result = _build_verify_payload(pair)
+
+        assert result == {"task": "q1", "response": {"output": "x"}, **saved}
 
 
 # ---------------------------------------------------------------------------
@@ -1068,6 +1170,99 @@ class TestSeedOutputWithSuccesses:
         assert keys == {(0, 0), (1, 0), (2, 0)}  # union of pre-existing (0) + seeded successes (1, 2)
         seeded = [orjson.loads(line) for line in out.read_bytes().splitlines() if line.strip()]
         assert sorted(r[TASK_INDEX_KEY_NAME] for r in seeded) == [0, 1, 2]  # no duplicate of task 0
+
+    @pytest.mark.parametrize("managed", [False, True], ids=["rows file", "managed run"])
+    def test_a_seeded_row_restores_the_media_it_keeps_beside_its_source(self, tmp_path: Path, managed: bool) -> None:
+        """A recovery's output is in another directory than its source. A row that keeps its media beside the source
+        (``row_media: reference`` without a capture dir) names it relative to the source's directory, so the seeded
+        copy must still restore; the source stays as it was."""
+        from unittest.mock import Mock
+
+        from nemo_gym.rollouts.rollout_recovery import RunManifest
+        from nemo_gym.rollouts.rollout_store import RolloutStore
+        from nemo_gym.trajectory.row_media import (
+            reference_row_media,
+            restore_row_media,
+            rollouts_media_location,
+            row_media_dirs,
+        )
+
+        def outcome(task: int) -> dict:
+            image = {"type": "input_image", "image_url": "data:image/png;base64," + "QUJD"[task] * 4000}
+            return {"reward": 1.0, "ng_trajectory": {"tool_calls": [{"output": [image]}]}}
+
+        source = tmp_path / "run" / "rollouts.jsonl"
+        source.parent.mkdir()
+        rows = [{TASK_INDEX_KEY_NAME: task, ROLLOUT_INDEX_KEY_NAME: 0} for task in range(2)]
+        inline = []
+        if managed:
+            (source.parent / "input.jsonl").write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in rows))
+            prepare = Mock(
+                side_effect=lambda: (
+                    rows,
+                    RunManifest.create(
+                        source.parent / "input.jsonl", rows, {}, {"agent": {"responses_api_agents": {}}}
+                    ),
+                )
+            )
+            with RolloutStore.start_or_resume(source, prepare, resume=False) as store:
+                for row in store.pending():
+                    store.record_dispatch(row)
+                    row = row | outcome(row[TASK_INDEX_KEY_NAME])
+                    inline.append(_project_reverification_row(deepcopy(row)))
+                    reference_row_media(row, rollouts_media_location(source, f"{row[TASK_INDEX_KEY_NAME]}-0"))
+                    store.record_outcome(row)
+        else:
+            lines = []
+            for row in rows:
+                row = row | outcome(row[TASK_INDEX_KEY_NAME])
+                inline.append(deepcopy(row))
+                reference_row_media(row, rollouts_media_location(source, f"{row[TASK_INDEX_KEY_NAME]}-0"))
+                lines.append(orjson.dumps(row) + b"\n")
+            source.write_bytes(b"".join(lines))
+        saved = source.read_bytes()
+        out = source.parent / "reverification" / "pass" / "rollouts.jsonl"
+        out.parent.mkdir(parents=True)
+
+        assert _seed_output_with_successes(source, out) == {(0, 0), (1, 0)}
+
+        assert source.read_bytes() == saved
+        capture_dirs, rollouts_dir = row_media_dirs(out)
+        seeded = [orjson.loads(line) for line in out.read_bytes().splitlines()]
+        restored = [restore_row_media(row, capture_dirs=capture_dirs, rollouts_dir=rollouts_dir) for row in seeded]
+        assert restored == inline
+
+    def test_a_blob_that_cannot_be_hard_linked_is_copied(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Another file system, or one without hard links: the seeded row's blob is written as a copy instead."""
+        import errno
+
+        from nemo_gym.trajectory.row_media import reference_row_media, restore_row_media, rollouts_media_location
+
+        def cross_device(source, target):
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+
+        monkeypatch.setattr("nemo_gym.trajectory.row_media.os.link", cross_device)
+        image = {"type": "input_image", "image_url": "data:image/png;base64," + "QUFB" * 4000}
+        inline = {
+            TASK_INDEX_KEY_NAME: 0,
+            ROLLOUT_INDEX_KEY_NAME: 0,
+            "ng_trajectory": {"tool_calls": [{"output": [image]}]},
+        }
+        row = deepcopy(inline)
+        source = tmp_path / "run" / "rollouts.jsonl"
+        source.parent.mkdir()
+        reference_row_media(row, rollouts_media_location(source, "0-0"))
+        source.write_bytes(orjson.dumps(row) + b"\n")
+        out = tmp_path / "recovered" / "rollouts.jsonl"
+        out.parent.mkdir()
+
+        _seed_output_with_successes(source, out)
+
+        [blob] = (out.parent / "rollouts_blobs" / "0-0").iterdir()
+        assert blob.stat().st_nlink == 1 and blob.read_text() == image["image_url"]
+        assert restore_row_media(orjson.loads(out.read_bytes()), rollouts_dir=out.parent) == inline
 
 
 # ---------------------------------------------------------------------------
@@ -1316,13 +1511,18 @@ class TestPreparePayloads:
         build_calls: list = []
         monkeypatch.setattr(
             "nemo_gym.eval.rollout_reverification._build_verify_payload",
-            lambda p: build_calls.append(p) or {TASK_INDEX_KEY_NAME: 0, ROLLOUT_INDEX_KEY_NAME: 0},
+            lambda p, *, forward_agent_evidence, media_dirs: (
+                build_calls.append((p, forward_agent_evidence, media_dirs))
+                or {TASK_INDEX_KEY_NAME: 0, ROLLOUT_INDEX_KEY_NAME: 0}
+            ),
         )
 
         _prepare_payloads(tmp_path / "in.jsonl", tmp_path / "r.jsonl", self._paths(tmp_path), resume_from_cache=False)
 
         assert len(build_calls) == 1
-        assert build_calls[0] is pair
+        assert build_calls[0][0] is pair
+        assert build_calls[0][1] is False
+        assert build_calls[0][2] is None  # nothing is forwarded, so no row media is read
 
     def test_resume_from_cache_drops_already_completed_keys(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
@@ -1535,10 +1735,73 @@ class TestRunVerificationPayloads:
             results.append(await fut)
         return results
 
+    @staticmethod
+    def _post_answering_after(seconds: float):
+        async def post(*args, **kwargs) -> MagicMock:
+            await asyncio.sleep(seconds)
+            return MagicMock(headers={})
+
+        return post
+
+    async def test_a_verify_that_outlasts_the_time_limit_fails_the_pass_without_a_resend(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        mock_client = MagicMock(global_config_dict={})
+        # Answers after 3 s, so a limit that is ignored returns a result and fails the pytest.raises below.
+        mock_client.post = AsyncMock(side_effect=self._post_answering_after(3))
+        self._patch(monkeypatch, mock_client, {"agent_a": "rs_a"}, response_json={"reward": 1.0})
+
+        started = time.monotonic()
+        with pytest.raises(
+            TimeoutError, match=r"/verify call to resources server 'rs_a' did not finish within 0\.2 s"
+        ):
+            await self._collect(_run_verification_payloads([self._make_row("agent_a")], timeout_s=0.2))
+
+        assert time.monotonic() - started < 2
+        assert mock_client.post.await_count == 1
+
+    async def test_the_time_limit_covers_reading_the_response(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        mock_client = MagicMock(global_config_dict={})
+        mock_client.post = AsyncMock(return_value=MagicMock(headers={}))
+        self._patch(monkeypatch, mock_client, {"agent_a": "rs_a"})
+
+        async def slow_body(_res) -> dict:
+            await asyncio.sleep(3)
+            return {"reward": 1.0}
+
+        monkeypatch.setattr("nemo_gym.eval.rollout_reverification.get_response_json", slow_body)
+
+        with pytest.raises(TimeoutError):
+            await self._collect(_run_verification_payloads([self._make_row("agent_a")], timeout_s=0.2))
+
+    async def test_without_a_time_limit_a_slow_verify_still_completes(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        mock_client = MagicMock(global_config_dict={})
+        mock_client.post = AsyncMock(side_effect=self._post_answering_after(0.3))
+        self._patch(monkeypatch, mock_client, {"agent_a": "rs_a"}, response_json={"reward": 1.0})
+
+        [(_, result)] = await self._collect(_run_verification_payloads([self._make_row("agent_a")]))
+
+        assert result == {"reward": 1.0}
+
+    async def test_a_verify_inside_the_time_limit_completes(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        mock_client = MagicMock(global_config_dict={})
+        mock_client.post = AsyncMock(side_effect=self._post_answering_after(0.1))
+        self._patch(monkeypatch, mock_client, {"agent_a": "rs_a"}, response_json={"reward": 1.0})
+
+        [(_, result)] = await self._collect(_run_verification_payloads([self._make_row("agent_a")], timeout_s=5))
+
+        assert result == {"reward": 1.0}
+
     async def test_identity_stamps_stay_on_the_row_and_out_of_the_verify_request(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        row = self._make_row("agent_a") | {"_ng_environment_server": "env_a", "_ng_result_type": "legacy_agent"}
+        row = self._make_row("agent_a") | {
+            "_ng_environment_server": "env_a",
+            "_ng_result_type": "legacy_agent",
+            "_ng_run_id": "source-run",
+            "_ng_attempt_index": 2,
+            "is_looping": None,
+        }
         mock_client = MagicMock()
         mock_client.global_config_dict = {}
         mock_client.post = AsyncMock(return_value=MagicMock())
@@ -1548,7 +1811,81 @@ class TestRunVerificationPayloads:
 
         sent = mock_client.post.await_args.kwargs["json"]
         assert "_ng_environment_server" not in sent and "_ng_result_type" not in sent
+        assert "_ng_run_id" not in sent and "_ng_attempt_index" not in sent
+        assert "is_looping" not in sent
+        assert returned["is_looping"] is None
         assert returned["_ng_environment_server"] == "env_a"
+        assert (returned["_ng_run_id"], returned["_ng_attempt_index"]) == ("source-run", 2)
+
+    @pytest.mark.parametrize("context_location", ["top_level", "task_data", "both"])
+    @pytest.mark.parametrize("materialized", [False, True])
+    async def test_agent_context_is_omitted_from_native_verify_requests(
+        self, monkeypatch: pytest.MonkeyPatch, context_location: str, materialized: bool
+    ) -> None:
+        context = {"agent": {"artifacts": {"media": {"path": "figs/1"}}}}
+        task_input = {
+            "responses_create_params": {"input": "q1"},
+            "task_data": {"answer": 42},
+            "verifier_metadata": {"answer": "sunny"},
+        }
+        expected_fields = deepcopy(task_input)
+        if context_location in ("top_level", "both"):
+            task_input["agent_context"] = context
+        if context_location in ("task_data", "both"):
+            task_input["task_data"]["agent_context"] = context
+        input_row = self._make_row("agent_a") | ({"task_input": task_input} if materialized else task_input)
+        original_input = deepcopy(input_row)
+        response = {"output": [{"type": "message", "role": "assistant", "content": []}]}
+        payload = _build_verify_payload(InputRolloutPair(input=input_row, rollout={"response": response}))
+        original_payload = deepcopy(payload)
+        mock_client = MagicMock(global_config_dict={})
+        mock_client.post = AsyncMock(return_value=MagicMock(headers={}))
+        self._patch(monkeypatch, mock_client, {"agent_a": "rs_a"}, response_json={"reward": 1.0})
+
+        [(returned, result)] = await self._collect(_run_verification_payloads([payload]))
+
+        if materialized:
+            expected_fields |= expected_fields.pop("task_data")
+        assert mock_client.post.await_args.kwargs["json"] == (
+            self._make_row("agent_a") | expected_fields | {"response": response}
+        )
+        assert result == {"reward": 1.0}
+        assert returned == original_payload
+        assert input_row == original_input
+
+    @pytest.mark.parametrize("context_location", ["top_level", "task_data", "both"])
+    async def test_agent_context_is_omitted_from_atif_verify_requests(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, context_location: str
+    ) -> None:
+        materialized, manifest = TestPrepareAtifPayloads()._write_inputs_and_manifest(tmp_path)
+        row = orjson.loads(materialized.read_bytes())
+        row |= {"verifier_metadata": {"answer": "sunny"}, "task_data": {"answer": 42}}
+        expected_fields = deepcopy(row)
+        context = {"agent": {"values": {"tag": "figqa2"}}}
+        if context_location in ("top_level", "both"):
+            row["agent_context"] = context
+        if context_location in ("task_data", "both"):
+            row["task_data"]["agent_context"] = context
+        materialized.write_bytes(orjson.dumps(row) + b"\n")
+        [payload] = _prepare_atif_payloads(materialized, manifest)
+        original_payload = deepcopy(payload)
+        mock_client = MagicMock(global_config_dict={})
+        mock_client.post = AsyncMock(return_value=MagicMock(headers={}))
+        self._patch(monkeypatch, mock_client, {"fixture-agent": "rs"}, response_json={"reward": 1.0})
+
+        [(returned, result)] = await self._collect(_run_verification_payloads([payload]))
+
+        sent = mock_client.post.await_args.kwargs["json"]
+        assert sent == expected_fields | {"response": original_payload["response"]}
+        assert [item["type"] for item in sent["response"]["output"]] == [
+            "function_call",
+            "function_call_output",
+            "message",
+        ]
+        assert result == {"reward": 1.0}
+        assert returned == original_payload
+        assert ATIF_PROVENANCE_KEY not in sent and ATIF_PROVENANCE_KEY in returned
+        assert orjson.loads(materialized.read_bytes()) == row
 
     async def test_returns_row_and_response_json_for_each_payload(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rows = [self._make_row("agent_a", i) for i in range(3)]
@@ -1919,6 +2256,33 @@ class TestPrepareOutputFpaths:
 class TestLoadReverifiedResults:
     """Tests for _load_reverified_results: read the main jsonl once, sorted, with minimal routing rows."""
 
+    def test_identity_recovery_ignores_blank_lines_and_keyless_legacy_diagnostics(self, tmp_path: Path) -> None:
+        cached = {
+            AGENT_REF_KEY_NAME: {"name": "agent"},
+            TASK_INDEX_KEY_NAME: 0,
+            ROLLOUT_INDEX_KEY_NAME: 0,
+            "response": {"output": []},
+            "reward": 0.25,
+        }
+        stamps = {"_ng_environment_server": "collected_env", "_ng_result_type": "legacy_agent"}
+        source = tmp_path / "source.jsonl"
+        source.write_bytes(
+            b"\n \t\n"
+            + orjson.dumps({"error": "legacy transport diagnostic"})
+            + b"\n"
+            + orjson.dumps(cached | stamps | {"reward": 1.0})
+            + b"\n"
+        )
+        output = tmp_path / "rescored.jsonl"
+        output.write_bytes(orjson.dumps(cached) + b"\n")
+        before = {path: path.read_bytes() for path in (source, output)}
+
+        results, rows = _load_reverified_results(output, (tmp_path / "absent_failures.jsonl", source, source))
+
+        assert results == [cached | stamps]
+        assert rows == [{AGENT_REF_KEY_NAME: cached[AGENT_REF_KEY_NAME], "_ng_environment_server": "collected_env"}]
+        assert {path: path.read_bytes() for path in (source, output)} == before
+
     def test_reads_sorted_results_and_minimal_routing_rows(self, tmp_path: Path) -> None:
         out = tmp_path / "out.jsonl"
         # written out of (task, rollout) order; the helper must sort
@@ -1986,6 +2350,40 @@ class TestCallAggregateMetrics:
         )
         return mock_client
 
+    async def test_an_aggregate_call_that_outlasts_the_time_limit_raises(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        rows = [{AGENT_REF_KEY_NAME: {"name": "agent_a"}, TASK_INDEX_KEY_NAME: 0, ROLLOUT_INDEX_KEY_NAME: 0}]
+        results = [{"reward": 1.0, TASK_INDEX_KEY_NAME: 0}]
+
+        async def slow_post(*args, **kwargs):
+            await asyncio.sleep(3)  # a limit that is ignored lets this return and fails the pytest.raises below
+            return MagicMock()
+
+        self._patch(monkeypatch, {"agent_a": "rs_a"}, post_side_effect=slow_post)
+
+        started = time.monotonic()
+        with pytest.raises(TimeoutError, match=r"/aggregate_metrics call to resources server .* within 0\.2 s"):
+            await _call_aggregate_metrics(results, rows, tmp_path / "rollouts.jsonl", timeout_s=0.2)
+
+        assert time.monotonic() - started < 2
+
+    async def test_without_a_time_limit_a_slow_aggregate_call_still_completes(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        rows = [{AGENT_REF_KEY_NAME: {"name": "agent_a"}, TASK_INDEX_KEY_NAME: 0, ROLLOUT_INDEX_KEY_NAME: 0}]
+        results = [{"reward": 1.0, TASK_INDEX_KEY_NAME: 0}]
+
+        async def slow_post(*args, **kwargs):
+            await asyncio.sleep(0.3)
+            return MagicMock()
+
+        self._patch(monkeypatch, {"agent_a": "rs_a"}, post_side_effect=slow_post)
+
+        written = await _call_aggregate_metrics(results, rows, tmp_path / "rollouts.jsonl")
+
+        assert written is not None and written.exists()
+
     async def test_each_agent_sent_to_its_own_resource_server_with_only_its_results(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
@@ -1997,9 +2395,9 @@ class TestCallAggregateMetrics:
             {AGENT_REF_KEY_NAME: {"name": "agent_b"}, TASK_INDEX_KEY_NAME: 2, ROLLOUT_INDEX_KEY_NAME: 0},
         ]
         results = [
-            {"reward": 1.0, TASK_INDEX_KEY_NAME: 0},
-            {"reward": 0.5, TASK_INDEX_KEY_NAME: 1},
-            {"reward": 0.0, TASK_INDEX_KEY_NAME: 2},
+            {"reward": 1.0, TASK_INDEX_KEY_NAME: 0, "is_looping": True, "mask_sample": True},
+            {"reward": 0.5, TASK_INDEX_KEY_NAME: 1, "is_looping": False},
+            {"reward": 0.0, TASK_INDEX_KEY_NAME: 2, "is_looping": None},
         ]
 
         posted: list[tuple[str, list]] = []
@@ -2011,7 +2409,13 @@ class TestCallAggregateMetrics:
         mock_client = self._patch(monkeypatch, {"agent_a": "rs_a", "agent_b": "rs_b"})
         mock_client.post = capture_post
 
-        await _call_aggregate_metrics(results, rows, tmp_path / "rollouts.jsonl")
+        written = await _call_aggregate_metrics(results, rows, tmp_path / "rollouts.jsonl")
+        by_agent = {entry[AGENT_REF_KEY_NAME]["name"]: entry for entry in orjson.loads(written.read_bytes())}
+        for name in ("agent_metrics", "key_metrics"):
+            assert by_agent["agent_a"][name]["looping/rate"] == 0.5
+            assert by_agent["agent_a"][name]["looping/coverage"] == 1.0
+            assert by_agent["agent_b"][name]["looping/coverage"] == 0.0
+            assert "looping/rate" not in by_agent["agent_b"][name]
 
         assert len(posted) == 2
         by_server = {server: payload for server, payload in posted}
@@ -2079,6 +2483,46 @@ class TestCallAggregateMetrics:
         assert returned_path is not None
         assert returned_path == tmp_path / "my_run_rollouts_aggregate_metrics.json"
         assert returned_path.exists()
+
+    @pytest.mark.parametrize(
+        ("usage", "context_marker"),
+        [
+            (None, None),  # Legacy context-window rejection.
+            ({"input_tokens": 10, "output_tokens": 32768}, None),  # Truncated generation.
+            ({"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}, "true"),
+            ({"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}, None),  # Output-budget rejection.
+            ({"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}, "false"),
+        ],
+    )
+    async def test_preserves_incomplete_details_even_without_usage(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, usage: dict | None, context_marker: str | None
+    ) -> None:
+        """Keep limit diagnostics without forwarding unrelated metadata or mutating the saved response."""
+        client = self._patch(monkeypatch, {"agent_a": "rs_a"})
+        metadata = {"unrelated": "not needed for aggregation"}
+        if context_marker is not None:
+            metadata["nemo_gym_context_window_exceeded"] = context_marker
+        response = {
+            "output": [{"type": "message", "content": "large partial answer"}],
+            "usage": usage,
+            "incomplete_details": {"reason": "max_output_tokens"},
+            "metadata": metadata.copy(),
+        }
+        original = json.dumps(response, sort_keys=True)
+        results = [{"response": response, "games": [], TASK_INDEX_KEY_NAME: 0}]
+        rows = [{AGENT_REF_KEY_NAME: {"name": "agent_a"}, TASK_INDEX_KEY_NAME: 0, ROLLOUT_INDEX_KEY_NAME: 0}]
+
+        await _call_aggregate_metrics(results, rows, tmp_path / "out.jsonl")
+
+        sent = client.post.call_args.kwargs["json"].verify_responses[0]
+        expected = {"incomplete_details": {"reason": "max_output_tokens"}}
+        if usage is not None:
+            expected["usage"] = usage
+        if context_marker is not None:
+            expected["metadata"] = {"nemo_gym_context_window_exceeded": context_marker}
+        assert sent["response"] == expected
+        assert "output" not in sent["response"]
+        assert json.dumps(response, sort_keys=True) == original
 
     async def test_returns_none_when_no_results(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         """No results → no aggregate file written and None returned."""
@@ -2306,6 +2750,7 @@ class TestRolloutReverificationRunFromConfig:
         *,
         disable_aggregation: bool = False,
         num_samples_in_parallel: int | None = None,
+        verify_timeout_seconds: float | None = None,
     ) -> RolloutReverificationConfig:
         return RolloutReverificationConfig(
             materialized_inputs_jsonl_fpath=str(tmp_path / "inputs.jsonl"),
@@ -2313,6 +2758,7 @@ class TestRolloutReverificationRunFromConfig:
             output_jsonl_fpath=str(tmp_path / "output.jsonl"),
             disable_aggregation=disable_aggregation,
             num_samples_in_parallel=num_samples_in_parallel,
+            verify_timeout_seconds=verify_timeout_seconds,
         )
 
     def _make_row(self, agent: str, task: int, rollout: int = 0, *, skills: bool = False) -> dict:
@@ -2535,6 +2981,48 @@ class TestRolloutReverificationRunFromConfig:
         assert returned[0][TASK_INDEX_KEY_NAME] == 0
         assert returned[0]["reward"] == 1.0
 
+    async def test_a_failure_row_is_written_without_inline_media_and_a_success_keeps_it(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        from tests.unit_tests.artifacts.test_rollout_rows import DATA_URL, REFERENCE, request_with
+
+        # A verify response echoes the task's request, image included.
+        echoed = {"responses_create_params": request_with(DATA_URL)}
+        pairs = [
+            (self._make_row("agent_a", task=0), {"reward": 1.0, **echoed}),
+            (self._make_row("agent_a", task=1), {"reward": 0.0, NG_FAILURE_CLASS_KEY: "timeout", **echoed}),
+        ]
+        self._patch_common(monkeypatch, pairs)
+
+        await RolloutReverificationHelper().run_from_config(self._make_config(tmp_path, disable_aggregation=True))
+
+        [scored] = self._read_jsonl(tmp_path / "output.jsonl")
+        [failed] = self._read_jsonl(tmp_path / "output_failures.jsonl")
+        assert scored["responses_create_params"] == request_with(DATA_URL)
+        assert failed["responses_create_params"] == request_with(REFERENCE)
+
+    async def test_a_kill_shaped_result_is_announced_though_it_is_written_nowhere(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture
+    ) -> None:
+        pairs = [
+            (self._make_row("agent_a", task=0), {"reward": 1.0}),
+            (self._make_row("agent_a", task=1), {"reward": 0.0, NG_NO_PERSIST_KEY: True}),
+        ]
+        self._patch_common(monkeypatch, pairs)
+
+        returned = await RolloutReverificationHelper().run_from_config(
+            self._make_config(tmp_path, disable_aggregation=True)
+        )
+
+        # Nothing about where it is written or counted changes: one row in the output, none in the sidecar.
+        assert len(returned) == 1
+        assert len(self._read_jsonl(tmp_path / "output.jsonl")) == 1
+        assert self._read_jsonl(tmp_path / "output_failures.jsonl") == []
+        output = capsys.readouterr()
+        announced = [line for line in (output.out + output.err).splitlines() if "rollout not recorded" in line]
+        assert len(announced) == 1
+        assert "a resume verifies it again" in announced[0] and '"task_index": 1' in announced[0].replace("_ng_", "")
+
     @pytest.mark.parametrize(
         ("include_failure_class", "reported_failure_class", "expected_failure_class"),
         [
@@ -2639,7 +3127,7 @@ class TestRolloutReverificationRunFromConfig:
         pairs = [(self._make_row("agent_a", task=0), {"reward": 1.0})]
         captured_semaphore: list = []
 
-        def capturing_run_verification(payloads, semaphore):
+        def capturing_run_verification(payloads, semaphore, timeout_s=None):
             captured_semaphore.append(semaphore)
             return []
 
@@ -2662,7 +3150,7 @@ class TestRolloutReverificationRunFromConfig:
         pairs = [(self._make_row("agent_a", task=0), {"reward": 1.0})]
         captured_semaphore: list = []
 
-        def capturing_run_verification(payloads, semaphore):
+        def capturing_run_verification(payloads, semaphore, timeout_s=None):
             captured_semaphore.append(semaphore)
             return []
 
@@ -2695,6 +3183,27 @@ class TestRolloutReverificationRunFromConfig:
         # results are still returned even though aggregation was skipped
         assert len(returned) == 1
         assert returned[0][TASK_INDEX_KEY_NAME] == 0
+
+    async def test_verify_timeout_seconds_reaches_both_the_verify_and_the_aggregate_calls(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        pairs = [(self._make_row("agent_a", task=0), {"reward": 1.0})]
+        self._patch_common(monkeypatch, pairs)
+        verify_inner = sys.modules["nemo_gym.eval.rollout_reverification"]._run_verification_payloads
+        seen: dict = {}
+
+        def spy(payloads, semaphore=None, timeout_s=None):
+            seen["verify"] = timeout_s
+            return verify_inner(payloads, semaphore)
+
+        monkeypatch.setattr("nemo_gym.eval.rollout_reverification._run_verification_payloads", spy)
+        agg_mock = AsyncMock(return_value=None)
+        monkeypatch.setattr("nemo_gym.eval.rollout_reverification._call_aggregate_metrics", agg_mock)
+
+        await RolloutReverificationHelper().run_from_config(self._make_config(tmp_path, verify_timeout_seconds=42))
+
+        assert seen["verify"] == 42
+        assert agg_mock.await_args.kwargs["timeout_s"] == 42
 
     async def test_multi_agent_multi_rs_routing_end_to_end(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
@@ -2888,7 +3397,7 @@ class TestRunFromConfigResumeFromCache:
         )
         monkeypatch.setattr("nemo_gym.eval.rollout_reverification._resolve_under_cwd_or_install", lambda p: Path(p))
 
-        def fake_run(payloads, semaphore=None):
+        def fake_run(payloads, semaphore=None, timeout_s=None):
             dispatched.extend(payloads)
 
             async def fut(p: dict) -> tuple[dict, dict]:
@@ -2905,6 +3414,36 @@ class TestRunFromConfigResumeFromCache:
 
     def _read_jsonl(self, path: Path) -> list[dict]:
         return [orjson.loads(line) for line in path.read_bytes().splitlines() if line.strip()]
+
+    @pytest.mark.parametrize("forward", [None, False, True])
+    @pytest.mark.parametrize("resume", [False, True])
+    async def test_reverification_config_controls_saved_evidence(self, tmp_path, monkeypatch, forward, resume):
+        evidence = {"source": "opencode", "records": []}
+        trajectory = {"turns": [], "invocations": []}
+        pair = InputRolloutPair(
+            input=self._row("agent_a", 0),
+            rollout={"response": {"output": []}, "ng_trajectory": trajectory, "ng_agent_observations": evidence},
+        )
+        pair.rollout.update(is_looping=None)
+        dispatched = []
+        self._patch(monkeypatch, [pair], dispatched, result={"reward": 0.5, "is_looping": False})
+        options = {} if forward is None else {"forward_agent_evidence": forward}
+        config = self._make_config(tmp_path, resume_from_cache=resume, **options)
+        assert config.forward_agent_evidence is bool(forward)
+        await RolloutReverificationHelper().run_from_config(config)
+        [payload] = dispatched
+        assert payload["response"] == pair.rollout["response"]
+        if forward:
+            assert payload["ng_trajectory"] == trajectory
+            assert payload["ng_agent_observations"] == evidence
+        else:
+            assert "ng_trajectory" not in payload
+            assert "ng_agent_observations" not in payload
+        assert pair.rollout["ng_trajectory"] == trajectory
+        assert pair.rollout["ng_agent_observations"] == evidence
+        [saved] = self._read_jsonl(tmp_path / "output.jsonl")
+        assert saved["is_looping"] is None
+        assert saved["reward"] == 0.5
 
     async def test_resume_preserves_prior_output_and_reruns_only_missing(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
@@ -3115,7 +3654,7 @@ class TestResumeOfOutputCachedWithoutIdentityStamps:
         monkeypatch.setattr("nemo_gym.eval.rollout_reverification._guard_reverify_mode", AsyncMock(return_value=None))
         monkeypatch.setattr("nemo_gym.eval.rollout_reverification.get_exporters", list)
 
-        def fake_run(payloads, semaphore=None):
+        def fake_run(payloads, semaphore=None, timeout_s=None):
             dispatched.extend(p[TASK_INDEX_KEY_NAME] for p in payloads)
 
             async def fut(p: dict) -> tuple[dict, dict]:
@@ -3340,7 +3879,7 @@ class TestRunFromConfigJudgeFailedOnly:
         result (so a test can make some rows re-fail on a first pass)."""
         monkeypatch.setattr("nemo_gym.eval.rollout_reverification._resolve_under_cwd_or_install", lambda p: Path(p))
 
-        def fake_run(payloads, semaphore=None):
+        def fake_run(payloads, semaphore=None, timeout_s=None):
             dispatched.extend(payloads)
 
             async def fut(p: dict) -> tuple[dict, dict]:
@@ -3367,11 +3906,16 @@ class TestRunFromConfigJudgeFailedOnly:
             return []
         return [orjson.loads(line) for line in path.read_bytes().splitlines() if line.strip()]
 
-    async def test_recovered_and_carried_rows_group_under_the_environment_server_of_the_run(
+    async def test_recovered_and_carried_rows_preserve_collection_identity(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
         """Aggregation groups by the Environment Server stamp, so a recovered row must keep it as a carried one does."""
-        stamp = {"_ng_environment_server": "env_a", "_ng_result_type": "legacy_agent"}
+        stamp = {
+            "_ng_environment_server": "env_a",
+            "_ng_result_type": "legacy_agent",
+            "_ng_run_id": "source-run",
+            "_ng_attempt_index": 2,
+        }
         self._setup_fixture(
             tmp_path,
             materialized=[self._mat(t) for t in range(3)],
@@ -3387,6 +3931,7 @@ class TestRunFromConfigJudgeFailedOnly:
         assert sorted(r[TASK_INDEX_KEY_NAME] for r in rows) == [0, 1, 2]
         assert {(r["_ng_environment_server"], r["_ng_result_type"]) for r in rows} == {("env_a", "legacy_agent")}
         assert {rollout_run_key(r) for r in rows} == {"env_a"}
+        assert {(r["_ng_run_id"], r["_ng_attempt_index"]) for r in rows} == {("source-run", 2)}
 
     async def test_recovers_only_judge_failed_rows_and_merges_with_successes(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
@@ -3467,6 +4012,8 @@ class TestRunFromConfigJudgeFailedOnly:
             successes=[self._success(0)],
             failures=[{**self._failure(1), "stage_index": 1}],
         )
+        failures = tmp_path / "rollouts_failures.jsonl"
+        failures.write_bytes(b"\n \t\n" + failures.read_bytes())
         before = {name: (tmp_path / name).read_bytes() for name in ("rollouts.jsonl", "rollouts_failures.jsonl")}
         dispatched: list = []
         self._patch(monkeypatch, dispatched)

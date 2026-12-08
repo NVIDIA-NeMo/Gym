@@ -269,6 +269,57 @@ class TestDiscoverBenchmarksInDir:
         err = capsys.readouterr().err
         assert "Warning" in err and "bad" in err
 
+    def test_a_config_a_manifest_points_at_is_listed_under_its_catalog_name(self, tmp_path: Path) -> None:
+        # `--benchmark` selects a manifest by its catalog name, so the listing must print that name, not the path.
+        from nemo_gym.environment.benchmarks import BenchmarkConfig, _discover_benchmarks_in_dir
+        from tests.unit_tests.environment.test_registry import _manifest, _write_manifest
+
+        benchmark = "agent:\n  datasets:\n  - type: benchmark\n"
+        data = _manifest("suite/verified", "benchmark", config_path="../opencode.yaml")
+        _write_manifest(tmp_path, "benchmarks", "suite/verified", data, with_config=False)
+        (tmp_path / "benchmarks" / "draft").mkdir()
+        (tmp_path / "benchmarks" / "draft" / "manifest.yaml").write_text("name: [invalid\n", encoding="utf-8")
+        for config in ("suite/opencode.yaml", "suite/hermes.yaml", "draft/config.yaml"):
+            (tmp_path / "benchmarks" / config).write_text(benchmark, encoding="utf-8")
+
+        with patch.object(BenchmarkConfig, "from_config_path", return_value=MagicMock()):
+            result = _discover_benchmarks_in_dir(tmp_path / "benchmarks")
+
+        # A config without a loadable manifest keeps its path name.
+        assert set(result) == {"suite/verified", "suite/hermes", "draft"}
+
+    @pytest.mark.parametrize("target", ["a_canonical.yaml", "z_canonical.yaml"])  # sorts before and after config.yaml
+    def test_a_path_name_never_lists_another_config_under_a_catalog_name(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: str
+    ) -> None:
+        # `suite/config.yaml` has the path name `suite`, which is also the manifest's catalog name. `--benchmark suite`
+        # selects the manifest's config, so the listing must describe that config under `suite`, whatever sorts first.
+        from nemo_gym.environment.assets import asset_config_path
+        from nemo_gym.environment.benchmarks import _discover_benchmarks_in_dir
+        from tests.unit_tests.environment.test_registry import _manifest, _write_manifest
+
+        def benchmark(agent: str, num_repeats: int) -> str:
+            return (
+                f"{agent}:\n  responses_api_agents:\n    simple_agent:\n      datasets:\n"
+                f"      - {{name: suite, type: benchmark, jsonl_fpath: data.jsonl, num_repeats: {num_repeats}}}\n"
+            )
+
+        monkeypatch.setattr("nemo_gym.environment.assets.component_search_roots", lambda: [tmp_path])
+        data = _manifest("suite", "benchmark", config_path=target)
+        manifest_path = _write_manifest(tmp_path, "benchmarks", "suite", data, with_config=False)
+        manifest_path.with_name(target).write_text(benchmark("canonical_agent", 7), encoding="utf-8")
+        manifest_path.with_name("config.yaml").write_text(benchmark("fallback_agent", 1), encoding="utf-8")
+        manifest_path.with_name("hermes.yaml").write_text(benchmark("hermes_agent", 2), encoding="utf-8")
+
+        listed = _discover_benchmarks_in_dir(tmp_path / "benchmarks")
+
+        selected = Path(asset_config_path("benchmark", "suite"))
+        suite = listed["suite"]
+        assert (suite.path.resolve(), suite.agent_name, suite.num_repeats) == (selected, "canonical_agent", 7)
+        # A variant whose path name is not a catalog name is still listed, and still selects itself.
+        assert set(listed) == {"suite", "suite/hermes"}
+        assert Path(asset_config_path("benchmark", "suite/hermes")) == listed["suite/hermes"].path.resolve()
+
     def test_suite_resolving_to_many_benchmarks_is_skipped_not_aliased(self, tmp_path: Path, capsys) -> None:
         # Resolving `config_paths` can surface several benchmark datasets even when the file itself declares
         # one. Reporting the first would publish the suite under another benchmark's name, agent, and repeat
@@ -307,8 +358,8 @@ class TestDiscoverBenchmarksInDir:
             pytest.param(
                 "swebench_verified_multilingual.yaml",
                 [
-                    "benchmarks/swebench/verified/opencode.yaml",
-                    "benchmarks/swebench/multilingual/opencode.yaml",
+                    "benchmarks/swebench/verified/opencode_legacy_agent.yaml",
+                    "benchmarks/swebench/multilingual/opencode_legacy_agent.yaml",
                 ],
                 1024,
                 id="swebench_verified_multilingual",
@@ -328,7 +379,7 @@ class TestDiscoverBenchmarksInDir:
             "config_paths": expected_config_paths,
             "num_samples_in_parallel": expected_concurrency,
         }
-        assert "benchmarks/swebench/pro/opencode.yaml" not in suite["config_paths"]
+        assert "benchmarks/swebench/pro/opencode_legacy_agent.yaml" not in suite["config_paths"]
 
     @pytest.mark.parametrize(
         ("suite_name", "expected_benchmark_count"),
@@ -393,15 +444,15 @@ class TestBenchmarkConfigName:
 
     def test_every_listed_token_round_trips_through_the_benchmark_selector(self) -> None:
         # The point of keying by token: every value `gym list benchmarks` prints must resolve back to its own
-        # config via `--benchmark`, using the same `_asset_config_path` mapping the CLI uses. This covers the
+        # config via `--benchmark`, using the same `asset_config_path` mapping the CLI uses. This covers the
         # benchmarks whose `dataset.name` diverges from their on-disk path (e.g. tau2, livecodebench).
-        from nemo_gym.cli.main import _asset_config_path
+        from nemo_gym.environment.assets import asset_config_path
         from nemo_gym.environment.benchmarks import discover_benchmarks
 
         benchmarks = discover_benchmarks()
         assert benchmarks, "no benchmarks discovered"
         for token, bench in benchmarks.items():
-            resolved = Path(_asset_config_path("benchmark", token))
+            resolved = Path(asset_config_path("benchmark", token))
             assert resolved.resolve() == bench.path.resolve(), f"token {token!r} does not select its own config"
 
 
@@ -519,7 +570,7 @@ class TestPrepareBenchmark:
                     {"config_paths": [str(config_path)], **safe_load(config_path.read_text())}
                 ),
             ),
-            patch("nemo_gym.cli._prepare_worker.load_preparer", return_value=mock_module),
+            patch("nemo_gym.server_runtime.supervisor._prepare_worker.load_preparer", return_value=mock_module),
         ):
             prepare_benchmark()
             mock_module.prepare.assert_called_once_with()
@@ -549,7 +600,7 @@ class TestPrepareBenchmark:
                     {"config_paths": [str(config_path)], **safe_load(config_path.read_text())}
                 ),
             ),
-            patch("nemo_gym.cli._prepare_worker.load_preparer", return_value=mock_module),
+            patch("nemo_gym.server_runtime.supervisor._prepare_worker.load_preparer", return_value=mock_module),
         ):
             prepare_benchmark()
 
@@ -595,7 +646,7 @@ class TestPrepareBenchmark:
 
         with (
             patch("nemo_gym.cli.eval.get_global_config_dict", return_value=_mock_global_config(config)),
-            patch("nemo_gym.cli._prepare_worker.load_preparer", side_effect=import_prepare),
+            patch("nemo_gym.server_runtime.supervisor._prepare_worker.load_preparer", side_effect=import_prepare),
         ):
             prepare_benchmark()
 
@@ -624,7 +675,7 @@ class TestPrepareBenchmark:
                     }
                 ),
             ),
-            patch("nemo_gym.cli._prepare_worker.load_preparer", return_value=mock_module),
+            patch("nemo_gym.server_runtime.supervisor._prepare_worker.load_preparer", return_value=mock_module),
         ):
             prepare_benchmark()
 
@@ -660,7 +711,7 @@ class TestPrepareBenchmark:
                     {"config_paths": [str(config_path)], **safe_load(config_path.read_text())}
                 ),
             ),
-            patch("nemo_gym.cli._prepare_worker.load_preparer", return_value=mock_module),
+            patch("nemo_gym.server_runtime.supervisor._prepare_worker.load_preparer", return_value=mock_module),
         ):
             with pytest.raises(SystemExit) as exc_info:
                 prepare_benchmark()
@@ -712,7 +763,7 @@ class TestPrepareBenchmark:
                     {"config_paths": [str(config_path)], **safe_load(config_path.read_text())}
                 ),
             ),
-            patch("nemo_gym.cli._prepare_worker.load_preparer", return_value=mock_module),
+            patch("nemo_gym.server_runtime.supervisor._prepare_worker.load_preparer", return_value=mock_module),
         ):
             prepare_benchmark()
 
@@ -736,7 +787,7 @@ class TestPrepareBenchmark:
                     }
                 ),
             ),
-            patch("nemo_gym.cli._prepare_worker.load_preparer", return_value=mock_module),
+            patch("nemo_gym.server_runtime.supervisor._prepare_worker.load_preparer", return_value=mock_module),
         ):
             prepare_benchmark()
 
@@ -750,7 +801,7 @@ class TestPrepareBenchmark:
             config["use_cached_prepared_benchmarks"] = True
         with (
             patch("nemo_gym.cli.eval.get_global_config_dict", return_value=_mock_global_config(config)),
-            patch("nemo_gym.cli._prepare_worker.load_preparer", return_value=module),
+            patch("nemo_gym.server_runtime.supervisor._prepare_worker.load_preparer", return_value=module),
         ):
             prepare_benchmark()
 
@@ -877,7 +928,7 @@ class TestPrepareBenchmark:
 
         with (
             patch("nemo_gym.cli.eval.get_global_config_dict", return_value=_mock_global_config(config)),
-            patch("nemo_gym.cli._prepare_worker.load_preparer", side_effect=fake_import),
+            patch("nemo_gym.server_runtime.supervisor._prepare_worker.load_preparer", side_effect=fake_import),
         ):
             prepare_benchmark()
 
@@ -1100,7 +1151,7 @@ class TestMaterializedTasksetBenchmark:
         module = MagicMock()
         module.prepare.side_effect = prepare
         monkeypatch.setattr("nemo_gym.cli.eval.get_global_config_dict", lambda **_: config)
-        with patch("nemo_gym.cli._prepare_worker.load_preparer", return_value=module):
+        with patch("nemo_gym.server_runtime.supervisor._prepare_worker.load_preparer", return_value=module):
             prepare_benchmark()
         module.prepare.assert_called_once_with()
         original = source.read_bytes()
@@ -1166,8 +1217,8 @@ class TestMaterializedTasksetBenchmark:
     @pytest.mark.parametrize(
         "change, message",
         [
-            ({"environment_server_routes": {}}, "No Environment Server route"),
             ({"environment_server_routes": {"swe:test": "agent"}}, "must name an Environment Server"),
+            ({"environment_server_routes": {"swe:test": ""}}, "must name an Environment Server"),
             (
                 {"environment": {"environment_servers": {"single_agent_turn": {"agent_server": {"name": "missing"}}}}},
                 "agent_server",
@@ -1181,6 +1232,72 @@ class TestMaterializedTasksetBenchmark:
         config.update(change)
         with pytest.raises(ConfigError, match=message):
             resolve_dataset_agent(config, "resources", taskset="swe:test")
+
+    @pytest.mark.parametrize("pin", [None, "agent"])
+    def test_a_taskset_without_a_route_resolves_like_a_flat_dataset(self, config, pin):
+        from nemo_gym.config.global_config import resolve_dataset_agent
+
+        # Without a route the taskset only names the tasks, so the dataset needs today's agent -> resources edge and
+        # may pin its agent, as a dataset without a taskset may.
+        config.environment_server_routes = {}
+        config.agent.responses_api_agents.impl.resources_server = {"type": "resources_servers", "name": "resources"}
+
+        assert resolve_dataset_agent(config, "resources", pin=pin, taskset="swe:test") == "agent"
+
+    @pytest.mark.parametrize("routes", ["absent", {}, {"other:test": "environment"}])
+    def test_routes_without_the_taskset_leave_its_dataset_flat(self, config, routes):
+        from nemo_gym.config.global_config import resolve_dataset_agent
+
+        if routes == "absent":
+            del config["environment_server_routes"]
+        else:
+            config.environment_server_routes = routes
+        config.agent.responses_api_agents.impl.resources_server = {"type": "resources_servers", "name": "resources"}
+
+        assert resolve_dataset_agent(config, "resources", taskset="swe:test") == "agent"
+
+    @pytest.mark.parametrize("routes", [["environment"], "environment", None])
+    def test_a_routes_value_that_is_not_a_mapping_is_refused(self, config, routes):
+        from nemo_gym.config.config_types import ConfigError
+        from nemo_gym.config.global_config import resolve_dataset_agent
+
+        # Only an absent key means no routes. Collation and rollout collection refuse a list, a string or null, so
+        # discovery and manifest validation must not accept it as a dataset without a route.
+        config.environment_server_routes = routes
+        config.agent.responses_api_agents.impl.resources_server = {"type": "resources_servers", "name": "resources"}
+
+        with pytest.raises(ConfigError, match="must map each taskset to an Environment Server"):
+            resolve_dataset_agent(config, "resources", taskset="swe:test")
+
+    def test_an_unrouted_taskset_lists_collates_and_dispatches_as_flat_rows(self, config, tmp_path):
+        import json
+
+        from nemo_gym.config.global_config import TASKSET_STAMP_KEY_NAME
+        from nemo_gym.data.dataset_preparation import TrainDataProcessor
+        from nemo_gym.environment.benchmarks import BenchmarkConfig
+        from nemo_gym.rollouts.rollout_collection import RolloutCollectionConfig, RolloutCollectionHelper
+
+        config.environment_server_routes = {}
+        config.agent.responses_api_agents.impl.resources_server = {"type": "resources_servers", "name": "resources"}
+        benchmark = BenchmarkConfig.from_initial_config_dict(
+            path=tmp_path / "config.yaml", initial_config_dict=config, strict=False
+        )
+        assert (benchmark.agent_name, benchmark.environment_server) == ("agent", None)
+
+        row = {"instance_id": "task", "responses_create_params": {"input": "fix it"}, "answer": "expected"}
+        (tmp_path / "source.jsonl").write_text(json.dumps(row) + "\n")
+        config.update({"mode": "train_preparation", "output_dirpath": str(tmp_path / "collated")})
+        TrainDataProcessor().run(config)
+        (loaded,) = RolloutCollectionHelper()._preprocess_rows_from_config(
+            RolloutCollectionConfig(
+                input_jsonl_fpath=str(tmp_path / "collated/benchmark.jsonl"), output_jsonl_fpath="unused"
+            )
+        )
+
+        assert "task_input" not in loaded and loaded["answer"] == "expected"
+        assert loaded[TASKSET_STAMP_KEY_NAME] == "swe:test"
+        assert loaded["task_source"] == "resources"
+        assert "_ng_environment_server" not in loaded  # today's flat routing: the agent's Environment Server
 
     def test_conflicting_pin_is_rejected(self, config):
         from nemo_gym.config.config_types import ConfigError
@@ -1374,7 +1491,7 @@ class TestAgentPinDiscoveryCollateRollout:
         assert err is None, err
         monkeypatch.chdir(tmp_path)
         paths = TrainDataProcessor()._collate_samples_single_type(
-            type="benchmark", server_instance_configs=[rs_instance]
+            type="benchmark", server_instance_configs=[rs_instance], output_dir=tmp_path / "prepared"
         )
         rows = [json.loads(line) for line in open(paths[0])]
         assert rows[0]["task_source"] == "shared_rs"

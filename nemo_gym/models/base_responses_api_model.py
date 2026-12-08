@@ -24,19 +24,23 @@ import inspect
 import json
 import logging
 import os
+import sys
 from abc import abstractmethod
 from collections.abc import AsyncIterator, Awaitable
 from contextlib import asynccontextmanager
-from typing import Any, ClassVar, Iterable, Optional
+from typing import Any, ClassVar, Iterable, Optional, TypedDict
 from uuid import uuid4
 
 import orjson
 from aiohttp import ClientResponseError
+from anyio import CancelScope
 from fastapi import Body, FastAPI, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError
+from openai.types.shared import ReasoningEffort
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, TypeAdapter, ValidationError, model_validator
 
+from nemo_gym.config.global_config import model_call_sampling_config
 from nemo_gym.core.failure_transport import FailureHeader, RequestFailureLog
 from nemo_gym.core.responses_api_types import (
     NeMoGymChatCompletion,
@@ -59,9 +63,13 @@ from nemo_gym.models._checkpoint_workers import (
     PolicyWorkerLink,
     coordinator_socket_path,
 )
-from nemo_gym.models.anthropic_converter import AnthropicConverter
+from nemo_gym.models.anthropic_converter import ANTHROPIC_PING_SSE, AnthropicConverter
 from nemo_gym.models.chat_completions_converter import CustomToolStrategy
-from nemo_gym.models.chat_streaming import sanitize_streaming_chat_body, synthesize_chat_completion_sse
+from nemo_gym.models.chat_streaming import (
+    chat_stream_error_message,
+    sanitize_streaming_chat_body,
+    synthesize_chat_completion_sse,
+)
 from nemo_gym.models.model_call_capture import (
     _SSE_KEEPALIVE,
     ModelCallCaptureConfig,
@@ -70,6 +78,7 @@ from nemo_gym.models.model_call_capture import (
     _with_report_field,
     _with_stream_report,
     install_model_call_capture,
+    note_stream_failure,
 )
 from nemo_gym.models.responses_streaming import (
     NamespaceMap,
@@ -81,6 +90,7 @@ from nemo_gym.models.responses_streaming import (
     validate_streaming_responses_params,
 )
 from nemo_gym.models.token_capture.config import NonGeneratingRequest, token_capture_config
+from nemo_gym.models.token_capture.harness_notes import trailing_harness_note
 from nemo_gym.models.token_capture.protocols import (
     CaptureAdmissionError,
     CaptureInputError,
@@ -97,6 +107,8 @@ from nemo_gym.models.token_capture.sink import (
 from nemo_gym.server_runtime._checkpoint.control import install_control_routes, install_participant
 from nemo_gym.server_runtime._checkpoint.settings import checkpoint_settings
 from nemo_gym.server_runtime.base_server import BaseRunServerInstanceConfig, BaseServer, SimpleServer
+from nemo_gym.server_runtime.request_handling.model_sampling import ModelSamplingMiddleware
+from nemo_gym.server_runtime.request_handling.request_gzip import GzipRequestMiddleware
 from nemo_gym.telemetry.endpoints import traced_endpoint
 from nemo_gym.telemetry.span_groups import GymSpanGroup
 from nemo_gym.utils.server_process import is_nemo_gym_fastapi_worker
@@ -153,6 +165,16 @@ def context_overflow_error_fields(error: BaseException) -> tuple[str, str | None
 
 # Stateless; shared by every model server's default /v1/messages handler.
 _ANTHROPIC_CONVERTER = AnthropicConverter()
+# The error types of Anthropic's API for the HTTP statuses that have a type of their own.
+_ANTHROPIC_ERROR_TYPES = {
+    401: "authentication_error",
+    402: "billing_error",
+    403: "permission_error",
+    404: "not_found_error",
+    413: "request_too_large",
+    429: "rate_limit_error",
+    529: "overloaded_error",
+}
 
 
 def _request_messages(body: Any) -> list[dict]:
@@ -215,6 +237,35 @@ def _plain(value: Any) -> Any:
     return value
 
 
+async def _cancel_and_wait_for_backend(backend: asyncio.Task[Any]) -> None:
+    # Disconnects cancel the enclosing AnyIO scope at every checkpoint. Protect the backend's own
+    # asynchronous teardown from that cancellation and from another cleanup owner cancelling it twice.
+    with CancelScope(shield=True):
+        if not backend.done() and not backend.cancelling():
+            backend.cancel()
+        await asyncio.gather(backend, return_exceptions=True)
+
+
+class _BackendStreamingResponse(StreamingResponse):
+    """A keepalive stream that owns the backend call its body waits for.
+
+    The body's own cleanup runs only once iteration starts. A client that disconnects after the
+    handler returns but before the first chunk would otherwise leave the call generating.
+    """
+
+    def __init__(self, content: AsyncIterator[str | bytes], *, backend: "asyncio.Task[Any]") -> None:
+        super().__init__(
+            content, media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+        )
+        self.backend = backend
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await _cancel_and_wait_for_backend(self.backend)
+
+
 def _orjson_dispatch_response(content: Any) -> Any:
     """Serialize a completed non-streaming model response with orjson.
 
@@ -247,6 +298,12 @@ class ModelCheckpointConfig(BaseModel):
 
 
 class BaseResponsesAPIModelConfig(BaseRunServerInstanceConfig):
+    gzip_max_decoded_bytes: int = Field(
+        default=256 * 1024 * 1024,
+        gt=0,
+        lt=sys.maxsize,
+        description="Maximum decoded size in bytes for a gzip-compressed request body.",
+    )
     # Exact successful routes whose responses cannot contain policy-generated content.
     token_id_capture_non_generating_requests: list[NonGeneratingRequest] = Field(default_factory=list)
     drop_hosted_tools: bool = Field(
@@ -268,6 +325,39 @@ class BaseResponsesAPIModelConfig(BaseRunServerInstanceConfig):
             "so a backend with free-form tool support keeps them."
         ),
     )
+    include_response_created: bool = Field(
+        default=True,
+        description=(
+            "Include the full response.created snapshot in buffered Responses SSE output. Disable for "
+            "clients that accept output-item events followed by a terminal event, to avoid echoing tools "
+            "and instructions in an initial snapshot. Applies to all Responses SSE clients of this model "
+            "server. Minimal response.created keepalive events are unaffected."
+        ),
+    )
+    forward_anthropic_reasoning_effort: bool = Field(
+        default=False,
+        description=(
+            "Forward the effort of an Anthropic Messages request (`output_config.effort`) to the backend as the "
+            "Responses `reasoning.effort`, as a /v1/responses request states it. Off by default, which drops the "
+            "effort: the Claude Code CLI states one in every request, `high` unless configured, and a backend can "
+            "refuse a level that it does not serve. Servers that do not send their backend the reasoning effort of "
+            "a request refuse the setting at startup. A request whose `output_config` is neither null nor an object, "
+            "or whose effort the pinned OpenAI SDK does not list, is refused with 422."
+        ),
+    )
+    anthropic_nonleading_system_note: str | None = Field(
+        default=None,
+        description=(
+            "Hand a nonleading `system` message of an Anthropic Messages request, which is one that follows a message "
+            "of another role, to the backend as a user message that begins with this text, in a text block of its "
+            "own. The content of the system message follows: a string, or a list of blocks in which the text blocks "
+            "that a `mid_conv_system` block wraps take its place and every other block is converted as in a user "
+            "message. A system message that is left without a block is dropped. The Claude Code CLI describes its "
+            "environment in such a message after the prompt, and a chat template can refuse a system message that "
+            "is not the first message. The system messages that open a conversation keep their role. Unset by "
+            "default, which passes every system message on with its role."
+        ),
+    )
     stream_keepalive_s: Optional[float] = Field(
         default=None,
         gt=0,
@@ -283,6 +373,12 @@ class BaseResponsesAPIModelConfig(BaseRunServerInstanceConfig):
             "response ids come from an upstream Responses API refuse the setting at startup. A call that fails "
             "after the stream opened ends with response.failed instead of an HTTP error status. Off (null) by "
             "default, which sends nothing until the response is complete."
+            " A streaming /v1/messages request is buffered and held open in the same way: a call still running "
+            "after this many seconds opens the stream with a ping event and then sends another every this many "
+            "seconds; the events of the message that follow are unchanged. A /v1/messages call that fails after "
+            "the stream opened ends with an error event. The Claude Code CLI abandons a request after about "
+            "360 s without a response byte and re-sends it. It answers the error event with a request that is "
+            "not streamed, which no event can hold open and which it abandons after about 300 s."
         ),
     )
     custom_tool_strategy: CustomToolStrategy = Field(
@@ -308,6 +404,21 @@ class BaseResponsesAPIModelConfig(BaseRunServerInstanceConfig):
     )
     # This instance's part in partial-rollout checkpoints, which the global ``checkpoint`` block turns on.
     checkpoint: ModelCheckpointConfig = Field(default_factory=ModelCheckpointConfig)
+
+    def reasoning_effort_unsupported_reason(self) -> str | None:
+        """Why the server does not send its backend the reasoning effort of a request, or None when it does.
+
+        A configuration whose server drops the ``reasoning.effort`` of a Responses request overrides this and
+        returns the reason, and ``forward_anthropic_reasoning_effort`` is refused with it at startup.
+        The reason reads as the end of the sentence "forward_anthropic_reasoning_effort is not supported: <reason>".
+        """
+        return None
+
+    @model_validator(mode="after")
+    def _validate_forward_anthropic_reasoning_effort(self) -> "BaseResponsesAPIModelConfig":
+        if self.forward_anthropic_reasoning_effort and (reason := self.reasoning_effort_unsupported_reason()):
+            raise ValueError(f"forward_anthropic_reasoning_effort is not supported: {reason}")
+        return self
 
 
 class BaseResponsesAPIModel(BaseServer):
@@ -421,6 +532,13 @@ class SimpleResponsesAPIModel(BaseResponsesAPIModel, SimpleServer):
         app.post("/v1/embeddings")(self.embeddings)
 
         self.setup_policy_checkpoint(app, capture_ledger)
+        # Added after policy admission and capture, so it runs before them and they see the values the provider receives.
+        sampling_config = model_call_sampling_config(self.server_client.global_config_dict)
+        app.add_middleware(
+            ModelSamplingMiddleware,
+            required=sampling_config is not None and self.config.name in sampling_config.required_model_servers,
+        )
+        app.add_middleware(GzipRequestMiddleware, max_decoded_bytes=self.config.gzip_max_decoded_bytes)
         return app
 
     def setup_policy_checkpoint(self, app: FastAPI, capture_ledger: CaptureLedger | None) -> None:
@@ -496,7 +614,7 @@ class SimpleResponsesAPIModel(BaseResponsesAPIModel, SimpleServer):
 
             app.router.lifespan_context = lifespan_with_coordinator
             gate = link.gate
-        # Outermost of this app's middleware: a refused call must not register capture intent.
+        # Outside capture: a refused call must not register capture intent.
         app.add_middleware(PolicyAdmissionMiddleware, gate=gate)
         app.state.nemo_gym_policy_gate = gate
 
@@ -590,17 +708,15 @@ class SimpleResponsesAPIModel(BaseResponsesAPIModel, SimpleServer):
             # first, so a call that finishes sooner keeps the buffered events and HTTP error statuses.
             done, _ = await asyncio.wait({pending}, timeout=keepalive_s)
         except BaseException:
-            pending.cancel()
-            await asyncio.gather(pending, return_exceptions=True)
+            await _cancel_and_wait_for_backend(pending)
             raise
         if done:
             return await self._stream_buffered_responses(request, pending, ns_map)
-        return StreamingResponse(
+        return _BackendStreamingResponse(
             self._responses_keepalive_events(
                 request, pending, ns_map, keepalive_s, response_id, failure_log=failure_log
             ),
-            media_type="text/event-stream",
-            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            backend=pending,
         )
 
     async def _stream_buffered_responses(
@@ -651,6 +767,10 @@ class SimpleResponsesAPIModel(BaseResponsesAPIModel, SimpleServer):
                 served = await self._serve_responses_sse(request, pending.result(), ns_map, include_created=False)
             except Exception as exc:
                 # The stream is already open, so only a terminal event can report the failure.
+                if isinstance(exc, (ClientResponseError, HTTPException)):
+                    # Capture saves these as before the stream opens, where only they keep their HTTP status
+                    # (``_stream_buffered_responses``).
+                    note_stream_failure(request, exc)
                 code, message = self._streamed_responses_failure(exc)
                 report = _stream_report(failure_log, exc)
                 for event in synthesize_responses_failure_sse(
@@ -662,9 +782,7 @@ class SimpleResponsesAPIModel(BaseResponsesAPIModel, SimpleServer):
             async for event in served.body_iterator:
                 yield _with_stream_report(event, report)
         finally:
-            if not pending.done():
-                pending.cancel()
-            await asyncio.gather(pending, return_exceptions=True)
+            await _cancel_and_wait_for_backend(pending)
 
     def _streamed_responses_failure(self, exc: Exception) -> tuple[Optional[str], str]:
         """The ``(code, message)`` of the ``response.failed`` event that reports a failure after keepalives.
@@ -698,7 +816,10 @@ class SimpleResponsesAPIModel(BaseResponsesAPIModel, SimpleServer):
         )
         response_json["output"] = restore_namespace_tool_calls(response_json.get("output") or [], ns_map)
         streamed = await self._stream_served_response(
-            response_json, synthesize_responses_sse(response_json, include_created=include_created)
+            response_json,
+            synthesize_responses_sse(
+                response_json, include_created=include_created and self.config.include_response_created
+            ),
         )
         if "usage" in response_json:
             # The SSE usage reports an unknown detail count as 0; capture records Gym's own usage instead.
@@ -744,10 +865,14 @@ class SimpleResponsesAPIModel(BaseResponsesAPIModel, SimpleServer):
             completion_json = (
                 completion.model_dump(mode="json") if isinstance(completion, BaseModel) else dict(completion)
             )
-            return await self._stream_served_response(
+            streamed = await self._stream_served_response(
                 completion_json,
                 synthesize_chat_completion_sse(completion_json, include_usage=include_usage),
             )
+            if "usage" in completion_json:
+                # A client without stream_options.include_usage gets no usage chunk; capture records Gym's own usage.
+                request.state.nemo_gym_internal_usage = completion_json["usage"]
+            return streamed
 
         # The middleware resets the request's log before the body streams; keep this request's log object.
         failure_log = RequestFailureLog.current()
@@ -759,9 +884,7 @@ class SimpleResponsesAPIModel(BaseResponsesAPIModel, SimpleServer):
             if done:
                 return await completed_stream(await pending)
         except BaseException:
-            if not pending.done():
-                pending.cancel()
-            await asyncio.gather(pending, return_exceptions=True)
+            await _cancel_and_wait_for_backend(pending)
             raise
 
         async def events() -> AsyncIterator[str | bytes]:
@@ -776,6 +899,7 @@ class SimpleResponsesAPIModel(BaseResponsesAPIModel, SimpleServer):
                 try:
                     completion = await pending
                 except Exception as exc:
+                    note_stream_failure(request, exc)
                     if is_propagated_refusal(exc):
                         # Headers are committed, so the refusal the server chose to propagate is
                         # reported as an SSE error carrying the same OpenAI envelope the HTTP path
@@ -803,7 +927,7 @@ class SimpleResponsesAPIModel(BaseResponsesAPIModel, SimpleServer):
                         else:
                             status = 500
                     error = {
-                        "message": f"HTTP {status}: {detail}",
+                        "message": chat_stream_error_message(status, detail),
                         "type": "server_error" if status >= 500 else "invalid_request_error",
                         "code": status,
                     }
@@ -823,15 +947,9 @@ class SimpleResponsesAPIModel(BaseResponsesAPIModel, SimpleServer):
                 if last is not None:
                     yield last
             finally:
-                if not pending.done():
-                    pending.cancel()
-                await asyncio.gather(pending, return_exceptions=True)
+                await _cancel_and_wait_for_backend(pending)
 
-        return StreamingResponse(
-            events(),
-            media_type="text/event-stream",
-            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-        )
+        return _BackendStreamingResponse(events(), backend=pending)
 
     async def _invoke_chat_completions(
         self, request: Request, params: NeMoGymChatCompletionCreateParamsNonStreaming
@@ -843,7 +961,16 @@ class SimpleResponsesAPIModel(BaseResponsesAPIModel, SimpleServer):
         # Exact prefix supply and capture share this decision.
         if current_capture_context() is not None:
             self._validate_capture_request(params)
-            request_messages = _request_messages(params)
+            note = trailing_harness_note(list(params.messages))
+            if note is not None:
+                # The harness, not the model, wrote this assistant message, and its next request drops it. The
+                # model reads it as a user message, and lineage leaves it out (see harness_notes).
+                params = params.model_copy(
+                    update={"messages": [*params.messages[:-1], {"role": "user", "content": note}]}
+                )
+                request_messages = _request_messages(params)[:-1]
+            else:
+                request_messages = _request_messages(params)
             try:
                 await resolve_parent(request_messages)
                 await register_call_intent()
@@ -883,19 +1010,110 @@ class SimpleResponsesAPIModel(BaseResponsesAPIModel, SimpleServer):
         result back to an Anthropic Messages response. When the client requested ``stream: true``
         (the Claude Code CLI always does), the complete response is re-emitted as a synthesized
         Anthropic SSE event stream. Servers may override this for native Messages handling.
+        ``stream_keepalive_s`` holds the event stream open while the call runs.
         """
-        params = _ANTHROPIC_CONVERTER.anthropic_request_to_responses(body)
-        response = await self._invoke_responses(request, params)
-        model_name = body.get("model") or response.model
-        anthropic_response = _ANTHROPIC_CONVERTER.responses_to_anthropic_response(response, model=model_name)
+        if self.config.forward_anthropic_reasoning_effort:
+            _validate_forwarded_output_config(body)
+        params = _ANTHROPIC_CONVERTER.anthropic_request_to_responses(
+            body,
+            forward_reasoning_effort=self.config.forward_anthropic_reasoning_effort,
+            nonleading_system_note=self.config.anthropic_nonleading_system_note,
+        )
         if body.get("stream"):
-            return await self._stream_served_response(
-                anthropic_response,
-                _ANTHROPIC_CONVERTER.anthropic_response_to_sse(anthropic_response),
-            )
+            return await self._stream_messages(request, body, params)
+        anthropic_response = self._anthropic_response(body, await self._invoke_responses(request, params))
         dispatched = _orjson_dispatch_response(anthropic_response)
         await self._finalize_served_response(anthropic_response)
         return dispatched
+
+    @staticmethod
+    def _anthropic_response(body: dict, response: NeMoGymResponse) -> dict:
+        """Convert ``response`` to an Anthropic Messages response.
+
+        The result states the model that the request ``body`` names, and the model of ``response`` without one.
+        """
+        return _ANTHROPIC_CONVERTER.responses_to_anthropic_response(
+            response, model=body.get("model") or response.model
+        )
+
+    async def _stream_messages(
+        self, request: Request, body: dict, params: NeMoGymResponseCreateParamsNonStreaming
+    ) -> StreamingResponse:
+        """Serve a streamed Messages request from the complete response of ``responses()``.
+
+        Without ``stream_keepalive_s`` nothing is sent until the response is complete. With it, a call still running
+        after one interval opens the stream and sends a ``ping`` event every interval until the call ends.
+        """
+
+        async def served(response: NeMoGymResponse) -> StreamingResponse:
+            """Convert the complete ``response`` to an Anthropic Messages response and return its event stream."""
+            anthropic_response = self._anthropic_response(body, response)
+            return await self._stream_served_response(
+                anthropic_response, _ANTHROPIC_CONVERTER.anthropic_response_to_sse(anthropic_response)
+            )
+
+        keepalive_s = self.config.stream_keepalive_s
+        if keepalive_s is None:
+            return await served(await self._invoke_responses(request, params))
+        # The middleware resets the request's log before the body streams; keep this request's log object.
+        failure_log = RequestFailureLog.current()
+        pending = asyncio.create_task(self._invoke_responses(request, params))
+        try:
+            # StreamingResponse commits HTTP headers before iterating its body. Wait one interval
+            # first, so a call that finishes sooner keeps its HTTP error statuses.
+            done, _ = await asyncio.wait({pending}, timeout=keepalive_s)
+            if done:
+                return await served(await pending)
+        except BaseException:
+            await _cancel_and_wait_for_backend(pending)
+            raise
+
+        async def events() -> AsyncIterator[str | bytes]:
+            """Yield a ``ping`` event per interval while the call runs, then the events of its message.
+
+            A call that failed ends the stream with one ``error`` event instead. The headers went out before the
+            call ended, so the terminal event, ``message_stop`` or ``error``, carries the request's failure report.
+            """
+            try:
+                yield ANTHROPIC_PING_SSE
+                while not pending.done():
+                    done, _ = await asyncio.wait({pending}, timeout=keepalive_s)
+                    if not done:
+                        yield ANTHROPIC_PING_SSE
+                try:
+                    response = await pending
+                except Exception as exc:
+                    # The stream is already open, so only an event can report the failure.
+                    note_stream_failure(request, exc)
+                    error = _ANTHROPIC_CONVERTER.anthropic_error_to_sse(*self._streamed_messages_failure(exc))
+                    yield _with_stream_report(error, _stream_report(failure_log, exc))
+                    return
+                report = _stream_report(failure_log, None)
+                # Capture finalization and serialization failures must propagate:
+                # treating them as backend SSE errors would hide an invalid capture.
+                async for event in (await served(response)).body_iterator:
+                    yield _with_stream_report(event, report)
+            finally:
+                await _cancel_and_wait_for_backend(pending)
+
+        return _BackendStreamingResponse(events(), backend=pending)
+
+    def _streamed_messages_failure(self, exc: Exception) -> tuple[str, str]:
+        """The ``(type, message)`` of the ``error`` event that reports a failure after ``ping`` events.
+
+        The message is the one a Responses stream reports (``_streamed_responses_failure``). The type is the one
+        that Anthropic's API gives the HTTP status that the client would have seen before the stream opened.
+        """
+        _, message = self._streamed_responses_failure(exc)
+        status = 500
+        if is_propagated_refusal(exc):
+            status = 400
+        elif isinstance(exc, ClientResponseError):
+            if self._should_propagate_upstream_http_error(exc):
+                status = exc.status
+        elif isinstance(exc, HTTPException):
+            status = exc.status_code
+        return _ANTHROPIC_ERROR_TYPES.get(status, "api_error" if status >= 500 else "invalid_request_error"), message
 
     async def _invoke_responses(
         self, request: Request, params: NeMoGymResponseCreateParamsNonStreaming, *, response_id: Optional[str] = None
@@ -945,6 +1163,29 @@ def _validate_responses_params(body: dict) -> NeMoGymResponseCreateParamsNonStre
         return NeMoGymResponseCreateParamsNonStreaming.model_validate(body)
     except ValidationError as exc:
         raise RequestValidationError([{**error, "loc": ("body", *error["loc"])} for error in exc.errors()]) from exc
+
+
+class _ForwardedOutputConfig(TypedDict, total=False):
+    """What ``forward_anthropic_reasoning_effort`` reads of the ``output_config`` of a /v1/messages body."""
+
+    effort: ReasoningEffort
+
+
+_FORWARDED_OUTPUT_CONFIG_ADAPTER = TypeAdapter(Optional[_ForwardedOutputConfig])
+
+
+def _validate_forwarded_output_config(body: dict) -> None:
+    """Refuse a /v1/messages body whose ``output_config`` cannot state the effort to forward.
+
+    The refusal is FastAPI's standard 422, as for a /v1/responses body, and names ``output_config`` or its
+    ``effort``. A body without the field, or with a null one, states no effort and passes.
+    """
+    try:
+        _FORWARDED_OUTPUT_CONFIG_ADAPTER.validate_python(body.get("output_config"))
+    except ValidationError as exc:
+        raise RequestValidationError(
+            [{**error, "loc": ("body", "output_config", *error["loc"])} for error in exc.errors(include_url=False)]
+        ) from exc
 
 
 def _validate_chat_params(body: dict) -> NeMoGymChatCompletionCreateParamsNonStreaming:

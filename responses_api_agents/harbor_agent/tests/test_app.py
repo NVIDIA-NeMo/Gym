@@ -24,7 +24,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from nemo_gym.config import AggregateMetricsRequest
-from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
+from nemo_gym.core import (
+    ModelCallSampling,
+    NeMoGymResponseCreateParamsNonStreaming,
+    RequestFailureLog,
+    encode_model_sampling,
+)
 from responses_api_agents.harbor_agent.app import (
     HarborAgent,
     HarborAgentConfig,
@@ -274,6 +279,7 @@ def _harbor_run_mocks(
     trial_result: Optional[Dict[str, Any]] = None,
     trajectory: Optional[Dict[str, Any]] = None,
     side_effect: Optional[Exception] = None,
+    agent_error_flags: Optional[Dict[str, Any]] = None,
 ):
     """Patch external deps and wire up mocks for HarborAgent.run()."""
     with (
@@ -296,10 +302,13 @@ def _harbor_run_mocks(
         else:
             trial_dir = tempfile.mkdtemp(prefix="harbor_trial_")
             (Path(trial_dir) / "result.json").write_text(json.dumps(trial_result or DEFAULT_TRIAL_RESULT))
-            if trajectory is not None:
+            if trajectory is not None or agent_error_flags is not None:
                 agent_dir = Path(trial_dir) / "agent"
                 agent_dir.mkdir(parents=True, exist_ok=True)
+            if trajectory is not None:
                 (agent_dir / "trajectory.json").write_text(json.dumps(trajectory))
+            if agent_error_flags is not None:
+                (agent_dir / "agent_error_flags.json").write_text(json.dumps(agent_error_flags))
         mock_ray.remote.side_effect = lambda *a, **k: _resolve_future()
         mock_ray.options.return_value.remote.side_effect = lambda *a, **k: _resolve_future()
 
@@ -343,6 +352,21 @@ class TestApp:
 
         assert result.agent_metrics["mean/reward"] == 0.5
         assert result.key_metrics["mean/reward"] == 0.5
+
+    @pytest.mark.parametrize("sampled", [False, True])
+    async def test_run_puts_the_rollouts_sampling_values_in_the_model_url(self, sampled):
+        server = _make_server()
+        sampling = ModelCallSampling(temperature=1.0, top_p=1.0, max_output_tokens=8192)
+        request = _make_run_request()
+        if sampled:
+            request = request.model_copy(update={"model_sampling": sampling})
+
+        with _harbor_run_mocks(trajectory=DEFAULT_TRAJECTORY):
+            await server.run(request)
+            api_base = HarborAgent._build_job_config.call_args.args[3]
+
+        segment = f"/ng-sampling/{encode_model_sampling(sampling)}" if sampled else ""
+        assert api_base == f"http://policy-host:9000{segment}/v1"
 
     async def test_run_with_token_details(self):
         server = _make_server()
@@ -432,14 +456,51 @@ class TestApp:
         assert "I will look at foo.py" in out[0]["content"][0]["text"]
         assert response.response.usage.total_tokens == 1380
 
+    @pytest.mark.parametrize(
+        ("flags", "recorded"),
+        [
+            ({"agent_run_error": "RuntimeError: harness crashed"}, True),
+            ({"agent_run_error": None, "memory_limit_exceeded": False}, False),
+            ({"agent_run_error": "ContextLengthExceededError: too long", "context_length_exceeded": True}, False),
+            ({}, False),
+        ],
+        ids=["crashed", "clean", "context-length", "no-flags"],
+    )
+    async def test_a_crash_the_harness_caught_is_recorded_beside_the_verified_result(self, flags, recorded):
+        server = _make_server()
+        with (
+            RequestFailureLog.capture() as log,
+            _harbor_run_mocks(trajectory=DEFAULT_TRAJECTORY, agent_error_flags=flags),
+        ):
+            response = await server.run(_make_run_request())
+
+        assert response.reward == 1.0  # the verifier's reward is unchanged
+        events = [e for e in log.report.events.values() if e.operation == "scored_despite_failure"]
+        if recorded:
+            (event,) = events
+            assert (event.boundary.value, event.failure_kind, event.stage) == ("agent", "agent_run_error", "agent")
+            assert "RuntimeError: harness crashed" in event.failure_reason
+        else:
+            assert events == []
+        assert log.report.failure_id is None
+
     async def test_run_failed_execution(self):
         server = _make_server()
-        with _harbor_run_mocks(side_effect=Exception("Harbor job failed")):
+        with RequestFailureLog.capture() as log, _harbor_run_mocks(side_effect=Exception("Harbor job failed")):
             response = await server.run(
                 _make_run_request(instance_id="scientific::fail_task", temperature=0.3, top_p=0.95)
             )
 
         assert response.reward == 0.0
+        (recorded,) = [e for e in log.report.events.values() if e.operation == "scored_despite_failure"]
+        assert (recorded.boundary.value, recorded.failure_kind, recorded.stage) == (
+            "agent",
+            "agent_run_error",
+            "agent",
+        )
+        assert "Harbor job failed" in recorded.failure_reason
+        assert log.report.failure_id is None
+
         assert len(response.response.output) == 0
         assert response.responses_create_params.temperature == 0.3
         assert response.responses_create_params.input == []
@@ -690,6 +751,26 @@ class TestExtractUsage:
     def test_extract_usage(self, trial_result, trajectory, expected_total) -> None:
         assert HarborAgentUtils.extract_usage(trial_result, trajectory)["total_tokens"] == expected_total
 
+    @pytest.mark.parametrize(
+        "trial_result, trajectory, expected_cached",
+        [
+            (DEFAULT_TRIAL_RESULT, DEFAULT_TRAJECTORY, 0),
+            ({"agent_result": {"n_input_tokens": 100, "n_output_tokens": 50, "n_cache_tokens": 30}}, None, 30),
+            # Harbor reported no cache reads: unknown, not zero.
+            (DEFAULT_TRIAL_RESULT, None, None),
+            ({"agent_result": None}, None, None),
+        ],
+    )
+    def test_extract_usage_reports_cache_reads_only_when_harbor_does(
+        self, trial_result, trajectory, expected_cached
+    ) -> None:
+        usage = HarborAgentUtils.extract_usage(trial_result, trajectory)
+        assert usage["input_tokens_details"]["cached_tokens"] == expected_cached
+
+    def test_default_response_does_not_claim_zero_cache_reads(self) -> None:
+        usage = HarborAgentUtils.get_default_response_object()["usage"]
+        assert usage["input_tokens_details"]["cached_tokens"] is None
+
 
 class TestExtractReward:
     @pytest.mark.parametrize(
@@ -914,3 +995,20 @@ class TestLLMClientTeardown:
         # Idempotent: a second close is a no-op (no underlying client to touch).
         await llm.aclose()
         client.aclose.assert_awaited_once()
+
+
+def test_startup_logs_the_deprecation_notice(caplog) -> None:
+    """The server says on startup that it is deprecated, where its replacement lives, and that users need not act yet."""
+    server = _make_server()
+    with caplog.at_level("WARNING", logger="responses_api_agents.harbor_agent.app"):
+        server.model_post_init(None)
+    notices = {record.getMessage() for record in caplog.records if "deprecated" in record.getMessage()}
+    assert len(notices) == 1
+    (notice,) = notices
+    assert "responses_api_agents/harbor_agent is deprecated" in notice
+    assert "environment_servers/harbor" in notice
+    # The notice names the repo path, not a docs URL, so it does not break when the docs pages move.
+    assert "docs.nvidia.com" not in notice
+    # Users of the built-in benchmarks did not pick this agent, so the notice says no action is needed yet.
+    assert "no action is needed" in notice
+    assert server.sem is not None
