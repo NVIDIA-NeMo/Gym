@@ -37,6 +37,7 @@ def _parsed(text: str):
         "a,b",
         "x]y",
         "C:\\\\path\\\\",
+        "line ends with a backslash\\\n",
         "caf\u00e9",
         "${oc.env:SOME_URL}",
         "plain",

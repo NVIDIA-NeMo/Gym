@@ -1254,10 +1254,12 @@ def test_build_sbatch_script_nested_list_of_mappings_reaches_hydra_intact(bench_
 
 def test_build_sbatch_script_passes_regex_and_existing_hydra_expressions_to_driver(submit_config, bench_dir):
     regex = r"(?s)\A(?:(.{1,8})\Z|(?=.{9,}\Z))"
+    comma_regex = r"\d+,\d+"
     benchmark = submit_config.driver.benchmarks["gsm8k"]
     benchmark.run.update(
         {
-            "verifier": {"response_extract_regex": regex},
+            "verifier": {"response_extract_regex": regex, "question_extract_regex": "'[a-z]'"},
+            "pattern": comma_regex,
             "datasets": "[{name: sample, type: benchmark}]",
             "max_output_tokens": "null",
             "judge_base_url": "http://${oc.env:JUDGE_HOST}:8000/v1",
@@ -1269,14 +1271,18 @@ def test_build_sbatch_script_passes_regex_and_existing_hydra_expressions_to_driv
     words = subprocess.run(
         ["bash", "-c", array + '\nprintf "%s\\n" "${GYM_CMD[@]}"'], capture_output=True, text=True, check=True
     ).stdout.splitlines()
-    keys = {"verifier.response_extract_regex", "datasets", "max_output_tokens", "judge_base_url"}
-    overrides = OverridesParser.create().parse_overrides([word for word in words if word.split("=", 1)[0][1:] in keys])
-    assert {override.key_or_group: override.value() for override in overrides} == {
+    expected = {
         "verifier.response_extract_regex": regex,
+        "verifier.question_extract_regex": "[a-z]",
+        "pattern": comma_regex,
         "datasets": [{"name": "sample", "type": "benchmark"}],
         "max_output_tokens": None,
         "judge_base_url": "http://${oc.env:JUDGE_HOST}:8000/v1",
     }
+    tokens = [word for word in words if word.startswith("+") and word[1:].partition("=")[0] in expected]
+    overrides = OverridesParser.create().parse_overrides(tokens)
+    assert not any(override.is_sweep_override() for override in overrides)
+    assert {override.key_or_group: override.value() for override in overrides} == expected
 
 
 def test_build_sbatch_script_auto_default_capture_dir(bench_dir):

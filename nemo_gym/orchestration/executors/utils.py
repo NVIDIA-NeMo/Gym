@@ -29,8 +29,8 @@ from nemo_gym.utils.text import hydra_literal, hydra_quote
 def flatten_run_args(run: dict[str, Any], prefix: str = "") -> list[str]:
     """Flatten a nested run config into shell-quoted ``+key.path=value`` Hydra overrides.
 
-    String values that Hydra already accepts retain their override syntax. Strings Hydra rejects, such as
-    regexes with unescaped groups, are quoted for Hydra before shell quoting.
+    Strings that Hydra accepts as single-run overrides retain their syntax. Strings that Hydra rejects or reads
+    as sweeps are quoted for Hydra before shell quoting.
     """
     args = []
     for key, value in run.items():
@@ -48,11 +48,13 @@ def flatten_run_args(run: dict[str, Any], prefix: str = "") -> list[str]:
             args.append(shlex.quote(f"+{full_key}=[{items}]"))
         elif isinstance(value, str):
             try:
-                # Check the value using a fixed key so the real key is still validated by the worker.
-                OverridesParser.create().parse_override(f"+setting={value}")
+                # Check only the value. The driver validates the real key.
+                override = OverridesParser.create().parse_override(f"+setting={value}")
+                valid_for_run = not override.is_sweep_override()
             except HydraException:
-                value = hydra_quote(value)
-            args.append(shlex.quote(f"+{full_key}={value}"))
+                valid_for_run = False
+            rendered = value if valid_for_run else hydra_quote(value)
+            args.append(shlex.quote(f"+{full_key}={rendered}"))
         else:
             # None is Hydra's null: str(None) is the string "None", which a typed field such as an output cap rejects.
             rendered = hydra_literal(value) if value is None else value

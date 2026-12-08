@@ -39,7 +39,7 @@ def hydra_quote(value: str) -> str:
     Everything else, Unicode included, is passed through unchanged.
     """
     escaped = re.sub(r"(\\*)(')", lambda m: m.group(1) * 2 + "\\'", value)
-    escaped = re.sub(r"(\\+)$", lambda m: m.group(1) * 2, escaped)
+    escaped = re.sub(r"(\\+)\Z", lambda m: m.group(1) * 2, escaped)
     return f"'{escaped}'"
 
 
