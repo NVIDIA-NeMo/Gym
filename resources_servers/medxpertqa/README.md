@@ -22,9 +22,9 @@ prefixed with "Put your final answer within \boxed{}." and the first `\boxed{<le
 Each result's `info` carries `question_id`, `question_type`, `medical_task`, `body_system`, `expected_answer`,
 `extracted_answer` and the status of both turns. Metrics report accuracy overall and per `question_type`
 (Reasoning, Understanding), `medical_task` and `body_system`. A step without reset state or a row without a valid
-label returns `mask_sample` with `failure_kind` `session_lost` or `verifier_error`. The server offers `/close`, which
-`gymnasium_agent` calls after every episode, so an episode that a model error or a cancellation cuts short does not
-keep its state.
+label returns `mask_sample` with `failure_kind` `session_lost` or `verifier_error`. A transport retry of the last step
+gets the first result again, a `verifier_error` included. The server offers `/close`, which `gymnasium_agent` calls
+after every episode, so an episode that a model error or a cancellation cuts short does not keep its state.
 
 Benchmark: `benchmarks/medxpertqa_text` (Text test split, 2,450 questions).
 

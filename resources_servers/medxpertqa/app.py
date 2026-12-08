@@ -75,7 +75,8 @@ BOXED_INSTRUCTION = "Put your final answer within \\boxed{}. "
 # eval/utils.py strips these before it looks for letters.
 UNWANTED_PHRASES = ("I understand", "A through J", "A through E", "A through D")
 SUBSET_KEYS = ("question_type", "medical_task", "body_system")
-# Final results kept for transport retries of the last /step, which arrive after the session closed.
+# Terminal results, graded or failed, kept for transport retries of the last /step, which arrive after the session
+# closed.
 MAX_TERMINAL_RESULTS = 65536
 
 
@@ -153,7 +154,8 @@ class MedXpertQAResourcesServer(GymnasiumServer):
         options = metadata.get("options")
         label = metadata.get("label")
         if not isinstance(options, dict) or not options or label not in options:
-            return None, 0.0, True, False, self._failure(info, VERIFIER_ERROR, "row lacks options or a valid label")
+            failure = self._failure(info, VERIFIER_ERROR, "row lacks options or a valid label")
+            return self._keep_terminal_result(session_id, request_id, (None, 0.0, True, False, failure))
         letters = sorted(options)
 
         if request_id is not None and request_id == state.get("trigger_request_id"):
@@ -171,7 +173,9 @@ class MedXpertQAResourcesServer(GymnasiumServer):
             "answer_format": self.config.answer_format,
             "turn_statuses": state["turn_statuses"],
         }
-        result = (None, reward, True, False, info)
+        return self._keep_terminal_result(session_id, request_id, (None, reward, True, False, info))
+
+    def _keep_terminal_result(self, session_id: Optional[str], request_id: Optional[str], result: tuple) -> tuple:
         if request_id is not None:
             self._terminal_results[session_id] = (request_id, result)
             if len(self._terminal_results) > MAX_TERMINAL_RESULTS:

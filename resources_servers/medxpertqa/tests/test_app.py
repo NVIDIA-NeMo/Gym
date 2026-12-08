@@ -273,6 +273,18 @@ class TestEpisode:
         _, reward, terminated, _, info = await server.step(_response("A"), row, "sid")
         assert (reward, terminated, info["mask_sample"], info["failure_kind"]) == (0.0, True, True, "verifier_error")
 
+    @pytest.mark.asyncio
+    async def test_retried_verifier_failure_keeps_its_diagnosis(self) -> None:
+        server, row = _server(), _row() | {"label": None}
+        app = server.setup_webserver()
+        cookies = dict((await _post(app, "/reset", row, {})).cookies)
+        step = row | {"response": _response("A").model_dump(mode="json"), "_ng_step_request_id": "step-1"}
+        first = (await _post(app, "/step", step, cookies)).json()
+        assert (first["mask_sample"], first["failure_kind"], server.session_state) == (True, "verifier_error", {})
+        assert (await _post(app, "/step", step, cookies)).json() == first
+        await _post(app, "/close", {}, cookies)
+        assert (await _post(app, "/step", step, cookies)).json() == first
+
 
 class TestClose:
     @pytest.mark.asyncio
