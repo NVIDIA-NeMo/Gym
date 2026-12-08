@@ -1,0 +1,41 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Proposed MMMU-Pro standard preset for the public 10-option test split.
+# Benchmark activation depends on adding the data preparer and validating the scorer.
+config_paths:
+  - resources_servers/mcqa/configs/mcqa.yaml
+
+prepare_script_args:
+  dataset_revision: 0d7426df4ccb3d8704a992fe6850abee7c262127
+  variant: standard
+
+mmmu_pro_mcqa_resources_server:
+  _inherit_from: mcqa
+  resources_servers:
+    mcqa:
+      grading_mode: lenient_answer_colon_md
+
+mmmu_pro_mcqa_simple_agent:
+  _inherit_from: mcqa_simple_agent
+  responses_api_agents:
+    simple_agent:
+      max_steps: 1
+      resources_server:
+        name: mmmu_pro_mcqa_resources_server
+      datasets:
+        - name: mmmu_pro
+          type: benchmark
+          jsonl_fpath: benchmarks/mmmu_pro/data/standard.jsonl
+          prompt_config: null
+          prepare_script: benchmarks/mmmu_pro/prepare.py
+          num_repeats: 3
+
+mmmu_pro_mcqa_environment_server:
+  _inherit_from: mcqa_environment_server
+  environment_servers:
+    single_agent_turn_legacy:
+      resources_server:
+        name: mmmu_pro_mcqa_resources_server
+      agent_server:
+        name: mmmu_pro_mcqa_simple_agent
