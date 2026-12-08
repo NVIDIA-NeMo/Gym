@@ -239,9 +239,22 @@ From: debian:trixie
     # a single-purpose image whose entire point is this dependency set, so
     # installing into the system interpreter is correct here; there is no other
     # Python on the image to protect.
-    # Keep Debian's pip unchanged; use it only to install the pinned resolver.
-    # uv supports the Pillow override needed by MoviePy's stale upper bound
-    # and can replace dpkg-managed distributions that have no RECORD file.
+    # Deliberately NOT upgrading pip. Debian installs pip without a RECORD
+    # file, so `pip install --upgrade pip` fails at the uninstall step with
+    # `uninstall-no-record-file` and takes the whole build down. Debian's pip
+    # bootstraps the pinned uv resolver, which supports the Pillow override
+    # required by MoviePy's upper bound.
+    # --ignore-installed protects the pip bootstrap. Several manifest pins are also
+    # shipped as dpkg-managed python3-* packages pulled in by gdal-bin and yq
+    # (tomlkit, xmltodict, yaml, numpy, argcomplete). Those have no RECORD
+    # file, so pip cannot uninstall them to put its own version on top and
+    # aborts the whole install with uninstall-no-record-file. uv handles the
+    # manifest installation below. Installing over these distributions puts
+    # the pinned copy in /usr/local/lib/python3/dist-packages, which
+    # Debian places ahead of /usr/lib/python3/dist-packages on sys.path, so the
+    # pinned version is the one that imports. The published closure has the
+    # same overlap (python3-numpy 2.2.4 alongside the numpy 2.4.4 pin), so this
+    # reproduces the reference layout rather than working around it.
     PIP="python3 -m pip install --no-cache-dir --break-system-packages --ignore-installed"
     python3 -m pip --version
 

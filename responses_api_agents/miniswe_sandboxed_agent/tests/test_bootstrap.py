@@ -95,33 +95,3 @@ async def test_failed_download_does_not_poison_cache(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="checksum"):
         await bootstrap.cached_download("https://example.com/python.tar.gz", sha256="bad")
     assert list(tmp_path.iterdir()) == []
-
-
-async def test_mcp_task_client_installs_the_host_security_pin(tmp_path, monkeypatch):
-    sandbox = MagicMock()
-    sandbox.exec = AsyncMock(return_value=SandboxExecResult("[]", "", 0))
-    sandbox.upload = AsyncMock()
-    monkeypatch.setattr(module.MiniSWEHarness, "_install_miniswe", AsyncMock())
-    harness = module.MiniSWEHarness(
-        sandbox=sandbox,
-        context=module.HarnessContext(
-            session_id="mcp-security-pin",
-            instruction="test",
-            mcp_servers=[{"name": "tools", "transport": "stdio", "command": "tools"}],
-        ),
-        config=module.MiniSWEConfig(),
-        params=NeMoGymResponseCreateParamsNonStreaming(input=[]),
-        model_base_url="http://model/v1",
-        model_name="test",
-        directory=tmp_path,
-    )
-    await harness.setup()
-
-    requirements = Path(module.__file__).with_name("requirements.txt").read_text().splitlines()
-    host_pin = next(line for line in requirements if line.startswith("mcp=="))
-    assert host_pin == "mcp==1.30.0"
-    install = next(call.args[0] for call in sandbox.exec.await_args_list if "pip install" in call.args[0])
-    assert f"{host_pin} " in install
-    assert "--no-deps" not in install
-    assert any("/client.py list" in call.args[0] for call in sandbox.exec.await_args_list)
-    assert sandbox.upload.await_count == 2

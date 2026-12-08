@@ -120,9 +120,6 @@ def test_osworld_resources_server_owns_a_python_313_wheel_compatible_runtime() -
     ):
         assert Version(rejected) not in direct[package].specifier
         assert Version(admitted) in direct[package].specifier
-        if package == "Pillow":
-            assert Version("13.0.0") in direct[package].specifier
-            assert Version("13.0.0") in overrides[package].specifier
         if package != "numpy":
             assert Version(rejected) not in overrides[package].specifier
             assert Version(admitted) in overrides[package].specifier

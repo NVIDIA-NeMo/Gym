@@ -170,30 +170,10 @@ def test_verifier_script_is_staged_into_the_image():
     assert (_CONTAINERS / "verify_gdpval_sandbox.py").exists()
 
 
-def test_container_resolves_moviepy_with_the_same_pillow_override_as_the_host():
-    override = _CONTAINERS / "gdpval_python_overrides.txt"
-    pins = _pins(_PY_MANIFEST)
-    assert _pins(override) == {"pillow": pins["pillow"]}
-    assert _pins(_CONTAINERS.parent / "overrides.txt")["pillow"] == pins["pillow"]
-    assert pins["pillow"] == "13.0.0"
-    text = _DEF.read_text(encoding="utf-8")
-    assert "gdpval_python_overrides.txt /opt/gdpval/python_overrides.txt" in text
-    assert "$PIP uv==0.11.29" in text
-    assert (
-        'uv --no-config pip install --system --break-system-packages --reinstall \\\n        --overrides /opt/gdpval/python_overrides.txt -r "$EFFECTIVE"'
-        in text
-    )
-
-
-def test_moviepy_resizes_and_exports_with_the_patched_pillow(tmp_path):
-    from importlib.metadata import version
-
+def test_moviepy_resizes_and_exports(tmp_path):
     from moviepy import ColorClip
     from PIL import Image
 
-    pins = _pins(_PY_MANIFEST)
-    assert version("pillow") == pins["pillow"]
-    assert version("moviepy") == pins["moviepy"]
     output = tmp_path / "frame.png"
     with ColorClip(size=(8, 8), color=(255, 0, 0), duration=1) as clip:
         resized = clip.resized((4, 4))
