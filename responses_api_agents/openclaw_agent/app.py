@@ -455,9 +455,19 @@ def openclaw_session_conversation(
     return conversation
 
 
+def _local_session_output_items(events: list[dict[str, Any]]) -> list[Any]:
+    # Input events do not contribute to local output item IDs, and input media may be absent from an export.
+    output_events = [
+        event
+        for event in events
+        if isinstance(message := event.get("message"), dict) and message.get("role") in {"assistant", "toolResult"}
+    ]
+    return parse_openclaw_session_items(output_events, include_input=True)
+
+
 def parse_openclaw_session(session_text: str) -> list[Any]:
     """Convert an OpenClaw session .jsonl into Gym output items, including tool calls."""
-    return parse_openclaw_session_items(parse_openclaw_session_events(session_text))
+    return _local_session_output_items(parse_openclaw_session_events(session_text))
 
 
 def _extract_instruction(body_input) -> tuple[str, Optional[str]]:
@@ -2070,9 +2080,8 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             else:
                 session_path = self._session_file(envelope) or self._find_partial_session(home)
             if session_path and session_path.is_file():
-                session_text = session_path.read_text(errors="replace")
-                output_items = parse_openclaw_session(session_text)
-                session_events = parse_openclaw_session_events(session_text)
+                session_events = parse_openclaw_session_events(session_path.read_text(errors="replace"))
+                output_items = _local_session_output_items(session_events)
                 if envelope:
                     # The envelope total counts a call without a reasoning count as zero; use per-call counts.
                     usage_messages, _ = _unique_usage_messages(_model_call_messages(session_events))
@@ -2094,8 +2103,8 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
                         observation_collector(openclaw_session_id, session_events, session_tree, tree_gaps)
                     except Exception:
                         LOG.exception("failed to record OpenClaw session artifact")
-            if not output_items:
-                output_items = fallback_items
+            if fallback_items and all(item.type == "reasoning" for item in output_items):
+                output_items.extend(fallback_items)
             return output_items, usage, self.config.model
         finally:
             shutil.rmtree(work_dir, ignore_errors=True)

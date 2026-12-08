@@ -33,7 +33,7 @@ from pathlib import Path
 from platform import python_version
 from random import randint
 from socket import AF_INET, SOCK_DGRAM, gethostbyname, gethostname, socket
-from typing import Any, ClassVar, Dict, Iterable, List, Mapping, Optional, Set, Tuple, Type
+from typing import Any, ClassVar, Dict, Iterable, List, Literal, Mapping, Optional, Set, Tuple, Type, get_args
 
 import hydra
 import rich
@@ -49,6 +49,7 @@ from nemo_gym.config.config_types import (
     AgentWithoutEnvironmentServerError,
     AlmostServerError,
     AmbiguousAgentRenameError,
+    AmbiguousEnvironmentServerError,
     AmbiguousResourcesRenameError,
     BaseServerConfig,
     ConfigError,
@@ -164,6 +165,9 @@ TOKEN_IDS_IN_ALL_TRAJECTORY_FIELDS_KEY_NAME = "token_ids_in_all_trajectory_field
 # (``inline``, ``reference`` or ``none``). See ``nemo_gym/models/model_call_capture.py``.
 MODEL_CALL_CAPTURE_FORMAT_KEY_NAME = "model_call_capture_format"
 MODEL_CALL_PAYLOADS_KEY_NAME = "model_call_payloads"
+# Whether written rollout rows keep large ``data:`` URLs inline (``inline``) or store each once and reference it
+# (``reference``). See ``nemo_gym/trajectory/row_media.py``.
+ROW_MEDIA_KEY_NAME = "row_media"
 # Run-wide training-token capture settings.
 # See ``nemo_gym/models/token_capture/config.py``.
 TOKEN_CAPTURE_BLOCK = "token_id_capture"
@@ -178,6 +182,9 @@ ALLOW_UNSUPPORTED_PAIRING_ENV_VAR_NAME = "NEMO_GYM_ALLOW_UNSUPPORTED_PAIRING"
 ENVIRONMENT_SERVER_NAME_KEY_NAME = "environment_server_name"
 ENVIRONMENT_SERVER_ROUTES_KEY_NAME = "environment_server_routes"
 ENVIRONMENT_ROUTING_MODE_KEY_NAME = "environment_routing_mode"
+# How rollout collection routes a flat row (see environment_server_for_row).
+EnvironmentRoutingMode = Literal["agent", "legacy", "taskset"]
+ENVIRONMENT_ROUTING_MODES: Tuple[str, ...] = get_args(EnvironmentRoutingMode)
 # When set, an agent without an environment server fails config validation.
 # When unset, Gym generates a legacy_agent relay for the agent and logs a deprecation warning.
 ERROR_ON_AGENT_WITHOUT_ENVIRONMENT_SERVER_KEY_NAME = "error_on_agent_without_environment_server"
@@ -234,6 +241,7 @@ NEMO_GYM_RESERVED_TOP_LEVEL_KEYS = [
     TOKEN_IDS_IN_ALL_TRAJECTORY_FIELDS_KEY_NAME,
     MODEL_CALL_CAPTURE_FORMAT_KEY_NAME,
     MODEL_CALL_PAYLOADS_KEY_NAME,
+    ROW_MEDIA_KEY_NAME,
     TOKEN_CAPTURE_BLOCK,
     MODEL_CALL_SAMPLING_BLOCK,
     COMPONENT_NAME_KEY_NAME,
@@ -2642,6 +2650,85 @@ def dataset_agent_pins(global_config_dict: DictConfig, instance_name: str) -> Li
         if isinstance(pin, str) and pin not in pins:
             pins.append(pin)
     return pins
+
+
+def environment_servers_by_agent(global_config_dict: DictConfig) -> dict[str, list[str]]:
+    """Map each agent name to the environment servers that front it."""
+    servers_by_agent: dict[str, list[str]] = {}
+    for name, instance in global_config_dict.items():
+        if not isinstance(instance, DictConfig):
+            continue
+        servers = instance.get(ENVIRONMENT_SERVER_TYPE_KEY_NAME)
+        if not isinstance(servers, DictConfig):
+            continue
+        for server in servers.values():
+            if not isinstance(server, DictConfig):
+                continue
+            for agent_name in environment_server_agent_names(server):
+                servers_by_agent.setdefault(agent_name, []).append(str(name))
+    return servers_by_agent
+
+
+def environment_server_for_agent(agent_name: str, servers_by_agent: Mapping[str, list[str]]) -> str:
+    """Return the one environment server that fronts an agent.
+
+    A row routed by its agent cannot choose between several environment servers.
+    Several servers may still front one agent when every row names its server directly.
+    Materialized tasksets name their environment server through ``environment_server_routes``.
+    """
+    servers = servers_by_agent.get(agent_name, [])
+    if len(servers) == 1:
+        return servers[0]
+    if not servers:
+        raise AgentWithoutEnvironmentServerError(
+            f"Agent '{agent_name}' has no environment server, so collection cannot reach it. "
+            "Config validation should have caught this before any server started."
+        )
+    raise AmbiguousEnvironmentServerError(
+        f"Agent '{agent_name}' is fronted by several environment servers: {sorted(servers)}. "
+        "Rows that route by agent cannot choose between them. "
+        "Set environment_routing_mode=legacy with environment_server_name, or route these rows by taskset."
+    )
+
+
+def environment_server_for_row(
+    taskset: str | None,
+    *,
+    routing_mode: str,
+    environment_server_name: str | None,
+    routes: Mapping[str, str],
+) -> str | None:
+    """The environment server instance a row is dispatched to, or None when it routes by its agent.
+
+    ``taskset`` is a task row's ``task_id.taskset``, or None for a flat row.
+    A task row always routes by its taskset's ``environment_server_routes`` entry.
+    It is already an episode request, and no agent ``/run`` accepts it.
+    A flat row follows ``routing_mode``.
+    ``agent`` routes it by its agent (``environment_server_for_agent``), and the function returns None.
+    ``legacy`` sends every flat row to ``environment_server_name``.
+    ``taskset`` refuses flat rows, so a run of task rows cannot silently pick up flat input.
+    Rollout collection routes with this function; it passes None for a taskset that is missing, empty or not a string.
+    Raises ``ValueError`` for a row that cannot be routed, or for a ``legacy`` or unknown ``routing_mode`` it cannot apply.
+    """
+    if taskset is not None:
+        try:
+            return routes[taskset]
+        except KeyError as error:
+            raise ValueError(f"No environment server route is configured for taskset {taskset!r}") from error
+    if routing_mode not in ENVIRONMENT_ROUTING_MODES:
+        raise ValueError(
+            f"Unknown environment_routing_mode {routing_mode!r}; expected one of {', '.join(ENVIRONMENT_ROUTING_MODES)}"
+        )
+    if routing_mode == "agent":
+        return None
+    if routing_mode == "legacy":
+        if environment_server_name is None:
+            raise ValueError("environment_server_name is required when environment_routing_mode=legacy")
+        return environment_server_name
+    raise ValueError(
+        "taskset routing requires rows containing task_id.taskset and task_input; "
+        "use environment_routing_mode=agent to mix materialized and flat rows in one batch"
+    )
 
 
 def taskset_environment_server_name(global_config_dict: DictConfig, taskset: Optional[str]) -> Optional[str]:

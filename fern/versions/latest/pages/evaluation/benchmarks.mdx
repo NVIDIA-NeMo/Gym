@@ -118,6 +118,22 @@ gym eval run --benchmark healthbench_professional \
 
 HealthBench Full is the default. Pass `--config benchmarks/healthbench/configs/consensus.yaml` or `--config benchmarks/healthbench/configs/hard.yaml` to both prepare and run for the corresponding subset. The headline aggregate metric is `overall_score` for HealthBench and `overall_score_length_adjusted` for Professional. `mean/reward` is a bounded Gym reward, not the published benchmark score. Judge failures are masked and reduce scored coverage; report that coverage with every score.
 
+## ACI-Bench
+
+[ACI-Bench](https://github.com/NVIDIA-NeMo/Gym/blob/main/benchmarks/aci_bench/README.md) (`benchmarks/aci_bench`) asks the policy model to write a clinical note from a doctor-patient dialogue, following MedHELM's ACI-Bench protocol: the 120 test encounters of the [ACI-Bench dataset](https://github.com/wyim/aci-bench) (CC BY 4.0), MedHELM's prompt, and a jury of three judge models that rate each note's accuracy, completeness and clarity from 1 to 5 against the dialogue and the reference note. It is an experimental integration. The README's [measurement contract](https://github.com/NVIDIA-NeMo/Gym/blob/main/benchmarks/aci_bench/README.md#measurement-contract) gives the dataset provenance, scoring, run conditions and the differences from MedHELM.
+
+The jury needs its own credentials, separate from the policy model's. The three judges share one OpenAI-compatible endpoint, set with `JUDGE_BASE_URL` and `JUDGE_API_KEY` or with `++judge_base_url` and `++judge_api_key`; the default is the NVIDIA inference gateway. The default jury is not MedHELM's: MedHELM used `gpt-4o-2024-05-13`, `llama-3.3-70b-instruct` and `claude-3-7-sonnet-20250219` on its own deployments, and the defaults here are `azure/openai/gpt-4.1`, `nvidia/meta/llama-3.3-70b-instruct` and `azure/anthropic/claude-sonnet-4-6`. Scores from the default jury are therefore not MedHELM scores. Select other judges with `++judge_gpt_model_name`, `++judge_llama_model_name` and `++judge_claude_model_name`.
+
+```bash
+gym eval prepare --benchmark aci_bench
+
+export JUDGE_BASE_URL=... JUDGE_API_KEY=...
+gym eval run --benchmark aci_bench --config model.yaml \
+  --split benchmark --output results/aci_bench/rollouts.jsonl
+```
+
+Here `model.yaml` configures the policy model; the README's [Run](https://github.com/NVIDIA-NeMo/Gym/blob/main/benchmarks/aci_bench/README.md#run) section has the full setup. The headline aggregate metric is `mean/jury_score` on MedHELM's 1–5 scale; `mean/reward` is the bounded Gym reward, `(jury_score - 1) / 4`. Sampling follows MedHELM (temperature 0, 768 output tokens); a model that reasons before it answers needs `--max-output-tokens 4000`. Rows whose judges fail are masked and can be graded again with `gym eval reverify --judge-failed-only`; report `empty_answer_rate`, `mean/answer_truncated` and the number of masked rows with every score.
+
 ## NL2RepoBench
 
 [NL2RepoBench](https://github.com/multimodal-art-projection/NL2RepoBench) is an experimental integration of a
@@ -139,7 +155,8 @@ python -m benchmarks.nl2repobench.prepare
 python -m resources_servers.nl2repobench.prepare --source-dir /path/to/NL2RepoBench --no-download
 ```
 
-**Run it.** The OpenCode harness (`benchmarks/nl2repobench/opencode.yaml`) drives the resources server. A sandbox
+**Run it.** Two agent harnesses are wired to the same resources server: OpenCode
+(`benchmarks/nl2repobench/opencode.yaml`) and the OpenHands SDK (`benchmarks/nl2repobench/openhands.yaml`). A sandbox
 provider config is required (the sandbox provider must reach the per-task images on `ghcr.io`):
 
 ```bash
@@ -148,6 +165,9 @@ gym env start \
   --config nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml \
   --config responses_api_models/<model>/configs/<model>.yaml
 ```
+
+Both harnesses run on agent sessions in the sandbox the resources server lends (`opencode_agent` and `openhands_agent`),
+and both presets support only `agent_network_mode: official` for now; the seed refuses the other modes.
 
 Three settings change what a score means; report them with the result. The shipped configs use
 `grading_protocol: upstream` and `agent_network_mode: official`:
@@ -164,7 +184,9 @@ Three settings change what a score means; report them with the result. The shipp
   image in `no_internet_preinstalled`; the verifier uses the pinned per-task image unless overridden.
 
 A verdict that is not about the agent (a lost session, a verifier sandbox that never started, a sandbox-provider
-error) is retried on a fresh verifier sandbox and then returned as a masked sample rather than a score of 0. The [benchmark README](https://github.com/NVIDIA-NeMo/Gym/blob/main/benchmarks/nl2repobench/README.md) lists every
+error) is retried on a fresh verifier sandbox and then returned as a masked sample rather than a score of 0. Upstream
+NL2RepoBench with the OpenHands harness has a one-task smoke run and no full run yet.
+The [benchmark README](https://github.com/NVIDIA-NeMo/Gym/blob/main/benchmarks/nl2repobench/README.md) lists every
 dataset, harness and mode combination that has been run, and the
 [resources server README](https://github.com/NVIDIA-NeMo/Gym/blob/main/resources_servers/nl2repobench/README.md)
 describes the verification flow.

@@ -1484,6 +1484,8 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             if fields["failure_report"] is not None:
                 response = response.model_copy(update=fields)
             response = self.report_outcome(response, failure.native_result)
+        elif failure is not None and failure.error_type == "context_limit":
+            response = self.report_context_limit(response)
         if trajectory is not None:
             response = response.model_copy(update={_INTERNAL_TRAJECTORY_KEY: trajectory.model_dump(mode="json")})
         return AgentEpisode(response=response, observations=observations)
@@ -2844,7 +2846,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             status=outcome.status,
             error={"code": "server_error", "message": error_message} if error_message is not None else None,
             incomplete_details=IncompleteDetails(reason=outcome.incomplete_reason)
-            if state.is_continuation and outcome.incomplete_reason
+            if outcome.incomplete_reason
             else None,
             tool_choice=body.tool_choice,
             tools=body.tools,
@@ -3715,6 +3717,8 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         if graded_error is not None:
             # A graded run is the agent's result, not a provider report for the outcome policy.
             return response
+        if context_limit:
+            return self.report_context_limit(response)
         return self.report_outcome(response, native_result)
 
     async def _gradable_agent_error(

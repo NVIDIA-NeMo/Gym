@@ -74,7 +74,8 @@ It requires `resources_server` and refuses sandbox-session `/run` calls.
 New configurations should use the default `app.py` and agent sessions below.
 
 A local run that OpenCode ends with a nonzero exit is reported as a sandbox session reports it. The response is
-`failed`, with the endpoint's HTTP status when OpenCode recorded one; a context overflow leaves it `incomplete`.
+`failed`, with the endpoint's HTTP status when OpenCode recorded one; a context overflow leaves it `incomplete`,
+with the cause `model_context_limit`.
 This entry point verifies only the responses the agent outcome policy grades: an endpoint outage or an unexplained
 exit fails the rollout with HTTP 502 and no reward instead of scoring 0, while a rejected request (400, 413, 422)
 and a context overflow are graded.
@@ -294,6 +295,11 @@ SSE error whose message starts with `HTTP <status>: `. The adapter classifies th
 like an API error, with and without `verify_after_agent_error`: the response is `failed` and states the outcome
 `model_request_error` with that status. The refusal of a request above the context window states no status in its
 message and is not classified this way.
+A turn that OpenCode ended with its own context overflow error (`ContextOverflowError`) is returned `incomplete`,
+without an error, with the cause `model_context_limit` in `metadata.ng_agent_outcome`.
+`SimpleResponsesAPIAgent.report_context_limit` writes that cause: see
+[Report a cause; let the environment decide](../../fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx#report-a-cause-let-the-environment-decide).
+The Environment Server verifies an `incomplete` response under every outcome policy.
 For training, enable run-level and agent-level `token_id_capture`: Gym records each call's
 prompt token IDs, generated token IDs and log probabilities at the model server, and a call whose backend returns
 none leaves the capture incomplete. OpenCode’s session store supplies turn and tool evidence. On 1.19.6 and 2.3.2 the
@@ -301,6 +307,16 @@ recorded arrays were checked against the sampler's on single-turn calls; multi-t
 observations use the shared
 `FailureStage` vocabulary: execution is `agent`, while OpenCode’s own setup failure events use `seed`.
 An existing failure stage is preserved when forwarded; scoring and retries belong to the caller’s outcome policy.
+
+An `incomplete` response states `incomplete_details.reason: max_output_tokens` when the last reply ended at the
+output-token limit. With `vllm_model`'s defaults, a request over the context window gets such a reply too: the model
+server answers it with an empty `length` reply, unless `propagate_context_overflow_errors` or token-ID capture with
+`parent_resolution: source_history` makes it forward the engine's refusal. The response of a run that ended at its
+time limit, or on a context overflow that OpenCode reported as an error, has no `incomplete_details`; the root
+invocation of the session's observations names that cause in `error_type`, as `timeout` or `context_limit`. A time
+limit takes precedence over a last reply that ended at the output-token limit. OpenCode 1.17.11, 1.19.6, 2.2.7 and
+2.3.2 record a reply that a content filter ended as an error, so that run fails and its response states no
+`content_filter`. OpenCode 2 also fails a run after its third truncated reply in a row (see [OpenCode 2](#opencode-2)).
 
 For local calls, OpenCode is installed on first use in a shared background-thread
 task, without blocking the event loop. Failed installs can be retried. A configured `repo_dir` is
