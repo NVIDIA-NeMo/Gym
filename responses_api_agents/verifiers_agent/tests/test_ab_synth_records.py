@@ -893,6 +893,30 @@ class MailchimpMemberHashTest(unittest.TestCase):
         self.assertEqual(env.resolve_records(info), [])
         self.assertEqual(info["assertions"][0]["targets"], [env._tag("mailchimp", "subscribers", "m1")])
 
+    def test_a_member_whose_email_a_dated_event_changes_is_named_by_its_new_hash(self):
+        member = {"id": "m1", "email": "old@example.com", "list_id": "L1"}
+        info = mailchimp_info(member_hash("new@example.com"), subscribers=[member])
+        info["initial_state"]["hubspot"]["contacts"].append({"id": "102", "email": "new@example.com"})
+        info["events"] = [
+            {
+                "at": "2026-03-03T08:00:00",
+                "patch": {
+                    "app": "mailchimp",
+                    "collection": "subscribers",
+                    "id": "m1",
+                    "set": {"email": "new@example.com"},
+                },
+            }
+        ]
+        tag = {
+            "method": "POST",
+            "url": f"{MAILCHIMP}/new@example.com/tags",
+            "body": {"tags": [{"name": "vip", "status": "active"}]},
+        }
+
+        self.assertEqual(env.resolve_records(copy.deepcopy(info)), [])
+        self.assertEqual(env.replay(info, [{"wait": "2026-03-04T09:00:00"}, tag]), 1.0)
+
 
 # A day check may name a write call of a seeded app (the last fixed segment of its path) and a text instead of a record:
 # it grades the first write to that call that created a record and whose body holds the text.
@@ -969,6 +993,39 @@ class CallTextCheckTest(unittest.TestCase):
         }
 
         self.assertEqual(env.replay(info, [DAY_4, add]), 1.0)
+
+    def test_an_append_to_a_spreadsheet_titled_like_the_call_does_not_count(self):
+        info = slack_info(POSTED_INV1)
+        info["initial_state"]["google_sheets"] = {
+            "spreadsheets": [{"id": "ss1", "title": "chat.postMessage"}],
+            "worksheets": [{"id": "ws1", "spreadsheet_id": "ss1", "title": "Sheet1", "headers": ["A"]}],
+        }
+        append = {
+            "method": "POST",
+            "url": "https://sheets.googleapis.com/v4/spreadsheets/chat.postMessage/values/Sheet1!A1:append",
+            "params": {"valueInputOption": "RAW"},
+            "body": {"values": [["INV-1"]]},
+        }
+
+        self.assertEqual(env.replay(info, [DAY_4, append]), 0.0)
+        self.assertEqual(env.replay(info, [DAY_4, append, post("C1", "INV-1 is overdue")]), 1.0)
+
+    def test_call_fields_that_come_with_the_row_do_not_grade_a_record_check(self):
+        info = slack_info(
+            {
+                "type": "acted_on_day",
+                "record": "C1",
+                "day": "2026-03-04",
+                "body_contains": "INV-1",
+                # Fields that only resolution sets, here stale or incoming: they must not replace the record's targets.
+                "call": "chat.postMessage",
+                "call_routes": [["slack", "chat_post_message"]],
+            }
+        )
+        info["initial_state"]["slack"]["channels"].append({"id": "C2", "name": "sales"})
+
+        self.assertEqual(env.replay(info, [DAY_4, post("C2", "INV-1 is overdue")]), 0.0)
+        self.assertEqual(env.replay(info, [DAY_4, post("C1", "INV-1 is overdue")]), 1.0)
 
     def test_only_a_write_call_of_a_seeded_app_with_a_text_names_a_call(self):
         problems = env.resolve_records(

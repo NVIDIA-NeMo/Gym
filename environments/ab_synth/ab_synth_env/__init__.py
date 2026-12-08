@@ -13,6 +13,7 @@ import collections
 import copy
 import functools
 import hashlib
+import importlib
 import json
 import logging
 import math
@@ -21,11 +22,11 @@ import re
 import typing
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import unquote, urlparse
 
 from automationbench.rubric.registry import AssertionRegistry
 from automationbench.runner import strip_none_values
 from automationbench.schema.world import WorldState
+from automationbench.tools.api.fetch import _router_service, _url_to_internal_path
 from automationbench.tools.api.fetch import api_fetch as upstream_api_fetch
 from automationbench.tools.api.search import SCHEMAS_DIR
 
@@ -256,22 +257,47 @@ def _email_hashes(world: dict, events: list[dict]) -> set[str]:
 
 
 @functools.cache
-def _write_calls() -> dict[str, frozenset[str]]:
-    """Per app, the call names of its write endpoints: the last fixed segment of each POST, PUT, PATCH or DELETE path
-    in the simulator's API schemas (`chat.postMessage`, `CampaignMember`)."""
-    calls = collections.defaultdict(set)
+def _service_routes(service: str) -> tuple:
+    """A service's route table in the simulator, (method, pattern, handler) in dispatch order. Empty if it has none."""
+    try:
+        module = importlib.import_module(f"automationbench.tools.api.routes.{service}")
+    except ImportError:
+        return ()
+    return tuple(getattr(module, "_ROUTES", ()))
+
+
+def _route(service: str, method: str, path: str) -> str | None:
+    """The handler the simulator dispatches a call to: the first route that matches, as its router picks it."""
+    for route_method, pattern, handler in _service_routes(service):
+        if route_method == method.upper() and re.match(pattern, path):
+            return handler
+    return None
+
+
+def _call_of(method: str, url: str) -> list[str] | None:
+    """The call a request went to, as [service, handler], or None for a URL the simulator does not route."""
+    path, router = _url_to_internal_path(url)
+    service = _router_service(router) if router is not None else ""
+    handler = _route(service, method, path) if path else None
+    return [service, handler] if handler else None
+
+
+@functools.cache
+def _write_calls() -> dict[str, dict[str, frozenset[tuple[str, str]]]]:
+    """Per app and call name, the calls a write endpoint of that name dispatches to, as (service, handler). A call name
+    is the last fixed segment of a POST, PUT, PATCH or DELETE path in the simulator's API schemas (`chat.postMessage`,
+    `CampaignMember`), whose paths are the routes' own paths."""
+    calls = collections.defaultdict(lambda: collections.defaultdict(set))
     for path in SCHEMAS_DIR.glob("*.jsonc"):
         with open(path) as f:
             schema = json.loads("\n".join(line for line in f if not line.lstrip().startswith("//")))
+        app = schema["api"]
         for endpoint in schema.get("endpoints", []):
-            last = str(endpoint.get("path", "")).rstrip("/").rsplit("/", 1)[-1]
-            if endpoint.get("method", "").upper() in WRITE_METHODS and last and "{" not in last:
-                calls[schema["api"]].add(last)
-    return {app: frozenset(names) for app, names in calls.items()}
-
-
-def _url_segments(url: str) -> list[str]:
-    return unquote(urlparse(url).path).split("/")
+            method, route_path = endpoint.get("method", "").upper(), str(endpoint.get("path", ""))
+            last = route_path.rstrip("/").rsplit("/", 1)[-1]
+            if method in WRITE_METHODS and last and "{" not in last and (handler := _route(app, method, route_path)):
+                calls[app][last].add((app, handler))
+    return {app: {name: frozenset(found) for name, found in names.items()} for app, names in calls.items()}
 
 
 def _sheet_rows(world: dict, ref, sheets) -> dict:
@@ -385,11 +411,17 @@ def resolve_records(info: dict) -> list[str]:
                     f"event-dependent: a dated event changes {a['type']}: set excluded: true to skip it, "
                     "or excluded: false if the agent must make it hold at period_end"
                 )
+    # A Mailchimp member is also named by the hash of the email it has after the dated events.
+    for member in scratch.mailchimp.subscribers:
+        names.setdefault(_member_hash(member.email), set()).add(_tag("mailchimp", "subscribers", str(member.id)))
     apps = {k for k in info["initial_state"] if k != "meta" and k in WorldState.model_fields}
     hashes = None
     for a in info.get("assertions", []):
         if a.get("type") not in DAY_ASSERTIONS:
             continue
+        # The fields resolved here are never taken from the row: a stale or incoming one cannot grade the check.
+        a.pop("targets", None)
+        a.pop("call_routes", None)
         name = str(a["record"])
         found, tabs = names.get(name, set()), {}
         if not found and (ref := ROW_REF.fullmatch(name)):
@@ -400,14 +432,13 @@ def resolve_records(info: dict) -> list[str]:
             # A member the agent adds: the hash of an email the row holds names the member that email will have.
             hashes = _email_hashes(world, info.get("events") or []) if hashes is None else hashes
             found = {_tag("mailchimp", "subscribers", name)} if name in hashes else set()
-        if (
-            not found
-            and not tabs
-            and a.get("body_contains")
-            and any(name in _write_calls().get(app, ()) for app in apps)
-        ):
-            # A call name with a text names the record that call will create: graded on the writes to it (`call`).
-            a["call"] = name
+        routes = set()
+        if not found and not tabs and a.get("body_contains"):
+            routes = {r for app in apps for r in _write_calls().get(app, {}).get(name, ())}
+        if routes:
+            # A call name with a text names the record that call will create: graded on the writes that the simulator
+            # dispatched to that call's routes.
+            a["call_routes"] = sorted(list(r) for r in routes)
             continue
         if len(found) == 1 or (len(tabs) == 1 and found):
             a["targets"] = sorted(found)
@@ -531,7 +562,8 @@ class Clock:
                 values = params.get(param)
                 for value in values if isinstance(values, list) else [values]:
                     targets |= {t for t in names.get(str(value), ()) if json.loads(t)[:2] == [app, collection]}
-        # The collections the write added a record to (a call check grades the records a call creates).
+        # The collections the write added a record to and the call it went to (a call check grades the records a call
+        # creates).
         created = sorted({f"{k[0]}.{k[1]}" for k in new if len(new[k]) > len(old.get(k, []))})
         self.log.append(
             {
@@ -542,6 +574,7 @@ class Clock:
                 "body": body,
                 "targets": sorted(targets),
                 "created": created,
+                "call": _call_of(method, url),
             }
         )
 
@@ -565,11 +598,11 @@ def _body_strings(body: str) -> list[str]:
 
 
 def day_check(log: list[dict], assertion: dict) -> bool:
-    """The first write that acted on the assertion's records, or for a `call`, the first write to that call that created
-    a record, counting only writes whose body holds `body_contains`."""
+    """The first write that acted on the assertion's records, or for a call check (`call_routes`), the first write to
+    that call that created a record, counting only writes whose body holds `body_contains`."""
     text = assertion.get("body_contains")
-    if call := assertion.get("call"):
-        acted = [e for e in log if e.get("created") and call in _url_segments(e["url"])]
+    if (routes := assertion.get("call_routes")) is not None:
+        acted = [e for e in log if e.get("created") and e.get("call") in routes]
     else:
         targets = set(assertion["targets"])
         acted = [e for e in log if targets & set(e["targets"])]
