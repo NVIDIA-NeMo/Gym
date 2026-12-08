@@ -813,7 +813,11 @@ def run_image_pins(
         ):
             roles["verifier.environment"] = verifier_environment.docker_image
         document = load_compose_document(task, overlay=overlay)
-        for name, service in ((document or {}).get("services") or {}).items():
+        services = dict((document or {}).get("services") or {})
+        if document is not None:
+            # A `main` that names no image starts the task's, pinned like any service (resolve_compose).
+            services["main"] = {"image": task.image, **(services.get("main") or {})}
+        for name, service in services.items():
             reference = (service or {}).get("image")
             if reference:
                 record = image_configs.get(reference)

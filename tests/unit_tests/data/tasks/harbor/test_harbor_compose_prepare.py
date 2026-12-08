@@ -25,6 +25,7 @@ from nemo_gym.data.tasks.harbor.image_configs import (
     without_pull_policy,
     without_restated_main_build,
 )
+from nemo_gym.data.tasks.harbor.materialize import images_digest
 from nemo_gym.data.tasks.harbor.prepare import prepare_target
 from nemo_gym.data.tasks.harbor.records import BUILT_IMAGES_FILE, IMAGE_CONFIGS_FILE
 from nemo_gym.data.tasks.harbor.registry import ImageConfigError
@@ -689,6 +690,25 @@ class TestPreparedImages:
 
         assert pinned in prepared.images and "redis:7-alpine" not in prepared.images
         assert prepared.image_pins["svc"]["services.cache"] == pinned
+
+    def test_a_main_that_inherits_the_task_image_pins_it_as_the_dataset_records_it(self, tmp_path):
+        record = {"os": "linux", "architecture": "amd64", "config": {}, "record_version": RECORD_VERSION}
+        digests = []
+        for pin in ("a", "b"):
+            folder = tmp_path / pin / "ds"
+            write_task(
+                folder, "implicit", compose="services:\n  main: {}\n", dockerfile=None, docker_image=AGENT_IMAGE
+            )
+            pinned = "registry.example/main@sha256:" + pin * 64
+            (folder / IMAGE_CONFIGS_FILE).write_text(json.dumps({AGENT_IMAGE: {**record, "image": pinned}}))
+
+            prepared = prepare_target(
+                str(folder), output_root=tmp_path / pin / "out", build=BuildOptions(enabled=False)
+            )
+
+            assert prepared.image_pins["implicit"]["services.main"] == pinned and pinned in prepared.images
+            digests.append(images_digest(prepared.image_pins))
+        assert digests[0] != digests[1]
 
 
 class TestPrepareReportsRefusedFieldsPerTask:
