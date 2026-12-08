@@ -391,47 +391,63 @@ def test_a_null_that_is_the_setting_default_is_still_the_same_as_absent(tmp_path
     assert validate_resume(path, current, materialized) is not None
 
 
-def harbor_taskset(folder: str, tasks: dict) -> dict:
-    return merged(
-        BASE,
-        {
-            "harbor_demo_environment": {
-                "environment_servers": {"harbor": {"tasksets": {"demo": {"folder": folder, "tasks": tasks}}}}
-            }
-        },
-    )
+def harbor_taskset(folder: str, tasks: dict, images: str | None = "sha-images", name: str = "demo") -> dict:
+    mapping = {"folder": folder, "tasks": tasks}
+    if images is not None:
+        mapping["images_digest"] = images
+    # Built directly: merged() splits dotted keys, and a taskset name may hold dots.
+    return {**BASE, f"harbor_{name}_environment": {"environment_servers": {"harbor": {"tasksets": {name: mapping}}}}}
 
 
-TASK_FOLDER_KEY = "servers.harbor_demo_environment.environment_servers.harbor.tasksets.demo.folder"
+def task_folder_key(name: str) -> str:
+    return f"servers.harbor_{name}_environment.environment_servers.harbor.tasksets.{name}.folder"
 
 
-def test_a_taskset_read_from_a_new_checkout_with_the_same_task_digests_resumes(tmp_path: Path) -> None:
+@pytest.mark.parametrize("name", ["demo", "terminal-bench-2.1"])
+def test_a_taskset_read_from_a_new_checkout_with_the_same_task_digests_resumes(tmp_path: Path, name: str) -> None:
     # Each job clones Gym into a new temporary folder and reads the same task folders from there.
     tasks = {"task-a": "sha-a", "task-b": "sha-b"}
-    path, materialized = saved_run(tmp_path, harbor_taskset("/tmp/gym-install-aaa/environments/demo", tasks))
-    current = current_manifest(tmp_path, harbor_taskset("/tmp/gym-install-bbb/environments/demo", tasks))
+    path, materialized = saved_run(
+        tmp_path, harbor_taskset("/tmp/gym-install-aaa/environments/demo", tasks, name=name)
+    )
+    current = current_manifest(tmp_path, harbor_taskset("/tmp/gym-install-bbb/environments/demo", tasks, name=name))
 
     with warnings.catch_warnings(record=True):
         warnings.simplefilter("always")
         assert validate_resume(path, current, materialized) is not None
 
     (entry,) = [json.loads(line) for line in resume_drift_path_for(path).read_text().splitlines()]
-    assert entry["operational_keys"] == [TASK_FOLDER_KEY]
+    assert entry["operational_keys"] == [task_folder_key(name)]
 
 
 @pytest.mark.parametrize(
-    ("saved_tasks", "current_tasks"),
+    ("saved_tasks", "current_tasks", "saved_images", "current_images"),
     [
-        ({"task-a": "sha-a"}, {"task-a": "sha-changed"}),  # a task's content changed with the folder
-        ({}, {}),  # no digests pin what the folder held
-        ({"task-a": None}, {"task-a": None}),
+        ({"task-a": "sha-a"}, {"task-a": "sha-changed"}, "sha-images", "sha-images"),  # a task changed with the folder
+        ({}, {}, "sha-images", "sha-images"),  # no digests pin what the folder held
+        ({"task-a": None}, {"task-a": None}, "sha-images", "sha-images"),
+        ({"task-a": "sha-a"}, {"task-a": "sha-a"}, "sha-images", "sha-other-images"),  # the sandbox images changed
+        ({"task-a": "sha-a"}, {"task-a": "sha-a"}, None, "sha-images"),  # the saved run did not pin its images
     ],
 )
-def test_a_moved_taskset_folder_without_matching_task_digests_refuses(
-    tmp_path: Path, saved_tasks: dict, current_tasks: dict
+def test_a_moved_taskset_folder_without_matching_digests_refuses(
+    tmp_path: Path, saved_tasks: dict, current_tasks: dict, saved_images: str | None, current_images: str | None
 ) -> None:
-    path, materialized = saved_run(tmp_path, harbor_taskset("/tmp/gym-install-aaa/environments/demo", saved_tasks))
-    current = current_manifest(tmp_path, harbor_taskset("/tmp/gym-install-bbb/environments/demo", current_tasks))
+    saved = harbor_taskset("/tmp/gym-install-aaa/environments/demo", saved_tasks, saved_images)
+    path, materialized = saved_run(tmp_path, saved)
+    current = current_manifest(
+        tmp_path, harbor_taskset("/tmp/gym-install-bbb/environments/demo", current_tasks, current_images)
+    )
 
     with pytest.raises(ConfigError, match=r"semantic settings differ: .*tasksets\.demo\.folder"):
         validate_resume(path, current, materialized)
+
+
+def test_changed_images_of_an_unmoved_folder_still_resume_as_before(tmp_path: Path) -> None:
+    tasks = {"task-a": "sha-a"}
+    path, materialized = saved_run(tmp_path, harbor_taskset("/data/demo", tasks, "sha-images"))
+    current = current_manifest(tmp_path, harbor_taskset("/data/demo", tasks, "sha-more-images"))
+
+    with warnings.catch_warnings(record=True):
+        warnings.simplefilter("always")
+        assert validate_resume(path, current, materialized) is not None

@@ -4175,6 +4175,33 @@ def test_taskset_mapping_records_the_relative_path_of_nested_tasks(tmp_path):
     }
 
 
+def test_run_config_pins_the_images_the_run_starts(tmp_path):
+    from nemo_gym.data.tasks.harbor.materialize import run_config
+
+    folder = tmp_path / "ds"
+    write_task(folder / "a")
+    tasks = discover_tasks(folder)
+
+    def mapping(images):
+        config = run_config(
+            taskset="ds",
+            folder=folder,
+            tasks=tasks,
+            rows_path=tmp_path / "out" / "tasks.jsonl",
+            agent_instance_name="hermes_agent",
+            agent_impl="hermes_agent",
+            images=images,
+        )
+        return config["harbor_ds_environment"]["environment_servers"]["harbor"]["tasksets"]["ds"]
+
+    assert "images_digest" not in mapping(None)
+    assert (
+        mapping(["b@sha256:1", "a@sha256:1"])["images_digest"]
+        == mapping(["a@sha256:1", "b@sha256:1"])["images_digest"]
+    )
+    assert mapping(["a@sha256:1"])["images_digest"] != mapping(["a@sha256:2"])["images_digest"]
+
+
 def test_validation_summary_reports_verify_time_and_network_per_task(tmp_path):
     from nemo_gym.data.tasks.harbor.validation_report import summarize_validation
 

@@ -3,8 +3,9 @@
 
 """Turn loaded tasks into episode rows and the run config that serves them."""
 
+import hashlib
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -241,6 +242,11 @@ def taskset_mapping(tasks: list[HarborTask], folder: Path) -> dict[str, Any]:
     return mapping
 
 
+def images_digest(images: Sequence[str]) -> str:
+    """The digest of the pinned images a run of a taskset starts, which no task digest covers."""
+    return hashlib.sha256(json.dumps(sorted(images)).encode()).hexdigest()
+
+
 def dataset_entry(taskset: str, rows_path: Path, dataset: GymDatasetConfig | None = None) -> dict[str, Any]:
     """The ``datasets:`` entry that declares a taskset's rows, from the dataset's ``[gym]`` table.
 
@@ -282,6 +288,7 @@ def run_config(
     dataset_digest: str | None = None,
     dataset_toml_digest: str | None = None,
     dataset: GymDatasetConfig | None = None,
+    images: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """The run-config blocks that bind one taskset to the ``harbor`` environment server.
 
@@ -291,11 +298,14 @@ def run_config(
     ``dataset.toml``: split, license, repeats and catalog metadata), which is where rollout collection
     looks for datasets. Rows route to the environment server by taskset. The taskset mapping records the
     dataset digest and the ``dataset.toml`` digest, so the run config says which dataset ran and
-    whether the Gym layer or upstream moved between two runs.
+    whether the Gym layer or upstream moved between two runs. ``images_digest`` pins the images the run starts
+    (``images``, as prepare lists them), so a resume can tell that a moved folder serves the same sandboxes.
     """
     agent_name = agent_instance(taskset)
     environment_name = environment_server_instance(taskset)
     mapping = taskset_mapping(tasks, folder)
+    if images is not None:
+        mapping["images_digest"] = images_digest(images)
     if dataset_digest is not None:
         mapping["dataset_digest"] = dataset_digest
     if dataset_toml_digest is not None:

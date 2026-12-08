@@ -334,6 +334,8 @@ class HarborTasksetConfig(BaseModel):
     paths: dict[str, str] = Field(default_factory=dict)
     dataset_digest: str | None = None
     dataset_toml_digest: str | None = None
+    # The digest of the pinned images the run starts; a resume compares it when the folder moved.
+    images_digest: str | None = None
 
 
 class HarborEnvironmentServerConfig(BaseEnvironmentServerConfig):

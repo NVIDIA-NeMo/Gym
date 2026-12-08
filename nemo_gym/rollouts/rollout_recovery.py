@@ -1270,18 +1270,22 @@ def _is_semantic(key: str) -> bool:
     return not _OPERATIONAL_SETTING.search(segments[-1])
 
 
-def _differing_keys(saved: Any, current: Any, prefix: str = "") -> list[str]:
-    """Dotted keys whose values differ between two identities; a list is one value."""
+def _differing_paths(saved: Any, current: Any, prefix: tuple[str, ...] = ()) -> list[tuple[str, ...]]:
+    """Paths of the values that differ between two identities; a list is one value."""
     if isinstance(saved, dict) and isinstance(current, dict):
-        keys = []
+        paths = []
         for key in sorted(set(saved) | set(current), key=str):
-            dotted = f"{prefix}.{key}" if prefix else str(key)
+            path = (*prefix, str(key))
             if key not in saved or key not in current:
-                keys.append(dotted)
+                paths.append(path)
             else:
-                keys.extend(_differing_keys(saved[key], current[key], dotted))
-        return keys
-    return [] if saved == current else [prefix or "<root>"]
+                paths.extend(_differing_paths(saved[key], current[key], path))
+        return paths
+    return [] if saved == current else [prefix]
+
+
+def _dotted(path: tuple[str, ...]) -> str:
+    return ".".join(path) or "<root>"
 
 
 def _configuration_drift(
@@ -1300,38 +1304,46 @@ def _configuration_drift(
     # An identity an earlier Gym saved may hold credentials: compare on its credential-safe form.
     saved_identity = _credential_safe(identity)
     current_identity = _CONFIG_IDENTITIES[current.config_digest]
-    keys = _differing_keys(saved_identity, current_identity)
+    paths = _differing_paths(saved_identity, current_identity)
 
-    def semantic(key: str) -> bool:
-        return _is_semantic(key) and not _is_moved_taskset_folder(key, saved_identity, current_identity)
+    def semantic(path: tuple[str, ...]) -> bool:
+        # The images digest is compared only for a moved folder; an unmoved folder resumes as before.
+        if _is_taskset_field(path, "images_digest"):
+            return False
+        return _is_semantic(_dotted(path)) and not _is_moved_taskset_folder(path, saved_identity, current_identity)
 
-    return [key for key in keys if semantic(key)], [key for key in keys if not semantic(key)]
+    return [_dotted(p) for p in paths if semantic(p)], [_dotted(p) for p in paths if not semantic(p)]
 
 
-def _is_moved_taskset_folder(key: str, saved: Any, current: Any) -> bool:
-    """Whether ``key`` is a task-folder taskset's ``folder`` that moved while every task digest beside it stayed.
+def _is_taskset_field(path: tuple[str, ...], field: str) -> bool:
+    return len(path) >= 3 and path[-1] == field and path[-3] == "tasksets"
 
-    The folder is where the tasks were read, for example a per-job temporary Gym checkout; the digest of each task
-    pins what was read. A taskset without a digest for every task keeps its folder semantic.
+
+def _is_moved_taskset_folder(path: tuple[str, ...], saved: Any, current: Any) -> bool:
+    """Whether ``path`` is a task-folder taskset's ``folder`` that moved while what it served stayed.
+
+    The folder is where the tasks were read, for example a per-job temporary Gym checkout. The digest of each task
+    and the digest of the pinned images the run starts pin what was served; a taskset without both keeps its folder
+    semantic.
     """
-    segments = key.split(".")
-    if len(segments) < 3 or segments[-1] != "folder" or segments[-3] != "tasksets":
+    if not _is_taskset_field(path, "folder"):
         return False
 
-    def task_digests(identity: Any) -> Any:
+    def taskset(identity: Any) -> dict:
         node = identity
-        for segment in segments[:-1]:
-            if not isinstance(node, dict):
-                return None
-            node = node.get(segment)
-        return node.get("tasks") if isinstance(node, dict) else None
+        for key in path[:-1]:
+            node = node.get(key) if isinstance(node, dict) else None
+        return node if isinstance(node, dict) else {}
 
-    digests = task_digests(saved)
+    before, after = taskset(saved), taskset(current)
+    digests, images = before.get("tasks"), before.get("images_digest")
     return (
         isinstance(digests, dict)
         and bool(digests)
         and all(isinstance(digest, str) and digest for digest in digests.values())
-        and digests == task_digests(current)
+        and digests == after.get("tasks")
+        and isinstance(images, str)
+        and images == after.get("images_digest")
     )
 
 
