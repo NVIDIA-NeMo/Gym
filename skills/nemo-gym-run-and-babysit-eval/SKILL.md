@@ -30,8 +30,6 @@ Finish direct runs with the [saved-result checks](references/local-results.md): 
 read health and grading evidence, and reconcile the reported score with the saved benchmark aggregate.
 Evaluation against Gym servers already started with `gym env start` follows [supported agents](references/supported-agents.md);
 the authoring links below apply when building a benchmark or harness.
-The numbered sections below describe submitted Slurm evaluations.
-
 The Gym pages are the reference; when they and this skill disagree, the pages win:
 [Configuration](https://github.com/NVIDIA-NeMo/Gym/blob/main/fern/versions/latest/pages/orchestration/configuration.mdx),
 [Resumable Runs](https://github.com/NVIDIA-NeMo/Gym/blob/main/fern/versions/latest/pages/orchestration/how-to/resumable-runs.mdx),
@@ -42,16 +40,18 @@ a harness, follow [add-benchmark](https://github.com/NVIDIA-NeMo/Gym/blob/main/.
 The page links point into a full Gym checkout (`fern/...`); a copy of this skill installed on its own does not
 contain those pages, so read them in the Gym repository.
 
-### Resolve stale dataset metrics
+## Resolve stale benchmark dataset metrics
 
-If `gym eval run` stops with `Found conflicting aggregate metrics`, inspect the reported
-`*_metrics_conflict.json` and confirm the dataset revision, split, and repeat count match the intended run.
-When the existing metrics file is stale, use `overwrite_metrics_conflicts` for that run to replace it with
-the recomputed values.
+If `gym eval run` stops with `Found conflicting aggregate metrics` for a benchmark's source dataset,
+inspect the reported `*_metrics_conflict.json` for a direct run or the differences printed in
+`<run dir>/<benchmark>/logs/driver-<job id>.log` for a Slurm run. Check the dataset source, split, and
+repeat count against the intended run. When the source metrics file is stale, the override replaces it
+with the recomputed values. For task-folder runs, see [task-folder metrics troubleshooting](https://github.com/NVIDIA-NeMo/Gym/blob/main/fern/versions/latest/pages/troubleshooting/task-folders.mdx#found-conflicting-aggregate-metrics).
 
 - For a direct run, append the top-level override `++overwrite_metrics_conflicts=true` to `gym eval run`.
 - For a Slurm submission, add the setting under the benchmark's `run` block. The `prepare` block supplies
-  arguments to `gym eval prepare` only.
+  arguments to `gym eval prepare` only. If a submission already failed, use the corrected config for a
+  [fresh submission](#8-fresh-run-and-stopping-a-chain). Recovery reuses the saved config.
 
   ```yaml
   driver:
@@ -60,6 +60,8 @@ the recomputed values.
         run:
           overwrite_metrics_conflicts: true
   ```
+
+The remaining sections describe submitted Slurm evaluations. Direct runs use the references above.
 
 ## How to act
 
