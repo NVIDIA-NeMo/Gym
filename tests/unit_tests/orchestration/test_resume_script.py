@@ -248,11 +248,12 @@ def _run_prologue(
     script = tmp_path / "job.sh"
     if admission_command is None:
         # Explicit installed-runtime boundary: host PATH below intentionally has no Gym installation.
+        policy = json.dumps(resume.recovery_outcome_policy) if resume.recovery_outcome_policy is not None else None
         code = (
             f"import sys; sys.path.insert(0, {str(Path(__file__).resolve().parents[3])!r}); "
             "from nemo_gym.eval.recovery.continuation import continuation_admission; "
             f"print('__GYM_CONTINUATION:' + continuation_admission({str(tmp_path)!r}, "
-            f"{resume.max_retries}, {_walltime_to_seconds(resume.max_walltime) if resume.max_walltime else None!r}, sys.argv[1], sys.argv[2], sys.argv[3]))"
+            f"{resume.max_retries}, {_walltime_to_seconds(resume.max_walltime) if resume.max_walltime else None!r}, sys.argv[1], sys.argv[2], sys.argv[3], outcome_policy={policy!r}))"
         )
         admission_command = f'{shlex.quote(sys.executable)} -c {shlex.quote(code)} "$_gym_exit_code" "$_prev_slurm_job_id" "$_prev_state"'
     body = render_resume_prologue(resume, admission_command=admission_command) + "\necho REACHED_WORK\n"

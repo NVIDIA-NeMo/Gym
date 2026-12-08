@@ -130,6 +130,7 @@ from nemo_gym.orchestration.jobs import (
     utc_now,
     utc_timestamp,
 )
+from nemo_gym.rollouts.rollout_recovery import ENDED_ALLOCATION_MANIFEST_ENV
 from nemo_gym.utils.gym_commit import installed_gym_commit
 from nemo_gym.utils.path_utils import attempt_extension_path_for
 
@@ -637,6 +638,7 @@ class ChainRecovery:
         fresh_restart: bool = False,
         segment_walltime: str | None = None,
         rerun_masked: Mapping[str, Any] | None = None,
+        ended_allocation_manifest: str | None = None,
     ) -> BenchmarkJob:
         """Queue `benchmark`'s job.sh again from its job dir and record the new job id.
 
@@ -915,6 +917,7 @@ class ChainRecovery:
                             else []
                         ),
                         *restart_note,
+                        f"export {ENDED_ALLOCATION_MANIFEST_ENV}={shlex.quote(ended_allocation_manifest or '')}",
                         f"export {RESUBMIT_ENV}=1",
                         "_gym_submit_started=1",
                         _sbatch_command(benchmark, job_dir / "job.sh"),

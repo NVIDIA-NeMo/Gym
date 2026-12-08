@@ -48,6 +48,7 @@ from nemo_gym.eval.recovery.planner import (
 from nemo_gym.eval.recovery.policy import (
     effective_outcome_policy,
 )
+from nemo_gym.rollouts.rollout_recovery import ENDED_ALLOCATION_MANIFEST_ENV
 
 
 def continuation_admission(
@@ -72,7 +73,7 @@ def continuation_admission(
 
     job = Path(job_dir)
     if previous_state == REQUEUE_RECONCILE_STATE:
-        return _requeue_continuation(job, max_retries, max_walltime_s)
+        return _requeue_continuation(job, max_retries, max_walltime_s, outcome_policy=outcome_policy)
     if exit_code == "76:0":
         print(
             f"{CONTINUATION_REASON_PREFIX}the previous driver exited 76: none of its saved failures is eligible for "
@@ -175,6 +176,8 @@ def continuation_admission(
         print(CONTINUATION_REASON_PREFIX + decision.reason)
         if decision.action != RecoveryAction.RESUBMIT:
             return "stop"
+        if decision.ended_allocation_manifest:
+            print(f"{ENDED_ALLOCATION_MANIFEST_ENV}={decision.ended_allocation_manifest}")
         return "segment" if segment and decision.counts.get(IdentityState.MISSING) else "retry"
     except (OSError, ValueError, TypeError, RuntimeError, subprocess.SubprocessError) as error:
         print(f"{CONTINUATION_REASON_PREFIX}saved recovery evidence is unreadable: {type(error).__name__}: {error}")
@@ -193,12 +196,15 @@ def _rollout_collection_driver(job: Path) -> str | None:
     return driver if isinstance(driver, str) and driver and "${" not in driver else None
 
 
-def _requeue_continuation(job: Path, max_retries: int, max_walltime_s: float | None) -> str:
+def _requeue_continuation(
+    job: Path, max_retries: int, max_walltime_s: float | None, *, outcome_policy: str | None = None
+) -> str:
     """In a sentinel: reconcile a requeued chain from the terminal records in ``CHAIN_ACCOUNTING_ENV`` and decide.
 
     The same reconcile and decision as ``gym eval resubmit --recover``: nothing else of the chain runs or waits (the
     sentinel checks the queue), and every allocation ended. Prints the reconciled walltime when the run continues.
     """
+    import json
     import subprocess
     import sys
 
@@ -228,17 +234,22 @@ def _requeue_continuation(job: Path, max_retries: int, max_walltime_s: float | N
         if not collected.accounting_reconciled or collected.accounted_walltime_s is None:
             print(f"{CONTINUATION_REASON_PREFIX}the terminal scheduler records do not account for the requeued chain")
             return "stop"
+        policy, source = effective_outcome_policy(None, json.loads(outcome_policy) if outcome_policy else None)
         decision = decide_from_collected(
             collected,
             max_infra_retries=max_retries,
             max_walltime_s=max_walltime_s,
             live_job=False,
+            outcome_policy=policy,
+            outcome_policy_source=source,
             allocation_cut=store_writer_cut_from_accounting(rows, collected),
         )
         requeued = requeue_note(collected.job_chain, rows)
         print(CONTINUATION_REASON_PREFIX + decision.reason + (f"; {requeued}" if requeued else ""))
         if decision.action != RecoveryAction.RESUBMIT:
             return "stop"
+        if decision.ended_allocation_manifest:
+            print(f"{ENDED_ALLOCATION_MANIFEST_ENV}={decision.ended_allocation_manifest}")
         print(f"{ACCOUNTED_WALLTIME_PREFIX}{int(collected.accounted_walltime_s)}")
         return "retry"
     except (OSError, ValueError, TypeError, RuntimeError, subprocess.SubprocessError) as error:

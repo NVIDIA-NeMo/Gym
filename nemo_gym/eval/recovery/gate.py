@@ -766,7 +766,8 @@ TRIAL_FAILURE_CAUSES = ("request", "judge", "sandbox", "harness", "timeout", "al
 def trial_failure_cause(kind: Any) -> str:
     """A trial failure's cause from its failure kind: request, judge, sandbox, harness, timeout, allocation, or other.
 
-    ``allocation``: the rollout was in flight at repeated ends of its allocation (``ROLLOUT_ALLOCATION_ENDED``).
+    ``allocation``: repeated allocation ends or an eligible unanswered diagnostic closed after a confirmed
+    end (``ROLLOUT_ALLOCATION_ENDED``). Closing that diagnostic spends one attempt, even at its first end.
     """
     if not isinstance(kind, str):
         return "other"
