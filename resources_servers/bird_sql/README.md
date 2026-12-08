@@ -355,8 +355,8 @@ both imported only when `dialect: snowflake`:
   `sqlglot` (MIT) was already a dependency, for the Spark dialect.
 - `snowflake-connector-python` 4.8.1: Apache-2.0.
 
-The other packages they add to the lock are MIT or Apache-2.0: `asn1crypto`, `jmespath` and `pytz` (MIT);
-`boto3`, `botocore`, `pyopenssl`, `s3transfer` and `sortedcontainers` (Apache-2.0). None is copyleft.
+The other packages they add to the lock are MIT or Apache-2.0: `asn1crypto` and `pytz` (MIT);
+`pyopenssl` and `sortedcontainers` (Apache-2.0). None is copyleft.
 
 ## Example usage
 

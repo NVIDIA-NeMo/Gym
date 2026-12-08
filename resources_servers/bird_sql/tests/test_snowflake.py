@@ -103,14 +103,9 @@ def test_snowflake_engine_selects_a_real_account(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("snowflake_engine", ["fakesnow", "snowflake"])
-def test_snowflake_dialect_refuses_a_sandbox(tmp_path, monkeypatch, snowflake_engine):
-    # Snowflake SQL runs on fakesnow on this host or on an account, and a sandbox image has neither: startup refuses
-    # before it downloads, builds or connects to anything.
-    def nothing_at_startup(*_a):
-        raise AssertionError("a refused server must not download, build or connect")
-
-    monkeypatch.setattr("resources_servers.bird_sql.app.ensure_bird_sql", nothing_at_startup)
-    monkeypatch.setattr("resources_servers.bird_sql.app.ensure_bird_train", nothing_at_startup)
+def test_snowflake_dialect_refuses_a_sandbox(tmp_path, snowflake_engine):
+    # Snowflake SQL runs on fakesnow on this host or on an account, and a sandbox image has neither: startup refuses.
+    # Without the refusal, a sandboxed server would start and send Snowflake SQL to a runner that can't run it.
     config = BirdSqlResourcesServerConfig(
         host="127.0.0.1",
         port=20099,

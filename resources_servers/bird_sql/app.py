@@ -18,6 +18,7 @@ gold query's result set. The gold SQL is never transpiled.
 ``dialect: mysql`` runs the model's query on a MySQL server holding one database per ``db_id`` (see
 ``setup_bird_mysql.py``), also read-only with a server-side timeout. For now it needs ``mysql_gold``: the gold is
 itself MySQL and the data is loaded beforehand. BIRD itself is not loaded into MySQL at startup.
+
 ``dialect: snowflake`` runs the model's Snowflake SQL, by default on a local, read-only stand-in (fakesnow, which runs
 Snowflake SQL on DuckDB; see ``setup_bird_snowflake.py``) after a static check for what Snowflake would refuse but
 DuckDB accepts, such as identifiers in the wrong case. ``snowflake_engine: snowflake`` points it at a real account.
@@ -29,9 +30,9 @@ the row keeps the model's answer, is masked and names ``failure_kind``
 
 With ``sandbox_provider`` set, the two queries run in a fresh provider sandbox per verification instead of on this
 server's host (``sandbox_execution.py``), in any dialect but ``snowflake``: the server then needs no databases,
-Spark or PostgreSQL server of its own, only an image that holds them. ``dialect: snowflake`` refuses
-``sandbox_provider`` at startup: its queries run on fakesnow on this host or on a Snowflake account. A sandbox that cannot start or a runner that fails
-masks the row in the same way, after ``sandbox_retries`` further attempts.
+Spark or PostgreSQL server of its own, only an image that holds them. A sandbox that cannot start or a runner that
+fails masks the row in the same way, after ``sandbox_retries`` further attempts. ``dialect: snowflake`` refuses
+``sandbox_provider`` at startup: its queries run on fakesnow on this host or on a Snowflake account.
 """
 
 import asyncio
