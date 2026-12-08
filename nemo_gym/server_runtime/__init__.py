@@ -177,6 +177,7 @@ if TYPE_CHECKING:
         ToolSidecarGrantError,
         ToolSidecarImportStateRequest,
         ToolSidecarImportStateResponse,
+        checked_tool_sidecar_host,
         tool_sidecar_address,
         tool_sidecar_config_of,
     )
@@ -302,6 +303,7 @@ _PUBLIC_API = {
     "ToolSidecarImportStateResponse": "tool_sidecar",
     "ToolSidecarConfig": "tool_sidecar",
     "ToolSidecarGrantError": "tool_sidecar",
+    "checked_tool_sidecar_host": "tool_sidecar",
     "tool_sidecar_address": "tool_sidecar",
     "tool_sidecar_config_of": "tool_sidecar",
     "TypedToolset": "episode_tools",

@@ -2564,3 +2564,34 @@ def test_a_setup_whose_rollback_stop_fails_raises_the_setups_own_error() -> None
         assert str(raised.value.__context__) == "provider unreachable"
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("telemetry", [False, True])
+async def test_bounded_download_returns_received_bytes_and_never_falls_back(tmp_path, monkeypatch, telemetry):
+    import nemo_gym.sandbox.api as api
+
+    monkeypatch.setattr(api, "is_span_group_or_metrics_active", lambda _: telemetry)
+
+    class BoundedProvider(TransferOnlySandboxProvider):
+        supports_bounded_downloads = True
+
+        async def download_file_bounded(self, handle, source_path, target_path, *, max_bytes):
+            assert max_bytes == 4
+            target_path.write_bytes(b"data")
+            return 4
+
+        async def download_file(self, *args):
+            raise AssertionError("A bounded download cannot fall back to an unbounded transfer")
+
+    sandbox = AsyncSandbox(BoundedProvider())
+    await sandbox.start(SandboxSpec(image="image:tag"))
+    target = tmp_path / "result"
+    assert await sandbox.download_bounded("/archive", target, max_bytes=4) == 4
+    assert target.read_bytes() == b"data"
+    unsupported = AsyncSandbox(TransferOnlySandboxProvider())
+    await unsupported.start(SandboxSpec(image="image:tag"))
+    with pytest.raises(NotImplementedError, match="bounded downloads"):
+        await unsupported.download_bounded("/archive", target, max_bytes=4)
+    for invalid in (True, -1, 1.5):
+        with pytest.raises(ValueError, match="non-negative integer"):
+            await sandbox.download_bounded("/archive", target, max_bytes=invalid)

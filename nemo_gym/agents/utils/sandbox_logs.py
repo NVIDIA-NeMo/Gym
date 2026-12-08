@@ -27,7 +27,19 @@ _COPY_RESERVE_S = 1.0
 # Copies the directory $1, if it exists, into the directory $2, which it creates within $3 seconds. A timeout(1)
 # that signals only the process that it runs (BusyBox's, and uutils' with -s KILL) ends no child of the shell, so
 # mkdir runs under a timeout of its own and the copy replaces the shell.
-_COPY_SCRIPT = '[ ! -d "$1" ] || { timeout -s KILL "$3" mkdir -p "$2" && exec cp -R "$1"/. "$2"/; }'
+_COPY_SCRIPT = r"""[ ! -d "$1" ] || {
+    [ ! -L "$1" ] || exit 1
+    destination=$2
+    while [ "$destination" != / ]; do
+        [ ! -L "$destination" ] || exit 1
+        destination=${destination%/*}
+        [ -n "$destination" ] || destination=/
+    done
+    timeout -s KILL "$3" mkdir -p "$2" || exit 1
+    links=$(find "$2" -type l -print -quit) || exit 1
+    [ -z "$links" ] || exit 1
+    exec cp -RP "$1"/. "$2"/
+}"""
 
 
 def _absolute_directory(value: str) -> str:

@@ -6195,3 +6195,40 @@ async def test_create_probe_policy_uses_current_kind_not_http_status_of_lifecycl
     assert lifecycle.http_status is None
     assert request.http_status == 410
     assert request.__cause__ is DeadSandbox.request_errors[-1]
+
+
+@pytest.mark.parametrize("parts,limit,expected", [([b"ab", b"cd"], 4, b"abcd"), ([], 0, b"")])
+async def test_bounded_download_publishes_only_the_complete_file(monkeypatch, tmp_path, parts, limit, expected):
+    provider, handle = _download_provider(monkeypatch, [parts])
+    monkeypatch.setattr(type(provider), "supports_bounded_downloads", property(lambda self: True))
+    target = tmp_path / "result"
+    target.write_bytes(b"old")
+    assert await provider.download_file_bounded(handle, "/archive", target, max_bytes=limit) == len(expected)
+    assert target.read_bytes() == expected
+    assert not list(tmp_path.glob(".gym-download-*"))
+
+
+@pytest.mark.parametrize("failure", ["limit", "cancel", "connection"])
+async def test_bounded_download_keeps_destination_and_cleans_partial(monkeypatch, tmp_path, failure):
+    from nemo_gym.sandbox import SandboxDownloadLimitError
+
+    error = {"limit": b"oversized", "cancel": asyncio.CancelledError(), "connection": ConnectionError("lost")}[failure]
+    provider, handle = _download_provider(monkeypatch, [[b"ok", error]])
+    monkeypatch.setattr(type(provider), "supports_bounded_downloads", property(lambda self: True))
+    target = tmp_path / "result"
+    target.write_bytes(b"old")
+    expected = asyncio.CancelledError if failure == "cancel" else Exception
+    with pytest.raises(expected) as caught:
+        await provider.download_file_bounded(handle, "/archive", target, max_bytes=3)
+    if failure == "limit":
+        assert isinstance(caught.value, SandboxDownloadLimitError)
+    assert target.read_bytes() == b"old"
+    assert not list(tmp_path.glob(".gym-download-*"))
+
+
+async def test_bounded_download_refuses_an_unguarded_transport_before_reading(monkeypatch, tmp_path):
+    provider, handle = _download_provider(monkeypatch, [])
+    monkeypatch.setattr(type(provider), "supports_bounded_downloads", property(lambda self: False))
+    with pytest.raises(NotImplementedError, match="guarded HTTP"):
+        await provider.download_file_bounded(handle, "/archive", tmp_path / "result", max_bytes=3)
+    assert not (tmp_path / "result").exists()

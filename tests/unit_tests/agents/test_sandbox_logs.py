@@ -214,3 +214,39 @@ async def test_copy_ends_in_the_sandbox_at_its_limit(tmp_path, source, monkeypat
     assert not late.exists()
     ((level, _, traceback),) = logged(caplog)
     assert (level, traceback) == ("WARNING", False)
+
+
+@requires_timeout
+@pytest.mark.parametrize("location", ["target", "parent", "nested"])
+async def test_copy_refuses_destination_symlinks(tmp_path, source, caplog, location):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "second.jsonl").write_text("keep")
+    root = tmp_path / "logs"
+    root.mkdir()
+    target = root / "sessions"
+    if location == "target":
+        target.symlink_to(outside, target_is_directory=True)
+    elif location == "parent":
+        root.rmdir()
+        root.symlink_to(outside, target_is_directory=True)
+    else:
+        target.mkdir()
+        (target / "2026").symlink_to(outside, target_is_directory=True)
+    await copy_sandbox_directory(LocalSandbox(), str(source), str(target), time_left_s=None, name=NAME)
+    assert (outside / "second.jsonl").read_text() == "keep"
+    assert not (outside / "first.jsonl").exists()
+    assert logged(caplog)[0][0] == "WARNING"
+
+
+@requires_timeout
+async def test_copy_preserves_source_links_without_reading_their_targets(tmp_path, source, caplog):
+    secret = tmp_path / "secret"
+    secret.write_text("not a transcript")
+    (source / "link").symlink_to(secret)
+    target = tmp_path / "logs"
+    await copy_sandbox_directory(LocalSandbox(), str(source), str(target), time_left_s=None, name=NAME)
+    assert (target / "link").is_symlink()
+    assert os.readlink(target / "link") == str(secret)
+    assert (target / "first.jsonl").is_file()
+    assert not logged(caplog)

@@ -1196,6 +1196,7 @@ async def test_an_over_limit_archive_is_scored_and_never_downloaded(
     assert "exceeds workspace_tar_max_bytes" in response.verifier_error
     # The size is read in the sandbox, so an oversized archive never reaches this server's disk or memory.
     agent_sandbox.download.assert_not_awaited()
+    agent_sandbox.download_bounded.assert_not_awaited()
 
 
 @pytest.mark.parametrize(
@@ -1226,10 +1227,10 @@ async def test_a_download_shorter_than_the_archive_is_masked(task_assets: Path, 
     agent_sandbox = server._agent_sessions["test-session"].sandbox
     agent_sandbox.exec.return_value = _collected(10)
 
-    async def download(remote: str, local: Path) -> None:
+    async def download(remote: str, local: Path, *, max_bytes: int) -> None:
         Path(local).write_bytes(b"x" * 4)
 
-    agent_sandbox.download.side_effect = download
+    agent_sandbox.download_bounded.side_effect = download
     _use_real_collection(server, monkeypatch)
 
     response = await server.verify(request, NL2RepoBenchVerifyRequest.model_validate(_request()))
@@ -1525,10 +1526,10 @@ def _docker_download_sandbox(monkeypatch: MonkeyPatch, tmp_path: Path, stderr: s
     sandbox.serialize.return_value = {"sandbox_id": "nemo-gym-x"}
     sandbox.exec.return_value = _collected(10)  # the tar command succeeded and the archive is in the sandbox
 
-    async def download(remote: str, local: Path) -> None:
+    async def download(remote: str, local: Path, *, max_bytes: int) -> None:
         await provider.download_file(handle, remote, Path(local))
 
-    sandbox.download.side_effect = download
+    sandbox.download_bounded.side_effect = download
     return sandbox
 
 
@@ -1614,3 +1615,57 @@ async def test_a_verifier_whose_first_stop_fails_keeps_its_score_and_is_stopped_
     await server.shutdown()
     assert grading.stop.await_count == 2  # the failed stop was retried
     assert server._unstopped_sandboxes == {}
+
+
+async def test_archive_swap_is_stopped_by_the_transfer_limit(task_assets, monkeypatch):
+    from nemo_gym.sandbox import SandboxDownloadLimitError
+
+    server, request, create = await _seeded_server(task_assets, monkeypatch, workspace_tar_max_bytes=10)
+    sandbox = server._agent_sessions["test-session"].sandbox
+    sandbox.exec.return_value = _collected(4)
+    sandbox.download_bounded.side_effect = SandboxDownloadLimitError("/tmp/workspace.tar.gz", 10)
+    _use_real_collection(server, monkeypatch)
+    response = await server.verify(request, NL2RepoBenchVerifyRequest.model_validate(_request()))
+    assert response.reward == 0.0 and not getattr(response, "mask_sample", False)
+    assert "exceeds workspace_tar_max_bytes" in response.verifier_error
+    sandbox.download_bounded.assert_awaited_once()
+    assert sandbox.download_bounded.await_args.kwargs == {"max_bytes": 10}
+    sandbox.download.assert_not_awaited()
+    assert create.await_count == 1
+
+
+@pytest.mark.parametrize("component", ["", ".", "..", "../escape", "/absolute", "a/b", "a\\b", "bad\x00id"])
+def test_artifact_path_rejects_untrusted_identifiers(tmp_path, component):
+    with pytest.raises(ValueError, match="single path components"):
+        app_module._artifact_path(tmp_path, "task", component)
+
+
+def test_artifact_path_rejects_symlink_escape_and_accepts_an_owned_path(tmp_path):
+    root, outside = tmp_path / "artifacts", tmp_path / "outside"
+    root.mkdir()
+    outside.mkdir()
+    (root / "task").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(ValueError, match="escapes"):
+        app_module._artifact_path(root, "task", "session")
+    assert app_module._artifact_path(root, "safe-task", "session.tar.gz") == root / "safe-task" / "session.tar.gz"
+
+
+async def test_unsafe_session_is_rejected_before_verification(task_assets, monkeypatch):
+    server, request, create = await _seeded_server(task_assets, monkeypatch)
+    request.session[SESSION_ID_KEY] = "../escape"
+    with pytest.raises(ValueError, match="single path components"):
+        await server.verify(request, NL2RepoBenchVerifyRequest.model_validate(_request()))
+    server._collect_workspace.assert_not_awaited()
+    assert create.await_count == 1
+
+
+async def test_unbounded_only_provider_is_not_used_as_a_fallback(task_assets, monkeypatch):
+    server, request, create = await _seeded_server(task_assets, monkeypatch)
+    sandbox = server._agent_sessions["test-session"].sandbox
+    sandbox.exec.return_value = _collected(4)
+    sandbox.download_bounded.side_effect = NotImplementedError("Provider does not support bounded downloads")
+    _use_real_collection(server, monkeypatch)
+    response = await server.verify(request, NL2RepoBenchVerifyRequest.model_validate(_request()))
+    assert response.mask_sample is True and response.failure_kind == "verifier_error"
+    sandbox.download.assert_not_awaited()
+    assert create.await_count == 1

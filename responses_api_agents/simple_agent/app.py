@@ -501,7 +501,7 @@ class SimpleAgent(SimpleResponsesAPIAgent):
         state.model_server_endpoint = (model_host, model_port)
         try:
             if state.tool_access is not None and state.tool_access.sandbox_sidecar is not None:
-                from nemo_gym.server_runtime.tool_sidecar import checked_tool_sidecar_host
+                from nemo_gym.server_runtime import checked_tool_sidecar_host
 
                 try:
                     await checked_tool_sidecar_host(
