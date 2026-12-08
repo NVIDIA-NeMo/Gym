@@ -1205,6 +1205,34 @@ def test_delegated_child_records_the_delegate_task_call_that_spawned_it(tmp_path
     assert [child["spawned_by_tool_call_id"] for child in children] == ["call-delegate"]
 
 
+def test_result_token_counts_include_the_model_calls_of_a_delegated_child(tmp_path) -> None:
+    """The child's model call is served by the same model server, so the reported usage counts it."""
+    delegate = {
+        "id": "call-delegate",
+        "type": "function",
+        "function": {"name": "delegate_task", "arguments": json.dumps({"goal": "Reply with the word done."})},
+    }
+    answers = [
+        _completion({"content": None, "tool_calls": [delegate]}) | {"id": "chatcmpl-parent-1"},
+        _completion({"content": "done"}) | {"id": "chatcmpl-child"},
+        _completion({"content": "The child finished."}) | {"id": "chatcmpl-parent-2"},
+    ]
+    answers[0]["choices"][0]["finish_reason"] = "tool_calls"
+    for answer, (prompt, completion) in zip(answers, [(100, 7), (4000, 300), (150, 9)]):
+        answer["usage"] = {
+            "prompt_tokens": prompt,
+            "completion_tokens": completion,
+            "total_tokens": prompt + completion,
+        }
+    with _ModelServer(answers) as model:
+        output = _run(_payload(model.base_url, enabled_toolsets=["delegation"], max_turns=4), tmp_path)
+
+    assert len(model.requests) == 3
+    assert output["result"]["prompt_tokens"] == 100 + 4000 + 150
+    assert output["result"]["completion_tokens"] == 7 + 300 + 9
+    assert not [gap for gap in output["observations"]["gaps"] if gap["code"] == "delegated_usage_unavailable"]
+
+
 def test_worker_sends_gzip_to_model_server(tmp_path):
     prompt = " ".join(["task"] * 1024)
     with _ModelServer([_completion({"content": "done"})]) as server:

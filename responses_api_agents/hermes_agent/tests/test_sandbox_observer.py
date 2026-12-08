@@ -299,3 +299,47 @@ def test_worker_attributes_child_and_executor_interval_to_hermes_tool_call_id():
     assert tool["timing_source"] == "executor"
     assert tool["completed_at"] == before_callback["completed_at"] and tool["duration_ms"] >= 0
     assert tool["status"] == "completed"
+
+
+def _delegated(prompt: object, completion: object) -> _Agent:
+    child = _Agent()
+    child.session_prompt_tokens = prompt
+    child.session_completion_tokens = completion
+    child.session_cache_read_tokens = 0
+    child.session_reasoning_tokens = 0
+    return child
+
+
+def test_delegated_agents_token_counts_are_added_at_every_depth() -> None:
+    agent = _Agent()
+    observer = SandboxHermesObserver().instrument(agent)
+    child = _delegated(4000, 300)
+    agent._active_children.append(child)
+    child._active_children.append(_delegated(50, 5))
+
+    result = {"prompt_tokens": 100, "completion_tokens": 7, "cache_read_tokens": None}
+    exported = observer.add_delegated_usage(result)
+
+    assert exported == {"prompt_tokens": 4150, "completion_tokens": 312, "cache_read_tokens": None}
+    assert result["prompt_tokens"] == 100
+    assert "delegated_usage_unavailable" not in {gap["code"] for gap in observer.finish(None, None)["gaps"]}
+
+
+def test_a_delegated_agent_without_a_count_leaves_that_count_unknown() -> None:
+    agent = _Agent()
+    observer = SandboxHermesObserver().instrument(agent)
+    agent._active_children.append(_delegated(4000, None))
+
+    exported = observer.add_delegated_usage({"prompt_tokens": 100, "completion_tokens": 7})
+
+    assert exported == {"prompt_tokens": 4100, "completion_tokens": None}
+    assert {"code": "delegated_usage_unavailable", "invocation_id": "root", "detail": "completion_tokens"} in (
+        observer.finish(None, None)["gaps"]
+    )
+
+
+def test_a_run_without_delegation_keeps_its_result() -> None:
+    observer = SandboxHermesObserver().instrument(_Agent())
+    result = {"prompt_tokens": 100, "completion_tokens": 7}
+
+    assert observer.add_delegated_usage(result) is result
