@@ -110,6 +110,25 @@ class TrajectoryNoProgressError(RuntimeError):
     """Stop an agent that is demonstrably repeating the same UI operation."""
 
 
+def _track_browser_runtime(browser: Any, faults: dict[str, str]) -> None:
+    """Retain SDK-swallowed browser failures until the same operation recovers."""
+    for name in ("start", "get_browser_state_summary"):
+        original = getattr(browser, name, None)
+        if original is None:
+            continue
+
+        async def tracked(*args, _call=original, _stage=name, **kwargs):
+            try:
+                value = await _call(*args, **kwargs)
+            except (Exception, asyncio.CancelledError) as error:
+                faults[_stage] = type(error).__name__
+                raise
+            faults.pop(_stage, None)
+            return value
+
+        object.__setattr__(browser, name, tracked)
+
+
 class KimiK3ThinkingModeError(ValueError):
     """Reject an unsupported output-only request before browser execution."""
 
@@ -1670,6 +1689,8 @@ class _CleanOutputChatOpenAI(ChatOpenAI):
                     self._last_call_exception = error
                     raise error
                 self._last_call_failure = None
+                if getattr(self, "call_records", None):
+                    object.__setattr__(parsed, "_saas_llm_call", self.call_records[-1])
                 return ChatInvokeCompletion(completion=parsed, usage=raw.usage, stop_reason=raw.stop_reason)
             raise
 
@@ -1691,6 +1712,8 @@ class _CleanOutputChatOpenAI(ChatOpenAI):
                     stop_reason=result.stop_reason,
                 )
             self.request_ids.append(self._last_response_request_id)
+            if output_format is not None and self.call_records:
+                object.__setattr__(result.completion, "_saas_llm_call", self.call_records[-1])
             self._last_call_failure = None
             return result
         except Exception as exc:
@@ -2377,17 +2400,12 @@ def _extract_trajectory(
         ]
 
         # API request id (x-request-id from HTTP response header)
-        if (
-            not initial
-            and not hasattr(step, "_saas_source_call_index")
-            and request_ids is not None
-            and i < len(request_ids)
-            and request_ids[i] is not None
-        ):
-            entry["request_id"] = request_ids[i]
-
         if not initial and llm_calls is not None:
-            if hasattr(step, "_saas_source_call_index"):
+            bound_call = getattr(getattr(step, "model_output", None), "_saas_llm_call", None)
+            if bound_call is not None:
+                entry["llm_call"] = bound_call
+                entry["request_id"] = bound_call.get("request_id")
+            elif hasattr(step, "_saas_source_call_index"):
                 source = getattr(step, "_saas_source_call_index")
                 matched = next(
                     (c for c in llm_calls if source is not None and c.get("sft_call_index") == source), None
@@ -2395,8 +2413,6 @@ def _extract_trajectory(
                 if matched is not None:
                     entry["llm_call"] = matched
                     entry["request_id"] = matched.get("request_id")
-            elif i < len(llm_calls):
-                entry["llm_call"] = llm_calls[i]
 
         # Persisted screenshot (relative to result_dir)
         if screenshot_rels is not None and screenshot_dir and i < len(screenshot_rels) and screenshot_rels[i]:
@@ -2809,6 +2825,7 @@ async def run_task(
     agent_directory: Path | None = None
     stop_reason: str | None = None
     run_error: Exception | None = None
+    browser_faults: dict[str, str] = {}
     dom_refresh = _dom_refresh_enabled()
     capture_sft = _sft_capture_enabled()
     sft_secrets = tuple(
@@ -2886,6 +2903,7 @@ async def run_task(
             wait_between_actions=0.2,
         )
 
+        _track_browser_runtime(browser, browser_faults)
         tools = Tools(exclude_actions=["evaluate"])
         from saas_bench.tool_result_delivery import install as install_tool_result_delivery
 
@@ -2899,6 +2917,7 @@ async def run_task(
             generate_gif=False,
             save_conversation_path=None,
             max_failures=5,
+            enable_signal_handler=False,
             judge=None,
             **({"use_judge": use_internal_judge} if use_internal_judge is not None else {}),
             file_system_path=str(workdir),
@@ -3320,7 +3339,10 @@ async def run_task(
                 same_call_error = True
                 break
             caught = caught.__cause__ or caught.__context__
-        if failure and (run_error is None or same_call_error):
+        if browser_faults:
+            result.update(status="error", failure_origin="evaluation", termination="browser_error")
+            result["browser_failures"] = dict(browser_faults)
+        elif failure and (run_error is None or same_call_error):
             result.update(
                 status="incomplete" if failure["origin"] == "model" else "error",
                 failure_origin=failure["origin"],
@@ -3336,6 +3358,10 @@ async def run_task(
                 failure_origin="model",
                 termination="action_budget" if stop_reason == "action_budget" else "repeated_action",
             )
+        elif result.get("status") == "completed" and (
+            not getattr(llm, "call_records", []) or not result.get("trajectory")
+        ):
+            result.update(status="error", failure_origin="evaluation", termination="no_policy_activity")
         elif result.get("status") == "completed" and max_steps > 0 and len(result.get("trajectory", [])) >= max_steps:
             result.update(status="incomplete", failure_origin="model", termination="step_budget")
         result["action_count"] = locals().get("action_count", 0)

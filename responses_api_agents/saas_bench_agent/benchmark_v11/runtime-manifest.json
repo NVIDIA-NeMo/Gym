@@ -128,13 +128,13 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/enroot_slot.py": {
-      "sha256": "09cfdf0d32244c6edd7386eeb426f3ae2a8e9b2e7d3b7805f3612e6ba159400c",
+      "sha256": "b56ef2e160fc43bdecec8ab69c2939296a20c3c93c0438ce05aa95327c04b982",
       "source": "saas_bench/enroot_slot.py",
       "origin": "qualified_v11_evaluation",
       "license": "Apache-2.0",
       "assembled_sha256": "adfa79981b1986fdcf0cab7b5f01bc884560985f8e33ff9782915fa4171efe8b",
       "formatting_adaptation": "Ruff import/format cleanup; upstream grader assignments/lambda names retained with scoped noqa comments.",
-      "gym_adaptation": "Explicit episode-owned SQL sidecar binding for the ARM e-label application; default Enroot behavior retained."
+      "gym_adaptation": "Explicit episode-owned SQL sidecar binding for the ARM e-label application; default Enroot behavior retained. December 8 reviewer corrections; see benchmark README for behavior and qualification scope."
     },
     "saas_bench/eval_token_settings.py": {
       "sha256": "797b7fb88f15bff054596ccb13a0168aedff6fe7611c8ff149baad7de7e7ca01",
@@ -155,13 +155,13 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/loader.py": {
-      "sha256": "ec98b01f0f4f5b7a29da55e3848119ab018cad00afa5678f8340e18990503fa3",
+      "sha256": "e3d5acee592c9ac6b61671cc5f8b45123fb32f1fb463b87ea5c7473067bc355e",
       "source": "https://github.com/UniPat-AI/SaaS-Bench/blob/48c22deb18b98c0ed78f81e7f3be82bc162de2c8/saas_bench/loader.py",
       "origin": "qualified_v11_evaluation",
       "license": "Apache-2.0",
       "assembled_sha256": "d6f3695a226b2ad3111b32111aa9de2f1e3ce45c1437a660ee80fe8e545df815",
       "formatting_adaptation": "Ruff import/format cleanup; upstream grader assignments/lambda names retained with scoped noqa comments.",
-      "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
+      "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required. December 8 reviewer corrections; see benchmark README for behavior and qualification scope."
     },
     "saas_bench/oo_community_init.sh": {
       "sha256": "9cd5288501bf657932a4fd8990d69faf5f26d6129d43ed5f446be31aebf54bb6",
@@ -208,13 +208,13 @@
       "qualification_artifact": "wrapper_20261123T215027Z/runtime-qualified/saas_bench/opencode/browser_use.py"
     },
     "saas_bench/opencode/core.py": {
-      "sha256": "ac85fe3e44c415621e1b7d22cf2f203e5c9b8934406c050d1218a01ed75abc25",
+      "sha256": "07a32856c28077d6dc912c722c4c3dfae1d3d5a3a28d4eb5247b4d14a1a86d9f",
       "source": "saas_bench/opencode/core.py",
       "origin": "qualified_v11_evaluation",
       "license": "Apache-2.0",
       "assembled_sha256": "6a6936e21a10b9b80534f0f7a45e3d2c1c414d3f29b3fae3527f70fa2952f512",
       "formatting_adaptation": "Ruff import/format cleanup; upstream grader assignments/lambda names retained with scoped noqa comments.",
-      "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
+      "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required. December 8 reviewer corrections; see benchmark README for behavior and qualification scope."
     },
     "saas_bench/opencode/observability.py": {
       "sha256": "10961cc930990e1d7520d4ec08bd7f85305bb3fca330e7b2fbcf6e4fedd729da",
@@ -342,13 +342,13 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/sdg/agent_exploration.py": {
-      "sha256": "01a19d8eb38bc5e24ba0fbe4f6c5b60630c020d1d6fa2f55c4e94a6da1134c90",
+      "sha256": "17b541f5cd5316ea5f5ba3fca74e4f9382d0167fb79cb1aececb3aa100b25ac3",
       "source": "saas_bench/sdg/agent_exploration.py",
       "origin": "qualified_grpo_module_dependency",
       "license": "Apache-2.0",
       "assembled_sha256": "a747c02b43c998121e9682f2743353dd95114e06113c8d1d22d2586f27935f2d",
       "formatting_adaptation": "Ruff import/format cleanup; upstream grader assignments/lambda names retained with scoped noqa comments.",
-      "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
+      "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required. December 8 reviewer corrections; see benchmark README for behavior and qualification scope."
     },
     "saas_bench/sdg/app_metadata.py": {
       "sha256": "69c68ec71c62ca02d2ecc02ae29dab06f6744a25e25da5747ea275e1ab460d21",
@@ -804,13 +804,13 @@
       "qualification_artifact": "wrapper_20261123T215027Z/runtime-qualified/saas_bench/verifier_pristine.py"
     },
     "saas_bench/verify_runner.py": {
-      "sha256": "66f48a6d7424b9289d6b1fb249f8366ffa72baad4dc7b9d67d8a1228688a5db3",
+      "sha256": "d2f47f45fa85fb8286089c56685d2556080990d40940897f4458553c3bd2630a",
       "source": "https://github.com/UniPat-AI/SaaS-Bench/blob/48c22deb18b98c0ed78f81e7f3be82bc162de2c8/saas_bench/verify_runner.py",
       "origin": "qualified_v11_evaluation",
       "license": "Apache-2.0",
       "assembled_sha256": "be60b072637c878d2a73ac37af5e2cba734a17408e8cb8408a0e702356773e03",
       "formatting_adaptation": "Ruff import/format cleanup; upstream grader assignments/lambda names retained with scoped noqa comments.",
-      "gym_adaptation": "Explicit episode-owned SQL sidecar binding for the ARM e-label application; default Enroot behavior retained.",
+      "gym_adaptation": "Explicit episode-owned SQL sidecar binding for the ARM e-label application; default Enroot behavior retained. December 8 reviewer corrections; see benchmark README for behavior and qualification scope.",
       "license_header_adaptation": "Standard NVIDIA SPDX copyright header; executable Python AST unchanged."
     },
     "saas_bench/wrapper/__init__.py": {
@@ -860,13 +860,13 @@
       "gym_adaptation": "Wrapper harness v2 model-stop grading, action accounting and captured-GRPO integration; retained ARM runtime adaptations."
     },
     "saas_bench/wrapper/native_agent.py": {
-      "sha256": "5be83c449d3981605a5b2e23a3bcde8e55eb7489f8d3f932f53f287f7212d80c",
+      "sha256": "d7f3a242055e716846477c3b13f128b4c38a1513ff63b10a449e16f94cecf345",
       "source": "saas_bench/agent.py",
       "origin": "saas_source_commit",
       "license": "Apache-2.0",
       "assembled_sha256": "0ffc2286ccf8ae00a5afae3b245c9919a8bcf741a6be7a7b41acd4fecede5074",
       "formatting_adaptation": "Ruff import/format cleanup; upstream grader assignments/lambda names retained with scoped noqa comments.",
-      "gym_adaptation": "Wrapper harness v2 model-stop grading, action accounting and captured-GRPO integration; retained ARM runtime adaptations."
+      "gym_adaptation": "Wrapper harness v2 model-stop grading, action accounting and captured-GRPO integration; retained ARM runtime adaptations. December 8 reviewer corrections; see benchmark README for behavior and qualification scope."
     },
     "saas_bench/wrapper/native_loader.py": {
       "sha256": "3773852c8319d19cf4e7e2f8725fb55e16a7271e04a592e4f73c8db35b3d3abd",
@@ -933,14 +933,14 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/wrapper/training_worker.py": {
-      "sha256": "157d19af7adc12f877fc896f6ff577c53e692ec1eb3c9b1fce857c12ad0fd3d0",
+      "sha256": "2c00b6cb119b66c5c124ade67b5931d7f8112d488aef246a7df52b4493fca2a4",
       "source": "saas_bench/wrapper/training_worker.py",
       "origin": "qualified_grpo",
       "license": "Apache-2.0",
       "adaptation": "Keep fixed 64K/16K launcher budgets while selecting actor budgets independently.",
       "assembled_sha256": "a51c8119553a15d865be58121611a4acf3edae92fe7f375838b2456fb8d588a8",
       "formatting_adaptation": "Ruff import/format cleanup; upstream grader assignments/lambda names retained with scoped noqa comments.",
-      "gym_adaptation": "Wrapper harness v2 model-stop grading, action accounting and captured-GRPO integration; retained ARM runtime adaptations."
+      "gym_adaptation": "Wrapper harness v2 model-stop grading, action accounting and captured-GRPO integration; retained ARM runtime adaptations. December 8 reviewer corrections; see benchmark README for behavior and qualification scope."
     },
     "saas_bench/wrapper/worker.py": {
       "sha256": "f9fe64f346d0eaa35af2a4c748d18acbfed6ff9fc33bcb7611916e03e44d1010",
@@ -1067,20 +1067,20 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "tasks/uni-m/Software/software_025/verify.py": {
-      "sha256": "aa8e44d2070f7f7f16a3c9ed8beaeae23c23b5498b5562c31d52df2eec2110d6",
+      "sha256": "e6bf7cdb2889d9841c3e3e9edd61ea28a0d4c0eef6d11acfaf39973b3c65955f",
       "source": "https://github.com/UniPat-AI/SaaS-Bench/blob/bc95ed489aa4fc5bc74b0a227568ccd2d1a39756/tasks/uni-m/Software/software_025/verify.py",
       "origin": "qualified_v11_evaluation",
       "license": "CC-BY-4.0",
       "assembled_sha256": "6b4dab9b4e1f60d7c43c1c613583588c36cdf3ab68ef7473512d9f675a7118b4",
       "formatting_adaptation": "Ruff import/format cleanup; upstream grader assignments/lambda names retained with scoped noqa comments.",
-      "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
+      "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required. December 8 reviewer corrections; see benchmark README for behavior and qualification scope."
     },
     "VENDORING.md": {
-      "sha256": "576845e585b5d25955e99db3bf3d09259153389cec8c0bc746db7f972bce26fb",
+      "sha256": "4c29788e24da21ea17c0d9a1c7fa38c304b326833337acb5959aaf76b0c620c3",
       "source": "Gym package provenance",
       "origin": "gym_package",
       "license": "Apache-2.0",
-      "gym_adaptation": "Wrapper harness v2 model-stop grading, action accounting and captured-GRPO integration; retained ARM runtime adaptations."
+      "gym_adaptation": "Wrapper harness v2 model-stop grading, action accounting and captured-GRPO integration; retained ARM runtime adaptations. December 8 reviewer corrections; see benchmark README for behavior and qualification scope."
     },
     "docker/seeds/recipya/config.json.license": {
       "sha256": "fb19a385586362bba1c3e2c1888c3f4532d887c45cbb33f593f5524cf56f38aa",
@@ -1151,5 +1151,13 @@
     "reference_upstream_commit": "aaa042140b585f80ad531bc8c9af296581426873",
     "original_teammate_reference_commit": "fe5833b7609d5beebba945db59ce10839a952c9f"
   },
-  "original_extension_revision": "9b8b72b0c8950a9eb5ca50a7d75f26e072c56130"
+  "original_extension_revision": "9b8b72b0c8950a9eb5ca50a7d75f26e072c56130",
+  "grader_corrections": [
+    {
+      "path": "tasks/uni-m/Software/software_025/verify.py",
+      "check": "Captured At date correct",
+      "change": "Count NULL dates as incorrect; matching-date value and point weight unchanged.",
+      "benchmark_impact": "Previously credited blank dates lose this check point; historical scores are not recomputed."
+    }
+  ]
 }

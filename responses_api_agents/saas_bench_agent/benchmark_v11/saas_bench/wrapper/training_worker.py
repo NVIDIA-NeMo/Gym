@@ -56,6 +56,10 @@ def execute(config: dict) -> dict:
         if config.get("opencode_compaction_auto") or config.get("opencode_compaction_prune"):
             raise ValueError("Wrapper GRPO requires compaction and pruning OFF")
         configure_cache(config["cache_root"])
+        write_json(
+            output / "cleanup-environment.json",
+            {name: value for name, value in os.environ.items() if name.startswith("ENROOT_")},
+        )
         install(output, root, lambda phase: (output / "phase.txt").write_text(phase))
         os.chdir(root)
         task = inventory(root, config["tasks_dir"], config["task_id"], require_verifier=False)[config["task_id"]]

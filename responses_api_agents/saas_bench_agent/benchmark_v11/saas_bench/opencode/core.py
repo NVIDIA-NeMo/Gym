@@ -35,7 +35,7 @@ def inventory(
     directory.relative_to(root)
     apps = yaml.safe_load((root / "saas_bench/apps.yaml").read_text())["apps"]
     tasks = {}
-    for task in load_tasks(str(directory)):
+    for task in load_tasks(str(directory), strict=True):
         task_id = task["task_id"]
         if task_id in tasks or not isinstance(task_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", task_id):
             raise ValueError(f"Duplicate or unsafe task ID: {task_id!r}")

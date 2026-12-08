@@ -8,6 +8,7 @@ neither preparation nor rollout imports a private benchmark checkout.
 
 import hashlib
 import json
+import re
 import shutil
 import tempfile
 from pathlib import Path
@@ -96,6 +97,22 @@ def prepare_bundle(
     actual = json.loads((image_dir / "image-map.json").read_text())
     if actual.get("benchmark_version") != "v1.1":
         raise ValueError("Application images must be the v1.1 release")
+    references = set()
+    for item in actual["images"] + actual.get("auxiliary_images", []):
+        tags = item.get("tags")
+        identity = item.get("image_id")
+        if (
+            not isinstance(tags, list)
+            or not tags
+            or any(not isinstance(tag, str) or not tag or any(char.isspace() for char in tag) for tag in tags)
+            or not isinstance(identity, str)
+            or re.fullmatch(r"(?:sha256:)?[0-9a-f]{64}", identity) is None
+        ):
+            raise ValueError("Application image map requires nonempty tags and a SHA256 image_id")
+        keys = [*tags, identity]
+        if len(tags) != len(set(tags)) or references.intersection(keys):
+            raise ValueError("Application image references must be unique")
+        references.update(keys)
     projected = [
         {key: item[key] for key in ("sqsh", "bytes", "sha256")}
         for item in actual["images"] + actual.get("auxiliary_images", [])

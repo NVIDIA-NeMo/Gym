@@ -358,10 +358,6 @@ def _parse_reference_output(stderr_text: str) -> dict:
                 detail = detail[:-1].rstrip()
             if len(detail) > _MAX_DETAIL_CHARS:
                 detail = detail[:_MAX_DETAIL_CHARS].rstrip() + " …[truncated]"
-            # Backward compatibility for existing task verifiers, which historically caught
-            # infrastructure/query exceptions and printed them as ordinary FAIL checks.
-            if status == "FAIL" and detail.lower().startswith("exception:"):
-                status = "ERROR"
             has_errors = has_errors or status == "ERROR"
             checks.append(
                 {
@@ -408,6 +404,8 @@ def _parse_verify_output(stderr_text: str) -> dict:
     lines = stderr_text.splitlines()
     summaries = [line.strip() for line in lines if line.strip().startswith("SCORE:")]
     errors = []
+    if not summaries:
+        errors.append("verifier produced no SCORE line")
     if parsed.get("unhandled_traceback"):
         errors.append("Traceback from native verifier execution")
     if parsed.get("has_errors"):

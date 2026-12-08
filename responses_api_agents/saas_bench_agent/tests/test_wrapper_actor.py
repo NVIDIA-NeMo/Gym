@@ -4,6 +4,7 @@
 
 import ast
 import importlib
+import subprocess
 import sys
 from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock
@@ -12,6 +13,70 @@ import pytest
 from pydantic import BaseModel
 
 from responses_api_agents.saas_bench_agent.v11_runtime import RELEASE
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("after_turn", [False, True])
+async def test_swallowed_browser_failure_never_becomes_completed(native, tmp_path, monkeypatch, after_turn):
+    class Playwright:
+        async def __aenter__(self):
+            return SimpleNamespace(chromium=SimpleNamespace(executable_path="chrome"))
+
+        async def __aexit__(self, *args):
+            pass
+
+    async def observation():
+        raise OSError("browser state unavailable")
+
+    browser = SimpleNamespace(start=AsyncMock(), get_browser_state_summary=observation)
+    calls = [{"request_id": "served"}] if after_turn else []
+    llm = SimpleNamespace(call_records=calls, request_ids=[], telemetry_retry_records=[], context_budget_events=[])
+
+    class Agent:
+        def __init__(self, **kwargs):
+            assert kwargs["enable_signal_handler"] is False
+            steps = [SimpleNamespace(model_output=None, result=[], state=None)] if after_turn else []
+            self.history = SimpleNamespace(history=steps, final_result=lambda: "")
+
+        async def run(self, **kwargs):
+            try:
+                await browser.get_browser_state_summary()
+            except OSError:
+                pass
+            return self.history
+
+    monkeypatch.setattr(native, "async_playwright", Playwright)
+    monkeypatch.setattr(native, "_start_chrome", lambda *args: (None, None))
+    cleanup = AsyncMock()
+    monkeypatch.setattr(native, "_kill", cleanup)
+    monkeypatch.setattr(native, "Browser", lambda **kwargs: browser)
+    monkeypatch.setattr(native, "Tools", lambda **kwargs: object())
+    monkeypatch.setattr(native, "Agent", Agent)
+    monkeypatch.setattr(native, "_build_llm", lambda *args: llm)
+    delivery = importlib.import_module("saas_bench.tool_result_delivery")
+    monkeypatch.setattr(delivery, "install", lambda *args: None)
+    result = await native.run_task({"task_id": "fixture"}, "policy", "prompt", str(tmp_path))
+    assert result["status"] == "error" and result["failure_origin"] == "evaluation"
+    assert result["termination"] == "browser_error"
+    cleanup.assert_awaited_once()
+
+
+@pytest.mark.parametrize("retry", [False, True])
+def test_initial_navigation_and_parser_retry_keep_exact_model_call_binding(native, retry):
+    first, second = {"request_id": "first"}, {"request_id": "second"}
+    initial = SimpleNamespace(metadata=SimpleNamespace(step_number=0), model_output=None, result=[], state=None)
+    outputs = [SimpleNamespace(_saas_llm_call=record) for record in (first, second)]
+    history = SimpleNamespace(
+        history=[initial] + [SimpleNamespace(model_output=output, result=[], state=None) for output in outputs]
+    )
+    rows = native._extract_trajectory(
+        history,
+        request_ids=["first", "second"],
+        llm_calls=[first, {"request_id": "discarded"}, second] if retry else [first, second],
+    )
+    assert "llm_call" not in rows[0] and "request_id" not in rows[0]
+    assert [row["request_id"] for row in rows[1:]] == ["first", "second"]
+    assert [row["llm_call"] for row in rows[1:]] == [first, second]
 
 
 @pytest.fixture
@@ -52,7 +117,7 @@ def native(monkeypatch):
     module.__dict__.update(
         Agent=object,
         Browser=object,
-        ChatOpenAI=object,
+        ChatOpenAI=type("SDKChatOpenAI", (), {}),
         ActionResult=SimpleNamespace,
         ChatInvokeCompletion=SimpleNamespace,
         Tools=object,
@@ -63,6 +128,64 @@ def native(monkeypatch):
     monkeypatch.setattr(wrapper, "native_agent", module, raising=False)
     exec(compile(tree, str(path), "exec"), module.__dict__)
     return module
+
+
+@pytest.mark.asyncio
+async def test_structured_completion_keeps_the_served_call(native, monkeypatch):
+    class Output(BaseModel):
+        action: list
+
+    completion = Output(action=[])
+
+    async def invoke(*args, **kwargs):
+        return SimpleNamespace(completion=completion)
+
+    monkeypatch.setattr(native.ChatOpenAI, "ainvoke", invoke, raising=False)
+    llm = native._CleanOutputChatOpenAI.__new__(native._CleanOutputChatOpenAI)
+    llm._structured_output_context = native.ContextVar("fixture", default=None)
+    llm.call_records = [{"request_id": "served"}]
+    llm.request_ids = []
+    llm._last_response_request_id = "served"
+    result = await llm._invoke_once([], output_format=Output)
+    assert result.completion._saas_llm_call is llm.call_records[0]
+
+
+@pytest.mark.asyncio
+async def test_cancellation_reaps_the_detached_browser(native, tmp_path, monkeypatch):
+    class Playwright:
+        async def __aenter__(self):
+            return SimpleNamespace(chromium=SimpleNamespace(executable_path="chrome"))
+
+        async def __aexit__(self, *args):
+            pass
+
+    class Agent:
+        def __init__(self, **kwargs):
+            assert kwargs["enable_signal_handler"] is False
+            self.history = SimpleNamespace(history=[])
+
+        async def run(self, **kwargs):
+            raise SystemExit("Episode cancelled")
+
+    browser = SimpleNamespace(close=AsyncMock(), start=AsyncMock(), get_browser_state_summary=AsyncMock())
+    process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
+    monkeypatch.setattr(native, "async_playwright", Playwright)
+    monkeypatch.setattr(native, "_start_chrome", lambda *args: (process, None))
+    monkeypatch.setattr(native, "Browser", lambda **kwargs: browser)
+    monkeypatch.setattr(native, "Tools", lambda **kwargs: object())
+    monkeypatch.setattr(native, "Agent", Agent)
+    monkeypatch.setattr(native, "_build_llm", lambda *args: SimpleNamespace())
+    delivery = importlib.import_module("saas_bench.tool_result_delivery")
+    monkeypatch.setattr(delivery, "install", lambda *args: None)
+    try:
+        with pytest.raises(SystemExit, match="Episode cancelled"):
+            await native.run_task({"task_id": "fixture"}, "policy", "prompt", str(tmp_path))
+        assert process.wait(timeout=5) != 0
+        browser.close.assert_awaited_once()
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=5)
 
 
 @pytest.mark.asyncio

@@ -280,6 +280,12 @@ class SaasBenchAgent(SimpleResponsesAPIAgent):
         state = output / "enroot-state"
         if not any(state.glob("*.enroot.pid")):
             return
+        recorded = output / "cleanup-environment.json"
+        cleanup_environment = json.loads(recorded.read_text()) if recorded.is_file() else {}
+        if any(
+            not key.startswith("ENROOT_") or not isinstance(value, str) for key, value in cleanup_environment.items()
+        ):
+            raise ValueError("Invalid worker cleanup environment")
         script = (
             "import os\nfrom pathlib import Path\n"
             "from saas_bench.enroot_slot import stop_enroot_app\n"
@@ -291,7 +297,7 @@ class SaasBenchAgent(SimpleResponsesAPIAgent):
                 self.config.worker_python or sys.executable,
                 "-c",
                 script,
-                env={**env, "SAAS_ENROOT_STATE_DIR": str(state)},
+                env={**env, **cleanup_environment, "SAAS_ENROOT_STATE_DIR": str(state)},
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=log,
                 stderr=log,

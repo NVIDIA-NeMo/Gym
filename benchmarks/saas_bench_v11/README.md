@@ -207,6 +207,30 @@ model-rollout or GRPO-training qualification. Record fresh exact-source model
 rollouts for all four presets and official-branch capture/optimizer evidence
 before marking the PR ready for review. Existing frozen campaigns are untouched.
 
+The December 8 review fixes require a freshly prepared runtime bundle. Verifier
+credit now requires exactly one valid score summary; ordinary failed task checks
+retain their measured partial score unless separate runtime or judge evidence
+makes grading unavailable. Browser-state failures and runs without policy
+activity are unavailable for scoring. Cancellation keeps wrapper-owned browser
+cleanup, and fallback Enroot removal restores the worker's recorded storage
+directories and retains its journal when removal fails.
+
+Software-025 has one scoring correction: a SQL NULL in `Captured At` now fails
+the required-date check. A previously credited blank date loses that check's
+point; valid matching dates keep their credit. The required date, point weight,
+task inputs and other checks are unchanged. SQL regression cases cover blank,
+wrong and matching dates. Historical scores have not been recomputed, and these
+review fixes have not yet received fresh model-rollout or optimizer qualification.
+
+Preparation also rejects malformed or incomplete task declarations and requires
+the deployed image map's unique tags and SHA256 image IDs, in addition to the
+pinned image bytes. The deployed image directory supplies that complete runtime
+map; the shipped `benchmark_v11/image-map.json` pins the image content hashes.
+The Browser-Use worker requirements include the image
+builder's PDF dependency. Served model-call records bind to their actual model
+outputs, including initial navigation and parsing retries; unattributed calls
+remain in the top-level ledger rather than being assigned by history position.
+
 The `grpo/sync.yaml` and `grpo/async.yaml` templates target the official
 `nt4-posttraining` revision `1c53d377725981b969e6fbd0da24eba4d92bd261`.
 They select experimental actor budgets by default and retain the full-batch

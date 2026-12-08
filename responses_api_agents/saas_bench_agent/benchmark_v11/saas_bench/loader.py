@@ -23,7 +23,7 @@ import re
 from pathlib import Path
 
 
-def load_tasks(tasks_root: str) -> list[dict]:
+def load_tasks(tasks_root: str, *, strict: bool = False) -> list[dict]:
     """Recursively scan tasks_root and return every dir that has both description.md and meta.json.
 
     Each task dict:
@@ -34,6 +34,11 @@ def load_tasks(tasks_root: str) -> list[dict]:
       verify_py_path : str  (absolute path to verify.py)
     """
     root = Path(tasks_root)
+    if strict:
+        declarations = {path.parent for name in ("meta.json", "description.md") for path in root.rglob(name)}
+        for directory in sorted(declarations):
+            if not all((directory / name).is_file() for name in ("meta.json", "description.md")):
+                raise ValueError(f"Incomplete task declaration: {directory}")
     tasks = []
     for meta_file in sorted(root.rglob("meta.json")):
         task_dir = meta_file.parent
@@ -44,8 +49,12 @@ def load_tasks(tasks_root: str) -> list[dict]:
         try:
             meta = json.loads(meta_file.read_text())
         except (json.JSONDecodeError, OSError) as e:
+            if strict:
+                raise ValueError(f"Invalid task metadata: {meta_file}") from e
             print(f"[loader] skipping {task_dir.name}: failed to parse meta.json ({e})", flush=True)
             continue
+        if not isinstance(meta, dict):
+            raise ValueError(f"Task metadata must be an object: {meta_file}")
         tasks.append(
             {
                 "task_id": meta.get("task_id", task_dir.name),

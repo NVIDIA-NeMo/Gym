@@ -2,11 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Asset admission must reject changed code, data, images and escaping source views."""
 
+import ast
 import json
+from pathlib import Path
 
 import pytest
 
-from responses_api_agents.saas_bench_agent.v11_runtime import check_bundle, prepare_bundle, sha256
+from responses_api_agents.saas_bench_agent.v11_runtime import RELEASE, check_bundle, prepare_bundle, sha256
 
 
 def put(path, value):
@@ -32,6 +34,8 @@ def assets(tmp_path):
     }
     put(images / "image-map.json", image_map)
     put(release / "image-map.json", image_map)
+    image_map["images"][0].update(tags=["mw-fixture:latest"], image_id="1" * 64)
+    put(images / "image-map.json", image_map)
     put(release / "task-data-manifest.json", {"files": {"tasks/task-1/description.md": sha256(task)}})
     put(
         release / "runtime-manifest.json",
@@ -110,3 +114,25 @@ def test_training_task_basename_and_contents_preserved_and_pinned(assets, tmp_pa
     (root / "pilot_tasks/task-1/input.txt").write_text("changed input")
     with pytest.raises(ValueError, match="input changed"):
         check_bundle(root, release=assets["release"])
+
+
+@pytest.mark.parametrize("field", ["tags", "image_id"])
+def test_incomplete_runtime_image_metadata_rejected_before_publication(assets, field):
+    mapping = assets["image_dir"] / "image-map.json"
+    value = json.loads(mapping.read_text())
+    del value["images"][0][field]
+    put(mapping, value)
+    with pytest.raises(ValueError, match="tags.*image_id"):
+        prepare_bundle(**assets)
+    assert not assets["destination"].exists()
+
+
+def test_prepared_image_map_supports_the_runtime_lookup(assets):
+    prepare_bundle(**assets)
+    path = RELEASE / "saas_bench/enroot_slot.py"
+    function = next(
+        node for node in ast.parse(path.read_text()).body if getattr(node, "name", "") == "_sqsh_for_image"
+    )
+    namespace = {"Path": Path, "json": json, "_IMAGE_DIR": assets["image_dir"]}
+    exec(compile(ast.Module(body=[function], type_ignores=[]), str(path), "exec"), namespace)
+    assert namespace["_sqsh_for_image"]("mw-fixture:latest") == assets["image_dir"] / "app.sqsh"

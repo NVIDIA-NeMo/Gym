@@ -533,7 +533,7 @@ def _take_hosted_request_slot() -> float:
                 time.sleep(delay)
             handle.seek(0)
             handle.truncate()
-            handle.write("%.6f\\n" % time.time())
+            handle.write("%.6f\n" % time.time())
             handle.flush()
             return delay
         finally:

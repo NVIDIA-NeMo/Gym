@@ -29,8 +29,11 @@ Gym adaptations isolate the Browser-Use actor namespace, tag launcher requests,
 keep launcher budgets independent of actor profiles, use the public token
 capture API, remove evaluation profile selection during GRPO, and normalize
 imports/formatting to repository style. Grader changes during packaging are
-formatting/import cleanup and scoped lint annotations; no task-specific gold
-values or scoring rules are intentionally changed. This is not a claim of
+formatting/import cleanup and scoped lint annotations, with one documented
+scoring correction: Software-025's Captured At check now counts SQL NULL dates
+as incorrect. Previously a blank date could earn that check's point. The
+required date, point weight and task inputs are unchanged; affected results can
+lose that point. This is not a claim of
 end-to-end score parity or qualification of historical campaigns.
 
 The current integration needs fresh model-rollout and training qualification.

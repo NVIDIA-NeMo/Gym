@@ -1414,12 +1414,14 @@ def stop_enroot_app(name: str) -> None:
     except OSError:
         pass
     for ctr in names:
-        subprocess.run(
+        removal = subprocess.run(
             ["enroot", "remove", "-f", ctr],
             capture_output=True,
             text=True,
             check=False,
         )
+        if removal.returncode and (Path(_ENROOT_DATA_PATH) / ctr).exists():
+            raise RuntimeError(f"Enroot removal failed for {ctr}; cleanup journal retained")
         for extra_name in (f"{ctr}.app.pid", f"{ctr}.enroot.pid", f"{ctr}.wrap.pid"):
             try:
                 (_STATE_DIR / extra_name).unlink()

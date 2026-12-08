@@ -884,7 +884,7 @@ def check_6_captured_at() -> None:
         total = baserow_db_query(f"SELECT count(*) FROM database_table_{table_id} WHERE trashed = false")
         wrong = baserow_db_query(
             f"SELECT count(*) FROM database_table_{table_id} "
-            f"WHERE trashed = false AND field_{cap_field}::text NOT LIKE '2025-05-14%'"
+            f"WHERE trashed = false AND (field_{cap_field} IS NULL OR field_{cap_field}::text NOT LIKE '2025-05-14%')"
         )
         truth = get_lint_truth()
         if truth is None:
