@@ -185,6 +185,32 @@ class TestOutcomes:
                 FailureClass.MODEL,
                 False,
             ),
+            # The failure event the row selects supplies the kind and status: a model server's 503 is the evaluation's.
+            (
+                {
+                    "reward": 0.0,
+                    "failure_kind": "model_request_error",
+                    "_ng_failure_id": "e",
+                    "_ng_failure_events": {
+                        "e": {"event_id": "e", "failure_kind": "model_request_error", "http_status": 503}
+                    },
+                },
+                FailureClass.EVALUATION,
+                False,
+            ),
+            # An agent timeout whose window held a sandbox failure is the evaluation's, as `gym eval` recovery reads it.
+            (
+                {
+                    "reward": 0.0,
+                    "failure_kind": "agent_timeout",
+                    "_ng_failure_events": {
+                        "s": {"event_id": "s", "boundary": "harness", "failure_kind": "provider_unavailable"}
+                    },
+                },
+                FailureClass.EVALUATION,
+                False,
+            ),
+            ({"reward": 0.0, "failure_kind": "agent_timeout"}, FailureClass.MODEL, False),
             # An attribution the environment applied wins over the kind's default, as it does in `gym eval` recovery.
             (
                 {
@@ -286,6 +312,13 @@ class TestTaskFailure:
         )
 
         assert failure.attribution == FailureClass.EVALUATION
+
+    def test_an_attribution_given_as_text_becomes_a_failure_class_and_an_unknown_one_is_refused(self) -> None:
+        failure = TaskFailure(kind="agent_timeout", source="environment", delivery="delivered", attribution="model")
+
+        assert type(failure.attribution) is FailureClass
+        with pytest.raises(ValueError):
+            TaskFailure(kind="agent_timeout", source="environment", delivery="delivered", attribution="bogus")
 
 
 class TestFailedRuns:
