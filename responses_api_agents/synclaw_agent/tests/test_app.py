@@ -288,38 +288,30 @@ class TestTaskBudgets:
         with pytest.raises(ValidationError, match="each task sets its budgets"):
             _make_agent(**{budget: 100})
 
-    def test_endpoint_too_small_for_the_task_is_refused_at_seed(self) -> None:
-        agent, client = _make_agent()
-        agent._fetch_served_max_model_len = AsyncMock(return_value=32768)
-        with TestClient(agent.setup_webserver()) as web:
-            response = web.post("/v1/agent_sessions", json=_seed_body(_task(max_model_len=65536)))
-        assert response.status_code == 422
-        assert "serves max_model_len=32768, but this task requires 65536" in response.json()["detail"]
-        client.post.assert_not_called()
-
-    async def test_task_context_fits_endpoint_and_metadata_is_cached(self) -> None:
+    @pytest.mark.parametrize("limit", [16384, 262144])
+    def test_task_context_is_stated_and_enforced(self, limit: int) -> None:
         agent, _ = _make_agent()
-        agent._fetch_served_max_model_len = AsyncMock(return_value=32768)
-        for limit in (16384, 32768):
-            body = SynClawRunRequest.model_validate(_task(max_model_len=limit))
-            config = agent._task_policy(body, await agent._served_max_model_len())
-            assert (config.max_model_len, config.stated_max_model_len) == (limit, limit)
-        agent._fetch_served_max_model_len.assert_awaited_once()
+        config = agent._task_policy(SynClawRunRequest.model_validate(_task(max_model_len=limit)))
+        assert (config.max_model_len, config.stated_max_model_len) == (limit, limit)
 
-    @pytest.mark.parametrize("served", [32768, None])
-    async def test_unstated_context_is_enforced_at_the_endpoint_limit(self, served: int | None) -> None:
+    def test_unstated_context_is_left_to_the_endpoint(self) -> None:
         agent, _ = _make_agent()
-        config = agent._task_policy(SynClawRunRequest.model_validate(_task(max_model_len="inf")), served)
-        assert (config.max_model_len, config.stated_max_model_len) == (served, None)
+        config = agent._task_policy(SynClawRunRequest.model_validate(_task(max_model_len="inf")))
+        assert (config.max_model_len, config.stated_max_model_len) == (None, None)
 
     @pytest.mark.parametrize("field", ["max_turns", "max_tokens"])
-    def test_unlimited_budgets_with_unknown_context_are_left_to_the_endpoint(self, field: str) -> None:
+    def test_unlimited_budgets_with_unstated_context_are_left_to_the_endpoint(
+        self, field: str, monkeypatch: MonkeyPatch
+    ) -> None:
         agent, client = _make_agent()
-        agent._fetch_served_max_model_len = AsyncMock(return_value=None)
+        outbound = AsyncMock()
+        monkeypatch.setattr("responses_api_agents.synclaw_agent.app.http_request", outbound)
         with TestClient(agent.setup_webserver()) as web:
             response = web.post("/v1/agent_sessions", json=_seed_body(_task(**{field: "inf"}, max_model_len="inf")))
         assert response.status_code == 200
+        # Seeding asks nothing of the model endpoint.
         client.post.assert_not_called()
+        outbound.assert_not_awaited()
 
     @pytest.mark.parametrize("value", [True, "40", 40.0, 0, -1])
     def test_task_data_rejects_non_integer_budgets(self, value: object) -> None:
@@ -929,24 +921,17 @@ class TestSessionTurn:
         client.post.assert_not_called()
 
     @pytest.mark.parametrize(
-        "task_context,served,expected_context,stated",
-        [
-            (DEFAULT_MAX_MODEL_LEN, None, DEFAULT_MAX_MODEL_LEN, True),
-            (524288, 524288, 524288, True),
-            ("inf", 131072, 131072, False),
-            ("inf", None, None, False),
-        ],
+        "task_context,expected_context,stated",
+        [(DEFAULT_MAX_MODEL_LEN, DEFAULT_MAX_MODEL_LEN, True), (524288, 524288, True), ("inf", None, False)],
     )
     async def test_prompt_and_rollout_share_the_context_limit(
         self,
         mock_run_rollout: AsyncMock,
         task_context: int | str,
-        served: int | None,
         expected_context: int | None,
         stated: bool,
     ) -> None:
         agent, _ = _make_agent()
-        agent._fetch_served_max_model_len = AsyncMock(return_value=served)
         result = await _respond(agent, _task(max_model_len=task_context))
         # Guard against the response going vacuously empty: verification must see the trajectory.
         assert result.output
@@ -957,57 +942,6 @@ class TestSessionTurn:
         assert (f"context-window budget is {expected_context} tokens" in prompt) is stated
         assert rollout["transport"].max_model_len == expected_context
         assert rollout["state"].budget_feedback.announced_context_limit == (expected_context if stated else None)
-
-    @pytest.mark.parametrize(
-        "task_context,models,error",
-        [
-            (
-                DEFAULT_MAX_MODEL_LEN,
-                [{"id": "other", "max_model_len": 4096}, {"id": "policy", "max_model_len": DEFAULT_MAX_MODEL_LEN}],
-                None,
-            ),
-            (DEFAULT_MAX_MODEL_LEN, [{"id": "policy", "max_model_len": 131072}], "serves max_model_len=131072"),
-            (131072, [{"id": "policy", "max_model_len": 131072}], None),
-            (131072, [{"id": "policy", "max_model_len": 262144}], None),
-            (DEFAULT_MAX_MODEL_LEN, [{"id": "policy"}], None),
-            (
-                DEFAULT_MAX_MODEL_LEN,
-                _mock_error_response("unauthorized", status=401),
-                "Could not read http://vllm:8000/v1/models",
-            ),
-            # An endpoint without the route manages its own context: the limit is unknown, asked once.
-            (DEFAULT_MAX_MODEL_LEN, _mock_error_response("Not Found", status=404), None),
-        ],
-    )
-    async def test_served_context_must_fit_the_task_limit(
-        self, monkeypatch: MonkeyPatch, task_context: int, models, error: str | None
-    ) -> None:
-        agent, server_client = _make_agent()
-        server_client.global_config_dict = {
-            "model": {
-                "responses_api_models": {
-                    "vllm_model": {"base_url": ["http://vllm:8000/v1"], "api_key": "key", "model": "policy"}
-                }
-            }
-        }
-        requested_urls = []
-
-        async def request(**kwargs):
-            assert kwargs["headers"] == {"Authorization": "Bearer key"}
-            requested_urls.append(kwargs["url"])
-            return models if isinstance(models, MagicMock) else _mock_response({"data": models})
-
-        monkeypatch.setattr("responses_api_agents.synclaw_agent.app.http_request", request)
-
-        task = SynClawRunRequest.model_validate(_task(max_model_len=task_context))
-        for _ in range(2):
-            if error is None:
-                agent._task_policy(task, await agent._served_max_model_len())
-            else:
-                with pytest.raises(HTTPException, match=error):
-                    agent._task_policy(task, await agent._served_max_model_len())
-        # A lookup that failed is not cached, so every call asks again; a successful one, or a 404, is asked once.
-        assert requested_urls == ["http://vllm:8000/v1/models"] * (2 if error and "Could not read" in error else 1)
 
 
 class TestRolloutIntegration:
@@ -1083,15 +1017,16 @@ class TestRolloutIntegration:
         assert [request["reasoning"] for request in model_requests] == [expected]
 
     @pytest.mark.parametrize("identical", [False, True])
-    async def test_model_stop_keeps_best_route_and_clips_unstated_budgets(self, identical: bool) -> None:
+    async def test_model_stop_keeps_best_route_and_leaves_unstated_budgets_to_the_endpoint(
+        self, identical: bool
+    ) -> None:
         agent, client = _make_agent(stop_condition="model")
-        agent._fetch_served_max_model_len = AsyncMock(return_value=65536)
         shared_policy = agent._policy
         task = _task(**{name: "inf" for name in ("max_turns", "max_tool_calls", "max_model_len", "max_tokens")})
-        config = agent._task_policy(SynClawRunRequest.model_validate(task), 65536)
+        config = agent._task_policy(SynClawRunRequest.model_validate(task))
         assert config.max_turns is None and config.max_tool_calls == 0
         assert config.max_tokens is None and config.stated_max_model_len is None
-        assert config.max_model_len == 65536
+        assert config.max_model_len is None
         assert config.stop_condition == "model"
         requests = []
 
@@ -1112,8 +1047,8 @@ class TestRolloutIntegration:
         assert len(requests) == 2
         # With no budget stated, the prompt is the task's own system prompt.
         assert requests[0]["input"][0]["content"] == task["system_prompt"]
-        assert 32768 < requests[0]["max_output_tokens"] < 65536 - 2048
-        assert 0 < requests[1]["max_output_tokens"] < 32768
+        # No output cap: the endpoint manages its own context.
+        assert [request["max_output_tokens"] for request in requests] == [None, None]
         history = str(requests[-1]["input"])
         for text in ("Remaining:", "context-window budget", "assistant turns", "guaranteed", "<FINISH>"):
             assert text not in history
@@ -1122,9 +1057,8 @@ class TestRolloutIntegration:
         assert agent._policy is shared_policy
         assert shared_policy.stop_condition == "model"
 
-    async def test_unknown_context_leaves_unlimited_budgets_to_the_endpoint(self) -> None:
+    async def test_unstated_context_ends_on_the_endpoints_context_refusal(self) -> None:
         agent, client = _make_agent()
-        agent._fetch_served_max_model_len = AsyncMock(return_value=None)
         task = _task(**{name: "inf" for name in ("max_turns", "max_tool_calls", "max_model_len", "max_tokens")})
         requests = []
 
@@ -1366,7 +1300,7 @@ class TestRolloutIntegration:
         agent, server_client = _make_agent()
         task = _task(max_model_len=context_limit)
         search = self._turn(self._submit_turn() if exhausted else self._search_turn())
-        margin = agent._task_policy(SynClawRunRequest.model_validate(task), None).context_safety_margin_tokens
+        margin = agent._task_policy(SynClawRunRequest.model_validate(task)).context_safety_margin_tokens
         assert margin == context_limit // 32
         if exhausted:
             input_tokens = context_limit - margin // 2

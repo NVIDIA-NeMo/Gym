@@ -24,7 +24,7 @@ from copy import deepcopy
 from dataclasses import dataclass, replace
 from typing import Annotated, Any, Literal
 
-from aiohttp import ClientError, ClientResponseError
+from aiohttp import ClientResponseError
 from fastapi import HTTPException, Request
 from pydantic import BeforeValidator, Field, PositiveInt, ValidationError, model_validator
 from synclaw.rollout.budget import (
@@ -84,7 +84,6 @@ from nemo_gym.client import request as http_request
 from nemo_gym.config import (
     ModelServerRef,
     ResourcesServerRef,
-    get_first_server_config_dict,
 )
 from nemo_gym.core import (
     NeMoGymResponse,
@@ -198,9 +197,6 @@ class SynClawAgent(SimpleResponsesAPIAgent):
         limit = self.config.max_concurrent_model_requests
         self._model_semaphore = asyncio.Semaphore(limit) if limit is not None else None
         self._policy = self.config.rollout_policy()
-        self._served_limit_lock = asyncio.Lock()
-        self._served_limit_checked = False
-        self._served_max_model_len_value: int | None = None
 
     def _excluded_tools(self, body: SynClawRunRequest) -> set[str]:
         try:
@@ -213,36 +209,20 @@ class SynClawAgent(SimpleResponsesAPIAgent):
         reasoning = body.responses_create_params.reasoning or {}
         return reasoning.get("effort") or self.config.reasoning_effort
 
-    def _task_policy(self, body: SynClawRunRequest, served_max_model_len: int | None) -> RolloutPolicyConfig:
-        """The task's rollout policy: its own budgets, and an unstated (``inf``) context at the endpoint's limit.
+    def _task_policy(self, body: SynClawRunRequest) -> RolloutPolicyConfig:
+        """The task's rollout policy, from its own budgets.
+
+        An integer ``max_model_len`` is the context the task's prompt states and the rollout clips to; an unstated
+        (``inf``) context is left to the model endpoint, as with any agent that is given no context window.
 
         Raises:
-            HTTPException: The task's budgets are invalid, or its context is larger than the endpoint serves (422).
+            HTTPException: The task's budgets are invalid (422).
         """
-        fields = body.model_extra or {}
-        context = fields.get("max_model_len")
-        if isinstance(context, int) and served_max_model_len is not None and context > served_max_model_len:
-            raise HTTPException(
-                status_code=422,
-                detail=f"The model endpoint serves max_model_len={served_max_model_len}, but this task requires "
-                f"{context}. Serve a context of at least {context} tokens, or build the task set with a smaller "
-                "max_model_len.",
-            )
         excluded_tools = frozenset(self._excluded_tools(body))
         try:
-            return task_budget_config(
-                fields, replace(self._policy, max_model_len=served_max_model_len, excluded_tools=excluded_tools)
-            )
+            return task_budget_config(body.model_extra or {}, replace(self._policy, excluded_tools=excluded_tools))
         except ValueError as error:
             raise HTTPException(status_code=422, detail=str(error)) from error
-
-    async def _served_max_model_len(self) -> int | None:
-        """The endpoint's context limit, read once from its /v1/models; None when it reports none."""
-        async with self._served_limit_lock:
-            if not self._served_limit_checked:
-                self._served_max_model_len_value = await self._fetch_served_max_model_len()
-                self._served_limit_checked = True
-        return self._served_max_model_len_value
 
     @staticmethod
     def _task_prompt(task: SynClawRunRequest, config: RolloutPolicyConfig) -> list[dict[str, str]]:
@@ -250,51 +230,6 @@ class SynClawAgent(SimpleResponsesAPIAgent):
         return build_initial_messages(
             task={"system_prompt": task.system_prompt, "question": task.question}, config=config
         )
-
-    async def _fetch_served_max_model_len(self) -> int | None:
-        """The context limit the model endpoint reports in /v1/models, or None if it reports none.
-
-        An endpoint without a /v1/models route reports none: the endpoint then manages the context itself.
-
-        Raises:
-            HTTPException: The endpoint could not be asked (502).
-        """
-        global_config = self.server_client.global_config_dict
-        name = self.config.model_server.name
-        model_config = get_first_server_config_dict(global_config, name) if name in global_config else {}
-        # vllm_model and openai_model spell their endpoint settings differently.
-        base_url = model_config.get("base_url") or model_config.get("openai_base_url")
-        if not base_url:
-            logger.warning("Model server %s has no base_url; cannot check its max_model_len", name)
-            return None
-        url = f"{(base_url if isinstance(base_url, str) else base_url[0]).rstrip('/')}/models"
-        api_key = model_config.get("api_key") or model_config.get("openai_api_key")
-        try:
-            # A plain request, not the model client: this probe's 404 is an answer, not a model failure to retry
-            # and record against the episode being seeded.
-            response = await http_request(
-                method="GET", url=url, headers={"Authorization": f"Bearer {api_key}"} if api_key else {}
-            )
-            if response.status in (404, 405):
-                response.release()
-                logger.warning(
-                    "%s is not served (HTTP %s); max_model_len stays unchecked for the life of this server",
-                    url,
-                    response.status,
-                )
-                return None
-            await raise_for_status(response)
-            models = (await get_response_json(response)).get("data") or []
-        except (ClientError, TimeoutError) as err:
-            # Not cached by the caller, so the next rollout looks again; running unchecked could overflow the context.
-            raise HTTPException(status_code=502, detail=f"Could not read {url} to check max_model_len: {err}") from err
-        model_name = model_config.get("model") or model_config.get("openai_model")
-        card = next((model for model in models if model.get("id") == model_name), models[0] if models else {})
-        served = card.get("max_model_len")
-        if not isinstance(served, int):
-            logger.warning("%s reports no max_model_len; cannot check it", url)
-            return None
-        return served
 
     agent_context_model = SynClawAgentContext
 
@@ -325,9 +260,8 @@ class SynClawAgent(SimpleResponsesAPIAgent):
             task = SynClawRunRequest.model_validate(context.model_dump(exclude_none=True))
         except ValidationError as error:
             raise AgentSeedRejectedError(f"agent_context is not a valid BioNeMo-SynClaw task: {error}") from None
-        served = await self._served_max_model_len()
         try:
-            config = self._task_policy(task, served)
+            config = self._task_policy(task)
         except HTTPException as error:
             raise AgentSeedRejectedError(str(error.detail)) from None
         access = direct_accesses[0]
