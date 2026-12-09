@@ -27,21 +27,44 @@ from omegaconf import OmegaConf
 from pydantic import ValidationError
 
 from nemo_gym.agents import (
+    AGENT_OUTCOME_METADATA_KEY,
     AGENT_TIMEOUT_METADATA_KEY,
     HARNESS_RUNNER_FILE,
     HARNESS_RUNNER_SCRIPT,
     AgentCloseSessionRequest,
+    AgentOutcome,
     AgentSeedSessionRequest,
     AgentSessionConflictError,
+    OutcomeAction,
     RolloutStopRequest,
+    SandboxSession,
+    agent_outcome_policy,
     is_harness_termination_failure,
     parse_cleanup_receipt,
     raises_agent_failure,
 )
 from nemo_gym.client import ServerClient
-from nemo_gym.core import EpisodeId, NeMoGymResponseCreateParamsNonStreaming, NgFailureEvent, TaskId
+from nemo_gym.core import (
+    PROVIDER_IO_TIMEOUT,
+    PROVIDER_OOM_KILLED,
+    PROVIDER_STATUS_UNAVAILABLE,
+    EpisodeId,
+    FailureHeader,
+    FailureReport,
+    NeMoGymResponse,
+    NeMoGymResponseCreateParamsNonStreaming,
+    NgFailureEvent,
+    TaskId,
+)
 from nemo_gym.data.tasks.harbor import load_task, materialize_task
-from nemo_gym.sandbox import MEDIA_DIRECTORY, SandboxStatus, SandboxTransferError, SandboxUnavailableError
+from nemo_gym.sandbox import (
+    MEDIA_DIRECTORY,
+    SandboxStatus,
+    SandboxTransferError,
+    SandboxUnavailableError,
+    sandbox_failure,
+)
+from nemo_gym.trajectory import NG_AGENT_SANDBOX_OBSERVATION_KEY, SandboxObservation
 from responses_api_agents.codex_agent.app import (
     _SANDBOX_SESSION_KEY,
     CodexAgent,
@@ -2071,6 +2094,125 @@ async def test_lost_execution_is_never_graded(setup):
     sandbox.status.assert_not_awaited()
 
 
+@pytest.mark.parametrize("owned", [False, True])
+@pytest.mark.parametrize("confirmation", ["launch", "next command"])
+def test_a_sandbox_killed_at_its_memory_limit_is_a_failed_turn_of_that_kind(setup, owned, confirmation):
+    """With report_agent_sandbox_oom, the turn of a sandbox that the provider reports killed at its memory limit is
+    `failed` with the failure kind provider_oom_killed, which the default `agent_outcome_policy` verifies. That holds
+    when the launch command reports the kill, and when the launch's status becomes unavailable and the provider
+    confirms the kill on the next command for the sandbox. The reply and the close keep the kill as the sandbox's
+    observation, and every reply to the activation keeps it as a failure event. The close's record of the run is
+    `failed` too."""
+    agent, sandbox = setup
+    agent.config.report_agent_sandbox_oom = True
+    body = seed()
+    if owned:
+        agent.config.sandbox_provider = "agent-provider"
+        agent.config.sandbox_config = {"image": "test-image", "workdir": "/app"}
+        body.sandbox_access = None
+        sandbox.start = AsyncMock()
+    error = sandbox_failure(
+        operation="exec", failure_kind=PROVIDER_OOM_KILLED, provider="opensandbox", sandbox_id="resources-owned"
+    )
+    if confirmation == "launch":
+        sandbox.launch.side_effect = error
+    else:
+
+        async def lose_status(**kwargs):
+            sandbox.exec.side_effect = error
+            raise sandbox_failure(
+                operation="command status",
+                failure_kind=PROVIDER_STATUS_UNAVAILABLE,
+                provider="opensandbox",
+                sandbox_id="resources-owned",
+            )
+
+        sandbox.launch.side_effect = lose_status
+    webapp = agent.setup_webserver()
+    agent.setup_exception_middleware(webapp)
+    with (
+        patch("responses_api_agents.codex_agent.app.AsyncSandbox", return_value=sandbox) as factory,
+        TestClient(webapp) as client,
+    ):
+        factory.connect = AsyncMock(return_value=sandbox)
+        created = client.post("/v1/agent_sessions", json=body.model_dump(mode="json"))
+        assert created.status_code == 200, created.text
+        reply = client.post("/ng-rollout/codex-smoke-a2/v1/responses", json={"input": "Fix the code"})
+        assert reply.status_code == 200, reply.text
+        # A caller that lost the reply sends the request again and gets the same reply.
+        retried = client.post("/ng-rollout/codex-smoke-a2/v1/responses", json={"input": "Fix the code"})
+        assert retried.status_code == 200, retried.text
+        closed = client.post("/v1/agent_sessions/close", json=close_body(created.json()["agent_session_id"]))
+        assert closed.status_code == 200, closed.text
+
+    response = NeMoGymResponse.model_validate(reply.json())
+    assert (response.status, response.output, response.usage) == ("failed", [], None)
+    outcome = AgentOutcome.model_validate_json(response.metadata[AGENT_OUTCOME_METADATA_KEY])
+    assert outcome == AgentOutcome(failure_kind=PROVIDER_OOM_KILLED)
+    assert agent_outcome_policy(response) == OutcomeAction.VERIFY
+    observation = SandboxObservation.model_validate_json(response.metadata[NG_AGENT_SANDBOX_OBSERVATION_KEY])
+    assert observation == SandboxObservation(
+        role="agent",
+        provider="opensandbox",
+        sandbox_id="resources-owned",
+        outcome="oom",
+        stage="agent",
+        failure_id=error.event_id,
+    )
+    assert set(response.metadata) == {NG_AGENT_SANDBOX_OBSERVATION_KEY, AGENT_OUTCOME_METADATA_KEY}
+    assert retried.json() == reply.json()
+    # Both replies carry the kill as an observed failure that they do not select, in the body and in the header.
+    for report in (
+        FailureReport.model_validate(reply.json()["failure_report"]),
+        *map(FailureHeader.decode, (reply.headers, retried.headers)),
+    ):
+        assert report.failure_id is None
+        assert report.events[error.event_id].failure_kind == PROVIDER_OOM_KILLED
+    records = closed.json()["agent_observations"]["records"]
+    assert observation.model_dump(mode="json") in records
+    [invocation] = [record for record in records if record["kind"] == "agent_invocation"]
+    assert (invocation["invocation_id"], invocation["status"], invocation["error_type"]) == (
+        "codex-smoke-a2",
+        "failed",
+        "server_error",
+    )
+    # The dead sandbox is released as any other: its owner stops it, and a borrower only disconnects.
+    if owned:
+        sandbox.stop.assert_awaited_once()
+        sandbox.disconnect.assert_not_awaited()
+    else:
+        sandbox.disconnect.assert_awaited_once()
+        sandbox.stop.assert_not_awaited()
+
+
+@pytest.mark.parametrize("report, kind", [(False, PROVIDER_OOM_KILLED), (True, PROVIDER_IO_TIMEOUT)])
+def test_an_unreported_kill_and_other_sandbox_failures_stay_errors(setup, report, kind):
+    """By default the failure of a sandbox killed at its memory limit ends the activation with that error, and the
+    close's record of the run stays `incomplete`. With the setting, a sandbox failure of another kind still ends the
+    activation with its error."""
+    agent, sandbox = setup
+    agent.config.report_agent_sandbox_oom = report
+    error = sandbox_failure(operation="exec", failure_kind=kind, provider="opensandbox", sandbox_id="resources-owned")
+    sandbox.launch.side_effect = error
+    webapp = agent.setup_webserver()
+    agent.setup_exception_middleware(webapp)
+    with TestClient(webapp) as client:
+        created = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json"))
+        assert created.status_code == 200, created.text
+        reply = client.post("/ng-rollout/codex-smoke-a2/v1/responses", json={"input": "Fix the code"})
+        if kind == PROVIDER_OOM_KILLED:
+            # A sandbox that was killed is released without the supervisor's receipt, so its session closes.
+            closed = client.post("/v1/agent_sessions/close", json=close_body(created.json()["agent_session_id"]))
+            assert closed.status_code == 200, closed.text
+            records = closed.json()["agent_observations"]["records"]
+            assert [(record["kind"], record["status"]) for record in records] == [("agent_invocation", "incomplete")]
+
+    assert reply.status_code == 500 and reply.json() == repr(error)
+    # The route's own failure is the reply's failure, and the provider's failure is its cause.
+    failure = FailureHeader.decode(reply.headers)
+    assert failure.events[failure.failure_id].cause_id == error.event_id
+
+
 async def test_install_failure_disconnects_without_stopping_owner(setup):
     agent, sandbox = setup
     sandbox.exec.side_effect = [
@@ -2311,39 +2453,93 @@ def test_sandbox_prepare_accepts_disjoint_quoted_paths(tmp_path):
     assert not list(repository.iterdir())
 
 
-async def _local_exec(command, **kwargs):
-    process = await asyncio.create_subprocess_exec(
-        "sh", "-c", command, cwd=kwargs.get("cwd"), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-    )
-    stdout, stderr = await process.communicate()
-    return SimpleNamespace(
-        return_code=process.returncode, error_type=None, stdout=stdout.decode(), stderr=stderr.decode()
+ROLLOUT = "rollout-2026-10-16T22-15-00-abc.jsonl"
+
+
+def collecting_session(directory, *, logs_dir, rollout=True):
+    """A session whose directory and commands are local, so that ``collect_artifacts`` copies real files.
+
+    The session directory holds the events and, with ``rollout``, one session rollout. A command runs as a process
+    of ``sandbox.processes``, which goes on when the wait for it is cancelled, as with a provider that ends only its
+    client.
+    """
+    directory.mkdir(parents=True)
+    (directory / "events.jsonl").write_text(events())
+    if rollout:
+        sessions = directory / "home/.codex/sessions/2026/10/16"
+        sessions.mkdir(parents=True)
+        (sessions / ROLLOUT).write_text('{"type":"event_msg","payload":{"type":"token_count"}}\n')
+    commands, processes = [], []
+
+    async def run(command, **kwargs):
+        commands.append(command)
+        process = await asyncio.create_subprocess_exec(
+            "sh", "-c", command, cwd=kwargs.get("cwd"), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+        )
+        processes.append(process)
+        stdout, stderr = await process.communicate()
+        return SimpleNamespace(
+            return_code=process.returncode, error_type=None, stdout=stdout.decode(), stderr=stderr.decode()
+        )
+
+    async def download(source, target):
+        shutil.copyfile(source, target)
+
+    sandbox = SimpleNamespace(exec=run, download=download, commands=commands, processes=processes)
+    session = SandboxSession(sandbox=sandbox, session_dir=str(directory), workdir="/app", harness="Codex")
+    return CodexSandboxSession(
+        request=seed(), session=session, runtime=str(directory.parent / "runtime"), logs_dir=logs_dir
     )
 
 
+# The copy runs under timeout(1), which the local commands of ``collecting_session`` take from the host.
+requires_timeout = pytest.mark.skipif(shutil.which("timeout") is None, reason="timeout is required")
+
+
+@requires_timeout
 async def test_session_rollouts_are_copied_to_the_logs_dir(tmp_path):
     """Codex's session rollouts (per-call token counts) survive the session directory, as Harbor keeps them."""
-    from nemo_gym.agents import SandboxSession
-    from responses_api_agents.codex_agent.sandbox import CodexSandboxSession
-
-    def state(directory, logs_dir):
-        session = SandboxSession(
-            sandbox=SimpleNamespace(exec=_local_exec), session_dir=str(directory), workdir="/app", harness="Codex"
-        )
-        return CodexSandboxSession(request=seed(), session=session, runtime="/tmp/runtime", logs_dir=logs_dir)
-
-    rollout = tmp_path / "session/home/.codex/sessions/2026/10/16/rollout-2026-10-16T22-15-00-abc.jsonl"
-    rollout.parent.mkdir(parents=True)
-    rollout.write_text('{"type":"event_msg","payload":{"type":"token_count"}}\n')
-    await state(tmp_path / "session", str(tmp_path / "logs/agent")).copy_session_rollouts()
-    copied = tmp_path / "logs/agent/sessions/2026/10/16" / rollout.name
-    assert copied.read_text() == rollout.read_text()
+    state = collecting_session(tmp_path / "session", logs_dir=str(tmp_path / "logs/agent"))
+    assert await state.collect_artifacts() == events()
+    copied = tmp_path / "logs/agent/sessions/2026/10/16" / ROLLOUT
+    assert copied.read_text() == '{"type":"event_msg","payload":{"type":"token_count"}}\n'
+    # The copy is the last command of the collection.
+    assert "cp -R" in state.session.sandbox.commands[-1]
 
     # --ephemeral (no sessions directory) and no logs_dir are both no-ops.
-    (tmp_path / "ephemeral").mkdir()
-    await state(tmp_path / "ephemeral", str(tmp_path / "logs2")).copy_session_rollouts()
+    state = collecting_session(tmp_path / "ephemeral", logs_dir=str(tmp_path / "logs2"), rollout=False)
+    await state.collect_artifacts()
     assert not (tmp_path / "logs2").exists()
-    await state(tmp_path / "session", None).copy_session_rollouts()
+    state = collecting_session(tmp_path / "unset", logs_dir=None)
+    await state.collect_artifacts()
+    assert not any("cp -R" in command for command in state.session.sandbox.commands)
+
+
+@requires_timeout
+async def test_session_rollout_copy_ends_in_the_sandbox_before_the_capture_does(tmp_path, monkeypatch):
+    # A cp that is still running when the capture budget ends, and that would write after it.
+    late, pid = tmp_path / "late", tmp_path / "pid"
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    (tools / "cp").write_text(f'#!/bin/sh\necho $$ > "{pid}"\nsleep 6\ntouch "{late}"\n')
+    (tools / "cp").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tools}{os.pathsep}{os.environ['PATH']}")
+    state = collecting_session(tmp_path / "session", logs_dir=str(tmp_path / "logs"))
+    state.capture_budget_s = 5
+    # SandboxSession cancels a collection that outlasts the close timeout, which is the capture budget.
+    async with asyncio.timeout(state.capture_budget_s):
+        assert await state.collect_artifacts() == events()
+    # The copy's command has ended in the sandbox when the capture returns, and it wrote nothing afterwards.
+    assert "cp -R" in state.session.sandbox.commands[-1]
+    assert all(process.returncode is not None for process in state.session.sandbox.processes)
+    # The slow cp ends at the copy's limit, or, when nothing ended it, after its late write.
+    for _ in range(80):
+        try:
+            os.kill(int(pid.read_text()), 0)
+        except (FileNotFoundError, ProcessLookupError):
+            break
+        await asyncio.sleep(0.05)
+    assert not late.exists()
 
 
 async def test_collect_copies_session_rollouts_after_reading_events(setup):
@@ -2361,16 +2557,20 @@ async def test_collect_copies_session_rollouts_after_reading_events(setup):
     assert "/logs/agent/sessions" in copy.args[0]
 
 
-def test_a_slow_session_rollout_copy_does_not_cost_the_run(setup):
+def test_a_slow_session_rollout_copy_does_not_cost_the_run(setup, caplog):
     """The optional copy ends before the capture budget does, so the run is still returned and graded."""
     agent, sandbox = setup
     agent.config.sandbox_logs_dir = "/logs/agent"
-    agent.config.session_close_timeout_seconds = 3
+    agent.config.session_close_timeout_seconds = 5
     execute = sandbox.exec.side_effect
 
     async def hanging_copy(command, **kwargs):
         if "cp -R" in command:
-            await asyncio.sleep(10)  # Past the capture budget; bounded so a regression fails instead of hanging.
+            try:
+                await asyncio.sleep(10)  # Past the capture budget; bounded so a regression fails instead of hanging.
+            except asyncio.CancelledError:
+                await asyncio.sleep(3)  # A provider can take seconds to end a cancelled command.
+                raise
         return await execute(command, **kwargs)
 
     sandbox.exec.side_effect = hanging_copy
@@ -2387,6 +2587,13 @@ def test_a_slow_session_rollout_copy_does_not_cost_the_run(setup):
     assert invocation["status"] == "completed"
     assert "Fixed" in json.dumps(invocation["conversation"])
     assert any("cp -R" in call.args[0] for call in sandbox.exec.await_args_list)
+    ((level, text, traceback),) = [
+        (record.levelname, record.getMessage(), record.exc_info is not None)
+        for record in caplog.records
+        if "not copied" in record.getMessage()
+    ]
+    assert (level, traceback) == ("WARNING", False)
+    assert text.startswith("Codex session rollouts not copied: no result within ")
 
 
 @pytest.mark.parametrize("value", ["/", "relative", "/logs/../tmp"])
@@ -4204,6 +4411,244 @@ def test_native_errors_use_captured_attempt_facts(setup, attempt, message, expec
         client.post("/v1/agent_sessions/close", json=close_body(session_id)).raise_for_status()
 
 
+# Codex's final error for a model request that the model server refused with the error code
+# `context_length_exceeded`, captured from the CLI. Codex 0.144.4 and 0.172.0 report this message when the code
+# arrives in a `response.failed` event, and Codex 0.172.0 also when it arrives with the HTTP status 400.
+CODEX_CONTEXT_OVERFLOW = (
+    "Codex ran out of room in the model's context window. Start a new thread or clear earlier history before retrying."
+)
+# Codex 0.144.4's final error when that code arrives with the HTTP status 400: the body of the answer.
+CODEX_0144_CONTEXT_OVERFLOW_BODY = (
+    '{"error":{"message":"Input length (32818) exceeds model\'s maximum context length (32768).",'
+    '"type":"invalid_request_error","param":null,"code":"context_length_exceeded"}}'
+)
+# Codex 0.144.4's final error for a refused reasoning effort, captured from the CLI: the engine's body.
+REFUSED_PARAMETER_BODY = (
+    '{"object": "error", "message": "Unexpected reasoning effort high. Supported types are xhigh (default), medium, '
+    'and low.", "type": "BadRequestError", "param": null, "code": 400}'
+)
+# The body with which vllm_model passes on a refusal that names only the output-token parameter: it has no code.
+REFUSED_OUTPUT_BUDGET_BODY = (
+    '{"error":{"message":"max_completion_tokens=40000 cannot be greater than max_model_len (32768).",'
+    '"type":"invalid_request_error","param":null,"code":null}}'
+)
+
+
+def run_turn_that_ends_on_a_refused_request(agent, sandbox, message: str, statuses: list[int]) -> tuple[dict, dict]:
+    """Run one activation in which a tool call succeeds and Codex then reports ``message`` as its final error.
+
+    ``statuses`` are the HTTP statuses that the forwarder recorded for the turn's model requests. The native
+    transcript holds the tool call and the usage of the answered request. When Codex reports its own message for a
+    context overflow, it then records the size of the context window as its last token total, as captured from the
+    session file. Return the response and the invocation that the closed session observed.
+    """
+    sandbox.result["return_code"] = 1
+    tool = {"id": "item_1", "type": "command_execution", "command": "printf retained", "status": "in_progress"}
+    records = [
+        {"type": "turn.started"},
+        {"type": "item.started", "item": tool},
+        {
+            "type": "item.completed",
+            "item": tool | {"status": "completed", "exit_code": 0, "aggregated_output": "retained"},
+        },
+        *codex_error(message),
+    ]
+    sandbox.events = "\n".join(json.dumps([float(i), event]) for i, event in enumerate(records))
+    transcript = native_transcript(
+        [
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "task"}]},
+            {
+                "type": "function_call",
+                "call_id": "provider-call",
+                "name": "exec_command",
+                "arguments": '{"cmd":"printf retained"}',
+            },
+            {"type": "function_call_output", "call_id": "provider-call", "output": "retained"},
+        ]
+    )
+    totals = [{"input_tokens": 20, "output_tokens": 8, "total_tokens": 28}]
+    if message == CODEX_CONTEXT_OVERFLOW:
+        totals.append({"input_tokens": 0, "output_tokens": 0, "total_tokens": 258400})
+    token_counts = [
+        json.dumps({"type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": total}}})
+        for total in totals
+    ]
+    original_publish = sandbox.publish
+
+    def publish():
+        original_publish()
+        sandbox.files[f"{sandbox.directory}/native_session.jsonl"] = "\n".join([transcript, *token_counts])
+        sandbox.files[f"{sandbox.directory}/model_attempts.jsonl"] = "\n".join(
+            json.dumps({"status": status}) for status in statuses
+        )
+
+    sandbox.publish = publish
+    with TestClient(agent.setup_webserver()) as client:
+        session_id = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json")).json()["agent_session_id"]
+        response = client.post("/ng-rollout/codex-smoke-a2/v1/responses", json={"input": "task"})
+        assert response.status_code == 200, response.text
+        closed = client.post("/v1/agent_sessions/close", json=close_body(session_id))
+        assert closed.status_code == 200, closed.text
+    return response.json(), closed.json()["agent_observations"]["records"][0]
+
+
+@pytest.mark.parametrize(
+    "message, statuses",
+    [
+        (CODEX_0144_CONTEXT_OVERFLOW_BODY, [200, 400]),
+        (CODEX_CONTEXT_OVERFLOW, [200, 400]),
+        (CODEX_CONTEXT_OVERFLOW, [200, 200]),
+    ],
+    ids=["0.144.4-status-400", "0.172.0-status-400", "after-the-stream-opened"],
+)
+def test_context_overflow_is_incomplete_with_its_cause(setup, message, statuses):
+    from nemo_gym.agents import AgentOutcomePolicyConfig, OutcomeAction, agent_outcome_policy
+    from nemo_gym.core import NeMoGymResponse
+
+    agent, sandbox = setup
+    body, invocation = run_turn_that_ends_on_a_refused_request(agent, sandbox, message, statuses)
+    assert (body["status"], body["error"], body["incomplete_details"]) == ("incomplete", None, None)
+    assert json.loads(body["metadata"]["ng_agent_outcome"]) == {"failure_kind": "model_context_limit"}
+    # The tool call before the refused request and the usage of the answered request are kept.
+    assert [item["type"] for item in body["output"]] == ["function_call", "function_call_output"]
+    assert body["output"][1]["output"] == "retained"
+    assert {name: body["usage"][name] for name in ("input_tokens", "output_tokens", "total_tokens")} == {
+        "input_tokens": 20,
+        "output_tokens": 8,
+        "total_tokens": 28,
+    }
+    assert (invocation["status"], invocation["error_type"]) == ("incomplete", "context_limit")
+    assert invocation["conversation"][2]["output"] == "retained"
+    # An incomplete response is verified, also under a policy that fails a request refused with the status 400.
+    response = NeMoGymResponse.model_validate(body)
+    status_400_fails = AgentOutcomePolicyConfig(by_status_code={400: "fail"})
+    assert agent_outcome_policy(response) == OutcomeAction.VERIFY
+    assert agent_outcome_policy(response, config=status_400_fails) == OutcomeAction.VERIFY
+
+
+@pytest.mark.parametrize(
+    "message", [REFUSED_PARAMETER_BODY, REFUSED_OUTPUT_BUDGET_BODY], ids=["refused-parameter", "refused-output-budget"]
+)
+def test_status_400_without_the_overflow_code_stays_a_failed_model_request(setup, message):
+    from nemo_gym.agents import AgentOutcomePolicyConfig, OutcomeAction, agent_outcome_policy
+    from nemo_gym.core import NeMoGymResponse
+
+    agent, sandbox = setup
+    body, invocation = run_turn_that_ends_on_a_refused_request(agent, sandbox, message, [200, 400])
+    assert (body["status"], body["error"]) == ("failed", {"code": "server_error", "message": message})
+    assert json.loads(body["metadata"]["ng_agent_outcome"]) == {
+        "failure_kind": "model_request_error",
+        "status_code": 400,
+    }
+    assert [item["type"] for item in body["output"]] == ["function_call", "function_call_output"]
+    assert (invocation["status"], invocation["error_type"]) == ("failed", "provider_error")
+    response = NeMoGymResponse.model_validate(body)
+    status_400_fails = AgentOutcomePolicyConfig(by_status_code={400: "fail"})
+    assert agent_outcome_policy(response) == OutcomeAction.VERIFY
+    assert agent_outcome_policy(response, config=status_400_fails) == OutcomeAction.FAIL
+
+
+# A body that names the overflow code only in its message text. Its `error.code` is another code.
+OVERFLOW_CODE_IN_MESSAGE_BODY = (
+    '{"error":{"message":"context_length_exceeded","type":"invalid_request_error","param":null,"code":"bad_request"}}'
+)
+# Codex's warning before the turn for a model that its catalog does not list.
+MODEL_METADATA_FALLBACK = (
+    "Model metadata for `test-model` not found. Defaulting to fallback metadata; "
+    "this can degrade performance and cause issues."
+)
+
+
+@pytest.mark.parametrize(
+    "message, status, expected",
+    [
+        (f"{CODEX_CONTEXT_OVERFLOW} More text.", 200, {"failure_kind": "unknown"}),
+        (OVERFLOW_CODE_IN_MESSAGE_BODY, 400, {"failure_kind": "model_request_error", "status_code": 400}),
+    ],
+    ids=["longer-message", "code-in-the-message-text"],
+)
+def test_context_limit_needs_the_whole_message_of_codex_or_the_error_code(setup, message, status, expected):
+    agent, _ = setup
+    terminal = {"type": "turn.failed", "error": {"message": message}, "upstream_attempt": {"status": status}}
+    assert agent.classify_outcome(terminal).model_dump(exclude_none=True) == expected
+
+
+def test_context_limit_is_read_before_the_forwarder_record(setup):
+    agent, _ = setup
+    # Without Codex's message, the forwarder's record of a cut-short answer is a transport error.
+    attempt = {"status": 200, "transport_error": "upstream response ended early"}
+    terminal = {"type": "turn.failed", "error": {"message": CODEX_CONTEXT_OVERFLOW}, "upstream_attempt": attempt}
+    assert agent.classify_outcome(terminal).model_dump(exclude_none=True) == {"failure_kind": "model_context_limit"}
+
+
+@pytest.mark.parametrize(
+    "message", [CODEX_0144_CONTEXT_OVERFLOW_BODY, CODEX_CONTEXT_OVERFLOW], ids=["body", "own-message"]
+)
+def test_context_overflow_keeps_the_startup_warning_as_a_gap(setup, message):
+    agent, sandbox = setup
+    sandbox.result["return_code"] = 1
+    records = [
+        {"type": "item.completed", "item": {"id": "item_0", "type": "error", "message": MODEL_METADATA_FALLBACK}},
+        {"type": "turn.started"},
+        *codex_error(message),
+    ]
+    sandbox.events = "\n".join(json.dumps([float(i), event]) for i, event in enumerate(records))
+    with TestClient(agent.setup_webserver()) as client:
+        session_id = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json")).json()["agent_session_id"]
+        response = client.post("/ng-rollout/codex-smoke-a2/v1/responses", json={"input": "task"})
+        assert response.status_code == 200, response.text
+        assert response.json()["status"] == "incomplete"
+        closed = client.post("/v1/agent_sessions/close", json=close_body(session_id))
+    gaps = closed.json()["agent_observations"]["gaps"]
+    assert [gap["detail"] for gap in gaps if gap["code"] == "model_metadata_fallback"] == [MODEL_METADATA_FALLBACK]
+
+
+def test_context_overflow_message_after_another_exit_code_stays_an_execution_error(setup):
+    agent, sandbox = setup
+    sandbox.result["return_code"] = 2
+    records = [{"type": "turn.started"}, *codex_error(CODEX_CONTEXT_OVERFLOW)]
+    sandbox.events = "\n".join(json.dumps([float(i), event]) for i, event in enumerate(records))
+    with TestClient(agent.setup_webserver()) as client:
+        session_id = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json")).json()["agent_session_id"]
+        response = client.post("/ng-rollout/codex-smoke-a2/v1/responses", json={"input": "task"})
+        assert response.status_code == 502, response.text
+        assert CODEX_CONTEXT_OVERFLOW in response.json()["detail"]
+        client.post("/v1/agent_sessions/close", json=close_body(session_id)).raise_for_status()
+
+
+@pytest.mark.parametrize("case", ["reported", "runner-error", "killed-after-reporting"])
+def test_context_overflow_cause_and_graded_agent_error_exclude_each_other(setup, case) -> None:
+    """Codex's last turn.failed is a context overflow, and verify_after_agent_error is set.
+
+    The overflow is the turn's cause only after exit code 1 without a runner error, and such a run has no error to
+    grade.
+    """
+    agent, sandbox = setup
+    sandbox.result["return_code"] = 128 + signal.SIGKILL if case == "killed-after-reporting" else 1
+    if case == "runner-error":
+        sandbox.result["error"] = "cleanup: Sandbox tool processes remain alive"
+    transcript = [{"type": "turn.started"}, MODEL_OUTPUT, *codex_error(CODEX_CONTEXT_OVERFLOW)]
+    result, _, probed = run_codex_transcript(agent, sandbox, transcript)
+    assert probed is (case == "killed-after-reporting")
+    if case == "runner-error":
+        # The runner's error is not graded: an execution error.
+        assert result.status_code == 502, result.text
+        return
+    assert result.status_code == 200, result.text
+    response = NeMoGymResponse.model_validate(result.json())
+    assert response.error is None
+    if case == "reported":
+        assert response.status == "incomplete"
+        assert "graded_agent_error" not in response.metadata
+        assert json.loads(response.metadata["ng_agent_outcome"]) == {"failure_kind": "model_context_limit"}
+    else:
+        assert response.status == "failed"
+        assert response.metadata["graded_agent_error"].startswith(f"exit {sandbox.result['return_code']}: ")
+        assert "ng_agent_outcome" not in response.metadata
+    # The Environment Server's outcome policy verifies both responses.
+    assert agent_outcome_policy(response) == OutcomeAction.VERIFY
+
+
 @pytest.mark.parametrize("case", ["budget", "operator", "unknown_kill", "cleanup_failed"])
 async def test_stopped_response_keeps_its_outcome_through_collection_and_resume(setup, tmp_path, monkeypatch, case):
     """An acknowledged stop marks the response; actual verification and failures still decide its outcome."""
@@ -4366,17 +4811,15 @@ def test_session_stages_images_once_and_attaches_in_order(setup, image_only):
     assert [part["image_url"] for part in images] == [image_part(gray)["image_url"] for gray in grays]
 
 
-@pytest.mark.parametrize("ending", ["completed", "output-limit", "wall-timeout", "model-error"])
+@pytest.mark.parametrize("ending", ["completed", "output-limit", "context-limit", "wall-timeout", "model-error"])
 @pytest.mark.parametrize("retained", [0, 1, 2])
 def test_session_requires_every_native_prompt_image(setup, ending, retained):
     agent, sandbox = setup
-    if ending == "output-limit":
+    if ending in ("output-limit", "context-limit"):
         transcript = [json.loads(line) for line in sandbox.events.splitlines()]
         transcript[-1][1] = {
             "type": "turn.failed",
-            "error": {
-                "message": "stream disconnected before completion: Incomplete response returned, reason: max_output_tokens"
-            },
+            "error": {"message": CODEX_OUTPUT_CAP if ending == "output-limit" else CODEX_CONTEXT_OVERFLOW},
         }
         sandbox.events = "\n".join(json.dumps(event) for event in transcript)
         sandbox.result["return_code"] = 1
@@ -4407,7 +4850,7 @@ def test_session_requires_every_native_prompt_image(setup, ending, retained):
     with TestClient(agent.setup_webserver()) as client:
         session_id = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json")).json()["agent_session_id"]
         result = client.post("/ng-rollout/codex-smoke-a2/v1/responses", json=body)
-        missing = retained < 2 and ending in {"completed", "output-limit"}
+        missing = retained < 2 and ending in {"completed", "output-limit", "context-limit"}
         if missing:
             assert result.status_code == 502, result.text
             assert f"Codex attached {retained} of 2 prompt images" in result.json()["detail"]
@@ -4421,7 +4864,8 @@ def test_session_requires_every_native_prompt_image(setup, ending, retained):
         closed = client.post("/v1/agent_sessions/close", json=close_body(session_id))
         assert closed.status_code == 200, closed.text
         if missing:
-            assert closed.json()["agent_observations"]["records"][0]["status"] == "failed"
+            invocation = closed.json()["agent_observations"]["records"][0]
+            assert (invocation["status"], invocation["error_type"]) == ("failed", None)
 
 
 @pytest.mark.parametrize(

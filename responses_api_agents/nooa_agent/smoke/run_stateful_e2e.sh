@@ -21,6 +21,13 @@ GYM_PID=""
 : "${POLICY_API_KEY:?Set POLICY_API_KEY for the real model endpoint}"
 : "${POLICY_MODEL_NAME:?Set POLICY_MODEL_NAME to the served model name}"
 
+: "${POLICY_CONTEXT_WINDOW:?Set POLICY_CONTEXT_WINDOW to the served context window in tokens}"
+: "${POLICY_MAX_OUTPUT_TOKENS:?Set POLICY_MAX_OUTPUT_TOKENS to the model reply cap}"
+: "${POLICY_TEMPERATURE:?Set POLICY_TEMPERATURE to the sampling temperature}"
+: "${POLICY_TOP_P:?Set POLICY_TOP_P to the nucleus sampling probability}"
+: "${POLICY_REASONING_EFFORT:?Set POLICY_REASONING_EFFORT to none or a supported reasoning effort}"
+: "${POLICY_MEDIA_INPUTS:?Set POLICY_MEDIA_INPUTS to a Hydra list, such as [] or [image]}"
+
 show_log_tail() {
   local log_path="$1"
   if [[ -f "$log_path" ]]; then
@@ -92,6 +99,12 @@ cd "$WORKSPACE_DIR"
   --model-url "$POLICY_BASE_URL" \
   --model-api-key "$POLICY_API_KEY" \
   --model "$POLICY_MODEL_NAME" \
+  "++example_session_state_mgmt_nooa_agent.responses_api_agents.nooa_agent.context_window=$POLICY_CONTEXT_WINDOW" \
+  "++example_session_state_mgmt_nooa_agent.responses_api_agents.nooa_agent.max_output_tokens=$POLICY_MAX_OUTPUT_TOKENS" \
+  "++example_session_state_mgmt_nooa_agent.responses_api_agents.nooa_agent.temperature=$POLICY_TEMPERATURE" \
+  "++example_session_state_mgmt_nooa_agent.responses_api_agents.nooa_agent.top_p=$POLICY_TOP_P" \
+  "++example_session_state_mgmt_nooa_agent.responses_api_agents.nooa_agent.reasoning_effort=$POLICY_REASONING_EFFORT" \
+  "++example_session_state_mgmt_nooa_agent.responses_api_agents.nooa_agent.media_inputs=$POLICY_MEDIA_INPUTS" \
   "++head_server.host=127.0.0.1" \
   "++head_server.port=$HEAD_PORT" \
   "++uv_venv_dir=$VENV_ROOT" \
