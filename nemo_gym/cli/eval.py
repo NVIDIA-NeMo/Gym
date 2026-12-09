@@ -66,6 +66,7 @@ from nemo_gym.config.global_config import (
     get_global_config_dict,
 )
 from nemo_gym.core.failure_kinds import MODEL_REQUEST_REJECTED
+from nemo_gym.data.tasks.harbor.build_options import _merged_cli_config
 from nemo_gym.data.tasks.harbor.build_plan import (
     BuildError,
 )
@@ -108,9 +109,11 @@ from nemo_gym.data.tasks.harbor.prepare_settings import (  # noqa: F401  (the se
     _block_provider_name,
     _block_shared_storage,
     _block_volume_sources,
+    block_provider_name,
     command_line_source,
     compose_overlay_from_overrides,
     compose_platform_from_overrides,
+    config_source,
     gpu_sandbox_provider_from_overrides,
     gpu_shared_storage_from_overrides,
     gpu_volume_sources_from_overrides,
@@ -1508,21 +1511,32 @@ def _patterns(args: argparse.Namespace, name: str) -> list[str]:
     return [part.strip() for part in raw.split(",") if part.strip()]
 
 
-def require_sandbox_block(overrides: list[str], sandbox: str | None, *, target: str) -> None:
+def require_sandbox_block(
+    overrides: list[str], sandbox: str | None, *, target: str, agent_config: Path | None = None
+) -> None:
     """Refuse a task-folder run whose configuration names no sandbox provider, before any server starts.
 
-    Task containers have no default provider: the ``sandbox:`` block comes from ``--sandbox <provider>`` or from the
-    configuration the command names, and the run config points the server's ``sandbox_provider`` at it. Without a
-    block naming one provider, the environment server would stop at startup with an error about the merged config
-    that does not name the flag. A ``target`` that is a local path that does not exist is left to preparation, so
-    the user learns about the wrong path first.
+    Task containers have no default provider: the ``sandbox:`` block comes from ``--sandbox <provider>``, from the
+    configuration the command names, or from the harness config ``agent_config`` (and what it includes), which the
+    run config loads below the command line. The run config points the server's ``sandbox_provider`` at that block.
+    Without a block naming one provider, the environment server would stop at startup with an error about the merged
+    config that does not name the flag. ``_inherit_from`` and ``_copy`` are applied first, as the server's config
+    parse applies them; values are never resolved, so provider credentials are not needed. A ``target`` that is a
+    local path that does not exist is left to preparation, so the user learns about the wrong path first.
 
     Raises:
         ValueError: naming ``--sandbox`` when no ``sandbox:`` block names one provider.
     """
     if not is_hub_ref(target) and entry_target(target) is None and not Path(target).expanduser().exists():
         return
-    if _block_provider_name(overrides, sandbox, SANDBOX_BLOCK_KEY) is None:
+    files = [resolve_sandbox_config(sandbox)] if sandbox is not None else []
+    config = _merged_cli_config(overrides, files)
+    parser = GlobalConfigDictParser()
+    if agent_config is not None:
+        _, agent_layers = parser.load_extra_config_paths([str(agent_config)])
+        config = OmegaConf.merge(*agent_layers, config)
+    parser._recursively_swap_keys(config)
+    if block_provider_name(config_source(config), SANDBOX_BLOCK_KEY) is None:
         raise ValueError(
             f"No sandbox provider for the task containers (the configuration has no `{SANDBOX_BLOCK_KEY}:` block "
             "naming one provider). Pass --sandbox docker to run them on this machine's Docker, or name another "
@@ -1554,7 +1568,10 @@ def run_target(args: argparse.Namespace, overrides: list[str], *, benchmark: Har
             resolve_sandbox_config(sandbox)
         # A benchmark's run loads its config too, so its preparation overrides hold everything the server reads.
         require_sandbox_block(
-            preparation_overrides if preparation_overrides is not None else overrides, sandbox, target=args.target
+            preparation_overrides if preparation_overrides is not None else overrides,
+            sandbox,
+            target=args.target,
+            agent_config=agent.config_path,
         )
         harness_output_limit(overrides, agent)
     except (ValueError, OSError, yaml.YAMLError, ConfigError) as exc:
@@ -1983,7 +2000,7 @@ def validate_target(
         if sandbox is not None:
             resolve_sandbox_config(sandbox)
         preparation = preparation_overrides if preparation_overrides is not None else overrides
-        require_sandbox_block(preparation, sandbox, target=args.target)
+        require_sandbox_block(preparation, sandbox, target=args.target, agent_config=agent.config_path)
         # `+harbor_output_root` (a submitted run's job directory) moves both, as it does for a model's run.
         output_root = output_root_from_overrides(preparation)
         prepared = prepare_target(

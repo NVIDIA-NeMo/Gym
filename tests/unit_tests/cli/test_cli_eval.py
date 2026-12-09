@@ -366,6 +366,14 @@ def test_output_limit_hint_names_the_flag_only_for_a_refused_limit_the_harness_c
         assert hint is None
 
 
+def _agent_config_including_docker(root: Path) -> Path:
+    """A harness config whose `config_paths` include the shipped Docker provider config, as a flavor can."""
+    docker = Path(__file__).resolve().parents[3] / "nemo_gym/sandbox/providers/docker/configs/docker.yaml"
+    agent_config = root / "with_provider.yaml"
+    agent_config.write_text(f"config_paths:\n  - {docker}\n")
+    return agent_config
+
+
 class TestRequireSandboxBlock:
     """Task-folder commands have no default sandbox provider. Without one, the run used to start its servers and
     stop with an error about the merged config that did not name `--sandbox`; it is now refused up front."""
@@ -395,6 +403,52 @@ class TestRequireSandboxBlock:
         config = tmp_path / "sandbox.yaml"
         config.write_text("sandbox:\n  docker: {}\n")
         cli_eval.require_sandbox_block([f"+config_paths=[{config}]"], None, target=target)
+
+    @pytest.mark.parametrize(
+        "blocks",
+        [
+            "sandbox_base:\n  docker: {}\nsandbox:\n  _inherit_from: sandbox_base\n  docker: {}\n",
+            "sandbox_base:\n  docker: {}\nsandbox:\n  _inherit_from: sandbox_base\n",
+            "sandbox_base:\n  docker: {}\nsandbox:\n  _copy: sandbox_base\n",
+        ],
+    )
+    def test_an_inherited_or_copied_block_passes(self, tmp_path: Path, monkeypatch: MonkeyPatch, blocks: str):
+        """The server's config parse applies `_inherit_from` and `_copy` before it reads the block, so the check does
+        too: the directive is not a second provider."""
+        monkeypatch.chdir(tmp_path)
+        config = tmp_path / "sandbox.yaml"
+        config.write_text(blocks)
+        cli_eval.require_sandbox_block([f"+config_paths=[{config}]"], None, target=str(tmp_path))
+
+    def test_a_provider_the_harness_config_includes_passes(self, tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
+        """The run config loads the harness config and what it includes, so a provider it brings needs no flag."""
+        monkeypatch.chdir(tmp_path)
+        agent_config = _agent_config_including_docker(tmp_path)
+        with pytest.raises(ValueError, match="--sandbox docker"):
+            cli_eval.require_sandbox_block([], None, target=str(tmp_path))
+        cli_eval.require_sandbox_block([], None, target=str(tmp_path), agent_config=agent_config)
+
+    def test_eval_run_reads_the_provider_the_selected_harness_brings(
+        self, tmp_path: Path, monkeypatch: MonkeyPatch
+    ) -> None:
+        from nemo_gym.data.tasks.harbor.scaffold import init_dataset
+
+        folder = init_dataset(tmp_path, "demo")
+        monkeypatch.chdir(tmp_path)
+        agent_config = _agent_config_including_docker(tmp_path)
+        monkeypatch.setattr(cli_eval, "resolve_agent", lambda name: AgentSelection(agent_config, name, name))
+
+        class _Prepared(Exception):
+            pass
+
+        def prepared(*args, **kwargs):
+            raise _Prepared
+
+        monkeypatch.setattr(cli_eval, "prepare_target", prepared)
+        argv = ["gym", "eval", "run", str(folder), "--agent", "with_provider", "--model-type", "vllm_model"]
+        monkeypatch.setattr(sys, "argv", argv)
+        with pytest.raises(_Prepared):
+            main()
 
     @pytest.mark.parametrize("block", ["sandbox: {}\n", "sandbox: docker\n"])
     def test_a_block_naming_no_provider_is_refused(self, tmp_path: Path, monkeypatch: MonkeyPatch, block: str):
