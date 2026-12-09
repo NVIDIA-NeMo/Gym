@@ -74,6 +74,8 @@ async def test_a_parsed_verdict_completes_with_the_judge_reply_as_its_only_depen
     assert [(d.model_ref.name, d.response_id, d.model_call_id) for d in operation.dependencies] == [
         ("judge", "judge-response-1", None)
     ]
+    # A grading that rejected no reply saves the same fields as before rejected replies were recorded.
+    assert "rejected_dependencies" not in operation.model_dump(mode="json")
 
 
 @pytest.mark.asyncio
@@ -167,3 +169,26 @@ async def test_rejected_reply_is_retained_but_requires_an_accepted_verdict(judge
     assert [dependency.response_id for dependency in operation.dependencies] == (
         ["rejected", "accepted"] if accepted else ["rejected"]
     )
+    assert operation.rejected_dependencies == [0]
+
+
+@pytest.mark.asyncio
+async def test_no_rejected_position_is_saved_beside_a_reply_without_an_id(judge_server):
+    client, replies = judge_server
+    replies.extend([{"id": "accepted"}, {"id": None}])
+    invocation = VerifierInvocation(invocation_id="verify-unidentified")
+    token = verifier_observability._active_verifier.set(invocation)
+
+    async def calculate():
+        await call_judge(client, server_name="judge", url_path="/v1/responses", json={}, response_model=JudgeReply)
+        record_parsed_judge_verdict()
+        await call_judge(client, server_name="judge", url_path="/v1/responses", json={}, response_model=JudgeReply)
+        record_rejected_judge_reply()  # the reply has no id, so the mark would land on "accepted"
+        return _result(1.0)
+
+    try:
+        await observe_llm_judge_grading(calculate)
+    finally:
+        verifier_observability._active_verifier.reset(token)
+    [operation] = invocation.grading_operations
+    assert (operation.outcome, operation.rejected_dependencies) == ("unknown", None)

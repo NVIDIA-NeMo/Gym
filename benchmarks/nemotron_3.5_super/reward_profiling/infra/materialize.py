@@ -46,8 +46,8 @@ from .shuffle import DEFAULT_BUFFER_ROWS, streaming_shuffle
 TASK_INDEX_KEY = "_ng_task_index"
 ROLLOUT_INDEX_KEY = "_ng_rollout_index"
 # Which manifest entry a row came from. Rows already carry agent_ref, but entries routinely share
-# an agent -- math_tir, stem_mcqa_tools_ultra_0 and stem_openqa_tools_ultra_0 all dispatch to
-# ns_tools_simple_agent -- so agent_ref cannot identify the entry.
+# an agent -- comp_coding and comp_coding_nemotronx both dispatch to code_gen_simple_agent -- so
+# agent_ref cannot identify the entry.
 #
 # This is reliable on the materialized inputs and NOT on the rollouts. Gym preserves the reserved
 # _ng_task_index and _ng_rollout_index through collection, but an arbitrary key survives only if
@@ -97,7 +97,7 @@ class MaterializeReport:
     gym_eval_run: Dict[str, Any] = field(default_factory=dict)
     # SBATCH_* the launchers export where their own environment does not already set them.
     sbatch: Dict[str, str] = field(default_factory=dict)
-    # CONTAINER / SANDBOX_CONTAINER / MOUNTS, applied the same way.
+    # CONTAINER / MOUNTS, applied the same way.
     srun: Dict[str, str] = field(default_factory=dict)
     # MODEL / VLLM_CONFIG, applied the same way.
     vllm: Dict[str, str] = field(default_factory=dict)

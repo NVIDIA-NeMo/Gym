@@ -91,6 +91,9 @@ AGENT_COMMAND_NOT_ALLOWED = "agent_command_not_allowed"
 AGENT_LIMIT = "agent_limit"
 AGENT_INVALID_OUTPUT = "agent_invalid_output"
 GIT_WORKTREE_COMMIT_REJECTED = "git_worktree_commit_rejected"
+# The harness runtime cannot run in the task's sandbox image (for example a compiled helper needs a newer C
+# library than the image has), so every attempt on that image fails the same way.
+AGENT_RUNTIME_UNSUPPORTED = "agent_runtime_unsupported"
 
 # --- model: requests made to a model endpoint ---------------------------------------- #
 # Preserve the upstream HTTP status separately; it is not a retry policy.
@@ -208,6 +211,9 @@ PROVIDER_QUOTA_EXHAUSTED = "provider_quota_exhausted"
 PROVIDER_OOM_KILLED = "provider_oom_killed"
 # The provider answered HTTP 401 or 403: the credentials were refused (a sandbox provider's, or the grading API's).
 PROVIDER_CREDENTIALS_REJECTED = "provider_credentials_rejected"
+# The provider refused the request itself, for example a sandbox spec its policy does not admit, so the same request
+# fails again.
+PROVIDER_REQUEST_REJECTED = "provider_request_rejected"
 
 # --- resources session ------------------------------------------------------------------ #
 SESSION_LOST = "session_lost"
@@ -268,6 +274,7 @@ PROVIDER_FAILURE_KINDS: frozenset[str] = frozenset(
         PROVIDER_QUOTA_EXHAUSTED,
         PROVIDER_OOM_KILLED,
         PROVIDER_CREDENTIALS_REJECTED,
+        PROVIDER_REQUEST_REJECTED,
     }
 )
 """Registered provider observations; membership does not assign responsibility."""
@@ -288,6 +295,7 @@ FAILURE_KINDS: frozenset[str] = frozenset(
         AGENT_LIMIT,
         AGENT_INVALID_OUTPUT,
         GIT_WORKTREE_COMMIT_REJECTED,
+        AGENT_RUNTIME_UNSUPPORTED,
         MODEL_REQUEST_ERROR,
         MODEL_TRANSPORT_ERROR,
         MODEL_POLICY_RESPONSE_TIMEOUT,

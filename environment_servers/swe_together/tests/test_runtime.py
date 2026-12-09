@@ -203,6 +203,29 @@ async def test_interrupted_driver_leaves_no_cache_links_for_the_next_driver(prov
 
 
 @pytest.mark.asyncio
+async def test_publish_replaces_empty_directory_left_by_a_mount(provisioner):
+    root = Path(runtime.STORAGE_ROOT)
+    target = root / runtime.CACHE / provisioner.manifest["artifacts"]["opencode"]["sha256"]
+    # A workload mount of the file before it was published left an empty directory in its place.
+    target.mkdir(parents=True)
+    bundle = await provisioner.prepare("one")
+    assert target.is_file() and target.read_bytes() == b"opencode"
+    assert not list((root / runtime.CACHE).glob("*.upload-*"))
+    await provisioner.release("one")
+    assert not (root / bundle).exists()
+    await provisioner.close()
+
+
+@pytest.mark.asyncio
+async def test_publish_keeps_a_directory_with_content(provisioner):
+    target = Path(runtime.STORAGE_ROOT) / runtime.CACHE / provisioner.manifest["artifacts"]["opencode"]["sha256"]
+    (target / "keep").mkdir(parents=True)
+    with pytest.raises(RuntimeError, match="publish exited 1") as failure:
+        await provisioner.prepare("one")
+    assert "Directory not empty" in str(failure.value) and (target / "keep").is_dir()
+
+
+@pytest.mark.asyncio
 async def test_failed_worker_keeps_traceback_from_background_output(provisioner, monkeypatch):
     await provisioner.prepare("one")
     execute = provisioner.helper.exec

@@ -204,6 +204,21 @@ def test_a_credentials_stop_names_the_fix_then_the_recovery_as_gyms_own_stop_tex
     assert verdict["action"] == "fix the credentials, then run `gym eval resubmit GYM_JOB_ID BENCHMARK --recover`"
 
 
+def test_a_refused_sandbox_request_names_the_fix_then_the_recovery():
+    decision = _decision(
+        RecoveryAction.STOP,
+        "10 failure(s) typed provider_request_rejected: the sandbox has no egress allow list",
+        {IdentityState.TERMINAL: 10},
+    )
+    decision.evidence = _terminal("provider_request_rejected", 10)
+    verdict = operator_verdict(_failed_task(), decision)
+    assert verdict["state"] == "needs_action"
+    assert verdict["action"] == (
+        "fix the sandbox request (for example its network policy), then run "
+        "`gym eval resubmit GYM_JOB_ID BENCHMARK --recover`"
+    )
+
+
 def test_a_stop_no_rule_knows_names_no_command_and_never_a_fresh_submit():
     decision = _decision(RecoveryAction.STOP, "96 failure(s) have no registered kind", {IdentityState.UNKNOWN: 10})
     decision.evidence = [

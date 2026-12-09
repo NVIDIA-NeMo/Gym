@@ -1924,15 +1924,17 @@ def test_task_repository_project_config_follows_the_session_setting(setup, proje
     assert "OPENCODE_CONFIG_CONTENT" in payload["env"]
 
 
-@pytest.mark.parametrize("kind", ["error", "timeout", "length"])
+@pytest.mark.parametrize("kind", ["error", "timeout", "length", "timeout_after_length"])
 def test_partial_output_survives_model_failure_and_timeout(setup, kind, tmp_path):
     agent, sandbox = setup
     export = json.loads(sandbox.events)
     if kind == "error":
         export["messages"][-1]["info"]["error"] = {"message": "model rejected request"}
-    elif kind == "timeout":
+    elif kind.startswith("timeout"):
         sandbox.result["timed_out"] = True
         sandbox.result["return_code"] = -9
+        if kind == "timeout_after_length":
+            export["messages"][-1]["info"]["finish"] = "length"
     else:
         export["messages"][-1]["info"]["finish"] = "length"
     sandbox.events = json.dumps(export)
@@ -1946,13 +1948,21 @@ def test_partial_output_survives_model_failure_and_timeout(setup, kind, tmp_path
             assert "model rejected request" in result.json()["detail"]
         else:
             assert result.json()["status"] == "incomplete"
+            # The Responses API has a reason for the output-token limit and none for a time limit, and a time limit
+            # takes precedence over a last reply that ended at the output-token limit.
+            assert result.json()["incomplete_details"] == (
+                {"reason": "max_output_tokens"} if kind == "length" else None
+            )
             assert result.json()["output"][-1]["content"][0]["text"] == "Fixed"
+            # Only a context overflow states a cause in an incomplete reply.
+            assert "ng_agent_outcome" not in result.json()["metadata"]
         closed = client.post("/v1/agent_sessions/close", json=close_body(session_id))
         assert closed.status_code == 200
         invocation = next(
             record for record in closed.json()["agent_observations"]["records"] if record["kind"] == "agent_invocation"
         )
         assert invocation["status"] == ("failed" if kind == "error" else "incomplete")
+        assert invocation.get("error_type") == {"error": "server_error", "length": None}.get(kind, "timeout")
         assert invocation["conversation"][-1]["content"][0]["text"] == "Fixed"
         retry = client.post("/v1/agent_sessions/close", json=close_body(session_id))
         assert retry.json() == closed.json()
@@ -2086,18 +2096,18 @@ def test_model_error_does_not_hide_independent_execution_failures(setup, tmp_pat
 
 
 @pytest.mark.parametrize(
-    ("finish", "expected"),
+    ("finish", "expected", "reason"),
     [
-        ("stop", "completed"),
-        ("length", "incomplete"),
-        ("content-filter", "incomplete"),
-        ("tool-calls", "incomplete"),
-        ("error", "failed"),
-        ("unknown", "failed"),
-        (None, "failed"),
+        ("stop", "completed", None),
+        ("length", "incomplete", "max_output_tokens"),
+        ("content-filter", "incomplete", "content_filter"),
+        ("tool-calls", "incomplete", None),
+        ("error", "failed", None),
+        ("unknown", "failed", None),
+        (None, "failed", None),
     ],
 )
-def test_completed_model_turn_is_not_always_terminal(setup, tmp_path, finish, expected):
+def test_completed_model_turn_is_not_always_terminal(setup, tmp_path, finish, expected, reason):
     agent, sandbox = setup
     export = json.loads(sandbox.events)
     export["messages"][-1]["info"]["finish"] = finish
@@ -2112,6 +2122,7 @@ def test_completed_model_turn_is_not_always_terminal(setup, tmp_path, finish, ex
         else:
             assert result.status_code == 200
             assert result.json()["status"] == expected
+            assert result.json()["incomplete_details"] == (None if reason is None else {"reason": reason})
             assert result.json()["output"][-1]["content"][0]["text"] == "Fixed"
         closed = client.post("/v1/agent_sessions/close", json=close_body(created.json()["agent_session_id"]))
         assert closed.status_code == 200
@@ -2997,10 +3008,13 @@ async def test_context_limit_preserves_partial_work_without_hiding_cleanup_failu
     else:
         response = await task
         assert response.status == "incomplete"
+        # A context overflow has no reason in the Responses API: the root invocation names it below.
+        assert response.incomplete_details is None
         assert response.error is None
         assert response.output
         assert response.usage.total_tokens > 0
         assert agent.classify_outcome(assistant).failure_kind == "model_context_limit"
+        assert json.loads(response.metadata["ng_agent_outcome"]) == {"failure_kind": "model_context_limit"}
         assert agent_outcome_policy(response) == OutcomeAction.VERIFY
     closed = await agent.close_agent_session(request, AgentCloseSessionRequest(**close_body(session_id)))
     root = next(r for r in closed.agent_observations.records if r.kind == "agent_invocation")

@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Literal, Protocol, get_args, runtime_checkable
 from urllib.parse import urlsplit
 
-from nemo_gym.core.failure_kinds import PROVIDER_CREDENTIALS_REJECTED, FailureStage
+from nemo_gym.core.failure_kinds import PROVIDER_CREDENTIALS_REJECTED, PROVIDER_REQUEST_REJECTED, FailureStage
 from nemo_gym.core.failure_records import FailureBoundary, SandboxFailureDetails
 from nemo_gym.core.typed_exceptions import NgFailureEvent, sdk_error_details
 from nemo_gym.utils.exception_inspection import error_to_http_status
@@ -343,6 +343,20 @@ def sandbox_credentials_rejected(
     )
     rejected.__cause__ = error
     return rejected
+
+
+def sandbox_request_rejected(error: BaseException) -> NgFailureEvent | None:
+    """``error`` when it is a provider's typed refusal of the sandbox request itself; else ``None``.
+
+    The provider decides the kind (see ``PROVIDER_REQUEST_REJECTED``); the same request is refused again.
+    """
+    if isinstance(error, NgFailureEvent) and error.failure_kind == PROVIDER_REQUEST_REJECTED:
+        return error
+    return None
+
+
+class SandboxProviderOptionTypeError(TypeError):
+    """A provider rejected the type of an option in a sandbox spec."""
 
 
 class SandboxCreateError(RuntimeError):
@@ -669,6 +683,18 @@ class SupportsSandboxIndependentUploads(Protocol):
 
 
 @runtime_checkable
+class SupportsSandboxToolSidecarAttestation(Protocol):
+    """Resolve a Resources tool host from the live backend's group membership and service binding.
+
+    Implementations must check the named sidecar and its tool port independently of the borrower's serialized
+    descriptor. Return the HTTP origin reserved for that sidecar in the main container's network namespace,
+    or None if the binding cannot be established.
+    """
+
+    async def attested_tool_sidecar_url(self, handle: SandboxHandle, sidecar: str) -> str | None: ...
+
+
+@runtime_checkable
 class SupportsSandboxEndpoint(Protocol):
     """Optional provider capability for resolving declared service ports."""
 
@@ -706,6 +732,17 @@ class SupportsSandboxSidecars(Protocol):
 
     def sidecar_host(self, handle: SandboxHandle, sidecar: str) -> str:
         """The host name or address at which the sandbox reaches ``sidecar``'s ports; it need not resolve elsewhere."""
+        ...
+
+
+@runtime_checkable
+class SupportsSandboxSidecarUpload(Protocol):
+    """Optional upload into a provider's sidecars, for a caller that stages files there."""
+
+    async def upload_sidecar_file(
+        self, handle: SandboxHandle, sidecar: str, source_path: Path, target_path: str
+    ) -> None:
+        """Upload one local file into ``sidecar``, for example a service's runtime or its configuration."""
         ...
 
 
