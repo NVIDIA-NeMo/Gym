@@ -13,6 +13,7 @@ from nemo_gym.client.server_client import ServerClient
 from nemo_gym.config.config_types import BaseServerConfig, ConfigError
 from nemo_gym.config.global_config import maybe_get_global_config_dict, scoped_global_config_dict
 from nemo_gym.core.episode_types import EpisodeId
+from nemo_gym.core.failure_kinds import FailureClass
 from nemo_gym.core.failure_records import EpisodeFailure
 from nemo_gym.environment.in_process import (
     PlannedBenchmark,
@@ -172,6 +173,44 @@ class TestOutcomes:
         assert result == outcome
         assert result.raw == raw
 
+    @pytest.mark.parametrize(
+        "raw, attribution, masked",
+        [
+            ({"reward": 0.0, "failure_kind": "model_context_limit"}, FailureClass.MODEL, False),
+            ({"reward": 0.0, "failure_kind": "provider_unavailable"}, FailureClass.EVALUATION, False),
+            ({"reward": 0.0, "mask_sample": True, "failure_kind": "session_lost"}, FailureClass.EVALUATION, True),
+            # The saved stage reaches the classification: an OOM in the agent's turn is the model's.
+            (
+                {"reward": 0.0, "failure_kind": "provider_oom_killed", "_ng_failure_stage": "agent"},
+                FailureClass.MODEL,
+                False,
+            ),
+            # An attribution the environment applied wins over the kind's default, as it does in `gym eval` recovery.
+            (
+                {
+                    "reward": 0.0,
+                    "mask_sample": True,
+                    "failure_kind": "session_lost",
+                    "failure_outcome_action": "fail",
+                    "failure_outcome_attribution": "unknown",
+                },
+                FailureClass.UNKNOWN,
+                True,
+            ),
+        ],
+    )
+    async def test_a_reported_failure_says_whose_it_is(
+        self, monkeypatch: pytest.MonkeyPatch, raw: dict, attribution: FailureClass, masked: bool
+    ) -> None:
+        runner = TaskRunner([_row("a")], registry_server=HEAD)
+        monkeypatch.setattr(RolloutCollectionHelper, "run_outcomes", _FakeResults(raw))
+
+        result = await runner.run_task("a")
+
+        assert result.failure is not None
+        assert result.failure.attribution == attribution
+        assert result.masked is masked
+
 
 def _record(
     *,
@@ -212,21 +251,41 @@ class TestTaskFailure:
         assert TaskFailure(kind=kind, source="environment", delivery="delivered").domain == domain
 
     @pytest.mark.parametrize(
-        "kind, evaluation_side",
+        "kind, stage, http_status, attribution",
         [
-            ("model_request_error", False),
-            ("agent_timeout", False),
-            ("model_transport_error", True),
-            ("agent_run_error", True),
-            ("agent_request_failed", True),
-            ("myenv:bad_input", None),
-            ("not_a_kind", None),
+            # The evaluated system caused these: a caller counts them against it.
+            ("model_context_limit", None, None, FailureClass.MODEL),
+            ("agent_timeout", None, None, FailureClass.MODEL),
+            ("malformed_answer", None, None, FailureClass.MODEL),
+            ("model_request_error", None, 400, FailureClass.MODEL),
+            # The evaluation's infrastructure caused these, though `domain` is `model` for the first two.
+            ("model_transport_error", None, None, FailureClass.EVALUATION),
+            ("model_request_error", None, 503, FailureClass.EVALUATION),
+            ("agent_request_failed", None, None, FailureClass.EVALUATION),
+            ("provider_unavailable", None, None, FailureClass.EVALUATION),
+            # The stage decides an OOM: in the agent's turn the model's work ran out of memory, during seed Gym's did.
+            ("provider_oom_killed", "agent", None, FailureClass.MODEL),
+            ("provider_oom_killed", "seed", None, FailureClass.EVALUATION),
+            ("provider_oom_killed", None, None, FailureClass.UNKNOWN),
+            ("myenv:bad_input", None, None, FailureClass.UNKNOWN),
+            ("not_a_kind", None, None, FailureClass.UNKNOWN),
         ],
     )
-    def test_evaluation_side_tells_a_model_outcome_from_an_evaluation_fault(
-        self, kind: str, evaluation_side: bool | None
+    def test_attribution_says_whose_failure_it_is_from_kind_stage_and_status(
+        self, kind: str, stage: str | None, http_status: int | None, attribution: FailureClass
     ) -> None:
-        assert TaskFailure(kind=kind, source="environment", delivery="delivered").evaluation_side is evaluation_side
+        failure = TaskFailure(
+            kind=kind, source="environment", delivery="delivered", stage=stage, http_status=http_status
+        )
+
+        assert failure.attribution == attribution
+
+    def test_an_attribution_the_reporter_applied_is_kept(self) -> None:
+        failure = TaskFailure(
+            kind="agent_timeout", source="environment", delivery="delivered", attribution=FailureClass.EVALUATION
+        )
+
+        assert failure.attribution == FailureClass.EVALUATION
 
 
 class TestFailedRuns:
@@ -274,6 +333,35 @@ class TestFailedRuns:
         assert (failure.kind, failure.source, failure.delivery) == (kind, source, delivery)
         assert failure.http_status is None
         assert failure.exception_type is None
+
+    @pytest.mark.parametrize(
+        "record, attribution",
+        [
+            # The `/run` call itself failed (here, the agent never answered): Gym's fault, so retry it.
+            (
+                _record(delivery="possibly_delivered", http_status=None, exception_type="ServerDisconnectedError"),
+                FailureClass.EVALUATION,
+            ),
+            # The environment named the model's own cause in the agent's turn: count it against the model.
+            (
+                _record(source="environment", kind="model_context_limit", stage="agent", http_status=None),
+                FailureClass.MODEL,
+            ),
+            # A model server's 5xx is the evaluation's failure, though the kind alone is the model's.
+            (_record(source="environment", kind="model_request_error", http_status=502), FailureClass.EVALUATION),
+        ],
+    )
+    async def test_a_failed_run_says_whose_failure_it_is(
+        self, monkeypatch: pytest.MonkeyPatch, record: RolloutFailureRecord, attribution: FailureClass
+    ) -> None:
+        runner = TaskRunner([_row("a")], registry_server=HEAD)
+        monkeypatch.setattr(RolloutCollectionHelper, "run_outcomes", _FakeResults(record))
+
+        result = await runner.run_task("a")
+
+        assert result.reward is None
+        assert result.failure is not None
+        assert result.failure.attribution == attribution
 
 
 class TestRolloutMetrics:
