@@ -117,6 +117,38 @@ swe_next_opencode_sandboxed_agent:
         compaction:
           auto: false
           prune: false
+# The remaining batch_configs/swe_20261118.yaml pairings install the same mounted binary. Without it, OpenCode is
+# downloaded from opencode.ai, which the DeepSWE agent sandbox cannot reach: setup fails and the rollout never runs.
+deepswe_external1_opencode_sandboxed_agent:
+  responses_api_agents:
+    opencode_sandboxed_agent:
+      remote_opencode_install_script_path: /mnt/s3-data/data/harness/opencode/install.sh
+      remote_opencode_binary_path: /mnt/s3-data/data/harness/opencode/linux-x64/1.17.11/opencode
+swemer_ultra_opencode_sandboxed_agent:
+  responses_api_agents:
+    opencode_sandboxed_agent:
+      remote_opencode_install_script_path: /mnt/s3-data/data/harness/opencode/install.sh
+      remote_opencode_binary_path: /mnt/s3-data/data/harness/opencode/linux-x64/1.17.11/opencode
+r2e_gym_opencode_sandboxed_agent:
+  responses_api_agents:
+    opencode_sandboxed_agent:
+      remote_opencode_install_script_path: /mnt/s3-data/data/harness/opencode/install.sh
+      remote_opencode_binary_path: /mnt/s3-data/data/harness/opencode/linux-x64/1.17.11/opencode
+swe_gym_opencode_sandboxed_agent:
+  responses_api_agents:
+    opencode_sandboxed_agent:
+      remote_opencode_install_script_path: /mnt/s3-data/data/harness/opencode/install.sh
+      remote_opencode_binary_path: /mnt/s3-data/data/harness/opencode/linux-x64/1.17.11/opencode
+swemer_oml_opencode_sandboxed_agent:
+  responses_api_agents:
+    opencode_sandboxed_agent:
+      remote_opencode_install_script_path: /mnt/s3-data/data/harness/opencode/install.sh
+      remote_opencode_binary_path: /mnt/s3-data/data/harness/opencode/linux-x64/1.17.11/opencode
+swe_internal_v1_opencode_sandboxed_agent:
+  responses_api_agents:
+    opencode_sandboxed_agent:
+      remote_opencode_install_script_path: /mnt/s3-data/data/harness/opencode/install.sh
+      remote_opencode_binary_path: /mnt/s3-data/data/harness/opencode/linux-x64/1.17.11/opencode
 swe_rebench_resources_server:
   resources_servers:
     swe_rebench:
