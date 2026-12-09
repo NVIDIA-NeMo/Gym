@@ -52,6 +52,8 @@ MAX_ONGOING_REQUESTS_PER_INSTANCE = 65536
 # aiohttp's default 300 s total timeout would cut off long generations with a 500; vLLM
 # bounds each request itself, so the proxy adds no limit of its own.
 PROXY_TIMEOUT = aiohttp.ClientTimeout(total=None)
+# The job's collector port variable, as executors/otel.py names it: this file runs in the model container, without Gym.
+COLLECTOR_HTTP_PORT_ENV = "GYM_OTEL_HTTP_PORT"
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -70,7 +72,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--trust-remote-code", action="store_true")
     parser.add_argument("--served-model-name", default=None)
     parser.add_argument("--extra-args", default="", help="Raw extra flags appended verbatim to `vllm serve`.")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    # The traces flag names the job's collector port as a shell variable, which reaches the gateway unexpanded. Only
+    # that variable is replaced, here in the process job.sh started: every other flag reaches `vllm serve` as written.
+    port = os.environ.get(COLLECTOR_HTTP_PORT_ENV)
+    if port:
+        args.extra_args = args.extra_args.replace(f"${{{COLLECTOR_HTTP_PORT_ENV}}}", port)
+    return args
 
 
 def free_local_port() -> int:
@@ -158,7 +166,8 @@ class VLLMInstance:
         # RAY_ADDRESS makes vLLM's own Ray executor join this cluster instead of starting its own.
         env = {**os.environ, "RAY_ADDRESS": ray.get_runtime_context().gcs_address}
         self._proc = subprocess.Popen(cmd, env=env)
-        self._session = aiohttp.ClientSession(timeout=PROXY_TIMEOUT)
+        # limit=0 lifts aiohttp's default 100-connection cap; max_ongoing_requests already bounds in-flight requests.
+        self._session = aiohttp.ClientSession(timeout=PROXY_TIMEOUT, connector=aiohttp.TCPConnector(limit=0))
         self._wait_until_healthy()
 
     def _wait_until_healthy(self) -> None:
@@ -208,6 +217,7 @@ def main(argv: list[str] | None = None) -> None:
 
     # Covers the single-node path; the multi-node path exports this before `ray start` runs.
     os.environ.setdefault("RAY_SERVE_QUEUE_LENGTH_RESPONSE_DEADLINE_S", "1.0")
+    os.environ.setdefault("RAY_SERVE_PROXY_PREFER_LOCAL_NODE_ROUTING", "0")
     try:
         ray.init(address="auto")
     except ConnectionError:

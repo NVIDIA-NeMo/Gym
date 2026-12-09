@@ -88,7 +88,8 @@ Claude Code talks to the model via the Anthropic Messages API (`/v1/messages`). 
 
 By default the agent runs with `--bare`, which skips auto-discovery of hooks, skills, plugins, MCP servers, memory, and CLAUDE.md so each scripted call starts clean and fast; Claude still has access to Bash, file read, and file edit tools. This isolation is the default because it keeps evals reproducible — a rollout depends only on the model, the task input, and the explicit config, not on ambient state of the host. This is the recommended mode for scripted and SDK calls per [Claude docs](https://code.claude.com/docs/en/headless#start-faster-with-bare-mode). The runtime is configurable via `bare`, `mcp_config`, and `settings` (see [Runtime capabilities](#runtime-capabilities)).
 
-Claude Code is auto-installed on first startup via npm or a local Node.js binary if not already on PATH.
+For local execution, Claude Code is auto-installed on the first local invocation
+via npm or a local Node.js binary if not already on PATH.
 
 ## Configuration
 
@@ -112,6 +113,7 @@ claude_code_agent:
       claude_code_version: null
       thinking: null
       max_thinking_tokens: null
+      fold_thinking: null
       bare: true
       mcp_config: null
       settings: null
@@ -122,13 +124,14 @@ claude_code_agent:
 - `anthropic_api_key`: Anthropic API key, or any non-empty string for local endpoints
 - `anthropic_base_url`: if set, used as `ANTHROPIC_BASE_URL`. Leave null for the real Anthropic API
 - `max_turns`: passed to `--max-turns`. Set to `null` to omit the flag entirely (unlimited turns)
-- `timeout`: per-request wall-clock seconds
+- `timeout`: per-request wall-clock seconds. On timeout the CLI is killed and the transcript streamed so far is returned
 - `system_prompt`: appended to Claude Code's built-in system prompt via `--append-system-prompt`. The data's system message (if any) is also appended after this.
 - `allowed_tools`: passed to `--allowedTools` (e.g. `"Bash,Read"`)
 - `disallowed_tools`: passed to `--disallowedTools`
 - `claude_code_version`: npm version to pin on auto-install (null means latest)
 - `thinking`: passed to `--thinking` (`disabled`, `adaptive`, or `enabled`)
 - `max_thinking_tokens`: passed to `--max-thinking-tokens` to cap thinking token usage
+- `fold_thinking`: whether thinking is folded into the assistant message text as `<think>...</think>`. `null` (default) folds it unless training-token capture is on. `false` returns the capture-style transcript without capture: thinking as separate `reasoning` items, so the final message holds only the answer (useful when a judge grades the final message). `true` is rejected under capture
 - `bare`: when `true` (default), pass `--bare` to skip auto-discovery of hooks, skills, plugins, MCP servers, memory, and CLAUDE.md. Set to `false` to let Claude Code discover those from `CLAUDE_CONFIG_DIR` and the working directory
 - `mcp_config`: path to an MCP server config file, passed to `--mcp-config`. Explicit, so it works regardless of `bare`
 - `settings`: path to a settings JSON layered into the per-run `CLAUDE_CONFIG_DIR/settings.json`. Top-level keys override the defaults; the `env` block is shallow-merged so telemetry stays disabled unless you override it
@@ -197,7 +200,268 @@ The skills path is resolved like `input_jsonl_fpath` (relative paths check the w
 
 ## Limitations
 
-- Eval only for now. Token IDs and logprobs are not wired up yet.
 - With `model_server`, model calls go through Gym and can be captured. Direct Anthropic or
   `anthropic_base_url` runs bypass Gym capture.
+- Enable training-token capture with run-level `token_id_capture.enabled: true` and either the
+  agent's `token_id_capture: true` or run-level `token_id_capture.all_agents: true`.
+- With training-token capture on, thinking is returned as separate `reasoning` items instead of
+  `<think>` text. The response `id` is the last non-empty served model response id from the main
+  conversation; subagent frames are excluded from this transcript. Pending tool calls remain as
+  `function_call` items with `status="incomplete"` when the CLI times out. These witnesses let Gym
+  attribute the parent transcript without assigning its reward to a subagent's captured chain.
+  The served id is not a declared terminal id on `/run`; capture still corroborates it against the
+  transcript. Without capture, thinking stays folded and unmatched tool calls remain omitted, unless
+  `fold_thinking: false` selects the capture-style transcript.
 - `turns_used` counts assistant messages, not tool calls.
+- Token usage covers every model call the CLI made, its subagents' included. Input counts the
+  prompt cache's reads and writes, and `cached_tokens` is the cache reads, or null when no cache
+  count was reported; `reasoning_tokens` is null, since Anthropic reports none. A run that ends on
+  its own takes it from the result event's `modelUsage` (its `usage` covers the main conversation
+  only). A run cut off at the timeout has no result event; it counts each call once by message id,
+  from Claude Code's session transcripts and its stream: a call that finished counts its final
+  usage, and a call cut off in flight counts the input it was sent with but no output, which is
+  reported only when a call ends. A call cut off before Claude Code recorded it, seconds after it
+  started, is in neither and is not counted. Context compaction is missing, since Claude Code leaves
+  it out of its transcripts (each compaction is one call over the whole context, about 0.5% of a
+  long run's input).
+- With model-call capture, a sandbox activation and the agent's own `/run` take their usage from the
+  captured calls that their observations name. These are the calls of the assistant records and the
+  summary calls of the compactions: the call whose answer is the persisted summary, and the requests
+  for a summary whose answers Claude Code did not use. A run cut off at the timeout then counts its
+  compactions too. The usage stays Claude Code's own count, and the observations hold the gap
+  `model_usage_reconciliation_unavailable`, in five cases. A completed compaction has no captured
+  summary call. A call that an invocation names is not captured exactly once. The capture holds a
+  request for a summary that used tokens, that no invocation names and that states the session of
+  one of the activation's invocations, or no session. The invocations name no call. A named call
+  lacks a token count. A request for a summary used tokens where it was answered. A request that was
+  not answered is taken to have used tokens too where the model server began an answer with a
+  successful status, unless the capture counts zero tokens for it. That covers a stream that ended
+  without its last event, raised or was cancelled. A refused request does not leave the usage
+  unreconciled: neither one that got an HTTP error, nor one that the model server answered with HTTP
+  200 and counts of zero. The agent names no request for a summary that was not answered. It names
+  one whose answer Claude Code did not use only where the run has one invocation, that invocation
+  has a compaction, and the request states the invocation's session in `metadata.user_id`. The
+  requests of Claude Code 2.1.312 state it there. So the third case arises with a request that was
+  not answered and that used tokens. It arises with a request that states such a session in a run
+  with several invocations, such as a run with a subagent, and in a run that states no compaction.
+  It also arises with a request that states no session, which can be a request of this activation or
+  of another one, because the capture of a rollout holds the calls of every activation. A request
+  that states the session of another activation does not leave the usage unreconciled.
+- Through a Gym model server, the Anthropic Messages responses carry the cache reads in
+  `cache_read_input_tokens`, so Claude Code counts them as against an Anthropic endpoint.
+- Without model-call capture, and in a run whose usage stays unreconciled, usage is Claude Code's
+  own count. Against vLLM it counts a call's prompt twice when the call's
+  final usage reports no uncached input: Claude Code then keeps the prompt total it was sent when
+  the call started and adds the cache reads and writes to it. With DeepSeek V4.1 Flash that is
+  about 1 call in 135, or 0.7% extra input.
+- Runs set `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`, so Bash has no `run_in_background` option and every
+  command runs in the foreground under the Bash tool's timeout. The CLI waits for background tasks before it
+  exits, so a backgrounded command would hold the run open after the final answer.
+
+## Sandbox execution
+
+The same `claude_code_agent` supports standard agent sessions. An EnvironmentServer
+seeds `/v1/agent_sessions`, sends one text activation to the rollout-scoped
+`/v1/responses`, and closes `/v1/agent_sessions/close` to collect observations.
+Retries of the same activation reuse its result; a different activation requires a
+new session. Unseeded requests retain the existing local behavior.
+
+For an agent-owned sandbox, add these fields to the agent config:
+
+```yaml
+claude_code_version: "2.1.108"
+sandbox_provider: sandbox  # top-level provider config, shared with other harnesses
+sandbox_config:
+  image: ubuntu:24.04
+  workdir: /app
+sandbox_install_timeout_seconds: 600
+session_close_timeout_seconds: 60
+```
+
+The image must include coreutils, `gzip`, `tar`, and the libraries the Claude binary
+requires; it needs no Python. Seed installs a missing `bash` on a root image with `apk` or
+`apt-get`, and otherwise fails with a message that names it. Seed probes the sandbox's architecture and libc, downloads
+and caches the matching Linux x64/arm64 release on the **Gym host**, then compresses
+and uploads it in bounded pieces through the sandbox provider's file transfer API.
+The sandbox needs no internet access for runtime setup. The Gym host needs HTTPS
+access to the release service, or a supplied local binary as described below.
+
+The sandbox installer decompresses the transfer, verifies the native bytes, and
+atomically installs them in `/tmp/nemo-gym-claude-runtime-<version>`, separate from
+session state. A file lock serializes installation. Later seeds in the **same
+sandbox** verify the cached checksum and version before skipping the binary
+upload; a fresh sandbox still needs the transfer. Closing a borrowed session
+removes its private state and retains the shared runtime for subsequent sessions.
+
+Host downloads use the current user's owned, mode-0700
+`~/.cache/nemo_gym/claude` directory and are checked against the release manifest's
+SHA-256. Verified file identities are memoized in each worker; edits or replacements
+trigger verification again. Transfers stream from the compressed cache with at
+most four 1 MiB pieces staged or uploading per worker, shared across sessions.
+For an independently trusted checksum, set
+`sandbox_executable_sha256`. An offline Gym host can supply
+`sandbox_local_executable_path` pointing to a matching Linux binary on the host;
+alternatively, `sandbox_executable_path` names a binary already **inside the
+sandbox**. These two options are mutually exclusive and require
+`sandbox_executable_sha256`.
+
+`network_access: model_only` limits an agent-owned sandbox's egress to the model
+endpoint's host. The CLI is uploaded from the Agent Server, so setup needs no other
+host. The OpenSandbox policy is set when the sandbox is created, so a session that
+borrows a task sandbox rejects any value other than `inherit` (the default, the
+provider's network). Only the OpenSandbox provider enforces the policy, so every
+other provider rejects a restricted value, including ones with network controls of
+their own. `network_access` cannot be combined with
+`sandbox_config.provider_options.network_policy`. Claude uses no tool grants, so
+`model_and_tools` is rejected. Each of these refusals fails the seed with HTTP 422.
+Under `model_only` the image must already include `bash`: the step that installs a
+missing one on a root image runs after the sandbox starts, when the package mirrors
+are out of reach. A borrowed sandbox relies on its owner's network policy. The policy
+is only as strong as the OpenSandbox server's egress mode: in `dns` mode only name
+resolution is filtered, so a hard-coded IP bypasses it; `dns+nft` also enforces it at
+the IP layer and is needed for full isolation.
+
+With neither `model_server` nor `anthropic_base_url` set, the CLI calls Anthropic's
+API directly, so `model_only` allows `api.anthropic.com`, and the real API key is in
+the sandbox. This path has not been run live behind the deny policy. It stops fetches
+by host name, but that host also serves Anthropic's server-side web search, so the
+policy alone may not stop the model from searching: pair it with
+`disallowed_tools: WebSearch,WebFetch`. With a Gym model server, the sandbox holds
+only placeholder credentials and this does not arise; the benchmark profile uses one.
+
+Configure `model_server` as above, or `anthropic_base_url` and `anthropic_api_key`;
+the endpoint must be reachable from the sandbox. With `model_server`, only
+placeholder Anthropic credentials enter the sandbox; the configured direct
+Anthropic credential stays on the host. `resources_server` is needed only
+for the legacy agent `/run` path. Sandbox-only servers install no host CLI. For
+local execution, installation happens on the first local invocation; concurrent
+calls share setup, failures propagate, and a later call can retry.
+
+The default YAML selects composition with an Environment Server rather than acting as an unbound
+legacy swap source. To use `--resources-server X --agent-type claude_code_agent`
+with legacy swap configurations, explicitly restore
+`resources_server: {type: resources_servers, name: "???"}` on the agent. Existing
+resource-bound recipes retain their bindings.
+
+For borrowed execution, the seed request supplies `sandbox_access` with a direct
+provider connection descriptor and an absolute task `workdir`. Resources prepares
+the task directory; Claude Code only stages its own runtime and settings outside
+it. Required remote tool accesses are rejected: this adapter runs Claude Code's
+native tools. Optional static `mcp_config` and `settings` JSON files are staged
+from the agent server, with the same command options as local execution. A
+`skills.path` in the merged server config is copied into the session's
+`CLAUDE_CONFIG_DIR/skills`, including supporting files; skills disable `--bare`
+through the same command builder used locally. This fallback is sandbox-only:
+local `/run` uses only its explicit `skills_ref`, and unseeded `/v1/responses` does
+not pick up configured skills. The collector's
+run-level skills option remains unsupported for materialized task rows.
+
+Sandbox requests accept one user text prompt (a string or a single user message),
+optionally preceded by one system message. Assistant/developer messages, multiple
+user turns, and request `instructions` are rejected with HTTP 422 so history or
+instructions cannot be silently dropped. Use the leading system message or
+`system_prompt` for instructions. One session runs one activation and does not
+resume a previous Claude conversation. Local prompt conversion is unchanged.
+
+Sandbox requests may set `metadata.agent_timeout_sec` to a positive number of
+seconds, encoded as a string. This bounds the activation's model and tool work,
+capped by the configured `timeout`; missing or invalid values use that ceiling.
+Other metadata keys are rejected with HTTP 422. Setup and cleanup keep their
+separate limits.
+
+The shared `SandboxSession` supervisor stops the harness before reading its
+dedicated stdout stream and native transcripts. The runner keeps `events.jsonl`,
+`stderr.log`, and `runtime.json` separate from supervisor diagnostics. Close returns the observation bundle, disconnects
+borrowed sandboxes, and stops agent-owned sandboxes. The task directory remains
+available to the borrowed sandbox's owner for verification. `timeout` bounds
+harness execution; setup and close use the limits above. The close response's
+`cleanup_confirmed` reports whether harness termination was witnessed or an owned
+sandbox was stopped. A false value can accompany successful borrowed-connection
+release; the owner must destroy that sandbox and leave the activation ungraded.
+
+A sandbox activation that Claude Code ends because a model request failed is returned `failed` with the cause in
+`metadata.ng_agent_outcome`. The Environment Server's `agent_outcome_policy` acts on that cause. The cause is
+`model_request_error` with the HTTP status that the `result` event of Claude Code states in `api_error_status`. A
+request that got no HTTP response, such as a refused connection, ends the turn for an API error without a status, and
+the cause is `model_transport_error`. Claude Code 2.1.312 does not wait after the status 400, 413 or 422, and the turn
+ends within a second. After 413 it sends no further request. After 400 or 422 it sends the request again without a
+wait, each time without one or more of its beta features, and it ends the turn when the last of these requests is
+refused. With the agent's default settings it sends three requests in all, and six with `bare: false`. After the status
+401, 429, 500 or 503 it repeats the request ten times, and after a refused connection it states ten retries, unless
+`CLAUDE_CODE_MAX_RETRIES` in `extra_env` sets another number. In both cases the wait before each retry grows from about
+half a second to between 30 and 40 seconds, and the turn ends after about three minutes. An activation that failed for
+another reason states no cause, and the Environment Server verifies it.
+
+A turn that Claude Code ended because the model's replies stopped at the per-call output cap is not a failed model
+request. Its `result` event states `api_error: "max_output_tokens"` and no status, although every request got a
+response. Claude Code 2.1.312 wrote that event after four replies with the stop reason `max_tokens`: the first
+reply and three that answered its request to resume. The activation is returned `incomplete` with
+`incomplete_details.reason` `max_output_tokens`. It states no cause, and the Environment Server verifies it.
+
+A turn that ended on a request above the model's context window is returned `incomplete`, without an error, with the
+cause `model_context_limit` in `metadata.ng_agent_outcome`. The Environment Server verifies an `incomplete` response,
+whatever its `agent_outcome_policy` holds. The agent recognizes two `result` events of Claude Code 2.1.312. In one,
+Claude Code names the overflow itself with the terminal reason `prompt_too_long`. In the other, vLLM refused the
+request with the status 400 and a message that names the maximum context length or the maximum model length, such as
+`This model's maximum context length is 32768 tokens.` Claude Code states that refusal like a refused parameter: the
+text of its `result` event is `API Error: 400` and then the engine's message, which the agent reads. A message that
+names the window can also state the request's output budget, which is the number of output tokens that the request
+asked for. An example is `40000 in the completion` for a window of 32768 tokens. No prompt fits a request whose output
+budget exceeds the whole window, so the engine refused a parameter. When the agent reads such a budget and window from
+the message, the turn stays `failed` with `model_request_error`. So does a turn whose request the engine refused with
+the status 400 for another reason, such as an unsupported parameter value.
+
+When Claude Code calls Gym's vLLM model server, that server decides whether a refusal that names the window reaches
+it. The model server can first send the refused call to the engine once more with a lower output budget. With its
+defaults it does that only for an output budget above the whole window (`refit_output_budget_to_window`), not for one
+that fits the window (`refit_output_budget_to_prompt`). For an output budget above the whole window it sends no second
+call when `refit_output_budget_to_window` is `false`, and in a few other cases, such as a prompt that leaves no output
+token. After a second call, Claude Code gets the engine's reply to it, or the model server answers the second refusal
+as the next sentences describe. It passes a refusal on to Claude Code when `propagate_context_overflow_errors` is
+`true`, and with either value for a call under token capture with `token_id_capture.parent_resolution: source_history`.
+Otherwise it answers the request with an empty reply that has the stop reason `max_tokens`. The turn then ends at the
+per-call output cap, as the paragraph about that cap describes. A refusal from an endpoint behind `anthropic_base_url`
+reaches Claude Code as that endpoint sends it.
+
+`configs/profiles/benchmark.yaml` is a swappable profile for benchmarks whose Resources server supplies no sandbox,
+such as HLE. It leaves `resources_server.name` unset (`???`), so Gym composes this agent onto the benchmark's own
+agent instance, and each session creates its own sandbox through the `sandbox` provider. That sandbox must reach the
+model server by address, so the profile sets `use_absolute_ip: true` and keeps the head server and the agent itself
+on `127.0.0.1`: the head server's config endpoint is unauthenticated, and an unseeded request to the agent runs the
+harness on the Gym host. It also points the CLI at the `policy_model` Gym model server, which serves the Anthropic
+Messages API, with an empty `anthropic_api_key`, and pins `claude_code_version`, which sandbox sessions require. The
+profile sets the sandbox's lifetime (`ttl_s`), which OpenSandbox otherwise ends after 10 minutes. Supply the image
+in `sandbox_config.image`; set other `sandbox_config` keys under the profile's own instance name,
+`claude_code_agent.responses_api_agents.claude_code_agent.sandbox_config`.
+It sets `network_access: model_only`, so the sandbox reaches only the model server; the image must
+include `bash`.
+
+HLE, HLE Diamond, GPQA and APEX Shortlist need no Environment Server setting: their judges serve no tools, so their
+Environment Servers grant the agent none. This agent rejects a required `direct_http` grant with a 422, so a
+benchmark whose Resources server serves its tools over direct HTTP does not pair with it.
+
+### Task-container settings
+
+These settings are off by default. They run Claude Code the way a harness started in the task
+container runs it, for benchmarks that grade such a harness.
+
+- `instruction_on_stdin` (sandbox sessions): pass the instruction on the CLI's stdin, as Harbor 0.24's
+  claude-code agent pipes it, instead of as an argument. It then never appears on a command line that an
+  agent's `pkill -f <word from its task>` could match.
+- `reasoning_effort`: passed to `--effort` (`low`, `medium`, `high`, `xhigh` or `max`), as Harbor passes
+  its reasoning effort.
+- `max_output_tokens`: the per-call output cap, as `CLAUDE_CODE_MAX_OUTPUT_TOKENS` (null keeps the CLI's
+  default).
+- `extra_env`: further client environment, e.g. `{API_TIMEOUT_MS: "3600000", CLAUDE_CODE_AUTO_COMPACT_WINDOW:
+  "1000000"}`. The variables the agent sets itself (endpoint, credentials, model, `CLAUDE_CONFIG_DIR`, the
+  output cap) are rejected.
+- `allow_root_workdir` (sandbox sessions): accept a task working directory of `/` (images without a
+  `WORKDIR`); the runtime and session files stay under `/tmp`, as a harness's own files do there.
+- `harbor_system_dependencies` (sandbox sessions): before installing Claude Code, run Harbor 0.24's
+  system-dependency step for its claude-code agent: curl, bash, nodejs, npm and procps, each installed with
+  the first package manager found (apt-get, dnf, yum, apk) when its commands are missing. Agents under
+  Harbor therefore have `node`, `npm`, `ps` and `pkill` even where the task image lacks them. As in
+  Harbor, a failed install (a nonzero package-manager exit, or the step's time limit,
+  `system_dependencies_timeout_seconds`, default 1800) fails session setup, so the episode is retried rather
+  than graded without those tools. With no supported package manager, Harbor only warns, and so does this
+  step.

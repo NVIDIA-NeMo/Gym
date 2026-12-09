@@ -3,7 +3,6 @@
 
 import asyncio
 import json
-import shutil
 import subprocess
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
@@ -12,41 +11,37 @@ import pytest
 from aiohttp import ClientResponseError
 from fastapi.testclient import TestClient
 
-from nemo_gym.server_utils import ServerClient
+from nemo_gym.client import ServerClient
+from nemo_gym.core import MODEL_REQUEST_ERROR
+from responses_api_agents.pi_agent.app import PiAgent
+from responses_api_agents.pi_agent.tests.test_sandbox import _pinned_pi_package
 from responses_api_models.openai_model.app import SimpleModelServer, SimpleModelServerConfig
 
 
 def test_outcome_extension_uses_pinned_pi_context_classifier(tmp_path: Path) -> None:
-    node, pi = shutil.which("node"), shutil.which("pi")
-    if not node or not pi:
-        pytest.skip("Installed Pi and Node are required for the real extension-loader contract")
-    package = Path(pi).resolve().parents[1]
-    manifest = package / "package.json"
-    if not manifest.exists() or json.loads(manifest.read_text()).get("version") != "0.80.2":
-        pytest.skip("This integration targets pinned Pi 0.80.2")
+    node, package = _pinned_pi_package()
     loader = package / "dist/core/extensions/loader.js"
     extension = Path(__file__).parents[1] / "outcome.mjs"
     script = """
 import assert from 'node:assert/strict';
+// Pi's JSON mode points process.stdout.write, which console.log uses, at stderr before extensions load.
+process.stdout.write = (chunk) => process.stderr.write(chunk);
 const { loadExtensions } = await import(process.argv[1]);
 const loaded = await loadExtensions([process.argv[2]], process.argv[3]);
 assert.deepEqual(loaded.errors, []);
 const [handler] = loaded.extensions[0].handlers.get('message_end');
-const records = [];
-console.log = line => records.push(JSON.parse(line));
-for (const [errorMessage, expected] of [
-  ['400 maximum context length is 262144 tokens', true],
-  ['429 Too many requests: rate limit exceeded', false],
-  ['503 Service unavailable', false],
-  ['Connection error.', false],
-  ['401 Incorrect API key', false],
+for (const errorMessage of [
+  '400 maximum context length is 262144 tokens',
+  '429 Too many requests: rate limit exceeded',
+  '503 Service unavailable',
+  'Connection error.',
+  '401 Incorrect API key',
+  '400 status code (no body)',
+  '413 status code (no body)',
 ]) {
   await handler({message: {role: 'assistant', stopReason: 'error', errorMessage}}, {model: {contextWindow: 262144}});
-  assert.deepEqual(records.at(-1), {type: 'ng_pi_outcome', context_overflow: expected});
 }
-const count = records.length;
 await handler({message: {role: 'toolResult'}}, {});
-assert.equal(records.length, count);
 """
     result = subprocess.run(
         [node, "--input-type=module", "-e", script, loader.as_uri(), str(extension), str(tmp_path)],
@@ -56,24 +51,28 @@ assert.equal(records.length, count);
         timeout=30,
     )
     assert result.returncode == 0, result.stderr
+    # The events reach the real stdout, which the sandbox runner records; tool results add none.
+    assert [json.loads(line) for line in result.stdout.splitlines()] == [
+        {"type": "ng_pi_outcome", "context_overflow": overflow}
+        for overflow in (True, False, False, False, False, False, False)
+    ]
 
 
 @pytest.mark.parametrize(
     "status,message,context_overflow",
-    [(400, "This model's maximum context length is 262144 tokens.", True), (503, "Service unavailable", False)],
+    [
+        (400, "This model's maximum context length is 262144 tokens.", True),
+        (400, "Rejected request", False),
+        (401, "Invalid key", False),
+        (429, "Rate limit", False),
+        (503, "Service unavailable", False),
+    ],
 )
 @pytest.mark.parametrize("delayed", [False, True])
 def test_pinned_pi_classifies_model_server_http_error(
     monkeypatch: pytest.MonkeyPatch, status: int, message: str, context_overflow: bool, delayed: bool
 ) -> None:
-    node, pi = shutil.which("node"), shutil.which("pi")
-    if not node or not pi:
-        pytest.skip("Installed Pi and Node are required for the real SDK contract")
-    package = Path(pi).resolve().parents[1]
-    manifest = package / "package.json"
-    if not manifest.exists() or json.loads(manifest.read_text()).get("version") != "0.80.2":
-        pytest.skip("This integration targets pinned Pi 0.80.2")
-    sdk = package / "node_modules/@earendil-works/pi-ai/dist"
+    node, package = _pinned_pi_package()
     server = SimpleModelServer(
         config=SimpleModelServerConfig(
             host="127.0.0.1",
@@ -96,7 +95,7 @@ def test_pinned_pi_classifies_model_server_http_error(
         raise error
 
     if delayed:
-        monkeypatch.setattr("nemo_gym.base_responses_api_model._CHAT_KEEPALIVE_SECONDS", 0.001)
+        monkeypatch.setattr("nemo_gym.models.base_responses_api_model._CHAT_KEEPALIVE_SECONDS", 0.001)
     server._client = MagicMock(create_chat_completion=AsyncMock(side_effect=reject))
     with TestClient(server.setup_webserver()) as client:
         response = client.post(
@@ -114,8 +113,8 @@ const wire = JSON.parse(fs.readFileSync(0, 'utf8'));
 globalThis.fetch = async () => new Response(wire.body, {
   status: wire.status, headers: {'content-type': wire.content_type},
 });
-const {streamSimple} = await import(process.argv[1]);
-const {isContextOverflow} = await import(process.argv[2]);
+const {streamSimple} = await import("@earendil-works/pi-ai/api/openai-completions");
+const {isContextOverflow} = await import("@earendil-works/pi-ai");
 const model = {id: 'test', name: 'test', api: 'openai-completions', provider: 'openai',
   baseUrl: 'http://gym.invalid/v1', reasoning: false, input: ['text'],
   cost: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0}, contextWindow: 262144, maxTokens: 32768};
@@ -123,17 +122,14 @@ const result = await streamSimple(model, {messages: [{role: 'user', content: 'hi
   {apiKey: 'test', maxRetries: 0}).result();
 assert.equal(result.stopReason, 'error');
 assert.ok(result.errorMessage.includes(wire.message), result.errorMessage);
+assert.deepEqual(result.content, []);
+assert.equal(result.usage.input + result.usage.output, 0);
 assert.equal(isContextOverflow(result, model.contextWindow), wire.context_overflow);
+process.stdout.write(JSON.stringify({stopReason: result.stopReason, errorMessage: result.errorMessage}));
 """
     result = subprocess.run(
-        [
-            node,
-            "--input-type=module",
-            "-e",
-            script,
-            (sdk / "api/openai-completions.js").as_uri(),
-            (sdk / "index.js").as_uri(),
-        ],
+        [node, "--input-type=module", "-e", script],
+        cwd=package,
         input=json.dumps(
             {
                 "status": response.status_code,
@@ -149,3 +145,6 @@ assert.equal(isContextOverflow(result, model.contextWindow), wire.context_overfl
         timeout=30,
     )
     assert result.returncode == 0, result.stderr
+    # The adapter types the pinned Pi's message by its status, which the episode outcome policy reads.
+    outcome = PiAgent.classify_outcome(MagicMock(spec=PiAgent), json.loads(result.stdout))
+    assert (outcome.failure_kind, outcome.status_code) == (MODEL_REQUEST_ERROR, status)

@@ -16,8 +16,8 @@
 """Outcome reward for synthetic GeoBenchX-style tasks.
 
 solve:   1 when the final answer is within tolerance of a ground-truth value
-         computed by replaying a reference plan through the real tools, and the
-         model did not reject the task.
+         computed by replaying a reference plan through the real tools, after
+         at least one tool call, and the model did not reject the task.
 reject:  1 when the model's last tool call is reject_task.
 control: 1 when the answer is correct and no tool was called.
 """
@@ -29,7 +29,7 @@ import re
 from typing import Any
 
 
-_ANSWER = re.compile(r"answer\s*[:=]\s*\**\s*(-?[\d,]*\.?\d+)", re.IGNORECASE)
+_ANSWER = re.compile(r"answer\s*\**\s*[:=]\s*\**\s*(-?[\d,]*\.?\d+)", re.IGNORECASE)
 
 
 def parse_output(output: list[Any]) -> tuple[list[str], str]:
@@ -78,7 +78,8 @@ def score(task: dict[str, Any], output: list[Any]) -> dict[str, Any]:
         )
     else:
         correct = (
-            not rejected
+            bool(calls)
+            and not rejected
             and answer is not None
             and close_enough(answer, task["answers"], task["rel_tol"], task["abs_tol"])
         )

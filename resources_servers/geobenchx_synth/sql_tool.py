@@ -187,6 +187,7 @@ class DuckdbSession:
                 self.connection.execute(f'CREATE VIEW "{name}" AS SELECT * FROM {schema}."{name}"')
         self.connection.execute("SET memory_limit = '1GB'")
         self.connection.execute("SET threads = 2")
+        self.connection.execute("SET temp_directory = ''")
         self.connection.execute("SET enable_external_access = false")
         self.connection.execute("SET lock_configuration = true")
 
@@ -206,15 +207,15 @@ class DuckdbSession:
             try:
                 relation = cursor.sql(query)
                 columns = []
-                for column, kind in zip(relation.columns, relation.types):
-                    quoted = '"' + column.replace('"', '""') + '"'
+                for position, kind in enumerate(relation.types, 1):
+                    column = f"#{position}"
                     if str(kind).startswith("GEOMETRY"):
-                        columns.append(f"ST_AsText({quoted}) AS {quoted}")
+                        columns.append(f"ST_AsText({column})")
                     elif str(kind) == "BLOB":
-                        wkt = f"ST_AsText(TRY(ST_GeomFromWKB({quoted})))"
-                        columns.append(f"COALESCE({wkt}, CAST({quoted} AS VARCHAR)) AS {quoted}")
+                        wkt = f"ST_AsText(TRY(ST_GeomFromWKB({column})))"
+                        columns.append(f"COALESCE({wkt}, CAST({column} AS VARCHAR))")
                     else:
-                        columns.append(quoted)
+                        columns.append(column)
                 rows = relation.project(", ".join(columns)).limit(self.max_rows + 1).fetchall()
                 header = list(relation.columns)
             except duckdb.InterruptException:
@@ -272,12 +273,19 @@ class SqlSandbox:
                 self._sessions[session_id] = session
                 evicted = []
                 while len(self._sessions) > self.max_sessions:
-                    old_id, old = self._sessions.popitem(last=False)
-                    self._states.pop(old_id, None)
-                    evicted.append(old)
+                    evicted.append(self._sessions.popitem(last=False)[1])
             for old in evicted:
-                old.close()
+                with old.lock:
+                    old.close()
         return session.run(query)
+
+    def release(self, session_id: str) -> None:
+        with self._lock:
+            session = self._sessions.pop(session_id, None)
+            self._states.pop(session_id, None)
+        if session:
+            with session.lock:
+                session.close()
 
     def close(self) -> None:
         with self._lock:

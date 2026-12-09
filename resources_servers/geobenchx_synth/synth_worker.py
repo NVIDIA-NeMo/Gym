@@ -15,14 +15,12 @@
 
 """Runs the upstream GeoBenchX tools against the synthetic-task catalog.
 
-Same line protocol as resources_servers/geobenchx/upstream_worker.py, plus
-    {"op": "answer", "session": str, "extract": dict}
-which the task generator uses to read ground truth out of a replayed session.
+Runs upstream_worker.main() with SynthWorker. The task generator calls
+SynthWorker.answer in-process to read ground truth out of a replayed session.
 """
 
 from __future__ import annotations
 
-import argparse
 import inspect
 import json
 import os
@@ -57,10 +55,10 @@ def _unique_selection(original):
 
 
 class SynthWorker(upstream_worker.Worker):
-    def __init__(self, upstream_src: str, max_sessions: int, catalog_path: str) -> None:
-        super().__init__(upstream_src, max_sessions)
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
         tools = self._tools
-        entries = json.loads(Path(catalog_path).read_text())
+        entries = json.loads((Path(os.environ["GEODATAPATH"]) / "catalog.json").read_text())
         tools.DATA_CATALOG.clear()
         tools.GEO_CATALOG.clear()
         tools.RASTER_CATALOG.clear()
@@ -74,7 +72,10 @@ class SynthWorker(upstream_worker.Worker):
         )
 
     def answer(self, session: str, extract: dict[str, Any]) -> dict[str, Any]:
-        value = _evaluate(self._state(session)["data_store"], extract)
+        entry = self._sessions.get(session)
+        if entry is None:
+            return {"ok": False, "result": upstream_worker.LOST_STATE, "lost_state": True}
+        value = _evaluate(entry[0]["data_store"], extract)
         return {"ok": value is not None, "value": value}
 
 
@@ -122,32 +123,5 @@ def _evaluate(store: dict[str, Any], e: dict[str, Any]) -> float | None:
     raise ValueError(f"unknown extract type {kind!r}")
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--upstream-src", required=True)
-    parser.add_argument("--catalog", required=True)
-    parser.add_argument("--max-sessions", type=int, default=64)
-    args = parser.parse_args()
-
-    protocol = os.fdopen(os.dup(sys.stdout.fileno()), "w", buffering=1)
-    os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
-
-    worker = SynthWorker(args.upstream_src, args.max_sessions, args.catalog)
-    protocol.write(json.dumps({"ready": True}) + "\n")
-    for line in sys.stdin:
-        if not line.strip():
-            continue
-        req = json.loads(line)
-        if req["op"] == "reset":
-            resp = worker.reset(req["session"])
-        elif req["op"] == "call":
-            resp = worker.call(req["session"], req["tool"], req.get("arguments") or {})
-        elif req["op"] == "answer":
-            resp = worker.answer(req["session"], req["extract"])
-        else:
-            resp = {"ok": False, "result": f"Error: unknown op {req['op']!r}"}
-        protocol.write(json.dumps(resp) + "\n")
-
-
 if __name__ == "__main__":
-    main()
+    upstream_worker.main(SynthWorker)

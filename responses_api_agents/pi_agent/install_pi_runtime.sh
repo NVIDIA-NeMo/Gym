@@ -27,10 +27,6 @@ install_packages() {
 }
 
 test "$(uname -s)" = Linux
-if ! command -v python3 >/dev/null 2>&1; then
-  install_packages python3
-fi
-python3 -c 'import sys; assert sys.version_info >= (3, 8), "Pi requires Python >=3.8"'
 case "$(uname -m)" in
   x86_64) arch=x64 ;;
   aarch64) arch=arm64 ;;
@@ -58,10 +54,13 @@ if [ ! -f "$runtime/ready" ]; then
   if ! command -v curl >/dev/null 2>&1; then
     packages+=(curl ca-certificates)
   fi
-  if [ "$platform" = linux-x64-musl ] && ! python3 -c 'import ctypes; ctypes.CDLL("libstdc++.so.6")' 2>/dev/null; then
+  # musl searches /lib, /usr/local/lib and /usr/lib by default.
+  if [ "$platform" = linux-x64-musl ] && [ ! -e /lib/libstdc++.so.6 ] && [ ! -e /usr/local/lib/libstdc++.so.6 ] \
+    && [ ! -e /usr/lib/libstdc++.so.6 ]; then
     packages+=(libstdc++)
   fi
-  install_packages "${packages[@]}"
+  # Bash < 4.4 treats an empty array as unbound under set -u.
+  install_packages ${packages[@]+"${packages[@]}"}
   mkdir -p "$runtime"
   cd "$runtime"
   # gzip and sha256sum -c work with Alpine's BusyBox; xz and --strict may not.
@@ -70,7 +69,8 @@ if [ ! -f "$runtime/ready" ]; then
   curl -fsSL --retry 3 "${node_dist}/SHASUMS256.txt" -o SHASUMS256.txt
   awk -v archive="$archive" '$2 == archive' SHASUMS256.txt | sha256sum -c -
   mkdir -p node
-  tar -xzf "$archive" --strip-components=1 -C node
+  # A root in a user namespace (rootless Podman) cannot take the archive's owner, uid 1000.
+  tar --no-same-owner -xzf "$archive" --strip-components=1 -C node
   if [ "$platform" = linux-x64-musl ] && ! "$runtime/node/bin/node" --version; then
     # Older Alpine images have libstdc++, but lack symbols needed by Node 22.
     # Give only this Node binary a private library; leave task libraries and env intact.
@@ -86,8 +86,10 @@ if [ ! -f "$runtime/ready" ]; then
   "$runtime/node/bin/node" --version
   PATH="$runtime/node/bin:$PATH" "$runtime/node/bin/node" \
     "$runtime/node/lib/node_modules/npm/bin/npm-cli.js" install \
-    --prefix "$runtime/pi" --ignore-scripts --no-audit --no-fund \
+    --prefix "$runtime/pi" --ignore-scripts --bin-links --no-audit --no-fund \
     "@earendil-works/pi-coding-agent@${pi_version}"
-  "$runtime/node/bin/node" "$runtime/pi/node_modules/@earendil-works/pi-coding-agent/dist/cli.js" --version
+  # Gym runs Pi through npm's bin link, which a task's npm config could otherwise turn off (--bin-links above).
+  # Pi's entry script enables Node's compile cache, which would leave files in the task's /tmp.
+  NODE_DISABLE_COMPILE_CACHE=1 "$runtime/node/bin/node" "$runtime/pi/node_modules/.bin/pi" --version
   touch "$runtime/ready"
 fi

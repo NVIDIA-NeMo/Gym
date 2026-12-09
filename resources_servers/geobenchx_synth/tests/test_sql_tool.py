@@ -169,3 +169,26 @@ def test_tool_sets_and_sql_tables_follow_the_offered_catalog():
     description = sql_tool_definition(offered)["description"]
     assert "iowa_osm_pois" in description and "nebraska_cdl_acreage" in description
     assert "kansas" not in description and "cdl_2021_iowa" not in description
+
+
+def test_repeated_column_names_keep_their_own_values(sandbox):
+    query = "SELECT a.corn_acres, b.corn_acres FROM iowa_cdl_acreage a, nebraska_cdl_acreage b"
+    assert _value(sandbox.run("s", query)) == "100 | 101"
+
+
+def test_an_evicted_session_waits_for_its_query_and_reopens(databases):
+    import threading
+    import time
+
+    sandbox = SqlSandbox(databases, timeout_s=1.0, max_rows=2, max_sessions=1)
+    for session_id in ("a", "b"):
+        sandbox.reset(session_id, offered_states("Iowa", "train", _entries()))
+    query = "SELECT corn_acres FROM nebraska_cdl_acreage"
+    assert _value(sandbox.run("a", query)) == "101"
+    slow = threading.Thread(target=sandbox.run, args=("a", "SELECT count(*) FROM range(100000000000) a, range(100) b"))
+    slow.start()
+    time.sleep(0.3)
+    assert _value(sandbox.run("b", query)) == "101"
+    slow.join()
+    assert _value(sandbox.run("a", query)) == "101"
+    sandbox.close()

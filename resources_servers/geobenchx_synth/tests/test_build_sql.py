@@ -62,9 +62,7 @@ def test_export_precomputes_planar_columns_as_the_gis_tools_measure(tmp_path, mo
     for entry in entries:
         entry.update(state="Iowa", split="train")
     (geodata / "catalog.json").write_text(json.dumps(entries))
-    monkeypatch.setattr(
-        sys, "argv", ["build_sql.py", "--geodata", str(geodata), "--out", str(out)]
-    )
+    monkeypatch.setattr(sys, "argv", ["build_sql.py", "--geodata", str(geodata), "--out", str(out)])
     build_sql.main()
 
     manifest = json.loads((out / "catalog_sql.json").read_text())

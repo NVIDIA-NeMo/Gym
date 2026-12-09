@@ -73,7 +73,7 @@ Each state is loaded once into a DuckDB file under `sql_db_path` (default
 `<scratch_path>/sql`). Each session gets its own in-memory database with only the
 offered states attached read-only. External access and configuration are then locked,
 so a query cannot read other files, write, attach databases or load extensions. The
-spatial extension is installed on first use; on an offline host, set `sql_extension_dir`
+spatial extension is installed at startup; on an offline host, set `sql_extension_dir`
 to a directory where it is already installed. Only single `SELECT` statements run, each
 under `sql_timeout_s`, and at most `sql_max_rows` rows come back, with geometry shown
 as WKT.
@@ -90,7 +90,8 @@ existing `tasks.jsonl` without replaying plans:
 The reward is binary, computed in `scoring.py`:
 
 - **solve**: 1 if the answer matches one of the accepted ground-truth values
-  within the task's tolerance and the model did not reject the task.
+  within the task's tolerance, after at least one tool call, and the model did
+  not reject the task.
 - **reject**: 1 if the last tool call is `reject_task`.
 - **control**: 1 if the answer is correct and no tool was called.
 

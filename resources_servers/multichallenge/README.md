@@ -250,7 +250,8 @@ Key transformations:
 multichallenge/
 ├── app.py                   # Main server implementation
 ├── dataset_preprocess.py    # JSON → JSONL converter
-├── requirements.txt         # Dependencies (-e nemo-gym[dev])
+├── pyproject.toml          # Dependency declarations
+├── uv.lock                 # Locked dependencies
 ├── README.md                # This file
 ├── .gitignore               # Excludes data from git
 ├── configs/
@@ -305,6 +306,10 @@ Given a conversation about travel planning where the user mentioned a seafood al
 ```
 
 The LLM judge analyzes the model's response and returns `[[YES]]` or `[[NO]]`.
+
+A judge reply without either label, or a reply cut at the judge's output limit, is no verdict. The server masks that
+row (`mask_sample: true`, `failure_kind: judge_unparseable`). An empty final answer scores 0 without a judge call. If
+the judge server refuses the prompt for its length (`max_output_tokens` with zero output tokens), the item fails.
 
 ---
 
