@@ -970,6 +970,37 @@ if [[ "$VLLM_MODE" == pd && "$VLLM_PD_DEPLOYMENT_MODE" == coupled ]]; then
     PREFILL_HEAD=\${nodes[0]}
     DECODE_HEAD=\${nodes[$NUM_PREFILL_NODES]}
 
+    # A node can own multiple DP ranks (e.g. TP1/local DP4). Scale the tier
+    # size and each node's starting rank rather than treating node IDs as ranks.
+    if (( SLURM_PROCID < $NUM_PREFILL_NODES )); then
+        coupled_role_args=(\${VLLM_PREFILL_ARGS[@]+"\${VLLM_PREFILL_ARGS[@]}"})
+        coupled_nodes=$NUM_PREFILL_NODES
+        coupled_node_rank=\$SLURM_PROCID
+    else
+        coupled_role_args=(\${VLLM_DECODE_ARGS[@]+"\${VLLM_DECODE_ARGS[@]}"})
+        coupled_nodes=$NUM_DECODE_NODES
+        coupled_node_rank=\$(( SLURM_PROCID - $NUM_PREFILL_NODES ))
+    fi
+    coupled_dp_local=1
+    coupled_dp_pending=0
+    for arg in \${VLLM_COMMON_ARGS[@]+"\${VLLM_COMMON_ARGS[@]}"} \${coupled_role_args[@]+"\${coupled_role_args[@]}"}; do
+        if (( coupled_dp_pending )); then
+            coupled_dp_local=\$arg
+            coupled_dp_pending=0
+            continue
+        fi
+        case "\$arg" in
+            (--data-parallel-size-local|-dpl) coupled_dp_pending=1 ;;
+            (--data-parallel-size-local=*|-dpl=*) coupled_dp_local=\${arg#*=} ;;
+        esac
+    done
+    if (( coupled_dp_pending )) || [[ ! "\$coupled_dp_local" =~ ^[1-9][0-9]*$ ]]; then
+        echo 'ERROR: Coupled data-parallel-size-local must be a positive integer.' >&2
+        exit 1
+    fi
+    coupled_dp_size=\$(( coupled_nodes * coupled_dp_local ))
+    coupled_dp_start_rank=\$(( coupled_node_rank * coupled_dp_local ))
+
     if (( SLURM_PROCID == 0 )); then
         # The first prefill rank owns its tier's API server. The remaining
         # prefill ranks run headless so expert parallelism spans the tier.
@@ -978,7 +1009,8 @@ if [[ "$VLLM_MODE" == pd && "$VLLM_PD_DEPLOYMENT_MODE" == coupled ]]; then
         serve_prefill $WORKER_SERVER_PORT "$MODEL" --served-model-name "$MODEL_NAME" "\${VLLM_COMMON_ARGS[@]}" "\${VLLM_PREFILL_ARGS[@]}" \
             --host \$this_node_hostname \
             --port $WORKER_SERVER_PORT \
-            --data-parallel-size $NUM_PREFILL_NODES \
+            --data-parallel-size \$coupled_dp_size \
+            --data-parallel-size-local \$coupled_dp_local \
             --data-parallel-address \$PREFILL_HEAD \
             --data-parallel-rpc-port $PREFILL_DP_RPC_PORT \
             --api-server-count 1 \
@@ -1036,8 +1068,9 @@ if [[ "$VLLM_MODE" == pd && "$VLLM_PD_DEPLOYMENT_MODE" == coupled ]]; then
         VLLM_NIXL_SIDE_CHANNEL_PORT=$PREFILL_VLLM_NIXL_SIDE_CHANNEL_PORT \
         serve_prefill $WORKER_SERVER_PORT "$MODEL" --served-model-name "$MODEL_NAME" "\${headless_args[@]}" \
             --headless \
-            --data-parallel-size $NUM_PREFILL_NODES \
-            --data-parallel-start-rank \$SLURM_PROCID \
+            --data-parallel-size \$coupled_dp_size \
+            --data-parallel-size-local \$coupled_dp_local \
+            --data-parallel-start-rank \$coupled_dp_start_rank \
             --data-parallel-address \$PREFILL_HEAD \
             --data-parallel-rpc-port $PREFILL_DP_RPC_PORT
     elif (( SLURM_PROCID == $NUM_PREFILL_NODES )); then
@@ -1048,7 +1081,8 @@ if [[ "$VLLM_MODE" == pd && "$VLLM_PD_DEPLOYMENT_MODE" == coupled ]]; then
         vllm serve "$MODEL" --served-model-name "$MODEL_NAME" "\${VLLM_COMMON_ARGS[@]}" "\${VLLM_DECODE_ARGS[@]}" \
             --host \$this_node_hostname \
             --port $WORKER_SERVER_PORT \
-            --data-parallel-size $NUM_DECODE_NODES \
+            --data-parallel-size \$coupled_dp_size \
+            --data-parallel-size-local \$coupled_dp_local \
             --data-parallel-address \$DECODE_HEAD \
             --data-parallel-rpc-port $DECODE_DP_RPC_PORT \
             --api-server-count 1
@@ -1058,8 +1092,9 @@ if [[ "$VLLM_MODE" == pd && "$VLLM_PD_DEPLOYMENT_MODE" == coupled ]]; then
         VLLM_NIXL_SIDE_CHANNEL_PORT=$DECODE_VLLM_NIXL_SIDE_CHANNEL_PORT \
         vllm serve "$MODEL" --served-model-name "$MODEL_NAME" "\${headless_args[@]}" \
             --headless \
-            --data-parallel-size $NUM_DECODE_NODES \
-            --data-parallel-start-rank \$(( SLURM_PROCID - $NUM_PREFILL_NODES )) \
+            --data-parallel-size \$coupled_dp_size \
+            --data-parallel-size-local \$coupled_dp_local \
+            --data-parallel-start-rank \$coupled_dp_start_rank \
             --data-parallel-address \$DECODE_HEAD \
             --data-parallel-rpc-port $DECODE_DP_RPC_PORT
     fi

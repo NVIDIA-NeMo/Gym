@@ -2037,6 +2037,7 @@ trigger_prefill_profile() {
                     else:
                         expected += ["--headless"]
                     expected += ["--data-parallel-size", str(prefill_count if is_prefill else decode_count)]
+                    expected += ["--data-parallel-size-local", "1"]
                     if local_rank != 0:
                         expected += ["--data-parallel-start-rank", str(local_rank)]
                     expected += [
@@ -2054,6 +2055,104 @@ trigger_prefill_profile() {
                         )
                     else:
                         self.assertEqual(router, [])
+
+    def test_nt4_bf16_efb_exp7_uses_all_eight_ranks_per_pool(self) -> None:
+        """Execute the recipe through the launcher: node counts must not overwrite DP8 with DP2."""
+        config = SCRIPT.parent / "vllm_configs/nemotron_4_super_bf16-efb-exp7.sh"
+        env = {
+            "VLLM_CONFIG": str(config),
+            "VLLM_PD_DEPLOYMENT_MODE": "coupled",
+            "NUM_PREFILL_NODES": "2",
+            "NUM_DECODE_NODES": "2",
+            "ROUTER_INTRA_NODE_DATA_PARALLEL_SIZE": "8",
+        }
+        _, command = self.generate_commands(env=env)
+        for rank in range(4):
+            with self.subTest(rank=rank):
+                _, _, args, router = self.serving_arguments(command, rank=rank, coupled_head=rank == 0, env=env)
+
+                def value(option: str) -> str:
+                    # Role args and launcher-controlled ranks override common/model args.
+                    return args[max(i for i, arg in enumerate(args) if arg == option) + 1]
+
+                self.assertEqual(value("--tensor-parallel-size"), "1")
+                self.assertEqual(value("--data-parallel-size"), "8")
+                self.assertEqual(value("--data-parallel-size-local"), "4")
+                self.assertEqual(value("--data-parallel-address"), "node0" if rank < 2 else "node2")
+                if rank % 2:
+                    self.assertEqual(value("--data-parallel-start-rank"), "4")
+                    self.assertIn("--headless", args)
+                    self.assertNotIn("--api-server-count", args)
+                else:
+                    self.assertNotIn("--headless", args)
+                    self.assertEqual(value("--api-server-count"), "1")
+                self.assertEqual(value("--gpu-memory-utilization"), "0.95")
+                self.assertEqual(value("--prefix-cache-retention-interval"), "0")
+                self.assertEqual(value("--dtype"), "bfloat16")
+                self.assertEqual(value("--kv-cache-dtype"), "fp8")
+                self.assertNotIn("--use-replayssm", args)
+                speculation = json.loads(value("--speculative-config"))
+                self.assertEqual(speculation["num_speculative_tokens"], 7)
+                graphs = json.loads(value("--compilation-config"))
+                if rank < 2:
+                    self.assertEqual(speculation["num_speculative_tokens_per_batch_size"], [[1, 1024, 0]])
+                    self.assertEqual(graphs["cudagraph_mode"], "NONE")
+                    self.assertEqual(value("--max-num-batched-tokens"), "16384")
+                else:
+                    self.assertNotIn("num_speculative_tokens_per_batch_size", speculation)
+                    self.assertEqual(graphs["cudagraph_mode"], "FULL_DECODE_ONLY")
+                    self.assertEqual(max(graphs["cudagraph_capture_sizes"]), 2048)
+                    self.assertTrue(all(size % 8 == 0 for size in graphs["cudagraph_capture_sizes"]))
+                    self.assertEqual(value("--max-cudagraph-capture-size"), "2048")
+                    self.assertEqual(value("--max-num-batched-tokens"), "2048")
+                    self.assertEqual(value("--max-num-seqs"), "256")
+                transfer = json.loads(value("--kv-transfer-config"))
+                connectors = transfer["kv_connector_extra_config"]["connectors"]
+                self.assertEqual([c["kv_connector"] for c in connectors], ["NixlConnector", "MooncakeStoreConnector"])
+                self.assertEqual(transfer["kv_role"], "kv_producer" if rank < 2 else "kv_consumer")
+                if rank == 0:
+                    self.assertEqual(router[router.index("--intra-node-data-parallel-size") + 1], "8")
+                    self.assertEqual(router[router.index("--prefill") + 1], "http://node0:8001")
+                    self.assertEqual(router[router.index("--decode") + 1], "http://node2:8001")
+
+    def test_coupled_local_dp_size_uses_each_role_override(self) -> None:
+        with TemporaryDirectory(prefix="gym-coupled-dp-") as directory:
+            config = Path(directory) / "config.sh"
+            config.write_text(
+                "VLLM_COMMON_ARGS=(--data-parallel-size-local 1)\n"
+                "VLLM_PREFILL_ARGS=(--data-parallel-size-local=4)\n"
+                "VLLM_DECODE_ARGS=(-dpl 2)\n"
+            )
+            env = {"VLLM_CONFIG": str(config), "VLLM_PD_DEPLOYMENT_MODE": "coupled"}
+            _, command = self.generate_commands(env=env)
+            for rank, size, local, start in ((1, 16, 4, 4), (3, 16, 4, 12), (5, 8, 2, 2), (7, 8, 2, 6)):
+                with self.subTest(rank=rank):
+                    _, _, args, _ = self.serving_arguments(command, rank=rank, env=env)
+                    self.assertIn("--headless", args)
+                    # These are appended after model args, so inspect the final values.
+                    for option, expected in (
+                        ("--data-parallel-size", size),
+                        ("--data-parallel-size-local", local),
+                        ("--data-parallel-start-rank", start),
+                    ):
+                        index = max(i for i, arg in enumerate(args) if arg == option)
+                        self.assertEqual(args[index + 1], str(expected))
+
+    def test_coupled_invalid_local_dp_size_stops_before_launch(self) -> None:
+        with TemporaryDirectory(prefix="gym-coupled-dp-invalid-") as directory:
+            config = Path(directory) / "config.sh"
+            env = {"VLLM_CONFIG": str(config), "VLLM_PD_DEPLOYMENT_MODE": "coupled"}
+            for option in ("--data-parallel-size-local", "--data-parallel-size-local 0", "-dpl=-1", "-dpl=abc"):
+                with self.subTest(option=option):
+                    config.write_text(f"VLLM_COMMON_ARGS=()\nVLLM_PREFILL_ARGS=({option})\n")
+                    _, command = self.generate_commands(env=env)
+                    status, stdout, stderr = self.run_shell(
+                        "vllm() { echo UNEXPECTED_LAUNCH; }; vllm-router() { echo UNEXPECTED_LAUNCH; };\n" + command,
+                        env=env,
+                    )
+                    self.assertEqual(status, 1, stderr)
+                    self.assertIn("Coupled data-parallel-size-local must be a positive integer", stderr)
+                    self.assertNotIn("UNEXPECTED_LAUNCH", stdout)
 
     def test_router_overrides_apply_to_both_deployment_modes(self):
         """Apply router policy and local data-parallel overrides in both deployment modes."""
