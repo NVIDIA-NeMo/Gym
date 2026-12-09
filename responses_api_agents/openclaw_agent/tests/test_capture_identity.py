@@ -32,7 +32,7 @@ def test_retained_native_id_disambiguates_equal_text_capture_roots():
         native_reply("response-retained"),
     ]
     output = parse_openclaw_session_items(events)
-    terminal_id = _retained_model_response_id(events, output, include_reasoning=False)
+    terminal_id = _retained_model_response_id(events, output, session_id="session", include_reasoning=False)
     assert terminal_id == "response-retained"
     entries = [
         TokenEntry(
@@ -81,7 +81,7 @@ def test_capture_identity_does_not_promote_unconfirmed_finals(case):
     output = parse_openclaw_session_items(events)
     if case == "changed":
         output[-1].content[0].text = "Adapter fallback"
-    assert _retained_model_response_id(events, output, include_reasoning=False) is None
+    assert _retained_model_response_id(events, output, session_id="session", include_reasoning=False) is None
 
 
 @pytest.mark.parametrize("mirror_text,expected", [("Done", "retained"), ("Changed", None)])
@@ -90,10 +90,11 @@ def test_reasoning_reply_followed_by_cli_text_mirror(mirror_text, expected):
     events[0]["message"]["content"].insert(0, {"type": "thinking", "thinking": "Checked."})
     events[1]["message"]["api"] = "cli"
     output = parse_openclaw_session_items(events, include_input=True)
-    assert _retained_model_response_id(events, output, include_reasoning=True) == expected
+    assert _retained_model_response_id(events, output, session_id="session", include_reasoning=True) == expected
 
 
-def test_uncaptured_evaluation_with_inline_tokens_keeps_final_id_and_reasoning(setup):
+@pytest.mark.parametrize("stale_session", [False, True])
+def test_uncaptured_evaluation_preserves_output_and_only_attributes_its_own_session(setup, stale_session):
     agent, sandbox = setup
     agent.server_client.global_config_dict["policy"]["responses_api_models"] = {
         "vllm_model": {"host": "model.example", "port": 9000, "return_token_id_information": True}
@@ -104,6 +105,8 @@ def test_uncaptured_evaluation_with_inline_tokens_keeps_final_id_and_reasoning(s
         if message.get("role") == "assistant":
             message["api"] = "openai-completions"
     native_events[-2]["message"]["content"].insert(0, {"type": "thinking", "thinking": "Conclude carefully"})
+    if stale_session:
+        native_events.insert(0, {"type": "session", "id": "other-session"})
     sandbox.events = "\n".join(json.dumps(event) for event in native_events)
     with TestClient(agent.setup_webserver()) as client:
         created = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json"))
@@ -112,7 +115,10 @@ def test_uncaptured_evaluation_with_inline_tokens_keeps_final_id_and_reasoning(s
         assert response.status_code == 200, response.text
         body = response.json()
         assert body["status"] == "completed"
-        assert body["id"] == "call-2"
+        if stale_session:
+            assert body["id"].startswith("resp_")
+        else:
+            assert body["id"] == "call-2"
         assert body["output"][-2]["summary"][0]["text"] == "Conclude carefully"
         assert body["output"][-1]["content"][0]["text"] == "Fixed"
         assert (

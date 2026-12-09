@@ -210,7 +210,10 @@ async def test_pinned_cli_retains_replayed_calls_and_final_identity(tmp_path: Pa
         items = parse_openclaw_session(transcript.read_text())
         assert (
             _retained_model_response_id(
-                parse_openclaw_session_events(transcript.read_text()), items, include_reasoning=False
+                parse_openclaw_session_events(transcript.read_text()),
+                items,
+                session_id="replay-regression",
+                include_reasoning=False,
             )
             == "chatcmpl-replay-3"
         )

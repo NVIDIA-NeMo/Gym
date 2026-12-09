@@ -281,9 +281,11 @@ def _model_call_messages(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def _retained_model_response_id(
-    events: list[dict[str, Any]], output: list[Any], *, include_reasoning: bool
+    events: list[dict[str, Any]], output: list[Any], *, session_id: str, include_reasoning: bool
 ) -> str | None:
     """Identify the retained terminal model reply without attributing rewritten or synthetic output."""
+    if any(event.get("type") == "session" and event.get("id") not in (None, session_id) for event in events):
+        return None
     messages = [event for event in events if event.get("type") == "message" and isinstance(event.get("message"), dict)]
     last_native_index = next(
         (i for i in reversed(range(len(messages))) if messages[i]["message"].get("api") != "cli"), None
@@ -1770,7 +1772,11 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             error = "OpenClaw produced no terminal assistant result"
         status = "failed" if error else "incomplete" if incomplete else "completed"
         response = NeMoGymResponse(
-            id=(_retained_model_response_id(events, output, include_reasoning=True) if status == "completed" else None)
+            id=(
+                _retained_model_response_id(events, output, session_id=session_id, include_reasoning=True)
+                if status == "completed"
+                else None
+            )
             or f"resp_{uuid4().hex}",
             created_at=int(time()),
             model=self.config.model,
@@ -2225,9 +2231,11 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
                     and known_root
                     and code == 0
                     and not sigterm_hit.is_set()
-                    and not _envelope_reports_error(envelope or {})
+                    and _envelope_error(envelope or {}) is None
                 ):
-                    terminal_id = _retained_model_response_id(session_events, output_items, include_reasoning=False)
+                    terminal_id = _retained_model_response_id(
+                        session_events, output_items, session_id=session_path.stem, include_reasoning=False
+                    )
                     if terminal_id is not None:
                         terminal_id_collector(terminal_id)
                 if observation_collector is not None:
