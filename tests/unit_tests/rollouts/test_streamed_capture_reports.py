@@ -88,9 +88,9 @@ async def test_actual_stream_capture_survives_collection_and_store(tmp_path, mon
     assert store.pending() == []
     [model_call] = saved["ng_model_call_capture"]["calls"]
     [trajectory_call] = saved["ng_trajectory"]["model_calls"]
-    # The Messages route notes a failure after a keepalive event for capture, so its call keeps the category and the
-    # selection that the failure has before the stream opens.
-    selected = fail and dialect == "messages"
+    # The Responses route reports a failure without an HTTP status in a stream at any time. The other routes
+    # raise it before their stream opens, and its call keeps that category and selection after a keepalive event.
+    selected = fail and dialect != "responses"
     assert model_call["error_category"] == (None if not fail else "exception" if selected else "upstream_error")
     for call_report in (model_call["failure_report"], trajectory_call["response_metadata"]["failure_report"]):
         assert call_report["failure_id"] == (FINAL.event_id if selected else None)

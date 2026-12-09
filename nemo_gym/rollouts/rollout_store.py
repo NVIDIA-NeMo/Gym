@@ -35,6 +35,7 @@ import orjson
 from omegaconf import OmegaConf
 from pydantic import TypeAdapter, ValidationError
 
+from nemo_gym.artifacts.rollout_rows import _without_inline_media
 from nemo_gym.config.config_types import ConfigError
 from nemo_gym.config.global_config import ATTEMPT_INDEX_KEY_NAME
 from nemo_gym.core.failure_kinds import ROLLOUT_ALLOCATION_ENDED
@@ -73,6 +74,7 @@ from nemo_gym.rollouts.rollout_recovery import (
     validate_resume,
 )
 from nemo_gym.telemetry.observer import driver_metrics
+from nemo_gym.trajectory.row_media import NG_ROW_MEDIA_KEY
 from nemo_gym.utils.path_utils import (
     aggregate_metrics_path_for,
     aggregation_sources_path_for,
@@ -140,6 +142,35 @@ _REJUDGE_GRADING_KEYS = frozenset(
     }
 )
 _REJUDGE_DROPPED_PREFIXES = ("_ng_failure", "_ng_rejudge")
+
+
+def _settle_row_media(settled: dict[str, Any], *, replaced: set[str], kept_calls: list[int] | None) -> None:
+    """Keep a settled row's ``ng_row_media`` listing true to the row (``row_media: reference``).
+
+    The settled row carries the failure's listing, but the re-judgment's result replaces some keys, and the rebuilt
+    trajectory keeps only the failure's ``kept_calls`` (by index) and new verifier invocations. Entries under a
+    replaced key or a dropped call go; entries of kept calls follow their call to its new index. The failure's own
+    copy under ``REJUDGED_OBSERVATIONS_KEY`` keeps its own listing.
+    """
+    listing = settled.pop(NG_ROW_MEDIA_KEY, None)
+    if not isinstance(listing, dict) or not isinstance(listing.get("blobs"), list):
+        return
+    new_index = {old: new for new, old in enumerate(kept_calls)} if kept_calls is not None else None
+    entries = []
+    for entry in listing["blobs"]:
+        path, digest = entry
+        if path[0] in replaced:
+            continue
+        if new_index is not None and path[:2] == ["ng_trajectory", "verifier_invocations"]:
+            continue
+        if new_index is not None and path[:2] == ["ng_trajectory", "model_calls"] and len(path) > 2:
+            if path[2] not in new_index:
+                continue
+            path = [*path[:2], new_index[path[2]], *path[3:]]
+        entries.append([path, digest])
+    if entries:
+        # Re-added last, so the listing follows the payload it describes.
+        settled[NG_ROW_MEDIA_KEY] = {**listing, "blobs": entries}
 
 
 class RolloutStore:
@@ -482,13 +513,22 @@ class RolloutStore:
                 }
                 selected = prior.model_dump(mode="json")
                 selected["verifier_invocations"] = [item.model_dump(mode="json") for item in actual]
-                selected["model_calls"] = [
-                    call for call in selected["model_calls"] if call.get("model_call_id") not in prior_judge_calls
+                kept_calls = [
+                    index
+                    for index, call in enumerate(selected["model_calls"])
+                    if call.get("model_call_id") not in prior_judge_calls
                 ]
+                selected["model_calls"] = [selected["model_calls"][index] for index in kept_calls]
                 settled["ng_trajectory"] = TrajectoryRecord.model_validate(selected).model_dump(mode="json")
                 settled["_ng_rejudge_verifier_invocation_ids"] = ids
             except (TypeError, ValueError) as error:
                 raise ConfigError("Canonical rejudge requires fresh observed verifier invocation evidence.") from error
+            _settle_row_media(settled, replaced=set(result) - {"ng_trajectory"}, kept_calls=kept_calls)
+        elif NG_ROW_MEDIA_KEY in settled:
+            _settle_row_media(settled, replaced=set(result), kept_calls=None)
+        if settled.get("_ng_failure_class") is not None:
+            # As record_outcome saves it, so a settlement already saved compares equal below.
+            settled = _without_inline_media(settled)
         saved = current.record.read()
         if saved == settled:
             return None  # already saved: no new write, judge call or attempt
@@ -610,8 +650,13 @@ class RolloutStore:
         self.allocate_attempts([row for row in rows if self._state._key(row) not in self._allocated])
 
     def record_outcome(self, result: dict, *, sync: bool = False) -> None:
-        """Append the outcome once; a complete JSONL row is the recovery record."""
+        """Append the outcome once; a complete JSONL row is the recovery record.
+
+        A failure row is saved without its inline media (``_without_inline_media``), and the state indexes it as saved.
+        """
         self._require_open()
+        if result.get("_ng_failure_class") is not None:
+            result = _without_inline_media(result)
         self._state.check_outcome(result)
         file = self._failures_file if result.get("_ng_failure_class") is not None else self._results_file
         raw = orjson.dumps(result) + b"\n"
@@ -652,7 +697,7 @@ class RolloutStore:
         It is not an outcome: the history skips it on load, and resume still runs the rollout.
         """
         self._require_open()
-        raw = orjson.dumps(row) + b"\n"
+        raw = orjson.dumps(_without_inline_media(row)) + b"\n"
         write_started = perf_counter()
         self._failures_file.write(raw)
         self._failures_file.flush()
