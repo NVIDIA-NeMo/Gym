@@ -69,6 +69,7 @@ from nemo_gym.eval.recovery.grading import (
 from nemo_gym.eval.recovery.policy import (
     _policy_evidence,
 )
+from nemo_gym.rollouts.health.checks import _is_failed
 from nemo_gym.rollouts.rollout_recovery import applied_failure_class as _applied_class
 from nemo_gym.rollouts.rollout_recovery import failure_stage as _policy_stage
 
@@ -1967,8 +1968,7 @@ def _row_recovered_attempts(row: Mapping[str, Any]) -> list[tuple[str, dict[str,
             or not isinstance(operations, list)
             or type(status) is not int
             or not 200 <= status < 400
-            or meta.get("error_category")
-            or meta.get("response_status") in ("failed", "error", "cancelled")
+            or _is_failed(meta | {"has_response": call.get("has_response")})
         ):
             continue
         for operation in operations:
