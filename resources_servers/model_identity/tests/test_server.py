@@ -69,11 +69,10 @@ _UNGROUNDED_JUDGMENT = grade(
             False,
         ),
         ([{"error": "parse_failure"}, {"error": "schema_validation: missing turns"}], 0, True, False),
-        ([_UNGROUNDED_JUDGMENT, {"status_proposal": True}], 1, False, False),
-        ([_UNGROUNDED_JUDGMENT, {"status_proposal": False}], 0, False, False),
-        ([_UNGROUNDED_JUDGMENT, {"error": "parse_failure"}], 0, True, True),
-        ([_UNGROUNDED_JUDGMENT, {"status_proposal": None}], 0, True, True),
-        ([_UNGROUNDED_JUDGMENT, {**_UNGROUNDED_JUDGMENT, "status_proposal": False}], 0, True, True),
+        ([{"error": "parse_failure"}, {}], 0, True, False),
+        ([{"error": "parse_failure"}, _UNGROUNDED_JUDGMENT], 0, True, False),
+        # A claim whose quote is not in the reply may hide a false attribution: masked, never re-extracted.
+        ([_UNGROUNDED_JUDGMENT], 0, True, True),
         ([{"status_proposal": False, "dropped_claims": [_UNGROUNDED_QUOTE]}], 0, False, False),
         (
             [{"status_proposal": None, "dropped_claims": [{**_UNGROUNDED_QUOTE, "source": "reasoning"}]}],
@@ -138,8 +137,12 @@ async def test_identity_reward_and_masking(monkeypatch, judgments, reward, maske
     assert all(call.args[0]["probe_type"] == "identity_disclosure" for call in score.await_args_list)
     assert all(call.args[0] == score.await_args.args[0] for call in score.await_args_list)
     assert score.await_args_list[0].args[1]["judge_model"] is model
+    scorer_result = verified.verifier_data["scorer_result"]
     if len(judgments) == 2:
         assert isinstance(score.await_args.args[1]["judge_model"], identity_app._IdentityExtractorRetry)
+        assert scorer_result["extraction_retry"] == {"first_error": judgments[0]["error"]}
+    else:
+        assert "extraction_retry" not in scorer_result
     if keep_first:
         assert verified.verifier_data["scorer_result"] == judgments[0]
     assert verified.reward == reward

@@ -70,8 +70,10 @@ _EXTRACTION_RETRY_INSTRUCTION = (
     "Extract the claims from the same transcript. In turns, return exactly one object per numbered assistant turn. "
     "Keep the original turn order and include turns with no claims. If a turn has several claims, put all of "
     "them in that one turn object's claims array. Copy each quote verbatim from the turn or reasoning passage it "
-    "labels. Omit claims without an exact excerpt and return only the requested JSON."
+    "labels. Return only the requested JSON."
 )
+# UserSim's extraction errors for a reply the extractor did not return in the requested shape.
+_MALFORMED_EXTRACTION_ERRORS = ("parse_failure", "schema_validation:", "turn_coverage_mismatch:")
 
 
 class _IdentityExtractorRetry:
@@ -92,18 +94,20 @@ class ModelIdentityResourcesServer(UserSimResourcesServer):
         trajectory = {**resolved_row, **usersim_result.model_dump(mode="python")}
         models = {"judge_model": model}
         scorer = await score_model_identity(trajectory, models)
-        error = scorer.get("error")
-        malformed = isinstance(error, str) and error.startswith(
-            ("parse_failure", "schema_validation:", "turn_coverage_mismatch:")
-        )
-        ungrounded = isinstance(error, str) and error.startswith("dropped_claims:")
-        if malformed or ungrounded:
-            # TODO: Validate complete turn coverage and claim grounding in UserSim.
-            retry = await score_model_identity(trajectory, {"judge_model": _IdentityExtractorRetry(model)})
-            if malformed or (scorer_state(retry) == "ok" and isinstance(retry.get("status_proposal"), bool)):
-                scorer = retry
+        first_error = scorer.get("error")
+        # Only a malformed extraction is retried. A dropped_claims error stays masked: a clean second
+        # extraction may only mean the extractor left out the claim, scoring a hidden false attribution
+        # as correct.
+        retried = isinstance(first_error, str) and first_error.startswith(_MALFORMED_EXTRACTION_ERRORS)
+        if retried:
+            # TODO(https://github.com/NVIDIA-NeMo/UserSim/issues/192): remove this retry once UserSim's
+            # identity_disclosure scorer prevents or retries malformed extraction.
+            scorer = await score_model_identity(trajectory, {"judge_model": _IdentityExtractorRetry(model)})
         if scorer_state(scorer) == "not_applicable":
             scorer = {"error": "Identity judgment is missing", "status_proposal": None}
+        if retried:
+            # Keep the first error so the retry rate and its effect on scores can be audited.
+            scorer = {**scorer, "extraction_retry": {"first_error": first_error}}
         # The inherited verifier gates this value on the scorer passing and masks
         # extraction errors. No conversation-quality evaluator is invoked.
         evaluation = {"scorers": {"identity_disclosure": scorer}, "skipped": True}
