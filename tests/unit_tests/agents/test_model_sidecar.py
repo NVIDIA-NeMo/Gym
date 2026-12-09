@@ -875,6 +875,8 @@ class ScriptedSidecarSandbox:
             self.token = argv[5]
             if self.announce == "lost":
                 return SandboxExecResult(None, "stream reset", 125, error_type="sandbox")
+            if self.announce == "exit":
+                return SandboxExecResult(None, None, 0)
             if self.announce:
                 on_stdout(f"{model_sidecar._READY} {argv[5]} 19000 19001\n")
                 return SandboxExecResult(None, "stream reset", 125, error_type="sandbox")
@@ -988,3 +990,248 @@ def test_the_status_waiter_repeats_the_readiness_announcement(tmp_path):
     finally:
         waiter.kill()
         waiter.stdout.close()
+
+
+@pytest.mark.asyncio
+async def test_a_sidecar_that_exits_before_announcing_readiness_fails_the_start_and_is_stopped():
+    sandbox = ScriptedSidecarSandbox(announce="exit")
+    with pytest.raises(ModelSidecarError, match="Model sidecar exited before readiness"):
+        await start_model_sidecar(sandbox, _SCRIPTED_MODEL, _scripted_config(), rollout_id="ep")
+    assert sandbox.stopped.is_set()
+
+
+@pytest.mark.asyncio
+async def test_a_restored_sidecar_without_a_live_process_leaves_the_activation_running():
+    release = asyncio.Event()
+
+    async def harness():
+        await release.wait()
+        return SandboxExecResult("done", "", 0)
+
+    activation = asyncio.create_task(harness())
+    runtime = ModelSidecar("http://127.0.0.1:19001", 19000, "ep", AsyncMock())
+    await asyncio.wait_for(runtime.wait_for_activation(activation), 1)
+    # Nothing could be observed, so the harness keeps its own wait and is neither settled nor cancelled here.
+    assert not activation.done()
+    release.set()
+    assert (await activation).stdout == "done"
+
+
+class _ReadyzServer:
+    """A listener that answers /readyz with a fixed status and runs a hook on each request."""
+
+    def __init__(self, status, on_request=None):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from threading import Thread
+
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                outer.paths.append(self.path)
+                if on_request is not None:
+                    on_request()
+                self.send_response(status)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        self.paths = []
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_address[1]
+        self.thread = Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class _FakeSupervisor:
+    """Stands in for the in-sandbox ServerSupervisor; `stop_after_polls` touches the stop file after that many polls."""
+
+    instances = []
+
+    def __init__(self, *, use_current_environment, stop_requested, root, stop_after_polls, clean):
+        self.stop_requested = stop_requested
+        self.root = root
+        self.stop_after_polls = stop_after_polls
+        self.clean = clean
+        self.started = None
+        self.polls = 0
+        self.shutdowns = 0
+        _FakeSupervisor.instances.append(self)
+
+    def start(self, parser_config):
+        self.started = OmegaConf.to_container(parser_config.initial_global_config_dict)
+
+    def poll(self):
+        self.polls += 1
+        if self.stop_after_polls is not None and self.polls >= self.stop_after_polls:
+            (self.root / "stop").touch()
+
+    def shutdown(self):
+        self.shutdowns += 1
+        return self.clean
+
+
+@pytest.fixture
+def serve_in_process(tmp_path, monkeypatch):
+    """Run `_serve` in this process against fake supervision and real /readyz listeners, so its own branches run."""
+    from nemo_gym.config import global_config
+
+    servers = []
+
+    def run(
+        *,
+        statuses=(200, 200),
+        on_request=None,
+        registry_port_in_config=0,
+        stop_after_polls=1,
+        clean=True,
+        max_lifetime_s=5,
+    ):
+        registry, model = (_ReadyzServer(status, on_request) for status in statuses)
+        servers.extend([registry, model])
+        port = registry.port if registry_port_in_config == 0 else registry_port_in_config
+        (tmp_path / "config.json").write_text(json.dumps({"head_server": {"host": "127.0.0.1", "port": port}}))
+        _FakeSupervisor.instances = []
+        monkeypatch.setattr(
+            server_supervisor,
+            "ServerSupervisor",
+            lambda **kwargs: _FakeSupervisor(**kwargs, root=tmp_path, stop_after_polls=stop_after_polls, clean=clean),
+        )
+        resolved = OmegaConf.create(
+            {
+                "head_server": {"port": registry.port},
+                "policy_model": {"responses_api_models": {"vllm_model": {"port": model.port}}},
+            }
+        )
+        monkeypatch.setattr(global_config, "get_global_config_dict", lambda *args, **kwargs: resolved)
+        monkeypatch.setenv(NEMO_GYM_CONFIG_DICT_ENV_VAR_NAME, "{}")
+        code = _serve(tmp_path, "tok", start_timeout_s=5, grace_s=3, max_lifetime_s=max_lifetime_s)
+        (supervisor,) = _FakeSupervisor.instances
+        return code, supervisor, registry, model
+
+    yield run
+    for server in servers:
+        server.close()
+
+
+def test_serve_announces_readiness_after_both_listeners_answer_and_stops_cleanly(tmp_path, serve_in_process, capsys):
+    code, supervisor, registry, model = serve_in_process()
+    announcement = f"{model_sidecar._READY} tok {registry.port} {model.port}\n"
+    assert code == 0
+    assert (registry.paths, model.paths) == (["/readyz"], ["/readyz"])
+    assert (tmp_path / "ready").read_text() == announcement
+    assert capsys.readouterr().out == announcement
+    # The staged config is consumed, the inherited worker config is dropped, and the limits come from the sidecar.
+    assert not (tmp_path / "config.json").exists()
+    assert NEMO_GYM_CONFIG_DICT_ENV_VAR_NAME not in os.environ
+    assert supervisor.started["head_server_spinup_timeout_seconds"] == 5
+    assert supervisor.started["server_shutdown_timeout_seconds"] == 3
+    assert supervisor.started["model_endpoint_readiness_timeout_seconds"] == 0
+    assert supervisor.shutdowns == 1
+
+
+def test_serve_reports_an_unclean_supervisor_shutdown(serve_in_process):
+    code, supervisor, _, _ = serve_in_process(clean=False)
+    assert code == 1
+    assert supervisor.shutdowns == 1
+
+
+def test_serve_picks_a_free_registry_port_when_the_config_leaves_it_open(serve_in_process):
+    _, supervisor, _, _ = serve_in_process(registry_port_in_config=None)
+    port = supervisor.started["head_server"]["port"]
+    assert isinstance(port, int) and 0 < port <= 65535
+
+
+def test_serve_refuses_a_listener_that_is_not_ready_and_still_shuts_down(tmp_path, serve_in_process):
+    with pytest.raises(ModelSidecarError, match=r"listener on port \d+ is not ready"):
+        serve_in_process(statuses=(200, 503))
+    (supervisor,) = _FakeSupervisor.instances
+    assert supervisor.shutdowns == 1
+    assert not (tmp_path / "ready").exists()
+
+
+def test_serve_does_not_announce_when_the_stop_arrives_during_the_readiness_check(tmp_path, serve_in_process, capsys):
+    code, supervisor, _, _ = serve_in_process(on_request=lambda: (tmp_path / "stop").touch(), stop_after_polls=None)
+    assert code == 0
+    assert not (tmp_path / "ready").exists()
+    assert capsys.readouterr().out == ""
+    assert (supervisor.polls, supervisor.shutdowns) == (0, 1)
+
+
+def test_serve_reports_a_reached_lifetime_as_an_unclean_exit(tmp_path, serve_in_process, capsys):
+    code, supervisor, _, _ = serve_in_process(stop_after_polls=None, max_lifetime_s=0.3)
+    assert code == 1
+    assert (tmp_path / "ready").exists()
+    assert "Model sidecar reached max_lifetime_s" in capsys.readouterr().err
+    assert supervisor.polls >= 2 and supervisor.shutdowns == 1
+
+
+def test_serve_exits_without_starting_when_the_stop_came_first(tmp_path, monkeypatch):
+    (tmp_path / "config.json").write_text("{}")
+    (tmp_path / "stop").touch()
+    started = []
+    monkeypatch.setattr(server_supervisor, "ServerSupervisor", lambda **kwargs: started.append(kwargs))
+    assert _serve(tmp_path, "tok", start_timeout_s=5, grace_s=3, max_lifetime_s=5) == 0
+    assert started == []
+    assert not (tmp_path / "config.json").exists()
+
+
+class CaptureScriptedSandbox(ScriptedSidecarSandbox):
+    """A scripted sidecar that records policy calls: its capture probe and its stop answer as scripted."""
+
+    def __init__(self, *, sidecar_incomplete=False, stop_fails=False):
+        super().__init__(["silent"])
+        self.sidecar_incomplete = sidecar_incomplete
+        self.stop_fails = stop_fails
+        self.stop_sent = False
+        self.probes = 0
+
+    async def sidecar_exec(self, *argv, timeout_s, on_stdout=None):
+        if argv[2] == model_sidecar._CAPTURE_PROBE:
+            self.probes += 1
+            return SandboxExecResult(
+                json.dumps({"path": "/unused", "records": False, "incomplete": self.sidecar_incomplete}), "", 0
+            )
+        if argv[2] == model_sidecar._STOP:
+            self.stop_sent = True
+            if self.stop_fails:
+                return SandboxExecResult(None, "stop exec lost", 125, error_type="sandbox")
+        if argv[2] == model_sidecar._WAIT_FOR_EXIT and self.stop_sent:
+            # The status check after a failed stop cannot reach the supervisor either.
+            return SandboxExecResult(None, "status unavailable", 125, error_type="sandbox")
+        return await super().sidecar_exec(*argv, timeout_s=timeout_s, on_stdout=on_stdout)
+
+
+def _capturing_model(capture_dir):
+    model = {"policy_model": {"responses_api_models": {"vllm_model": {"base_url": "http://127.0.0.1:1/v1"}}}}
+    return {**model, "observability_enabled": True, "model_call_capture_dir": str(capture_dir)}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sidecar_incomplete", [True, False], ids=["sidecar-incomplete", "sidecar-whole"])
+async def test_a_sidecar_without_records_passes_its_incomplete_mark_to_the_run(tmp_path, sidecar_incomplete):
+    sandbox = CaptureScriptedSandbox(sidecar_incomplete=sidecar_incomplete)
+    runtime = await start_model_sidecar(sandbox, _capturing_model(tmp_path), _scripted_config(), rollout_id="ep")
+    await runtime.shutdown()
+    store = CaptureStore(tmp_path)
+    assert sandbox.probes == 1
+    # No records to copy, so the run's capture holds only what the sidecar knew: incomplete or nothing at all.
+    assert not store.path_for("ep").exists()
+    assert store.is_incomplete("ep") is sidecar_incomplete
+
+
+@pytest.mark.asyncio
+async def test_a_stop_that_cannot_confirm_the_exit_marks_the_capture_incomplete_without_exporting(tmp_path):
+    sandbox = CaptureScriptedSandbox(stop_fails=True)
+    runtime = await start_model_sidecar(sandbox, _capturing_model(tmp_path), _scripted_config(), rollout_id="ep")
+    with pytest.raises(ModelSidecarError, match="stop request failed"):
+        await runtime.shutdown()
+    # The supervisor may still be writing, so nothing is copied and the rollout's capture is marked incomplete.
+    assert sandbox.probes == 0
+    assert CaptureStore(tmp_path).is_incomplete("ep")
