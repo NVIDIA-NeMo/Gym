@@ -140,14 +140,41 @@ def adopt_recorded_install(marker: Path, executable: str, *, version: Optional[s
     return True
 
 
+def _installed_cli_version(executable: str) -> str | None:
+    result = subprocess.run(
+        [executable, "--version"],
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=30,
+        env=os.environ
+        | {"DISABLE_AUTOUPDATER": "1", "OPENCODE_DISABLE_AUTOUPDATE": "true", "PI_SKIP_VERSION_CHECK": "1"},
+    )
+    lines = (result.stdout.strip() or result.stderr.strip()).splitlines()
+    if result.returncode or not lines:
+        return None
+    return lines[-1].strip().removeprefix("codex-cli ").removesuffix(" (Claude Code)")
+
+
 def ensure_selected_npm_cli(
-    package: str, command: str, version: str | None, *, install_node: Callable[[], Path], node_lock: Path
+    package: str,
+    command: str,
+    version: str | None,
+    *,
+    install_node: Callable[[], Path],
+    node_lock: Path,
+    installed_version: Callable[[str], str | None] = _installed_cli_version,
+    npm_install_args: tuple[str, ...] = (),
 ) -> bool:
-    """Select a private npm prefix for a launch that explicitly requested this CLI."""
+    """Use a matching CLI on PATH, or select a private npm prefix for this release."""
     if os.environ.get("NEMO_GYM_SELECTED_NPM_CLI") != command or not version:
         return False
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?", version):
         raise ValueError(f"Expected an exact {command} release, got {version!r}")
+    if existing := shutil.which(command):
+        with suppress(OSError, subprocess.TimeoutExpired):
+            if installed_version(existing) == version:
+                return True
     prefix = Path.home() / ".cache" / "nemo_gym" / "npm" / command / version
     binary_dir = prefix / "node_modules/.bin"
     binary = binary_dir / command
@@ -160,7 +187,16 @@ def ensure_selected_npm_cli(
         if not ready.is_file() or not binary.is_file():
             ready.unlink(missing_ok=True)
             subprocess.run(
-                ["npm", "install", "--prefix", str(prefix), "--no-audit", "--no-fund", f"{package}@{version}"],
+                [
+                    "npm",
+                    "install",
+                    "--prefix",
+                    str(prefix),
+                    "--no-audit",
+                    "--no-fund",
+                    *npm_install_args,
+                    f"{package}@{version}",
+                ],
                 check=True,
             )
             if not binary.is_file() or json.loads(manifest.read_text()).get("version") != version:

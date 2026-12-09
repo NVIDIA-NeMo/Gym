@@ -160,7 +160,9 @@ def test_selected_npm_cli_retries_partial_install_and_keeps_releases_separate(mo
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     node = tmp_path / "node"
     lock = tmp_path / "default-install.lock"
-    monkeypatch.setattr(install_lock_module.shutil, "which", lambda _: str(node) if node.exists() else None)
+    monkeypatch.setattr(
+        install_lock_module.shutil, "which", lambda name: str(node) if name == "npm" and node.exists() else None
+    )
     installs = []
 
     def install_node():

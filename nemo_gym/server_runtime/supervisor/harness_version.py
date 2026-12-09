@@ -163,6 +163,7 @@ def python_harness_setup(agent: str, config: DictConfig, global_config: DictConf
         or not (version := config.get(field))
     ):
         return global_config
+    index_packages: list[str] = []
     if agent in SOURCE_REPOSITORIES:
         repo = config.harness_repo
         requirements = [
@@ -171,13 +172,16 @@ def python_harness_setup(agent: str, config: DictConfig, global_config: DictConf
         ]
         key = hashlib.sha256("\n".join(requirements).encode()).hexdigest()
     else:
-        requirements = [f"{package}=={version}" for package in PYTHON_PACKAGES[agent][1]]
-        key = version
+        index_packages = list(PYTHON_PACKAGES[agent][1])
+        requirements = [f"{package}=={version}" for package in index_packages]
+        # Keep registry releases separate from older caches that could contain a same-version Git fork.
+        key = f"registry/{version}"
     root = Path(global_config.uv_venv_dir).absolute() / ".harness-versions" / key
     return OmegaConf.merge(
         global_config,
         {
             "uv_venv_dir": str(root),
+            "harness_index_packages": index_packages,
             "head_server_deps": [*(global_config.get("head_server_deps") or ()), *requirements],
             "head_server_constraints": [*(global_config.get("head_server_constraints") or ()), *requirements],
         },

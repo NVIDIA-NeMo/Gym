@@ -37,6 +37,7 @@ from uuid import uuid4
 import ray
 import yaml
 from fastapi import HTTPException, Request
+from packaging.version import Version
 from pydantic import ConfigDict, Field, JsonValue
 
 from nemo_gym.agents import (
@@ -837,6 +838,8 @@ class MiniSWEAgent(SimpleResponsesAPIAgent):
             top_p = body.responses_create_params.top_p or default_model_kwargs["top_p"]
 
             output_file_dir = f"{Path.cwd()}/results/{subset}/{policy_model_name}"
+            if self.config.mini_swe_version is not None:
+                output_file_dir += f"/mini-swe-agent-{Version(self.config.mini_swe_version)}"
 
             if self.config.skip_if_exists:
                 if Path(f"{output_file_dir}/{instance_id}/{instance_id}.json").exists():

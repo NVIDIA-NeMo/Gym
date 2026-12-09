@@ -478,6 +478,8 @@ def setup_env_command(dir_path: Path, global_config_dict: DictConfig, prefix: st
             raise RuntimeError(f"component_extras[{component_path!r}] must be a list of nonempty extra names.")
         for extra in extras:
             sync_command.extend(["--extra", extra])
+        for package in global_config_dict.get("harness_index_packages") or ():
+            sync_command.extend(["--index-package", package])
         for requirement in global_config_dict[HEAD_SERVER_DEPS_KEY_NAME]:
             sync_command.extend(["--requirement", requirement])
         for constraint in global_config_dict.get(HEAD_SERVER_CONSTRAINTS_KEY_NAME) or []:

@@ -103,6 +103,28 @@ async def test_failed_download_does_not_poison_cache(tmp_path, monkeypatch):
     assert list(tmp_path.iterdir()) == []
 
 
+async def test_two_releases_with_the_same_filename_keep_their_verified_bytes(tmp_path, monkeypatch):
+    monkeypatch.setattr(bootstrap, "CACHE_DIR", tmp_path)
+    # A previously provisioned host can already have the first release in its basename-only cache.
+    filename = "kimi-code-linux-x64"
+    (tmp_path / filename).write_bytes(b"first")
+    response = MagicMock()
+    response.__aenter__.return_value = response
+    response.read = AsyncMock(return_value=b"second")
+    download = AsyncMock(return_value=response)
+    monkeypatch.setattr(bootstrap, "request", download)
+    first = await bootstrap.cached_download(
+        f"https://example.com/1/{filename}", sha256=hashlib.sha256(b"first").hexdigest()
+    )
+    second = await bootstrap.cached_download(
+        f"https://example.com/2/{filename}", sha256=hashlib.sha256(b"second").hexdigest()
+    )
+
+    assert first.read_bytes() == b"first"
+    assert second.read_bytes() == b"second"
+    download.assert_awaited_once()
+
+
 def test_native_runtime_dependencies_are_isolated_from_gym(native_python: Path) -> None:
     assert importlib.metadata.version("mcp").startswith("1.")
     subprocess.run(

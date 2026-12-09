@@ -270,3 +270,31 @@ def test_wrapper_artifact_uses_adapter_version_fields(tmp_path, adapter, setting
     record_deployed_harness_versions(config(settings), config(deployed_settings), output)
     saved = yaml.safe_load(resolved_config_path_for(output).read_text())
     assert saved["server"]["responses_api_agents"]["anyswe_agent"]["agent_kwargs"] == deployed_settings
+
+
+@pytest.mark.parametrize(
+    ("wrapper", "requested_agent", "requested_id", "deployed_agent", "deployed_id"),
+    [
+        ("harness_exa_search", "deepagents", None, "mini_swe", None),
+        ("harness_agent", "deepagents", "custom.one", "deepagents", "custom.two"),
+        ("nemo_fabric_agent", None, "custom.one", None, "custom.two"),
+    ],
+)
+def test_artifact_records_the_deployed_fabric_adapter(
+    tmp_path, wrapper, requested_agent, requested_id, deployed_agent, deployed_id
+):
+    from nemo_gym.artifacts.resolved_config import record_deployed_harness_versions
+
+    def config(agent, adapter_id, version, prompt):
+        settings = {"nemo_fabric_version": version, "system_prompt": prompt}
+        if adapter_id:
+            settings["adapter_id"] = adapter_id
+        server = {"agent": agent, "agent_kwargs": settings} if agent else settings
+        return OmegaConf.create({"server": {"responses_api_agents": {wrapper: server}}})
+
+    requested = config(requested_agent, requested_id, "latest", "requested prompt")
+    deployed = config(deployed_agent, deployed_id, "1.0.0", "deployed prompt")
+    output = tmp_path / "rollouts.jsonl"
+    record_deployed_harness_versions(requested, deployed, output)
+    saved = yaml.safe_load(resolved_config_path_for(output).read_text())
+    assert saved["server"] == OmegaConf.to_container(deployed.server)

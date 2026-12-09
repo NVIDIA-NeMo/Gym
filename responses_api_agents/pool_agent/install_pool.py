@@ -16,7 +16,7 @@ from pathlib import Path
 
 
 # Release checksums from https://downloads.poolside.ai/pool/v1.0.16/checksums.txt.
-# Updating the runtime requires reviewing and updating these pins together.
+# Other releases use the checksum manifest published alongside their archives.
 RELEASE_SHA256: dict[str, dict[str, str]] = {
     "v1.0.16": {
         "linux-amd64": "e86aa8c9feef003540673ab494e91bfadc273218d531c43d662cafb69e464146",  # pragma: allowlist secret

@@ -290,6 +290,40 @@ def test_python_release_overrides_both_openhands_packages_in_a_private_environme
     assert base.head_server_deps == ["parent==1"]
 
 
+def test_prefetch_builds_each_selected_environment_once(tmp_path, monkeypatch):
+    from nemo_gym.cli import env
+
+    def server(version):
+        settings = {"entrypoint": "reflection_agent.py", "langgraph_version": version}
+        return {"responses_api_agents": {"langgraph_agent": settings}}
+
+    config = OmegaConf.create(
+        {
+            "uv_venv_dir": str(tmp_path),
+            "head_server_deps": [],
+            "skip_venv_if_present": False,
+            "python_version": "3.13",
+            "first": server("1.2.17"),
+            "latest": server("latest"),
+            "same": server("1.2.18"),
+        }
+    )
+    monkeypatch.setattr(env, "get_global_config_dict", lambda **kwargs: config)
+    monkeypatch.setattr(versions, "_lookup", lambda *_: "1.2.18")
+    run = Mock(return_value=Mock(wait=Mock(return_value=0)))
+    monkeypatch.setattr(env, "run_command", run)
+    env.prefetch()
+    calls = run.call_args_list
+    assert [call.kwargs["server_name"] for call in calls] == ["first", "latest"]
+    for call, version in zip(calls, ("1.2.17", "1.2.18"), strict=True):
+        server_config = config[call.kwargs["server_name"]].responses_api_agents.langgraph_agent
+        setup = versions.python_harness_setup("langgraph_agent", server_config, config)
+        assert server_config.langgraph_version == version
+        assert str(env.get_venv_path(call.args[1], setup)) in call.args[0]
+        assert f"--requirement langgraph=={version}" in call.args[0]
+        assert "--index-package langgraph" in call.args[0]
+
+
 def test_nooa_fork_and_sandbox_archive_use_the_same_commit(tmp_path):
     sha = "a" * 40
     repo = "https://github.com/example/labs-OO-Agents"
@@ -297,6 +331,7 @@ def test_nooa_fork_and_sandbox_archive_use_the_same_commit(tmp_path):
     versions.resolve_harness_version("nooa_agent", cfg)
     base = OmegaConf.create({"uv_venv_dir": str(tmp_path)})
     setup = versions.python_harness_setup("nooa_agent", cfg, base)
+    assert not setup.harness_index_packages
     assert list(setup.head_server_deps) == [
         f"nooa @ git+{repo}.git@{sha}",
         f"nooa-cli @ git+{repo}.git@{sha}#subdirectory=packages/nooa-cli",

@@ -45,7 +45,9 @@ def _cline_version(cline_bin: str) -> str | None:
     # Without the opt-out, even `--version` ends by spawning a detached `npm update -g cline` that
     # replaces the pinned install; see ClineAgent._env.
     env = {**os.environ, "CLINE_NO_AUTO_UPDATE": "1"}
-    result = subprocess.run([cline_bin, "--version"], capture_output=True, text=True, env=env)
+    result = subprocess.run(
+        [cline_bin, "--version"], capture_output=True, text=True, errors="replace", timeout=30, env=env
+    )
     if result.returncode != 0:
         return None
     match = re.search(r"\b\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?\b", result.stdout + result.stderr)
@@ -99,7 +101,14 @@ def _install_node_locally() -> Path:
 def ensure_cline(version: str | None = None) -> None:
     """Ensure ``cline`` is on PATH at the requested version, installing it if necessary."""
     if ensure_selected_npm_cli(
-        _CLINE_PKG, "cline", version, install_node=_install_node_locally, node_lock=_INSTALL_LOCK
+        _CLINE_PKG,
+        "cline",
+        version,
+        install_node=_install_node_locally,
+        node_lock=_INSTALL_LOCK,
+        installed_version=_cline_version,
+        # Cline and its platform package both declare the cline binary. Keep the latter nested.
+        npm_install_args=("--install-strategy=shallow",),
     ):
         return
     # Host calls install lazily in each worker. Serialize both the version check and installation,
