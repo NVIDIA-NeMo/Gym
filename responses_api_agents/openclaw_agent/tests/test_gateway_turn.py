@@ -41,7 +41,9 @@ if (command === "gateway") {
 """
 
 # The Gateway answers `health` once it runs, and `gateway.suspend.prepare` with `busy` a set number of times. With a
-# `background` file, a background command runs throughout and the Gateway never answers `ready`.
+# `background` file, a background command runs throughout and the Gateway never answers `ready`; a `writes` file
+# holds the number of further answers during which a lifecycle write is pending beside that command. A pending write
+# is counted in `activeCount` and listed in `writeCustody`, and has no blocker.
 _GATEWAY_SDK = """
 import { appendFileSync, existsSync, readFileSync } from "node:fs";
 const dir = process.env.FAKE_DIR;
@@ -52,13 +54,20 @@ export async function callGatewayFromCli(method, options, params) {
   if (method === "health") return { ok: true };
   if (method === "gateway.suspend.prepare") {
     const busy = Number(readFileSync(`${dir}/busy`, "utf8"));
+    const writes = existsSync(`${dir}/writes`) ? Number(readFileSync(`${dir}/writes`, "utf8")) : 0;
     const background = existsSync(`${dir}/background`) ? [{ kind: "background-exec", count: 1 }] : [];
-    if (prepared++ < busy) {
-      return { status: "busy", activeCount: 1 + background.length, blockers: [{ kind: "chat-run", count: 1 }, ...background] };
+    const answer = prepared++;
+    if (answer < busy) {
+      const blockers = [{ kind: "chat-run", count: 1 }, ...background];
+      return { status: "busy", reason: "active-work", activeCount: blockers.length, blockers, writeCustody: [] };
     }
-    if (background.length) return { status: "busy", reason: "active-work", activeCount: 1, blockers: background };
+    if (background.length) {
+      const writeCustody = answer < busy + writes ? [{ phase: "backup", count: 1 }] : [];
+      const activeCount = 1 + writeCustody.length;
+      return { status: "busy", reason: "active-work", activeCount, blockers: background, writeCustody };
+    }
     appendFileSync(`${dir}/order.log`, "gateway idle\\n");
-    return { status: "ready", suspensionId: "suspension", activeCount: 0, blockers: [] };
+    return { status: "ready", suspensionId: "suspension", activeCount: 0, blockers: [], writeCustody: [] };
   }
   throw new Error(`unexpected method ${method}`);
 }
@@ -201,6 +210,23 @@ def test_turn_ends_with_its_answer_while_a_background_command_still_runs(opencla
     prepares = [call for call in calls(openclaw) if call["method"] == "gateway.suspend.prepare"]
     assert len(prepares) == 5
     assert (openclaw / "order.log").read_text().splitlines() == ["agent ran", "gateway stopped"]
+    assert not gateway_runs(openclaw)
+
+
+def test_turn_waits_for_a_pending_write_beside_a_background_command(openclaw: Path) -> None:
+    (openclaw / "background").write_text("")
+    (openclaw / "writes").write_text("3")
+    (openclaw / "agent.stdout").write_text(json.dumps({"result": {"payloads": [], "meta": {}}}))
+    (openclaw / "root.events.json").write_text("[]")
+
+    process = start(openclaw)
+    _, stderr = process.communicate(timeout=60)
+
+    assert process.returncode == 0, stderr
+    # The background command is the only blocker from the first answer on. The Gateway is stopped only after the
+    # three answers that list the write, and two more that find the background command alone.
+    prepares = [call for call in calls(openclaw) if call["method"] == "gateway.suspend.prepare"]
+    assert len(prepares) == 5
     assert not gateway_runs(openclaw)
 
 

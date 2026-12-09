@@ -279,7 +279,7 @@ class OpenClawSandboxSession(AgentSessionState):
         from them. The index is exported first, without transcripts, and lists every session. Only the root
         session's transcript and those of the first ``_MAX_SUBAGENT_TRANSCRIPTS`` other sessions are then exported,
         root first; a transcript that fails or is not reached before the exporter's deadline is left out and the
-        others are kept. Without the root session's transcript the call fails.
+        others are kept, the root session's included: the caller reads a missing root transcript on its own.
         """
         destination = await self._export_sessions("--index")
         store = "home/.openclaw/agents/main/sessions"
@@ -301,9 +301,7 @@ class OpenClawSandboxSession(AgentSessionState):
                     f"{destination}/main/sessions/{value}.jsonl"
                 )
             except Exception:
-                if value == session_id:
-                    raise
-                LOG.warning("OpenClaw sub-agent transcript unavailable: %s", value, exc_info=True)
+                LOG.warning("OpenClaw transcript unavailable in the session tree export: %s", value, exc_info=True)
         return artifacts
 
     async def collect_artifacts(self) -> dict[str, str]:

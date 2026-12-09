@@ -109,12 +109,17 @@ async function waitUntilGatewayAnswers(call) {
 }
 
 // A background `exec` command is active work to the Gateway for as long as it runs, and it can outlive every agent:
-// a server the agent started before its final answer. Runs, queued operations, replies and writes each have a
-// blocker kind of their own, so when background commands are the only blockers, the agents have no work left.
+// a server the agent started before its final answer. Runs, queued operations and replies each have a blocker kind
+// of their own. A lifecycle write, such as a backup, has none: it is counted in `activeCount` and listed in
+// `writeCustody`. So the agents have no work left when background commands are the only blockers, their counts add
+// up to `activeCount`, and no write is pending.
 const onlyBackgroundCommandsRun = (prepared) =>
   Array.isArray(prepared?.blockers) &&
   prepared.blockers.length > 0 &&
-  prepared.blockers.every((blocker) => blocker?.kind === "background-exec");
+  prepared.blockers.every((blocker) => blocker?.kind === "background-exec") &&
+  prepared.blockers.reduce((total, blocker) => total + blocker.count, 0) === prepared.activeCount &&
+  Array.isArray(prepared.writeCustody) &&
+  prepared.writeCustody.every((write) => write?.count === 0);
 
 async function waitUntilGatewayIdle(call) {
   // One request id: a repeated prepare answers for the same suspension instead of opening another.

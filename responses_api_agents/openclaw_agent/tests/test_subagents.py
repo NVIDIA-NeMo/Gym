@@ -80,11 +80,13 @@ def export_session_tree(
     calls: list | None = None,
     children: dict[str, str] | None = None,
     unreached: frozenset[str] = frozenset(),
+    root_unreadable: bool = False,
 ):
     """Answer the exporter as OpenClaw 2026.11.5's SQLite store would.
 
     ``--index`` writes the index of the root session and ``children`` (session key to session ID); session IDs
-    write those sessions' transcripts. The exporter stops at its deadline before it writes an ``unreached`` one.
+    write those sessions' transcripts. The exporter stops at its deadline before it writes an ``unreached`` one;
+    with ``root_unreadable`` it reports that it could not read the root's, writes the others and fails.
     """
     children = {CHILD_KEY: CHILD_ID} if children is None else children
 
@@ -112,14 +114,18 @@ def export_session_tree(
                     },
                 }
             )
+        failed = root_unreadable and root_id in selection
         for session_id in selection:
             if session_id in unreached:
                 return SimpleNamespace(error_type=None, return_code=124, stdout="", stderr="export timed out")
+            if session_id == root_id and failed:
+                continue
             if session_id == root_id:
                 sandbox.files[f"{sessions}/{session_id}.jsonl"] = sandbox.events
             elif session_id in children.values():
                 sandbox.files[f"{sessions}/{session_id}.jsonl"] = child_events()
-        return SimpleNamespace(error_type=None, return_code=0, stdout="", stderr="")
+        stderr = f"Could not export OpenClaw session {root_id}\n" if failed else ""
+        return SimpleNamespace(error_type=None, return_code=1 if failed else 0, stdout="", stderr=stderr)
 
     keep_history_in_sqlite(sandbox, export)
 
@@ -328,6 +334,32 @@ def test_transcripts_are_selected_before_they_are_exported_and_completed_ones_su
     assert invocations["agent:main:subagent:0"]["conversation"] == []
     missing = {gap["invocation_id"] for gap in observations["gaps"] if gap["code"] == "agent_transcript_unavailable"}
     assert missing - {None} == set(children) - {CHILD_KEY}
+
+
+def test_an_unreadable_root_transcript_keeps_the_index_and_the_sub_agents_transcripts(setup):
+    agent, sandbox = setup
+    agent.config.openclaw_version = "2026.11.5"
+    agent.config.subagents = True
+    sandbox.events = root_events()
+    exports = []
+    export_session_tree(sandbox, calls=exports, root_unreadable=True)
+
+    _, closed = run_session(agent)
+
+    session_id = sandbox.directory.rsplit("/", 1)[-1]
+    # The root transcript is asked for once more on its own after the export of the tree left it out.
+    assert [argv[5:] for argv in exports] == [["--index"], [session_id, CHILD_ID], [session_id]]
+    observations = closed.json()["agent_observations"]
+    invocations = {
+        record["invocation_id"]: record for record in observations["records"] if record["kind"] == "agent_invocation"
+    }
+    assert set(invocations) == {session_id, CHILD_KEY}
+    child = invocations[CHILD_KEY]
+    assert child["parent_invocation_id"] == session_id
+    assert child["conversation"][-1]["content"][0]["text"] == "PONG"
+    assert [call["response_id"] for call in child["model_calls"]] == ["child-call-1"]
+    missing = [gap["invocation_id"] for gap in observations["gaps"] if gap["code"] == "agent_transcript_unavailable"]
+    assert CHILD_KEY not in missing
 
 
 def test_a_sub_agent_that_openclaw_removed_keeps_its_invocation(setup):
