@@ -23,6 +23,9 @@ output datasets record the additional sandbox resource limits. The Gym
 templates substitute the task text and support Gym's optional system prompt.
 The deadline text in `benchmarks/arxiv_october_execution.yaml` adapts
 `harness_config.time_limit_prompt` from the same BrokenArXiv source config.
+`resources_servers/false_statement_judge/prompts/judge_0_3.yaml` adapts
+`override.judge_prompt` from `configs/judges/arxiv_judge_gemini_38_flash.yaml`
+at the same revision by renaming the template fields.
 
 > MIT License
 >

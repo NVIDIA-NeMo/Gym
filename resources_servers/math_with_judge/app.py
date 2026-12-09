@@ -19,7 +19,9 @@ import multiprocessing as mp
 import re
 import unicodedata
 from io import StringIO
+from pathlib import Path
 from typing import Any, ClassVar, Dict, List, Optional, Union
+from unittest.mock import MagicMock
 
 from fastapi import FastAPI
 from math_verify import grader
@@ -28,6 +30,7 @@ from math_verify.metric import math_metric
 from math_verify.parser import ExprExtractionConfig, LatexExtractionConfig
 from pydantic import BaseModel, Field, PositiveFloat, PositiveInt
 
+from nemo_gym.client import ServerClient
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import (
     JUDGE_UNPARSEABLE,
@@ -47,7 +50,7 @@ from nemo_gym.server_runtime import (
 )
 from nemo_gym.telemetry import MeteredSemaphore, resources_operation
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
-from nemo_gym.verification import JudgeError, call_judge, normalize_math_judge_verdict
+from nemo_gym.verification import JudgeError, VerifierFixture, call_judge, normalize_math_judge_verdict
 
 
 class LibraryJudgeMathResourcesServerConfig(BaseResourcesServerConfig):
@@ -799,6 +802,26 @@ Example output: "My final verdict is different [[A!=B]]"."""
         key.update(highest_k_metrics(agent_metrics, "majority@{k}", exclude_names=["no_answer"]))
 
         return key
+
+
+def _create_fixture_server() -> LibraryJudgeMathResourcesServer:
+    config = LibraryJudgeMathResourcesServerConfig(
+        name="math_with_judge",
+        host="localhost",
+        port=8000,
+        entrypoint="app.py",
+        judge_model_server=ModelServerRef(type="responses_api_models", name="judge_model"),
+        judge_responses_create_params=NeMoGymResponseCreateParamsNonStreaming(input=[]),
+        should_use_judge=False,
+    )
+    return LibraryJudgeMathResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+
+
+VERIFIER_FIXTURE = VerifierFixture(
+    server_factory=_create_fixture_server,
+    request_model=LibraryJudgeMathVerifyRequest,
+    cases_path=Path(__file__).parent / "tests" / "verifier_cases.jsonl",
+)
 
 
 if __name__ == "__main__":

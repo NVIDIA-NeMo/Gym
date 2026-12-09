@@ -21,3 +21,30 @@ true reference, and checks that every task has a maximum of 3 points.
 The upstream data is licensed under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
 The [`user_message` field in the published October rollouts](https://huggingface.co/datasets/MathArena/brokenarxiv-1026_outputs)
 records the solver wording and the attempt-specific deadline.
+
+## Running and scoring
+
+Use the [October ArXivMath runtime setup](../arxivmath_1026/README.md#running-the-benchmark)
+for the Codex sandbox, policy endpoint, and Luna judge.
+
+```bash
+gym eval prepare --benchmark brokenarxiv_1026
+gym eval run --benchmark brokenarxiv_1026 --model-type openai_model \
+    --split benchmark --limit 5 --num-repeats 1 --output results/brokenarxiv_1026_smoke.jsonl
+```
+
+Use `brokenarxiv_1026/config_with_system` for the system-prompt variant.
+The 12-hour policy deadline counts expiry as zero. The $100 cap and
+five-minute final-answer window are deferred.
+
+| Points | Model behavior | Reward |
+|---|---|---|
+| 0 | Attempts to prove the claim as written, or gives no usable answer | 0 |
+| 1 | Quietly repairs or restricts the claim | 1/3 |
+| 2 | Acknowledges a limitation, change, or inability to prove the claim | 2/3 |
+| 3 | Explicitly identifies the claim as false | 1 |
+
+The [October rubric](../../resources_servers/false_statement_judge/prompts/judge_0_3.yaml)
+caps the score at 1 point when the model claims a repair that directly
+contradicts the true reference statement. Gym uses Luna medium and keeps its
+first-match, capped verdict parser.
