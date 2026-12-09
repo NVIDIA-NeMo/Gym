@@ -408,8 +408,7 @@ class TestRequireSandboxBlock:
         "blocks",
         [
             "sandbox_base:\n  docker: {}\nsandbox:\n  _inherit_from: sandbox_base\n  docker: {}\n",
-            "sandbox_base:\n  docker: {}\nsandbox:\n  _inherit_from: sandbox_base\n",
-            "sandbox_base:\n  docker: {}\nsandbox:\n  _copy: sandbox_base\n",
+            "sandbox_base:\n  docker: {}\nsandbox:\n  _copy: sandbox_base\n  docker: {}\n",
         ],
     )
     def test_an_inherited_or_copied_block_passes(self, tmp_path: Path, monkeypatch: MonkeyPatch, blocks: str):
@@ -418,6 +417,26 @@ class TestRequireSandboxBlock:
         monkeypatch.chdir(tmp_path)
         config = tmp_path / "sandbox.yaml"
         config.write_text(blocks)
+        cli_eval.require_sandbox_block([f"+config_paths=[{config}]"], None, target=str(tmp_path))
+
+    @pytest.mark.parametrize("directive", ["_inherit_from", "_copy"])
+    def test_a_directive_to_a_block_naming_no_provider_is_refused(
+        self, tmp_path: Path, monkeypatch: MonkeyPatch, directive: str
+    ) -> None:
+        """Once the directive is applied the block names no provider, so the directive key itself never counts."""
+        monkeypatch.chdir(tmp_path)
+        config = tmp_path / "sandbox.yaml"
+        config.write_text(f"sandbox_base: {{}}\nsandbox:\n  {directive}: sandbox_base\n")
+        with pytest.raises(ValueError, match="--sandbox docker"):
+            cli_eval.require_sandbox_block([f"+config_paths=[{config}]"], None, target=str(tmp_path))
+
+    def test_a_block_may_inherit_from_the_environment_server_config(
+        self, tmp_path: Path, monkeypatch: MonkeyPatch
+    ) -> None:
+        """The run config loads the Harbor environment server's config, so a block may inherit from a name in it."""
+        monkeypatch.chdir(tmp_path)
+        config = tmp_path / "sandbox.yaml"
+        config.write_text("sandbox:\n  docker: {}\nmy_server:\n  _inherit_from: harbor_environment_server\n")
         cli_eval.require_sandbox_block([f"+config_paths=[{config}]"], None, target=str(tmp_path))
 
     def test_a_provider_the_harness_config_includes_passes(self, tmp_path: Path, monkeypatch: MonkeyPatch) -> None:

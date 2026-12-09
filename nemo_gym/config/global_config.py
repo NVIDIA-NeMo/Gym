@@ -1566,6 +1566,16 @@ Unset {ERROR_ON_AGENT_WITHOUT_ENVIRONMENT_SERVER_KEY_NAME} to generate a legacy_
 
         logger.warning(agents_without_environment_server_deprecation(generated))
 
+    def apply_inheritance(self, dict_config: DictConfig) -> None:
+        """Apply the ``_inherit_from``, ``_copy`` and ``_delete_key`` directives of ``dict_config`` in place, as
+        :meth:`parse` does, without resolving values or checking for missing ones.
+
+        For callers that read a merged configuration before the full parse runs, such as a check of which blocks a
+        run will have. Raises the same :class:`ConfigError` subclasses as :meth:`parse` for a path that does not
+        exist, a cycle or an ambiguous rename.
+        """
+        self._recursively_swap_keys(dict_config)
+
     def raise_on_missing_values(self, global_config_dict: DictConfig) -> None:
         """Fail fast with one actionable error listing every unset '???' value.
 

@@ -84,6 +84,7 @@ from nemo_gym.data.tasks.harbor.materialize import (
     write_rows,
 )
 from nemo_gym.data.tasks.harbor.prepare import (
+    ENVIRONMENT_SERVER_CONFIG,
     HARBOR_TARGET_KEY,
     ORACLE_AGENT,
     AgentSelection,
@@ -1518,7 +1519,7 @@ def require_sandbox_block(
 
     Task containers have no default provider: the ``sandbox:`` block comes from ``--sandbox <provider>``, from the
     configuration the command names, or from the harness config ``agent_config`` (and what it includes), which the
-    run config loads below the command line. The run config points the server's ``sandbox_provider`` at that block.
+    run config loads below the command line with the Harbor environment server's config. The run config points the server's ``sandbox_provider`` at that block.
     Without a block naming one provider, the environment server would stop at startup with an error about the merged
     config that does not name the flag. ``_inherit_from`` and ``_copy`` are applied first, as the server's config
     parse applies them; values are never resolved, so provider credentials are not needed. A ``target`` that is a
@@ -1532,10 +1533,10 @@ def require_sandbox_block(
     files = [resolve_sandbox_config(sandbox)] if sandbox is not None else []
     config = _merged_cli_config(overrides, files)
     parser = GlobalConfigDictParser()
-    if agent_config is not None:
-        _, agent_layers = parser.load_extra_config_paths([str(agent_config)])
-        config = OmegaConf.merge(*agent_layers, config)
-    parser._recursively_swap_keys(config)
+    run_layers = ([str(agent_config)] if agent_config is not None else []) + [ENVIRONMENT_SERVER_CONFIG]
+    _, run_configs = parser.load_extra_config_paths(run_layers)
+    config = OmegaConf.merge(*run_configs, config)
+    parser.apply_inheritance(config)
     if block_provider_name(config_source(config), SANDBOX_BLOCK_KEY) is None:
         raise ValueError(
             f"No sandbox provider for the task containers (the configuration has no `{SANDBOX_BLOCK_KEY}:` block "
