@@ -3,16 +3,12 @@
 """Faithful OpenClaw replay retains capture roots and an unambiguous terminal identity."""
 
 import json
-from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient
 
-from nemo_gym.config import ModelServerRef
-from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
 from nemo_gym.models.token_capture import TokenEntry, resolve_terminal
-from responses_api_agents.openclaw_agent.app import parse_openclaw_session_items
-from responses_api_agents.openclaw_agent.tests.test_app import _make_agent
+from responses_api_agents.openclaw_agent.app import _retained_model_response_id, parse_openclaw_session_items
 from responses_api_agents.openclaw_agent.tests.test_sandbox import close_body, seed, setup  # noqa: F401
 
 
@@ -29,29 +25,15 @@ def native_reply(response_id: str, text: str = "Done") -> dict:
     }
 
 
-async def response_from_events(events: list[dict], *, changed_output: bool = False):
-    agent = _make_agent(model_server=ModelServerRef(type="responses_api_models", name="policy"))
-    output = parse_openclaw_session_items(events)
-    if changed_output:
-        output[-1].content[0].text = "Adapter fallback"
-
-    async def run(*args, observation_collector=None, **kwargs):
-        if observation_collector is not None:
-            observation_collector("native-session", events, [], [])
-        return output, {"input_tokens": 1, "output_tokens": 1}, "model"
-
-    with patch.object(agent, "_run_openclaw", run):
-        return await agent._create_response(NeMoGymResponseCreateParamsNonStreaming(input="task"))
-
-
-async def test_retained_native_id_disambiguates_equal_text_capture_roots():
+def test_retained_native_id_disambiguates_equal_text_capture_roots():
     events = [
         native_reply("response-before-rewrite"),
         {"type": "message", "message": {"role": "user", "content": "Continue after tool replay"}},
         native_reply("response-retained"),
     ]
-    response = await response_from_events(events)
-    assert response.id == "response-retained"
+    output = parse_openclaw_session_items(events)
+    terminal_id = _retained_model_response_id(events, output, include_reasoning=False)
+    assert terminal_id == "response-retained"
     entries = [
         TokenEntry(
             capture_key="r",
@@ -74,14 +56,14 @@ async def test_retained_native_id_disambiguates_equal_text_capture_roots():
             [("earlier", "response-before-rewrite"), ("retained", "response-retained")]
         )
     ]
-    scored = response.model_dump(mode="json")
+    scored = {"id": terminal_id, "output": [item.model_dump(mode="json") for item in output]}
     assert resolve_terminal(entries, scored).model_call_id == "retained"
     scored["id"] = "aggregate-without-provider-identity"
     assert not resolve_terminal(entries, scored).attributed
 
 
 @pytest.mark.parametrize("case", ["missing-id", "cli-only", "error", "conflict", "user-tail", "branch", "changed"])
-async def test_capture_identity_does_not_promote_unconfirmed_finals(case):
+def test_capture_identity_does_not_promote_unconfirmed_finals(case):
     events = [native_reply("retained")]
     if case == "missing-id":
         events[0]["message"].pop("responseId")
@@ -96,16 +78,19 @@ async def test_capture_identity_does_not_promote_unconfirmed_finals(case):
     elif case == "branch":
         events.insert(0, {**native_reply("stale"), "parentId": "fork"})
         events[-1]["parentId"] = "fork"
-    response = await response_from_events(events, changed_output=case == "changed")
-    assert response.id.startswith("resp_")
-    assert response.id != "retained"
+    output = parse_openclaw_session_items(events)
+    if case == "changed":
+        output[-1].content[0].text = "Adapter fallback"
+    assert _retained_model_response_id(events, output, include_reasoning=False) is None
 
 
-async def test_cli_mirror_does_not_replace_the_native_provider_identity():
-    events = [native_reply("retained"), native_reply("invented-cli-id")]
-    events[-1]["message"]["api"] = "cli"
-    response = await response_from_events(events)
-    assert response.id == "retained"
+@pytest.mark.parametrize("mirror_text,expected", [("Done", "retained"), ("Changed", None)])
+def test_reasoning_reply_followed_by_cli_text_mirror(mirror_text, expected):
+    events = [native_reply("retained"), native_reply("invented-cli-id", mirror_text)]
+    events[0]["message"]["content"].insert(0, {"type": "thinking", "thinking": "Checked."})
+    events[1]["message"]["api"] = "cli"
+    output = parse_openclaw_session_items(events, include_input=True)
+    assert _retained_model_response_id(events, output, include_reasoning=True) == expected
 
 
 def test_uncaptured_evaluation_with_inline_tokens_keeps_final_id_and_reasoning(setup):

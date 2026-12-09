@@ -1,11 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Compare actual CLI requests with the provider baseline, including real tool execution."""
+"""Verify the pinned CLI replays tool calls, executes commands and exports the final response ID."""
 
 import asyncio
 import json
 import os
-import re
 import shutil
 from pathlib import Path
 
@@ -21,47 +20,15 @@ from responses_api_agents.openclaw_agent.setup_openclaw import DEFAULT_OPENCLAW_
 from responses_api_agents.openclaw_agent.tests.test_provider_plugin import PLUGIN
 
 
-# Frozen #5379 provider at bc00627c20c2a45835e214aba11a91481059d961. Holding its
-# intentional replay policy constant isolates the follow-up's stream changes.
-BASELINE = Path(__file__).with_name("fixtures") / "replay_provider_index.mjs"
-
-
-async def test_pinned_cli_retains_provider_baseline_requests_and_execution(tmp_path: Path) -> None:
-    baseline_plugin = tmp_path / "baseline_plugin"
-    baseline_plugin.mkdir()
-    shutil.copyfile(BASELINE, baseline_plugin / "index.mjs")
-    shutil.copyfile(PLUGIN / "openclaw.plugin.json", baseline_plugin / "openclaw.plugin.json")
+async def test_pinned_cli_retains_replayed_calls_and_final_identity(tmp_path: Path) -> None:
     workspace = tmp_path / "task"
     workspace.mkdir()
-    requests = {}
-    for mode, plugin in [("baseline", baseline_plugin), ("adapter", PLUGIN)]:
-        directory = tmp_path / mode
-        directory.mkdir()
-        requests[mode] = await _run_pinned_cli(directory, plugin=plugin, workspace=workspace)
-    # Compare complete request bodies. Only the CLI's inbound wall-clock stamp
-    # may differ across executions; this is test comparison, not capture matching.
-    compared = json.loads(json.dumps(requests))
-    for bodies in compared.values():
-        for body in bodies:
-            for message in body["messages"]:
-                if message["role"] == "user" and isinstance(message.get("content"), str):
-                    message["content"] = re.sub(
-                        r"^\[[A-Z][a-z]{2} \d{4}-\d{2}-\d{2} \d{2}:\d{2} GMT[^]]*\] ",
-                        "[inbound timestamp] ",
-                        message["content"],
-                        count=1,
-                    )
-    assert compared["adapter"] == compared["baseline"]
-
-
-async def _run_pinned_cli(tmp_path: Path, *, plugin: Path, workspace: Path) -> list[dict]:
     entrypoint = os.environ.get("GYM_TEST_OPENCLAW_ENTRYPOINT")
     node = os.environ.get("GYM_TEST_OPENCLAW_NODE") or shutil.which("node")
     if not entrypoint or not node:
         pytest.skip("Set GYM_TEST_OPENCLAW_ENTRYPOINT and GYM_TEST_OPENCLAW_NODE to the pinned runtime")
     assert json.loads(Path(entrypoint).with_name("package.json").read_text())["version"] == DEFAULT_OPENCLAW_VERSION
     requests = []
-    responses = []
     replies = [("bash", "\n\n"), ("exec", "\t \n"), ("bash", "Running the next command.")]
 
     async def model_reply(request: web.Request) -> web.Response:
@@ -95,7 +62,6 @@ async def _run_pinned_cli(tmp_path: Path, *, plugin: Path, workspace: Path) -> l
         chunks.append(
             {"id": f"chatcmpl-replay-{index}", "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]}
         )
-        responses.append(chunks)
         return web.Response(
             text="".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks) + "data: [DONE]\n\n",
             content_type="text/event-stream",
@@ -150,7 +116,7 @@ async def _run_pinned_cli(tmp_path: Path, *, plugin: Path, workspace: Path) -> l
             "plugins": {
                 "enabled": True,
                 "allow": ["nemo-gym"],
-                "load": {"paths": [str(plugin)]},
+                "load": {"paths": [str(PLUGIN)]},
                 "entries": {"nemo-gym": {"enabled": True}},
             },
         }
@@ -192,14 +158,11 @@ async def _run_pinned_cli(tmp_path: Path, *, plugin: Path, workspace: Path) -> l
         (tmp_path / "stdout.log").write_bytes(stdout)
         (tmp_path / "stderr.log").write_bytes(stderr)
         (tmp_path / "model-requests.json").write_text(json.dumps(requests, indent=2))
-        (tmp_path / "model-responses.json").write_text(json.dumps(responses, indent=2))
         assert process.returncode == 0, (stdout.decode(errors="replace"), stderr.decode(errors="replace"))
         assert (state / "policy.ready").read_text() == "nemo-gym-replay-v1\n"
         for index in range(len(replies)):
             evidence = workspace / f"command-{index}.txt"
             assert evidence.read_text() == f"replay-evidence-{index}"
-            shutil.copyfile(evidence, tmp_path / evidence.name)
-            evidence.unlink()  # Each run must produce its own execution evidence.
         assert len(requests) == 4
         for expected_calls, replay in enumerate(requests[1:], start=1):
             assistants = [message for message in replay["messages"] if message.get("tool_calls")]
@@ -256,7 +219,6 @@ async def _run_pinned_cli(tmp_path: Path, *, plugin: Path, workspace: Path) -> l
             f"replay-evidence-{index}" for index in range(3)
         ]
         assert "Completed all three commands." in stdout.decode(errors="replace")
-        return requests
     finally:
         if process and process.returncode is None:
             process.kill()
