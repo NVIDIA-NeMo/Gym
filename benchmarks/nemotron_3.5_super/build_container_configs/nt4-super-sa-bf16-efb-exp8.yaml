@@ -1,0 +1,22 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+config_paths:
+- benchmarks/nemotron_3.5_super/build_container_configs/nt4-super-sa-bf16-efb-exp7.yaml
+
+output_container_fpath: results/vllm/vllm-openai:v0.32.0___with_gym___nt4-super-sa-bf16-efb-exp8.sqsh
+
+# NVFP4 variant of exp7, retaining P2D2 (four nodes total).
+# Each prefill node hosts a DWDP4 group of independent TP1/DP1 engines.
+# Decode remains one TP1 x DP8 / EP8 group, with one API per node.
+shared_run_warmup_env_vars:
+  VLLM_CONFIG: benchmarks/nemotron_3.5_super/vllm_configs/nemotron_4_super_bf16-efb-exp8.sh
+  VLLM_PD_DEPLOYMENT_MODE: independent
+  VLLM_PREFILL_ENGINES_PER_NODE: 4
+  VLLM_DECODE_ENGINES_PER_NODE: 1
+  # Prefill engines each have their own API; decode APIs balance local DP ranks.
+  ROUTER_INTRA_NODE_DATA_PARALLEL_SIZE: 1
+
+run:
+  env:
+    EXPERIMENT_NAME: opencode_swe_verified/nt4-super-sa-bf16-efb-exp8-p2d2
