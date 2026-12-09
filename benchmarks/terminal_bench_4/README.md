@@ -249,11 +249,12 @@ traffic. Dynamic allowlists and offline Compose are not supported by this adapte
 
 ### Sandbox startup
 
-Each OpenSandbox creation or reconnect attempt has a five-minute client budget
-(`environment.sandbox_provider.opensandbox.create.timeout_s` and
-`connect_attempt_timeout_s`). The task package's overall environment build
+Each OpenSandbox creation attempt has a 1,530-second client budget
+(`environment.sandbox_provider.opensandbox.create.timeout_s`): 300 seconds for
+the creation request, 1,200 seconds for readiness, and 30 seconds for endpoint
+lookups. Reconnect attempts retain their five-minute budget
+(`connect_attempt_timeout_s`). The task package's overall environment build
 budget still bounds provisioning, including retries and Compose services.
-The 1,200-second readiness setting is an upper bound within those outer budgets.
 
 ### Infra validation
 
