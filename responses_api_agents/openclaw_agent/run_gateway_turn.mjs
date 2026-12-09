@@ -13,9 +13,11 @@
 //      A background `exec` command that outlives the agents does not hold the turn: it stops with the Gateway,
 //   4. stops the Gateway, and
 //   5. prints the turn's result in the shape `openclaw agent --local --json` prints, `{payloads, meta}`, with the
-//      text of the root session's last assistant message as its payload.
+//      text of the root session's last assistant message as its payload and that message's stop reason as
+//      `meta.rootSessionStopReason`, so the caller knows how the root session ended without the transcript.
 // The Gateway's log goes to stderr. A stop signal stops the turn and the Gateway; the exit status is the
-// `openclaw agent` command's, or 1 when the Gateway did not start.
+// `openclaw agent` command's, or 1 when the Gateway did not start or the wait in step 3 failed: the Gateway
+// refused the request, or the request failed `MAX_POLL_FAILURES` times in a row.
 //
 // Usage: node run_gateway_turn.mjs <openclaw launcher> <state dir> <session id> <agent arguments...>
 import { spawn } from "node:child_process";
@@ -32,6 +34,9 @@ const POLL_MS = 500;
 // Consecutive polls that must find only background commands running before the turn ends without a `ready` answer,
 // which, unlike `ready`, does not close admission.
 const SETTLED_POLLS = 2;
+// Consecutive `gateway.suspend.prepare` requests that fail, without an answer or with an error the Gateway marks
+// retryable, before the wait gives up. A status the Gateway answers with, `busy` included, starts the count again.
+const MAX_POLL_FAILURES = 10;
 
 const [launcher, stateDir, sessionId, ...agentArgs] = process.argv.slice(2);
 const resolve = createRequire(await realpath(launcher)).resolve;
@@ -121,18 +126,33 @@ const onlyBackgroundCommandsRun = (prepared) =>
   Array.isArray(prepared.writeCustody) &&
   prepared.writeCustody.every((write) => write?.count === 0);
 
-async function waitUntilGatewayIdle(call) {
+// The wait cannot go on after an error the Gateway itself answered with, unless the answer says to retry: an
+// unknown method, invalid parameters or a missing permission stays the same on every request. An error without an
+// answer (the connection closed or timed out) can pass, and so can an answer the Gateway marks `retryable`.
+const isPermanentGatewayError = (error, isGatewayClientRequestError) =>
+  isGatewayClientRequestError(error) && error.retryable !== true;
+
+async function waitUntilGatewayIdle(call, isGatewayClientRequestError) {
   // One request id: a repeated prepare answers for the same suspension instead of opening another.
   const requestId = `nemo-gym-${randomUUID()}`;
   let settledPolls = 0;
+  let failures = 0;
   for (;;) {
     if (stopping) return;
     if (gatewayStopped) throw new Error(`Gateway exited with status ${await gatewayExit} while work was active`);
     let prepared;
     try {
       prepared = await call("gateway.suspend.prepare", rpcOptions, { requestId });
+      failures = 0;
     } catch (error) {
-      if (!stopping) log(`gateway.suspend.prepare failed, retrying: ${error.message}`);
+      if (stopping) return;
+      if (isPermanentGatewayError(error, isGatewayClientRequestError)) {
+        throw new Error(`gateway.suspend.prepare failed: ${error.message} (${error.gatewayCode})`);
+      }
+      if (++failures >= MAX_POLL_FAILURES) {
+        throw new Error(`gateway.suspend.prepare failed ${failures} times in a row: ${error.message}`);
+      }
+      log(`gateway.suspend.prepare failed, retrying: ${error.message}`);
     }
     if (prepared?.status === "ready") return;
     if (onlyBackgroundCommandsRun(prepared)) {
@@ -157,8 +177,9 @@ function messageText(message) {
     .join("");
 }
 
-// The text of the root session's last assistant message that a model call produced, or null without one.
-async function lastRootAssistantText() {
+// The text and stop reason of the root session's last assistant message that a model call produced, or null
+// without one.
+async function lastRootAssistantMessage() {
   const { listSessionEntriesAsync } = await sdk("session-store-runtime");
   const { readSessionTranscriptEvents } = await sdk("session-transcript-runtime");
   const agentDir = path.join(await realpath(stateDir), "agents", "main");
@@ -169,7 +190,7 @@ async function lastRootAssistantText() {
     const last = events.findLast(
       (event) => event?.type === "message" && event.message?.role === "assistant" && event.message.api !== "cli",
     );
-    return last ? messageText(last.message) : null;
+    return last ? { text: messageText(last.message), stopReason: last.message.stopReason } : null;
   }
   return null;
 }
@@ -177,7 +198,7 @@ async function lastRootAssistantText() {
 let status = 1;
 let stdout = "";
 try {
-  const { callGatewayFromCli } = await sdk("gateway-runtime");
+  const { callGatewayFromCli, isGatewayClientRequestError } = await sdk("gateway-runtime");
   await waitUntilGatewayAnswers(callGatewayFromCli);
   if (stopping) throw new Error("stopped before the turn was sent");
   agent = spawn(process.execPath, [launcher, "agent", "--json", ...agentArgs], {
@@ -186,7 +207,7 @@ try {
   agent.stdout.setEncoding("utf8");
   agent.stdout.on("data", (chunk) => (stdout += chunk));
   status = await exited(agent);
-  await waitUntilGatewayIdle(callGatewayFromCli);
+  await waitUntilGatewayIdle(callGatewayFromCli, isGatewayClientRequestError);
 } catch (error) {
   log(error.message);
   status ||= 1;
@@ -206,10 +227,14 @@ try {
 }
 if (envelope && Array.isArray(envelope.payloads)) {
   try {
-    const text = await lastRootAssistantText();
-    if (text !== null) {
+    const last = await lastRootAssistantMessage();
+    if (last !== null) {
+      const { text, stopReason } = last;
       envelope.payloads = text ? [{ text, mediaUrl: null }] : [];
-      if (envelope.meta && typeof envelope.meta === "object") envelope.meta.finalAssistantVisibleText = text;
+      if (envelope.meta && typeof envelope.meta === "object") {
+        envelope.meta.finalAssistantVisibleText = text;
+        if (typeof stopReason === "string") envelope.meta.rootSessionStopReason = stopReason;
+      }
     }
   } catch (error) {
     log(`could not read the root session's final message: ${error.message}`);

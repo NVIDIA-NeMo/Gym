@@ -2,13 +2,17 @@
 # SPDX-License-Identifier: Apache-2.0
 """Sandbox sessions that offer OpenClaw sub-agents: the staged run, the collected session tree and its reporting."""
 
+import asyncio
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
+from omegaconf import OmegaConf
 
+from nemo_gym.models import CaptureStore
+from responses_api_agents.openclaw_agent import app as openclaw_app
 from responses_api_agents.openclaw_agent import sandbox as openclaw_sandbox
 from responses_api_agents.openclaw_agent.tests.test_sandbox import (  # noqa: F401
     close_body,
@@ -57,14 +61,14 @@ def root_events(*, stop_reason: str = "stop") -> str:
     )
 
 
-def child_events() -> str:
+def child_events(response_id: str = "child-call-1") -> str:
     return "\n".join(
         json.dumps(event)
         for event in [
             message("user", content="[Subagent Task] Reply with exactly the word PONG."),
             message(
                 "assistant",
-                responseId="child-call-1",
+                responseId=response_id,
                 content=[{"type": "text", "text": "PONG"}],
                 usage={"input": 7, "output": 1},
                 stopReason="stop",
@@ -88,7 +92,8 @@ def export_session_tree(
     ``--index`` writes the index of the root session and ``children`` (session key to session ID); session IDs
     write those sessions' transcripts. The exporter stops at its deadline before it writes an ``unreached`` one;
     with ``root_unreadable`` it reports that it could not read the root's, writes the others and fails.
-    ``child_transcript`` replaces the transcript of every sub-agent.
+    ``child_transcript`` replaces the transcript of every sub-agent; without it, the model call of a sub-agent
+    other than ``CHILD_ID`` has the response ID ``<session ID>-call-1``.
     """
     children = {CHILD_KEY: CHILD_ID} if children is None else children
 
@@ -125,7 +130,8 @@ def export_session_tree(
             if session_id == root_id:
                 sandbox.files[f"{sessions}/{session_id}.jsonl"] = sandbox.events
             elif session_id in children.values():
-                sandbox.files[f"{sessions}/{session_id}.jsonl"] = child_transcript or child_events()
+                response_id = "child-call-1" if session_id == CHILD_ID else f"{session_id}-call-1"
+                sandbox.files[f"{sessions}/{session_id}.jsonl"] = child_transcript or child_events(response_id)
         stderr = f"Could not export OpenClaw session {root_id}\n" if failed else ""
         return SimpleNamespace(error_type=None, return_code=1 if failed else 0, stdout="", stderr=stderr)
 
@@ -282,7 +288,7 @@ def test_a_sub_agents_calls_and_transcript_are_reported_with_the_root_sessions_a
     assert "agent_transcript_unavailable" not in codes
 
 
-def test_without_a_session_index_the_root_transcript_is_reported_with_a_hierarchy_gap(setup):
+def test_without_a_session_index_the_root_transcript_reports_the_sub_agent_it_spawned(setup):
     agent, sandbox = setup
     agent.config.openclaw_version = "2026.11.5"
     agent.config.subagents = True
@@ -301,8 +307,55 @@ def test_without_a_session_index_the_root_transcript_is_reported_with_a_hierarch
     session_id = sandbox.directory.rsplit("/", 1)[-1]
     assert [argv[5:] for argv in exports] == [["--index"], [session_id]]
     observations = closed.json()["agent_observations"]
-    assert [record["kind"] for record in observations["records"]].count("agent_invocation") == 1
-    assert "subagent_hierarchy_unavailable" in {gap["code"] for gap in observations["gaps"]}
+    # The root's transcript records the accepted spawn: the sub-agent keeps an invocation without a transcript.
+    root, child = [record for record in observations["records"] if record["kind"] == "agent_invocation"]
+    assert (root["invocation_id"], root["parent_invocation_id"]) == (session_id, None)
+    assert [call["response_id"] for call in root["model_calls"]] == ["call-1", "call-2"]
+    assert (child["invocation_id"], child["parent_invocation_id"]) == (CHILD_KEY, session_id)
+    assert child["spawned_by_tool_call_id"] == "tool-1"
+    assert child["conversation"] == [] and child["model_calls"] == []
+    gaps = [(gap["code"], gap["invocation_id"]) for gap in observations["gaps"]]
+    # The missing index is still reported, once.
+    assert gaps.count(("subagent_hierarchy_unavailable", None)) == 1
+    assert {code for code, invocation_id in gaps if invocation_id == CHILD_KEY} == {
+        "agent_transcript_unavailable",
+        "model_call_usage_unavailable",
+        "model_call_ownership_unavailable",
+    }
+
+
+@pytest.mark.parametrize(
+    ("root", "children"),
+    [
+        # A root that spawned nothing, and one whose spawn was refused: the root is the only invocation.
+        pytest.param("plain", [], id="no_spawn"),
+        pytest.param("refused", [], id="refused_spawn"),
+        pytest.param("accepted", [CHILD_KEY], id="accepted_spawn"),
+    ],
+)
+def test_without_a_session_index_only_an_accepted_spawn_reports_a_sub_agent(setup, root, children):
+    agent, sandbox = setup
+    agent.config.openclaw_version = "2026.11.5"
+    agent.config.subagents = True
+    if root == "accepted":
+        sandbox.events = root_events()
+    elif root == "refused":
+        refused = json.dumps({"status": "forbidden", "childSessionKey": CHILD_KEY})
+        lines = [json.loads(line) for line in root_events().splitlines()]
+        lines[2]["message"]["content"] = [{"type": "text", "text": refused}]
+        sandbox.events = "\n".join(json.dumps(line) for line in lines)
+    export_session_tree(sandbox, tree_fails=True)
+
+    response, closed = run_session(agent)
+
+    assert response.status_code == 200, response.text
+    session_id = sandbox.directory.rsplit("/", 1)[-1]
+    observations = closed.json()["agent_observations"]
+    records = [record for record in observations["records"] if record["kind"] == "agent_invocation"]
+    assert [record["invocation_id"] for record in records] == [session_id, *children]
+    codes = [gap["code"] for gap in observations["gaps"]]
+    assert codes.count("subagent_hierarchy_unavailable") == 1
+    assert ("agent_transcript_unavailable" in codes) == bool(children)
 
 
 def test_transcripts_are_selected_before_they_are_exported_and_completed_ones_survive_a_deadline(setup):
@@ -455,7 +508,8 @@ def test_a_sub_agent_that_openclaw_removed_keeps_its_invocation(setup):
         # Root calls (10 + 2 cached + 3, 5 + 2) and the sub-agent's call (7 + 1).
         pytest.param({}, ["root", CHILD_KEY], [], 30, id="index_and_transcripts"),
         pytest.param({"root_unreadable": True}, ["root", CHILD_KEY], ["root"], 8, id="root_missing"),
-        pytest.param({"tree_fails": True}, ["root"], [], 22, id="index_missing"),
+        # Without the index, the root's transcript still names the sub-agent it spawned.
+        pytest.param({"tree_fails": True}, ["root", CHILD_KEY], [CHILD_KEY], 22, id="index_missing"),
         pytest.param(
             {"tree_fails": True, "root_unreadable": True}, ["root"], ["root"], 0, id="index_and_root_missing"
         ),
@@ -516,3 +570,326 @@ def test_a_run_stopped_at_its_deadline_is_reported_the_same_with_and_without_sub
     assert json.loads(body["metadata"]["ng_agent_outcome"]) == {"failure_kind": "agent_timeout"}
     assert [item["type"] for item in body["output"]] == ["function_call", "function_call_output"]
     assert closed.json()["agent_observations"]["records"][0]["status"] == "incomplete"
+
+
+def slow_transcript_downloads(sandbox, session_ids) -> None:
+    """Make the download of these sessions' exported transcripts outlast every deadline."""
+    download = sandbox.download
+
+    async def delayed(source, destination):
+        if "/transcripts-" in source and PurePosixPath(source).stem in session_ids:
+            await asyncio.sleep(60)
+        await download(source, destination)
+
+    sandbox.download = delayed
+
+
+@pytest.mark.parametrize(
+    ("slow", "read", "total_tokens"),
+    [
+        # Root calls (22) and one call (7 + 1) for each sub-agent whose transcript was read.
+        pytest.param([], ["child-a", "child-b", "child-c"], 46, id="none_slow"),
+        # Downloads run in the index's order: the ones after a slow download are not reached.
+        pytest.param(["child-b"], ["child-a"], 30, id="second_slow"),
+        pytest.param(["child-c"], ["child-a", "child-b"], 38, id="last_slow"),
+        pytest.param(["child-a", "child-b", "child-c"], [], 22, id="all_slow"),
+    ],
+)
+def test_a_slow_sub_agent_download_keeps_the_root_and_the_transcripts_already_read(setup, slow, read, total_tokens):
+    agent, sandbox = setup
+    agent.config.openclaw_version = "2026.11.5"
+    agent.config.subagents = True
+    sandbox.events = root_events()
+    children = {CHILD_KEY: "child-a", "agent:main:subagent:b": "child-b", "agent:main:subagent:c": "child-c"}
+    export_session_tree(sandbox, children=children)
+    slow_transcript_downloads(sandbox, slow)
+
+    response, closed = run_session(agent)
+
+    # The collection's one-second deadline is not reached: the root's answer and usage are kept.
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["status"] == "completed"
+    assert body["output"][-1]["content"][0]["text"] == "The sub-agent said PONG"
+    assert body["usage"]["total_tokens"] == total_tokens
+    session_id = sandbox.directory.rsplit("/", 1)[-1]
+    observations = closed.json()["agent_observations"]
+    invocations = {
+        record["invocation_id"]: record for record in observations["records"] if record["kind"] == "agent_invocation"
+    }
+    # The index names every sub-agent, so each keeps its invocation; the ones not read have a gap instead of calls.
+    assert set(invocations) == {session_id, *children}
+    assert [call["response_id"] for call in invocations[session_id]["model_calls"]] == ["call-1", "call-2"]
+    keys = {session: key for key, session in children.items()}
+    assert {key for key in children if invocations[key]["model_calls"]} == {keys[session] for session in read}
+    missing = [gap["invocation_id"] for gap in observations["gaps"] if gap["code"] == "agent_transcript_unavailable"]
+    assert sorted(missing) == sorted(key for key, session in children.items() if session not in read)
+
+
+def test_a_slow_root_download_in_the_tree_export_is_not_cut_short_by_the_sub_agents_deadline(setup):
+    agent, sandbox = setup
+    agent.config.openclaw_version = "2026.11.5"
+    agent.config.subagents = True
+    agent.config.session_close_timeout_seconds = 4
+    sandbox.events = root_events()
+    export_session_tree(sandbox)
+    download = sandbox.download
+
+    async def delayed(source, destination):
+        # Longer than the share of the collection that sub-agent downloads get, shorter than the collection's.
+        if "/transcripts-" in source and PurePosixPath(source).stem == sandbox.directory.rsplit("/", 1)[-1]:
+            await asyncio.sleep(2.5)
+        await download(source, destination)
+
+    sandbox.download = delayed
+
+    response, closed = run_session(agent)
+
+    assert response.status_code == 200, response.text
+    assert response.json()["output"][-1]["content"][0]["text"] == "The sub-agent said PONG"
+    # The root's calls only: the sub-agent's download had no time left.
+    assert response.json()["usage"]["total_tokens"] == 22
+    gaps = closed.json()["agent_observations"]["gaps"]
+    assert [gap["invocation_id"] for gap in gaps if gap["code"] == "agent_transcript_unavailable"] == [CHILD_KEY]
+
+
+POLICY = {"type": "responses_api_models", "name": "policy"}
+
+
+def capture_calls(agent, sandbox, tmp_path, records: list) -> None:
+    """Turn on model call capture and write ``records`` as the run's capture once the session's ID is known.
+
+    A record is ``(response ID, input tokens, output tokens)``; ``None`` is a damaged record. Every call carries
+    the root session's ID, as the calls of a session tree do.
+    """
+    capture_dir = tmp_path / "capture"
+    agent.server_client.global_config_dict = OmegaConf.merge(
+        agent.server_client.global_config_dict,
+        {"observability_enabled": True, "model_call_capture_dir": str(capture_dir)},
+    )
+    wait_exit = sandbox.wait_exit
+
+    async def with_capture():
+        code = await wait_exit()
+        store = CaptureStore(capture_dir)
+        for index, record in enumerate(records):
+            if record is None:
+                with store.path_for("openclaw-smoke-a2").open("a") as file:
+                    file.write("{damaged\n")
+                continue
+            response_id, tokens_in, tokens_out = record
+            store.record(
+                "openclaw-smoke-a2",
+                {
+                    "model_call_id": f"captured-{index}",
+                    "client_session_id": sandbox.directory.rsplit("/", 1)[-1],
+                    "model_ref": POLICY,
+                    "dialect": "chat_completions",
+                    "status_code": 200,
+                    "request": {"messages": []},
+                    "response": {
+                        "id": response_id,
+                        "choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                        "usage": {
+                            "prompt_tokens": tokens_in,
+                            "completion_tokens": tokens_out,
+                            "total_tokens": tokens_in + tokens_out,
+                        },
+                    },
+                },
+            )
+        return code
+
+    sandbox.wait_exit = with_capture
+
+
+# The transcripts measure 30 tokens: root calls (10 + 2 cached + 3, 5 + 2) and the sub-agent's call (7 + 1).
+ROOT_1, ROOT_2, CHILD_1 = ("call-1", 12, 3), ("call-2", 5, 2), ("child-call-1", 7, 1)
+
+
+@pytest.mark.parametrize(
+    ("records", "total_tokens", "capture_gap"),
+    [
+        # Capture holds every measured call, and one the transcripts do not name: its total (30 + 4) is reported.
+        pytest.param([ROOT_1, ROOT_2, CHILD_1, ("auxiliary", 3, 1)], 34, None, id="complete"),
+        pytest.param([ROOT_1], 30, "lacks 2 of the 3", id="partial"),
+        pytest.param([ROOT_1, None, None], 30, "2 unreadable", id="partial_and_damaged"),
+        pytest.param([ROOT_1, ROOT_2, CHILD_1, None], 30, "1 unreadable", id="damaged"),
+        # Another call's record does not stand in for a measured call that capture lacks.
+        pytest.param([ROOT_1, ROOT_2, ("auxiliary", 40, 1)], 30, "lacks 1 of the 3", id="other_call_instead"),
+        pytest.param([], 30, None, id="absent"),
+    ],
+)
+def test_capture_replaces_the_transcripts_usage_only_when_it_covers_every_measured_call(
+    setup, tmp_path, records, total_tokens, capture_gap
+):
+    agent, sandbox = setup
+    agent.config.openclaw_version = "2026.11.5"
+    agent.config.subagents = True
+    sandbox.events = root_events()
+    export_session_tree(sandbox)
+    capture_calls(agent, sandbox, tmp_path, records)
+
+    response, closed = run_session(agent)
+
+    assert response.status_code == 200, response.text
+    assert response.json()["usage"]["total_tokens"] == total_tokens
+    gaps = closed.json()["agent_observations"]["gaps"]
+    details = [gap["detail"] for gap in gaps if gap["code"] == "model_call_capture_usage_unavailable"]
+    if capture_gap is None:
+        assert details == []
+    else:
+        assert len(details) == 1 and capture_gap in details[0]
+    # The gap that says the transcripts' total leaves auxiliary calls out stays unless capture's total is used.
+    assert ("auxiliary_model_usage_unavailable" in {gap["code"] for gap in gaps}) == (total_tokens == 30)
+
+
+@pytest.mark.parametrize(
+    ("records", "total_tokens", "capture_gap"),
+    [
+        pytest.param([("call-1", 12, 3), ("call-2", 5, 2)], 22, False, id="complete"),
+        pytest.param([("call-1", 12, 3), None], 22, True, id="partial_and_damaged"),
+        pytest.param([("call-2", 5, 2)], 22, True, id="partial"),
+    ],
+)
+def test_partial_capture_keeps_the_transcript_usage_without_sub_agents(
+    setup, tmp_path, records, total_tokens, capture_gap
+):
+    agent, sandbox = setup
+    capture_calls(agent, sandbox, tmp_path, records)
+
+    response, closed = run_session(agent)
+
+    assert response.status_code == 200, response.text
+    # The transcript measures 22 tokens (10 + 2 cached + 3, 5 + 2).
+    assert response.json()["usage"]["total_tokens"] == total_tokens
+    codes = [gap["code"] for gap in closed.json()["agent_observations"]["gaps"]]
+    assert ("model_call_capture_usage_unavailable" in codes) == capture_gap
+
+
+def wrapper_result(stop_reason: str | None, *, text: str = "The sub-agent said PONG") -> str:
+    """What run_gateway_turn.mjs prints: the final root message's text, and its stop reason when it read one."""
+    meta = {"finalAssistantVisibleText": text, "agentMeta": {"usage": {"input": 4, "output": 2}}}
+    if stop_reason is not None:
+        meta["rootSessionStopReason"] = stop_reason
+    return json.dumps({"payloads": [{"text": text, "mediaUrl": None}], "meta": meta})
+
+
+@pytest.mark.parametrize(
+    ("stop_reason", "status_code", "status"),
+    [
+        pytest.param("stop", 200, "completed", id="final_answer"),
+        pytest.param("length", 200, "incomplete", id="output_limit"),
+        # The root's last message only started a sub-agent or a tool: a later terminal result is still required.
+        pytest.param("toolUse", 502, None, id="waiting"),
+        # The wrapper could not read the final message: its text is the first reply's.
+        pytest.param(None, 502, None, id="not_read"),
+        pytest.param("error", 502, None, id="model_error"),
+    ],
+)
+def test_an_unreadable_root_export_ends_the_run_as_the_final_root_message_the_wrapper_read(
+    setup, stop_reason, status_code, status
+):
+    agent, sandbox = setup
+    agent.config.openclaw_version = "2026.11.5"
+    agent.config.subagents = True
+    sandbox.events = root_events()
+    sandbox.stdout = wrapper_result(stop_reason)
+    export_session_tree(sandbox, root_unreadable=True)
+
+    response, closed = run_session(agent)
+
+    assert response.status_code == status_code, response.text
+    observations = closed.json()["agent_observations"]
+    session_id = sandbox.directory.rsplit("/", 1)[-1]
+    # The root's transcript stays reported as missing, whatever the wrapper read.
+    missing = [gap["invocation_id"] for gap in observations["gaps"] if gap["code"] == "agent_transcript_unavailable"]
+    assert missing == [session_id]
+    if status is None:
+        assert "OpenClaw produced no terminal assistant result" in response.text
+        return
+    body = response.json()
+    assert body["status"] == status
+    assert body["output"][-1]["content"][0]["text"] == "The sub-agent said PONG"
+    assert observations["records"][0]["status"] == status
+    # The sub-agent's call (7 + 1) and the root command's usage summary (4 + 2).
+    assert body["usage"]["total_tokens"] == 14
+
+
+@pytest.mark.parametrize(
+    ("subagents", "return_code", "timed_out", "status_code"),
+    [
+        # Only the wrapper writes the stop reason: a run without sub-agents does not read it.
+        pytest.param(False, 0, False, 502, id="without_sub_agents"),
+        # A failed command stays failed, and a run stopped at its deadline stays incomplete.
+        pytest.param(True, 1, False, 502, id="failed_exit"),
+        pytest.param(True, 143, True, 200, id="deadline"),
+    ],
+)
+def test_the_wrappers_stop_reason_does_not_change_a_run_that_did_not_exit_successfully_with_sub_agents(
+    setup, subagents, return_code, timed_out, status_code
+):
+    agent, sandbox = setup
+    agent.config.openclaw_version = "2026.11.5"
+    agent.config.subagents = subagents
+    sandbox.events = root_events()
+    sandbox.stdout = wrapper_result("stop")
+    sandbox.stderr = "the command failed"
+    sandbox.result.update(return_code=return_code, timed_out=timed_out)
+    export_session_tree(sandbox, root_unreadable=True)
+
+    response, _ = run_session(agent)
+
+    assert response.status_code == status_code, response.text
+    if timed_out:
+        assert response.json()["status"] == "incomplete"
+        assert json.loads(response.json()["metadata"]["ng_agent_outcome"]) == {"failure_kind": "agent_timeout"}
+
+
+def test_a_turn_the_wrapper_ended_on_a_gateway_error_fails_and_is_not_an_agent_timeout(setup):
+    agent, sandbox = setup
+    agent.config.openclaw_version = "2026.11.5"
+    agent.config.subagents = True
+    # The root session was waiting for its sub-agent when the wrapper gave up on the Gateway and exited 1.
+    sandbox.events = "\n".join(root_events().splitlines()[:3])
+    sandbox.stdout = wrapper_result(None, text="I'll wait for its completion event.")
+    sandbox.stderr = (
+        "[run_gateway_turn] gateway.suspend.prepare failed: unknown method: gateway.suspend.prepare (INVALID_REQUEST)"
+    )
+    sandbox.result.update(return_code=1)
+    export_session_tree(sandbox)
+
+    response, closed = run_session(agent)
+
+    assert response.status_code == 502, response.text
+    assert "OpenClaw exited 1" in response.text and "gateway.suspend.prepare failed" in response.text
+    assert "agent_timeout" not in response.text
+    assert closed.json()["agent_observations"]["records"][0]["status"] == "failed"
+
+
+def test_the_session_tree_is_read_off_the_event_loop(setup, monkeypatch):
+    agent, sandbox = setup
+    agent.config.openclaw_version = "2026.11.5"
+    agent.config.subagents = True
+    sandbox.events = root_events()
+    export_session_tree(sandbox)
+    read_tree = openclaw_app._artifact_session_tree
+    threads = []
+
+    def recording(*args, **kwargs):
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            threads.append("worker")
+        else:
+            threads.append("event loop")
+        return read_tree(*args, **kwargs)
+
+    monkeypatch.setattr(openclaw_app, "_artifact_session_tree", recording)
+
+    response, closed = run_session(agent)
+
+    assert response.status_code == 200, response.text
+    assert threads == ["worker"]
+    records = closed.json()["agent_observations"]["records"]
+    assert [record["invocation_id"] for record in records if record["kind"] == "agent_invocation"][1:] == [CHILD_KEY]

@@ -200,6 +200,15 @@ def discover_openclaw_session_tree(
 # 5. Gaps (``merge_openclaw_observation_gaps``): one ``agent_transcript_unavailable`` gap per invocation whose
 #    transcript is missing, with that invocation's ID. Every caller adds the gaps it found itself through that
 #    function.
+# 6. Without a session index that names the root session, the tree is the root session alone, with a
+#    ``subagent_hierarchy_unavailable`` gap (``_artifact_session_tree`` in ``app.py``). It goes through the same
+#    builder, so rules 3 and 4 still report the sub-agents that the root's own entries show it spawned.
+# 7. Usage (``reconcile_openclaw_calls``): the total is what the transcripts' model calls (rule 2) measured.
+#    Model call capture replaces it only when capture holds, with token counts, every call the transcripts
+#    measured: a call with a response ID by that ID, and one more captured call for each measured call without
+#    one. Otherwise the transcripts' total and its gaps stay. A ``model_call_capture_usage_unavailable`` gap says
+#    so, and is also reported when capture's total is used and the capture itself is partial: writes still
+#    pending, unreadable records, or recording stopped.
 
 
 class OpenClawOwnEntries(NamedTuple):
@@ -818,10 +827,46 @@ def build_openclaw_observations(
     return bundle
 
 
+def _measured_usage(message: dict[str, Any]) -> bool:
+    """Whether a transcript's model call carries a token count."""
+    usage = message.get("usage")
+    return isinstance(usage, dict) and any(
+        type(usage.get(name)) is int and usage[name] > 0 for name in ("input", "output", "cacheRead", "cacheWrite")
+    )
+
+
+def _uncovered_transcript_calls(
+    transcript_calls: Iterable[dict[str, Any]], captured: Iterable[ModelCallRecord]
+) -> tuple[int, int]:
+    """Count the measured transcript calls that ``captured`` does not hold, and all of them. See rule 7 above."""
+    measured = [message for message in transcript_calls if _measured_usage(message)]
+    response_ids = {
+        response_id
+        for message in measured
+        if isinstance((response_id := message.get("responseId")), str) and response_id.strip()
+    }
+    unidentified = sum(
+        not (isinstance(message.get("responseId"), str) and message["responseId"].strip()) for message in measured
+    )
+    captured = list(captured)
+    missing = len(response_ids - {call.response_id for call in captured})
+    spare = sum(call.response_id not in response_ids for call in captured)
+    return missing + max(0, unidentified - spare), len(response_ids) + unidentified
+
+
 def reconcile_openclaw_calls(
-    bundle: AgentObservationBundle, calls: list[ModelCallRecord]
+    bundle: AgentObservationBundle,
+    calls: list[ModelCallRecord],
+    *,
+    transcript_calls: Iterable[dict[str, Any]] = (),
+    partial_capture: str | None = None,
 ) -> tuple[AgentObservationBundle, NeMoGymResponseUsage | None]:
-    """Resolve native summaries and measured usage using session-owned captured exchanges."""
+    """Resolve native summaries and measured usage using session-owned captured exchanges.
+
+    ``transcript_calls`` are the transcripts' model call messages that the response's usage counts, and
+    ``partial_capture`` says why ``calls`` may not be every captured call, when that is so. The returned usage is
+    capture's total, or None when the transcripts' total stays: see rule 7 above.
+    """
     # Every model call of a session tree carries the root session's ID. A call that a sub-agent's transcript names
     # is that sub-agent's; any other call stays with the root.
     # A transcript can repeat calls inherited from its parent: the first invocation that names a call owns it.
@@ -906,6 +951,20 @@ def reconcile_openclaw_calls(
     ]
     if not measured:
         return bundle, None
+    uncovered, transcript_count = _uncovered_transcript_calls(transcript_calls, measured)
+    if uncovered or partial_capture:
+        reasons = [
+            *([f"capture lacks {uncovered} of the {transcript_count} measured transcript calls"] if uncovered else []),
+            *([partial_capture] if partial_capture else []),
+        ]
+        outcome = (
+            "usage is the transcripts' total" if uncovered else "usage is the total of the captured calls that remain"
+        )
+        bundle.gaps.append(
+            ObservationGap(code="model_call_capture_usage_unavailable", detail=f"{'; '.join(reasons)}; {outcome}")
+        )
+    if uncovered:
+        return bundle, None
     usage = NeMoGymResponseUsage.sum_from_list(
         [
             NeMoGymResponseUsage(
@@ -920,19 +979,20 @@ def reconcile_openclaw_calls(
             for call in measured
         ]
     )
-    # The captured total resolves the rollout's usage gaps. A gap that names an invocation stays: the total does not
-    # say what share of it a sub-agent without a transcript used.
-    bundle.gaps = [
-        gap
-        for gap in bundle.gaps
-        if gap.invocation_id is not None
-        or gap.code
-        not in {
-            "auxiliary_model_usage_unavailable",
-            "model_call_usage_identity_unavailable",
-            "model_call_usage_unavailable",
-        }
-    ]
+    # A complete captured total resolves the rollout's usage gaps. A gap that names an invocation stays: the total
+    # does not say what share of it a sub-agent without a transcript used.
+    if not partial_capture:
+        bundle.gaps = [
+            gap
+            for gap in bundle.gaps
+            if gap.invocation_id is not None
+            or gap.code
+            not in {
+                "auxiliary_model_usage_unavailable",
+                "model_call_usage_identity_unavailable",
+                "model_call_usage_unavailable",
+            }
+        ]
     if any(value is None for call in calls for value in (call.tokens_in, call.tokens_out, call.tokens_total)):
         bundle.gaps.append(
             ObservationGap(

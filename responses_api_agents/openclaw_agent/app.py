@@ -111,6 +111,7 @@ from nemo_gym.server_runtime import BaseRunRequest, BaseVerifyResponse, MCPStrea
 from nemo_gym.trajectory import (
     AgentEpisode,
     AgentObservationBundle,
+    ModelCallRecord,
     ObservationGap,
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
@@ -709,17 +710,30 @@ def _version_tuple(openclaw_version: str) -> tuple[int, ...]:
 
 
 def _artifact_session_tree(
-    artifacts: Mapping[str, str], root_session_id: str
+    artifacts: Mapping[str, str], root_session_id: str, root_events: list[dict[str, Any]]
 ) -> tuple[OpenClawSessionTree, list[ObservationGap]]:
-    """Read the session lineage from a sandbox activation's collected session index and transcripts."""
+    """Read the session lineage from a sandbox activation's collected session index and transcripts.
+
+    Without an index that names the root session, the tree is the root session alone, with ``root_events`` as its
+    transcript and a ``subagent_hierarchy_unavailable`` gap (rule 6 in ``observability.py``). This reads and
+    parses every transcript: call it off the event loop.
+    """
     store = "home/.openclaw/agents/"
-    with tempfile.TemporaryDirectory() as directory:
-        for name, text in artifacts.items():
-            if name.startswith(store):
-                path = Path(directory, name.removeprefix(store))
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(text)
-        return discover_openclaw_session_tree(Path(directory), root_session_id)
+    tree: OpenClawSessionTree = []
+    gaps: list[ObservationGap] = []
+    if f"{store}main/sessions/{SESSION_INDEX_NAME}" in artifacts:
+        with tempfile.TemporaryDirectory() as directory:
+            for name, text in artifacts.items():
+                if name.startswith(store):
+                    path = Path(directory, name.removeprefix(store))
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(text)
+            tree, gaps = discover_openclaw_session_tree(Path(directory), root_session_id)
+    if not tree:
+        tree = [(root_session_id, None, root_events)]
+        if not any(gap.code == "subagent_hierarchy_unavailable" for gap in gaps):
+            gaps.append(ObservationGap(code="subagent_hierarchy_unavailable"))
+    return tree, gaps
 
 
 def _explicit_session_id(args: list[str]) -> Optional[str]:
@@ -752,6 +766,9 @@ _MEMORY_SEARCH_MOVED_IN = (2026, 8, 1)
 # The first release whose Gateway was checked to run sub-agents for a sandbox session (see run_gateway_turn.mjs).
 _SUBAGENTS_SINCE = (2026, 11, 5)
 _SUBAGENT_TOOLS = ("sessions_spawn", "sessions_yield", "subagents")
+# Where run_gateway_turn.mjs records, in the `meta` of the result it prints, the stop reason of the root session's
+# last model call. OpenClaw's own `meta.stopReason` is the first turn's.
+_ROOT_STOP_REASON_KEY = "rootSessionStopReason"
 
 
 class OpenClawAgentConfig(BaseResponsesAPIAgentConfig):
@@ -1553,8 +1570,8 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         # The root session and the sub-agent sessions it led to, when the session offers sub-agents.
         tree: OpenClawSessionTree = []
         tree_gaps: list[ObservationGap] = []
-        if f"home/.openclaw/agents/main/sessions/{SESSION_INDEX_NAME}" in artifacts:
-            tree, tree_gaps = _artifact_session_tree(artifacts, session_id)
+        if state.subagents:
+            tree, tree_gaps = await asyncio.to_thread(_artifact_session_tree, artifacts, session_id, events)
         # include_input=True preserves reasoning fields; only remove the input
         # messages when projecting the transcript into Responses output.
         output = [
@@ -1675,6 +1692,13 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             gaps.append(ObservationGap(code="worker_exit_code_unavailable"))
         error = result["error"] if result else "OpenClaw activation ended without a cleanup receipt"
         last = assistants[-1] if assistants else {}
+        if not assistants and state.subagents:
+            # The Gateway wrapper read the root's final message before the export that failed here. A final answer
+            # or a reply cut at its output limit ends the run as that message would; the transcript's gap stays.
+            # Any other stop reason, as of a reply that only starts a sub-agent, still needs a terminal result.
+            stop_reason = meta.get(_ROOT_STOP_REASON_KEY) if isinstance(meta, dict) else None
+            if stop_reason in {"stop", "length"}:
+                last = {"stopReason": stop_reason}
         envelope_error = _envelope_error(envelope)
         context_error = (
             envelope_error
@@ -1784,12 +1808,25 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
                 capture_dirs = model_call_capture_dirs_from_config(self.server_client.global_config_dict)
                 if capture_dirs:
                     rollout_id = state.request.episode_id.capture_key
-                    await await_model_call_capture_quiescence(rollout_id, capture_dirs)
-                    calls, _ = await asyncio.to_thread(
-                        read_available_model_call_records, CaptureStore(capture_dirs[0], create=False), rollout_id
-                    )
+                    settled = await await_model_call_capture_quiescence(rollout_id, capture_dirs)
+
+                    def read_capture() -> tuple[list[ModelCallRecord], int, bool]:
+                        store = CaptureStore(capture_dirs[0], create=False)
+                        return *read_available_model_call_records(store, rollout_id), store.is_incomplete(rollout_id)
+
+                    calls, unreadable, stopped = await asyncio.to_thread(read_capture)
                     calls = [call for call in calls if call.model_ref == self.config.model_server]
-                    state.observations, usage = reconcile_openclaw_calls(state.observations, calls)
+                    partial = [
+                        *(["capture writes were still pending"] if not settled else []),
+                        *([f"capture has {unreadable} unreadable records"] if unreadable else []),
+                        *(["capture stopped recording before the run ended"] if stopped else []),
+                    ]
+                    state.observations, usage = reconcile_openclaw_calls(
+                        state.observations,
+                        calls,
+                        transcript_calls=usage_messages,
+                        partial_capture="; ".join(partial) or None,
+                    )
                     if usage is not None:
                         response.usage = usage
             except Exception:

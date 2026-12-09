@@ -1122,3 +1122,88 @@ def test_a_missing_transcript_is_one_gap_that_names_its_invocation(tmp_path: Pat
 
     merge_openclaw_observation_gaps(alone, [ObservationGap(code="agent_transcript_unavailable")])
     assert [gap.invocation_id for gap in alone.gaps if gap.code == "agent_transcript_unavailable"] == ["gym-session"]
+
+
+@pytest.mark.parametrize(
+    ("transcript_calls", "captured", "partial_capture", "total_tokens", "gap"),
+    [
+        # A measured call without a response ID needs one captured call that no measured response ID names.
+        pytest.param([("root-response", 10), (None, 5)], [("root-response", 10), (None, 5)], None, 17, None, id="all"),
+        pytest.param(
+            [("root-response", 10), (None, 5)],
+            [("root-response", 10)],
+            None,
+            None,
+            "capture lacks 1 of the 2 measured transcript calls; usage is the transcripts' total",
+            id="unidentified_call_missing",
+        ),
+        # A transcript call without token counts, as a request that never reached the model server leaves, is not
+        # one that capture must hold.
+        pytest.param([("root-response", 10), (None, 0)], [("root-response", 10)], None, 11, None, id="unmeasured"),
+        # A captured call without token counts does not cover the transcript's measured call.
+        pytest.param(
+            [("root-response", 10), ("child-response", 5)],
+            [("root-response", 10), ("child-response", None)],
+            None,
+            None,
+            "capture lacks 1 of the 2 measured transcript calls; usage is the transcripts' total",
+            id="captured_without_usage",
+        ),
+        # Capture holds every measured call and is itself partial: its total is used and the usage gaps stay.
+        pytest.param(
+            [("root-response", 10)],
+            [("root-response", 10), (None, 7)],
+            "capture has 1 unreadable records",
+            19,
+            "capture has 1 unreadable records; usage is the total of the captured calls that remain",
+            id="partial_capture_that_covers",
+        ),
+        pytest.param(
+            [("root-response", 10), ("child-response", 5)],
+            [("root-response", 10)],
+            "capture writes were still pending",
+            None,
+            "capture lacks 1 of the 2 measured transcript calls; capture writes were still pending; "
+            "usage is the transcripts' total",
+            id="partial_capture_that_does_not_cover",
+        ),
+        # Without transcript calls there is nothing for capture to cover.
+        pytest.param([], [("root-response", 10)], None, 11, None, id="no_transcript"),
+    ],
+)
+def test_capture_usage_is_used_only_when_it_holds_every_measured_transcript_call(
+    transcript_calls, captured, partial_capture, total_tokens, gap
+) -> None:
+    from nemo_gym.trajectory import ModelCallRecord, ObservationGap
+    from responses_api_agents.openclaw_agent.observability import reconcile_openclaw_calls
+
+    model = ModelServerRef(type="responses_api_models", name="model")
+    bundle = build_openclaw_observation_tree(_subagent_tree(), model_ref=model, capture_correlated=True)
+    usage_gap = ObservationGap(code="auxiliary_model_usage_unavailable")
+    bundle.gaps.append(usage_gap)
+    calls = [
+        ModelCallRecord(
+            model_call_id=f"call-{index}",
+            client_session_id="root",
+            call_index=index,
+            response_id=response_id,
+            model_ref=model,
+            status_code=200,
+            tokens_in=tokens,
+            tokens_out=None if tokens is None else 1,
+            tokens_total=None if tokens is None else tokens + 1,
+        )
+        for index, (response_id, tokens) in enumerate(captured)
+    ]
+    messages = [
+        {"role": "assistant", "usage": {"input": tokens, "output": 0}, **({"responseId": rid} if rid else {})}
+        for rid, tokens in transcript_calls
+    ]
+
+    result, usage = reconcile_openclaw_calls(bundle, calls, transcript_calls=messages, partial_capture=partial_capture)
+
+    assert (usage.total_tokens if usage else None) == total_tokens
+    details = [gap.detail for gap in result.gaps if gap.code == "model_call_capture_usage_unavailable"]
+    assert details == ([gap] if gap else [])
+    # The transcripts' usage gaps are resolved only by a complete capture whose total is used.
+    assert (usage_gap in result.gaps) == (usage is None or partial_capture is not None)
