@@ -189,6 +189,15 @@ def execute_spark(session: Any, sql: str, job_group: str) -> Optional[ResultSet]
                 "/" in part.name or "\\" in part.name or ":" in part.name for part in table.parts
             ):
                 return None
+            if len(table.parts) > 1:
+                # Spark also accepts relative file sources such as text.`marker.txt`. Only a catalog
+                # relation may be qualified; unqualified names still resolve registered tables and CTEs.
+                namespace = ".".join(part.sql(dialect="spark") for part in table.parts[:-1])
+                if not any(
+                    not registered.isTemporary and registered.name.casefold() == table.name.casefold()
+                    for registered in session.catalog.listTables(namespace)
+                ):
+                    return None
         session.sparkContext.setJobGroup(job_group, sql[:200], interruptOnCancel=True)
         return normalize_rows([tuple(row) for row in session.sql(sql.strip().rstrip(";")).collect()])
     except Exception as e:

@@ -101,6 +101,9 @@ dialect: the gold query runs on the image's SQLite file, and the model's query o
 runner starts inside the sandbox, or on a local Spark session over the image's Parquet tables. With `postgres_gold`
 or `mysql_gold`, both queries run on the PostgreSQL or MySQL server the runner starts inside the sandbox. The server
 then needs no databases, JDK, pyspark, PostgreSQL or MySQL server of its own.
+For Spark, the sandbox's grader must run as root so it can launch a separate unprivileged prediction worker.
+The local provider inherits the host user's identity, so a non-root local Spark configuration is rejected at server
+startup. Use a container provider with a root grader for untrusted predictions; the prediction worker stays unprivileged.
 
 Where each part runs:
 
@@ -237,7 +240,9 @@ grades a rollout file's `extracted_sql` and compares with its stored `reward`. T
 and the sandbox failures, lists every row whose outcome differs from the host's, and gives the seconds per
 verification (sandbox start, upload, both queries, stop). The exit code is nonzero when a sandbox failed or an
 outcome differs. `--provider local` runs the same path on this host with no isolation and no image, which checks the
-runner and the comparison but not the image.
+runner and the comparison but not the image. Use it only for trusted inputs. With `--dialect spark`, local execution
+requires a root launching user to isolate the prediction worker; the checker rejects a non-root setup before loading
+rows. Use a container provider with a root grader for the Spark image check.
 
 `--dialect spark` or `--dialect postgres` runs the prediction on that engine. Use `--predictions stored` with a
 rollout file of that dialect, since the other choices would feed SQLite queries to the engine. For PostgreSQL,

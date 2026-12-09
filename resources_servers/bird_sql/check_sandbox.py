@@ -58,6 +58,7 @@ from resources_servers.bird_sql.sandbox_execution import (
     DEFAULT_WORK_DIR,
     execute_and_compare_in_sandbox,
     sandbox_db_path,
+    validate_sandbox_provider,
 )
 
 
@@ -118,6 +119,7 @@ async def run_check(
     sandbox_gold_results_dir: Optional[str] = None,
 ) -> dict[str, Any]:
     """Grade ``rows`` in sandboxes (and on the host when ``host_databases_dir`` is given) and summarize."""
+    validate_sandbox_provider(provider, dialect)
     gate = asyncio.Semaphore(concurrency)
     host_gate = asyncio.Semaphore(1)
     host_pool = PostgresPool(host_postgres_dsn, 1) if dialect == "postgres" and host_databases_dir else None
@@ -263,6 +265,10 @@ def main(argv: Optional[list[str]] = None) -> int:
             parser.error("--dialect postgres with --host-databases-dir also needs --host-postgres-dsn")
 
     provider, metadata = _provider_from(args.provider)
+    try:
+        validate_sandbox_provider(provider, args.dialect)
+    except ValueError as error:
+        parser.error(str(error))
     # The local provider runs on this host and has no network policy to set.
     no_policy = args.allow_network or "local" in provider
     provider_options = {} if no_policy else {"network_policy": {"defaultAction": "deny", "egress": []}}
