@@ -1622,7 +1622,17 @@ COMMANDS = {
     "eval prepare": Command(
         target=_eval_prepare,
         summary="Prepare benchmark data and dump it to disk.",
-        flags=(CONFIG, BENCHMARK, SEARCH_DIR),
+        flags=(
+            CONFIG,
+            BENCHMARK,
+            SEARCH_DIR,
+            _value_flag(
+                "input",
+                "input_jsonl_fpath",
+                "Use an existing JSONL of prepared task rows and skip preparation.",
+                aliases=("-i",),
+            ),
+        ),
     ),
     "eval plan": Command(
         target="nemo_gym.cli.eval:plan_benchmark",
@@ -1670,7 +1680,12 @@ COMMANDS = {
             _value_flag("agent", "agent_name", "Agent to collect rollouts with.", aliases=("-a",)),
             EXCLUDE_TASKS,
             ONLY_TASKS,
-            _value_flag("input", "input_jsonl_fpath", "Input tasks JSONL file.", aliases=("-i",)),
+            _value_flag(
+                "input",
+                "input_jsonl_fpath",
+                "JSONL of prepared task rows to run; takes precedence over --split.",
+                aliases=("-i",),
+            ),
             _value_flag("output", "output_jsonl_fpath", "Output rollouts JSONL file.", aliases=("-o",)),
             _value_flag("limit", "limit", "Maximum number of tasks to run."),
             _comma_list_flag(

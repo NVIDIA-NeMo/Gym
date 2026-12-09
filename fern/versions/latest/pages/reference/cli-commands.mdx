@@ -865,6 +865,7 @@ Prepare a benchmark's data by running its `prepare.py` script and dump the resul
 | `--config PATH` | Config file to load. Repeatable. |
 | `--benchmark NAME` | Load the named benchmark config. |
 | `--search-dir DIR` | Extra root directory to search for named components. Repeatable. |
+| `--input`, `-i` | Use an existing JSONL of prepared task rows and skip preparation. The command only checks that the file exists, so a launcher that always runs `gym eval prepare` before `gym eval run` also works with your own rows. |
 
 ```bash
 gym eval prepare --benchmark aime24
@@ -915,7 +916,7 @@ In place of `--benchmark`, a positional `TARGET` runs a dataset in the Harbor ta
 | `--agent-type NAME[/FLAVOR]` | Compose the environment with the named agent harness. Rejected with `--no-serve`, and when a task of the run would still run on another agent. Refer to [Swapping the agent](#swapping-the-agent). |
 | `--agent`, `-a` | Agent instance to collect rollouts with. |
 | `--allow-unsupported-pairing` | Run even if the environment's resources server does not declare support for the selected agent or model type. |
-| `--input`, `-i` | Input tasks JSONL file. |
+| `--input`, `-i` | JSONL of prepared task rows to run. With servers started by `gym eval run`, the file is used as-is and no dataset is prepared; it takes precedence over `--split`, which is ignored with a warning. Rows must already carry `agent_ref` or `task_source`, or the run stops with an error after the servers start. |
 | `--output`, `-o` | Output rollouts JSONL file. |
 | `--limit` | Maximum number of tasks to run. |
 | `--task-ids ID[,ID...]` | Run only these tasks of the input, selected by the id each row stores (`task_id`, `problem_id` or `instance_id`), with every copy of each. A subset run: when the run starts, the selection is written to `rollouts_task_selection.json` beside the output; resume keeps it; `gym eval resubmit --recover --inspect`, the MLflow run (tag `gym_task_selection=subset` with `gym_task_ids_sha256`) and `gym eval compare` label the score a subset score. Ids Hydra reads as numbers lose a leading zero or an exponent: quote them or use `--task-ids-file`. Not with `--limit`. |
