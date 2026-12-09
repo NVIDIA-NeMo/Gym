@@ -63,6 +63,7 @@ from responses_api_agents.openclaw_agent.observability import (
     build_openclaw_observation_tree,
     build_openclaw_observations,
     discover_openclaw_session_tree,
+    merge_openclaw_observation_gaps,
 )
 
 
@@ -852,7 +853,7 @@ class PinchBenchAgent(SimpleResponsesAPIAgent):
                 )
             if any(gap.code == "subagent_hierarchy_unavailable" for gap in tree_gaps):
                 observations.gaps = [gap for gap in observations.gaps if gap.code != "subagent_hierarchy_unavailable"]
-            observations.gaps.extend(tree_gaps)
+            merge_openclaw_observation_gaps(observations, tree_gaps)
         except Exception:
             LOG.exception("failed to build OpenClaw observations")
             observations = AgentObservationBundle(

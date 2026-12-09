@@ -18,6 +18,7 @@ from responses_api_agents.openclaw_agent.observability import (
     build_openclaw_observation_tree,
     build_openclaw_observations,
     discover_openclaw_session_tree,
+    merge_openclaw_observation_gaps,
 )
 
 
@@ -833,3 +834,291 @@ def test_a_captured_usage_total_keeps_the_usage_gap_of_a_sub_agent_missing_from_
     assert [(gap.invocation_id, gap.detail) for gap in result.gaps if gap.code == "model_call_usage_unavailable"] == [
         ("agent:main:subagent:child", "sessions_spawn accepted it; its session was not found")
     ]
+
+
+def _call(entry: int, response_id: str, *, api: str | None = None) -> dict:
+    """An assistant message entry; with ``api="cli"`` the one the CLI writes itself, which is no model call."""
+    message = {"role": "assistant", "responseId": response_id, "content": [{"type": "text", "text": "x"}]}
+    return {"type": "message", "id": f"entry-{entry}", "message": {**message, **({"api": api} if api else {})}}
+
+
+def _copy_header(kind: str, through: str) -> list[dict]:
+    """The header of a transcript that starts with copied entries, as each kind of OpenClaw release writes it."""
+    if kind == "inherited":
+        # OpenClaw 2026.11.5.
+        header = {"type": "session", "version": 4, "parentSession": "/sessions/parent.jsonl"}
+        return [{**header, "inheritedThrough": [through]}]
+    if kind == "older":
+        # OpenClaw 2026.6.5: the same copy of the parent's entries, and no `inheritedThrough`.
+        return [{"type": "session", "version": 3, "parentSession": "/sessions/parent.jsonl"}]
+    return []
+
+
+def _fork_chain(generations: int, header: str, missing: frozenset[str] = frozenset()) -> list[tuple]:
+    """A root session and one or two generations of forks, without the transcripts of the ``missing`` sessions.
+
+    The root ran a command, spawned a sub-agent that has left the store (`removed`), compacted its context and
+    spawned the fork `middle`. `middle` made a model call, ran a command and, with three generations, spawned the
+    fork `leaf`, which did the same. Each fork's transcript starts with a copy of its parent's entries up to the
+    call that spawned it.
+    """
+    from responses_api_agents.openclaw_agent.app import openclaw_session_conversation
+
+    root = [
+        *_spawn_events("exec-1", 1, {"status": "completed"}, tool="exec"),
+        *_spawn_events("spawn-1", 3, {"status": "accepted", "childSessionKey": "removed"}),
+        {"type": "compaction", "id": "entry-5", "summary": "so far", "tokensBefore": 9, "tokensAfter": 3},
+        *_spawn_events("spawn-2", 6, {"status": "accepted", "childSessionKey": "middle"}),
+    ]
+    middle = [
+        *root[:6],
+        _call(8, "middle-response"),
+        *_spawn_events("exec-2", 9, {"status": "completed"}, tool="exec"),
+        *(_spawn_events("spawn-3", 11, {"status": "accepted", "childSessionKey": "leaf"}) if generations == 3 else []),
+    ]
+    leaf = [
+        *middle[:10],
+        _call(13, "leaf-response"),
+        *_spawn_events("exec-3", 14, {"status": "completed"}, tool="exec"),
+    ]
+    transcripts = {
+        "root": _linked(root),
+        "middle": [*_copy_header(header, "entry-6"), *_linked(middle)],
+        "leaf": [*_copy_header(header, "entry-11"), *_linked(leaf)],
+    }
+    return [
+        (name, parent, openclaw_session_conversation(events), events)
+        for name, parent in [("root", None), ("middle", "root"), ("leaf", "middle")][:generations]
+        for events in [[] if name in missing else transcripts[name]]
+    ]
+
+
+def _tree_report(bundle) -> dict:
+    """What a reader of the bundle sees of the tree, after checking that it can be stored."""
+    AgentObservationBundle.model_validate(bundle.model_dump())
+    invocations = _records(bundle, AgentInvocation)
+    assert len({record.invocation_id for record in invocations}) == len(invocations)
+    tools = [(tool.invocation_id, tool.tool_call_id) for tool in _records(bundle, ToolCallObservation)]
+    # A tool call is executed once, by one session.
+    assert len({call_id for _, call_id in tools}) == len(tools)
+    calls = [call.response_id for record in invocations for call in record.model_calls]
+    assert len(set(calls)) == len(calls)
+    return {
+        "parents": {record.invocation_id: record.parent_invocation_id for record in invocations},
+        "spawn_calls": {record.invocation_id: record.spawned_by_tool_call_id for record in invocations},
+        "model_calls": {
+            record.invocation_id: [call.response_id for call in record.model_calls] for record in invocations
+        },
+        "tools": tools,
+        "compactions": [record.invocation_id for record in _records(bundle, ContextCompactionObservation)],
+        "gaps": {(gap.code, gap.invocation_id) for gap in bundle.gaps if gap.invocation_id is not None},
+        "missing": sorted(
+            gap.invocation_id or "" for gap in bundle.gaps if gap.code == "agent_transcript_unavailable"
+        ),
+    }
+
+
+def test_a_fork_written_without_inherited_through_does_not_repeat_its_parents_spawns_and_tool_executions() -> None:
+    # OpenClaw 2026.6.5 copies the parent's entries, with their IDs, and writes `parentSession` only.
+    report = _tree_report(build_openclaw_observation_tree(_fork_chain(2, "older"), model_ref=_MODEL))
+
+    assert report["parents"] == {"root": None, "middle": "root", "removed": "root"}
+    assert report["spawn_calls"] == {"root": None, "middle": "spawn-2", "removed": "spawn-1"}
+    assert report["tools"] == [("root", "exec-1"), ("root", "spawn-1"), ("root", "spawn-2"), ("middle", "exec-2")]
+    assert report["model_calls"]["middle"] == ["middle-response", "response-exec-2"]
+    assert report["compactions"] == ["root"]
+
+
+_MODEL = ModelServerRef(type="responses_api_models", name="model")
+_ROOT_WORK = {
+    "model_calls": ["response-exec-1", "response-spawn-1", "response-spawn-2"],
+    "tools": [("root", "exec-1"), ("root", "spawn-1"), ("root", "spawn-2")],
+}
+_FORK_WORK = {"model_calls": ["middle-response", "response-exec-2"], "tools": [("middle", "exec-2")]}
+
+
+@pytest.mark.parametrize(
+    ("header", "parent_readable", "fork_calls", "tools", "compactions", "removed", "gaps"),
+    [
+        # With the parent's transcript, every kind of header gives the same report.
+        *[
+            pytest.param(
+                header,
+                True,
+                _FORK_WORK["model_calls"],
+                _ROOT_WORK["tools"] + _FORK_WORK["tools"],
+                ["root"],
+                ("root", "spawn-1"),
+                set(),
+                id=f"{header}-parent_readable",
+            )
+            for header in ("inherited", "older", "none")
+        ],
+        # The header says which entries are copies; the root is the one session that could have spawned `removed`.
+        pytest.param(
+            "inherited",
+            False,
+            _FORK_WORK["model_calls"],
+            _FORK_WORK["tools"],
+            [],
+            ("root", "spawn-1"),
+            {("subagent_spawn_tool_unavailable", "middle")},
+            id="inherited-parent_missing",
+        ),
+        # Nothing says which entries are copies: none is reported as the fork's, and `removed` has no parent.
+        pytest.param(
+            "older",
+            False,
+            [],
+            [],
+            [],
+            None,
+            {
+                ("subagent_copied_entries_unavailable", "middle"),
+                ("subagent_parent_ambiguous", "removed"),
+                ("subagent_spawn_tool_unavailable", "middle"),
+            },
+            id="older-parent_missing",
+        ),
+        # Nothing says that the transcript holds copies at all: every entry is the session's own.
+        pytest.param(
+            "none",
+            False,
+            _ROOT_WORK["model_calls"] + _FORK_WORK["model_calls"],
+            [("middle", "exec-1"), ("middle", "spawn-1"), ("middle", "exec-2")],
+            ["middle"],
+            ("middle", "spawn-1"),
+            {("subagent_spawn_tool_unavailable", "middle")},
+            id="none-parent_missing",
+        ),
+    ],
+)
+def test_a_forks_own_work_by_header_and_parent_transcript(
+    header, parent_readable, fork_calls, tools, compactions, removed, gaps
+) -> None:
+    missing = frozenset() if parent_readable else frozenset({"root"})
+
+    report = _tree_report(build_openclaw_observation_tree(_fork_chain(2, header, missing), model_ref=_MODEL))
+
+    assert report["parents"]["middle"] == "root"
+    assert report["model_calls"]["middle"] == fork_calls
+    assert report["model_calls"]["root"] == (_ROOT_WORK["model_calls"] if parent_readable else [])
+    assert report["tools"] == tools
+    assert report["compactions"] == compactions
+    if removed is None:
+        assert "removed" not in report["parents"]
+    else:
+        assert (report["parents"]["removed"], report["spawn_calls"]["removed"]) == removed
+    assert report["missing"] == sorted([*missing, *(["removed"] if removed else [])])
+    ours = {"subagent_copied_entries_unavailable", "subagent_parent_ambiguous", "subagent_spawn_tool_unavailable"}
+    assert {gap for gap in report["gaps"] if gap[0] in ours} == gaps
+
+
+@pytest.mark.parametrize(
+    ("generations", "header", "missing", "removed_parent"),
+    [
+        (2, "inherited", set(), "root"),
+        (2, "inherited", {"root"}, "root"),
+        (2, "older", {"root"}, None),
+        (3, "inherited", set(), "root"),
+        (3, "inherited", {"middle"}, "root"),
+        # `middle`'s header shows that it copied the spawn, so only the root could have made it.
+        (3, "inherited", {"root"}, "root"),
+        # Only `leaf`'s copy shows the spawn: the root or `middle` made it.
+        (3, "inherited", {"root", "middle"}, None),
+        (3, "older", set(), "root"),
+        (3, "older", {"middle"}, "root"),
+        (3, "older", {"root"}, None),
+        (3, "older", {"root", "middle"}, None),
+    ],
+)
+def test_a_removed_sub_agents_parent_across_generations_with_missing_transcripts(
+    generations, header, missing, removed_parent
+) -> None:
+    sessions = _fork_chain(generations, header, frozenset(missing))
+
+    report = _tree_report(build_openclaw_observation_tree(sessions, model_ref=_MODEL))
+
+    # The index gives the parents of the sessions it holds.
+    assert {name: report["parents"][name] for name, _, _, _ in sessions} == {
+        name: parent for name, parent, _, _ in sessions
+    }
+    if removed_parent is None:
+        # More than one session could have spawned it: it is not given to any, and a gap says so.
+        assert "removed" not in report["parents"]
+        assert ("subagent_parent_ambiguous", "removed") in report["gaps"]
+    else:
+        assert (report["parents"]["removed"], report["spawn_calls"]["removed"]) == (removed_parent, "spawn-1")
+        assert ("subagent_parent_ambiguous", "removed") not in report["gaps"]
+    assert report["missing"] == sorted([*missing, *(["removed"] if removed_parent else [])])
+    # No session reports work of another: every tool call and compaction is at most the session's that made it.
+    owners = {"exec-1": "root", "spawn-1": "root", "spawn-2": "root", "exec-2": "middle", "spawn-3": "middle"}
+    assert all(owners.get(call_id, "leaf") == invocation_id for invocation_id, call_id in report["tools"])
+    assert set(report["compactions"]) <= {"root"}
+    call_owners = {f"response-{call_id}": owner for call_id, owner in owners.items()} | {"middle-response": "middle"}
+    for name, calls in report["model_calls"].items():
+        assert all(call_owners.get(call, "leaf") == name for call in calls)
+
+
+@pytest.mark.parametrize("status", ["accepted", "error"])
+@pytest.mark.parametrize("indexed", [True, False])
+@pytest.mark.parametrize("own_entries", ["none", "cli_only", "copied_model_call", "model_call"])
+def test_a_spawn_reports_a_sub_agent_by_its_result_the_index_and_the_sub_agents_own_model_calls(
+    status, indexed, own_entries
+) -> None:
+    from responses_api_agents.openclaw_agent.app import openclaw_session_conversation
+
+    root_events = _linked(_spawn_events("spawn-1", 1, {"status": status, "childSessionKey": "child"}))
+    child_events = {
+        "none": [{"type": "session", "id": "child-session"}],
+        # The CLI's own copy of the final text is an assistant message and no model call.
+        "cli_only": [{"type": "session", "id": "child-session"}, _call(9, "child-response", api="cli")],
+        # A fork whose only model call is the one it copied from the root.
+        "copied_model_call": [*_copy_header("inherited", "entry-1"), root_events[0]],
+        "model_call": [{"type": "session", "id": "child-session"}, _call(9, "child-response")],
+    }[own_entries]
+    sessions = [
+        (name, parent, openclaw_session_conversation(events), events)
+        for name, parent, events in [("root", None, root_events), ("child", "root", child_events)][: 1 + indexed]
+    ]
+
+    report = _tree_report(build_openclaw_observation_tree(sessions, model_ref=_MODEL))
+
+    ran = indexed and own_entries == "model_call"
+    if status == "accepted" or ran:
+        assert (report["parents"]["child"], report["spawn_calls"]["child"]) == ("root", "spawn-1")
+        assert report["model_calls"]["child"] == (["child-response"] if ran else [])
+    else:
+        assert report["parents"] == {"root": None}
+        assert not [gap for gap in report["gaps"] if gap[1] == "child"]
+    # The root's call is the root's, and the spawn is executed once.
+    assert report["model_calls"]["root"] == ["response-spawn-1"]
+    assert report["tools"] == [("root", "spawn-1")]
+    reported_without_transcript = status == "accepted" and (not indexed or own_entries == "none")
+    assert report["missing"] == (["child"] if reported_without_transcript else [])
+
+
+def test_a_missing_transcript_is_one_gap_that_names_its_invocation(tmp_path: Path) -> None:
+    sessions_dir = tmp_path / "main" / "sessions"
+    sessions_dir.mkdir(parents=True)
+    _session(sessions_dir / "root.jsonl", "root")
+    (sessions_dir / "sessions.json").write_text(
+        json.dumps({"root-key": {"sessionId": "root"}, "child-key": {"sessionId": "deleted", "spawnedBy": "root-key"}})
+    )
+    tree, tree_gaps = discover_openclaw_session_tree(tmp_path, "root")
+    bundle = build_openclaw_observation_tree([(key, parent, [], events) for key, parent, events in tree])
+
+    # The session index and the tree both report the transcript; the root is named by another ID than its key.
+    bundle.records[0].invocation_id = "gym-session"
+    merge_openclaw_observation_gaps(bundle, tree_gaps, root_session_key="root-key")
+    merge_openclaw_observation_gaps(bundle, [])
+
+    missing = [gap for gap in bundle.gaps if gap.code == "agent_transcript_unavailable"]
+    assert [(gap.invocation_id, gap.detail) for gap in missing] == [("child-key", "deleted")]
+
+    # Without an index and a transcript, the two reports of the root's missing transcript are one, with its ID.
+    alone = build_openclaw_observations("gym-session", [], [], transcript_available=False)
+    from nemo_gym.trajectory import ObservationGap
+
+    merge_openclaw_observation_gaps(alone, [ObservationGap(code="agent_transcript_unavailable")])
+    assert [gap.invocation_id for gap in alone.gaps if gap.code == "agent_transcript_unavailable"] == ["gym-session"]

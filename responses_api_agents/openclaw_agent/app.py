@@ -110,7 +110,6 @@ from nemo_gym.sandbox import (
 from nemo_gym.server_runtime import BaseRunRequest, BaseVerifyResponse, MCPStreamableHTTPConnection, MCPToolAccess
 from nemo_gym.trajectory import (
     AgentEpisode,
-    AgentInvocation,
     AgentObservationBundle,
     ObservationGap,
 )
@@ -121,7 +120,9 @@ from responses_api_agents.openclaw_agent.observability import (
     build_openclaw_observation_tree,
     build_openclaw_observations,
     discover_openclaw_session_tree,
-    openclaw_session_own_events,
+    merge_openclaw_observation_gaps,
+    openclaw_model_call_messages,
+    openclaw_own_entries,
     parse_openclaw_session_events,
     reconcile_openclaw_calls,
 )
@@ -267,21 +268,6 @@ def _unique_usage_messages(
             )
         )
     return [message for key, message in identified.items() if key not in ambiguous] + unidentified, gaps
-
-
-def _model_call_messages(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Return the transcript's assistant messages that record a model call."""
-    return [
-        event["message"]
-        for event in events
-        if event.get("type") == "message"
-        and isinstance(event.get("message"), dict)
-        and event["message"].get("role") == "assistant"
-        # The pinned CLI can append a synthetic final-text mirror with
-        # aggregate run usage and stopReason="stop". It is neither another
-        # model call nor evidence that the underlying call succeeded.
-        and event["message"].get("api") != "cli"
-    ]
 
 
 def _reasoning_tokens(usage_messages: list[dict[str, Any]]) -> int | None:
@@ -1594,18 +1580,24 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             gaps.append(ObservationGap(code="agent_stdout_unparseable"))
         if not output:
             output = fallback
-        assistants = _model_call_messages(events)
+        assistants = openclaw_model_call_messages(events)
         # Usage counts the sub-agents' model calls too; the outcome below is the root session's own. A forked
         # sub-agent's transcript starts with a copy of its parent's entries: their calls are its parent's.
+        own_entries = openclaw_own_entries(tree)
         usage_messages, identity_gaps = _unique_usage_messages(
             assistants
-            + [
-                message
-                for _, _, child in tree[1:]
-                for message in _model_call_messages(openclaw_session_own_events(child))
-            ]
+            + [message for key, _, _ in tree[1:] for message in openclaw_model_call_messages(own_entries[key].events)]
         )
         gaps.extend(identity_gaps)
+        gaps.extend(
+            ObservationGap(
+                code="model_call_usage_unavailable",
+                invocation_id=key,
+                detail="Its own model calls cannot be told from the ones it copied; none is counted",
+            )
+            for key, _, _ in tree[1:]
+            if not own_entries[key].known
+        )
         # Auxiliary summarization can consume tokens and then abort before a
         # compaction event is written, so absent events do not prove coverage.
         gaps.append(
@@ -1654,9 +1646,12 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             cache_read = raw_usage.get("cacheRead")
             root_cached_tokens = cache_read if type(cache_read) is int and cache_read > 0 else None
             input_count, output_count = raw_usage.get("input"), raw_usage.get("output")
+            cache_write = raw_usage.get("cacheWrite")
             input_tokens += input_count if type(input_count) is int and input_count >= 0 else 0
             output_tokens += output_count if type(output_count) is int and output_count >= 0 else 0
+            # As in a transcript's counters, input excludes cache reads and writes.
             input_tokens += root_cached_tokens or 0
+            input_tokens += cache_write if type(cache_write) is int and cache_write >= 0 else 0
             if not usage_messages:
                 cached_tokens = root_cached_tokens
             elif cached_tokens is not None and root_cached_tokens is not None:
@@ -1757,33 +1752,6 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
                     runtime_log=artifacts.get("stderr.log", ""),
                     capture_correlated=capture_correlated,
                 )
-                reported = {
-                    record.invocation_id
-                    for record in state.observations.records
-                    if isinstance(record, AgentInvocation)
-                }
-                # A gap names the root invocation by its ID here, and a session that is not reported has no gap.
-                tree_gaps = [
-                    gap.model_copy(update={"invocation_id": session_id}) if gap.invocation_id == root_key else gap
-                    for gap in tree_gaps
-                    if not (
-                        gap.code == "agent_transcript_unavailable"
-                        and gap.invocation_id in {key for key, _, _ in tree[1:]} - reported
-                    )
-                ]
-                # The session index names each session whose transcript is missing, once.
-                missing = {gap.invocation_id for gap in tree_gaps if gap.code == "agent_transcript_unavailable"}
-                state.observations.gaps = [
-                    gap
-                    for gap in state.observations.gaps
-                    if gap.code != "agent_transcript_unavailable" or gap.invocation_id not in missing
-                ]
-                if session_id in missing:
-                    gaps = [
-                        gap
-                        for gap in gaps
-                        if gap.code != "agent_transcript_unavailable" or gap.invocation_id is not None
-                    ]
             else:
                 state.observations = build_openclaw_observations(
                     session_id,
@@ -1801,7 +1769,10 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
                         gap for gap in state.observations.gaps if gap.code != "subagent_hierarchy_unavailable"
                     ]
             state.observations.records[0].status = status
-            state.observations.gaps.extend([*tree_gaps, *gaps])
+            # A gap names the root invocation by its ID here, not by its key in OpenClaw's store.
+            merge_openclaw_observation_gaps(
+                state.observations, [*tree_gaps, *gaps], root_session_key=tree[0][0] if tree else None
+            )
         except Exception:
             LOG.exception("Could not build OpenClaw observations")
             state.observations = AgentObservationBundle(
@@ -2204,7 +2175,7 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
                 session_events = parse_openclaw_session_events(session_text)
                 if envelope:
                     # The envelope total counts a call without a reasoning count as zero; use per-call counts.
-                    usage_messages, _ = _unique_usage_messages(_model_call_messages(session_events))
+                    usage_messages, _ = _unique_usage_messages(openclaw_model_call_messages(session_events))
                     usage["reasoning_tokens"] = _reasoning_tokens(usage_messages)
                 if observation_collector is not None:
                     try:
@@ -2399,7 +2370,6 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
                     tree_inputs,
                     model_ref=self.config.model_server,
                 )
-                observations.gaps.extend(tree_gaps)
             else:
                 transcript_available = any(event.get("type") == "message" for event in session_events)
                 observations = build_openclaw_observations(
@@ -2417,7 +2387,7 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
                     observations.gaps = [
                         gap for gap in observations.gaps if gap.code != "subagent_hierarchy_unavailable"
                     ]
-                observations.gaps.extend(tree_gaps)
+            merge_openclaw_observation_gaps(observations, tree_gaps)
         except Exception:
             LOG.exception("failed to build OpenClaw observations")
             observations = AgentObservationBundle(

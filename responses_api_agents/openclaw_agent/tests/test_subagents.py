@@ -365,7 +365,23 @@ def test_an_unreadable_root_transcript_keeps_the_index_and_the_sub_agents_transc
     assert missing == [invocations[session_id]["invocation_id"]]
 
 
-def test_an_unreadable_root_transcript_adds_the_root_usage_summary_to_the_sub_agents_measured_usage(setup):
+@pytest.mark.parametrize(
+    ("header", "expected_usage", "child_gaps"),
+    [
+        # The sub-agent's own call (7 + 1) and the root's summary (4 + 6 written to the cache + 2); the root call
+        # the sub-agent copied (10 + 2 cached + 3) is among the calls the summary covers.
+        ({"inheritedThrough": ["entry-1"]}, (17, 3, 20), set()),
+        # A header that does not say which entries are copies: none of the sub-agent's calls is counted.
+        (
+            {"parentSession": "/sessions/root.jsonl"},
+            (10, 2, 12),
+            {"model_call_usage_unavailable", "subagent_copied_entries_unavailable"},
+        ),
+    ],
+)
+def test_an_unreadable_root_transcript_adds_the_root_usage_summary_to_the_sub_agents_measured_usage(
+    setup, header, expected_usage, child_gaps
+):
     agent, sandbox = setup
     agent.config.openclaw_version = "2026.11.5"
     agent.config.subagents = True
@@ -373,8 +389,9 @@ def test_an_unreadable_root_transcript_adds_the_root_usage_summary_to_the_sub_ag
     sandbox.events = root_events()
     # The supervisor stopped the run at its deadline, after the command's result was written.
     sandbox.result.update(timed_out=True, return_code=143)
-    # The command's result reports the usage of the root session's calls only.
-    sandbox.stdout = json.dumps({"payloads": [], "meta": {"agentMeta": {"usage": {"input": 4, "output": 2}}}})
+    # The command's result reports the usage of the root session's calls only, cache writes apart from input.
+    usage = {"input": 4, "output": 2, "cacheWrite": 6}
+    sandbox.stdout = json.dumps({"payloads": [], "meta": {"agentMeta": {"usage": usage}}})
     # A forked sub-agent: its transcript starts with a copy of the root's entries up to its own spawn call.
     copied = [
         {**event, "id": f"entry-{n}", "parentId": f"entry-{n - 1}" if n else None} for n, event in enumerate(root[:2])
@@ -383,7 +400,7 @@ def test_an_unreadable_root_transcript_adds_the_root_usage_summary_to_the_sub_ag
         {**json.loads(line), "id": f"entry-{n}", "parentId": f"entry-{n - 1}"}
         for n, line in enumerate(child_events().splitlines(), start=2)
     ]
-    header = {"type": "session", "id": CHILD_ID, "inheritedThrough": ["entry-1"]}
+    header = {"type": "session", "id": CHILD_ID, **header}
     export_session_tree(
         sandbox,
         root_unreadable=True,
@@ -394,13 +411,14 @@ def test_an_unreadable_root_transcript_adds_the_root_usage_summary_to_the_sub_ag
 
     assert response.status_code == 200, response.text
     usage = response.json()["usage"]
-    # The sub-agent's own call (7 + 1) and the root's summary (4 + 2); the root call the sub-agent copied
-    # (10 + 2 cached + 3) is among the calls the summary covers.
-    assert (usage["input_tokens"], usage["output_tokens"], usage["total_tokens"]) == (11, 3, 14)
+    assert (usage["input_tokens"], usage["output_tokens"], usage["total_tokens"]) == expected_usage
     gaps = closed.json()["agent_observations"]["gaps"]
     assert ("model_call_usage_unavailable", "Only CLI envelope totals available") in {
         (gap["code"], gap["detail"]) for gap in gaps
     }
+    assert {gap["code"] for gap in gaps if gap["invocation_id"] == CHILD_KEY} - {
+        "subagent_spawn_tool_unavailable"
+    } == (child_gaps)
 
 
 def test_a_sub_agent_that_openclaw_removed_keeps_its_invocation(setup):
@@ -429,6 +447,53 @@ def test_a_sub_agent_that_openclaw_removed_keeps_its_invocation(setup):
     }
     # The reported usage is the root session's calls alone, as the gap says.
     assert response.json()["usage"]["total_tokens"] == 22
+
+
+@pytest.mark.parametrize(
+    ("export", "invocations", "missing", "total_tokens"),
+    [
+        # Root calls (10 + 2 cached + 3, 5 + 2) and the sub-agent's call (7 + 1).
+        pytest.param({}, ["root", CHILD_KEY], [], 30, id="index_and_transcripts"),
+        pytest.param({"root_unreadable": True}, ["root", CHILD_KEY], ["root"], 8, id="root_missing"),
+        pytest.param({"tree_fails": True}, ["root"], [], 22, id="index_missing"),
+        pytest.param(
+            {"tree_fails": True, "root_unreadable": True}, ["root"], ["root"], 0, id="index_and_root_missing"
+        ),
+        pytest.param(
+            {"root_unreadable": True, "unreached": frozenset({CHILD_ID})},
+            ["root", CHILD_KEY],
+            ["root", CHILD_KEY],
+            0,
+            id="root_and_sub_agent_missing",
+        ),
+        pytest.param(
+            {"unreached": frozenset({CHILD_ID})}, ["root", CHILD_KEY], [CHILD_KEY], 22, id="sub_agent_missing"
+        ),
+    ],
+)
+def test_each_missing_transcript_is_one_gap_that_names_its_invocation(
+    setup, export, invocations, missing, total_tokens
+):
+    agent, sandbox = setup
+    agent.config.openclaw_version = "2026.11.5"
+    agent.config.subagents = True
+    sandbox.events = root_events()
+    # The supervisor stopped the run at its deadline, so a run without its root transcript still has a response.
+    sandbox.result.update(timed_out=True, return_code=143)
+    export_session_tree(sandbox, **export)
+
+    response, closed = run_session(agent)
+
+    assert response.status_code == 200, response.text
+    assert response.json()["usage"]["total_tokens"] == total_tokens
+    session_id = sandbox.directory.rsplit("/", 1)[-1]
+    # The root invocation has the session's ID, not its key in OpenClaw's store.
+    names = {"root": session_id, CHILD_KEY: CHILD_KEY}
+    observations = closed.json()["agent_observations"]
+    reported = [record["invocation_id"] for record in observations["records"] if record["kind"] == "agent_invocation"]
+    assert reported == [names[name] for name in invocations]
+    gaps = [gap["invocation_id"] for gap in observations["gaps"] if gap["code"] == "agent_transcript_unavailable"]
+    assert gaps == [names[name] for name in missing]
 
 
 @pytest.mark.parametrize("subagents", [False, True])
