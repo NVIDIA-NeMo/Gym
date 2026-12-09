@@ -19,6 +19,17 @@ revision `0c6551f798f8028bdfdd065f10d8d6b048a7fd06`, under MIT.
 The benchmark license and notice are in `benchmarks/wildclawbench/third-party-notices.md`.
 Native task execution is an external dependency, not vendored here.
 
+## MedHELM ACI-Bench prompts
+
+`resources_servers/aci_bench/prompts/jury.txt` copies `PROMPT_TEMPLATE` unchanged from
+`src/helm/benchmark/annotation/aci_bench_annotator.py` in [stanford-crfm/helm](https://github.com/stanford-crfm/helm),
+revision `63754d05db6f874e41a395880fb573890a13e791`, under Apache-2.0.
+`benchmarks/aci_bench/prompt.yaml` retains the instruction text of `get_aci_bench_run_spec` in
+`src/helm/benchmark/run_specs/medhelm_run_specs.py` and the input heading of
+`src/helm/benchmark/scenarios/aci_bench_scenario.py` at the same revision, laid out as HELM's generation adapter
+assembles them; `resources_servers/aci_bench/verification.py` uses the same heading in the jury prompt.
+The notice is in `resources_servers/aci_bench/prompts/NOTICE`.
+
 ## PerceptionBench judge prompt
 
 `resources_servers/perceptionbench/prompt_templates/judge_prompt.txt` copies `eval/judge_prompt.txt`
@@ -86,6 +97,38 @@ one, looking helpers up on `ether0.rewards` at call time, and comment formatting
 `get_largest_mol` in the same file are independent implementations that replace the upstream
 functions of the same name. The ether0 package itself is not vendored: `setup_ether0.py` clones
 it into an ignored local directory at runtime.
+
+## MCP-Atlas
+
+The MCP-Atlas integration adapts material from
+[scaleapi/mcp-atlas](https://github.com/scaleapi/mcp-atlas/tree/5c11ac44e96d31b91b92a0affad5f2648255907a),
+revision `5c11ac44e96d31b91b92a0affad5f2648255907a`:
+
+| Upstream file | Gym file | Adapted material |
+|---|---|---|
+| `services/scoring/score_claims.py` | `benchmarks/mcp_atlas/prepare.py` | Claim normalization and extraction rules. |
+| `services/scoring/score_claims.py` | `resources_servers/mcp_atlas/verifier.py` | Claim prompt, structured verdict schema, response truncation and coverage rules. |
+| `services/agent-environment/src/agent_environment/mcp_server_template.json` | `resources_servers/mcp_atlas/credentials.py` | Server-to-credential variable-name registry. |
+
+The upstream material is MIT licensed, Copyright (c) 2026 Scale. The full upstream permission and warranty
+notice is retained in all three affected files. NVIDIA modifications are licensed under Apache-2.0: NeMo Gym
+dataset download, row preparation, catalog validation, response extraction, judge requests, verdict validation,
+credential validation, task scoping and dataset preflight.
+
+The dataset and example rows originate from
+[ScaleAI/MCP-Atlas](https://huggingface.co/datasets/ScaleAI/MCP-Atlas/tree/8c563b55d7c967755f474299848049834d624617),
+revision `8c563b55d7c967755f474299848049834d624617`, by Scale AI, under
+[CC-BY-4.0](https://creativecommons.org/licenses/by/4.0/). NeMo Gym reformats the rows, normalizes claims,
+and selects the image-supported tool schemas. The external `ghcr.io/scaleapi/mcp-atlas:1.2.7` runtime image
+is not vendored; `resources_servers/mcp_atlas/tool_catalog.json` contains its exported MCP tool schemas.
+Its 5 `slack_*` schemas are copied from the upstream list-tools export
+(https://gist.githubusercontent.com/geobio/d0272d41ea395376233f1617a3988860/raw/4444343be47c0874fd19631b20caf2738b0168a4/list-tools.json,
+Gist revision `3c562bd9468516a1d80dfadfc8a4dc1e24ed967a`). They are the tool definitions of
+[korotovsky/slack-mcp-server](https://github.com/korotovsky/slack-mcp-server/tree/21eaf72a3be33e7f3fd44c61a07645bedc376ff4)
+`1.1.23` (revision `21eaf72a3be33e7f3fd44c61a07645bedc376ff4`), MIT licensed, Copyright (c) 2025 Dmitrii
+Korotovskii. The catalog header retains the exact source revision and full
+[MIT notice](https://github.com/korotovsky/slack-mcp-server/blob/21eaf72a3be33e7f3fd44c61a07645bedc376ff4/LICENSE);
+these static schemas do not establish authenticated runtime access.
 
 ## VisGym external source dependency
 
@@ -328,6 +371,7 @@ upstream copyright header and adds an NVIDIA modifications block.
 | NeMo Skills `generic/math` prompt | Apache-2.0 (vendored unmodified) | `resources_servers/ns_tools/prompts/generic/math.yaml` (upstream `nemo_skills/prompt/config/generic/math.yaml`, byte-for-byte below a provenance header) | https://github.com/NVIDIA-NeMo/Skills |
 | NeMo Skills MMAU-Pro evaluator | Apache-2.0 (original and NVIDIA modifications) | `resources_servers/audio_eval/_scoring/evaluation/evaluator/mmau_pro.py` and `.../metrics/mmau_pro_metrics.py`, adapted from `nemo_skills/evaluation/evaluator/mmau_pro.py` and `nemo_skills/evaluation/metrics/mmau_pro_metrics.py`, at commit `da85a881d972e6fec847b90cf553a0bf9bf10638`; the modifications are listed in each file header | https://github.com/NVIDIA-NeMo/Skills |
 | OpenCode max-steps prompt | MIT (vendored unmodified) | `nemo_gym/models/token_capture/harness_notes/opencode.py` (`OPENCODE_MAX_STEPS_PROMPT`, upstream `packages/core/src/session/runner/max-steps.ts`, verbatim) | https://github.com/anomalyco/opencode |
+| OpenCode default system prompt | MIT (original); Apache-2.0 (NVIDIA modifications) | `resources_servers/chartography/configs/chartography_opencode_training.yaml` (`system_prompt`, upstream `packages/opencode/src/session/prompt/default.txt`, with three sentences removed and two lines added) | https://github.com/anomalyco/opencode |
 | pycocotools (COCO API) | BSD-2-Clause (original); Apache-2.0 (NVIDIA modifications) | `resources_servers/molmo2_videotrack/app.py` (`rle_runs`, a Python port of `rleFrString`) and `benchmarks/molmo2_videotrack/tests/synthetic.py` (`rle_string`, a Python port of `rleToString`), both from upstream `common/maskApi.c` | https://github.com/cocodataset/cocoapi |
 | Molmo2 | Apache-2.0 (original and NVIDIA modifications) | `resources_servers/molmo2_videotrack/app.py` (`NATIVE_COORDS_PATTERN`, `NATIVE_ID_XY_PATTERN`, `NATIVE_FRAME_GROUP_PATTERN` and the frame-group branch of `_parse_native_markup`, from `coord_regex`, `points_regex`, `frame_regex` and `extract_multi_image_points` in upstream `olmo/preprocessing/point_formatter.py`) | https://github.com/allenai/molmo2 |
 | HLE with-tools blocklist | MIT (vendored unmodified) | `resources_servers/hle_web_tools/blocklist.json` (upstream `docs/blocklist.json` at revision `22ed3074b1e7b134bcbc09028d0ba320839b0655`, byte-for-byte; its SHA-256 is pinned in `app.py` and verified at server start) | https://github.com/centerforaisafety/hle |
@@ -348,6 +392,7 @@ upstream copyright header and adds an NVIDIA modifications block.
 - chime-utils: pinned at upstream commit `152882404f572d40769ef02bf91c5a9a9cfc9c78`; the normalizer files are unchanged since commit `503aa61d2b1a07c6e0f5e4b8f3d9b3ae45ec825a`. The upstream MIT notice (Samuele Cornell, 2024) and the OpenAI Whisper MIT notice (2022) that chime-utils carries for the same files are reproduced in `resources_servers/audio_eval/CHIME_UTILS_LICENSE`. NVIDIA modifications are listed in the header of `chime8_normalizer.py`. The `whisper-normalizer` package itself is a pinned PyPI dependency (`resources_servers/audio_eval/pyproject.toml`), not vendored.
 - NeMo Skills `generic/math` prompt: vendored, unmodified, from upstream revision `da85a881d972e6fec847b90cf553a0bf9bf10638` (https://github.com/NVIDIA-NeMo/Skills/blob/da85a881d972e6fec847b90cf553a0bf9bf10638/nemo_skills/prompt/config/generic/math.yaml), the revision `resources_servers/ns_tools/requirements.txt` pins, because the pinned `nemo-skills-tools` package ships no prompt YAMLs. Upstream is Apache-2.0, the same license as this repository, so no additional license text is required. The file header records the same source, revision and license.
 - OpenCode max-steps prompt: copied verbatim from upstream revision `67aec2212010d67775c35e696d8b8b54902eb338` (OpenCode 1.17.11, https://github.com/anomalyco/opencode/blob/67aec2212010d67775c35e696d8b8b54902eb338/packages/core/src/session/runner/max-steps.ts), because token capture must recognize the exact text OpenCode sends at its step limit. Upstream is MIT; its license is reproduced in full in the OpenCode MIT License section below. The file header records the same source, revision and license.
+- OpenCode default system prompt: adapted from upstream revision `67aec2212010d67775c35e696d8b8b54902eb338` (OpenCode 1.17.11, https://github.com/anomalyco/opencode/blob/67aec2212010d67775c35e696d8b8b54902eb338/packages/opencode/src/session/prompt/default.txt), so that Chartography's training setting keeps the system prompt OpenCode sends by default without its answer-length cap. Upstream is MIT; its license is reproduced in full in the OpenCode MIT License section below. The config's header records the same source, revision and license, and the NVIDIA modifications.
 - pycocotools: adapted from upstream revision `8c9bcc3cf640524c4c20a9c40e89cb6a2f2fa0e9` (https://github.com/cocodataset/cocoapi/blob/8c9bcc3cf640524c4c20a9c40e89cb6a2f2fa0e9/common/maskApi.c#L204-L231), so that the verifier reads the dataset's compressed COCO masks without a compiled dependency. Upstream is BSD-2-Clause; its license is reproduced in full in the pycocotools BSD-2-Clause License section below. Both file headers record the same source, revision, license and copyright notice.
 - Molmo2: adapted from upstream revision `f3cb1085fbb97c4a4d7fdcadd77cf871bf37a88a` (https://github.com/allenai/molmo2/blob/f3cb1085fbb97c4a4d7fdcadd77cf871bf37a88a/olmo/preprocessing/point_formatter.py#L131-L179), so that answers in Molmo2's own point markup parse as that model's code parses them. Upstream is Apache-2.0, the same license as this repository, so no additional license text is required. NVIDIA modifications (whitespace after a frame delimiter, the `<tracks>` forms, overflow handling) are noted in-file. The file header records the same source, revision and license.
 - HLE with-tools blocklist: vendored, unmodified, from upstream revision `22ed3074b1e7b134bcbc09028d0ba320839b0655`. Upstream is MIT, Copyright (c) 2025 centerforaisafety. The JSON must stay byte-exact for its digest check, so it carries no notice itself; the upstream `LICENSE` at that revision is reproduced unchanged in `resources_servers/hle_web_tools/LICENSE-HLE`. The server that applies it (`resources_servers/hle_web_tools/app.py`) is NVIDIA code under Apache-2.0.
@@ -22664,7 +22709,8 @@ copyright notices and license terms - please see the file ACKNOWLEDGEMENTS.
 
 ## OpenCode MIT License (max-steps prompt)
 
-Applies to `OPENCODE_MAX_STEPS_PROMPT` in `nemo_gym/models/token_capture/harness_notes/opencode.py`.
+Applies to `OPENCODE_MAX_STEPS_PROMPT` in `nemo_gym/models/token_capture/harness_notes/opencode.py` and to the `system_prompt` of
+`resources_servers/chartography/configs/chartography_opencode_training.yaml`.
 
 ```text
 MIT License

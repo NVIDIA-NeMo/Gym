@@ -305,11 +305,10 @@ def test_a_count_only_row_takes_the_run_of_a_measured_row_with_its_label(tmp_pat
     assert _ids(coverage["tasks_without_measured_rollout"]) == sorted(absent + [(1, "server_a")])
 
 
-def test_a_row_of_unknown_run_keeps_the_other_runs_coverage(tmp_path):
-    # The inputs label server_a by its server, as its agent's name is the key of the server named "agent". With that
-    # server and server_c masked, gym labels server_a "agent". server_a saved nothing, so no measured row tells which
-    # run the count-only rows labelled "agent" belong to. Those runs stay unknown, and agent_d keeps its known
-    # coverage: it measured 1 of task 0's 2 repeats.
+@pytest.mark.parametrize("ambiguous_labels", [False, True], ids=["full-input-labels", "ambiguous-profile"])
+def test_count_only_run_labels_keep_the_other_runs_coverage(tmp_path, ambiguous_labels):
+    # server_a saved nothing; the other two servers are masked. Its full-input label identifies its count-only rows.
+    # Profiles labelled after masking instead call it "agent", which could name more than one input run.
     rows = _fan_out_rows([("agent", "server_a"), ("other", "agent"), ("other", "server_c"), ("agent_d", None)])
     results = [
         row | {"reward": 1.0, "mask_sample": row.get("_ng_environment_server") in ("agent", "server_c")}
@@ -318,6 +317,13 @@ def test_a_row_of_unknown_run_keeps_the_other_runs_coverage(tmp_path):
         and (row["_ng_task_index"], row["_ng_rollout_index"]) != (0, 7)
     ]
     profile = _gym_profile(tmp_path, rows, results)
+    profile_rows = [json.loads(line) for line in profile.read_text().splitlines()]
+    count_only = [row for row in profile_rows if row["num_rollouts"] == 0]
+    assert [row["agent_ref"]["name"] for row in count_only] == ["server_a", "server_a"]
+    if ambiguous_labels:
+        for row in count_only:
+            row["agent_ref"]["name"] = "agent"
+        _write_jsonl(profile, profile_rows)
 
     summary = _summary(profile)
     coverage = summary["coverage"]
@@ -325,23 +331,32 @@ def test_a_row_of_unknown_run_keeps_the_other_runs_coverage(tmp_path):
     assert (coverage["planned_rollouts"], coverage["measured_rollouts"]) == (16, 3)
     # The agent metrics still count every masked rollout, so the totals are known.
     assert (coverage["masked_rollouts"], coverage["never_saved_rollouts"]) == (8, 5)
-    # Whether those runs have a row is unknown, not false or true.
-    assert {record["in_profile_file"] for record in summary["no_measured_rollout"]} == {None}
-    assert "Not in the profile file" not in _summarize(profile).stdout
+    assert {
+        (record["task"], record["agent"]): record["in_profile_file"] for record in summary["no_measured_rollout"]
+    } == {
+        (task, server): None if ambiguous_labels else server == "server_a"
+        for task in (0, 1)
+        for server in ("agent", "server_a", "server_c")
+    }
     assert (coverage["tasks"], coverage["complete_tasks"]) == (8, 1)
     assert _ids(coverage["partial_tasks"]) == [(0, "agent_d")]
     assert _ids(coverage["tasks_without_measured_rollout"]) == [
         (task, server) for task in (0, 1) for server in ("agent", "server_a", "server_c")
     ]
-    assert coverage["tasks_not_in_profile_file"] == []
+    assert _ids(coverage["tasks_not_in_profile_file"]) == (
+        [] if ambiguous_labels else [(task, server) for task in (0, 1) for server in ("agent", "server_c")]
+    )
+    assert ("Not in the profile file" in _summarize(profile).stdout) == (not ambiguous_labels)
+
+
+def test_count_only_row_without_agent_ref_is_ambiguous(tmp_path):
     # A count-only row without agent_ref can be either run's, even when another task's plain row names one of them.
-    (tmp_path / "plain").mkdir()
     rows = _fan_out_rows([("agent_a", None), ("agent_b", None)], tasks=1)
     rows += [
         {"_ng_task_index": 1, "_ng_rollout_index": repeat, "agent_ref": {"name": "agent_b"}} for repeat in range(2)
     ]
     results = [row | {"reward": 1.0, "mask_sample": row["_ng_task_index"] == 0} for row in rows[2:]]
-    summary = _summary(_gym_profile(tmp_path / "plain", rows, results))
+    summary = _summary(_gym_profile(tmp_path, rows, results))
     assert [record["in_profile_file"] for record in summary["no_measured_rollout"]] == [None, None]
 
 

@@ -1,0 +1,17 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Add after the OpenClaw and vllm_model configs to include earlier model reasoning
+# alongside tool results on later requests. Model-server reasoning effort stays as configured.
+openclaw_agent:
+  responses_api_agents:
+    openclaw_agent:
+      thinking: "off"
+      model_compat:
+        requiresReasoningContentOnAssistantMessages: true
+policy_model:
+  responses_api_models:
+    vllm_model:
+      uses_reasoning_parser: true
+      use_completions_api: false
+      separate_reasoning_in_chat_replies: true

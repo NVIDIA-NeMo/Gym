@@ -140,3 +140,37 @@ def test_hermes_portable_builder_uses_target_and_optional_source(tmp_path, scrip
         arch,
         *extra,
     ]
+
+
+@pytest.mark.parametrize(
+    ("version", "package", "reported"),
+    [("1.19.6", "opencode-ai", "1.19.6"), ("2.3.2", "@opencode/cli", "opencode v2.3.2")],
+)
+def test_portable_opencode_selects_the_release_package(tmp_path, version, package, reported):
+    script = ROOT / "responses_api_agents/anyswe_agent/setup_scripts/opencode_agent_deps.sh"
+    helper = tmp_path / "helper.sh"
+    helper.write_text("install_portable_python() { :; }\ninstall_nemo_gym_deps() { :; }\n")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for name, body in {
+        "node": "exit 0",
+        "npm": 'echo "$*" > "$DEPS_DIR/npm.log"',
+        "opencode": 'echo "$REPORTED"',
+    }.items():
+        tool = bindir / name
+        tool.write_text(f"#!/bin/sh\n{body}\n")
+        tool.chmod(0o755)
+    env = {
+        **os.environ,
+        "DEPS_DIR": str(tmp_path),
+        "NEMO_GYM_ROOT": str(ROOT),
+        "PORTABLE_PYTHON_SH": str(helper),
+        "OPENCODE_VERSION": version,
+        "REPORTED": reported,
+    }
+    subprocess.run(["bash", str(script)], env=env, check=True)
+    assert (tmp_path / "npm.log").read_text().strip().endswith(f" {package}@{version}")
+    env["REPORTED"] = "unexpected release"
+    result = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True)
+    assert result.returncode != 0
+    assert "Expected OpenCode" in result.stderr

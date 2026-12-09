@@ -186,7 +186,7 @@ The base class in [`nemo_gym/agents/base_responses_api_agent.py`](https://github
 - **Activation identity.** Reject an activation whose rollout path does not match the seeded `episode_id.capture_key`.
 - **Saved reply.** The first successful close's response, including its observations, is saved and returned to a retried close for the close retry window, `session_close_retry_window_seconds` (default 300). If harness termination cannot be confirmed yet, the session state is kept so that close can retry. After a final negative termination receipt, the session state is released instead; see [Harness termination](#harness-termination).
 - **Setup failure.** If seed fails and its cleanup cannot finish, raise `AgentSessionSetupError(state, error=...)`. The base class keeps the partial state for close and never activates it.
-- **Deterministic errors.** For a seed the agent cannot serve, such as an unsupported sandbox connection or an unusable required tool grant, raise `AgentSeedRejectedError(reason)` from `_seed_agent_session_state()`. The seed returns HTTP 422 with a string `detail` and binds no session, so the episode fails once with the refusal reason. An adapter that cannot use a lent sandbox at all refuses it this way, with a `detail` that says `does not support sandbox access`; the Environment Server compliance check flags any other failure of a seed that lends a sandbox. Test each refusal with `nemo_gym.agents.testing.agent_session_conformance.check_agent_seed_rejected`. For a request that conflicts with the agent session, such as one for a closed session, raise `AgentSessionConflictError`, which answers HTTP 409. For other errors that a retry cannot fix, such as an invalid request, raise an `HTTPException` with a 4xx status other than 409; it keeps its explicit status. Any other, unexpected exception answers HTTP 500. The Environment Server treats 5xx responses as retryable, so a deterministic 500 seeds the episode again, including a new sandbox, on every attempt.
+- **Deterministic errors.** For a seed the agent cannot serve, such as an unsupported sandbox connection or an unusable required tool grant, raise `AgentSeedRejectedError(reason)` from `_seed_agent_session_state()`. The seed returns HTTP 422 with a string `detail` and binds no session, so the episode fails once with the refusal reason. An adapter that cannot use a lent sandbox at all refuses it this way, with a `detail` that says `does not support sandbox access`; the Environment Server compliance check flags any other failure of a seed that lends a sandbox. Test each refusal with `nemo_gym.agents.testing.agent_session_conformance.check_agent_seed_rejected`. For a request that conflicts with the agent session, such as one for a closed session, raise `AgentSessionConflictError`, which answers HTTP 409. For other errors that a retry cannot fix, such as an invalid request, raise an `HTTPException` with a 4xx status other than 409; it keeps its explicit status. Any other, unexpected exception answers HTTP 500. A deterministic 500 makes the episode eligible for another attempt on resume. See [execution health and reward](#keep-execution-health-separate-from-reward).
 
 Close must return `agent_observations` even when activation failed, and the `trajectory` of the turns taken before the failure when the harness keeps one. When no observations were captured, return a bundle with an `ObservationGap` such as `observation_capture_failed`. Return `resources_cookies` only if the harness changed the Resources Server's cookie jar through tool calls. `None` or an empty jar keeps the cookies from the Resources Server's seed.
 
@@ -395,12 +395,14 @@ Adapter configurations extend `BaseResponsesAPIAgentConfig`. Adapters that imple
 | `model_server` | The Gym Model Server reference, for example `{type: responses_api_models, name: policy_model}`. The sandbox must be able to reach it. |
 | `model` | The model name that the harness sends. |
 | `num_workers` | Several workers are fine when all state lives in agent sessions; otherwise the server overrides `multiple_workers_unsupported_reason()`. |
-| Version pin | The exact harness version, for example `pi_version: 1.5.2` or `codex_version: 0.144.4`. Pi, Codex, and OpenClaw reject a missing or inexact version. OpenCode defaults `opencode_version` to its pinned release and rejects an inexact value. Hermes has no version field; it pins its upstream source commit under `[tool.nemo-gym.hermes]` in its `pyproject.toml`. |
+| Version pin | The exact harness version, for example `pi_version: 1.5.2` or `codex_version: 0.144.4`. Pi, Codex, and OpenClaw reject a missing or inexact version. OpenCode defaults `opencode_version` to its pinned release and rejects an inexact value. Hermes defaults to the source revision in its `pyproject.toml`. Override it with `hermes_version`. See [Select a harness release](/evaluation/harness#select-a-harness-release) for the supported startup selectors. |
 | `sandbox_provider`, `sandbox_config` | Used only for agent-owned sessions: a named provider block and the `SandboxSpec` fields. Leave `sandbox_provider` as `null` when the Resources Server supplies the sandbox. |
 | `network_access` | Egress of an agent-owned sandbox: `inherit` (the provider's network), `model_only`, or `model_and_tools`. See [Restrict the egress of an owned sandbox](#restrict-the-egress-of-an-owned-sandbox). |
 | `sandbox_runtime_dir` | A harness runtime baked into the sandbox image, for a sandbox that cannot download one. Setup checks that it runs the pinned version instead of installing. |
+| `sandbox_logs_dir` | A sandbox directory that the sandbox owner collects, such as `/logs/agent` for Harbor-format tasks, in which the adapter leaves the harness's own records of its run. See [Keep harness records in a sandbox log directory](#keep-harness-records-in-a-sandbox-log-directory). |
 | Timeouts | Installation, execution, and per-phase close budgets, such as `sandbox_install_timeout_seconds` and `session_close_timeout_seconds`. Names differ by adapter; check its configuration class. |
 | `session_close_retry_window_seconds` | The close retry window: how long a closed session stays fenced and a retried close gets the saved reply. Cover the caller's retry horizon. |
+| `report_agent_sandbox_oom` | Answer an activation whose sandbox was killed at its memory limit with a `failed` response, which the Environment Server's `agent_outcome_policy` decides. The default is `false`. It acts for an adapter whose sandbox session the base class finds (`_find_sandbox_session`) or that reports the kill itself; any other adapter raises the failure. See [Report a sandbox killed at its memory limit](#report-a-sandbox-killed-at-its-memory-limit). |
 | `tool_accesses` | Static tool grants that are merged with each episode's grants. |
 | `tool_servers` | Resources servers whose MCP tools each episode grants, such as a search server. The Environment Server seeds them unless it sets its own list. |
 | `token_id_capture` | Enable for opaque external harnesses whose output has no token IDs, when collecting training data. |
@@ -465,6 +467,47 @@ sandbox = AsyncSandbox(provider)
 - The policy is only as strong as the OpenSandbox server's egress mode: `dns` filters only name resolution, so a hard-coded IP bypasses it, while `dns+nft` also enforces it at the IP layer. See [Network Policy](/main/infrastructure/sandbox/opensandbox#network-policy).
 - A profile that composes the adapter onto a benchmark graded on the model's own knowledge should set `network_access: model_only`, as the deprecated agents' profiles do.
 
+### Keep harness records in a sandbox log directory
+
+A sandbox session keeps the harness's own records of its run, such as Codex's session rollouts and Claude Code's transcripts, in its session directory, which close removes. `sandbox_logs_dir` names a sandbox directory that the sandbox owner collects, such as `/logs/agent` for Harbor-format tasks, so that the records outlast the session. Codex, Claude Code, and Pi offer the setting.
+
+Add the field with the type `SandboxLogsDir`. It accepts an absolute sandbox directory other than `/` without a `..` part, and it returns the directory without a trailing slash. An adapter that writes the files into the directory itself needs no copy: Pi creates the directory when it prepares the session, its runner writes Pi's stderr there, its adapter writes Pi's events there when it collects the run, and Pi writes its request log there. An adapter whose harness writes its records only below its own home copies them with `copy_sandbox_directory`, as the last step of its `collect` hook:
+
+```python
+from nemo_gym.agents import SandboxLogsDir, copy_sandbox_directory
+
+
+class MyHarnessConfig(BaseResponsesAPIAgentConfig):
+    sandbox_logs_dir: SandboxLogsDir | None = None
+
+
+@dataclass
+class MyHarnessSession(AgentSessionState):
+    session: SandboxSession[str]
+    logs_dir: str | None = None  # the configuration's sandbox_logs_dir
+    capture_budget_s: float | None = None  # set to the close_timeout that execute() and close() get
+
+    async def collect(self) -> str:
+        started = time.monotonic()
+        output = await read_text(self.session.sandbox, path=f"{self.session.session_dir}/output.json")
+        if self.logs_dir:
+            left = None if self.capture_budget_s is None else started + self.capture_budget_s - time.monotonic()
+            await copy_sandbox_directory(
+                self.session.sandbox,
+                f"{self.session.session_dir}/home/.my-harness/sessions",
+                f"{self.logs_dir}/sessions",
+                time_left_s=left,
+                name="MyHarness session records",
+            )
+        return output
+```
+
+- Copy last, after the adapter has read everything that the response needs. `SandboxSession` gives the whole `collect` hook the close timeout, so pass the part of it that is left as `time_left_s`, or `None` when nothing limits the hook.
+- The copy runs under `timeout`, which the sandbox image must provide and which ends the copy in the sandbox at its limit. The limit is the time left less two seconds, in whole seconds and at most 120. With less than three seconds left, no copy starts, and the Agent Server logs that.
+- The limit counts from when the sandbox starts the copy, so a copy that starts late and runs to its limit can end after the session closes.
+- A source directory that does not exist is no failure: nothing is created and nothing is logged.
+- A copy that fails or gives no result does not fail the hook. Only the Agent Server's log records it, in a line that begins with `name`, so a verifier that finds none of these records cannot tell a failed copy from a run without any. On a sandbox image without `timeout`, that line states the exit status 127.
+
 ## Build the adapter with `nemo_gym.agents.utils`
 
 The [`nemo_gym/agents/utils`](https://github.com/NVIDIA-NeMo/Gym/tree/main/nemo_gym/agents/utils) package implements the sandbox execution lifecycle that Hermes, Pi, Codex, OpenCode, and OpenClaw share. The adapter provides the harness-specific parts: runtime installation, input staging, the harness command, and output parsing. `nemo_gym.agents.utils` launches, supervises, stops, and cleans up the harness process.
@@ -492,6 +535,7 @@ The shared modules have separate responsibilities. All of them run on the Agent 
 | `agents/utils/harness_runner.sh` | Runs inside the sandbox with bash (built with programmable completion, for `compgen`), `dirname`, `sleep`, and, on bash older than 4.2, `date`. It sources the input that `shell_assignments()` wrote, applies the harness environment, runs the CLI with file-backed stdio, and optionally records each JSON line of stdout with the time it was seen. It exits with the CLI's status, with 125 when it fails before starting the CLI (including an `exit` in its setup code), or with 126 or 127 when the CLI could not be started. |
 | `agents/utils/sandbox_python.py` | `SandboxPythonRuntime` gives a Python harness a private runtime that needs no network, `uv`, or Python in the sandbox. On the Agent Server, it downloads a pinned python-build-standalone CPython for the sandbox's architecture and C library, checks its SHA-256, and installs the harness's requirements from wheels for that platform with `uv`, pinned to the versions in the agent environment. Only requirements given as direct URLs, such as a harness pinned to a commit, are built from source. Both archives are cached on the host under `sandbox_python` in Gym's `cache_dir`. In the sandbox, `install_python_runtime.sh` unpacks them under `/tmp`, checks the harness import, and publishes the runtime with an atomic rename, so concurrent seeds never see a partial runtime. Run an absolute harness script with the runtime's `python -E -s`, because it is not a virtual environment: `-E` ignores the task's `PYTHON*` settings and `-s` its user site-packages. `is_installed()` reuses a runtime built from the same inputs. A harness that differs from the one installed with the Agent Server passes its own lock as `constraints`, which then replaces the agent environment's versions: mini-SWE's runtime is locked by `runtime/requirements.txt`, because its server keeps an older fork for `/run`. Hermes, Stirrup and mini-SWE use it. |
 | `agents/utils/sandbox_network.py` | `restrict_sandbox_network()` applies an adapter's `network_access` to the spec of a sandbox it creates: `model_only` allows the model endpoint's host, and `model_and_tools` also allows the tool endpoints' hosts. It refuses a setting it cannot enforce with `AgentSeedRejectedError`. See [Restrict the egress of an owned sandbox](#restrict-the-egress-of-an-owned-sandbox). Pi uses it. |
+| `agents/utils/sandbox_logs.py` | `SandboxLogsDir` is the type of an adapter's `sandbox_logs_dir` setting. `copy_sandbox_directory()` copies the harness's records from the session directory to a directory below `sandbox_logs_dir`, within a time limit that holds inside the sandbox. See [Keep harness records in a sandbox log directory](#keep-harness-records-in-a-sandbox-log-directory). Codex and Claude Code use both, and Pi uses the type. |
 | `agents/utils/task_timeout.py` | `resolve_agent_timeout(metadata, ceiling=...)` returns the harness time budget: a task's positive `metadata.agent_timeout_sec`, which Harbor task rows carry, capped by the configured timeout. A missing or invalid value keeps the configured timeout. Hermes, Pi, Codex, OpenCode, OpenClaw, and mini-SWE use it. |
 | `sandbox/utils.py` | `upload_text()` and `read_text()` transfer UTF-8 text, and `upload_bytes()` and `download_bytes()` transfer bytes unchanged, through `AsyncSandbox.upload()` and `download()`. `stage_media()` writes media files decoded from the prompt to paths named by their content and returns those paths. |
 
@@ -778,7 +822,7 @@ Preserve the model's HTTP status and error bodies, so that context-limit handlin
 | Harness termination not confirmed | Fail the activation and skip verification. The sandbox owner tears the sandbox down. |
 | Verification completed | Report the score, including valid zeros. |
 | Verification missing or inconclusive | Report the missing measurement separately from scored attempts. |
-| Verification infrastructure failure | Raise, or mask the sample with `mask_sample: true`. Do not report it as a reward of 0, and do not cache it as the session's verification result. Terminal Bench 2.1 and SWE-bench Pro do not follow this yet. When verification cannot run, both return a reward of 0 with `evaluation_completed: false`, and Terminal Bench 2.1 caches that result. When SWE-bench Pro cannot extract the patch from the task sandbox, it grades an empty patch and returns a reward of 0 with `evaluation_completed: true` and the extraction failure in `error`. Do not copy that behavior into a new Resources Server. |
+| Verification infrastructure failure | Follow the [repository masking rule](https://github.com/NVIDIA-NeMo/Gym/blob/main/AGENTS.md#sandbox). Keep an inconclusive result out of the session's verification cache so verification can recover. |
 
 Local compatibility paths can have a different evidence contract. For example, [Hermes's local `/run`](https://github.com/NVIDIA-NeMo/Gym/blob/77509af61efe53e6bb01244209e2a6e9c9e8a403/responses_api_agents/hermes_agent/README.md#local-compatibility) keeps terminal provider failures through verification. It then returns `mask_sample: true` and `failure_kind: agent_request_failed`, even if the verifier awards a positive reward. These failed rollouts are excluded from scores. Hermes agent sessions use the Environment Server policy below.
 
@@ -786,12 +830,33 @@ A reward of `1` or an HTTP `200` response alone does not prove that an episode w
 
 #### Report a cause; let the environment decide
 
-`SimpleResponsesAPIAgent` provides `classify_outcome(native_result) -> AgentOutcome`
-and `report_outcome(response, native_result)`. The default classifier returns
+`SimpleResponsesAPIAgent` provides `classify_outcome(native_result) -> AgentOutcome`,
+`report_outcome(response, native_result)` and `report_context_limit(response)`. The default classifier returns
 `unknown`; override it using native evidence when available. Call `report_outcome`
 before returning a failed response; inheritance alone does not attach metadata.
 Keep text parsing in the classifier and document the tested runtime version.
-Pi, Codex, OpenCode and Hermes override it in their agent-session paths.
+Check the selected agent server's implementation when interpreting its reported cause.
+
+On a run that sets `forward_configuration_refusals`, `report_outcome` reports a
+`model_request_error` with status 400 as `model_request_rejected` when the response's error
+message says the run's own settings are invalid: an output limit
+above the model's cap ("max_tokens is too large", "maximum allowed number of output tokens",
+"cannot be greater than max_model_len") or a parameter or value the model does not accept
+("Unsupported parameter", "Unsupported value", "is not supported with this model"). Such a
+request is refused on every call, whatever the conversation holds. Any other 400 stays
+`model_request_error`, and so does a refusal that names the context window: a prompt over
+the window is the model's own limit. Keep the provider's error text in the response's
+`error.message` so the rule can read it. When the reply carries the Model Server's
+`failure_report`, `report_outcome` also adds a selected `model_request_rejected` event caused by
+that 400 and keeps every original event, because an Environment Server fails a reply whose
+selected failure disagrees with its outcome. Only a task-folder run on your machine (`gym eval run <task folder>`,
+not `--benchmark` and not `gym eval submit`) sets `forward_configuration_refusals`, and only for OpenCode and Pi
+(`CONFIGURATION_REFUSAL_HARNESSES` in `nemo_gym/data/tasks/harbor/prepare.py`), whose
+`report_outcome` passes on the provider's text; it also makes `openai_model` forward such a 400
+instead of answering HTTP 500. On every other run, `openai_model` answers that 400 with HTTP 500, and a Model Server
+that passes it on, such as `vllm_model`, has the harness report it as a graded `model_request_error`. OpenCode 2
+(`opencode_version` 2 or later) can report a provider error with a generic message such as `Bad request`, which
+`report_outcome` cannot read as a refusal, so such a refusal stays graded.
 
 `AgentOutcome.failure_kind` accepts names registered in `nemo_gym/core/failure_kinds.py`
 or `unknown`; unregistered names are rejected. The shared names describe causes,
@@ -801,23 +866,50 @@ Use `model_context_limit` only when a provider or harness explicitly reports tha
 model's context window was exceeded. HTTP 400 or 413 alone does not establish that
 cause. Report a context-limit stop as `status="incomplete"` with this reason: the
 partial work proceeds to verification without an automatic episode retry.
+`report_outcome` states the cause of a `failed` response only, so call
+`report_context_limit(response)` on the `incomplete` response of such a stop. The adapter
+decides from the harness's own evidence that the turn ended this way, and it sets the
+status and no error. The method adds `model_context_limit` to the response's metadata
+and changes nothing else. `codex_agent`, `claude_code_agent`, `droid_agent` and
+`opencode_agent` call it.
 
-The helper writes JSON to `response.metadata.ng_agent_outcome`; `status_code` is the
-upstream model request's status, not the agent endpoint's HTTP status. The
+`report_outcome` and `report_context_limit` write JSON to
+`response.metadata.ng_agent_outcome`; `status_code` is the
+upstream model request's status, not the agent endpoint's HTTP status. To read the
+outcome back from a response, call `reported_agent_outcome(response)` from
+`nemo_gym.agents`. It returns the `AgentOutcome`, or `None` when the response states no
+outcome or a malformed one. In an `incomplete` response the outcome names the limit that
+ended the turn, and in a `failed` response it names the cause of the failure. The
 `single_agent_turn` and `harbor` Environment Servers apply this default policy to classified
 failed responses after closing the agent:
 
 | Reported cause | Verify | Eligible for episode retry |
 | --- | --- | --- |
-| `agent_invalid_output`, `agent_limit`, or model request rejection 400/413/422 | Yes | No |
+| `agent_invalid_output`, `agent_limit`, or model request errors 400/413/422 | Yes | No |
 | Model request errors 408/425/429/5xx, `model_transport_error`, or `unknown` | No | Yes |
+| Transient sandbox provider failures classified for retry or `model_server_queue_timeout` | No | Yes |
+| `provider_oom_killed` | Yes | No |
+| `model_request_rejected` (on a task-folder run, a 400 that names invalid run settings, such as an output limit above the model's cap) | No | No |
 | Other failures, including 401/403/404 or malformed metadata | No | No |
 
-Excluded attempts retain their partial response and observations in the existing
-failure flow. Retry eligibility does not force a retry; the collector's retry budget
-still applies. Responses without this metadata keep the existing grading behavior,
-and completed or incomplete responses remain gradable. These decisions do not change
-native harness retries or model-adapter retries.
+The environment server classifies and closes one attempt. Failed attempts retain their partial
+response and observations. On `harbor`, an excluded attempt whose cause is `model_request_rejected`
+reports that `failure_kind`. Other excluded causes remain environment failures. Responses without
+this metadata keep their existing grading behavior, and completed or incomplete responses remain gradable.
+
+The collector can redispatch an eligible episode on resume within its rollout attempt budget. A
+request retry inside a harness or the HTTP client has a separate scope. Dependency errors with
+status 408, 425, 429 or 5xx and transient transport failures may be retried. Deterministic client
+errors are terminal. The shared HTTP client returns HTTP error responses to its caller for this
+decision. Internal calls use a 600-second transport retry budget by default. Setting the budget to
+zero disables that bound. Explicit attempt or retry-window limits override the default. External
+connection retries need a caller-supplied bound. Other external exceptions default to three attempts.
+See the bounds in [`request`](https://github.com/NVIDIA-NeMo/Gym/blob/main/nemo_gym/client/http_client.py).
+
+For masked results, [rollout recovery](https://github.com/NVIDIA-NeMo/Gym/blob/main/nemo_gym/rollouts/rollout_recovery.py)
+can retry a namespaced failure when its owner records `failure_outcome_action: retry`, attribution
+is not to the model, and the other eligibility checks pass. A saved answer is handled separately
+from a fresh rollout.
 
 For Pi, Codex, OpenCode and Hermes agent sessions, this changes some provider failures
 that previously surfaced as retryable agent HTTP 500/502 errors: reported 401/403/404
@@ -837,9 +929,74 @@ For example, `by_failure_kind: {model_request_error: fail}` applies only when no
 status rule matches; it does not override the default 400/408/413/422/425/429/5xx rules.
 Use `by_status_code: {503: fail}` to change 503 handling. Adding
 `by_status_code: {404: retry}` keeps the other default status rules, including 429 and 5xx.
+`model_request_rejected` carries no HTTP status, so a `by_status_code: {400: ...}` rule does
+not reach it; `by_failure_kind: {model_request_rejected: verify}` grades it again.
 
 It applies to `single_agent_turn`, its legacy-response wrapper and `harbor`, not other
 Environment Server implementations or agents' own legacy `/run` methods.
+
+#### Report a sandbox killed at its memory limit
+
+A sandbox provider can confirm that an OOM kill took an agent's whole sandbox. It then raises a
+failure of the kind `provider_oom_killed`. `SandboxSession` records that failure in `execution_oom`
+when it arrives while the harness runs: from the launch command, from a poll for the launch's
+cleanup receipt, or from the check that the supervisor started, which the session runs after a
+launch command failed for another reason, such as an unavailable command status. `execute()` raises
+the failure, and the adapter raises it from `responses()`. By default the `/v1/responses` route
+answers HTTP 500, its failure header names the provider's failure as the cause, and the Environment
+Server does not verify the episode.
+
+`report_agent_sandbox_oom: true` makes the base class answer that activation with a response. The
+setting is a field of `BaseResponsesAPIAgentConfig`, so every adapter has it with the default
+`false`. It acts for an adapter whose sandbox session the base class finds
+(`_find_sandbox_session`) or that reports the kill itself; any other adapter raises the failure.
+
+- The response is `failed` with no output and no usage, because the harness's events were lost
+  with the sandbox. Its `tools`, `tool_choice` and `parallel_tool_calls` are the request's. So is
+  its `model`, which is empty when the request names none.
+- `metadata.ng_agent_outcome` holds the failure kind `provider_oom_killed`, so the Environment
+  Server's `agent_outcome_policy` decides the episode. The default of that policy verifies it.
+- `metadata.ng_agent_sandbox_observation` holds the sandbox's observation: the role `agent`, the
+  outcome `oom`, the provider and the sandbox ID of the failure, and the failure's event ID as
+  `failure_id`. Its `stage` is the failure's, or `agent` when the failure names none.
+- `failure_report` and the failure header hold the provider's failure as an observed event. The
+  response selects no failure.
+- A retried request gets the same response.
+- The session's close adds that observation to its observations. Its top-level `AgentInvocation`
+  records that the kill left `incomplete` say `failed` with the error type `server_error`.
+
+A kill outside the launch, such as during staging or artifact capture, is still raised. So are a
+sandbox failure of another kind and every failure without the setting.
+
+The base class reads `execution_oom` from the `SandboxSession` that
+`_find_sandbox_session(state)` returns. That method returns the session that the adapter returns
+from `_rollout_sandbox_session(state)`, so an adapter that supports rollout stops needs no code for
+the setting. When that method returns no session, `_find_sandbox_session` returns the
+`SandboxSession` that the session state keeps as `state.session`, if the adapter's class declares
+`calls_model_from_sandbox`. The seed reads the same method to name the sandbox that the adapter
+started for its harness in the `x-ng-agent-owned-sandbox-id` header of its response. Rollout stops
+read `_rollout_sandbox_session` alone.
+
+Seven adapters without rollout stops keep their session as `state.session`, declare
+`calls_model_from_sandbox` and raise the recorded failure from `responses()` unchanged, so the
+setting acts for them without code of their own: `browsecomp_agent`, `claude_code_agent`,
+`copilot_agent`, `hermes_agent`, `kilocode_agent`, `openclaw_agent` and `pool_agent`.
+
+The method finds no session for three adapters that hold a `SandboxSession`, so the setting does
+nothing for them. `legal_agent_bench_native` calls the model from the Agent Server, runs only its
+tool commands in the session, and does not declare `calls_model_from_sandbox`. `nooa_agent` keeps
+its session on its runner, as `state.runner.session`. `simple_agent` keeps its session on its
+sandbox loop, as `state.sandbox_loop.session`. Such an adapter needs two things. The first is a
+`_find_sandbox_session` of its own that returns the session, which the seed then reads too. The
+second is a test of its own failure path, because the base class answers only when `responses()`
+raises the recorded failure itself and not another failure raised from it.
+
+An adapter that builds its own response for such a run calls `observe_sandbox_oom(failure)` and
+then `report_sandbox_oom(response, observation)`, which add the fields above to its response.
+`opencode_agent` does so to keep its own metadata and, in a continuation session, the activation's
+observations. `_find_sandbox_session` also finds `opencode_agent`'s session, and nothing changes for
+that adapter, which returns its own response. `opencode_sandboxed_agent` does so on its `/run`
+path, which has no `SandboxSession`.
 
 ## Make retries and close safe
 
