@@ -409,10 +409,13 @@ def _spark_worker() -> None:
         error = None if rows is not None else "pred_sql_error"
     except asyncio.TimeoutError:
         rows, error = None, "pred_sql_timeout"
-    print(
-        "BIRD_SPARK_RESULT="
-        + json.dumps({"rows": None if rows is None else encode_prediction_rows(rows), "error": error})
-    )
+    try:
+        encoded_rows = None if rows is None else encode_prediction_rows(rows)
+    except TypeError:
+        # Spark arrays, maps and structs cannot match SQLite scalar gold values. Reject the
+        # prediction without turning an unsupported model result into a worker failure.
+        encoded_rows, error = None, "pred_sql_error"
+    print("BIRD_SPARK_RESULT=" + json.dumps({"rows": encoded_rows, "error": error}))
 
 
 def main(request_path: Path, result_path: Path) -> None:

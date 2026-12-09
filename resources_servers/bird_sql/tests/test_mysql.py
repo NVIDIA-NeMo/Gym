@@ -317,3 +317,36 @@ async def test_mysql_invalid_prediction_is_an_unmasked_wrong_answer(tmp_path, mo
     assert response.reward == 0
     assert not response.mask_sample
     assert response.failure_reason == FailureCode.EXECUTION_ERROR
+
+
+@pytest.mark.asyncio
+async def test_mysql_parser_depth_failure_is_an_unmasked_wrong_answer(monkeypatch):
+    setup = ModuleType("resources_servers.bird_sql.setup_bird_mysql")
+    setup.check_mysql_loaded = lambda *_args: None
+    cursor = MagicMock()
+    cursor.description = (("value",),)
+    cursor.fetchall.return_value = [(1,)]
+    connection = MagicMock()
+    connection.cursor.return_value.__enter__.return_value = cursor
+    setup.connect = MagicMock(return_value=connection)
+    monkeypatch.setitem(__import__("sys").modules, setup.__name__, setup)
+    driver = ModuleType("pymysql")
+    driver.err = ModuleType("pymysql.err")
+    driver.err.MySQLError = type("MySQLError", (Exception,), {})
+    monkeypatch.setitem(__import__("sys").modules, driver.__name__, driver)
+    server = BirdSqlResourcesServer(
+        config=BirdSqlResourcesServerConfig(
+            host="127.0.0.1", port=20099, entrypoint="", dialect="mysql", mysql_gold=True
+        ),
+        server_client=MagicMock(spec=ServerClient),
+    )
+    sql = "SELECT " + "(" * 300 + "missing_column" + ")" * 300
+    response = await server.verify(_make_verify_request(f"```sql\n{sql}\n```"))
+    assert (response.reward, response.mask_sample, response.failure_reason) == (
+        0.0,
+        False,
+        FailureCode.EXECUTION_ERROR,
+    )
+    # Only the valid gold query may connect; the nested prediction is rejected by its parser.
+    assert setup.connect.call_count == 1
+    assert cursor.execute.call_args.args == ("SELECT 1",)
