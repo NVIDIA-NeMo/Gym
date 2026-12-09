@@ -136,6 +136,53 @@ def test_merge_capture_owns_opencode_calls_by_client_session(tmp_path):
     assert record["ng_agent_observations"]["gaps"] == []
 
 
+@pytest.mark.parametrize(
+    "child_reference",
+    [
+        {"model_call_id": "call-child"},
+        {"model_ref": {"type": "responses_api_models", "name": "A"}, "response_id": "resp-child"},
+    ],
+)
+def test_merge_capture_keeps_a_call_with_the_one_invocation_that_references_it(tmp_path, child_reference):
+    from nemo_gym.rollouts.model_calls import merge_model_call_capture_into_record
+
+    store = CaptureStore(tmp_path)
+    # Both calls carry the root's session ID, as the calls of a sub-agent that uses its root's model provider do.
+    for name in ("root", "child"):
+        exchange = _capture_exchange(
+            "chat",
+            "A",
+            {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5},
+            {"id": f"resp-{name}", "choices": [{"finish_reason": "stop", "message": {"content": "ok"}}]},
+        )
+        exchange["model_call_id"] = f"call-{name}"
+        exchange["client_session_id"] = "root"
+        store.record("0-0", exchange)
+    record = {
+        "_ng_task_index": 0,
+        "_ng_rollout_index": 0,
+        "ng_agent_observations": {
+            "source": "test",
+            "records": [
+                {"kind": "agent_invocation", "invocation_id": "root"},
+                {
+                    "kind": "agent_invocation",
+                    "invocation_id": "child",
+                    "parent_invocation_id": "root",
+                    "model_calls": [child_reference],
+                },
+            ],
+        },
+    }
+
+    merge_model_call_capture_into_record(record, [tmp_path])
+
+    root, child = record["ng_agent_observations"]["records"]
+    assert [reference["model_call_id"] for reference in root["model_calls"]] == ["call-root"]
+    assert [reference["model_call_id"] for reference in child["model_calls"]] == ["call-child"]
+    assert record["ng_agent_observations"]["gaps"] == []
+
+
 def test_merge_capture_reports_observation_join_failure(tmp_path, monkeypatch):
     from nemo_gym.models.model_call_capture import CaptureStore
     from nemo_gym.rollouts.model_calls import merge_model_call_capture_into_record

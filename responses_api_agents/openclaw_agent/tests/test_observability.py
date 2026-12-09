@@ -445,3 +445,280 @@ def test_compaction_joins_only_unique_owned_summary_calls(mutation):
         assert any(g.code == "model_call_usage_unavailable" for g in result.gaps)
         again, _ = reconcile_openclaw_calls(result, calls)
         assert len(_records(again, ContextCompactionObservation)[0].model_calls) == 1
+
+
+def _subagent_tree(*, spawn_result: bool = True) -> list[tuple[str, str | None, list, list[dict]]]:
+    """A root session that starts one sub-agent with ``sessions_spawn``, and that sub-agent's session."""
+    child = "agent:main:subagent:child"
+    accepted = json.dumps({"status": "accepted", "childSessionKey": child}, indent=2)
+    root_events = [
+        {
+            "type": "message",
+            "message": {
+                "role": "assistant",
+                "responseId": "root-response",
+                "content": [{"type": "toolCall", "id": "spawn-1", "name": "sessions_spawn", "arguments": {}}],
+            },
+        },
+        {
+            "type": "message",
+            "message": {
+                "role": "toolResult",
+                "toolCallId": "spawn-1",
+                "content": [{"type": "text", "text": accepted if spawn_result else "spawn failed"}],
+            },
+        },
+    ]
+    child_events = [
+        {
+            "type": "message",
+            "message": {
+                "role": "assistant",
+                "responseId": "child-response",
+                "content": [{"type": "text", "text": "PONG"}],
+            },
+        }
+    ]
+    return [("root", None, [], root_events), (child, "root", [], child_events)]
+
+
+@pytest.mark.parametrize("spawn_result", [True, False])
+def test_a_sub_agent_names_the_spawn_call_its_parent_transcript_records(spawn_result) -> None:
+    bundle = build_openclaw_observation_tree(_subagent_tree(spawn_result=spawn_result))
+
+    child = _records(bundle, AgentInvocation)[1]
+    assert child.parent_invocation_id == "root"
+    gaps = [(gap.code, gap.invocation_id) for gap in bundle.gaps if gap.code == "subagent_spawn_tool_unavailable"]
+    if spawn_result:
+        assert child.spawned_by_tool_call_id == "spawn-1"
+        assert gaps == []
+    else:
+        assert child.spawned_by_tool_call_id is None
+        assert gaps == [("subagent_spawn_tool_unavailable", "agent:main:subagent:child")]
+
+
+def test_captured_calls_of_a_session_tree_are_owned_by_the_session_that_made_them() -> None:
+    from nemo_gym.trajectory import ModelCallRecord
+    from responses_api_agents.openclaw_agent.observability import reconcile_openclaw_calls
+
+    model = ModelServerRef(type="responses_api_models", name="model")
+    bundle = build_openclaw_observation_tree(_subagent_tree(), model_ref=model, capture_correlated=True)
+
+    def captured(call_id: str, response_id: str | None, tokens: int) -> ModelCallRecord:
+        # Every call of the tree carries the root session's ID: sub-agents use the root's model provider.
+        return ModelCallRecord(
+            model_call_id=call_id,
+            client_session_id="root",
+            call_index=0,
+            response_id=response_id,
+            model_ref=model,
+            status_code=200,
+            tokens_in=tokens,
+            tokens_out=1,
+            tokens_total=tokens + 1,
+        )
+
+    calls = [
+        captured("root-call", "root-response", 10),
+        captured("child-call", "child-response", 20),
+        captured("unnamed-call", None, 40),
+    ]
+
+    result, usage = reconcile_openclaw_calls(bundle, calls)
+
+    root, child = _records(result, AgentInvocation)
+    # A call no transcript names stays with the root session.
+    assert [call.model_call_id for call in root.model_calls] == ["root-call", "unnamed-call"]
+    assert [call.model_call_id for call in child.model_calls] == ["child-call"]
+    assert not {gap.code for gap in result.gaps} & {"model_call_reference_conflict", "model_call_reference_unmatched"}
+    # Usage counts the sub-agent's call.
+    assert (usage.input_tokens, usage.output_tokens, usage.total_tokens) == (70, 3, 73)
+    assert calls[1].client_session_id == "root"
+
+
+def test_a_sub_agent_missing_from_the_store_keeps_its_invocation_parent_and_spawn_call() -> None:
+    # `sessions_spawn(cleanup="delete")` removes the sub-agent's session when it ends; the parent's transcript still
+    # holds the accepted spawn.
+    root_only = _subagent_tree()[:1]
+
+    bundle = build_openclaw_observation_tree(root_only)
+
+    root, child = _records(bundle, AgentInvocation)
+    assert root.invocation_id == "root"
+    assert child.invocation_id == "agent:main:subagent:child"
+    assert (child.parent_invocation_id, child.spawned_by_tool_call_id) == ("root", "spawn-1")
+    assert child.conversation == [] and child.model_calls == []
+    assert {gap.code for gap in bundle.gaps if gap.invocation_id == child.invocation_id} == {
+        "agent_transcript_unavailable",
+        "model_call_usage_unavailable",
+        "model_call_ownership_unavailable",
+    }
+    # A sub-agent that is in the store is not reported a second time.
+    assert len(_records(build_openclaw_observation_tree(_subagent_tree()), AgentInvocation)) == 2
+
+
+def test_a_forked_sub_agent_keeps_inherited_messages_but_not_the_model_calls_they_name() -> None:
+    from nemo_gym.trajectory import ModelCallRecord
+    from responses_api_agents.openclaw_agent.app import openclaw_session_conversation
+    from responses_api_agents.openclaw_agent.observability import reconcile_openclaw_calls
+
+    model = ModelServerRef(type="responses_api_models", name="model")
+    (root_id, _, _, root_events), (child_id, parent_id, _, child_events) = _subagent_tree()
+    # `sessions_spawn(context="fork")` starts the sub-agent's transcript with a copy of its parent's messages.
+    forked_events = [root_events[0], *child_events]
+    bundle = build_openclaw_observation_tree(
+        [
+            (root_id, None, openclaw_session_conversation(root_events), root_events),
+            (child_id, parent_id, openclaw_session_conversation(forked_events), forked_events),
+        ],
+        model_ref=model,
+        capture_correlated=True,
+    )
+
+    root, child = _records(bundle, AgentInvocation)
+    assert [call.response_id for call in root.model_calls] == ["root-response"]
+    assert [call.response_id for call in child.model_calls] == ["child-response"]
+    # The inherited `sessions_spawn` call is still part of what the sub-agent saw.
+    assert [item.type for item in child.conversation] == ["function_call", "message"]
+
+    calls = [
+        ModelCallRecord(
+            model_call_id=f"{name}-call",
+            client_session_id="root",
+            call_index=index,
+            response_id=f"{name}-response",
+            model_ref=model,
+            status_code=200,
+        )
+        for index, name in enumerate(["root", "child"])
+    ]
+    result, _ = reconcile_openclaw_calls(bundle, calls)
+    root, child = _records(result, AgentInvocation)
+    assert [call.model_call_id for call in root.model_calls] == ["root-call"]
+    assert [call.model_call_id for call in child.model_calls] == ["child-call"]
+    assert not {gap.code for gap in result.gaps} & {"model_call_reference_conflict", "model_call_reference_unmatched"}
+
+
+def _spawn_events(call_id: str, entry: int, result: dict, *, tool: str = "sessions_spawn") -> list[dict]:
+    """A tool call and its result, as two transcript entries with IDs."""
+    return [
+        {
+            "type": "message",
+            "id": f"entry-{entry}",
+            "message": {
+                "role": "assistant",
+                "responseId": f"response-{call_id}",
+                "content": [{"type": "toolCall", "id": call_id, "name": tool, "arguments": {}}],
+            },
+        },
+        {
+            "type": "message",
+            "id": f"entry-{entry + 1}",
+            "message": {
+                "role": "toolResult",
+                "toolCallId": call_id,
+                "isError": False,
+                "content": [{"type": "text", "text": json.dumps(result, indent=2)}],
+            },
+        },
+    ]
+
+
+def test_a_fork_does_not_repeat_the_spawns_and_tool_executions_its_transcript_inherits() -> None:
+    from responses_api_agents.openclaw_agent.app import openclaw_session_conversation
+
+    # The root spawned a sub-agent with `cleanup="delete"`, which has left the store, then one with
+    # `context="fork"`, whose transcript starts with the root's entries up to its own spawn call.
+    removed = _spawn_events("spawn-1", 1, {"status": "accepted", "childSessionKey": "removed"})
+    forked = _spawn_events("spawn-2", 3, {"status": "accepted", "childSessionKey": "fork"})
+    root_events = [*removed, *forked]
+    fork_events = [
+        *removed,
+        forked[0],
+        {
+            "type": "message",
+            "id": "entry-5",
+            "message": {
+                "role": "assistant",
+                "responseId": "fork-response",
+                "content": [{"type": "text", "text": "x"}],
+            },
+        },
+    ]
+
+    bundle = build_openclaw_observation_tree(
+        [
+            ("root", None, openclaw_session_conversation(root_events), root_events),
+            ("fork", "root", openclaw_session_conversation(fork_events), fork_events),
+        ]
+    )
+
+    # Each invocation is reported once, so the bundle is one a rollout can store.
+    AgentObservationBundle.model_validate(bundle.model_dump())
+    assert [
+        (record.invocation_id, record.parent_invocation_id, record.spawned_by_tool_call_id)
+        for record in _records(bundle, AgentInvocation)
+    ] == [("root", None, None), ("fork", "root", "spawn-2"), ("removed", "root", "spawn-1")]
+    assert [(tool.invocation_id, tool.tool_call_id) for tool in _records(bundle, ToolCallObservation)] == [
+        ("root", "spawn-1"),
+        ("root", "spawn-2"),
+    ]
+    # The inherited calls and result are still part of what the fork saw, and none of them is reported as a gap.
+    fork = _records(bundle, AgentInvocation)[1]
+    assert [item.type for item in fork.conversation] == [
+        "function_call",
+        "function_call_output",
+        "function_call",
+        "message",
+    ]
+    assert not [gap for gap in bundle.gaps if gap.invocation_id == "fork" and gap.code.startswith("tool_")]
+
+
+@pytest.mark.parametrize(
+    ("tool", "result"),
+    [
+        # A spawn that failed after OpenClaw reserved the sub-agent's session key.
+        ("sessions_spawn", {"status": "error", "childSessionKey": "never-ran", "error": "could not fork"}),
+        # Another tool whose output is JSON with the same field.
+        ("exec", {"status": "accepted", "childSessionKey": "never-ran"}),
+    ],
+)
+def test_only_an_accepted_sessions_spawn_result_reports_a_sub_agent_missing_from_the_store(tool, result) -> None:
+    events = _spawn_events("call-1", 1, result, tool=tool)
+
+    bundle = build_openclaw_observation_tree([("root", None, [], events)])
+
+    assert [record.invocation_id for record in _records(bundle, AgentInvocation)] == ["root"]
+    assert not [gap for gap in bundle.gaps if gap.invocation_id == "never-ran"]
+
+
+def test_a_captured_usage_total_keeps_the_usage_gap_of_a_sub_agent_missing_from_the_store() -> None:
+    from nemo_gym.trajectory import ModelCallRecord, ObservationGap
+    from responses_api_agents.openclaw_agent.observability import reconcile_openclaw_calls
+
+    model = ModelServerRef(type="responses_api_models", name="model")
+    bundle = build_openclaw_observation_tree(_subagent_tree()[:1], model_ref=model, capture_correlated=True)
+    # The rollout's own gap, as the transcript's usage counters leave it.
+    bundle.gaps.append(ObservationGap(code="model_call_usage_unavailable", detail="Incomplete usage counters"))
+    calls = [
+        ModelCallRecord(
+            model_call_id=f"{name}-call",
+            client_session_id="root",
+            call_index=index,
+            response_id=f"{name}-response",
+            model_ref=model,
+            status_code=200,
+            tokens_in=2,
+            tokens_out=1,
+            tokens_total=3,
+        )
+        for index, name in enumerate(["root", "removed-child"])
+    ]
+
+    result, usage = reconcile_openclaw_calls(bundle, calls)
+
+    # Capture measured both calls, so the rollout's total is known; the removed sub-agent's share of it is not.
+    assert usage.total_tokens == 6
+    assert [(gap.invocation_id, gap.detail) for gap in result.gaps if gap.code == "model_call_usage_unavailable"] == [
+        ("agent:main:subagent:child", "sessions_spawn accepted it; its session was not found")
+    ]

@@ -106,6 +106,7 @@ Session install/close timeouts default to 600/60 seconds.
   `PATH`) or an interpreter followed by the entrypoint's path (`/opt/node/bin/node .../openclaw/openclaw.mjs`).
   A package runner such as `npx openclaw` chooses the package itself, so its responses keep only the final text.
   Older releases that write JSONL sessions remain readable.
+- `subagents`: offer OpenClaw's sub-agent tools in sandbox sessions (default `false`; see [Sub-agents](#sub-agents))
 - `node_bin_dir`: directory put before `PATH` when running `openclaw`. Setup uses the
   same order for its version probes and for `npm`, so a bundled runtime is checked
   as the rollout will use it.
@@ -298,8 +299,9 @@ Per-session OpenClaw state/config, prompt, transcript, and supervisor output are
 `/tmp/nemo-gym-openclaw-sessions/`. OpenClaw reads the generated config directly without onboarding
 or creating bootstrap files in the task repository. Task HOME, XDG directories, PATH and
 dependencies are preserved for tools and verification.
-The sandbox adapter enables `read`, `write`, `edit`, `exec`, and `process`; subagent/channel/plugin
-execution and required direct-HTTP tool grants are unsupported. MCP tool grants become streamable-HTTP
+The sandbox adapter enables `read`, `write`, `edit`, `exec`, and `process`; channel/plugin
+execution and required direct-HTTP tool grants are unsupported, and sub-agents are off unless `subagents: true`
+(see [Sub-agents](#sub-agents)). MCP tool grants become streamable-HTTP
 `mcp.servers` entries, and the model sees their tools as `<grant>__<tool>`: the adapter turns off OpenClaw's tool
 search, which 2026.11.5 enables by default to hide them behind `tool_search`. `mcp_tool_timeout_seconds` sets
 their per-request timeout. Before the agent runs, the adapter connects to each grant with
@@ -490,3 +492,54 @@ overrides it with `model_and_tools`. A restricted sandbox cannot download OpenCl
 HLE, HLE Diamond, GPQA and APEX Shortlist need no Environment Server setting: their judges serve no tools, so their
 Environment Servers grant the agent none. This agent rejects a required `direct_http` grant with a 422, so a
 benchmark whose Resources server serves its tools over direct HTTP does not pair with it.
+
+### Sub-agents
+
+`subagents: true` offers OpenClaw's sub-agent tools (`sessions_spawn`, `sessions_yield`, `subagents`) in sandbox
+sessions. It is off by default, and a session without it runs exactly as before. Turn it on in the agent's config or
+with an override such as `++openclaw_agent.responses_api_agents.openclaw_agent.subagents=true`. It needs
+`openclaw_version` 2026.11.5 or later; an older version refuses the seed with a 422.
+
+`openclaw agent --local` cannot run sub-agents: `sessions_spawn` fails with `published reply runtime missing`.
+So with `subagents: true` each activation runs `run_gateway_turn.mjs` under the same process supervisor instead.
+The script starts an OpenClaw Gateway in the sandbox on a free loopback port with a token it generates, sends the
+turn with `openclaw agent --json`, and stops the Gateway before it exits. A sub-agent's result reaches the session
+that started it as a later turn of that session, after `openclaw agent` has returned. The script therefore waits
+until the Gateway reports no active work (`gateway.suspend.prepare` answers `ready`, which also stops the Gateway
+from admitting new work) and only then stops it. A background `exec` command that is still running, such as a
+server the agent started, does not hold the turn open: once it is the only work the Gateway reports and no write
+is pending, the turn ends and the command stops with the Gateway, as it stops with `openclaw agent --local`.
+
+A sub-agent runs on the configured model only. `sessions_spawn` takes a `model` argument, so the session's
+`agents.defaults.modelPolicy.allow` lists that one model and OpenClaw refuses a spawn that names another.
+
+What the adapter reports:
+
+- **Output:** the root session's transcript, so the final message is the reply the root session wrote after its
+  sub-agents' results arrived.
+- **Usage:** the model calls of the root session and of every sub-agent. Sub-agents call the model through the same
+  provider entry, so their calls carry the root session's `x-session-id` and model call capture counts them.
+- **Observations:** one invocation per session. A sub-agent's invocation names its parent and the `sessions_spawn`
+  call that started it, and owns the model calls its transcript names. A call no transcript names, such as a
+  rejected attempt, stays with the root invocation. A sub-agent spawned with `context="fork"` keeps the messages
+  it inherited in its conversation; the model calls, tool executions and spawns they name stay with its parent.
+  A failed `sessions_spawn` reports no sub-agent, even when its result names a session key. The transcripts of up to
+  64 sub-agent sessions are collected; a session whose transcript is missing is reported as an
+  `agent_transcript_unavailable` gap, and a session index that cannot be read as `subagent_hierarchy_unavailable`.
+  A sub-agent spawned with `cleanup="delete"` is gone from OpenClaw's store when it ends: it keeps an invocation
+  with its parent and spawn call, and `agent_transcript_unavailable`, `model_call_usage_unavailable` and
+  `model_call_ownership_unavailable` gaps name it. Model call capture still counts its calls, with the root's,
+  and the gaps that name it stay.
+- **Deadline:** the supervisor's time limit covers the Gateway, the turn and every sub-agent. A run that reaches it
+  is stopped and reported as a timed-out run is without sub-agents: `incomplete`, with the transcripts written so
+  far. A sub-agent still running at the deadline is stopped with the Gateway and its result is lost.
+
+Costs and differences, measured with 2026.11.5 in a Linux arm64 container:
+
+- The Gateway and its helper processes use about 2.5 GB of resident memory at their peak, against about 1 GB for
+  `openclaw agent --local`. Give the sandbox that much memory.
+- An activation takes 2 to 3 seconds longer.
+- The Gateway adds a `Conversation info` block with a `sender` name to the prompt the model sees, and the
+  descriptions of the sub-agent tools to every request.
+- MCP grants, task MCP servers and task skills work as without sub-agents, in the root session and in sub-agents.
+  The Gateway writes the `failed to start server` line the adapter reads to the same stderr file.

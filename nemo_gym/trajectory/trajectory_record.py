@@ -859,44 +859,6 @@ def join_agent_model_calls(
     compactions = [record for record in result.records if isinstance(record, ContextCompactionObservation)]
     captured = list(calls)
 
-    invocations_by_id = {invocation.invocation_id: invocation for invocation in invocations}
-    reference_keys = {
-        invocation.invocation_id: {
-            (
-                reference.model_call_id,
-                (reference.model_ref.type, reference.model_ref.name) if reference.model_ref is not None else None,
-                reference.response_id,
-            )
-            for reference in invocation.model_calls
-        }
-        for invocation in invocations
-    }
-    for call in captured:
-        if not call.client_session_id or not call.model_call_id:
-            continue
-        invocation = invocations_by_id.get(call.client_session_id)
-        if invocation is None:
-            continue
-        model_ref_key = (call.model_ref.type, call.model_ref.name) if call.model_ref is not None else None
-        matching_keys = {
-            (call.model_call_id, None, None),
-            (call.model_call_id, model_ref_key, None),
-            (call.model_call_id, None, call.response_id),
-            (call.model_call_id, model_ref_key, call.response_id),
-        }
-        if model_ref_key is not None and call.response_id is not None:
-            matching_keys.add((None, model_ref_key, call.response_id))
-        invocation_keys = reference_keys[invocation.invocation_id]
-        if matching_keys & invocation_keys:
-            continue
-        reference = ModelCallRef(
-            model_call_id=call.model_call_id,
-            model_ref=call.model_ref,
-            response_id=call.response_id,
-        )
-        invocation.model_calls.append(reference)
-        invocation_keys.add((reference.model_call_id, model_ref_key, reference.response_id))
-
     by_call_id: dict[str, list[ModelCallRecord]] = {}
     by_response: dict[tuple[str, str, str], list[ModelCallRecord]] = {}
     for call in captured:
@@ -917,6 +879,54 @@ def join_agent_model_calls(
             ]
         assert ref.model_ref is not None and ref.response_id is not None
         return by_response.get((ref.model_ref.type, ref.model_ref.name, ref.response_id), [])
+
+    # Invocations can share a client session ID: a sub-agent's calls carry its root session's. A reference an
+    # invocation already holds says which invocation made the call, so a call that exactly one invocation
+    # references stays with that invocation, and the session ID assigns only the remaining calls.
+    referenced_by: dict[int, set[str]] = {}
+    for invocation in invocations:
+        for reference in invocation.model_calls:
+            candidates = matches(reference)
+            if len(candidates) == 1:
+                referenced_by.setdefault(id(candidates[0]), set()).add(invocation.invocation_id)
+
+    invocations_by_id = {invocation.invocation_id: invocation for invocation in invocations}
+    reference_keys = {
+        invocation.invocation_id: {
+            (
+                reference.model_call_id,
+                (reference.model_ref.type, reference.model_ref.name) if reference.model_ref is not None else None,
+                reference.response_id,
+            )
+            for reference in invocation.model_calls
+        }
+        for invocation in invocations
+    }
+    for call in captured:
+        if not call.client_session_id or not call.model_call_id:
+            continue
+        invocation = invocations_by_id.get(call.client_session_id)
+        if invocation is None or len(referenced_by.get(id(call), ())) == 1:
+            continue
+        model_ref_key = (call.model_ref.type, call.model_ref.name) if call.model_ref is not None else None
+        matching_keys = {
+            (call.model_call_id, None, None),
+            (call.model_call_id, model_ref_key, None),
+            (call.model_call_id, None, call.response_id),
+            (call.model_call_id, model_ref_key, call.response_id),
+        }
+        if model_ref_key is not None and call.response_id is not None:
+            matching_keys.add((None, model_ref_key, call.response_id))
+        invocation_keys = reference_keys[invocation.invocation_id]
+        if matching_keys & invocation_keys:
+            continue
+        reference = ModelCallRef(
+            model_call_id=call.model_call_id,
+            model_ref=call.model_ref,
+            response_id=call.response_id,
+        )
+        invocation.model_calls.append(reference)
+        invocation_keys.add((reference.model_call_id, model_ref_key, reference.response_id))
 
     def canonical(call: ModelCallRecord) -> ModelCallRef:
         return ModelCallRef.model_validate(
