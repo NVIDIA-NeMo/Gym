@@ -201,8 +201,30 @@ stream interruption. Output emitted before reconnection is not replayed. If the 
 during the gap, its result cannot be recovered. Reconnects consume the original wait budget
 rather than starting a new one.
 
-Create is not automatically retried because an ambiguous failure could allocate two billable
-sandboxes. Rate-limit responses are returned without automatic retries so callers can choose
+Ordinary template creation is not automatically retried because an ambiguous failure could
+allocate two billable sandboxes. Snapshot restoration has one narrow exception on the direct
+REST create path used by `create.custom_extension_params` or `snapshots.keep_guest_clock`:
+an HTTP 500 naming a failed sandbox in `operation WaitReady failed` and reporting
+`Connection reset by peer`. NeMo Gym attempts to delete the named failed sandbox after every
+matching failure, including the final attempt. Another create requires the failed sandbox to be
+confirmed gone: the delete returns HTTP 204, or it returns 404 and a second delete, sent at least
+`operations.new_sandbox_grace_s` after the failure, returns 204 or 404. A single 404 can come from a
+stale gateway replica, and a 202 only acknowledges acceptance. Uncertain cleanup leaves the original
+restore error with the caller and is logged with the failed sandbox ID.
+
+There are at most four restore attempts, with backoff waits of 5, 15 and 30 seconds
+(50 seconds total), plus up to four cleanups of at most 25 seconds each with the default 15-second
+grace period (two deletes of up to 10 seconds each and the wait between them). Each create has its
+own `ready_timeout_s` budget, so the complete restore can take four such budgets plus 150 seconds.
+The snapshot ID, sandbox specification and guest-clock setting are preserved. Other failures,
+missing snapshots, ambiguous create transport failures and SDK-only restores are not replayed.
+Direct cancellation of the provider call stops retries. During checkpoint restore, the sandbox
+owner shields startup so it can obtain and stop the returned sandbox: after caller cancellation,
+it waits up to `ready_timeout_s` plus 120 seconds for a handle, during which retries may continue.
+If startup still has not finished, the owner cancels it and allows up to 120 seconds to settle.
+This does not make creation generally idempotent or guarantee snapshot restoration.
+
+Rate-limit responses are returned without automatic retries so callers can choose
 their backoff window. Close retries transient kill failures, deletes paused sandboxes, treats a
 sandbox that is already gone as closed, and clears the local handle only after confirmed cleanup. Serialized handles
 carry the E2B sandbox ID for reconnection through another configured provider instance. E2B's

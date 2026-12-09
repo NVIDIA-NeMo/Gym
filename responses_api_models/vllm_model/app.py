@@ -849,6 +849,16 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
             "for model templates that use a separate thinking switch."
         ),
     )
+    reasoning_effort_to_chat_template_kwargs: bool = Field(
+        default=False,
+        description=(
+            "Also pass a chat request's `reasoning_effort` (or a Responses `reasoning.effort`) to the chat template "
+            "as `chat_template_kwargs.reasoning_effort`, for model templates that read the effort there, where vLLM "
+            "does not pass a top-level effort. Precedence: configured chat_template_kwargs, then the request's effort, then "
+            "metadata.chat_template_kwargs; sampling_overrides still replace the result. The top-level field is "
+            "kept. Requires `is_responses_native: false` and `use_completions_api: false`."
+        ),
+    )
     # Whether a request's own top-level ``chat_template_kwargs`` is merged over the
     # configured baseline (below per-request metadata overrides). Off by default:
     # agents such as Stirrup attach ``enable_thinking`` on every call, so
@@ -978,6 +988,7 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
                 "fold_nonleading_system_messages",
                 "forward_unvalidated_reasoning_effort",
                 "translate_none_reasoning_effort",
+                "reasoning_effort_to_chat_template_kwargs",
                 "inline_tool_output_images",
                 "preserve_thinking_blocks",
                 "stream_keepalive_s",
@@ -993,6 +1004,8 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
             )
         if self.translate_none_reasoning_effort and self.use_completions_api:
             raise ValueError("translate_none_reasoning_effort requires use_completions_api=false")
+        if self.reasoning_effort_to_chat_template_kwargs and self.use_completions_api:
+            raise ValueError("reasoning_effort_to_chat_template_kwargs requires use_completions_api=false")
         if self.inline_tool_output_images and self.use_completions_api:
             raise ValueError(
                 "inline_tool_output_images requires use_completions_api=false: /v1/completions takes text-only "
@@ -1789,6 +1802,10 @@ class VLLMModel(SimpleResponsesAPIModel):
                 chat_template_kwargs.update(request_chat_template_kwargs)
             else:
                 self._warn_request_chat_template_kwargs_dropped("forward_request_chat_template_kwargs is false")
+
+        # The request's effort, for templates that read it from chat_template_kwargs; metadata below still wins.
+        if self.config.reasoning_effort_to_chat_template_kwargs and body_dict.get("reasoning_effort") is not None:
+            chat_template_kwargs["reasoning_effort"] = body_dict["reasoning_effort"]
 
         metadata = body_dict.get("metadata") or {}
 

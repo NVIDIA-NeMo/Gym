@@ -60,6 +60,7 @@ from nemo_gym.server_runtime import (
     SimpleResourcesServer,
 )
 from nemo_gym.utils import bounded_text, is_nemo_gym_fastapi_entrypoint
+from nemo_gym.verification import unreachable_host_before_tests
 
 
 LOG = logging.getLogger(__name__)
@@ -768,6 +769,15 @@ class TerminalBench21ResourcesServer(SimpleResourcesServer):
                     evaluation_completed = True
                     reward_from_pytest_summary = True
 
+        # No test ran because test.sh could not download what it runs the tests with. test.sh runs in the agent's
+        # own sandbox, whose network the agent could have broken, so the 0 stands and the failure is only named.
+        network_failure = False
+        if failure_cause is None and reward == 0.0 and not reward_from_pytest_summary:
+            unreachable_host = unreachable_host_before_tests(test_output)
+            if unreachable_host is not None:
+                failure_cause = _VerifierInfraError(f"test.sh could not reach {unreachable_host} and ran no tests")
+                network_failure = True
+
         failure_reason: str | None = None
         counts_as_zero = False
         outcome_action: OutcomeAction | None = None
@@ -797,6 +807,8 @@ class TerminalBench21ResourcesServer(SimpleResourcesServer):
             outcome_attribution = classify_failure(
                 failure_kind=failure.failure_kind, stage=failure.stage, http_status=failure.http_status
             )
+            if network_failure:
+                outcome_action = OutcomeAction.COUNT_AS_ZERO
             counts_as_zero = outcome_action == OutcomeAction.COUNT_AS_ZERO
 
         return TerminalBench21VerifyResponse(

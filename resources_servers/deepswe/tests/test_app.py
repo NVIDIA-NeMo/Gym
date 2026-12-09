@@ -20,6 +20,7 @@ from nemo_gym.core import (
     ENVIRONMENT_SERVER_FAILED,
     PROVIDER_IO_TIMEOUT,
     PROVIDER_OOM_KILLED,
+    PROVIDER_REQUEST_REJECTED,
     SESSION_LOST,
     VERIFIER_ERROR,
     EpisodeId,
@@ -101,15 +102,16 @@ def _config(
 
 
 def test_agent_failure_policy_uses_shared_defaults_and_accepts_partial_rules(task_assets: Path) -> None:
+    shared = {PROVIDER_OOM_KILLED: OutcomeAction.COUNT_AS_ZERO, PROVIDER_REQUEST_REJECTED: OutcomeAction.FAIL}
     default = _config(task_assets).outcome_policy.by_stage["agent"]
     assert default.default_action == OutcomeAction.FAIL
-    assert default.by_failure_kind == {PROVIDER_OOM_KILLED: OutcomeAction.COUNT_AS_ZERO}
+    assert default.by_failure_kind == shared
     assert default.by_status_code == {}
     override = _config(
         task_assets, agent_policy={"by_failure_kind": {PROVIDER_OOM_KILLED: "count_as_zero"}}
     ).outcome_policy.by_stage["agent"]
     assert override.default_action == OutcomeAction.FAIL
-    assert override.by_failure_kind == {PROVIDER_OOM_KILLED: OutcomeAction.COUNT_AS_ZERO}
+    assert override.by_failure_kind == shared
 
 
 @pytest.mark.parametrize("action", ["verify", "retry"])
@@ -1232,6 +1234,43 @@ async def test_verifier_requires_completed_command_and_valid_artifacts(
     else:
         assert expected_error in (result.verifier_error or "")
     assert sandbox.download.await_count == (0 if error_type == "timeout" else 3)
+
+
+@pytest.mark.parametrize("golden", [False, True])
+async def test_a_patch_that_does_not_apply_is_a_graded_zero_unless_it_is_the_golden_patch(
+    task_assets: Path, tmp_path: Path, monkeypatch: MonkeyPatch, golden: bool
+) -> None:
+    server = DeepSWEResourcesServer(
+        config=_config(task_assets, golden=golden), server_client=MagicMock(spec=ServerClient)
+    )
+    monkeypatch.setattr(server, "_stage_verifier", AsyncMock())
+    sandbox = AsyncMock()
+    # The grader's answer when git apply refuses the patch: reward 0 with apply_failed, and no CTRF report.
+    contents = {"reward.json": '{"reward": 0, "apply_failed": 1}', "run.log": "model.patch failed to apply"}
+
+    async def execute(command: str, **_kwargs: object) -> SimpleNamespace:
+        if "bash /tests/test.sh" in command:
+            return SimpleNamespace(return_code=0, error_type=None, stdout="", stderr="")
+        present = any(command == f"test -f /logs/verifier/{name}" for name in contents)
+        return SimpleNamespace(return_code=0 if present else 1, error_type=None)
+
+    async def download(remote_path: str, local_path: Path) -> None:
+        local_path.write_text(contents[Path(remote_path).name])
+
+    sandbox.exec.side_effect = execute
+    sandbox.download.side_effect = download
+
+    result = await server._run_verifier(sandbox, server._task_store.get("example-task"), b"patch", tmp_path)
+
+    assert result.reward == 0.0
+    if golden:
+        # The reference patch must apply, so a refused golden patch means the task itself is broken.
+        assert result.evaluation_completed is False
+        assert result.verifier_error == "Verifier did not produce /logs/verifier/ctrf.json"
+    else:
+        assert result.evaluation_completed is True
+        assert result.apply_failed is True
+        assert result.verifier_error is None
 
 
 TIMEOUT_NOTICE = "timeout: sending signal TERM to command \u2018bash\u2019"

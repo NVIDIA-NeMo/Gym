@@ -7717,6 +7717,123 @@ class TestRolloutCollection:
 
         assert placements == [configured or "inline"]
 
+    @pytest.mark.parametrize("row_media", [None, "inline", "reference"])
+    async def test_rows_store_their_images_once_when_row_media_is_reference(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, empty_global_config: MagicMock, row_media: str | None
+    ) -> None:
+        """``gym eval run ++row_media=reference`` writes each image of a row once, beside the rows."""
+        from nemo_gym.trajectory.row_media import NG_ROW_MEDIA_KEY, restore_row_media
+
+        image = "data:image/png;base64," + "iVBORw0KGgo" * 400
+        output = [{"type": "input_image", "image_url": image, "detail": "auto"}]
+        result = {
+            "response": {"output": []},
+            "reward": 1.0,
+            "ng_agent_observations": {"source": "codex", "records": [{"output": output}, {"output": output}]},
+        }
+        if row_media is not None:
+            empty_global_config.return_value = {"row_media": row_media}
+        retained: list[dict] = []
+        monkeypatch.setattr(
+            nemo_gym.rollouts.rollout_collection,
+            "_record_rollout_shape",
+            lambda row, record: retained.append(deepcopy(record)),
+        )
+        input_jsonl_fpath = tmp_path / "input.jsonl"
+        input_jsonl_fpath.write_text(
+            json.dumps({"responses_create_params": {"input": []}, "agent_ref": {"name": "my agent name"}}) + "\n"
+        )
+
+        class TestRolloutCollectionHelper(RolloutCollectionHelper):
+            def _run_examples_with_metadata(self, examples: list[dict], *args, **kwargs):
+                future = Future()
+                future.set_result(_CompletedRollout(row=examples[0], result=deepcopy(result), rollout_latency_ms=None))
+                return [future]
+
+        output_fpath = tmp_path / "output.jsonl"
+        config = RolloutCollectionConfig(
+            input_jsonl_fpath=str(input_jsonl_fpath), output_jsonl_fpath=str(output_fpath), disable_aggregation=True
+        )
+
+        await TestRolloutCollectionHelper().run_from_config(config)
+
+        [line] = output_fpath.read_bytes().splitlines()
+        [record] = retained
+        written = orjson.loads(line)
+        # What collection keeps in memory is what it wrote.
+        assert written == record
+        if row_media != "reference":
+            assert NG_ROW_MEDIA_KEY not in written and line.count(image.encode()) == 2
+            assert not (tmp_path / "output_blobs").exists()
+            return
+        assert image.encode() not in line
+        assert written[NG_ROW_MEDIA_KEY]["root"] == "rollouts_dir"
+        [blob_dir] = (tmp_path / "output_blobs").iterdir()
+        assert [blob.read_text() for blob in blob_dir.iterdir()] == [image]
+        restored = restore_row_media(written, rollouts_dir=tmp_path)
+        assert restored["ng_agent_observations"] == result["ng_agent_observations"]
+
+    async def test_with_a_capture_dir_row_media_shares_the_capture_blobs(
+        self, tmp_path: Path, empty_global_config: MagicMock
+    ) -> None:
+        """The images a row holds are the ones the model was sent, which the delta capture already stored."""
+        from nemo_gym.core.episode_context import maybe_rollout_id_from_run_body
+        from nemo_gym.models.model_call_capture import CaptureStore
+        from nemo_gym.trajectory.row_media import NG_ROW_MEDIA_KEY, restore_row_media
+        from tests.unit_tests.rollouts.harness_capabilities.synthetic import evidence_record
+
+        image = "data:image/png;base64," + "iVBORw0KGgo" * 400
+        image_output = [{"type": "input_image", "image_url": image, "detail": "auto"}]
+        capture_dir = tmp_path / "capture"
+        empty_global_config.return_value = {
+            "observability_enabled": True,
+            "model_call_capture_dir": str(capture_dir),
+            "row_media": "reference",
+        }
+        observations = {"source": "codex", **evidence_record()["ng_agent_observations"]}
+        observations["records"][0]["conversation"][2]["output"] = image_output
+        input_jsonl_fpath = tmp_path / "input.jsonl"
+        input_jsonl_fpath.write_text(
+            json.dumps({"responses_create_params": {"input": []}, "agent_ref": {"name": "my agent name"}}) + "\n"
+        )
+        rollout_ids: list[str] = []
+
+        class TestRolloutCollectionHelper(RolloutCollectionHelper):
+            def _run_examples_with_metadata(self, examples: list[dict], *args, **kwargs):
+                rollout_id = maybe_rollout_id_from_run_body(examples[0])
+                rollout_ids.append(rollout_id)
+                request = {"input": [{"type": "function_call_output", "call_id": "v", "output": image_output}]}
+                CaptureStore(capture_dir, capture_format="delta").record(
+                    rollout_id, {"model_call_id": "c1", "dialect": "responses", "request": request, "response": {}}
+                )
+                result = {"response": {"output": []}, "reward": 1.0, "ng_agent_observations": deepcopy(observations)}
+                future = Future()
+                future.set_result(_CompletedRollout(row=examples[0], result=result, rollout_latency_ms=None))
+                return [future]
+
+        output_fpath = tmp_path / "output.jsonl"
+        config = RolloutCollectionConfig(
+            input_jsonl_fpath=str(input_jsonl_fpath), output_jsonl_fpath=str(output_fpath), disable_aggregation=True
+        )
+
+        await TestRolloutCollectionHelper().run_from_config(config)
+
+        [line] = output_fpath.read_bytes().splitlines()
+        written = orjson.loads(line)
+        [rollout_id] = rollout_ids
+        assert image.encode() not in line
+        assert (written[NG_ROW_MEDIA_KEY]["root"], written[NG_ROW_MEDIA_KEY]["dir"]) == (
+            "model_call_capture_dir",
+            f"blobs/{rollout_id}",
+        )
+        assert not (tmp_path / "output_blobs").exists()
+        # The capture already held the image, so the row wrote no blob of its own.
+        assert len([blob for blob in (capture_dir / "blobs" / rollout_id).iterdir()]) == 1
+        places = [path for path, _ in written[NG_ROW_MEDIA_KEY]["blobs"]]
+        assert len(places) >= 2  # the observation record and the trajectory built from it
+        restored = restore_row_media(written, capture_dirs=[capture_dir])
+        assert orjson.dumps(restored).count(image.encode()) == len(places)
+
     async def test_run_from_config_sanity(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, empty_global_config: MagicMock
     ) -> None:
@@ -9328,6 +9445,7 @@ class TestRolloutCollection:
                 "ng_agent_observations": {"invocations": [{"conversation": ["large"]}]},
                 "ng_model_call_capture": {"calls": [{"request": "large"}]},
                 "ng_trajectory": {"model_calls": [{"request": "large"}]},
+                "ng_row_media": {"version": 1, "root": "rollouts_dir", "dir": "x_blobs/0-0", "blobs": []},
             },
             {TASK_INDEX_KEY_NAME: 0, ROLLOUT_INDEX_KEY_NAME: 1, "reward": 0.0, "response": {"usage": {"tokens": 12}}},
             {TASK_INDEX_KEY_NAME: 1, ROLLOUT_INDEX_KEY_NAME: 0, "reward": 1.0, "response": {"usage": {"tokens": 8}}},
@@ -9371,6 +9489,7 @@ class TestRolloutCollection:
             assert "ng_agent_observations" not in item
             assert "ng_model_call_capture" not in item
             assert "ng_trajectory" not in item
+            assert "ng_row_media" not in item
             assert "usage" in item["response"]
             assert "output" not in item["response"]
         assert sent_data[0]["response"]["incomplete_details"] == {"reason": "max_output_tokens"}
@@ -9685,10 +9804,10 @@ class TestRolloutCollection:
             lambda *args, **kwargs: mock_server_client,
         )
         build_calls: list[int] = []
-        build_map = nemo_gym.rollouts.rollout_collection._environment_servers_by_agent
+        build_map = nemo_gym.rollouts.rollout_collection.environment_servers_by_agent
         monkeypatch.setattr(
             nemo_gym.rollouts.rollout_collection,
-            "_environment_servers_by_agent",
+            "environment_servers_by_agent",
             lambda config: build_calls.append(1) or build_map(config),
         )
         rows = [
@@ -11246,6 +11365,95 @@ class TestRolloutAggregationHelper:
         # Metrics file path returned and points next to the merged JSONL.
         assert metrics_fpath == tmp_path / "rollouts_aggregate_metrics.json"
         assert metrics_fpath.exists()
+
+    async def test_merged_rows_keep_the_media_they_reference_beside_their_shards(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A row that keeps its media beside its shard (``row_media: reference`` without a capture dir) names it
+        relative to the shard's directory. Merged into a file in another directory, it still restores and exports to
+        ATIF; the shards are unchanged."""
+        from nemo_gym.trajectory.atif_export import ExportAtifConfig, export_rollouts_to_atif
+        from nemo_gym.trajectory.row_media import (
+            reference_row_media,
+            restore_row_media,
+            rollouts_media_location,
+            row_media_dirs,
+        )
+        from tests.unit_tests.trajectory.test_atif_export import _canonical_rollout
+
+        def inline_row(task: int) -> dict:
+            row = _canonical_rollout(task_index=task, rollout_index=0)
+            row["_ng_rollout_id"] = f"{task}-0"
+            screenshot = {"type": "input_image", "image_url": "data:image/png;base64," + "QUJDRA"[task] * 4000}
+            row["ng_agent_observations"] = {"source": "test", "records": [{"conversation": [screenshot]}]}
+            return row
+
+        # Shards in two other directories, one of them with two stems, and one beside the merged file.
+        out = tmp_path / "out"
+        shards = [
+            tmp_path / "a" / "rollouts-chunk0.jsonl",
+            tmp_path / "b" / "run-1.jsonl",
+            tmp_path / "b" / "run-2.jsonl",
+        ]
+        shards.append(out / "shard-3.jsonl")
+        inline = [inline_row(task) for task in range(len(shards))]
+        for task, shard in enumerate(shards):
+            shard.parent.mkdir(exist_ok=True)
+            row = deepcopy(inline[task])
+            assert reference_row_media(row, rollouts_media_location(shard, f"{task}-0")).references == 1
+            shard.write_bytes(orjson.dumps(row) + b"\n")
+        # And a managed run's shard, read through its store.
+        from nemo_gym.rollouts.rollout_recovery import RunManifest
+        from nemo_gym.rollouts.rollout_store import RolloutStore
+
+        managed, task = tmp_path / "c" / "rollouts.jsonl", len(shards)
+        managed.parent.mkdir()
+        rows = [{TASK_INDEX_KEY_NAME: task, ROLLOUT_INDEX_KEY_NAME: 0, AGENT_REF_KEY_NAME: inline[0]["agent_ref"]}]
+        (managed.parent / "source.jsonl").write_bytes(orjson.dumps(rows[0]) + b"\n")
+        agents = {"simple_agent": {"responses_api_agents": {}}}
+        with RolloutStore.start_or_resume(
+            managed,
+            lambda: (rows, RunManifest.create(managed.parent / "source.jsonl", rows, {}, agents)),
+            resume=False,
+        ) as store:
+            (pending,) = store.pending()
+            store.record_dispatch(pending)
+            row = pending | inline_row(task)
+            inline.append(deepcopy(row))
+            assert reference_row_media(row, rollouts_media_location(managed, f"{task}-0")).references == 1
+            store.record_outcome(row)
+        shards.append(managed)
+        saved = {shard: shard.read_bytes() for shard in shards}
+
+        async def no_metrics(self, results, rows, output_fpath, **kwargs):
+            metrics_fpath = output_fpath.with_stem(output_fpath.stem + "_aggregate_metrics").with_suffix(".json")
+            metrics_fpath.write_text("[]")
+            return metrics_fpath
+
+        monkeypatch.setattr(RolloutCollectionHelper, "_call_aggregate_metrics", no_metrics)
+        merged = out / "merged.jsonl"
+        await RolloutAggregationHelper().run_from_config(
+            RolloutAggregationConfig(
+                input_glob=",".join(str(shard) for shard in shards), output_jsonl_fpath=str(merged), merge_shards=True
+            )
+        )
+
+        assert {shard: shard.read_bytes() for shard in shards} == saved
+        capture_dirs, rollouts_dir = row_media_dirs(merged)
+        rows = [orjson.loads(line) for line in merged.read_bytes().splitlines()]
+        assert [restore_row_media(row, capture_dirs=capture_dirs, rollouts_dir=rollouts_dir) for row in rows] == inline
+        reference = tmp_path / "inline" / "rollouts.jsonl"
+        reference.parent.mkdir()
+        reference.write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in inline))
+        for source, atif in ((merged, tmp_path / "merged-atif"), (reference, tmp_path / "inline-atif")):
+            export_rollouts_to_atif(
+                ExportAtifConfig(rollouts_jsonl_fpath=source, output_dirpath=atif, session_id="s", agent_version="1")
+            )
+        # One trajectory per rollout, beside a manifest that names each file's source.
+        exported = sorted(path.name for path in (tmp_path / "inline-atif").glob("*-0.json"))
+        assert len(exported) == len(shards)
+        for name in exported:
+            assert (tmp_path / "merged-atif" / name).read_bytes() == (tmp_path / "inline-atif" / name).read_bytes()
 
     async def test_run_from_config_no_matches_raises(self, tmp_path: Path) -> None:
         cfg = RolloutAggregationConfig(
@@ -17259,6 +17467,33 @@ class TestRunRecordWriter:
         for row in failures:
             assert row["ng_trajectory"] == {"model_calls": [{"request": request_with(REFERENCE)}]}
 
+    def test_a_failure_row_with_referenced_media_restores_them_after_it_is_written(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``row_media: reference`` runs before the write, so a failure row's images are references the write keeps,
+        not inline media it replaces with an ``<omitted ...>`` string."""
+        from nemo_gym.rollouts.rollout_collection import _RunRecordWriter
+        from nemo_gym.trajectory.row_media import capture_media_location, reference_row_media, restore_row_media
+        from tests.unit_tests.artifacts.test_rollout_rows import DATA_URL, request_with
+
+        monkeypatch.setenv("NEMO_GYM_MAX_ROLLOUT_ATTEMPTS", "3")
+        writer = _RunRecordWriter(tmp_path, "step_1")
+        trajectory = {"model_calls": [{"request": request_with(DATA_URL)}, {"request": request_with(DATA_URL)}]}
+        failed = {
+            TASK_INDEX_KEY_NAME: 1,
+            ROLLOUT_INDEX_KEY_NAME: 0,
+            NG_FAILURE_CLASS_KEY: "agent_run_error",
+            "ng_trajectory": deepcopy(trajectory),
+        }
+        capture_dir = tmp_path / "model-calls"
+        reference_row_media(failed, capture_media_location(capture_dir, "1-0"))
+
+        writer.write(failed)
+
+        [row] = self._lines(writer.failures_fpath)
+        assert DATA_URL not in orjson.dumps(row).decode() and "<omitted" not in orjson.dumps(row).decode()
+        assert restore_row_media(row, capture_dirs=[capture_dir])["ng_trajectory"] == trajectory
+
     def test_the_sink_receives_each_record_as_the_shard_holds_it(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -18165,6 +18400,82 @@ class TestRunRecordWriter:
                     record_shard="s",
                     scope_rollout_ids=scope_rollout_ids,
                 )
+
+    async def test_a_recorded_shard_references_its_images_and_the_caller_keeps_them(self, tmp_path: Path) -> None:
+        from nemo_gym.trajectory.row_media import NG_ROW_MEDIA_KEY, restore_row_media
+
+        capture_dir = tmp_path / "capture"
+        global_config = {
+            "observability_enabled": True,
+            "model_call_capture_dir": str(capture_dir),
+            "row_media": "reference",
+        }
+        image = "data:image/png;base64," + "iVBORw0KGgo" * 400
+        observations = {"source": "codex", "records": [{"output": [{"type": "input_image", "image_url": image}]}]}
+        row = TestEnrichRunResult._row()
+
+        class Helper(RolloutCollectionHelper):
+            def setup_server_client(self, head_server_config=None):
+                return SimpleNamespace(global_config_dict=global_config)
+
+            def _run_examples_with_metadata(self, examples, *args, **kwargs):
+                TestEnrichRunResult._store_call(
+                    capture_dir, maybe_rollout_id_from_run_body(examples[0]), "c1", "first"
+                )
+                result = {"reward": 1.0, "response": {}, "ng_agent_observations": deepcopy(observations)}
+                future = Future()
+                future.set_result(_CompletedRollout(row=examples[0], result=result, rollout_latency_ms=1.0))
+                return iter([future])
+
+        run_dir = tmp_path / "run"
+        [completion] = list(Helper().run_examples([row], record_output_dir=run_dir, record_shard="step_5"))
+        _, returned = await completion
+
+        [written] = self._lines(run_dir / "rollouts-step_5.jsonl")
+        assert returned["ng_agent_observations"] == observations
+        assert written["ng_agent_observations"]["records"][0]["output"][0]["image_url"] is None
+        rollout_id = maybe_rollout_id_from_run_body(written)
+        assert written[NG_ROW_MEDIA_KEY]["dir"] == f"blobs/{rollout_id}"
+        assert restore_row_media(written, capture_dirs=[capture_dir]) == returned
+        # The capture's blob directory now holds the row's images, so deleting the capture would lose them.
+        with pytest.raises(ValueError, match="row_media: inline"):
+            Helper().run_examples(
+                [row], record_output_dir=run_dir, record_shard="step_5", delete_model_call_capture=True
+            )
+
+    async def test_a_staged_shard_without_captures_publishes_rows_whose_images_are_beside_them(
+        self, tmp_path: Path
+    ) -> None:
+        from nemo_gym.trajectory.row_media import NG_ROW_MEDIA_KEY, restore_row_media
+
+        image = "data:image/png;base64," + "iVBORw0KGgo" * 400
+        observations = {"source": "codex", "records": [{"output": [{"type": "input_image", "image_url": image}]}]}
+
+        class Helper(RolloutCollectionHelper):
+            def setup_server_client(self, head_server_config=None):
+                return SimpleNamespace(global_config_dict={"row_media": "reference"})
+
+            def _run_examples_with_metadata(self, examples, *args, **kwargs):
+                result = {"reward": 1.0, "response": {}, "ng_agent_observations": deepcopy(observations)}
+                future = Future()
+                future.set_result(_CompletedRollout(row=examples[0], result=result, rollout_latency_ms=1.0))
+                return iter([future])
+
+        run_dir = tmp_path / "run"
+        [completion] = list(
+            Helper().run_examples(
+                [TestEnrichRunResult._row()],
+                record_output_dir=run_dir,
+                record_shard="step_6",
+                record_staging_dir=tmp_path / "local",
+            )
+        )
+        _, returned = await completion
+
+        [written] = self._lines(run_dir / "rollouts-step_6.jsonl")
+        assert written[NG_ROW_MEDIA_KEY]["root"] == "rollouts_dir"
+        assert written[NG_ROW_MEDIA_KEY]["dir"].startswith("rollouts-step_6_blobs/")
+        assert restore_row_media(written, rollouts_dir=run_dir) == returned
 
     def test_a_shard_whose_every_rollout_failed_still_has_its_rollouts_file(self, tmp_path: Path) -> None:
         from nemo_gym.rollouts.rollout_collection import _RunRecordWriter

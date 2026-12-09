@@ -13,12 +13,15 @@ import tarfile
 
 import pytest
 
+from responses_api_agents.opencode_agent.app import PLUGIN_DEPENDENCY_PACKAGES
 from responses_api_agents.opencode_agent.pinned import (
     COPY_PINNED,
     REJECTED,
     STAGE_EXECUTABLE,
     UNPACK_ARCHIVE,
+    UNPACK_PACKAGE,
     check_archive,
+    check_package,
 )
 
 
@@ -250,3 +253,54 @@ def test_a_download_unlike_the_pin_faults_the_transfer_not_the_file(tmp_path):
     archive, _ = plugin_archive(tmp_path, ("package.json", "file", b"{}"))
     with pytest.raises(RuntimeError, match="not the pinned " + "0" * 64):
         check_archive(archive, "0" * 64)
+
+
+def test_an_npm_tarball_unpacks_at_its_install_path_without_its_top_folder(tmp_path):
+    archive, digest = plugin_archive(
+        tmp_path,
+        ("package", "dir", b""),
+        ("package/package.json", "file", b'{"version": "1.17.11"}'),
+        ("package/dist/index.js", "file", b"export {}"),
+    )
+    target = tmp_path / "session/config/opencode/node_modules/@opencode-ai/plugin"
+    copy = target.with_name(".pinned-plugin")
+    assert run(COPY_PINNED, archive, digest, copy).returncode == 0
+    check_package(copy, digest)
+    unpacked = run(UNPACK_PACKAGE, copy, target)
+    assert unpacked.returncode == 0, unpacked.stderr
+    assert json.loads((target / "package.json").read_text()) == {"version": "1.17.11"}
+    assert (target / "dist/index.js").read_bytes() == b"export {}"
+    assert not copy.exists()
+
+
+@pytest.mark.parametrize(
+    ("members", "message"),
+    [
+        ([("package/../x", "file", b"")], "is not a file or folder inside the package"),
+        ([("package/a", "file", b""), ("package/b", "symlink", "a")], "is not a file or folder inside the package"),
+        ([("package/a", "file", b""), ("other/b", "file", b"")], "has 2 top folders, not one"),
+    ],
+)
+def test_npm_tarballs_that_would_leave_their_install_path_are_refused(tmp_path, members, message):
+    archive, digest = plugin_archive(tmp_path, *members)
+    with pytest.raises(ValueError, match=message):
+        check_package(archive, digest)
+
+
+def test_the_listed_tarballs_install_every_package_the_lockfile_installs_on_linux_x64():
+    """OpenCode installs nothing at start when every package of package-lock.json is in node_modules."""
+    for release in PLUGIN_DEPENDENCY_PACKAGES.iterdir():
+        lock = json.loads((release / "package-lock.json").read_text())["packages"]
+        dependencies = json.loads((release / "package.json").read_text())["dependencies"]
+        assert lock[""]["dependencies"] == dependencies
+        installed = {
+            path
+            for path, entry in lock.items()
+            if path
+            and not entry.get("dev")
+            and "linux" in entry.get("os", ["linux"])
+            and "x64" in entry.get("cpu", ["x64"])
+        }
+        listed = [line.split() for line in (release / "packages.sha256").read_text().splitlines()]
+        assert sorted(path for _, path in listed) == sorted(installed)
+        assert all(len(digest) == 64 for digest, _ in listed)
