@@ -320,7 +320,8 @@ async def test_mysql_invalid_prediction_is_an_unmasked_wrong_answer(tmp_path, mo
 
 
 @pytest.mark.asyncio
-async def test_mysql_parser_depth_failure_is_an_unmasked_wrong_answer(monkeypatch):
+@pytest.mark.parametrize("sql", ["SELECT " + "(" * 300 + "missing_column" + ")" * 300, "SELECT VAR_MAP(1)"])
+async def test_mysql_parser_failure_is_an_unmasked_wrong_answer(monkeypatch, sql):
     setup = ModuleType("resources_servers.bird_sql.setup_bird_mysql")
     setup.check_mysql_loaded = lambda *_args: None
     cursor = MagicMock()
@@ -340,13 +341,12 @@ async def test_mysql_parser_depth_failure_is_an_unmasked_wrong_answer(monkeypatc
         ),
         server_client=MagicMock(spec=ServerClient),
     )
-    sql = "SELECT " + "(" * 300 + "missing_column" + ")" * 300
     response = await server.verify(_make_verify_request(f"```sql\n{sql}\n```"))
     assert (response.reward, response.mask_sample, response.failure_reason) == (
         0.0,
         False,
         FailureCode.EXECUTION_ERROR,
     )
-    # Only the valid gold query may connect; the nested prediction is rejected by its parser.
+    # Only the valid gold query may connect; the invalid prediction is rejected by its parser.
     assert setup.connect.call_count == 1
     assert cursor.execute.call_args.args == ("SELECT 1",)

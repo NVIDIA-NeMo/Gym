@@ -403,7 +403,8 @@ def _run_mysql(dsn: str, db_id: str, sql: str, timeout_s: float) -> Optional[Res
 
     try:
         statements = sqlglot.parse(sql, read="mysql")
-    except (sqlglot.errors.ParseError, sqlglot.errors.TokenError, RecursionError):
+    except Exception:
+        # Parser failures are caused by submitted SQL; database failures below still propagate.
         return None
     if len(statements) != 1 or not isinstance(statements[0], exp.Query):
         return None
