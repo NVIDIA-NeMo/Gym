@@ -23,10 +23,6 @@ flashinfer:
     - trtllm_gen_routing
     - "fused_moe_trtllm_sm100*"
 
-gym: null
-vllm_router: null
-mooncake: null
-
 num_samples_in_parallel: 512
 
 # P2D2: four independent TP1/DP1 engines with DWDP4 per prefill node;
