@@ -1057,7 +1057,7 @@ telemetry = [
 requires-dist = [
     { name = "nemo-gym", extras = ["dev"], editable = "../../" },
     { name = "nemo-gym", extras = ["telemetry"], marker = "extra == 'telemetry'", editable = "../../" },
-    { name = "synclaw", git = "https://github.com/NVIDIA-BioNeMo/SynClaw.git?rev=e2fdddecd057f1440a2478445aa6528c565032b1" },
+    { name = "synclaw", git = "https://github.com/NVIDIA-BioNeMo/SynClaw.git?rev=5c38ffe9c6e589f4e6b1f5c3fe6ed5266aa7fc13" },
 ]
 provides-extras = ["telemetry"]
 
@@ -3251,7 +3251,7 @@ wheels = [
 [[package]]
 name = "synclaw"
 version = "0.1.0"
-source = { git = "https://github.com/NVIDIA-BioNeMo/SynClaw.git?rev=e2fdddecd057f1440a2478445aa6528c565032b1#e2fdddecd057f1440a2478445aa6528c565032b1" }
+source = { git = "https://github.com/NVIDIA-BioNeMo/SynClaw.git?rev=5c38ffe9c6e589f4e6b1f5c3fe6ed5266aa7fc13#5c38ffe9c6e589f4e6b1f5c3fe6ed5266aa7fc13" }
 dependencies = [
     { name = "numpy" },
     { name = "rdkit" },
