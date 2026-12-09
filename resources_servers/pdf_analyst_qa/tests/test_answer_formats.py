@@ -58,6 +58,13 @@ def test_tagged_accepts_only_the_two_tags_around_the_bare_form(shape):
     ]
     if shape == "scalar":
         rejected.append(f"<REASONING>r</REASONING><FINAL_ANSWER>{value} million dollars</FINAL_ANSWER>")
+        rejected.append(f"<REASONING>r</REASONING><FINAL_ANSWER>{value} million dollars.</FINAL_ANSWER>")
     for response in rejected:
         with pytest.raises(ValueError):
             parse(response)
+
+
+@pytest.mark.parametrize("response", ["2.541 million dollars", "2.541 million dollars."])
+def test_bare_value_rejects_a_restated_unit_before_a_final_period(response):
+    with pytest.raises(ValueError, match="restates the unit"):
+        parse_answer(response, answer_format="bare_value", expected_unit="millions of dollars")

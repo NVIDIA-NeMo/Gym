@@ -101,7 +101,7 @@ def parse_answer(
             raise ValueError("bare-value answer contains a wrapper")
         if expected_unit is not None:
             try:
-                _split_unit(stripped, expected_unit)
+                _split_unit(_without_sentence_period(stripped, expected_unit), expected_unit)
             except ValueError:
                 pass
             else:

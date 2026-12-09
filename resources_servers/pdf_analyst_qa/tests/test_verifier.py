@@ -178,6 +178,7 @@ def test_tagged_lists_use_slot_grading(candidate, semantic, compliant):
     [
         ("<REASONING>r</REASONING>\n<FINAL_ANSWER>174.0</FINAL_ANSWER>", True, True),
         ("<REASONING>r</REASONING><FINAL_ANSWER>174 million dollars</FINAL_ANSWER>", True, False),
+        ("<REASONING>r</REASONING><FINAL_ANSWER>174 million dollars.</FINAL_ANSWER>", True, False),
         ("<REASONING>r</REASONING><FINAL_ANSWER>```\n174\n```</FINAL_ANSWER>", True, False),
         ("Answer below.\n<REASONING>r</REASONING><FINAL_ANSWER>174</FINAL_ANSWER>", False, False),
         ("<REASONING>r</REASONING><FINAL_ANSWER>174</FINAL_ANSWER>\nDone.", False, False),
