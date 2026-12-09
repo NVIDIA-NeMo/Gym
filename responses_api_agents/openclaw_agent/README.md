@@ -17,24 +17,17 @@ Token IDs and generation log probabilities reach the Gym capture store when the 
 checked for one single-turn call without tools. Multi-turn tool episodes can change sampled output before replay:
 OpenClaw drops whitespace-only text and rewrites `bash` to `exec`. Capturing the original sample does not prove
 that the returned transcript can select it for training. Exact returned-history selection can fail, and changed
-model-visible history must not reuse the original token prefix. Capture mode remains a run-level choice:
-`fingerprint` is allowed with its existing strict continuation checks, and an unmatched rewrite can invalidate
-capture and cause the framework to mask that rollout. Users who want to retain changed contexts can explicitly
-choose `source_history` with the framework's forest training integration. The adapter does not require Forest or
-choose a training selection policy.
+model-visible history must not reuse the original token prefix.
 
-A bound model that returns inline token arrays requires actual correlated Gym token capture in either mode,
-because OpenClaw does not return those arrays in its rewritten transcript. Without that capture the adapter
-rejects the activation before inference. Uncaptured inference remains available with
-`return_token_id_information: false` on the bound model.
+Evaluation can use a bound model with `return_token_id_information: true` while Gym token capture is off.
+OpenClaw returns the final answer and tool history, but its transcript does not export the inline generation
+token IDs and log probabilities that NeMo-RL needs for training. Enable Gym token capture for training.
 
-A local framework probe using the saved CLI exchanges
-represented all four sampled calls as separate roots with source-history capture, `forest_training: true`, and
-`selection_policy: all_captured`. That policy includes usable attempts even if OpenClaw later discards them. Its token
-IDs and log probabilities were synthetic; this does not qualify real-model training, resumed sessions, or compaction.
-The ordinary single-chain fingerprint delivery used in that probe retained only the final root and omitted earlier
-sampled calls; that observation does not qualify other multi-row capture implementations.
-Keep the original exchanges for validation and use a framework version supporting the selected forest configuration.
+With fingerprint capture, an unmatched rewrite can mask the whole rollout for training. To train across such
+rewrites with NeMo-RL, enable `token_capture.enabled` and `token_capture.forest.enabled`. RL configures Gym
+to use `source_history`. The default `token_capture.forest.selection_policy: returned_history` can reject
+rewritten output. In a local probe with `all_captured`, all four sampled calls became separate roots. That
+policy can include usable discarded attempts. The probe used synthetic tokens and log probabilities.
 Configs that call their own provider instead of `model_server`, such as `environments/openclaw_math`, do not capture.
 
 For a completed reply, the adapter preserves the provider response ID of the retained final model message. The

@@ -34,7 +34,7 @@ from uuid import uuid4
 
 import psutil
 from fastapi import HTTPException, Request
-from pydantic import ConfigDict, Field, PrivateAttr, TypeAdapter, model_validator
+from pydantic import ConfigDict, Field, PrivateAttr, model_validator
 
 from nemo_gym.agents import (
     AGENT_OUTCOME_METADATA_KEY,
@@ -84,7 +84,6 @@ from nemo_gym.core import (
     split_text_and_media,
 )
 from nemo_gym.models import CaptureStore
-from nemo_gym.models.token_capture import token_capture_config
 from nemo_gym.rollouts import (
     await_model_call_capture_quiescence,
     model_call_capture_dirs_from_config,
@@ -1695,29 +1694,6 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         tools["deny"] = merged
 
     def _build_openclaw_config(self, base: dict[str, Any], rollout_id: Optional[str] = None) -> dict[str, Any]:
-        global_config = getattr(self.server_client, "global_config_dict", None)
-        if isinstance(global_config, Mapping):
-            capture = token_capture_config(global_config)
-            capture_active = (
-                self.config.model_server is not None
-                and rollout_id is not None
-                and capture.enabled
-                and (capture.token_id_capture.all_agents or self.config.token_id_capture)
-                and self._token_id_capture_enabled()
-            )
-            bound_model = global_config.get(self.config.model_server.name) if self.config.model_server else None
-            model_definitions = bound_model.get("responses_api_models") if isinstance(bound_model, Mapping) else None
-            inline_tokens = isinstance(model_definitions, Mapping) and any(
-                isinstance(model_config, Mapping)
-                and TypeAdapter(bool).validate_python(model_config.get("return_token_id_information", False))
-                for model_config in model_definitions.values()
-            )
-            if inline_tokens and not capture_active:
-                raise HTTPException(
-                    422,
-                    "OpenClaw cannot retain inline model token arrays after rewriting tool history. "
-                    "Enable correlated Gym token capture, or disable return_token_id_information for uncaptured inference.",
-                )
         cfg = copy.deepcopy(base)
         # OpenClaw 2026.11.5 enables tool search by default: it hides MCP and other non-coding tools behind
         # tool_search/tool_describe/dispatch_action. Keep the tool list 2026.6.11 exposed; 2026.6.11 accepts the key.
