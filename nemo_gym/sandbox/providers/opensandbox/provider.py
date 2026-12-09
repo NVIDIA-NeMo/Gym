@@ -943,6 +943,9 @@ class OpenSandboxCreateConfig:
     # Refresh a created sandbox's TTL while this provider owns its handle.
     # This does not change task/command timeouts or renew borrowed handles.
     renew_interval_s: float | None = None
+    # Opt-in recovery for full-TTL renewal, bounded by the server-confirmed expiration (minus 60 s).
+    # Lease renewal (renew_ttl_s) has a separate retry policy; do not combine the two.
+    renew_recovery_s: float = field(default=0, kw_only=True)
     # A lease: each sandbox is created with this TTL, capped by the spec's ``ttl_s``, and every renewal sets it to
     # now plus this TTL again, never past the spec's lifetime. The sandbox lives while the creating process renews
     # it, so the service deletes a crashed process's sandboxes within one TTL instead of at the end of the spec's
@@ -958,6 +961,13 @@ class OpenSandboxCreateConfig:
     allowed_hosts: tuple[str, ...] = field(default=(), kw_only=True)
 
     def __post_init__(self) -> None:
+        if not math.isfinite(self.renew_recovery_s) or self.renew_recovery_s < 0:
+            raise ValueError("create.renew_recovery_s must be finite and >= 0")
+        if self.renew_recovery_s:
+            if self.renew_interval_s is None:
+                raise ValueError("create.renew_recovery_s requires renew_interval_s")
+            if self.renew_ttl_s is not None:
+                raise ValueError("create.renew_recovery_s cannot be combined with renew_ttl_s")
         if not isinstance(self.outcome_policy, OpenSandboxCreateOutcomePolicy):
             object.__setattr__(
                 self, "outcome_policy", OpenSandboxCreateOutcomePolicy.model_validate(self.outcome_policy)
@@ -2746,6 +2756,52 @@ class OpenSandboxProvider:
         spent_s = loop.time() - created_at
 
         async def renew() -> None:
+            # Sidecars have a fixed lifetime even without renew_ttl_s. Preserve their bounded policy.
+            if self._create.renew_recovery_s and lifetime_end is None:
+                from nemo_gym.utils.sandbox_renewal import renew_until_cancelled
+
+                async def expiration() -> float:
+                    info = await self._await_sdk_operation(
+                        handle.raw.get_info,
+                        operation="get_info",
+                        sandbox_id=handle.sandbox_id,
+                        timeout_s=timeout_s,
+                        retries=0,
+                        replay_safe=True,
+                    )
+                    return info.expires_at.timestamp()
+
+                async def refresh() -> None:
+                    await self._await_sdk_operation(
+                        lambda: handle.raw.renew(timedelta(seconds=ttl_s)),
+                        operation="renew",
+                        sandbox_id=handle.sandbox_id,
+                        timeout_s=timeout_s,
+                        retries=0,
+                    )
+
+                first_wait = True
+
+                def next_interval() -> float:
+                    nonlocal first_wait
+                    elapsed = loop.time() - created_at if first_wait else 0.0
+                    first_wait = False
+                    return max(0.0, interval_s * random.uniform(0.9, 1.0) - elapsed)
+
+                await renew_until_cancelled(
+                    renew=refresh,
+                    expiration=expiration,
+                    retryable=lambda exc: isinstance(exc, (TimeoutError, ConnectionError))
+                    or (
+                        isinstance(exc, NgFailureEvent)
+                        and exc.failure_kind in {PROVIDER_IO_TIMEOUT, PROVIDER_UNAVAILABLE, PROVIDER_INTERNAL_ERROR}
+                    ),
+                    interval_s=interval_s,
+                    recovery_s=self._create.renew_recovery_s,
+                    next_interval=next_interval,
+                    retry_jitter=lambda delay: random.uniform(0.5, 1.0) * delay,
+                )
+                return
             # Only the first wait is shortened by what the create spent since its request was sent.
             already_waited_s = spent_s
             # When the TTL the service last accepted runs out; a failed renewal is retried before then.
