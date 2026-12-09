@@ -280,9 +280,14 @@ def test_atom_show_images_downconvert_to_chat_completions(tmp_path, monkeypatch,
 def test_a_tasks_image_reaches_the_model_in_the_first_request(tmp_path):
     """End to end in embedded mode: the request's image is decoded, handed to NOOA's worker as a file, and
     arrives at the model server as an input_image part of the first request, with the task's text."""
-    from test_app import _agent, _image_part, _params, _Sandbox, _seed_request
-
     from responses_api_agents.nooa_thin_agent.app import NOOAThinSession, _task
+    from responses_api_agents.nooa_thin_agent.tests.test_app import (
+        _agent,
+        _image_part,
+        _params,
+        _Sandbox,
+        _seed_request,
+    )
 
     agent = _agent()
     agent.config.execution_mode = "embedded"

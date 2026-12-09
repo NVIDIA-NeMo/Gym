@@ -30,7 +30,6 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from nooa_bench import gym_worker
 from nooa_bench.gym import GymEpisode
-from test_app import POLICY_MODEL, _Sandbox, _seed_request
 
 from environment_servers.single_agent_turn.app import OutcomeAction, agent_outcome_policy
 from nemo_gym.agents.utils.supervisor_client import (
@@ -44,6 +43,7 @@ from nemo_gym.config_types import ModelServerRef
 from nemo_gym.openai_utils import NeMoGymResponseCreateParamsNonStreaming
 from responses_api_agents.nooa_thin_agent import app as app_module
 from responses_api_agents.nooa_thin_agent.app import NOOAThinAgent, NOOAThinAgentConfig, NOOAThinSession
+from responses_api_agents.nooa_thin_agent.tests.test_app import POLICY_MODEL, _Sandbox, _seed_request
 
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="the sandbox supervisor is Linux-only")
