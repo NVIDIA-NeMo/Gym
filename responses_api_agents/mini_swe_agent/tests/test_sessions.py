@@ -669,6 +669,29 @@ async def test_a_deadline_stop_is_incomplete_with_partial_work(agent) -> None:
     assert state.observations.records[-1].outcome == "timeout"
 
 
+@pytest.mark.parametrize("exit_status", ["TimeExceeded", "LimitsExceeded"])
+async def test_a_rollout_stop_after_a_saved_limit_states_no_failure_kind(agent, exit_status) -> None:
+    trajectory = native_trajectory()
+    trajectory["info"]["exit_status"] = exit_status
+    state = state_for(agent)
+    execute = finish_run(state, trajectory=trajectory, return_code=143, timed_out=True)
+    inner = execute.side_effect
+
+    async def expired(**kwargs):
+        artifacts = await inner(**kwargs)
+        # What SandboxSession.expire leaves behind when POST /rollouts/<key>/stop ended the run.
+        state.session._expire_requested, state.session.expire_reason = True, "operator"
+        return artifacts
+
+    execute.side_effect = expired
+
+    response = await asyncio.wait_for(agent._activate(state, body()), timeout=5)
+
+    assert response.status == "incomplete"
+    assert json.loads(response.metadata[ROLLOUT_STOP_METADATA_KEY]) == {"reason": "operator"}
+    assert AGENT_OUTCOME_METADATA_KEY not in response.metadata
+
+
 @pytest.mark.parametrize(
     "trajectory",
     [None, {"info": {"exit_status": ""}, "messages": native_trajectory()["messages"][:2]}],

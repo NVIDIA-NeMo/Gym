@@ -43,6 +43,7 @@ from pydantic import ConfigDict, Field, JsonValue
 
 from nemo_gym.agents import (
     AGENT_TIMEOUT_METADATA_KEY,
+    ROLLOUT_STOP_METADATA_KEY,
     AgentCloseSessionResponse,
     AgentOutcome,
     AgentSeedRejectedError,
@@ -757,7 +758,10 @@ class MiniSWEAgent(SimpleResponsesAPIAgent):
         response = self.report_rollout_stop(response, state.session)
         if response.status == "incomplete" and termination == "ContextWindowExceededError":
             return self.report_context_limit(response)
-        # A rollout stop is not a limit: its response carries the stop's marker and no failure kind.
+        # A rollout stop is not a limit: its response carries the stop's marker and no failure kind, whatever the
+        # run had saved as its own exit status when the stop arrived.
+        if ROLLOUT_STOP_METADATA_KEY in (response.metadata or {}):
+            return response
         deadline = timed_out and not failed and not state.session.expired
         return self.report_outcome(response, {**native_result, "timed_out": deadline})
 

@@ -797,8 +797,8 @@ class TestSanity:
     async def test_a_process_stopped_at_its_deadline_before_its_output_reaches_the_outcome_policy(
         self, monkeypatch
     ) -> None:
-        """The time limit with no output: verified by default like any limit, and excluded by a deployment
-        that fails `agent_timeout`. The run stays incomplete in the trajectory."""
+        """The time limit with no output: a failed `agent_timeout`, which the default policy does not verify and a
+        deployment that verifies `agent_timeout` does. The run stays incomplete in the trajectory."""
         from nemo_gym.agents import AGENT_OUTCOME_METADATA_KEY, AgentOutcomePolicyConfig, agent_outcome_policy
 
         hermes, request = self._session_without_output(monkeypatch, {"return_code": 137, "timed_out": True})
@@ -812,9 +812,9 @@ class TestSanity:
         assert response.metadata["hermes_error_type"] == "TimeoutError"
         assert "provider_failed" not in response.metadata
         assert json.loads(response.metadata[AGENT_OUTCOME_METADATA_KEY]) == {"failure_kind": "agent_timeout"}
-        assert agent_outcome_policy(response, config=AgentOutcomePolicyConfig()) == "verify"
-        excluded = AgentOutcomePolicyConfig(by_failure_kind={"agent_timeout": "fail"})
-        assert agent_outcome_policy(response, config=excluded) == "fail"
+        assert agent_outcome_policy(response, config=AgentOutcomePolicyConfig()) == "fail"
+        verified = AgentOutcomePolicyConfig(by_failure_kind={"agent_timeout": "verify"})
+        assert agent_outcome_policy(response, config=verified) == "verify"
         [event] = log.report.events.values()
         assert (event.boundary, event.failure_kind, event.stage) == (FailureBoundary.HARNESS, "agent_timeout", "agent")
         [invocation] = hermes._session_records["session"].state.observations.records

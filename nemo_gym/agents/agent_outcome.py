@@ -142,8 +142,8 @@ class AgentOutcomePolicyConfig(OutcomePolicyConfig):
         default_factory=lambda: {
             AGENT_INVALID_OUTPUT: OutcomeAction.VERIFY,
             AGENT_LIMIT: OutcomeAction.VERIFY,
-            # The other limits that end a run are the model's result as well: what it produced is graded.
-            AGENT_TIMEOUT: OutcomeAction.VERIFY,
+            # A reply that stopped at its output-token limit is the model's result as well: what it produced is
+            # graded. ``agent_timeout`` on a failed response keeps the action of its failure class.
             MODEL_OUTPUT_LIMIT: OutcomeAction.VERIFY,
             MODEL_TRANSPORT_ERROR: OutcomeAction.RETRY,
             MODEL_SERVER_QUEUE_TIMEOUT: OutcomeAction.RETRY,

@@ -850,7 +850,7 @@ failed responses after closing the agent:
 
 | Reported cause | Verify | Eligible for episode retry |
 | --- | --- | --- |
-| `agent_invalid_output`, `agent_limit`, `agent_timeout`, `model_output_limit`, or model request errors 400/413/422 | Yes | No |
+| `agent_invalid_output`, `agent_limit`, `model_output_limit`, or model request errors 400/413/422 | Yes | No |
 | Model request errors 408/425/429/5xx, `model_transport_error`, or `unknown` | No | Yes |
 | Transient sandbox provider failures classified for retry or `model_server_queue_timeout` | No | Yes |
 | `provider_oom_killed` | Yes | No |

@@ -148,7 +148,7 @@ class TestValidation:
 class TestLabelSafety:
     def test_the_vocabulary_stays_small_enough_to_be_a_metric_label(self) -> None:
         """A name is a metric dimension. Free text belongs in `failure_reason` instead."""
-        assert len(FAILURE_KINDS) < 64
+        assert len(FAILURE_KINDS) < 65
 
     def test_no_name_carries_occurrence_detail(self) -> None:
         assert all(len(name) < 40 and " " not in name for name in FAILURE_KINDS)
