@@ -2090,6 +2090,7 @@ trigger_prefill_profile() {
                 self.assertEqual(value("--prefix-cache-retention-interval"), "0")
                 self.assertEqual(value("--dtype"), "bfloat16")
                 self.assertEqual(value("--kv-cache-dtype"), "fp8")
+                self.assertEqual(value("--max-num-seqs"), "256")
                 self.assertNotIn("--use-replayssm", args)
                 speculation = json.loads(value("--speculative-config"))
                 self.assertEqual(speculation["num_speculative_tokens"], 7)
@@ -2105,7 +2106,6 @@ trigger_prefill_profile() {
                     self.assertTrue(all(size % 8 == 0 for size in graphs["cudagraph_capture_sizes"]))
                     self.assertEqual(value("--max-cudagraph-capture-size"), "2048")
                     self.assertEqual(value("--max-num-batched-tokens"), "2048")
-                    self.assertEqual(value("--max-num-seqs"), "256")
                 transfer = json.loads(value("--kv-transfer-config"))
                 connectors = transfer["kv_connector_extra_config"]["connectors"]
                 self.assertEqual([c["kv_connector"] for c in connectors], ["NixlConnector", "MooncakeStoreConnector"])

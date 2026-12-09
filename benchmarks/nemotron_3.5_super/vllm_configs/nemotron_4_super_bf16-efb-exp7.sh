@@ -46,6 +46,7 @@ efb_exp7_role_args() {
 efb_exp7_role_args "${VLLM_PREFILL_ARGS[@]}"
 VLLM_PREFILL_ARGS=(
     "${efb_exp7_args[@]}"
+    --max-num-seqs 256
     --speculative-config "{\"method\":\"mtp\",\"num_speculative_tokens\":${NUM_SPECULATIVE_TOKENS},\"rejection_sample_method\":\"standard\",\"num_speculative_tokens_per_batch_size\":[[1,1024,0]]}"
     --compilation-config '{"mode":3,"cudagraph_mode":"NONE"}'
 )
