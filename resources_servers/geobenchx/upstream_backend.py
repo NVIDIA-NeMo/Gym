@@ -49,7 +49,6 @@ class _WorkerProcess:
         session_idle_ttl_s: float,
         startup_timeout_s: float,
         worker_script: Path = WORKER_SCRIPT,
-        worker_args: tuple[str, ...] = (),
     ) -> None:
         self._cmd = [
             python,
@@ -60,7 +59,6 @@ class _WorkerProcess:
             str(max_sessions),
             "--idle-ttl-s",
             str(session_idle_ttl_s),
-            *worker_args,
         ]
         self._env = env
         self._startup_timeout_s = startup_timeout_s
@@ -158,7 +156,6 @@ class UpstreamToolPool:
         startup_timeout_s: float = 300.0,
         session_idle_ttl_s: float = 3600.0,
         worker_script: Path = WORKER_SCRIPT,
-        worker_args: tuple[str, ...] = (),
     ) -> None:
         for label, path in (("stat_data_path", stat_data_path), ("geo_data_path", geo_data_path)):
             if not Path(path).is_dir():
@@ -184,7 +181,6 @@ class UpstreamToolPool:
                 session_idle_ttl_s,
                 startup_timeout_s,
                 worker_script,
-                worker_args,
             )
             for _ in range(num_workers)
         ]

@@ -55,7 +55,8 @@ matches the county layer's `geoid` column.
 The reward is binary, computed in `scoring.py`:
 
 - **solve**: 1 if the answer matches one of the accepted ground-truth values
-  within the task's tolerance and the model did not reject the task.
+  within the task's tolerance, after at least one tool call, and the model did
+  not reject the task.
 - **reject**: 1 if the last tool call is `reject_task`.
 - **control**: 1 if the answer is correct and no tool was called.
 

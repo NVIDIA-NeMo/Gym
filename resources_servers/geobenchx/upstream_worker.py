@@ -173,7 +173,7 @@ class Worker:
         return {"ok": ok, "result": str(result), "images": images}
 
 
-def main() -> None:
+def main(worker_class: type[Worker] = Worker) -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--upstream-src", required=True)
     parser.add_argument("--max-sessions", type=int, default=64)
@@ -184,7 +184,7 @@ def main() -> None:
     protocol = os.fdopen(os.dup(sys.stdout.fileno()), "w", buffering=1)
     os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
 
-    worker = Worker(args.upstream_src, args.max_sessions, args.idle_ttl_s)
+    worker = worker_class(args.upstream_src, args.max_sessions, args.idle_ttl_s)
     protocol.write(json.dumps({"ready": True}) + "\n")
     for line in sys.stdin:
         if not line.strip():

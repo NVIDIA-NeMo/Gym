@@ -208,3 +208,212 @@ def test_answer_reads_the_session_and_reports_lost_state() -> None:
     assert worker.answer("live", {"type": "rows", "name": "missing"}) == {"ok": True, "value": 0}
     lost = worker.answer("gone", {"type": "rows", "name": "missing"})
     assert lost == {"ok": False, "result": upstream_worker.LOST_STATE, "lost_state": True}
+
+
+def test_parse_answer_accepts_bold_label_before_colon():
+    assert parse_answer("**Answer**: 17") == 17.0
+    assert parse_answer("**Final Answer**: 17") == 17.0
+
+
+def test_solve_requires_at_least_one_tool_call():
+    assert score(SOLVE, [_message("Answer: 412")])["reward"] == 0.0
+
+
+def test_dataset_rows_validate_against_the_verify_request():
+    from resources_servers.geobenchx_synth.app import GeoBenchXSynthVerifyRequest
+    from resources_servers.geobenchx_synth.task_data import TaskData
+
+    cat = T.Catalog(tuple(ENTRIES))
+    offered = offered_entries(ENTRIES, "Iowa", ["Iowa", "Kansas"])
+    solve = T.buildings_on_crop(cat, "Iowa", "Story County", 2022, "corn")
+    tasks = [(solve, [5.0]), (T.reject_tasks("Iowa", ["Story County"])[0], []), (T.control_tasks("Iowa")[0], None)]
+    response = {
+        "id": "r",
+        "created_at": 0,
+        "model": "m",
+        "object": "response",
+        "output": [
+            {
+                "id": "m",
+                "type": "message",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": "Answer: 5", "annotations": []}],
+            }
+        ],
+        "parallel_tool_calls": False,
+        "tool_choice": "auto",
+        "tools": [],
+    }
+    for task, answers in tasks:
+        record = {**task.__dict__, "task_id": task.task_id, "split": "train"}
+        if answers is not None:
+            record["answers"] = answers
+        row = dataset_row(record, offered)
+        TaskData.model_validate(row)
+        request = GeoBenchXSynthVerifyRequest.model_validate({**row, "response": response})
+        assert request.task_kind == task.task_kind and request.split == "train"
+
+
+SYNTH_TOOLS = """
+import json
+
+import pandas as pd
+
+GEO_CATALOG = {"upstream layer": "upstream.shp"}
+RASTER_CATALOG = {"upstream raster": "upstream.tif"}
+DATA_CATALOG = {"upstream table": "upstream.csv"}
+GEO_CATALOG_PATH = DATA_CATALOG_PATH = "/upstream"
+
+
+def show_catalogs(state):
+    return json.dumps([GEO_CATALOG, RASTER_CATALOG, DATA_CATALOG, GEO_CATALOG_PATH, DATA_CATALOG_PATH])
+
+
+def select_features_by_spatial_relationship(features_geodataframe_name, output_geodataframe_name, state):
+    state["data_store"][output_geodataframe_name] = pd.DataFrame({"index_right": [0, 1, 2]}, index=[7, 7, 8])
+    return "Selected 3 features"
+
+
+def describe(name, state):
+    frame = state["data_store"][name]
+    return f"{len(frame)} {list(frame.columns)}"
+"""
+
+CATALOG = [
+    {"name": "Counties, Iowa study counties", "kind": "counties", "state": "Iowa", "file": "iowa/counties.gpkg"},
+    {"name": "USDA Cropland Data Layer 2022, Iowa", "kind": "cdl", "state": "Iowa", "file": "iowa/cdl_2022.tif"},
+    {"name": "Cropland Data Layer acreage, Iowa", "kind": "table", "state": "Iowa", "file": "iowa/acreage.csv"},
+]
+
+
+def _server(tmp_path):
+    import json
+    import sys
+    from unittest.mock import MagicMock
+
+    from nemo_gym.client import ServerClient
+    from resources_servers.geobenchx_synth.app import (
+        GeoBenchXSynthResourcesServer,
+        GeoBenchXSynthResourcesServerConfig,
+    )
+
+    tools = tmp_path / "upstream" / "geobenchx"
+    tools.mkdir(parents=True)
+    (tools / "__init__.py").write_text("")
+    (tools / "tools.py").write_text(SYNTH_TOOLS)
+    (tmp_path / "geo").mkdir()
+    (tmp_path / "geo" / "catalog.json").write_text(json.dumps(CATALOG))
+    config = GeoBenchXSynthResourcesServerConfig(
+        host="0.0.0.0",
+        port=8080,
+        entrypoint="",
+        name="",
+        upstream_python=sys.executable,
+        upstream_src=str(tmp_path / "upstream"),
+        geo_data_path=str(tmp_path / "geo"),
+        scratch_path=str(tmp_path / "scratch"),
+        num_tool_workers=1,
+        tool_timeout_s=30,
+    )
+    return GeoBenchXSynthResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+
+
+async def test_synth_worker_serves_the_task_catalog(tmp_path) -> None:
+    import json
+
+    pool = _server(tmp_path)._pool
+    try:
+        await pool.reset("a")
+        out = await pool.call("a", "show_catalogs", {})
+        assert out["ok"], out["result"]
+        geo = str(tmp_path / "geo")
+        assert json.loads(out["result"]) == [
+            {"Counties, Iowa study counties": "iowa/counties.gpkg"},
+            {"USDA Cropland Data Layer 2022, Iowa": "iowa/cdl_2022.tif"},
+            {"Cropland Data Layer acreage, Iowa": "iowa/acreage.csv"},
+            geo,
+            geo,
+        ]
+        names = {"features_geodataframe_name": "pois", "output_geodataframe_name": "near"}
+        assert (await pool.call("a", "select_features_by_spatial_relationship", names))[
+            "result"
+        ] == "Selected 2 features"
+        assert (await pool.call("a", "describe", {"name": "near"}))["result"] == "2 []"
+    finally:
+        await pool.close()
+
+
+def test_lost_tool_state_is_masked_in_verify(tmp_path) -> None:
+    import json
+
+    from fastapi.testclient import TestClient
+
+    server = _server(tmp_path)
+
+    class FakePool:
+        def __init__(self, reply):
+            self.reply = reply
+            self.resets = []
+            self.releases = []
+
+        async def start(self):
+            pass
+
+        async def close(self):
+            pass
+
+        async def reset(self, sid):
+            self.resets.append(sid)
+            return {"ok": True}
+
+        async def release(self, sid):
+            self.releases.append(sid)
+            return {"ok": True}
+
+        async def call(self, sid, tool, args):
+            return self.reply
+
+    pool = FakePool({"ok": False, "result": "Error: session state was lost", "lost_state": True})
+    server._pool = pool
+    client = TestClient(server.setup_webserver())
+    assert client.post("/seed_session", json={}).status_code == 200
+    lost_call = client.post("/load_geodata", json={"geodataset": "Counties"})
+    assert lost_call.status_code == 404
+    body = {
+        "task_id": "synth-lost-1",
+        "activity": "geobenchx_synth",
+        "template": "building_count",
+        "task_kind": "solve",
+        "state": "Iowa",
+        "county": "Story County",
+        "split": "train",
+        "answers": [42.0],
+        "rel_tol": 0.01,
+        "abs_tol": 0.0,
+        "responses_create_params": {"input": [{"role": "user", "content": "q"}]},
+        "response": {
+            "id": "r",
+            "created_at": 0,
+            "model": "m",
+            "object": "response",
+            "output": [
+                {"id": "fc", "call_id": "c", "type": "function_call", "name": "load_geodata", "arguments": "{}"},
+                {"id": "fco", "call_id": "c", "type": "function_call_output", "output": json.dumps(lost_call.json())},
+                {
+                    "id": "m",
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "Answer: 0", "annotations": []}],
+                },
+            ],
+            "parallel_tool_calls": False,
+            "tool_choice": "auto",
+            "tools": [],
+        },
+    }
+    reply = client.post("/verify", json=body).json()
+    assert reply["mask_sample"] is True
+    assert reply["reward"] == 0.0
+    assert len(pool.releases) == 1

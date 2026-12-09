@@ -287,12 +287,12 @@ def subtle_tasks(
 _WORKER = None
 
 
-def _init_worker(upstream_src: str, catalog: str) -> None:
+def _init_worker(upstream_src: str) -> None:
     global _WORKER
     os.environ["MPLCONFIGDIR"] = os.path.join(os.environ["SCRATCHPATH"], f".mpl-{os.getpid()}")
     from resources_servers.geobenchx_synth.synth_worker import SynthWorker
 
-    _WORKER = SynthWorker(upstream_src, 4, catalog)
+    _WORKER = SynthWorker(upstream_src, 4, 3600.0)
 
 
 def _resolve(value: Any, geodata: str, files: dict[str, str]) -> Any:
@@ -314,7 +314,7 @@ def replay(task: dict[str, Any], geodata: str, files: dict[str, str]) -> dict[st
                 error = f"{s['tool']}: {str(out['result'])[:200]}"
                 break
         value = None if error else _WORKER.answer(session, task["extract"])["value"]
-        _WORKER.reset(session)
+        _WORKER.release(session)
         results.append({"value": value, "error": error, "seconds": round(time.time() - started, 1)})
     return {"task_id": task["task_id"], "replays": results}
 
@@ -376,16 +376,17 @@ def main() -> None:
         task.state = next((s.name for s in STATES if s.split == split and s.name in built), "")
     tasks += [t for t in controls if t.state]
 
-    records = {}
+    records, prompts = {}, set()
     for task in tasks:
+        if task.prompt in prompts:
+            continue
+        prompts.add(task.prompt)
         record = asdict(task) | {"task_id": task.task_id, "split": split_of[task.state]}
-        records.setdefault(record["task_id"], record)
+        records[record["task_id"]] = record
     print(f"{len(records)} candidate tasks: {dict(Counter(r['template'] for r in records.values()))}", flush=True)
 
     to_replay = [r for r in records.values() if r["task_kind"] == "solve"]
-    with ProcessPoolExecutor(
-        args.workers, initializer=_init_worker, initargs=(args.upstream_src, str(args.geodata / "catalog.json"))
-    ) as pool:
+    with ProcessPoolExecutor(args.workers, initializer=_init_worker, initargs=(args.upstream_src,)) as pool:
         futures = [pool.submit(replay, r, str(args.geodata), files) for r in to_replay]
         for done, future in enumerate(futures, 1):
             result = future.result()
