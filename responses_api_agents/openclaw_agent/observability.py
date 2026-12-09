@@ -208,8 +208,12 @@ def build_openclaw_observation_tree(
     """Combine per-session observations after exact store-based lineage discovery.
 
     A sub-agent names the ``sessions_spawn`` call that started it when its parent's transcript holds that call's
-    result; otherwise a ``subagent_spawn_tool_unavailable`` gap is reported for it. ``runtime_log`` is the root
-    session's run log.
+    result; otherwise a ``subagent_spawn_tool_unavailable`` gap is reported for it. A sub-agent that a
+    ``sessions_spawn`` result accepted and that is not among ``sessions``, as one spawned with ``cleanup="delete"``
+    is once it ends, keeps an invocation with its parent and spawn call, and gaps say that its transcript, its
+    usage and which model calls it made are unavailable. A sub-agent spawned with ``context="fork"`` repeats its
+    parent's messages: they stay in its conversation, and the model calls they name stay with the session that
+    made them. ``runtime_log`` is the root session's run log.
     """
     combined = AgentObservationBundle(source=OPENCLAW_OBSERVATION_SOURCE)
     sessions = [
@@ -217,6 +221,8 @@ def build_openclaw_observation_tree(
         for invocation_id, parent_id, conversation, events in sessions
     ]
     spawned = {invocation_id: _spawn_tool_calls(events) for invocation_id, _, _, events in sessions}
+    # Sessions are ordered parents first, so the first session that names a model call is the one that made it.
+    owned_responses: set[str] = set()
     for invocation_id, parent_id, conversation, events in sessions:
         bundle = build_openclaw_observations(
             invocation_id,
@@ -239,6 +245,8 @@ def build_openclaw_observation_tree(
             )
             continue
         invocation.parent_invocation_id = parent_id
+        invocation.model_calls = [call for call in invocation.model_calls if call.response_id not in owned_responses]
+        owned_responses.update(call.response_id for call in invocation.model_calls if call.response_id)
         combined.records.extend(bundle.records)
         if parent_id is not None:
             invocation.spawned_by_tool_call_id = spawned.get(parent_id, {}).get(invocation_id)
@@ -249,6 +257,25 @@ def build_openclaw_observation_tree(
                         invocation_id=invocation_id,
                     )
                 )
+    for parent_id, children in spawned.items():
+        for child_id, call_id in children.items():
+            if child_id in spawned:
+                continue
+            combined.records.append(
+                AgentInvocation(
+                    invocation_id=child_id, parent_invocation_id=parent_id, spawned_by_tool_call_id=call_id
+                )
+            )
+            combined.gaps.extend(
+                ObservationGap(
+                    code=code, invocation_id=child_id, detail="sessions_spawn accepted it; its session was not found"
+                )
+                for code in (
+                    "agent_transcript_unavailable",
+                    "model_call_usage_unavailable",
+                    "model_call_ownership_unavailable",
+                )
+            )
     return combined
 
 

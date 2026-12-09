@@ -73,33 +73,52 @@ def child_events() -> str:
     )
 
 
-def export_session_tree(sandbox, *, tree_fails: bool = False, calls: list | None = None):
-    """Answer the exporter as OpenClaw 2026.11.5's SQLite store would: every session, or the one asked for."""
+def export_session_tree(
+    sandbox,
+    *,
+    tree_fails: bool = False,
+    calls: list | None = None,
+    children: dict[str, str] | None = None,
+    unreached: frozenset[str] = frozenset(),
+):
+    """Answer the exporter as OpenClaw 2026.11.5's SQLite store would.
+
+    ``--index`` writes the index of the root session and ``children`` (session key to session ID); session IDs
+    write those sessions' transcripts. The exporter stops at its deadline before it writes an ``unreached`` one.
+    """
+    children = {CHILD_KEY: CHILD_ID} if children is None else children
 
     async def export(argv, **kwargs):
         if calls is not None:
             calls.append(argv)
-        destination = argv[4]
+        destination, selection = argv[4], argv[5:]
         root_id = sandbox.directory.rsplit("/", 1)[-1]
+        root_key = f"agent:main:explicit:{root_id}"
         sessions = f"{destination}/main/sessions"
-        if len(argv) == 6:
-            sandbox.files[f"{sessions}/{argv[5]}.jsonl"] = sandbox.events
-        elif tree_fails:
-            return SimpleNamespace(error_type=None, return_code=1, stdout="", stderr="sdk import failed")
-        else:
-            sandbox.files[f"{sessions}/{root_id}.jsonl"] = sandbox.events
-            sandbox.files[f"{sessions}/{CHILD_ID}.jsonl"] = child_events()
+        if selection == ["--index"]:
+            if tree_fails:
+                return SimpleNamespace(error_type=None, return_code=1, stdout="", stderr="sdk import failed")
             sandbox.files[f"{sessions}/sessions.json"] = json.dumps(
                 {
-                    f"agent:main:explicit:{root_id}": {"sessionId": root_id, "sessionFile": f"{root_id}.jsonl"},
-                    CHILD_KEY: {
-                        "sessionId": CHILD_ID,
-                        "sessionFile": f"{CHILD_ID}.jsonl",
-                        "spawnedBy": f"agent:main:explicit:{root_id}",
-                        "parentSessionKey": f"agent:main:explicit:{root_id}",
+                    root_key: {"sessionId": root_id, "sessionFile": f"{root_id}.jsonl"},
+                    **{
+                        key: {
+                            "sessionId": session_id,
+                            "sessionFile": f"{session_id}.jsonl",
+                            "spawnedBy": root_key,
+                            "parentSessionKey": root_key,
+                        }
+                        for key, session_id in children.items()
                     },
                 }
             )
+        for session_id in selection:
+            if session_id in unreached:
+                return SimpleNamespace(error_type=None, return_code=124, stdout="", stderr="export timed out")
+            if session_id == root_id:
+                sandbox.files[f"{sessions}/{session_id}.jsonl"] = sandbox.events
+            elif session_id in children.values():
+                sandbox.files[f"{sessions}/{session_id}.jsonl"] = child_events()
         return SimpleNamespace(error_type=None, return_code=0, stdout="", stderr="")
 
     keep_history_in_sqlite(sandbox, export)
@@ -137,6 +156,7 @@ def test_subagents_are_off_by_default_and_the_turn_runs_locally(setup):
     ]
     config = json.loads(sandbox.files[f"{directory}/home/.openclaw/openclaw.json"])
     assert config["tools"]["allow"] == ["read", "write", "edit", "exec", "process"]
+    assert "modelPolicy" not in config["agents"]["defaults"]
     assert "gateway" not in config
     assert f"{directory}/run_gateway_turn.mjs" not in sandbox.files
     assert not any(path.endswith("/sessions.json") for path in sandbox.files)
@@ -194,6 +214,9 @@ def test_subagents_offer_the_tools_and_run_the_turn_through_a_gateway(setup):
         "sessions_yield",
         "subagents",
     ]
+    # `sessions_spawn` takes a `model` argument; OpenClaw refuses a model outside this list.
+    assert config["agents"]["defaults"]["modelPolicy"] == {"allow": ["nemo/test-model"]}
+    assert config["agents"]["defaults"]["model"] == {"primary": "nemo/test-model"}
     assert config["gateway"] == {"mode": "local", "bind": "loopback", "auth": {"mode": "token"}}
     # Sub-agents call the model through the same provider, so their calls carry the root session's ID.
     assert config["models"]["providers"]["nemo"]["headers"] == {"x-session-id": session_id}
@@ -230,10 +253,10 @@ def test_a_sub_agents_calls_and_transcript_are_reported_with_the_root_sessions_a
     assert body["usage"]["input_tokens"] == 24
     assert body["usage"]["output_tokens"] == 6
     assert body["usage"]["total_tokens"] == 30
-    # One export of every session; the root is not exported a second time.
-    assert [len(argv) for argv in exports] == [5]
-
+    # The index of every session, then the transcripts of the root session and its sub-agent, root first.
     session_id = sandbox.directory.rsplit("/", 1)[-1]
+    assert [argv[5:] for argv in exports] == [["--index"], [session_id, CHILD_ID]]
+
     observations = closed.json()["agent_observations"]
     invocations = [record for record in observations["records"] if record["kind"] == "agent_invocation"]
     assert [record["invocation_id"] for record in invocations] == [session_id, CHILD_KEY]
@@ -267,10 +290,72 @@ def test_without_a_session_index_the_root_transcript_is_reported_with_a_hierarch
     assert body["output"][-1]["content"][0]["text"] == "The sub-agent said PONG"
     # Only the root session's calls are known.
     assert body["usage"]["total_tokens"] == 22
-    assert [len(argv) for argv in exports] == [5, 6]
+    session_id = sandbox.directory.rsplit("/", 1)[-1]
+    assert [argv[5:] for argv in exports] == [["--index"], [session_id]]
     observations = closed.json()["agent_observations"]
     assert [record["kind"] for record in observations["records"]].count("agent_invocation") == 1
     assert "subagent_hierarchy_unavailable" in {gap["code"] for gap in observations["gaps"]}
+
+
+def test_transcripts_are_selected_before_they_are_exported_and_completed_ones_survive_a_deadline(setup):
+    agent, sandbox = setup
+    agent.config.openclaw_version = "2026.11.5"
+    agent.config.subagents = True
+    sandbox.events = root_events()
+    limit = openclaw_sandbox._MAX_SUBAGENT_TRANSCRIPTS
+    children = {CHILD_KEY: CHILD_ID, **{f"agent:main:subagent:{n}": f"child-{n}" for n in range(limit + 5)}}
+    exports = []
+    # The exporter reaches its deadline at the third transcript: the root's and the first sub-agent's are written.
+    export_session_tree(sandbox, calls=exports, children=children, unreached=frozenset({"child-0"}))
+
+    response, closed = run_session(agent)
+
+    assert response.status_code == 200, response.text
+    session_id = sandbox.directory.rsplit("/", 1)[-1]
+    # Only the root session and the bounded number of sub-agents are named to the exporter that reads transcripts.
+    assert [argv[5:] for argv in exports] == [["--index"], [session_id, *list(children.values())[:limit]]]
+    body = response.json()
+    assert body["output"][-1]["content"][0]["text"] == "The sub-agent said PONG"
+    # Root calls and the call of the one sub-agent whose transcript was exported before the deadline.
+    assert body["usage"]["total_tokens"] == 30
+    observations = closed.json()["agent_observations"]
+    invocations = {
+        record["invocation_id"]: record for record in observations["records"] if record["kind"] == "agent_invocation"
+    }
+    # Every session of the index keeps its invocation; only the exported ones have a conversation.
+    assert set(invocations) == {session_id, *children}
+    assert [call["response_id"] for call in invocations[CHILD_KEY]["model_calls"]] == ["child-call-1"]
+    assert invocations["agent:main:subagent:0"]["conversation"] == []
+    missing = {gap["invocation_id"] for gap in observations["gaps"] if gap["code"] == "agent_transcript_unavailable"}
+    assert missing - {None} == set(children) - {CHILD_KEY}
+
+
+def test_a_sub_agent_that_openclaw_removed_keeps_its_invocation(setup):
+    agent, sandbox = setup
+    agent.config.openclaw_version = "2026.11.5"
+    agent.config.subagents = True
+    sandbox.events = root_events()
+    # `sessions_spawn(cleanup="delete")`: the sub-agent's session left the store when it ended.
+    export_session_tree(sandbox, children={})
+
+    response, closed = run_session(agent)
+
+    assert response.status_code == 200, response.text
+    session_id = sandbox.directory.rsplit("/", 1)[-1]
+    observations = closed.json()["agent_observations"]
+    root, child = [record for record in observations["records"] if record["kind"] == "agent_invocation"]
+    assert root["invocation_id"] == session_id
+    assert (child["invocation_id"], child["parent_invocation_id"]) == (CHILD_KEY, session_id)
+    assert child["spawned_by_tool_call_id"] == "tool-1"
+    assert child["conversation"] == [] and child["model_calls"] == []
+    gaps = {gap["code"] for gap in observations["gaps"] if gap["invocation_id"] == CHILD_KEY}
+    assert gaps == {
+        "agent_transcript_unavailable",
+        "model_call_usage_unavailable",
+        "model_call_ownership_unavailable",
+    }
+    # The reported usage is the root session's calls alone, as the gap says.
+    assert response.json()["usage"]["total_tokens"] == 22
 
 
 @pytest.mark.parametrize("subagents", [False, True])

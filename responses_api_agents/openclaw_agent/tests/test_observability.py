@@ -534,3 +534,66 @@ def test_captured_calls_of_a_session_tree_are_owned_by_the_session_that_made_the
     # Usage counts the sub-agent's call.
     assert (usage.input_tokens, usage.output_tokens, usage.total_tokens) == (70, 3, 73)
     assert calls[1].client_session_id == "root"
+
+
+def test_a_sub_agent_missing_from_the_store_keeps_its_invocation_parent_and_spawn_call() -> None:
+    # `sessions_spawn(cleanup="delete")` removes the sub-agent's session when it ends; the parent's transcript still
+    # holds the accepted spawn.
+    root_only = _subagent_tree()[:1]
+
+    bundle = build_openclaw_observation_tree(root_only)
+
+    root, child = _records(bundle, AgentInvocation)
+    assert root.invocation_id == "root"
+    assert child.invocation_id == "agent:main:subagent:child"
+    assert (child.parent_invocation_id, child.spawned_by_tool_call_id) == ("root", "spawn-1")
+    assert child.conversation == [] and child.model_calls == []
+    assert {gap.code for gap in bundle.gaps if gap.invocation_id == child.invocation_id} == {
+        "agent_transcript_unavailable",
+        "model_call_usage_unavailable",
+        "model_call_ownership_unavailable",
+    }
+    # A sub-agent that is in the store is not reported a second time.
+    assert len(_records(build_openclaw_observation_tree(_subagent_tree()), AgentInvocation)) == 2
+
+
+def test_a_forked_sub_agent_keeps_inherited_messages_but_not_the_model_calls_they_name() -> None:
+    from nemo_gym.trajectory import ModelCallRecord
+    from responses_api_agents.openclaw_agent.app import openclaw_session_conversation
+    from responses_api_agents.openclaw_agent.observability import reconcile_openclaw_calls
+
+    model = ModelServerRef(type="responses_api_models", name="model")
+    (root_id, _, _, root_events), (child_id, parent_id, _, child_events) = _subagent_tree()
+    # `sessions_spawn(context="fork")` starts the sub-agent's transcript with a copy of its parent's messages.
+    forked_events = [root_events[0], *child_events]
+    bundle = build_openclaw_observation_tree(
+        [
+            (root_id, None, openclaw_session_conversation(root_events), root_events),
+            (child_id, parent_id, openclaw_session_conversation(forked_events), forked_events),
+        ],
+        model_ref=model,
+        capture_correlated=True,
+    )
+
+    root, child = _records(bundle, AgentInvocation)
+    assert [call.response_id for call in root.model_calls] == ["root-response"]
+    assert [call.response_id for call in child.model_calls] == ["child-response"]
+    # The inherited `sessions_spawn` call is still part of what the sub-agent saw.
+    assert [item.type for item in child.conversation] == ["function_call", "message"]
+
+    calls = [
+        ModelCallRecord(
+            model_call_id=f"{name}-call",
+            client_session_id="root",
+            call_index=index,
+            response_id=f"{name}-response",
+            model_ref=model,
+            status_code=200,
+        )
+        for index, name in enumerate(["root", "child"])
+    ]
+    result, _ = reconcile_openclaw_calls(bundle, calls)
+    root, child = _records(result, AgentInvocation)
+    assert [call.model_call_id for call in root.model_calls] == ["root-call"]
+    assert [call.model_call_id for call in child.model_calls] == ["child-call"]
+    assert not {gap.code for gap in result.gaps} & {"model_call_reference_conflict", "model_call_reference_unmatched"}

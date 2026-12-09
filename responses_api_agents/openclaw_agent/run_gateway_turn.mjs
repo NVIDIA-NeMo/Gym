@@ -9,7 +9,8 @@
 //   1. starts `openclaw gateway run` on a free loopback port, with a token it generates,
 //   2. sends the turn with `openclaw agent --json` and the arguments it was given,
 //   3. waits until the Gateway reports no active work: `gateway.suspend.prepare` answers `ready` only when no
-//      run, queued operation, sub-agent completion or pending write is left, and from then on admits no new work,
+//      run, queued operation, sub-agent completion or pending write is left, and from then on admits no new work.
+//      A background `exec` command that outlives the agents does not hold the turn: it stops with the Gateway,
 //   4. stops the Gateway, and
 //   5. prints the turn's result in the shape `openclaw agent --local --json` prints, `{payloads, meta}`, with the
 //      text of the root session's last assistant message as its payload.
@@ -28,6 +29,9 @@ import { pathToFileURL } from "node:url";
 const GATEWAY_START_TIMEOUT_MS = 180_000;
 const GATEWAY_STOP_TIMEOUT_MS = 10_000;
 const POLL_MS = 500;
+// Consecutive polls that must find only background commands running before the turn ends without a `ready` answer,
+// which, unlike `ready`, does not close admission.
+const SETTLED_POLLS = 2;
 
 const [launcher, stateDir, sessionId, ...agentArgs] = process.argv.slice(2);
 const resolve = createRequire(await realpath(launcher)).resolve;
@@ -104,9 +108,18 @@ async function waitUntilGatewayAnswers(call) {
   }
 }
 
+// A background `exec` command is active work to the Gateway for as long as it runs, and it can outlive every agent:
+// a server the agent started before its final answer. Runs, queued operations, replies and writes each have a
+// blocker kind of their own, so when background commands are the only blockers, the agents have no work left.
+const onlyBackgroundCommandsRun = (prepared) =>
+  Array.isArray(prepared?.blockers) &&
+  prepared.blockers.length > 0 &&
+  prepared.blockers.every((blocker) => blocker?.kind === "background-exec");
+
 async function waitUntilGatewayIdle(call) {
   // One request id: a repeated prepare answers for the same suspension instead of opening another.
   const requestId = `nemo-gym-${randomUUID()}`;
+  let settledPolls = 0;
   for (;;) {
     if (stopping) return;
     if (gatewayStopped) throw new Error(`Gateway exited with status ${await gatewayExit} while work was active`);
@@ -117,6 +130,14 @@ async function waitUntilGatewayIdle(call) {
       if (!stopping) log(`gateway.suspend.prepare failed, retrying: ${error.message}`);
     }
     if (prepared?.status === "ready") return;
+    if (onlyBackgroundCommandsRun(prepared)) {
+      if (++settledPolls >= SETTLED_POLLS) {
+        log("agents are finished; a background command still runs and stops with the Gateway");
+        return;
+      }
+    } else {
+      settledPolls = 0;
+    }
     await sleep(POLL_MS);
   }
 }

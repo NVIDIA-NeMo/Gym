@@ -1257,6 +1257,8 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         state_dir = f"{state.session.session_dir}/home/.openclaw"
         if self.config.subagents:
             session_config["tools"]["allow"].extend(_SUBAGENT_TOOLS)
+            # `sessions_spawn` takes a `model` argument: only the configured model may run a sub-agent.
+            session_config["agents"]["defaults"]["modelPolicy"] = {"allow": [self._effective_model()]}
             # run_gateway_turn.mjs chooses the port and the token and passes both through the environment.
             session_config["gateway"] = {"mode": "local", "bind": "loopback", "auth": {"mode": "token"}}
             # `agent --local` cannot run sub-agents; the script sends the same turn through a Gateway of its own.

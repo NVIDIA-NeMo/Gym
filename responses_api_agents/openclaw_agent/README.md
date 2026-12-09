@@ -506,7 +506,12 @@ The script starts an OpenClaw Gateway in the sandbox on a free loopback port wit
 turn with `openclaw agent --json`, and stops the Gateway before it exits. A sub-agent's result reaches the session
 that started it as a later turn of that session, after `openclaw agent` has returned. The script therefore waits
 until the Gateway reports no active work (`gateway.suspend.prepare` answers `ready`, which also stops the Gateway
-from admitting new work) and only then stops it.
+from admitting new work) and only then stops it. A background `exec` command that is still running, such as a
+server the agent started, does not hold the turn open: once it is the only work the Gateway reports, the turn ends
+and the command stops with the Gateway, as it stops with `openclaw agent --local`.
+
+A sub-agent runs on the configured model only. `sessions_spawn` takes a `model` argument, so the session's
+`agents.defaults.modelPolicy.allow` lists that one model and OpenClaw refuses a spawn that names another.
 
 What the adapter reports:
 
@@ -516,9 +521,13 @@ What the adapter reports:
   provider entry, so their calls carry the root session's `x-session-id` and model call capture counts them.
 - **Observations:** one invocation per session. A sub-agent's invocation names its parent and the `sessions_spawn`
   call that started it, and owns the model calls its transcript names. A call no transcript names, such as a
-  rejected attempt, stays with the root invocation. The transcripts of up to 64 sub-agent sessions are collected;
-  a session whose transcript is missing is reported as an `agent_transcript_unavailable` gap, and a session index
-  that cannot be read as `subagent_hierarchy_unavailable`.
+  rejected attempt, stays with the root invocation. A sub-agent spawned with `context="fork"` keeps the messages
+  it inherited in its conversation, and the model calls they name stay with its parent. The transcripts of up to
+  64 sub-agent sessions are collected; a session whose transcript is missing is reported as an
+  `agent_transcript_unavailable` gap, and a session index that cannot be read as `subagent_hierarchy_unavailable`.
+  A sub-agent spawned with `cleanup="delete"` is gone from OpenClaw's store when it ends: it keeps an invocation
+  with its parent and spawn call, and `agent_transcript_unavailable`, `model_call_usage_unavailable` and
+  `model_call_ownership_unavailable` gaps name it. Model call capture still counts its calls, with the root's.
 - **Deadline:** the supervisor's time limit covers the Gateway, the turn and every sub-agent. A run that reaches it
   is stopped and reported as a timed-out run is without sub-agents: `incomplete`, with the transcripts written so
   far. A sub-agent still running at the deadline is stopped with the Gateway and its result is lost.

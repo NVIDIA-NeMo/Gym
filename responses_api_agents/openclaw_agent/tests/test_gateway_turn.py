@@ -40,7 +40,8 @@ if (command === "gateway") {
 }
 """
 
-# The Gateway answers `health` once it runs, and `gateway.suspend.prepare` with `busy` a set number of times.
+# The Gateway answers `health` once it runs, and `gateway.suspend.prepare` with `busy` a set number of times. With a
+# `background` file, a background command runs throughout and the Gateway never answers `ready`.
 _GATEWAY_SDK = """
 import { appendFileSync, existsSync, readFileSync } from "node:fs";
 const dir = process.env.FAKE_DIR;
@@ -51,7 +52,11 @@ export async function callGatewayFromCli(method, options, params) {
   if (method === "health") return { ok: true };
   if (method === "gateway.suspend.prepare") {
     const busy = Number(readFileSync(`${dir}/busy`, "utf8"));
-    if (prepared++ < busy) return { status: "busy", activeCount: 1, blockers: [{ kind: "chat-run", count: 1 }] };
+    const background = existsSync(`${dir}/background`) ? [{ kind: "background-exec", count: 1 }] : [];
+    if (prepared++ < busy) {
+      return { status: "busy", activeCount: 1 + background.length, blockers: [{ kind: "chat-run", count: 1 }, ...background] };
+    }
+    if (background.length) return { status: "busy", reason: "active-work", activeCount: 1, blockers: background };
     appendFileSync(`${dir}/order.log`, "gateway idle\\n");
     return { status: "ready", suspensionId: "suspension", activeCount: 0, blockers: [] };
   }
@@ -177,6 +182,26 @@ def test_turn_ends_when_the_gateway_is_idle_and_prints_the_root_sessions_last_re
     assert (openclaw / "order.log").read_text().splitlines() == ["agent ran", "gateway idle", "gateway stopped"]
     assert not gateway_runs(openclaw)
     assert "gateway log line" in stderr
+
+
+def test_turn_ends_with_its_answer_while_a_background_command_still_runs(openclaw: Path) -> None:
+    (openclaw / "background").write_text("")
+    (openclaw / "busy").write_text("3")
+    answer = {"payloads": [{"text": "The server is running", "mediaUrl": None}], "meta": {}}
+    (openclaw / "agent.stdout").write_text(json.dumps({"runId": "run-1", "status": "ok", "result": answer}))
+    (openclaw / "root.events.json").write_text(json.dumps([assistant("The server is running", stopReason="stop")]))
+
+    process = start(openclaw)
+    stdout, stderr = process.communicate(timeout=60)
+
+    assert process.returncode == 0, stderr
+    assert json.loads(stdout)["payloads"] == answer["payloads"]
+    # The wait lasts while a run is active beside the background command, then two more polls confirm that only
+    # the background command is left. The Gateway never answered `ready`.
+    prepares = [call for call in calls(openclaw) if call["method"] == "gateway.suspend.prepare"]
+    assert len(prepares) == 5
+    assert (openclaw / "order.log").read_text().splitlines() == ["agent ran", "gateway stopped"]
+    assert not gateway_runs(openclaw)
 
 
 def test_a_failed_turn_keeps_its_status_and_error_envelope(openclaw: Path) -> None:

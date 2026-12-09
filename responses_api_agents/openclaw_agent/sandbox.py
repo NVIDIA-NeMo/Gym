@@ -238,10 +238,13 @@ class OpenClawSandboxSession(AgentSessionState):
             LOG.debug("OpenClaw JSONL transcript unavailable for %s", session_id, exc_info=True)
             return await self._read_sqlite_transcript(session_id)
 
-    async def _export_sessions(self, session_id: str | None) -> str:
-        """Export SQLite history with the runtime's OpenClaw SDK: one session's, or every session's without an ID.
+    async def _export_sessions(self, *selection: str, keep_completed: bool = False) -> str:
+        """Export SQLite history with the runtime's OpenClaw SDK.
 
-        Returns the export's directory, relative to the session directory.
+        ``selection`` is the session IDs whose transcripts to export, in that order, or ``--index`` for the index of
+        every session without any transcript. Returns the export's directory, relative to the session directory.
+        With ``keep_completed``, an export that fails or reaches its deadline is logged instead of raised: the
+        transcripts it completed are in the directory.
         """
         directory = self.session.session_dir
         destination = f"transcripts-{uuid4().hex}"
@@ -252,14 +255,16 @@ class OpenClawSandboxSession(AgentSessionState):
                 f"{self.runtime}/openclaw/node_modules/openclaw/openclaw.mjs",
                 f"{directory}/home/.openclaw",
                 f"{directory}/{destination}",
-                *([session_id] if session_id else []),
+                *selection,
             ]
         )
         # The exporter stops itself before this deadline, so a timed-out exec does not leave it running.
         result = await self.session.sandbox.exec(command, cwd=directory, timeout_s=30)
         if result.return_code != 0 or result.error_type:
             detail = result.error_type or (result.stderr or "")[-2000:] or f"exit {result.return_code}"
-            raise RuntimeError(f"OpenClaw transcript export failed: {detail}")
+            if not keep_completed:
+                raise RuntimeError(f"OpenClaw transcript export failed: {detail}")
+            LOG.warning("OpenClaw transcript export incomplete: %s", detail)
         return destination
 
     async def _read_sqlite_transcript(self, session_id: str) -> str:
@@ -268,13 +273,15 @@ class OpenClawSandboxSession(AgentSessionState):
         return await self.read_text(f"{destination}/main/sessions/{session_id}.jsonl")
 
     async def _read_session_tree(self, session_id: str) -> dict[str, str]:
-        """Export every session and return the index and the transcripts of the root session and its sub-agents.
+        """Return the session index and the transcripts of the root session and its sub-agents.
 
         The artifacts are named as OpenClaw's own session store names them, so the index's lineage can be read
-        from them. The root session's transcript is always among them when the index lists it. Of the other
-        sessions, the first ``_MAX_SUBAGENT_TRANSCRIPTS`` are read; the index still lists the rest.
+        from them. The index is exported first, without transcripts, and lists every session. Only the root
+        session's transcript and those of the first ``_MAX_SUBAGENT_TRANSCRIPTS`` other sessions are then exported,
+        root first; a transcript that fails or is not reached before the exporter's deadline is left out and the
+        others are kept. Without the root session's transcript the call fails.
         """
-        destination = await self._export_sessions(None)
+        destination = await self._export_sessions("--index")
         store = "home/.openclaw/agents/main/sessions"
         index_text = await self.read_text(f"{destination}/main/sessions/{SESSION_INDEX_NAME}")
         index = json.loads(index_text)
@@ -286,7 +293,9 @@ class OpenClawSandboxSession(AgentSessionState):
             raise RuntimeError("OpenClaw session index does not list the root session")
         others = [value for value in dict.fromkeys(ids) if value != session_id]
         artifacts = {f"{store}/{SESSION_INDEX_NAME}": index_text}
-        for value in [session_id, *others[:_MAX_SUBAGENT_TRANSCRIPTS]]:
+        selected = [session_id, *others[:_MAX_SUBAGENT_TRANSCRIPTS]]
+        destination = await self._export_sessions(*selected, keep_completed=True)
+        for value in selected:
             try:
                 artifacts[f"{store}/{value}.jsonl"] = await self.read_text(
                     f"{destination}/main/sessions/{value}.jsonl"
