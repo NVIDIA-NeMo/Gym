@@ -407,6 +407,6 @@ def test_a_run_stopped_at_its_deadline_is_reported_the_same_with_and_without_sub
     body = response.json()
     assert body["status"] == "incomplete"
     assert body["error"] is None
-    assert "ng_agent_outcome" not in body["metadata"]
+    assert json.loads(body["metadata"]["ng_agent_outcome"]) == {"failure_kind": "agent_timeout"}
     assert [item["type"] for item in body["output"]] == ["function_call", "function_call_output"]
     assert closed.json()["agent_observations"]["records"][0]["status"] == "incomplete"
