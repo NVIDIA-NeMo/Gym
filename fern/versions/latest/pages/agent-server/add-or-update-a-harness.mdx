@@ -399,6 +399,7 @@ Adapter configurations extend `BaseResponsesAPIAgentConfig`. Adapters that imple
 | `sandbox_provider`, `sandbox_config` | Used only for agent-owned sessions: a named provider block and the `SandboxSpec` fields. Leave `sandbox_provider` as `null` when the Resources Server supplies the sandbox. |
 | `network_access` | Egress of an agent-owned sandbox: `inherit` (the provider's network), `model_only`, or `model_and_tools`. See [Restrict the egress of an owned sandbox](#restrict-the-egress-of-an-owned-sandbox). |
 | `sandbox_runtime_dir` | A harness runtime baked into the sandbox image, for a sandbox that cannot download one. Setup checks that it runs the pinned version instead of installing. |
+| `sandbox_logs_dir` | A sandbox directory that the sandbox owner collects, such as `/logs/agent` for Harbor-format tasks, in which the adapter leaves the harness's own records of its run. See [Keep harness records in a sandbox log directory](#keep-harness-records-in-a-sandbox-log-directory). |
 | Timeouts | Installation, execution, and per-phase close budgets, such as `sandbox_install_timeout_seconds` and `session_close_timeout_seconds`. Names differ by adapter; check its configuration class. |
 | `session_close_retry_window_seconds` | The close retry window: how long a closed session stays fenced and a retried close gets the saved reply. Cover the caller's retry horizon. |
 | `report_agent_sandbox_oom` | Answer an activation whose sandbox was killed at its memory limit with a `failed` response, which the Environment Server's `agent_outcome_policy` decides. The default is `false`. It acts for an adapter whose sandbox session the base class finds (`_find_sandbox_session`) or that reports the kill itself; any other adapter raises the failure. See [Report a sandbox killed at its memory limit](#report-a-sandbox-killed-at-its-memory-limit). |
@@ -466,6 +467,47 @@ sandbox = AsyncSandbox(provider)
 - The policy is only as strong as the OpenSandbox server's egress mode: `dns` filters only name resolution, so a hard-coded IP bypasses it, while `dns+nft` also enforces it at the IP layer. See [Network Policy](/main/infrastructure/sandbox/opensandbox#network-policy).
 - A profile that composes the adapter onto a benchmark graded on the model's own knowledge should set `network_access: model_only`, as the deprecated agents' profiles do.
 
+### Keep harness records in a sandbox log directory
+
+A sandbox session keeps the harness's own records of its run, such as Codex's session rollouts and Claude Code's transcripts, in its session directory, which close removes. `sandbox_logs_dir` names a sandbox directory that the sandbox owner collects, such as `/logs/agent` for Harbor-format tasks, so that the records outlast the session. Codex, Claude Code, and Pi offer the setting.
+
+Add the field with the type `SandboxLogsDir`. It accepts an absolute sandbox directory other than `/` without a `..` part, and it returns the directory without a trailing slash. An adapter that writes the files into the directory itself needs no copy: Pi creates the directory when it prepares the session, its runner writes Pi's stderr there, its adapter writes Pi's events there when it collects the run, and Pi writes its request log there. An adapter whose harness writes its records only below its own home copies them with `copy_sandbox_directory`, as the last step of its `collect` hook:
+
+```python
+from nemo_gym.agents import SandboxLogsDir, copy_sandbox_directory
+
+
+class MyHarnessConfig(BaseResponsesAPIAgentConfig):
+    sandbox_logs_dir: SandboxLogsDir | None = None
+
+
+@dataclass
+class MyHarnessSession(AgentSessionState):
+    session: SandboxSession[str]
+    logs_dir: str | None = None  # the configuration's sandbox_logs_dir
+    capture_budget_s: float | None = None  # set to the close_timeout that execute() and close() get
+
+    async def collect(self) -> str:
+        started = time.monotonic()
+        output = await read_text(self.session.sandbox, path=f"{self.session.session_dir}/output.json")
+        if self.logs_dir:
+            left = None if self.capture_budget_s is None else started + self.capture_budget_s - time.monotonic()
+            await copy_sandbox_directory(
+                self.session.sandbox,
+                f"{self.session.session_dir}/home/.my-harness/sessions",
+                f"{self.logs_dir}/sessions",
+                time_left_s=left,
+                name="MyHarness session records",
+            )
+        return output
+```
+
+- Copy last, after the adapter has read everything that the response needs. `SandboxSession` gives the whole `collect` hook the close timeout, so pass the part of it that is left as `time_left_s`, or `None` when nothing limits the hook.
+- The copy runs under `timeout`, which the sandbox image must provide and which ends the copy in the sandbox at its limit. The limit is the time left less two seconds, in whole seconds and at most 120. With less than three seconds left, no copy starts, and the Agent Server logs that.
+- The limit counts from when the sandbox starts the copy, so a copy that starts late and runs to its limit can end after the session closes.
+- A source directory that does not exist is no failure: nothing is created and nothing is logged.
+- A copy that fails or gives no result does not fail the hook. Only the Agent Server's log records it, in a line that begins with `name`, so a verifier that finds none of these records cannot tell a failed copy from a run without any. On a sandbox image without `timeout`, that line states the exit status 127.
+
 ## Build the adapter with `nemo_gym.agents.utils`
 
 The [`nemo_gym/agents/utils`](https://github.com/NVIDIA-NeMo/Gym/tree/main/nemo_gym/agents/utils) package implements the sandbox execution lifecycle that Hermes, Pi, Codex, OpenCode, and OpenClaw share. The adapter provides the harness-specific parts: runtime installation, input staging, the harness command, and output parsing. `nemo_gym.agents.utils` launches, supervises, stops, and cleans up the harness process.
@@ -493,6 +535,7 @@ The shared modules have separate responsibilities. All of them run on the Agent 
 | `agents/utils/harness_runner.sh` | Runs inside the sandbox with bash (built with programmable completion, for `compgen`), `dirname`, `sleep`, and, on bash older than 4.2, `date`. It sources the input that `shell_assignments()` wrote, applies the harness environment, runs the CLI with file-backed stdio, and optionally records each JSON line of stdout with the time it was seen. It exits with the CLI's status, with 125 when it fails before starting the CLI (including an `exit` in its setup code), or with 126 or 127 when the CLI could not be started. |
 | `agents/utils/sandbox_python.py` | `SandboxPythonRuntime` gives a Python harness a private runtime that needs no network, `uv`, or Python in the sandbox. On the Agent Server, it downloads a pinned python-build-standalone CPython for the sandbox's architecture and C library, checks its SHA-256, and installs the harness's requirements from wheels for that platform with `uv`, pinned to the versions in the agent environment. Only requirements given as direct URLs, such as a harness pinned to a commit, are built from source. Both archives are cached on the host under `sandbox_python` in Gym's `cache_dir`. In the sandbox, `install_python_runtime.sh` unpacks them under `/tmp`, checks the harness import, and publishes the runtime with an atomic rename, so concurrent seeds never see a partial runtime. Run an absolute harness script with the runtime's `python -E -s`, because it is not a virtual environment: `-E` ignores the task's `PYTHON*` settings and `-s` its user site-packages. `is_installed()` reuses a runtime built from the same inputs. A harness that differs from the one installed with the Agent Server passes its own lock as `constraints`, which then replaces the agent environment's versions: mini-SWE's runtime is locked by `runtime/requirements.txt`, because its server keeps an older fork for `/run`. Hermes, Stirrup and mini-SWE use it. |
 | `agents/utils/sandbox_network.py` | `restrict_sandbox_network()` applies an adapter's `network_access` to the spec of a sandbox it creates: `model_only` allows the model endpoint's host, and `model_and_tools` also allows the tool endpoints' hosts. It refuses a setting it cannot enforce with `AgentSeedRejectedError`. See [Restrict the egress of an owned sandbox](#restrict-the-egress-of-an-owned-sandbox). Pi uses it. |
+| `agents/utils/sandbox_logs.py` | `SandboxLogsDir` is the type of an adapter's `sandbox_logs_dir` setting. `copy_sandbox_directory()` copies the harness's records from the session directory to a directory below `sandbox_logs_dir`, within a time limit that holds inside the sandbox. See [Keep harness records in a sandbox log directory](#keep-harness-records-in-a-sandbox-log-directory). Codex and Claude Code use both, and Pi uses the type. |
 | `agents/utils/task_timeout.py` | `resolve_agent_timeout(metadata, ceiling=...)` returns the harness time budget: a task's positive `metadata.agent_timeout_sec`, which Harbor task rows carry, capped by the configured timeout. A missing or invalid value keeps the configured timeout. Hermes, Pi, Codex, OpenCode, OpenClaw, and mini-SWE use it. |
 | `sandbox/utils.py` | `upload_text()` and `read_text()` transfer UTF-8 text, and `upload_bytes()` and `download_bytes()` transfer bytes unchanged, through `AsyncSandbox.upload()` and `download()`. `stage_media()` writes media files decoded from the prompt to paths named by their content and returns those paths. |
 
@@ -787,8 +830,8 @@ A reward of `1` or an HTTP `200` response alone does not prove that an episode w
 
 #### Report a cause; let the environment decide
 
-`SimpleResponsesAPIAgent` provides `classify_outcome(native_result) -> AgentOutcome`
-and `report_outcome(response, native_result)`. The default classifier returns
+`SimpleResponsesAPIAgent` provides `classify_outcome(native_result) -> AgentOutcome`,
+`report_outcome(response, native_result)` and `report_context_limit(response)`. The default classifier returns
 `unknown`; override it using native evidence when available. Call `report_outcome`
 before returning a failed response; inheritance alone does not attach metadata.
 Keep text parsing in the classifier and document the tested runtime version.
@@ -823,9 +866,20 @@ Use `model_context_limit` only when a provider or harness explicitly reports tha
 model's context window was exceeded. HTTP 400 or 413 alone does not establish that
 cause. Report a context-limit stop as `status="incomplete"` with this reason: the
 partial work proceeds to verification without an automatic episode retry.
+`report_outcome` states the cause of a `failed` response only, so call
+`report_context_limit(response)` on the `incomplete` response of such a stop. The adapter
+decides from the harness's own evidence that the turn ended this way, and it sets the
+status and no error. The method adds `model_context_limit` to the response's metadata
+and changes nothing else. `codex_agent`, `claude_code_agent`, `droid_agent` and
+`opencode_agent` call it.
 
-The helper writes JSON to `response.metadata.ng_agent_outcome`; `status_code` is the
-upstream model request's status, not the agent endpoint's HTTP status. The
+`report_outcome` and `report_context_limit` write JSON to
+`response.metadata.ng_agent_outcome`; `status_code` is the
+upstream model request's status, not the agent endpoint's HTTP status. To read the
+outcome back from a response, call `reported_agent_outcome(response)` from
+`nemo_gym.agents`. It returns the `AgentOutcome`, or `None` when the response states no
+outcome or a malformed one. In an `incomplete` response the outcome names the limit that
+ended the turn, and in a `failed` response it names the cause of the failure. The
 `single_agent_turn` and `harbor` Environment Servers apply this default policy to classified
 failed responses after closing the agent:
 

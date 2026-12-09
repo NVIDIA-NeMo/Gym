@@ -416,6 +416,31 @@ async def test_provider_failure_from_an_agent_follows_the_configured_kind_rule_n
     assert not any(path == "/verify" for _, path, _ in client.calls)
 
 
+@pytest.mark.parametrize(
+    ("outcome", "verified"),
+    [(None, True), ("not JSON", False), ('{"failure_kind":"typo"}', False)],
+    ids=["no-outcome", "not-json", "unregistered-kind"],
+)
+async def test_a_failed_reply_without_a_valid_outcome_selects_no_cause_from_its_report(outcome, verified):
+    """The reply's report selects a provider failure, which a matching outcome makes the episode's retryable cause.
+    Without a valid outcome no cause is rebuilt: a reply that states no outcome is verified, and a malformed outcome
+    fails the episode."""
+    environment, client = _environment_server()
+    _, response = _provider_failure_response("provider_unavailable", http_status=None)
+    if outcome is None:
+        del response["metadata"][AGENT_OUTCOME_METADATA_KEY]
+    else:
+        response["metadata"][AGENT_OUTCOME_METADATA_KEY] = outcome
+    client.responses[2] = _Response(response)
+    result = await environment.run_request(_request())
+    assert any(path == "/verify" for _, path, _ in client.calls) is verified
+    if verified:
+        assert result.failure is None and result.result is not None
+    else:
+        assert result.result is None and result.failure.terminal is True
+        assert result.failure.failure_kind != "provider_unavailable"
+
+
 @pytest.mark.parametrize("omitted", [False, True])
 async def test_session_verification_forwards_canonical_observations_without_changing_success(omitted):
     from nemo_gym.core import (

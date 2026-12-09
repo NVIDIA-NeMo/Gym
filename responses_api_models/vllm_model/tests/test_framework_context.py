@@ -24,10 +24,16 @@ from nemo_gym.models import (
     DYNAMO_GYM_EXTRAS_ANNOTATION_PREFIX,
     DYNAMO_SESSION_ID_HEADER,
     dynamo_capture_refusal_suffix,
-    is_responses_lifecycle_chunk,
+    is_keepalive_chunk,
 )
 from nemo_gym.models.model_call_capture import _CaptureMiddleware, _reconstruct_streamed_response
-from nemo_gym.models.token_capture import CAPTURE_REFUSAL_HEADER, NG_CAPTURE_FIELD, NG_COMMIT_COORDS_FIELD
+from nemo_gym.models.token_capture import (
+    CAPTURE_REFUSAL_HEADER,
+    NG_CAPTURE_FIELD,
+    NG_COMMIT_COORDS_FIELD,
+    FileLineageStore,
+    assistant_fingerprint,
+)
 from nemo_gym.models.token_capture.staging import (
     INVALID_COMMIT_COORDS_REASON,
     CaptureAdmission,
@@ -259,6 +265,69 @@ def test_sequential_calls_share_attempt_and_store_independent_roots(monkeypatch,
     assert len(manifest.attempted_call_ids) == 2
     assert all(retry is False for _, retry in harness.worker_calls)
     assert harness.worker_calls[1][0].parent_call_id == manifest.records[0].model_call_id
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("output", ["text", "tool", "reasoning_only"])
+def test_structured_chat_reasoning_survives_persisted_capture(monkeypatch, tmp_path, stream, output):
+    config = VLLMModelConfig(
+        host="127.0.0.1",
+        port=8081,
+        base_url="http://worker.test/v1",
+        api_key="test-key",
+        model="test-model",
+        entrypoint="",
+        name="policy",
+        return_token_id_information=False,
+        uses_reasoning_parser=True,
+        separate_reasoning_in_chat_replies=True,
+    )
+    harness = make_capture_harness(monkeypatch, tmp_path, reasoning=True, model_config=config)
+    worker = NeMoGymAsyncOpenAI.create_chat_completion
+
+    async def structured_worker(client, **body):
+        payload = await worker(client, **body)
+        choice = payload["choices"][0]
+        choice["message"]["content"] = "literal <think>example</think>" if output == "text" else None
+        if output == "tool":
+            choice["finish_reason"] = "tool_calls"
+            choice["message"]["tool_calls"] = [
+                {"id": "call-1", "type": "function", "function": {"name": "check", "arguments": "{}"}}
+            ]
+        return payload
+
+    monkeypatch.setattr(NeMoGymAsyncOpenAI, "create_chat_completion", structured_worker)
+    response = harness.client.post(
+        "/ng-rollout/attempt/ng-agent-instance/openclaw/training-token-capture/v1/chat/completions",
+        json={"messages": HISTORY, "stream": stream},
+    )
+    assert response.status_code == 200, response.text
+    served = _reconstruct_streamed_response(response.content, "chat_completions") if stream else response.json()
+    message = served["choices"][0]["message"]
+    assert message["reasoning_content"] == "reasoning 1"
+    expected = [{"type": "reasoning", "summary": [{"type": "summary_text", "text": "reasoning 1"}]}]
+    if output == "text":
+        assert message["content"] == "literal <think>example</think>"
+        expected.append(
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": message["content"]}]}
+        )
+    elif output == "tool":
+        assert message["tool_calls"][0]["id"] == "call-1"
+        expected.append({"type": "function_call", "call_id": "call-1", "name": "check", "arguments": "{}"})
+    # Read a fresh store, so the assertion covers the persisted manifest rather than an in-process cache.
+    restored = FileLineageStore(tmp_path / "lineage")
+    manifest = RolloutManifest.model_validate(asyncio.run(restored.manifest("attempt")))
+    assert not manifest.failures and not manifest.pending_call_ids
+    (record,) = manifest.records
+    assert record.response_id == served["id"]
+    assert record.output_items == harness.manifest("attempt").records[0].output_items
+    assert len(record.output_items) == len(expected)
+    if output != "reasoning_only":
+        assert record.output_items[-1].fingerprint == assistant_fingerprint([expected[-1]])
+    assert record.output_items[-1].id == ("call-1" if output == "tool" else None)
+    assert record.last_output_item["type"] == expected[-1]["type"]
+    if output == "reasoning_only":
+        assert record.last_output_item["summary"] == [{"text": "reasoning 1"}]
 
 
 @pytest.mark.parametrize("dynamo", [False, True], ids=["vllm", "dynamo"])
@@ -876,8 +945,8 @@ async def test_checkpoint_gate_keeps_framework_capture_pending_until_delivery(
         await deliver(ticket)
 
     def answer(body) -> bool:
-        # Keep-alive comments and Responses lifecycle events are liveness: they may leave before the row.
-        return bool(body) and body != SSE_KEEPALIVE and not is_responses_lifecycle_chunk(body)
+        # Keepalive events may leave before the row.
+        return bool(body) and not is_keepalive_chunk(body)
 
     async def observe(message):
         if answer(message.get("body")):

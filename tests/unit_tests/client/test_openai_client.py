@@ -374,6 +374,19 @@ class TestOpenAIUtils:
         request.assert_awaited_once()
         sleep.assert_not_awaited()
 
+    async def test_a_400_budget_reply_stays_a_per_call_error(self, monkeypatch):
+        # Some providers send it for a short budget window that resets, so it must not stop the client.
+        body = b'{"error":{"type":"budget_exceeded"}}'
+        response = SimpleNamespace(status=400, content=SimpleNamespace(read=AsyncMock(return_value=body)))
+        request = AsyncMock(return_value=response)
+        monkeypatch.setattr("nemo_gym.client.openai_client.request", request)
+        monkeypatch.setattr("nemo_gym.client.openai_client.sleep", AsyncMock())
+        client = NeMoGymAsyncOpenAI(api_key=["k0", "k1"], base_url="https://example.com/v1")
+
+        assert await client._request_with_retry(url="https://example.com/v1/responses") is response
+        assert await client._request_with_retry(url="https://example.com/v1/responses") is response
+        assert request.await_count == 2 and client.current_api_key == "k0"
+
     @pytest.mark.parametrize("status", [404, 408])
     @pytest.mark.parametrize("attempts", [1, 3, 5])
     @pytest.mark.parametrize("internal", [False, True])
@@ -435,15 +448,17 @@ class TestOpenAIUtils:
         assert _error_body_is_permanent_auth(body) is expected
 
     @pytest.mark.parametrize(
-        "status,body",
+        "status,body,raised",
         [
-            (429, b'{"error":{"code":"budget_exceeded"}}'),
-            (429, b'{"error":{"type":"insufficient_quota"}}'),
-            (401, b'{"error":{"code":"invalid_api_key"}}'),
-            (403, b'{"error":{"type":"authentication_error"}}'),
+            (429, b'{"error":{"code":"budget_exceeded"}}', 429),
+            (429, b'{"error":{"type":"insufficient_quota"}}', 429),
+            # A LiteLLM proxy's spent key; raised as 429 so callers treat it as quota, not as a graded model error.
+            (422, b'{"error":{"message":"Budget has been exceeded!","type":"budget_exceeded","code":"422"}}', 429),
+            (401, b'{"error":{"code":"invalid_api_key"}}', 401),
+            (403, b'{"error":{"type":"authentication_error"}}', 403),
         ],
     )
-    async def test_permanent_quota_and_auth_errors_fail_fast(self, monkeypatch, status, body):
+    async def test_permanent_quota_and_auth_errors_fail_fast(self, monkeypatch, status, body, raised):
         response = SimpleNamespace(status=status, content=SimpleNamespace(read=AsyncMock(return_value=body)))
         request = AsyncMock(return_value=response)
         sleep = AsyncMock()
@@ -457,7 +472,7 @@ class TestOpenAIUtils:
             await client._request_with_retry(url="https://example.com/v1/responses")
 
         assert first.value is not second.value
-        assert first.value.status == status
+        assert first.value.status == raised
         assert first.value.response_content == body
         request.assert_awaited_once()
         sleep.assert_not_awaited()
@@ -567,7 +582,11 @@ class TestOpenAIUtils:
 
     @pytest.mark.parametrize(
         "status,body",
-        [(429, b'{"error":{"code":"budget_exceeded"}}'), (401, b'{"error":{"code":"invalid_api_key"}}')],
+        [
+            (429, b'{"error":{"code":"budget_exceeded"}}'),
+            (422, b'{"error":{"type":"budget_exceeded","code":"422"}}'),
+            (401, b'{"error":{"code":"invalid_api_key"}}'),
+        ],
     )
     async def test_a_spent_key_fails_over_to_the_next_key(self, monkeypatch, status, body):
         spent = SimpleNamespace(status=status, content=SimpleNamespace(read=AsyncMock(return_value=body)))
