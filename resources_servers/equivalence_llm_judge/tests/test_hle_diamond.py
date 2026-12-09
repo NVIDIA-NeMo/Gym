@@ -988,7 +988,8 @@ class TestAgentSessions:
         follow a run which uses all of it, up to collecting the transcript the row is graded on.
 
         Not covered: what the adapter sets no timeout on (its uploads, the hop to the activation, a wait for an
-        agent slot), and a provider that takes longer than ready_timeout_s to hand the sandbox over."""
+        agent slot), a provider that takes longer than ready_timeout_s to hand the sandbox over, and a setup
+        command run a second time after it fails (the seed has no such retry; every command succeeds here)."""
         import responses_api_agents.codex_agent.app as codex_app
         from nemo_gym.agents import AgentSeedSessionRequest
         from nemo_gym.agents.utils.supervisor_client import supervision_timeouts

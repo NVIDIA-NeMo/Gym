@@ -1166,13 +1166,16 @@ equal to `hle`'s apart from those two keys:
   create request, which stays open while the sandbox is placed, for up to 1,200 s; then the
   readiness wait of up to 1,200 s; then 30 s of slack), then probes the new sandbox for up to 180 s
   (`probe.deadline_s`) and creates its working directory within up to 600 s (`setup.timeout_s`): up to
-  3,210 s in all for a create that succeeds. The lifetime runs from the create request. When create and setup together take longer than the 1,800 s, a run that uses its full
-  budget outlives its sandbox. The same limit applies to every session preset, the three that set
-  `ttl_s` themselves included (`hermes_hle_tools`, `codex_hle_tools`, `openclaw_hle_tools`), and has
-  not been seen in a run. `codex_hle_tools` reserves more than the 1,800 s: its 17,400 s hold every
-  setup step `codex_agent` sets a timeout on, each at its full timeout, and the time a full-budget
-  run needs afterwards (its section). A create that takes the provider longer than 1,200 s is not
-  reserved there either.
+  3,210 s in all for a create that succeeds. The lifetime runs from the create request. When create
+  and setup together take longer than what a preset leaves between its lifetime and its run budget,
+  a run that uses its full budget outlives its sandbox. That is the 1,800 s on the presets with a
+  16,200 s lifetime and 3,000 s on the three that set `ttl_s` themselves (`hermes_hle_tools`,
+  `codex_hle_tools`, `openclaw_hle_tools`); the limit has not been seen in a run. On every preset
+  except `codex_hle_tools` that sum is nominal: it does not hold every setup command at its full
+  timeout, and it leaves nothing for stopping the harness and collecting the transcript after a run
+  that uses its full budget. On `codex_hle_tools` the 3,000 s hold every setup step `codex_agent`
+  sets a timeout on, each at its full timeout, and the time a full-budget run needs afterwards (its
+  section). A create that takes the provider longer than 1,200 s is not reserved on any preset.
 - Egress: `network_access: model_only` (code-only) or `model_and_tools` (search), as before; the
   policy allows the model server's host and, for `model_and_tools`, each granted tool server's host.
   Such a sandbox cannot download a runtime, so OpenCode runs the science image's
@@ -1898,9 +1901,8 @@ and the Codex row ran on the image rebuilt that day for its package name. Codex'
 17,400 after those reruns (its section); no row has run with that value, and only a unit test covers it.
 The table shows the 2026-11-30 rows. With a 1,800 s run budget these reruns show that the presets start
 and finish with the values they had on 2026-12-04, not that a full-budget run fits inside the lifetime.
-Common settings: GPT-6 Astra through
-`--model-type litellm_model` with `high` effort requested on the model server
-(`extra_body.reasoning_effort=high`), `judge_openai.yaml` with its default judge
+Common settings: GPT-6 Astra through `--model-type litellm_model` with `high` effort requested on the
+model server (`extra_body.reasoning_effort=high`), `judge_openai.yaml` with its default judge
 (`openai/openai/gpt-5.6-luna` at `medium`), `--limit 1`, each image pulled by digest from a private
 registry, a 1,800 s run budget in place of the
 preset's 14,400 s, and Gym launched from a cluster node the cell can reach (`++default_host=<node IP>`).
