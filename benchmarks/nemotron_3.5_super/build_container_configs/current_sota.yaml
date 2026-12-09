@@ -27,6 +27,8 @@ gym:
     --config benchmarks/swebench/verified/opencode.yaml
     --config benchmarks/swebench/pro/opencode.yaml
     --config benchmarks/deepswe/opencode.yaml
+    --config benchmarks/terminal_bench_4/miniswe_legacy_agent.yaml
+    --config benchmarks/automationbench/config_legacy_agent.yaml
     ++input_jsonl_fpath=null
 
 vllm:

@@ -1,0 +1,77 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Compose Gym's existing presets using the benchmark settings reviewed in EFB at
+# 5ccda177beb403378d4ba4dfa588808f36ef80e4:
+# https://gitlab-master.nvidia.com/dl/JoC/competitive_evaluation/nvidia-eval-factory-benchmarking/-/tree/5ccda177beb403378d4ba4dfa588808f36ef80e4/reviewed_configs/vpr/2026/nemotron-4-super/nemotron-4-super-sft
+# References: deepswe/config.yaml, terminal-bench-4/config.yaml, automationbench/config.yaml
+# and their configs/benchmarks/<benchmark>/gym_native.yaml bindings.
+# Keep EFB's retained TB4 and AutomationBench harnesses, not their replacement presets.
+config_paths:
+- responses_api_models/vllm_model/configs/vllm_model.yaml
+- benchmarks/deepswe/opencode.yaml
+- benchmarks/terminal_bench_4/miniswe_legacy_agent.yaml
+- benchmarks/automationbench/config_legacy_agent.yaml
+- benchmarks/nemotron_3.5_super/sandbox_utils.yaml
+- benchmarks/nemotron_3.5_super/policy_model_override.yaml
+
+split: benchmark
+environment_routing_mode: agent
+num_samples_in_parallel: 512
+# The collector replaces each dataset's repeats with these per-agent counts.
+# Do not set a scalar num_repeats: EFB runs DeepSWE/TB4 once and AutomationBench four times.
+num_repeats:
+  deepswe_opencode_agent: 8
+  terminal_bench_4_miniswe: 5
+  automationbench: 4
+route_failures_to_sidecar: true
+use_absolute_ip: true
+allow_openai_version_skew: true
+
+observability_enabled: false
+model_call_capture_dir: null
+token_id_capture:
+  enabled: false
+  all_agents: false
+  dir: null
+
+policy_model:
+  responses_api_models:
+    vllm_model:
+      propagate_context_overflow_errors: true
+      return_token_id_information: false
+      request_prompt_and_generation_token_ids: false
+      sampling_overrides:
+        temperature: 1.0
+        top_p: 0.95
+      chat_template_kwargs:
+        reasoning_effort: max
+
+deepswe_opencode_agent:
+  responses_api_agents:
+    opencode_agent:
+      token_id_capture: false
+
+# EFB sends GPU tasks and their verifiers to the GPU sandbox deployment.
+# Export OPENSANDBOX_DOMAIN_CPU/API_KEY_CPU and OPENSANDBOX_DOMAIN_GPU/API_KEY_GPU.
+tb4_split_sandbox_endpoints: true
+tb4_concurrency: 96
+tb4_jobs_dir: /tmp/tb4-${oc.env:NEMO_GYM_RUN_ID,local}
+
+# Only AutomationBench lowers its output budget when the prompt fills the window.
+# Keep DeepSWE/TB4's context-overflow behavior on the shared policy model server.
+automationbench_policy_model:
+  _copy: policy_model
+  responses_api_models:
+    vllm_model:
+      refit_output_budget_to_prompt: true
+      endpoint_connection_retry_timeout_s: 300
+
+automationbench:
+  responses_api_agents:
+    verifiers_agent:
+      model_server:
+        type: responses_api_models
+        name: automationbench_policy_model
+      max_concurrent_generation: 768
+      max_concurrent_scoring: 600
