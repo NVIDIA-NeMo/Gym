@@ -34,8 +34,8 @@ from nemo_gym.core import (
     choose_stage_outcome,
     failure_kinds,
     failure_report_for,
+    is_policy_counted_zero,
 )
-from nemo_gym.core.outcome_policy import is_policy_counted_zero
 from nemo_gym.rollouts.rollout_recovery import applied_failure_class
 from nemo_gym.sandbox import AsyncSandbox, SandboxResources
 from nemo_gym.server_runtime import (
