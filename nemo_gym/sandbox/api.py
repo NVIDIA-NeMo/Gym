@@ -56,7 +56,9 @@ from nemo_gym.sandbox.providers import (
     SupportsSandboxPty,
     SupportsSandboxPtyAttach,
     SupportsSandboxSidecars,
+    SupportsSandboxSidecarUpload,
     SupportsSandboxSnapshot,
+    SupportsSandboxToolSidecarAttestation,
     create_provider,
 )
 from nemo_gym.sandbox.providers.base import SupportsSandboxExecScopedProcesses
@@ -1199,6 +1201,12 @@ class AsyncSandboxSidecar:
             )
         return f"http://{self._provider.sidecar_host(self._handle, self.name)}:{port}"
 
+    async def attested_tool_url(self) -> str | None:
+        """The live provider's independently verified tool origin, if it can establish one for this sidecar."""
+        if isinstance(self._provider, SupportsSandboxToolSidecarAttestation):
+            return await self._provider.attested_tool_sidecar_url(self._handle, self.name)
+        return None
+
     async def exec(
         self, *argv: str, timeout_s: int | float, on_stdout: Callable[[str], None] | None = None
     ) -> SandboxExecResult:
@@ -1213,6 +1221,12 @@ class AsyncSandboxSidecar:
     async def download(self, remote_path: str, local_path: Path | str) -> None:
         """Download one file from the sidecar's filesystem."""
         await self._provider.download_sidecar_file(self._handle, self.name, remote_path, Path(local_path))
+
+    async def upload(self, local_path: Path | str, remote_path: str) -> None:
+        """Upload one local file to the sidecar's filesystem."""
+        if not isinstance(self._provider, SupportsSandboxSidecarUpload):
+            raise NotImplementedError(f"Sandbox provider does not support file upload into sidecar {self.name!r}")
+        await self._provider.upload_sidecar_file(self._handle, self.name, Path(local_path), remote_path)
 
 
 class _AsyncLoopRunner:

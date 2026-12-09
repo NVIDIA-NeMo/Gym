@@ -13,7 +13,9 @@ import pytest
 from nemo_gym import rollout_reverification
 from nemo_gym.config.config_types import ConfigError
 from nemo_gym.eval.rollout_reverification import (
+    OutputPaths,
     RolloutReverificationConfig,
+    _prepare_payloads,
     bind_judge_failures,
     due_judge_failures,
     rejudge_saved_judge_failures,
@@ -27,6 +29,7 @@ from nemo_gym.rollouts.rollout_records import (
 )
 from nemo_gym.rollouts.rollout_recovery import RunManifest, manifest_path_for
 from nemo_gym.rollouts.rollout_store import RolloutStore
+from tests.unit_tests.artifacts.test_rollout_rows import DATA_URL, REFERENCE, request_with
 from tests.unit_tests.rollouts.test_rollout_store import snapshot
 
 
@@ -160,6 +163,60 @@ def test_a_rejudgment_that_fails_again_spends_a_failure_attempt(tmp_path, classe
         store.close_rejudgment(identity, pending.operation_id)
 
     assert RolloutStore.read(output)._state.failure_count(identity) == spent + 1
+
+
+def test_a_rejudgment_that_fails_again_is_saved_once_without_inline_media(tmp_path):
+    media = {"ng_agent_observations": {"records": [{"conversation": [{"content": [{"image_url": DATA_URL}]}]}]}}
+    output, _ = _run(tmp_path, judge_failures=1, evidence=media)
+    # The judge failure as the run saved it, which is what a re-judging pass binds.
+    [failure] = RolloutStore.read(output).failures()
+    assert failure["ng_agent_observations"]["records"][0]["conversation"][0]["content"][0]["image_url"] == REFERENCE
+    identity = logical_rollout_id(failure)
+    with RolloutStore.open_for_rejudgment(output) as store:
+        pending = store.admit_rejudgment(failure)
+        # The verifier's reply echoes the task's request, image included.
+        again = failure | {
+            "_ng_failure_id": "judge-0-again",
+            "responses_create_params": request_with(DATA_URL),
+            "_ng_rejudged_failure_id": failure["_ng_failure_id"],
+            "_ng_rejudge_operation_id": pending.operation_id,
+            "_ng_rejudge_admitted_at": pending.admitted_at,
+        }
+        assert store.record_rejudgment(failure, again)
+        # A pass that runs again after an interruption finds the settlement already saved.
+        assert store.record_rejudgment(failure, again) is False
+        store.close_rejudgment(identity, pending.operation_id)
+
+    [settled] = RolloutStore.read(output).failures()
+    assert settled["_ng_failure_id"] == "judge-0-again"
+    assert settled["responses_create_params"] == request_with(REFERENCE)
+
+
+def test_a_judge_failure_is_judged_again_with_its_full_input(tmp_path):
+    # A judge that reads the task's image gets it from the materialized inputs, not from the shortened failure row.
+    rows = [{"_ng_task_index": 0, "_ng_rollout_index": 0, "responses_create_params": request_with(DATA_URL)}]
+    source = tmp_path / "source.jsonl"
+    source.write_bytes(orjson.dumps(rows[0]) + b"\n")
+    output = tmp_path / "rollouts.jsonl"
+    with RolloutStore.start_or_resume(
+        output, lambda: (rows, RunManifest.create(source, rows, {}, {})), resume=False
+    ) as store:
+        [row] = store.pending()
+        store.record_dispatch(row)
+        store.record_outcome(row | {"_ng_failure_class": "judge_failed", "_ng_failure_id": "j-0", "response": ANSWER})
+    [failure] = RolloutStore.read(output).failures()
+    assert failure["responses_create_params"] == request_with(REFERENCE)
+
+    [payload] = _prepare_payloads(
+        materialized_path_for(output),
+        output,
+        OutputPaths(output=tmp_path / "out.jsonl", failures=tmp_path / "out_failures.jsonl"),
+        resume_from_cache=False,
+        selected_rollouts=[failure],
+    )
+
+    assert payload["responses_create_params"] == request_with(DATA_URL)
+    assert payload["response"] == ANSWER
 
 
 @pytest.mark.parametrize("classes", JUDGE_CLASSES)
@@ -958,3 +1015,141 @@ def test_judge_only_binding_refuses_a_saved_run_without_a_failure_cap(tmp_path):
         bind_judge_failures(output)
 
     assert snapshot(output) == before
+
+
+def _referenced_judge_failure(tmp_path: Path, root: str) -> tuple[Path, dict, dict[str, str]]:
+    """A run whose only rollout failed to judge, saved with ``row_media: reference`` under ``root``.
+
+    The policy call and the agent's tool output hold one screenshot, the failed judge call another. Returns the run's
+    rollouts file, the saved failure row and the images.
+    """
+    from nemo_gym.trajectory.row_media import capture_media_location, reference_row_media, rollouts_media_location
+    from nemo_gym.utils.path_utils import resolved_config_path_for
+    from tests.helpers.single_agent_turn import _agent_response
+
+    images = {name: "data:image/png;base64," + text * 3000 for name, text in (("screen", "QUFB"), ("judge", "QkJC"))}
+    rows = [
+        {
+            "_ng_task_index": 0,
+            "_ng_rollout_index": 0,
+            "agent_ref": {"name": "agent"},
+            "responses_create_params": {"input": "Solve the task"},
+        }
+    ]
+    source = tmp_path / "source.jsonl"
+    source.write_bytes(orjson.dumps(rows[0]) + b"\n")
+    prepare = Mock(
+        side_effect=lambda: (rows, RunManifest.create(source, rows, {}, {"agent": {"responses_api_agents": {}}}))
+    )
+    output = tmp_path / "rollouts.jsonl"
+    location = rollouts_media_location(output, "0-0")
+    if root == "model_call_capture_dir":
+        # The collector saves the run's config beside the rows; it names the capture dir their media is in.
+        resolved_config_path_for(output).write_text(f"model_call_capture_dir: {tmp_path / 'captures'}\n")
+        location = capture_media_location(tmp_path / "captures", "0-0")
+
+    def call(call_id: str, url: str) -> dict:
+        content = [{"type": "input_image", "image_url": url, "detail": "auto"}]
+        return {"model_call_id": call_id, "request": {"input": [{"role": "user", "content": content}]}}
+
+    screenshot = [{"type": "input_image", "image_url": images["screen"], "detail": "auto"}]
+    tool_output = {"type": "function_call_output", "call_id": "view-1", "output": screenshot}
+    with RolloutStore.start_or_resume(output, prepare, resume=False) as store:
+        (row,) = store.pending()
+        store.record_dispatch(row)
+        failure = row | {
+            "_ng_failure_class": "judge_failed",
+            "_ng_failure_id": "judge-0",
+            "failure_kind": "judge_failed",
+            "mask_sample": True,
+            "reward": 0.0,
+            "response": _agent_response().model_dump(mode="json"),
+            "ng_agent_observations": {
+                "source": "agent",
+                "records": [{"kind": "agent_invocation", "invocation_id": "root", "conversation": [tool_output]}],
+            },
+            "ng_trajectory": {
+                "task_id": "t",
+                "rollout_id": "0-0",
+                # The judge's call comes first, so the policy call's index changes when it is dropped.
+                "model_calls": [call("judge-1", images["judge"]), call("policy-1", images["screen"])],
+                "verifier_invocations": [
+                    {
+                        "invocation_id": "old-verifier",
+                        "status": "failed",
+                        "failure_kind": "judge_failure",
+                        "model_calls": [{"model_call_id": "judge-1"}],
+                    }
+                ],
+            },
+        }
+        assert reference_row_media(failure, location).references == 3
+        store.record_outcome(failure)
+    return output, failure, images
+
+
+@pytest.mark.parametrize("root", ["rollouts_dir", "model_call_capture_dir"])
+async def test_a_rejudgment_forwards_referenced_images_and_its_settled_row_restores_them(tmp_path, monkeypatch, root):
+    """``forward_agent_evidence`` sends the verifier the images a ``row_media: reference`` row keeps as blobs, not
+    its null placeholders, and the selected row that settles the judge failure restores every image it holds."""
+    from pydantic import Field
+
+    from nemo_gym.server_runtime.base_resources_server import BaseVerifyRequest, BaseVerifyResponse
+    from nemo_gym.trajectory.row_media import NG_ROW_MEDIA_KEY, restore_row_media, row_media_dirs
+    from nemo_gym.trajectory.trajectory_record import AgentObservationBundle, TrajectoryRecord
+    from nemo_gym.utils.path_utils import failures_path_for
+
+    class EvidenceVerifyRequest(BaseVerifyRequest):
+        """A /verify that grades from the agent evidence it is forwarded, and echoes it back."""
+
+        ng_trajectory: TrajectoryRecord | None = Field(default=None, exclude_if=lambda value: value is None)
+        ng_agent_observations: AgentObservationBundle | None = Field(
+            default=None, exclude_if=lambda value: value is None
+        )
+
+    class EvidenceVerifyResponse(EvidenceVerifyRequest, BaseVerifyResponse):
+        pass
+
+    output, failure, images = _referenced_judge_failure(tmp_path, root)
+    saved_failure = orjson.dumps(failure)
+    seen: list[tuple[str | None, list[str | None]]] = []
+
+    async def reply(task, json):
+        received = EvidenceVerifyRequest.model_validate(json).model_dump(mode="json")
+        [invocation] = received["ng_agent_observations"]["records"]
+        calls = received["ng_trajectory"]["model_calls"]
+        seen.append(
+            (
+                invocation["conversation"][0]["output"][0]["image_url"],
+                [call["request"]["input"][0]["content"][0]["image_url"] for call in calls],
+            )
+        )
+        graded = received | {
+            "reward": 1.0,
+            "ng_verifier_invocations": [{"invocation_id": "new-verifier", "status": "completed"}],
+        }
+        return json | EvidenceVerifyResponse.model_validate(graded).model_dump(mode="json")
+
+    _verifier(monkeypatch, reply)
+    run_config = {"output_jsonl_fpath": str(output), "forward_agent_evidence": True}
+    assert await rejudge_saved_judge_failures(run_config, output) == 1
+
+    # The verifier graded what the agent saw.
+    assert seen == [(images["screen"], [images["judge"], images["screen"]])]
+    # The judge failure the settlement is bound to stays as it was saved, its media still referenced.
+    assert failures_path_for(output).read_bytes() == saved_failure + b"\n"
+    (settled,) = RolloutStore.read(output, import_legacy=False).selected("success")
+    assert settled["reward"] == 1.0
+    capture_dirs, rollouts_dir = row_media_dirs(output)
+    restored = restore_row_media(settled, capture_dirs=capture_dirs, rollouts_dir=rollouts_dir)
+    assert NG_ROW_MEDIA_KEY not in restored
+    [policy] = restored["ng_trajectory"]["model_calls"]  # the failed judge's call is dropped
+    assert policy["request"]["input"][0]["content"][0]["image_url"] == images["screen"]
+    [invocation] = restored["ng_agent_observations"]["records"]
+    assert invocation["conversation"][0]["output"][0]["image_url"] == images["screen"]
+    # The trajectory, rebuilt from the saved failure, keeps its policy image by reference; the verifier's echo of the
+    # observations replaced them, so they are inline.
+    assert [path[0] for path, _ in settled[NG_ROW_MEDIA_KEY]["blobs"]] == ["ng_trajectory"]
+    # Settled once: a later pass has nothing left to judge.
+    assert await rejudge_saved_judge_failures(run_config, output) == 0
+    assert len(seen) == 1

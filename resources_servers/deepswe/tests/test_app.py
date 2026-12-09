@@ -20,6 +20,7 @@ from nemo_gym.core import (
     ENVIRONMENT_SERVER_FAILED,
     PROVIDER_IO_TIMEOUT,
     PROVIDER_OOM_KILLED,
+    PROVIDER_REQUEST_REJECTED,
     SESSION_LOST,
     VERIFIER_ERROR,
     EpisodeId,
@@ -101,15 +102,16 @@ def _config(
 
 
 def test_agent_failure_policy_uses_shared_defaults_and_accepts_partial_rules(task_assets: Path) -> None:
+    shared = {PROVIDER_OOM_KILLED: OutcomeAction.COUNT_AS_ZERO, PROVIDER_REQUEST_REJECTED: OutcomeAction.FAIL}
     default = _config(task_assets).outcome_policy.by_stage["agent"]
     assert default.default_action == OutcomeAction.FAIL
-    assert default.by_failure_kind == {PROVIDER_OOM_KILLED: OutcomeAction.COUNT_AS_ZERO}
+    assert default.by_failure_kind == shared
     assert default.by_status_code == {}
     override = _config(
         task_assets, agent_policy={"by_failure_kind": {PROVIDER_OOM_KILLED: "count_as_zero"}}
     ).outcome_policy.by_stage["agent"]
     assert override.default_action == OutcomeAction.FAIL
-    assert override.by_failure_kind == {PROVIDER_OOM_KILLED: OutcomeAction.COUNT_AS_ZERO}
+    assert override.by_failure_kind == shared
 
 
 @pytest.mark.parametrize("action", ["verify", "retry"])
@@ -545,7 +547,7 @@ async def test_verifier_reward_json_must_hold_a_binary_reward(
         artifacts["reward.json"] = reward_json
 
     async def execute(command: str, **_kwargs: object) -> SimpleNamespace:
-        if command.endswith("bash /tests/test.sh; fi"):
+        if "bash /tests/test.sh" in command:
             return SimpleNamespace(return_code=0, error_type=None, stdout="", stderr="")
         assert command.startswith("test -f /logs/verifier/")
         return SimpleNamespace(return_code=0 if command.rsplit("/", 1)[1] in artifacts else 1, error_type=None)
@@ -1159,7 +1161,7 @@ async def test_non_oom_verifier_failure_never_returns_an_unmasked_main_row(
 
         async def execute(command: str, **_kwargs: object) -> SimpleNamespace:
             return SimpleNamespace(
-                return_code=0 if command.endswith("bash /tests/test.sh; fi") else 1,
+                return_code=0 if "bash /tests/test.sh" in command else 1,
                 error_type=None,
                 stdout="",
                 stderr="",
@@ -1209,9 +1211,10 @@ async def test_verifier_requires_completed_command_and_valid_artifacts(
     sandbox = AsyncMock()
 
     async def execute(command: str, **_kwargs: object) -> SimpleNamespace:
-        if command.endswith("bash /tests/test.sh; fi"):
+        if "bash /tests/test.sh" in command:
             return SimpleNamespace(return_code=return_code, error_type=error_type, stdout="", stderr="")
-        assert command.startswith("test -f /logs/verifier/")
+        if not command.startswith("test -f /logs/verifier/"):
+            return SimpleNamespace(return_code=1, error_type=None)  # the command saved no exit status
         return SimpleNamespace(return_code=0, error_type=None)
 
     async def download(remote_path: str, local_path: Path) -> None:
@@ -1233,6 +1236,43 @@ async def test_verifier_requires_completed_command_and_valid_artifacts(
     assert sandbox.download.await_count == (0 if error_type == "timeout" else 3)
 
 
+@pytest.mark.parametrize("golden", [False, True])
+async def test_a_patch_that_does_not_apply_is_a_graded_zero_unless_it_is_the_golden_patch(
+    task_assets: Path, tmp_path: Path, monkeypatch: MonkeyPatch, golden: bool
+) -> None:
+    server = DeepSWEResourcesServer(
+        config=_config(task_assets, golden=golden), server_client=MagicMock(spec=ServerClient)
+    )
+    monkeypatch.setattr(server, "_stage_verifier", AsyncMock())
+    sandbox = AsyncMock()
+    # The grader's answer when git apply refuses the patch: reward 0 with apply_failed, and no CTRF report.
+    contents = {"reward.json": '{"reward": 0, "apply_failed": 1}', "run.log": "model.patch failed to apply"}
+
+    async def execute(command: str, **_kwargs: object) -> SimpleNamespace:
+        if "bash /tests/test.sh" in command:
+            return SimpleNamespace(return_code=0, error_type=None, stdout="", stderr="")
+        present = any(command == f"test -f /logs/verifier/{name}" for name in contents)
+        return SimpleNamespace(return_code=0 if present else 1, error_type=None)
+
+    async def download(remote_path: str, local_path: Path) -> None:
+        local_path.write_text(contents[Path(remote_path).name])
+
+    sandbox.exec.side_effect = execute
+    sandbox.download.side_effect = download
+
+    result = await server._run_verifier(sandbox, server._task_store.get("example-task"), b"patch", tmp_path)
+
+    assert result.reward == 0.0
+    if golden:
+        # The reference patch must apply, so a refused golden patch means the task itself is broken.
+        assert result.evaluation_completed is False
+        assert result.verifier_error == "Verifier did not produce /logs/verifier/ctrf.json"
+    else:
+        assert result.evaluation_completed is True
+        assert result.apply_failed is True
+        assert result.verifier_error is None
+
+
 TIMEOUT_NOTICE = "timeout: sending signal TERM to command \u2018bash\u2019"
 
 
@@ -1240,9 +1280,8 @@ def _test_run(return_code: int, *, error_type: str | None = None, notice: bool =
     """A fake verifier sandbox exec: the test command ends as given, and no verifier artifact exists."""
 
     async def execute(command: str, **_kwargs: object) -> SimpleNamespace:
-        if command.startswith("test -f /logs/verifier/"):
-            return SimpleNamespace(return_code=1, error_type=None)
-        assert command.endswith("bash /tests/test.sh; fi")
+        if "bash /tests/test.sh" not in command:
+            return SimpleNamespace(return_code=1, error_type=None)  # no verifier artifact and no saved exit status
         output = "tests/test_mux.py::TestFlowControl::test_sender_pauses \n"
         return SimpleNamespace(
             return_code=return_code,
@@ -1272,8 +1311,11 @@ async def test_tests_stopped_at_their_limit_score_the_model_patch_zero_and_leave
 
     command = sandbox.exec.await_args_list[0]
     assert command.args[0] == (
-        f"if command -v timeout >/dev/null 2>&1; then exec timeout --verbose --kill-after=30 {limit:g} "
-        "bash /tests/test.sh; else exec bash /tests/test.sh; fi"
+        f"mkdir -p /logs/gym-verifier && {{ if command -v timeout >/dev/null 2>&1; then timeout --verbose "
+        f"--kill-after=30 {limit:g} bash /tests/test.sh; else bash /tests/test.sh; fi; }} "
+        ">/logs/gym-verifier/output.log 2>&1; status=$?; "
+        "echo $status >/logs/gym-verifier/exit.tmp && mv -f /logs/gym-verifier/exit.tmp /logs/gym-verifier/exit; "
+        "cat /logs/gym-verifier/output.log; exit $status"
     )
     assert command.kwargs["timeout_s"] == limit + 90
     assert result.reward == 0.0
@@ -1311,6 +1353,36 @@ async def test_an_unconfirmed_deadline_stays_an_ungraded_masked_result(
     assert response.evaluation_completed is False and response.mask_sample is True
     assert response.failure_kind == VERIFIER_ERROR
     assert response.verifier_timeout_s is None
+
+
+async def test_a_lost_exec_stream_is_graded_from_the_exit_status_the_command_saved(
+    task_assets: Path, monkeypatch: MonkeyPatch
+) -> None:
+    server, verifier_sandbox = _verify_server(task_assets, monkeypatch)
+    saved = {
+        "exit": "124\n",
+        "output.log": f"tests/test_mux.py::TestFlowControl::test_sender_pauses \n{TIMEOUT_NOTICE}\n",
+    }
+
+    async def execute(command: str, **_kwargs: object) -> SimpleNamespace:
+        if "bash /tests/test.sh" in command:
+            # The provider ended the stream at its own bound, after the tests had already stopped.
+            return SimpleNamespace(return_code=125, error_type="timeout", stdout="Stream removed", stderr=None)
+        if command.startswith("test -f /logs/verifier/"):
+            return SimpleNamespace(return_code=1, error_type=None)
+        return SimpleNamespace(return_code=0, error_type=None)
+
+    async def download(remote_path: str, local_path: Path) -> None:
+        local_path.write_text(saved[Path(remote_path).name], encoding="utf-8")
+
+    verifier_sandbox.exec.side_effect = execute
+    verifier_sandbox.download.side_effect = download
+
+    response, log = await _verify(server)
+
+    assert response.evaluation_completed is True and response.mask_sample is False
+    assert response.verifier_exit_code == 124
+    _assert_deadline_observed(response, log, server)
 
 
 def _verify_server(task_assets: Path, monkeypatch: MonkeyPatch, **policy: dict) -> tuple:
@@ -2155,18 +2227,18 @@ async def test_verifier_uses_shared_class_override_for_actions_and_saved_result(
 def _environment_seed(
     session_id: str = "resources-session-1", task: str = "example-task"
 ) -> ResourcesSeedSessionRequest:
-    """The seed single_agent_turn_legacy sends for a prepared DeepSWE row."""
+    """The seed single_agent_turn sends for a prepared DeepSWE row."""
     row = _request()
     return ResourcesSeedSessionRequest(
         resources_session_id=session_id,
         episode_id=EpisodeId(rollout_id="rollout-1"),
-        task_id=TaskId(taskset="deepswe_opencode_resources_server", task_id=task),
+        task_id=TaskId(taskset="deepswe", task_id=task),
         task_data={key: row[key] for key in ("task_id", "image", "verifier_metadata")} | {"split": "test"},
     )
 
 
 def _environment_verify_body(seed: ResourcesSeedSessionRequest) -> dict:
-    """The flat verify body single_agent_turn_legacy sends with the seed's session cookie."""
+    """The verify body single_agent_turn sends with the seed's session cookie."""
     return seed.task_data | {key: _request()[key] for key in ("responses_create_params", "response")}
 
 

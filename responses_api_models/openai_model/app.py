@@ -295,6 +295,10 @@ class SimpleModelServerConfig(BaseResponsesAPIModelConfig):
 class SimpleModelServer(SimpleResponsesAPIModel):
     config: SimpleModelServerConfig
 
+    def _hoists_carrier_custom_tools(self) -> bool:
+        # Responses backends receive custom tools as declared; explicit drop policies still apply.
+        return True
+
     def _upstream_body(self, body: BaseModel) -> Dict[str, Any]:
         """extra_body, then the caller's fields, then request_overrides; the model is always the configured one."""
         body_dict = (
