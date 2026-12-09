@@ -341,7 +341,7 @@ the model's `bash` call as `exec`. The adapter preserves this behavior in subseq
 The model server's captured response retains the original sample; the harness transcript and later
 captured requests describe what OpenClaw retained and replayed. These are separate evidence and must
 not be treated as an unchanged token prefix or made equal by altering model requests. The pinned-CLI
-regression compares the adapter with the #5379 provider baseline using actual tool execution.
+regression checks the replayed tool calls, their command results, and the final provider response ID.
 
 Sandbox request support is deliberately explicit:
 
