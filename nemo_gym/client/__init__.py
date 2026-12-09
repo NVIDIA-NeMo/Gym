@@ -12,7 +12,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Calling HTTP endpoints and Gym servers: the shared aiohttp client with retries, and `ServerClient`."""
+"""Calling HTTP endpoints and Gym servers: the shared aiohttp client with retries, `ServerClient`, and
+`ModelServerTextClient` for model calls from scripts."""
 
 # Public API
 from typing import TYPE_CHECKING
@@ -34,6 +35,7 @@ if TYPE_CHECKING:
         request,
         set_global_aiohttp_client,
     )
+    from nemo_gym.client.model_server_text import ModelServerTextClient
     from nemo_gym.client.openai_client import (
         MODEL_RESPONSE_TIMEOUT_REASON,
         RATE_LIMIT_ERROR_CODES,
@@ -58,6 +60,7 @@ _PUBLIC_API = {
     "GlobalAIOHTTPAsyncClientConfig": "http_client",
     "MAX_NUM_TRIES": "http_client",
     "MODEL_RESPONSE_TIMEOUT_REASON": "openai_client",
+    "ModelServerTextClient": "model_server_text",
     "NeMoGymAsyncOpenAI": "openai_client",
     "PermanentEndpointError": "openai_client",
     "RATE_LIMIT_ERROR_CODES": "openai_client",
