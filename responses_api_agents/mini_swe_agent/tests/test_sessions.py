@@ -629,8 +629,15 @@ async def test_a_submitted_run_is_completed_with_usage_and_observations(agent) -
     assert (sandbox_record.outcome, sandbox_record.exit_code, sandbox_record.error_type) == ("completed", 0, None)
 
 
-@pytest.mark.parametrize("exit_status", ["LimitsExceeded", "ContextWindowExceededError"])
-async def test_a_limit_stop_is_incomplete_and_verifiable(agent, exit_status) -> None:
+@pytest.mark.parametrize(
+    ("exit_status", "failure_kind"),
+    [
+        ("LimitsExceeded", "agent_limit"),
+        ("TimeExceeded", "agent_timeout"),
+        ("ContextWindowExceededError", "model_context_limit"),
+    ],
+)
+async def test_a_limit_stop_is_incomplete_and_verifiable(agent, exit_status, failure_kind) -> None:
     trajectory = native_trajectory()
     trajectory["info"]["exit_status"] = exit_status
     state = state_for(agent)
@@ -640,6 +647,7 @@ async def test_a_limit_stop_is_incomplete_and_verifiable(agent, exit_status) -> 
 
     assert response.status == "incomplete"
     assert response.metadata["mini_swe_termination"] == exit_status
+    assert json.loads(response.metadata[AGENT_OUTCOME_METADATA_KEY]) == {"failure_kind": failure_kind}
 
 
 async def test_a_deadline_stop_is_incomplete_with_partial_work(agent) -> None:
@@ -653,6 +661,7 @@ async def test_a_deadline_stop_is_incomplete_with_partial_work(agent) -> None:
 
     assert response.status == "incomplete"
     assert response.metadata["stop_reason"] == "wall_time"
+    assert json.loads(response.metadata[AGENT_OUTCOME_METADATA_KEY]) == {"failure_kind": "agent_timeout"}
     assert [item.type for item in response.output][-1] == "function_call"
     invocation = state.observations.records[0]
     assert invocation.stop_reason == "wall_time"
@@ -1145,7 +1154,7 @@ async def test_the_vllm_context_window_reply_ends_the_run_incomplete(agent) -> N
 
     assert response.status == "incomplete"
     assert response.metadata["mini_swe_termination"] == "ContextWindowExceededError"
-    assert AGENT_OUTCOME_METADATA_KEY not in response.metadata
+    assert json.loads(response.metadata[AGENT_OUTCOME_METADATA_KEY]) == {"failure_kind": "model_context_limit"}
 
 
 @pytest.mark.parametrize("tool_choice", [{"type": "function", "name": "get_weather"}, "none"])

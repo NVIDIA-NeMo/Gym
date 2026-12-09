@@ -191,7 +191,7 @@ response and the reported conversation.
 | mini-SWE ended with | Response | Verified |
 | --- | --- | --- |
 | `Submitted` | `completed` | Yes |
-| `LimitsExceeded`, `TimeExceeded`, a context-window error (including the empty reply that Gym's vLLM Model Server marks `nemo_gym_context_window_exceeded`, which mini-SWE rejects until `RepeatedFormatError`), Gym's deadline after a model call returned, or a rollout stop | `incomplete`; `mini_swe_termination` names it | Yes |
+| `LimitsExceeded`, `TimeExceeded`, a context-window error (including the empty reply that Gym's vLLM Model Server marks `nemo_gym_context_window_exceeded`, which mini-SWE rejects until `RepeatedFormatError`), Gym's deadline after a model call returned, or a rollout stop | `incomplete`; `mini_swe_termination` names it. `ng_agent_outcome` names the limit: `agent_limit` for `LimitsExceeded`, `agent_timeout` for `TimeExceeded` and for Gym's deadline, `model_context_limit` for a context-window error. A rollout stop states none. | Yes |
 | Gym's deadline before any model call returned | `failed`, `AgentDeadline`, with `ng_agent_outcome` `unknown`; no model transport cause is inferred | By the outcome policy, which retries it by default |
 | No exit status: the run was killed mid-step, by its own command or an OOM kill. The runner saves before each step's commands run, so the step's model call is kept. | `incomplete`, `killed` | Yes |
 | No exit status: close stopped the run | `incomplete`, `cancelled` | No: a closed episode is not verified |
