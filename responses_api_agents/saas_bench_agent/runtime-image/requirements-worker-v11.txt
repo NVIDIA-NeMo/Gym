@@ -1,0 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+browser-use==0.13.8
+mcp==1.26.0
+playwright==1.65.2
+PyMuPDF==1.26.7

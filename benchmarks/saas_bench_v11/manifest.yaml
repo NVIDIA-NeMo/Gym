@@ -1,0 +1,43 @@
+name: saas_bench_v11
+version: 1.1.0
+experimental: true
+kind: benchmark
+integration_profile: custom-gym-agent-loop
+domain: agent
+description: SaaS Bench v1.1 evaluation with OpenCode and Browser-Use
+modality: [text, image]
+licensing: CC-BY-4.0
+authors: [SaaS-Bench Authors]
+maintainers: [bpritam14]
+capabilities:
+- tool_and_computer_use
+- tool_and_computer_use/browser_and_web_tasks
+- tool_and_computer_use/mcp_tool_use
+- planning_and_autonomy/long_horizon_execution
+- multimodal_input_understanding
+domains: [business_management]
+primary_metric: reward
+requirements:
+  gpu: false
+  network: allowlist
+reward:
+  range: [0.0, 1.0]
+  higher_is_better: true
+determinism: stochastic
+agent_server: saas_bench_agent
+resources_server: null
+datasets:
+- name: saas_bench_v11
+  type: benchmark
+  jsonl_fpath: benchmarks/saas_bench_v11/data/saas_bench_v11_benchmark.jsonl
+  prompt_config: null
+  prepare_script: benchmarks/saas_bench_v11/prepare.py
+  num_repeats: 1
+model_server: policy_model
+canonical_split: full
+prompt_source: prepared
+adopted_from:
+  source: https://github.com/UniPat-AI/SaaS-Bench
+  ref: bc95ed489aa4fc5bc74b0a227568ccd2d1a39756
+  reconciled: '2026-12-08'
+lifecycle: active

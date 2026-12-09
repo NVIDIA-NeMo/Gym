@@ -1,0 +1,149 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Exercise v1.1 reviewer cases through grading, preparation and cleanup."""
+
+import ast
+import importlib
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from responses_api_agents.saas_bench_agent.tests.test_wrapper_actor import native as native
+from responses_api_agents.saas_bench_agent.v11_runtime import RELEASE
+
+
+@pytest.mark.parametrize("missing_summary", [False, True])
+def test_verifier_requires_summary_and_retains_task_failures(native, tmp_path, missing_summary):
+    runner = importlib.import_module("saas_bench.verify_runner")
+    script = tmp_path / "verify.py"
+    report = "[PASS] (1pt) completed check\n"
+    if not missing_summary:
+        report += "[FAIL] (3pt) required user field  (exception: Status field not found)\n"
+        report += "SCORE: 0.250 PASS: False (1/4)\n"
+    script.write_text(f"import sys\nprint({report!r},file=sys.stderr)\nsys.exit(1)\n")
+    result = runner.run_verify(
+        {"task_id": "fixture", "verify_py_path": str(script)}, 0, {}, "localhost", str(tmp_path)
+    )
+    if missing_summary:
+        assert result["status"] == "ERROR" and result["score"] == 0
+        assert "SCORE line" in result["error"]
+    else:
+        assert result["status"] == "FAIL" and result["score"] == 0.25
+        assert result["checks"][1]["status"] == "FAIL"
+
+
+@pytest.mark.parametrize("invalid", ["json", "description"])
+def test_public_training_preparation_rejects_partial_inventory(native, tmp_path, monkeypatch, invalid):
+    from benchmarks.saas_bench_v11 import prepare
+
+    bundle = tmp_path / "bundle"
+    for name in ["saas_bench/__init__.py", "saas_bench/opencode/__init__.py"]:
+        target = bundle / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("")
+    for name in ["loader.py", "opencode/core.py", "opencode/prompts.py"]:
+        shutil.copy2(RELEASE / "saas_bench" / name, bundle / "saas_bench" / name)
+    (bundle / "saas_bench/apps.yaml").write_text("apps:\n  fixture: {}\n")
+    (bundle / "environment-manifest.json").write_text(json.dumps({"training_tasks_dir": "custom"}))
+    for name in ["valid", "broken"]:
+        task = bundle / "custom" / name
+        task.mkdir(parents=True)
+        (task / "meta.json").write_text(json.dumps({"task_id": name, "meta_data": {"sites": ["fixture"]}}))
+        (task / "description.md").write_text("Create the requested record")
+    bad = bundle / "custom/broken"
+    if invalid == "json":
+        (bad / "meta.json").write_text("{invalid")
+    else:
+        (bad / "description.md").unlink()
+    monkeypatch.setattr(prepare, "prepare_bundle", lambda **kwargs: bundle)
+    output = tmp_path / "train.jsonl"
+    with pytest.raises(subprocess.CalledProcessError):
+        prepare.prepare(
+            data_dir=tmp_path,
+            image_dir=tmp_path,
+            raw_images_dir=tmp_path,
+            bundle_root=bundle,
+            output_fpath=output,
+            training_tasks=bundle / "custom",
+            purpose="grpo",
+        )
+    assert not output.exists()
+
+
+def test_hosted_pacer_reservations_survive_a_second_read(native, tmp_path, monkeypatch):
+    path = RELEASE / "saas_bench/sdg/agent_exploration.py"
+    function = next(
+        node for node in ast.parse(path.read_text()).body if getattr(node, "name", "") == "_take_hosted_request_slot"
+    )
+    clock = SimpleNamespace(now=100.0, delays=[])
+
+    def sleep(delay):
+        clock.delays.append(delay)
+        clock.now += delay
+
+    namespace = {"os": os, "Path": Path, "time": SimpleNamespace(time=lambda: clock.now, sleep=sleep)}
+    exec(compile(ast.Module(body=[function], type_ignores=[]), str(path), "exec"), namespace)
+    monkeypatch.setenv("SAAS_EXPLORATION_API_PACE_FILE", str(tmp_path / "pace"))
+    monkeypatch.setenv("SAAS_EXPLORATION_API_MIN_INTERVAL_SECONDS", "10")
+    assert namespace["_take_hosted_request_slot"]() == 0
+    assert namespace["_take_hosted_request_slot"]() == 10
+    assert clock.delays == [10]
+    assert float((tmp_path / "pace").read_text()) == 110
+
+
+@pytest.mark.parametrize("date,passed", [(None, False), ("2025-05-13", False), ("2025-05-14", True)])
+def test_captured_at_null_does_not_satisfy_the_required_date(native, date, passed):
+    path = RELEASE / "tasks/uni-m/Software/software_025/verify.py"
+    function = next(
+        node for node in ast.parse(path.read_text()).body if getattr(node, "name", "") == "check_6_captured_at"
+    )
+    with sqlite3.connect(":memory:") as database:
+        database.execute("CREATE TABLE database_field (id INTEGER, table_id INTEGER, name TEXT)")
+        database.execute("INSERT INTO database_field VALUES (2, 1, 'Captured At')")
+        database.execute("CREATE TABLE database_table_1 (trashed BOOLEAN, field_2 TEXT)")
+        database.execute("INSERT INTO database_table_1 VALUES (false, ?)", (date,))
+        results = []
+
+        def query(sql):
+            return str(database.execute(sql.replace("::text", "")).fetchone()[0])
+
+        namespace = {
+            "_get_baserow_table_id": lambda: 1,
+            "baserow_db_query": query,
+            "get_lint_truth": lambda: {"total": 1},
+            "check": lambda *args: results.append(args),
+        }
+        exec(compile(ast.Module(body=[function], type_ignores=[]), str(path), "exec"), namespace)
+        namespace["check_6_captured_at"]()
+        assert len(results) == 1 and results[0][2] is passed
+
+
+def test_failed_enroot_removal_retains_the_cleanup_journal(native, tmp_path, monkeypatch):
+    slots = importlib.import_module("saas_bench.enroot_slot")
+    state, data = tmp_path / "state", tmp_path / "worker-data"
+    state.mkdir()
+    (data / "fixture").mkdir(parents=True)
+    journal = state / "fixture.enroot.pid"
+    journal.write_text("0")
+    monkeypatch.setattr(slots, "_STATE_DIR", state)
+    monkeypatch.setattr(slots, "_ENROOT_DATA_PATH", str(data))
+    monkeypatch.setattr(slots, "_kill_process_group", lambda *args: None)
+    monkeypatch.setattr(slots, "_kill_pid", lambda *args: None)
+    monkeypatch.setattr(slots.time, "sleep", lambda *args: None)
+    monkeypatch.setattr(slots.subprocess, "run", lambda *args, **kwargs: SimpleNamespace(returncode=1))
+    with pytest.raises(RuntimeError, match="journal retained"):
+        slots.stop_enroot_app("fixture")
+    assert journal.exists() and (data / "fixture").exists()
+
+
+def test_v11_benchmark_catalog_manifest(native):
+    from nemo_gym.environment import load_manifest
+
+    manifest = load_manifest(RELEASE.parents[2] / "benchmarks/saas_bench_v11/manifest.yaml")
+    assert manifest.name == "saas_bench_v11" and manifest.experimental
