@@ -228,15 +228,21 @@ def configure_model_calls(
         calls = message.get("tool_calls") or []
         functions = [call.get("function") for call in calls]
         ids_match = [call.get("id") for call in calls] == provider_data.get("gym_sampled_tool_ids", [])
+        sampled = provider_data.get("gym_sampled_text")
         if (
-            (ids_match or retain_inline_tokens_on_tool_id_change)
+            sampled is not None
+            and (ids_match or retain_inline_tokens_on_tool_id_change)
             and functions == provider_data.get("gym_sampled_functions", [])
-            and "gym_sampled_text" in provider_data
-            and _retains_sampled_text(provider_data["gym_sampled_text"], message)
         ):
-            message.update(provider_data.get("gym_training", {}))
-            if not calls:
-                remember_message(message, provider_data.get("gym_response_id"))
+            if _retains_sampled_text(sampled, message):
+                message.update(provider_data.get("gym_training", {}))
+                if not calls:
+                    remember_message(message, provider_data.get("gym_response_id"))
+            elif finish_reason == "length" and not calls and isinstance(sampled.get("content"), str):
+                # Hermes's continuation trail keeps the sampled fragment tokens while trimming displayed whitespace.
+                trimmed = {**sampled, "content": sampled["content"].strip()}
+                if _retains_sampled_text(trimmed, message):
+                    message.update(provider_data.get("gym_training", {}))
         return message
 
     def handle_max_iterations(messages: list[dict[str, Any]], api_call_count: int) -> str:
