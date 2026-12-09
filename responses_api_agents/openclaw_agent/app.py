@@ -110,6 +110,7 @@ from nemo_gym.sandbox import (
 from nemo_gym.server_runtime import BaseRunRequest, BaseVerifyResponse, MCPStreamableHTTPConnection, MCPToolAccess
 from nemo_gym.trajectory import (
     AgentEpisode,
+    AgentInvocation,
     AgentObservationBundle,
     ObservationGap,
 )
@@ -120,6 +121,7 @@ from responses_api_agents.openclaw_agent.observability import (
     build_openclaw_observation_tree,
     build_openclaw_observations,
     discover_openclaw_session_tree,
+    openclaw_session_own_events,
     parse_openclaw_session_events,
     reconcile_openclaw_calls,
 )
@@ -1593,9 +1595,15 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         if not output:
             output = fallback
         assistants = _model_call_messages(events)
-        # Usage counts the sub-agents' model calls too; the outcome below is the root session's own.
+        # Usage counts the sub-agents' model calls too; the outcome below is the root session's own. A forked
+        # sub-agent's transcript starts with a copy of its parent's entries: their calls are its parent's.
         usage_messages, identity_gaps = _unique_usage_messages(
-            assistants + [message for _, _, child in tree[1:] for message in _model_call_messages(child)]
+            assistants
+            + [
+                message
+                for _, _, child in tree[1:]
+                for message in _model_call_messages(openclaw_session_own_events(child))
+            ]
         )
         gaps.extend(identity_gaps)
         # Auxiliary summarization can consume tokens and then abort before a
@@ -1641,19 +1649,27 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         if not assistants:
             # The legacy envelope parser defaults missing counters to zero.
             # Harness totals retain valid subtotals without coercing malformed cache values.
+            # The envelope counts the root session's calls in the command's turn. It adds to what the sub-agents'
+            # transcripts measured; the gap stays for the root calls it does not cover.
             cache_read = raw_usage.get("cacheRead")
-            cached_tokens = cache_read if type(cache_read) is int and cache_read > 0 else None
+            root_cached_tokens = cache_read if type(cache_read) is int and cache_read > 0 else None
             input_count, output_count = raw_usage.get("input"), raw_usage.get("output")
-            input_tokens = input_count if type(input_count) is int and input_count >= 0 else 0
-            output_tokens = output_count if type(output_count) is int and output_count >= 0 else 0
-            input_tokens += cached_tokens or 0
-            if cached_tokens is None:
+            input_tokens += input_count if type(input_count) is int and input_count >= 0 else 0
+            output_tokens += output_count if type(output_count) is int and output_count >= 0 else 0
+            input_tokens += root_cached_tokens or 0
+            if not usage_messages:
+                cached_tokens = root_cached_tokens
+            elif cached_tokens is not None and root_cached_tokens is not None:
+                cached_tokens += root_cached_tokens
+            else:
+                cached_tokens = None
+            if root_cached_tokens is None:
                 gaps.append(ObservationGap(code="cached_token_usage_unavailable"))
             gaps.append(
                 ObservationGap(code="model_call_usage_unavailable", detail="Only CLI envelope totals available")
             )
         # The envelope total counts a call without a reasoning count as zero, so it never stands in for them.
-        reasoning_tokens = _reasoning_tokens(usage_messages)
+        reasoning_tokens = _reasoning_tokens(usage_messages) if assistants else None
         if reasoning_tokens is None:
             gaps.append(ObservationGap(code="reasoning_token_usage_unavailable"))
         result = state.session.cleanup
@@ -1741,6 +1757,33 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
                     runtime_log=artifacts.get("stderr.log", ""),
                     capture_correlated=capture_correlated,
                 )
+                reported = {
+                    record.invocation_id
+                    for record in state.observations.records
+                    if isinstance(record, AgentInvocation)
+                }
+                # A gap names the root invocation by its ID here, and a session that is not reported has no gap.
+                tree_gaps = [
+                    gap.model_copy(update={"invocation_id": session_id}) if gap.invocation_id == root_key else gap
+                    for gap in tree_gaps
+                    if not (
+                        gap.code == "agent_transcript_unavailable"
+                        and gap.invocation_id in {key for key, _, _ in tree[1:]} - reported
+                    )
+                ]
+                # The session index names each session whose transcript is missing, once.
+                missing = {gap.invocation_id for gap in tree_gaps if gap.code == "agent_transcript_unavailable"}
+                state.observations.gaps = [
+                    gap
+                    for gap in state.observations.gaps
+                    if gap.code != "agent_transcript_unavailable" or gap.invocation_id not in missing
+                ]
+                if session_id in missing:
+                    gaps = [
+                        gap
+                        for gap in gaps
+                        if gap.code != "agent_transcript_unavailable" or gap.invocation_id is not None
+                    ]
             else:
                 state.observations = build_openclaw_observations(
                     session_id,

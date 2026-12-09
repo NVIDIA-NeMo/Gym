@@ -624,6 +624,19 @@ def _spawn_events(call_id: str, entry: int, result: dict, *, tool: str = "sessio
     ]
 
 
+def _fork_header(inherited_through: str) -> dict:
+    """The transcript header of a forked session: ``inheritedThrough`` names the last entry it copied."""
+    return {"type": "session", "id": "fork-session", "inheritedThrough": [inherited_through]}
+
+
+def _linked(events: list[dict]) -> list[dict]:
+    """Give each entry its predecessor as parent, as OpenClaw links the entries of one conversation path."""
+    return [
+        {**event, "parentId": previous.get("id") if previous else None}
+        for previous, event in zip([None, *events], events)
+    ]
+
+
 def test_a_fork_does_not_repeat_the_spawns_and_tool_executions_its_transcript_inherits() -> None:
     from responses_api_agents.openclaw_agent.app import openclaw_session_conversation
 
@@ -631,19 +644,24 @@ def test_a_fork_does_not_repeat_the_spawns_and_tool_executions_its_transcript_in
     # `context="fork"`, whose transcript starts with the root's entries up to its own spawn call.
     removed = _spawn_events("spawn-1", 1, {"status": "accepted", "childSessionKey": "removed"})
     forked = _spawn_events("spawn-2", 3, {"status": "accepted", "childSessionKey": "fork"})
-    root_events = [*removed, *forked]
+    root_events = _linked([*removed, *forked])
     fork_events = [
-        *removed,
-        forked[0],
-        {
-            "type": "message",
-            "id": "entry-5",
-            "message": {
-                "role": "assistant",
-                "responseId": "fork-response",
-                "content": [{"type": "text", "text": "x"}],
-            },
-        },
+        _fork_header("entry-3"),
+        *_linked(
+            [
+                *removed,
+                forked[0],
+                {
+                    "type": "message",
+                    "id": "entry-5",
+                    "message": {
+                        "role": "assistant",
+                        "responseId": "fork-response",
+                        "content": [{"type": "text", "text": "x"}],
+                    },
+                },
+            ]
+        ),
     ]
 
     bundle = build_openclaw_observation_tree(
@@ -672,6 +690,99 @@ def test_a_fork_does_not_repeat_the_spawns_and_tool_executions_its_transcript_in
         "message",
     ]
     assert not [gap for gap in bundle.gaps if gap.invocation_id == "fork" and gap.code.startswith("tool_")]
+
+
+@pytest.mark.parametrize("root_readable", [False, True])
+def test_a_fork_reports_only_what_its_own_entries_record(root_readable) -> None:
+    from responses_api_agents.openclaw_agent.app import openclaw_session_conversation
+
+    model = ModelServerRef(type="responses_api_models", name="model")
+    # The root ran a command, spawned a sub-agent with `cleanup="delete"`, which has left the store, compacted its
+    # context and spawned a fork, whose transcript starts with a copy of those entries.
+    root_events = _linked(
+        [
+            *_spawn_events("exec-1", 1, {"status": "completed"}, tool="exec"),
+            *_spawn_events("spawn-1", 3, {"status": "accepted", "childSessionKey": "removed"}),
+            {"type": "compaction", "id": "entry-5", "summary": "so far", "tokensBefore": 9, "tokensAfter": 3},
+            *_spawn_events("spawn-2", 6, {"status": "accepted", "childSessionKey": "fork"}),
+        ]
+    )
+    fork_events = [
+        _fork_header("entry-6"),
+        *_linked(
+            [
+                *root_events[:6],
+                {
+                    "type": "message",
+                    "id": "entry-8",
+                    "message": {
+                        "role": "assistant",
+                        "responseId": "fork-response",
+                        "content": [{"type": "text", "text": "x"}],
+                    },
+                },
+            ]
+        ),
+    ]
+    # With an unreadable root transcript, the fork's header is all that says which entries are copies.
+    root_events = root_events if root_readable else []
+
+    bundle = build_openclaw_observation_tree(
+        [
+            ("root", None, openclaw_session_conversation(root_events), root_events),
+            ("fork", "root", openclaw_session_conversation(fork_events), fork_events),
+        ],
+        model_ref=model,
+    )
+
+    AgentObservationBundle.model_validate(bundle.model_dump())
+    invocations = {record.invocation_id: record for record in _records(bundle, AgentInvocation)}
+    fork = invocations["fork"]
+    assert [call.response_id for call in fork.model_calls] == ["fork-response"]
+    # The copied entries are still part of what the fork saw.
+    assert [item.type for item in fork.conversation][:2] == ["function_call", "function_call_output"]
+    assert not [gap for gap in bundle.gaps if gap.invocation_id == "fork" and gap.code.startswith("tool_")]
+    # The removed sub-agent is the root's, also when only the fork's copy of the spawn result is left.
+    removed = invocations["removed"]
+    assert (removed.parent_invocation_id, removed.spawned_by_tool_call_id) == ("root", "spawn-1")
+    root_calls = [call.response_id for call in invocations["root"].model_calls]
+    tools = [(tool.invocation_id, tool.tool_call_id) for tool in _records(bundle, ToolCallObservation)]
+    compactions = [record.invocation_id for record in _records(bundle, ContextCompactionObservation)]
+    if root_readable:
+        assert root_calls == ["response-exec-1", "response-spawn-1", "response-spawn-2"]
+        assert tools == [("root", "exec-1"), ("root", "spawn-1"), ("root", "spawn-2")]
+        assert compactions == ["root"]
+    else:
+        assert (root_calls, tools, compactions) == ([], [], [])
+
+
+@pytest.mark.parametrize("child_ran", [False, True])
+def test_a_failed_spawn_whose_reserved_session_stays_in_the_store_reports_no_sub_agent(child_ran) -> None:
+    # OpenClaw wrote the sub-agent's session before the spawn failed, and could not remove it afterwards.
+    failed = {"status": "error", "childSessionKey": "reserved", "error": "could not prepare the fork"}
+    root_events = _spawn_events("spawn-1", 1, failed)
+    child_events = [{"type": "session", "id": "reserved-session"}]
+    if child_ran:
+        child_events.append(
+            {
+                "type": "message",
+                "id": "entry-9",
+                "message": {"role": "assistant", "responseId": "child-response", "content": []},
+            }
+        )
+
+    bundle = build_openclaw_observation_tree([("root", None, [], root_events), ("reserved", "root", [], child_events)])
+
+    invocations = _records(bundle, AgentInvocation)
+    if child_ran:
+        # Its own transcript shows that it ran, whatever the spawn result says.
+        assert [(record.invocation_id, record.spawned_by_tool_call_id) for record in invocations] == [
+            ("root", None),
+            ("reserved", "spawn-1"),
+        ]
+    else:
+        assert [record.invocation_id for record in invocations] == ["root"]
+        assert not [gap for gap in bundle.gaps if gap.invocation_id == "reserved"]
 
 
 @pytest.mark.parametrize(

@@ -169,6 +169,40 @@ def discover_openclaw_session_tree(
     return sessions, gaps
 
 
+def openclaw_inherited_entry_ids(events: Iterable[dict[str, Any]]) -> set[str]:
+    """Return the IDs of the entries that a session's transcript copied from the session it was forked from.
+
+    The transcript header's ``inheritedThrough`` field names the last copied entry of each copied path; the entries
+    on the way from the transcript's first entry to it are the copies. A transcript without the field has none.
+    """
+    events = list(events)
+    header = next((event for event in events if event.get("type") == "session"), {})
+    through = header.get("inheritedThrough")
+    parents = {
+        entry_id: event.get("parentId")
+        for event in events
+        if event.get("type") != "session" and isinstance((entry_id := event.get("id")), str)
+    }
+    inherited: set[str] = set()
+    for entry_id in through if isinstance(through, list) else []:
+        while isinstance(entry_id, str) and entry_id in parents and entry_id not in inherited:
+            inherited.add(entry_id)
+            entry_id = parents[entry_id]
+    return inherited
+
+
+def _is_inherited(event: dict[str, Any], inherited_entry_ids: Collection[str]) -> bool:
+    entry_id = event.get("id")
+    return event.get("type") != "session" and isinstance(entry_id, str) and entry_id in inherited_entry_ids
+
+
+def openclaw_session_own_events(events: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return a session's transcript events without the entries it copied from the session it was forked from."""
+    events = list(events)
+    inherited = openclaw_inherited_entry_ids(events)
+    return [event for event in events if not _is_inherited(event, inherited)]
+
+
 def _tool_call_ids(events: Iterable[dict[str, Any]], tool_name: str | None = None) -> set[str]:
     """Return the IDs of the tool calls that assistant messages make, or only of the calls to ``tool_name``."""
     call_ids: set[str] = set()
@@ -237,28 +271,48 @@ def build_openclaw_observation_tree(
     result; otherwise a ``subagent_spawn_tool_unavailable`` gap is reported for it. A sub-agent that a
     ``sessions_spawn`` result accepted and that is not among ``sessions``, as one spawned with ``cleanup="delete"``
     is once it ends, keeps an invocation with its parent and spawn call, and gaps say that its transcript, its
-    usage and which model calls it made are unavailable. A sub-agent spawned with ``context="fork"`` repeats its
-    parent's messages: they stay in its conversation, and the model calls they name, the tool calls they make and
-    the sub-agents they spawn stay with the session that made them. ``runtime_log`` is the root session's run log.
+    usage and which model calls it made are unavailable. A failed ``sessions_spawn`` reports no sub-agent, also when
+    the session it reserved is among ``sessions``, unless that session's transcript holds a model call of its own.
+
+    A sub-agent spawned with ``context="fork"`` starts its transcript with a copy of its parent's entries, which
+    its header's ``inheritedThrough`` field identifies. They stay in its conversation, and the model calls they
+    name, the tool calls they make, the context compactions and the sub-agents they spawn stay with the session
+    that made them. A copied spawn result that no session's own entries hold, as when the parent's transcript is
+    unavailable, is the fork's parent's. ``runtime_log`` is the root session's run log.
     """
     combined = AgentObservationBundle(source=OPENCLAW_OBSERVATION_SOURCE)
     sessions = [
         (invocation_id, parent_id, conversation, list(events))
         for invocation_id, parent_id, conversation, events in sessions
     ]
-    # Sessions are ordered parents first, and a forked transcript keeps the entry IDs of the messages it repeats, so
-    # an entry an earlier session holds is inherited, and the first session that names a model call made it.
+    # Sessions are ordered parents first. A session's own entries say which sub-agents it spawned; the entries a
+    # fork copied say it of the fork's parent, when no session's own entries name that sub-agent.
     spawned: dict[str, dict[str, tuple[str, bool]]] = {}
-    inherited_tool_calls: dict[str, set[str]] = {}
-    seen_entries: set[str] = set()
-    for invocation_id, _, _, events in sessions:
-        entry_ids = [event.get("id") if isinstance(event.get("id"), str) else None for event in events]
-        inherited = [entry_id in seen_entries for entry_id in entry_ids]
-        seen_entries.update(filter(None, entry_ids))
-        spawned[invocation_id] = _spawn_tool_calls(event for event, old in zip(events, inherited) if not old)
-        inherited_tool_calls[invocation_id] = _tool_call_ids(event for event, old in zip(events, inherited) if old)
+    inherited_entries: dict[str, set[str]] = {}
+    ran: set[str] = set()
+    for invocation_id, parent_id, _, events in sessions:
+        inherited = inherited_entries[invocation_id] = openclaw_inherited_entry_ids(events)
+        own = [event for event in events if not _is_inherited(event, inherited)]
+        spawned[invocation_id] = _spawn_tool_calls(own)
+        if any(
+            event.get("type") == "message"
+            and isinstance(event.get("message"), dict)
+            and event["message"].get("role") == "assistant"
+            for event in own
+        ):
+            ran.add(invocation_id)
+        if parent_id not in spawned or not inherited:
+            continue
+        for child_id, spawn in _spawn_tool_calls(event for event in events if _is_inherited(event, inherited)).items():
+            if not any(child_id in children for children in spawned.values()):
+                spawned[parent_id][child_id] = spawn
+    session_ids = {invocation_id for invocation_id, _, _, _ in sessions}
     owned_responses: set[str] = set()
     for invocation_id, parent_id, conversation, events in sessions:
+        spawn_call_id, accepted = spawned.get(parent_id, {}).get(invocation_id, (None, True))
+        if not accepted and invocation_id not in ran:
+            # The failed spawn left the session it had reserved in the store, and no agent ran in it.
+            continue
         bundle = build_openclaw_observations(
             invocation_id,
             conversation,
@@ -268,8 +322,11 @@ def build_openclaw_observation_tree(
             capture_correlated=capture_correlated,
             model_ref=model_ref,
             runtime_log=runtime_log if parent_id is None else "",
-            inherited_tool_calls=inherited_tool_calls[invocation_id],
+            inherited_entry_ids=inherited_entries[invocation_id],
         )
+        for gap in bundle.gaps:
+            if gap.code == "agent_transcript_unavailable" and gap.invocation_id is None:
+                gap.invocation_id = invocation_id
         combined.gaps.extend(gap for gap in bundle.gaps if gap.code != "subagent_hierarchy_unavailable")
         invocation = next((record for record in bundle.records if isinstance(record, AgentInvocation)), None)
         if invocation is None:
@@ -285,7 +342,7 @@ def build_openclaw_observation_tree(
         owned_responses.update(call.response_id for call in invocation.model_calls if call.response_id)
         combined.records.extend(bundle.records)
         if parent_id is not None:
-            invocation.spawned_by_tool_call_id = spawned.get(parent_id, {}).get(invocation_id, (None, False))[0]
+            invocation.spawned_by_tool_call_id = spawn_call_id
             if invocation.spawned_by_tool_call_id is None:
                 combined.gaps.append(
                     ObservationGap(
@@ -295,7 +352,7 @@ def build_openclaw_observation_tree(
                 )
     for parent_id, children in spawned.items():
         for child_id, (call_id, accepted) in children.items():
-            if child_id in spawned or not accepted:
+            if child_id in session_ids or not accepted:
                 continue
             combined.records.append(
                 AgentInvocation(
@@ -364,14 +421,18 @@ def build_openclaw_observations(
     capture_correlated: bool = False,
     model_ref: ModelServerRef | None = None,
     runtime_log: str = "",
-    inherited_tool_calls: Collection[str] = (),
+    inherited_entry_ids: Collection[str] = (),
 ) -> AgentObservationBundle:
     """Build one session's observations from its conversation and transcript events.
 
-    ``inherited_tool_calls`` holds the IDs of tool calls that a forked session's transcript repeats from its
-    parent: they stay in the conversation, and get no tool execution record or tool gap here.
+    ``inherited_entry_ids`` holds the IDs of the transcript entries that a forked session copied from its parent
+    (see ``openclaw_inherited_entry_ids``). They stay in the conversation; the model calls, tool executions and
+    context compactions reported here are those of the session's own entries, and a copied tool call gets no tool
+    gap.
     """
     events = list(events)
+    own_events = [event for event in events if not _is_inherited(event, inherited_entry_ids)]
+    inherited_tool_calls = _tool_call_ids(event for event in events if _is_inherited(event, inherited_entry_ids))
     openclaw_session_id = next(
         (
             event.get("id")
@@ -403,7 +464,7 @@ def build_openclaw_observations(
     response_ids = list(
         dict.fromkeys(
             response_id
-            for event in events
+            for event in own_events
             if event.get("type") == "message"
             and isinstance((message := event.get("message")), dict)
             and message.get("role") == "assistant"
@@ -434,7 +495,7 @@ def build_openclaw_observations(
         r"compactionCount=(\d+) willRetry=(?:true|false)",
         runtime_log,
     )
-    compaction_count = sum(event.get("type") == "compaction" for event in events)
+    compaction_count = sum(event.get("type") == "compaction" for event in own_events)
     automatic = (
         bool(completed)
         and len({run_id for run_id, _ in completed}) == 1
@@ -458,7 +519,7 @@ def build_openclaw_observations(
             )
     tools: dict[str, ToolCallObservation] = {}
 
-    for event in events:
+    for event in own_events:
         if not isinstance(event, dict) or "raw" in event:
             bundle.gaps.append(ObservationGap(code="agent_artifact_record_unparseable"))
             continue

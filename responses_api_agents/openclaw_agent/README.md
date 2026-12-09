@@ -519,13 +519,20 @@ What the adapter reports:
   sub-agents' results arrived.
 - **Usage:** the model calls of the root session and of every sub-agent. Sub-agents call the model through the same
   provider entry, so their calls carry the root session's `x-session-id` and model call capture counts them.
+  When the root session's transcript is missing, the usage is what the sub-agents' transcripts measured plus the
+  usage summary of the root command, and a `model_call_usage_unavailable` gap stays for the root calls that the
+  summary does not cover.
 - **Observations:** one invocation per session. A sub-agent's invocation names its parent and the `sessions_spawn`
   call that started it, and owns the model calls its transcript names. A call no transcript names, such as a
-  rejected attempt, stays with the root invocation. A sub-agent spawned with `context="fork"` keeps the messages
-  it inherited in its conversation; the model calls, tool executions and spawns they name stay with its parent.
-  A failed `sessions_spawn` reports no sub-agent, even when its result names a session key. The transcripts of up to
-  64 sub-agent sessions are collected; a session whose transcript is missing is reported as an
-  `agent_transcript_unavailable` gap, and a session index that cannot be read as `subagent_hierarchy_unavailable`.
+  rejected attempt, stays with the root invocation. A sub-agent spawned with `context="fork"` starts its
+  transcript with a copy of its parent's entries, which the transcript header's `inheritedThrough` field
+  identifies. It keeps them in its conversation; the model calls, tool executions, context compactions and spawns
+  they name stay with its parent, also when the parent's transcript is missing.
+  A failed `sessions_spawn` reports no sub-agent, even when its result names a session key and that session is
+  still in OpenClaw's store, unless the session's transcript holds a model call of its own. The transcripts of up to
+  64 sub-agent sessions are collected; a session whose transcript is missing is reported as one
+  `agent_transcript_unavailable` gap that names its invocation, and a session index that cannot be read as
+  `subagent_hierarchy_unavailable`.
   A sub-agent spawned with `cleanup="delete"` is gone from OpenClaw's store when it ends: it keeps an invocation
   with its parent and spawn call, and `agent_transcript_unavailable`, `model_call_usage_unavailable` and
   `model_call_ownership_unavailable` gaps name it. Model call capture still counts its calls, with the root's,
