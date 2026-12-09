@@ -30,8 +30,7 @@ rewritten output. In a local probe with `all_captured`, all four sampled calls b
 policy can include usable discarded attempts. The probe used synthetic tokens and log probabilities.
 Configs that call their own provider instead of `model_server`, such as `environments/openclaw_math`, do not capture.
 
-For a completed reply, the adapter preserves the provider response ID of the retained final model message. The
-native terminal message must match the returned text and reasoning exactly; a CLI-only mirror, changed fallback,
+For a completed reply, the adapter preserves the provider response ID of the retained final model message. The sandbox verifies the returned text and reasoning; the local CLI adapter verifies its text projection after a successful exit with an identified session transcript. A CLI-only mirror, changed fallback,
 failed message, conflicting response ID, later user turn, or ambiguous transcript branch cannot declare that identity.
 This lets capture distinguish separate roots that produce identical final text without changing OpenClaw's replay.
 The provider runtime and actual tool execution remain unchanged.

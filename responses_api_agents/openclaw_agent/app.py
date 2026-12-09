@@ -117,6 +117,7 @@ from responses_api_agents.openclaw_agent.observability import (
     build_openclaw_observation_tree,
     build_openclaw_observations,
     discover_openclaw_session_tree,
+    has_conversation_branches,
     parse_openclaw_session_events,
     reconcile_openclaw_calls,
 )
@@ -283,23 +284,14 @@ def _retained_model_response_id(
     events: list[dict[str, Any]], output: list[Any], *, include_reasoning: bool
 ) -> str | None:
     """Identify the retained terminal model reply without attributing rewritten or synthetic output."""
-    native = [
-        event
-        for event in events
-        if event.get("type") == "message"
-        and isinstance(event.get("message"), dict)
-        and event["message"].get("api") != "cli"
-    ]
-    if not native:
+    messages = [event for event in events if event.get("type") == "message" and isinstance(event.get("message"), dict)]
+    last_native_index = next(
+        (i for i in reversed(range(len(messages))) if messages[i]["message"].get("api") != "cli"), None
+    )
+    if last_native_index is None or has_conversation_branches(events):
         return None
-    parents: dict[str, int] = {}
-    for event in events:
-        parent_id = event.get("parentId")
-        if isinstance(parent_id, str) and parent_id:
-            parents[parent_id] = parents.get(parent_id, 0) + 1
-    if any(count > 1 for count in parents.values()):
-        return None
-    last = native[-1]["message"]
+    last_event = messages[last_native_index]
+    last = last_event["message"]
     response_id = last.get("responseId")
     if (
         last.get("role") != "assistant"
@@ -309,12 +301,12 @@ def _retained_model_response_id(
         or not response_id.strip()
         or any(
             event["message"] != last
-            for event in native
-            if event["message"].get("role") == "assistant" and event["message"].get("responseId") == response_id
+            for event in messages
+            if event["message"].get("api") != "cli" and event["message"].get("responseId") == response_id
         )
     ):
         return None
-    expected = parse_openclaw_session_items([native[-1]], include_input=include_reasoning)
+    expected = parse_openclaw_session_items([last_event], include_input=include_reasoning)
     if (
         not expected
         or len(expected) > len(output)
@@ -334,7 +326,17 @@ def _retained_model_response_id(
                 return None
         return normalized
 
-    if content(expected) != content(output[-len(expected) :]):
+    # Some CLI versions append a text-only mirror after the provider's reasoning and answer.
+    # It must reproduce the native answer before it can count as part of the retained suffix.
+    mirrors = messages[last_native_index + 1 :]
+    for event in mirrors:
+        mirror = parse_openclaw_session_items([event], include_input=include_reasoning)
+        if event["message"].get("api") != "cli" or event["message"].get("stopReason") != "stop":
+            return None
+        if content(mirror) != content(expected[-1:]):
+            return None
+        expected.extend(mirror)
+    if len(expected) > len(output) or content(expected) != content(output[-len(expected) :]):
         return None
     return response_id
 
@@ -2087,6 +2089,7 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             Callable[[str, list[dict[str, Any]], OpenClawSessionTree, list[ObservationGap]], None]
         ] = None,
         *,
+        terminal_id_collector: Optional[Callable[[str], None]] = None,
         timeout: float | None = None,
     ) -> tuple[list[Any], dict[str, int], str]:
         """setup and run agent. returns (output_items, usage, model_name)."""
@@ -2189,6 +2192,7 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             output_items: list[Any] = []
             state_dir = home / ".openclaw"
             agents_root = state_dir / "agents"
+            known_root = True
             if (agents_root / self.config.openclaw_agent_id / "agent/openclaw-agent.sqlite").is_file():
                 agents_root = work_dir / f"transcripts-{uuid4().hex}"
                 # After a SIGTERM the response must still be written before the SIGKILL.
@@ -2202,9 +2206,13 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
                     local_session_id = reported_id
                 session_path = sessions / f"{local_session_id}.jsonl"
                 if selects_session and not session_path.is_file():
+                    known_root = False
                     session_path = self._find_partial_session(sessions)
             else:
-                session_path = self._session_file(envelope) or self._find_partial_session(home)
+                session_path = self._session_file(envelope)
+                if session_path is None:
+                    known_root = False
+                    session_path = self._find_partial_session(home)
             if session_path and session_path.is_file():
                 session_events = parse_openclaw_session_events(session_path.read_text(errors="replace"))
                 output_items = _local_session_output_items(session_events)
@@ -2212,6 +2220,16 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
                     # The envelope total counts a call without a reasoning count as zero; use per-call counts.
                     usage_messages, _ = _unique_usage_messages(_model_call_messages(session_events))
                     usage["reasoning_tokens"] = _reasoning_tokens(usage_messages)
+                if (
+                    terminal_id_collector
+                    and known_root
+                    and code == 0
+                    and not sigterm_hit.is_set()
+                    and not _envelope_reports_error(envelope or {})
+                ):
+                    terminal_id = _retained_model_response_id(session_events, output_items, include_reasoning=False)
+                    if terminal_id is not None:
+                        terminal_id_collector(terminal_id)
                 if observation_collector is not None:
                     try:
                         openclaw_session_id = next(
@@ -2259,24 +2277,14 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             raise HTTPException(422, "OpenClaw prompt images require an agent session")
         user_message, system_prompt = self._prompt_input(body)
         timeout = resolve_agent_timeout(body.metadata, ceiling=self.config.timeout)
-        retained_events: list[dict[str, Any]] = []
-
-        def collect(
-            session_id: str,
-            events: list[dict[str, Any]],
-            tree: OpenClawSessionTree,
-            gaps: list[ObservationGap],
-        ) -> None:
-            retained_events[:] = events
-            if observation_collector is not None:
-                observation_collector(session_id, events, tree, gaps)
-
+        terminal_ids: list[str] = []
         try:
             output_items, usage, model_name = await self._run_openclaw(
                 user_message,
                 system_prompt,
                 rollout_id=rollout_id,
-                observation_collector=collect,
+                observation_collector=observation_collector,
+                terminal_id_collector=terminal_ids.append,
                 timeout=timeout,
             )
         except TimeoutError:
@@ -2302,8 +2310,7 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         cached_tokens = usage.get("cached_tokens")
 
         return NeMoGymResponse(
-            id=_retained_model_response_id(retained_events, output_items, include_reasoning=False)
-            or f"resp_{uuid4().hex}",
+            id=terminal_ids[0] if terminal_ids else f"resp_{uuid4().hex}",
             created_at=int(time()),
             model=model_name,
             object="response",
