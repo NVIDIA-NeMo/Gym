@@ -41,7 +41,7 @@ Place the official tree so `Single/qa.json` and, if you have it,
 ```bash
 .venv/bin/python - <<'PY'
 from pathlib import Path
-from resources_servers.geobench_vlm.task_data import load_qa_tree, materialize
+from resources_servers.geobench_vlm.prepare_data import load_qa_tree, materialize
 rows = load_qa_tree(Path("/path/to/GEOBench-VLM"))
 materialize(Path("resources_servers/geobench_vlm/data/benchmark.jsonl"), rows)
 print(len(rows))
@@ -65,7 +65,7 @@ huggingface-cli download aialliance/GEOBench-VLM Single.parquet --repo-type data
   --revision b3485fe4971213ee13f91960638ddc5c4a098e70 --local-dir /path/to
 .venv/bin/python -c "
 from pathlib import Path
-from resources_servers.geobench_vlm.task_data import materialize_perception
+from resources_servers.geobench_vlm.prepare_data import materialize_perception
 materialize_perception(Path('/path/to/Single.parquet'), Path('resources_servers/geobench_vlm/data'))"
 ```
 

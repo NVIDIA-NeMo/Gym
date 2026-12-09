@@ -20,7 +20,7 @@ from typing import ClassVar
 
 from pydantic import ConfigDict
 
-from nemo_gym.base_resources_server import (
+from nemo_gym.server_runtime import (
     BaseResourcesServerConfig,
     BaseVerifyRequest,
     BaseVerifyResponse,
@@ -28,25 +28,20 @@ from nemo_gym.base_resources_server import (
     SimpleResourcesServer,
 )
 from resources_servers.geobench_vlm.scoring import score_answer
+from resources_servers.geobench_vlm.task_data import TaskData
 
 
 class GeoBenchVLMResourcesServerConfig(BaseResourcesServerConfig):
     REVERIFY_MODE: ClassVar[ReverifyMode] = ReverifyMode.STATELESS
 
 
-class GeoBenchVLMVerifyRequest(BaseVerifyRequest):
+class GeoBenchVLMVerifyRequest(TaskData, BaseVerifyRequest):
     model_config = ConfigDict(extra="allow")
-
-    activity: str = "geobench_vlm"
-    split: str = "single"
-    task: str = ""
-    question_id: str = ""
-    prompt_index: int = 0
-    ground_truth: str = ""
-    ground_truth_option: str = ""
 
 
 class GeoBenchVLMVerifyResponse(BaseVerifyResponse):
+    model_config = ConfigDict(extra="allow")
+
     geobench_vlm_correct: bool
     geobench_vlm_first_letter_correct: bool
     predicted_letter: str

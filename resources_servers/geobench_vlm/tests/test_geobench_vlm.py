@@ -26,8 +26,7 @@ from resources_servers.geobench_vlm.app import (
     GeoBenchVLMResourcesServerConfig,
     GeoBenchVLMVerifyRequest,
 )
-from resources_servers.geobench_vlm.scoring import predicted_letter, score_answer
-from resources_servers.geobench_vlm.task_data import (
+from resources_servers.geobench_vlm.prepare_data import (
     PERCEPTION_COUNTS,
     PERCEPTION_TASKS,
     dataset_row,
@@ -37,6 +36,7 @@ from resources_servers.geobench_vlm.task_data import (
     materialize_perception,
     perception_row,
 )
+from resources_servers.geobench_vlm.scoring import predicted_letter, score_answer
 
 
 def test_letter_match_accepts_the_official_short_answer() -> None:
