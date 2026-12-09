@@ -1,0 +1,40 @@
+name: webarena_verified
+version: 0.1.0
+experimental: true
+kind: benchmark
+integration_profile: external-agent-loop
+domain: agent
+description: Single-site WebArena-Verified tasks with BrowserGym text observations, per-task resets and deterministic offline grading.
+modality: [text]
+licensing: Apache-2.0
+authors: [Dhruv Nathawani]
+maintainers: [dnathawani]
+capabilities:
+  - tool_and_computer_use
+  - tool_and_computer_use/browser_and_web_tasks
+  - tool_and_computer_use/multi_step_tool_use
+domains: [general, retail_ecommerce, computer_science]
+overlaps_with: [webarena]
+primary_metric: mean/reward
+requirements:
+  gpu: false
+  network: allowlist
+reward:
+  range: [0.0, 1.0]
+  higher_is_better: true
+determinism: stochastic
+resources_server: null
+agent_server: simple_agent
+model_server: policy_model
+datasets:
+  - name: webarena_verified
+    type: benchmark
+    jsonl_fpath: benchmarks/webarena_verified/data/tasks.jsonl
+    prepare_script: benchmarks/webarena_verified/prepare.py
+    num_repeats: 1
+canonical_split: single_site
+prompt_source: agent
+adopted_from:
+  source: https://github.com/ServiceNow/WebArena-Verified
+  ref: v1.2.3
+  reconciled: '2026-12-09'

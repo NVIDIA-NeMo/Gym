@@ -1,0 +1,23 @@
+config_paths:
+  - environment_servers/webarena_verified/configs/webarena_verified.yaml
+
+environment_server_routes:
+  "webarena_verified:single_site": webarena_verified_environment
+
+# Gym binds datasets to an agent or resources server. The pinned BrowserGym
+# runner owns model turns and sends chat completions to the same policy model.
+webarena_verified_agent:
+  responses_api_agents:
+    simple_agent:
+      entrypoint: app.py
+      model_server:
+        type: responses_api_models
+        name: policy_model
+      datasets:
+        - name: webarena_verified
+          type: benchmark
+          taskset: webarena_verified:single_site
+          jsonl_fpath: benchmarks/webarena_verified/data/tasks.jsonl
+          prepare_script: benchmarks/webarena_verified/prepare.py
+          num_repeats: 1
+          license: Apache-2.0
