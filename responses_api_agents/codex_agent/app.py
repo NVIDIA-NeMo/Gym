@@ -32,10 +32,9 @@ from typing import Any, ClassVar, Literal, Mapping, Optional
 from uuid import uuid4
 
 from fastapi import HTTPException, Request
-from pydantic import ConfigDict, Field, PrivateAttr, field_validator, model_validator
+from pydantic import ConfigDict, Field, PrivateAttr, model_validator
 
 from nemo_gym.agents import (
-    AGENT_OUTCOME_METADATA_KEY,
     AGENT_TIMEOUT_METADATA_KEY,
     HARNESS_RUNNER_FILE,
     HARNESS_RUNNER_SCRIPT,
@@ -48,6 +47,7 @@ from nemo_gym.agents import (
     AgentSessionState,
     BaseResponsesAPIAgentConfig,
     Body,
+    SandboxLogsDir,
     SandboxNetworkAccess,
     SandboxSession,
     SimpleResponsesAPIAgent,
@@ -742,8 +742,8 @@ class CodexAgentConfig(BaseResponsesAPIAgentConfig):
     # Sandbox sessions, which run without --ephemeral: copy Codex's session rollouts (CODEX_HOME/sessions, with
     # per-call token counts and timestamps) into <sandbox_logs_dir>/sessions after Codex stops, before the session
     # directory is removed. Point it at a directory the resources server collects, such as /logs/agent for
-    # Harbor-format tasks.
-    sandbox_logs_dir: Optional[str] = None
+    # Harbor-format tasks. The sandbox image must provide timeout(1), which ends the copy at its limit.
+    sandbox_logs_dir: SandboxLogsDir | None = None
     # Per-call timeout Codex applies to Gym MCP tools (`tool_timeout_sec`); None leaves the CLI default.
     mcp_tool_timeout_seconds: Optional[float] = Field(default=None, gt=0, allow_inf_nan=False)
     sandbox_provider: str | None = None
@@ -777,16 +777,6 @@ class CodexAgentConfig(BaseResponsesAPIAgentConfig):
     # Agent-host path of the bwrap binary uploaded for that namespace. None: the bwrap sandbox
     # provider's own bwrap_path.
     tool_pid_namespace_bwrap_path: Optional[str] = None
-
-    @field_validator("sandbox_logs_dir")
-    @classmethod
-    def _absolute_logs_dir(cls, value: Optional[str]) -> Optional[str]:
-        if value is None:
-            return None
-        path = PurePosixPath(value)
-        if not path.is_absolute() or ".." in path.parts or path == PurePosixPath("/"):
-            raise ValueError("sandbox_logs_dir must be an absolute sandbox directory other than /")
-        return str(path)
 
     @model_validator(mode="after")
     def validate_context_budget(self) -> "CodexAgentConfig":
@@ -1697,10 +1687,6 @@ class CodexAgent(SimpleResponsesAPIAgent):
                 "codex_version": self.config.codex_version,
                 AGENT_TIMEOUT_METADATA_KEY: str(timeout),
                 **({"graded_agent_error": graded_error[:500]} if graded_error else {}),
-                # report_outcome states the cause of a failed response only.
-                **(
-                    {AGENT_OUTCOME_METADATA_KEY: outcome.model_dump_json(exclude_none=True)} if context_limited else {}
-                ),
             },
         )
 
@@ -1708,6 +1694,8 @@ class CodexAgent(SimpleResponsesAPIAgent):
         if graded_error:
             # Unclassified, so the Environment Server's outcome policy verifies it, as the setting asks.
             return response
+        if context_limited:
+            return self.report_context_limit(response)
         return self.report_outcome(response, terminal)
 
     async def _startup_stderr_tail(self, state: CodexSandboxSession) -> str:

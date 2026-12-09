@@ -415,7 +415,7 @@ a second pull of an unchanged dataset downloads nothing and says so. Refer to
 
 ```bash
 gym dataset pull terminal_bench_4                                  # the entry's source, into environments/harbor/terminal_bench_4/
-gym dataset pull harbor:terminal-bench/terminal-bench@4.0.0        # the same folder: the entry declares this reference
+gym dataset pull harbor:terminal-bench/terminal-bench@4.1.0        # the same folder: the entry declares this reference
 gym dataset pull harbor:terminal-bench/terminal-bench-2-1          # no entry declares `latest`: environments/harbor/terminal-bench-2-1/
 ```
 
@@ -1138,6 +1138,7 @@ row's `agent_ref.name`; `--agent-version` records the version of that agent impl
 | `--output-dir DIR` | New directory for the ATIF files and manifest. |
 | `--session-id ID` | Stable identifier for the source evaluation run. |
 | `--agent-version VERSION` | Version of the agent implementation that produced the rollouts. |
+| `+model_call_capture_dir=DIR` | Where rows written with `row_media: reference` keep their images: the run's model-call capture directory. Defaults to the one in the run's saved config next to the rollouts file (or the run's, for its failures sidecar). |
 
 ```bash
 gym eval export atif \

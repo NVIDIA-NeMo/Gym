@@ -100,6 +100,81 @@ async def test_verify_postgres_dialect_routes_to_postgres(tmp_path, monkeypatch)
 
 @requires_psycopg
 @pytest.mark.asyncio
+async def test_postgres_gold_runs_gold_on_postgres_without_bird(tmp_path, monkeypatch):
+    checked = []
+    monkeypatch.setattr(
+        "resources_servers.bird_sql.setup_bird_postgres.check_postgres_loaded", lambda *a: checked.append(a)
+    )
+    monkeypatch.setattr(
+        "resources_servers.bird_sql.app.ensure_bird_sql",
+        lambda _p: pytest.fail("postgres_gold must not download BIRD"),
+    )
+    seen = {}
+
+    async def fake_postgres(**kw):
+        seen.update(kw)
+        return True, [(1,)], [(1,)], None
+
+    monkeypatch.setattr("resources_servers.bird_sql.app.execute_and_compare_postgres", fake_postgres)
+    config = BirdSqlResourcesServerConfig(
+        host="127.0.0.1",
+        port=20099,
+        entrypoint="",
+        bird_sql_dir=str(tmp_path),
+        dialect="postgres",
+        postgres_dsn="dsn",
+        postgres_gold=True,
+        max_concurrency=7,
+    )
+    server = BirdSqlResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+    resp = await server.verify(_make_verify_request("```sql\nSELECT x FROM t\n```", gt_sql='SELECT "x" FROM t'))
+    assert resp.reward == 1.0
+    assert checked == [("dsn",)]
+    # The gold and the model's SQL share the server's one pool, as for BIRD.
+    assert (seen["pool"].dsn, seen["pool"].size, seen["db_id"]) == ("dsn", 7, "TestDB")
+    assert seen["gold_on_postgres"] is True
+    assert seen["gold_sql"] == 'SELECT "x" FROM t'  # untouched, never transpiled
+
+
+def test_postgres_gold_needs_postgres_dialect(tmp_path):
+    config = BirdSqlResourcesServerConfig(
+        host="127.0.0.1", port=20099, entrypoint="", bird_sql_dir=str(tmp_path), postgres_gold=True
+    )
+    with pytest.raises(ValueError, match="postgres_gold"):
+        BirdSqlResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+
+
+@pytest.mark.asyncio
+async def test_postgres_gold_runs_on_the_pool_of_the_models_sql(monkeypatch):
+    from resources_servers.bird_sql.eval_utils import execute_and_compare_postgres
+
+    calls = []
+
+    async def fake_postgres(pool, db_id, sql, semaphore, timeout_s=30.0, raise_on_timeout=False):
+        calls.append((pool, db_id, sql, raise_on_timeout))
+        return [(1,)]
+
+    async def no_sqlite(*_a, **_kw):
+        raise AssertionError("a PostgreSQL gold must not run on SQLite")
+
+    monkeypatch.setattr("resources_servers.bird_sql.eval_utils.execute_postgres_async", fake_postgres)
+    monkeypatch.setattr("resources_servers.bird_sql.eval_utils.execute_sqlite_async", no_sqlite)
+    pool = object()
+    match, _gold, _pred, err = await execute_and_compare_postgres(
+        db_path=Path("unused.sqlite"),
+        pool=pool,
+        db_id="task_1",
+        gold_sql="GOLD",
+        pred_sql="PRED",
+        semaphore=asyncio.Semaphore(1),
+        gold_on_postgres=True,
+    )
+    assert (match, err) == (True, None)
+    assert calls == [(pool, "task_1", "GOLD", True), (pool, "task_1", "PRED", True)]
+
+
+@requires_psycopg
+@pytest.mark.asyncio
 async def test_unreachable_server_is_not_scored_as_a_pred_error(tmp_path, monkeypatch):
     # A grader outage must not look like the model's mistake: it raises, and verify() masks the row as a
     # verifier error (unknown_error) instead of scoring it.

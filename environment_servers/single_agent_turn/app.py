@@ -4,6 +4,7 @@
 """Resources-backed single-agent environment server."""
 
 import asyncio
+import functools
 import json
 import logging
 from collections.abc import Callable, Mapping, Sequence
@@ -25,7 +26,6 @@ from nemo_gym.agents import (
     AGENT_OWNED_SANDBOX_ID_HEADER,
     AgentCloseSessionRequest,
     AgentCloseSessionResponse,
-    AgentOutcome,
     AgentOutcomePolicyConfig,
     AgentSeedSessionRequest,
     AgentSeedSessionResponse,
@@ -35,6 +35,7 @@ from nemo_gym.agents import (
     agent_outcome_credentials_rejected,
     agent_outcome_policy,
     confirmed_policy_response_timeout,
+    reported_agent_outcome,
     verification_failure_fields,
 )
 from nemo_gym.client import get_response_json, raise_boundary_failure, rollout_path_prefix
@@ -86,6 +87,8 @@ from nemo_gym.server_runtime import (
     PREPARE_SANDBOX_PATH,
     RESOURCES_TASK_STATE_PATH,
     RESOURCES_TASK_STATE_RELEASE_PATH,
+    TOOL_SIDECAR_IMPORT_STATE_PATH,
+    TOOL_STATE_IMPORTED_HEADER,
     AttemptSandbox,
     AttemptSandboxEnvironmentServerConfig,
     BaseEnvironmentServer,
@@ -105,12 +108,17 @@ from nemo_gym.server_runtime import (
     SingleAgentTurnResult,
     StepType,
     ToolAccess,
+    ToolSidecarConfig,
+    ToolSidecarGrantError,
+    ToolSidecarImportStateRequest,
     dependency_failure,
     handled_episode_failure,
     is_handled_episode_failure,
     seed_rebinds_tool_accesses,
     seed_restarts,
     seed_verify_step_type,
+    tool_sidecar_address,
+    tool_sidecar_config_of,
 )
 from nemo_gym.trajectory import (
     NG_AGENT_OBSERVATIONS_KEY,
@@ -205,6 +213,10 @@ class SessionHandles(BaseModel):
     borrowed_sandbox: bool = False
     # The agent's group and verifier placement when this Environment Server owns the attempt sandbox.
     attempt_sandbox: AttemptSandbox | None = None
+    # Where the agent was granted the Resources Server's tools in the group's tool sidecar, if it was.
+    tool_sidecar_url: str | None = None
+    tool_sidecar_name: str | None = None
+    collect_tool_sidecar_state: bool = True
 
     @classmethod
     def new(cls, tool_servers: Sequence[str] = ()) -> "SessionHandles":
@@ -238,6 +250,16 @@ class SingleAgentTurnEnvironmentServerConfig(AttemptSandboxEnvironmentServerConf
     # A pairing moved off the legacy_agent relay then keeps skipping as its agent's /run did.
     skip_verification: bool | None = None
     skip_verification_reward: float | None = None
+    seed_observation: Literal["append_to_input", "replace_input"] = Field(
+        default="append_to_input",
+        description=(
+            "What the agent receives when the resources seed returns an observation. append_to_input: the row's input "
+            "(responses_create_params.input), then the observation as one more user message. replace_input: the "
+            "observation alone, as one user message, for a resources server that builds the episode's whole prompt at "
+            "the seed while its rows carry an input of their own. The resources seed and /verify receive the row's "
+            "input either way, and so does the agent when the seed returns no observation."
+        ),
+    )
     max_episode_steps: PositiveInt | None = Field(
         default=None,
         description=(
@@ -282,6 +304,9 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
     # With sandbox_provider set, it lends the attempt's sandbox to the agent and to the Resources Server, so startup
     # refuses a provider no other process can connect to, such as the local provider that runs commands on this host.
     lends_sandboxes: ClassVar[bool] = True
+    # It grants the agent the tools a Resources Server serves from a sidecar of the group, and brings their state to
+    # /verify (_grant_tool_sidecar, _import_tool_sidecar_state).
+    grants_tool_sidecars: ClassVar[bool] = True
     # The base class starts the attempt sandbox from sandbox_config through self.sandboxes, so startup checks that
     # block's network rule against sandbox_provider.
     owned_sandbox_blocks: ClassVar[Mapping[str, str]] = ATTEMPT_SANDBOX_BLOCKS
@@ -296,10 +321,14 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
             ValueError: Naming the first need the configuration or the provider cannot meet.
         """
         super().check_sandbox_provider()
+        self._check_tool_sidecar()
         config = self.config.sandbox_config
         if config is None:
             return
-        granted = {*([self.config.resources_server.name] if self.config.resources_tool_transports else [])}
+        # The Resources Server's tools run in the group's tool sidecar when it declares one, so the sandbox need not
+        # reach its host.
+        serves_resources_tools = self.config.resources_tool_transports and self.tool_sidecar is None
+        granted = {*([self.config.resources_server.name] if serves_resources_tools else [])}
         granted.update(self.tool_server_names)
         # inherit leaves egress open, and hosts_only names hosts rather than servers, so neither can be checked here.
         missing = sorted(granted - set(config.tool_servers))
@@ -308,6 +337,54 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
                 f"sandbox_config network {config.network!r} does not allow {missing}, whose tools the episode grants; "
                 "use network: model_and_tools with these servers in tool_servers"
             )
+
+    @functools.cached_property
+    def tool_sidecar(self) -> ToolSidecarConfig | None:
+        """The sidecar the Resources Server's tools run in, as its config declares; None when they run in its process,
+        or when this process's config holds no block for that server."""
+        if self.server_client.global_config_dict.get(self.config.resources_server.name) is None:
+            return None
+        return tool_sidecar_config_of(
+            get_first_server_config_dict(self.server_client.global_config_dict, self.config.resources_server.name)
+        )
+
+    def _check_tool_sidecar(self) -> None:
+        """Refuse a pairing whose Resources Server serves its tools from a sidecar this server cannot run or grant."""
+        if self.tool_sidecar is None:
+            return
+        server = f"Environment Server {self.config.name!r}"
+        resources = self.config.resources_server.name
+        if self.config.sandbox_config is None:
+            raise ValueError(
+                f"{resources!r} serves its tools from a sidecar of the attempt's sandbox group, which {server} starts "
+                "only with sandbox_provider and sandbox_config set"
+            )
+        if self.config.resources_tool_transports != ["direct_http"]:
+            raise ValueError(
+                f"{server} grants the tool sidecar of {resources!r} over direct_http only; "
+                f"set resources_tool_transports: [direct_http], not {self.config.resources_tool_transports}"
+            )
+        self._check_tool_sidecar_agent()
+        sandbox = self.config.sandbox_config
+        self.tool_sidecar.check_provider(
+            self.sandboxes.provider,
+            main_has_network_policy=sandbox.network not in (None, "inherit")
+            or sandbox.provider_options.get("network_policy") is not None,
+        )
+
+    def _check_tool_sidecar_agent(self) -> None:
+        """Allow the stock Simple Agent with remote tools only. Its local Python tools run model-written code."""
+        name = self.config.agent_server.name
+        agent_type = self._bound_agent_type()
+        if agent_type == "simple_agent":
+            config = get_first_server_config_dict(self.server_client.global_config_dict, name)
+            if config.get("entrypoint") == "app.py" and not config.get("tools"):
+                return
+        raise ToolSidecarGrantError(
+            f"Tool sidecars require the stock simple_agent (app.py) with no agent-local tools; "
+            f"check agent {name!r} (type {agent_type!r}). Model-written code in the main container "
+            "can reach the sidecar's management interface. Use the HTTP tool grant or remove the tool sidecar."
+        )
 
     def model_post_init(self, context: Any, /) -> None:
         super().model_post_init(context)
@@ -815,6 +892,12 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
         one that grants a tool server's MCP tools, or borrows a sandbox this server started, always does.
         """
         seed = await self._seed_resources(request, handles)
+        # A Resources Server can declare a tool sidecar per task, without a tool_sidecar startup config.
+        if seed.sandbox_group is not None and any(sidecar.tools_port for sidecar in seed.sandbox_group.sidecars):
+            try:
+                self._check_tool_sidecar_agent()
+            except ToolSidecarGrantError as error:
+                raise self._attempt_sandbox_refusal(str(error)) from error
         if (
             self.starts_attempt_sandboxes or seed.sandbox_access is not None
         ) and self._bound_agent_type() == "nooa_agent":
@@ -841,6 +924,7 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
             resources_server=repr(self.config.resources_server.name),
             prepare=lambda access: self._prepare_resources_sandbox(request, handles, access),
         )
+        await self._grant_tool_sidecar(handles, seed)
         registered = register_agent_cleanup() if register_agent_cleanup is not None else None
         await self._seed_agent(
             request,
@@ -850,6 +934,41 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
             sandbox_access=sandbox_access,
         )
         return registered
+
+    async def _grant_tool_sidecar(self, handles: "SessionHandles", seed: ResourcesSeedSessionResponse) -> None:
+        """Grant the agent the Resources Server's tools in the sidecar its seed declared with a ``tools_port``, once
+        the main container reaches the tool host there (``tool_sidecar_address``).
+
+        A tool sidecar no retry can grant fails the attempt for good; a tool host the main container cannot reach
+        fails it as an infrastructure failure. No tool call falls back to the Resources Server process.
+        """
+        attempt = handles.attempt_sandbox
+        try:
+            handles.tool_sidecar_url = await tool_sidecar_address(
+                seed.sandbox_group,
+                self.sandboxes.get(attempt.key) if attempt is not None else None,
+                resources_server=self.config.resources_server.name,
+                configured=self.tool_sidecar is not None,
+                transports=self.config.resources_tool_transports,
+            )
+            if handles.tool_sidecar_url and seed.sandbox_group:
+                [member] = [s for s in seed.sandbox_group.sidecars if s.tools_port]
+                handles.tool_sidecar_name = member.name
+                handles.collect_tool_sidecar_state = member.collect_tool_state
+        except ToolSidecarGrantError as refusal:
+            raise self._failure(stage="seed", failure_reason=str(refusal), terminal=True) from refusal
+        except Exception as error:
+            raise dependency_failure(error, stage="seed", terminal=False, name_error_type=True) from error
+
+    async def _import_tool_sidecar_state(self, handles: "SessionHandles", access: SandboxAccess) -> None:
+        """Have the Resources Server copy the session's tool state out of the sidecar, before ``/verify`` grades it."""
+        collected = await self.server_client.post(
+            server_name=self.config.resources_server.name,
+            url_path=TOOL_SIDECAR_IMPORT_STATE_PATH,
+            json=ToolSidecarImportStateRequest(sandbox_access=access).model_dump(mode="json"),
+            cookies=handles.resources_cookies,
+        )
+        await raise_boundary_failure(collected)
 
     async def _prepare_resources_sandbox(
         self, request: SingleAgentTurnRequest, handles: "SessionHandles", access: SandboxAccess
@@ -1001,7 +1120,20 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
         resources_base_url = self.server_client._resolve_base_url(self.config.resources_server.name).rstrip("/")
         resources_tool_transports = self.config.resources_tool_transports
         tool_accesses: list[ToolAccess] = []
-        if "direct_http" in resources_tool_transports:
+        if handles.tool_sidecar_url is not None:
+            # The tools run in the group's tool sidecar, which the main container reaches by its name. The tool host
+            # reads the Resources session's cookies as its own. The group cannot be rebuilt after a crash, so the
+            # episode restarts and the grant carries no rollout prefix.
+            tool_accesses.append(
+                DirectHTTPToolAccess(
+                    name=f"{self.config.resources_server.name}.direct_http",
+                    required=True,
+                    base_url=handles.tool_sidecar_url,
+                    sandbox_sidecar=handles.tool_sidecar_name,
+                    cookies=handles.resources_cookies,
+                )
+            )
+        elif "direct_http" in resources_tool_transports:
             # With checkpointing on, the Resources Server refuses a tool call that does not name its attempt,
             # so the grant carries this attempt's rollout prefix.
             # An agent that continues the session after a restore sends its calls under the replacement's prefix.
@@ -1076,7 +1208,7 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
     async def _invoke_agent(self, request: SingleAgentTurnRequest, handles: "SessionHandles") -> NeMoGymResponse:
         params = request.task.task_input.responses_create_params
         if handles.observation:
-            input_items = params.input
+            input_items = [] if self.config.seed_observation == "replace_input" else params.input
             if isinstance(input_items, str):
                 input_items = [NeMoGymEasyInputMessage(role="user", content=input_items)] if input_items else []
             params = params.model_copy(
@@ -1408,6 +1540,25 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
     ) -> SingleAgentTurnResult:
         verifier_invocations = None
         sandbox_field = {}
+        attempt = handles.attempt_sandbox
+        verify_headers = {CHECKPOINT_CLOSE_FOLLOWS_HEADER: "1"}
+        if handles.tool_sidecar_url is not None and handles.collect_tool_sidecar_state and attempt is not None:
+            # The tool state the agent's calls left lives in the group's tool sidecar: copy it to the Resources Server
+            # before /verify grades it, and before the group is released, whether or not the verifier borrows it.
+            # State that cannot be copied is an infrastructure failure: the attempt is retried, never graded without it.
+            evidence = {
+                "partial_response": agent_response,
+                "agent_observations": observations,
+                "trajectory": trajectory,
+            }
+            tools_access = await self.attempt_sandbox_access(attempt, stage="verification", **evidence)
+            try:
+                await self._import_tool_sidecar_state(handles, tools_access)
+                verify_headers[TOOL_STATE_IMPORTED_HEADER] = "1"
+            except Exception as error:
+                raise dependency_failure(
+                    error, stage="verification", terminal=False, name_error_type=True, **evidence
+                ) from error
         # The attempt's sandbox group, lent to the verifier now that the agent has closed (NG_SANDBOX_ACCESS_KEY): the
         # one the agent borrowed (shared), or one started now for the verifier alone (separate).
         access = await self.verifier_sandbox_access(
@@ -1439,7 +1590,7 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
                 ),
                 cookies=handles.resources_cookies,
                 # Final cleanup closes the session, so the Resources Server keeps tracking it until then.
-                headers={CHECKPOINT_CLOSE_FOLLOWS_HEADER: "1"},
+                headers=verify_headers,
             )
             # Read returned evidence before raising on an HTTP failure. A non-JSON
             # error body still follows the original HTTP-error handling path.
@@ -1484,12 +1635,12 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
         """Rebuild only the cause selected by this failed reply and matching its outcome."""
         if response.status != "failed":
             return None
+        outcome = reported_agent_outcome(response)
         try:
-            outcome = AgentOutcome.model_validate_json((response.metadata or {}).get(AGENT_OUTCOME_METADATA_KEY, ""))
             report = FailureReport.model_validate((response.model_extra or {}).get("failure_report"))
         except (ValidationError, TypeError):
             return None
-        if report.omitted or report.failure_id is None:
+        if outcome is None or report.omitted or report.failure_id is None:
             return None
         selected = report.events[report.failure_id]
         if selected.failure_kind != outcome.failure_kind:

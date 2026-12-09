@@ -14,6 +14,7 @@ from nemo_gym.trajectory import TrajectoryRecord
 from responses_api_agents.nooa_agent.config import NOOAAgentConfig, NOOAInvocationConfig
 from responses_api_agents.nooa_agent.result import finalize_run_result
 from responses_api_agents.nooa_agent.runner import InProcessNOOARunner, NOOARunRequest
+from responses_api_agents.nooa_agent.tests.test_config import POLICY_FIELDS
 from responses_api_agents.nooa_agent.tests.test_gym_llm import FakeHTTPResponse, model_response
 
 
@@ -26,7 +27,7 @@ def default_config() -> NOOAAgentConfig:
         name="nooa",
         host="127.0.0.1",
         port=9000,
-        **config["nooa_agent"]["responses_api_agents"]["nooa_agent"],
+        **{**config["nooa_agent"]["responses_api_agents"]["nooa_agent"], **POLICY_FIELDS},
     )
 
 
@@ -92,7 +93,9 @@ async def test_default_benchagent_runs_and_serializes_module_locals(
     assert TrajectoryRecord.model_validate_json(result.trajectory.model_dump_json()) == result.trajectory
     response, observations = finalize_run_result(result)
     assert json.loads(response.model_dump_json())["status"] == "completed"
-    assert json.loads(response.output[-1].content[0].text) == result.return_value.model_dump()
+    assert response.id == "response-0"
+    assert response.output == result.episode.response.output
+    assert response.output[-1].type == "function_call_output"
     assert json.loads(observations.model_dump_json())["records"]
 
 

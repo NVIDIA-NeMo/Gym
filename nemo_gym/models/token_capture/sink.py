@@ -137,6 +137,7 @@ class CaptureContext:
     parent_resolution_mode: ParentResolutionMode = "fingerprint"
     allow_system_suffix: bool = False
     match_chat_tool_reasoning: bool = False
+    match_hermes_parallel_tool_ids: bool = False
     # Stamped once when the middleware admits the call. The ledger row reuses
     # this value on every commit retry so idempotent re-records stay
     # byte-identical.
@@ -304,6 +305,12 @@ async def resolve_parent(request_messages: list | None) -> None:
             context.parent_resolution = await context.lineage_store.resolve(
                 context.capture_key, request_messages, identity=context.identity
             )
+            if context.match_hermes_parallel_tool_ids and context.parent_resolution.reason == "no_match":
+                alias_messages = capture_chat_tool_turns(context.request_items, match_hermes_parallel_tool_ids=True)
+                if alias_messages != request_messages:
+                    context.parent_resolution = await context.lineage_store.resolve(
+                        context.capture_key, alias_messages, identity=context.identity
+                    )
         _count_resolution(context.parent_resolution.status.value)
     except Exception as error:
         # Worker custody fails closed: an unresolved parent would silently
@@ -726,7 +733,10 @@ async def capture_tokens(
         )
         if request_messages is not None:
             stamp_continuation(
-                entry, list(request_messages), match_chat_tool_reasoning=context.match_chat_tool_reasoning
+                entry,
+                list(request_messages),
+                match_chat_tool_reasoning=context.match_chat_tool_reasoning,
+                match_hermes_parallel_tool_ids=context.match_hermes_parallel_tool_ids,
             )
     except Exception:
         await _capture_failed(context, "build")
