@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Tests for `nemo_gym.client.model_server_text`, against a real HTTP registry and model server on localhost."""
+"""Tests for `nemo_gym.client.model_server_text`, against a real HTTP head server and model server on localhost."""
 
 import asyncio
 import json
@@ -38,7 +38,7 @@ _LOOP_THREAD_NAME = "nemo-gym-model-server-text"
 
 @dataclass
 class StubDeployment:
-    """A registry server and a model server named `policy_model`, served from one localhost port."""
+    """A head server and a model server named `policy_model`, served from one localhost port."""
 
     port: int
     bodies: list[dict] = field(default_factory=list)
@@ -47,7 +47,7 @@ class StubDeployment:
     max_in_flight: int = 0
 
     @property
-    def registry_server(self) -> BaseServerConfig:
+    def head_server(self) -> BaseServerConfig:
         return BaseServerConfig(host="127.0.0.1", port=self.port)
 
 
@@ -71,6 +71,7 @@ def deployment(monkeypatch: pytest.MonkeyPatch) -> Iterator[StubDeployment]:
     stub = StubDeployment(port=_free_port())
     config = {
         "head_server": {"host": "127.0.0.1", "port": stub.port},
+        "global_aiohttp_connector_limit": 4321,
         "policy_model": {"responses_api_models": {"openai_model": {"host": "127.0.0.1", "port": stub.port}}},
         "judge_model": {"responses_api_models": {"openai_model": {"host": "127.0.0.1", "port": stub.port}}},
         "math": {"resources_servers": {"math_with_judge": {"host": "127.0.0.1", "port": stub.port}}},
@@ -132,7 +133,7 @@ def _loop_thread_alive() -> bool:
 async def test_generate_returns_the_final_message_text_and_sends_only_the_given_fields(
     deployment: StubDeployment,
 ) -> None:
-    client = ModelServerTextClient("policy_model", registry_server=deployment.registry_server, temperature=0.5)
+    client = ModelServerTextClient("policy_model", head_server=deployment.head_server, temperature=0.5)
 
     assert await client.generate("hello") == "echo hello (temperature 0.5)"
     assert await client.generate("hello", temperature=0.0, max_output_tokens=64) == "echo hello (temperature 0.0)"
@@ -146,14 +147,14 @@ async def test_generate_returns_the_final_message_text_and_sends_only_the_given_
 
 
 def test_sync_call_works_in_a_thread_without_an_event_loop(deployment: StubDeployment) -> None:
-    with ModelServerTextClient("policy_model", registry_server=deployment.registry_server) as reflection_lm:
+    with ModelServerTextClient("policy_model", head_server=deployment.head_server) as reflection_lm:
         assert reflection_lm("improve this prompt") == "echo improve this prompt (temperature None)"
         assert reflection_lm("again", temperature=1.0) == "echo again (temperature 1.0)"
         assert _loop_thread_alive()
 
 
 async def test_sync_call_works_in_a_thread_that_runs_an_event_loop(deployment: StubDeployment) -> None:
-    with ModelServerTextClient("policy_model", registry_server=deployment.registry_server) as reflection_lm:
+    with ModelServerTextClient("policy_model", head_server=deployment.head_server) as reflection_lm:
         assert reflection_lm("from async code") == "echo from async code (temperature None)"
         # Once the background loop runs, generate goes through it, so Gym's HTTP client stays on one loop.
         assert await reflection_lm.generate("awaited") == "echo awaited (temperature None)"
@@ -163,7 +164,7 @@ async def test_sync_call_works_in_a_thread_that_runs_an_event_loop(deployment: S
 def test_sync_calls_from_many_threads_run_concurrently(deployment: StubDeployment) -> None:
     deployment.delay_s = 0.2
     prompts = [f"candidate {index}" for index in range(8)]
-    with ModelServerTextClient("policy_model", registry_server=deployment.registry_server) as reflection_lm:
+    with ModelServerTextClient("policy_model", head_server=deployment.head_server) as reflection_lm:
         with ThreadPoolExecutor(max_workers=len(prompts)) as pool:
             replies = list(pool.map(reflection_lm, prompts))
 
@@ -173,7 +174,7 @@ def test_sync_calls_from_many_threads_run_concurrently(deployment: StubDeploymen
 
 def test_an_undeclared_model_server_is_named_with_the_declared_ones(deployment: StubDeployment) -> None:
     with pytest.raises(ServerRefNotFoundError) as error:
-        ModelServerTextClient("polcy_model", registry_server=deployment.registry_server)
+        ModelServerTextClient("polcy_model", head_server=deployment.head_server)
 
     message = str(error.value)
     assert "'polcy_model' is not declared" in message
@@ -183,10 +184,10 @@ def test_an_undeclared_model_server_is_named_with_the_declared_ones(deployment: 
 
 def test_a_resources_server_is_not_a_model_server(deployment: StubDeployment) -> None:
     with pytest.raises(ServerRefNotFoundError, match="'math' is not declared"):
-        ModelServerTextClient("math", registry_server=deployment.registry_server)
+        ModelServerTextClient("math", head_server=deployment.head_server)
 
 
-def test_an_unreachable_registry_server_names_the_model_server_and_the_address(
+def test_an_unreachable_head_server_names_the_model_server_and_the_address(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv(NEMO_GYM_CONFIG_DICT_ENV_VAR_NAME, raising=False)
@@ -194,21 +195,21 @@ def test_an_unreachable_registry_server_names_the_model_server_and_the_address(
     port = _free_port()
 
     with pytest.raises(HeadServerUnreachableError) as error:
-        ModelServerTextClient("policy_model", registry_server=BaseServerConfig(host="127.0.0.1", port=port))
+        ModelServerTextClient("policy_model", head_server=BaseServerConfig(host="127.0.0.1", port=port))
 
     message = str(error.value)
-    assert f"registry server at 127.0.0.1:{port}" in message
+    assert f"head server at 127.0.0.1:{port}" in message
     assert "'policy_model'" in message
-    assert "registry_server=BaseServerConfig" in message
+    assert "head_server=BaseServerConfig" in message
 
 
 def test_request_fields_are_checked_when_the_client_is_built(deployment: StubDeployment) -> None:
     with pytest.raises(ValidationError, match="temprature"):
-        ModelServerTextClient("policy_model", registry_server=deployment.registry_server, temprature=0.5)
+        ModelServerTextClient("policy_model", head_server=deployment.head_server, temprature=0.5)
 
 
 def test_model_server_errors_and_replies_without_a_message_raise(deployment: StubDeployment) -> None:
-    with ModelServerTextClient("policy_model", registry_server=deployment.registry_server) as reflection_lm:
+    with ModelServerTextClient("policy_model", head_server=deployment.head_server) as reflection_lm:
         with pytest.raises(ClientResponseError) as http_error:
             reflection_lm("fail")
         assert http_error.value.status == 400
@@ -219,8 +220,8 @@ def test_model_server_errors_and_replies_without_a_message_raise(deployment: Stu
 def test_close_stops_the_loop_thread_after_the_last_client_and_closes_the_http_client(
     deployment: StubDeployment,
 ) -> None:
-    first = ModelServerTextClient("policy_model", registry_server=deployment.registry_server)
-    second = ModelServerTextClient("judge_model", registry_server=deployment.registry_server)
+    first = ModelServerTextClient("policy_model", head_server=deployment.head_server)
+    second = ModelServerTextClient("judge_model", head_server=deployment.head_server)
     assert first("one") == "echo one (temperature None)"
     assert second("two") == "echo two (temperature None)"
 
@@ -235,6 +236,61 @@ def test_close_stops_the_loop_thread_after_the_last_client_and_closes_the_http_c
         first("after close")
 
     # A new client after shutdown starts the loop thread again.
-    with ModelServerTextClient("policy_model", registry_server=deployment.registry_server) as third:
+    with ModelServerTextClient("policy_model", head_server=deployment.head_server) as third:
         assert third("four") == "echo four (temperature None)"
     assert not _loop_thread_alive()
+
+
+def test_a_sync_call_after_an_asyncio_run_keeps_the_deployments_http_client_settings(
+    deployment: StubDeployment,
+) -> None:
+    with ModelServerTextClient("policy_model", head_server=deployment.head_server) as client:
+        assert asyncio.run(client.generate("first")) == "echo first (temperature None)"
+        assert client("second") == "echo second (temperature None)"
+
+        assert http_client._GLOBAL_AIOHTTP_CLIENT_LOOP is model_server_text._loop
+        assert http_client._GLOBAL_AIOHTTP_CLIENT_CONFIG.global_aiohttp_connector_limit == 4321
+        assert asyncio.run(client.generate("third")) == "echo third (temperature None)"
+
+
+async def test_a_routed_generate_survives_another_clients_close(deployment: StubDeployment) -> None:
+    deployment.delay_s = 0.3
+    awaiting = ModelServerTextClient("policy_model", head_server=deployment.head_server)
+    holder = ModelServerTextClient("judge_model", head_server=deployment.head_server)
+    assert holder("start the loop") == "echo start the loop (temperature None)"
+
+    call = asyncio.create_task(awaiting.generate("in flight"))
+    await asyncio.sleep(0.1)
+    await asyncio.to_thread(holder.close)
+
+    assert await call == "echo in flight (temperature None)"
+    assert not _loop_thread_alive()
+
+
+def test_clients_opening_and_closing_concurrently_keep_the_loop_for_open_clients(
+    deployment: StubDeployment,
+) -> None:
+    def open_call_close(index: int) -> str:
+        with ModelServerTextClient("policy_model", head_server=deployment.head_server) as client:
+            return client(f"round {index}")
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        replies = list(pool.map(open_call_close, range(40)))
+
+    assert replies == [f"echo round {index} (temperature None)" for index in range(40)]
+    assert model_server_text._loop_users == 0
+    assert not _loop_thread_alive()
+
+
+def test_a_sync_call_on_the_clients_own_loop_thread_raises_instead_of_deadlocking(
+    deployment: StubDeployment,
+) -> None:
+    with ModelServerTextClient("policy_model", head_server=deployment.head_server) as client:
+        client("start the loop")
+
+        async def call_synchronously() -> str:
+            return client("from the loop thread")
+
+        future = asyncio.run_coroutine_threadsafe(call_synchronously(), model_server_text._loop)
+        with pytest.raises(RuntimeError, match="own event loop thread"):
+            future.result(timeout=10)

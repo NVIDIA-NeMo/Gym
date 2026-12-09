@@ -68,9 +68,9 @@ Embeddings calls are not recorded by [model-call capture](/model-server/model-ca
 
 An embedding model is usually distinct from the policy model, so wire it as a separate Model Server instance (referenced via `ModelServerRef`), following the existing one-server-one-model pattern.
 
-## Call a Model Server from a Script
+## Call a model server from a script
 
-Code that is not a NeMo Gym server, such as a prompt optimizer, a data generator or a judge in a script, can send its model calls through a model server of a running deployment instead of calling a provider directly. The calls then use the deployment's model, endpoint and credentials, as its rollouts do.
+A script that is not a NeMo Gym server, such as a prompt optimizer, a data generator or a judge in a script, can send its model calls through a model server of a running deployment instead of calling a provider directly. Gym servers call model servers through their own `server_client` instead. The calls then use the deployment's model, endpoint and credentials, as its rollouts do.
 
 `ModelServerTextClient` sends text to a model server and returns the reply text. Start the servers first, for example with `gym env start --config <config>`, then name a model server from that config:
 
@@ -87,14 +87,14 @@ client.close()
 ```
 
 - The prompt is text or a list of Responses API input messages, such as `[{"role": "user", "content": "..."}]`.
-- Keyword arguments are Responses API request fields, such as `temperature` or `max_output_tokens`. Those given to the constructor apply to every call, and a call's own override them. An unknown field fails when the client is built.
-- The client reads the deployment's config once, from the registry server at `127.0.0.1:11000` (the `head_server` default). For another address, pass `registry_server=BaseServerConfig(host=..., port=...)` from `nemo_gym.config`.
-- A model server name the config does not declare raises `ServerRefNotFoundError`, which lists the declared model servers. A registry server that does not answer raises `HeadServerUnreachableError`.
-- An error reply from the model server raises `aiohttp.ClientResponseError`, and a reply with no message, such as one cut off before any text, raises `ValueError`.
+- Keyword arguments are Responses API request fields, such as `temperature` or `max_output_tokens`. Those given to the constructor apply to every call, and those given to a call override them for that call. An unknown field fails when the client is built.
+- The client reads the deployment's config once, from the head server at `127.0.0.1:11000`, the default of `gym env start`. For another address, pass `head_server=BaseServerConfig(host=..., port=...)` from `nemo_gym.config`.
+- A model server name the config does not declare raises `ServerRefNotFoundError`, which lists the declared model servers. A head server that does not answer raises `HeadServerUnreachableError`.
+- An error reply from the model server raises `aiohttp.ClientResponseError`, and a reply with no message, such as one cut off by `max_output_tokens` before any text, raises `ValueError`. A reply cut off after some text returns that text.
 
-Calling the client itself is the synchronous form, so the client works where a library expects a `Callable[[str], str]`. Synchronous calls work from many threads at once and from code that runs an event loop. They share one background event loop thread, which the last client to close stops. In async code, await `generate` instead.
+Calling the client itself is the synchronous form, so the client works where a library expects a `Callable[[str], str]`. Synchronous calls work from many threads at once. They share one background event loop thread, which the last client to close stops. In async code, await `generate` instead: a synchronous call made there blocks the event loop until the reply arrives.
 
-For example, GEPA's reflection model:
+For example, GEPA's reflection model, where `trainset`, `valset` and `adapter` are your GEPA task data and adapter:
 
 ```python
 import gepa
