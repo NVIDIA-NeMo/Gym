@@ -1883,6 +1883,16 @@ async def test_seed_allows_loopback_model_url_on_local_docker(agent, state, monk
             {"partial": True, "error": "Context length exceeded: max compression attempts (3) reached."},
             "model_context_limit",
         ),
+        # The deadline arrived while the run was ending on a cut-off reply: the output limit is the cause.
+        (
+            {
+                "failed": True,
+                "partial": True,
+                "stop_reason": "wall_time",
+                "error": "First response truncated due to output length limit",
+            },
+            "model_output_limit",
+        ),
         ({"partial": True, "error": "Model generated invalid tool call: nonexistent"}, "agent_invalid_output"),
         # Hermes 0.23.2 endings, identified by their `failure_reason` rather than their chat wording.
         (
