@@ -4,6 +4,7 @@
 """Preparation of the Synthetic Hospital summarization tasks, on a small database made for these tests."""
 
 import hashlib
+import http.client
 import json
 import sqlite3
 import urllib.error
@@ -300,6 +301,36 @@ def test_a_failed_download_is_tried_again_and_leaves_no_partial_file(tmp_path):
     assert not (tmp_path / "other.db").exists() and not (tmp_path / "other.db.tmp").exists()
 
 
+class CutOffReply(Reply):
+    """A download reply whose body stops after its first block."""
+
+    def __init__(self):
+        self._blocks = [b"par"]
+
+    def read(self, _size):
+        if self._blocks:
+            return self._blocks.pop(0)
+        raise http.client.IncompleteRead(b"", 4)
+
+
+def test_a_reply_cut_off_in_the_middle_is_tried_again_and_leaves_no_partial_file(tmp_path):
+    target = tmp_path / "benchmark.db"
+    with (
+        patch.object(shs_prepare.time, "sleep") as sleep,
+        patch.object(shs_prepare.urllib.request, "urlopen", side_effect=[CutOffReply(), Reply(b"content")]) as urlopen,
+    ):
+        shs_prepare.fetch_database(target, revision="2" * 40)
+    assert target.read_bytes() == b"content" and urlopen.call_count == 2 and sleep.call_count == 1
+    with (
+        patch.object(shs_prepare.time, "sleep"),
+        patch.object(shs_prepare.urllib.request, "urlopen", side_effect=lambda *_, **__: CutOffReply()) as urlopen,
+        pytest.raises(http.client.IncompleteRead),
+    ):
+        shs_prepare.fetch_database(tmp_path / "other.db", revision="3" * 40)
+    assert urlopen.call_count == shs_prepare.DOWNLOAD_ATTEMPTS
+    assert not (tmp_path / "other.db").exists() and not (tmp_path / "other.db.tmp").exists()
+
+
 def test_a_database_path_with_uri_characters_is_read(tmp_path):
     folder = tmp_path / "odd #name?x%20"
     folder.mkdir()
@@ -315,6 +346,10 @@ def test_manifest_names_the_source_and_the_metric():
     dataset = config["synthetic_hospital_summarization_resources_server"]["resources_servers"][
         "synthetic_hospital_summarization"
     ]["datasets"][0]
-    assert dataset == manifest["datasets"][0] | {"license": "MIT"}
+    assert dataset == manifest["datasets"][0]
+    # The source names a licence for its code (MIT) and none for its data. The catalog entry keeps the two apart, and
+    # the dataset declares no licence, so that a search for MIT does not return data whose terms are not named.
+    assert manifest["licensing"] == "MIT AND LicenseRef-Synthetic-Hospital-Data"
+    assert "license" not in dataset
     # Preparation downloads the database, so a run that prepares needs that host.
     assert manifest["requirements"]["network"] == "allowlist"

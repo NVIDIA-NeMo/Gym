@@ -9,7 +9,7 @@ domain: knowledge
 description: Synthetic Hospital whole-patient summarization, a summary of a synthetic longitudinal chart scored by the must-include findings it mentions.
 modality:
 - text
-licensing: MIT
+licensing: MIT AND LicenseRef-Synthetic-Hospital-Data
 authors:
 - maziyarpanahi
 maintainers:

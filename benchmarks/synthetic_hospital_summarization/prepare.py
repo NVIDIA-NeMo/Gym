@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import json
 import sqlite3
 import sys
@@ -97,7 +98,8 @@ def fetch_database(target: Path | None = None, *, revision: str = SOURCE_REVISIO
                 for block in iter(lambda: reply.read(1 << 20), b""):
                     stream.write(block)
             break
-        except (urllib.error.URLError, TimeoutError, ConnectionError):
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, ConnectionError):
+            # A reply cut off in the middle is an http.client.IncompleteRead, which is not a URLError.
             partial.unlink(missing_ok=True)
             if attempt == DOWNLOAD_ATTEMPTS:
                 raise

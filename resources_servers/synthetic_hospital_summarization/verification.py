@@ -108,12 +108,14 @@ def parse_summary(answer: str) -> str:
     except RecursionError:
         # JSON nested too deeply to read: the answer is scored as the summary itself.
         pass
-    except json.JSONDecodeError:
+    except ValueError:
+        # Not JSON as a whole (a JSONDecodeError), or JSON with a number too long to convert.
         match = re.search(r"\{.*\}", text, re.DOTALL)
         if match:
             try:
                 summary = _summary_field(match.group())
-            except (json.JSONDecodeError, RecursionError):
+            except (ValueError, RecursionError):
+                # The object in the text cannot be read either: the answer is scored as the summary itself.
                 pass
     if isinstance(summary, str) and summary:
         return _encodable(summary)

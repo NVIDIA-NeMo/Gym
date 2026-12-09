@@ -72,6 +72,14 @@ def test_an_answer_without_json_is_scored_as_the_summary():
     assert plain.reward == 1.0 and plain.summary == FULL_SUMMARY
 
 
+@pytest.mark.parametrize("wrapper", ["{answer}", "Here is the summary: {answer} That is all."])
+def test_an_answer_with_a_number_too_long_to_convert_is_scored_as_the_summary_itself(wrapper):
+    answer = wrapper.format(answer='{"summary": "' + FULL_SUMMARY + '", "unused": ' + "9" * 5000 + "}")
+    result = verify(request(answer))
+    assert result.summary == answer and result.reward == 1.0
+    assert result.failure_kind is None and result.evaluation_completed is True
+
+
 def test_reasoning_left_in_the_answer_is_not_scored():
     hidden = verify(request(f"<think>{FULL_SUMMARY}</think>" + json.dumps({"summary": "Seen twice in clinic."})))
     assert hidden.reward == 0.0 and hidden.summary == "Seen twice in clinic."

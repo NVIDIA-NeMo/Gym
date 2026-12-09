@@ -92,6 +92,14 @@ def test_an_answer_nested_too_deeply_to_parse_is_scored_as_the_summary_itself():
     assert parse_summary(wrapped) == wrapped
 
 
+def test_an_answer_with_a_number_too_long_to_convert_is_scored_as_the_summary_itself():
+    # Python refuses to convert an integer of more than 4,300 digits, with a ValueError that is no JSONDecodeError.
+    answer = '{"summary": "Fever and cough.", "unused": ' + "9" * 5000 + "}"
+    assert parse_summary(answer) == answer
+    wrapped = f"Summary: {answer} End."
+    assert parse_summary(wrapped) == wrapped
+
+
 def test_a_summary_with_an_unpaired_surrogate_can_be_written_as_utf8():
     summary = parse_summary('{"summary": "Fever \\ud83d and cough."}')
     assert summary == "Fever ? and cough."

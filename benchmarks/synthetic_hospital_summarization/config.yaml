@@ -11,7 +11,6 @@ synthetic_hospital_summarization_resources_server:
         prepare_script: benchmarks/synthetic_hospital_summarization/prepare.py
         prompt_config: benchmarks/synthetic_hospital_summarization/prompt.yaml
         num_repeats: 1
-        license: MIT
 
 synthetic_hospital_summarization_environment_server:
   environment_servers:
