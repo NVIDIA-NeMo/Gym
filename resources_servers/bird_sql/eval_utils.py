@@ -403,7 +403,7 @@ def _run_mysql(dsn: str, db_id: str, sql: str, timeout_s: float) -> Optional[Res
 
     try:
         statements = sqlglot.parse(sql, read="mysql")
-    except sqlglot.errors.ParseError:
+    except (sqlglot.errors.ParseError, sqlglot.errors.TokenError):
         return None
     if len(statements) != 1 or not isinstance(statements[0], exp.Query):
         return None

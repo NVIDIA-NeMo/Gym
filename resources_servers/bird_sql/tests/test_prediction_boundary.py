@@ -2,9 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """The Spark worker receives predictions only and cannot publish the trusted grade."""
 
+import asyncio
 import importlib.util
+import io
 import json
 from pathlib import Path
+from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -31,7 +34,10 @@ async def test_worker_has_separate_uid_and_no_gold_or_result_path(runner, tmp_pa
     monkeypatch.setattr(runner.os, "chmod", lambda *args: None)
     process = AsyncMock()
     process.returncode = 0
-    process.communicate.return_value = (b'BIRD_SPARK_RESULT={"rows":"{\\"rows\\":[[1]]}","error":null}\n', b"")
+    process.communicate.return_value = (
+        b"BIRD_SPARK_RESULT=" + json.dumps({"rows": json.dumps({"rows": [[1]]}), "error": None}).encode() + b"\n",
+        b"",
+    )
     create = AsyncMock(return_value=process)
     monkeypatch.setattr(runner.asyncio, "create_subprocess_exec", create)
     request = {
@@ -62,7 +68,76 @@ async def test_worker_failure_cannot_publish_a_grade(runner, monkeypatch):
 def test_final_image_does_not_inherit_dataset_input_layers():
     dockerfile = (Path(__file__).parents[1] / "sandbox/Dockerfile").read_text()
     final = dockerfile.split("FROM runtime AS final\n", 1)[1]
-    assert "COPY --from=dataset /data/bird_sql/ /data/bird_sql/" in final
+    copies = [line for line in final.splitlines() if line.startswith("COPY ")]
+    assert copies == [
+        f"COPY --from=dataset /data/bird_sql/{name}/ /data/bird_sql/{name}/"
+        for name in ("databases", "spark_warehouse", "pgdata", "mysql", "gold_results")
+    ]
+    dataset = dockerfile.split("FROM runtime AS dataset\n", 1)[1].split("FROM runtime AS final", 1)[0]
+    for name in ("spark_warehouse", "pgdata", "mysql", "gold_results"):
+        assert f"/data/bird_sql/{name}" in dataset.split("COPY databases/", 1)[0]
     assert "gold_queries.jsonl" not in final
     assert "dumps/" not in final
     assert "chmod -R go-rwx /data/bird_sql/gold_results" in final
+
+
+@pytest.fixture
+def spark_worker(runner, tmp_path, monkeypatch):
+    setup = ModuleType("setup_bird_spark")
+    session = SimpleNamespace(sparkContext=SimpleNamespace(setLogLevel=lambda *_: None, stop=lambda: None))
+    setup.is_loaded = lambda *_: True
+    setup.spark_session = lambda *_: session
+    setup._register_database = lambda *_: session
+    monkeypatch.setitem(__import__("sys").modules, setup.__name__, setup)
+    monkeypatch.setattr(runner.os, "geteuid", lambda: 65532)
+    monkeypatch.setattr(runner, "_read_once", lambda *_: None)
+    request = {"spark_warehouse_dir": str(tmp_path), "db_id": "TestDB", "pred_sql": "SELECT 1 = 1", "timeout_s": 0.01}
+    monkeypatch.setattr(runner.sys, "stdin", io.StringIO(json.dumps(request)))
+    return runner, session
+
+
+@pytest.mark.parametrize("prediction, expected_match", [(True, True), (False, False)])
+def test_spark_boolean_prediction_reaches_result_comparison(
+    spark_worker, monkeypatch, capsys, prediction, expected_match
+):
+    runner, _session = spark_worker
+    import eval_utils
+    from gold_results import encode_rows
+
+    async def execute(*_args, **_kwargs):
+        return [(prediction,)]
+
+    monkeypatch.setattr(eval_utils, "execute_spark_async", execute)
+    runner._spark_worker()
+    payload = json.loads(capsys.readouterr().out.removeprefix("BIRD_SPARK_RESULT="))
+    rows = runner.decode_rows(payload["rows"])
+    assert rows == [(prediction,)]
+    assert type(rows[0][0]) is bool
+    assert payload["error"] is None
+    assert runner.result_sets_match([(1,)], rows) is expected_match
+    with pytest.raises(TypeError, match="bool"):
+        encode_rows([(prediction,)])  # SQLite gold still rejects types SQLite cannot return.
+
+
+def test_spark_timeout_stops_session_before_executor_shutdown(spark_worker, monkeypatch, capsys):
+    runner, session = spark_worker
+    import threading
+
+    import eval_utils
+
+    stopped = threading.Event()
+    released_by_stop = []
+    session.sparkContext.stop = stopped.set
+
+    def collect():
+        released_by_stop.append(stopped.wait(2))  # Safety backstop makes the old ordering fail, not hang.
+
+    async def execute(*_args, **_kwargs):
+        await asyncio.wait_for(asyncio.to_thread(collect), timeout=0.01)
+
+    monkeypatch.setattr(eval_utils, "execute_spark_async", execute)
+    runner._spark_worker()
+    payload = json.loads(capsys.readouterr().out.removeprefix("BIRD_SPARK_RESULT="))
+    assert payload == {"rows": None, "error": "pred_sql_timeout"}
+    assert stopped.is_set()
+    assert released_by_stop == [True]

@@ -60,6 +60,9 @@ RUN uv venv --python 3.13.14 /opt/venv \
     && uv pip install --python /opt/venv/bin/python --no-cache -r /opt/bird_sql_build/requirements.txt
 
 FROM runtime AS dataset
+# Keep every output present even for SQLite-only builds with no dumps.
+RUN mkdir -p /data/bird_sql/databases /data/bird_sql/spark_warehouse \
+    /data/bird_sql/pgdata /data/bird_sql/mysql /data/bird_sql/gold_results
 COPY databases/ /data/bird_sql/databases/
 
 # The Spark and PostgreSQL copies, written once here by the server's own loaders. The data directory is outside
@@ -97,7 +100,11 @@ RUN PYTHONPATH=/opt/bird_sql_build python /opt/bird_sql_build/precompute_gold_re
 
 FROM runtime AS final
 # Raw dumps and gold SQL exist only in the discarded dataset stage.
-COPY --from=dataset /data/bird_sql/ /data/bird_sql/
+COPY --from=dataset /data/bird_sql/databases/ /data/bird_sql/databases/
+COPY --from=dataset /data/bird_sql/spark_warehouse/ /data/bird_sql/spark_warehouse/
+COPY --from=dataset /data/bird_sql/pgdata/ /data/bird_sql/pgdata/
+COPY --from=dataset /data/bird_sql/mysql/ /data/bird_sql/mysql/
+COPY --from=dataset /data/bird_sql/gold_results/ /data/bird_sql/gold_results/
 # Only the trusted grader can read stored answers. Spark runs with a separate UID.
 RUN mkdir -p /data/bird_sql/gold_results \
     && chmod -R go-rwx /data/bird_sql/gold_results

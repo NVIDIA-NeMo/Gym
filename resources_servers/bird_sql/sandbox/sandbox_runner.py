@@ -46,7 +46,7 @@ from eval_utils import (
     normalize_rows,
     result_sets_match,
 )
-from gold_results import decode_rows, encode_rows, result_can_change
+from gold_results import decode_rows, encode_prediction_rows, result_can_change
 
 
 _MISSING = {"match": False, "error": "database_missing"}
@@ -393,19 +393,26 @@ def _spark_worker() -> None:
     spark = spark_session(Path.cwd())
     spark.sparkContext.setLogLevel("ERROR")
     session = _register_database(spark, request["db_id"], warehouse / request["db_id"])
-    try:
+
+    async def execute_prediction():
         try:
-            rows = asyncio.run(
-                execute_spark_async(
-                    session, request["pred_sql"], asyncio.Semaphore(1), request["timeout_s"], raise_on_timeout=True
-                )
+            return await execute_spark_async(
+                session, request["pred_sql"], asyncio.Semaphore(1), request["timeout_s"], raise_on_timeout=True
             )
-            error = None if rows is not None else "pred_sql_error"
-        except asyncio.TimeoutError:
-            rows, error = None, "pred_sql_timeout"
-    finally:
-        session.sparkContext.stop()
-    print("BIRD_SPARK_RESULT=" + json.dumps({"rows": None if rows is None else encode_rows(rows), "error": error}))
+        finally:
+            # Stop Spark before asyncio.run waits for its executor threads. Cancellation alone
+            # cannot release a collect() blocked in the JVM.
+            session.sparkContext.stop()
+
+    try:
+        rows = asyncio.run(execute_prediction())
+        error = None if rows is not None else "pred_sql_error"
+    except asyncio.TimeoutError:
+        rows, error = None, "pred_sql_timeout"
+    print(
+        "BIRD_SPARK_RESULT="
+        + json.dumps({"rows": None if rows is None else encode_prediction_rows(rows), "error": error})
+    )
 
 
 def main(request_path: Path, result_path: Path) -> None:

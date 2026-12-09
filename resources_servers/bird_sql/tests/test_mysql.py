@@ -294,7 +294,8 @@ def test_non_query_mysql_predictions_never_connect(monkeypatch, sql):
 
 
 @pytest.mark.asyncio
-async def test_mysql_signal_is_an_unmasked_wrong_answer(tmp_path, monkeypatch):
+@pytest.mark.parametrize("sql", ["SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO=1037", "SELECT '", "SELECT /*"])
+async def test_mysql_invalid_prediction_is_an_unmasked_wrong_answer(tmp_path, monkeypatch, sql):
     from resources_servers.bird_sql.eval_utils import _run_mysql
 
     setup = ModuleType("resources_servers.bird_sql.setup_bird_mysql")
@@ -312,7 +313,7 @@ async def test_mysql_signal_is_an_unmasked_wrong_answer(tmp_path, monkeypatch):
         return False, [(1,)], None, "pred_sql_error"
 
     monkeypatch.setattr("resources_servers.bird_sql.app.execute_and_compare_mysql", compare)
-    response = await server.verify(_make_verify_request("```sql\nSIGNAL SQLSTATE '45000' SET MYSQL_ERRNO=1037\n```"))
+    response = await server.verify(_make_verify_request(f"```sql\n{sql}\n```"))
     assert response.reward == 0
     assert not response.mask_sample
     assert response.failure_reason == FailureCode.EXECUTION_ERROR
