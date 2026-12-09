@@ -245,6 +245,7 @@ def dataset_entry(taskset: str, rows_path: Path, dataset: GymDatasetConfig | Non
     """The ``datasets:`` entry that declares a taskset's rows, from the dataset's ``[gym]`` table.
 
     ``name`` uses the explicit dataset identity when declared, otherwise the taskset name.
+    When the two differ, ``taskset`` preserves schema lookup and agent admission for the original taskset.
     ``type`` is the split the rows enter (``GymDatasetConfig.effective_type``: the declared one, else
     ``validation`` with a license, else ``benchmark``) and ``license`` the declared one, so a hub dataset
     without a license is a benchmark that evaluates and never trains, and a ``train`` or ``validation``
@@ -259,6 +260,8 @@ def dataset_entry(taskset: str, rows_path: Path, dataset: GymDatasetConfig | Non
     """
     dataset = dataset or GymDatasetConfig()
     entry: dict[str, Any] = {"name": dataset.name or taskset, "type": dataset.effective_type}
+    if entry["name"] != taskset:
+        entry["taskset"] = taskset
     if dataset.license is not None:
         entry["license"] = dataset.license
     if dataset.domain is not None:

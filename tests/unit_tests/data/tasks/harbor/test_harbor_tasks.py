@@ -4732,6 +4732,63 @@ class TestTrainingMetadata:
             assert entry["name"] == "ds_v2"
         assert dataset_entry("ds", tmp_path / "rows.jsonl", GymDatasetConfig())["name"] == "ds"
 
+    @pytest.mark.parametrize("dataset_name", ["ds", "ds_v2"])
+    @pytest.mark.parametrize("consumer", ["collation", "pairing"])
+    def test_dataset_identity_preserves_schema_and_agent_restrictions(self, tmp_path, dataset_name, consumer):
+        from omegaconf import OmegaConf
+
+        from nemo_gym.config.global_config import GlobalConfigDictParser
+        from nemo_gym.data.dataset_preparation import TrainDataProcessor, TrainDataProcessorConfig
+        from nemo_gym.data.tasks.harbor.dataset_config import GymDatasetConfig
+        from nemo_gym.rollouts.rollout_collection import RolloutCollectionHelper
+
+        folder = tmp_path / "ds"
+        task_path = write_task(folder / "a")
+        (folder / "task_data.py").write_text(
+            "from pydantic import BaseModel\nclass TaskData(BaseModel):\n    question: str\n    answer: str\n"
+        )
+        (task_path / "task_data.json").write_text(json.dumps({"question": "q", "answer": "a"}))
+        tasks = [load_task(task_path)]
+        rows_path = tmp_path / "rows.jsonl"
+        rows = write_rows(tasks, "ds", rows_path, task_source=dataset_name)
+        config = run_config(
+            taskset="ds",
+            folder=folder,
+            tasks=tasks,
+            rows_path=rows_path,
+            agent_instance_name="hermes_agent",
+            agent_impl="hermes_agent",
+            dataset=GymDatasetConfig(name=dataset_name, license="MIT", allowed_agents=["hermes_agent"]),
+        )
+        for name, kind, impl in (
+            ("harbor_ds_agent", "responses_api_agents", "hermes_agent"),
+            ("harbor_ds_environment", "environment_servers", "harbor"),
+        ):
+            config[name].pop("_inherit_from")
+            config[name][kind][impl]["entrypoint"] = "app.py"
+        config = GlobalConfigDictParser().parse_no_environment(OmegaConf.create(config))
+
+        if consumer == "collation":
+            processor = TrainDataProcessor()
+            settings = TrainDataProcessorConfig(output_dirpath=str(tmp_path / "out"), mode="train_preparation")
+            instances = processor.load_and_validate_server_instance_configs(settings, config)
+            paths = processor._collate_samples_single_type(
+                "validation", instances, task_data_validation="error", output_dir=tmp_path / "prepared"
+            )
+            assert len(paths) == 1
+            row = json.loads(paths[0].read_text())
+            assert row["task_source"] == dataset_name
+            assert row["task_id"] == {"taskset": "ds", "task_id": "a"}
+            assert row["task_input"]["task_data"]["question"] == "q"
+            assert row["task_input"]["task_data"]["answer"] == "a"
+        else:
+            paired = [rows[0] | {"agent_ref": {"name": "harbor_ds_agent"}}]
+            RolloutCollectionHelper._validate_agent_pairings(paired, config)
+            config["other_agent"] = {"responses_api_agents": {"codex_agent": {}}}
+            paired[0]["agent_ref"]["name"] = "other_agent"
+            with pytest.raises(ValueError, match=f"dataset '{dataset_name}' admits only: hermes_agent"):
+                RolloutCollectionHelper._validate_agent_pairings(paired, config)
+
     def test_prepare_refuses_a_harness_the_dataset_does_not_admit(self, tmp_path):
         folder = tmp_path / "ds"
         write_task(folder / "a")
