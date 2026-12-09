@@ -572,7 +572,14 @@ class GymSandboxDesktopProvider:
         self.chromium_port = ports[OSWORLD_CHROMIUM_PORT]
         self.vnc_port = ports[self._vnc_guest_port]
         self.vlc_port = ports[OSWORLD_VLC_PORT]
-        LOG.info("OSWorld guest is ready in Gym Sandbox provider=%s", self._sandbox_provider_name)
+        if snapshot_id is not None:
+            LOG.info(
+                "OSWorld guest is ready in Gym Sandbox provider=%s (from snapshot_id=%s)",
+                self._sandbox_provider_name,
+                snapshot_id,
+            )
+        else:
+            LOG.info("OSWorld guest is ready in Gym Sandbox provider=%s", self._sandbox_provider_name)
 
     @staticmethod
     def _stop_quietly(sandbox: Sandbox) -> None:
@@ -614,6 +621,7 @@ class GymSandboxDesktopProvider:
                 raise
 
         asyncio.run(with_sandbox_provider(self._sandbox_provider, wait_ready))
+        LOG.info("Created OSWorld sandbox snapshot name=%s snapshot_id=%s", name, snapshot_id)
         return snapshot_id
 
     def save_state(self, path_to_vm: str, snapshot_name: str) -> None:

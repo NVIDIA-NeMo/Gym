@@ -2,9 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """Built-in canonical Nemotron OSWorld system prompts and response parser.
 
-The fenced-code parser and coordinate projection adapt ``mm_agents/nvidia/nemotron_agent.py``
-from https://github.com/terrykong/OSWorld at commit
-5d8c93592be588ab8e9909bed82f3b480fd4f533 (Apache-2.0).
+Code provenance:
+- The fenced-code parser and coordinate projection adapt
+  ``mm_agents/nvidia/nemotron_agent.py`` from https://github.com/terrykong/OSWorld at
+  commit ``5d8c93592be588ab8e9909bed82f3b480fd4f533`` (Apache-2.0).
+- The canonical system prompts, tool schemas, and XML/loose tool-call parser are
+  adapted from NVIDIA's internal Nemotron OSWorld evaluation harness
+  (``mm_agents/nvidia/nemotron_agent.py``, NVIDIA-authored, contributed under
+  Apache-2.0), stripped of unused legacy prompt/parser paths.
 """
 
 from __future__ import annotations
@@ -1140,7 +1145,7 @@ def parse_response_to_cot_and_action(
                 sections["thought"] = response["reasoning_content"].strip()
             else:
                 sections["thought"] = response.get("reasoning", "").strip()
-            logger.info(f"Extracted thought (thinking): {sections['thought']}")
+            logger.debug(f"Extracted thought (thinking): {sections['thought']}")
             m = re.search(r"^##\s*Action\b", input_string, flags=re.MULTILINE)
             if m:
                 input_string = input_string[m.start() :]
@@ -1155,7 +1160,7 @@ def parse_response_to_cot_and_action(
             else:
                 sections["thought"] = ""
 
-            logger.info(f"Extracted thought (non-thinking): {sections['thought']}")
+            logger.debug(f"Extracted thought (non-thinking): {sections['thought']}")
 
         xml_result = _xml_tool_call_to_code(input_string)
         if xml_result is not None:

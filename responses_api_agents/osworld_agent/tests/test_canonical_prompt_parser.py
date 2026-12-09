@@ -95,3 +95,22 @@ def test_standalone_legacy_parser_keeps_its_coordinate_convention() -> None:
             "code": "pyautogui.click(1920, 1080)",
         },
     )
+
+
+@pytest.mark.parametrize(
+    ("response", "thinking"),
+    [
+        ({"content": _XML_CLICK, "reasoning_content": "Private thinking trace."}, True),
+        ({"content": f"## Thought:\nPrivate non-thinking trace.\n{_FENCED_CLICK}"}, False),
+    ],
+    ids=["thinking", "non-thinking"],
+)
+def test_extracted_thought_is_logged_at_debug_not_info(
+    caplog: pytest.LogCaptureFixture, response: dict[str, str], thinking: bool
+) -> None:
+    logger_name = canonical_prompt_parser.logger.name
+    with caplog.at_level("DEBUG", logger=logger_name):
+        canonical_prompt_parser.parse_response_to_cot_and_action(response, (1920, 1080), "relative", thinking=thinking)
+    thought_records = [r for r in caplog.records if "Extracted thought" in r.getMessage()]
+    assert len(thought_records) == 1
+    assert thought_records[0].levelname == "DEBUG"

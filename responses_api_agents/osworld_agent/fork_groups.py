@@ -199,6 +199,8 @@ class ForkGroupRegistry:
             await group.release(snapshot_id)
         except Exception:  # noqa: BLE001 - a leaked snapshot is listed by its name prefix
             LOG.exception("Could not delete the snapshot %s of OSWorld group %s", snapshot_id, key)
+        else:
+            LOG.info("Deleted OSWorld group snapshot %s for group %s", snapshot_id, key)
 
     async def _expire(self, key: str, group: _Group) -> None:
         await asyncio.sleep(self._claim_timeout_s)

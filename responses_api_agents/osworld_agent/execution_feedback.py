@@ -1,6 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Command-execution feedback contract for agent-visible recovery."""
+"""Command-execution feedback contract for agent-visible recovery.
+
+Code provenance:
+- Adapted from NVIDIA's internal Nemotron OSWorld evaluation harness
+  (``desktop_env/execution_feedback.py``, NVIDIA-authored, contributed under
+  Apache-2.0), keeping the feedback schema, sanitizer/redactor, normalizer, and
+  renderer used by ``CanonicalNemotronAgent``.
+"""
 
 from __future__ import annotations
 
