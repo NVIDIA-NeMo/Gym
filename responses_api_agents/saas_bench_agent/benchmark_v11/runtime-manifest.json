@@ -860,7 +860,7 @@
       "gym_adaptation": "Wrapper harness v2 model-stop grading, action accounting and captured-GRPO integration; retained ARM runtime adaptations."
     },
     "saas_bench/wrapper/native_agent.py": {
-      "sha256": "add51075c2a981055c1ce17dca7bb28740628c1a6d91a64761f21d089074ae84",
+      "sha256": "9ed5561d9d3baebdce3993b7d5f0e4289e6b6107a3c28c7750c65e18a60170ce",
       "source": "saas_bench/agent.py",
       "origin": "saas_source_commit",
       "license": "Apache-2.0",
