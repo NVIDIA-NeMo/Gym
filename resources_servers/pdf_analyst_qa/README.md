@@ -107,6 +107,6 @@ Live model rollouts and training runs still need validation before using this en
 
 ## PDF reading and step limit
 
-The policy endpoint does not accept PDF attachments, so OpenCode's read tool cannot open PDFs, although its description says it can. The agent's system prompt says to read PDFs with `pdftotext` and `pdftoppm` instead.
+The policy endpoint does not accept PDF attachments, so OpenCode's read tool cannot open PDFs, although its description says it can. The agent's system prompt says to read PDFs with `pdftotext`, or to render their pages to PNG images with `pdftoppm -png`, instead.
 
-At OpenCode's step limit (`agent.build.steps`), OpenCode asks the model for a summary of its work instead of an answer. The verifier still grades these rollouts but masks them, whatever their reward, and sets `step_limit_reached`. Metrics leave them out of the scores and report their share as `pdf_analyst_qa/step_limit_reached`.
+At OpenCode's step limit (`agent.build.steps`), OpenCode asks the model for a summary of its work instead of an answer. The verifier scores these rollouts 0 without grading them and does not mask them, so the policy learns to answer before the limit. It sets `step_limit_reached`, and `pdf_analyst_qa/step_limit_reached` reports their share.

@@ -125,8 +125,7 @@ class PdfAnalystQaVerifyResponse(BaseVerifyResponse):
     final_answer: str
     semantic_correct: bool | None = None
     format_compliant: bool | None = None
-    # The agent reached OpenCode's step limit (agent.build.steps). OpenCode's message at the limit asks for a summary
-    # instead of an answer, so these rollouts are graded but masked.
+    # The agent reached OpenCode's step limit (agent.build.steps). These rollouts score 0 without grading.
     step_limit_reached: bool = False
     elapsed_s: float = 0
 
@@ -373,7 +372,12 @@ class PdfAnalystQaResourcesServer(SimpleResourcesServer):
                         failure = "pdf_analyst_qa:agent_response_failed"
                 else:
                     try:
-                        if answer and body.response.status != "incomplete" and not body.response.incomplete_details:
+                        if (
+                            answer
+                            and not step_limit
+                            and body.response.status != "incomplete"
+                            and not body.response.incomplete_details
+                        ):
                             grade = grade_task_answer(evidence.task, answer)
                             semantic, compliant = grade["semantic_correct"], grade["format_compliant"]
                             reward = float(semantic and compliant)
@@ -388,9 +392,7 @@ class PdfAnalystQaResourcesServer(SimpleResourcesServer):
                 "final_answer": answer,
                 "semantic_correct": semantic,
                 "format_compliant": compliant,
-                # Every rollout at the step limit is masked, whatever its reward: masking only the failures would
-                # bias the training signal upward.
-                "mask_sample": not completed or step_limit,
+                "mask_sample": not completed,
                 "step_limit_reached": step_limit,
                 "evaluation_completed": completed,
                 "failure_kind": failure,
@@ -412,7 +414,6 @@ class PdfAnalystQaResourcesServer(SimpleResourcesServer):
             result[f"pdf_analyst_qa/{field}"] = (
                 sum(row.get(field) is True for row in measured) / len(measured) if measured else None
             )
-        # Step-limit rows are graded but masked, so they are left out of the scores above.
         evaluated = [row for row in rows if row.get("evaluation_completed")]
         result["pdf_analyst_qa/step_limit_reached"] = (
             sum(row.get("step_limit_reached") is True for row in evaluated) / len(evaluated) if evaluated else None

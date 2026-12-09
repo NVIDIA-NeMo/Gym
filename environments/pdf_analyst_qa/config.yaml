@@ -48,7 +48,7 @@ pdf_analyst_qa_agent:
       # OpenCode's read tool description says it reads PDFs, but the policy endpoint rejects PDF attachments.
       system_prompt: >-
         PDF files cannot be opened with the read tool. To read a PDF, extract its text with `pdftotext`, or render its
-        pages to images with `pdftoppm` and read the images.
+        pages to PNG images with `pdftoppm` and its `-png` option, and read the PNG files.
       opencode_config:
         permission:
           '*': allow
@@ -57,7 +57,7 @@ pdf_analyst_qa_agent:
           task: deny
         compaction:
           auto: false
-        # The verifier masks rollouts that reach this limit: OpenCode's message at the limit asks for a summary
+        # The verifier scores rollouts that reach this limit 0: OpenCode's message at the limit asks for a summary
         # instead of an answer.
         agent:
           build:

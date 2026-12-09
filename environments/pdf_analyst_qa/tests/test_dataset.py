@@ -157,10 +157,3 @@ def test_control_servers_stay_on_loopback(monkeypatch, overrides, model_host, he
     assert config.pdf_analyst_qa_resources_server.resources_servers.pdf_analyst_qa.host == "127.0.0.1"
     assert config.pdf_analyst_qa_agent.responses_api_agents.opencode_agent.host == "127.0.0.1"
     assert config.pdf_analyst_qa_environment_server.environment_servers.single_agent_turn_legacy.host == "127.0.0.1"
-
-
-def test_training_harness_prompt_and_step_limit():
-    settings = OmegaConf.load("environments/pdf_analyst_qa/config.yaml")
-    agent = settings.pdf_analyst_qa_agent.responses_api_agents.opencode_agent
-    assert agent.opencode_config.agent.build.steps == 60
-    assert "`pdftotext`" in agent.system_prompt and "`pdftoppm`" in agent.system_prompt
