@@ -1,7 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Resources-backed single-agent environment server."""
+"""Run one episode against a Resources Server and an Agent Server.
+
+The environment seeds sessions, invokes the agent, closes it to collect evidence, and scores the response.
+After a crash, interrupted episodes start again from their task input with fresh sessions.
+"""
 
 import asyncio
 import functools
@@ -60,7 +64,6 @@ from nemo_gym.core import (
     AGENT_RUN_ERROR,
     MODEL_POLICY_RESPONSE_TIMEOUT,
     MODEL_REQUEST_ERROR,
-    SAVED_FAILURE_REPORT_KEY,
     SESSION_LOST,
     FailureBoundary,
     FailureReport,
@@ -74,8 +77,6 @@ from nemo_gym.core import (
     model_sampling_path_segment,
     observe_scored_despite_failure,
     rebuild_failure,
-    restore_saved_failure_report,
-    with_saved_failure_report,
 )
 from nemo_gym.core.failure_kinds import PROVIDER_CREDENTIALS_REJECTED
 from nemo_gym.metrics import add_perf_metrics
@@ -92,7 +93,6 @@ from nemo_gym.server_runtime import (
     AttemptSandbox,
     AttemptSandboxEnvironmentServerConfig,
     BaseEnvironmentServer,
-    CheckpointMode,
     CleanupContext,
     CleanupHandle,
     DirectHTTPToolAccess,
@@ -106,7 +106,6 @@ from nemo_gym.server_runtime import (
     SingleAgentTurnRequest,
     SingleAgentTurnResponse,
     SingleAgentTurnResult,
-    StepType,
     ToolAccess,
     ToolSidecarConfig,
     ToolSidecarGrantError,
@@ -114,9 +113,6 @@ from nemo_gym.server_runtime import (
     dependency_failure,
     handled_episode_failure,
     is_handled_episode_failure,
-    seed_rebinds_tool_accesses,
-    seed_restarts,
-    seed_verify_step_type,
     tool_sidecar_address,
     tool_sidecar_config_of,
 )
@@ -197,20 +193,15 @@ class ToolSession(BaseModel):
 
 
 class SessionHandles(BaseModel):
-    """The sessions an episode owns: enough to reuse them after a restore and to close them."""
+    """Session IDs, cookies, and task state for one attempt."""
 
     resources_session_id: str
     resources_cookies: dict[str, str] = Field(default_factory=dict)
     agent_session_id: str
     agent_cookies: dict[str, str] = Field(default_factory=dict)
-    # Whether a checkpoint may replay the resources server's /verify, as its seed reply reported.
-    resources_verify_step_type: StepType = "wait"
     observation: str | None = None
     # Keyed by tool server name.
     tool_sessions: dict[str, ToolSession] = Field(default_factory=dict)
-    # Whether the agent borrows a sandbox the resources server lent in its seed reply.
-    # A restore rebuilds that sandbox under a new id, so the replacement attempt seeds both sessions again.
-    borrowed_sandbox: bool = False
     # The agent's group and verifier placement when this Environment Server owns the attempt sandbox.
     attempt_sandbox: AttemptSandbox | None = None
     # Where the agent was granted the Resources Server's tools in the group's tool sidecar, if it was.
@@ -298,7 +289,7 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
 
     config: SingleAgentTurnEnvironmentServerConfig
     request_model = SingleAgentTurnRequest
-    checkpoint_mode = "exported"
+    checkpoint_mode = "restart_only"
     applies_model_sampling = True
     response_model = SingleAgentTurnResponse
     # With sandbox_provider set, it lends the attempt's sandbox to the agent and to the Resources Server, so startup
@@ -396,10 +387,6 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
             self._check_step_driven_agent()
         elif self.config.end_on_task_state:
             self._check_stoppable_agent()
-
-    def checkpoint_mode_in_effect(self) -> CheckpointMode:
-        # The step loop records no boundary between steps, so an episode it drives starts over after a crash.
-        return "restart_only" if self.config.max_episode_steps is not None else self.checkpoint_mode
 
     def _check_step_driven_agent(self) -> None:
         """Refuse to drive an agent one step per activation that cannot take its steps so: its type must take one step
@@ -608,40 +595,18 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
         request: SingleAgentTurnRequest,
         cleanup: CleanupContext,
     ) -> SingleAgentTurnResponse:
-        # Steps: seed → invoke the agent → close the agent → verify → return.
-        # A boundary before each step names the next step, the sessions to reuse, and what that step needs,
-        # so a replacement attempt that continues a checkpoint resumes at that step.
-        continuation = self.checkpoint_continuation(request) or {}
-        stage = continuation.get("next", "seed")
-        handles = (
-            SessionHandles.model_validate(continuation["handles"])
-            if "handles" in continuation
-            else SessionHandles.new(self.tool_server_names)
-        )
-        agent_response = (
-            NeMoGymResponse.model_validate(continuation["response"]) if continuation.get("response") else None
-        )
-        observations = (
-            AgentObservationBundle.model_validate(continuation["observations"])
-            if continuation.get("observations")
-            else None
-        )
-        trajectory = (
-            TrajectoryRecord.model_validate(continuation["trajectory"]) if continuation.get("trajectory") else None
-        )
-        verification = (
-            SingleAgentTurnResult.model_validate(continuation["result"]) if continuation.get("result") else None
-        )
-
-        # A verify boundary is written after the unclassified-failure event below is observed, so a continuation
-        # that saved a report already holds it.
-        saved_before_verify = stage == "verify" and SAVED_FAILURE_REPORT_KEY in continuation
-        if stage in ("close_agent", "verify", "return"):
-            # The diagnostics observed before this boundary (the agent's own, carried by its reply) were not
-            # observed by this replacement request. Their events keep their ids, so a replay adds each once, and
-            # no failure is selected. An event raised after the boundary is raised again by the step that raises it.
-            restore_saved_failure_report(dict(continuation))
-
+        """Run a fresh attempt, keeping the task alive until the agent has closed and scoring is complete."""
+        if self.checkpoint_continuation(request) is not None:
+            # Older checkpoints can also restore agent, model and Resources state under this attempt.
+            # A fresh attempt ID keeps a restarted turn from picking up any of those partial results.
+            raise self._failure(
+                stage="seed",
+                failure_reason="This checkpoint contains a partial single-agent turn. Restart from the task input "
+                "with a new attempt ID.",
+                failure_kind=SESSION_LOST,
+                terminal=False,
+            )
+        handles = SessionHandles.new(self.tool_server_names)
         # Register cleanup before seeding so a lost seed reply cannot hide the caller-assigned session ID.
         # Final cleanup runs after run() returns, outside the episode deadline.
         resources_cleanup = cleanup.register_cleanup(
@@ -657,204 +622,38 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
             cleanup.register_cleanup(
                 "attempt sandbox", lambda: self.stop_attempt_sandbox(self._attempt_sandbox_key(handles))
             )
-        closed_agent: list[AgentCloseSessionResponse] = []
+        closed_agent: AgentCloseSessionResponse | None = None
 
         async def close_agent() -> None:
-            closed_agent.append(await self._close_agent(request, handles))
+            nonlocal closed_agent
+            closed_agent = await self._close_agent(request, handles)
 
-        # Register the agent cleanup before seeding the agent,
-        # so cancellation can close a remotely created session even if its reply is lost;
-        # a continuation past seeding registers it at once.
-        agent_cleanup = (
-            cleanup.register_cleanup("agent session", close_agent)
-            if stage in ("invoke_agent", "close_agent")
-            else None
+        agent_cleanup = await self.seed_episode_sessions(
+            request, handles, register_agent_cleanup=lambda: cleanup.register_cleanup("agent session", close_agent)
         )
-
-        if stage == "seed":
-            await self.checkpoint_boundary(request, {"next": "seed", "handles": handles.model_dump()})
-            # Seeds are idempotent for a caller-assigned session ID, so a checkpoint need not wait for them.
-            async with self.checkpoint_step(request, "replay"):
-                agent_cleanup = await self.seed_episode_sessions(
-                    request,
-                    handles,
-                    register_agent_cleanup=lambda: cleanup.register_cleanup("agent session", close_agent),
-                )
-            stage = "invoke_agent"
-        elif continuation and stage in ("invoke_agent", "close_agent"):
-            # Restored before the agent's work ended: the sandbox the agent borrowed was rebuilt under a new id.
-            # Re-seeding is idempotent, so a checkpoint need not wait for it, and a crash during it re-seeds again.
-            async with self.checkpoint_step(request, "replay"):
-                await self.reseed_after_restore(request, handles)
-
-        if stage == "invoke_agent":
-            await self.checkpoint_boundary(request, {"next": "invoke_agent", "handles": handles.model_dump()})
-            # The agent parks at its own boundaries and continues from them after a restore.
-            try:
-                async with self.checkpoint_step(request, "replay"):
-                    agent_response = await self._invoke_agent(request, handles)
-            except NgFailureEvent as failure:
-                if not is_handled_episode_failure(failure):
-                    raise
-                # The agent's evidence of the failed turn arrives with its session close.
-                # The close runs after the failed step, which parks until resume while a checkpoint is open.
-                try:
-                    await agent_cleanup.close()
-                except Exception:
-                    pass  # Final unwind retries the close and logs its failure.
-                if closed_agent:
-                    failure.episode_evidence["agent_observations"] = closed_agent[-1].agent_observations
-                    failure.episode_evidence["trajectory"] = closed_agent[-1].trajectory
+        try:
+            agent_response = await self._invoke_agent(request, handles)
+        except NgFailureEvent as failure:
+            if not is_handled_episode_failure(failure):
                 raise
-            stage = "close_agent"
+            # The agent returns evidence for a failed turn on close.
+            try:
+                await agent_cleanup.close()
+            except Exception:
+                pass  # Final unwind retries the close and logs its failure.
+            if closed_agent is not None:
+                failure.episode_evidence["agent_observations"] = closed_agent.agent_observations
+                failure.episode_evidence["trajectory"] = closed_agent.trajectory
+            raise
 
-        if stage == "close_agent":
-            # Park before the close, never inside it:
-            # a checkpoint that counted this episode before the activation never finds it inside a wait step,
-            # and a replacement restored here closes nothing before resume.
-            await self.checkpoint_boundary(
-                request,
-                lambda: (
-                    {
-                        "next": "close_agent",
-                        "handles": handles.model_dump(),
-                        "response": agent_response.model_dump(mode="json"),
-                    }
-                    | with_saved_failure_report({})
-                ),
-            )
-            # Closing returns the agent's observations and final resources cookies exactly once,
-            # so a checkpoint waits for it and records them.
-            async with self.checkpoint_step(request, "wait"):
-                try:
-                    await agent_cleanup.close()
-                    close = closed_agent[-1]
-                except Exception as error:
-                    raise dependency_failure(
-                        error,
-                        stage="cleanup",
-                        partial_response=agent_response,
-                    ) from error
-            observations = close.agent_observations
-            trajectory = close.trajectory
-            stage = "verify"
-
-        def dumped_observations() -> dict | None:
-            return observations.model_dump(mode="json") if observations else None
-
-        def dumped_trajectory() -> dict | None:
-            return trajectory.model_dump(mode="json") if trajectory else None
-
-        if stage == "verify":
-            action = agent_outcome_policy(agent_response, config=self.config.agent_outcome_policy)
-            cause = self._agent_failure(agent_response)
-            if (
-                agent_response.status == "failed"
-                and AGENT_OUTCOME_METADATA_KEY not in (agent_response.metadata or {})
-                and not saved_before_verify
-            ):
-                # An agent that reports failure without a classified outcome is verified like any other reply. The
-                # rollout is recorded as scored despite that failure, so it is not mistaken for a normal run.
-                observe_scored_despite_failure(
-                    boundary=FailureBoundary.AGENT,
-                    failure_kind=AGENT_RUN_ERROR,
-                    failure_reason=(agent_response.error.message if agent_response.error else None)
-                    or "The agent reported failure without a classified outcome",
-                    stage="agent",
-                )
-            if agent_response.status == "failed" and AGENT_OUTCOME_METADATA_KEY in (agent_response.metadata or {}):
-                extra = agent_response.model_extra or {}
-                report = extra.get("failure_report")
-                # A report that selects nothing (e.g. a provider 400 without a Gym failure) keeps the policy action.
-                unselected = (
-                    isinstance(report, dict) and report.get("failure_id") is None and not report.get("omitted")
-                )
-                if cause is None and "failure_report" in extra and not unselected:
-                    action = OutcomeAction.FAIL
-                elif cause is not None and cause.failure_kind == MODEL_POLICY_RESPONSE_TIMEOUT:
-                    action = self._timeout_action(action)
-                elif cause is not None and cause.failure_kind == MODEL_REQUEST_ERROR and cause.http_status is None:
-                    # An enclosing HTTP 500 is not a provider verdict or evidence of an unexecuted request.
-                    action = action if self._model_request_not_sent(agent_response) else OutcomeAction.FAIL
-            if action == OutcomeAction.COUNT_AS_ZERO:
-                # Explicit policy completion is not a verifier execution.
-                report = FailureReport.model_validate(agent_response.model_extra["failure_report"])
-                verification = SingleAgentTurnResult.model_validate(
-                    self._verify_body(request, agent_response)
-                    | {
-                        "reward": 0.0,
-                        "_ng_failure_class": cause.failure_kind,
-                        "failure_kind": cause.failure_kind,
-                        "_ng_failure_terminal": True,
-                        "_ng_failure_counts_as_zero": True,
-                        **FailureReportRow.fields(report),
-                    }
-                )
-                stage = "return"
-            elif action != OutcomeAction.VERIFY:
-                raise self._failure(
-                    stage="agent",
-                    failure_reason=agent_response.error.message if agent_response.error else "Agent reported failure",
-                    terminal=action == OutcomeAction.FAIL,
-                    failure_kind=(
-                        PROVIDER_CREDENTIALS_REJECTED
-                        if agent_outcome_credentials_rejected(agent_response)
-                        else cause.failure_kind
-                        if cause
-                        else None
-                    ),
-                    partial_response=agent_response,
-                    agent_observations=observations,
-                    trajectory=trajectory,
-                ) from cause
-        if stage == "verify":
-            await self.checkpoint_boundary(
-                request,
-                lambda: (
-                    {
-                        "next": "verify",
-                        "handles": handles.model_dump(),
-                        "response": agent_response.model_dump(mode="json"),
-                        "observations": dumped_observations(),
-                        "trajectory": dumped_trajectory(),
-                    }
-                    | with_saved_failure_report({})
-                ),
-            )
-            skipped_reward = self._skipped_verification_reward()
-            if skipped_reward is None:
-                async with self.checkpoint_step(request, handles.resources_verify_step_type):
-                    try:
-                        verification = await self._verify(request, handles, agent_response, observations, trajectory)
-                    finally:
-                        # Nothing borrows the attempt's sandbox group once /verify has replied; cleanup stops it too.
-                        if handles.attempt_sandbox is not None:
-                            await self.release_attempt_sandbox(handles.attempt_sandbox.key)
-            else:
-                # The flag marks the fixed reward, so anything reading the result can tell it from a measured one.
-                verification = SingleAgentTurnResult.model_validate(
-                    self._verify_body(request, agent_response)
-                    | {"reward": skipped_reward, "verification_skipped": True}
-                )
-            stage = "return"
-
-        # Every path ends here, at the return stage.
-        # Record the result so a restore never runs a state-changing verification twice,
-        # and park before the final cleanup, so a replacement restored here does not end before resume.
-        await self.checkpoint_boundary(
-            request,
-            lambda: (
-                {
-                    "next": "return",
-                    "handles": handles.model_dump(),
-                    "result": verification.model_dump(mode="json"),
-                    "observations": dumped_observations(),
-                    "trajectory": dumped_trajectory(),
-                }
-                # Kept outside the result, which collection rejects reserved diagnostic keys in.
-                | with_saved_failure_report({})
-            ),
-        )
+        try:
+            await agent_cleanup.close()
+        except Exception as error:
+            raise dependency_failure(error, stage="cleanup", partial_response=agent_response) from error
+        assert closed_agent is not None
+        observations = closed_agent.agent_observations
+        trajectory = closed_agent.trajectory
+        verification = await self._score_after_agent_close(request, handles, agent_response, observations, trajectory)
 
         # Keep one bounded retry in final unwind without erasing a completed verdict.
         cleanup.register_cleanup("post-verification resources session", resources_cleanup.close)
@@ -877,8 +676,8 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
         request: SingleAgentTurnRequest,
         handles: "SessionHandles",
         *,
-        register_agent_cleanup: Callable[[], CleanupHandle] | None = None,
-    ) -> CleanupHandle | None:
+        register_agent_cleanup: Callable[[], CleanupHandle],
+    ) -> CleanupHandle:
         """Seed the episode's resources and tool server sessions, then its agent session with what they lent.
 
         With ``sandbox_provider`` set, the base class starts a sandbox group for every attempt and lends it to
@@ -887,9 +686,6 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
         a Resources-owned sandbox.
         ``register_agent_cleanup`` runs before the agent seed, so a lost agent seed reply is still closed;
         its result is returned.
-        An episode whose agent holds resources MCP grants restarts after a crash
-        unless the agent borrows a sandbox the resources seed lent and re-binds them;
-        one that grants a tool server's MCP tools, or borrows a sandbox this server started, always does.
         """
         seed = await self._seed_resources(request, handles)
         # A Resources Server can declare a tool sidecar per task, without a tool_sidecar startup config.
@@ -925,7 +721,7 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
             prepare=lambda access: self._prepare_resources_sandbox(request, handles, access),
         )
         await self._grant_tool_sidecar(handles, seed)
-        registered = register_agent_cleanup() if register_agent_cleanup is not None else None
+        registered = register_agent_cleanup()
         await self._seed_agent(
             request,
             handles,
@@ -993,21 +789,6 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
         # The agent session is unique to the attempt and assigned before seeding, as the sandbox's key must be.
         return f"attempt/{handles.agent_session_id}"
 
-    async def reseed_after_restore(self, request: SingleAgentTurnRequest, handles: "SessionHandles") -> None:
-        """Seed both sessions again for a replacement attempt that continues a checkpoint before the agent closed.
-
-        The resources server returns the sandbox its restore forked, without setting the task up again;
-        the agent re-binds its restored session to that sandbox and to this attempt's tool grants.
-        Without a borrowed sandbox nothing changed hands, and nothing is seeded.
-        """
-        if not handles.borrowed_sandbox:
-            return
-        LOGGER.info(
-            "Re-seeding the sessions of %s after a restore: the agent's sandbox was rebuilt",
-            request.episode_id.capture_key,
-        )
-        await self.seed_episode_sessions(request, handles)
-
     async def _seed_resources(
         self, request: SingleAgentTurnRequest, handles: "SessionHandles"
     ) -> ResourcesSeedSessionResponse:
@@ -1030,15 +811,11 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
             )
             await raise_boundary_failure(seed_http_response)
             handles.resources_cookies = _cookies(seed_http_response)
-            handles.resources_verify_step_type = seed_verify_step_type(seed_http_response.headers)
-            if seed_restarts(seed_http_response.headers):
-                await self.checkpoint_restart(request)
             if not handles.resources_cookies:
                 raise ValueError("Resources seed did not establish a session cookie")
             seed = ResourcesSeedSessionResponse.model_validate(await get_response_json(seed_http_response))
             if seed.resources_session_id != handles.resources_session_id:
                 raise ValueError("Resources seed returned a different resources_session_id")
-            handles.borrowed_sandbox = seed.sandbox_access is not None
         except Exception as error:
             raise dependency_failure(
                 error,
@@ -1074,9 +851,6 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
                     stage="seed",
                 ) from error
             tool_accesses.append(self._mcp_tool_access(name, seed))
-        if tool_accesses:
-            # As for the Resources Server's own MCP grant: each token names this attempt.
-            await self.checkpoint_restart(request)
         return tool_accesses
 
     def _mcp_tool_access(self, server_name: str, seed: ResourcesSeedSessionResponse) -> MCPToolAccess:
@@ -1136,7 +910,6 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
         elif "direct_http" in resources_tool_transports:
             # With checkpointing on, the Resources Server refuses a tool call that does not name its attempt,
             # so the grant carries this attempt's rollout prefix.
-            # An agent that continues the session after a restore sends its calls under the replacement's prefix.
             tools_base_url = (
                 f"{resources_base_url}{rollout_path_prefix(request.episode_id.capture_key)}"
                 if self._checkpoint is not None
@@ -1152,13 +925,6 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
             )
         if "mcp" in resources_tool_transports:
             tool_accesses.append(self._mcp_tool_access(self.config.resources_server.name, seed))
-            if sandbox_access is None:
-                # The MCP session token names this attempt, and only a restore's re-seed hands the agent the token
-                # of the attempt that replaces it. A restore re-seeds only an episode whose agent borrows a sandbox,
-                # so without one the agent would keep a token the Resources Server refuses, whatever it declares:
-                # the episode restarts from its input after a crash.
-                # Marked before the agent seed, so no checkpoint exports the agent session it creates.
-                await self.checkpoint_restart(request)
         tool_accesses.extend(tool_server_accesses)
 
         try:
@@ -1181,16 +947,6 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
             if agent_session.agent_session_id != handles.agent_session_id:
                 raise ValueError("Agent seed returned a different agent_session_id")
             handles.agent_cookies = _cookies(agent_create_http_response)
-            # The agent cannot capture its session, or holds an MCP session token it cannot exchange for the one a
-            # restore's re-seed carries: the Resources Server refuses the token once a restore replaces this attempt,
-            # so the episode restarts from its input after a crash.
-            # Such an agent reports the restart on its own seed reply, so no checkpoint exports its session;
-            # the MCP check covers an agent whose own check misses that case.
-            if seed_restarts(agent_create_http_response.headers) or (
-                "mcp" in resources_tool_transports
-                and not seed_rebinds_tool_accesses(agent_create_http_response.headers)
-            ):
-                await self.checkpoint_restart(request)
         except Exception as error:
             raise dependency_failure(
                 error,
@@ -1219,7 +975,6 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
         if self.config.end_on_task_state:
             return await self._run_to_task_end(request, handles, params)
         # The episode's only activation.
-        # A restore before its reply invokes it again, and the agent gives the reply it already gave.
         return await self._activate_agent(request, handles, params, activation=1)
 
     async def _run_steps(
@@ -1529,6 +1284,93 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
             cookies=cookies,
         )
         await raise_boundary_failure(close_response)
+
+    async def _score_after_agent_close(
+        self,
+        request: SingleAgentTurnRequest,
+        handles: SessionHandles,
+        response: NeMoGymResponse,
+        observations: AgentObservationBundle | None,
+        trajectory: TrajectoryRecord | None,
+    ) -> SingleAgentTurnResult:
+        """Apply the outcome policy before invoking the verifier."""
+        action, cause = self._resolve_agent_outcome(response)
+        if action == OutcomeAction.COUNT_AS_ZERO:
+            # Explicit policy completion is not a verifier execution.
+            report = FailureReport.model_validate(response.model_extra["failure_report"])
+            return SingleAgentTurnResult.model_validate(
+                self._verify_body(request, response)
+                | {
+                    "reward": 0.0,
+                    "_ng_failure_class": cause.failure_kind,
+                    "failure_kind": cause.failure_kind,
+                    "_ng_failure_terminal": True,
+                    "_ng_failure_counts_as_zero": True,
+                    **FailureReportRow.fields(report),
+                }
+            )
+        if action != OutcomeAction.VERIFY:
+            raise self._failure(
+                stage="agent",
+                failure_reason=response.error.message if response.error else "Agent reported failure",
+                terminal=action == OutcomeAction.FAIL,
+                failure_kind=(
+                    PROVIDER_CREDENTIALS_REJECTED
+                    if agent_outcome_credentials_rejected(response)
+                    else cause.failure_kind
+                    if cause
+                    else None
+                ),
+                partial_response=response,
+                agent_observations=observations,
+                trajectory=trajectory,
+            ) from cause
+
+        skipped_reward = self._skipped_verification_reward()
+        if skipped_reward is not None:
+            return SingleAgentTurnResult.model_validate(
+                self._verify_body(request, response) | {"reward": skipped_reward, "verification_skipped": True}
+            )
+        try:
+            return await self._verify(request, handles, response, observations, trajectory)
+        finally:
+            # The verifier is the last borrower. Final cleanup also releases the group on cancellation.
+            if handles.attempt_sandbox is not None:
+                await self.release_attempt_sandbox(handles.attempt_sandbox.key)
+
+    def _resolve_agent_outcome(self, response: NeMoGymResponse) -> tuple[OutcomeAction, NgFailureEvent | None]:
+        """Choose the scoring action using the configured policy and the evidence in the agent's reply."""
+        action = agent_outcome_policy(response, config=self.config.agent_outcome_policy)
+        if response.status != "failed":
+            return action, None
+        if AGENT_OUTCOME_METADATA_KEY not in (response.metadata or {}):
+            # Unclassified failures still get graded and are reported alongside the score.
+            observe_scored_despite_failure(
+                boundary=FailureBoundary.AGENT,
+                failure_kind=AGENT_RUN_ERROR,
+                failure_reason=(response.error.message if response.error else None)
+                or "The agent reported failure without a classified outcome",
+                stage="agent",
+            )
+            return action, None
+
+        cause = self._agent_failure(response)
+        if cause is None:
+            extra = response.model_extra or {}
+            if "failure_report" not in extra:
+                return action, None
+            report = extra["failure_report"]
+            # A report can explicitly select no Gym failure, e.g. for a provider 400.
+            unselected = isinstance(report, dict) and report.get("failure_id") is None and not report.get("omitted")
+            return (action if unselected else OutcomeAction.FAIL), None
+
+        if cause.failure_kind == MODEL_POLICY_RESPONSE_TIMEOUT:
+            return self._timeout_action(action), cause
+        if cause.failure_kind == MODEL_REQUEST_ERROR and cause.http_status is None:
+            # An enclosing HTTP 500 alone cannot establish whether the provider received the request.
+            if not self._model_request_not_sent(response):
+                return OutcomeAction.FAIL, cause
+        return action, cause
 
     async def _verify(
         self,
