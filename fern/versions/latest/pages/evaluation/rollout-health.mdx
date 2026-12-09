@@ -95,14 +95,17 @@ valid `ng_trajectory`, and checks that need missing evidence are unobserved.
 
 One exception reads the capture: a row written with `model_call_payloads: reference` or `none` keeps no request, only
 each model call's `payload_ref`. For the one check input that is a request, the opening of a conversation (which
-decides whether a context-length overflow came after an answer in the same conversation), health reads only that
-opening's key from the capture dirs it is given. Without them, or when the line cannot be read, that comparison is
-unobserved and nothing is flagged for it.
+decides whether a context-length overflow came after an answer in the same conversation, and whether a call is the
+agent's own for a typed model-outcome timeout), health reads only that opening's key from the capture dirs it is given.
+Without them, or when the line cannot be read, an overflow comparison is unobserved and nothing is flagged for it. A
+cancelled last call that a typed model-outcome timeout would excuse is judged as without the event instead: it stays
+flagged unless the agent's turns bind every call on that model, which needs no request.
 
 <Note>
 This single-source rule makes the integrity verdicts reproducible after capture files move and prevents two observability
 representations from disagreeing. Moving or omitting the capture files can change only `run.stats.timeouts.time_split` and,
-for rows that reference their requests, whether the conversation comparison above is observed. Rollouts collected before `ng_trajectory` was introduced can still be parsed, but trajectory-dependent checks
+for rows that reference their requests, whether the conversation comparison above is observed and whether a typed
+model-outcome timeout excuses a cut on a model whose calls the agent's turns do not all bind. Rollouts collected before `ng_trajectory` was introduced can still be parsed, but trajectory-dependent checks
 are unobserved instead of being evaluated from inferred historical formats.
 </Note>
 

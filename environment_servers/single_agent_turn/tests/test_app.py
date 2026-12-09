@@ -2103,6 +2103,7 @@ def _budget_cut_episode(
     status: str = "incomplete",
     metadata: dict[str, str] | None = None,
     verifier_timeouts: Any = None,
+    stop_reason: str | None = None,
 ):
     """A run whose top-level invocations, one per ``(activation_id, error_type)``, ended as given."""
     environment, client = _environment_server()
@@ -2118,6 +2119,7 @@ def _budget_cut_episode(
                 "invocation_id": f"root-{activation}",
                 "activation_id": activation,
                 "error_type": error_type,
+                **({"stop_reason": stop_reason} if stop_reason else {}),
             }
             for activation, error_type in roots
         ],
@@ -2222,6 +2224,16 @@ async def test_a_run_not_cut_at_its_agent_budget_carries_no_timeout_event(
 async def test_a_run_a_stop_ended_is_not_a_budget_cut(stop: dict[str, str]) -> None:
     """A stopped harness can record its top-level invocation as timed out; the stop, not the budget, ended it."""
     environment = _budget_cut_episode(roots=[(1, "timeout")], metadata={"agent_timeout_sec": "1800.0"} | stop)
+
+    result = await environment.run_request(_request())
+
+    assert "timeouts" not in result.result.model_dump(mode="json")
+
+
+async def test_a_run_whose_checkpoint_pause_expired_is_not_a_budget_cut() -> None:
+    """OpenCode's supervisor ends a run whose checkpoint pause outlived ``--max-pause`` as at its time limit, and
+    OpenCode says so with ``stop_reason: pause_expired``: the run did not spend its budget."""
+    environment = _budget_cut_episode(roots=[(1, "timeout")], stop_reason="pause_expired")
 
     result = await environment.run_request(_request())
 

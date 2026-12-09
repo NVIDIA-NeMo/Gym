@@ -58,7 +58,7 @@ from nemo_gym.rollouts.health.checks import (
     _trajectory_has_gap,
     _trajectory_reference_contradictions,
     _transcript_tokens,
-    _verifier_call_ids,
+    _verifier_calls,
     normalize_ignored_checks,
 )
 from nemo_gym.rollouts.health.timeouts import read_rollout_timing, summarize_timeouts
@@ -355,10 +355,10 @@ def _evaluate_record(
     transcript_prompt, transcript_completion, _ = _transcript_tokens(record)
     # Counted only where `rollout_ended_on_failed_model_call` could judge: a model whose conversations cannot be
     # compared leaves that check unobserved, and the count leaves it out (`_ended_on_failed_call`).
-    verifier_call_ids = _verifier_call_ids(trajectory if trajectory_observed else {})
-    ended_on_error = model_calls_observed and _ended_on_failed_call(calls, record, owned_bindings, verifier_call_ids)
+    verifier_calls = _verifier_calls(trajectory if trajectory_observed else {}, calls)
+    ended_on_error = model_calls_observed and _ended_on_failed_call(calls, record, owned_bindings, verifier_calls)
     ended_on_model_outcome = model_calls_observed and _ended_on_model_outcome(
-        calls, record, owned_bindings, verifier_call_ids
+        calls, record, owned_bindings, verifier_calls
     )
 
     return RolloutDigest(

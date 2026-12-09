@@ -2318,11 +2318,11 @@ _SIMULATOR = {"request": {"input": "you are the user"}, "client_session_id": "si
 _SHARED_OPENING = "You are a careful assistant."
 
 
-def _another_caller_on_the_agents_server(case: str) -> tuple[list[dict], list[dict], list[str]]:
+def _another_caller_on_the_agents_server(case: str) -> tuple[list[dict], list[dict], list[dict]]:
     """The agent's calls its turns own, every call on the agent's model server, and the calls a verifier owns."""
     policy = {"model_ref": {"type": "responses_api_models", "name": "policy"}}
     cut = {"tokens_in": None, "tokens_out": None, **BUDGET_CUT}
-    if case == "verifier-judge-with-the-agents-instructions":
+    if case in ("verifier-judge-with-the-agents-instructions", "verifier-judge-by-response-id"):
         agent = policy | {"request": {"instructions": _SHARED_OPENING, "input": "solve the task"}}
         judge = policy | {"request": {"instructions": _SHARED_OPENING, "input": "grade this answer"}}
         first, last = (
@@ -2331,9 +2331,18 @@ def _another_caller_on_the_agents_server(case: str) -> tuple[list[dict], list[di
         )
         others = [
             _call(model_call_id="j1", started_at=3.0, response_id="r2", **judge),
-            _call(model_call_id="j2", started_at=4.0, **judge, **cut),
+            _call(model_call_id="j2", started_at=4.0, response_id="r3", **judge, **cut),
         ]
-        return [first, last], [first, last, *others], ["j1", "j2"]
+        if case == "verifier-judge-by-response-id":
+            return (
+                [first, last],
+                [first, last, *others],
+                [
+                    {"model_ref": policy["model_ref"], "response_id": "r2"},
+                    {"model_ref": policy["model_ref"], "response_id": "r3"},
+                ],
+            )
+        return [first, last], [first, last, *others], [{"model_call_id": "j1"}, {"model_call_id": "j2"}]
     first = _call(model_call_id="p1", started_at=1.0, **policy)
     others = {
         "judge-cancelled-last": [
@@ -2372,16 +2381,17 @@ def _another_caller_on_the_agents_server(case: str) -> tuple[list[dict], list[di
         "judge-503-retried-before-the-cut",
         "simulator-overflow-after-an-answer",
         "verifier-judge-with-the-agents-instructions",
+        "verifier-judge-by-response-id",
     ],
 )
 def test_another_caller_on_the_agents_model_server_leaves_the_cut_unexcused(tmp_path, case):
     """The event excuses a chain that is all the agent's. When a judge, a user simulator or a verifier-owned call
     shares the agent's model server, the rollout is judged as without the event; the timeout itself still counts."""
-    owned, calls, verifier_calls = _another_caller_on_the_agents_server(case)
+    owned, calls, verifier_references = _another_caller_on_the_agents_server(case)
     record = _owned_attempts(*owned) | {"timeouts": [BUDGET_EVENT]}
-    if verifier_calls:
+    if verifier_references:
         record["ng_trajectory"]["verifier_invocations"] = [
-            {"invocation_id": "verify-0", "model_calls": [{"model_call_id": call_id} for call_id in verifier_calls]}
+            {"invocation_id": "verify-0", "model_calls": verifier_references}
         ]
     result = run_health_checks(_write_fixture(tmp_path, [(record, calls)]), workers=1)
     [digest] = result.rollouts
@@ -2775,6 +2785,33 @@ def test_a_bound_cut_with_referenced_requests_needs_no_capture(tmp_path: Path) -
     assert "rollout_ended_on_failed_model_call" not in digest.unobserved
     assert digest.ended_on_error is False
     assert digest.ended_on_model_outcome is True
+
+
+def test_an_unbound_cut_whose_requests_cannot_be_read_stays_flagged(tmp_path: Path) -> None:
+    """The agent's turns do not bind the cancelled call and the row only references the requests, with no capture to
+    read them. Nothing shows the call is the agent's, so the rollout is judged as without the event: flagged, and the
+    check observed."""
+    answered = _call(model_call_id="p1", started_at=1.0, model_ref=_POLICY_REF)
+    cut = _call(
+        model_call_id="p2",
+        call_index=1,
+        started_at=2.0,
+        tokens_in=None,
+        tokens_out=None,
+        model_ref=_POLICY_REF,
+        **BUDGET_CUT,
+    )
+    stored = _owned_attempts(answered) | {"timeouts": [BUDGET_EVENT]}
+    stored["ng_trajectory"]["model_calls"] = [_referenced_call(answered, 0), _referenced_call(cut, 1)]
+    rollout_path = tmp_path / "rollouts.jsonl"
+    rollout_path.write_bytes(orjson.dumps(stored, option=orjson.OPT_APPEND_NEWLINE))
+
+    [digest] = run_health_checks(rollout_path, workers=1).rollouts
+
+    assert "rollout_ended_on_failed_model_call" in {finding.check for finding in digest.findings}
+    assert "rollout_ended_on_failed_model_call" not in digest.unobserved
+    assert digest.ended_on_error is True
+    assert digest.ended_on_model_outcome is False
 
 
 @pytest.mark.parametrize("judge_last", [True, False], ids=["judge-503-last", "judge-503-before-cut"])

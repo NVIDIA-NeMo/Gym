@@ -922,19 +922,31 @@ def _is_cancelled_cut(call: dict[str, Any]) -> bool:
     }
 
 
-def _verifier_call_ids(trajectory: dict[str, Any]) -> frozenset[str]:
-    """The model calls the trajectory's verifier invocations own (`exclude_verifier_model_calls`)."""
-    return frozenset(
-        str(reference["model_call_id"])
-        for invocation in trajectory.get("verifier_invocations") or []
-        if isinstance(invocation, dict)
-        for reference in invocation.get("model_calls") or []
-        if isinstance(reference, dict) and reference.get("model_call_id")
-    )
+def _verifier_calls(trajectory: dict[str, Any], calls: Sequence[dict[str, Any]]) -> frozenset[int]:
+    """The calls the trajectory's verifier invocations own, as ids of `calls`: a reference names a call by
+    ``model_call_id`` or by its ``model_ref`` and ``response_id``, as the agent's own references do."""
+    by_call_id: dict[str, list[int]] = defaultdict(list)
+    by_response: dict[tuple[Any, Any, str], list[int]] = defaultdict(list)
+    for call in calls:
+        if call.get("model_call_id"):
+            by_call_id[str(call["model_call_id"])].append(id(call))
+        if (key := _model_key(call)) is not None and call.get("response_id"):
+            by_response[(*key, str(call["response_id"]))].append(id(call))
+    owned: set[int] = set()
+    for invocation in trajectory.get("verifier_invocations") or []:
+        for reference in (invocation.get("model_calls") if isinstance(invocation, dict) else None) or []:
+            if not isinstance(reference, dict):
+                continue
+            if reference.get("model_call_id"):
+                owned.update(by_call_id.get(str(reference["model_call_id"]), ()))
+            ref = reference.get("model_ref")
+            if isinstance(ref, dict) and reference.get("response_id"):
+                owned.update(by_response.get((ref.get("type"), ref.get("name"), str(reference["response_id"])), ()))
+    return frozenset(owned)
 
 
 def _agent_call_test(
-    chain: Sequence[dict[str, Any]], owned_calls: Sequence[dict[str, Any]], verifier_call_ids: frozenset[str]
+    chain: Sequence[dict[str, Any]], owned_calls: Sequence[dict[str, Any]], verifier_calls: frozenset[int]
 ) -> Callable[[dict[str, Any]], bool]:
     """A test of whether a call of one chain is the agent's own.
 
@@ -955,7 +967,7 @@ def _agent_call_test(
         return heads[id(call)]
 
     def is_verifier(call: dict[str, Any]) -> bool:
-        return call.get("model_call_id") is not None and str(call["model_call_id"]) in verifier_call_ids
+        return id(call) in verifier_calls
 
     def is_agent(call: dict[str, Any]) -> bool:
         nonlocal agent_openings, one_conversation
@@ -989,7 +1001,7 @@ def _unexcused_ending(
     chain: Sequence[dict[str, Any]],
     timed_out: bool,
     owned_calls: Sequence[dict[str, Any]],
-    verifier_call_ids: frozenset[str] = frozenset(),
+    verifier_calls: frozenset[int] = frozenset(),
 ) -> dict[str, Any] | None:
     """The failed call a chain ended on that the row's typed events do not account for, or None when they account for
     it.
@@ -1008,7 +1020,7 @@ def _unexcused_ending(
     for call in [last] if ordered else chain:
         if _is_failed(call) and not _is_cancelled_cut(call):
             return call
-    is_agent = _agent_call_test(chain, owned_calls, verifier_call_ids)
+    is_agent = _agent_call_test(chain, owned_calls, verifier_calls)
     try:
         return None if all(is_agent(call) for call in chain) else last
     except PayloadUnavailable:
@@ -1033,7 +1045,7 @@ def _failed_endings(
     calls: Sequence[dict[str, Any]],
     record: dict[str, Any],
     owned: _CallBindings,
-    verifier_call_ids: frozenset[str] = frozenset(),
+    verifier_calls: frozenset[int] = frozenset(),
 ) -> list[bool]:
     """For each model chain that ended on a failed call, whether the row's typed events account for that call.
 
@@ -1048,7 +1060,7 @@ def _failed_endings(
             if _chain_ended_on_failure(chain):
                 endings.append(
                     key in agent_models
-                    and _unexcused_ending(chain, timed_out, owned.matched_calls, verifier_call_ids) is None
+                    and _unexcused_ending(chain, timed_out, owned.matched_calls, verifier_calls) is None
                 )
         except PayloadUnavailable:
             continue
@@ -1059,25 +1071,25 @@ def _ended_on_failed_call(
     calls: Sequence[dict[str, Any]],
     record: dict[str, Any],
     owned: _CallBindings,
-    verifier_call_ids: frozenset[str] = frozenset(),
+    verifier_calls: frozenset[int] = frozenset(),
 ) -> bool:
     """Whether any model's own last call failed, as ``rollout_ended_on_failed_model_call`` would flag it: other than
     one the row's typed events account for, and leaving out a model whose conversations cannot be compared."""
-    return not all(_failed_endings(calls, record, owned, verifier_call_ids))
+    return not all(_failed_endings(calls, record, owned, verifier_calls))
 
 
 def _ended_on_model_outcome(
     calls: Sequence[dict[str, Any]],
     record: dict[str, Any],
     owned: _CallBindings,
-    verifier_call_ids: frozenset[str] = frozenset(),
+    verifier_calls: frozenset[int] = frozenset(),
 ) -> bool:
     """Whether the rollout ended on failed calls that the row's typed events all account for.
 
     A rollout with another model's untyped failed ending counts under ``ended_on_error`` only, so the two counts
     partition the rollouts that ended on a failed call.
     """
-    endings = _failed_endings(calls, record, owned, verifier_call_ids)
+    endings = _failed_endings(calls, record, owned, verifier_calls)
     return bool(endings) and all(endings)
 
 
@@ -1110,7 +1122,7 @@ def _rollout_ended_on_failed_model_call(
     calls = _normalized_trajectory_calls(trajectory)
     owned = _bind_policy_call_views(trajectory, calls)[1]
     agent_models = _agent_models(owned, calls, record)
-    verifier_calls = _verifier_call_ids(trajectory)
+    verifier_calls = _verifier_calls(trajectory, calls)
     for key, chain in _model_chains(calls).items():
         try:
             if not _chain_ended_on_failure(chain):

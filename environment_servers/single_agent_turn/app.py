@@ -1841,7 +1841,8 @@ def _reply_without_run(params: Any) -> NeMoGymResponse:
 def _agent_budget_cut(response: NeMoGymResponse, observations: AgentObservationBundle | None) -> bool:
     """Whether the harness stopped the run at its own time budget: OpenCode's top-level invocation with
     ``error_type: timeout``, which its supervisor sets only when the run reached its deadline. A continued session's
-    observations hold every activation; only the last one's invocation counts. A run a stop ended is not a budget cut.
+    observations hold every activation; only the last one's invocation counts. A run a stop ended is not a budget cut,
+    nor one OpenCode's supervisor ended because a checkpoint pause expired (``stop_reason: pause_expired``).
     """
     metadata = response.metadata or {}
     if (
@@ -1856,7 +1857,11 @@ def _agent_budget_cut(response: NeMoGymResponse, observations: AgentObservationB
         if isinstance(record, AgentInvocation) and record.parent_invocation_id is None
     ]
     last = max((root.activation_id or 0 for root in roots), default=0)
-    return any(root.error_type == "timeout" for root in roots if (root.activation_id or 0) == last)
+    return any(
+        root.error_type == "timeout" and root.stop_reason != "pause_expired"
+        for root in roots
+        if (root.activation_id or 0) == last
+    )
 
 
 def _names_lost_session(content: bytes) -> bool:
