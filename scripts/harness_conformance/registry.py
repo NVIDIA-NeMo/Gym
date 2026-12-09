@@ -193,6 +193,9 @@ def _nooa_thin_settings(timeout: float) -> dict:
         "media_inputs": [],
         "timeout": timeout,
         "execution_mode": mode,
+        # The suite's sandbox is this host, so an agent with a shell of its own (Atom) acts where the
+        # task may act. A deployment leaves this false, which refuses such an agent in embedded mode.
+        "embedded_local_shell": True,
     }
     # The suite's sandbox is this host, so the worker can use this interpreter. With
     # NOOA_THIN_CONFORMANCE_RUNTIME=staged the agent builds and installs NOOA's private runtime instead.

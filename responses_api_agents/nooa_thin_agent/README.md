@@ -66,6 +66,12 @@ needs them, `gym eval prepare` included.
 | `embedded` | In the agent server's process | Through Gym's sandbox `exec` |
 | `sandboxed` | In the task sandbox, as `python -m nooa_bench.gym_worker` on NOOA's private runtime | Locally in the sandbox |
 
+Embedded mode is for an agent that takes this server's shell (`ShellAgent`). An agent with a shell of its own
+(Atom, BenchAgent) would run the model's commands in this server's process, on this host, and never touch the
+sandbox. NOOA refuses that combination. `embedded_local_shell: true` lifts the refusal; set it only where this host
+is the place the task may act in, as in the conformance suite, whose sandbox is the host. Run Atom and BenchAgent in
+`sandboxed` mode, the default.
+
 Both modes build the same payload and run the same NOOA code (`nooa_bench.gym_worker.run_payload`). Both need a
 sandbox for the task workspace; for a run on one machine, configure Gym's local provider with the workspace as its
 working directory.
@@ -158,7 +164,7 @@ task with a stdio or SSE server is refused by the environment server.
 - A resources server that lives in another uv workspace needs its own `uv.toml`, because that workspace's
   `exclude-newer` setting breaks Gym's install.
 - The worker this agent starts is NOOA's own (`nooa_bench.gym_worker`). The pin in `pyproject.toml` names the NOOA
-  commit that carries it; today that is the head of NVIDIA-NeMo/labs-OO-Agents#742, which is not merged.
+  commit that carries it; today that is a commit of NVIDIA-NeMo/labs-OO-Agents#742, which is not merged.
 - To develop against a local NOOA checkout, install all four NOOA packages from that one checkout over the pinned
   ones, in `.venv-host` and in the environment Gym builds for the server (`.venv`): a runtime cannot mix a `nooa`
   pinned to a commit with a local `nooa-bench`.
@@ -188,8 +194,9 @@ sandbox is Gym's local provider, so sandboxed mode there uses the host's Python 
 
 ## Not done yet
 
-- A task image has reached a scripted model server in embedded mode. It has not yet run in a remote sandbox or
-  against a real model that has to read the image.
+- Task images: 20 BabyVision tasks ran with Atom in remote sandboxes with the picture in every first model request
+  (`benchmarks/babyvision_opencode_question_only/nooa_thin.yaml`). That run used a plain Python sandbox image and a
+  hub model as judge, so its score is not comparable with the OpenCode pairing of that benchmark.
 - The comparison against `nooa_agent` is 20 rollouts per side on ten Terminal-Bench 2.1 tasks; the full
   qualification has not been run.
 - On Gym main the OpenSandbox provider denies outbound network by default. The Terminal-Bench verifiers install

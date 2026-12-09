@@ -8,10 +8,10 @@ requires-python = ">=3.13.14"
 dependencies = [
     "nemo-gym[dev,sandbox]",
     "jsonschema>=4.25.1,<5",
-    "nooa @ git+https://github.com/NVIDIA-NeMo/labs-OO-Agents.git@7d7fb4e65098bcfe573c080174f50ebc2686e5cf",
-    "nooa-cli @ https://github.com/NVIDIA-NeMo/labs-OO-Agents/archive/7d7fb4e65098bcfe573c080174f50ebc2686e5cf.tar.gz#subdirectory=packages/nooa-cli",
-    "nooa-bench @ https://github.com/NVIDIA-NeMo/labs-OO-Agents/archive/7d7fb4e65098bcfe573c080174f50ebc2686e5cf.tar.gz#subdirectory=packages/nooa-bench",
-    "nooa-atom @ https://github.com/NVIDIA-NeMo/labs-OO-Agents/archive/7d7fb4e65098bcfe573c080174f50ebc2686e5cf.tar.gz#subdirectory=packages/nooa-atom",
+    "nooa @ git+https://github.com/NVIDIA-NeMo/labs-OO-Agents.git@e500bf538b516b718796b96b5f23fe4b4a327126",
+    "nooa-cli @ https://github.com/NVIDIA-NeMo/labs-OO-Agents/archive/e500bf538b516b718796b96b5f23fe4b4a327126.tar.gz#subdirectory=packages/nooa-cli",
+    "nooa-bench @ https://github.com/NVIDIA-NeMo/labs-OO-Agents/archive/e500bf538b516b718796b96b5f23fe4b4a327126.tar.gz#subdirectory=packages/nooa-bench",
+    "nooa-atom @ https://github.com/NVIDIA-NeMo/labs-OO-Agents/archive/e500bf538b516b718796b96b5f23fe4b4a327126.tar.gz#subdirectory=packages/nooa-atom",
 ]
 
 [tool.uv]

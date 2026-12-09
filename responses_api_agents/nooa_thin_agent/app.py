@@ -109,6 +109,11 @@ class NOOAThinAgentConfig(BaseResponsesAPIAgentConfig):
     # chat-backed servers downconvert to image_url parts; tool outputs stay text.
     media_inputs: tuple[Literal["image", "audio", "video", "pdf"], ...]
     execution_mode: Literal["embedded", "sandboxed"] = "sandboxed"
+    # Embedded mode only. An agent with a shell of its own (Atom, BenchAgent) does not use this server's
+    # shell into the sandbox: its commands run in this server's process, with this host's files and
+    # environment. NOOA refuses that unless this is true. Set it only where this host is the place the task
+    # may act in, such as a test or a server that itself runs inside the task sandbox.
+    embedded_local_shell: bool = False
     # Interpreter inside the sandbox that already has NOOA installed. None builds NOOA's private
     # runtime for the sandbox's platform on this host and installs it at seed (see stage_runtime).
     runtime_python: str | None = None
@@ -469,6 +474,7 @@ class NOOAThinAgent(SimpleResponsesAPIAgent):
                 Path(directory) / "result.json",
                 run_command=run_command,
                 handle_sigterm=False,
+                allow_local_shell=self.config.embedded_local_shell,
             )
 
     def _check_media(self, media: list[MediaFile]) -> None:
