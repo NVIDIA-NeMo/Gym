@@ -217,37 +217,13 @@ class Srun(BaseModel):
 
     # Reward-profiling sqsh, i.e. CONTAINER.
     container: Optional[str] = None
-    # nemo-skills sandbox sqsh, i.e. SANDBOX_CONTAINER. Required by ns_tools and math_formal_lean.
-    sandbox_container: Optional[str] = None
     # Passed through to --container-mounts.
     mounts: Optional[str] = None
-    # Sandbox tier, i.e. SANDBOX_PORT / SANDBOX_WORKERS / SANDBOX_NODES.
-    #
-    # `sandbox_workers` is the per-node worker count and it is the real capacity number: the image
-    # forces STATEFUL_SANDBOX=1, which pins UWSGI_PROCESSES to 1 so each worker serves exactly one
-    # execution at a time. 32 workers on one node meant 32 concurrent executions against a driver
-    # concurrency of 4,096 (job 6706202: 1,168 session timeouts, ns_tools and lean returned
-    # nothing).
-    #
-    # `sandbox_nodes` scales the tier past one node. The launcher starts a sandbox on that many of
-    # the job's nodes and fronts them with an nginx balancer that consistent-hashes X-Session-ID,
-    # matching what each sandbox does internally, so a stateful IPython session still lands on one
-    # worker. Total concurrency is sandbox_nodes x sandbox_workers.
-    sandbox_port: Optional[int] = Field(default=None, ge=1)
-    sandbox_workers: Optional[int] = Field(default=None, ge=1)
-    sandbox_nodes: Optional[int] = Field(default=None, ge=1)
-    # Port the balancer listens on, i.e. SANDBOX_LB_PORT. Unused when sandbox_nodes is 1.
-    sandbox_lb_port: Optional[int] = Field(default=None, ge=1)
 
     def env(self) -> Dict[str, str]:
         pairs = {
             "CONTAINER": self.container,
-            "SANDBOX_CONTAINER": self.sandbox_container,
             "MOUNTS": self.mounts,
-            "SANDBOX_PORT": self.sandbox_port,
-            "SANDBOX_WORKERS": self.sandbox_workers,
-            "SANDBOX_NODES": self.sandbox_nodes,
-            "SANDBOX_LB_PORT": self.sandbox_lb_port,
         }
         return {key: str(value) for key, value in pairs.items() if value is not None}
 
@@ -541,8 +517,8 @@ def validate_manifest(
 
     for entry in manifest.entries:
         # An entry may list several configs: one declares the agent, the rest declare supporting
-        # servers it dispatches to (ns_tools names its verifiers this way). So the agent has to be
-        # declared by at least one of them, not by every one.
+        # servers it dispatches to, such as a judge. So the agent has to be declared by at least one
+        # of them, not by every one.
         declared: set[str] = set()
         found_all_configs = True
         for config in entry.configs:
