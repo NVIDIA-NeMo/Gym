@@ -1275,3 +1275,27 @@ def test_spark_rejects_reflection_and_file_readers_without_execution(sql):
     assert execute_spark(session, sql, "test") is None
     session.sql.assert_not_called()
     session.sparkContext.setJobGroup.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_host_spark_shell_transform_is_an_unmasked_wrong_answer(tmp_path, monkeypatch, tiny_db):
+    session = MagicMock()
+    monkeypatch.setattr("resources_servers.bird_sql.app.ensure_bird_sql", lambda _path: tmp_path)
+    monkeypatch.setattr(
+        "resources_servers.bird_sql.setup_bird_spark.ensure_bird_spark", lambda *_args: {"TestDB": session}
+    )
+    server = BirdSqlResourcesServer(
+        config=BirdSqlResourcesServerConfig(
+            host="127.0.0.1", port=20099, entrypoint="", bird_sql_dir=str(tmp_path), dialect="spark"
+        ),
+        server_client=MagicMock(spec=ServerClient),
+    )
+    sql = "SELECT TRANSFORM(1) USING 'cat' AS value"
+    response = await server.verify(_make_verify_request(f"```sql\n{sql}\n```"))
+    assert (response.reward, response.mask_sample, response.failure_reason) == (
+        0.0,
+        False,
+        FailureCode.EXECUTION_ERROR,
+    )
+    session.sql.assert_not_called()
+    session.sparkContext.setJobGroup.assert_not_called()

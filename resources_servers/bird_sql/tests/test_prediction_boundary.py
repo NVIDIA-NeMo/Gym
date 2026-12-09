@@ -207,3 +207,67 @@ async def test_unsupported_spark_result_is_an_unmasked_wrong_answer(
         FailureCode.EXECUTION_ERROR,
     )
     assert create.call_count == 1  # A model result must not trigger a sandbox retry.
+
+
+@pytest.mark.asyncio
+async def test_sandbox_spark_shell_transform_is_an_unmasked_wrong_answer(spark_worker, tmp_path, monkeypatch, capsys):
+    from nemo_gym.client import ServerClient
+    from resources_servers.bird_sql.app import BirdSqlResourcesServer, BirdSqlResourcesServerConfig, FailureCode
+    from resources_servers.bird_sql.tests.test_app import _make_verify_request
+
+    runner, session = spark_worker
+    session.sql = MagicMock()
+    session.sparkContext.setJobGroup = MagicMock()
+    sql = "SELECT TRANSFORM(1) USING 'cat' AS value"
+    worker_request = {
+        "spark_warehouse_dir": str(tmp_path),
+        "db_id": "TestDB",
+        "pred_sql": sql,
+        "timeout_s": 1,
+    }
+    monkeypatch.setattr(runner.sys, "stdin", io.StringIO(json.dumps(worker_request)))
+    await asyncio.to_thread(runner._spark_worker)
+    stdout = capsys.readouterr().out.encode()
+    assert json.loads(stdout.removeprefix(b"BIRD_SPARK_RESULT=")) == {"rows": None, "error": "pred_sql_error"}
+    session.sql.assert_not_called()
+    session.sparkContext.setJobGroup.assert_not_called()
+
+    process = AsyncMock()
+    process.returncode = 0
+    process.communicate.return_value = (stdout, b"")
+    create = AsyncMock(return_value=process)
+    monkeypatch.setattr(runner.asyncio, "create_subprocess_exec", create)
+    monkeypatch.setattr(runner.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(runner.os, "chown", lambda *_args: None)
+    monkeypatch.setattr(runner.os, "chmod", lambda *_args: None)
+    source = tmp_path / "trusted/sandbox_runner.py"
+    source.parent.mkdir()
+    source.touch()
+    monkeypatch.setattr(runner, "__file__", str(source))
+    db = tmp_path / "TestDB/TestDB.sqlite"
+    db.parent.mkdir()
+    sqlite3.connect(db).close()
+
+    async def grade(**kwargs):
+        outcome = await runner._grade(kwargs)
+        return outcome["match"], outcome["error"]
+
+    monkeypatch.setattr("resources_servers.bird_sql.app.execute_and_compare_in_sandbox", grade)
+    server = BirdSqlResourcesServer(
+        config=BirdSqlResourcesServerConfig(
+            host="127.0.0.1",
+            port=20099,
+            entrypoint="",
+            dialect="spark",
+            sandbox_provider={"local": {}},
+            sandbox_databases_dir=str(tmp_path),
+        ),
+        server_client=MagicMock(spec=ServerClient),
+    )
+    response = await server.verify(_make_verify_request(f"```sql\n{sql}\n```"))
+    assert (response.reward, response.mask_sample, response.failure_reason) == (
+        0.0,
+        False,
+        FailureCode.EXECUTION_ERROR,
+    )
+    assert create.call_count == 1

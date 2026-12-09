@@ -176,6 +176,9 @@ def execute_spark(session: Any, sql: str, job_group: str) -> Optional[ResultSet]
         if len(statements) != 1 or not isinstance(statements[0], exp.Query):
             return None
         query = statements[0]
+        # TRANSFORM ... USING runs a shell command, even though SQLGlot classifies it as a query.
+        if query.find(exp.QueryTransform) is not None:
+            return None
         for function in query.find_all(exp.Func):
             name = function.name if isinstance(function, exp.Anonymous) else function.sql_name()
             if name.lower() in {"reflect", "java_method"}:
@@ -402,7 +405,11 @@ def _run_mysql(dsn: str, db_id: str, sql: str, timeout_s: float) -> Optional[Res
     from sqlglot import exp
 
     try:
-        statements = sqlglot.parse(sql, read="mysql")
+        statements = [
+            statement
+            for statement in sqlglot.parse(sql, read="mysql")
+            if statement is not None and not isinstance(statement, exp.Semicolon)
+        ]
     except Exception:
         # Parser failures are caused by submitted SQL; database failures below still propagate.
         return None
