@@ -31,6 +31,7 @@ import re
 import tempfile
 import urllib.request
 from collections import Counter, defaultdict
+from collections.abc import Iterator, Mapping
 from datetime import date
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -47,7 +48,7 @@ UPSTREAM_TASKS_URL = (
     f"https://raw.githubusercontent.com/Solirinai/GeoBenchX/{UPSTREAM_COMMIT}"
     "/benchmark_set/tasks_and_reference_solutions.json"
 )
-UPSTREAM_TASKS_SHA256 = "ec21a16df85279093e3a599b9b4ecb6906510c549972955eca9b92f2dac64ae3"
+UPSTREAM_TASKS_SHA256 = "ec21a16df85279093e3a599b9b4ecb6906510c549972955eca9b92f2dac64ae3"  # pragma: allowlist secret
 DATA_DIR = ROOT / "data"
 DATASET_PATH = DATA_DIR / "benchmark.jsonl"
 VALIDATION_FRACTION = 0.26
@@ -100,7 +101,32 @@ def load_tasks() -> dict[str, dict[str, Any]]:
     return {record["task_ID"]: record for record in records}
 
 
-TASKS = load_tasks()
+class _LazyTasks(Mapping):
+    """The official tasks, read (and downloaded once) on first use.
+
+    Importing this module, and with it the resources server, must not need the task
+    records: they are not committed, and CI runs the verifier fixtures without them.
+    """
+
+    def __init__(self) -> None:
+        self._records: dict[str, dict[str, Any]] | None = None
+
+    def _load(self) -> dict[str, dict[str, Any]]:
+        if self._records is None:
+            self._records = load_tasks()
+        return self._records
+
+    def __getitem__(self, task_id: str) -> dict[str, Any]:
+        return self._load()[task_id]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._load())
+
+    def __len__(self) -> int:
+        return len(self._load())
+
+
+TASKS = _LazyTasks()
 
 
 def task_kind(task: dict[str, Any]) -> str:
@@ -164,10 +190,10 @@ def _solution_signature(task: dict[str, Any]) -> tuple[frozenset[str], tuple[str
             value = (step.get("arguments") or {}).get(key)
             if isinstance(value, str):
                 datasets.add(value)
-    return (frozenset(datasets), tuple(tools)) if datasets else None
+    return (frozenset(datasets), tuple(sorted(tools))) if datasets else None
 
 
-def task_families(tasks: dict[str, dict[str, Any]] = TASKS) -> list[list[str]]:
+def task_families(tasks: Mapping[str, dict[str, Any]] = TASKS) -> list[list[str]]:
     """Group tasks into near-duplicate families (connected components).
 
     Two tasks are linked when their reference solutions load the same datasets with
@@ -205,7 +231,7 @@ def _family_split() -> dict[str, str]:
     return _split_families(TASKS)
 
 
-def split_of(tasks: dict[str, dict[str, Any]] = TASKS) -> dict[str, str]:
+def split_of(tasks: Mapping[str, dict[str, Any]] = TASKS) -> dict[str, str]:
     """Fixed train/validation assignment that keeps near-duplicates on one side.
 
     Whole families (task_families) go to validation, visited in a fixed hash order,
@@ -215,7 +241,7 @@ def split_of(tasks: dict[str, dict[str, Any]] = TASKS) -> dict[str, str]:
     return dict(_family_split()) if tasks is TASKS else _split_families(tasks)
 
 
-def _split_families(tasks: dict[str, dict[str, Any]]) -> dict[str, str]:
+def _split_families(tasks: Mapping[str, dict[str, Any]]) -> dict[str, str]:
     def stratum(task_id: str) -> tuple[str, str]:
         return primary_group(tasks[task_id]), task_kind(tasks[task_id])
 

@@ -21,9 +21,71 @@ gym_nodes=($(scontrol show hostnames "$SLURM_JOB_NODELIST"))
 export GYM_POOL_PREFILL_NODES="$(IFS=,; echo "${gym_nodes[*]:0:4}")"
 export GYM_POOL_DECODE_NODES="$(IFS=,; echo "${gym_nodes[*]:4:6}")"
 
-# service: otel_collector
-env OTEL_TOKEN=${OTEL_TOKEN} SLURM_JOB_ID=${SLURM_JOB_ID} srun --overlap --nodelist="${gym_nodes[0]}" --nodes=1 --ntasks=1 --account=acct --output=logs/otel_collector-$SLURM_JOB_ID.log sh -c 'src=$(command -v otelcol-contrib) || { echo "OTel collector binary not found: "otelcol-contrib >&2; exit 127; }; dir=$(mktemp -d "/tmp/gym-otel-$SLURM_JOB_ID.XXXXXX") && cp "$src" "$dir"/otelcol-contrib || exit 1; export GYM_OTEL_LOCAL_DIR="$dir"; trap "kill -TERM \$pid 2>/dev/null" TERM INT; "$dir"/otelcol-contrib --config /jobs/swebench_pro/otel/collector.yaml & pid=$!; wait $pid; rc=$?; while kill -0 $pid 2>/dev/null; do wait $pid; rc=$?; done; trap "" TERM INT; for s in metrics traces logs; do if [ -e "$dir/$s.jsonl" ]; then cat "$dir/$s.jsonl" >> /jobs/swebench_pro/otel/"$s.jsonl" && rm -f "$dir/$s.jsonl"; fi; done; rm -f "$dir"/otelcol-contrib; rmdir "$dir" 2>/dev/null; exit $rc' &
-OTEL_COLLECTOR_PID=$!
+# Telemetry collector for this job, on ports of its own: another job on the node may hold the ports a fixed choice
+# would take. A collector config from a launcher that predates the per-job ports listens on the fixed ones.
+gym_otel_pick_ports() {
+    if grep -qF -- '${env:GYM_OTEL_HEALTH_PORT}' /jobs/swebench_pro/otel/collector.yaml; then
+        GYM_OTEL_PORT_BASE=$(bash -c 'slots=$(( (5599 - 4320 + 1) / 3 ))
+used=
+if [ -r /proc/net/tcp ]; then
+    while read -r _ address _; do used="$used $((16#${address##*:}))"; done \
+        < <(tail -q -n +2 /proc/net/tcp /proc/net/tcp6 2>/dev/null)
+fi
+for attempt in $(seq 0 49); do
+    base=$(( 4320 + 3 * ((SLURM_JOB_ID + attempt) % slots) ))
+    free=1
+    for port in $base $((base + 1)) $((base + 2)); do
+        case " 5600 5601 6379 8000 8001 8002 8265 9100 9400 13345 13346 $1 $used " in *" $port "*) free=0; break ;; esac
+        if [ ! -r /proc/net/tcp ] && (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then free=0; break; fi
+    done
+    if [ $free -eq 1 ]; then echo $base; exit 0; fi
+done
+exit 1' gym-otel-ports "$GYM_OTEL_TRIED") || GYM_OTEL_PORT_BASE=
+        GYM_OTEL_OWNER="Gym telemetry collector of Slurm job $SLURM_JOB_ID"
+    else
+        GYM_OTEL_PORT_BASE=4317 GYM_OTEL_OWNER=
+    fi
+    if [ -z "$GYM_OTEL_PORT_BASE" ]; then
+        echo "ERROR: no free telemetry collector ports in 4320-5599 on the collector's node." >&2
+        exit 1
+    fi
+    export GYM_OTEL_GRPC_PORT=$GYM_OTEL_PORT_BASE GYM_OTEL_HTTP_PORT=$((GYM_OTEL_PORT_BASE + 1)) GYM_OTEL_HEALTH_PORT=$((GYM_OTEL_PORT_BASE + 2))
+    export OTEL_EXPORTER_OTLP_ENDPOINT="http://localhost:$GYM_OTEL_HTTP_PORT"
+    echo "Telemetry collector ports: OTLP gRPC $GYM_OTEL_GRPC_PORT, OTLP HTTP $GYM_OTEL_HTTP_PORT, health $GYM_OTEL_HEALTH_PORT"
+}
+# It counts as started once its health check answers with this job's id, so another job's collector on the same ports
+# never passes for it. A start that cannot bind its ports is repeated on others, before any step that sends to them.
+GYM_OTEL_TRIED=
+for _start in $(seq 1 5); do
+    gym_otel_pick_ports
+    # service: otel_collector
+    env OTEL_TOKEN=${OTEL_TOKEN} SLURM_JOB_ID=${SLURM_JOB_ID} srun --overlap --nodelist="${gym_nodes[0]}" --nodes=1 --ntasks=1 --account=acct --output=logs/otel_collector-$SLURM_JOB_ID.log sh -c 'src=$(command -v otelcol-contrib) || { echo "OTel collector binary not found: "otelcol-contrib >&2; exit 127; }; dir=$(mktemp -d "/tmp/gym-otel-$SLURM_JOB_ID.XXXXXX") && cp "$src" "$dir"/otelcol-contrib || exit 1; export GYM_OTEL_LOCAL_DIR="$dir"; trap "kill -TERM \$pid 2>/dev/null" TERM INT; "$dir"/otelcol-contrib --config /jobs/swebench_pro/otel/collector.yaml & pid=$!; wait $pid; rc=$?; while kill -0 $pid 2>/dev/null; do wait $pid; rc=$?; done; trap "" TERM INT; for s in metrics traces logs; do if [ -e "$dir/$s.jsonl" ]; then cat "$dir/$s.jsonl" >> /jobs/swebench_pro/otel/"$s.jsonl" && rm -f "$dir/$s.jsonl"; fi; done; rm -f "$dir"/otelcol-contrib; rmdir "$dir" 2>/dev/null; exit $rc' &
+    OTEL_COLLECTOR_PID=$!
+    echo "Waiting for otel_collector at http://localhost:${GYM_OTEL_HEALTH_PORT}..."
+    GYM_OTEL_STATE=timeout
+    for _i in $(seq 1 300); do
+        # Its own step first: another job's collector may answer on these ports while this one could not bind them.
+        if ! kill -0 $OTEL_COLLECTOR_PID 2>/dev/null; then
+            GYM_OTEL_STATE=exited
+            break
+        fi
+        if GYM_OTEL_BODY=$(curl -sf "http://localhost:${GYM_OTEL_HEALTH_PORT}/" 2>/dev/null) \
+            && { [ -z "$GYM_OTEL_OWNER" ] || [ "$GYM_OTEL_BODY" = "$GYM_OTEL_OWNER" ]; }; then
+            GYM_OTEL_STATE=ready
+            break
+        fi
+        sleep 1
+    done
+    if [ $GYM_OTEL_STATE != exited ] || [ -z "$GYM_OTEL_OWNER" ]; then break; fi
+    echo "  otel_collector exited on ports $GYM_OTEL_PORT_BASE-$((GYM_OTEL_PORT_BASE + 2)). The end of its log:"
+    tail -n 3 logs/otel_collector-$SLURM_JOB_ID.log 2>/dev/null | sed 's/^/    /'
+    GYM_OTEL_TRIED="$GYM_OTEL_TRIED $GYM_OTEL_PORT_BASE"
+done
+case $GYM_OTEL_STATE in
+ready) echo "  otel_collector ready." ;;
+exited) echo "  otel_collector died during startup."; exit 1 ;;
+*) echo "ERROR: otel_collector did not become healthy after 300 seconds."; exit 1 ;;
+esac
 
 # service: policy-prefill
 srun --overlap --nodelist="${GYM_POOL_PREFILL_NODES}" --nodes=4 --ntasks=4 --no-container-mount-home --container-image=vllm:img --kill-on-bad-exit=1 --wait=1 --account=acct --output=logs/policy-prefill-$SLURM_JOB_ID.log bash -c 'export VLLM_NIXL_SIDE_CHANNEL_HOST=$(hostname)
@@ -53,27 +115,6 @@ POLICY_DECODE_PID=$!
 # service: policy
 srun --overlap --nodelist="${gym_nodes[0]}" --nodes=1 --ntasks=1 --no-container-mount-home --container-image=vllm:img --kill-on-bad-exit=1 --wait=1 --account=acct --output=logs/policy-$SLURM_JOB_ID.log vllm-router --prefill-policy cache_aware --decode-policy cache_aware --vllm-pd-disaggregation --prefill "http://${gym_nodes[0]}:8001" --decode "http://${gym_nodes[4]}:8002" --host 0.0.0.0 --port 8000 --intra-node-data-parallel-size 1 --request-timeout-secs 86400 --log-level error &
 POLICY_PID=$!
-
-# Wait for otel_collector (try multiple health endpoints)
-echo "Waiting for otel_collector at http://localhost:4319..."
-OTEL_COLLECTOR_READY=0
-for _i in $(seq 1 60); do
-    if curl -sf "http://localhost:4319/" > /dev/null 2>&1; then
-        echo "  otel_collector ready."
-        OTEL_COLLECTOR_READY=1
-        break
-    fi
-    if [ -n "${OTEL_COLLECTOR_PID:-}" ] && ! kill -0 $OTEL_COLLECTOR_PID 2>/dev/null; then
-        echo "  otel_collector died during startup."
-        exit 1
-    fi
-    sleep 5
-done
-if [ $OTEL_COLLECTOR_READY -eq 0 ]; then
-    echo "ERROR: otel_collector did not become healthy after 60 attempts."
-    exit 1
-fi
-
 
 # Wait for policy-prefill (try multiple health endpoints)
 echo "Waiting for policy-prefill at http://localhost:8001..."
@@ -152,7 +193,7 @@ GYM_CMD=(
     +require_complete=True
 )
 if [ "${_gym_resubmit:-${GYM_RESUBMIT:-}}" = 1 ]; then if [ "${_gym_keep_budget:-${GYM_RESUBMIT_KEEP_BUDGET:-}}" = 1 ]; then GYM_CMD+=(++resume_from_cache=True); else GYM_CMD+=(++resubmit=True ++resume_from_cache=True); fi; fi
-env NEMO_GYM_OTEL_ENABLED=1 NEMO_GYM_OTEL_RUN_ID=jobs NEMO_GYM_OTEL_SPAN_GROUPS=default,verify NEMO_GYM_OTEL_LOGS_ENABLED=1 OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf NEMO_GYM_BENCH_DIR=/jobs/swebench_pro srun --overlap --no-container-mount-home --nodelist="${gym_nodes[0]}" --nodes=1 --ntasks=1 --container-mounts=/jobs/swebench_pro:/jobs/swebench_pro --account=acct --container-image=img --output=logs/driver-$SLURM_JOB_ID.log "${GYM_CMD[@]}" &
+env NEMO_GYM_OTEL_ENABLED=1 NEMO_GYM_OTEL_RUN_ID=jobs NEMO_GYM_OTEL_SPAN_GROUPS=default,verify NEMO_GYM_OTEL_LOGS_ENABLED=1 OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf NEMO_GYM_BENCH_DIR=/jobs/swebench_pro srun --overlap --no-container-mount-home --nodelist="${gym_nodes[0]}" --nodes=1 --ntasks=1 --container-mounts=/jobs/swebench_pro:/jobs/swebench_pro --account=acct --container-image=img --output=logs/driver-$SLURM_JOB_ID.log "${GYM_CMD[@]}" &
 _gym_driver_pid=$!
 _gym_service_exited() {
     # A successful run tears its services down as the driver ends: if the driver is already gone, its status stands.

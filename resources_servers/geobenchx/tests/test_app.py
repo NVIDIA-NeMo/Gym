@@ -20,7 +20,7 @@ from unittest.mock import MagicMock
 
 from fastapi.testclient import TestClient
 
-from nemo_gym.server_utils import ServerClient
+from nemo_gym.client import ServerClient
 from resources_servers.geobenchx.app import GeoBenchXResourcesServer, GeoBenchXResourcesServerConfig
 from resources_servers.geobenchx.prepare_data import TASKS, dataset_row
 
@@ -29,9 +29,15 @@ TASK_ID = next(iter(TASKS))
 
 
 class FakePool:
-    def __init__(self, reset_reply: dict[str, Any] | None = None, release_reply: dict[str, Any] | None = None):
+    def __init__(
+        self,
+        reset_reply: dict[str, Any] | None = None,
+        release_reply: dict[str, Any] | None = None,
+        call_reply: dict[str, Any] | None = None,
+    ):
         self.reset_reply = reset_reply or {"ok": True}
         self.release_reply = release_reply or {"ok": True}
+        self.call_reply = call_reply or {"ok": True, "result": "done"}
         self.released: list[str] = []
 
     async def start(self) -> None:
@@ -48,7 +54,7 @@ class FakePool:
         return self.release_reply
 
     async def call(self, session_id: str, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        return {"ok": True, "result": "done"}
+        return self.call_reply
 
 
 def _server(pool: FakePool | None = None) -> GeoBenchXResourcesServer:
@@ -120,3 +126,37 @@ async def test_retired_sessions_are_released() -> None:
     server = _server(pool)
     await server.retire_session_state("retired")
     assert pool.released == ["retired"]
+
+
+def test_verify_response_keeps_the_task_fields_of_the_request() -> None:
+    client = TestClient(_server().setup_webserver())
+    reply = client.post("/verify", json=_verify_body()).json()
+    row = dataset_row(TASKS[TASK_ID])
+    assert (reply["group"], reply["task_kind"], reply["task_labels"]) == (
+        row["group"],
+        row["task_kind"],
+        row["task_labels"],
+    )
+
+
+def test_a_lost_worker_session_answers_404_and_masks_the_verify() -> None:
+    lost = {"ok": False, "result": "Error: tool worker crashed; session state was lost.", "lost_state": True}
+    server = _server(FakePool(call_reply=lost))
+    client = TestClient(server.setup_webserver())
+    assert client.post("/seed_session", json={"task_id": TASK_ID}).status_code == 200
+    call = client.post("/load_geodata", json={"geodataset": "Countries", "output_geodataframe_name": "c"})
+    assert call.status_code == 404
+    reply = client.post("/verify", json=_verify_body()).json()
+    # An outage is not a policy failure: the sample is masked, not scored 0 as a failed attempt.
+    assert reply["mask_sample"] is True
+    assert reply["reward"] == 0.0
+    assert reply["failure_kind"]
+    assert server._lost_sessions == set()
+
+
+def test_an_ordinary_tool_error_does_not_mask_the_verify() -> None:
+    error = {"ok": False, "result": "Error: unknown column 'x'"}
+    client = TestClient(_server(FakePool(call_reply=error)).setup_webserver())
+    client.post("/seed_session", json={"task_id": TASK_ID})
+    assert client.post("/load_geodata", json={"geodataset": "Countries"}).json()["result"] == error["result"]
+    assert not client.post("/verify", json=_verify_body()).json().get("mask_sample")
