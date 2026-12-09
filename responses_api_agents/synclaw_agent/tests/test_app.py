@@ -993,24 +993,21 @@ class TestSessionTurn:
         requested_urls = []
 
         async def request(**kwargs):
+            assert kwargs["headers"] == {"Authorization": "Bearer key"}
             requested_urls.append(kwargs["url"])
             return models if isinstance(models, MagicMock) else _mock_response({"data": models})
 
-        monkeypatch.setattr("nemo_gym.client.openai_client.request", request)
+        monkeypatch.setattr("responses_api_agents.synclaw_agent.app.http_request", request)
 
         task = SynClawRunRequest.model_validate(_task(max_model_len=task_context))
-        requests_after_each_call = []
         for _ in range(2):
             if error is None:
                 agent._task_policy(task, await agent._served_max_model_len())
             else:
                 with pytest.raises(HTTPException, match=error):
                     agent._task_policy(task, await agent._served_max_model_len())
-            requests_after_each_call.append(len(requested_urls))
-        assert set(requested_urls) == {"http://vllm:8000/v1/models"}
         # A lookup that failed is not cached, so every call asks again; a successful one, or a 404, is asked once.
-        first, second = requests_after_each_call
-        assert second == (2 * first if error and "Could not read" in error else first)
+        assert requested_urls == ["http://vllm:8000/v1/models"] * (2 if error and "Could not read" in error else 1)
 
 
 class TestRolloutIntegration:

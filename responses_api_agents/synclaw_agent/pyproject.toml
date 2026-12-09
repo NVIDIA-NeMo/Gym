@@ -7,7 +7,7 @@ version = "0.0.0"
 requires-python = ">=3.13.14"
 dependencies = [
     "nemo-gym[dev]",
-    # BioNeMo-SynClaw release v0.1.0.
+    # BioNeMo-SynClaw v0.1.0 with NVIDIA-BioNeMo/SynClaw#42 (unknown context limits); move to its merged commit.
     "synclaw @ git+https://github.com/NVIDIA-BioNeMo/SynClaw.git@e2fdddecd057f1440a2478445aa6528c565032b1",
 ]
 

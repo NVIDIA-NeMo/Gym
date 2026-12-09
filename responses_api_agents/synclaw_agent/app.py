@@ -79,7 +79,7 @@ from nemo_gym.agents import (
     Body,
     SimpleResponsesAPIAgent,
 )
-from nemo_gym.client import NeMoGymAsyncOpenAI, ServerClient, get_response_json, raise_for_status
+from nemo_gym.client import ServerClient, get_response_json, raise_for_status
 from nemo_gym.client import request as http_request
 from nemo_gym.config import (
     ModelServerRef,
@@ -267,27 +267,32 @@ class SynClawAgent(SimpleResponsesAPIAgent):
         if not base_url:
             logger.warning("Model server %s has no base_url; cannot check its max_model_len", name)
             return None
-        client = NeMoGymAsyncOpenAI(
-            base_url=base_url if isinstance(base_url, str) else base_url[0],
-            api_key=model_config.get("api_key") or model_config.get("openai_api_key") or "",
-        )
+        url = f"{(base_url if isinstance(base_url, str) else base_url[0]).rstrip('/')}/models"
+        api_key = model_config.get("api_key") or model_config.get("openai_api_key")
         try:
-            models = (await client.create_models()).get("data") or []
-        except (ClientError, TimeoutError) as err:
-            if isinstance(err, ClientResponseError) and err.status in (404, 405):
+            # A plain request, not the model client: this probe's 404 is an answer, not a model failure to retry
+            # and record against the episode being seeded.
+            response = await http_request(
+                method="GET", url=url, headers={"Authorization": f"Bearer {api_key}"} if api_key else {}
+            )
+            if response.status in (404, 405):
+                response.release()
                 logger.warning(
-                    "%s/models is not served (HTTP %s); cannot check max_model_len", client.base_url, err.status
+                    "%s is not served (HTTP %s); max_model_len stays unchecked for the life of this server",
+                    url,
+                    response.status,
                 )
                 return None
+            await raise_for_status(response)
+            models = (await get_response_json(response)).get("data") or []
+        except (ClientError, TimeoutError) as err:
             # Not cached by the caller, so the next rollout looks again; running unchecked could overflow the context.
-            raise HTTPException(
-                status_code=502, detail=f"Could not read {client.base_url}/models to check max_model_len: {err}"
-            ) from err
+            raise HTTPException(status_code=502, detail=f"Could not read {url} to check max_model_len: {err}") from err
         model_name = model_config.get("model") or model_config.get("openai_model")
         card = next((model for model in models if model.get("id") == model_name), models[0] if models else {})
         served = card.get("max_model_len")
         if not isinstance(served, int):
-            logger.warning("%s/models reports no max_model_len; cannot check it", client.base_url)
+            logger.warning("%s reports no max_model_len; cannot check it", url)
             return None
         return served
 
