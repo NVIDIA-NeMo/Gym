@@ -18,6 +18,7 @@ import hashlib
 import logging
 import re
 import sys
+from collections.abc import Mapping
 from glob import glob
 from pathlib import Path
 from random import uniform
@@ -69,7 +70,7 @@ from nemo_gym.server_runtime import (
     lost_session_verification,
 )
 from nemo_gym.trajectory import SandboxObservation
-from nemo_gym.utils import bounded_text, is_nemo_gym_fastapi_entrypoint
+from nemo_gym.utils import bounded_text, is_nemo_gym_fastapi_entrypoint, public_network_options
 from resources_servers.swebench.ripgrep import AGENT_RIPGREP, AGENT_RUNTIME_DIR, resolve_repo_path
 from resources_servers.swebench.row_evaluation import RowTestSpec, insert_test_asset_restore, make_row_test_spec
 from resources_servers.swebench.sandbox_session_checkpoints import (
@@ -460,6 +461,17 @@ class SwebenchResourcesServer(CheckpointedSandboxSessionResourcesServer):
 
         patch_swebench_verified_env_vars(test_spec.repo, env)
 
+        provider_options = dict(self.config.sandbox_config.get("provider_options", {}))
+        if (
+            task_session_id is None
+            and isinstance(resolved_sandbox_provider, Mapping)
+            and len(resolved_sandbox_provider) == 1
+        ):
+            # A verification sandbox runs only the evaluation script, whose tests may reach the internet (p5.js's
+            # loadJSON documentation example downloads a file), so it keeps the internet under a provider's default
+            # deny-all rule. The agent's task sandbox keeps the provider's rule.
+            provider_options = public_network_options(resolved_sandbox_provider, provider_options)
+
         eval_sandbox_spec = SandboxSpec(
             image=test_spec.instance_image_key,
             ttl_s=self.config.sandbox_config.get("ttl_s", None),
@@ -475,7 +487,7 @@ class SwebenchResourcesServer(CheckpointedSandboxSessionResourcesServer):
             },
             resources=sandbox_resources,
             entrypoint=None,
-            provider_options=self.config.sandbox_config.get("provider_options", {}),
+            provider_options=provider_options,
         )
         if task_session_id is not None:
             # On the provider every task sandbox shares, and registered for the session and its checkpoints.

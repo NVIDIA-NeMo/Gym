@@ -62,6 +62,11 @@ SWE Bench Pro
   multimodal `prepare.py` downloads a pinned static ripgrep (`ripgrep.py`), the server copies it into each agent
   sandbox at `/tmp/nemo-gym-swebench/rg` when `agent_ripgrep_path` is set (never into the verification sandbox),
   and the OpenCode configs pin that path and digest (`sandbox_ripgrep_path`, `sandbox_ripgrep_sha256`).
+- **Verification keeps the internet.** Some evaluation scripts reach the internet: p5.js's suite runs its
+  documentation examples, and the `loadJSON` example downloads a file. Under a provider's default deny-all egress
+  rule that test times out and every p5.js task grades as unresolved, so the server gives the verification sandbox
+  an allow-by-default policy (`public_network_options`) unless the operator chose another rule. The agent's task
+  sandbox keeps the provider's rule.
 
 ## Rows that define their evaluation
 Since swebench 5.0, a SWE-bench row carries its own evaluation: the prebuilt image (`image`), the full evaluation
