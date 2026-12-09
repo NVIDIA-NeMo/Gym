@@ -1003,9 +1003,11 @@ class TestAgentSessions:
             async def start(self, spec):
                 self.spec, self.allowed = spec, [spec.ready_timeout_s]
 
-            async def exec(self, command, *, timeout_s, **_):
+            async def exec(self, command, *, timeout_s=180, **_):
+                # 180 s is AsyncSandbox.exec's default; the version line answers the runtime check and is
+                # ignored by the other commands.
                 self.allowed.append(timeout_s)
-                version = f"codex-cli {config.codex_version}\n" if command.endswith(" --version") else ""
+                version = f"codex-cli {config.codex_version}\n"
                 return SimpleNamespace(error_type=None, return_code=0, stdout=version, stderr="")
 
             async def upload(self, source, destination):

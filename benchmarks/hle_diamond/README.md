@@ -1164,8 +1164,9 @@ equal to `hle`'s apart from those two keys:
   (`sandbox_install_timeout_seconds`, which limits each setup command). Known limit: the
   OpenSandbox provider can wait longer than 1,200 s. It gives one create attempt up to 2,430 s (the
   create request, which stays open while the sandbox is placed, for up to 1,200 s; then the
-  readiness wait of up to 1,200 s; then 30 s of slack), and the lifetime runs from the create
-  request. When create and setup together take longer than the 1,800 s, a run that uses its full
+  readiness wait of up to 1,200 s; then 30 s of slack), then probes the new sandbox for up to 180 s
+  (`probe.deadline_s`) and creates its working directory within up to 600 s (`setup.timeout_s`): up to
+  3,210 s in all for a create that succeeds. The lifetime runs from the create request. When create and setup together take longer than the 1,800 s, a run that uses its full
   budget outlives its sandbox. The same limit applies to every session preset, the three that set
   `ttl_s` themselves included (`hermes_hle_tools`, `codex_hle_tools`, `openclaw_hle_tools`), and has
   not been seen in a run. `codex_hle_tools` reserves more than the 1,800 s: its 17,400 s hold every
