@@ -412,6 +412,34 @@ async def test_rejected_sandbox_credentials_at_setup_are_typed_and_reported_as_t
     assert verified["failure_kind"] == "provider_credentials_rejected"
 
 
+async def test_a_refused_sandbox_request_at_setup_is_typed_and_reported_as_the_rows_kind(tmp_path, monkeypatch):
+    import asyncio
+
+    from nemo_gym.sandbox import sandbox_failure
+
+    async def refuse(session, loader):
+        raise sandbox_failure(
+            operation="create", failure_kind="provider_request_rejected", reason="no egress allow list"
+        )
+
+    async def nothing(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(lifecycle, "prepare_session", refuse)
+    monkeypatch.setattr(lifecycle, "exception", lambda *args, **kwargs: None)
+    monkeypatch.setattr(lifecycle, "cleanup", nothing)
+    session = SimpleNamespace(
+        session_id="session-1", started=asyncio.Event(), request=SimpleNamespace(capture_rollout_id=None)
+    )
+
+    await TerminalBench4ResourcesServer._prepare_session(SimpleNamespace(_loader=None), session)
+
+    assert session.termination.reason == "infrastructure_error"
+    assert session.termination.failure_kind == "provider_request_rejected"
+    verified = _verified(tmp_path, {"exception_info": {"exception_type": "NgFailureEvent"}}, session.termination)
+    assert verified["failure_kind"] == "provider_request_rejected"
+
+
 @pytest.mark.parametrize("status", [429, 500, None])
 async def test_other_sandbox_setup_failures_keep_no_kind(monkeypatch, status):
     import asyncio
