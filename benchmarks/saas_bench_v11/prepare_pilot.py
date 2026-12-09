@@ -115,6 +115,10 @@ def prepare(
     source_versions = sorted({row["verifier_metadata"]["harness_version"] for row in rows})
     for row in rows:
         row["verifier_metadata"]["harness_version"] = "opencode-browser-use-mcp-2.0.0"
+        row["task_id"] = row["verifier_metadata"]["task_id"]
+        row["agent_context"] = {
+            "agent": {"values": {"row": {k: row[k] for k in ("responses_create_params", "verifier_metadata")}}}
+        }
         row.update(task_source=agent_name, agent_ref={"type": "responses_api_agents", "name": agent_name})
     local_rubrics = {
         task_id: {**entry, "path": str(within(release, entry["path"]))} for task_id, entry in rubrics.items()

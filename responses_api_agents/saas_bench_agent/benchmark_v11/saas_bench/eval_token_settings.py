@@ -30,7 +30,7 @@ class TokenSettings:
 PROFILES = {
     "legacy": TokenSettings("legacy", 65536, 16384, 16384, 6000, None, 40000),
     "experimental": TokenSettings("experimental", 131072, 32768, 16384, None, 65536, None),
-    # Explicit user-authorized approximation for hosted Astra, November 30.
+    # Optional character-budget approximation for hosted inference.
     # (65536 - 8192 reserved image/template tokens) * 4 characters/token.
     "experimental_chars": TokenSettings("experimental_chars", 131072, 32768, 16384, 65536, None, 229376),
 }

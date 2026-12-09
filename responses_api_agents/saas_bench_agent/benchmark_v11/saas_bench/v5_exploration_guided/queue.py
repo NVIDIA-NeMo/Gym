@@ -170,12 +170,14 @@ def prepare(
     require(
         set(config["models"]) == {"gpt", "astra", "goal_writer", "executor", "judge"}, "all five model roles required"
     )
-    require(config["models"]["goal_writer"]["model"] == config["models"]["astra"]["model"], "Astra must write goals")
-    require("kimi-k3" in config["models"]["executor"]["model"].lower(), "Kimi K3 must execute both variants")
     require(
-        config["models"]["judge"]["model"] == "gcp/google/gemini-4-argon"
-        and config["models"]["judge"]["style"] == "chat/completions",
-        "Gemini 4 Argon chat endpoint required",
+        config["models"]["goal_writer"]["model"] == config["models"]["astra"]["model"],
+        "Configured designer must write goals",
+    )
+    require(bool(config["models"]["executor"]["model"]), "Configured executor required")
+    require(
+        bool(config["models"]["judge"]["model"]) and config["models"]["judge"]["style"] == "chat/completions",
+        "Configured vision judge chat endpoint required",
     )
     require(
         config["models"]["gpt"]["model"] != config["models"]["astra"]["model"],
@@ -408,7 +410,7 @@ def prepare(
         "max_concurrent": max_concurrent,
         "exclusive": exclusive,
         "cpus": cpus,
-        "account": "nemotron_n4_omni",
+        "account": os.environ.get("SLURM_ACCOUNT", ""),
         "time_limit": "04:00:00",
         "submissions": [],
         "logging_contract_version": LOGGING_VERSION,

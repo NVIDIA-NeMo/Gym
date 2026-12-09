@@ -310,7 +310,7 @@ def design(root, index, model):
     try:
         packet, images = context(root, row)
         config = read(root / "config.json")
-        require(config["models"]["astra"]["model"] == "openai/openai/gpt-6-astra", "Astra verifier designer required")
+        require(bool(config["models"]["astra"]["model"]), "Configured verifier designer required")
         fingerprint = digest(
             {
                 "packet": packet,

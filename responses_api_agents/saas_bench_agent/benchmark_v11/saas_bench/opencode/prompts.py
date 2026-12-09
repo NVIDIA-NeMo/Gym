@@ -93,7 +93,7 @@ in quotes or Markdown. Do not add action, thinking, tool_calls, function, role,
 content, or reasoning_content keys to this planning object.
 3. ACTION: immediately after the planning object, invoke ONE available tool using
 EXACTLY the native function-call format specified by this model's Tools section.
-For Super GA this is a complete <tool_call> block containing <function=NAME>,
+For models using tagged tool calls this is a complete <tool_call> block containing <function=NAME>,
 named <parameter=NAME> blocks, and all matching closing tags. Use an EXACT supplied
 tool name and only its schema-valid arguments. Nested object/list parameter values
 are JSON, as required by the model template. The native tagged call is outside

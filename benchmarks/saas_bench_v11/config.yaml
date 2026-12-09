@@ -1,4 +1,3 @@
-# SaaS v1.1 evaluation: OpenCode + browser-use MCP agent; flat Gym JSONL.
 config_paths:
 - responses_api_models/vllm_model/configs/vllm_model.yaml
 saas_v11_purpose: evaluation
@@ -12,15 +11,9 @@ policy_model_name: ${oc.env:SAAS_BENCH_POLICY_MODEL,policy}
 policy_api_key: ${oc.env:SAAS_BENCH_MODEL_API_KEY,EMPTY}
 observability_enabled: true
 num_samples_in_parallel: ${oc.select:saas_bench_concurrency,1}
-policy_model:
-  responses_api_models:
-    vllm_model:
-      entrypoint: saas_v11.py
-      propagate_context_overflow_errors: true
-      sampling_overrides: null
 saas_bench_agent:
   responses_api_agents:
-    saas_bench_agent: &saas_runtime
+    saas_bench_agent:
       entrypoint: v11_app.py
       harness: opencode_browser_use_mcp
       benchmark_version: v1.1
@@ -30,7 +23,9 @@ saas_bench_agent:
       output_tokens: ${saas_v11_output_tokens}
       source_root: ${saas_v11_bundle_root}
       tasks_dir: tasks
-      model_server: {type: responses_api_models, name: policy_model}
+      model_server:
+        type: responses_api_models
+        name: saas_v11_policy_model
       model_name: ${policy_model_name}
       output_root: ${saas_v11_run_root}/episodes
       cache_root: ${oc.env:SAAS_BENCH_CACHE_ROOT}
@@ -49,7 +44,7 @@ saas_bench_agent:
       viewport_width: 1280
       viewport_height: 720
       agent_timeout: ${oc.select:saas_bench_agent_timeout,12000}
-      episode_timeout: ${oc.select:saas_bench_episode_timeout,12300}
+      episode_timeout: ${oc.select:saas_bench_episode_timeout,15600}
       datasets:
       - name: saas_bench_v11
         type: benchmark
@@ -57,12 +52,37 @@ saas_bench_agent:
         license: CC-BY-4.0
         prompt_config: null
         num_repeats: 1
+      resources_server:
+        type: resources_servers
+        name: saas_bench_resources
 saas_bench_environment_server:
   environment_servers:
-    saas_bench:
-      <<: *saas_runtime
-      datasets: []
+    single_agent_turn_legacy:
       entrypoint: app.py
-      agent_server: {type: responses_api_agents, name: saas_bench_agent}
-      default_episode_timeout_seconds: 12600
+      agent_server:
+        type: responses_api_agents
+        name: saas_bench_agent
+      resources_server:
+        type: resources_servers
+        name: saas_bench_resources
+      default_episode_timeout_seconds: 15900
+      cleanup_timeout_seconds: 180
 model_call_capture_dir: ${saas_v11_run_root}/model-calls
+saas_v11_policy_model:
+  _copy: policy_model
+  responses_api_models:
+    vllm_model:
+      entrypoint: saas_v11.py
+      propagate_context_overflow_errors: true
+      sampling_overrides: null
+saas_bench_resources:
+  resources_servers:
+    saas_bench:
+      entrypoint: app.py
+      source_root: ${saas_v11_bundle_root}
+      purpose: ${saas_v11_purpose}
+      model_name: ${policy_model_name}
+      output_root: ${saas_v11_run_root}/episodes
+      domain: agent
+      verified: false
+      description: SaaS Bench v1.1 live-state verification and saved-evidence judging

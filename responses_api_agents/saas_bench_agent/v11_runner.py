@@ -49,11 +49,6 @@ class SaasV11Config(SaasBenchConfig):
     output_tokens: int = 4096
     viewport_height: int = 720
     training_capture_root: str | None = None
-    llm_rubric_manifest: str | None = None
-    llm_judge_config_path: str | None = None
-    llm_judge_secret_file: str | None = None
-    cleanup_timeout_seconds: float = 180
-    default_episode_timeout_seconds: float | None = 12600
 
     @model_validator(mode="after")
     def profile_and_reward_contract(self):
@@ -63,10 +58,8 @@ class SaasV11Config(SaasBenchConfig):
             if name in self.model_fields_set and getattr(self, name) != expected:
                 raise ValueError(f"{name} differs from the named actor profile")
             setattr(self, name, expected)
-        if self.purpose == "grpo" and not all(
-            [self.training_capture_root, self.llm_rubric_manifest, self.llm_judge_config_path]
-        ):
-            raise ValueError("GRPO requires capture storage, a frozen rubric manifest and a judge configuration")
+        if self.purpose == "grpo" and not self.training_capture_root:
+            raise ValueError("GRPO requires capture storage")
         return self
 
 
@@ -78,6 +71,11 @@ class SaasV11WorkerRunner(SaasBenchEpisodeRunner):
     def _prepare_runtime(self) -> None:
         if self._prepared:
             return
+        os.environ.update(
+            SAAS_NRT_ENROOT="1",
+            SAAS_ENROOT_RUNTIME_DIR=self.config.enroot_helper_dir,
+            SAAS_ENROOT_PLATFORM_ROOT=self.config.enroot_platform_root,
+        )
         configure_cache(self.config.cache_root)
         root = Path(self.config.source_root).resolve(strict=True)
         admission = check_bundle(root)
@@ -86,10 +84,10 @@ class SaasV11WorkerRunner(SaasBenchEpisodeRunner):
         self.config.source_root = str(root)
         if not shutil.which(self.config.command):
             raise ValueError("Install the pinned OpenCode 1.17.11 executable before episode admission")
-        if self.config.purpose == "evaluation" and not (
-            os.environ.get("LLM_BASE_URL") or os.environ.get("MINDRA_BASE_URL")
+        if self.config.purpose == "evaluation" and not all(
+            os.environ.get(name, "").strip() for name in ("JUDGE_MODEL", "JUDGE_BASE_URL", "JUDGE_API_KEY")
         ):
-            raise ValueError("Configure the native verifier's judge endpoint before evaluation")
+            raise ValueError("Set JUDGE_MODEL, JUDGE_BASE_URL and JUDGE_API_KEY for the v1.1 task graders")
         sys.path.insert(0, str(root))
         self._prepared = True
 

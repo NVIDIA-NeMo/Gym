@@ -195,7 +195,6 @@
     "tasks/uni-m/Healthcare/healthcare_038/verify.py": "1a4c40ae9b2b944c392719ff26f5af34cef1d922b30e83d5866c49799c7c7a21",
     "tasks/uni-m/Healthcare/healthcare_045/description.md": "432cc23b42e50a0ec73311c27233bf1859134c456642834abf6ce6077e8859f6",
     "tasks/uni-m/Healthcare/healthcare_045/meta.json": "ac84c88cc655881926c3def4d87f108dd659227c7e6a914153c1e8f6147aee6e",
-    "tasks/uni-m/Healthcare/healthcare_045/verify.py": "34edf22f2ba0dc301a9ed4047e47faa876522eac9b9c4330d7ca803ebe1f07f2",
     "tasks/uni-m/Healthcare/healthcare_048/description.md": "fd08506bc682bad149893cece3a318771d44de3bed0144b64464359ebe862568",
     "tasks/uni-m/Healthcare/healthcare_048/meta.json": "73b689d10d43c81525cd1f5922e9a96f920ab5a74cb8e02d9c08919e013af948",
     "tasks/uni-m/Healthcare/healthcare_048/verify.py": "e27f800ba2a39a0054f31777cdab5d45fdd1efbaa772626b749b5e7084883d48",
@@ -332,8 +331,6 @@
   "local_compatibility_revision": {
     "reason": "Expected missing task entities are failed checks; repair recursive exception formatter",
     "patched_verifiers": [
-      "tasks/uni-m/Software/software_040/verify.py",
-      "tasks/uni-m/Healthcare/healthcare_001/verify.py",
       "tasks/uni-m/Healthcare/healthcare_045/verify.py"
     ],
     "official_goals_metadata_inputs_weights_and_checks_unchanged": true

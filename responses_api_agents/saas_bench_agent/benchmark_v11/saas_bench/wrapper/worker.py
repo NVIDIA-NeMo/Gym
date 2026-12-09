@@ -32,6 +32,8 @@ def execute(config: dict) -> dict:
         "native_trajectory": [],
         "failure_kind": "saas_bench:infrastructure",
     }
+    from saas_bench.wrapper.outcomes import gradeable_actor
+
     try:
         root = Path(config["source_root"]).resolve(strict=True)
         import importlib.metadata
@@ -80,6 +82,7 @@ def execute(config: dict) -> dict:
             shim.chmod(0o700)
             os.environ["PATH"] = str(shim_dir) + os.pathsep + os.environ.get("PATH", "")
         os.chdir(root)
+        from saas_bench.opencode.verifier import native_verification_outcome
         from saas_bench.wrapper.native_run import _load_apps_config, _run_one
 
         apps = _load_apps_config(str(root / "saas_bench/apps.yaml"))
@@ -98,11 +101,13 @@ def execute(config: dict) -> dict:
                 config.get("hostname", "localhost"),
                 True,
                 tasks_dir=str(root / config.get("tasks_dir", "tasks")),
+                inconclusive_verification_retries=config.get("inconclusive_verification_retries", 1),
             )
         verify_path = native / f"{task['task_id']}_r0_verify.json"
         verify = json.loads(verify_path.read_text()) if verify_path.exists() else {}
         events_path = native / "wrapper" / f"{task['task_id']}_r0" / "opencode.events.jsonl"
         events, _ = parse_events(events_path.read_text()) if events_path.exists() else ([], "")
+        verdict = native_verification_outcome(verify)
         valid = scoreable(actor, verify)
         result.update(
             status="completed" if valid else "error",
@@ -120,7 +125,12 @@ def execute(config: dict) -> dict:
                 "termination": "final_response" if valid else "native_error",
                 "execution_healthy": valid,
             },
-            failure_kind=None if valid else "saas_bench:infrastructure",
+            failure_kind=None
+            if valid
+            else "saas_bench:verifier"
+            if verdict.get("mask_sample") and gradeable_actor(actor)
+            else "saas_bench:infrastructure",
+            verifier_diagnostics=verdict.get("verifier_diagnostics", {}),
         )
     except Exception as exc:
         result["error"] = f"{type(exc).__name__}: {exc}"

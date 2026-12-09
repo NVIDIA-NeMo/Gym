@@ -1,6 +1,3 @@
-# OpenCode + browser-use MCP agent: legacy actor budgets, LLM-judge GRPO rewards.
-# NeMo-RL supplies model sampling and the capture-store transport. Never inherit
-# evaluation sampling_overrides or turn evaluation compaction on for training.
 config_paths:
 - benchmarks/saas_bench_v11/config.yaml
 saas_v11_purpose: grpo
@@ -10,12 +7,9 @@ saas_v11_output_tokens: 16384
 saas_training_capture_root: ${oc.env:SAAS_GRPO_CAPTURE_ROOT}
 saas_bench_agent:
   responses_api_agents:
-    saas_bench_agent: &saas_runtime
+    saas_bench_agent:
       tasks_dir: ${oc.env:SAAS_GRPO_TASKS_DIR}
       training_capture_root: ${saas_training_capture_root}
-      llm_rubric_manifest: ${oc.env:SAAS_GRPO_RUBRIC_MANIFEST}
-      llm_judge_config_path: ${oc.env:SAAS_GRPO_JUDGE_CONFIG}
-      llm_judge_secret_file: ${oc.env:SAAS_GRPO_JUDGE_SECRET_FILE,null}
       concurrency: ${oc.select:saas_bench_concurrency,8}
       slot_capacity: ${oc.select:saas_bench_slot_capacity,8}
       max_steps: ${oc.select:saas_bench_max_steps,6}
@@ -25,13 +19,25 @@ saas_bench_agent:
       - name: saas_bench_v11_train
         type: train
         jsonl_fpath: ${oc.env:SAAS_GRPO_DATASET}
-        # Override with the supplied dataset's actual Gym license value.
         license: TBD
         prompt_config: null
         num_repeats: 1
 saas_bench_environment_server:
   environment_servers:
-    saas_bench:
-      <<: *saas_runtime
-      datasets: []
+    single_agent_turn_legacy:
+      entrypoint: app.py
+      agent_server:
+        type: responses_api_agents
+        name: saas_bench_agent
+      resources_server:
+        type: resources_servers
+        name: saas_bench_resources
       default_episode_timeout_seconds: 5760
+      cleanup_timeout_seconds: 180
+saas_bench_resources:
+  resources_servers:
+    saas_bench:
+      llm_rubric_manifest: ${oc.env:SAAS_GRPO_RUBRIC_MANIFEST}
+      llm_judge_config_path: ${oc.env:SAAS_GRPO_JUDGE_CONFIG}
+      llm_judge_secret_file: ${oc.env:SAAS_GRPO_JUDGE_SECRET_FILE,null}
+      training_capture_root: ${saas_training_capture_root}

@@ -1,65 +1,7 @@
 {
-  "reference": {
-    "job_id": 2606231,
-    "model": "Nano8877 unified SFT",
-    "nodes": 16,
-    "learner_nodes": 8,
-    "rollout_nodes": 8,
-    "gpus_per_node": 4,
-    "architecture": "ARM64 GB300",
-    "slurm_state": "COMPLETED",
-    "exit_code": "0:0",
-    "elapsed": "01:25:26",
-    "gym_source": "420e6daf3a42354659deb47355f29a069862b6ad",
-    "rl_source": "66cde9a06a5e5f35312a1a6d147efc5a13620d9b"
-  },
-  "training": {
-    "full_parameter": true,
-    "optimizer_updates": 2,
-    "prompts_per_update": 4,
-    "rollouts_per_prompt": 4,
-    "max_browser_actions": 10,
-    "browser_slots": 8,
-    "optimizer_metrics": [
-      {
-        "successful": 1,
-        "grad_norm": "5.368529796600342",
-        "loss": "-0.2402565407227631"
-      },
-      {
-        "successful": 1,
-        "grad_norm": "2.181277275085449",
-        "loss": "-0.6874534442942986"
-      }
-    ],
-    "controller_run_complete": true,
-    "browser_use_compaction": false,
-    "opencode_compaction": false,
-    "opencode_pruning": false
-  },
-  "checkpoint": {
-    "saved": true,
-    "step": 2,
-    "model_optimizer_data_plane": true,
-    "metadata_and_shard_extent_bounds_verified": true,
-    "shard_files": 32,
-    "shard_bytes": 1162016507313,
-    "resume_tested": false,
-    "currently_available": false,
-    "availability_note": "The owner subsequently requested deletion of smoke optimizer checkpoints. Historical save verification is preserved; no reusable final checkpoint is distributed."
-  },
-  "evaluation": {
-    "job_id": 2594866,
-    "official_v11_samples": 10,
-    "max_actor_steps": 10,
-    "finite_unmasked_grades": true,
-    "model": "Super GA",
-    "scope": "Harness execution and scoring qualification, not a benchmark score or evidence that all tasks were solved. Native-profile detailed agent/token health checks were partly unobserved."
-  },
-  "dependencies": {
-    "gym_pr": "https://github.com/NVIDIA-NeMo/Gym/pull/7309",
-    "rl_mr": "internal NeMo-RL MR !942",
-    "private_trainer_checkpoint_patches_required": true
-  },
-  "qualification_scope": "Bounded reference run; path rebinding and documentation updates do not constitute a fresh GPU run. Larger layouts, compaction, failed-group recovery, resume and long training are not qualified by this receipt."
+  "schema_version": 1,
+  "integration": "single_agent_turn_legacy + SaaS resources server",
+  "real_model_evaluation": "pending",
+  "optimizer_smoke": "pending",
+  "historical_results_qualify_this_revision": false
 }

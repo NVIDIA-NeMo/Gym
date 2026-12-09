@@ -84,7 +84,13 @@ def stop(proc: subprocess.Popen, reader: threading.Thread | None = None) -> None
 
 
 def start_chrome(
-    executable_path: str, port: int, initial_url: str = "about:blank", *, timeout: float = 45, attempts: int = 2
+    executable_path: str,
+    port: int,
+    initial_url: str = "about:blank",
+    *,
+    timeout: float = 45,
+    attempts: int = 2,
+    cancel_event=None,
 ) -> tuple[subprocess.Popen, str]:
     """Retry browser startup only, before any model request or task execution.
 
@@ -151,6 +157,8 @@ def start_chrome(
             proc._saas_stderr_reader = reader
             last_error = ""
             while time.monotonic() - started < timeout:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise InterruptedError("Chrome startup cancelled")
                 if proc.poll() is not None:
                     raise RuntimeError(f"Chrome exited during startup: returncode={proc.returncode}")
                 try:
@@ -196,7 +204,7 @@ def start_chrome(
             _write(record / "status.json", state)
             errors.append(str(exc))
             shutil.rmtree(session)
-            if not isinstance(exc, Exception):
+            if not isinstance(exc, Exception) or cancel_event is not None and cancel_event.is_set():
                 raise
     raise RuntimeError(
         "Chrome startup failed after bounded attempts; diagnostics: " + str(logs) + "; " + "; ".join(errors)

@@ -27,11 +27,28 @@ from .common import digest, require, write
 
 
 DEFAULT_MODELS = {
-    "gpt": {"model": "openai/openai/gpt-6.1-sol", "style": "responses", "temperature": 0.9, "reasoning_effort": "low"},
-    "astra": {"model": "openai/openai/gpt-6-astra", "style": "chat/completions", "temperature": 0.9},
-    "goal_writer": {"model": "openai/openai/gpt-6-astra", "style": "chat/completions", "temperature": 0.9},
-    "executor": {"model": "nvidia/moonshotai/kimi-k3", "style": "chat/completions", "reasoning_effort": "high"},
-    "judge": {"model": "gcp/google/gemini-4-argon", "style": "chat/completions"},
+    "gpt": {
+        "model": os.environ.get("SAAS_EXPLORATION_MODEL", ""),
+        "style": "responses",
+        "temperature": 0.9,
+        "reasoning_effort": "low",
+    },
+    "astra": {
+        "model": os.environ.get("SAAS_RUBRIC_DESIGNER_MODEL", ""),
+        "style": "chat/completions",
+        "temperature": 0.9,
+    },
+    "goal_writer": {
+        "model": os.environ.get("SAAS_RUBRIC_DESIGNER_MODEL", ""),
+        "style": "chat/completions",
+        "temperature": 0.9,
+    },
+    "executor": {
+        "model": os.environ.get("SAAS_WORKFLOW_EXECUTOR_MODEL", ""),
+        "style": "chat/completions",
+        "reasoning_effort": "high",
+    },
+    "judge": {"model": os.environ.get("SAAS_RUBRIC_JUDGE_MODEL", ""), "style": "chat/completions"},
 }
 
 
@@ -43,8 +60,8 @@ class ModelError(RuntimeError):
 
 def configuration():
     return {
-        "base_url": "https://inference-api.nvidia.com/v1",
-        "api_key_env": "NVIDIA_API_KEY",
+        "base_url": os.environ.get("SAAS_MODEL_BASE_URL", ""),
+        "api_key_env": os.environ.get("SAAS_MODEL_API_KEY_ENV", "SAAS_MODEL_API_KEY"),
         "models": __import__("copy").deepcopy(DEFAULT_MODELS),
         "timeout_seconds": 240,
         "max_tokens": 12000,

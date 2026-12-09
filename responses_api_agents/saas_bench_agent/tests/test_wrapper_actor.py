@@ -46,7 +46,7 @@ async def test_swallowed_browser_failure_never_becomes_completed(native, tmp_pat
             return self.history
 
     monkeypatch.setattr(native, "async_playwright", Playwright)
-    monkeypatch.setattr(native, "_start_chrome", lambda *args: (None, None))
+    monkeypatch.setattr(native, "_start_chrome", lambda *args, **kwargs: (None, None))
     cleanup = AsyncMock()
     monkeypatch.setattr(native, "_kill", cleanup)
     monkeypatch.setattr(native, "Browser", lambda **kwargs: browser)
@@ -170,7 +170,7 @@ async def test_cancellation_reaps_the_detached_browser(native, tmp_path, monkeyp
     browser = SimpleNamespace(close=AsyncMock(), start=AsyncMock(), get_browser_state_summary=AsyncMock())
     process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
     monkeypatch.setattr(native, "async_playwright", Playwright)
-    monkeypatch.setattr(native, "_start_chrome", lambda *args: (process, None))
+    monkeypatch.setattr(native, "_start_chrome", lambda *args, **kwargs: (process, None))
     monkeypatch.setattr(native, "Browser", lambda **kwargs: browser)
     monkeypatch.setattr(native, "Tools", lambda **kwargs: object())
     monkeypatch.setattr(native, "Agent", Agent)
@@ -190,7 +190,10 @@ async def test_cancellation_reaps_the_detached_browser(native, tmp_path, monkeyp
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("runtime_fault", [False, True])
-async def test_action_entries_not_repeated_state_bound_the_actor(native, tmp_path, monkeypatch, runtime_fault):
+@pytest.mark.parametrize("time_budget", [False, True])
+async def test_action_entries_not_repeated_state_bound_the_actor(
+    native, tmp_path, monkeypatch, runtime_fault, time_budget
+):
     class Playwright:
         async def __aenter__(self):
             return SimpleNamespace(chromium=SimpleNamespace(executable_path="chrome"))
@@ -221,7 +224,7 @@ async def test_action_entries_not_repeated_state_bound_the_actor(native, tmp_pat
             return self.history
 
     monkeypatch.setattr(native, "async_playwright", Playwright)
-    monkeypatch.setattr(native, "_start_chrome", lambda *a: (None, None))
+    monkeypatch.setattr(native, "_start_chrome", lambda *a, **k: (None, None))
     monkeypatch.setattr(native, "_kill", AsyncMock())
     monkeypatch.setattr(native, "Browser", lambda **k: object())
     monkeypatch.setattr(native, "Tools", lambda **k: object())
@@ -244,13 +247,24 @@ async def test_action_entries_not_repeated_state_bound_the_actor(native, tmp_pat
     delivery = importlib.import_module("saas_bench.tool_result_delivery")
     monkeypatch.setattr(delivery, "install", lambda *a: None)
     monkeypatch.setenv("SAAS_CHECKPOINT_EVERY", "0")
-    result = await native.run_task({"task_id": "fixture"}, "policy", "prompt", str(tmp_path), max_steps=10)
+    result = await native.run_task(
+        {"task_id": "fixture"},
+        "policy",
+        "prompt",
+        str(tmp_path),
+        max_steps=10,
+        actor_timeout=0 if time_budget else None,
+    )
     if runtime_fault:
         assert result["status"] == "error" and result["failure_origin"] == "evaluation"
         assert result["termination"] == "runtime_error"
         return
-    assert result["status"] == "incomplete" and result["termination"] == "action_budget"
-    assert result["action_count"] == 10 and len(result["trajectory"]) == 5
+    assert result["status"] == "incomplete" and result["termination"] == (
+        "time_budget" if time_budget else "action_budget"
+    )
+    assert result["action_count"] == (2 if time_budget else 10) and len(result["trajectory"]) == (
+        1 if time_budget else 5
+    )
     assert result["failure_origin"] == "model"
 
 
@@ -287,7 +301,7 @@ def test_training_uses_resolved_browser_when_optional_override_is_unset(native, 
     monkeypatch.setattr(native.os, "environ", dict(native.os.environ))
     seen = []
 
-    def launch(executable, port, initial_url="about:blank"):
+    def launch(executable, port, initial_url="about:blank", **kwargs):
         seen.append(executable)
         return "started", port
 
@@ -307,3 +321,45 @@ def test_training_uses_resolved_browser_when_optional_override_is_unset(native, 
     )
     assert native._start_chrome("/resolved/chromium", 1234) == ("started", 1234)
     assert seen == ["/resolved/chromium"]
+
+
+@pytest.mark.asyncio
+async def test_cancellation_during_browser_startup_reaps_detached_process(native, tmp_path, monkeypatch):
+    import asyncio
+    import sys
+
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    processes = []
+
+    class Playwright:
+        async def __aenter__(self):
+            return SimpleNamespace(chromium=SimpleNamespace(executable_path="chrome"))
+
+        async def __aexit__(self, *args):
+            pass
+
+    def launch(*args, cancel_event, **kwargs):
+        process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
+        processes.append(process)
+        loop.call_soon_threadsafe(started.set)
+        assert cancel_event.wait(5), "Actor failed to cancel in-flight startup"
+        return process, None
+
+    monkeypatch.setattr(native, "async_playwright", Playwright)
+    monkeypatch.setattr(native, "_start_chrome", launch)
+    task = asyncio.create_task(native.run_task({"task_id": "fixture"}, "policy", "prompt", str(tmp_path)))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert len(processes) == 1 and processes[0].wait(timeout=5) != 0
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        for process in processes:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=5)

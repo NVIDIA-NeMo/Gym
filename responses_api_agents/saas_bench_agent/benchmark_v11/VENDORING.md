@@ -29,8 +29,9 @@ Gym adaptations isolate the Browser-Use actor namespace, tag launcher requests,
 keep launcher budgets independent of actor profiles, use the public token
 capture API, remove evaluation profile selection during GRPO, and normalize
 imports/formatting to repository style. Grader changes during packaging are
-formatting/import cleanup and scoped lint annotations, with one documented
-scoring correction: Software-025's Captured At check now counts SQL NULL dates
+formatting/import cleanup and scoped lint annotations, with two documented
+scoring corrections: Healthcare-045 treats absent form/spreadsheet entities as
+failed task checks, and Software-025's Captured At check counts SQL NULL dates
 as incorrect. Previously a blank date could earn that check's point. The
 required date, point weight and task inputs are unchanged; affected results can
 lose that point. This is not a claim of
@@ -51,3 +52,15 @@ and removes the default repetition cutoff. The SDK pin is 0.13.8. Evaluation's n
 teammate profile permits one malformed-output refetch; training preserves first-response
 capture with no parser regeneration. Strict normalization, origin checks and isolated
 Chrome startup are retained adaptations. See the benchmark README for exact differences.
+
+## Grader and license adaptations
+
+The adapted browser harness retains UniPat's Apache-2.0 source notice at revision
+`48c22deb18b98c0ed78f81e7f3be82bc162de2c8`, `saas_bench/agent.py`.
+The shipped task license is `tasks/LICENSE` (CC BY 4.0).
+Healthcare-045 is shipped as an adapted grader from revision
+`bc95ed489aa4fc5bc74b0a227568ccd2d1a39756`: absent form and spreadsheet entities
+fail their original weighted checkpoints, and exception formatting no longer
+recurses. Goals, expected values and checkpoint weights are unchanged. Together
+with the Software-025 NULL-date correction, this changes affected historical
+scores; comparisons must identify the runtime revision. Fresh bundles are required.

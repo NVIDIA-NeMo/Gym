@@ -120,6 +120,7 @@ def _run_one(
     use_isolation: bool,
     run_idx: int = 0,
     tasks_dir: str = "",
+    inconclusive_verification_retries: int = 1,
 ) -> dict:
     """Full execution of a single task (runs in a thread pool, owns its own asyncio event loop)."""
     import asyncio
@@ -229,7 +230,15 @@ def _run_one(
                 "mask_sample": True,
             }
         elif use_isolation and task.get("verify_py_path"):
-            verify_result = run_verify(task, slot_id, port_map, hostname, result_dir, run_suffix=run_suffix)
+            verify_result = run_verify(
+                task,
+                slot_id,
+                port_map,
+                hostname,
+                result_dir,
+                run_suffix=run_suffix,
+                inconclusive_verification_retries=inconclusive_verification_retries,
+            )
         else:
             verify_result = {
                 "task_id": task["task_id"],

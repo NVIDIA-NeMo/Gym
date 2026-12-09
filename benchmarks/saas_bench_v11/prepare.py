@@ -49,6 +49,8 @@ if purpose=="evaluation" and sys.argv[3]=="all" and len(tasks)!=106:raise ValueE
 with Path(sys.argv[4]).open("x") as stream:
  for row in dataset_rows(tasks):
   row["verifier_metadata"].update(harness=sys.argv[5],harness_version=sys.argv[6],benchmark_version="v1.1",purpose=purpose)
+  row["task_id"]=row["verifier_metadata"]["task_id"]
+  row["agent_context"]={"agent":{"values":{"row":{k:row[k] for k in ("responses_create_params","verifier_metadata")}}}}
   stream.write(json.dumps(row,ensure_ascii=False)+"\\n")
 """
     env = {**os.environ, "PYTHONPATH": str(root), "PYTHONDONTWRITEBYTECODE": "1"}

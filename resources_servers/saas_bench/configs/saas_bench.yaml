@@ -1,0 +1,11 @@
+saas_bench_resources:
+  resources_servers:
+    saas_bench:
+      entrypoint: app.py
+      source_root: ${oc.env:SAAS_BENCH_V11_RUNTIME}
+      purpose: evaluation
+      model_name: policy
+      output_root: ${oc.env:SAAS_BENCH_RUN_ROOT}/episodes
+      domain: agent
+      verified: false
+      description: SaaS Bench v1.1 verification

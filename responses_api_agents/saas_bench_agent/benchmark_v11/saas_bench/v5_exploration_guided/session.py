@@ -204,8 +204,8 @@ def session(campaign, assignment, output, config_override=None, gym_context=None
     if benchmark_mode:
         if assignment["stage"] == "verifier_reference":
             require(
-                config["models"]["executor"]["model"] == "openai/openai/gpt-6-astra",
-                "verifier reference requires GPT Astra",
+                config["models"]["executor"]["model"] == config["models"]["astra"]["model"],
+                "verifier reference requires the configured designer",
             )
         # Observation parity is a harness contract, independent of actor model identity.
         # Native tool/vision transport compatibility is validated by the actor preflight.

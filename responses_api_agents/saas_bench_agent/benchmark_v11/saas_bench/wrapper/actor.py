@@ -60,6 +60,7 @@ async def run_task(
         run_idx=run_idx,
         input_files=input_files,
         allowed_local_origins=allowed_local_origins,
+        actor_timeout=timeout,
     )
     episode = episode_dir / "episode.json"
     write_json(

@@ -3,10 +3,14 @@
 """Session adapter for the pinned OpenCode and Browser-Use worker."""
 
 import asyncio
+import hashlib
+import json
+import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import ClassVar
 
-from fastapi import Request
+from fastapi import HTTPException, Request
 from pydantic import BaseModel
 
 from nemo_gym.agents import (
@@ -17,8 +21,12 @@ from nemo_gym.agents import (
     AgentSessionState,
     SimpleResponsesAPIAgent,
 )
-from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming, skip_token_capture_context
-from nemo_gym.trajectory import AgentObservationBundle, ObservationGap
+from nemo_gym.core import (
+    NeMoGymResponseCreateParamsNonStreaming,
+    current_model_sampling_segment,
+    decode_model_sampling,
+)
+from nemo_gym.trajectory import AgentObservationBundle, ModelCallRef, ObservationGap, TrajectoryRecord, TrajectoryTurn
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from responses_api_agents.saas_bench_agent.response import actor_response
 from responses_api_agents.saas_bench_agent.schemas import SaasBenchRunRequest
@@ -34,6 +42,7 @@ class SaasSession(AgentSessionState):
     row: SaasBenchRunRequest
     activation: asyncio.Task | None = None
     params: dict | None = None
+    trajectory: TrajectoryRecord | None = None
 
 
 class SaasV11Agent(SaasV11WorkerRunner, SimpleResponsesAPIAgent):
@@ -69,37 +78,116 @@ class SaasV11Agent(SaasV11WorkerRunner, SimpleResponsesAPIAgent):
         if rollout_id != state.request.episode_id.capture_key:
             raise AgentSessionConflictError("Activation rollout differs from the seeded episode")
         params = body.model_dump(mode="json")
-        if params != state.row.responses_create_params.model_dump(mode="json"):
-            raise AgentSessionConflictError("Activation input differs from the seeded request")
+        segment = current_model_sampling_segment()
+        sampling = decode_model_sampling(segment) if segment else None
+        self._bind_sampling(state.request.episode_id.capture_key, sampling)
+        params["sampling"] = sampling.model_dump(mode="json") if sampling else None
         if state.params is not None and state.params != params:
             raise AgentSessionConflictError("Activation retry changed its input")
         if state.activation is None:
             state.params = params
 
             async def generate():
-                with skip_token_capture_context(bool(state.row.skip_token_capture)):
-                    result = await self._execute(state.row)
-                return actor_response(
-                    state.row, result, harness=self.config.harness, model_name=self.config.model_name
-                )
+                row = state.row.model_copy(update={"responses_create_params": body, "model_sampling": sampling})
+                try:
+                    result = await self._execute(row)
+                except Exception as error:
+                    raise HTTPException(503, "SaaS worker unavailable") from error
+                response = actor_response(row, result, harness=self.config.harness, model_name=self.config.model_name)
+                if self.config.purpose == "grpo":
+                    if not result.get("training_judge_pending"):
+                        raise HTTPException(503, "SaaS actor produced no gradeable training evidence")
+                    try:
+                        from saas_bench.opencode.training import captured_history, read_calls
+                        from saas_bench.wrapper.training_capture import select_inner_calls
+
+                        rollout_id = state.request.episode_id.capture_key
+                        calls = read_calls(
+                            Path(self.config.training_capture_root)
+                            / (hashlib.sha256(rollout_id.encode()).hexdigest() + ".jsonl")
+                        )
+                        calls, terminal = select_inner_calls(calls, result.get("inner_model_witnesses"), rollout_id)
+                        response = type(response).model_validate(
+                            {
+                                **response.model_dump(mode="json"),
+                                "id": terminal,
+                                "output": captured_history(calls, rollout_id, terminal),
+                            }
+                        )
+                        state.trajectory = TrajectoryRecord(
+                            task_id=state.request.task_id.task_id,
+                            rollout_id=rollout_id,
+                            turns=[
+                                TrajectoryTurn(
+                                    invocation_id=state.request.agent_session_id,
+                                    task_id=state.request.task_id.task_id,
+                                    rollout_id=rollout_id,
+                                    turn_no=i,
+                                    step_count=i,
+                                    timestamp=time.time(),
+                                    model_calls=[
+                                        ModelCallRef(
+                                            model_ref=self.config.model_server, response_id=call["response"]["id"]
+                                        )
+                                    ],
+                                )
+                                for i, call in enumerate(calls, 1)
+                            ],
+                        )
+                    except (OSError, ValueError, KeyError, TypeError) as error:
+                        raise HTTPException(503, "SaaS actor capture unavailable") from error
+                return type(response).model_validate({**response.model_dump(mode="json"), "saas_bench_result": result})
 
             state.activation = asyncio.create_task(generate())
         return await state.activation
 
+    def _bind_sampling(self, rollout_id, sampling):
+        if self.config.purpose != "grpo":
+            return
+        if sampling is None or sampling.temperature != 1 or sampling.top_p != 1 or sampling.max_output_tokens is None:
+            raise HTTPException(422, "GRPO requires framework temperature=1, top_p=1 and output cap")
+        if sampling.max_output_tokens < self.config.output_tokens:
+            raise HTTPException(422, "Framework output cap is smaller than the actor profile")
+        root = Path(self.config.training_capture_root)
+        root.mkdir(parents=True, exist_ok=True)
+        value = {
+            "rollout_id": rollout_id,
+            "sampling": {
+                "temperature": sampling.temperature,
+                "top_p": sampling.top_p,
+                "max_tokens": sampling.max_output_tokens,
+            },
+        }
+        path = root / (hashlib.sha256(rollout_id.encode()).hexdigest() + ".request.json")
+        try:
+            with path.open("x") as stream:
+                json.dump(value, stream)
+        except FileExistsError:
+            if json.loads(path.read_text()) != value:
+                raise AgentSessionConflictError("Sampling changed during a rollout retry") from None
+
     async def _close_agent_session_state(self, state: SaasSession):
-        if state.activation is not None and not state.activation.done():
-            state.activation.cancel()
         if state.activation is not None:
-            outcomes = await asyncio.gather(state.activation, return_exceptions=True)
-            if isinstance(outcomes[0], Exception):
-                raise outcomes[0]
+            if not state.activation.done():
+                state.activation.cancel()
+            # Activation failure is separate from cleanup. Never poison close retries.
+            await asyncio.gather(state.activation, return_exceptions=True)
+        identity = hashlib.sha256(state.request.episode_id.capture_key.encode()).hexdigest()
+        output = Path(self.config.output_root).resolve() / identity
+        await self._stop_recorded_apps(output, self._worker_environment(dict(__import__("os").environ)))
+        remaining = list((output / "enroot-state").glob("*.enroot.pid"))
+        if remaining:
+            raise RuntimeError("SaaS application cleanup is incomplete")
         return AgentCloseSessionResponse(
             agent_session_id=state.request.agent_session_id,
             cleanup_confirmed=True,
+            trajectory=state.trajectory,
             agent_observations=AgentObservationBundle(
                 source="saas_bench",
                 gaps=[
-                    ObservationGap(code="observation_capture_failed", detail="Worker evidence is in episode artifacts")
+                    ObservationGap(
+                        code="observation_capture_failed", detail="Worker tool evidence is in episode artifacts"
+                    )
                 ],
             ),
         )

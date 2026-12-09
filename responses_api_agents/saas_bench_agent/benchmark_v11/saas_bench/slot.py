@@ -469,11 +469,17 @@ class SlotManager:
         )
 
     def stop_apps(self, apps: list[str]) -> None:
+        errors = []
         for app in apps:
-            self._stop_one(app)
+            try:
+                self._stop_one(app)
+            except Exception as error:
+                errors.append(error)
         # Podman 3.4 leaks slirp4netns on removal; free the ports now so the
         # next task on this slot can reuse them.
         self._release_ports(apps)
+        if errors:
+            raise ExceptionGroup("Application cleanup failed", errors)
 
     # -- Internal helpers -----------------------------------------------------
 
@@ -594,8 +600,8 @@ class SlotManager:
         health_path = cfg.get("health_path", "/")
         timeout = cfg.get("startup_wait", 600)
         consecutive = int(cfg.get("ready_consecutive", 1) or 1)
-        not_contains = cfg.get("ready_not_contains") or []
-        contains = cfg.get("ready_contains") or []
+        not_contains = cfg.get("health_bad_markers") or cfg.get("ready_not_contains") or []
+        contains = cfg.get("health_required_markers") or cfg.get("ready_contains") or []
         if isinstance(not_contains, str):
             not_contains = [not_contains]
         if isinstance(contains, str):
@@ -611,6 +617,16 @@ class SlotManager:
                 contains=list(contains),
             )
             print(f"  [slot {self.slot_id}] {app} ready in {elapsed}s", flush=True)
+            for extra_path in cfg.get("extra_health_paths", []):
+                _wait_ready(
+                    port,
+                    extra_path,
+                    timeout,
+                    hostname,
+                    consecutive=consecutive,
+                    not_contains=list(not_contains),
+                    contains=list(contains),
+                )
             if _ENROOT and app == "openproject":
                 # Preserve the official peer-auth verifier commands under the
                 # rootless single-UID runtime, without changing their SQL.

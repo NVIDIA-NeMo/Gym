@@ -121,7 +121,7 @@ export PATH=/usr/local/bin:/usr/bin:/bin
 uv venv --allow-existing --python /opt/saas-python/bin/python3.13 /opt/saas-worker
 uv pip install --python /opt/saas-worker/bin/python --requirement /opt/saas/requirements-worker.txt
 /opt/saas/bin/opencode --version
-/opt/saas-worker/bin/python -c 'import browser_use,playwright,fitz,mcp; print("SAAS_WORKER_IMPORTS_PASSED")'
+/opt/saas-worker/bin/python -c 'import browser_use,playwright,fitz,mcp,yaml; print("SAAS_WORKER_IMPORTS_PASSED")'
 """
     copy_file_path = root / "opt/saas/install.sh"
     copy_file_path.write_text(install)

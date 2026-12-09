@@ -1,7 +1,7 @@
-# Source: https://github.com/NVIDIA-NeMo/Gym/blob/25e48058628ac6fc2c55e7008f0fe890fe929635/responses_api_agents/saas_bench_agent/benchmark_v11/saas_bench/wrapper/native_agent.py; license Apache-2.0.
-# Original NVIDIA extension revision: 9b8b72b0c8950a9eb5ca50a7d75f26e072c56130; source path: saas_bench/agent.py.
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Modifications Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# Source: https://github.com/UniPat-AI/SaaS-Bench/blob/48c22deb18b98c0ed78f81e7f3be82bc162de2c8/saas_bench/agent.py
+# Original license: Apache-2.0; Copyright: SaaS-Bench Authors; see bundled licenses.
 # NVIDIA-qualified adaptations and byte identities are recorded in runtime-manifest.json.
 """browser-use agent wrapper for SaaS-Bench."""
 
@@ -18,6 +18,7 @@ import signal
 import socket
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.request
 from contextvars import ContextVar
@@ -2027,14 +2028,16 @@ def _free_port() -> int:
 _CHROME_TMP_BASE = os.path.join(_TMP_BASE, "chrome")
 
 
-def _start_chrome(executable_path: str, port: int, initial_url: str = "about:blank") -> tuple[subprocess.Popen, str]:
+def _start_chrome(
+    executable_path: str, port: int, initial_url: str = "about:blank", *, cancel_event=None
+) -> tuple[subprocess.Popen, str]:
     policy = os.environ.get("SAAS_CHROME_STARTUP_POLICY")
     if policy:
         from saas_bench.chrome_startup import POLICY, start_chrome
 
         if policy != POLICY:
             raise ValueError("Unknown SAAS_CHROME_STARTUP_POLICY")
-        return start_chrome(executable_path, port, initial_url)
+        return start_chrome(executable_path, port, initial_url, cancel_event=cancel_event)
     user_data = f"{_CHROME_TMP_BASE}_{port}_{int(time.time())}"
     os.makedirs(user_data, exist_ok=True)
     proc = subprocess.Popen(
@@ -2059,6 +2062,8 @@ def _start_chrome(executable_path: str, port: int, initial_url: str = "about:bla
     # Poll until Chrome CDP is ready (up to 120s)
     deadline = time.time() + 120
     while time.time() < deadline:
+        if cancel_event is not None and cancel_event.is_set():
+            break
         try:
             urllib.request.urlopen(f"http://127.0.0.1:{port}/json/version", timeout=1)
             return proc, user_data
@@ -2806,9 +2811,12 @@ async def run_task(
     sft_redaction_values: list[str] | None = None,
     initial_url: str | None = None,
     use_internal_judge: bool | None = None,
+    actor_timeout: float | None = None,
 ) -> dict:
     """Run one task with browser-use. Returns result dict."""
     task_id = task["task_id"]
+    step_timeout = max(1, int(round(_positive_timeout("SAAS_AGENT_STEP_TIMEOUT", 180))))
+    actor_deadline = time.monotonic() + max(0, actor_timeout - 2 * step_timeout) if actor_timeout is not None else None
     if initial_url is not None:
         parsed_initial = urlparse(initial_url)
         initial_origin = f"{parsed_initial.scheme}://{parsed_initial.hostname}:{parsed_initial.port or (443 if parsed_initial.scheme == 'https' else 80)}"
@@ -2876,10 +2884,25 @@ async def run_task(
 
         # Goal-guided captures can start on the first app to obtain an actual
         # pre-action screenshot on step one. Legacy benchmark starts remain blank.
-        if initial_url is None:
-            chrome_proc, chrome_user_data = _start_chrome(executable_path, port)
-        else:
-            chrome_proc, chrome_user_data = _start_chrome(executable_path, port, initial_url=initial_url)
+        startup_cancel = threading.Event()
+        startup = asyncio.create_task(
+            asyncio.to_thread(
+                _start_chrome,
+                executable_path,
+                port,
+                initial_url=initial_url or "about:blank",
+                cancel_event=startup_cancel,
+            )
+        )
+        try:
+            chrome_proc, chrome_user_data = await asyncio.shield(startup)
+        except asyncio.CancelledError:
+            startup_cancel.set()
+            try:
+                chrome_proc, chrome_user_data = await startup
+            except Exception:
+                pass
+            raise
         from saas_bench.eval_token_settings import configure_actor_environment
 
         if os.environ.get("SAAS_WRAPPER_ACTOR_PROFILE") != "teammate":
@@ -3118,6 +3141,9 @@ async def run_task(
                 if max_steps > 0 and action_count >= max_steps:
                     stop_reason = "action_budget"
                     active_agent.stop()
+                elif actor_deadline is not None and time.monotonic() >= actor_deadline:
+                    stop_reason = "time_budget"
+                    active_agent.stop()
             history_now = active_agent.history
             n_steps = len(getattr(history_now, "history", []) or [])
             if exploration_ledger is not None and n_steps:
@@ -3350,13 +3376,13 @@ async def run_task(
             )
         elif failure:
             result.update(status="error", failure_origin="evaluation", termination="runtime_error")
-        elif stop_reason in {"action_budget", "no_progress_repeated_state_action"} and (
+        elif stop_reason in {"action_budget", "time_budget", "no_progress_repeated_state_action"} and (
             run_error is None or isinstance(run_error, TrajectoryNoProgressError)
         ):
             result.update(
                 status="incomplete",
                 failure_origin="model",
-                termination="action_budget" if stop_reason == "action_budget" else "repeated_action",
+                termination=stop_reason if stop_reason in {"action_budget", "time_budget"} else "repeated_action",
             )
         elif result.get("status") == "completed" and (
             not getattr(llm, "call_records", []) or not result.get("trajectory")

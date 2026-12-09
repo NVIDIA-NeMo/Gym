@@ -7,8 +7,11 @@ from pathlib import Path
 import pytest
 from omegaconf import OmegaConf
 
+from environment_servers.single_agent_turn_legacy.app import SingleAgentTurnLegacyEnvironmentServerConfig
 from nemo_gym.config import GlobalConfigDictParser, GlobalConfigDictParserConfig
+from resources_servers.saas_bench.app import SaasResourcesConfig
 from responses_api_agents.saas_bench_agent.v11_runner import SaasV11Config
+from responses_api_models.vllm_model.app import VLLMModelConfig
 
 
 @pytest.mark.parametrize(
@@ -62,11 +65,26 @@ def test_actual_preset_resolution(monkeypatch, tmp_path, path, purpose, profile,
     )
     assert config.purpose == purpose and config.token_profile == profile
     assert (config.context_tokens, config.output_tokens) == budgets
-    assert resolved.policy_model.responses_api_models.vllm_model.sampling_overrides is None
+    assert resolved.saas_v11_policy_model.responses_api_models.vllm_model.sampling_overrides is None
+    assert resolved.policy_model.responses_api_models.vllm_model.entrypoint == "app.py"
+    for instance, kind, implementation, model in [
+        (
+            "saas_bench_environment_server",
+            "environment_servers",
+            "single_agent_turn_legacy",
+            SingleAgentTurnLegacyEnvironmentServerConfig,
+        ),
+        ("saas_bench_resources", "resources_servers", "saas_bench", SaasResourcesConfig),
+        ("saas_v11_policy_model", "responses_api_models", "vllm_model", VLLMModelConfig),
+    ]:
+        block = resolved[instance][kind][implementation]
+        model.model_validate(
+            {**OmegaConf.to_container(block, resolve=True), "host": "127.0.0.1", "port": 1234, "name": instance}
+        )
     assert (
-        resolved.saas_bench_environment_server.environment_servers.saas_bench.agent_server.name == "saas_bench_agent"
+        resolved.saas_bench_environment_server.environment_servers.single_agent_turn_legacy.agent_server.name
+        == "saas_bench_agent"
     )
-    assert not resolved.saas_bench_environment_server.environment_servers.saas_bench.datasets
     assert agent.datasets[0].type == ("train" if purpose == "grpo" else "benchmark")
     if purpose == "grpo":
         assert config.tasks_dir == "pilot_tasks"

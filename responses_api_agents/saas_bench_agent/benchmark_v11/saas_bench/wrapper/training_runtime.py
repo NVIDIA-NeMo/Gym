@@ -39,6 +39,7 @@ def install(config: dict, output: Path) -> None:
     os.environ.update(
         SAAS_RETRY_INCOMPLETE_REASONING_TELEMETRY="0",
         SAAS_LLM_CONTEXT_RECOVERY_ATTEMPTS="0",
+        SAAS_AGENT_STEP_TIMEOUT=str(config["model_call_timeout_s"] + 120),
         SAAS_LLM_MAX_TOKENS=str(config["output_tokens"]),
         SAAS_LLM_TEMPERATURE="1.0",
         SAAS_LLM_TOP_P="1.0",
@@ -123,8 +124,10 @@ def install(config: dict, output: Path) -> None:
         write_json(output / "grpo_runtime.json", receipt)
         return value
 
-    def chrome(executable, port, initial_url="about:blank"):
-        return original_chrome(config.get("browser_executable") or executable, port, initial_url=initial_url)
+    def chrome(executable, port, initial_url="about:blank", *, cancel_event=None):
+        return original_chrome(
+            config.get("browser_executable") or executable, port, initial_url=initial_url, cancel_event=cancel_event
+        )
 
     native._build_llm = build
     native.Agent = agent

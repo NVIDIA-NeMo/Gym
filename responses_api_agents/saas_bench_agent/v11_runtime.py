@@ -113,6 +113,17 @@ def prepare_bundle(
         if len(tags) != len(set(tags)) or references.intersection(keys):
             raise ValueError("Application image references must be unique")
         references.update(keys)
+        image = _path(image_dir, item["sqsh"])
+        stat = image.stat()
+        if (
+            type(item.get("mtime_ns")) is not int
+            or item["mtime_ns"] != stat.st_mtime_ns
+            or item.get("allow_pristine_verification") is not True
+            or stat.st_mode & 0o222
+        ):
+            raise ValueError(
+                "Application images require matching mtime_ns, read-only bytes and pristine verification permission"
+            )
     projected = [
         {key: item[key] for key in ("sqsh", "bytes", "sha256")}
         for item in actual["images"] + actual.get("auxiliary_images", [])

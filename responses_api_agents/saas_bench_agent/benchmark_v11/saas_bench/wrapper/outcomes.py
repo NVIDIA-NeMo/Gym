@@ -8,7 +8,15 @@ from openai import APIConnectionError, APIStatusError
 
 
 MODEL_ENDINGS = frozenset(
-    {"action_budget", "step_budget", "invalid_output", "output_token_limit", "model_rejection", "repeated_action"}
+    {
+        "action_budget",
+        "time_budget",
+        "step_budget",
+        "invalid_output",
+        "output_token_limit",
+        "model_rejection",
+        "repeated_action",
+    }
 )
 
 

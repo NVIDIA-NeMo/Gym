@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 [project]
-name = "gym-environment-servers-saas-bench"
+name = "gym-resources-servers-saas-bench"
 version = "0.0.0"
 requires-python = ">=3.13.14"
 dependencies = [

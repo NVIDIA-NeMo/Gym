@@ -11,6 +11,15 @@ import pytest
 from responses_api_agents.saas_bench_agent.v11_runtime import RELEASE, check_bundle, prepare_bundle, sha256
 
 
+def test_shipped_release_hashes_match_final_source_and_task_license():
+    manifest = json.loads((RELEASE / "runtime-manifest.json").read_text())
+    assert manifest["task_data_manifest_sha256"] == sha256(RELEASE / "task-data-manifest.json")
+    assert manifest["image_map_sha256"] == sha256(RELEASE / "image-map.json")
+    assert manifest["files"]["tasks/LICENSE"]["license"] == "CC-BY-4.0"
+    for relative, item in manifest["files"].items():
+        assert sha256(RELEASE / relative) == item["sha256"], relative
+
+
 def put(path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(value))
@@ -28,13 +37,19 @@ def assets(tmp_path):
     image = images / "app.sqsh"
     image.parent.mkdir()
     image.write_bytes(b"qualified image")
+    image.chmod(0o444)
     image_map = {
         "benchmark_version": "v1.1",
         "images": [{"sqsh": image.name, "bytes": image.stat().st_size, "sha256": sha256(image)}],
     }
     put(images / "image-map.json", image_map)
     put(release / "image-map.json", image_map)
-    image_map["images"][0].update(tags=["mw-fixture:latest"], image_id="1" * 64)
+    image_map["images"][0].update(
+        tags=["mw-fixture:latest"],
+        image_id="1" * 64,
+        mtime_ns=image.stat().st_mtime_ns,
+        allow_pristine_verification=True,
+    )
     put(images / "image-map.json", image_map)
     put(release / "task-data-manifest.json", {"files": {"tasks/task-1/description.md": sha256(task)}})
     put(
@@ -74,6 +89,7 @@ def test_changes_rejected_before_runtime_publication(assets, kind):
     elif kind == "data":
         (assets["data_dir"] / "tasks/task-1/description.md").write_text("another task")
     elif kind == "image":
+        (assets["image_dir"] / "app.sqsh").chmod(0o644)
         (assets["image_dir"] / "app.sqsh").write_bytes(b"different image")
     else:
         path = assets["image_dir"] / "image-map.json"
@@ -136,3 +152,19 @@ def test_prepared_image_map_supports_the_runtime_lookup(assets):
     namespace = {"Path": Path, "json": json, "_IMAGE_DIR": assets["image_dir"]}
     exec(compile(ast.Module(body=[function], type_ignores=[]), str(path), "exec"), namespace)
     assert namespace["_sqsh_for_image"]("mw-fixture:latest") == assets["image_dir"] / "app.sqsh"
+
+
+@pytest.mark.parametrize("fault", ["mtime", "pristine", "writable"])
+def test_pristine_verifier_image_requirements_are_admitted_up_front(assets, fault):
+    mapping = assets["image_dir"] / "image-map.json"
+    value = json.loads(mapping.read_text())
+    if fault == "mtime":
+        value["images"][0]["mtime_ns"] += 1
+    elif fault == "pristine":
+        value["images"][0].pop("allow_pristine_verification")
+    else:
+        (assets["image_dir"] / "app.sqsh").chmod(0o644)
+    put(mapping, value)
+    with pytest.raises(ValueError, match="pristine verification"):
+        prepare_bundle(**assets)
+    assert not assets["destination"].exists()

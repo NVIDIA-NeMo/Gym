@@ -22809,3 +22809,11 @@ and modification record. The scoring behavior is unchanged.
 ## SaaS-Bench
 
 Source: https://github.com/UniPat-AI/SaaS-Bench at `48c22deb18b98c0ed78f81e7f3be82bc162de2c8`. Runtime: Apache-2.0; task data and verifiers: CC-BY-4.0. Original copyright: SaaS-Bench Authors. NVIDIA modifications are identified in each changed file; NVIDIA extensions are Apache-2.0. See [vendoring details](responses_api_agents/saas_bench_agent/benchmark/VENDORING.md).
+
+### SaaS-Bench v1.1 runtime and graders
+
+- Source: https://github.com/UniPat-AI/SaaS-Bench
+- Task/app revision: `bc95ed489aa4fc5bc74b0a227568ccd2d1a39756`
+- Derived runtime revision: `48c22deb18b98c0ed78f81e7f3be82bc162de2c8`, including `saas_bench/agent.py`
+- Runtime: Apache-2.0; tasks/graders: CC-BY-4.0, with upstream notices retained.
+- Adaptations and per-file pins: [v1.1 vendoring notes](responses_api_agents/saas_bench_agent/benchmark_v11/VENDORING.md).

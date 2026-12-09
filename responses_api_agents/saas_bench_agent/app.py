@@ -54,6 +54,7 @@ _MODEL_ENDINGS = {
     "output_token_limit": AGENT_LIMIT,
     "context_limit": MODEL_CONTEXT_LIMIT,
     "timeout": AGENT_TIMEOUT,
+    "time_budget": AGENT_TIMEOUT,
     "agent_error": AGENT_INVALID_OUTPUT,
     "permission_abort": AGENT_COMMAND_NOT_ALLOWED,
 }
@@ -104,7 +105,110 @@ class SaasBenchConfig(BaseResponsesAPIAgentConfig):
     inconclusive_verification_retries: int = Field(default=1, ge=0, le=3)
 
 
-class SaasBenchEpisodeRunner(BaseModel):
+class SaasBenchResults:
+    """Project worker evidence into a measured or masked Gym result."""
+
+    def _response(
+        self, body: SaasBenchRunRequest, result: dict, response: NeMoGymResponse | None = None
+    ) -> SaasBenchVerifyResponse:
+        from saas_bench.opencode.core import measured_score
+        from saas_bench.opencode.observability import native_trajectory
+        from saas_bench.opencode.protocol import has_model_turn
+
+        native = result.get("native_trajectory", result.get("trajectory", []))
+        model_turn = result.get("model_turn_observed") is True or has_model_turn(native)
+        masked = result.get("mask_sample", True)
+        kind = None
+        decision = None
+        # Judge/readback faults take precedence over the actor's ending: there
+        # is no usable evaluation verdict, even when the actor also failed.
+        diagnostics = result.get("verifier_diagnostics") or {}
+        judge_faults = (result.get("verify") or {}).get("judge_failures") or diagnostics.get("judge_failures") or []
+        if judge_faults:
+            kind = (
+                JUDGE_UNPARSEABLE
+                if all(f["failure_kind"] == JUDGE_UNPARSEABLE for f in judge_faults)
+                else JUDGE_FAILED
+            )
+        elif result.get("failure_kind") == "saas_bench:verifier" or diagnostics.get("unavailable"):
+            kind = VERIFIER_ERROR
+        elif (
+            result.get("failure_kind") == "saas_bench:infrastructure"
+            or result.get("failure_origin") == "evaluation"
+            or self.config.harness == "browser_use"
+            and result.get("failure_kind") == "saas_bench:model_ending"
+            and result.get("failure_origin") != "model"
+        ):
+            kind = AGENT_RUN_ERROR
+        else:
+            termination = (result.get("execution_health") or {}).get("termination")
+            kind = (
+                (AGENT_TIMEOUT if model_turn else AGENT_RUN_ERROR)
+                if result.get("timed_out") or termination == "timeout"
+                else _MODEL_ENDINGS.get(termination)
+            )
+            if kind is None and result.get("failure_kind"):
+                kind = AGENT_RUN_ERROR
+        if kind is not None:
+            stage = "verification" if kind in {VERIFIER_ERROR, JUDGE_FAILED, JUDGE_UNPARSEABLE} else "agent"
+            decision = choose_stage_outcome(
+                failure_kind=kind, http_status=None, stage=stage, config=self.config.outcome_policy
+            )
+            masked = decision.action not in {OutcomeAction.COUNT_AS_ZERO, OutcomeAction.VERIFY}
+        reward = (
+            0.0
+            if masked or decision and decision.action == OutcomeAction.COUNT_AS_ZERO
+            else measured_score(result["verify"])
+        )
+        response = response or actor_response(
+            body, result, harness=self.config.harness, model_name=self.config.model_name
+        )
+        return SaasBenchVerifyResponse.model_validate(
+            {
+                **body.model_dump(by_alias=True),
+                "response": response,
+                "reward": reward,
+                "mask_sample": masked,
+                "failure_kind": kind,
+                "failure_outcome_action": decision.action if decision else None,
+                "failure_outcome_attribution": decision.attribution if decision else None,
+                "native_failure_kind": result.get("failure_kind"),
+                "native_metrics": {} if masked else {"weighted_score": reward, "execution": 1.0},
+                "native_diagnostics": {}
+                if masked
+                else {
+                    "task_id": body.verifier_metadata["task_id"],
+                    "source_sha256": body.verifier_metadata["source_sha256"],
+                    "rollout_id": maybe_rollout_id_from_run_body(body),
+                    "verifier": result["verify"],
+                    "graded_response_id": response.id,
+                    "graded_response_sha256": hashlib.sha256(response.model_dump_json().encode()).hexdigest(),
+                },
+                "failure_reason": result.get("error") or result.get("execution_error"),
+                "execution_error": result.get("execution_error"),
+                "task_id": body.verifier_metadata["task_id"],
+                "category_id": body.verifier_metadata["category_id"],
+                "artifacts": result["artifacts"],
+                "verify_status": result.get("verify", {}).get("status", "ERROR"),
+                "trajectory": native,
+                "native_trajectory": native,
+                "harness": self.config.harness,
+                "execution_health": result.get("execution_health", {}),
+                "harness_version": result.get("harness_version"),
+                "verifier_diagnostics": result.get("verifier_diagnostics", {}),
+                "ng_trajectory": native_trajectory(
+                    native,
+                    body.verifier_metadata["task_id"],
+                    maybe_rollout_id_from_run_body(body) or "unknown",
+                    result.get("execution_health", {}),
+                )
+                if self.config.harness == "opencode"
+                else None,
+            }
+        )
+
+
+class SaasBenchEpisodeRunner(SaasBenchResults, BaseModel):
     """Shared isolated-worker mechanics, without agent HTTP endpoints."""
 
     ray_enabled: ClassVar[bool] = False
@@ -261,8 +365,9 @@ class SaasBenchEpisodeRunner(BaseModel):
                         except asyncio.TimeoutError:
                             os.killpg(process.pid, signal.SIGKILL)
                             await process.wait()
-                    await self._stop_recorded_apps(output, env)
                     raise
+                finally:
+                    await self._stop_recorded_apps(output, env)
             result_path = output / "result.json"
             if not result_path.is_file():
                 raise HTTPException(500, f"Worker exited without result; inspect {output}")
@@ -282,8 +387,11 @@ class SaasBenchEpisodeRunner(BaseModel):
         script = (
             "import os\nfrom pathlib import Path\n"
             "from saas_bench.enroot_slot import stop_enroot_app\n"
+            "errors = []\n"
             "for path in Path(os.environ['SAAS_ENROOT_STATE_DIR']).glob('*.enroot.pid'):\n"
-            "    stop_enroot_app(path.name.removesuffix('.enroot.pid'))\n"
+            "    try: stop_enroot_app(path.name.removesuffix('.enroot.pid'))\n"
+            "    except Exception as error: errors.append(error)\n"
+            "if errors: raise ExceptionGroup('App cleanup failed', errors)\n"
         )
         with (output / "cleanup.log").open("a") as log:
             cleanup = await asyncio.create_subprocess_exec(
@@ -305,105 +413,6 @@ class SaasBenchEpisodeRunner(BaseModel):
                     os.killpg(cleanup.pid, signal.SIGKILL)
                     await cleanup.wait()
                 raise
-
-    def _response(
-        self, body: SaasBenchRunRequest, result: dict, response: NeMoGymResponse | None = None
-    ) -> SaasBenchVerifyResponse:
-        from saas_bench.opencode.core import measured_score
-        from saas_bench.opencode.observability import native_trajectory
-        from saas_bench.opencode.protocol import has_model_turn
-
-        native = result.get("native_trajectory", result.get("trajectory", []))
-        model_turn = result.get("model_turn_observed") is True or has_model_turn(native)
-        masked = result.get("mask_sample", True)
-        kind = None
-        decision = None
-        # Judge/readback faults take precedence over the actor's ending: there
-        # is no usable evaluation verdict, even when the actor also failed.
-        diagnostics = result.get("verifier_diagnostics") or {}
-        judge_faults = (result.get("verify") or {}).get("judge_failures") or diagnostics.get("judge_failures") or []
-        if judge_faults:
-            kind = (
-                JUDGE_UNPARSEABLE
-                if all(f["failure_kind"] == JUDGE_UNPARSEABLE for f in judge_faults)
-                else JUDGE_FAILED
-            )
-        elif result.get("failure_kind") == "saas_bench:verifier" or diagnostics.get("unavailable"):
-            kind = VERIFIER_ERROR
-        elif (
-            result.get("failure_kind") == "saas_bench:infrastructure"
-            or result.get("failure_origin") == "evaluation"
-            or self.config.harness == "browser_use"
-            and result.get("failure_kind") == "saas_bench:model_ending"
-            and result.get("failure_origin") != "model"
-        ):
-            kind = AGENT_RUN_ERROR
-        else:
-            termination = (result.get("execution_health") or {}).get("termination")
-            kind = (
-                (AGENT_TIMEOUT if model_turn else AGENT_RUN_ERROR)
-                if result.get("timed_out") or termination == "timeout"
-                else _MODEL_ENDINGS.get(termination)
-            )
-            if kind is None and result.get("failure_kind"):
-                kind = AGENT_RUN_ERROR
-        if kind is not None:
-            stage = "verification" if kind in {VERIFIER_ERROR, JUDGE_FAILED, JUDGE_UNPARSEABLE} else "agent"
-            decision = choose_stage_outcome(
-                failure_kind=kind, http_status=None, stage=stage, config=self.config.outcome_policy
-            )
-            masked = decision.action not in {OutcomeAction.COUNT_AS_ZERO, OutcomeAction.VERIFY}
-        reward = (
-            0.0
-            if masked or decision and decision.action == OutcomeAction.COUNT_AS_ZERO
-            else measured_score(result["verify"])
-        )
-        response = response or actor_response(
-            body, result, harness=self.config.harness, model_name=self.config.model_name
-        )
-        return SaasBenchVerifyResponse.model_validate(
-            {
-                **body.model_dump(by_alias=True),
-                "response": response,
-                "reward": reward,
-                "mask_sample": masked,
-                "failure_kind": kind,
-                "failure_outcome_action": decision.action if decision else None,
-                "failure_outcome_attribution": decision.attribution if decision else None,
-                "native_failure_kind": result.get("failure_kind"),
-                "native_metrics": {} if masked else {"weighted_score": reward, "execution": 1.0},
-                "native_diagnostics": {}
-                if masked
-                else {
-                    "task_id": body.verifier_metadata["task_id"],
-                    "source_sha256": body.verifier_metadata["source_sha256"],
-                    "rollout_id": maybe_rollout_id_from_run_body(body),
-                    "verifier": result["verify"],
-                    "graded_response_id": response.id,
-                    "graded_response_sha256": hashlib.sha256(response.model_dump_json().encode()).hexdigest(),
-                },
-                "failure_reason": result.get("error") or result.get("execution_error"),
-                "execution_error": result.get("execution_error"),
-                "task_id": body.verifier_metadata["task_id"],
-                "category_id": body.verifier_metadata["category_id"],
-                "artifacts": result["artifacts"],
-                "verify_status": result.get("verify", {}).get("status", "ERROR"),
-                "trajectory": native,
-                "native_trajectory": native,
-                "harness": self.config.harness,
-                "execution_health": result.get("execution_health", {}),
-                "harness_version": result.get("harness_version"),
-                "verifier_diagnostics": result.get("verifier_diagnostics", {}),
-                "ng_trajectory": native_trajectory(
-                    native,
-                    body.verifier_metadata["task_id"],
-                    maybe_rollout_id_from_run_body(body) or "unknown",
-                    result.get("execution_health", {}),
-                )
-                if self.config.harness == "opencode"
-                else None,
-            }
-        )
 
     async def aggregate_metrics(self, body: AggregateMetricsRequest) -> AggregateMetrics:
         rows = body.verify_responses

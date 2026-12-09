@@ -147,3 +147,70 @@ def test_v11_benchmark_catalog_manifest(native):
 
     manifest = load_manifest(RELEASE.parents[2] / "benchmarks/saas_bench_v11/manifest.yaml")
     assert manifest.name == "saas_bench_v11" and manifest.experimental
+
+
+def test_healthcare_missing_form_and_workbook_fail_without_recursive_exception(native):
+    path = RELEASE / "tasks/uni-m/Healthcare/healthcare_045/verify.py"
+    names = {"CheckFail", "_exc_detail", "_get_form", "_get_workbook"}
+    nodes = [node for node in ast.parse(path.read_text()).body if getattr(node, "name", None) in names]
+    namespace = {
+        "json": json,
+        "opnform_sql": lambda *args: "",
+        "FORM_TITLE": "fixture",
+        "_form_cache": None,
+        "_wb_cache": {"err": "workbook absent"},
+    }
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), namespace)
+    failure = namespace["CheckFail"]
+    assert namespace["_exc_detail"](failure("missing")) == "missing"
+    assert namespace["_exc_detail"](RuntimeError("db unavailable")) == "exception: db unavailable"
+    for name in ["_get_form", "_get_workbook"]:
+        with pytest.raises(failure):
+            namespace[name]()
+
+
+def test_stop_apps_attempts_every_app_and_retains_errors(native, monkeypatch):
+    slot = importlib.import_module("saas_bench.slot")
+    manager = slot.SlotManager.__new__(slot.SlotManager)
+    stopped = []
+
+    def stop(app):
+        stopped.append(app)
+        if app == "failed":
+            raise RuntimeError("removal failed")
+
+    monkeypatch.setattr(manager, "_stop_one", stop)
+    monkeypatch.setattr(manager, "_release_ports", lambda apps: None)
+    with pytest.raises(ExceptionGroup):
+        manager.stop_apps(["failed", "healthy"])
+    assert stopped == ["failed", "healthy"]
+
+
+def test_app_registry_markers_and_extra_readiness_paths_are_probed(native, monkeypatch):
+    slot = importlib.import_module("saas_bench.slot")
+    monkeypatch.setattr(slot, "_ENROOT", False)
+    monkeypatch.setattr(slot, "_NRT", False)
+    monkeypatch.setattr(slot.subprocess, "run", lambda *args, **kwargs: SimpleNamespace(returncode=0))
+    probes = []
+
+    def ready(port, path, timeout, hostname, **kwargs):
+        probes.append((path, kwargs))
+        return 0
+
+    monkeypatch.setattr(slot, "_wait_ready", ready)
+    manager = slot.SlotManager(
+        {
+            "fixture": {
+                "app_index": 0,
+                "start": "true",
+                "health_path": "/health",
+                "health_bad_markers": ["booting"],
+                "health_required_markers": ["ready"],
+                "extra_health_paths": ["/api/ready"],
+            }
+        },
+        0,
+    )
+    manager._start_one("fixture", "localhost")
+    assert [path for path, _ in probes] == ["/health", "/api/ready"]
+    assert all(options["contains"] == ["ready"] and options["not_contains"] == ["booting"] for _, options in probes)
