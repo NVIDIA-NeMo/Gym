@@ -1,41 +1,42 @@
 # NT4 serving recipe and regression gates
 
-`../build_container_configs/nt4-super-sa.yaml` is the NT4 overlay for
+`../build_container_configs/nemotron_4_super.yaml` is the NT4 overlay for
 `current_sota_aga.yaml`. Warmup and serving resolve the same supplied step-30000
 checkpoint. Override `shared_run_warmup_env_vars.MODEL` to move both together;
 the explicit `run.env.MODEL` interpolation prevents AGA's Super 3.5 model override
 from taking precedence.
 
-The recipe pins the reviewed vLLM and FlashInfer NT4 commits and the v0.32 native
+The recipe uses the vLLM and FlashInfer `-nt4-optim` branches and pins the v0.32
 wheel identity. `nt4_runtime.yaml` supplies the explicitly tested dependencies
 because FlashInfer is installed with `--no-deps`. The step-1 build probe also uses
 that dependency fragment, while retaining its original source pins and disabled
 warmup/run stages. The original `build_contract.json` remains a record of the
 starting sources, not a claim that those starting sources can serve NT4.
 
-The dedicated `nemotron_4_super.sh` sources the Super 3.5 script and changes only
-checkpoint loading: `enable_multithread_load=false` selects the sequential,
-shard-aware safetensors iterator. The inherited 96-thread iterator loads whole
-shards concurrently and does not use the local-expert filter. Online NVFP4 stays
-enabled from initial model construction. This bounds loading concurrency; it is
-not a measured full-model peak-memory guarantee.
+The self-contained `nemotron_4_super.sh` consolidates the exp8 serving settings.
+`enable_multithread_load=false` selects the sequential, shard-aware safetensors
+iterator for online NVFP4 conversion and DWDP resident-expert selection. This
+bounds loading concurrency; it is not a measured full-model peak-memory guarantee.
 
-All other inherited features remain: TP1, the V2 model runner and Rust frontend,
-four DWDP/Prims prefill engines per node, DP4/EP TRTLLM decode, five-token MTP,
-FP8 attention KV, FP32 recurrent state, ReplaySSM, shared-prefix caching,
-128-token prefix matching, decode graphs, NIXL, asynchronous Mooncake caching,
-and disk offload. NT4 takes GDP geometry, the SDSA top-k of 2048, logit-space
+The four-node P2D2 recipe runs four independent TP1/DP1 DWDP4/Prims prefill
+engines per prefill node and one TP1×DP8/EP8 TRTLLM decode group across two nodes.
+It uses the Rust frontend, seven-token MTP, FP8 attention KV, FP32 recurrent
+state, shared-prefix caching, 128-token prefix matching, retention interval 0,
+NIXL, asynchronous Mooncake caching, and disk offload. ReplaySSM is disabled.
+Prefill disables drafting for batches of 1–1024 requests and disables graphs;
+decode uses FULL_DECODE_ONLY graphs through 2048 tokens. Both roles allow 256
+sequences, with GPU memory utilization 0.95. NT4 takes GDP geometry, the SDSA top-k of 2048, logit-space
 routing, and sequential MTP attention/MoE behavior from its checkpoint config.
 No dense-attention debug fallback or model math override is used. The supplied
-chat template uses the existing Qwen3 Coder tool syntax and Nemotron reasoning
-tags, so both parsers and the inherited sampling settings are retained.
+chat template and built-in `nemotron4_tool`/`nemotron4` parsers are retained,
+with temperature 1.0, top-p 0.95, and maximum reasoning effort.
 
 ## Build and validation
 
 From the Gym checkout, the build entrypoint is:
 
 ```bash
-gym build-containers --config benchmarks/nemotron_3.5_super/build_container_configs/nt4-super-sa.yaml
+gym build-containers --config benchmarks/nemotron_3.5_super/build_container_configs/nemotron_4_super.yaml
 ```
 
 This entrypoint can allocate Slurm jobs, build the image, warm up the model, and
@@ -85,7 +86,7 @@ rejected all proposed drafts; positive accepted lengths are exercised by the
 Mamba/ReplaySSM kernel tests, not proven by this engine case.
 
 Full NT4/Super 3.5 trained-checkpoint evaluations, the production four-engine
-DWDP and DP4/EP capacity runs, multi-node RDMA, Rust HTTP serving, and Mooncake
+DWDP and DP8/EP capacity runs, multi-node RDMA, Rust HTTP serving, and Mooncake
 disk-restoration deployment checks remain release gates. Local kernel and tiny
 engine passes must not be reported as those production results. Step-by-step
 evidence is archived in the pipeline's `results/nt4-build-contract/step8`.

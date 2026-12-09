@@ -607,9 +607,6 @@ printf '%s\0' "${VLLM_DECODE_ARGS[@]}" ''
         recipes = sorted((SCRIPT.parent / "vllm_configs").glob("*.sh"))
         self.assertTrue(recipes)
         for config_path in recipes:
-            # Combined BF16 serving has no PD connector; its launch is tested separately.
-            if config_path.name.startswith("nemotron_4_super_bf16-efb"):
-                continue
             # The TP1 Nano recipe refuses to serve unless the job runs four engines per node.
             engines_per_node = 4 if config_path.name == "nemotron_3.5_lightning.sh" else 1
             for rank in (0, 4):
@@ -997,8 +994,20 @@ sleep() { "$TEST_SLEEP" 0.01; }
                         else:
                             self.assertNotIn("router", recorded)
 
-    def test_nt4_bf16_efb_exp2_keeps_store_connector_in_combined_dp_groups(self) -> None:
-        config = SCRIPT.parent / "vllm_configs/nemotron_4_super_bf16-efb-exp2.sh"
+    def test_combined_dp_groups_preserve_store_connector(self) -> None:
+        config = Path(self.workdir) / "combined-store.sh"
+        store = json.dumps(
+            {
+                "kv_connector": "MooncakeStoreConnector",
+                "kv_role": "kv_both",
+                "kv_connector_extra_config": {"lookup_newest_state": True},
+            }
+        )
+        config.write_text(
+            f"VLLM_COMMON_ARGS=(--kv-transfer-config {shlex.quote(store)})\n"
+            "VLLM_AGGREGATED_ARGS=(--tensor-parallel-size 4 --data-parallel-size 2 "
+            "--data-parallel-size-local 1 --data-parallel-hybrid-lb --enable-expert-parallel)\n"
+        )
         for rank in range(4):
             with self.subTest(rank=rank):
                 status, _, stderr, recorded = self.run_independent_services(
@@ -1055,8 +1064,13 @@ sleep() { "$TEST_SLEEP" 0.01; }
                         self.assertIn("Aggregated Mooncake requires MooncakeStoreConnector", stderr)
                         self.assertFalse(any(name.startswith("engine-") for name in recorded))
 
-    def test_nt4_bf16_efb_aggregated_dp_groups(self) -> None:
-        config = SCRIPT.parent / "vllm_configs/nemotron_4_super_bf16-efb.sh"
+    def test_aggregated_tp4_dp2_groups(self) -> None:
+        config = Path(self.workdir) / "combined.sh"
+        config.write_text(
+            "VLLM_COMMON_ARGS=(--trust-remote-code)\n"
+            "VLLM_AGGREGATED_ARGS=(--tensor-parallel-size 4 --data-parallel-size 2 "
+            "--data-parallel-size-local 1 --data-parallel-hybrid-lb --enable-expert-parallel)\n"
+        )
         env = {
             "VLLM_MODE": "aggregated",
             "VLLM_CONFIG": str(config),
@@ -1085,19 +1099,11 @@ sleep() { "$TEST_SLEEP" 0.01; }
                     "--data-parallel-rpc-port": "13345",
                     "--host": f"node{rank}",
                     "--port": "8001",
-                    "--max-model-len": "1048576",
-                    "--max-num-batched-tokens": "16384",
-                    "--linear-backend": "flashinfer_cutedsl",
-                    "--prefix-cache-retention-interval": "None",
                 }.items():
                     self.assertEqual(args[args.index(flag) + 1], value)
                 self.assertIn("--enable-expert-parallel", args)
                 for flag in ("--headless", "--nnodes", "--kv-transfer-config", "--quantization", "--use-replayssm"):
                     self.assertNotIn(flag, args)
-                spec = json.loads(args[args.index("--speculative-config") + 1])
-                self.assertEqual(
-                    spec, {"method": "mtp", "num_speculative_tokens": 7, "rejection_sample_method": "standard"}
-                )
                 if rank == 0:
                     router = recorded["router"]
                     self.assertNotIn("--vllm-pd-disaggregation", router)
@@ -1239,8 +1245,13 @@ sleep() { "$TEST_SLEEP" 0.01; }
                 self.assertEqual(status, 1, stderr)
                 self.assertIn(error, stderr)
 
-    def test_nt4_bf16_three_decode_dp_groups(self) -> None:
-        config = SCRIPT.parent / "vllm_configs/nemotron_4_super_bf16.sh"
+    def test_tp4_three_decode_dp_groups(self) -> None:
+        config = Path(self.workdir) / "tp4-decode-groups.sh"
+        config.write_text(
+            "VLLM_COMMON_ARGS=(--tensor-parallel-size 4 --enable-expert-parallel)\n"
+            "VLLM_PREFILL_ARGS=(--data-parallel-size 1 --data-parallel-size-local 1)\n"
+            "VLLM_DECODE_ARGS=(--data-parallel-size 2 --data-parallel-size-local 1)\n"
+        )
         env = {
             "NUM_NODES": "8",
             "NUM_PREFILL_NODES": "2",
@@ -2056,64 +2067,96 @@ trigger_prefill_profile() {
                     else:
                         self.assertEqual(router, [])
 
-    def test_nt4_bf16_efb_exp7_uses_all_eight_ranks_per_pool(self) -> None:
-        """Execute the recipe through the launcher: node counts must not overwrite DP8 with DP2."""
-        config = SCRIPT.parent / "vllm_configs/nemotron_4_super_bf16-efb-exp7.sh"
+    def test_nt4_dwdp_prefill_with_dp8_decode(self) -> None:
+        """The canonical recipe launches eight DWDP prefill APIs and two DP8 decode APIs."""
+        config = SCRIPT.parent / "vllm_configs/nemotron_4_super.sh"
         env = {
             "VLLM_CONFIG": str(config),
-            "VLLM_PD_DEPLOYMENT_MODE": "coupled",
+            "VLLM_PD_DEPLOYMENT_MODE": "independent",
+            "NUM_NODES": "4",
             "NUM_PREFILL_NODES": "2",
             "NUM_DECODE_NODES": "2",
-            "ROUTER_INTRA_NODE_DATA_PARALLEL_SIZE": "8",
+            "ALL_NODES": "node0 node1 node2 node3",
+            "VLLM_PREFILL_ENGINES_PER_NODE": "4",
+            "VLLM_DECODE_ENGINES_PER_NODE": "1",
+            "ROUTER_INTRA_NODE_DATA_PARALLEL_SIZE": "1",
         }
-        _, command = self.generate_commands(env=env)
         for rank in range(4):
             with self.subTest(rank=rank):
-                _, _, args, router = self.serving_arguments(command, rank=rank, coupled_head=rank == 0, env=env)
+                status, _, stderr, recorded = self.run_independent_services(
+                    mode="pd",
+                    rank=rank,
+                    engines_per_node=4 if rank < 2 else 1,
+                    config_path=config,
+                    env_overrides=env,
+                )
+                self.assertEqual(status, 7, stderr)
+                engines = [args for key, args in sorted(recorded.items()) if key.startswith("engine-")]
+                self.assertEqual(len(engines), 4 if rank < 2 else 1)
+                dwdp_ranks = set()
+                for args in engines:
 
-                def value(option: str) -> str:
-                    # Role args and launcher-controlled ranks override common/model args.
-                    return args[max(i for i, arg in enumerate(args) if arg == option) + 1]
+                    def value(option: str) -> str:
+                        return args[max(i for i, arg in enumerate(args) if arg == option) + 1]
 
-                self.assertEqual(value("--tensor-parallel-size"), "1")
-                self.assertEqual(value("--data-parallel-size"), "8")
-                self.assertEqual(value("--data-parallel-size-local"), "4")
-                self.assertEqual(value("--data-parallel-address"), "node0" if rank < 2 else "node2")
-                if rank % 2:
-                    self.assertEqual(value("--data-parallel-start-rank"), "4")
-                    self.assertIn("--headless", args)
-                    self.assertNotIn("--api-server-count", args)
-                else:
+                    self.assertEqual(value("--tensor-parallel-size"), "1")
+                    self.assertEqual(value("--data-parallel-size"), "1" if rank < 2 else "8")
+                    self.assertEqual(value("--data-parallel-size-local"), "1" if rank < 2 else "4")
                     self.assertNotIn("--headless", args)
-                    self.assertEqual(value("--api-server-count"), "1")
-                self.assertEqual(value("--gpu-memory-utilization"), "0.95")
-                self.assertEqual(value("--prefix-cache-retention-interval"), "0")
-                self.assertEqual(value("--dtype"), "bfloat16")
-                self.assertEqual(value("--kv-cache-dtype"), "fp8")
-                self.assertEqual(value("--max-num-seqs"), "256")
-                self.assertNotIn("--use-replayssm", args)
-                speculation = json.loads(value("--speculative-config"))
-                self.assertEqual(speculation["num_speculative_tokens"], 7)
-                graphs = json.loads(value("--compilation-config"))
+                    self.assertEqual(value("--gpu-memory-utilization"), "0.95")
+                    self.assertEqual(value("--prefix-cache-retention-interval"), "0")
+                    self.assertEqual(value("--quantization"), "nvfp4_per_token")
+                    self.assertEqual(value("--dtype"), "bfloat16")
+                    self.assertEqual(value("--kv-cache-dtype"), "fp8")
+                    self.assertEqual(value("--max-num-seqs"), "256")
+                    self.assertNotIn("--use-replayssm", args)
+                    speculation = json.loads(value("--speculative-config"))
+                    self.assertEqual(speculation["num_speculative_tokens"], 7)
+                    graphs = json.loads(value("--compilation-config"))
+                    if rank < 2:
+                        self.assertNotIn("--enable-expert-parallel", args)
+                        self.assertNotIn("--data-parallel-start-rank", args)
+                        dwdp = json.loads(value("--dwdp-config"))
+                        dwdp_ranks.add(dwdp.pop("rank"))
+                        self.assertEqual(
+                            dwdp,
+                            {
+                                "world_size": 4,
+                                "port": 29590,
+                                "timeout_seconds": 3600,
+                                "merge_free": True,
+                            },
+                        )
+                        self.assertEqual(value("--moe-backend"), "flashinfer_prims")
+                        self.assertEqual(speculation["num_speculative_tokens_per_batch_size"], [[1, 1024, 0]])
+                        self.assertEqual(graphs["cudagraph_mode"], "NONE")
+                        self.assertEqual(value("--max-num-batched-tokens"), "16384")
+                    else:
+                        self.assertEqual(value("--data-parallel-address"), "node2")
+                        self.assertEqual(value("--data-parallel-start-rank"), str((rank - 2) * 4))
+                        self.assertIn("--enable-expert-parallel", args)
+                        self.assertNotIn("--dwdp-config", args)
+                        self.assertEqual(value("--moe-backend"), "flashinfer_trtllm")
+                        self.assertNotIn("num_speculative_tokens_per_batch_size", speculation)
+                        self.assertEqual(graphs["cudagraph_mode"], "FULL_DECODE_ONLY")
+                        self.assertEqual(max(graphs["cudagraph_capture_sizes"]), 2048)
+                        self.assertTrue(all(size % 8 == 0 for size in graphs["cudagraph_capture_sizes"]))
+                        self.assertEqual(value("--max-cudagraph-capture-size"), "2048")
+                        self.assertEqual(value("--max-num-batched-tokens"), "2048")
+                    transfer = json.loads(value("--kv-transfer-config"))
+                    connectors = transfer["kv_connector_extra_config"]["connectors"]
+                    self.assertEqual(
+                        [c["kv_connector"] for c in connectors], ["NixlConnector", "MooncakeStoreConnector"]
+                    )
+                    self.assertEqual(transfer["kv_role"], "kv_producer" if rank < 2 else "kv_consumer")
                 if rank < 2:
-                    self.assertEqual(speculation["num_speculative_tokens_per_batch_size"], [[1, 1024, 0]])
-                    self.assertEqual(graphs["cudagraph_mode"], "NONE")
-                    self.assertEqual(value("--max-num-batched-tokens"), "16384")
-                else:
-                    self.assertNotIn("num_speculative_tokens_per_batch_size", speculation)
-                    self.assertEqual(graphs["cudagraph_mode"], "FULL_DECODE_ONLY")
-                    self.assertEqual(max(graphs["cudagraph_capture_sizes"]), 2048)
-                    self.assertTrue(all(size % 8 == 0 for size in graphs["cudagraph_capture_sizes"]))
-                    self.assertEqual(value("--max-cudagraph-capture-size"), "2048")
-                    self.assertEqual(value("--max-num-batched-tokens"), "2048")
-                transfer = json.loads(value("--kv-transfer-config"))
-                connectors = transfer["kv_connector_extra_config"]["connectors"]
-                self.assertEqual([c["kv_connector"] for c in connectors], ["NixlConnector", "MooncakeStoreConnector"])
-                self.assertEqual(transfer["kv_role"], "kv_producer" if rank < 2 else "kv_consumer")
+                    self.assertEqual(dwdp_ranks, {0, 1, 2, 3})
                 if rank == 0:
-                    self.assertEqual(router[router.index("--intra-node-data-parallel-size") + 1], "8")
-                    self.assertEqual(router[router.index("--prefill") + 1], "http://node0:8001")
-                    self.assertEqual(router[router.index("--decode") + 1], "http://node2:8001")
+                    self.assert_router_arguments(
+                        recorded["router"],
+                        [f"http://node{node}:{port}" for node in (0, 1) for port in range(8001, 8005)],
+                        ["http://node2:8001", "http://node3:8001"],
+                    )
 
     def test_coupled_local_dp_size_uses_each_role_override(self) -> None:
         with TemporaryDirectory(prefix="gym-coupled-dp-") as directory:

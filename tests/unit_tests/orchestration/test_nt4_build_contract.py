@@ -51,11 +51,13 @@ def test_runtime_contract_rejects_package_drift_before_importing_gpu_libraries(
 
 
 @pytest.mark.parametrize("checkpoint_override", [None, "/mounted/checkpoint with spaces"])
-def test_nt4_serving_recipe_uses_aga_and_one_checkpoint(monkeypatch, checkpoint_override) -> None:
+def test_nt4_serving_recipe_uses_aga_and_one_checkpoint(
+    monkeypatch: pytest.MonkeyPatch, checkpoint_override: str | None
+) -> None:
     """AGA's run-only model override must not silently serve Super 3.5 after NT4 warmup."""
     monkeypatch.chdir(ROOT)
     monkeypatch.setenv("PWD", str(ROOT))
-    argv = ["test", f"+config_paths=[{BENCHMARK / 'build_container_configs/nt4-super-sa.yaml'}]"]
+    argv = ["test", f"+config_paths=[{BENCHMARK / 'build_container_configs/nemotron_4_super.yaml'}]"]
     if checkpoint_override:
         argv.append(f"++shared_run_warmup_env_vars.MODEL={checkpoint_override}")
     monkeypatch.setattr(sys, "argv", argv)
@@ -67,9 +69,10 @@ def test_nt4_serving_recipe_uses_aga_and_one_checkpoint(monkeypatch, checkpoint_
     )
     assert resolved.warmup.env["MODEL"] == resolved.run.env["MODEL"] == expected
     assert resolved.slurm["account"] == resolved.slurm_run["account"] == "nemotron_n4_post"
-    assert resolved.vllm.branch == "bxyu/v0.32.0-nt4"
-    assert resolved.flashinfer.branch == "bxyu/v0.7.0.post1-nt4"
-    assert resolved.vllm.commit and resolved.flashinfer.commit
+    assert resolved.vllm.branch == "bxyu/v0.32.0-nt4-optim"
+    assert resolved.flashinfer.branch == "bxyu/v0.7.0.post1-nt4-optim"
+    assert resolved.vllm.commit is None and resolved.flashinfer.commit is None
+    assert resolved.gym is None and resolved.vllm_router is None and resolved.mooncake is None
     contract = json.loads((BENCHMARK / "nt4_port/build_contract.json").read_text())
     assert resolved.vllm.dependency_overrides == contract["runtime_requirements"]
     assert resolved.vllm.precompiled_wheel_sha == contract["native_wheel"]["commit"]
@@ -78,6 +81,12 @@ def test_nt4_serving_recipe_uses_aga_and_one_checkpoint(monkeypatch, checkpoint_
         assert stage.env["VLLM_PREFILL_ENGINES_PER_NODE"] == 4
         assert stage.env["ENABLE_MOONCAKE"] == stage.env["ENABLE_MOONCAKE_DISK_OFFLOAD"] == 1
         assert stage.env["VLLM_DECODE_ENGINES_PER_NODE"] == 1
+        assert stage.env["VLLM_PD_DEPLOYMENT_MODE"] == "independent"
+        assert stage.env["ROUTER_INTRA_NODE_DATA_PARALLEL_SIZE"] == 1
+        assert stage.env["NUM_NODES"] == stage.env["SEGMENT"] == 4
+        assert stage.env["NUM_PREFILL_NODES"] == stage.env["NUM_DECODE_NODES"] == 2
+    assert "++num_samples_in_parallel=512" in resolved.run.args
+    assert "++swebench_verified_opencode_agent.responses_api_agents.opencode_agent.timeout=10800" in resolved.run.args
 
 
 def _serving_arrays(script: Path, speculative_tokens: str) -> dict[str, list[str]]:
@@ -86,10 +95,10 @@ def _serving_arrays(script: Path, speculative_tokens: str) -> dict[str, list[str
     shell = f"source {shlex.quote(str(script))}\n"
     for array in ("VLLM_COMMON_ARGS", "VLLM_PREFILL_ARGS", "VLLM_DECODE_ARGS", "GYM_MODEL_PARAMS"):
         shell += f'{shlex.quote(sys.executable)} -c {shlex.quote(code)} "${{{array}[@]}}"\n'
-    shell += 'printf \'["%s","%s","%s","%s"]\\n\' "$VLLM_USE_V2_MODEL_RUNNER" "$VLLM_USE_RUST_FRONTEND" "$VLLM_SSM_CONV_STATE_LAYOUT" "$VLLM_MAMBA_EVICT_ON_DIRECT_DESCENDANT"\n'
+    shell += 'printf \'["%s","%s","%s"]\\n\' "$VLLM_USE_RUST_FRONTEND" "$VLLM_SSM_CONV_STATE_LAYOUT" "$VLLM_MAMBA_EVICT_ON_DIRECT_DESCENDANT"\n'
     output = subprocess.run(
         ["bash", "--noprofile", "--norc", "-euc", shell],
-        env={**os.environ, "NUM_SPECULATIVE_TOKENS": speculative_tokens},
+        env={"PATH": os.defpath, "MODEL": "/test/model", "NUM_SPECULATIVE_TOKENS": speculative_tokens},
         capture_output=True,
         text=True,
         check=True,
@@ -104,13 +113,33 @@ def _serving_arrays(script: Path, speculative_tokens: str) -> dict[str, list[str
     )
 
 
-@pytest.mark.parametrize("speculative_tokens", ["5", "3"])
-def test_nt4_script_preserves_super35_features_except_shard_loading(speculative_tokens) -> None:
-    """Shared serving changes propagate; NT4 must never drop caching, speculation or PD flags."""
+@pytest.mark.parametrize("speculative_tokens", ["7", "3"])
+def test_nt4_script_uses_builtin_parsers_and_matching_speculation(speculative_tokens: str) -> None:
+    """Both roles use the requested MTP width while prefill suppresses drafting."""
     directory = BENCHMARK / "vllm_configs"
-    baseline = _serving_arrays(directory / "nemotron_3.5_super.sh", speculative_tokens)
     nt4 = _serving_arrays(directory / "nemotron_4_super.sh", speculative_tokens)
-    loader_index = baseline["common"].index("--model-loader-extra-config") + 1
+    loader_index = nt4["common"].index("--model-loader-extra-config") + 1
     assert json.loads(nt4["common"][loader_index]) == {"enable_multithread_load": False}
-    nt4["common"][loader_index] = baseline["common"][loader_index]
-    assert nt4 == baseline
+    common = nt4["common"]
+    for flag, value in {
+        "--chat-template": "/test/model/chat_template.jinja",
+        "--reasoning-parser": "nemotron4",
+        "--tool-call-parser": "nemotron4_tool",
+        "--mamba-ssm-cache-dtype": "float32",
+        "--block-size": "128",
+        "--prefix-match-unit": "128",
+    }.items():
+        assert common[common.index(flag) + 1] == value
+    assert "--reasoning-parser-plugin" not in common and "--tool-parser-plugin" not in common
+    assert nt4["env"] == ["1", "DS", "1"]
+    for role in ("prefill", "decode"):
+        args = nt4[role]
+        speculation = json.loads(args[args.index("--speculative-config") + 1])
+        expected = {
+            "method": "mtp",
+            "num_speculative_tokens": int(speculative_tokens),
+            "rejection_sample_method": "standard",
+        }
+        if role == "prefill":
+            expected["num_speculative_tokens_per_batch_size"] = [[1, 1024, 0]]
+        assert speculation == expected

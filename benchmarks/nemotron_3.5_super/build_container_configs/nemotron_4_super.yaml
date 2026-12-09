@@ -5,8 +5,9 @@ config_paths:
 - benchmarks/nemotron_3.5_super/build_container_configs/current_sota_aga.yaml
 - benchmarks/nemotron_3.5_super/build_container_configs/nt4_runtime.yaml
 
+# Reuse the existing NT4 image as the build input.
 input_container_fpath: results/vllm/vllm-openai:v0.32.0___with_gym___nt4-super-sa.sqsh
-output_container_fpath: results/vllm/vllm-openai:v0.32.0___with_gym___nt4-super-sa-bf16.sqsh
+output_container_fpath: results/vllm/vllm-openai:v0.32.0___with_gym___nt4-super.sqsh
 
 vllm:
   branch: bxyu/v0.32.0-nt4-optim
@@ -23,32 +24,46 @@ flashinfer:
     - trtllm_gen_routing
     - "fused_moe_trtllm_sm100*"
 
-shared_run_warmup_env_vars:
-  MODEL: /scratch/fsw/portfolios/nemotron/projects/nemotron_n4_post/users/guyueh/sft-runs/nt4-super-sa-576n-20261120T071714Z-2026428/checkpoints/step_30000_hf
-  VLLM_CONFIG: benchmarks/nemotron_3.5_super/vllm_configs/nemotron_4_super_bf16.sh
-  # One TP4+EP prefill engine uses all four GPUs on each node.
-  VLLM_PREFILL_ENGINES_PER_NODE: 1
-  SEGMENT: 4
-
-num_samples_in_parallel: 512
-
 gym: null
 vllm_router: null
 mooncake: null
+
+num_samples_in_parallel: 512
+
+# P2D2: four independent TP1/DP1 engines with DWDP4 per prefill node;
+# one TP1 x DP8 / EP8 decode group across two nodes, with one API per node.
+shared_run_warmup_env_vars:
+  MODEL: /scratch/fsw/portfolios/nemotron/projects/nemotron_n4_post/users/guyueh/sft-runs/nt4-super-sa-576n-20261120T071714Z-2026428/checkpoints/step_30000_hf
+  VLLM_CONFIG: benchmarks/nemotron_3.5_super/vllm_configs/nemotron_4_super.sh
+  VLLM_MODE: pd
+  VLLM_PD_DEPLOYMENT_MODE: independent
+  VLLM_ENGINES_PER_NODE: 1
+  VLLM_AGGREGATED_MULTINODE: 0
+  VLLM_PREFILL_ENGINES_PER_NODE: 4
+  VLLM_DECODE_ENGINES_PER_NODE: 1
+  # Prefill engines have separate APIs; decode APIs balance local DP ranks.
+  ROUTER_INTRA_NODE_DATA_PARALLEL_SIZE: 1
+  ENABLE_MOONCAKE: 1
+  ENABLE_MOONCAKE_DISK_OFFLOAD: 1
+  SEGMENT: 4
+  MAX_JOBS: 64
 
 warmup:
   env:
     NUM_PREFILL_NODES: 2
     NUM_DECODE_NODES: 2
+    NUM_NODES: 4
+    SEGMENT: 4
 
 run:
   env:
     # AGA sets this independently; keep warmup and serving on the same checkpoint.
     MODEL: ${shared_run_warmup_env_vars.MODEL}
     NUM_PREFILL_NODES: 2
-    NUM_DECODE_NODES: 8
-    SEGMENT: 10
-    EXPERIMENT_NAME: opencode_swe_verified/nt4-super-sa-bf16-p2d8
+    NUM_DECODE_NODES: 2
+    NUM_NODES: 4
+    SEGMENT: 4
+    EXPERIMENT_NAME: opencode_swe_verified/nt4-super-p2d2
     SBATCH_TIMELIMIT: "04:00:00"
   args: |
     --config responses_api_models/vllm_model/configs/vllm_model.yaml \
