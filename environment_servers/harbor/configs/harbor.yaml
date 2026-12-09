@@ -44,6 +44,8 @@ harbor_environment_server:
       # Verify tasks that declare `artifacts` in a fresh sandbox even when task.toml keeps the shared mode
       # (tamper-proof grading, as training runs want). Tasks without artifacts keep their declared mode.
       separate_verifier_for_artifacts: false
+      # Stage and verify the task's scripts even if the separate verifier image ships /tests/test.sh.
+      use_task_tests_for_separate_verifier: false
 
       # Job-level Compose overlay, what Harbor's `extra_docker_compose`, `agents[].mcp_servers` and
       # `prompt_template_path` do together (see the README): `files` are Compose files merged, in order, onto every

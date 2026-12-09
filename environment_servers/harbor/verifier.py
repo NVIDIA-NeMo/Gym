@@ -15,6 +15,7 @@ Creating the verifier sandbox stays with the other provisioning code in sandboxe
 
 import asyncio
 import errno
+import hashlib
 import json
 import logging
 import math
@@ -160,6 +161,24 @@ def _uploads_task_tests(task: HarborTask) -> bool:
     instead of running the shim against a missing module and scoring the missing reward as a zero.
     """
     return task.python_verifier is None or task.python_verifier.parent == task.path / "tests"
+
+
+async def _stage_task_verifier_tests(sandbox: AsyncSandbox, directories: Sequence[Path]) -> None:
+    scripts = {}
+    for directory in directories:
+        if directory.is_dir():
+            await upload_dir(sandbox, directory, TESTS_DIR, ignore=is_ignored, replace_links=True)
+            for name in ("test.sh", "verifier.py"):
+                if (source := directory / name).is_file():
+                    scripts[name] = source
+    if "test.sh" not in scripts:
+        raise RuntimeError("The task verifier package is missing test.sh")
+    manifest = "\n".join(
+        f"{hashlib.sha256(source.read_bytes()).hexdigest()}  {TESTS_DIR}/{name}" for name, source in scripts.items()
+    )
+    result = await exec_as_root(sandbox, f"printf '%s\\n' {shlex.quote(manifest)} | sha256sum -c -", timeout_s=60)
+    if result.return_code != 0 or result.error_type is not None:
+        raise RuntimeError("The staged task verifier scripts could not be verified")
 
 
 async def _make_test_script_executable(sandbox: AsyncSandbox) -> None:
@@ -778,25 +797,28 @@ class HarborVerificationMixin:
                 # A task graded by a Python verifier has no test.sh of its own: a test.sh the image ships is not its
                 # grader, so its tests/ (the module and its helpers) is uploaded regardless and the shim's test.sh,
                 # uploaded last, is the one that runs.
-                image_has_tests = await remote_kind(verifier, f"{TESTS_DIR}/test.sh") is not None
-                if not image_has_tests or task.python_verifier is not None:
-                    unseen = task.verifier_image and task.verifier_image not in self._verifier_images_without_tests
-                    if not image_has_tests and unseen:
-                        self._verifier_images_without_tests.add(task.verifier_image)
-                        LOGGER.warning(
-                            "%s: verifier image %s has no %s/test.sh; uploading the task's tests/ into it (Harbor uploads "
-                            "nothing into a separate verifier's image, so its tests/Dockerfile usually copies the folder)",
-                            task.task_id,
-                            task.verifier_image,
-                            TESTS_DIR,
-                        )
-                    if test_dirs is not None:
-                        # A turn's layers: the task's tests/ then the step's, each over the last, absent ones skipped.
-                        for tests in test_dirs:
-                            if tests.is_dir():
-                                await upload_dir(verifier, tests, TESTS_DIR, ignore=is_ignored)
-                    elif _uploads_task_tests(task):
-                        await upload_dir(verifier, task.path / "tests", TESTS_DIR, ignore=is_ignored)
+                if self.config.use_task_tests_for_separate_verifier and task.python_verifier is None:
+                    await _stage_task_verifier_tests(verifier, test_dirs or (task.path / "tests",))
+                else:
+                    image_has_tests = await remote_kind(verifier, f"{TESTS_DIR}/test.sh") is not None
+                    if not image_has_tests or task.python_verifier is not None:
+                        unseen = task.verifier_image and task.verifier_image not in self._verifier_images_without_tests
+                        if not image_has_tests and unseen:
+                            self._verifier_images_without_tests.add(task.verifier_image)
+                            LOGGER.warning(
+                                "%s: verifier image %s has no %s/test.sh; uploading the task's tests/ into it (Harbor uploads "
+                                "nothing into a separate verifier's image, so its tests/Dockerfile usually copies the folder)",
+                                task.task_id,
+                                task.verifier_image,
+                                TESTS_DIR,
+                            )
+                        if test_dirs is not None:
+                            # A turn's layers: the task's tests/ then the step's, each over the last, absent ones skipped.
+                            for tests in test_dirs:
+                                if tests.is_dir():
+                                    await upload_dir(verifier, tests, TESTS_DIR, ignore=is_ignored)
+                        elif _uploads_task_tests(task):
+                            await upload_dir(verifier, task.path / "tests", TESTS_DIR, ignore=is_ignored)
                 await self._upload_verifier_shim(verifier, session, response)
                 for archive, kind, source in restored:
                     await self._restore_artifact(verifier, task, archive, kind, source)
