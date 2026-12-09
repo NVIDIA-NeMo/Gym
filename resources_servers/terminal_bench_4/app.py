@@ -29,6 +29,7 @@ from nemo_gym.core import (
     EpisodeId,
     FailureReportRow,
     NeMoGymResponse,
+    OutcomeAction,
     failure_kinds,
     rollout_context,
 )
@@ -733,6 +734,8 @@ class TerminalBench4ResourcesServer(SimpleResourcesServer):
             # These protocol zeros are graded results. Failure events remain as observations, with none selected
             # as the row's failure; the native verifier deadline and sandbox limit evidence remain in diagnostics.
             extra = {key: value for key, value in extra.items() if key != FailureReportRow.FAILURE_ID}
+        if verifier_timed_out:
+            extra = extra | {"failure_outcome_action": OutcomeAction.COUNT_AS_ZERO}
         failure_reason = failure or verifier_failure
         if failure and agent_infrastructure_failed and session.termination.detail:
             # The exception type classifies the failure; the reason says what happened, and is all an in-process

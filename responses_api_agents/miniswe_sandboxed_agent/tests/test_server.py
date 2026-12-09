@@ -423,7 +423,7 @@ async def test_a_harness_failure_past_the_agent_deadline_survives_a_verifier_tim
     monkeypatch.setattr(lifecycle, "run_verifier", verifier.run_verifier)
     row = (await f.agent.run(f.request, f.body)).model_dump()
 
-    assert row["termination"]["reason"] == "timeout"
+    assert row["termination"]["reason"] == ("infrastructure_error" if selected else "timeout")
     assert any(d.get("exception_type") == "VerifierTimeoutError" for d in row["verifier_diagnostics"])
     assert row["reward"] == 0.0
     assert row["evaluation_completed"] is not selected

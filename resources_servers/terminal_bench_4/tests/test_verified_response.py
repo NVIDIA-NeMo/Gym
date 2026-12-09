@@ -13,6 +13,7 @@ from nemo_gym.core import (
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
     NgFailureEvent,
+    is_policy_counted_zero,
     report_for_current_request,
 )
 from resources_servers.terminal_bench_4 import lifecycle
@@ -104,6 +105,7 @@ def test_a_verifier_outcome_terminal_bench_never_retries_scores_zero(tmp_path, e
     assert (verified["failure_kind"], verified["failure_reason"]) == (
         (None, None) if timed_out else ("verifier_error", exception_type)
     )
+    assert is_policy_counted_zero(verified) is timed_out
     assert verified["verifier_diagnostics"] == diagnostics
     assert verified["infrastructure_error"] is None
     assert "_ng_failure_class" not in verified and "_ng_failure_type" not in verified

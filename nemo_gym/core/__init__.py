@@ -126,6 +126,7 @@ if TYPE_CHECKING:
         choose_action,
         choose_stage_outcome,
         environment_fault_policy,
+        is_policy_counted_zero,
         require_retry_or_fail,
     )
     from nemo_gym.core.responses_api_types import (
@@ -290,6 +291,7 @@ _PUBLIC_API = {
     "NeMoGymResponseUsage": "responses_api_types",
     "NeMoGymSummary": "responses_api_types",
     "NgFailureEvent": "typed_exceptions",
+    "is_policy_counted_zero": "outcome_policy",
     "OutcomeAction": "outcome_policy",
     "OutcomePolicyConfig": "outcome_policy",
     "PROVIDER_IO_TIMEOUT": "failure_kinds",
