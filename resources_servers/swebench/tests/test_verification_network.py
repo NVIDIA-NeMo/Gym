@@ -14,6 +14,7 @@
 # limitations under the License.
 """Egress of the sandboxes the SWE-bench resources server starts: verification keeps the internet, the agent does not."""
 
+import asyncio
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -59,8 +60,6 @@ def started_spec(
     monkeypatch.setattr(app_module, "AsyncSandbox", MagicMock(return_value=sandbox))
     monkeypatch.setattr(SwebenchResourcesServer, "new_task_sandbox", lambda self, session_id, spec: sandbox)
     monkeypatch.setattr(app_module, "patch_swebench_multilingual_sandbox", AsyncMock())
-    import asyncio
-
     asyncio.run(server._create_sandbox(TEST_SPEC, task_session_id="session-1" if task else None))
     return sandbox.start_with_setup.await_args.args[0]
 
