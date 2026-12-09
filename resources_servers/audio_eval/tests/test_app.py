@@ -457,6 +457,46 @@ def test_unusable_judge_reply_masks_the_row(tmp_path, reply):
     assert failed["mask_sample"] and failed["failure_kind"] == "judge_failed"
 
 
+MMAU_OPEN_ENDED = {
+    "open": {
+        "skills": {"METRICS_TYPE": "mmau_pro_open_ended", "JUDGE_PIPELINE_ARGS": {"model": "judge"}},
+        "judge_prompt_template": {"user": "Q: {question} A: {generation} R: {expected_answer}"},
+    }
+}
+
+
+def graded(correctness, *, clarity=5, overall=5):
+    return f"CORRECTNESS: {correctness}\nRELEVANCE: 5\nCOMPLETENESS: 5\nCLARITY: {clarity}\nOVERALL: {overall}"
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [graded("8/10"), graded(0), graded(6), graded(-1), graded(1.5), graded(5, clarity=9), graded(5, overall=7)],
+)
+def test_out_of_range_judge_grade_masks_the_row_and_is_excluded_from_metrics(tmp_path, reply):
+    server = make_server(tmp_path, MMAU_OPEN_ENDED, judge_model_server=JUDGE_SERVER)
+    server.server_client.post.return_value = chat_completion(graded(5))
+    good = verify(server, request("open", OPEN_SOURCE, index=0))
+    server.server_client.post.return_value = chat_completion(reply)
+    failed = json.loads(asyncio.run(judge_failsafe(server.verify)(body=request("open", OPEN_SOURCE, index=1))).body)
+    assert failed["mask_sample"] and failed["failure_kind"] == "judge_unparseable"
+    assert "Invalid judge grade" in failed["failure_reason"]
+    # The masked row is not scored: the corpus holds only the valid row, and no score exceeds 100%.
+    metrics = server.compute_metrics([[good], [failed]])
+    assert metrics["audio/open/pass@1/num_entries"] == 1
+    assert metrics["audio/open/pass@1/avg_correctness"] == pytest.approx(100.0)
+    assert max(v for k, v in metrics.items() if k.startswith("audio/open/pass@1/avg_")) <= 100.0
+    assert server.compute_metrics([[failed]]) == {}
+
+
+def test_valid_judge_grades_are_scored(tmp_path):
+    server = make_server(tmp_path, MMAU_OPEN_ENDED, judge_model_server=JUDGE_SERVER)
+    server.server_client.post.return_value = chat_completion(graded("4/5", overall=4.5))
+    metrics = server.compute_metrics([[verify(server, request("open", OPEN_SOURCE))]])
+    assert metrics["audio/open/pass@1/num_entries"] == 1
+    assert metrics["audio/open/pass@1/avg_correctness"] == pytest.approx(80.0)
+
+
 def test_judge_transport_failure_masks_the_row_and_is_excluded_from_metrics(tmp_path):
     server = make_server(tmp_path, OPEN_ENDED, judge_model_server=JUDGE_SERVER)
     server.server_client.post.side_effect = ConnectionError("judge unavailable")

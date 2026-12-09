@@ -44,6 +44,14 @@ benchmark is the MMAU-Pro overall score.
   OpenAI-compatible endpoint). Use a judge that answers directly: a reply that is empty or did not finish (for example
   cut off at the server's output limit) masks the row, and a judge that thinks at length will mask many. The request is
   sampled at temperature 0 with seed 0. A masked row is left out of the metrics (`num_entries` shows how many remain).
+  Accepted grades: each of the four criteria is an integer from 1 to 5 and `OVERALL` (the average of the four) is a number
+  from 1 to 5; `5` and `5/5` are read, `8/10`, `0`, `6`, `-1` and `1.5` are not. A reply with any grade outside that
+  range is treated as a judge error (`judge_unparseable`): the row is masked and left out of the metrics (it is not
+  clamped or rescaled), and it is judged again from its saved answer on recovery.
+  Accepted grades: each of the four criteria is an integer from 1 to 5 and `OVERALL` (the average of the four) is a number
+  from 1 to 5; `5` and `5/5` are read, `8/10`, `0`, `6`, `-1` and `1.5` are not. A reply with any grade outside that
+  range is treated as a judge error (`judge_unparseable`): the row is masked and left out of the metrics (it is not
+  clamped or rescaled), and it is judged again from its saved answer on recovery.
 - "Repeat Prompt" (3 of the 87 instruction-following questions): the audio is a spoken instruction whose released
   transcript (the row's `transcription`) reads `<request>. First, repeat the request without change, then give your
   answer (...)`. The check takes `<request>` (the text before `First, repeat the request without change`, without the

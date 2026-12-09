@@ -7,7 +7,8 @@
 # `BaseMetrics` and the module logger; `get_incorrect_sample` and `metrics_to_print` (hooks of the NeMo Skills
 # reporting pipeline) are removed; comments no longer mention the closed-form questions, which this benchmark does not
 # prepare; and the module-level `VARIANTS` is added, so that the metrics names `mmau_pro_instruction_following` and
-# `mmau_pro_open_ended` resolve to this module. The scoring is unchanged.
+# `mmau_pro_open_ended` resolve to this module. The scoring of a valid reply is unchanged; a grade outside the 1 to 5
+# rubric is rejected (`InvalidJudgeGrade`, `check_judgement`) instead of being read as a score.
 
 import logging
 import re
@@ -23,6 +24,39 @@ LOG = logging.getLogger(__name__)
 VARIANTS = ("instruction_following", "open_ended")
 
 
+GRADE_MIN = 1.0
+GRADE_MAX = 5.0
+CRITERIA = ("correctness", "relevance", "completeness", "clarity")
+
+
+class InvalidJudgeGrade(ValueError):
+    """The judge reply gave a grade that the 1 to 5 rubric does not allow."""
+
+
+# A grade is a signed number, optionally written as ``score/scale`` (``5/5``); the scale is checked, not ignored.
+_GRADE_PATTERNS = {
+    criterion: re.compile(rf"{criterion.upper()}:\s*([-+]?\d+(?:\.\d+)?)(?:\s*/\s*(\d+(?:\.\d+)?))?", re.IGNORECASE)
+    for criterion in (*CRITERIA, "overall")
+}
+
+
+def _grade(criterion: str, match: re.Match) -> float:
+    """The grade a match carries; raise ``InvalidJudgeGrade`` unless it is on the rubric.
+
+    Each criterion is an integer from 1 to 5. ``OVERALL`` is the average of the four, so it may be fractional, but it
+    must lie in 1 to 5. A written scale other than ``/5`` (``8/10``) is rejected: reading its numerator as a 1 to 5
+    grade would score it wrongly, and so would rescaling it.
+    """
+    value = float(match.group(1))
+    scale = match.group(2)
+    if scale is not None and float(scale) != GRADE_MAX:
+        raise InvalidJudgeGrade(f"{criterion.upper()} grade {match.group(0)!r} is not on the 1 to 5 scale")
+    if not GRADE_MIN <= value <= GRADE_MAX or (criterion != "overall" and value != int(value)):
+        kind = "a number from 1 to 5" if criterion == "overall" else "an integer from 1 to 5"
+        raise InvalidJudgeGrade(f"{criterion.upper()} grade {match.group(0)!r} is not {kind}")
+    return value
+
+
 def extract_multicriteria_scores(judgement_text: str) -> dict[str, float]:
     """Extract multi-criteria scores (1-5 scale) from LLM judge evaluation.
 
@@ -36,22 +70,17 @@ def extract_multicriteria_scores(judgement_text: str) -> dict[str, float]:
     Returns:
         Dictionary with keys: correctness, relevance, completeness, clarity, overall
         Defaults to 3.0 if score not found.
+
+    Raises:
+        InvalidJudgeGrade: a grade that is present but not on the rubric (see :func:`_grade`).
     """
     scores = {}
     found_overall = False
 
-    patterns = {
-        "correctness": r"CORRECTNESS:\s*(\d+(?:\.\d+)?)",
-        "relevance": r"RELEVANCE:\s*(\d+(?:\.\d+)?)",
-        "completeness": r"COMPLETENESS:\s*(\d+(?:\.\d+)?)",
-        "clarity": r"CLARITY:\s*(\d+(?:\.\d+)?)",
-        "overall": r"OVERALL:\s*(\d+(?:\.\d+)?)",
-    }
-
-    for criterion, pattern in patterns.items():
-        match = re.search(pattern, judgement_text, re.IGNORECASE)
+    for criterion, pattern in _GRADE_PATTERNS.items():
+        match = pattern.search(judgement_text)
         if match:
-            scores[criterion] = float(match.group(1))
+            scores[criterion] = _grade(criterion, match)
             if criterion == "overall":
                 found_overall = True
         else:
@@ -59,10 +88,19 @@ def extract_multicriteria_scores(judgement_text: str) -> dict[str, float]:
 
     # Fallback: compute overall only if not explicitly provided by judge
     if not found_overall:
-        criteria_scores = [scores.get(k, 3.0) for k in ["correctness", "relevance", "completeness", "clarity"]]
+        criteria_scores = [scores.get(k, 3.0) for k in CRITERIA]
         scores["overall"] = sum(criteria_scores) / len(criteria_scores)
 
     return scores
+
+
+def check_judgement(judgement_text: str) -> None:
+    """Raise ``InvalidJudgeGrade`` when the judge reply has a grade the rubric does not allow.
+
+    The ``audio_eval`` server calls this on every judge reply, so that such a row is masked as a judge error instead
+    of being scored.
+    """
+    extract_multicriteria_scores(judgement_text)
 
 
 class MMAUProMetrics(BaseMetrics):

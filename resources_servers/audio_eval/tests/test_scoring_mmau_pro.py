@@ -13,7 +13,9 @@ from resources_servers.audio_eval._scoring.evaluation.evaluator.mmau_pro import 
     repeat_prompt_text,
 )
 from resources_servers.audio_eval._scoring.evaluation.metrics.mmau_pro_metrics import (
+    InvalidJudgeGrade,
     MMAUProMetrics,
+    check_judgement,
     extract_multicriteria_scores,
 )
 from resources_servers.audio_eval.score import score_rows
@@ -166,18 +168,65 @@ def test_eval_mmau_pro_rewrites_file(tmp_path):
 
 
 def test_extract_multicriteria_scores():
-    text = "CORRECTNESS: 4 - ok\nRELEVANCE: 5\nCOMPLETENESS: 2.5\nCLARITY: 3\nOVERALL: 4.5"
+    text = "CORRECTNESS: 4 - ok\nRELEVANCE: 5/5\nCOMPLETENESS: 2\nCLARITY: 3\nOVERALL: 4.25"
     assert extract_multicriteria_scores(text) == {
         "correctness": 4.0,
         "relevance": 5.0,
-        "completeness": 2.5,
+        "completeness": 2.0,
         "clarity": 3.0,
-        "overall": 4.5,
+        "overall": 4.25,
     }
     # Missing criteria default to 3; missing overall is the mean of the four criteria.
     scores = extract_multicriteria_scores("correctness: 5 clarity: 1")
     assert scores["relevance"] == 3.0
     assert scores["overall"] == (5 + 3 + 3 + 1) / 4
+
+
+@pytest.mark.parametrize("grade", [1, 2, 3, 4, 5])
+def test_each_rubric_grade_is_accepted_for_every_criterion(grade):
+    keys = ("CORRECTNESS", "RELEVANCE", "COMPLETENESS", "CLARITY", "OVERALL")
+    reply = "\n".join(f"{k}: {grade} - fine" for k in keys)
+    assert set(extract_multicriteria_scores(reply).values()) == {float(grade)}
+    check_judgement(reply)
+
+
+@pytest.mark.parametrize("scale", ["5/5", "5 / 5", "5/5 - good"])
+def test_a_grade_written_out_of_five_is_accepted(scale):
+    assert extract_multicriteria_scores(f"CORRECTNESS: {scale}")["correctness"] == 5.0
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "CORRECTNESS: 8/10",  # the reviewer's reply: read as 8 / 5 = 160%
+        "CORRECTNESS: 4/10",  # a valid-looking numerator on another scale
+        "CORRECTNESS: 0",
+        "CORRECTNESS: 6",
+        "CORRECTNESS: -1",
+        "CORRECTNESS: 1.5",
+        "CORRECTNESS: 100",
+        "RELEVANCE: 7",
+        "COMPLETENESS: 0",
+        "CLARITY: 2.5",
+        "OVERALL: 6",
+        "OVERALL: 0.5",
+        "OVERALL: 9/10",
+    ],
+)
+def test_a_grade_outside_the_rubric_is_rejected_not_scored(bad):
+    with pytest.raises(InvalidJudgeGrade):
+        extract_multicriteria_scores(bad)
+    with pytest.raises(InvalidJudgeGrade):
+        check_judgement(bad)
+    with pytest.raises(InvalidJudgeGrade):
+        MMAUProMetrics().update([{"generation": "x", "judgement": bad}])
+
+
+def test_one_invalid_dimension_rejects_the_whole_reply():
+    reply = "CORRECTNESS: 4\nRELEVANCE: 5\nCOMPLETENESS: 4\nCLARITY: 9\nOVERALL: 4"
+    with pytest.raises(InvalidJudgeGrade, match="CLARITY"):
+        check_judgement(reply)
+    check_judgement(reply.replace("CLARITY: 9", "CLARITY: 5"))
 
 
 def test_open_ended_metrics_report_true_no_answer_share():
