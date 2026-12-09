@@ -13,6 +13,7 @@ from nemo_gym.core.failure_kinds import (
     PROVIDER_CREDENTIALS_REJECTED,
     PROVIDER_IO_TIMEOUT,
     PROVIDER_OOM_KILLED,
+    PROVIDER_REQUEST_REJECTED,
     SHUTDOWN,
     FailureClass,
     FailureClassificationConfig,
@@ -161,6 +162,15 @@ def test_verification_does_not_retry_stop_or_credentials_failures(kind):
     decision = choose_stage_outcome(failure_kind=kind, http_status=None, stage="verification", config=config)
     assert decision.action == OutcomeAction.FAIL
     assert decision.attribution == FailureClass.EVALUATION
+
+
+@pytest.mark.parametrize("stage", get_args(FailureStage))
+def test_a_refused_sandbox_request_fails_in_every_stage_and_is_never_a_model_zero(stage):
+    decision = choose_stage_outcome(
+        failure_kind=PROVIDER_REQUEST_REJECTED, http_status=None, stage=stage, config=StageOutcomePolicyConfig()
+    )
+    assert decision.action == OutcomeAction.FAIL
+    assert decision.attribution != FailureClass.MODEL
 
 
 def test_action_precedence_status_then_kind_then_class_then_default():

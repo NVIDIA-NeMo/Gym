@@ -134,7 +134,7 @@ def test_mcp_grants_are_probed_before_the_agent_runs(setup, unreachable, failure
             "url": "http://resources.example:8000/task_tools/mcp",
             "transport": "streamable-http",
             "headers": {"x-session": "token"},
-            "timeout": 900,
+            "requestTimeoutMs": 900_000,
         }
         assert probes[0]["input"]["env"]["OPENCLAW_CONFIG_PATH"] == f"{directory}/home/.openclaw/openclaw.json"
         # Each probe runs under its own supervisor and receipt, in its own directory, bounded at 120 s.

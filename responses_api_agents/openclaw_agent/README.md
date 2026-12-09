@@ -306,7 +306,8 @@ and records the grant and tool behind each in its metadata, which a resources se
 the tool's own name; the record follows OpenClaw's rewriting of grant names (characters outside letters, digits,
 `_` and `-` become `-`, 30 characters are kept, a repeated name is numbered). A name at OpenClaw's 64-character
 bound has no record, since OpenClaw may have cut it. `mcp_tool_timeout_seconds` sets
-their per-request timeout. Before the agent runs, the adapter connects to each grant with
+their per-request timeout, written as `requestTimeoutMs` (OpenClaw's default is 60 s). Before the agent runs, the
+adapter connects to each grant with
 `openclaw mcp probe <grant> --json`: a required grant that does not connect fails the activation, and an optional
 one is left out and reported as an `mcp_server_skipped` gap. `probe --json` exits 0 when a connection fails on
 2026.6.11 and 1 on 2026.11.5, so a grant counts as connected only when the probe exits 0 and its JSON lists the
