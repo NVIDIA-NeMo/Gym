@@ -28,19 +28,21 @@ route_failures_to_sidecar: true
 use_absolute_ip: true
 allow_openai_version_skew: true
 
+# One switch for model-call observability and token ID capture: ++observability_enabled=true.
+# Capture directories are only used when enabled; the launcher supplies NEMO_GYM_RUN_ID.
 observability_enabled: false
-model_call_capture_dir: null
+model_call_capture_dir: ${oc.select:results_dir,${oc.env:PWD}/results}/model-calls/${oc.env:NEMO_GYM_RUN_ID,local}
 token_id_capture:
-  enabled: false
-  all_agents: false
-  dir: null
+  enabled: ${observability_enabled}
+  all_agents: ${observability_enabled}
+  dir: ${model_call_capture_dir}/token-ids
 
 policy_model:
   responses_api_models:
     vllm_model:
       propagate_context_overflow_errors: true
-      return_token_id_information: false
-      request_prompt_and_generation_token_ids: false
+      return_token_id_information: ${observability_enabled}
+      request_prompt_and_generation_token_ids: ${observability_enabled}
       sampling_overrides:
         temperature: 1.0
         top_p: 0.95
@@ -50,7 +52,7 @@ policy_model:
 deepswe_opencode_agent:
   responses_api_agents:
     opencode_agent:
-      token_id_capture: false
+      token_id_capture: ${observability_enabled}
       concurrency: null
 
 deepswe_opencode_resources_server:
