@@ -33,7 +33,12 @@ from nemo_gym.core import (
     rollout_context,
 )
 from nemo_gym.rollouts import NG_TERMINAL_KEY
-from nemo_gym.sandbox import DirectSandboxConnection, SandboxAccess, sandbox_credentials_rejected
+from nemo_gym.sandbox import (
+    DirectSandboxConnection,
+    SandboxAccess,
+    sandbox_credentials_rejected,
+    sandbox_request_rejected,
+)
 from nemo_gym.server_runtime import (
     BaseResourcesServerConfig,
     ResourcesCloseSessionRequest,
@@ -440,9 +445,11 @@ class TerminalBench4ResourcesServer(SimpleResourcesServer):
                 session.persist()
                 session.expiry_task = asyncio.create_task(self._watch_agent_deadline(session))
             except (Exception, asyncio.CancelledError) as exc:
-                # A provider that refused the credentials refuses every attempt: the kind ends the run.
+                # A provider that refused the credentials, or the sandbox request itself, refuses every attempt: the
+                # kind says so.
                 rejected = (
                     sandbox_credentials_rejected(exc, operation="sandbox.setup", stage="seed")
+                    or sandbox_request_rejected(exc)
                     if isinstance(exc, Exception)
                     else None
                 )

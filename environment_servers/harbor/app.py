@@ -148,7 +148,13 @@ from nemo_gym.data.tasks.harbor import (
     wrap_first_instruction,
 )
 from nemo_gym.metrics import AggregateMetricsMixin, compute_aggregate_metrics
-from nemo_gym.sandbox import AsyncSandbox, AsyncSandboxCompose, SandboxAccess, sandbox_credentials_rejected
+from nemo_gym.sandbox import (
+    AsyncSandbox,
+    AsyncSandboxCompose,
+    SandboxAccess,
+    sandbox_credentials_rejected,
+    sandbox_request_rejected,
+)
 from nemo_gym.server_runtime import (
     BaseEnvironmentServer,
     BaseEnvironmentServerConfig,
@@ -903,9 +909,14 @@ class HarborEnvironmentServer(
             await self._seed_solution(session)
             access = await self._sandbox_access(session)
         except HTTPException as error:
-            # 4xx: the task or row is at fault and a retry would fail the same way. 5xx: the provider failed.
+            # 4xx: the task or row is at fault and a retry would fail the same way. 5xx: the provider failed, unless
+            # it refused the sandbox request itself, which it refuses again.
+            rejected = sandbox_request_rejected(error.__cause__) if error.__cause__ is not None else None
             raise self._failure(
-                stage="seed", failure_reason=str(error.detail), terminal=error.status_code < 500
+                stage="seed",
+                failure_reason=str(error.detail),
+                terminal=error.status_code < 500 or rejected is not None,
+                failure_kind=rejected.failure_kind if rejected is not None else None,
             ) from error
         except Exception as error:
             # The sandbox exists but cannot be described to the harness (serialize failed): a provider-side
@@ -2093,20 +2104,23 @@ class HarborEnvironmentServer(
             except Exception:
                 LOGGER.exception("Failed to stop Harbor sandbox after failed seed")
             LOGGER.exception("Sandbox setup failed for %s", task.task_id)
-            setup_failure = sandbox_credentials_rejected(
-                exc,
-                operation="sandbox.setup",
-                stage="seed",
-                sdk_message=_opensandbox_message(exc),
-            ) or NgFailureEvent(
-                boundary=FailureBoundary.ENVIRONMENT,
-                failure_kind=EPISODE_FAILED,
-                failure_reason="Sandbox setup failed",
-                operation="sandbox.setup",
-                stage="seed",
-                foreign_error=sdk_error_details(exc, message=_opensandbox_message(exc)),
-            )
-            setup_failure.__cause__ = exc
+            # A provider's typed refusal of the request is already the failure event; it is its own cause.
+            setup_failure = sandbox_request_rejected(exc)
+            if setup_failure is None:
+                setup_failure = sandbox_credentials_rejected(
+                    exc,
+                    operation="sandbox.setup",
+                    stage="seed",
+                    sdk_message=_opensandbox_message(exc),
+                ) or NgFailureEvent(
+                    boundary=FailureBoundary.ENVIRONMENT,
+                    failure_kind=EPISODE_FAILED,
+                    failure_reason="Sandbox setup failed",
+                    operation="sandbox.setup",
+                    stage="seed",
+                    foreign_error=sdk_error_details(exc, message=_opensandbox_message(exc)),
+                )
+                setup_failure.__cause__ = exc
             raise HTTPException(503, f"Could not set up sandbox for {task.task_id!r}: {exc}") from setup_failure
         self._sessions[episode_key] = session
         return session

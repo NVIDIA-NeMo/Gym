@@ -8,6 +8,8 @@ import pytest
 
 from nemo_gym.core import (
     HARNESS_TERMINATION_UNCONFIRMED,
+    PROVIDER_OOM_KILLED,
+    PROVIDER_UNAVAILABLE,
     FailureBoundary,
     FailureReportRow,
     NeMoGymResponse,
@@ -15,11 +17,14 @@ from nemo_gym.core import (
     NgFailureEvent,
     report_for_current_request,
 )
+from nemo_gym.sandbox import SandboxHandle, create_provider
 from resources_servers.terminal_bench_4 import lifecycle
 from resources_servers.terminal_bench_4.app import TerminalBench4ResourcesServer
 from resources_servers.terminal_bench_4.models import AgentTermination, SandboxedVerifyRequest, SandboxedVerifyResponse
 from resources_servers.terminal_bench_4.tests.test_resource_limits import (
     CONTAINER_EXIT_CLEANUP,
+    LIFECYCLE_OOM_REPORT,
+    MEMORY_LIMIT_CLEANUP,
     STORAGE_EVICTION_CLEANUP,
 )
 
@@ -330,11 +335,15 @@ def _cleanup_failure_metadata(error):
     return {"harness_version": "test", **FailureReportRow.fields(report_for_current_request(failure))}
 
 
-@pytest.mark.parametrize("detail", [STORAGE_EVICTION_CLEANUP, CONTAINER_EXIT_CLEANUP], ids=["storage", "exit_143"])
-async def test_a_storage_eviction_found_by_process_cleanup_scores_zero_without_its_verifier(
+@pytest.mark.parametrize(
+    "detail",
+    [STORAGE_EVICTION_CLEANUP, MEMORY_LIMIT_CLEANUP, CONTAINER_EXIT_CLEANUP],
+    ids=["storage", "memory", "exit_143"],
+)
+async def test_a_resource_limit_found_by_process_cleanup_scores_zero_without_its_verifier(
     tmp_path, monkeypatch, detail
 ):
-    """The agent's failed cleanup reports the sandbox's eviction for its own storage limit: a graded zero, with the
+    """The agent's failed cleanup reports the sandbox's own resource limit: a graded zero, with the
     cleanup kept as an unselected observation. Without that limit evidence (exit 143) it stays the row's failure."""
     for step in ("download_dir", "collect", "run_verifier", "cleanup"):
         monkeypatch.setattr(lifecycle, step, AsyncMock())
@@ -375,12 +384,73 @@ async def test_a_storage_eviction_found_by_process_cleanup_scores_zero_without_i
         return
     environment.quiesce_agent.assert_not_awaited()
     assert session.result["verifier_result"] == {"rewards": {"reward": 0.0}, "source": "sandbox_resource_limit"}
-    assert verified["sandbox_resource_limit"] == {"resource": "storage", "detail": detail}
+    assert verified["sandbox_resource_limit"] == {
+        "resource": "memory" if detail == MEMORY_LIMIT_CLEANUP else "storage",
+        "detail": detail,
+    }
     assert (verified["reward"], verified["partial_credit"], verified["evaluation_completed"]) == (0.0, 0.0, True)
     assert verified["infrastructure_error"] is None and verified["failure_reason"] is None
     assert verified["failure_kind"] is None and verified["mask_sample"] is False
     assert "_ng_failure_class" not in verified and FailureReportRow.FAILURE_ID not in verified
     assert verified["num_tests_total"] is None
+
+
+@pytest.mark.parametrize("case", ["current", "historical", "init", "sidecar", "wrong-id"])
+async def test_cleanup_grading_preserves_provider_oom_confirmation(tmp_path, monkeypatch, case):
+    """Only the provider's confirmed current-container OOM can turn failed cleanup into a grade."""
+    report = LIFECYCLE_OOM_REPORT
+    if case == "historical":
+        report = "Last termination: " + report
+    elif case == "init":
+        report = report.replace("container sandbox", "init container sandbox")
+    elif case == "sidecar":
+        report = report.replace("container sandbox", "container egress")
+    info = SimpleNamespace(
+        id="another-sandbox" if case == "wrong-id" else "sandbox",
+        status=SimpleNamespace(state="Failed", reason="FAILED", message=report),
+    )
+    raw = SimpleNamespace(
+        commands=SimpleNamespace(run=AsyncMock(side_effect=ConnectionError("exec daemon unavailable"))),
+        get_info=AsyncMock(return_value=info),
+    )
+    provider = create_provider({"opensandbox": {"operations": {"background_exec": False, "retries": 0}}})
+    with pytest.raises(NgFailureEvent) as caught:
+        await provider.exec(SandboxHandle("sandbox", "opensandbox", raw), "stop agent", timeout_s=30)
+    confirmed = case == "current"
+    assert caught.value.failure_kind == (PROVIDER_OOM_KILLED if confirmed else PROVIDER_UNAVAILABLE)
+    raw.commands.run.assert_awaited_once()
+    raw.get_info.assert_awaited_once()
+
+    for step in ("download_dir", "collect", "run_verifier", "cleanup"):
+        monkeypatch.setattr(lifecycle, step, AsyncMock())
+    detail = f"Process cleanup failed: {caught.value}"
+    termination = AgentTermination(reason="infrastructure_error", detail=detail)
+    session = SimpleNamespace(
+        termination=termination,
+        environment=SimpleNamespace(
+            main=object(), closed=False, quiesce_agent=AsyncMock(side_effect=caught.value), stop=AsyncMock()
+        ),
+        result={},
+        diagnostics=[],
+        phase="verifying",
+        subphase=None,
+        persist=lambda: None,
+        session_id="session-1",
+    )
+    metadata = _cleanup_failure_metadata(detail)
+    await lifecycle.finalize_session(session, grade=True)
+    verified = _verified(
+        tmp_path, session.result, termination, session.diagnostics, legacy=False, harness_metadata=metadata
+    )
+    assert verified["reward"] == 0.0
+    assert verified["evaluation_completed"] is confirmed
+    assert verified["mask_sample"] is not confirmed
+    assert verified["failure_kind"] == (None if confirmed else HARNESS_TERMINATION_UNCONFIRMED)
+    assert (FailureReportRow.FAILURE_ID not in verified) is confirmed
+    assert verified[FailureReportRow.EVENTS] == metadata[FailureReportRow.EVENTS]
+    assert (verified["sandbox_resource_limit"] is not None) is confirmed
+    lifecycle.run_verifier.assert_not_awaited()
+    lifecycle.cleanup.assert_awaited_once_with(session)
 
 
 @pytest.mark.parametrize("status", [401, 403])
@@ -410,6 +480,34 @@ async def test_rejected_sandbox_credentials_at_setup_are_typed_and_reported_as_t
     assert session.termination.failure_kind == "provider_credentials_rejected"
     verified = _verified(tmp_path, {"exception_info": {"exception_type": "SandboxApiException"}}, session.termination)
     assert verified["failure_kind"] == "provider_credentials_rejected"
+
+
+async def test_a_refused_sandbox_request_at_setup_is_typed_and_reported_as_the_rows_kind(tmp_path, monkeypatch):
+    import asyncio
+
+    from nemo_gym.sandbox import sandbox_failure
+
+    async def refuse(session, loader):
+        raise sandbox_failure(
+            operation="create", failure_kind="provider_request_rejected", reason="no egress allow list"
+        )
+
+    async def nothing(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(lifecycle, "prepare_session", refuse)
+    monkeypatch.setattr(lifecycle, "exception", lambda *args, **kwargs: None)
+    monkeypatch.setattr(lifecycle, "cleanup", nothing)
+    session = SimpleNamespace(
+        session_id="session-1", started=asyncio.Event(), request=SimpleNamespace(capture_rollout_id=None)
+    )
+
+    await TerminalBench4ResourcesServer._prepare_session(SimpleNamespace(_loader=None), session)
+
+    assert session.termination.reason == "infrastructure_error"
+    assert session.termination.failure_kind == "provider_request_rejected"
+    verified = _verified(tmp_path, {"exception_info": {"exception_type": "NgFailureEvent"}}, session.termination)
+    assert verified["failure_kind"] == "provider_request_rejected"
 
 
 @pytest.mark.parametrize("status", [429, 500, None])
