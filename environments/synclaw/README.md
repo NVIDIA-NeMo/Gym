@@ -165,8 +165,8 @@ Each input row provides:
   message naming the target
 - `question` and `system_prompt`: the task text the prompt is built from
 - `max_turns`, `max_tool_calls`, `max_model_len` and `max_tokens`: the task's budgets; `inf` lifts a limit and
-  leaves it out of the prompt (an unstated context is left to the endpoint: no output cap is sent, and the
-  rollout ends when the endpoint refuses the context)
+  leaves it out of the prompt (an unstated context is left to the endpoint: each response's output cap is the
+  task's `max_tokens`, none if that is `inf` too, and the rollout ends when the endpoint refuses the context)
 - `available_tools`: tools exposed to the model for this task
 - `target_smiles`: the target molecule the submitted pathway is scored against
 - `agent_context`: the task fields the agent reads (`SynClawAgentContext` in

@@ -430,9 +430,16 @@ class _GymTransport:
     """
 
     # The Responses path reports truncation in-band as status="incomplete", but
-    # openai_model's native passthrough still raises upstream context-length errors.
+    # openai_model's native passthrough still raises upstream context-length errors. A context
+    # refusal the model server propagates carries OpenAI's context_length_exceeded code, whatever
+    # wording the engine used.
     _TOKEN_LIMIT_STRINGS = frozenset(
-        {"context length", "ContextWindowExceededError", "combined input and output tokens"}
+        {
+            "context length",
+            "ContextWindowExceededError",
+            "combined input and output tokens",
+            "context_length_exceeded",
+        }
     )
 
     def __init__(

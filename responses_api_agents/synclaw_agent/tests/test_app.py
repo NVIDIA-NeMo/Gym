@@ -305,7 +305,9 @@ class TestTaskBudgets:
     ) -> None:
         agent, client = _make_agent()
         outbound = AsyncMock()
+        # Both ways the agent could reach an endpoint outside its model server: a plain request or the model client.
         monkeypatch.setattr("responses_api_agents.synclaw_agent.app.http_request", outbound)
+        monkeypatch.setattr("nemo_gym.client.openai_client.request", outbound)
         with TestClient(agent.setup_webserver()) as web:
             response = web.post("/v1/agent_sessions", json=_seed_body(_task(**{field: "inf"}, max_model_len="inf")))
         assert response.status_code == 200
@@ -698,9 +700,18 @@ class TestGymTransport:
         turn = await transport.complete((), tools=[], tool_choice="auto", max_output_tokens=256)
         assert turn.finish_reason == expected
 
-    async def test_context_length_error_terminates_without_output_limit_recovery(self) -> None:
+    @pytest.mark.parametrize(
+        "body",
+        [
+            "This model's maximum context length is 32768 tokens",
+            # The model server's propagated refusal: OpenAI's code, around an engine wording the list does not name.
+            '{"error": {"code": "context_length_exceeded", "message": "The decoder prompt (length 40000) is longer '
+            'than the maximum model length of 32768."}}',
+        ],
+    )
+    async def test_context_length_error_terminates_without_output_limit_recovery(self, body: str) -> None:
         async def post(**kwargs):
-            return _mock_error_response("This model's maximum context length is 32768 tokens", status=400)
+            return _mock_error_response(body, status=400)
 
         transport = _make_transport(post)
         with pytest.raises(ControlledTermination) as exc:
