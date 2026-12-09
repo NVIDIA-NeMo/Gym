@@ -21,3 +21,30 @@ split at the revision pinned in `prepare.py` and writes
 The upstream data is licensed under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
 The [`user_message` field in the published October rollouts](https://huggingface.co/datasets/MathArena/arxivmath-1026_outputs)
 records the solver wording and the attempt-specific deadline.
+
+## Running the benchmark
+
+Use Codex 0.144.4 with OpenSandbox, model-only egress, and a cgroup v2 limit
+of 768 processes and threads. The preset requests 4 CPUs and 12 GiB of RAM.
+Extend MathArena's [pinned image](https://github.com/eth-sri/matharena/tree/d98156fa67822629b7554faabeeea5682f4ad0ca/docker/harness-arxivlean)
+from the Gym root:
+
+```bash
+docker build -f benchmarks/arxivmath_1026/Dockerfile \
+    --build-arg MATHARENA_IMAGE=<base-image> -t <gym-sandbox-image> .
+```
+
+Set `ARXIV_OCTOBER_SANDBOX_IMAGE` to the image digest and configure
+`OPENSANDBOX_DOMAIN`, `OPENSANDBOX_API_KEY`, the policy endpoint, and the
+[Luna judge](../judge_luna.yaml).
+
+```bash
+gym eval prepare --benchmark arxivmath_1026
+gym eval run --benchmark arxivmath_1026 --model-type openai_model \
+    --split benchmark --limit 5 --num-repeats 1 --output results/arxivmath_1026_smoke.jsonl
+```
+
+Use `arxivmath_1026/config_with_system` for the system-prompt variant. Gym uses
+June's boxed-answer scoring with symbolic comparison and a Luna fallback.
+The 12-hour policy deadline starts after sandbox setup and counts expiry as
+zero. The $100 cap and five-minute final-answer window are deferred.

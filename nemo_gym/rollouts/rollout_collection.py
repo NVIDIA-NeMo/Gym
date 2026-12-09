@@ -732,6 +732,8 @@ def _episode_record(response: Dict[str, Any]) -> Dict[str, Any]:
             NG_TERMINAL_KEY: bool(failure.get("terminal", False)),
             "_ng_failure_message": failure.get("failure_reason"),
         }
+        if record[NG_TERMINAL_KEY] and failure.get("counts_as_zero") is True:
+            record[NG_FAILURE_COUNTS_AS_ZERO_KEY] = True
         if failure_kind:
             # Every Environment Server failure was routed as this class before its kind became the class.
             # Keep it as the legacy class, so existing selectors such as count_failure_classes_as_zero still match.

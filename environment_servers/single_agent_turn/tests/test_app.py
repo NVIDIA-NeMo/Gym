@@ -8,6 +8,7 @@ import re
 import runpy
 import time
 from copy import deepcopy
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal
@@ -105,6 +106,72 @@ async def test_an_episode_with_sampling_values_runs_and_its_agent_carries_them()
     assert result.failure is None, result.failure
     assert result.result.reward == 1.0
     assert client.calls[2][1] == f"/ng-rollout/rollout-a2/ng-sampling/{encode_model_sampling(sampling)}/v1/responses"
+
+
+async def test_policy_deadline_defaults_to_disabled() -> None:
+    environment, client = _environment_server()
+    assert environment.config.policy_deadline_seconds is None
+    assert environment.config.policy_deadline_prompt is None
+    assert environment.checkpoint_mode_in_effect() == "exported"
+
+    reply = await environment.run_request(_request())
+
+    assert reply.result.reward == 1.0 and reply.failure is None
+    assert client.calls[2][2]["json"]["input"] == "task"
+
+
+@pytest.mark.parametrize("outcome", ["policy_deadline", "judge_slow", "seed_slow", "transport_timeout"])
+async def test_policy_deadline_only_bounds_the_solver(outcome: str) -> None:
+    environment, client = _environment_server()
+    environment.config.policy_deadline_seconds = 0.1
+    environment.config.policy_deadline_prompt = "Start: {run_started_at}\nDeadline: {run_deadline_at}"
+    request = _request()
+    original_input = [
+        {"role": "system", "content": "System prompt"},
+        {"role": "user", "content": "Solve this problem."},
+    ]
+    request.task.task_input.responses_create_params = NeMoGymResponseCreateParamsNonStreaming(input=original_input)
+    if outcome == "policy_deadline":
+        client.slow_path = "/ng-rollout/rollout-a2/v1/responses"
+    elif outcome == "transport_timeout":
+        client.fail_path = "/ng-rollout/rollout-a2/v1/responses"
+    elif outcome == "seed_slow":
+        client.slow_path = "/seed_session"
+    else:
+        client.slow_path = "/verify"
+    if outcome in ("policy_deadline", "transport_timeout"):
+        del client.responses[4]
+        del client.responses[2]
+
+    reply = await environment.run_request(request)
+    calls = {path: kwargs["json"] for _, path, kwargs in client.calls}
+    system_message, user_message = calls["/ng-rollout/rollout-a2/v1/responses"]["input"]
+    assert system_message["content"] == "System prompt"
+    problem, timing = user_message["content"].split("\n\n", 1)
+    start_line, deadline_line = timing.splitlines()
+    assert problem == "Solve this problem."
+    start = datetime.fromisoformat(start_line.removeprefix("Start: "))
+    deadline = datetime.fromisoformat(deadline_line.removeprefix("Deadline: "))
+    assert start.tzinfo == deadline.tzinfo == UTC
+    assert timedelta() <= deadline - start <= timedelta(seconds=1)
+    assert request.task.task_input.responses_create_params.input[1].content == "Solve this problem."
+    assert "/v1/agent_sessions/close" in calls and "/close_session" in calls
+    if outcome in ("judge_slow", "seed_slow"):
+        assert reply.result.reward == 1.0
+        assert calls["/verify"]["responses_create_params"]["input"][1]["content"] == "Solve this problem."
+    else:
+        assert "/verify" not in calls
+        assert reply.failure.counts_as_zero is (outcome == "policy_deadline")
+        adapter = SingleAgentTurnLegacyEnvironmentServer(config=environment.config, server_client=client)
+        flat = adapter._legacy_result(reply)
+        if outcome == "policy_deadline":
+            assert reply.failure.failure_kind == "agent_timeout"
+            assert reply.failure.terminal
+            assert reply.failure_report.events[reply.failure_report.failure_id].failure_kind == "agent_timeout"
+            assert flat["_ng_failure_counts_as_zero"] is True
+        else:
+            assert "counts_as_zero" not in reply.failure.model_dump()
+            assert "_ng_failure_counts_as_zero" not in flat
 
 
 async def test_single_agent_turn_with_direct_resources_tools() -> None:

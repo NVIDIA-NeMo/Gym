@@ -21,6 +21,8 @@ The prompt templates in `benchmarks/arxivmath_1026/prompts/` and
 revision `d98156fa67822629b7554faabeeea5682f4ad0ca`, under MIT. The October
 output datasets record the additional sandbox resource limits. The Gym
 templates substitute the task text and support Gym's optional system prompt.
+The deadline text in `benchmarks/arxiv_october_execution.yaml` adapts
+`harness_config.time_limit_prompt` from the same BrokenArXiv source config.
 
 > MIT License
 >

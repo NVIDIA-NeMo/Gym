@@ -16238,6 +16238,13 @@ def test_episode_record_carries_the_failure_kind_into_the_sidecar_row() -> None:
     plain = rollout_collection._episode_record(reply | {"failure": {"failure_reason": "bad task", "terminal": True}})
     assert "failure_kind" not in plain and not any(key.endswith("_step") for key in plain)
 
+    deadline_failure = rollout_collection._episode_record(
+        reply | {"failure": {"failure_kind": "agent_timeout", "terminal": True, "counts_as_zero": True}}
+    )
+    assert deadline_failure[NG_FAILURE_COUNTS_AS_ZERO_KEY] is True
+    assert rollout_collection._counted_failure_row(deadline_failure)["reward"] == 0.0
+    assert rollout_collection.is_terminal_failure(deadline_failure)
+
 
 _FINAL_ZERO = {
     NG_FAILURE_CLASS_KEY: "agent_run_error",

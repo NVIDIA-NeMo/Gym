@@ -8,6 +8,7 @@ import functools
 import json
 import logging
 from collections.abc import Callable, Mapping, Sequence
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from time import time
 from typing import Any, ClassVar, Literal
@@ -58,6 +59,7 @@ from nemo_gym.config import (
 from nemo_gym.core import (
     AGENT_LIMIT,
     AGENT_RUN_ERROR,
+    AGENT_TIMEOUT,
     MODEL_POLICY_RESPONSE_TIMEOUT,
     MODEL_REQUEST_ERROR,
     PROVIDER_OOM_KILLED,
@@ -68,7 +70,9 @@ from nemo_gym.core import (
     FailureReportRow,
     ModelFailureDetails,
     NeMoGymEasyInputMessage,
+    NeMoGymMessage,
     NeMoGymResponse,
+    NeMoGymResponseCreateParamsNonStreaming,
     NgFailureEvent,
     RequestFailureLog,
     accumulate_response_usage,
@@ -192,6 +196,29 @@ def _model_only_overrides(options: object) -> bool:
     )
 
 
+def _append_policy_deadline(
+    params: NeMoGymResponseCreateParamsNonStreaming, notice: str
+) -> NeMoGymResponseCreateParamsNonStreaming:
+    if isinstance(params.input, str):
+        return params.model_copy(update={"input": params.input + "\n\n" + notice})
+
+    messages = list(params.input)
+    for index in range(len(messages) - 1, -1, -1):
+        item = messages[index]
+        if isinstance(item, (NeMoGymEasyInputMessage, NeMoGymMessage)) and item.role == "user":
+            content = item.content
+            with_notice = (
+                content + "\n\n" + notice
+                if isinstance(content, str)
+                else [*content, {"type": "input_text", "text": notice}]
+            )
+            messages[index] = item.model_copy(update={"content": with_notice})
+            break
+    else:
+        messages.append(NeMoGymEasyInputMessage(role="user", content=notice))
+    return params.model_copy(update={"input": messages})
+
+
 class ToolSession(BaseModel):
     """An episode's session on a tool server, a Resources server whose MCP tools the agent is granted."""
 
@@ -241,6 +268,8 @@ class SingleAgentTurnEnvironmentServerConfig(AttemptSandboxEnvironmentServerConf
 
     resources_server: ResourcesServerRef
     agent_server: AgentServerRef
+    policy_deadline_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    policy_deadline_prompt: str | None = None
     require_agent_owned_sandbox: bool = False
     agent_outcome_policy: AgentOutcomePolicyConfig = Field(default_factory=AgentOutcomePolicyConfig)
     resources_tool_transports: list[Literal["direct_http", "mcp"]] = Field(default_factory=list)
@@ -293,6 +322,12 @@ class SingleAgentTurnEnvironmentServerConfig(AttemptSandboxEnvironmentServerConf
     def _agent_owns_its_group(self) -> "SingleAgentTurnEnvironmentServerConfig":
         if self.require_agent_owned_sandbox and self.verifier_sandbox is None:
             raise ValueError("require_agent_owned_sandbox needs a separate verifier_sandbox")
+        return self
+
+    @model_validator(mode="after")
+    def _validate_policy_deadline(self) -> "SingleAgentTurnEnvironmentServerConfig":
+        if self.policy_deadline_prompt is not None and self.policy_deadline_seconds is None:
+            raise ValueError("policy_deadline_prompt requires policy_deadline_seconds")
         return self
 
 
@@ -402,7 +437,10 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
 
     def checkpoint_mode_in_effect(self) -> CheckpointMode:
         # The step loop records no boundary between steps, so an episode it drives starts over after a crash.
-        return "restart_only" if self.config.max_episode_steps is not None else self.checkpoint_mode
+        # A restarted policy attempt gets its own deadline and displayed UTC timestamps.
+        if self.config.max_episode_steps is not None or self.config.policy_deadline_seconds is not None:
+            return "restart_only"
+        return self.checkpoint_mode
 
     def _check_step_driven_agent(self) -> None:
         """Refuse to drive an agent one step per activation that cannot take its steps so: its type must take one step
@@ -693,9 +731,28 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
         if stage == "invoke_agent":
             await self.checkpoint_boundary(request, {"next": "invoke_agent", "handles": handles.model_dump()})
             # The agent parks at its own boundaries and continues from them after a restore.
+            policy_timer = None
             try:
                 async with self.checkpoint_step(request, "replay"):
-                    agent_response = await self._invoke_agent(request, handles)
+                    if (seconds := self.config.policy_deadline_seconds) is None:
+                        agent_response = await self._invoke_agent(request, handles)
+                    else:
+                        policy_timer = asyncio.timeout(seconds)
+                        async with policy_timer:
+                            agent_response = await self._invoke_agent(
+                                request, handles, deadline_notice=self._policy_deadline_notice(seconds)
+                            )
+            except TimeoutError as error:
+                if policy_timer is None or not policy_timer.expired():
+                    raise
+                raise handled_episode_failure(
+                    failure_kind=AGENT_TIMEOUT,
+                    failure_reason="Policy deadline expired before the agent returned a final answer",
+                    stage="agent",
+                    operation="episode",
+                    terminal=True,
+                    evidence={"counts_as_zero": True},
+                ) from error
             except NgFailureEvent as failure:
                 if not is_handled_episode_failure(failure):
                     raise
@@ -1208,7 +1265,20 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
                 "it started for this session's harness. This check accepts only Gym's built-in non-local providers."
             )
 
-    async def _invoke_agent(self, request: SingleAgentTurnRequest, handles: "SessionHandles") -> NeMoGymResponse:
+    def _policy_deadline_notice(self, seconds: float) -> str | None:
+        template = self.config.policy_deadline_prompt
+        if template is None:
+            return None
+        start = datetime.now(UTC)
+        end = start + timedelta(seconds=seconds)
+        return template.format(
+            run_started_at=start.isoformat(timespec="seconds"),
+            run_deadline_at=end.isoformat(timespec="seconds"),
+        )
+
+    async def _invoke_agent(
+        self, request: SingleAgentTurnRequest, handles: "SessionHandles", *, deadline_notice: str | None = None
+    ) -> NeMoGymResponse:
         params = request.task.task_input.responses_create_params
         if handles.observation:
             input_items = [] if self.config.seed_observation == "replace_input" else params.input
@@ -1217,6 +1287,8 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
             params = params.model_copy(
                 update={"input": [*input_items, NeMoGymEasyInputMessage(role="user", content=handles.observation)]}
             )
+        if deadline_notice is not None:
+            params = _append_policy_deadline(params, deadline_notice)
         if self.config.max_episode_steps is not None:
             return await self._run_steps(request, handles, params)
         if self.config.end_on_task_state:
