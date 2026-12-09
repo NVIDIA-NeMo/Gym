@@ -409,7 +409,10 @@ reply and three that answered its request to resume. The activation is returned 
 `incomplete_details.reason` `max_output_tokens`. It states no cause, and the Environment Server verifies it.
 
 A turn that ended on a request above the model's context window is returned `incomplete`, without an error, with the
-cause `model_context_limit` in `metadata.ng_agent_outcome`. The Environment Server verifies an `incomplete` response,
+cause `model_context_limit` in `metadata.ng_agent_outcome`. `SimpleResponsesAPIAgent.report_context_limit` writes that
+cause: see
+[Report a cause; let the environment decide](../../fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx#report-a-cause-let-the-environment-decide).
+The Environment Server verifies an `incomplete` response,
 whatever its `agent_outcome_policy` holds. The agent recognizes two `result` events of Claude Code 2.1.312. In one,
 Claude Code names the overflow itself with the terminal reason `prompt_too_long`. In the other, vLLM refused the
 request with the status 400 and a message that names the maximum context length or the maximum model length, such as
@@ -470,9 +473,9 @@ container runs it, for benchmarks that grade such a harness.
   (`CLAUDE_CONFIG_DIR/projects`: one JSONL file for each session and for each subagent, with per-call token
   counts and timestamps, also for a run stopped at its time limit) to `<sandbox_logs_dir>/sessions/projects`
   before the session directory is removed, as Harbor does with `/logs/agent`. The copy runs under `timeout`,
-  which the sandbox image must provide and which ends the copy in the sandbox at its limit. The limit counts
-  from when the sandbox starts the copy, so a copy that starts late and runs to its limit can end after the
-  session closes. Only the agent server logs a copy that fails. Default `null` (not copied).
+  which the sandbox image must provide. For the copy's time limit and for where a failed copy is recorded, see
+  [Keep harness records in a sandbox log directory](../../fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx#keep-harness-records-in-a-sandbox-log-directory).
+  Default `null` (not copied).
 - `allow_root_workdir` (sandbox sessions): accept a task working directory of `/` (images without a
   `WORKDIR`); the runtime and session files stay under `/tmp`, as a harness's own files do there.
 - `harbor_system_dependencies` (sandbox sessions): before installing Claude Code, run Harbor 0.24's

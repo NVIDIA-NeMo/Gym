@@ -18,6 +18,17 @@ CONTAINER_EXIT_CLEANUP = (
     "message='1/1 observed pods failed; primary reason=ContainerFailed; sample pod=aa162baf-e2bb-477e-84c8-ea31d6b0216d-0; "
     "sample detail=Pod aa162baf-e2bb-477e-84c8-ea31d6b0216d-0 container sandbox exited with code 143 (Error)'"
 )
+LIFECYCLE_OOM_REPORT = (
+    "1/1 observed pods failed; primary reason=ContainerFailed; sample pod=sandbox-0; "
+    "sample detail=Pod sandbox-0 container sandbox exited with code 143 (OOMKilled)"
+)
+MEMORY_LIMIT_CLEANUP = (
+    "Process cleanup failed: Sandbox was OOM-killed; lifecycle status confirms " + LIFECYCLE_OOM_REPORT
+)
+UNCONFIRMED_MEMORY_CLEANUP = (
+    "Process cleanup failed: Sandbox is unavailable; lifecycle status: state='Failed', reason='FAILED', "
+    f"message={LIFECYCLE_OOM_REPORT!r}"
+)
 _UNAVAILABLE = (
     "Sandbox is unavailable; lifecycle status: state='Failed', reason='FAILED', message='1/1 observed pods failed; "
 )
@@ -53,6 +64,8 @@ _UNAVAILABLE = (
             "storage",
         ),
         (STORAGE_EVICTION_CLEANUP, "storage"),
+        (MEMORY_LIMIT_CLEANUP, "memory"),
+        (MEMORY_LIMIT_CLEANUP.replace("143", "137"), "memory"),
         (
             _UNAVAILABLE + "primary reason=PodFailed; sample pod=p-0; sample detail=Pod p-0 entered Failed phase "
             "(Evicted): Pod ephemeral local storage usage exceeds the total limit of containers 10Gi.'",
@@ -85,6 +98,12 @@ def test_explicit_provider_limit_deaths(detail, resource):
         "[KUBERNETES::SANDBOX_NOT_FOUND] sandbox disappeared",
         "Process cleanup failed: Timed out during OpenSandbox command run after 70s",
         CONTAINER_EXIT_CLEANUP,
+        UNCONFIRMED_MEMORY_CLEANUP,
+        UNCONFIRMED_MEMORY_CLEANUP.replace("container sandbox", "container egress"),
+        UNCONFIRMED_MEMORY_CLEANUP.replace("container sandbox", "init container sandbox"),
+        UNCONFIRMED_MEMORY_CLEANUP.replace("1/1 observed pods", "Last termination: 1/1 observed pods"),
+        UNCONFIRMED_MEMORY_CLEANUP.replace("container sandbox", "container sandbox-helper"),
+        UNCONFIRMED_MEMORY_CLEANUP.replace(" (OOMKilled)", " (Error)"),
         "Sandbox is unavailable; lifecycle status: state='Failed', reason='FAILED'",
         _UNAVAILABLE + "primary reason=PodFailed; sample pod=p-0; sample detail=Pod p-0 entered Failed phase "
         "(Evicted): The node was low on resource: ephemeral-storage. Container sandbox was using 9Gi.'",

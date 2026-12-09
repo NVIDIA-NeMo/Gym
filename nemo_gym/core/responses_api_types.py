@@ -608,6 +608,9 @@ class NeMoGymResponseComputerCallOutput(ResponseComputerToolCallOutputItem):
 class NeMoGymResponseCustomToolCallOutput(ResponseCustomToolCallOutput):
     """The client's result of a custom tool call (``custom_tool_call_output`` item)."""
 
+    # Client input permits omitted image detail, unlike the SDK's response-output model.
+    output: str | ResponseFunctionCallOutputItemListParam
+
 
 class NeMoGymResponseCustomToolCallOutputItem(ResponseCustomToolCallOutputItem):
     """Provider output for a custom tool call."""
