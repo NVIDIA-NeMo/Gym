@@ -199,3 +199,58 @@ swe_next_resources_server:
           OPENCODE_DISABLE_AUTOUPDATE: '1'
           OPENCODE_DISABLE_SHARE: '1'
           OPENCODE_DISABLE_MODELS_FETCH: 'true'
+# Keep OpenCode offline at startup (no update check or model-catalog fetch) in the remaining pairings' sandboxes.
+deepswe_external1_opencode_resources_server:
+  resources_servers:
+    deepswe_external1:
+      sandbox_config:
+        env:
+          OPENCODE_VERSION: 1.17.11
+          OPENCODE_DISABLE_AUTOUPDATE: '1'
+          OPENCODE_DISABLE_SHARE: '1'
+          OPENCODE_DISABLE_MODELS_FETCH: 'true'
+swemer_ultra_resources_server:
+  resources_servers:
+    swemer_ultra:
+      sandbox_config:
+        env:
+          OPENCODE_VERSION: 1.17.11
+          OPENCODE_DISABLE_AUTOUPDATE: '1'
+          OPENCODE_DISABLE_SHARE: '1'
+          OPENCODE_DISABLE_MODELS_FETCH: 'true'
+r2e_gym_resources_server:
+  resources_servers:
+    r2e_gym:
+      sandbox_config:
+        env:
+          OPENCODE_VERSION: 1.17.11
+          OPENCODE_DISABLE_AUTOUPDATE: '1'
+          OPENCODE_DISABLE_SHARE: '1'
+          OPENCODE_DISABLE_MODELS_FETCH: 'true'
+swe_gym_resources_server:
+  resources_servers:
+    swe_gym:
+      sandbox_config:
+        env:
+          OPENCODE_VERSION: 1.17.11
+          OPENCODE_DISABLE_AUTOUPDATE: '1'
+          OPENCODE_DISABLE_SHARE: '1'
+          OPENCODE_DISABLE_MODELS_FETCH: 'true'
+swemer_oml_resources_server:
+  resources_servers:
+    swemer_oml:
+      sandbox_config:
+        env:
+          OPENCODE_VERSION: 1.17.11
+          OPENCODE_DISABLE_AUTOUPDATE: '1'
+          OPENCODE_DISABLE_SHARE: '1'
+          OPENCODE_DISABLE_MODELS_FETCH: 'true'
+swe_internal_v1_resources_server:
+  resources_servers:
+    swe_internal_v1:
+      sandbox_config:
+        env:
+          OPENCODE_VERSION: 1.17.11
+          OPENCODE_DISABLE_AUTOUPDATE: '1'
+          OPENCODE_DISABLE_SHARE: '1'
+          OPENCODE_DISABLE_MODELS_FETCH: 'true'
