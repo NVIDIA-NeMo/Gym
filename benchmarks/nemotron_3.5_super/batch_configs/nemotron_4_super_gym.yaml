@@ -56,6 +56,7 @@ deepswe_opencode_agent:
 deepswe_opencode_resources_server:
   resources_servers:
     deepswe:
+      num_workers: 4
       ripgrep_upload_concurrency: null
 
 # EFB sends GPU tasks and their verifiers to the GPU sandbox deployment.
@@ -63,10 +64,13 @@ deepswe_opencode_resources_server:
 tb4_split_sandbox_endpoints: true
 # Let the collector's num_samples_in_parallel bound benchmark admission.
 tb4_concurrency: null
+# TODO: Evaluate increasing TB4 resources-server and mini-SWE agent-server workers
+# after adding multi-worker support; both currently require one worker in this flow.
 tb4_jobs_dir: /tmp/tb4-${oc.env:NEMO_GYM_RUN_ID,local}
 
 automationbench:
   responses_api_agents:
     verifiers_agent:
+      num_workers: 4
       max_concurrent_generation: -1
       max_concurrent_scoring: -1
