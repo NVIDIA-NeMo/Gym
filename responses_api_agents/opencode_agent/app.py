@@ -70,7 +70,6 @@ from nemo_gym.agents import (
     exec_idempotent,
     is_harness_termination_failure,
     observe_sandbox_oom,
-    record_mcp_tool_identities,
     resolve_agent_timeout,
     restrict_sandbox_network,
     run_with_checkpoint_pauses,
@@ -3746,7 +3745,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             graded_error=graded_error,
         )
         # The response keeps the model's names; verification reads the MCP tools they stand for from its metadata.
-        record_mcp_tool_identities(response, OPENCODE_MCP_NAMING, mcp_servers)
+        self.record_mcp_tool_identities(state, response, mcp_servers)
         step_limit = opencode2_reached_step_limit if self._opencode2 else reached_step_limit
         if step_limit(export, _build_step_limit(self.config.opencode_config)):
             # The environment decides whether an answer given at or after the step limit is scored.

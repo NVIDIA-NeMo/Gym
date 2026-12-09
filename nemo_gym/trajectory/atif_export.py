@@ -37,6 +37,7 @@ from nemo_gym.config.global_config import (
     TASK_INDEX_KEY_NAME,
     rollout_agent_label,
 )
+from nemo_gym.core.mcp_tool_identities import recorded_mcp_tool_identities
 from nemo_gym.core.responses_api_types import (
     NeMoGymEasyInputMessage,
     NeMoGymFunctionCallOutput,
@@ -531,7 +532,9 @@ def _source_item_ids(group: _AgentGroup) -> dict[str, Any]:
     return source_items
 
 
-def _build_groups(trajectory: TrajectoryRecord, invocation: Any) -> tuple[list[AtifStep], list[_AgentGroup]]:
+def _build_groups(
+    trajectory: TrajectoryRecord, invocation: Any, mcp_tool_identities: Mapping[str, tuple[str, str]]
+) -> tuple[list[AtifStep], list[_AgentGroup]]:
     steps: list[AtifStep] = []
     groups: list[_AgentGroup] = []
     conversation = invocation.conversation
@@ -647,9 +650,9 @@ def _build_groups(trajectory: TrajectoryRecord, invocation: Any) -> tuple[list[A
                     raise _path_error(item_path, f"tool execution {call.call_id!r} has a different recorded output")
                 records_by_id[call.call_id] = record
                 results_by_id[call.call_id] = result_content
-                function_name, mcp_extra = _mcp_tool_name(
-                    call.name, (record.mcp_server, record.mcp_tool) if record.mcp_server and record.mcp_tool else None
-                )
+                # A 2.0 record names its MCP server and tool; a 1.0 record cannot, and the response's record does.
+                recorded = (record.mcp_server, record.mcp_tool) if record.mcp_server and record.mcp_tool else None
+                function_name, mcp_extra = _mcp_tool_name(call.name, recorded or mcp_tool_identities.get(call.name))
                 call_extra = ({"source_item_id": call.id} if call.id is not None else {}) | mcp_extra
                 atif_calls.append(
                     AtifToolCall(
@@ -1016,7 +1019,7 @@ def gym_rollout_to_atif(rollout: dict[str, Any], *, session_id: str, agent_versi
     task_index = _index(rollout, TASK_INDEX_KEY_NAME, path=TASK_INDEX_KEY_NAME)
     rollout_index = _index(rollout, ROLLOUT_INDEX_KEY_NAME, path=ROLLOUT_INDEX_KEY_NAME)
 
-    steps, groups = _build_groups(trajectory, invocation)
+    steps, groups = _build_groups(trajectory, invocation, recorded_mcp_tool_identities(rollout.get("response")))
     used_model_call_indices = _apply_turns(trajectory, groups)
     surplus_model_calls = [
         call.model_dump(mode="json", exclude_none=True)

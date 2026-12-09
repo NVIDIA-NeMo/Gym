@@ -127,27 +127,41 @@ def record_mcp_tool_identities(response: NeMoGymResponse, naming: MCPToolNaming,
 
 
 def resolve_observed_mcp_tools(
-    observations: AgentObservationBundle, naming: MCPToolNaming, servers: Iterable[str]
+    observations: AgentObservationBundle, naming: MCPToolNaming, server_lists: Iterable[Sequence[str]]
 ) -> AgentObservationBundle:
     """`observations` with the MCP server and tool of each tool call `naming` resolves.
 
     A session's observations hold every tool call of the session: those of each activation, and those a
     subagent made, which no response lists. Each call keeps the name the model emitted as ``tool_name`` and gains
-    ``mcp_server`` and ``mcp_tool``. A name that belongs to one of `servers` but cannot be resolved is added as an
-    ``mcp_tool_name_unresolved`` gap, once per name.
+    ``mcp_server`` and ``mcp_tool``.
+
+    `server_lists` are the server lists the harness ran with during the session, each in configuration order: an
+    activation that skipped a server that did not connect ran with a shorter list, and the harness may then have
+    written the remaining names differently. A name gets a server and tool only when every list that knows it
+    gives the same ones. Any other name of the session's servers is added as an ``mcp_tool_name_unresolved`` gap,
+    once per name.
     """
-    servers = list(servers)
-    if not servers:
+    lists = [list(servers) for servers in server_lists if servers]
+    if not lists:
         return observations
+    resolved: dict[str, MCPToolIdentity | None] = {}
+
+    def identity(name: str) -> MCPToolIdentity | None:
+        if name not in resolved:
+            found = {naming.resolve(name, servers) for servers in lists} - {None}
+            undecided = any(naming.is_unresolved(name, servers) for servers in lists)
+            resolved[name] = found.pop() if len(found) == 1 and not undecided else None
+            if resolved[name] is None and (found or undecided):
+                unresolved.append(name)
+        return resolved[name]
+
     records = []
     unresolved: list[str] = []
     for record in observations.records:
         if isinstance(record, ToolCallObservation) and record.tool_name and record.mcp_tool is None:
-            identity = naming.resolve(record.tool_name, servers)
-            if identity is not None:
-                record = record.model_copy(update={"mcp_server": identity.server, "mcp_tool": identity.tool})
-            elif record.tool_name not in unresolved and naming.is_unresolved(record.tool_name, servers):
-                unresolved.append(record.tool_name)
+            found = identity(record.tool_name)
+            if found is not None:
+                record = record.model_copy(update={"mcp_server": found.server, "mcp_tool": found.tool})
         records.append(record)
     reported = {gap.detail for gap in observations.gaps if gap.code == "mcp_tool_name_unresolved"}
     gaps = [

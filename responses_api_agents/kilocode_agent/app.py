@@ -49,7 +49,6 @@ from nemo_gym.agents import (
     MCPToolNaming,
     SandboxSession,
     SimpleResponsesAPIAgent,
-    record_mcp_tool_identities,
     resolve_agent_timeout,
 )
 from nemo_gym.client import get_response_json, raise_for_status
@@ -972,7 +971,7 @@ class KiloCodeAgent(SimpleResponsesAPIAgent):
         static = self.config.kilo_config.get("mcp") or {}
         grants = [access.name for access in self._mcp_grants(state.request)]
         servers = [*(name for name in static if name not in grants), *grants]
-        record_mcp_tool_identities(response, KILO_MCP_NAMING, servers)
+        self.record_mcp_tool_identities(state, response, servers)
         if artifacts.usage is not None:
             response.usage = artifacts.usage.model_copy(deep=True)
         else:

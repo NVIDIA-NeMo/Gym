@@ -56,7 +56,6 @@ from nemo_gym.agents import (
     SandboxNetworkAccess,
     SandboxSession,
     SimpleResponsesAPIAgent,
-    record_mcp_tool_identities,
     resolve_agent_timeout,
     restrict_sandbox_network,
     shell_assignments,
@@ -1329,7 +1328,7 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             state, body, prompt=prompt, system=system, capture_correlated=True
         )
         # The response keeps the model's names; verification reads the MCP tools they stand for from its metadata.
-        record_mcp_tool_identities(response, OPENCLAW_MCP_NAMING, mcp_servers)
+        self.record_mcp_tool_identities(state, response, mcp_servers)
         if media and (
             response.status == "completed"
             or (response.status == "incomplete" and not (state.session.cleanup or {}).get("timed_out"))

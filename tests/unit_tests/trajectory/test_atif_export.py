@@ -2264,9 +2264,9 @@ def test_transcript_to_atif_names_an_mcp_call_by_the_tools_own_name() -> None:
 
 
 def test_rollout_export_names_an_mcp_call_by_the_tools_own_name() -> None:
+    """A 1.0 trajectory cannot name a call's MCP server and tool; the rollout's response records them."""
     rollout = copy.deepcopy(_canonical_rollout())
-    record = next(tool for tool in rollout["ng_trajectory"]["tool_calls"] if tool["tool_name"] == "search")
-    record["mcp_server"], record["mcp_tool"] = "docs", "find"
+    rollout["response"] = {"metadata": {"nemo_gym_mcp_tool_identities": json.dumps({"search": ["docs", "find"]})}}
 
     trajectory = gym_rollout_to_atif(rollout, session_id="evaluation-42", agent_version="2.3.1")
 
@@ -2276,3 +2276,12 @@ def test_rollout_export_names_an_mcp_call_by_the_tools_own_name() -> None:
     assert calls["call-search"].extra["nemo_gym"]["emitted_name"] == "search"
     assert calls["call-read"].function_name == "read"
     assert "emitted_name" not in (calls["call-read"].extra or {}).get("nemo_gym", {})
+
+
+def test_a_1_0_trajectory_with_mcp_fields_is_refused() -> None:
+    """The fields belong to the 2.0 format, so a 1.0 reader never meets them."""
+    rollout = copy.deepcopy(_canonical_rollout())
+    record = next(tool for tool in rollout["ng_trajectory"]["tool_calls"] if tool["tool_name"] == "search")
+    record["mcp_server"], record["mcp_tool"] = "docs", "find"
+    with pytest.raises(AtifExportError, match="missing or invalid v1.0 trajectory"):
+        gym_rollout_to_atif(rollout, session_id="evaluation-42", agent_version="2.3.1")

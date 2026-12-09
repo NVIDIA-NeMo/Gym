@@ -52,7 +52,6 @@ from nemo_gym.agents import (
     SandboxNetworkAccess,
     SandboxSession,
     SimpleResponsesAPIAgent,
-    record_mcp_tool_identities,
     resolve_agent_timeout,
     restrict_sandbox_network,
 )
@@ -1479,7 +1478,7 @@ class PiAgent(SimpleResponsesAPIAgent):
             },
         )
         # The response keeps the model's names; verification reads the MCP tools they stand for from its metadata.
-        record_mcp_tool_identities(response, PI_MCP_NAMING, mcp_servers)
+        self.record_mcp_tool_identities(state, response, mcp_servers)
         conversation_input = [NeMoGymEasyInputMessage(role="system", content=system)] if system else []
         conversation_input.append(NeMoGymEasyInputMessage(role="user", content=prompt))
         try:

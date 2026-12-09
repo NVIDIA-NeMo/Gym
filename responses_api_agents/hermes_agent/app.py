@@ -47,7 +47,6 @@ from nemo_gym.agents import (
     SandboxSession,
     SimpleResponsesAPIAgent,
     assert_model_url_reachable_from_sandbox,
-    record_mcp_tool_identities,
     resolve_agent_timeout,
     restrict_sandbox_network,
 )
@@ -866,7 +865,7 @@ class HermesAgent(SimpleResponsesAPIAgent):
         if self.classify_outcome(result).failure_kind == MODEL_CONTEXT_LIMIT:
             response = response.model_copy(update={"status": "incomplete", "error": None})
         # The response keeps the model's names; verification reads the MCP tools they stand for from its metadata.
-        record_mcp_tool_identities(response, HERMES_MCP_NAMING, [access.name for access in mcp_accesses])
+        self.record_mcp_tool_identities(state, response, [access.name for access in mcp_accesses])
         response.metadata = {
             **(response.metadata or {}),
             "harness_execution": "sandbox",

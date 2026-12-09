@@ -321,7 +321,7 @@ def test_observed_tool_calls_get_their_mcp_server_and_tool_whoever_made_them() -
         ],
     )
 
-    resolved = resolve_observed_mcp_tools(bundle, OPENCLAW, [SERVER])
+    resolved = resolve_observed_mcp_tools(bundle, OPENCLAW, [[SERVER]])
 
     assert [(r.tool_name, r.mcp_server, r.mcp_tool) for r in resolved.records] == [
         (f"{SERVER}__{TOOL}", SERVER, TOOL),
@@ -332,9 +332,10 @@ def test_observed_tool_calls_get_their_mcp_server_and_tool_whoever_made_them() -
     ]
     assert [(gap.code, gap.detail) for gap in resolved.gaps] == [("mcp_tool_name_unresolved", cut)]
     # Resolving again, as a later close of the same session would, adds nothing.
-    assert resolve_observed_mcp_tools(resolved, OPENCLAW, [SERVER]) == resolved
+    assert resolve_observed_mcp_tools(resolved, OPENCLAW, [[SERVER]]) == resolved
     # A session without MCP servers is left as it is.
     assert resolve_observed_mcp_tools(bundle, OPENCLAW, []) is bundle
+    assert resolve_observed_mcp_tools(bundle, OPENCLAW, [[]]) is bundle
 
 
 def test_reverifying_an_exported_trajectory_credits_only_this_servers_tool() -> None:
@@ -371,3 +372,32 @@ def test_reverifying_an_exported_trajectory_credits_only_this_servers_tool() -> 
     foreign = exported(f"other__{TOOL}", "other")
     assert _verify(own)["reward"] == 1.0
     assert _verify(foreign)["reward"] == 0.0
+
+
+def test_observed_calls_are_resolved_with_the_server_lists_the_harness_ran_with() -> None:
+    """A harness that skips a server writes the remaining names by the shorter list: `a.b` and `a-b` are both
+    written `a-b`, and the second is numbered only while the first is configured."""
+    from nemo_gym.trajectory.trajectory_record import AgentObservationBundle, ToolCallObservation
+
+    written = MCPToolNaming(
+        separator="__",
+        written_servers=lambda servers: {
+            server: name if index == 0 else f"{name}-{index + 1}"
+            for index, (server, name) in enumerate((server, server.replace(".", "-")) for server in servers)
+        },
+    )
+    bundle = AgentObservationBundle(
+        source="test", records=[ToolCallObservation(invocation_id="root", tool_call_id="c1", tool_name="a-b__x")]
+    )
+
+    def observed(server_lists: list[list[str]]) -> tuple[tuple, list[str | None]]:
+        resolved = resolve_observed_mcp_tools(bundle, written, server_lists)
+        record = resolved.records[0]
+        return (record.mcp_server, record.mcp_tool), [gap.detail for gap in resolved.gaps]
+
+    # Both servers configured: `a-b__x` is the first server's tool.
+    assert observed([["a.b", "a-b"]]) == (("a.b", "x"), [])
+    # The first one skipped: the same emitted name is the second server's tool, as the response recorded it.
+    assert observed([["a-b"]]) == (("a-b", "x"), [])
+    # A session that ran with both lists cannot say which the call was made under.
+    assert observed([["a.b", "a-b"], ["a-b"]]) == ((None, None), ["a-b__x"])

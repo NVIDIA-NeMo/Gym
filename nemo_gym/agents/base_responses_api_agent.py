@@ -20,7 +20,7 @@ import logging
 import re
 from abc import abstractmethod
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Iterable, Mapping
 from contextlib import asynccontextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -58,7 +58,7 @@ from nemo_gym.agents.agent_outcome import (
     report_rejected_request,
 )
 from nemo_gym.agents.agent_tools import verification_failure_fields
-from nemo_gym.agents.mcp_tool_names import MCPToolNaming, resolve_observed_mcp_tools
+from nemo_gym.agents.mcp_tool_names import MCPToolNaming, record_mcp_tool_identities, resolve_observed_mcp_tools
 from nemo_gym.agents.utils.ordered_operations import ActivationConflictError, OrderedOperationLedger
 from nemo_gym.agents.utils.sandbox_session import ExpiryUnsupportedError, SandboxSession, observe_sandbox_oom
 from nemo_gym.client.server_client import apply_rollout_prefix, rollout_path_prefix
@@ -554,6 +554,8 @@ class _AgentSessionRecord:
     expires_at: float = float("inf")
     activations: OrderedOperationLedger[NeMoGymResponse] = field(default_factory=OrderedOperationLedger)
     close_task: asyncio.Task[AgentCloseSessionResponse] | None = None
+    # The MCP server lists the session's responses were resolved with (record_mcp_tool_identities), each once.
+    mcp_server_lists: list[list[str]] = field(default_factory=list)
     # A rollout stop that arrived while the session was still seeding, the caller's reason, and whether it said the
     # run's task had ended.
     stop_requested: bool = False
@@ -967,6 +969,24 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
         """
         raise AgentSessionConflictError("agent_session_id is already bound to another seed request")
 
+    def record_mcp_tool_identities(
+        self, state: AgentSessionState, response: NeMoGymResponse, servers: Iterable[str]
+    ) -> None:
+        """Record on `response` the MCP server and tool behind each emitted tool name, and keep `servers` for the
+        session's close.
+
+        `servers` are the MCP servers the harness ran this activation with, in configuration order: the session's
+        grants without any the harness skipped, plus any the agent configures itself. The close resolves the
+        session's observed tool calls with the same lists, so a call is never given a server by a list the harness
+        did not run with.
+        """
+        assert self.mcp_tool_naming is not None, f"{type(self).__name__} declares no mcp_tool_naming"
+        servers = list(servers)
+        record_mcp_tool_identities(response, self.mcp_tool_naming, servers)
+        record = self._session_records.get(state.request.agent_session_id)
+        if record is not None and servers and servers not in record.mcp_server_lists:
+            record.mcp_server_lists.append(servers)
+
     def effective_tool_accesses(self, request: AgentSeedSessionRequest) -> list[ToolAccess]:
         """Overlay episode-scoped tool access onto configured declarations by name."""
         accesses = {access.name: access for access in self.config.tool_accesses}
@@ -1266,13 +1286,14 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
         if self._restart_only is not None and record.episode_id is not None:
             self._restart_only.close_session(agent_session_id, record.episode_id)
         if self.mcp_tool_naming is not None and result.agent_observations is not None:
+            # The lists each response was resolved with; a session that recorded none ran with its grants.
             granted = [
                 access.name for access in self.effective_tool_accesses(record.state.request) if access.kind == "mcp"
             ]
             result = result.model_copy(
                 update={
                     "agent_observations": resolve_observed_mcp_tools(
-                        result.agent_observations, self.mcp_tool_naming, granted
+                        result.agent_observations, self.mcp_tool_naming, record.mcp_server_lists or [granted]
                     )
                 }
             )
