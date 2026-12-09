@@ -65,20 +65,8 @@ tb4_split_sandbox_endpoints: true
 tb4_concurrency: null
 tb4_jobs_dir: /tmp/tb4-${oc.env:NEMO_GYM_RUN_ID,local}
 
-# Only AutomationBench lowers its output budget when the prompt fills the window.
-# Keep DeepSWE/TB4's context-overflow behavior on the shared policy model server.
-automationbench_policy_model:
-  _copy: policy_model
-  responses_api_models:
-    vllm_model:
-      refit_output_budget_to_prompt: true
-      endpoint_connection_retry_timeout_s: 300
-
 automationbench:
   responses_api_agents:
     verifiers_agent:
-      model_server:
-        type: responses_api_models
-        name: automationbench_policy_model
       max_concurrent_generation: -1
       max_concurrent_scoring: -1
