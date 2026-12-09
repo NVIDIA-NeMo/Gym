@@ -15,6 +15,8 @@ shared_run_warmup_env_vars:
   VLLM_PD_DEPLOYMENT_MODE: coupled
   VLLM_PREFILL_ENGINES_PER_NODE: 1
   VLLM_DECODE_ENGINES_PER_NODE: 1
+  # Each pool API serves both DP ranks; expose them to cache-aware routing.
+  ROUTER_INTRA_NODE_DATA_PARALLEL_SIZE: 2
 
 warmup:
   env:

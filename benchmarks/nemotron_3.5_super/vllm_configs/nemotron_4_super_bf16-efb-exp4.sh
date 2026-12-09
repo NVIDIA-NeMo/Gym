@@ -22,6 +22,7 @@ VLLM_DECODE_ARGS=("${VLLM_PREFILL_ARGS[@]}")
 unset VLLM_AGGREGATED_ARGS
 
 VLLM_PREFILL_ARGS+=(
+    --enable-prefill-batching-metrics
     --kv-transfer-config '{
         "kv_connector": "NixlConnector",
         "kv_role": "kv_producer",
