@@ -60,6 +60,7 @@ from nemo_gym.core import (
     AGENT_RUN_ERROR,
     MODEL_POLICY_RESPONSE_TIMEOUT,
     MODEL_REQUEST_ERROR,
+    PROVIDER_OOM_KILLED,
     SAVED_FAILURE_REPORT_KEY,
     SESSION_LOST,
     FailureBoundary,
@@ -122,9 +123,11 @@ from nemo_gym.server_runtime import (
 )
 from nemo_gym.trajectory import (
     NG_AGENT_OBSERVATIONS_KEY,
+    NG_AGENT_SANDBOX_OBSERVATION_KEY,
     NG_TRAJECTORY_KEY,
     NG_VERIFIER_INVOCATIONS_KEY,
     AgentObservationBundle,
+    SandboxObservation,
     TrajectoryRecord,
     VerifierInvocation,
 )
@@ -1632,7 +1635,11 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
 
     @staticmethod
     def _agent_failure(response: NeMoGymResponse) -> NgFailureEvent | None:
-        """Rebuild only the cause selected by this failed reply and matching its outcome."""
+        """Rebuild only the cause selected by this failed reply and matching its outcome.
+
+        A confirmed OOM of the agent's sandbox selects nothing, since its report is diagnostic. Its sandbox observation
+        names the canonical event instead, and that event is the cause.
+        """
         if response.status != "failed":
             return None
         outcome = reported_agent_outcome(response)
@@ -1640,8 +1647,13 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
             report = FailureReport.model_validate((response.model_extra or {}).get("failure_report"))
         except (ValidationError, TypeError):
             return None
-        if outcome is None or report.omitted or report.failure_id is None:
+        if outcome is None or report.omitted:
             return None
+        if report.failure_id is None:
+            oom_id = _agent_sandbox_oom_id(response, report)
+            if oom_id is None:
+                return None
+            report = report.model_copy(update={"failure_id": oom_id})
         selected = report.events[report.failure_id]
         if selected.failure_kind != outcome.failure_kind:
             return None
@@ -1777,6 +1789,27 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
                 "verifier_invocations": verifier_invocations,
             },
         )
+
+
+def _agent_sandbox_oom_id(response: NeMoGymResponse, report: FailureReport) -> str | None:
+    """The event id of the agent sandbox OOM this reply's sandbox observation names, if the report holds it."""
+    raw = (response.metadata or {}).get(NG_AGENT_SANDBOX_OBSERVATION_KEY)
+    if raw is None:
+        return None
+    try:
+        observation = SandboxObservation.model_validate_json(raw)
+    except ValidationError:
+        return None
+    event = report.events.get(observation.failure_id) if observation.failure_id else None
+    if (
+        observation.role != "agent"
+        or observation.outcome != "oom"
+        or event is None
+        or event.boundary != FailureBoundary.SANDBOX
+        or event.failure_kind != PROVIDER_OOM_KILLED
+    ):
+        return None
+    return observation.failure_id
 
 
 def _cookies(response: Any) -> dict[str, str]:

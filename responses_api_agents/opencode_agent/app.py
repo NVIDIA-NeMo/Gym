@@ -144,7 +144,9 @@ from responses_api_agents.opencode_agent.pinned import (
     REJECTED,
     STAGE_EXECUTABLE,
     UNPACK_ARCHIVE,
+    UNPACK_PACKAGE,
     check_archive,
+    check_package,
 )
 from responses_api_agents.opencode_agent.reprompt import RepromptDecision, reprompt_decision
 from responses_api_agents.opencode_agent.runtime import (
@@ -516,6 +518,21 @@ def _pinned_copy(target: str) -> str:
     """Where a pinned file is copied and checked before it becomes ``target``: a hidden file beside it."""
     path = PurePosixPath(target)
     return str(path.with_name(f".pinned-{path.name}"))
+
+
+@dataclass(frozen=True, kw_only=True)
+class _PluginPackages:
+    """npm tarballs inside the sandbox that make up OpenCode's plugin dependencies, each used byte for byte."""
+
+    # (SHA-256, node_modules path) of each tarball, as packages.sha256 lists them.
+    packages: tuple[tuple[str, str], ...]
+    sandbox_dir: str
+    # The release's package.json and package-lock.json, which the tarballs install.
+    manifests: Path
+
+
+# Per OpenCode release, the npm manifests and tarball digests that sandbox_plugin_dependency_packages_dir installs.
+PLUGIN_DEPENDENCY_PACKAGES = Path(__file__).with_name("plugin_dependencies")
 
 
 @dataclass(frozen=True)
@@ -904,6 +921,11 @@ class OpenCodeAgentConfig(BaseResponsesAPIAgentConfig):
     sandbox_ripgrep_download: bool = False
     sandbox_plugin_dependencies_path: str | None = None
     sandbox_plugin_dependencies_sha256: str | None = Field(default=None, pattern=r"^[a-fA-F0-9]{64}$")
+    # Sandbox sessions only. Instead of that archive, an absolute sandbox folder holding the npm tarballs of the
+    # plugin dependencies, each named <SHA-256>.tgz, that plugin_dependencies/<opencode_version>/packages.sha256 lists.
+    # Each is checked like the archive and unpacked at its node_modules path, beside that release's package.json and
+    # package-lock.json, so the folder can come from a store that mirrors npm tarballs.
+    sandbox_plugin_dependency_packages_dir: str | None = None
     # Sandbox sessions only. Absolute sandbox directory, outside the task workdir, where each activation's capture
     # also writes `opencode export` of every OpenCode session and the event log, for the sandbox owner to read after
     # agent close. A sandbox the agent owns keeps them only as long as the provider keeps its files after close.
@@ -1756,7 +1778,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                     release_digests=await self._release_digests(),
                     checkpointed=True,
                     ripgrep=self._pinned_file("ripgrep"),
-                    plugin_dependencies=self._pinned_file("plugin_dependencies"),
+                    plugin_dependencies=self._plugin_dependencies(),
                     model_relay=state.keeps_processes,
                 )
         except BaseException:
@@ -1996,9 +2018,14 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 ", ".join(tested),
             )
         if self._opencode2:
-            if self.config.sandbox_plugin_dependencies_path or self.config.sandbox_plugin_dependencies_sha256:
+            if (
+                self.config.sandbox_plugin_dependencies_path
+                or self.config.sandbox_plugin_dependencies_sha256
+                or self.config.sandbox_plugin_dependency_packages_dir
+            ):
                 raise AgentSeedRejectedError(
-                    "OpenCode 2 installs no plugin dependencies; unset sandbox_plugin_dependencies_path and _sha256"
+                    "OpenCode 2 installs no plugin dependencies; unset sandbox_plugin_dependencies_path, _sha256 "
+                    "and sandbox_plugin_dependency_packages_dir"
                 )
             # These shape OpenCode 1's provider configuration and launch; the OpenCode 2 session has no equivalent.
             opencode1_only = [
@@ -2061,7 +2088,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         if self.config.session_import_path is not None and not _is_sandbox_path(self.config.session_import_path):
             raise AgentSeedRejectedError("OpenCode session_import_path must be an absolute, normalized sandbox path")
         ripgrep = self._pinned_file("ripgrep")
-        plugin_dependencies = self._pinned_file("plugin_dependencies")
+        plugin_dependencies = self._plugin_dependencies()
         provider = create_provider(resolve_provider_config(provider_ref, get_global_config_dict()))
         if owns_sandbox:
             try:
@@ -2208,6 +2235,30 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             raise AgentSeedRejectedError(f"{path_field} must be an absolute, normalized sandbox path")
         return _PinnedFile(digest=digest.lower(), sandbox_path=path)
 
+    def _plugin_dependencies(self) -> "_PinnedFile | _PluginPackages | None":
+        """Validate the plugin dependency settings before any sandbox is touched: one archive, or npm tarballs."""
+        folder = self.config.sandbox_plugin_dependency_packages_dir
+        if folder is None:
+            return self._pinned_file("plugin_dependencies")
+        if self.config.sandbox_plugin_dependencies_path or self.config.sandbox_plugin_dependencies_sha256:
+            raise AgentSeedRejectedError(
+                "Set either sandbox_plugin_dependency_packages_dir or sandbox_plugin_dependencies_path, not both"
+            )
+        if not _is_sandbox_path(folder):
+            raise AgentSeedRejectedError(
+                "sandbox_plugin_dependency_packages_dir must be an absolute, normalized sandbox path"
+            )
+        manifests = PLUGIN_DEPENDENCY_PACKAGES / self.config.opencode_version
+        listing = manifests / "packages.sha256"
+        if not listing.is_file():
+            raise AgentSeedRejectedError(
+                f"No plugin dependency packages are listed for OpenCode {self.config.opencode_version}"
+            )
+        packages = tuple(
+            (digest, path) for digest, path in (line.split(maxsplit=1) for line in listing.read_text().splitlines())
+        )
+        return _PluginPackages(packages=packages, sandbox_dir=folder, manifests=manifests)
+
     async def _stage_executable(self, sandbox: AsyncSandbox, pin: _PinnedFile, *, target: str, what: str) -> None:
         """Install a pinned executable at ``target`` once a private copy matches its SHA-256 and answers ``--version``."""
         command = (
@@ -2217,9 +2268,12 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         result = await sandbox.exec(command, cwd="/", timeout_s=self.config.sandbox_install_timeout_seconds)
         self._check_sandbox_setup(command, result, pinned=what)
 
-    async def _stage_archive(self, sandbox: AsyncSandbox, pin: _PinnedFile, *, target: str, what: str) -> None:
+    async def _stage_archive(
+        self, sandbox: AsyncSandbox, pin: _PinnedFile, *, target: str, what: str, package: bool = False
+    ) -> None:
         """Unpack a pinned tar archive into ``target`` once a private copy matches its SHA-256 and its members pass
-        ``check_archive``, which runs here on a download of that copy."""
+        ``check_archive``, which runs here on a download of that copy. A ``package`` is an npm tarball, whose top
+        folder becomes ``target`` (``check_package``)."""
         timeout = self.config.sandbox_install_timeout_seconds
         copy = _pinned_copy(target)
         command = f"set -- {quote(pin.sandbox_path)} {pin.digest} {quote(copy)}\n" + COPY_PINNED
@@ -2229,10 +2283,10 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             async with asyncio.timeout(timeout):
                 await sandbox.download(copy, archive)
             try:
-                await asyncio.to_thread(check_archive, archive, pin.digest)
+                await asyncio.to_thread(check_package if package else check_archive, archive, pin.digest)
             except ValueError as error:
                 raise AgentSeedRejectedError(f"Pinned {what} rejected: {error}") from error
-        command = f"set -- {quote(copy)} {quote(target)}\n" + UNPACK_ARCHIVE
+        command = f"set -- {quote(copy)} {quote(target)}\n" + (UNPACK_PACKAGE if package else UNPACK_ARCHIVE)
         self._check_sandbox_setup(command, await sandbox.exec(command, cwd="/", timeout_s=timeout))
 
     async def _import_session(self, state: OpenCodeSandboxSession) -> None:
@@ -2385,7 +2439,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         checkpointed: bool,
         release_digests: dict[str, str],
         ripgrep: "_PinnedFile | None" = None,
-        plugin_dependencies: "_PinnedFile | None" = None,
+        plugin_dependencies: "_PinnedFile | _PluginPackages | None" = None,
         model_relay: bool = False,
     ) -> None:
         """Install the OpenCode runtime if the sandbox lacks it, and upload the session's helper files.
@@ -2452,9 +2506,21 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 target=f"{directory}/cache/opencode/bin/rg",
                 what="ripgrep executable",
             )
-        if plugin_dependencies is not None:
-            # With any plugin configured, OpenCode installs @opencode-ai/plugin into XDG_CONFIG_HOME/opencode
-            # unless node_modules exists and package-lock.json covers package.json.
+        # With any plugin configured, OpenCode installs @opencode-ai/plugin into XDG_CONFIG_HOME/opencode
+        # unless node_modules exists and package-lock.json covers package.json.
+        if isinstance(plugin_dependencies, _PluginPackages):
+            config_dir = f"{directory}/config/opencode"
+            for digest, path in plugin_dependencies.packages:
+                await self._stage_archive(
+                    sandbox,
+                    _PinnedFile(digest=digest, sandbox_path=f"{plugin_dependencies.sandbox_dir}/{digest}.tgz"),
+                    target=f"{config_dir}/{path}",
+                    what=f"plugin dependency package {path}",
+                    package=True,
+                )
+            for name in ("package.json", "package-lock.json"):
+                await sandbox.upload(plugin_dependencies.manifests / name, f"{config_dir}/{name}")
+        elif plugin_dependencies is not None:
             await self._stage_archive(
                 sandbox,
                 plugin_dependencies,

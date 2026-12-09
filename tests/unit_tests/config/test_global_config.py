@@ -4371,3 +4371,23 @@ class TestEnvironmentServerForRow:
             self._route(None, "legacy")
         with raises(ValueError, match="Unknown environment_routing_mode 'Legacy'"):
             self._route(None, "Legacy", "legacy_environment")
+
+
+@mark.parametrize(
+    ("value", "host"),
+    [
+        ("https://inference.example.com/v1", "inference.example.com"),
+        ("http://10.0.0.5:8000/v1", "10.0.0.5"),
+        # A placeholder filled in at job time is not a URL yet and passes through.
+        ("gym-job-time-value", "gym-job-time-value"),
+    ],
+)
+def test_url_host_interpolation_gives_the_endpoint_host(value: str, host: str) -> None:
+    config = OmegaConf.create({"url": value, "host": "${url_host:${url}}"})
+    assert config.host == host
+
+
+@mark.parametrize("value", [None, ""], ids=["null", "empty"])
+def test_url_host_interpolation_gives_an_empty_host_for_a_null_or_empty_url(value: str | None) -> None:
+    # The model URL is still empty when a benchmark is planned, so this must resolve.
+    assert OmegaConf.create({"url": value, "host": "${url_host:${url}}"}).host == ""

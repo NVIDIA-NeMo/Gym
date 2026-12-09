@@ -1947,9 +1947,12 @@ def test_limit_and_invalid_output_keep_distinct_policy_routes(agent, result, exp
     }
     policy = AgentOutcomePolicyConfig(by_failure_kind=actions)
     assert agent_outcome_policy(reported, config=policy) == actions[expected_kind]
-    # A run a limit ended is graded by default, whichever limit it was.
-    if expected_kind in {"agent_limit", "agent_timeout", "model_output_limit"}:
+    # A failed run that the step limit or the output-token limit ended is graded by default. One the time limit ended
+    # keeps the default of its failure class.
+    if expected_kind in {"agent_limit", "model_output_limit"}:
         assert agent_outcome_policy(reported) == OutcomeAction.VERIFY
+    if expected_kind == "agent_timeout":
+        assert agent_outcome_policy(reported) == OutcomeAction.FAIL
 
 
 @pytest.mark.parametrize(

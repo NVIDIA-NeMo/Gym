@@ -34,6 +34,7 @@ from platform import python_version
 from random import randint
 from socket import AF_INET, SOCK_DGRAM, gethostbyname, gethostname, socket
 from typing import Any, ClassVar, Dict, Iterable, List, Literal, Mapping, Optional, Set, Tuple, Type, get_args
+from urllib.parse import urlsplit
 
 import hydra
 import rich
@@ -543,6 +544,21 @@ def get_hf_token() -> Optional[str]:  # pragma: no cover
 # OmegaConf new resolvers
 OmegaConf.register_new_resolver("inherit_from", lambda a: f"${{inherit_from:{a}}}")
 OmegaConf.register_new_resolver("copy", lambda a: f"${{copy:{a}}}")
+
+
+def url_host(url: str | None) -> str:
+    """The host name of an endpoint URL, so a config that names the URL need not repeat its host.
+
+    A value that is not a URL, such as a placeholder filled in later, is returned unchanged. A null or empty URL gives
+    an empty host: a model URL is often filled in only when the model is served, after the config is planned. Whoever
+    uses the host refuses an empty one.
+    """
+    if not url:
+        return ""
+    return urlsplit(url).hostname or url
+
+
+OmegaConf.register_new_resolver("url_host", url_host)
 
 
 def rollout_run_key(row: Mapping[str, Any]) -> Optional[str]:
