@@ -39,7 +39,7 @@ def retained_terminal_response_id(agent: Any, result: dict[str, Any]) -> str | N
     return response_id if declared in (None, response_id) else None
 
 
-def _tool_turn_keeps_text(sampled: dict[str, Any], saved: dict[str, Any]) -> bool:
+def _retains_sampled_text(sampled: dict[str, Any], saved: dict[str, Any]) -> bool:
     from agent.conversation_loop import _STALE_MARKER_RE
 
     if any(saved.get(key) != value for key, value in sampled.items() if key != "content" and value):
@@ -47,7 +47,7 @@ def _tool_turn_keeps_text(sampled: dict[str, Any], saved: dict[str, Any]) -> boo
     sampled_content = sampled.get("content")
     visible = saved.get("content") or ""
     # The pinned tool-round handler removes bare markers after building the message.
-    if _STALE_MARKER_RE.fullmatch(visible.strip()):
+    if saved.get("tool_calls") and _STALE_MARKER_RE.fullmatch(visible.strip()):
         return False
     if (sampled_content or "") == visible:
         return True
@@ -180,26 +180,22 @@ def configure_model_calls(
         response_id = getattr(response, "id", None)
         if not isinstance(response_id, str) or not response_id.strip():
             response_id = None
-        normalized.provider_data = {**(normalized.provider_data or {}), "gym_response_id": response_id}
         fields = ("prompt_token_ids", "generation_token_ids", "generation_log_probs", "routed_experts")
         bundle = {key: value for key in fields if (value := getattr(raw, key, None)) is not None}
-        if bundle:
-            # NormalizedResponse keeps only recognized provider fields. Carry the data
-            # on this exact response, so retries, summaries and child turns cannot swap it.
-            normalized.provider_data = {
-                **(normalized.provider_data or {}),
-                "gym_training": bundle,
-                "gym_sampled_text": raw.model_dump(exclude={"role", "tool_calls", *fields}, exclude_none=True)
-                if raw.tool_calls
-                else {},
-                "gym_sampled_tool_ids": [call.id for call in getattr(raw, "tool_calls", None) or []],
-                "gym_sampled_functions": [
-                    {"name": call.function.name, "arguments": call.function.arguments}
-                    if getattr(call, "function", None) is not None
-                    else None
-                    for call in getattr(raw, "tool_calls", None) or []
-                ],
-            }
+        # Keep the sample on its exact response so retries and delegated calls cannot exchange evidence.
+        normalized.provider_data = {
+            **(normalized.provider_data or {}),
+            "gym_response_id": response_id,
+            "gym_training": bundle,
+            "gym_sampled_text": raw.model_dump(exclude={"role", "tool_calls", *fields}, exclude_none=True),
+            "gym_sampled_tool_ids": [call.id for call in raw.tool_calls or []],
+            "gym_sampled_functions": [
+                {"name": call.function.name, "arguments": call.function.arguments}
+                if getattr(call, "function", None) is not None
+                else None
+                for call in raw.tool_calls or []
+            ],
+        }
         if summary_responses is not None:
             # The summary handler keeps only plain text, discarding other sampled fields.
             other_fields = raw.model_dump(exclude={"role", "content", *fields}, exclude_none=True)
@@ -235,10 +231,12 @@ def configure_model_calls(
         if (
             (ids_match or retain_inline_tokens_on_tool_id_change)
             and functions == provider_data.get("gym_sampled_functions", [])
-            and (not calls or _tool_turn_keeps_text(provider_data.get("gym_sampled_text", {}), message))
+            and "gym_sampled_text" in provider_data
+            and _retains_sampled_text(provider_data["gym_sampled_text"], message)
         ):
             message.update(provider_data.get("gym_training", {}))
-        remember_message(message, provider_data.get("gym_response_id"))
+            if not calls:
+                remember_message(message, provider_data.get("gym_response_id"))
         return message
 
     def handle_max_iterations(messages: list[dict[str, Any]], api_call_count: int) -> str:

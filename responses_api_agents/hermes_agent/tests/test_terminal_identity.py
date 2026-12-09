@@ -37,6 +37,27 @@ def test_inline_thinking_final_exports_its_served_identity_without_changing_nati
     assert response.output[-1].content[0].text == "Final answer."
 
 
+@pytest.mark.parametrize("changed", ["content", "reasoning_content", "refusal"])
+@pytest.mark.parametrize("inline", [False, True])
+def test_changed_final_answer_cannot_claim_sampled_tokens_or_identity(tmp_path, changed, inline):
+    text = "Authorization: Bearer " + "x" * 40
+    sampled = {"content": "Final answer.", changed: text}
+    if inline:
+        sampled.update(prompt_token_ids=[11], generation_token_ids=[42], generation_log_probs=[-0.25])
+    answer = _completion(sampled) | {"id": "served-original"}
+    with _ModelServer([answer]) as model:
+        result = _run(_payload(model.base_url, max_turns=3), tmp_path)["result"]
+        assert len(model.requests) == 1
+    assert result["completed"]
+    final = result["messages"][-1]
+    assert final.get(changed) != text
+    assert not result.get("terminal_response_id")
+    assert not any(key in final for key in ("prompt_token_ids", "generation_token_ids", "generation_log_probs"))
+    exported = _export_response(result)
+    assert exported.id != "served-original"
+    assert all(not item.generation_token_ids for item in exported.output if item.type == "message")
+
+
 def test_terminal_identity_requires_the_retained_object_and_one_unchanged_source(tmp_path):
     probe = """
 import json, pathlib, sys
