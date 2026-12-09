@@ -16,7 +16,8 @@
 import pytest
 from pydantic import ValidationError
 
-from nemo_gym.orchestration.api import SubmitConfig
+from nemo_gym.orchestration.api import SAVED_CONFIG, BenchmarkRunConfig, SubmitConfig
+from nemo_gym.orchestration.executors.slurm.executor import SlurmExecutor
 
 
 COMPUTE = {"cluster": {"type": "slurm", "account": "my-account", "hostname": "foo"}}
@@ -32,6 +33,73 @@ JOB = {"output_path": "/tmp/gym-jobs"}
 
 def _config(**overrides):
     return {"services": {"svc": SERVICE}, "compute": COMPUTE, "driver": DRIVER, "job": JOB, **overrides}
+
+
+@pytest.mark.parametrize(
+    ("run", "match"),
+    [
+        (
+            {"temperature": 0.7, "responses_create_params": {"temperature": 0.2}},
+            r"`run\.temperature`.*`run\.responses_create_params\.temperature`",
+        ),
+        (
+            {"temperature": 0.7, "responses_create_params.temperature": 0.2},
+            r"`run\.temperature`.*`run\.responses_create_params\.temperature`",
+        ),
+        ({"concurrency": 5, "num_samples_in_parallel": 10}, r"`run\.concurrency`.*`run\.num_samples_in_parallel`"),
+        ({"top_p": 0.9, "top-p": 0.95}, r"`run\.top-p`.*`run\.top_p`"),
+        ({"temperature": 0.7, "responses_create_params": None}, r"`run\.responses_create_params` to be a mapping"),
+    ],
+    ids=["nested-path", "dotted-path", "root-path", "two-aliases", "nonmapping-parent"],
+)
+def test_benchmark_rejects_conflicting_run_aliases(run, match):
+    with pytest.raises(ValidationError, match=match):
+        BenchmarkRunConfig.model_validate({"run": run})
+
+
+@pytest.mark.parametrize(
+    ("run", "setting"),
+    [({"temperature": 0.7}, "temperature"), ({"responses_create_params.top_p": 0.9}, "top_p")],
+    ids=["sampling-alias", "sampling-path"],
+)
+def test_task_target_rejects_response_sampling_overrides(run, setting):
+    with pytest.raises(ValidationError, match=rf"cannot use `run\.responses_create_params\.{setting}`"):
+        BenchmarkRunConfig.model_validate({"target": "harbor:example", "agent": "pi_agent", "run": run})
+
+
+def test_task_target_resolves_output_limit_alias():
+    benchmark = BenchmarkRunConfig.model_validate(
+        {"target": "harbor:example", "agent": "pi_agent", "run": {"max_output_tokens": 16384}}
+    )
+    assert benchmark.run == {"responses_create_params": {"max_output_tokens": 16384}}
+
+
+@pytest.mark.parametrize(
+    ("benchmark", "expected"),
+    [
+        ({"run": {"temperature": 0.7}}, "+temperature=0.7"),
+        (
+            {
+                "target": "harbor:example",
+                "agent": "pi_agent",
+                "run": {"responses_create_params": {"top_p": 0.9}},
+            },
+            "+responses_create_params.top_p=0.9",
+        ),
+    ],
+    ids=["alias", "task-target"],
+)
+def test_saved_config_renders_run_keys_as_saved(capsys, benchmark, expected):
+    config = SubmitConfig.model_validate(
+        _config(driver={**DRIVER, "benchmarks": {"gpqa": benchmark}}, otel={"enabled": False}),
+        context={SAVED_CONFIG: True},
+    )
+
+    SlurmExecutor().run(config, dry_run=True)
+
+    script = capsys.readouterr().out
+    assert expected in script
+    assert "+responses_create_params.temperature=" not in script
 
 
 def test_implicit_placement_single_compute():

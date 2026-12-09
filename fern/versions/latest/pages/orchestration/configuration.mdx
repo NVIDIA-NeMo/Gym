@@ -4,7 +4,7 @@ description: "Every field of the gym eval submit config, with defaults and valid
 position: 3
 ---
 
-A submit config is a YAML file with the top-level sections `services`, `compute`, `driver`, `job`, and optionally `otel`. All models are strict: an unknown key anywhere is an error, which is how typos surface. Top-level keys that start with `_` are the exception; they are [scratch namespaces](/orchestration#scratch-keys) for interpolation and are dropped before validation.
+A submit config is a YAML file with the top-level sections `services`, `compute`, `driver`, `job`, and optionally `otel`. Structured sections reject unknown keys. Open override mappings such as `run` preserve arbitrary benchmark settings. Top-level keys that start with `_` are [scratch namespaces](/orchestration#scratch-keys) for interpolation and are dropped before validation.
 
 Fields without a default are required.
 
@@ -224,6 +224,29 @@ Each key under `driver.benchmarks` is a benchmark name. It must match `^[A-Za-z0
 
 `prepare` and `run` are nested mappings that are flattened to Hydra overrides: `{split: benchmark, config_paths: [a.yaml, b.yaml]}` becomes `+split=benchmark` and `+config_paths=[a.yaml,b.yaml]`, and nested keys become dotted paths.
 
+At the top level of `run`, submit also accepts the aliases `concurrency`, `temperature`, `top_p`, and `max_output_tokens`. Use one spelling per option. Hyphenated `top-p` and `max-output-tokens` work too. These two forms render the same arguments:
+
+```yaml
+# Aliases
+run:
+  concurrency: 32
+  temperature: 0.7
+  max_output_tokens: 16384
+```
+
+```yaml
+# Configuration paths
+run:
+  num_samples_in_parallel: 32
+  responses_create_params:
+    temperature: 0.7
+    max_output_tokens: 16384
+```
+
+A task `target` uses its harness to send model requests. Submit rejects `responses_create_params` settings other than `max_output_tokens`, including the `temperature` and `top_p` aliases. Use equivalent harness settings where available. `max_output_tokens` sets the harness's output limit. If a model-backed harness has no such setting, `gym eval run` rejects the option when the job starts.
+
+For other settings, use their configuration paths. An unused override can pass validation without a warning.
+
 Submit sets a few defaults on `run` that you can override:
 
 | Key | Default | Effect |
@@ -333,7 +356,7 @@ Schema validation runs when the config is composed, before anything is rendered 
 - **Multi-node data parallelism** requires `number_of_instances` to be evenly divisible by the number of nodes, unless the Ray Serve gateway is in use.
 - **Policy wiring** conflicts, as described above.
 - **Benchmark `command`** combined with `run` or `resumable` is rejected.
-- **Benchmark `target`** without an `agent`, `agent` or `sandbox` without a `target`, an empty `target` or `agent`, `target` combined with `command`, or `target` with `only_tasks`, `exclude_tasks` or `skip_unloadable` under `run` (`gym eval run` takes those only as command-line flags) is rejected.
+- **Benchmark `target`** without an `agent`, `agent` or `sandbox` without a `target`, an empty `target` or `agent`, `target` combined with `command`, or `target` with `only_tasks`, `exclude_tasks` or `skip_unloadable` under `run` (`gym eval run` takes those only as command-line flags) is rejected. A target also rejects response parameters other than the harness output limit, as described above.
 - **Pool agreement** (checked at render time, not by `--resolve-only`). Pools used together by one job must agree on `partition`, tasks, GPUs, and extra directives. A mismatch fails `--dry-run` and the real submit.
 
 Mount source existence, SSH reachability, and OTel destination checks happen later, at submit time.

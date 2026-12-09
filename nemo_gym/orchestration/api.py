@@ -35,6 +35,7 @@ from pydantic import (
     model_validator,
 )
 
+from nemo_gym.config.eval_run import EVAL_RUN_FLAG_PATHS
 from nemo_gym.config.secret_utils import MASKED_VALUE, mask_url_passwords
 from nemo_gym.orchestration.executors.script_templates import bash_var
 
@@ -588,6 +589,31 @@ class BenchmarkRunConfig(_StrictModel):
     # the exports (see ReverifyStepConfig).
     reverify: dict[str, ReverifyStepConfig] = {}
 
+    @field_validator("run")
+    @classmethod
+    def _resolve_run_aliases(cls, run: dict[str, Any], info: ValidationInfo) -> dict[str, Any]:
+        if info.context and info.context.get(SAVED_CONFIG):
+            return run
+
+        resolved = run.copy()
+        alias_by_path: dict[str, str] = {}
+        for alias in run:
+            if path := EVAL_RUN_FLAG_PATHS.get(alias.replace("_", "-")):
+                parent, _, key = path.rpartition(".")
+                group = resolved.get(parent, {}) if parent else resolved
+                if not isinstance(group, dict):
+                    raise ValueError(f"`run.{alias}` requires `run.{parent}` to be a mapping.")
+                if path in resolved or key in group:
+                    other = alias_by_path.get(path, path)
+                    raise ValueError(f"`run.{alias}` and `run.{other}` set the same option. Use only one spelling.")
+                alias_by_path[path] = alias
+                value = resolved.pop(alias)
+                if parent:
+                    resolved[parent] = {**group, key: value}
+                else:
+                    resolved[key] = value
+        return resolved
+
     @model_validator(mode="after")
     def _validate_command(self, info: ValidationInfo) -> "BenchmarkRunConfig":
         if unnamed := [name for name in self.reverify if not _REVERIFY_STEP_NAME_RE.fullmatch(name)]:
@@ -623,6 +649,19 @@ class BenchmarkRunConfig(_StrictModel):
                 "`gym eval run` does not read them: it takes task selection and the unloadable waiver only as "
                 "command-line flags, which a submitted target does not pass."
             )
+        if self.target is not None and not (info.context and info.context.get(SAVED_CONFIG)):
+            params = self.run.get("responses_create_params", {})
+            parameter_paths = {path for path in self.run if path.startswith("responses_create_params.")}
+            if isinstance(params, dict):
+                parameter_paths.update(f"responses_create_params.{key}" for key in params)
+            else:
+                parameter_paths.add("responses_create_params")
+            if unsupported := sorted(parameter_paths - {EVAL_RUN_FLAG_PATHS["max-output-tokens"]}):
+                paths = ", ".join(f"`run.{path}`" for path in unsupported)
+                raise ValueError(
+                    f"A task `target` cannot use {paths} after resolving aliases. The harness sends its own model "
+                    "requests. Remove those overrides, or use an equivalent harness setting if available."
+                )
         if self.target is not None and self.command is not None:
             raise ValueError(
                 "A benchmark sets both `command` and `target`, but a target runs through `gym eval run`, "

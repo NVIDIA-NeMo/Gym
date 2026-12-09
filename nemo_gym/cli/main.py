@@ -31,6 +31,7 @@ from nemo_gym import NEMO_GYM_EXTRA_ROOTS_ENV_VAR_NAME, _augment_sys_path
 from nemo_gym._moved_paths import moved_names_getattr
 from nemo_gym.artifacts.exporter_registry import DEFAULT_RUN_EXPORTER, RUN_EXPORTERS
 from nemo_gym.cli.utils import exit_cleanly_on_config_error, exit_cleanly_on_job_error
+from nemo_gym.config.eval_run import EVAL_RUN_FLAG_PATHS
 from nemo_gym.environment.assets import asset_config_path
 from nemo_gym.package_info import __description__
 from nemo_gym.utils.text import did_you_mean
@@ -1689,14 +1690,14 @@ COMMANDS = {
                 "Dispatch repeats round by round rather than each task's back to back.",
             ),
             _value_flag("prompt-config", "prompt_config", "Prompt template YAML to apply."),
-            _value_flag("concurrency", "num_samples_in_parallel", "Maximum number of concurrent samples."),
+            _value_flag("concurrency", EVAL_RUN_FLAG_PATHS["concurrency"], "Maximum number of concurrent samples."),
             _value_flag("split", "split", "Dataset split to use (train, validation, or benchmark)."),
             MODEL,
             MODEL_URL,
             MODEL_API_KEY,
-            _value_flag("temperature", "responses_create_params.temperature", "Sampling temperature."),
-            _value_flag("top-p", "responses_create_params.top_p", "Nucleus sampling top-p."),
-            _value_flag("max-output-tokens", "responses_create_params.max_output_tokens", "Maximum output tokens."),
+            _value_flag("temperature", EVAL_RUN_FLAG_PATHS["temperature"], "Sampling temperature."),
+            _value_flag("top-p", EVAL_RUN_FLAG_PATHS["top-p"], "Nucleus sampling top-p."),
+            _value_flag("max-output-tokens", EVAL_RUN_FLAG_PATHS["max-output-tokens"], "Maximum output tokens."),
             _bool_flag(
                 "disable-aggregation",
                 "disable_aggregation",

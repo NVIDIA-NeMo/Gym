@@ -117,6 +117,52 @@ class TestEvalSubmitFlatConfig:
         assert captured["config"].driver.env == {"FOO": "bar"}
 
 
+@pytest.mark.parametrize(
+    "compute",
+    [COMPUTE, {"cluster": {"type": "kubernetes", "namespace": "gpu", "pvc_name": "workspace"}}],
+    ids=["slurm", "kubernetes"],
+)
+def test_submit_dry_run_uses_the_collector_paths_for_run_aliases(tmp_path, monkeypatch, capsys, compute):
+    profile = {
+        "services": {},
+        "compute": compute,
+        "driver": {
+            "benchmarks": {
+                "gpqa": {
+                    "run": {
+                        "temperature": 0.7,
+                        "concurrency": 32,
+                        "max_output_tokens": 16384,
+                        "top-p": 0.9,
+                        "responses_create_params": {"metadata": {"experiment": "example"}},
+                        "custom_agent": {"temperature": 0.1},
+                    },
+                },
+            },
+        },
+        "job": JOB,
+        "otel": {"enabled": False},
+    }
+    config_path = tmp_path / "submit.yaml"
+    config_path.write_text(yaml.safe_dump(profile))
+    monkeypatch.setattr(sys, "argv", ["gym", "eval", "submit", "-c", str(config_path), "--dry-run"])
+
+    main()
+
+    script = capsys.readouterr().out
+    for expected in (
+        "+responses_create_params.temperature=0.7",
+        "+num_samples_in_parallel=32",
+        "+responses_create_params.max_output_tokens=16384",
+        "+responses_create_params.top_p=0.9",
+        "+responses_create_params.metadata.experiment=example",
+        "+custom_agent.temperature=0.1",
+    ):
+        assert expected in script
+    for alias in ("+temperature=", "+concurrency=", "+max_output_tokens=", "+top-p="):
+        assert alias not in script
+
+
 class TestEvalSubmitSelect:
     MULTI_DRIVER = {"container": "gym:latest", "benchmarks": {"gsm8k": {}, "aime": {}, "math": {}}}
 
