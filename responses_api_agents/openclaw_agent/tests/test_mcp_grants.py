@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
+from nemo_gym.agents import AgentSeedSessionRequest
 from nemo_gym.sandbox import SandboxExecResult
 from responses_api_agents.openclaw_agent.app import _mcp_probe_problem
 from responses_api_agents.openclaw_agent.tests.test_sandbox import close_body, seed, setup  # noqa: F401
@@ -112,6 +113,24 @@ def skipped(closed) -> list[str]:
     ]
 
 
+@pytest.mark.parametrize(
+    ("seconds", "entry"), [(None, {}), (2.5, {"requestTimeoutMs": 2500}), (1e-4, {"requestTimeoutMs": 1})]
+)
+def test_mcp_tool_timeout_is_written_as_request_timeout_ms(setup, seconds, entry):  # noqa: F811
+    # OpenClaw 2026.11.5 rejects the whole configuration when a server still carries the retired `timeout` alias.
+    agent, _ = setup
+    agent.config.mcp_tool_timeout_seconds = seconds
+    body = {**seed().model_dump(mode="json"), "tool_accesses": [grant("task_tools", required=True)]}
+    servers, required = agent._granted_mcp_servers(AgentSeedSessionRequest.model_validate(body))
+    assert servers["task_tools"] == {
+        "url": "http://resources.example:8000/task_tools/mcp",
+        "transport": "streamable-http",
+        "headers": {"x-session": "token"},
+        **entry,
+    }
+    assert required == {"task_tools"}
+
+
 @pytest.mark.parametrize("failure", list(_PROBLEM))
 @pytest.mark.parametrize("unreachable", [None, "task_tools", "extra"])
 def test_mcp_grants_are_probed_before_the_agent_runs(setup, unreachable, failure):  # noqa: F811
@@ -133,7 +152,7 @@ def test_mcp_grants_are_probed_before_the_agent_runs(setup, unreachable, failure
             "url": "http://resources.example:8000/task_tools/mcp",
             "transport": "streamable-http",
             "headers": {"x-session": "token"},
-            "timeout": 900,
+            "requestTimeoutMs": 900000,
         }
         assert probes[0]["input"]["env"]["OPENCLAW_CONFIG_PATH"] == f"{directory}/home/.openclaw/openclaw.json"
         # Each probe runs under its own supervisor and receipt, in its own directory, bounded at 120 s.

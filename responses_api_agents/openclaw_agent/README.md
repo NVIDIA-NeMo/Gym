@@ -302,7 +302,7 @@ The sandbox adapter enables `read`, `write`, `edit`, `exec`, and `process`; suba
 execution and required direct-HTTP tool grants are unsupported. MCP tool grants become streamable-HTTP
 `mcp.servers` entries, and the model sees their tools as `<grant>__<tool>`: the adapter turns off OpenClaw's tool
 search, which 2026.11.5 enables by default to hide them behind `tool_search`. `mcp_tool_timeout_seconds` sets
-their per-request timeout. Before the agent runs, the adapter connects to each grant with
+their per-request timeout (OpenClaw's `requestTimeoutMs`). Before the agent runs, the adapter connects to each grant with
 `openclaw mcp probe <grant> --json`: a required grant that does not connect fails the activation, and an optional
 one is left out and reported as an `mcp_server_skipped` gap. `probe --json` exits 0 when a connection fails on
 2026.6.11 and 1 on 2026.11.5, so a grant counts as connected only when the probe exits 0 and its JSON lists the

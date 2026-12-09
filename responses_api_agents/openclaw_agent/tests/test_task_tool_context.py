@@ -199,7 +199,7 @@ def test_a_task_server_the_environment_also_grants_is_one_server(setup, task_mcp
         config = json.loads(sandbox.files[f"{state.session.session_dir}/home/.openclaw/openclaw.json"])
         entry = {"url": GRANT_URL, "transport": "streamable-http"}
         if granted:
-            entry |= {"headers": {"x-session": "token"}, "timeout": 900}
+            entry |= {"headers": {"x-session": "token"}, "requestTimeoutMs": 900000}
         assert config["mcp"]["servers"] == {"task_tools": entry}
         client.post("/v1/agent_sessions/close", json=close_body(created.json()["agent_session_id"]))
 
