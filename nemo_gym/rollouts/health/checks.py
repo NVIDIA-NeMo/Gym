@@ -365,7 +365,22 @@ def _normalized_trajectory_calls(trajectory: dict[str, Any]) -> list[dict[str, A
     return calls
 
 
+def _is_budget_exhausted(call: dict[str, Any]) -> bool:
+    """A saved successful response stopped at its generation budget, not a transport or capture failure."""
+    status = call.get("status_code")
+    return (
+        type(status) is int
+        and 200 <= status < 400
+        and call.get("finish_reason") in _LENGTH_LIMIT_FINISH_REASONS
+        and isinstance(call.get("response"), dict)
+        and call.get("error_category") in (None, "incomplete")
+        and call.get("response_status") not in {"failed", "error", "cancelled"}
+    )
+
+
 def _is_failed(call: dict[str, Any]) -> bool:
+    if _is_budget_exhausted(call):
+        return False
     status = call.get("status_code")
     response_status = call.get("response_status")
     return (
@@ -1020,12 +1035,6 @@ def _model_call_runaway_generation(bindings: _CallBindings, subject: dict[str, i
         )
         for position, call in enumerate(bindings.matched_calls)
         if _is_repetition_stop(call)
-        or (
-            not _is_length_refusal(call)
-            and call.get("finish_reason") in _LENGTH_LIMIT_FINISH_REASONS
-            and call.get("response") is not None
-            and not _response_has_usable_output(call.get("response"))
-        )
     ]
 
 

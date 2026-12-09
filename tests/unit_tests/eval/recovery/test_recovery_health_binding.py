@@ -232,6 +232,39 @@ def test_legacy_ordinary_zero_keeps_score_but_unobserved_grading_is_unknown(tmp_
     assert snapshot(a) == before
 
 
+@pytest.mark.parametrize("repetition", [False, True])
+def test_reasoning_only_budget_exhaustion_preserves_zero_and_response_gate(tmp_path, repetition):
+    def exhaust_budget(index, item):
+        trajectory = item["ng_trajectory"]
+        call = trajectory["model_calls"][0]
+        call["token_stats"] = {"prompt_tokens": 3, "completion_tokens": 2}
+        call["response_metadata"].update(
+            response_status="incomplete", error_category="incomplete", finish_reason="max_output_tokens"
+        )
+        reasoning = {"type": "reasoning", "summary": [{"type": "summary_text", "text": "Still thinking"}]}
+        call["response"].update(
+            status="incomplete", incomplete_details={"reason": "max_output_tokens"}, output=[reasoning]
+        )
+        if repetition:
+            call["response"]["native_stop_reason"] = "repetition_detected"
+        trajectory["turns"][0].update(answer=None, reasoning_content=[reasoning])
+
+    artifacts, _ = setup(tmp_path, n=1, decorate=exhaust_budget)
+    before = snapshot(artifacts)
+    collected = collect(artifacts)
+    decision, task = evaluate(collected)
+    assert decision.counts == {"scored": 1}
+    assert decision.action.value == "noop"
+    assert task["score"] == 0.0
+    assert response_health(decision, collected.quality)[0] is (not repetition)
+    assert collected.quality["responses"]["selected"] == 1
+    assert collected.quality["responses"]["faulted"] == int(repetition)
+    summary = json.loads((artifacts / "quality_summary.json").read_text())
+    assert summary["run"]["issues"]["rollout_ended_on_failed_model_call"] == 0
+    assert summary["run"]["issues"]["model_call_runaway_generation"] == int(repetition)
+    assert all(snapshot(artifacts)[name] == digest for name, digest in before.items())
+
+
 def test_file_changed_after_producer_report_cannot_pass(tmp_path):
     a, rows = setup(tmp_path)
     original_quality = (a / "quality_summary.json").read_bytes()
