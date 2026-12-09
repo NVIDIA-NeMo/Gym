@@ -1243,19 +1243,19 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
         metadata = {**(response.metadata or {}), "prefix_pass_k": json.dumps(stats)}
         if decision is None:
             return response.model_copy(update={"metadata": metadata})
-        # A failed required commit: the turn fails with its classified cause and failure report. With
-        # count_as_zero the turn also declares that decision (`outcome_policy` is this agent's), and the
-        # Environment Server records the counted zero without verifying, as no verifier may score the work a
-        # rejected commit left behind. Otherwise its agent outcome policy retries the episode or fails it.
-        update = {
-            "status": "failed",
-            "metadata": metadata
-            | {AGENT_OUTCOME_METADATA_KEY: AgentOutcome(failure_kind=stats["failure_kind"]).model_dump_json()},
-            "failure_report": FailureReportRow.report(stats).model_dump(mode="json"),
-        }
-        if decision.action == OutcomeAction.COUNT_AS_ZERO:
-            update |= {"failure_outcome_action": decision.action, "failure_outcome_attribution": decision.attribution}
-        return response.model_copy(update=update)
+        # A failed required commit: the turn fails with its classified cause and failure report, so no verifier
+        # scores the work a failed commit left behind, and the Environment Server's agent outcome policy decides:
+        # it retries a transient provider failure and fails the rest. A rejected commit is therefore ungraded,
+        # not counted as zero: an agent turn cannot set the reward, and the Environment Server has no way yet to
+        # take a counted zero from an agent. `outcome_policy`'s decision is kept in the turn's stats.
+        return response.model_copy(
+            update={
+                "status": "failed",
+                "metadata": metadata
+                | {AGENT_OUTCOME_METADATA_KEY: AgentOutcome(failure_kind=stats["failure_kind"]).model_dump_json()},
+                "failure_report": FailureReportRow.report(stats).model_dump(mode="json"),
+            }
+        )
 
     async def _run_turn(
         self,

@@ -694,9 +694,6 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
                 )
                 if cause is None and "failure_report" in extra and not unselected:
                     action = OutcomeAction.FAIL
-                elif cause is not None and extra.get("failure_outcome_action") == OutcomeAction.COUNT_AS_ZERO:
-                    # The agent owns this failure and its policy counted it as the model's zero.
-                    action = self._declared_zero_action(cause, action)
                 elif cause is not None and cause.failure_kind == MODEL_POLICY_RESPONSE_TIMEOUT:
                     action = self._timeout_action(action)
                 elif cause is not None and cause.failure_kind == MODEL_REQUEST_ERROR and cause.http_status is None:
@@ -1545,19 +1542,6 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
             and event.foreign_error.exception_type in unconnected_types
             for event in attempts
         )
-
-    def _declared_zero_action(self, cause: NgFailureEvent, fallback: OutcomeAction) -> OutcomeAction:
-        """Count a failed reply as zero, as the agent declared for the failure its report selects.
-
-        The agent applies its own outcome policy to a failure it owns (prefix pass@K's rejected required commit) and
-        declares ``failure_outcome_action: count_as_zero`` on the classified reply. The consistency check that
-        rebuilt ``cause`` already holds, so the declaration names the failure the report selects. An environment
-        policy that selects that failure kind, or sets its own default action, overrides the declaration.
-        """
-        policy = self.config.agent_outcome_policy
-        if cause.failure_kind in policy.by_failure_kind or "default_action" in policy.model_fields_set:
-            return fallback
-        return OutcomeAction.COUNT_AS_ZERO
 
     def _timeout_action(self, fallback: OutcomeAction) -> OutcomeAction:
         """Keep the migrated agent's explicit timeout rule unless the environment overrides policy."""

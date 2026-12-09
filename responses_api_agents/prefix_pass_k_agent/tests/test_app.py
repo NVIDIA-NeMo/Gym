@@ -2034,10 +2034,10 @@ class TestSandboxSession:
 @pytest.mark.parametrize("prior_commit", [False, True])
 @pytest.mark.parametrize("reject_commit", [False, True])
 def test_required_commit_with_real_git(tmp_path, monkeypatch, reject_commit, prior_commit):
-    """A successful commit leaves the candidate's work committed; a rejected one is declared a counted zero.
+    """A successful commit leaves the candidate's work committed; a rejected one fails the turn, ungraded.
 
     `prior_commit`: the candidate committed a fix itself before the required commit was rejected. A
-    committed-only verifier would pass it, so the counted zero must not depend on what HEAD holds.
+    committed-only verifier would pass it, so a rejection must never reach the verifier.
     """
     repo = LentRepo(tmp_path / "repo")
     repo.cwd.mkdir()
@@ -2069,7 +2069,8 @@ def test_required_commit_with_real_git(tmp_path, monkeypatch, reject_commit, pri
     stats = _stats(response)
     if reject_commit:
         assert response.status == "failed"
-        assert response.model_extra["failure_outcome_action"] == "count_as_zero"
+        assert "failure_outcome_action" not in response.model_extra
+        assert stats["failure_outcome_action"] == "count_as_zero"
         assert json.loads(response.metadata[AGENT.AGENT_OUTCOME_METADATA_KEY])["failure_kind"] == (
             "git_worktree_commit_rejected"
         )
@@ -2184,7 +2185,8 @@ def test_commit_rejection_policy_is_saved_with_failure_report(monkeypatch, tmp_p
         monkeypatch, tmp_path, _result(return_code=128, stderr="identity rejected"), policy=policy
     )
     assert (response.status, stats["failure_outcome_action"]) == ("failed", action)
-    assert response.model_extra.get("failure_outcome_action") == (action if action == "count_as_zero" else None)
+    # Both decisions fail the turn: the Environment Server takes no counted zero from an agent yet.
+    assert "failure_outcome_action" not in response.model_extra
     assert stats["failure_outcome_attribution"] == "model"
     report = FailureReportRow.report(stats)
     event = report.events[report.failure_id]
@@ -2208,8 +2210,8 @@ def test_rejection_attribution_is_independent_of_action(monkeypatch, tmp_path):
         }
     ).outcome_policy
     response, stats, _ = _run_commit_attempt(monkeypatch, tmp_path, _result(return_code=1), policy=policy)
-    assert response.model_extra["failure_outcome_action"] == "count_as_zero"
-    assert response.model_extra["failure_outcome_attribution"] == "unknown"
+    assert response.status == "failed" and "failure_outcome_action" not in response.model_extra
+    assert (stats["failure_outcome_action"], stats["failure_outcome_attribution"]) == ("count_as_zero", "unknown")
     assert (stats["failure_outcome_action"], stats["failure_outcome_attribution"]) == ("count_as_zero", "unknown")
 
 
@@ -2272,10 +2274,7 @@ def test_known_origin_selects_agent_policy_instead_of_verification_policy(monkey
         stage="agent",
     )
     response, stats, _ = _run_commit_attempt(monkeypatch, tmp_path, failure, policy=policy)
-    assert (response.model_extra["failure_outcome_action"], stats["failure_outcome_action"]) == (
-        "count_as_zero",
-        "count_as_zero",
-    )
+    assert (response.status, stats["failure_outcome_action"]) == ("failed", "count_as_zero")
     assert stats["failure_outcome_attribution"] == "evaluation"
 
 

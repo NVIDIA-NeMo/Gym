@@ -32,9 +32,7 @@ renders mirror the captured harness exactly, because the candidate reads them.
 A command the sandbox could not run at all, or a call the server never answered (a dropped connection), is never
 resent, because the first copy may have changed the world; it fails the activation, and the Environment Server
 dispatches the episode again instead of scoring a world the candidate did not make. A required commit that fails
-follows `outcome_policy`: `count_as_zero` (the default for a rejected commit) is verified as the rollout left the
-sandbox, since an agent turn cannot set the reward; `fail` returns a failed turn with the classified cause and its
-failure report, and the Environment Server's agent outcome policy retries the episode or fails it.
+fails the turn with its classified cause and failure report (see Required-commit outcomes below).
 
 ## The resources server's tools
 
@@ -61,7 +59,7 @@ refused with it.
 | `interpreter` | none | e.g. `[bash, -c]`: run each command in a fresh interpreter, as mini-swe-agent does, so `BASH_ENV` is sourced |
 | `exec_env` | UTF-8 locale | variables exported before every command |
 | `commit_worktree` | false | commit the working tree before grading, for verifiers that grade committed work only (DeepSWE) |
-| `outcome_policy` | commit-specific shared stage policy | only `fail` and `count_as_zero`; controls required-commit failures independently of attribution |
+| `outcome_policy` | commit-specific shared stage policy | only `fail` and `count_as_zero`; classifies required-commit failures independently of attribution (recorded in the turn's stats; see Required-commit outcomes) |
 | `record_git_state` | false | record whether HEAD moved and how many files are staged or untracked before grading |
 | `uncommit_worktree` | false | before grading, fold commits, staged edits and new files back into unstaged edits, for verifiers that grade `git diff` (SWE-bench Verified) |
 | `offline` | false | before the replay, make hostnames unresolvable in the sandbox, for traces captured with no network (SWE-bench Pro); grading runs in the resources server's own sandbox and stays online |
@@ -74,15 +72,20 @@ refused with it.
 
 ## Required-commit outcomes
 
-When `commit_worktree` is enabled, a failed required commit never contributes a stale verifier score. Later
-Git mutations are skipped, and verification is still attempted to release the resources server's sandbox.
+When `commit_worktree` is enabled, a failed required commit never contributes a verifier score. Later Git mutations
+are skipped, and the turn fails with its classified cause (`AgentOutcome`) and its failure report. The selected
+event is the agent's `agent.git_worktree_commit` operation under the cause's kind, with a provider event and its
+explicit causes beneath it. The Environment Server closes the sessions without verifying and applies its agent
+outcome policy: it retries a transient provider failure and fails the rest, so a rejected commit is ungraded.
 
 The `outcome_policy` uses Gym's shared `StageOutcomePolicyConfig`. Preparing the commit belongs to `verification`;
-a forwarded typed failure keeps its known originating stage. Defaults count `git_worktree_commit_rejected` as
-zero/unmasked with a `model` attribution convention; provider and transport failures are ungraded/masked. The kind
+a forwarded typed failure keeps its known originating stage. Defaults classify `git_worktree_commit_rejected` as
+`count_as_zero` with a `model` attribution convention, and provider and transport failures as `fail`. The kind
 records the observed nonzero Git exit, not proof of model responsibility. Action and attribution are independently
-configurable. The result saves `failure_outcome_action`, `failure_outcome_attribution`, and the structured
-`_ng_failure_id` / `_ng_failure_events` report, including preserved provider event IDs and explicit causes.
+configurable. The turn's stats (`response.metadata.prefix_pass_k`) save `failure_outcome_action`,
+`failure_outcome_attribution`, and the structured `_ng_failure_id` / `_ng_failure_events` report. An Environment
+Server cannot yet take a counted zero from an agent, so `count_as_zero` is recorded there but not applied: a rejected
+commit is left out of pass@k rather than scored 0 (#7441).
 
 To leave a rejected commit ungraded and classify its responsibility as unknown:
 
