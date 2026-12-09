@@ -5,9 +5,8 @@ config_paths:
 - benchmarks/nemotron_3.5_super/build_container_configs/current_sota_aga.yaml
 - benchmarks/nemotron_3.5_super/build_container_configs/nt4_runtime.yaml
 
-# Reuse the existing NT4 image as the build input.
-input_container_fpath: results/vllm/vllm-openai:v0.32.0___with_gym___nt4-super-sa.sqsh
-output_container_fpath: results/vllm/vllm-openai:v0.32.0___with_gym___nt4-super.sqsh
+input_container_fpath: results/vllm/vllm-openai:v0.32.0
+output_container_fpath: results/vllm/vllm-openai:v0.32.0___nt4-super-sota.sqsh
 
 vllm:
   branch: bxyu/v0.32.0-nt4-optim
