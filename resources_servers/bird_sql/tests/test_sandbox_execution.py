@@ -16,8 +16,7 @@ import pytest
 
 from nemo_gym.client import ServerClient
 from nemo_gym.core import PROVIDER_UNAVAILABLE, VERIFIER_ERROR
-from nemo_gym.sandbox import SandboxExecResult, SandboxHandle
-from nemo_gym.sandbox.providers.local.provider import LocalProvider
+from nemo_gym.sandbox import LocalProvider, SandboxExecResult, SandboxHandle
 from nemo_gym.verification import RUNNER_FILE, SandboxVerificationConfig, SandboxVerificationError
 from resources_servers.bird_sql import sandbox_execution
 from resources_servers.bird_sql.app import BirdSqlResourcesServer, BirdSqlResourcesServerConfig, FailureCode
