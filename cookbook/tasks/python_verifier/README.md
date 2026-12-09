@@ -1,18 +1,36 @@
 # Python Verifier
 
-This recipe lets you score an agent's work with familiar Python code and libraries instead of translating the checks into shell commands.
+## What it shows
 
-## Concept
+- Scoring an agent's work with a Python `verify()` function instead of a shell script.
+- NeMo Gym calls `verify()` in `tests/verifier.py` and uses the number it returns as the reward.
 
-Python is useful when scoring relies on existing validation code, structured data, or domain libraries that would be awkward to use from a shell script. A task defines one scoring entry point with either `tests/test.sh` or `tests/verifier.py`. For a Python verifier, NeMo Gym calls the file's `verify()` function and uses the number it returns as the reward. NeMo Gym handles the shell launcher and reward files: a `tests/test.sh` shim runs `verify()` inside the sandbox with the working directory as `workspace`.
+## When to use it
 
-For definitions of task, software environment, sandbox, verifier, and reward, see [Terms used in these examples](../hello_world/README.md#terms-used-in-these-examples).
+- Use it when the check relies on existing validation code, structured data, or Python libraries that would be awkward to call from shell.
+- When the check is a few shell commands, `tests/test.sh` is simpler: start from [Hello World](../hello_world/README.md) instead.
+- When several tasks need the same checks, start from [Shared Verifier](../shared_verifier/README.md) instead.
 
-## In this example
+## How it works
 
-`tests/verifier.py` checks whether the agent created `hello-gym.txt` with the expected contents. The verifier returns `1.0` when the file matches and `0.0` when it is missing or incorrect.
+- A task has one scoring entry point: `tests/test.sh` or `tests/verifier.py`.
+- For `tests/verifier.py`, NeMo Gym supplies the shell launcher and reward files: a `tests/test.sh` shim runs `verify()` inside the sandbox with the working directory as `workspace`.
+- For task, software environment, sandbox, verifier, and reward, see [Terms used in these examples](../hello_world/README.md#terms-used-in-these-examples).
 
-## Run it
+## Files
+
+- `tests/verifier.py` returns `1.0` when the agent created `hello-gym.txt` with the expected contents, and `0.0` when it is missing or wrong.
+- `instruction.md`, `task.toml`, `environment/Dockerfile`, and `solution/solve.sh` are as in [Hello World](../hello_world/README.md).
+
+## Run
+
+- Check the tasks with their reference solutions. The oracle plays each `solution/` through the verifier and needs no model:
+
+```bash
+gym dataset validate cookbook/tasks/python_verifier --sandbox docker
+```
+
+- Run an agent on them:
 
 ```bash
 gym eval run cookbook/tasks/python_verifier --agent opencode_agent --sandbox docker \
@@ -20,49 +38,27 @@ gym eval run cookbook/tasks/python_verifier --agent opencode_agent --sandbox doc
   --model-api-key "$OPENAI_API_KEY"
 ```
 
-The command uses OpenCode because it can work with files and tools in the task sandbox while keeping model choice separate. It uses Docker for a simple local sandbox. You can replace either one with another compatible agent or sandbox provider.
-
-The command calls OpenAI's `gpt-6.1-sol` with the API key in `OPENAI_API_KEY`. Any other OpenAI-compatible endpoint works too: set `--model`, `--model-url` (its base URL) and `--model-api-key`. OpenCode asks for up to 131,072 output tokens per model call, which gpt-6.1-sol accepts. Some models allow fewer (gpt-4.1 allows 32,768 and GPT-5 128,000); with them, add `--max-output-tokens <n>` within the model's cap, such as `--max-output-tokens 16384`, or the endpoint refuses every request.
-
-## Validate it
-
-Every task ships a `solution/` (a `solve.sh` here; the parameterized dataset ships a `solution/answer.md` rendered per
-row instead). The oracle plays it through the task's verifier and expects reward 1:
-
-```bash
-gym dataset validate cookbook/tasks/python_verifier --sandbox docker
-```
-
-On a cluster, pass `--sandbox opensandbox` instead.
+- OpenCode works with files and tools in the task sandbox and leaves the model choice to you. Any compatible agent works.
+- The command calls OpenAI's `gpt-6.1-sol` with the API key in `OPENAI_API_KEY`. For any other OpenAI-compatible endpoint, set `--model`, `--model-url` (its base URL) and `--model-api-key`.
+- OpenCode asks for up to 131,072 output tokens per model call. If your model allows fewer (gpt-4.1 allows 32,768 and GPT-5 128,000), add `--max-output-tokens <n>` within its cap, such as `--max-output-tokens 16384`, or the endpoint refuses every request.
+- Docker is a simple local sandbox. On a cluster, pass `--sandbox opensandbox` instead.
 
 ## Check the result
 
-`gym dataset validate` ends with one line per task:
+- `gym dataset validate` ends with one line per task:
 
 ```text
 task_id	status	reward	verify_s	network
 python_verifier [repeat 0]	oracle solved	1.0	0.9	public
 ```
 
-The task passed when its line reads `oracle solved` and reward `1.0`; the command then exits 0.
+- Each task passed when its line reads `oracle solved` and reward `1.0`; the command then exits 0.
+- Results land in `results/harbor/validation/python_verifier/` for validate and `results/harbor/python_verifier/` for the agent run.
+- In either folder, `rollouts_run_summary.json` lists each task's `status` and `reward`, and the paths of its verifier logs, where `reward.txt` and `test-stdout.txt` show the reward `verify()` returned and the verifier's output.
 
-Each command writes its results to its own folder: `results/harbor/validation/python_verifier/` for validate and `results/harbor/python_verifier/` for the agent run. In either folder, `rollouts_run_summary.json` lists each task's `status` and `reward`, and the paths of its verifier logs, where `reward.txt` and `test-stdout.txt` show the reward `verify()` returned and the verifier's output.
+## Adapt it
 
-## Other examples
-
-### Tasks and datasets
-
-- [Hello World](../hello_world/README.md): Write your first task, run an agent on it, and see its score.
-- [Dataset](../dataset/README.md): Run several different tasks together.
-
-### Add tools
-
-- [MCP Tool](../mcp_tool/README.md): Give the agent a tool it needs for the task.
-
-### Python scoring
-
-- [Shared Verifier](../shared_verifier/README.md): Use the same checks in many tasks.
-
-### Parameterized tasks
-
-- [Parameterized Tasks](../parameterized_tasks/README.md): Make many versions of one task that differ only in their inputs.
+- Copy the folder and rename the task in `task.toml`.
+- Keep the signature `verify(workspace: Path) -> float`, and return the reward as a float, `1.0` for full credit.
+- Read the agent's files under `workspace`; anything the verifier needs beyond the standard library must be installed in `environment/Dockerfile`.
+- Change `instruction.md`, `tests/verifier.py` and `solution/solve.sh` together, and rerun `gym dataset validate` on your copy; it should still read `oracle solved` and `1.0`.

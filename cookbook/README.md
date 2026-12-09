@@ -35,4 +35,14 @@ No recipes yet.
 
 ## Add a recipe
 
-Copy the closest recipe to `cookbook/<group>/<name>/`, list it above, and run `pytest tests/unit_tests/test_cookbook.py`, which checks what every recipe needs.
+- Copy the closest recipe to `cookbook/<group>/<name>/` and list it above.
+- Write its README as short bullets, with these sections in this order:
+  - `## What it shows`: what the recipe does and what it produces.
+  - `## When to use it`: the job it fits, and the alternative to use instead when it does not, such as another recipe, an existing benchmark, or training when you can change the model's weights.
+  - `## How it works` (optional): the idea behind it, in a few bullets.
+  - `## Files` (optional): what each file holds.
+  - `## Run`: the exact commands, with every flag spelled out.
+  - `## Cost and budget` (optional): model calls, time, and spend for one run.
+  - `## Check the result`: the output a successful run prints or writes, and where to find it.
+  - `## Adapt it`: what to change to make it yours, and how to check the change.
+- Run `pytest tests/unit_tests/test_cookbook.py`, which checks what every recipe needs, including this outline.
