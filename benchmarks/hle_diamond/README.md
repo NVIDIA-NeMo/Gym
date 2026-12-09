@@ -1168,7 +1168,10 @@ equal to `hle`'s apart from those two keys:
   request. When create and setup together take longer than the 1,800 s, a run that uses its full
   budget outlives its sandbox. The same limit applies to every session preset, the three that set
   `ttl_s` themselves included (`hermes_hle_tools`, `codex_hle_tools`, `openclaw_hle_tools`), and has
-  not been seen in a run.
+  not been seen in a run. `codex_hle_tools` reserves more than the 1,800 s: its 17,400 s hold every
+  setup step `codex_agent` sets a timeout on, each at its full timeout, and the time a full-budget
+  run needs afterwards (its section). A create that takes the provider longer than 1,200 s is not
+  reserved there either.
 - Egress: `network_access: model_only` (code-only) or `model_and_tools` (search), as before; the
   policy allows the model server's host and, for `model_and_tools`, each granted tool server's host.
   Such a sandbox cannot download a runtime, so OpenCode runs the science image's
@@ -1739,9 +1742,19 @@ What differs:
   have.
 - **Tool-call timeout:** `mcp_tool_timeout_seconds: 300`, as on `opencode_hle_tools`. It is also the
   default of the pinned CLI.
-- **Sandbox lifetime:** `ttl_s: 16200`, which is the 1,200 s ready wait plus `codex_agent`'s default 600 s
-  for setup plus the 14,400 s run budget. The runtime is in the image, so setup installs nothing: it
-  prepares the session directory and checks the runtime's version.
+- **Sandbox lifetime:** `ttl_s: 17400`. The lifetime starts when the seed asks for the sandbox, and every
+  step `codex_agent` sets a timeout on is reserved at that timeout: 1,200 s for the ready wait, 30 s to
+  create the workdir, and `codex_agent`'s default 600 s for a setup command twice, once to prepare the
+  session directory and once to check the runtime's version (the runtime is in the image, so setup
+  installs nothing). Then come the 14,400 s run budget and 270 s for what follows a run that uses all of
+  it: 90 s for the supervisor to stop Codex and write its receipt, and 60 s each to confirm the stop, to
+  confirm a rollout stop and to collect the transcript the row is graded on. That is 17,100 s. The other
+  300 s are a margin, not a bound, for what the adapter sets no timeout on: its two uploads, the
+  provider's poll for a finished command and the hop from the seed to the activation. A test runs the
+  seed with every step at its timeout and holds the lifetime to the 17,100 s; no run at the full budget
+  has checked it. Not reserved: a create that takes the provider longer than 1,200 s (Agent sessions >
+  Sandbox, Known limit) and a wait for one of the agent's `concurrency` slots, which comes before the
+  run budget starts.
 - **Rows:** the 728 text rows.
 
 The agent is `hle_diamond_codex_reference_agent`; `sandbox_docker_local.yaml` refuses it unless
@@ -1880,9 +1893,11 @@ made an explicit `null` on OpenClaw, and the Codex preset dropped its 1,800 s in
 (`sandbox_install_timeout_seconds`, now `codex_agent`'s default 600 s). One row of each of those three
 presets ran again on 2026-12-04 at commit `f5ec6efc73` with the same settings: each completed with no
 failure row and was judged, the resolved lifetimes were 17,400 s (Hermes, OpenClaw) and 16,200 s (Codex),
-and the Codex row ran on the image rebuilt that day for its package name. The table shows the 2026-11-30
-rows. With a 1,800 s run budget these reruns show that the presets start and finish with the new values,
-not that a full-budget run fits inside the lifetime. Common settings: GPT-6 Astra through
+and the Codex row ran on the image rebuilt that day for its package name. Codex's `ttl_s` was raised to
+17,400 after those reruns (its section); no row has run with that value, and only a unit test covers it.
+The table shows the 2026-11-30 rows. With a 1,800 s run budget these reruns show that the presets start
+and finish with the values they had on 2026-12-04, not that a full-budget run fits inside the lifetime.
+Common settings: GPT-6 Astra through
 `--model-type litellm_model` with `high` effort requested on the model server
 (`extra_body.reasoning_effort=high`), `judge_openai.yaml` with its default judge
 (`openai/openai/gpt-5.6-luna` at `medium`), `--limit 1`, each image pulled by digest from a private

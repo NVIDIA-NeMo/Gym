@@ -66,12 +66,26 @@ hle_diamond_codex_reference_agent:
       sandbox_config:
         # The Codex target of the reference image.
         image: ${oc.env:CODEX_REFERENCE_SANDBOX_IMAGE,gym-codex-hle-reference:local}
-        # The TTL starts when the seed creates the sandbox, so it covers the ready wait (ready_timeout_s, 1,200 s,
-        # which bounds the image pull), setup in the started sandbox (sandbox_install_timeout_seconds, 600 s by
-        # default: the runtime is in the image) and the run budget: 1,200 + 600 + 14,400. The sum is nominal,
-        # not a hard bound: the install timeout applies to each setup command and is counted once, and no time
-        # is left after a run that uses its full budget (README, Agent sessions > Sandbox, "Known limit").
-        ttl_s: 16200
+        # The TTL starts when the seed asks for the sandbox, and the run budget starts only after the seed. Every
+        # step codex_agent sets a timeout on is reserved at that timeout, and so is the time a run that uses its
+        # whole budget still needs the sandbox for:
+        #      1,200  the wait until the sandbox is ready (ready_timeout_s, which bounds the image pull)
+        #   +     30  creating the workdir
+        #   +    600  preparing the session directory (sandbox_install_timeout_seconds, 600 s by default)
+        #   +    600  checking the runtime's version (the same timeout again: it applies to each setup
+        #             command; the runtime is in the image, so nothing is installed)
+        #   + 14,400  the run budget (timeout)
+        #   +    270  after the run: 90 for the supervisor to stop Codex and write its receipt, then 60 each
+        #             (session_close_timeout_seconds) to confirm the stop, to confirm a rollout stop and to
+        #             collect the transcript the row is graded on
+        #   +    300  margin, not a bound, for what the adapter sets no timeout on: its two uploads, the
+        #             provider's poll for a finished command, the hop from the seed to the activation
+        #   = 17,400
+        # A test runs the seed with every step at its timeout and holds the lifetime to the first six terms. Not
+        # reserved: a create that takes the provider longer than ready_timeout_s (README, Agent sessions >
+        # Sandbox, "Known limit"), and a wait for one of the agent's `concurrency` slots, which comes before the
+        # run budget starts.
+        ttl_s: 17400
         workdir: /workspace
         entrypoint:
         - sleep

@@ -18,7 +18,8 @@ import json
 import re
 import shlex
 from pathlib import Path
-from unittest.mock import MagicMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import yaml
@@ -978,6 +979,67 @@ class TestAgentSessions:
         run_budget = config.sandbox_runner_timeout_seconds if harness == "hermes_agent" else config.timeout
         sandbox = config.sandbox_config
         assert sandbox["ttl_s"] >= sandbox["ready_timeout_s"] + config.sandbox_install_timeout_seconds + run_budget
+
+    async def test_codex_sandbox_outlives_a_setup_that_uses_every_timeout_in_full(self, monkeypatch):
+        """The sandbox's lifetime starts with the request that creates it. codex_agent's seed then waits for the
+        sandbox and runs several commands in it, each with a timeout of its own, and the run budget starts only
+        after the seed. The seed runs here as shipped, in a sandbox where each of those steps takes all the time
+        it is allowed. What is then left of the preset's lifetime must hold the run budget and the steps that
+        follow a run which uses all of it, up to collecting the transcript the row is graded on.
+
+        Not covered: what the adapter sets no timeout on (its uploads, the hop to the activation, a wait for an
+        agent slot), and a provider that takes longer than ready_timeout_s to hand the sandbox over."""
+        import responses_api_agents.codex_agent.app as codex_app
+        from nemo_gym.agents import AgentSeedSessionRequest
+        from nemo_gym.agents.utils.supervisor_client import supervision_timeouts
+
+        resolved = _resolve("codex_hle_tools.yaml")
+        settings = OmegaConf.to_container(get_first_server_config_dict(resolved, CODEX_REFERENCE_AGENT), resolve=True)
+        config = codex_app.CodexAgentConfig.model_validate(settings | {"name": CODEX_REFERENCE_AGENT})
+
+        class Sandbox:
+            """Records how long each step may take, in place of running it."""
+
+            async def start(self, spec):
+                self.spec, self.allowed = spec, [spec.ready_timeout_s]
+
+            async def exec(self, command, *, timeout_s, **_):
+                self.allowed.append(timeout_s)
+                version = f"codex-cli {config.codex_version}\n" if command.endswith(" --version") else ""
+                return SimpleNamespace(error_type=None, return_code=0, stdout=version, stderr="")
+
+            async def upload(self, source, destination):
+                pass
+
+        sandbox = Sandbox()
+        client = MagicMock(spec=ServerClient, global_config_dict=resolved)
+        client._build_server_base_url.return_value = "http://192.0.2.20:12000"
+        monkeypatch.setattr(codex_app, "resolve_provider_config", MagicMock())
+        monkeypatch.setattr(codex_app, "get_global_config_dict", MagicMock(return_value=resolved))
+        # The policy the seed asks for needs a provider that enforces one; the lifetime does not depend on it.
+        monkeypatch.setattr(
+            codex_app,
+            "create_provider",
+            MagicMock(return_value=SimpleNamespace(name="opensandbox", aclose=AsyncMock())),
+        )
+        monkeypatch.setattr(codex_app, "AsyncSandbox", MagicMock(return_value=sandbox))
+        seed = AgentSeedSessionRequest.model_validate(
+            {
+                "agent_session_id": "session",
+                "episode_id": {"rollout_id": "rollout", "attempt": 0},
+                "task_id": {"taskset": "hle_diamond_text", "task_id": "0"},
+            }
+        )
+        await codex_app.CodexAgent(config=config, server_client=client)._seed_agent_session_state(seed)
+
+        # After a run that uses its whole budget, the launch command may take this much longer, while the
+        # supervisor stops Codex and writes its receipt. SandboxSession then confirms the stop, confirms a rollout
+        # stop and collects the transcript, each within the close timeout.
+        close = config.session_close_timeout_seconds
+        _, launch_deadline = supervision_timeouts(timeout=config.timeout, close_timeout=close)
+        after_run = launch_deadline - config.timeout + 3 * close
+        left = sandbox.spec.ttl_s - sum(sandbox.allowed)
+        assert left >= config.timeout + after_run, f"the seed's steps may take {sandbox.allowed} s"
 
     @pytest.mark.parametrize(
         ("config_file", "agent_name", "hle_agent_name"),
