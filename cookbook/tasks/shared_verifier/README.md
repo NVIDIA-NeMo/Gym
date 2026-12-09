@@ -1,20 +1,24 @@
 # Shared Verifier
 
-This recipe helps you keep scoring consistent across tasks without copying and maintaining the same Python logic.
+## What it shows
 
-## Concept
+- Two tasks that score with NeMo Gym's shared verifier code instead of copying the same Python logic.
+- One task reuses a complete verifier with its own settings; the other writes its own verifier on a shared helper.
 
-Python verifiers can reuse a complete verifier or build task-specific checks from shared helpers. The shared code can come from NeMo Gym's curated collection of reusable verifiers and helper functions, another Python package, or code maintained with the dataset.
+## When to use it
 
-NeMo Gym packages the referenced code with each materialized task so the resulting task remains reproducible.
+- Use it when several tasks check similar things and you want one tested copy of the checks.
+- For a single task with its own Python check, [Python Verifier](../python_verifier/README.md) is simpler.
+- When the tasks also share one instruction pattern and differ only in their inputs, use [Parameterized Tasks](../parameterized_tasks/README.md) instead.
 
-The shared helpers come from `nemo_gym.verifiers.files`, which NeMo Gym vendors into the verifier sandbox beside the task's `verifier.py`, so nothing needs installing in the task image.
+## How it works
 
-For definitions of task, software environment, sandbox, verifier, and reward, see [Terms used in these examples](../hello_world/README.md#terms-used-in-these-examples).
+- A Python verifier can reuse a complete verifier or build task-specific checks from shared helpers. The shared code can come from NeMo Gym's collection of verifiers and helpers, another Python package, or code kept with the dataset.
+- The helpers here come from `nemo_gym.verifiers.files`, which NeMo Gym vendors into the verifier sandbox beside the task's `verifier.py`, so nothing needs installing in the task image.
+- NeMo Gym packages the referenced code with each materialized task, so the task stays reproducible.
+- For task, software environment, sandbox, verifier, and reward, see [Terms used in these examples](../hello_world/README.md#terms-used-in-these-examples).
 
-## In this example
-
-This example is one dataset with two complete task folders at its root:
+## Files
 
 ```text
 shared_verifier/
@@ -22,22 +26,28 @@ shared_verifier/
 │   ├── instruction.md
 │   ├── task.toml
 │   ├── environment/Dockerfile
+│   ├── solution/solve.sh
 │   └── tests/verifier.py
 └── uppercase-greeting/
     ├── instruction.md
     ├── task.toml
     ├── environment/Dockerfile
+    ├── solution/solve.sh
     └── tests/verifier.py
 ```
 
-Both tasks need to inspect a text file, so their `tests/verifier.py` entry points reuse tested NeMo Gym code instead of duplicating common checks. Each task only defines what is unique:
-
 - `exact-greeting/tests/verifier.py` reuses NeMo Gym's complete `text_file_equals` verifier with task-specific settings.
-- `uppercase-greeting/tests/verifier.py` defines its own verifier and uses NeMo Gym's `read_text` helper inside it.
+- `uppercase-greeting/tests/verifier.py` defines its own `verify()` and uses NeMo Gym's `read_text` helper inside it.
 
-Both files expose the same `verify()` entry point. The difference is how much scoring logic each task reuses.
+## Run
 
-## Run it
+- Check the tasks with their reference solutions. The oracle plays each `solution/` through the verifier and needs no model:
+
+```bash
+gym dataset validate cookbook/tasks/shared_verifier --sandbox docker
+```
+
+- Run an agent on them:
 
 ```bash
 gym eval run cookbook/tasks/shared_verifier --agent opencode_agent --sandbox docker \
@@ -45,24 +55,14 @@ gym eval run cookbook/tasks/shared_verifier --agent opencode_agent --sandbox doc
   --model-api-key "$OPENAI_API_KEY"
 ```
 
-The command uses OpenCode because it can work with files and tools in the task sandbox while keeping model choice separate. It uses Docker for a simple local sandbox. You can replace either one with another compatible agent or sandbox provider.
-
-The command calls OpenAI's `gpt-6.1-sol` with the API key in `OPENAI_API_KEY`. Any other OpenAI-compatible endpoint works too: set `--model`, `--model-url` (its base URL) and `--model-api-key`. OpenCode asks for up to 131,072 output tokens per model call, which gpt-6.1-sol accepts. Some models allow fewer (gpt-4.1 allows 32,768 and GPT-5 128,000); with them, add `--max-output-tokens <n>` within the model's cap, such as `--max-output-tokens 16384`, or the endpoint refuses every request.
-
-## Validate it
-
-Every task ships a `solution/` (a `solve.sh` here; the parameterized dataset ships a `solution/answer.md` rendered per
-row instead). The oracle plays it through the task's verifier and expects reward 1:
-
-```bash
-gym dataset validate cookbook/tasks/shared_verifier --sandbox docker
-```
-
-On a cluster, pass `--sandbox opensandbox` instead.
+- OpenCode works with files and tools in the task sandbox and leaves the model choice to you. Any compatible agent works.
+- The command calls OpenAI's `gpt-6.1-sol` with the API key in `OPENAI_API_KEY`. For any other OpenAI-compatible endpoint, set `--model`, `--model-url` (its base URL) and `--model-api-key`.
+- OpenCode asks for up to 131,072 output tokens per model call. If your model allows fewer (gpt-4.1 allows 32,768 and GPT-5 128,000), add `--max-output-tokens <n>` within its cap, such as `--max-output-tokens 16384`, or the endpoint refuses every request.
+- Docker is a simple local sandbox. On a cluster, pass `--sandbox opensandbox` instead.
 
 ## Check the result
 
-`gym dataset validate` ends with one line per task:
+- `gym dataset validate` ends with one line per task:
 
 ```text
 task_id	status	reward	verify_s	network
@@ -70,25 +70,13 @@ exact-greeting [repeat 0]	oracle solved	1.0	0.9	public
 uppercase-greeting [repeat 0]	oracle solved	1.0	0.9	public
 ```
 
-Each task passed when its line reads `oracle solved` and reward `1.0`; the command then exits 0.
+- Each task passed when its line reads `oracle solved` and reward `1.0`; the command then exits 0.
+- Results land in `results/harbor/validation/shared_verifier/` for validate and `results/harbor/shared_verifier/` for the agent run.
+- In either folder, `rollouts_run_summary.json` lists each task's `status` and `reward`, and the paths of its verifier logs, where `reward.txt` and `test-stdout.txt` show the reward each task's `verify()` returned and the verifier's output.
 
-Each command writes its results to its own folder: `results/harbor/validation/shared_verifier/` for validate and `results/harbor/shared_verifier/` for the agent run. In either folder, `rollouts_run_summary.json` lists each task's `status` and `reward`, and the paths of its verifier logs, where `reward.txt` and `test-stdout.txt` show the reward each task's `verify()` returned and the verifier's output.
+## Adapt it
 
-## Other examples
-
-### Tasks and datasets
-
-- [Hello World](../hello_world/README.md): Write your first task, run an agent on it, and see its score.
-- [Dataset](../dataset/README.md): Run several different tasks together.
-
-### Add tools
-
-- [MCP Tool](../mcp_tool/README.md): Give the agent a tool it needs for the task.
-
-### Python scoring
-
-- [Python Verifier](../python_verifier/README.md): Check the agent's work with Python.
-
-### Parameterized tasks
-
-- [Parameterized Tasks](../parameterized_tasks/README.md): Make many versions of one task that differ only in their inputs.
+- Copy the folder and replace the two tasks with yours. Give each task a unique `name` in its `task.toml`.
+- Where a complete verifier in `nemo_gym.verifiers` fits, call it with your settings, as `exact-greeting` does.
+- Where it does not, write your own `verify()` and call the shared helpers inside it, as `uppercase-greeting` does.
+- Rerun `gym dataset validate` on your copy after each change; every task should still read `oracle solved` and `1.0`.
