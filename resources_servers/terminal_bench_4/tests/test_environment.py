@@ -26,22 +26,27 @@ from resources_servers.terminal_bench_4.task import TaskSettings
 REPOSITORY = Path(__file__).resolve().parents[3]
 
 
-async def test_preparation_shares_placement_with_verifier_and_logs_helper(tmp_path, monkeypatch):
+@pytest.mark.parametrize("limit", [1, None])
+async def test_preparation_shares_placement_with_verifier_and_logs_helper(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: int | None
+) -> None:
     from resources_servers.terminal_bench_4 import lifecycle, shared_logs
 
     env, *_ = make_environment(tmp_path, monkeypatch, config={"efs_logs_host_path": "/mnt/efs/data/shared"})
     monkeypatch.setattr(module.Environment, "start", AsyncMock())
     monkeypatch.setattr(module.Environment, "healthcheck", AsyncMock())
+    monkeypatch.setattr(module.Environment, "stop", AsyncMock())
     helper = MagicMock()
     monkeypatch.setattr(shared_logs, "AsyncSandbox", helper)
     monkeypatch.setattr(shared_logs.SharedLogs, "start", AsyncMock())
+    monkeypatch.setattr(shared_logs.SharedLogs, "stop", AsyncMock())
     session = lifecycle.Session(
         identity="one",
         owner="owner",
         request=SimpleNamespace(task_name=env.task.name, task_ref="ref"),
         session_id="episode",
         directory=tmp_path / "trial",
-        slots=asyncio.Semaphore(1),
+        slots=asyncio.Semaphore(limit) if limit is not None else None,
         config=SimpleNamespace(environment=env.config),
     )
     await lifecycle.prepare_session(session, SimpleNamespace(load=AsyncMock(return_value=env.task)))
@@ -50,6 +55,13 @@ async def test_preparation_shares_placement_with_verifier_and_logs_helper(tmp_pa
     assert helper.call_args.args[1].metadata[PLACEMENT_GROUP_KEY] == group
     assert session.environment.build_spec().metadata[PLACEMENT_GROUP_KEY] == group
     assert session.verifier_environment.build_spec().metadata[PLACEMENT_GROUP_KEY] == group
+    assert session.owns_slot == (limit is not None)
+    if session.slots is not None:
+        assert session.slots.locked()
+    await lifecycle.cleanup(session)
+    assert session.phase == "closed" and not session.owns_slot
+    if session.slots is not None:
+        assert session.slots._value == limit
 
 
 def profile_compose_overrides(benchmark):

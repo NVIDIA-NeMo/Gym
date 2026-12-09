@@ -14,6 +14,7 @@ from resources_servers.terminal_bench_4.environment import Environment
 from resources_servers.terminal_bench_4.models import AgentTermination
 from resources_servers.terminal_bench_4.resource_limits import sandbox_resource_limit
 from resources_servers.terminal_bench_4.shared_logs import SharedLogs
+from resources_servers.terminal_bench_4.task import PackageLoader
 from resources_servers.terminal_bench_4.transfers import download_dir
 from resources_servers.terminal_bench_4.verifier import restore, run_verifier
 
@@ -52,7 +53,7 @@ class Session:
     diagnostics: list = field(default_factory=list)
     recorded_resources: list = field(default_factory=list)
     owns_slot: bool = False
-    slots: Any = None
+    slots: asyncio.Semaphore | None = None
     config: Any = None
     persist: Callable = field(default=lambda: None, repr=False)
     # Episode sessions: the seed request, the SandboxAccess response or the HTTP
@@ -120,15 +121,16 @@ async def cleanup(session):
     session.persist()
 
 
-async def prepare_session(session, loader):
+async def prepare_session(session: Session, loader: PackageLoader) -> None:
     # The reference creates these even for providers without host mounts. In
     # particular, the convention directory must remain a directory if a remote
     # type probe fails and the optional file download is attempted instead.
     for relative in ("agent", "verifier", "artifacts/logs/artifacts"):
         (session.directory / relative).mkdir(parents=True, exist_ok=True)
     session.result = {"runtime": "gym-tb4-native", "runtime_version": NATIVE_VERSION, "started_at": now()}
-    await session.slots.acquire()
-    session.owns_slot = True
+    if session.slots is not None:
+        await session.slots.acquire()
+        session.owns_slot = True
     session.task = await loader.load(session.request.task_name, session.request.task_ref)
     # Before any sandbox starts or the agent runs: this task's settings could not produce a valid verification.
     session.config.environment.require_exec_limit_covers(

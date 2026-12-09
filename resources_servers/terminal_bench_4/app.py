@@ -81,7 +81,9 @@ class TerminalBench4Config(BaseResourcesServerConfig):
     manifest_path: Path = BENCHMARK / "manifest.json"
     artifacts_dir: Path = Path("results/terminal_bench_4/resources")
     environment: EnvironmentConfig
-    max_concurrent_sessions: int = Field(default=8, gt=0)
+    max_concurrent_sessions: int | None = Field(
+        default=8, gt=0, description="Concurrent task sessions; null disables the limit."
+    )
     shutdown_timeout_sec: float = Field(default=30, ge=0)
     seeded_session_timeout_sec: float = Field(default=10 * 60 * 60, gt=0)
     task_download_dir: Path | None = None
@@ -196,7 +198,7 @@ def _scored_verifier_failure(diagnostics) -> str | None:
 class TerminalBench4ResourcesServer(SimpleResourcesServer):
     config: TerminalBench4Config
 
-    def model_post_init(self, context):
+    def model_post_init(self, context: object) -> None:
         super().model_post_init(context)
         manifest_path = self.config.manifest_path
         if not manifest_path.is_absolute():
@@ -231,7 +233,11 @@ class TerminalBench4ResourcesServer(SimpleResourcesServer):
         self._fenced_resources: dict[str, EpisodeId] = {}
         self._resources_locks: dict[str, asyncio.Lock] = {}
         self._fence_expiry: OrderedDict[str, float] = OrderedDict()
-        self._slots = asyncio.Semaphore(self.config.max_concurrent_sessions)
+        self._slots = (
+            asyncio.Semaphore(self.config.max_concurrent_sessions)
+            if self.config.max_concurrent_sessions is not None
+            else None
+        )
         self._loader = PackageLoader(self.config.task_download_dir)
         self._closing = False
         self.config.artifacts_dir.mkdir(parents=True, exist_ok=True)

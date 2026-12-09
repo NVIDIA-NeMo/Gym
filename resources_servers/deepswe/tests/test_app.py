@@ -1650,8 +1650,13 @@ async def test_ripgrep_is_staged_readable_into_the_agent_sandbox(
     )
 
 
-async def test_ripgrep_uploads_are_limited_to_two_per_server(task_assets: Path, tmp_path: Path) -> None:
-    server = DeepSWEResourcesServer(config=_config(task_assets), server_client=MagicMock(spec=ServerClient))
+@pytest.mark.parametrize("limit,expected_peak", [(2, 2), (1, 1), (None, 3)])
+async def test_ripgrep_upload_concurrency(
+    task_assets: Path, tmp_path: Path, limit: int | None, expected_peak: int
+) -> None:
+    config = _config(task_assets)
+    config.ripgrep_upload_concurrency = limit
+    server = DeepSWEResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
     entered = asyncio.Queue()
     release = asyncio.Event()
     active = 0
@@ -1673,15 +1678,15 @@ async def test_ripgrep_uploads_are_limited_to_two_per_server(task_assets: Path, 
         sandbox.upload.side_effect = upload
     tasks = [asyncio.create_task(server._stage_agent_ripgrep(sandbox, tmp_path / "rg")) for sandbox in sandboxes]
     try:
-        await asyncio.wait_for(entered.get(), 5)
-        await asyncio.wait_for(entered.get(), 5)
+        for _ in range(expected_peak):
+            await asyncio.wait_for(entered.get(), 5)
         await asyncio.sleep(0)
-        assert peak == 2
+        assert peak == expected_peak
         assert entered.empty()
     finally:
         release.set()
         await asyncio.wait_for(asyncio.gather(*tasks), 5)
-    assert peak == 2 and active == 0
+    assert peak == expected_peak and active == 0
     assert sum(sandbox.upload.await_count for sandbox in sandboxes) == 3
 
 

@@ -19,6 +19,7 @@ import shlex
 import sys
 import tempfile
 import uuid
+from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import dataclass
 from math import ceil
@@ -188,6 +189,9 @@ class DeepSWEResourcesServerConfig(BaseResourcesServerConfig):
     # benchmarks/deepswe/opencode.yaml stages OpenCode's ripgrep this way, since the agent sandbox has no network, and
     # opencode_agent checks the copy against its pinned digest.
     agent_ripgrep_path: Path | None = None
+    ripgrep_upload_concurrency: int | None = Field(
+        default=2, gt=0, description="Concurrent ripgrep uploads per worker; null disables the limit."
+    )
 
     logs_dir: Path = Path("resources_servers/deepswe/logs")
     clear_verifier_logs: bool = False
@@ -401,7 +405,11 @@ class DeepSWEResourcesServer(SandboxSessionResourcesServer):
         )
         self._agent_sessions: dict[str, AgentSandboxSession] = {}
         self._episode_agent_sandboxes: dict[str, AgentSandboxSession] = {}
-        self._ripgrep_upload_sem = asyncio.Semaphore(2)
+        self._ripgrep_upload_sem = (
+            asyncio.Semaphore(self.config.ripgrep_upload_concurrency)
+            if self.config.ripgrep_upload_concurrency is not None
+            else None
+        )
         self._agent_ripgrep = (
             _resolve_repo_path(self.config.agent_ripgrep_path) if self.config.agent_ripgrep_path else None
         )
@@ -525,7 +533,7 @@ class DeepSWEResourcesServer(SandboxSessionResourcesServer):
             remote_path = f"{AGENT_RUNTIME_DIR}/.rg-{uuid.uuid4().hex}"
             started = monotonic()
             try:
-                async with self._ripgrep_upload_sem:
+                async with self._ripgrep_upload_sem if self._ripgrep_upload_sem is not None else nullcontext():
                     await sandbox.upload(ripgrep, remote_path)
             except (TimeoutError, NgFailureEvent) as error:
                 if isinstance(error, NgFailureEvent):
