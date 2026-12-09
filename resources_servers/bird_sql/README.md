@@ -326,3 +326,14 @@ Per-difficulty subsets (via `compute_subset_metrics(field="difficulty")`):
 - `simple/pass@1[avg-of-k]/accuracy`
 - `moderate/pass@1[avg-of-k]/accuracy`
 - `challenging/pass@1[avg-of-k]/accuracy`
+
+### Spark grading boundary
+
+The sandbox's trusted root grader reads or computes the gold rows. It runs the model's Spark SQL in a separate
+process as UID 65532 without sending that process the gold SQL or rows. Stored gold results are root-only, and
+the worker cannot write the grader's result file. Spark predictions reject JVM reflection and file-backed table
+sources; registered database tables remain available. The host Spark path uses the same SQL restrictions.
+
+The verifier image uses a dataset build stage so raw SQL dumps and gold queries are absent from the final image's
+layers. MySQL Community binaries in that image have separate GPLv2 redistribution obligations documented in
+[ATTRIBUTIONS.md](ATTRIBUTIONS.md#bird-sql-verifier-images).

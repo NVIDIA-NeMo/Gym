@@ -11,11 +11,12 @@ import asyncio
 import importlib.util
 import os
 from pathlib import Path
+from types import ModuleType
 from unittest.mock import MagicMock
 
 import pytest
 
-from nemo_gym.server_utils import ServerClient
+from nemo_gym.client import ServerClient
 from resources_servers.bird_sql.app import BirdSqlResourcesServer, BirdSqlResourcesServerConfig, FailureCode
 from resources_servers.bird_sql.tests.test_app import _make_verify_request
 
@@ -83,7 +84,10 @@ def test_mysql_dialect_needs_mysql_gold(tmp_path):
 @pytest.mark.asyncio
 async def test_verify_mysql_gold_routes_to_mysql(tmp_path, monkeypatch):
     checked = []
-    monkeypatch.setattr("resources_servers.bird_sql.setup_bird_mysql.check_mysql_loaded", lambda *a: checked.append(a))
+    # Routing does not need a driver: avoid importing the optional MySQL implementation.
+    setup = ModuleType("resources_servers.bird_sql.setup_bird_mysql")
+    setup.check_mysql_loaded = lambda *a: checked.append(a)
+    monkeypatch.setitem(__import__("sys").modules, setup.__name__, setup)
     monkeypatch.setattr(
         "resources_servers.bird_sql.app.ensure_bird_sql", lambda _p: pytest.fail("mysql_gold must not download BIRD")
     )
@@ -150,7 +154,7 @@ def test_mysql_semantics_and_read_only(mysql_db):
         run(heavy, 0.3)
 
 
-@requires_mysql
+@requires_pymysql
 @pytest.mark.asyncio
 async def test_unreachable_mysql_is_not_scored_as_a_pred_error(tmp_path, monkeypatch):
     monkeypatch.setattr("resources_servers.bird_sql.setup_bird_mysql.check_mysql_loaded", lambda *_a: None)
@@ -280,3 +284,35 @@ def test_runner_copies_everything_when_the_database_directory_is_not_found(tmp_p
     copy = Path(runner._private_mysql_data(str(data), "not-in-the-image"))
 
     assert sorted(p.name for p in copy.iterdir()) == sorted(p.name for p in data.iterdir())
+
+
+@pytest.mark.parametrize("sql", ["SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO=1037", "COMMIT", "SELECT 1; SELECT 2"])
+def test_non_query_mysql_predictions_never_connect(monkeypatch, sql):
+    from resources_servers.bird_sql.eval_utils import _run_mysql
+
+    assert _run_mysql("mysql://unused", "TestDB", sql, 1) is None
+
+
+@pytest.mark.asyncio
+async def test_mysql_signal_is_an_unmasked_wrong_answer(tmp_path, monkeypatch):
+    from resources_servers.bird_sql.eval_utils import _run_mysql
+
+    setup = ModuleType("resources_servers.bird_sql.setup_bird_mysql")
+    setup.check_mysql_loaded = lambda *_a: None
+    monkeypatch.setitem(__import__("sys").modules, setup.__name__, setup)
+    server = BirdSqlResourcesServer(
+        config=BirdSqlResourcesServerConfig(
+            host="127.0.0.1", port=20099, entrypoint="", dialect="mysql", mysql_gold=True
+        ),
+        server_client=MagicMock(spec=ServerClient),
+    )
+
+    async def compare(**kwargs):
+        assert _run_mysql("mysql://unused", "TestDB", kwargs["pred_sql"], 1) is None
+        return False, [(1,)], None, "pred_sql_error"
+
+    monkeypatch.setattr("resources_servers.bird_sql.app.execute_and_compare_mysql", compare)
+    response = await server.verify(_make_verify_request("```sql\nSIGNAL SQLSTATE '45000' SET MYSQL_ERRNO=1037\n```"))
+    assert response.reward == 0
+    assert not response.mask_sample
+    assert response.failure_reason == FailureCode.EXECUTION_ERROR

@@ -35,11 +35,18 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
-from eval_utils import execute_and_compare, execute_and_compare_postgres, execute_and_compare_spark
-from gold_results import decode_rows, result_can_change
+from eval_utils import (
+    execute_and_compare,
+    execute_and_compare_postgres,
+    execute_sqlite_async,
+    normalize_rows,
+    result_sets_match,
+)
+from gold_results import decode_rows, encode_rows, result_can_change
 
 
 _MISSING = {"match": False, "error": "database_missing"}
@@ -289,21 +296,116 @@ async def _grade(request: dict) -> dict:
             db_path=db_path, dsn=request["mysql_dsn"], db_id=request["db_id"], gold_on_mysql=gold_on_server, **queries
         )
     elif dialect == "spark":
-        from setup_bird_spark import is_loaded, open_bird_spark_database
-
-        warehouse_dir = Path(request["spark_warehouse_dir"])
-        if not is_loaded(warehouse_dir, request["db_id"]):
-            return _MISSING
-        _read_once(sorted(p for p in (warehouse_dir / request["db_id"]).rglob("*") if p.is_file()), read_deadline)
-        session = open_bird_spark_database(warehouse_dir, request["db_id"])
-        try:
-            # A dead Spark session raises SparkUnavailableError: the runner then exits nonzero and the row is masked.
-            match, _gold, _pred, error = await execute_and_compare_spark(db_path=db_path, session=session, **queries)
-        finally:
-            session.sparkContext.stop()
+        gold = queries["gold_rows"]
+        if gold is None:
+            try:
+                gold = await execute_sqlite_async(
+                    db_path, queries["gold_sql"], queries["semaphore"], queries["timeout_s"], raise_on_timeout=True
+                )
+            except asyncio.TimeoutError:
+                return {"match": False, "error": "gold_sql_timeout"}
+        if gold is None:
+            return {"match": False, "error": "gold_sql_error"}
+        # The worker receives no gold SQL or rows and cannot read the root-owned answer directory.
+        pred, error = await _spark_prediction(request)
+        return {"match": error is None and result_sets_match(normalize_rows(gold), pred), "error": error}
     else:
         raise ValueError(f"Unsupported dialect in the sandbox runner: {dialect!r}")
     return {"match": bool(match), "error": error}
+
+
+async def _spark_prediction(request: dict) -> tuple[list | None, str | None]:
+    """Run untrusted Spark SQL under an unprivileged UID, outside the trusted grader/JVM."""
+    if os.geteuid() != 0:
+        raise RuntimeError("Sandboxed Spark grading needs a root grader to isolate its prediction worker")
+    gold_path = request.get("gold_result_path")
+    if gold_path:
+        # Also protect answer directories in images built before the layer-isolation fix.
+        gold_root = Path(gold_path).parent.parent
+        if gold_root.exists():
+            os.chmod(gold_root, 0o700)
+    worker_request = {key: request[key] for key in ("db_id", "spark_warehouse_dir", "pred_sql", "timeout_s")}
+    with tempfile.TemporaryDirectory(prefix="bird-spark-") as work:
+        os.chown(work, 65532, 65532)
+        # The trusted runner and its result path must stay unwritable by the worker.
+        runner_dir = Path(__file__).resolve().parent
+        os.chown(runner_dir, 0, 0)
+        os.chmod(runner_dir, 0o755)
+        for source in runner_dir.rglob("*.py"):
+            os.chown(source, 0, 0)
+            os.chmod(source, 0o644)
+        process = await asyncio.create_subprocess_exec(
+            sys.executable,
+            str(Path(__file__).resolve()),
+            "--spark-worker",
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            cwd=work,
+            env={key: value for key, value in os.environ.items() if key in {"PATH", "JAVA_HOME", "LANG", "LC_ALL"}}
+            | {"HOME": work, "TMPDIR": work},
+            user=65532,
+            group=65532,
+            extra_groups=(),
+            start_new_session=True,
+        )
+        try:
+            stdout, stderr = await asyncio.wait_for(
+                process.communicate(json.dumps(worker_request).encode()),
+                timeout=request["timeout_s"] + _DATABASE_READ_TIMEOUT_S + 120,
+            )
+        except BaseException:
+            import signal
+
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+            await process.wait()
+            raise
+    if process.returncode:
+        raise RuntimeError(f"Spark prediction worker failed: {stderr.decode(errors='replace')[-2000:]}")
+    results = [
+        line.removeprefix(b"BIRD_SPARK_RESULT=")
+        for line in stdout.splitlines()
+        if line.startswith(b"BIRD_SPARK_RESULT=")
+    ]
+    if len(results) != 1:
+        raise RuntimeError("Spark prediction worker returned no unique result")
+    payload = json.loads(results[0])
+    return (None if payload["rows"] is None else decode_rows(payload["rows"]), payload["error"])
+
+
+def _spark_worker() -> None:
+    from eval_utils import execute_spark_async
+    from setup_bird_spark import _register_database, is_loaded, spark_session
+
+    if os.geteuid() == 0:
+        raise RuntimeError("Spark prediction worker must not run as root")
+    request = json.load(sys.stdin)
+    warehouse = Path(request["spark_warehouse_dir"])
+    if not is_loaded(warehouse, request["db_id"]):
+        print('BIRD_SPARK_RESULT={"rows":null,"error":"database_missing"}')
+        return
+    _read_once(
+        sorted(p for p in (warehouse / request["db_id"]).rglob("*") if p.is_file()),
+        time.monotonic() + _DATABASE_READ_TIMEOUT_S,
+    )
+    # Keep the writable Spark catalog in the worker workspace; loaded Parquet stays read-only.
+    spark = spark_session(Path.cwd())
+    spark.sparkContext.setLogLevel("ERROR")
+    session = _register_database(spark, request["db_id"], warehouse / request["db_id"])
+    try:
+        try:
+            rows = asyncio.run(
+                execute_spark_async(
+                    session, request["pred_sql"], asyncio.Semaphore(1), request["timeout_s"], raise_on_timeout=True
+                )
+            )
+            error = None if rows is not None else "pred_sql_error"
+        except asyncio.TimeoutError:
+            rows, error = None, "pred_sql_timeout"
+    finally:
+        session.sparkContext.stop()
+    print("BIRD_SPARK_RESULT=" + json.dumps({"rows": None if rows is None else encode_rows(rows), "error": error}))
 
 
 def main(request_path: Path, result_path: Path) -> None:
@@ -319,4 +421,7 @@ def main(request_path: Path, result_path: Path) -> None:
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]), Path(sys.argv[2]))
+    if sys.argv[1:] == ["--spark-worker"]:
+        _spark_worker()
+    else:
+        main(Path(sys.argv[1]), Path(sys.argv[2]))

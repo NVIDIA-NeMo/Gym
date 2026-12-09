@@ -611,3 +611,21 @@ class TestOtherDialectRequests:
         with pytest.raises(ValueError, match=f"needs: {missing}"):
             await _grade(provider, dialect=dialect, **settings)
         assert provider.specs == []
+
+
+def test_sandbox_provider_is_validated_at_startup(tmp_path, monkeypatch, databases_dir):
+    monkeypatch.setattr("resources_servers.bird_sql.app.get_global_config_dict", lambda: {})
+    with pytest.raises(ValueError):
+        _sandbox_server(tmp_path, monkeypatch, databases_dir, sandbox_provider="missing-provider")
+
+
+@pytest.mark.asyncio
+async def test_provider_value_error_is_not_reported_as_a_missing_database(tmp_path, monkeypatch, databases_dir):
+    server = _sandbox_server(tmp_path, monkeypatch, databases_dir)
+
+    async def invalid_provider(*args):
+        raise ValueError("provider configuration changed")
+
+    monkeypatch.setattr(type(server), "_execute_and_compare_in_sandbox", invalid_provider)
+    with pytest.raises(ValueError, match="provider configuration changed"):
+        await server.verify(_make_verify_request(_sql_block(_GOLD)))

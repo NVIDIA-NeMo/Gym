@@ -1249,3 +1249,29 @@ def test_split_train_verifies_against_train_databases_dir(tmp_path, monkeypatch)
 def test_split_defaults_to_dev(server_with_mocked_dbs, tmp_path):
     assert server_with_mocked_dbs.config.split == "dev"
     assert server_with_mocked_dbs._db_path("db1") == tmp_path / "db1" / "db1.sqlite"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("db_id", ["../outside", "/tmp/outside", "a\\b", "..", "bad\x00name"])
+async def test_host_rejects_non_plain_database_names(server_with_mocked_dbs, monkeypatch, db_id):
+    server = server_with_mocked_dbs
+    monkeypatch.setattr(type(server), "_db_path", lambda self, _: pytest.fail("unsafe database path was resolved"))
+    response = await server.verify(_make_verify_request("```sql\nSELECT 1\n```", db_id=db_id))
+    assert response.failure_reason == FailureCode.DATABASE_MISSING
+    assert response.mask_sample
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT reflect('java.lang.System', 'getenv', 'HOME')",
+        "SELECT java_method('java.lang.System', 'getenv', 'HOME')",
+        "SELECT * FROM json.`/data/bird_sql/gold_results/answer.json`",
+        "SELECT * FROM read_files('/data/bird_sql/gold_results')",
+    ],
+)
+def test_spark_rejects_reflection_and_file_readers_without_execution(sql):
+    session = MagicMock()
+    assert execute_spark(session, sql, "test") is None
+    session.sql.assert_not_called()
+    session.sparkContext.setJobGroup.assert_not_called()
