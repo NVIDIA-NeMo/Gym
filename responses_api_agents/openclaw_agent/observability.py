@@ -169,6 +169,28 @@ def discover_openclaw_session_tree(
     return sessions, gaps
 
 
+def _spawn_tool_calls(events: Iterable[dict[str, Any]]) -> dict[str, str]:
+    """Map each sub-agent session key a ``sessions_spawn`` result accepted to that tool call's ID."""
+    spawned: dict[str, str] = {}
+    for event in events:
+        message = event.get("message")
+        if event.get("type") != "message" or not isinstance(message, dict) or message.get("role") != "toolResult":
+            continue
+        call_id = message.get("toolCallId")
+        content = message.get("content")
+        if not isinstance(call_id, str) or not call_id or not isinstance(content, list):
+            continue
+        for part in content:
+            try:
+                result = json.loads(part["text"])
+            except (TypeError, KeyError, ValueError, RecursionError):
+                continue
+            child = result.get("childSessionKey") if isinstance(result, dict) else None
+            if isinstance(child, str) and child:
+                spawned.setdefault(child, call_id)
+    return spawned
+
+
 def build_openclaw_observation_tree(
     sessions: Iterable[
         tuple[
@@ -181,18 +203,30 @@ def build_openclaw_observation_tree(
     *,
     model_ref: ModelServerRef | None = None,
     runtime_log: str = "",
+    capture_correlated: bool = False,
 ) -> AgentObservationBundle:
-    """Combine per-session observations after exact store-based lineage discovery."""
+    """Combine per-session observations after exact store-based lineage discovery.
+
+    A sub-agent names the ``sessions_spawn`` call that started it when its parent's transcript holds that call's
+    result; otherwise a ``subagent_spawn_tool_unavailable`` gap is reported for it. ``runtime_log`` is the root
+    session's run log.
+    """
     combined = AgentObservationBundle(source=OPENCLAW_OBSERVATION_SOURCE)
+    sessions = [
+        (invocation_id, parent_id, conversation, list(events))
+        for invocation_id, parent_id, conversation, events in sessions
+    ]
+    spawned = {invocation_id: _spawn_tool_calls(events) for invocation_id, _, _, events in sessions}
     for invocation_id, parent_id, conversation, events in sessions:
-        events = list(events)
         bundle = build_openclaw_observations(
             invocation_id,
             conversation,
             events,
             transcript_available=any(event.get("type") == "message" for event in events),
             prefer_openclaw_session_id=False,
+            capture_correlated=capture_correlated,
             model_ref=model_ref,
+            runtime_log=runtime_log if parent_id is None else "",
         )
         combined.gaps.extend(gap for gap in bundle.gaps if gap.code != "subagent_hierarchy_unavailable")
         invocation = next((record for record in bundle.records if isinstance(record, AgentInvocation)), None)
@@ -207,12 +241,14 @@ def build_openclaw_observation_tree(
         invocation.parent_invocation_id = parent_id
         combined.records.extend(bundle.records)
         if parent_id is not None:
-            combined.gaps.append(
-                ObservationGap(
-                    code="subagent_spawn_tool_unavailable",
-                    invocation_id=invocation_id,
+            invocation.spawned_by_tool_call_id = spawned.get(parent_id, {}).get(invocation_id)
+            if invocation.spawned_by_tool_call_id is None:
+                combined.gaps.append(
+                    ObservationGap(
+                        code="subagent_spawn_tool_unavailable",
+                        invocation_id=invocation_id,
+                    )
                 )
-            )
     return combined
 
 
@@ -475,6 +511,22 @@ def reconcile_openclaw_calls(
     bundle: AgentObservationBundle, calls: list[ModelCallRecord]
 ) -> tuple[AgentObservationBundle, NeMoGymResponseUsage | None]:
     """Resolve native summaries and measured usage using session-owned captured exchanges."""
+    # Every model call of a session tree carries the root session's ID. A call that a sub-agent's transcript names
+    # is that sub-agent's; any other call stays with the root.
+    # A transcript can repeat calls inherited from its parent: the first invocation that names a call owns it.
+    invocations = [record for record in bundle.records if isinstance(record, AgentInvocation)]
+    roots = {invocation.invocation_id for invocation in invocations if invocation.parent_invocation_id is None}
+    owners: dict[str, str] = {}
+    for invocation in invocations:
+        for reference in invocation.model_calls:
+            if reference.response_id:
+                owners.setdefault(reference.response_id, invocation.invocation_id)
+    calls = [
+        call.model_copy(update={"client_session_id": owners[call.response_id]})
+        if call.client_session_id in roots and owners.get(call.response_id, call.client_session_id) not in roots
+        else call
+        for call in calls
+    ]
     bundle = join_agent_model_calls(bundle, calls)
     owners = {record.invocation_id for record in bundle.records if isinstance(record, AgentInvocation)}
     calls = [call for call in calls if call.client_session_id in owners and call.model_call_id]

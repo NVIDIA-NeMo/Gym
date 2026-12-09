@@ -16,3 +16,6 @@ openclaw_agent:
       sandbox_install_timeout_seconds: 600
       session_close_timeout_seconds: 60
       session_close_retry_window_seconds: 300
+      # true offers OpenClaw's sub-agent tools in sandbox sessions. Each activation then runs through an OpenClaw
+      # Gateway started in the sandbox, which needs about 2.5 GB of memory (see README, "Sub-agents").
+      subagents: false

@@ -445,3 +445,92 @@ def test_compaction_joins_only_unique_owned_summary_calls(mutation):
         assert any(g.code == "model_call_usage_unavailable" for g in result.gaps)
         again, _ = reconcile_openclaw_calls(result, calls)
         assert len(_records(again, ContextCompactionObservation)[0].model_calls) == 1
+
+
+def _subagent_tree(*, spawn_result: bool = True) -> list[tuple[str, str | None, list, list[dict]]]:
+    """A root session that starts one sub-agent with ``sessions_spawn``, and that sub-agent's session."""
+    child = "agent:main:subagent:child"
+    accepted = json.dumps({"status": "accepted", "childSessionKey": child}, indent=2)
+    root_events = [
+        {
+            "type": "message",
+            "message": {
+                "role": "assistant",
+                "responseId": "root-response",
+                "content": [{"type": "toolCall", "id": "spawn-1", "name": "sessions_spawn", "arguments": {}}],
+            },
+        },
+        {
+            "type": "message",
+            "message": {
+                "role": "toolResult",
+                "toolCallId": "spawn-1",
+                "content": [{"type": "text", "text": accepted if spawn_result else "spawn failed"}],
+            },
+        },
+    ]
+    child_events = [
+        {
+            "type": "message",
+            "message": {
+                "role": "assistant",
+                "responseId": "child-response",
+                "content": [{"type": "text", "text": "PONG"}],
+            },
+        }
+    ]
+    return [("root", None, [], root_events), (child, "root", [], child_events)]
+
+
+@pytest.mark.parametrize("spawn_result", [True, False])
+def test_a_sub_agent_names_the_spawn_call_its_parent_transcript_records(spawn_result) -> None:
+    bundle = build_openclaw_observation_tree(_subagent_tree(spawn_result=spawn_result))
+
+    child = _records(bundle, AgentInvocation)[1]
+    assert child.parent_invocation_id == "root"
+    gaps = [(gap.code, gap.invocation_id) for gap in bundle.gaps if gap.code == "subagent_spawn_tool_unavailable"]
+    if spawn_result:
+        assert child.spawned_by_tool_call_id == "spawn-1"
+        assert gaps == []
+    else:
+        assert child.spawned_by_tool_call_id is None
+        assert gaps == [("subagent_spawn_tool_unavailable", "agent:main:subagent:child")]
+
+
+def test_captured_calls_of_a_session_tree_are_owned_by_the_session_that_made_them() -> None:
+    from nemo_gym.trajectory import ModelCallRecord
+    from responses_api_agents.openclaw_agent.observability import reconcile_openclaw_calls
+
+    model = ModelServerRef(type="responses_api_models", name="model")
+    bundle = build_openclaw_observation_tree(_subagent_tree(), model_ref=model, capture_correlated=True)
+
+    def captured(call_id: str, response_id: str | None, tokens: int) -> ModelCallRecord:
+        # Every call of the tree carries the root session's ID: sub-agents use the root's model provider.
+        return ModelCallRecord(
+            model_call_id=call_id,
+            client_session_id="root",
+            call_index=0,
+            response_id=response_id,
+            model_ref=model,
+            status_code=200,
+            tokens_in=tokens,
+            tokens_out=1,
+            tokens_total=tokens + 1,
+        )
+
+    calls = [
+        captured("root-call", "root-response", 10),
+        captured("child-call", "child-response", 20),
+        captured("unnamed-call", None, 40),
+    ]
+
+    result, usage = reconcile_openclaw_calls(bundle, calls)
+
+    root, child = _records(result, AgentInvocation)
+    # A call no transcript names stays with the root session.
+    assert [call.model_call_id for call in root.model_calls] == ["root-call", "unnamed-call"]
+    assert [call.model_call_id for call in child.model_calls] == ["child-call"]
+    assert not {gap.code for gap in result.gaps} & {"model_call_reference_conflict", "model_call_reference_unmatched"}
+    # Usage counts the sub-agent's call.
+    assert (usage.input_tokens, usage.output_tokens, usage.total_tokens) == (70, 3, 73)
+    assert calls[1].client_session_id == "root"

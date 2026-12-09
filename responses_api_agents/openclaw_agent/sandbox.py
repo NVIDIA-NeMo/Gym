@@ -5,6 +5,7 @@
 import asyncio
 import json
 import logging
+import re
 import shlex
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -31,6 +32,14 @@ LOG = logging.getLogger(__name__)
 
 # Exports a session's SQLite history through the runtime's OpenClaw SDK (see export_sessions.mjs).
 _EXPORT_SCRIPT = Path(__file__).with_name("export_sessions.mjs")
+# Runs one turn through a Gateway of its own, for sessions that offer sub-agents (see run_gateway_turn.mjs).
+GATEWAY_TURN_SCRIPT = Path(__file__).with_name("run_gateway_turn.mjs")
+# The exporter's index of a store's sessions: each session's ID, transcript file and parent session.
+SESSION_INDEX_NAME = "sessions.json"
+# A session ID that can name an artifact; the exporter accepts the same IDs.
+_SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+# Sub-agent transcripts read from the sandbox for one activation; later sessions are left in the sandbox.
+_MAX_SUBAGENT_TRANSCRIPTS = 64
 
 
 # POSIX sh run with positional parameters WORKDIR SESSION_ROOT RUNTIME_ROOT before uploading
@@ -86,6 +95,8 @@ class OpenClawSandboxSession(AgentSessionState):
     # and the names of the skills in that directory.
     task_context: dict[str, JsonValue] = field(default_factory=dict)
     task_skills: list[str] = field(default_factory=list)
+    # The session offers sub-agents: its turn runs through a Gateway and its sub-agents' transcripts are collected.
+    subagents: bool = False
 
     async def upload_json(self, name: str, payload: JsonValue) -> None:
         """Stage adapter input using the shared text-transfer utility."""
@@ -196,6 +207,8 @@ class OpenClawSandboxSession(AgentSessionState):
         await upload_text(self.session.sandbox, path=f"{directory}/prompt.txt", text=prompt)
         # Releases that keep history in SQLite need the exporter at collection time.
         await self.session.sandbox.upload(_EXPORT_SCRIPT, f"{directory}/{_EXPORT_SCRIPT.name}")
+        if self.subagents:
+            await self.session.sandbox.upload(GATEWAY_TURN_SCRIPT, f"{directory}/{GATEWAY_TURN_SCRIPT.name}")
         params = {
             "cwd": payload["cwd"],
             "command": payload["command"],
@@ -225,8 +238,11 @@ class OpenClawSandboxSession(AgentSessionState):
             LOG.debug("OpenClaw JSONL transcript unavailable for %s", session_id, exc_info=True)
             return await self._read_sqlite_transcript(session_id)
 
-    async def _read_sqlite_transcript(self, session_id: str) -> str:
-        """Export this session's SQLite history with the runtime's OpenClaw SDK and return it as JSONL."""
+    async def _export_sessions(self, session_id: str | None) -> str:
+        """Export SQLite history with the runtime's OpenClaw SDK: one session's, or every session's without an ID.
+
+        Returns the export's directory, relative to the session directory.
+        """
         directory = self.session.session_dir
         destination = f"transcripts-{uuid4().hex}"
         command = shlex.join(
@@ -236,7 +252,7 @@ class OpenClawSandboxSession(AgentSessionState):
                 f"{self.runtime}/openclaw/node_modules/openclaw/openclaw.mjs",
                 f"{directory}/home/.openclaw",
                 f"{directory}/{destination}",
-                session_id,
+                *([session_id] if session_id else []),
             ]
         )
         # The exporter stops itself before this deadline, so a timed-out exec does not leave it running.
@@ -244,7 +260,42 @@ class OpenClawSandboxSession(AgentSessionState):
         if result.return_code != 0 or result.error_type:
             detail = result.error_type or (result.stderr or "")[-2000:] or f"exit {result.return_code}"
             raise RuntimeError(f"OpenClaw transcript export failed: {detail}")
+        return destination
+
+    async def _read_sqlite_transcript(self, session_id: str) -> str:
+        """Export this session's SQLite history and return it as JSONL."""
+        destination = await self._export_sessions(session_id)
         return await self.read_text(f"{destination}/main/sessions/{session_id}.jsonl")
+
+    async def _read_session_tree(self, session_id: str) -> dict[str, str]:
+        """Export every session and return the index and the transcripts of the root session and its sub-agents.
+
+        The artifacts are named as OpenClaw's own session store names them, so the index's lineage can be read
+        from them. The root session's transcript is always among them when the index lists it. Of the other
+        sessions, the first ``_MAX_SUBAGENT_TRANSCRIPTS`` are read; the index still lists the rest.
+        """
+        destination = await self._export_sessions(None)
+        store = "home/.openclaw/agents/main/sessions"
+        index_text = await self.read_text(f"{destination}/main/sessions/{SESSION_INDEX_NAME}")
+        index = json.loads(index_text)
+        if not isinstance(index, dict):
+            raise RuntimeError("OpenClaw session index is not an object")
+        ids = [entry.get("sessionId") for entry in index.values() if isinstance(entry, dict)]
+        ids = [value for value in ids if isinstance(value, str) and _SESSION_ID.fullmatch(value)]
+        if session_id not in ids:
+            raise RuntimeError("OpenClaw session index does not list the root session")
+        others = [value for value in dict.fromkeys(ids) if value != session_id]
+        artifacts = {f"{store}/{SESSION_INDEX_NAME}": index_text}
+        for value in [session_id, *others[:_MAX_SUBAGENT_TRANSCRIPTS]]:
+            try:
+                artifacts[f"{store}/{value}.jsonl"] = await self.read_text(
+                    f"{destination}/main/sessions/{value}.jsonl"
+                )
+            except Exception:
+                if value == session_id:
+                    raise
+                LOG.warning("OpenClaw sub-agent transcript unavailable: %s", value, exc_info=True)
+        return artifacts
 
     async def collect_artifacts(self) -> dict[str, str]:
         """Retain transcript and diagnostics before releasing the task sandbox."""
@@ -256,10 +307,16 @@ class OpenClawSandboxSession(AgentSessionState):
             except Exception:
                 LOG.warning("OpenClaw artifact unavailable: %s", name, exc_info=True)
         transcript = f"home/.openclaw/agents/main/sessions/{session_id}.jsonl"
-        try:
-            artifacts[transcript] = await self._read_transcript(transcript, session_id)
-        except Exception:
-            LOG.warning("OpenClaw transcript unavailable for %s", session_id, exc_info=True)
+        if self.subagents:
+            try:
+                artifacts.update(await self._read_session_tree(session_id))
+            except Exception:
+                LOG.warning("OpenClaw session tree unavailable for %s", session_id, exc_info=True)
+        if transcript not in artifacts:
+            try:
+                artifacts[transcript] = await self._read_transcript(transcript, session_id)
+            except Exception:
+                LOG.warning("OpenClaw transcript unavailable for %s", session_id, exc_info=True)
         try:
             runtime = json.loads(await self.read_text("runtime.json"))
         except Exception:
