@@ -15,65 +15,29 @@
 
 from __future__ import annotations
 
-import importlib
-import inspect
-from collections.abc import Awaitable, Callable
-from typing import Any, Literal
+from pathlib import Path
+from typing import Any
 
-from nooa import Agent
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import ConfigDict, Field, field_validator, model_validator
 
-from nemo_gym.base_responses_api_agent import BaseResponsesAPIAgentConfig
-from nemo_gym.config_types import ModelServerRef, ResourcesServerRef
-from nemo_gym.openai_utils import NeMoGymResponseCreateParamsNonStreaming
-
-
-NOOAInvocationAdapter = Callable[
-    [Agent, NeMoGymResponseCreateParamsNonStreaming],
-    Awaitable[object],
-]
-
-
-class NOOAInvocationConfig(BaseModel):
-    """Configuration for constructing and invoking a NOOA agent."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    agent_class: str
-    invocation_adapter: str
-    execution_mode: Literal["embedded", "sandboxed"] = "embedded"
-    init_kwargs: dict[str, Any] = Field(default_factory=dict)
-
-    @field_validator("agent_class")
-    @classmethod
-    def validate_agent_class_path(cls, value: str) -> str:
-        parts = value.split(":")
-        if len(parts) != 2:
-            raise ValueError("agent_class must use the format 'module.path:ClassName'")
-
-        module_name, class_name = parts
-        if not module_name or not class_name or "." in class_name:
-            raise ValueError("agent_class must use the format 'module.path:ClassName'")
-        return value
-
-    @field_validator("invocation_adapter")
-    @classmethod
-    def validate_invocation_adapter_path(cls, value: str) -> str:
-        parts = value.split(":")
-        if len(parts) != 2:
-            raise ValueError("invocation_adapter must use the format 'module.path:function_name'")
-
-        module_name, function_name = parts
-        if not module_name or not function_name or "." in function_name:
-            raise ValueError("invocation_adapter must use the format 'module.path:function_name'")
-        return value
-
-    @field_validator("init_kwargs")
-    @classmethod
-    def validate_init_kwargs(cls, init_kwargs: dict[str, Any]) -> dict[str, Any]:
-        if "llm" in init_kwargs:
-            raise ValueError("init_kwargs.llm is reserved; Gym always injects the rollout LLM")
-        return init_kwargs
+from nemo_gym.agents import BaseResponsesAPIAgentConfig, SandboxNetworkAccess
+from nemo_gym.config import BenchmarkDatasetConfig, DatasetConfig, ModelServerRef, ResourcesServerRef
+from responses_api_agents.nooa_agent.invocation import (
+    NOOAInvocationAdapter as NOOAInvocationAdapter,
+)
+from responses_api_agents.nooa_agent.invocation import (
+    NOOAInvocationConfig as NOOAInvocationConfig,
+)
+from responses_api_agents.nooa_agent.invocation import (
+    load_agent_class as load_agent_class,
+)
+from responses_api_agents.nooa_agent.invocation import (
+    load_invocation_adapter as load_invocation_adapter,
+)
+from responses_api_agents.nooa_agent.invocation import (
+    validate_invocation as validate_invocation,
+)
+from responses_api_agents.nooa_agent.policy_settings import MediaInput, PolicySettings, ReasoningEffort
 
 
 class NOOAAgentConfig(BaseResponsesAPIAgentConfig):
@@ -86,78 +50,113 @@ class NOOAAgentConfig(BaseResponsesAPIAgentConfig):
         description="Dataset/schema discovery metadata; runtime access comes from environment session grants.",
     )
     model_server: ModelServerRef
+    sandbox_provider: str | None = None
+    sandbox_config: dict[str, Any] = Field(default_factory=dict)
+    network_access: SandboxNetworkAccess = Field(
+        default="inherit", description="Egress policy for a sandbox created by this agent; borrowed sandboxes inherit."
+    )
+    datasets: list[DatasetConfig | BenchmarkDatasetConfig] | None = Field(
+        default=None,
+        description="Rows rollout collection reads for this agent, such as a Harbor taskset's; this server does not.",
+    )
+    runtime_wheelhouse: Path | None = Field(
+        default=None,
+        description="Controller-prepared offline runtime bundle; when set, task setup uses no package-network access.",
+    )
+    runtime_wheelhouse_musl: Path | None = Field(
+        default=None,
+        description=(
+            "Offline runtime bundle for musl task images (Alpine or BusyBox based), prepared with "
+            "`--target x86_64/musl`; without it a musl task fails at setup when a glibc bundle is configured."
+        ),
+    )
+    runtime_wheelhouse_required: bool = Field(
+        default=False, description="Require an explicitly prepared offline runtime before starting this agent."
+    )
     nooa: NOOAInvocationConfig
     max_policy_calls: int | None = Field(
         default=None, gt=0, description="Optional shared model-call limit per rollout; null disables the limit."
     )
+    # The policy model as NOOA must know it. Every field is required and has no default: a run declares the model
+    # it evaluates (the Eval Factory fragment or the benchmark config sets them), or the config fails to load.
+    context_window: int = Field(
+        gt=0, description="The served context window in tokens; NOOA's context planner budget."
+    )
+    max_output_tokens: int = Field(
+        gt=0, description="Reply cap sent as max_output_tokens on every model call the request does not cap itself."
+    )
+    temperature: float = Field(
+        ge=0, description="Sampling temperature sent on every model call the request does not set."
+    )
+    top_p: float = Field(gt=0, le=1, description="Nucleus sampling sent on every model call the request does not set.")
+    reasoning_effort: ReasoningEffort = Field(
+        description=(
+            "Reasoning effort sent as reasoning.effort on every model call the request does not set; "
+            "`none` sends no reasoning setting."
+        )
+    )
+    media_inputs: tuple[MediaInput, ...] = Field(
+        description=(
+            "Media the policy model accepts, as NOOA's media_inputs; an empty list is text only and NOOA replaces "
+            "other media with a short note instead of sending it."
+        )
+    )
+    artifacts_dir: Path = Field(
+        default=Path("nooa-artifacts"),
+        description=(
+            "Host directory for per-rollout NOOA artifacts, relative to the server's cwd. Every rollout's NOOA trace "
+            "(OpenTelemetry spans plus the message journal that reconstructs each model call) is copied to "
+            "<artifacts_dir>/<rollout_id>/traces.jsonl; a rollout whose trace could not be captured says so in its "
+            "observation gaps."
+        ),
+    )
 
-    @field_validator("nooa")
+    sandbox_runner_timeout_seconds: float = Field(
+        default=21420,
+        gt=0,
+        allow_inf_nan=False,
+        description="Finite sandbox worker ceiling in seconds; separate from the environment's episode timeout.",
+    )
+    session_close_timeout_seconds: float = Field(
+        default=30,
+        gt=0,
+        allow_inf_nan=False,
+        description="Budget in seconds for each sandbox close phase and for joining the remaining activation.",
+    )
+
+    @field_validator("runtime_wheelhouse", "runtime_wheelhouse_musl")
     @classmethod
-    def require_embedded_execution(cls, value: NOOAInvocationConfig) -> NOOAInvocationConfig:
-        if value.execution_mode != "embedded":
+    def normalize_runtime_wheelhouse(cls, value: Path | None) -> Path | None:
+        if value is None:
+            return None
+        expanded = value.expanduser()
+        if not expanded.is_absolute():
             raise ValueError(
-                "nooa.execution_mode='sandboxed' is unavailable in this agent server; "
-                "use 'embedded' until sandbox sessions are supported"
+                "runtime_wheelhouse must be an absolute path (or ~/path); relative server paths are ambiguous"
             )
-        return value
+        return expanded.resolve()
 
-    @field_validator("num_workers")
-    @classmethod
-    def require_single_worker(cls, value: int | None) -> int | None:
-        if value not in (None, 1):
-            raise ValueError("NOOA sessions require num_workers=1")
-        return value
+    @property
+    def policy_settings(self) -> PolicySettings:
+        """The declared policy model, as one value the runners and the sandbox worker receive."""
+        return PolicySettings(
+            context_window=self.context_window,
+            max_output_tokens=self.max_output_tokens,
+            temperature=self.temperature,
+            top_p=self.top_p,
+            reasoning_effort=self.reasoning_effort,
+            media_inputs=self.media_inputs,
+        )
 
-
-def load_agent_class(path: str) -> type[Agent]:
-    """Import and validate a ``module:Class`` NOOA agent reference."""
-
-    module_name, _, class_name = path.partition(":")
-    try:
-        module = importlib.import_module(module_name)
-    except (ImportError, TypeError) as error:
-        raise ValueError(f"could not import NOOA agent module {module_name!r}") from error
-
-    try:
-        candidate = getattr(module, class_name)
-    except AttributeError as error:
-        raise ValueError(f"module {module_name!r} has no attribute {class_name!r}") from error
-
-    if not inspect.isclass(candidate) or not issubclass(candidate, Agent):
-        raise ValueError(f"{path!r} must resolve to a subclass of nooa.Agent")
-    return candidate
-
-
-def load_invocation_adapter(path: str) -> NOOAInvocationAdapter:
-    """Import and validate an async ``module:function`` invocation adapter."""
-
-    module_name, _, function_name = path.partition(":")
-    try:
-        module = importlib.import_module(module_name)
-    except (ImportError, TypeError) as error:
-        raise ValueError(f"could not import NOOA invocation adapter module {module_name!r}") from error
-
-    try:
-        candidate = getattr(module, function_name)
-    except AttributeError as error:
-        raise ValueError(f"module {module_name!r} has no attribute {function_name!r}") from error
-
-    if not callable(candidate) or not inspect.iscoroutinefunction(candidate):
-        raise ValueError(f"{path!r} must resolve to an async function")
-    try:
-        inspect.signature(candidate).bind(object(), object())
-    except TypeError as error:
-        raise ValueError(f"invocation adapter must accept positional agent and request arguments: {error}") from error
-    return candidate
-
-
-def validate_invocation(config: NOOAInvocationConfig) -> tuple[type[Agent], NOOAInvocationAdapter]:
-    """Validate agent construction and the Responses invocation adapter at startup."""
-
-    agent_class = load_agent_class(config.agent_class)
-    try:
-        inspect.signature(agent_class).bind(llm=object(), **config.init_kwargs)
-    except TypeError as error:
-        raise ValueError(f"init_kwargs do not match {config.agent_class}: {error}") from error
-
-    return agent_class, load_invocation_adapter(config.invocation_adapter)
+    @model_validator(mode="after")
+    def require_prepared_runtime(self) -> NOOAAgentConfig:
+        if (
+            self.runtime_wheelhouse_required
+            and self.runtime_wheelhouse is None
+            and self.runtime_wheelhouse_musl is None
+        ):
+            raise ValueError(
+                "This recipe requires an offline NOOA runtime. Set runtime_wheelhouse or runtime_wheelhouse_musl "
+                "to an absolute prepared bundle path before starting servers."
+            )
+        return self

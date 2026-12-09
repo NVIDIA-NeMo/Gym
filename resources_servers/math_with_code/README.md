@@ -1,6 +1,9 @@
 ## Details 
 
-**Environment**: Added a stateful async python code executor. The python code executor has access to scipy, numpy & pandas.
+**Environment**: The model solves math problems with an `execute_python` tool that has numpy, scipy and pandas, and
+answers in `\boxed{}`. The tool is a [Simple Agent tool](../../responses_api_agents/simple_agent/README.md#tools) of
+type `python`: the model's code runs in the attempt's sandbox, beside the agent loop. This server only grades the final
+answer.
 
 
 **Dataset**: Currently works with open_math_reasoning_problems_tool dataset which is a formatted version of open_math_reasoning_problems
@@ -102,27 +105,43 @@ gym dataset download --storage gitlab \
     --output data/open_math_reasoning_problems_tool.jsonl
 ```
 
-
-Start server 
+Start the servers. The Environment Server starts a sandbox for each attempt from the provider block named `sandbox`,
+so define one first (see [Sandboxes](https://docs.nvidia.com/nemo/gym/latest/infrastructure/sandbox)); its network
+rule must let the sandbox reach the model server.
 ```
 gym env start \
-    --config responses_api_agents/simple_agent/configs/simple_agent.yaml \
-    --model-type openai_model \
-    --resources-server math_with_code \
-    +simple_agent.responses_api_agents.simple_agent.resources_server.name=math_with_code
+    --config resources_servers/math_with_code/configs/math_with_code.yaml \
+    --config nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml \
+    --model-type openai_model
 ```
 
 
 Collect trajectories
 ```
 gym eval run --no-serve \
-    --agent simple_agent \
-    --input data/open_math_reasoning_problems_tool.jsonl \
-    --output results/open_math_reasoning_problems_tool_output_new.jsonl \
+    --agent math_with_code_simple_agent \
+    --input resources_servers/math_with_code/data/example.jsonl \
+    --output results/math_with_code_example.jsonl \
     --limit 1
 ```
 
+### The Python tool
 
+The agent config `math_with_code_simple_agent` defines `execute_python`: numpy, scipy and pandas at the versions this
+server pinned before, preloaded as `np`, `numpy`, `scipy`, `pd` and `pandas`, and the same short list of builtins (with
+`__import__`, so `import` works). It keeps Simple Agent's defaults for the rest: a 10-second limit per call, as this
+server had, and a 2 GiB Linux memory cap per worker. Each activation gets one worker, which keeps the names a call defines for
+the next call. Errors and timeouts come back to the model as `success: false` with the message, as they did when this
+server ran the code. The sandbox gets 2 CPUs and 4 GiB on every provider, so code that asks for more than the cap gets a
+`MemoryError` instead of stopping the agent loop. Compare scores across the migration with the same model and rows. The loop and worker now share the two
+CPUs and model-only egress. The worker starts with isolated Python settings, caps each output field at 1 Mi
+characters plus a truncation marker, and is replaced if the 10-second timeout plus 20-second grace expires.
+Malformed tool arguments return a structured error. A worker startup failure aborts the attempt before scoring.
+
+### Sessions
+
+This server keeps the session contract for `math_with_code_environment_server` (`single_agent_turn_legacy`): a
+`/verify` for a closed session returns a masked sample instead of a reward of 0.
 
 ### Additional Details
 

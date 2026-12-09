@@ -6,16 +6,11 @@ trap 'status=$?; echo "OpenClaw installer failed (exit $status) at line $LINENO:
 
 runtime=$1
 openclaw_version=$2
-node_version=22.19.0
+node_version=24.22.3
 if [ "$(uname -s)" != Linux ]; then
   echo 'OpenClaw sandbox execution requires a Linux sandbox.' >&2
   exit 1
 fi
-if ! command -v python3 >/dev/null 2>&1; then
-  echo 'OpenClaw sandbox execution requires Python >=3.8 in the task image for descendant supervision.' >&2
-  exit 1
-fi
-python3 -c 'import sys; assert sys.version_info >= (3, 8), "OpenClaw sandbox execution requires Python >=3.8"'
 case "$(uname -m)" in
   x86_64) arch=x64 ;;
   aarch64) arch=arm64 ;;
@@ -53,13 +48,6 @@ install_packages() {
   fi
 }
 
-# Never change the task repository or its dependency environment.
-python3 - "$runtime" "$PWD" <<'PY'
-import pathlib, sys
-runtime, workdir = (pathlib.Path(p).resolve() for p in sys.argv[1:])
-if workdir == runtime or workdir in runtime.parents or runtime in workdir.parents:
-    raise SystemExit('OpenClaw runtime must be outside the task repository')
-PY
 # One sandbox can receive overlapping session setup attempts. Keep the ready
 # check and all cache writes under a version-scoped advisory lock.
 if ! command -v flock >/dev/null 2>&1; then
@@ -77,9 +65,67 @@ verify_version() {
     'const p=require(process.argv[1]); if(p.version!==process.argv[2])throw Error("OpenClaw version mismatch")' \
     "$runtime/openclaw/node_modules/openclaw/package.json" "$openclaw_version"
 }
+# OpenClaw 2026.11.5 runs exec-tool commands through its compiled process helper (@openclaw/proc-safe), whose glibc
+# build needs glibc 2.33 or newer. Releases without the helper pass. Exit 3 marks an image that cannot run the tool.
+exec_helper_loads() {
+  "$runtime/node/bin/node" -e \
+    'const r=require("module").createRequire(process.argv[1]); let p; try { p=r.resolve("@openclaw/proc-safe/reaper") } catch { process.exit(0) } import(require("url").pathToFileURL(p).href).then((m)=>process.exit(m.isSupported()?0:4))' \
+    "$runtime/openclaw/node_modules/openclaw/package.json"
+}
+verify_exec_helper() {
+  if ! exec_helper_loads; then
+    echo "OpenClaw ${openclaw_version} cannot run its exec tool in this image: its compiled process helper does not load (it needs glibc 2.33 or newer, or musl)." >&2
+    exit 3
+  fi
+}
+# Puts Debian 12's glibc beside the runtime and makes our Node binary alone use it, preserving task libraries: the
+# commands the agent runs keep the image's own. Needs dpkg-deb to unpack it; an image without it is left as it is.
+use_newer_glibc() {
+  local package_arch libraries loader patchelf_arch package_sha256 patchelf_sha256
+  case "$arch" in
+    x64)
+      package_arch=amd64 libraries=x86_64-linux-gnu loader=ld-linux-x86-64.so.2 patchelf_arch=x86_64
+      package_sha256=ba4f88f73dbc3ae9055f3c20f4523bfdbaf1ad13ff95e258924f77d20b4fbedf
+      patchelf_sha256=ce84f2447fb7a8679e58bc54a20dc2b01b37b5802e12c57eece772a6f14bf3f0
+      ;;
+    arm64)
+      package_arch=arm64 libraries=aarch64-linux-gnu loader=ld-linux-aarch64.so.1 patchelf_arch=aarch64
+      package_sha256=01f4330719fd4f65580e16ea5a0527f372fca750e8f588d26deaf09f2d3b1cf4
+      patchelf_sha256=ae13e2effe077e829be759182396b931d8f85cfb9cfe9d49385516ea367ef7b2
+      ;;
+  esac
+  command -v dpkg-deb >/dev/null 2>&1 || return 0
+  curl -fsSL --retry 3 \
+    "https://snapshot.debian.org/archive/debian/20260504T025922Z/pool/main/g/glibc/libc6_2.36-9+deb12u14_${package_arch}.deb" \
+    -o libc6.deb
+  echo "${package_sha256}  libc6.deb" | sha256sum -c -
+  curl -fsSL --retry 3 \
+    "https://github.com/NixOS/patchelf/releases/download/0.18.0/patchelf-0.18.0-${patchelf_arch}.tar.gz" \
+    -o patchelf.tar.gz
+  echo "${patchelf_sha256}  patchelf.tar.gz" | sha256sum -c -
+  mkdir -p libc6 patchelf glibc
+  dpkg-deb -x libc6.deb libc6
+  cp "libc6/lib/${libraries}/"*.so* glibc/
+  tar -xzf patchelf.tar.gz -C patchelf ./bin/patchelf
+  # patchelf 0.18.0 writes a file that does not start when one call changes both, or changes the interpreter first.
+  patchelf/bin/patchelf --set-rpath "$runtime/glibc" "$runtime/node/bin/node"
+  patchelf/bin/patchelf --set-interpreter "$runtime/glibc/$loader" "$runtime/node/bin/node"
+  rm -rf libc6.deb libc6 patchelf.tar.gz patchelf
+}
 if [ -f "$runtime/ready" ]; then
   verify_version
   "$runtime/node/bin/node" "$runtime/openclaw/node_modules/openclaw/openclaw.mjs" --version
+  # A runtime that was marked ready before a newer glibc was tried, as earlier versions of this installer did, is
+  # given one now, under the lock. One that has it already, or whose image lacks the tools to fetch it, is refused
+  # as it is; a runtime whose helper loads is left untouched.
+  if ! exec_helper_loads; then
+    if [ "$platform" != linux-x64-musl ] && [ ! -d "$runtime/glibc" ] &&
+      command -v curl >/dev/null 2>&1 && command -v sha256sum >/dev/null 2>&1; then
+      cd "$runtime"
+      use_newer_glibc
+    fi
+    verify_exec_helper
+  fi
   exit 0
 fi
 
@@ -94,7 +140,8 @@ if [ "${#missing[@]}" -gt 0 ]; then
   echo "OpenClaw sandbox execution prerequisites missing: ${missing[*]}. Preinstall curl, ca-certificates, tar, gzip, coreutils, gawk." >&2
   install_packages curl ca-certificates tar gzip coreutils gawk
 fi
-if [ "$platform" = linux-x64-musl ] && ! python3 -c 'import ctypes; ctypes.CDLL("libstdc++.so.6")' 2>/dev/null; then
+# musl task images are Alpine-based; apk records whether the C++ runtime Node needs is installed.
+if [ "$platform" = linux-x64-musl ] && command -v apk >/dev/null 2>&1 && ! apk info -e libstdc++ >/dev/null; then
   install_packages libstdc++
 fi
 cd "$runtime"
@@ -103,7 +150,8 @@ curl -fsSL --retry 3 "${node_dist}/${archive}" -o "$archive"
 curl -fsSL --retry 3 "${node_dist}/SHASUMS256.txt" -o SHASUMS256.txt
 awk -v archive="$archive" '$2 == archive' SHASUMS256.txt | sha256sum -c -
 mkdir -p node
-tar -xzf "$archive" --strip-components=1 -C node
+# A root in a user namespace (rootless Podman) cannot take the archive's owner, uid 1000.
+tar --no-same-owner -xzf "$archive" --strip-components=1 -C node
 if [ "$platform" = linux-x64-musl ] && ! "$runtime/node/bin/node" --version; then
   # Confine the newer C++ runtime to our Node binary, preserving task libraries.
   command -v patchelf >/dev/null 2>&1 || install_packages patchelf
@@ -123,4 +171,11 @@ PATH="$runtime/node/bin:$PATH" "$runtime/node/bin/node" \
   'const p=require(process.argv[1]); if(p.version!==process.argv[2])throw Error("OpenClaw version mismatch")' \
   "$runtime/openclaw/node_modules/openclaw/package.json" "$openclaw_version"
 "$runtime/node/bin/node" "$runtime/openclaw/node_modules/openclaw/openclaw.mjs" --version
+helper_loads=true
+exec_helper_loads || helper_loads=false
+if [ "$helper_loads" = false ] && [ "$platform" != linux-x64-musl ]; then
+  use_newer_glibc
+fi
+# Written once a newer glibc is in place or cannot be: a download that failed is retried by the next setup.
 printf '%s\n' "$openclaw_version" > "$runtime/ready"
+[ "$helper_loads" = true ] || verify_exec_helper

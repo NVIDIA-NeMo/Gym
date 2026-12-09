@@ -21,10 +21,11 @@ Detailed patterns, schemas, and code examples for adding benchmarks to NeMo-Gym.
 ### Minimal verify-only server (e.g. `example_single_tool_call`)
 
 ```python
-from nemo_gym.base_resources_server import (
+from nemo_gym.server_runtime import (
     SimpleResourcesServer, BaseResourcesServerConfig,
     BaseVerifyRequest, BaseVerifyResponse,
 )
+from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 
 class MyConfig(BaseResourcesServerConfig):
     pass
@@ -40,16 +41,19 @@ class MyServer(SimpleResourcesServer):
 
 if __name__ == "__main__":
     MyServer.run_webserver()
+elif is_nemo_gym_fastapi_entrypoint(__file__):
+    # With num_workers > 1, uvicorn imports this module in each worker and serves its module-level `app`.
+    app = MyServer.run_webserver()  # noqa: F401
 ```
 
-### Subprocess execution server (e.g. `code_gen`)
+### Subprocess execution server with Ray (e.g. `evalplus`)
 
 ```python
 from asyncio import Semaphore, get_running_loop
 from time import time
 from typing import Any, Dict, List, Optional
 import ray
-from nemo_gym.base_resources_server import (
+from nemo_gym.server_runtime import (
     SimpleResourcesServer, BaseResourcesServerConfig,
     BaseRunRequest, BaseVerifyRequest, BaseVerifyResponse,
 )
@@ -67,6 +71,8 @@ class MyVerifyResponse(BaseVerifyResponse):
     # ... benchmark-specific result fields
 
 class MyServer(SimpleResourcesServer):
+    # Required for any server that uses Ray: Gym starts Ray only for servers that declare it.
+    ray_enabled = True
     config: MyConfig
 
     def model_post_init(self, context):
@@ -101,6 +107,7 @@ class MyServer(SimpleResourcesServer):
 - Guard optional nested fields: `(body.verifier_metadata or {}).get("key", default)`
 - Use `asyncio.Semaphore` to bound concurrent subprocess/external calls
 - For Ray remote tasks: `result = await future` (Ray futures are directly awaitable). Never call `ray.get()` in async context.
+- A server that uses Ray must declare `ray_enabled = True` on the class its entrypoint runs and request `nemo-gym[ray]` in its own `pyproject.toml`; otherwise Gym doesn't start Ray for it and Ray calls fail with "Ray has not been started yet". For isolated code execution, use the Sandbox API instead of Ray.
 
 ---
 
@@ -207,7 +214,8 @@ my_benchmark_simple_agent:
       - name: my_dataset
         type: train
         jsonl_fpath: resources_servers/my_benchmark/data/my_dataset.jsonl
-        gitlab_identifier:
+        source:
+          type: gitlab
           dataset_name: my_benchmark
           version: 0.0.1
           artifact_fpath: my_dataset.jsonl
@@ -233,7 +241,8 @@ my_benchmark_eval_agent:
       - name: my_dataset
         type: train
         jsonl_fpath: resources_servers/my_benchmark/data/my_dataset.jsonl
-        gitlab_identifier:
+        source:
+          type: gitlab
           dataset_name: my_benchmark
           version: 0.0.1
           artifact_fpath: my_dataset.jsonl
@@ -249,10 +258,10 @@ my_benchmark_eval_agent:
 - The `verified: false` flag is auto-added by pre-commit hook. Set to `true` after baselining.
 - `license` is required for `train` and `validation` datasets.
 - Valid license values: `Apache 2.0`, `MIT`, `CC-BY-4.0`, etc.
-- `domain` should be one of: `coding`, `math`, `other`, or check `config_types.py` for current enum.
-- Dataset `type` must be one of: `train`, `validation`, `example`.
-- `gitlab_identifier` is required for `train`/`validation` datasets. `jsonl_fpath` is the local download path. Both fields coexist.
-- `example` datasets don't have `gitlab_identifier` — they're committed to git directly.
+- Choose a `domain` from the `Domain` enum in `nemo_gym/config/config_types.py`.
+- Use a supported `DatasetType` for the dataset.
+- Set `jsonl_fpath` to the local data path. Set `source` if Gym needs to download the data.
+- Commit example data with the server.
 
 ---
 
@@ -299,17 +308,17 @@ Convert from source format to Gym JSONL using a conversion script. See [Data Con
 
 For single-turn benchmarks (model generates once, verify). Just reference `simple_agent` in YAML config.
 
-### Multi-turn correction agent (e.g. `proof_refinement_agent`)
+### Multi-turn correction agent
 
 For benchmarks where the model gets error feedback and retries:
 
 ```python
-from nemo_gym.base_responses_api_agent import (
+from nemo_gym.agents import (
     BaseResponsesAPIAgentConfig, Body, SimpleResponsesAPIAgent,
 )
-from nemo_gym.config_types import ModelServerRef, ResourcesServerRef
-from nemo_gym.openai_utils import NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming
-from nemo_gym.server_utils import raise_for_status
+from nemo_gym.config import ModelServerRef, ResourcesServerRef
+from nemo_gym.core import NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming
+from nemo_gym.client import raise_for_status
 
 class MyAgentConfig(BaseResponsesAPIAgentConfig):
     resources_server: ResourcesServerRef
@@ -403,7 +412,7 @@ Handle these edge cases:
 
 ## Subprocess Execution with Ray
 
-For benchmarks that compile/run code:
+For benchmarks that compile/run code. Ray is optional: declare `ray_enabled = True` on the server class and add `nemo-gym[ray]` to the server's `pyproject.toml` dependencies, as in the subprocess execution server above. Without the declaration, Ray calls fail with "Ray has not been started yet". For isolated execution, prefer the Sandbox API (`nemo_gym.sandbox`).
 
 ```python
 import ray
@@ -450,7 +459,7 @@ def run_tests_remote(code, test_cases, timeout=30):
 import shutil
 import pytest
 from unittest.mock import MagicMock
-from nemo_gym.server_utils import ServerClient
+from nemo_gym.client import ServerClient
 from resources_servers.my_benchmark.app import MyServer, MyConfig
 
 SKIP_REASON = "tool-name not installed"
@@ -538,7 +547,7 @@ Externalize system prompts to text files, pass via `--system-prompt` argument. M
 
 ### Dataset types and where they live
 
-| Type | Location | Committed to git? | `gitlab_identifier`? |
+| Type | Location | Committed to git? | Download `source` in this example |
 |------|----------|-------------------|---------------------|
 | `example` | `data/example.jsonl` | Yes | No |
 | `train` | GitLab dataset registry | No | Yes |
@@ -567,12 +576,13 @@ If your filename doesn't match (e.g. `my_eval.jsonl`), add a custom pattern (e.g
        --revision 0.0.1 \
        --input resources_servers/my_benchmark/data/my_dataset.jsonl
    ```
-3. **Add `gitlab_identifier`** to the dataset entry in YAML config:
+3. **Declare the GitLab `source`** to the dataset entry in YAML config:
    ```yaml
    - name: my_dataset
      type: train
      jsonl_fpath: resources_servers/my_benchmark/data/my_dataset.jsonl
-     gitlab_identifier:
+     source:
+       type: gitlab
        dataset_name: my_benchmark
        version: 0.0.1
        artifact_fpath: my_dataset.jsonl
@@ -637,18 +647,18 @@ class ExternalBenchmarkAgent(SimpleResponsesAPIAgent):
         )
 ```
 
-Add the dependency in `requirements.txt`. If needs are more complex than pip packages, use `setup.py` or `pyproject.toml`.
+Add the dependency in `pyproject.toml`, then run `uv lock` and commit `uv.lock`.
 
 Reproduction requirement: run the original repo first, reproduce published numbers, then integrate into Gym and reproduce again. This decouples Gym integration bugs from benchmark bugs.
 
 ### Replacing httpx with aiohttp in external libraries
 
-Many external libraries use `httpx.AsyncClient` internally. NeMo Gym requires all async HTTP to go through its global aiohttp client (`nemo_gym.server_utils.request()`) because httpx/httpcore has O(n^2) connection pooling that causes hangs at high concurrency. See `fern/versions/latest/pages/infrastructure/engineering-notes/aiohttp-vs-httpx.mdx`.
+Many external libraries use `httpx.AsyncClient` internally. NeMo Gym requires all async HTTP to go through its global aiohttp client (`nemo_gym.client.http_client.request()`) because httpx/httpcore has O(n^2) connection pooling that causes hangs at high concurrency. See `fern/versions/latest/pages/infrastructure/engineering-notes/aiohttp-vs-httpx.mdx`.
 
 When wrapping such a library, create an adapter class that mimics the library's expected HTTP interface but routes calls through aiohttp. The `tavily_search` resources server demonstrates this pattern:
 
 ```python
-from nemo_gym.server_utils import request
+from nemo_gym.client import request
 
 class AIOHTTPAdapter(BaseModel):
     headers: Dict[str, str]
@@ -703,7 +713,7 @@ Run the highest-scoring open-source model multiple times. Increase `num_repeats`
 
 ### Training environments
 
-If adding a training environment (not just a benchmark), additionally run training with NeMo RL:
+For an optional NeMo RL training run, one example setup is:
 - GRPO algorithm, 64 prompts per step, 16 rollouts per prompt (adjustable)
 - Train with both instruct and thinking models
 - Include W&B links and train/validation curve screenshots in the PR

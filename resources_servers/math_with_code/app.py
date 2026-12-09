@@ -12,139 +12,49 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-import asyncio
-import io
+"""Math problems the model solves with a Python tool, graded on the final ``\\boxed{}`` answer alone.
+
+Simple Agent runs the execute_python function offered by each task in the agent's
+sandbox, never in this server. This server only grades, comparing answers without running anything.
+"""
+
 import json
-import multiprocessing
-import signal
-import time
-from contextlib import redirect_stderr, redirect_stdout
-from typing import Dict, Optional
+from typing import Optional
 
-import numpy as np
-import pandas as pd
-import scipy
-from fastapi import FastAPI, Request
-from pydantic import BaseModel, PrivateAttr
+from fastapi import Request
+from pydantic import model_validator
 
-from nemo_gym.base_resources_server import (
+from nemo_gym.client import SESSION_ID_KEY
+from nemo_gym.server_runtime import (
     BaseResourcesServerConfig,
     BaseRunRequest,
+    BaseSeedSessionRequest,
     BaseVerifyRequest,
     BaseVerifyResponse,
     SimpleResourcesServer,
+    lost_session_verification,
 )
-from nemo_gym.server_utils import SESSION_ID_KEY
+from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 
 
-class PythonExecutorResourcesServerConfig(BaseResourcesServerConfig):
-    max_execution_time: int = 10
+class _MathWithCodeSeed(BaseSeedSessionRequest):
+    @model_validator(mode="before")
+    @classmethod
+    def require_sandbox_for_python(cls, values: object) -> object:
+        # Only a legacy /run sends the model request as a cookie seed. The Environment Server's typed seed
+        # validates task_data here, independently of the model request it sends to the sandboxed agent.
+        if isinstance(values, dict):
+            params = values.get("responses_create_params") or {}
+            if isinstance(params, dict) and any(
+                isinstance(tool, dict) and tool.get("type") == "function" and tool.get("name") == "execute_python"
+                for tool in params.get("tools") or []
+            ):
+                raise ValueError("execute_python requires the sandboxed math_with_code Environment Server pairing")
+        return values
 
 
-class ExecutePythonRequest(BaseModel):
-    code: str
-
-
-class ExecutePythonResponse(BaseModel):
-    success: bool
-    stdout: str
-    stderr: str
-    error_message: Optional[str] = None
-    result: Optional[str] = None
-
-
-def _session_worker(child_conn, max_execution_time: int):
-    """Runs forever in its own process, keeping globals between calls."""
-    exec_globals = {
-        "__builtins__": {
-            "print": print,
-            "len": len,
-            "str": str,
-            "int": int,
-            "float": float,
-            "list": list,
-            "dict": dict,
-            "tuple": tuple,
-            "set": set,
-            "min": min,
-            "max": max,
-            "sum": sum,
-            "abs": abs,
-            "range": range,
-            "enumerate": enumerate,
-            "zip": zip,
-            "__import__": __import__,
-        },
-        "np": np,
-        "numpy": np,
-        "scipy": scipy,
-        "pd": pd,
-        "pandas": pd,
-    }
-    exec_locals = {}
-    while True:
-        msg = child_conn.recv()
-        if msg["cmd"] == "exec":
-            code = msg["code"]
-            try:
-                out, err, res = _run_code_in_existing_env(code, exec_globals, exec_locals, max_execution_time)
-                child_conn.send({"ok": True, "out": out, "err": err, "res": res})
-            except Exception as e:
-                child_conn.send({"ok": False, "error": str(e)})
-        elif msg["cmd"] == "close":
-            break
-
-
-def _run_code_in_existing_env(code, globals_d, locals_d, timeout_s):
-    """Re-uses the same globals/locals dictionary between calls."""
-
-    stdout_capture, stderr_capture = io.StringIO(), io.StringIO()
-
-    def _handle_timeout(signum, frame):
-        raise TimeoutError("code timed-out")
-
-    signal.signal(signal.SIGALRM, _handle_timeout)
-    signal.alarm(timeout_s)
-    try:
-        with redirect_stdout(stdout_capture), redirect_stderr(stderr_capture):
-            exec(code, globals_d, locals_d)
-            result = _get_last_expr_value(code, globals_d, locals_d)
-    finally:
-        signal.alarm(0)
-    return stdout_capture.getvalue(), stderr_capture.getvalue(), result
-
-
-class _SessionHandle:
-    """Light wrapper around one long-lived worker process."""
-
-    def __init__(self, max_execution_time: int):
-        parent_conn, child_conn = multiprocessing.Pipe()
-        self._conn = parent_conn
-        self._proc = multiprocessing.Process(
-            target=_session_worker,
-            args=(child_conn, max_execution_time),
-            daemon=True,
-        )
-        self._proc.start()
-        self.last_used = time.time()
-
-    def exec(self, code: str):
-        self._conn.send({"cmd": "exec", "code": code})
-        reply = self._conn.recv()
-        self.last_used = time.time()
-        if reply["ok"]:
-            return reply["out"], reply["err"], reply["res"]
-        raise RuntimeError(reply["error"])
-
-    def close(self):
-        try:
-            self._conn.send({"cmd": "close"})
-        except (BrokenPipeError, EOFError):
-            pass
-        self._proc.join(timeout=1)
-
-
-# ------------------------------
+class MathWithCodeResourcesServerConfig(BaseResourcesServerConfig):
+    pass
 
 
 class PythonMathRunRequest(BaseRunRequest):
@@ -161,59 +71,35 @@ class PythonMathVerifyResponse(BaseVerifyResponse):
     accuracy: bool = False
 
 
-class PythonExecutorResourcesServer(SimpleResourcesServer):
-    # new: create the pool once
+class MathWithCodeResourcesServer(SimpleResourcesServer):
+    config: MathWithCodeResourcesServerConfig
+    # verify runs in this server and is lent no sandbox: it normalizes the boxed answer and compares strings and
+    # floats, so it executes nothing.
+    verifier_mode = "none"
+    seed_request_model = _MathWithCodeSeed
 
-    config: PythonExecutorResourcesServerConfig
+    # The server holds no state for a session, but implements the session hooks, so verify keeps masking a sample
+    # whose session already closed instead of scoring it.
+    def has_session_state(self, session_id: str) -> bool:
+        return False
 
-    _sessions: Dict[str, _SessionHandle] = PrivateAttr(default_factory=dict)
+    async def initialize_session_state(self, session_id: str, body: BaseSeedSessionRequest) -> None:
+        """Nothing to create: the verify request carries the answer and the grading data."""
 
-    def setup_webserver(self) -> FastAPI:
-        app = super().setup_webserver()
-        app.post("/execute_python")(self.execute_python)
-        app.post("/end_session")(self.end_session)
-        return app
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        # _sessions dict already initialised by default_factory
-
-    async def execute_python(self, request: Request, body: ExecutePythonRequest) -> ExecutePythonResponse:
-        loop = asyncio.get_running_loop()
-        try:
-            sid = request.session[SESSION_ID_KEY]
-            if sid not in self._sessions:
-                self._sessions[sid] = _SessionHandle(self.config.max_execution_time)
-            handle = self._sessions[sid]
-
-            stdout, stderr, result = await loop.run_in_executor(
-                None,
-                handle.exec,
-                body.code,
-            )
-            return ExecutePythonResponse(
-                success=True,
-                stdout=stdout,
-                stderr=stderr,
-                result=result,
-            )
-        except Exception as e:
-            return ExecutePythonResponse(
-                success=False,
-                stdout="",
-                stderr="",
-                error_message=str(e),
-            )
-
-    async def end_session(self, request: Request) -> ExecutePythonResponse:
-        session_id = request.session[SESSION_ID_KEY]
-        self._cleanup_session(session_id)
-        return ExecutePythonResponse(success=True, stdout="", stderr="")
+    async def release_session_state(self, session_id: str) -> None:
+        """Nothing to release."""
 
     async def verify(self, request: Request, body: PythonMathVerifyRequest) -> PythonMathVerifyResponse:
         session_id = request.session[SESSION_ID_KEY]
+        async with self.verifying(session_id, allow_missing=True) as verification:
+            if verification.is_lost:
+                # An Environment Server verifies before it closes, so this verify is out of order; mask it.
+                return PythonMathVerifyResponse(
+                    **(body.model_dump() | lost_session_verification(f"math_with_code session {session_id} is closed"))
+                )
 
-        try:
+            # The retry request carries the answer and grading data; no Python worker state is required.
+            verification.retain(None)
             expected = body.expected_result
 
             # Extract actual answer from final assistant message
@@ -252,14 +138,6 @@ class PythonExecutorResourcesServer(SimpleResourcesServer):
                 extracted_answer=actual,
                 accuracy=accuracy,
             )
-        finally:
-            self._cleanup_session(session_id)
-
-    def _cleanup_session(self, session_id: str) -> None:
-        """Clean up subprocess for the given session."""
-        if session_id in self._sessions:
-            self._sessions[session_id].close()
-            del self._sessions[session_id]
 
 
 def _normalize_answer(s: str) -> str:
@@ -330,30 +208,10 @@ def _extract_boxed_answer(text: str) -> Optional[str]:
     return result if result else None
 
 
-def _get_last_expr_value(code: str, globals_dict: dict, locals_dict: dict):
-    """
-    Replicates the behaviour that used to live inside execute_python:
-    try to evaluate the last line of the submitted code and return its
-    string representation.  If the last line is not a bare expression
-    (or evaluation fails), return None.
-    """
-    lines = code.strip().split("\n")
-    if not lines:
-        return None
-
-    last_line = lines[-1].strip()
-
-    # Ignore lines that are obviously not bare expressions
-    if last_line.startswith(("print", "import", "from", "def", "class", "if", "for", "while", "try", "with")):
-        return None
-
-    try:
-        return str(eval(last_line, globals_dict, locals_dict))
-    except Exception:
-        return None
-
-
 # -----------
 
 if __name__ == "__main__":
-    PythonExecutorResourcesServer.run_webserver()
+    MathWithCodeResourcesServer.run_webserver()
+elif is_nemo_gym_fastapi_entrypoint(__file__):
+    # With num_workers > 1, uvicorn imports this module in each worker and serves its module-level `app`.
+    app = MathWithCodeResourcesServer.run_webserver()  # noqa: F401
