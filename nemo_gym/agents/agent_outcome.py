@@ -12,7 +12,9 @@ from nemo_gym.client.openai_client import MODEL_RESPONSE_TIMEOUT_REASON
 from nemo_gym.core.failure_kinds import (
     AGENT_INVALID_OUTPUT,
     AGENT_LIMIT,
+    AGENT_TIMEOUT,
     FAILURE_KINDS,
+    MODEL_OUTPUT_LIMIT,
     MODEL_POLICY_RESPONSE_TIMEOUT,
     MODEL_REQUEST_ERROR,
     MODEL_REQUEST_REJECTED,
@@ -55,12 +57,18 @@ AGENT_OUTCOME_METADATA_KEY = "ng_agent_outcome"
 HARNESS_STEP_LIMIT_METADATA_KEY = "harness_step_limit_reached"
 
 
-class AgentOutcome(BaseModel):
-    """Additional evidence distinguishing causes of a failed agent response.
+# The kinds that name the limit which ended a run: the run's time limit, the harness's own cap on steps, and a model
+# reply that stopped at its output-token limit. A harness adapter reports them on an incomplete response too.
+LIMIT_FAILURE_KINDS = frozenset({AGENT_TIMEOUT, AGENT_LIMIT, MODEL_OUTPUT_LIMIT})
 
-    Ordinary completion and limits already use response.status. A context-limit stop is the exception: its
-    ``incomplete`` response states ``model_context_limit`` (``report_context_limit``). HTTP status here
-    belongs to the upstream model request, not the agent endpoint's HTTP 200.
+
+class AgentOutcome(BaseModel):
+    """Additional evidence distinguishing causes of a failed agent response, and the limit that ended an incomplete one.
+
+    Ordinary completion uses response.status alone. A response a limit ended is incomplete or failed, depending on the
+    harness, and names the limit with one of ``LIMIT_FAILURE_KINDS`` either way. A context-limit stop likewise states
+    ``model_context_limit`` on its ``incomplete`` response (``report_context_limit``). HTTP status here belongs to the
+    upstream model request, not the agent endpoint's HTTP 200.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -134,6 +142,9 @@ class AgentOutcomePolicyConfig(OutcomePolicyConfig):
         default_factory=lambda: {
             AGENT_INVALID_OUTPUT: OutcomeAction.VERIFY,
             AGENT_LIMIT: OutcomeAction.VERIFY,
+            # The other limits that end a run are the model's result as well: what it produced is graded.
+            AGENT_TIMEOUT: OutcomeAction.VERIFY,
+            MODEL_OUTPUT_LIMIT: OutcomeAction.VERIFY,
             MODEL_TRANSPORT_ERROR: OutcomeAction.RETRY,
             MODEL_SERVER_QUEUE_TIMEOUT: OutcomeAction.RETRY,
             # Transient sandbox-provider failures reported by an agent: the episode runs again, which is not a

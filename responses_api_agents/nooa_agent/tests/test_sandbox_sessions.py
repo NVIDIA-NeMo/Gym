@@ -532,9 +532,13 @@ async def test_run_that_ended_before_closing_reached_the_deadline_keeps_its_outc
     assert response.status == ("completed" if ending == "completed" else "incomplete")
     assert response.error is None
     assert response.output == artifact().response.output
-    assert AGENT_OUTCOME_METADATA_KEY not in (response.metadata or {})
-    # It carries no cause, so a deployment that excludes runs stopped at their time limit still verifies it.
-    excluded = AgentOutcomePolicyConfig(by_failure_kind={"agent_limit": "fail"})
+    # A run that ended on its own step limit names that limit, never the time limit.
+    outcome = (response.metadata or {}).get(AGENT_OUTCOME_METADATA_KEY)
+    assert (json.loads(outcome) if outcome else None) == (
+        {"failure_kind": "agent_limit"} if ending == "own-limit" else None
+    )
+    # So a deployment that excludes runs stopped at their time limit still verifies it.
+    excluded = AgentOutcomePolicyConfig(by_failure_kind={"agent_timeout": "fail"})
     for config in (AgentOutcomePolicyConfig(), excluded):
         assert agent_outcome_policy(response, config=config) is OutcomeAction.VERIFY
     assert report is None

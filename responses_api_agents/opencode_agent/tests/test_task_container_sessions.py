@@ -326,10 +326,12 @@ def test_failed_run_is_graded_only_while_its_sandbox_runs(setup, tmp_path, case,
         body = response.json()
         assert (body["status"], body["error"]) == (expected, None)
         assert "graded_agent_error" in body["metadata"]
-        # Only the run that ended on a rejected request names a cause for the outcome policy.
-        assert body["metadata"].get("ng_agent_outcome") == (
-            '{"failure_kind":"model_request_error","status_code":400}' if case == "rejected" else None
-        )
+        # The run that ended on a rejected request names that cause for the outcome policy, and the run
+        # stopped at its time limit names the limit.
+        assert body["metadata"].get("ng_agent_outcome") == {
+            "rejected": '{"failure_kind":"model_request_error","status_code":400}',
+            "timeout": '{"failure_kind":"agent_timeout"}',
+        }.get(case)
         if case != "timeout":
             # The partial transcript reaches the verifier with the run's state.
             assert [item["type"] for item in body["output"]][:3] == [

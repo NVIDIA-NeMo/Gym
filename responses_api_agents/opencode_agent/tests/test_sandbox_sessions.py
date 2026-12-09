@@ -1954,8 +1954,10 @@ def test_partial_output_survives_model_failure_and_timeout(setup, kind, tmp_path
                 {"reason": "max_output_tokens"} if kind == "length" else None
             )
             assert result.json()["output"][-1]["content"][0]["text"] == "Fixed"
-            # Only a context overflow states a cause in an incomplete reply.
-            assert "ng_agent_outcome" not in result.json()["metadata"]
+            # An incomplete reply names the limit that ended it.
+            assert json.loads(result.json()["metadata"]["ng_agent_outcome"]) == {
+                "failure_kind": "model_output_limit" if kind == "length" else "agent_timeout"
+            }
         closed = client.post("/v1/agent_sessions/close", json=close_body(session_id))
         assert closed.status_code == 200
         invocation = next(
@@ -2124,6 +2126,11 @@ def test_completed_model_turn_is_not_always_terminal(setup, tmp_path, finish, ex
             assert result.json()["status"] == expected
             assert result.json()["incomplete_details"] == (None if reason is None else {"reason": reason})
             assert result.json()["output"][-1]["content"][0]["text"] == "Fixed"
+            # Only the reply that stopped at its output-token limit names a limit on the incomplete response.
+            outcome = result.json()["metadata"].get("ng_agent_outcome")
+            assert (json.loads(outcome) if outcome else None) == (
+                {"failure_kind": "model_output_limit"} if finish == "length" else None
+            )
         closed = client.post("/v1/agent_sessions/close", json=close_body(created.json()["agent_session_id"]))
         assert closed.status_code == 200
         invocation = next(
@@ -2155,6 +2162,7 @@ def test_timeout_preserves_completed_children_and_marks_unfinished_children(setu
         created = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json"))
         result = client.post("/ng-rollout/opencode-smoke-a2/v1/responses", json={"input": "task"})
         assert result.json()["status"] == "incomplete"
+        assert json.loads(result.json()["metadata"]["ng_agent_outcome"]) == {"failure_kind": "agent_timeout"}
         closed = client.post("/v1/agent_sessions/close", json=close_body(created.json()["agent_session_id"]))
         invocations = {
             record["invocation_id"]: record["status"]

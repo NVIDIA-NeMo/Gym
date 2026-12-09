@@ -1456,8 +1456,8 @@ async def test_context_limit_keeps_partial_work_verifiable(agent, state, capture
         "Try lowering reasoning effort or increasing max_tokens.",
     ],
 )
-async def test_output_limit_keeps_partial_work_and_reports_agent_limit(agent, state, error):
-    """An exhausted output budget reaches the session response as `agent_limit`, with its partial work graded."""
+async def test_output_limit_keeps_partial_work_and_reports_model_output_limit(agent, state, error):
+    """An exhausted output budget reaches the session response as `model_output_limit`, with its partial work graded."""
     messages = [{"role": "user", "content": "task"}, {"role": "assistant", "content": "Partial answer"}]
     state.execute = AsyncMock(
         return_value={"result": {"completed": False, "partial": True, "error": error, "messages": messages}}
@@ -1469,7 +1469,7 @@ async def test_output_limit_keeps_partial_work_and_reports_agent_limit(agent, st
 
     assert episode.response.status == "failed"
     assert episode.response.output[-1].content[0].text == "Partial answer"
-    assert json.loads(episode.response.metadata["ng_agent_outcome"]) == {"failure_kind": "agent_limit"}
+    assert json.loads(episode.response.metadata["ng_agent_outcome"]) == {"failure_kind": "model_output_limit"}
     assert agent_outcome_policy(episode.response) == OutcomeAction.VERIFY
 
 
@@ -1496,6 +1496,9 @@ async def test_runner_stopped_at_the_deadline_is_a_partial_response(agent, state
     assert result.response.metadata["stop_reason"] == "wall_time"
     assert result.response.metadata["hermes_error_type"] == "TimeoutError"
     assert result.response.metadata[AGENT_TIMEOUT_METADATA_KEY] == "900.0"
+    # The incomplete response names the limit that ended the run, and stays graded.
+    assert json.loads(result.response.metadata["ng_agent_outcome"]) == {"failure_kind": "agent_timeout"}
+    assert agent_outcome_policy(result.response) == OutcomeAction.VERIFY
 
 
 _CAPTURED_TRANSCRIPT = {
@@ -1948,11 +1951,17 @@ async def test_seed_allows_loopback_model_url_on_local_docker(agent, state, monk
     "result,expected_kind",
     [
         ({"stop_reason": "max_iterations"}, "agent_limit"),
-        ({"stop_reason": "wall_time"}, "agent_limit"),
-        ({"failed": True, "error": "First response truncated due to output length limit"}, "agent_limit"),
-        ({"partial": True, "error": "Response truncated due to output length limit"}, "agent_limit"),
-        ({"partial": True, "error": "Response remained truncated after 3 continuation attempts"}, "agent_limit"),
-        ({"partial": True, "error": "Response remained truncated after 4 continuation attempts"}, "agent_limit"),
+        ({"stop_reason": "wall_time"}, "agent_timeout"),
+        ({"failed": True, "error": "First response truncated due to output length limit"}, "model_output_limit"),
+        ({"partial": True, "error": "Response truncated due to output length limit"}, "model_output_limit"),
+        (
+            {"partial": True, "error": "Response remained truncated after 3 continuation attempts"},
+            "model_output_limit",
+        ),
+        (
+            {"partial": True, "error": "Response remained truncated after 4 continuation attempts"},
+            "model_output_limit",
+        ),
         (
             {"partial": True, "error": "Prompt used 4080 of 4096 context tokens; no room to answer"},
             "model_context_limit",
@@ -1965,7 +1974,7 @@ async def test_seed_allows_loopback_model_url_on_local_docker(agent, state, monk
                     "Try lowering reasoning effort or increasing max_tokens."
                 ),
             },
-            "agent_limit",
+            "model_output_limit",
         ),
         ({"partial": True, "error": "Request payload too large (413). Cannot compress further."}, "agent_limit"),
         (
@@ -2006,7 +2015,7 @@ async def test_seed_allows_loopback_model_url_on_local_docker(agent, state, monk
                 "failure_reason": "truncated",
                 "error": "The model's reply was cut off before it finished (it hit its output length limit)",
             },
-            "agent_limit",
+            "model_output_limit",
         ),
         (
             {
@@ -2014,7 +2023,7 @@ async def test_seed_allows_loopback_model_url_on_local_docker(agent, state, monk
                 "failure_reason": "truncated",
                 "error": "The model's reply was cut off before it finished (it hit its output length limit)",
             },
-            "agent_limit",
+            "model_output_limit",
         ),
     ],
 )
@@ -2037,11 +2046,16 @@ def test_limit_and_invalid_output_keep_distinct_policy_routes(agent, result, exp
     # Distinct overrides expose misclassification that the default verify policy hides.
     actions = {
         "agent_limit": OutcomeAction.RETRY,
+        "agent_timeout": OutcomeAction.FAIL,
+        "model_output_limit": OutcomeAction.RETRY,
         "agent_invalid_output": OutcomeAction.FAIL,
         "model_context_limit": OutcomeAction.VERIFY,
     }
     policy = AgentOutcomePolicyConfig(by_failure_kind=actions)
     assert agent_outcome_policy(reported, config=policy) == actions[expected_kind]
+    # A run a limit ended is graded by default, whichever limit it was.
+    if expected_kind in {"agent_limit", "agent_timeout", "model_output_limit"}:
+        assert agent_outcome_policy(reported) == OutcomeAction.VERIFY
 
 
 @pytest.mark.parametrize(
