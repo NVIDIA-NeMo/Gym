@@ -13,6 +13,7 @@ from omegaconf import OmegaConf
 
 from nemo_gym.models import CaptureStore
 from responses_api_agents.openclaw_agent import app as openclaw_app
+from responses_api_agents.openclaw_agent import observability as openclaw_observability
 from responses_api_agents.openclaw_agent import sandbox as openclaw_sandbox
 from responses_api_agents.openclaw_agent.tests.test_sandbox import (  # noqa: F401
     close_body,
@@ -61,7 +62,7 @@ def root_events(*, stop_reason: str = "stop") -> str:
     )
 
 
-def child_events(response_id: str = "child-call-1") -> str:
+def child_events(response_id: str = "child-call-1", *, stop_reason: str = "stop") -> str:
     return "\n".join(
         json.dumps(event)
         for event in [
@@ -71,7 +72,7 @@ def child_events(response_id: str = "child-call-1") -> str:
                 responseId=response_id,
                 content=[{"type": "text", "text": "PONG"}],
                 usage={"input": 7, "output": 1},
-                stopReason="stop",
+                stopReason=stop_reason,
             ),
         ]
     )
@@ -267,9 +268,9 @@ def test_a_sub_agents_calls_and_transcript_are_reported_with_the_root_sessions_a
     assert body["usage"]["input_tokens"] == 24
     assert body["usage"]["output_tokens"] == 6
     assert body["usage"]["total_tokens"] == 30
-    # The index of every session, then the transcripts of the root session and its sub-agent, root first.
+    # The root's transcript first, then the index of every session, then the sub-agent's transcript.
     session_id = sandbox.directory.rsplit("/", 1)[-1]
-    assert [argv[5:] for argv in exports] == [["--index"], [session_id, CHILD_ID]]
+    assert [argv[5:] for argv in exports] == [[session_id], ["--index"], [CHILD_ID]]
 
     observations = closed.json()["agent_observations"]
     invocations = [record for record in observations["records"] if record["kind"] == "agent_invocation"]
@@ -305,7 +306,7 @@ def test_without_a_session_index_the_root_transcript_reports_the_sub_agent_it_sp
     # Only the root session's calls are known.
     assert body["usage"]["total_tokens"] == 22
     session_id = sandbox.directory.rsplit("/", 1)[-1]
-    assert [argv[5:] for argv in exports] == [["--index"], [session_id]]
+    assert [argv[5:] for argv in exports] == [[session_id], ["--index"]]
     observations = closed.json()["agent_observations"]
     # The root's transcript records the accepted spawn: the sub-agent keeps an invocation without a transcript.
     root, child = [record for record in observations["records"] if record["kind"] == "agent_invocation"]
@@ -366,15 +367,15 @@ def test_transcripts_are_selected_before_they_are_exported_and_completed_ones_su
     limit = openclaw_sandbox._MAX_SUBAGENT_TRANSCRIPTS
     children = {CHILD_KEY: CHILD_ID, **{f"agent:main:subagent:{n}": f"child-{n}" for n in range(limit + 5)}}
     exports = []
-    # The exporter reaches its deadline at the third transcript: the root's and the first sub-agent's are written.
+    # The exporter reaches its deadline at the second sub-agent's transcript: the first one's is written.
     export_session_tree(sandbox, calls=exports, children=children, unreached=frozenset({"child-0"}))
 
     response, closed = run_session(agent)
 
     assert response.status_code == 200, response.text
     session_id = sandbox.directory.rsplit("/", 1)[-1]
-    # Only the root session and the bounded number of sub-agents are named to the exporter that reads transcripts.
-    assert [argv[5:] for argv in exports] == [["--index"], [session_id, *list(children.values())[:limit]]]
+    # Only the bounded number of sub-agents is named to the exporter that reads their transcripts.
+    assert [argv[5:] for argv in exports] == [[session_id], ["--index"], list(children.values())[:limit]]
     body = response.json()
     assert body["output"][-1]["content"][0]["text"] == "The sub-agent said PONG"
     # Root calls and the call of the one sub-agent whose transcript was exported before the deadline.
@@ -402,8 +403,8 @@ def test_an_unreadable_root_transcript_keeps_the_index_and_the_sub_agents_transc
     _, closed = run_session(agent)
 
     session_id = sandbox.directory.rsplit("/", 1)[-1]
-    # The root transcript is asked for once more on its own after the export of the tree left it out.
-    assert [argv[5:] for argv in exports] == [["--index"], [session_id, CHILD_ID], [session_id]]
+    # The root transcript is asked for once, first; the index and the sub-agent's transcript are still read.
+    assert [argv[5:] for argv in exports] == [[session_id], ["--index"], [CHILD_ID]]
     observations = closed.json()["agent_observations"]
     invocations = {
         record["invocation_id"]: record for record in observations["records"] if record["kind"] == "agent_invocation"
@@ -626,31 +627,104 @@ def test_a_slow_sub_agent_download_keeps_the_root_and_the_transcripts_already_re
     assert sorted(missing) == sorted(key for key, session in children.items() if session not in read)
 
 
-def test_a_slow_root_download_in_the_tree_export_is_not_cut_short_by_the_sub_agents_deadline(setup):
+def slow_read(sandbox, name: str) -> None:
+    """Make one read outlast every deadline: the exporter run whose last argument is ``name``, or that file's download."""
+    run, download = sandbox.exec.side_effect, sandbox.download
+
+    async def slow_exec(command, **kwargs):
+        if "export_sessions.mjs" in command and command.endswith(name):
+            await asyncio.sleep(60)
+        return await run(command, **kwargs)
+
+    async def slow_download(source, destination):
+        if source.endswith(f"/{name}"):
+            await asyncio.sleep(60)
+        await download(source, destination)
+
+    sandbox.exec.side_effect, sandbox.download = slow_exec, slow_download
+
+
+@pytest.mark.parametrize(
+    ("subagents", "slow", "total_tokens", "gaps", "child_read"),
+    [
+        # Root calls (22) and the sub-agent's call (7 + 1).
+        pytest.param(True, None, 30, set(), True, id="nothing_slow"),
+        pytest.param(True, "--index", 22, {"subagent_hierarchy_unavailable"}, False, id="index_export_slow"),
+        pytest.param(True, CHILD_ID, 22, set(), False, id="sub_agent_export_slow"),
+        # The runtime's identity is read before the session index: the index is not read either.
+        pytest.param(
+            True,
+            "runtime.json",
+            22,
+            {"runtime_info_unavailable", "subagent_hierarchy_unavailable"},
+            False,
+            id="runtime_info_slow",
+        ),
+        pytest.param(False, "runtime.json", 22, {"runtime_info_unavailable"}, False, id="runtime_info_slow_alone"),
+    ],
+)
+def test_a_slow_read_after_the_root_result_keeps_the_answer_and_reports_what_was_not_read(
+    setup, subagents, slow, total_tokens, gaps, child_read
+):
+    agent, sandbox = setup
+    agent.config.subagents = subagents
+    sandbox.events = root_events()
+    if subagents:
+        agent.config.openclaw_version = "2026.11.5"
+        export_session_tree(sandbox)
+    if slow:
+        slow_read(sandbox, slow)
+
+    response, closed = run_session(agent)
+
+    # The collection's one-second deadline is not reached: the root's answer, status and usage are kept.
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["status"] == "completed"
+    assert body["output"][-1]["content"][0]["text"] == "The sub-agent said PONG"
+    assert body["usage"]["total_tokens"] == total_tokens
+    assert ("harness_hostname" in body["metadata"]) == (slow != "runtime.json")
+    observations = closed.json()["agent_observations"]
+    codes = {gap["code"] for gap in observations["gaps"]}
+    assert codes & {"subagent_hierarchy_unavailable", "runtime_info_unavailable"} == gaps
+    if subagents:
+        # The root's transcript names the sub-agent it spawned, so the sub-agent keeps its invocation either way.
+        child = next(record for record in observations["records"] if record.get("invocation_id") == CHILD_KEY)
+        assert bool(child["model_calls"]) == child_read
+        missing = [g["invocation_id"] for g in observations["gaps"] if g["code"] == "agent_transcript_unavailable"]
+        assert missing == ([] if child_read else [CHILD_KEY])
+
+
+@pytest.mark.parametrize(
+    ("child", "status"),
+    [
+        pytest.param({"stop_reason": "stop"}, "completed", id="final_answer"),
+        pytest.param({"stop_reason": "length"}, "incomplete", id="output_limit"),
+        pytest.param({"stop_reason": "error"}, "failed", id="model_error"),
+        # Its last model call started a tool: the transcript does not say how the sub-agent ended.
+        pytest.param({"stop_reason": "toolUse"}, "unknown", id="not_terminal"),
+        pytest.param(None, "unknown", id="transcript_missing"),
+    ],
+)
+def test_a_sub_agents_status_is_what_its_last_own_model_call_establishes(setup, child, status):
     agent, sandbox = setup
     agent.config.openclaw_version = "2026.11.5"
     agent.config.subagents = True
-    agent.config.session_close_timeout_seconds = 4
     sandbox.events = root_events()
-    export_session_tree(sandbox)
-    download = sandbox.download
-
-    async def delayed(source, destination):
-        # Longer than the share of the collection that sub-agent downloads get, shorter than the collection's.
-        if "/transcripts-" in source and PurePosixPath(source).stem == sandbox.directory.rsplit("/", 1)[-1]:
-            await asyncio.sleep(2.5)
-        await download(source, destination)
-
-    sandbox.download = delayed
+    if child is None:
+        export_session_tree(sandbox, unreached=frozenset({CHILD_ID}))
+    else:
+        export_session_tree(sandbox, child_transcript=child_events(**child))
 
     response, closed = run_session(agent)
 
     assert response.status_code == 200, response.text
-    assert response.json()["output"][-1]["content"][0]["text"] == "The sub-agent said PONG"
-    # The root's calls only: the sub-agent's download had no time left.
-    assert response.json()["usage"]["total_tokens"] == 22
-    gaps = closed.json()["agent_observations"]["gaps"]
-    assert [gap["invocation_id"] for gap in gaps if gap["code"] == "agent_transcript_unavailable"] == [CHILD_KEY]
+    # The root recovered from whatever its sub-agent did: the response and the root invocation are its own.
+    assert response.json()["status"] == "completed"
+    root, sub_agent = [
+        record for record in closed.json()["agent_observations"]["records"] if record["kind"] == "agent_invocation"
+    ]
+    assert (root["status"], sub_agent["invocation_id"], sub_agent["status"]) == ("completed", CHILD_KEY, status)
 
 
 POLICY = {"type": "responses_api_models", "name": "policy"}
@@ -659,8 +733,8 @@ POLICY = {"type": "responses_api_models", "name": "policy"}
 def capture_calls(agent, sandbox, tmp_path, records: list) -> None:
     """Turn on model call capture and write ``records`` as the run's capture once the session's ID is known.
 
-    A record is ``(response ID, input tokens, output tokens)``; ``None`` is a damaged record. Every call carries
-    the root session's ID, as the calls of a session tree do.
+    A record is ``(response ID, input tokens, output tokens)``, with ``None`` for a count that capture lacks;
+    ``None`` is a damaged record. Every call carries the root session's ID, as the calls of a session tree do.
     """
     capture_dir = tmp_path / "capture"
     agent.server_client.global_config_dict = OmegaConf.merge(
@@ -691,9 +765,8 @@ def capture_calls(agent, sandbox, tmp_path, records: list) -> None:
                         "id": response_id,
                         "choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
                         "usage": {
-                            "prompt_tokens": tokens_in,
-                            "completion_tokens": tokens_out,
-                            "total_tokens": tokens_in + tokens_out,
+                            **({} if tokens_in is None else {"prompt_tokens": tokens_in}),
+                            **({} if tokens_out is None else {"completion_tokens": tokens_out}),
                         },
                     },
                 },
@@ -717,6 +790,9 @@ ROOT_1, ROOT_2, CHILD_1 = ("call-1", 12, 3), ("call-2", 5, 2), ("child-call-1", 
         pytest.param([ROOT_1, ROOT_2, CHILD_1, None], 30, "1 unreadable", id="damaged"),
         # Another call's record does not stand in for a measured call that capture lacks.
         pytest.param([ROOT_1, ROOT_2, ("auxiliary", 40, 1)], 30, "lacks 1 of the 3", id="other_call_instead"),
+        # A captured call covers a measured call only with both of the counts it would replace.
+        pytest.param([ROOT_1, ROOT_2, ("child-call-1", None, 1)], 30, "lacks 1 of the 3", id="input_count_missing"),
+        pytest.param([None], 30, "1 unreadable", id="only_damaged"),
         pytest.param([], 30, None, id="absent"),
     ],
 )
@@ -750,6 +826,8 @@ def test_capture_replaces_the_transcripts_usage_only_when_it_covers_every_measur
         pytest.param([("call-1", 12, 3), ("call-2", 5, 2)], 22, False, id="complete"),
         pytest.param([("call-1", 12, 3), None], 22, True, id="partial_and_damaged"),
         pytest.param([("call-2", 5, 2)], 22, True, id="partial"),
+        pytest.param([("call-1", 12, 3), ("call-2", 5, None)], 22, True, id="output_count_missing"),
+        pytest.param([None], 22, True, id="only_damaged"),
     ],
 )
 def test_partial_capture_keeps_the_transcript_usage_without_sub_agents(
@@ -867,29 +945,32 @@ def test_a_turn_the_wrapper_ended_on_a_gateway_error_fails_and_is_not_an_agent_t
     assert closed.json()["agent_observations"]["records"][0]["status"] == "failed"
 
 
-def test_the_session_tree_is_read_off_the_event_loop(setup, monkeypatch):
+def test_each_transcript_of_the_session_tree_is_parsed_once_off_the_event_loop(setup, monkeypatch):
     agent, sandbox = setup
     agent.config.openclaw_version = "2026.11.5"
     agent.config.subagents = True
     sandbox.events = root_events()
     export_session_tree(sandbox)
-    read_tree = openclaw_app._artifact_session_tree
-    threads = []
+    parse = openclaw_observability.parse_openclaw_session_events
+    parsed = []
 
-    def recording(*args, **kwargs):
+    def recording(text):
         try:
             asyncio.get_running_loop()
         except RuntimeError:
-            threads.append("worker")
+            parsed.append((text, "worker"))
         else:
-            threads.append("event loop")
-        return read_tree(*args, **kwargs)
+            parsed.append((text, "event loop"))
+        return parse(text)
 
-    monkeypatch.setattr(openclaw_app, "_artifact_session_tree", recording)
+    # The tree's resolver and the response each look the parser up in their own module.
+    monkeypatch.setattr(openclaw_observability, "parse_openclaw_session_events", recording)
+    monkeypatch.setattr(openclaw_app, "parse_openclaw_session_events", recording)
 
     response, closed = run_session(agent)
 
     assert response.status_code == 200, response.text
-    assert threads == ["worker"]
+    assert response.json()["output"][-1]["content"][0]["text"] == "The sub-agent said PONG"
+    assert sorted(parsed) == sorted([(root_events(), "worker"), (child_events(), "worker")])
     records = closed.json()["agent_observations"]["records"]
     assert [record["invocation_id"] for record in records if record["kind"] == "agent_invocation"][1:] == [CHILD_KEY]

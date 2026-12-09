@@ -4,7 +4,7 @@
 import json
 import re
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from datetime import datetime, timezone
 from io import StringIO
 from math import isfinite
@@ -47,27 +47,59 @@ def discover_openclaw_session_tree(
     agents_root: Path,
     root_session_id: str,
 ) -> tuple[OpenClawSessionTree, list[ObservationGap]]:
-    """Read exact retained-session lineage from OpenClaw's session stores."""
+    """Read exact retained-session lineage from OpenClaw's session stores on disk."""
     agents_root = agents_root.resolve()
     stores = sorted(
         store
         for store in agents_root.glob("*/sessions/sessions.json")
         if not store.is_symlink() and store.resolve().is_relative_to(agents_root)
     )
-    if not stores:
+
+    def read_index(store: Path) -> str | None:
+        try:
+            return store.read_text()
+        except (OSError, UnicodeError):
+            return None
+
+    def read_transcript(directory: Path, entry: dict[str, Any]) -> str | None:
+        names = [Path(name).name for name in (entry.get("sessionFile"),) if isinstance(name, str) and name]
+        session_id = entry.get("sessionId")
+        if isinstance(session_id, str) and session_id:
+            names.append(f"{session_id}.jsonl")
+        for candidate in (directory / name for name in names):
+            if candidate.is_file() and not candidate.is_symlink() and candidate.resolve().is_relative_to(agents_root):
+                return candidate.read_text(errors="replace")
+        return None
+
+    return resolve_openclaw_session_tree(
+        [(store.parent, read_index(store)) for store in stores], root_session_id, read_transcript
+    )
+
+
+def resolve_openclaw_session_tree[Store](
+    indexes: Iterable[tuple[Store, str | None]],
+    root_session_id: str,
+    read_transcript: Callable[[Store, dict[str, Any]], str | None],
+) -> tuple[OpenClawSessionTree, list[ObservationGap]]:
+    """Resolve the lineage of the sessions under ``root_session_id`` from OpenClaw's session indexes.
+
+    ``indexes`` pairs each session store with the text of its index, None when it could not be read.
+    ``read_transcript`` returns the transcript of an index entry of that store, or None when there is none.
+    Every reader of a session tree, from disk or from collected artifacts, resolves it here.
+    """
+    indexes = list(indexes)
+    if not indexes:
         return [], [ObservationGap(code="subagent_hierarchy_unavailable")]
 
-    entries: dict[str, tuple[dict[str, Any], Path]] = {}
+    entries: dict[str, tuple[dict[str, Any], Store]] = {}
     duplicate_keys: set[str] = set()
     gaps: list[ObservationGap] = []
     incomplete = False
-    for store in stores:
+    for store, index_text in indexes:
         try:
-            data = json.loads(store.read_text())
-        except (OSError, UnicodeError, json.JSONDecodeError, RecursionError):
-            incomplete = True
-            gaps.append(ObservationGap(code="agent_session_store_unreadable"))
-            continue
+            data = json.loads(index_text) if index_text is not None else None
+        except (json.JSONDecodeError, RecursionError):
+            data = None
         if not isinstance(data, dict):
             incomplete = True
             gaps.append(ObservationGap(code="agent_session_store_unreadable"))
@@ -83,7 +115,7 @@ def discover_openclaw_session_tree(
                 entries.pop(session_key, None)
                 duplicate_keys.add(session_key)
                 continue
-            entries[session_key] = (entry, store.parent)
+            entries[session_key] = (entry, store)
 
     roots = [key for key, (entry, _) in entries.items() if entry.get("sessionId") == root_session_id]
     if len(roots) != 1:
@@ -134,26 +166,11 @@ def discover_openclaw_session_tree(
 
     sessions: OpenClawSessionTree = []
     for key in ordered:
-        entry, directory = entries[key]
+        entry, store = entries[key]
         session_id = entry.get("sessionId")
-        candidates: list[Path] = []
-        session_file = entry.get("sessionFile")
-        if isinstance(session_file, str) and session_file:
-            candidates.append(directory / Path(session_file).name)
-        if isinstance(session_id, str) and session_id:
-            candidates.append(directory / f"{session_id}.jsonl")
-        path = next(
-            (
-                candidate
-                for candidate in candidates
-                if candidate.is_file()
-                and not candidate.is_symlink()
-                and candidate.resolve().is_relative_to(agents_root)
-            ),
-            None,
-        )
-        events = parse_openclaw_session_events(path.read_text(errors="replace")) if path is not None else []
-        if path is None:
+        transcript = read_transcript(store, entry)
+        events = parse_openclaw_session_events(transcript) if transcript is not None else []
+        if transcript is None:
             incomplete = True
             gaps.append(
                 ObservationGap(
@@ -204,11 +221,15 @@ def discover_openclaw_session_tree(
 #    ``subagent_hierarchy_unavailable`` gap (``_artifact_session_tree`` in ``app.py``). It goes through the same
 #    builder, so rules 3 and 4 still report the sub-agents that the root's own entries show it spawned.
 # 7. Usage (``reconcile_openclaw_calls``): the total is what the transcripts' model calls (rule 2) measured.
-#    Model call capture replaces it only when capture holds, with token counts, every call the transcripts
-#    measured: a call with a response ID by that ID, and one more captured call for each measured call without
-#    one. Otherwise the transcripts' total and its gaps stay. A ``model_call_capture_usage_unavailable`` gap says
-#    so, and is also reported when capture's total is used and the capture itself is partial: writes still
-#    pending, unreadable records, or recording stopped.
+#    Model call capture replaces it only when capture holds, with its input and output token counts, every call
+#    the transcripts measured: a call with a response ID by that ID, and one more captured call for each measured
+#    call without one. Otherwise the transcripts' total and its gaps stay. A
+#    ``model_call_capture_usage_unavailable`` gap says so, and is reported whenever the capture itself is
+#    partial (writes still pending, unreadable records, or recording stopped), whichever total is used.
+# 8. Status (``openclaw_stop_status``): a session ended as the stop reason of its last own model call (rule 2)
+#    says: ``stop`` completed, ``length`` incomplete, ``error`` failed. A sub-agent whose last own call has another
+#    stop reason, or that has no own call, stays ``unknown``. The root's status also depends on how its command
+#    ended, which its caller knows.
 
 
 class OpenClawOwnEntries(NamedTuple):
@@ -293,6 +314,17 @@ def openclaw_own_entries(
             ]
         )
     return owned
+
+
+# How a session ended, by the stop reason of its last model call. Any other stop reason, as of a call that started
+# a tool or one that was aborted, does not say on its own how the session ended.
+_STOP_REASON_STATUS = {"stop": "completed", "length": "incomplete", "error": "failed"}
+
+
+def openclaw_stop_status(model_call: dict[str, Any]) -> str | None:
+    """Return the status that a session's last model call establishes for it, or None when it establishes none."""
+    stop_reason = model_call.get("stopReason")
+    return _STOP_REASON_STATUS.get(stop_reason) if isinstance(stop_reason, str) else None
 
 
 def openclaw_model_call_messages(events: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -482,6 +514,8 @@ def build_openclaw_observation_tree(
         owned_responses.update(call.response_id for call in invocation.model_calls if call.response_id)
         combined.records.extend(bundle.records)
         if parent_id is not None:
+            own_calls = openclaw_model_call_messages(owned[invocation_id].events)
+            invocation.status = (openclaw_stop_status(own_calls[-1]) if own_calls else None) or "unknown"
             invocation.spawned_by_tool_call_id = spawn_call_id
             if invocation.spawned_by_tool_call_id is None:
                 combined.gaps.append(
@@ -848,10 +882,22 @@ def _uncovered_transcript_calls(
     unidentified = sum(
         not (isinstance(message.get("responseId"), str) and message["responseId"].strip()) for message in measured
     )
-    captured = list(captured)
+    # A captured call covers a measured one only when it has both of the counts it would replace.
+    captured = [call for call in captured if call.tokens_in is not None and call.tokens_out is not None]
     missing = len(response_ids - {call.response_id for call in captured})
     spare = sum(call.response_id not in response_ids for call in captured)
     return missing + max(0, unidentified - spare), len(response_ids) + unidentified
+
+
+def _capture_usage_gap(*reasons: str | None, capture_used: bool) -> list[ObservationGap]:
+    """The gap that says why capture's usage is not the whole measured usage, when any of ``reasons`` is given."""
+    given = [reason for reason in reasons if reason]
+    if not given:
+        return []
+    outcome = (
+        "usage is the total of the captured calls that remain" if capture_used else "usage is the transcripts' total"
+    )
+    return [ObservationGap(code="model_call_capture_usage_unavailable", detail=f"{'; '.join(given)}; {outcome}")]
 
 
 def reconcile_openclaw_calls(
@@ -887,6 +933,7 @@ def reconcile_openclaw_calls(
     owners = {record.invocation_id for record in bundle.records if isinstance(record, AgentInvocation)}
     calls = [call for call in calls if call.client_session_id in owners and call.model_call_id]
     if not calls or len({call.model_call_id for call in calls}) != len(calls):
+        bundle.gaps.extend(_capture_usage_gap(partial_capture, capture_used=False))
         return bundle, None
     compactions = [record for record in bundle.records if isinstance(record, ContextCompactionObservation)]
     candidates = []
@@ -950,19 +997,11 @@ def reconcile_openclaw_calls(
         if any(value is not None for value in (call.tokens_in, call.tokens_out, call.tokens_total))
     ]
     if not measured:
+        bundle.gaps.extend(_capture_usage_gap(partial_capture, capture_used=False))
         return bundle, None
     uncovered, transcript_count = _uncovered_transcript_calls(transcript_calls, measured)
-    if uncovered or partial_capture:
-        reasons = [
-            *([f"capture lacks {uncovered} of the {transcript_count} measured transcript calls"] if uncovered else []),
-            *([partial_capture] if partial_capture else []),
-        ]
-        outcome = (
-            "usage is the transcripts' total" if uncovered else "usage is the total of the captured calls that remain"
-        )
-        bundle.gaps.append(
-            ObservationGap(code="model_call_capture_usage_unavailable", detail=f"{'; '.join(reasons)}; {outcome}")
-        )
+    lacks = f"capture lacks {uncovered} of the {transcript_count} measured transcript calls" if uncovered else None
+    bundle.gaps.extend(_capture_usage_gap(lacks, partial_capture, capture_used=not uncovered))
     if uncovered:
         return bundle, None
     usage = NeMoGymResponseUsage.sum_from_list(

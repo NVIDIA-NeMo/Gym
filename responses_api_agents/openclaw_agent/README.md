@@ -530,14 +530,16 @@ What the adapter reports:
   When the root session's transcript is missing, the usage is what the sub-agents' transcripts measured plus the
   usage summary of the root command, cache writes included in the input as for a transcript, and a
   `model_call_usage_unavailable` gap stays for the root calls that the summary does not cover.
-  With or without sub-agents, model call capture replaces the transcripts' total only when it holds, with token
-  counts, every call the transcripts measured. Otherwise the transcripts' total and its gaps stay and a
-  `model_call_capture_usage_unavailable` gap says what capture lacks. The same gap is reported, with capture's
-  total, when capture holds those calls and is itself partial: writes still pending, unreadable records, or
-  recording stopped.
+  With or without sub-agents, model call capture replaces the transcripts' total only when it holds, with its
+  input and output token counts, every call the transcripts measured. Otherwise the transcripts' total and its
+  gaps stay and a `model_call_capture_usage_unavailable` gap says what capture lacks. The same gap is reported
+  whenever capture is itself partial (writes still pending, unreadable records, or recording stopped), with
+  capture's total when it holds those calls and with the transcripts' total otherwise.
 - **Observations:** one invocation per session. A sub-agent's invocation names its parent and the `sessions_spawn`
-  call that started it, and owns the model calls its transcript names. A call no transcript names, such as a
-  rejected attempt, stays with the root invocation. A sub-agent spawned with `context="fork"` starts its
+  call that started it, and owns the model calls its transcript names. Its status is what the stop reason of its
+  last own model call says, as for the root: `completed` for `stop`, `incomplete` for `length`, `failed` for
+  `error`; with any other stop reason, or without a transcript, it stays `unknown`. A call no transcript names,
+  such as a rejected attempt, stays with the root invocation. A sub-agent spawned with `context="fork"` starts its
   transcript with a copy of its parent's entries, which the transcript header's `inheritedThrough` field
   identifies. It keeps them in its conversation; the model calls, tool executions, context compactions and spawns
   they name stay with the session that made them, also when the parent's transcript is missing. A header that names
@@ -547,9 +549,10 @@ What the adapter reports:
   A failed `sessions_spawn` reports no sub-agent, even when its result names a session key and that session is
   still in OpenClaw's store, unless the session's own entries hold a model call. The assistant message the CLI
   writes itself (`api: "cli"`) is not a model call. The transcripts of up to
-  64 sub-agent sessions are collected, in the first half of the time `session_close_timeout_seconds` gives the
-  collection: the root transcript is downloaded first, and a sub-agent transcript not downloaded by then is left
-  out without failing the run. A session whose transcript is missing is reported as one
+  64 sub-agent sessions are collected. The run's output and the root transcript are read first; the session index
+  and the sub-agents' transcripts are read after them, until 80% of the time `session_close_timeout_seconds`
+  gives the collection has passed. What is not read by then is left out without failing the run. A session whose
+  transcript is missing is reported as one
   `agent_transcript_unavailable` gap that names its invocation, also when the session index is missing, and a
   session index that cannot be read as `subagent_hierarchy_unavailable`. Without the index, the root session is
   still reported with the sub-agents its own transcript shows it spawned: each accepted `sessions_spawn` keeps an

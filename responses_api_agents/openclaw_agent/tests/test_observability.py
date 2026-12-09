@@ -757,35 +757,6 @@ def test_a_fork_reports_only_what_its_own_entries_record(root_readable) -> None:
         assert (root_calls, tools, compactions) == ([], [], [])
 
 
-@pytest.mark.parametrize("child_ran", [False, True])
-def test_a_failed_spawn_whose_reserved_session_stays_in_the_store_reports_no_sub_agent(child_ran) -> None:
-    # OpenClaw wrote the sub-agent's session before the spawn failed, and could not remove it afterwards.
-    failed = {"status": "error", "childSessionKey": "reserved", "error": "could not prepare the fork"}
-    root_events = _spawn_events("spawn-1", 1, failed)
-    child_events = [{"type": "session", "id": "reserved-session"}]
-    if child_ran:
-        child_events.append(
-            {
-                "type": "message",
-                "id": "entry-9",
-                "message": {"role": "assistant", "responseId": "child-response", "content": []},
-            }
-        )
-
-    bundle = build_openclaw_observation_tree([("root", None, [], root_events), ("reserved", "root", [], child_events)])
-
-    invocations = _records(bundle, AgentInvocation)
-    if child_ran:
-        # Its own transcript shows that it ran, whatever the spawn result says.
-        assert [(record.invocation_id, record.spawned_by_tool_call_id) for record in invocations] == [
-            ("root", None),
-            ("reserved", "spawn-1"),
-        ]
-    else:
-        assert [record.invocation_id for record in invocations] == ["root"]
-        assert not [gap for gap in bundle.gaps if gap.invocation_id == "reserved"]
-
-
 @pytest.mark.parametrize(
     ("tool", "result"),
     [
@@ -918,17 +889,6 @@ def _tree_report(bundle) -> dict:
     }
 
 
-def test_a_fork_written_without_inherited_through_does_not_repeat_its_parents_spawns_and_tool_executions() -> None:
-    # OpenClaw 2026.6.5 copies the parent's entries, with their IDs, and writes `parentSession` only.
-    report = _tree_report(build_openclaw_observation_tree(_fork_chain(2, "older"), model_ref=_MODEL))
-
-    assert report["parents"] == {"root": None, "middle": "root", "removed": "root"}
-    assert report["spawn_calls"] == {"root": None, "middle": "spawn-2", "removed": "spawn-1"}
-    assert report["tools"] == [("root", "exec-1"), ("root", "spawn-1"), ("root", "spawn-2"), ("middle", "exec-2")]
-    assert report["model_calls"]["middle"] == ["middle-response", "response-exec-2"]
-    assert report["compactions"] == ["root"]
-
-
 _MODEL = ModelServerRef(type="responses_api_models", name="model")
 _ROOT_WORK = {
     "model_calls": ["response-exec-1", "response-spawn-1", "response-spawn-2"],
@@ -1001,6 +961,8 @@ def test_a_forks_own_work_by_header_and_parent_transcript(
     report = _tree_report(build_openclaw_observation_tree(_fork_chain(2, header, missing), model_ref=_MODEL))
 
     assert report["parents"]["middle"] == "root"
+    # The fork names the call that spawned it when its parent's transcript shows that call.
+    assert report["spawn_calls"]["middle"] == ("spawn-2" if parent_readable else None)
     assert report["model_calls"]["middle"] == fork_calls
     assert report["model_calls"]["root"] == (_ROOT_WORK["model_calls"] if parent_readable else [])
     assert report["tools"] == tools
@@ -1061,8 +1023,14 @@ def test_a_removed_sub_agents_parent_across_generations_with_missing_transcripts
 
 
 @pytest.mark.parametrize("status", ["accepted", "error"])
-@pytest.mark.parametrize("indexed", [True, False])
-@pytest.mark.parametrize("own_entries", ["none", "cli_only", "copied_model_call", "model_call"])
+@pytest.mark.parametrize(
+    ("indexed", "own_entries"),
+    [
+        *[(True, own_entries) for own_entries in ("none", "cli_only", "copied_model_call", "model_call")],
+        # A session that is not in the index has no transcript to tell these apart.
+        (False, "none"),
+    ],
+)
 def test_a_spawn_reports_a_sub_agent_by_its_result_the_index_and_the_sub_agents_own_model_calls(
     status, indexed, own_entries
 ) -> None:
@@ -1089,6 +1057,7 @@ def test_a_spawn_reports_a_sub_agent_by_its_result_the_index_and_the_sub_agents_
         assert (report["parents"]["child"], report["spawn_calls"]["child"]) == ("root", "spawn-1")
         assert report["model_calls"]["child"] == (["child-response"] if ran else [])
     else:
+        # A failed spawn can leave the session it reserved in the store: no agent ran in it.
         assert report["parents"] == {"root": None}
         assert not [gap for gap in report["gaps"] if gap[1] == "child"]
     # The root's call is the root's, and the spawn is executed once.

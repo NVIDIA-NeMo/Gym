@@ -24,7 +24,6 @@ import re
 import shlex
 import shutil
 import signal
-import tempfile
 from asyncio import Semaphore
 from collections.abc import Mapping
 from pathlib import Path
@@ -124,8 +123,10 @@ from responses_api_agents.openclaw_agent.observability import (
     merge_openclaw_observation_gaps,
     openclaw_model_call_messages,
     openclaw_own_entries,
+    openclaw_stop_status,
     parse_openclaw_session_events,
     reconcile_openclaw_calls,
+    resolve_openclaw_session_tree,
 )
 from responses_api_agents.openclaw_agent.sandbox import (
     _SANDBOX_PATH_CHECK,
@@ -710,26 +711,23 @@ def _version_tuple(openclaw_version: str) -> tuple[int, ...]:
 
 
 def _artifact_session_tree(
-    artifacts: Mapping[str, str], root_session_id: str, root_events: list[dict[str, Any]]
+    artifacts: Mapping[str, str], root_session_id: str
 ) -> tuple[OpenClawSessionTree, list[ObservationGap]]:
-    """Read the session lineage from a sandbox activation's collected session index and transcripts.
+    """Resolve the session lineage from a sandbox activation's collected session index and transcripts.
 
-    Without an index that names the root session, the tree is the root session alone, with ``root_events`` as its
-    transcript and a ``subagent_hierarchy_unavailable`` gap (rule 6 in ``observability.py``). This reads and
-    parses every transcript: call it off the event loop.
+    The root session is the tree's first. Without an index that names it, the tree is the root session alone, with
+    a ``subagent_hierarchy_unavailable`` gap (rule 6 in ``observability.py``). This parses every transcript, the
+    root's included, once: call it off the event loop.
     """
-    store = "home/.openclaw/agents/"
-    tree: OpenClawSessionTree = []
-    gaps: list[ObservationGap] = []
-    if f"{store}main/sessions/{SESSION_INDEX_NAME}" in artifacts:
-        with tempfile.TemporaryDirectory() as directory:
-            for name, text in artifacts.items():
-                if name.startswith(store):
-                    path = Path(directory, name.removeprefix(store))
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    path.write_text(text)
-            tree, gaps = discover_openclaw_session_tree(Path(directory), root_session_id)
+    store = "home/.openclaw/agents/main/sessions"
+    index = artifacts.get(f"{store}/{SESSION_INDEX_NAME}")
+    tree, gaps = resolve_openclaw_session_tree(
+        [] if index is None else [(store, index)],
+        root_session_id,
+        lambda store, entry: artifacts.get(f"{store}/{entry.get('sessionId')}.jsonl"),
+    )
     if not tree:
+        root_events = parse_openclaw_session_events(artifacts.get(f"{store}/{root_session_id}.jsonl", ""))
         tree = [(root_session_id, None, root_events)]
         if not any(gap.code == "subagent_hierarchy_unavailable" for gap in gaps):
             gaps.append(ObservationGap(code="subagent_hierarchy_unavailable"))
@@ -1564,14 +1562,16 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             gaps.append(ObservationGap(code="agent_stdout_unavailable"))
         session_id = state.session.session_dir.rsplit("/", 1)[-1]
         transcript_name = f"home/.openclaw/agents/main/sessions/{session_id}.jsonl"
-        events = parse_openclaw_session_events(artifacts.get(transcript_name, ""))
         if transcript_name not in artifacts:
             gaps.append(ObservationGap(code="agent_transcript_unavailable"))
         # The root session and the sub-agent sessions it led to, when the session offers sub-agents.
         tree: OpenClawSessionTree = []
         tree_gaps: list[ObservationGap] = []
         if state.subagents:
-            tree, tree_gaps = await asyncio.to_thread(_artifact_session_tree, artifacts, session_id, events)
+            tree, tree_gaps = await asyncio.to_thread(_artifact_session_tree, artifacts, session_id)
+            events = tree[0][2]
+        else:
+            events = parse_openclaw_session_events(artifacts.get(transcript_name, ""))
         # include_input=True preserves reasoning fields; only remove the input
         # messages when projecting the transcript into Responses output.
         output = [
@@ -1727,8 +1727,8 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             # assistant text. Only transcript content can survive this outcome.
             if output is fallback:
                 output = []
-        incomplete = bool(result and result["timed_out"]) or last.get("stopReason") == "length"
-        if not incomplete and not error and last.get("stopReason") != "stop":
+        incomplete = bool(result and result["timed_out"]) or openclaw_stop_status(last) == "incomplete"
+        if not incomplete and not error and openclaw_stop_status(last) != "completed":
             error = "OpenClaw produced no terminal assistant result"
         status = "failed" if error else "incomplete" if incomplete else "completed"
         response = NeMoGymResponse(
