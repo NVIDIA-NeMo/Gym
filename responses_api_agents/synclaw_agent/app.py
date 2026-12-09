@@ -254,6 +254,8 @@ class SynClawAgent(SimpleResponsesAPIAgent):
     async def _fetch_served_max_model_len(self) -> int | None:
         """The context limit the model endpoint reports in /v1/models, or None if it reports none.
 
+        An endpoint without a /v1/models route reports none: the endpoint then manages the context itself.
+
         Raises:
             HTTPException: The endpoint could not be asked (502).
         """
@@ -272,6 +274,11 @@ class SynClawAgent(SimpleResponsesAPIAgent):
         try:
             models = (await client.create_models()).get("data") or []
         except (ClientError, TimeoutError) as err:
+            if isinstance(err, ClientResponseError) and err.status in (404, 405):
+                logger.warning(
+                    "%s/models is not served (HTTP %s); cannot check max_model_len", client.base_url, err.status
+                )
+                return None
             # Not cached by the caller, so the next rollout looks again; running unchecked could overflow the context.
             raise HTTPException(
                 status_code=502, detail=f"Could not read {client.base_url}/models to check max_model_len: {err}"

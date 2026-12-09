@@ -53,7 +53,8 @@ all targets. Changed rows keep the source SMILES in `original_target_smiles`.
    Serve the model with pinned BioNeMo-SynClaw's context limit,
    `--max-model-len "$(bash environments/synclaw/max_model_len.sh)"`: each task's prompt states that
    limit, the agent warns the model as it approaches it, and a task is refused if the endpoint's
-   `/v1/models` reports a smaller one. Endpoints that report none (most hosted APIs) are not checked.
+   `/v1/models` reports a smaller one. Endpoints that report none (most hosted APIs) or serve no
+   `/v1/models` are not checked.
    For a deployment with a smaller limit, build the tasks with it (`synclaw make-taskset
    --budget-set max_model_len=<tokens>`, then `dataset_row()`); the score is then not comparable with
    default runs. The example explicitly keeps

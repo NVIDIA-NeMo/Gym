@@ -313,11 +313,12 @@ class TestTaskBudgets:
         assert (config.max_model_len, config.stated_max_model_len) == (served, None)
 
     @pytest.mark.parametrize("field", ["max_turns", "max_tokens"])
-    def test_unlimited_budgets_require_known_context(self, field: str) -> None:
+    def test_unlimited_budgets_with_unknown_context_are_left_to_the_endpoint(self, field: str) -> None:
         agent, client = _make_agent()
+        agent._fetch_served_max_model_len = AsyncMock(return_value=None)
         with TestClient(agent.setup_webserver()) as web:
             response = web.post("/v1/agent_sessions", json=_seed_body(_task(**{field: "inf"}, max_model_len="inf")))
-        assert response.status_code == 422
+        assert response.status_code == 200
         client.post.assert_not_called()
 
     @pytest.mark.parametrize("value", [True, "40", 40.0, 0, -1])
@@ -974,6 +975,8 @@ class TestSessionTurn:
                 _mock_error_response("unauthorized", status=401),
                 "Could not read http://vllm:8000/v1/models",
             ),
+            # An endpoint without the route manages its own context: the limit is unknown, asked once.
+            (DEFAULT_MAX_MODEL_LEN, _mock_error_response("Not Found", status=404), None),
         ],
     )
     async def test_served_context_must_fit_the_task_limit(
@@ -996,14 +999,18 @@ class TestSessionTurn:
         monkeypatch.setattr("nemo_gym.client.openai_client.request", request)
 
         task = SynClawRunRequest.model_validate(_task(max_model_len=task_context))
+        requests_after_each_call = []
         for _ in range(2):
             if error is None:
                 agent._task_policy(task, await agent._served_max_model_len())
             else:
                 with pytest.raises(HTTPException, match=error):
                     agent._task_policy(task, await agent._served_max_model_len())
-        # A lookup that failed is not cached, so every call asks again; a successful one is asked once.
-        assert requested_urls == ["http://vllm:8000/v1/models"] * (2 if error and "Could not read" in error else 1)
+            requests_after_each_call.append(len(requested_urls))
+        assert set(requested_urls) == {"http://vllm:8000/v1/models"}
+        # A lookup that failed is not cached, so every call asks again; a successful one, or a 404, is asked once.
+        first, second = requests_after_each_call
+        assert second == (2 * first if error and "Could not read" in error else first)
 
 
 class TestRolloutIntegration:
@@ -1117,6 +1124,28 @@ class TestRolloutIntegration:
         assert result.model_extra[SYNCLAW_SUBMISSION_KEY]["final_smiles"] == "CC"
         assert agent._policy is shared_policy
         assert shared_policy.stop_condition == "model"
+
+    async def test_unknown_context_leaves_unlimited_budgets_to_the_endpoint(self) -> None:
+        agent, client = _make_agent()
+        agent._fetch_served_max_model_len = AsyncMock(return_value=None)
+        task = _task(**{name: "inf" for name in ("max_turns", "max_tool_calls", "max_model_len", "max_tokens")})
+        requests = []
+
+        async def post(*, server_name, url_path, json, cookies=None):
+            if server_name == "model":
+                requests.append(json)
+                if len(requests) == 1:
+                    return _mock_response(_responses_payload([_CALL_ITEM]))
+                return _mock_error_response("This model's maximum context length is 32768 tokens", status=400)
+            assert url_path == "/submit_pathway"
+            return _mock_response({"accepted": True, "final_smiles": "CC"})
+
+        client.post = post
+        result = await _respond(agent, task)
+        # No output cap is sent, and the endpoint's context refusal ends the rollout with its best route.
+        assert [request["max_output_tokens"] for request in requests] == [None, None]
+        assert result.status == "incomplete"
+        assert result.model_extra[SYNCLAW_SUBMISSION_KEY]["final_smiles"] == "CC"
 
     @pytest.mark.parametrize(
         "config_excluded,row_exclusions",
