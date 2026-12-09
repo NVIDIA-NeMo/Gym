@@ -72,10 +72,21 @@ placement-group setup, and Gym launch in one shot.
 
 ### One-time setup
 
+NeMo-Skills is deprecated. Moving this recipe to Gym alone is tracked in
+[#7313](https://github.com/NVIDIA-NeMo/Gym/issues/7313).
+
 ```bash
-# 1. Install NeMo-Skills (provides the `ns` CLI). Pinned to the SHA where
-#    server_type=vllm_dp_ray landed on main; bump as new Skills releases tag.
-pip install git+https://github.com/NVIDIA-NeMo/Skills.git@f57b1735b
+# 1. Install NeMo-Skills (provides the `ns` CLI), pinned to the commit that removed
+#    its code-execution sandbox (NVIDIA-NeMo/Skills#1565). The overrides let its
+#    dependencies resolve: the first two are the ones Skills declares for uv, and
+#    leptonai 0.47+ no longer ships leptonai.api.v1, which nemo_run imports.
+cat > ns-overrides.txt <<'EOF'
+httpx[http2]>=0.28.1
+urllib3>=2.6.3
+leptonai>=0.26.6,<0.47
+EOF
+uv pip install --override ns-overrides.txt \
+    "nemo-skills @ git+https://github.com/NVIDIA-NeMo/Skills.git@b123c1ac994f105a0624c099725229bfd1fd19d8"
 ```
 
 #### Cluster config
@@ -91,7 +102,6 @@ for the full schema; this recipe needs:
 | `account` / `partition` / `cpu_partition` | SLURM accounting + queue | per-cluster values |
 | `containers.vllm_dp_ray` | the policy server image | based on `vllm/vllm-openai:v0.18.1` (or any 0.18.x with `ray>=2.48`) |
 | `containers.nemo-gym` | the Gym + xCOMET-XXL image | any image with `nemo-gym[dev]` + `unbabel-comet` installed |
-| `containers.sandbox` | required by `ns nemo_gym_rollouts` even though wmt24pp doesn't sandbox | any NeMo-Skills sandbox image |
 | `mounts:` | a directory for the HF cache (paired with the `HF_HOME` env var below — Skills requires both) and a writable workspace dir for `--output_dir` | `<host-hf-dir>:/models`, `<host-workspace>:/workspace` |
 | `env_vars:` | `HF_HOME=<in-container-path>` is **required** by Skills and must point inside one of your mounts (so the COMET prefetch survives across jobs). Optionally bump `VLLM_ENGINE_READY_TIMEOUT_S` above vLLM's 600s default if your model's cold-load (weights + KV-cache init + warmup) exceeds it — typical triggers are very large models or cross-node TP. | `HF_HOME=/models/hf-cache` (matching the `:/models` mount above) |
 
