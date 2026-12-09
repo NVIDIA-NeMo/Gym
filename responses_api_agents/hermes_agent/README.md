@@ -182,7 +182,7 @@ At seed time the Agent Server stages a standalone Python interpreter, the upstre
 
 Sessions use MCP tool grants and reject other required grants. Each granted MCP server is added to that session's Hermes configuration, so the sandbox must reach it at the granted URL, usually the Resources Server's `/mcp` endpoint. An activation fails before its first model call when a required server does not connect. Hermes v0.23.2 exposes MCP tools as `mcp__<server>__<tool>`, the form Gym strips before verification. Built-in tool names can change between releases (for example, `todo` became `todo_list`). The session token in each grant is readable inside the sandbox and gives access only to that episode's tools.
 
-Hermes repairs tool names and can execute a duplicate call just once. With model-server capture enabled, Gym records the original sampled reply. For inline training, Gym compares the ordered function names and serialized arguments in that reply with the assistant message Hermes saves. If they differ, the saved message gets no token arrays. NeMo-RL skips such messages when building its loss.
+Hermes repairs tool names and can execute a duplicate call just once. With model-server capture enabled, Gym records the original sampled reply. For inline training, Gym compares the ordered function names and serialized arguments in that reply with the assistant message Hermes saves. If they differ, the saved message gets no token arrays. NeMo-RL skips such messages when building its loss. If the latest assistant turn lacks a usable token prefix, the next request sends the full history without earlier token arrays so the worker renders the repaired turn and its tool result. Earlier samples keep their arrays in the returned trajectory.
 
 Hermes also renames IDs on parallel tool calls. By default, an ID rename drops the inline token arrays for that turn. Set `retain_inline_tokens_on_tool_id_change: true` on the Hermes agent only after verifying that the chat template omits both tool-call and tool-result IDs. This preserves the turn’s sampled arrays when only the IDs change. The model server can reuse those tokens for the next prompt. Hermes can also reformat arguments when it sends a saved message again. NeMo-RL checks prefix continuity and can reject or truncate a sequence when the rendered tokens differ.
 
@@ -193,7 +193,7 @@ witnesses the actual
 retained final assistant object and its served model response. This also covers inline thinking that Hermes
 separates into reasoning and visible answer. Unknown, copied, synthesized or later rewritten rows keep a local
 response ID; selection can then fail closed unless a genuine explicit terminal identity is available. Delegated
-calls never supply their parent's terminal identity. Later rewritten prompts remain separate text roots; they
+calls never supply their parent's terminal identity. With Forest, later rewritten prompts can start separate roots; they
 do not reuse sampled tokens for different model-visible text.
 
 The Hermes runner and the model's terminal tool execute as the same user in the same sandbox. The host reads the final result, including token IDs, from `/tmp/nemo-gym-hermes-sessions/<session-id>/output.json`; commands issued by the model can also write that file. Sandbox mode is suitable for evaluation, but it must not be used to produce RL training data until results are returned through a channel the model cannot modify.

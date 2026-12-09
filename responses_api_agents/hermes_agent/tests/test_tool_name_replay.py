@@ -101,6 +101,15 @@ def test_inline_tokens_survive_before_and_after_a_repaired_tool_turn(monkeypatch
             response = client.post("/v1/responses", json={"input": "Run the tools and finish."})
         assert response.status_code == 200, response.text
         assert len(model.requests) == 4
+    # Verify both sides of the skipped turn: the worker must render the full repaired history on request 3,
+    # then it can splice from the newly sampled turn on request 4. The exported trajectory keeps turn 1 below.
+    before, repaired, resumed = (request["messages"] for request in model.requests[1:])
+    assert next(m for m in before if m["role"] == "assistant")["generation_token_ids"] == [1]
+    assert [m["role"] for m in repaired[-4:]] == ["assistant", "tool", "assistant", "tool"]
+    assert [m["tool_calls"][0]["id"] for m in repaired[-4::2]] == ["call-1", "call-2"]
+    assert [m["tool_call_id"] for m in repaired[-3::2]] == ["call-1", "call-2"]
+    assert not any("prompt_token_ids" in m for m in repaired)
+    assert [m["generation_token_ids"] for m in resumed if "prompt_token_ids" in m] == [[3]]
     items = response.json()["output"]
     assert [item["name"] for item in items if item["type"] == "function_call"] == ["terminal"] * 3
     turns = [item for item in items if item["type"] == "message"]
@@ -171,7 +180,8 @@ def test_repaired_parallel_calls_keep_upstream_aliases_and_duplicate_id_repair(
         }
         for index, (source_id, name) in enumerate(zip(source_ids, (first_name, "terminal"), strict=True))
     ]
-    first = _completion({"content": content, "tool_calls": calls, "generation_token_ids": [31, 32]})
+    tokens = {"prompt_token_ids": [30], "generation_token_ids": [31, 32], "generation_log_probs": [-0.1, -0.2]}
+    first = _completion({"content": content, "tool_calls": calls, **tokens})
     first["id"] = "sample-batch"
     final = _completion({"content": "done"})
     final["id"] = "sample-final"
@@ -188,7 +198,7 @@ def test_repaired_parallel_calls_keep_upstream_aliases_and_duplicate_id_repair(
     if expect_tokens:
         # Gym echoes the original model tokens alongside the retained tool calls for inline training.
         expected = next(message for message in histories[0][1] if message.get("tool_calls"))
-        expected["generation_token_ids"] = [31, 32]
+        expected.update(tokens)
     assert histories[0] == histories[1]
     assistant = next(row for row in histories[1][1] if row.get("tool_calls"))
     observed_ids = [call["id"] for call in assistant["tool_calls"]]

@@ -59,6 +59,19 @@ def test_template_settings_merge_without_mutating_hermes_input():
     assert original == before
 
 
+def test_partial_echo_in_overridden_messages_cannot_select_an_older_prefix():
+    old = {"role": "assistant", "content": "first", "prompt_token_ids": [1], "generation_token_ids": [2]}
+    partial = {"role": "assistant", "content": "second", "prompt_token_ids": [1, 2, 3], "generation_token_ids": []}
+    override = {"messages": [old, partial]}
+    original = deepcopy(override)
+    kwargs = _model_api_kwargs({"messages": [old], "extra_body": override}, preserve_reasoning_history=False)
+    assert kwargs["extra_body"]["messages"] == [
+        {"role": "assistant", "content": "first"},
+        {"role": "assistant", "content": "second"},
+    ]
+    assert override == original
+
+
 def test_standalone_runner_loads_shared_helper_without_gym_on_path(tmp_path):
     source = Path(__file__).parents[1]
     for name in ("sandbox_runner.py", "sandbox_observer.py", "model_kwargs.py"):

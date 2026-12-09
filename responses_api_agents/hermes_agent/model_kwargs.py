@@ -8,10 +8,15 @@ import json
 from typing import Any
 
 
+_INLINE_TOKEN_FIELDS = frozenset(
+    {"prompt_token_ids", "generation_token_ids", "generation_log_probs", "routed_experts"}
+)
+
+
 def _message_identity_state(message: dict[str, Any]) -> bytes | None:
     # Timestamp, persistence flags and token arrays do not change authored content. Refuse
     # identity reuse when anything else is rewritten after the original construction hook.
-    excluded = {"timestamp", "prompt_token_ids", "generation_token_ids", "generation_log_probs", "routed_experts"}
+    excluded = _INLINE_TOKEN_FIELDS | {"timestamp"}
     if any(not isinstance(key, str) for key in message):
         return None
     payload = {key: value for key, value in message.items() if not key.startswith("_") and key not in excluded}
@@ -66,9 +71,28 @@ class _SummaryCompatChildren(list):
         super().append(child)
 
 
+def _without_stale_token_echo(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    # The worker splices an echoed prefix at the *last assistant* boundary. An older echo would skip intervening turns.
+    latest = next((i for i in reversed(range(len(messages))) if messages[i].get("role") == "assistant"), None)
+    outgoing = messages
+    for i, message in enumerate(messages):
+        if _INLINE_TOKEN_FIELDS.isdisjoint(message):
+            continue
+        if i == latest and message.get("prompt_token_ids") and message.get("generation_token_ids"):
+            continue
+        if outgoing is messages:
+            outgoing = messages.copy()
+        outgoing[i] = {key: value for key, value in message.items() if key not in _INLINE_TOKEN_FIELDS}
+    return outgoing
+
+
 def _model_api_kwargs(kwargs: dict[str, Any], *, preserve_reasoning_history: bool) -> dict[str, Any]:
     kwargs = kwargs.copy()
     extra_body = dict(kwargs.get("extra_body") or {})
+    # The SDK lets extra_body override the ordinary request body.
+    body = extra_body if "messages" in extra_body else kwargs
+    if isinstance(body.get("messages"), list):
+        body["messages"] = _without_stale_token_echo(body["messages"])
     metadata = dict(kwargs.get("metadata") or {})
     template_kwargs = json.loads(metadata.pop("chat_template_kwargs", None) or "{}")
     template_kwargs.update(extra_body.pop("chat_template_kwargs", None) or {})
@@ -180,14 +204,15 @@ def configure_model_calls(
         response_id = getattr(response, "id", None)
         if not isinstance(response_id, str) or not response_id.strip():
             response_id = None
-        fields = ("prompt_token_ids", "generation_token_ids", "generation_log_probs", "routed_experts")
-        bundle = {key: value for key in fields if (value := getattr(raw, key, None)) is not None}
+        bundle = {key: value for key in _INLINE_TOKEN_FIELDS if (value := getattr(raw, key, None)) is not None}
         # Keep the sample on its exact response so retries and delegated calls cannot exchange evidence.
         normalized.provider_data = {
             **(normalized.provider_data or {}),
             "gym_response_id": response_id,
             "gym_training": bundle,
-            "gym_sampled_text": raw.model_dump(exclude={"role", "tool_calls", *fields}, exclude_none=True),
+            "gym_sampled_text": raw.model_dump(
+                exclude={"role", "tool_calls", *_INLINE_TOKEN_FIELDS}, exclude_none=True
+            ),
             "gym_sampled_tool_ids": [call.id for call in raw.tool_calls or []],
             "gym_sampled_functions": [
                 {"name": call.function.name, "arguments": call.function.arguments}
@@ -198,7 +223,7 @@ def configure_model_calls(
         }
         if summary_responses is not None:
             # The summary handler keeps only plain text, discarding other sampled fields.
-            other_fields = raw.model_dump(exclude={"role", "content", *fields}, exclude_none=True)
+            other_fields = raw.model_dump(exclude={"role", "content", *_INLINE_TOKEN_FIELDS}, exclude_none=True)
             text = None if any(other_fields.values()) else raw.content
             summary_responses.append((text, bundle, response_id))
         return normalized
