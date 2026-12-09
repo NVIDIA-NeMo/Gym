@@ -15,8 +15,11 @@ from omegaconf import OmegaConf
 
 from benchmarks.mcp_atlas.prepare_harness_neutral import harness_neutral
 from nemo_gym.benchmarks import BenchmarkConfig, _benchmark_config_name
-from nemo_gym.config import GlobalConfigDictParser, GlobalConfigDictParserConfig
-from nemo_gym.config.global_config import _load_config_yaml
+from nemo_gym.config.global_config import (
+    GlobalConfigDictParser,
+    GlobalConfigDictParserConfig,
+    _load_config_yaml,
+)
 
 
 GYM = Path(__file__).resolve().parents[3]
