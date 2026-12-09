@@ -58,8 +58,11 @@ termination and diagnostics are preserved, but the result carries no
 infrastructure-failure marker: the harness's failure events (such as a process
 cleanup the dead sandbox could not confirm) stay on the row as observations,
 with none selected as its failure. Recognition requires an explicit provider
-death report. OpenSandbox's report of an unavailable sandbox names no container,
-so it counts only when it carries the pod's own ephemeral-storage-limit eviction.
+death report. For memory limits, the provider must confirm the current sandbox
+container's OOM death, including its sandbox and pod identity. Historical,
+init-container, sidecar, and mismatched-identity reports stay ungraded. A generic
+unavailable-sandbox report counts only when it carries the pod's own
+ephemeral-storage-limit eviction.
 Setup failures, node-pressure evictions, unrelated sandbox losses, and a
 verifier that fails to start retain their existing infrastructure-error handling.
 
