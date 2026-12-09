@@ -19,7 +19,15 @@ from nemo_gym.eval.rollout_reverification import RolloutReverificationConfig
 from nemo_gym.rollouts import RolloutCollectionHelper
 from nemo_gym.rollouts.rollout_collection import E2ERolloutCollectionConfig
 from resources_servers.agentic_if_realworld.app import FixtureVerifier, ResourcesConfig, ResourcesServer, VerifyRequest
-from resources_servers.agentic_if_realworld.benchmark.core import Dataset, digest, judge, read, unscored, write
+from resources_servers.agentic_if_realworld.benchmark.core import (
+    Dataset,
+    digest,
+    judge,
+    read,
+    summarize,
+    unscored,
+    write,
+)
 from resources_servers.agentic_if_realworld.benchmark.synthetic import create, delivery
 from responses_api_agents.simple_agent.tests.test_app import _make_agent, _mock_response
 
@@ -326,3 +334,38 @@ def test_all_profiles_disable_raw_rollout_upload_by_default(profile, tmp_path):
     )
     assert collection.upload_rollouts is False
     assert reverification.upload_rollouts is False
+
+
+@pytest.mark.parametrize("count", [2, 8])
+def test_repeat_summaries_keep_missing_repeats_and_all_subtype_denominators(aggregation, count):
+    from resources_servers.agentic_if_realworld.benchmark.core import NUM_REPEATS_KEY
+
+    server, dataset, record = aggregation
+    rows = [
+        {**record(i, "pass" if repeat == 0 else "fail"), NUM_REPEATS_KEY: count, "_ng_rollout_index": repeat}
+        for i in range(len(dataset.inputs))
+        for repeat in range(count)
+    ]
+    complete = summarize(rows, dataset)
+    assert complete["expected_items"] == len(dataset.inputs) * count
+    assert complete["pass"] == len(dataset.inputs)
+    assert complete["complete_accuracy"] == 1 / count
+    for section in (complete["views"], complete["subtypes"]):
+        assert all(value["complete_accuracy"] == 1 / count for value in section.values())
+    partial = summarize(rows[:1], dataset)
+    assert partial["expected_items"] == complete["expected_items"]
+    assert partial["unattempted"] == len(rows) - 1
+    assert partial["complete_accuracy"] is None
+    metrics = asyncio.run(server.aggregate_metrics(AggregateMetricsRequest(verify_responses=rows)))
+    assert metrics.key_metrics["expected_items"] == len(rows)
+    assert metrics.key_metrics["composite/complete_accuracy"] == 1 / count
+    with pytest.raises(ValueError, match="duplicate"):
+        summarize(rows + rows[:1], dataset)
+    with pytest.raises(ValueError, match="consistent"):
+        summarize([{**rows[0], NUM_REPEATS_KEY: count + 1}, *rows[1:]], dataset)
+    with pytest.raises(ValueError, match="repeat index"):
+        summarize([{**rows[0], "_ng_rollout_index": count}], dataset)
+    from resources_servers.agentic_if_realworld.app import AggregateRequest
+
+    empty = asyncio.run(server.aggregate_metrics(AggregateRequest(verify_responses=[], num_repeats=count)))
+    assert empty.key_metrics["expected_items"] == empty.key_metrics["unattempted"] == len(rows)

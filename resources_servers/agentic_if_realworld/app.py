@@ -61,6 +61,11 @@ class ResourcesConfig(BaseResourcesServerConfig):
     output_permissions: Literal["private", "umask"] = "private"
 
 
+class AggregateRequest(AggregateMetricsRequest):
+    # Explicit for an empty partial run; persisted rows carry it for standalone reaggregation.
+    num_repeats: int | None = None
+
+
 class ResourcesServer(SimpleResourcesServer):
     config: ResourcesConfig
 
@@ -92,7 +97,7 @@ class ResourcesServer(SimpleResourcesServer):
             # 503 tells the driver this task alone waits for a resume; other verify errors stay 500.
             raise HTTPException(status_code=503, detail=str(error)) from error
 
-    async def aggregate_metrics(self, body: AggregateMetricsRequest) -> AggregateMetrics:
+    async def aggregate_metrics(self, body: AggregateRequest) -> AggregateMetrics:
         """Keep the frozen full-cohort denominator for native, reverify and reaggregate runs."""
         if not self.config.synthetic:
             cached_preflight(self.config.split_registry_path, self.config.ground_truth_path, self.config.dataset_dir)
@@ -114,7 +119,9 @@ class ResourcesServer(SimpleResourcesServer):
                 or row.get("reward") != float(scored and row.get("item_verdict") == "pass")
             ):
                 raise ValueError("Aggregate result has inconsistent grade, reward or masking")
-        metrics = summary_metrics(summarize(body.verify_responses, dataset))
+        metrics = summary_metrics(
+            summarize(body.verify_responses, dataset, num_repeats=getattr(body, "num_repeats", None))
+        )
         aggregate = await super().aggregate_metrics(body)
         aggregate.agent_metrics.update(metrics)
         aggregate.key_metrics = metrics

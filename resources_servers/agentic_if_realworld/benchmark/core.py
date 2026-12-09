@@ -23,6 +23,7 @@ DEFAULT_DATA_DIR = Path.home() / ".cache/nemo-gym/agentic_if_realworld/1.0.0"
 BASE_INPUT_STRINGS = judge.input_strings
 TRANSPORT_VERSION = "exact-payload-binding-enum-transport-v2"
 PHASES = ((17, 32768), (17, 65536), (17, 131072), (29, 131072), (43, 131072))
+NUM_REPEATS_KEY = "agentic_if_num_repeats"
 UNDELIVERED = "no_complete_model_delivery"
 
 
@@ -343,18 +344,46 @@ def undelivered(identifier: str, criteria: dict) -> dict:
     }
 
 
-def summarize(records: list[dict], dataset: Dataset) -> dict:
-    result = judge.summarize_records(records, sorted(dataset.inputs))
+def summarize(records: list[dict], dataset: Dataset, *, num_repeats: int | None = None) -> dict:
+    """Count every declared task/repeat, including repeats without a settled result."""
+    counts = [r.get(NUM_REPEATS_KEY, 1) for r in records]
+    if num_repeats is None:
+        num_repeats = counts[0] if counts else 1
+    if (
+        type(num_repeats) is not int
+        or num_repeats < 1
+        or any(type(count) is not int or count != num_repeats for count in counts)
+    ):
+        raise ValueError("Results must declare one consistent positive repeat count")
+    expanded = []
+    for record in records:
+        repeat = record.get("_ng_rollout_index", 0)
+        if type(repeat) is not int or not 0 <= repeat < num_repeats:
+            raise ValueError("Result repeat index is outside the declared repeat count")
+        expanded.append({**record, "item_id": (record["item_id"], repeat)})
+    records = expanded
+    expected = [(identifier, repeat) for identifier in sorted(dataset.inputs) for repeat in range(num_repeats)]
+    result = judge.summarize_records(records, expected)
     # These fails were never judged: report how many, so a reader can tell them from judged violations.
     result["undelivered"] = sum(r.get("reason") == UNDELIVERED for r in records)
     by_id = {r["item_id"]: r for r in records}
     result["views"] = {}
     for view in sorted({r["scoring_view"] for r in dataset.criteria.values()}):
-        ids = [i for i, r in dataset.criteria.items() if r["scoring_view"] == view]
+        ids = [
+            (i, repeat)
+            for i, r in dataset.criteria.items()
+            if r["scoring_view"] == view
+            for repeat in range(num_repeats)
+        ]
         result["views"][view] = judge.summarize_records([by_id[i] for i in ids if i in by_id], ids)
     result["subtypes"] = {}
     for subtype in sorted({c["subtype"] for r in dataset.criteria.values() for c in r["constraints"]}):
-        ids = [i for i, r in dataset.criteria.items() if any(c["subtype"] == subtype for c in r["constraints"])]
+        ids = [
+            (i, repeat)
+            for i, r in dataset.criteria.items()
+            if any(c["subtype"] == subtype for c in r["constraints"])
+            for repeat in range(num_repeats)
+        ]
         selected = []
         for i in ids:
             r = by_id.get(i)

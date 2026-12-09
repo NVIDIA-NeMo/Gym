@@ -135,6 +135,15 @@ resuming across these effort settings is rejected. This parameter requires an
 endpoint that honors vLLM chat-template kwargs; an endpoint accepting the JSON
 alone does not establish that it applied maximum effort.
 
+Use `--num-repeats 8` for eight independent adaptive deliveries per task. Each repeat
+keeps the same token limits and first-complete selection rule. Repeat zero uses the
+original seeds (17, 17, 17, 29, 43); repeat `r` adds `100 * r` to each seed. Every
+repeat has its own Gym rollout identity, delivery journal and model receipts. Identical
+responses may reuse the content-bound judge cache. Repeats contribute equally to
+accuracy: the denominator is the full frozen cohort times the declared repeat count,
+including missing or unscored repeats. Changing the repeat count requires a new run
+directory; resume validates and recovers each task/repeat separately.
+
 Every run fingerprints model settings, source bytes and dependencies. Resume
 requires matching settings and rejects ambiguous in-flight receipts. A resume that
 stops before reaching every task preserves the saved output and reports. Use a new run directory for changed

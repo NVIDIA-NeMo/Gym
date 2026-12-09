@@ -70,11 +70,11 @@ def collect(
         seen["finished"].append(identifier)
         return {"item_id": identifier, "scoring_status": "scored"}
 
-    def write_reports(output, results, dataset):
+    def write_reports(output, results, dataset, **kwargs):
         if results and results[-1]["item_id"] == failing_write:
             raise OSError("Disk quota exceeded")
 
-    async def write_aggregate_metrics(output, records, client):
+    async def write_aggregate_metrics(output, records, client, **kwargs):
         seen["aggregated"] = [row["task_id"] for row in records]
 
     monkeypatch.setattr(rollout_driver, "Dataset", FakeDataset)

@@ -11,6 +11,12 @@ from .core import PHASES, Dataset, digest, judge, read, undelivered, unscored, w
 from .transport import RetryableTransportError, verified_response
 
 
+def cell_path(directory: Path, identifier: str, repeat_index: int = 0) -> Path:
+    """Keep the original journal name for repeat zero and isolate every later repeat."""
+    identity = identifier if repeat_index == 0 else {"item_id": identifier, "repeat_index": repeat_index}
+    return directory / "cells" / (judge.sha(identity) + ".json")
+
+
 async def run_cell(
     dataset: Dataset,
     identifier: str,
@@ -19,19 +25,24 @@ async def run_cell(
     settings: dict,
     generate: Callable[[dict, int, int, str, int], Awaitable[dict]],
     verify: Callable[..., Awaitable[dict]],
+    repeat_index: int = 0,
     resume: bool = False,
     validate_only: bool = False,
 ) -> dict | None:
     """Validate saved state before resuming; validation never creates or dispatches work."""
+    if type(repeat_index) is not int or repeat_index < 0:
+        raise ValueError("repeat_index must be a nonnegative integer")
+    # Preserve the adaptive schedule, including its first three same-seed budget increases.
+    phases = tuple((seed + 100 * repeat_index, cap) for seed, cap in PHASES)
     fingerprint = judge.sha(
         {
             "dataset": dataset.report,
             "settings": settings,
             "policy": judge.VERSION,
-            "phases": PHASES,
+            "phases": phases,
         }
     )
-    path = directory / "cells" / (judge.sha(identifier) + ".json")
+    path = cell_path(directory, identifier, repeat_index)
     if path.exists():
         if not resume:
             raise ValueError("Existing journal requires explicit resume")
@@ -93,7 +104,7 @@ async def run_cell(
         if "selected" in state:
             await verify(state["selected"], dataset.criteria[identifier], validate_only=True)
         return None
-    for stage, (seed, cap) in enumerate(PHASES):
+    for stage, (seed, cap) in enumerate(phases):
         if "selected" in state:
             break
         if stage < len(state["attempts"]):
