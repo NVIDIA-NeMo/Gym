@@ -68,8 +68,8 @@ from nemo_gym.data.hf_utils import (
 )
 from nemo_gym.data.prompt import (
     apply_prompt_to_row,
+    environment_implementations_by_taskset,
     load_prompt_config,
-    tasksets_using_flat_prompts,
     validate_prompt_compatibility,
 )
 from nemo_gym.data.task_data import (
@@ -1316,7 +1316,7 @@ This could be due to a change in how metrics are calculated, leading to outdated
         *,
         output_dir: Path,
         routed_tasksets: Collection[str] = (),
-        flat_prompt_tasksets: Collection[str] = (),
+        taskset_implementations: Mapping[str, str] | None = None,
     ) -> List[Path]:
         paths_to_collate = []
         used_prepare_paths: set[Path] = set()
@@ -1372,8 +1372,10 @@ This could be due to a change in how metrics are calculated, leading to outdated
                         row = json.loads(line)
 
                         if prompt_cfg:
-                            validate_prompt_compatibility([row], prompt_cfg, flat_prompt_tasksets=flat_prompt_tasksets)
-                            row = apply_prompt_to_row(row, prompt_cfg, flat_prompt_tasksets=flat_prompt_tasksets)
+                            validate_prompt_compatibility(
+                                [row], prompt_cfg, taskset_implementations=taskset_implementations
+                            )
+                            row = apply_prompt_to_row(row, prompt_cfg, taskset_implementations=taskset_implementations)
 
                         if row.pop(AGENT_REF_KEY, None) is not None:
                             legacy_agent_ref_rows += 1
@@ -1447,7 +1449,9 @@ This could be due to a change in how metrics are calculated, leading to outdated
             for c in self._schema_lookup_configs(server_instance_configs)
             if isinstance(c, EnvironmentServerInstanceConfig)
         }
-        flat_prompt_tasksets = tasksets_using_flat_prompts(config.environment_server_routes, implementations)
+        taskset_implementations = environment_implementations_by_taskset(
+            config.environment_server_routes, implementations
+        )
         for type in config.in_scope_dataset_types:
             if type not in dataset_type_to_aggregate_metrics:
                 continue
@@ -1493,7 +1497,7 @@ This could be due to a change in how metrics are calculated, leading to outdated
                 num_repeats=config.num_repeats,
                 output_dir=parent / "prepared" / type,
                 routed_tasksets=config.environment_server_routes.keys(),
-                flat_prompt_tasksets=flat_prompt_tasksets,
+                taskset_implementations=taskset_implementations,
             )
             collated_fpath = parent / f"{type}.jsonl"
             with open(collated_fpath, "wb") as outfile:

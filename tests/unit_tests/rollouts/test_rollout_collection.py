@@ -6146,12 +6146,18 @@ class TestRolloutCollection:
         assert result[0]["expected_answer"] == "4"
         assert result[1]["responses_create_params"]["input"][1]["content"] == "Solve: What is 3*5?"
 
-    def test_preprocess_rows_with_prompt_config_routes_rendered_input(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("implementation", ["single_agent_turn", "single_agent_turn_legacy"])
+    @pytest.mark.parametrize("nested_task_data", [False, True])
+    def test_preprocess_rows_with_prompt_config_routes_rendered_input(
+        self, tmp_path: Path, implementation: str, nested_task_data: bool
+    ) -> None:
         prompt_path = tmp_path / "prompt.yaml"
         prompt_path.write_text('system: "Normalize dates."\nuser: "Date: {date_text}"\n')
+        task_fields = {"date_text": "05/11/02", DIGEST_KEY: "a" * 64}
+        task_input = {"task_data": task_fields} if nested_task_data else task_fields
         materialized = {
             "task_id": {"taskset": "dates:test", "task_id": "t1"},
-            "task_input": {"date_text": "05/11/02", "responses_create_params": {"temperature": 0.7}},
+            "task_input": {**task_input, "responses_create_params": {"temperature": 0.7}},
         }
         fpath = tmp_path / "input.jsonl"
         fpath.write_text(json.dumps(materialized) + "\n")
@@ -6163,7 +6169,7 @@ class TestRolloutCollection:
             num_repeats=1,
         )
 
-        global_config = OmegaConf.create({"date_service": {"environment_servers": {"single_agent_turn": {}}}})
+        global_config = OmegaConf.create({"date_service": {"environment_servers": {implementation: {}}}})
         (row,) = RolloutCollectionHelper._preprocess_rows_from_config(None, config, global_config=global_config)
 
         assert row[NG_ENVIRONMENT_SERVER_KEY] == "date_service"

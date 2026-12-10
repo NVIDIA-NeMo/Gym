@@ -131,8 +131,8 @@ from nemo_gym.core.failure_transport import SCORED_DESPITE_FAILURE_OPERATION, Fa
 from nemo_gym.core.typed_exceptions import NgFailureEvent, failure_report_for
 from nemo_gym.data.prompt import (
     apply_prompt_to_row,
+    environment_implementations_by_taskset,
     load_prompt_config,
-    tasksets_using_flat_prompts,
     validate_prompt_compatibility,
 )
 from nemo_gym.metrics.looping import LOOPING_EXCLUDED_KEY, looping_metrics
@@ -4184,12 +4184,14 @@ class RolloutCollectionHelper(BaseModel):
         # Validate and apply prompt config before per-row processing
         if prompt_cfg is not None:
             implementations = _environment_server_types(global_config) if global_config is not None else {}
-            flat_prompt_tasksets = tasksets_using_flat_prompts(config.environment_server_routes, implementations)
+            taskset_implementations = environment_implementations_by_taskset(
+                config.environment_server_routes, implementations
+            )
             validate_prompt_compatibility(
-                [row for _, _, row in raw_rows], prompt_cfg, flat_prompt_tasksets=flat_prompt_tasksets
+                [row for _, _, row in raw_rows], prompt_cfg, taskset_implementations=taskset_implementations
             )
             raw_rows = [
-                (idx, s, apply_prompt_to_row(row, prompt_cfg, flat_prompt_tasksets=flat_prompt_tasksets))
+                (idx, s, apply_prompt_to_row(row, prompt_cfg, taskset_implementations=taskset_implementations))
                 for idx, s, row in raw_rows
             ]
 
