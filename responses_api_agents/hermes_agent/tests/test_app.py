@@ -22,6 +22,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 import yaml
 from fastapi import HTTPException
+from pydantic import ValidationError
 
 from nemo_gym.agents import (
     AGENT_SESSION_COOKIE_KEY,
@@ -35,7 +36,9 @@ from nemo_gym.agents import (
 from nemo_gym.agents.base_responses_api_agent import _AgentSessionRecord
 from nemo_gym.client import ServerClient
 from nemo_gym.core import (
+    MODEL_TRANSPORT_ERROR,
     EpisodeId,
+    FailureBoundary,
     NeMoGymEasyInputMessage,
     NeMoGymFunctionCallOutput,
     NeMoGymResponse,
@@ -43,6 +46,7 @@ from nemo_gym.core import (
     NeMoGymResponseFunctionToolCall,
     NeMoGymResponseOutputMessageForTraining,
     NeMoGymResponseReasoningItem,
+    RequestFailureLog,
     TaskId,
 )
 from nemo_gym.sandbox import DirectSandboxConnection, SandboxAccess, SandboxExecResult, SandboxSpec
@@ -143,6 +147,21 @@ class TestSanity:
             "threshold": 0.5,
             "threshold_tokens": threshold_tokens,
         }
+
+    def test_model_call_stale_timeout_is_written_for_the_custom_provider(self) -> None:
+        agent = HermesAgent(
+            config=_config(model_call_stale_timeout_seconds=1800), server_client=MagicMock(spec=ServerClient)
+        )
+        assert yaml.safe_load(agent._build_config())["providers"] == {"custom": {"stale_timeout_seconds": 1800.0}}
+
+    def test_provider_tuning_is_left_to_hermes_without_a_model_call_stale_timeout(self) -> None:
+        agent = HermesAgent(config=_config(), server_client=MagicMock(spec=ServerClient))
+        assert "providers" not in yaml.safe_load(agent._build_config())
+
+    @pytest.mark.parametrize("seconds", [0, -1, float("inf"), float("nan")])
+    def test_model_call_stale_timeout_must_be_a_positive_finite_number(self, seconds) -> None:
+        with pytest.raises(ValidationError):
+            _config(model_call_stale_timeout_seconds=seconds)
 
     def test_model_stays_a_name_without_context_length(self) -> None:
         agent = HermesAgent(config=_config(model="policy"), server_client=MagicMock(spec=ServerClient))
@@ -526,6 +545,83 @@ class TestSanity:
         assert runner_input["user_message"] == "fix bug"
         assert response.metadata["harness_execution"] == "sandbox"
         assert response.metadata["hermes_commit"] == runtime.HERMES_COMMIT
+
+    async def test_model_call_dropped_and_retried_by_hermes_is_reported_with_the_completed_answer(
+        self, monkeypatch
+    ) -> None:
+        """Hermes dropped the first model call at its stale timeout and its retry answered: the answer stands, and
+        the request reports the drop as an observation, on the activation and on its replay alike."""
+
+        class _Sandbox:
+            async def upload(self, *_args) -> None:
+                pass
+
+            # Mirrors AsyncSandbox.exec so an unsupported argument fails here too.
+            async def exec(
+                self, command, *, cwd=None, env=None, timeout_s=180, user=None, preserve_background_services=False
+            ) -> SandboxExecResult:
+                return SandboxExecResult(stdout="", stderr="", return_code=0)
+
+            async def download(self, remote_path, local_path) -> None:
+                messages = [{"role": "user", "content": "fix bug"}, {"role": "assistant", "content": "done"}]
+                output = {
+                    "result": {"messages": messages, "final_response": "done", "completed": True},
+                    "observations": {
+                        "invocations": [
+                            {
+                                "invocation_id": "root",
+                                "model_response_ids": ["chatcmpl-retry"],
+                                "messages": messages,
+                                "status": "completed",
+                            }
+                        ],
+                        "model_call_timeouts": [
+                            {
+                                "event_id": "stale-1",
+                                "invocation_id": "root",
+                                "model_call": 1,
+                                "attempt": 1,
+                                "observed_at": 1.0,
+                                "elapsed_ms": 4000.0,
+                                "error_type": "APIConnectionError",
+                            },
+                            {"invocation_id": "root"},
+                        ],
+                    },
+                    "runtime": {"hostname": "sandbox", "pid": 1, "python": "python"},
+                }
+                Path(local_path).write_text(json.dumps(output))
+
+        hermes, request, _ = self._sandbox_session(monkeypatch, _Sandbox())
+        body = NeMoGymResponseCreateParamsNonStreaming(input="fix bug")
+
+        with RequestFailureLog.capture() as activation_log:
+            response = await hermes.responses(request, body)
+        with RequestFailureLog.capture() as replay_log:
+            replayed = await hermes.responses(request, body)
+
+        assert response.status == replayed.status == "completed"
+        assert response.output[-1].content[0].text == "done"
+        assert "ng_agent_outcome" not in (response.metadata or {})
+        for log in (activation_log, replay_log):
+            # An observation, not the request's own failure: nothing here asks for an episode retry.
+            assert log.report.failure_id is None
+            assert list(log.report.events) == ["stale-1"]
+            event = log.report.events["stale-1"]
+            assert (event.boundary, event.failure_kind, event.stage) == (
+                FailureBoundary.HARNESS,
+                MODEL_TRANSPORT_ERROR,
+                "agent",
+            )
+            assert (event.operation, event.operation_id, event.attempt_id) == (
+                "model_request",
+                "root-model-call-1",
+                "root-model-call-1-attempt-1",
+            )
+            assert event.exception_type == "APIConnectionError"
+            assert event.failure_reason == (
+                "Hermes dropped a model call at its stale timeout after 4s without a response"
+            )
 
     async def test_activation_configures_granted_mcp_servers(self, monkeypatch) -> None:
         class _Sandbox:
