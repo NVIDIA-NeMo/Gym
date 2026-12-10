@@ -89,6 +89,18 @@ class TaskImages(Settings):
         return template.format(org=org, task=short_name, digest=task.ref.removeprefix("sha256:"), service=service)
 
 
+class SandboxConnection(Settings):
+    """OpenSandbox connection overrides for one CPU or GPU deployment.
+
+    Unset domains and API keys use the corresponding ``OPENSANDBOX_*_CPU/GPU``
+    environment variables. Other provider connection settings stay unchanged.
+    """
+
+    domain: str | None = Field(default=None, min_length=1)
+    api_key: str | None = Field(default=None, min_length=1, repr=False)
+    protocol: Literal["http", "https"] | None = None
+
+
 class EnvironmentConfig(Settings):
     cpu_enforcement_policy: Literal["limit"]
     memory_enforcement_policy: Literal["limit"]
@@ -101,6 +113,7 @@ class EnvironmentConfig(Settings):
     sandbox_env_by_task: dict[str, dict[str, str]]
     sandbox_request_gpu_type: bool
     sandbox_split_endpoints: bool
+    sandbox_connections: dict[Literal["cpu", "gpu"], SandboxConnection] = Field(default_factory=dict)
     compose_image_configs: Path | None
     # Compose service settings (or ``networks``) that the deployment cannot
     # enforce and that are removed instead of rejected.
@@ -237,11 +250,18 @@ class Environment:
             if "opensandbox" not in self.provider_config:
                 raise ValueError("Split endpoints require OpenSandbox")
             connection = self.provider_config["opensandbox"].setdefault("connection", {})
+            configured = config.sandbox_connections.get(self.pool)
+            overrides = configured.model_dump(exclude_none=True) if configured is not None else {}
             for key, suffix in (("domain", "DOMAIN"), ("api_key", "API_KEY")):
                 name = f"OPENSANDBOX_{suffix}_{self.pool.upper()}"
-                if not os.environ.get(name):
-                    raise ValueError(f"Missing environment variable: {name}")
-                connection[key] = os.environ[name]
+                value = overrides.get(key) or os.environ.get(name)
+                if not value:
+                    raise ValueError(
+                        f"Missing environment variable: {name}; set environment.sandbox_connections.{self.pool}.{key} "
+                        f"(tb4_sandbox_connections.{self.pool}.{key} in env.yaml) or export {name}"
+                    )
+                overrides[key] = value
+            connection.update(overrides)
         elif "opensandbox" in self.provider_config and os.environ.get("OPENSANDBOX_API_KEY"):
             self.provider_config["opensandbox"].setdefault("connection", {}).setdefault(
                 "api_key", os.environ["OPENSANDBOX_API_KEY"]

@@ -62,7 +62,8 @@ deepswe_opencode_resources_server:
       ripgrep_upload_concurrency: null
 
 # EFB sends GPU tasks and their verifiers to the GPU sandbox deployment.
-# Export OPENSANDBOX_DOMAIN_CPU/API_KEY_CPU and OPENSANDBOX_DOMAIN_GPU/API_KEY_GPU.
+# Set tb4_sandbox_connections.cpu/gpu domain and api_key in env.yaml (protocol is optional).
+# OPENSANDBOX_DOMAIN_CPU/API_KEY_CPU and OPENSANDBOX_DOMAIN_GPU/API_KEY_GPU remain fallbacks.
 tb4_split_sandbox_endpoints: true
 # Let the collector's num_samples_in_parallel bound benchmark admission.
 tb4_concurrency: null

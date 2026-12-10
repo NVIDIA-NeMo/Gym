@@ -10,6 +10,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import yaml
+from omegaconf import OmegaConf
+from pydantic import ValidationError
 
 from nemo_gym.sandbox import PLACEMENT_GROUP_KEY
 from resources_servers.terminal_bench_4 import environment as module
@@ -189,6 +191,85 @@ def test_specs_keep_resource_units_and_task_deployment(tmp_path, monkeypatch, ag
         assert connection["domain"] == pool + ".invalid"
         assert connection["api_key"] == "credential"
         assert role.build_spec().metadata["nemo-gym.nvidia.com/resource-pool"] == pool
+
+
+@pytest.mark.parametrize("agent_gpus,verifier_gpus,pool", [(0, 0, "cpu"), (1, 0, "gpu"), (0, 1, "gpu"), (1, 1, "gpu")])
+@pytest.mark.parametrize("exported", [False, True])
+async def test_yaml_connections_select_same_pool_for_agent_and_verifier(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    agent_gpus: int,
+    verifier_gpus: int,
+    pool: str,
+    exported: bool,
+) -> None:
+    for endpoint in ("CPU", "GPU"):
+        for field in ("DOMAIN", "API_KEY"):
+            name = f"OPENSANDBOX_{field}_{endpoint}"
+            if exported:
+                monkeypatch.setenv(name, "stale-environment-value")
+            else:
+                monkeypatch.delenv(name, raising=False)
+    connections = {
+        name: {"domain": f"{name}.invalid", "api_key": f"{name}-credential", "protocol": "https"}
+        for name in ("cpu", "gpu")
+    }
+    # Exercise the actual benchmark's interpolation against a private env.yaml-shaped overlay.
+    config = OmegaConf.merge(
+        OmegaConf.load(REPOSITORY / "benchmarks/terminal_bench_4/resources.yaml"),
+        {"tb4_sandbox_connections": connections, "tb4_split_sandbox_endpoints": True},
+    )
+    settings = OmegaConf.to_container(
+        config.terminal_bench_4.resources_servers.terminal_bench_4.environment, resolve=True
+    )
+    base_connection = deepcopy(settings["sandbox_provider"]["opensandbox"]["connection"])
+    env, _, create, _ = make_environment(
+        tmp_path,
+        monkeypatch,
+        config=settings,
+        task_config={
+            "environment": {"gpus": agent_gpus},
+            "verifier": {"environment": {"docker_image": "public/verifier", "gpus": verifier_gpus}},
+        },
+    )
+    verifier = Environment(env.task, env.config, "verify", tmp_path, verifier=True)
+    for role in (env, verifier):
+        await role.start()
+        connection = create.call_args.args[0]["opensandbox"]["connection"]
+        assert connection == base_connection | connections[pool]
+        assert create.call_args.args[1].metadata["nemo-gym.nvidia.com/resource-pool"] == pool
+        await role.stop()
+    assert env.config.sandbox_provider["opensandbox"]["connection"] == base_connection
+    assert settings["sandbox_connections"] == connections
+
+
+@pytest.mark.parametrize("missing", ["domain", "api_key"])
+def test_split_connection_uses_environment_only_for_missing_fields(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, missing: str
+) -> None:
+    connection = {"domain": "gpu.invalid", "api_key": "gpu-credential"}
+    for field in connection:
+        monkeypatch.delenv(f"OPENSANDBOX_{field.upper()}_GPU", raising=False)
+    monkeypatch.setenv(f"OPENSANDBOX_{missing.upper()}_GPU", connection[missing])
+    configured = {**connection, missing: None}
+    env, *_ = make_environment(
+        tmp_path,
+        monkeypatch,
+        config={"sandbox_split_endpoints": True, "sandbox_connections": {"gpu": configured}},
+    )
+    assert env.provider_config["opensandbox"]["connection"] == connection
+    assert env.config.sandbox_connections["gpu"].model_dump(exclude_none=True) == {
+        key: value for key, value in connection.items() if key != missing
+    }
+    monkeypatch.delenv(f"OPENSANDBOX_{missing.upper()}_GPU")
+    with pytest.raises(ValueError, match=rf"tb4_sandbox_connections\.gpu\.{missing}"):
+        Environment(env.task, env.config, "another", tmp_path)
+
+
+@pytest.mark.parametrize("field", ["domain", "api_key"])
+def test_explicit_empty_split_credentials_are_rejected(field: str) -> None:
+    with pytest.raises(ValidationError, match=rf"sandbox_connections.gpu.{field}"):
+        environment_config(sandbox_connections={"gpu": {field: ""}})
 
 
 @pytest.mark.parametrize("requests", ["limits", {"cpu": 1}, None])

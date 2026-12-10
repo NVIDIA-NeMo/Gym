@@ -16,6 +16,8 @@ terminal_bench_4:
         efs_logs_host_path: /mnt/efs/data/shared
         sandbox_request_gpu_type: false
         sandbox_split_endpoints: ${oc.select:tb4_split_sandbox_endpoints,false}
+        # Optional cpu/gpu connection mappings in env.yaml; missing domain/api_key fields use OPENSANDBOX_*_CPU/GPU.
+        sandbox_connections: ${oc.select:tb4_sandbox_connections,{}}
         sandbox_env_by_task:
           nextjs-performance:
             CIRCLE_NODE_TOTAL: '3'
