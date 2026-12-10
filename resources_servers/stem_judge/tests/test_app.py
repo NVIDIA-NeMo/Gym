@@ -776,8 +776,11 @@ class TestQuestionBankJudging:
             )
             assert result.responses_create_params.input == policy
 
+    @mark.parametrize("legacy_metadata", [False, True])
     @mark.parametrize("custom_regex", [None, r"Task: (.*)"])
-    async def test_suffix_authorship_survives_question_extraction(self, question_bank_config, custom_regex):
+    async def test_suffix_authorship_survives_question_extraction(
+        self, question_bank_config, custom_regex, legacy_metadata
+    ):
         question_bank_config.extract_problem_from_prompt = True
         question_bank_config.question_extract_regex = custom_regex
         prefix = "Task: " if custom_regex else "Answer: {your final answer}\n"
@@ -787,7 +790,8 @@ class TestQuestionBankJudging:
         authored = "Prove the claim." + suffix
         server = _server(question_bank_config)
         for appended in ("", suffix):
-            row = _request(_split(r"\boxed{2}"), question=prefix + authored)
+            fields = {"question": prefix + authored}
+            row = _request(_split(r"\boxed{2}"), **({"verifier_metadata": fields} if legacy_metadata else fields))
             row.responses_create_params.input = prefix + authored + appended
             assert server._judge_question(row) == authored
 

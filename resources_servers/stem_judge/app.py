@@ -526,7 +526,11 @@ class StemJudgeResourcesServer(SimpleResourcesServer):
             # Only the instruction at the end of the *original message* can be template-added.
             suffix = BOXED_ANSWER_SUFFIX.search(text, start)
             if suffix:
-                raw = body.question.strip().replace("\r\n", "\n") if isinstance(body.question, str) else ""
+                original = body.question
+                legacy = (body.model_extra or {}).get("verifier_metadata")
+                if "question" not in body.model_fields_set and isinstance(legacy, dict):
+                    original = legacy.get("question")
+                raw = original.strip().replace("\r\n", "\n") if isinstance(original, str) else ""
                 instruction = suffix.group().strip()
                 before = text[: suffix.start()].rstrip().replace("\r\n", "\n")
                 if not raw.endswith(instruction) or before.endswith(raw):
