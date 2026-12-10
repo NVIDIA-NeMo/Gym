@@ -82,6 +82,7 @@ Wire the adapter to the benchmark you named in Step 0 so that the benchmark's ta
 - Existing flat-row configs migrate to `single_agent_turn_legacy`. Name both `resources_server` and `agent_server` in its block.
 - Set `resources_tool_transports` to the grants the adapter consumes, or `[]` when it uses only its own tools.
 - Swapping in another compatible harness must change only agent configuration and wiring. A pairing that needs pair-specific adapter code is a design problem; stop and report it.
+- A harness pairing is a run preset, a config beside the benchmark's config, with no manifest of its own. Add a manifest only when the config changes tasks, scoring, tools or limits, and name it after what it measures, not the harness.
 
 Check the config offline, then start it:
 

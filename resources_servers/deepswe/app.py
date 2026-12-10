@@ -453,7 +453,7 @@ class DeepSWEResourcesServer(SandboxSessionResourcesServer):
         if self._agent_ripgrep is not None and not self._agent_ripgrep.is_file():
             raise ValueError(
                 f"agent_ripgrep_path is missing: {self._agent_ripgrep}; for the benchmark, run "
-                "`gym eval prepare --benchmark deepswe/opencode`"
+                "`gym eval prepare --benchmark deepswe`"
             )
         # (host file to upload, whether it is a directory's archive to unpack), or None without a runtime
         self._agent_runtime: tuple[Path, bool] | None = None
