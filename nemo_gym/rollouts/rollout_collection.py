@@ -129,7 +129,12 @@ from nemo_gym.core.failure_kinds import (
 from nemo_gym.core.failure_records import EpisodeFailure, FailureBoundary, FailureReport
 from nemo_gym.core.failure_transport import SCORED_DESPITE_FAILURE_OPERATION, FailureHeader, FailureReportRow
 from nemo_gym.core.typed_exceptions import NgFailureEvent, failure_report_for
-from nemo_gym.data.prompt import apply_prompt_to_row, load_prompt_config, validate_prompt_compatibility
+from nemo_gym.data.prompt import (
+    apply_prompt_to_row,
+    load_prompt_config,
+    tasksets_using_flat_prompts,
+    validate_prompt_compatibility,
+)
 from nemo_gym.metrics.looping import LOOPING_EXCLUDED_KEY, looping_metrics
 from nemo_gym.models.model_call_capture import ModelCallCaptureConfig
 from nemo_gym.rollouts.batch_status import (
@@ -479,6 +484,14 @@ def _dataset_admitted_agents(
 def _environment_server_routes_of(global_config_dict: Optional[DictConfig]) -> dict[str, str]:
     routes = None if global_config_dict is None else global_config_dict.get(ENVIRONMENT_SERVER_ROUTES_KEY_NAME)
     return {} if routes is None else dict(OmegaConf.to_container(routes, resolve=True))
+
+
+def _environment_server_types(global_config: DictConfig) -> dict[str, str]:
+    return {
+        str(name): str(next(iter(block[ENVIRONMENT_SERVER_TYPE_KEY_NAME])))
+        for name, block in global_config.items()
+        if isinstance(block, DictConfig) and isinstance(block.get(ENVIRONMENT_SERVER_TYPE_KEY_NAME), DictConfig)
+    }
 
 
 def _environment_server_for_config_row(row: Mapping[str, Any], config: Any) -> str | None:
@@ -4133,7 +4146,11 @@ class RolloutCollectionHelper(BaseModel):
     _store: RolloutStore | None = PrivateAttr(default=None)
 
     def _preprocess_rows_from_config(
-        self, config: RolloutCollectionConfig, selection: Optional[TaskSelection] = None
+        self,
+        config: RolloutCollectionConfig,
+        selection: Optional[TaskSelection] = None,
+        *,
+        global_config: DictConfig | None = None,
     ) -> List[Dict]:
         """The run's input rows as the config expands them. Writes nothing, so it also serves read paths.
 
@@ -4166,8 +4183,15 @@ class RolloutCollectionHelper(BaseModel):
 
         # Validate and apply prompt config before per-row processing
         if prompt_cfg is not None:
-            validate_prompt_compatibility([row for _, _, row in raw_rows], prompt_cfg)
-            raw_rows = [(idx, s, apply_prompt_to_row(row, prompt_cfg)) for idx, s, row in raw_rows]
+            implementations = _environment_server_types(global_config) if global_config is not None else {}
+            flat_prompt_tasksets = tasksets_using_flat_prompts(config.environment_server_routes, implementations)
+            validate_prompt_compatibility(
+                [row for _, _, row in raw_rows], prompt_cfg, flat_prompt_tasksets=flat_prompt_tasksets
+            )
+            raw_rows = [
+                (idx, s, apply_prompt_to_row(row, prompt_cfg, flat_prompt_tasksets=flat_prompt_tasksets))
+                for idx, s, row in raw_rows
+            ]
 
         rows = RolloutCollectionHelper._preprocess_raw_rows(raw_rows, config)
         if config.limit:
@@ -4763,7 +4787,7 @@ executions → not run again (left to recovery)
                     validate_batch([orjson.loads(line) for line in materialized_file if line.strip()])
 
         def prepare_inputs(selection: Optional[TaskSelection]) -> tuple[list[dict], RunManifest]:
-            input_rows = self._preprocess_rows_from_config(config, selection)
+            input_rows = self._preprocess_rows_from_config(config, selection, global_config=global_config)
             # Materialized inputs must contain resolved agent routing for custom
             # drivers and for reproducible identity checks on resume.
             direct_source_rows = [row for row in input_rows if NG_ENVIRONMENT_SERVER_KEY not in row]
@@ -6425,11 +6449,7 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
             agent_name: environment_server_for_agent(agent_name, servers_by_agent)
             for agent_name in {row[AGENT_REF_KEY_NAME]["name"] for row in direct_agent_examples}
         }
-        server_types = {
-            str(name): str(next(iter(block[ENVIRONMENT_SERVER_TYPE_KEY_NAME])))
-            for name, block in server_client.global_config_dict.items()
-            if isinstance(block, DictConfig) and isinstance(block.get(ENVIRONMENT_SERVER_TYPE_KEY_NAME), DictConfig)
-        }
+        server_types = _environment_server_types(server_client.global_config_dict)
         semaphore = semaphore or nullcontext()
         observer = driver_metrics()
         if observer is not None:

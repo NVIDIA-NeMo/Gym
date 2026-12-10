@@ -20,6 +20,7 @@ sweeps without re-preparing data.
 """
 
 import json
+from collections.abc import Collection, Mapping
 from functools import lru_cache
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -30,6 +31,7 @@ from pydantic import BaseModel, Field, ValidationError
 from nemo_gym import _resolve_under_cwd_or_install
 from nemo_gym.config.config_types import BaseNeMoGymCLIConfig, ConfigPathNotFoundError, PromptConfigMalformedError
 from nemo_gym.core.episode_types import is_materialized_task_row
+from nemo_gym.data.tasks.harbor.digest import DIGEST_KEY
 
 
 class PromptConfig(BaseModel):
@@ -95,22 +97,44 @@ def fill_prompt(prompt_config: PromptConfig, row: dict) -> List[Dict[str, str]]:
         ) from None
 
 
-def _prompt_target(row: dict) -> dict:
+def tasksets_using_flat_prompts(routes: Mapping[str, str], implementations: Mapping[str, str]) -> set[str]:
+    """Keep the existing flat prompt handling for routes with other episode protocols."""
+    return {
+        taskset
+        for taskset, instance in routes.items()
+        if instance in implementations
+        and implementations[instance] not in {"single_agent_turn", "single_agent_turn_legacy"}
+    }
+
+
+def _prompt_target(row: dict, flat_prompt_tasksets: Collection[str]) -> dict:
     if not is_materialized_task_row(row):
+        return row
+    taskset = row["task_id"].get("taskset")
+    if isinstance(taskset, str) and taskset in flat_prompt_tasksets:
         return row
     task_input = row["task_input"]
     if not isinstance(task_input, dict):
         raise ValueError("task_input must be an object in a materialized task row")
+    # Rendering and offline inspection may have no deployment to consult. Native Harbor
+    # rows carry their folder digest, which identifies the separately templated protocol.
+    task_data = task_input.get("task_data")
+    if DIGEST_KEY in task_input or (isinstance(task_data, dict) and DIGEST_KEY in task_data):
+        return row
     return task_input
 
 
-def validate_prompt_compatibility(rows: List[dict], prompt_config: PromptConfig) -> None:
+def validate_prompt_compatibility(
+    rows: List[dict], prompt_config: PromptConfig, *, flat_prompt_tasksets: Collection[str] = ()
+) -> None:
     """Validate that no rows have pre-populated responses_create_params.input when a prompt_config is provided.
 
     Collects all violating row indices and reports them in a single error.
     """
     conflicting_indices = [
-        i for i, row in enumerate(rows) if _prompt_target(row).get("responses_create_params", {}).get("input")
+        i
+        for i, row in enumerate(rows)
+        if _prompt_target(row, flat_prompt_tasksets).get("responses_create_params", {}).get("input")
     ]
     if conflicting_indices:
         raise ValueError(
@@ -119,12 +143,12 @@ def validate_prompt_compatibility(rows: List[dict], prompt_config: PromptConfig)
         )
 
 
-def apply_prompt_to_row(row: dict, prompt_config: PromptConfig) -> dict:
+def apply_prompt_to_row(row: dict, prompt_config: PromptConfig, *, flat_prompt_tasksets: Collection[str] = ()) -> dict:
     """Build responses_create_params.input on a flat row or inside a materialized task.
 
     Other response parameters are preserved, and the original row is not modified.
     """
-    target = _prompt_target(row)
+    target = _prompt_target(row, flat_prompt_tasksets)
     template_fields = row
     if target is not row:
         # Use task fields first when they share names with routing metadata such as task_id.
