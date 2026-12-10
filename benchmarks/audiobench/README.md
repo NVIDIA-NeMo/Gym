@@ -190,7 +190,7 @@ Published as `audio/<profile>/pass@1/*` (profile `audiobench.<test set>`; Spoken
 | `judge_score` | Judged test sets: mean rating scaled to 0-100 (rating times 20 on the 0-5 rubric, times 100 on the binary one) |
 | `success_rate` | Judged test sets: percent of judge replies with a parseable rating, as in AudioBench. For the other test sets it is the percent of samples counted correct by the scorer |
 | `judge_correct_rate` | Judged test sets: percent of ratings counted correct (3 or more on the 0-5 rubric, 1 on the binary one) |
-| `no_answer` | The share of empty generations, halved: the audio metrics keep the legacy half-rate scaling (see the [audio_eval README](../../resources_servers/audio_eval/README.md)) |
+| `no_answer` | The share (%) of empty generations |
 | `substitutions`, `insertions`, `deletions`, `ref_words` | Recognition test sets: the corpus error counts behind `wer` |
 | `wer_macro` | Recognition test sets: mean of the per-sample WERs in percent |
 | `correct` | Percent of samples the scorer counts correct (recognition: WER below 50%; translation: sentence BLEU above 0.3; judged: judge-correct) |
