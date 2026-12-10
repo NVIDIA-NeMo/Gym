@@ -8,7 +8,7 @@ For command options and an example, see [`gym eval export`](/main/reference/cli-
 
 `gym eval export atif` converts the supported `ng_trajectory` version `1.0` subset into ATIF v1.7 without loading
 NeMo Relay. The initial converter accepts a completed root invocation with one initial system/user input phase, exactly one
-captured model call per turn, text-only output (including ordered multipart tool results), and unambiguous function-call and
+captured model call per turn, text and image content (including ordered multipart tool results), and unambiguous function-call and
 function-result relationships. Model calls may be joined by `model_call_id` or by a unique `(model_ref, response_id)`
 pair. It rejects later user/system turns and source records when their status, evidence gaps, content type, invocation
 structure, tool correlation, or provider completion evidence would require dropping or guessing information. This strict
@@ -18,6 +18,13 @@ agent harness observed every action outside Gym.
 Rows collected with `model_call_payloads: reference` name each turn's question by its capture line instead of copying
 it, and export refuses them. Restore their `ng_trajectory` first with
 `nemo_gym.rollouts.resolve_model_call_payloads(trajectory, model_call_capture_dir)`.
+
+Images in a prompt or a tool result (`input_image` parts) become ATIF image content parts, which name a file by its
+path. Export writes each inline (`data:`) image one time as `images/<sha256>.<ext>` beside the trajectory files. An image
+that occurs in more than one place or row is one file. An `http` or `https` image URL stays the path, and export does not
+fetch it. Its media type comes from its file extension, and export refuses a URL without one. ATIF v1.7 holds PNG, JPEG,
+GIF and WebP images. Export refuses other image types, images given only by `file_id`, and file, audio and video parts.
+The `detail` value of an image is not kept. The strict ATIF reverify path still refuses image parts.
 
 Responses message `phase` values such as `commentary` and `final_answer` are rejected because ATIF v1.7 has no equivalent
 field. Namespaced Responses function calls are also rejected because the standard ATIF tool-call fields cannot retain the
