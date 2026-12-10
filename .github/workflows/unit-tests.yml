@@ -28,6 +28,9 @@ on:
         type: string
         default: ""
 
+permissions:
+  contents: read
+
 env:
   # Number of parallel shards for the full server suite. Keep in sync with the matrix below.
   NUM_SHARDS: "8"
@@ -52,6 +55,7 @@ jobs:
           ref: ${{ inputs.checkout-ref }}
           submodules: 'recursive'
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Classify changes
         id: changes
@@ -106,6 +110,7 @@ jobs:
         with:
           ref: ${{ inputs.checkout-ref }}
           submodules: 'recursive'
+          persist-credentials: false
 
       - name: Reclaim runner disk
         run: ./scripts/ci/reclaim_runner_disk.sh
@@ -151,12 +156,16 @@ jobs:
     env:
       NEMO_GYM_TEST_DATA_ROOT: /mnt/s3-data-ro/nemo-fw/TestData/nemo_gym/v1
       NLTK_DATA: /mnt/s3-data-ro/nemo-fw/TestData/nemo_gym/v1/nltk_data
+      # Only this job's install step allows unprivileged user namespaces, and the real-bwrap tests fail here
+      # instead of skipping when bwrap or user namespaces are missing.
+      NEMO_GYM_REQUIRE_BWRAP: "1"
     steps:
       - name: Checkout repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ inputs.checkout-ref }}
           submodules: 'recursive'
+          persist-credentials: false
 
       - name: Reclaim runner disk
         run: ./scripts/ci/reclaim_runner_disk.sh
@@ -179,8 +188,6 @@ jobs:
       - name: Sandbox unit tests
         env:
           COVERAGE_FILE: results/.coverage.sandbox
-          # The real-bwrap tests fail here instead of skipping when bwrap or user namespaces are missing.
-          NEMO_GYM_REQUIRE_BWRAP: "1"
         run: |
           source ./scripts/ci/setup_dev.sh
           uv sync --extra dev --extra ray --extra sandbox --extra openshell --extra mlflow --extra wandb
@@ -203,6 +210,7 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ inputs.checkout-ref }}
+          persist-credentials: false
 
       - name: Cache uv dependencies
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -239,6 +247,7 @@ jobs:
         with:
           ref: ${{ inputs.checkout-ref }}
           submodules: 'recursive'
+          persist-credentials: false
 
       - name: Reclaim runner disk
         run: ./scripts/ci/reclaim_runner_disk.sh
@@ -343,6 +352,7 @@ jobs:
         with:
           ref: ${{ inputs.checkout-ref }}
           submodules: 'recursive'
+          persist-credentials: false
 
       - name: Cache uv dependencies
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -389,6 +399,7 @@ jobs:
         with:
           ref: ${{ inputs.checkout-ref }}
           submodules: 'recursive'
+          persist-credentials: false
 
       - name: Reclaim runner disk
         run: ./scripts/ci/reclaim_runner_disk.sh
@@ -434,8 +445,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Aggregate shard results
+        env:
+          RUN_FULL: ${{ needs.detect.outputs.run_full }}
         run: |
-          if [[ "${{ needs.detect.outputs.run_full }}" != "true" ]]; then
+          if [[ "$RUN_FULL" != "true" ]]; then
             echo "Full server suite not required for this change; nothing to aggregate."
             exit 0
           fi
@@ -457,6 +470,7 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ inputs.checkout-ref }}
+          persist-credentials: false
       - name: Reclaim runner disk
         run: ./scripts/ci/reclaim_runner_disk.sh
       - name: Install system test dependencies

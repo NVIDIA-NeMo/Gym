@@ -22,6 +22,7 @@ from pydantic import ValidationError
 from nemo_gym.agents import AgentCloseSessionRequest, AgentSeedRejectedError, SandboxSession, check_agent_seed_rejected
 from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
 from nemo_gym.sandbox.providers.base import SandboxExecResult
+from responses_api_agents.opencode_agent import app
 from responses_api_agents.opencode_agent.app import (
     _CHECK_EXPORT_DIR,
     _CHECK_PLUGIN_FILES,
@@ -623,6 +624,76 @@ async def test_pinned_plugin_dependencies_unpack_into_the_private_config_directo
     assert not any(
         event.startswith(("NG_OPENCODE_SKIP_RIPGREP", "NG_OPENCODE_ALLOW_RIPGREP_DOWNLOAD")) for event in events
     )
+
+
+async def test_plugin_dependency_packages_unpack_beside_the_release_manifests(setup, tmp_path, monkeypatch):
+    agent, sandbox = setup
+    packages = {"node_modules/@opencode-ai/plugin": b"plugin", "node_modules/zod": b"zod"}
+    tarballs, listing = {}, ""
+    for path, data in packages.items():
+        tarball = io.BytesIO()
+        with tarfile.open(fileobj=tarball, mode="w:gz") as archive:
+            info = tarfile.TarInfo("package/index.js")
+            info.size = len(data)
+            archive.addfile(info, io.BytesIO(data))
+        digest = hashlib.sha256(tarball.getvalue()).hexdigest()
+        tarballs[path.rpartition("/")[2]], listing = tarball.getvalue(), listing + f"{digest}  {path}\n"
+    release = tmp_path / "plugin_dependencies" / agent.config.opencode_version
+    release.mkdir(parents=True)
+    (release / "packages.sha256").write_text(listing)
+    (release / "package.json").write_text('{"dependencies": {"@opencode-ai/plugin": "1.17.11"}}')
+    (release / "package-lock.json").write_text('{"packages": {}}')
+    monkeypatch.setattr(app, "PLUGIN_DEPENDENCY_PACKAGES", release.parent)
+    original = sandbox.download
+
+    async def download(source, destination):
+        name = source.rpartition("/.pinned-")[2]
+        if name in tarballs:
+            Path(destination).write_bytes(tarballs[name])
+        else:
+            await original(source, destination)
+
+    sandbox.download = download
+    agent.config.sandbox_plugin_dependency_packages_dir = "/tmp/plugin-packages"
+    events = record(sandbox)
+    response, _ = await episode(agent, sandbox)
+    assert response.status == "completed"
+    config = f"{sandbox.directory}/config/opencode"
+    copies = [positional(event) for event in events if PINNED_COPY in event]
+    unpacks = [positional(event) for event in events if UNPACK in event]
+    assert copies == [
+        [
+            f"/tmp/plugin-packages/{digest}.tgz",
+            digest,
+            f"{config}/{path.rpartition('/')[0]}/.pinned-{path.rpartition('/')[2]}",
+        ]
+        for digest, path in (line.split() for line in listing.splitlines())
+    ]
+    assert [target for _, target in unpacks] == [f"{config}/{path}" for path in packages]
+    assert all("--strip-components=1" in event for event in events if UNPACK in event)
+    # The manifests complete the folder OpenCode checks before it would install anything.
+    assert sandbox.files[f"{config}/package.json"] == (release / "package.json").read_text()
+    assert sandbox.files[f"{config}/package-lock.json"] == (release / "package-lock.json").read_text()
+
+
+@pytest.mark.parametrize(
+    ("override", "detail"),
+    [
+        (
+            {"sandbox_plugin_dependencies_path": "/mnt/deps.tar", "sandbox_plugin_dependencies_sha256": PIN},
+            "Set either sandbox_plugin_dependency_packages_dir or sandbox_plugin_dependencies_path, not both",
+        ),
+        ({"opencode_version": "0.0.1"}, "No plugin dependency packages are listed for OpenCode 0.0.1"),
+    ],
+)
+def test_plugin_dependency_packages_need_a_listed_release_and_no_archive(setup, override, detail):
+    agent, sandbox = setup
+    agent.config.sandbox_plugin_dependency_packages_dir = "/tmp/plugin-packages"
+    for key, value in override.items():
+        setattr(agent.config, key, value)
+    response = seed_status(agent)
+    assert response.status_code == 422
+    assert response.json()["detail"] == detail
 
 
 def test_a_dependency_archive_that_leaves_its_folder_refuses_the_seed(setup, tmp_path):

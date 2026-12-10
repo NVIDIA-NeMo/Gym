@@ -2,6 +2,19 @@
 
 OpenAI-compatible model server using Gym's shared HTTP client.
 
+## Streaming harness tools
+
+Streaming `/v1/responses` requests preserve custom tools declared in `additional_tools` input
+items. Codex 0.144.4 declares `exec` at the top level; later releases put it in the `functions`
+namespace. Gym forwards those definitions in `tools`, restores namespaces on returned calls,
+and maps replayed calls to the same upstream names. Image tool results may omit `detail`.
+
+The backend must support Responses `custom` tools. `custom_tool_strategy` does not convert them
+on this route; a backend that refuses custom tools can fail the request. Set
+`drop_custom_tools: true` to remove custom tools from both `tools` and `additional_tools`.
+Hosted tools inside `additional_tools` are always dropped; `drop_hosted_tools` controls hosted
+tools declared in the top-level `tools` list. `litellm_model` inherits this behavior.
+
 ## HTTP retries
 
 HTTP 404 and 408 are retryable by default, alongside the existing transient

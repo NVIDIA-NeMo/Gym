@@ -1,0 +1,13 @@
+jury.txt is the prompt of the ACI-Bench annotator in HELM (MedHELM), copied without change:
+
+  Source:   https://github.com/stanford-crfm/helm
+  File:     src/helm/benchmark/annotation/aci_bench_annotator.py (the value of PROMPT_TEMPLATE)
+  Revision: 63754d05db6f874e41a395880fb573890a13e791
+  License:  Apache License, Version 2.0 (https://www.apache.org/licenses/LICENSE-2.0)
+  SHA-256:  15877ca0dfbd744aec29e6c8b0727ced14fa691c5dbfa7a61e1a466eb11bc36e
+
+The misspelling "accruacy" is in the source and is kept.
+
+benchmarks/aci_bench/prompt.yaml carries the policy prompt of the same revision: the instruction text of
+get_aci_bench_run_spec (src/helm/benchmark/run_specs/medhelm_run_specs.py) and the input heading of
+src/helm/benchmark/scenarios/aci_bench_scenario.py, under the same license.

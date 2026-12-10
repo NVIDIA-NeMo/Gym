@@ -23,10 +23,12 @@ from nemo_gym.config import (
     ResourcesServerRef,
 )
 from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
+from nemo_gym.rollouts import enrich_run_result, read_rollout_timing
 from responses_api_agents.nemo_fabric_agent.app import (
     NeMoFabricAgent,
     NeMoFabricAgentConfig,
     NeMoFabricAgentRunRequest,
+    NeMoFabricAgentVerifyResponse,
     _atif_output_items,
     _atif_trajectories,
     _content_text,
@@ -452,13 +454,47 @@ def test_relay_off_leaves_telemetry_unset(tmp_path: Path) -> None:
     assert "relay" not in (config.get("telemetry") or {}).get("providers", {})
 
 
-def test_relay_run_builds_response_from_atif(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {},
+        {"ng_agent_observations": None},
+        {
+            "ng_agent_observations": {
+                "schema_version": "2.0",
+                "source": "stale",
+                "records": [
+                    {
+                        "kind": "tool_call",
+                        "invocation_id": "stale",
+                        "tool_call_id": "stale",
+                        "timings": [
+                            {"boundary": "lifecycle", "timing_source": "stale", "started_at": 1.0, "completed_at": 2.0}
+                        ],
+                    }
+                ],
+            }
+        },
+    ],
+    ids=["omitted", "null", "stale"],
+)
+@pytest.mark.parametrize("has_timing", [False, True])
+def test_relay_run_builds_response_from_atif(tmp_path: Path, extra: dict, has_timing: bool) -> None:
     agent = _agent(cwd=str(tmp_path), relay=True, adapter_id="nvidia.fabric.mini-swe-agent")
     agent.server_client.global_config_dict = {
         "policy_model": {"responses_api_models": {"policy_model": {"host": "127.0.0.1", "port": 9002}}}
     }
     agent.server_client._build_server_base_url.side_effect = lambda config: f"http://{config['host']}:{config['port']}"
+    verified_responses = []
+
+    async def post(*, url_path, json, **kwargs):
+        if url_path == "/verify":
+            verified_responses.append(json["response"])
+        return _FakeHttpResponse(json | {"reward": 1.0})
+
+    agent.server_client.post = AsyncMock(side_effect=post)
     trajectory = {
+        "trajectory_id": "default",
         "schema_version": "ATIF-v1.7",
         "steps": [
             {"step_id": 1, "source": "user", "message": "question"},
@@ -468,11 +504,21 @@ def test_relay_run_builds_response_from_atif(tmp_path: Path) -> None:
                 "message": "Let me look.",
                 "reasoning_content": "Check the directory first.",
                 "tool_calls": [{"tool_call_id": "call_1", "function_name": "bash", "arguments": {"command": "ls"}}],
+                "extra": {
+                    "tool_invocations": [
+                        {"invocation_id": "call_1", "start_timestamp": 10.125, "end_timestamp": 14.5},
+                        {"invocation_id": "unmatched", "start_timestamp": 2, "end_timestamp": 4},
+                    ]
+                },
                 "observation": {"results": [{"source_call_id": "call_1", "content": "README.txt"}]},
             },
             {"step_id": 3, "source": "agent", "message": "fabric answer"},
         ],
     }
+
+    if not has_timing:
+        del trajectory["steps"][1]["extra"]
+    raw_results = []
 
     async def run(config, **kwargs):
         relay_dir = Path(config.to_mapping()["relay"]["output_dir"])
@@ -481,15 +527,16 @@ def test_relay_run_builds_response_from_atif(tmp_path: Path) -> None:
         path.write_text(json.dumps(trajectory))
         result = _FakeResult()
         result.output["relay_artifacts"] = [{"kind": "atif", "path": str(path)}, {"kind": "otel", "path": "x"}]
+        raw_results.append(result.to_mapping())
         return result
 
     fabric = MagicMock()
     fabric.plan.return_value.to_mapping.return_value = {"adapter": {"telemetry": {"providers": {"relay": {}}}}}
     fabric.run = AsyncMock(side_effect=run)
     with patch("responses_api_agents.nemo_fabric_agent.app.Fabric", return_value=fabric):
-        response, fabric_result = asyncio.run(
-            agent._create_response(NeMoGymResponseCreateParamsNonStreaming(input="question"))
-        )
+        body = NeMoFabricAgentRunRequest(responses_create_params={"input": "question"}, **extra)
+        reply = asyncio.run(agent.run(MagicMock(cookies={}), body))
+    response = reply.response
 
     assert [item.type for item in response.output] == [
         "reasoning",
@@ -504,7 +551,18 @@ def test_relay_run_builds_response_from_atif(tmp_path: Path) -> None:
     assert response.output[3].call_id == "call_1"
     assert response.output[3].output == "README.txt"
     assert response.output[-1].content[0].text == "fabric answer"
-    assert fabric_result["relay_atif"] == [trajectory]
+    assert reply.reward == 1.0
+    assert reply.finished_naturally and reply.turns_used == 2
+    assert response.model_dump(mode="json") == verified_responses[0]
+    assert {k: v for k, v in reply.fabric_result.items() if k != "relay_atif"} == raw_results[0]
+    assert reply.fabric_result["relay_atif"] == [trajectory]
+    if not has_timing:
+        assert "ng_agent_observations" not in reply.model_dump(mode="json")
+        return
+    (observation,) = reply.ng_agent_observations.records
+    (timing,) = observation.timings
+    assert (observation.invocation_id, observation.tool_call_id) == ("default", "call_1")
+    assert (timing.boundary, timing.started_at, timing.completed_at) == ("lifecycle", 10.125, 14.5)
 
 
 def test_relay_is_skipped_for_adapters_without_relay_support(tmp_path: Path) -> None:
@@ -1111,3 +1169,207 @@ def test_atif_trajectories_skips_partial_or_undecodable_artifacts(tmp_path: Path
     whole.write_text(json.dumps({"steps": []}))
     artifacts = [{"kind": "atif", "path": str(p)} for p in (cut_utf8, truncated, whole)]
     assert _atif_trajectories({"relay_artifacts": artifacts}) == [{"steps": []}]
+
+
+def _timed_relay_trajectory(owner: str = "default", start: object = 10.125, end: object = 14.5) -> dict:
+    return {
+        "trajectory_id": owner,
+        "steps": [
+            {
+                "tool_calls": [{"tool_call_id": "call_1", "function_name": "bash"}],
+                "extra": {
+                    "tool_invocations": [
+                        {
+                            "invocation_id": "call_1",
+                            "start_timestamp": start,
+                            "end_timestamp": end,
+                        }
+                    ]
+                },
+            }
+        ],
+    }
+
+
+def _relay_observation_response(trajectories: list[dict]) -> dict:
+    return NeMoFabricAgentVerifyResponse.model_validate(
+        {
+            "responses_create_params": {"input": "question"},
+            "response": {
+                "id": "resp_default",
+                "created_at": 0,
+                "model": "default",
+                "object": "response",
+                "output": [],
+                "tools": [],
+                "tool_choice": "auto",
+                "parallel_tool_calls": True,
+            },
+            "reward": 1.0,
+            "fabric_result": {"relay_atif": trajectories},
+        }
+    ).model_dump(mode="json")
+
+
+def test_relay_timing_keeps_subagent_call_identity_and_deduplicates_snapshots() -> None:
+    parent = _timed_relay_trajectory()
+    parent["subagent_trajectories"] = [_timed_relay_trajectory("subagent", 20.0, 21.0)]
+    reply = _relay_observation_response([parent, _timed_relay_trajectory()])
+    bundle = reply["ng_agent_observations"]
+    assert (bundle["schema_version"], bundle["source"]) == ("2.0", "nemo_fabric")
+    records = {r["invocation_id"]: r for r in bundle["records"]}
+    assert set(records) == {"default", "subagent"}
+    for owner, start, end in [("default", 10.125, 14.5), ("subagent", 20.0, 21.0)]:
+        assert records[owner]["tool_call_id"] == "call_1"
+        assert records[owner]["tool_name"] == "bash"
+        (timing,) = records[owner]["timings"]
+        assert (timing["boundary"], timing["timing_source"]) == ("lifecycle", "nemo_relay")
+        assert (timing["started_at"], timing["completed_at"]) == (start, end)
+    assert reply["fabric_result"]["relay_atif"] == [parent, _timed_relay_trajectory()]
+
+
+@pytest.mark.parametrize(
+    "start,end",
+    [
+        (None, None),
+        (None, 14.5),
+        (10.0, None),
+        (True, 14.5),
+        ("10", 14.5),
+        (float("nan"), 14.5),
+        (10.0, float("inf")),
+        (14.5, 10.0),
+        (10**400, 14.5),
+    ],
+)
+def test_relay_timing_omits_unusable_intervals(start: object, end: object) -> None:
+    reply = _relay_observation_response([_timed_relay_trajectory(start=start, end=end)])
+    assert "ng_agent_observations" not in reply
+
+
+@pytest.mark.parametrize("kind", ["unmatched", "copied", "missing_owner", "conflicting"])
+def test_relay_timing_rejects_unattributable_or_conflicting_evidence(kind: str) -> None:
+    trajectory = _timed_relay_trajectory()
+    trajectories = [trajectory]
+    if kind == "unmatched":
+        trajectory["steps"][0]["extra"]["tool_invocations"][0]["invocation_id"] = "unknown"
+    elif kind == "copied":
+        trajectory["steps"][0]["is_copied_context"] = True
+    elif kind == "missing_owner":
+        del trajectory["trajectory_id"]
+    else:
+        trajectories.extend([_timed_relay_trajectory(end=99.0), _timed_relay_trajectory()])
+    assert "ng_agent_observations" not in _relay_observation_response(trajectories)
+
+
+def test_fabric_without_relay_timing_keeps_the_response_shape() -> None:
+    reply = _relay_observation_response([])
+    assert "ng_agent_observations" not in reply
+
+
+@pytest.mark.parametrize("metadata", [True, 1, 1.5])
+@pytest.mark.parametrize("keep_valid", [False, True])
+def test_relay_timing_ignores_scalar_metadata_without_losing_other_evidence(
+    metadata: object, keep_valid: bool
+) -> None:
+    malformed = _timed_relay_trajectory("malformed")
+    malformed["steps"][0]["extra"]["tool_invocations"] = metadata
+    trajectories = [malformed]
+    if keep_valid:
+        trajectories.append(_timed_relay_trajectory())
+    reply = _relay_observation_response(trajectories)
+    assert reply["reward"] == 1.0
+    assert reply["response"]["id"] == "resp_default"
+    assert reply["response"]["output"] == []
+    assert reply["fabric_result"]["relay_atif"] == trajectories
+    if keep_valid:
+        (record,) = reply["ng_agent_observations"]["records"]
+        assert (record["invocation_id"], record["tool_call_id"]) == ("default", "call_1")
+        (timing,) = record["timings"]
+        assert (timing["started_at"], timing["completed_at"]) == (10.125, 14.5)
+    else:
+        assert "ng_agent_observations" not in reply
+
+
+async def test_relay_timing_retains_reused_call_ids_through_collection() -> None:
+    trajectory = {"trajectory_id": "default", "session_id": "default", "steps": []}
+    for span_id, start, end in [("default-0", 10.0, 10.5), ("default-1", 11.0, 12.0)]:
+        step = _timed_relay_trajectory(start=start, end=end)["steps"][0]
+        step["extra"]["tool_ancestry"] = [{"function_id": span_id, "function_name": "bash"}]
+        trajectory["steps"].append(step)
+    reply = _relay_observation_response([trajectory])
+    records = reply["ng_agent_observations"]["records"]
+    assert sorted((r["span_id"], r["tool_call_id"], r["timings"][0]["started_at"]) for r in records) == [
+        ("default-0", "call_1", 10.0),
+        ("default-1", "call_1", 11.0),
+    ]
+    row = {TASK_INDEX_KEY_NAME: 0, ROLLOUT_INDEX_KEY_NAME: 0}
+    await enrich_run_result(row, reply, capture_dirs=[], observability_enabled=True, trajectory_schema_version="2.0")
+    tools = reply["ng_trajectory"]["tool_calls"]
+    spans = {t["span_id"] for t in tools}
+    assert len(tools) == len(spans) == 2
+    assert read_rollout_timing(reply).tool_s == pytest.approx(1.5)
+    await enrich_run_result(row, reply, capture_dirs=[], observability_enabled=True, trajectory_schema_version="2.0")
+    assert {t["span_id"] for t in reply["ng_trajectory"]["tool_calls"]} == spans
+    assert read_rollout_timing(reply).tool_s == pytest.approx(1.5)
+
+
+@pytest.mark.parametrize("second_end", [14.5, 99.0])
+def test_relay_timing_deduplicates_only_the_same_execution(second_end: float) -> None:
+    first = _timed_relay_trajectory()
+    first["steps"][0]["extra"]["tool_ancestry"] = [{"function_id": "default"}]
+    second = _timed_relay_trajectory(end=second_end)
+    second["steps"][0]["extra"]["tool_ancestry"] = [{"function_id": "default"}]
+    reply = _relay_observation_response([first, second])
+    if second_end == 14.5:
+        (record,) = reply["ng_agent_observations"]["records"]
+        assert record["span_id"] == "default"
+    else:
+        assert "ng_agent_observations" not in reply
+
+
+@pytest.mark.parametrize("ancestry", [None, True, [], [{"function_id": "default"}, {}], [{"function_id": True}]])
+def test_relay_timing_does_not_guess_unpaired_execution_identity(ancestry: object) -> None:
+    trajectory = _timed_relay_trajectory()
+    trajectory["steps"][0]["extra"]["tool_ancestry"] = ancestry
+    (record,) = _relay_observation_response([trajectory])["ng_agent_observations"]["records"]
+    assert record.get("span_id") is None
+    assert record["tool_call_id"] == "call_1"
+    assert record["timings"][0]["started_at"] == 10.125
+
+
+@pytest.mark.parametrize(
+    "sessions,expected",
+    [
+        (("default", "default"), 1.5),
+        (("default", "default-other"), None),
+        ((None, None), None),
+        (("default", None), None),
+        ((True, True), None),
+    ],
+)
+async def test_relay_timing_aggregates_only_an_identified_shared_clock(
+    sessions: tuple[object, object], expected: float | None
+) -> None:
+    first = _timed_relay_trajectory(start=10.0, end=10.5)
+    second = _timed_relay_trajectory("default-subagent", start=11.0, end=12.0)
+    for trajectory, session_id in zip([first, second], sessions):
+        if session_id is not None:
+            trajectory["session_id"] = session_id
+    reply = _relay_observation_response([first, second])
+    serialized = dict(reply)
+    del serialized["ng_agent_observations"]
+    rebuilt = NeMoFabricAgentVerifyResponse.model_validate(serialized).model_dump(mode="json")
+    assert rebuilt["ng_agent_observations"] == reply["ng_agent_observations"]
+    await enrich_run_result(
+        {TASK_INDEX_KEY_NAME: 0, ROLLOUT_INDEX_KEY_NAME: 0},
+        reply,
+        capture_dirs=[],
+        observability_enabled=True,
+        trajectory_schema_version="2.0",
+    )
+    measured = read_rollout_timing(reply).tool_s
+    if expected is None:
+        assert measured is None
+    else:
+        assert measured == pytest.approx(expected)

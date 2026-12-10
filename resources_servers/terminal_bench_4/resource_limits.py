@@ -19,8 +19,8 @@ def sandbox_resource_limit(detail: str | None) -> SandboxResourceLimit | None:
     Node-pressure eviction, ENOSPC, and SIGKILL alone do not establish that the
     sandbox exceeded its own allocation. OpenSandbox's backend-loss diagnostic
     and SANDBOX::ENDED responses include the control plane's termination cause.
-    OpenSandbox's lifecycle report of an unavailable sandbox names no affected
-    container, so it counts only with the pod's own storage-limit eviction.
+    OpenSandbox's lifecycle OOM diagnostic is accepted only after the provider
+    confirms the current sandbox container and identity.
     """
     if not detail:
         return None
@@ -28,7 +28,8 @@ def sandbox_resource_limit(detail: str | None) -> SandboxResourceLimit | None:
         return SandboxResourceLimit(resource="storage", detail=detail)
     if not re.search(
         r"\[SANDBOX::ENDED\]|[\"']code[\"']\s*:\s*[\"']SANDBOX::ENDED[\"']"
-        r"|Sandbox was OOM-killed\.|Sandbox is dead\. OpenSandbox status:",
+        r"|Sandbox was OOM-killed\.|Sandbox was OOM-killed; lifecycle status confirms "
+        r"|Sandbox is dead\. OpenSandbox status:",
         detail,
     ):
         return None

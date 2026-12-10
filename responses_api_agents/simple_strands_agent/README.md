@@ -41,7 +41,11 @@ single_agent_turn_legacy:
   `shell_timeout` where coreutils `timeout` exists. An agent-owned sandbox needs a connectable provider
   (docker, apptainer, opensandbox or e2b), since the runner reconnects to it from its own process.
 - **Refusals.** Required tool grants, a `SandboxAccess` user override, a relative workdir and an
-  agent-owned sandbox on a provider that cannot reconnect are refused at seed with HTTP 422. `/run` needs `resources_server` (the host path).
+  agent-owned sandbox on a provider that cannot reconnect are refused at seed with HTTP 422. So is a
+  `SandboxAccess.env` entry whose name begins with `NEMO_GYM_` or is not a shell variable name, or whose
+  value holds a NUL character: see
+  [Check the environment variables of a borrowed sandbox](../../fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx#check-the-environment-variables-of-a-borrowed-sandbox).
+  `/run` needs `resources_server` (the host path).
 - **Results.** Output and usage are converted as on the host path. When SSA's iteration limit (`max_turns`)
   or the `timeout` deadline ends the run, the transcript so far is returned as an `incomplete` response,
   which is still verified. At the deadline that is the transcript SSA last saved, every four messages.

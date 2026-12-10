@@ -7,7 +7,7 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 
-from .core import PHASES, Dataset, digest, judge, read, unscored, write
+from .core import PHASES, Dataset, digest, judge, read, undelivered, unscored, write
 from .transport import RetryableTransportError, verified_response
 
 
@@ -76,6 +76,12 @@ async def run_cell(
     if "result" in state and judge.sha(state["result"]) != state["result_sha256"]:
         raise ValueError("Saved result changed")
     if state.get("result", {}).get("scoring_status") == "scored":
+        if "selected" not in state:
+            # An undelivered task was never judged: derive its failure again instead of validating a judge cache.
+            answered = all(attempt.get("model_responded") for attempt in state["attempts"])
+            if not answered or state["result"] != undelivered(identifier, dataset.criteria[identifier]):
+                raise ValueError("Saved undelivered result differs from its journal")
+            return state["result"]
         result = await verify(state["selected"], dataset.criteria[identifier], cached_only=True)
         # HTTP verification creates fresh invocation observations even when the grade is cached.
         if {k: v for k, v in result.items() if k != "ng_verifier_invocations"} != {
@@ -126,7 +132,12 @@ async def run_cell(
         if attempt.get("terminal"):
             break
     if "selected" not in state:
-        result = unscored(identifier, "incomplete_delivery_budget_exhausted")
+        if all(attempt.get("model_responded") for attempt in state["attempts"]):
+            # The model answered every scheduled attempt and completed none: it failed the task.
+            result = undelivered(identifier, dataset.criteria[identifier])
+        else:
+            # A provider error, a transport error or the context window took an attempt away from the model.
+            result = unscored(identifier, "incomplete_delivery_budget_exhausted")
     else:
         selected = state["selected"]
         if judge.sha(selected) != state["selected_sha256"]:
