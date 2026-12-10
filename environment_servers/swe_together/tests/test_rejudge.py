@@ -296,6 +296,21 @@ async def test_a_failed_rejudge_is_a_new_judge_failure_and_still_releases_everyt
 
 
 @pytest.mark.asyncio
+async def test_a_lease_whose_reply_was_lost_is_still_revoked(tmp_path, monkeypatch):
+    """The proxy may have stored the grant before its reply failed."""
+    _, body = saved_episode(tmp_path)
+    judge = AsyncMock()
+    environment, calls = rejudge_server(tmp_path, monkeypatch, judge=judge)
+    calls.access.lease.side_effect = ConnectionResetError("reply lost")
+
+    result = await environment.verify(body)
+
+    assert result["failure_kind"] == app.JUDGE_FAILED
+    judge.assert_not_awaited()
+    calls.access.revoke.assert_awaited_once_with(calls.access.lease.await_args.args[0])
+
+
+@pytest.mark.asyncio
 async def test_a_judge_sandbox_that_did_not_stop_keeps_its_bundle_for_the_shutdown_sweep(tmp_path, monkeypatch):
     _, body = saved_episode(tmp_path)
     environment, calls = rejudge_server(tmp_path, monkeypatch, judge=AsyncMock(return_value={"judge_score": 0.9}))

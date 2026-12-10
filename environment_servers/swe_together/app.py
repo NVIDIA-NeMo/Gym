@@ -940,10 +940,10 @@ class SWETEnvironmentServer(BaseEnvironmentServer[SWETRequest, SWETResponse]):
         invocation = VerifierInvocation(invocation_id=f"verify-{uuid4().hex}")
         deadline = monotonic() + self.config.grading_timeout_seconds
         grading = asyncio.timeout(self.config.grading_timeout_seconds)
-        leased = False
+        lease_tried = False
 
         async def revoke_dependency_access() -> None:
-            if leased:
+            if lease_tried:
                 await state.dependency_access.revoke(state.dependency_token)
 
         async def release_runtime() -> None:
@@ -968,8 +968,9 @@ class SWETEnvironmentServer(BaseEnvironmentServer[SWETRequest, SWETResponse]):
                         await state.runtime.restore_submission(state.session_id, archive, manifest)
                         sandbox = await self._new_sandbox(state, judge=True)
                         policy = json.loads((episode / "dependency-policy.json").read_text())
+                        # A lost reply can still leave the grant stored, so cleanup revokes once a lease was tried.
+                        lease_tried = True
                         await state.dependency_access.lease(state.dependency_token, policy)
-                        leased = True
                         result["submission"] = await restore_submission(
                             sandbox, manifest=manifest, artifact_dir=state.directory / "submission"
                         )
