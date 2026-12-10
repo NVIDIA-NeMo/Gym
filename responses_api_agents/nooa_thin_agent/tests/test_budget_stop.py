@@ -298,15 +298,16 @@ async def test_a_worker_that_cannot_act_on_the_stop_is_graded_from_its_last_chec
 
 
 async def test_a_stop_before_the_run_starts_leaves_no_result_and_fails(tmp_path, monkeypatch):
-    """A worker stopped while it is still importing NOOA has no handler installed yet and no
-    episode to render: nothing is left behind, and Gym keeps the infrastructure failure (504).
+    """A worker stopped while it is still importing has no handler installed yet and no episode
+    to render: nothing is left behind, and Gym keeps the infrastructure failure (504).
     (With the checkpoint written inside the SIGTERM handler, a stop during the run leaves a
-    result within milliseconds, so "no result" needs a stop before the run starts.)"""
+    result within milliseconds, so "no result" needs a stop before the run starts. The probe's
+    module sleeps at import, so the test does not depend on how long NOOA takes to import.)"""
     log: list[dict] = []
     release = asyncio.Event()
     server, task, port = await _serve(_stalling_app(log, release))
     try:
-        run = await _supervised_worker(tmp_path, port, budget=1, grace=10)
+        run = await _supervised_worker(tmp_path, port, budget=1, grace=10, agent="slow_import_agent:SlowImportAgent")
     finally:
         release.set()
         server.should_exit = True
