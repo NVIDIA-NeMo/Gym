@@ -3452,7 +3452,8 @@ def test_the_cli_parse_saves_no_copy_of_the_config(
     hydra_main_module = importlib.import_module("hydra.main")
     monkeypatch.setattr(hydra_main_module, "get_args_parser", hydra_main_module.get_args_parser)
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(sys, "argv", ["gym", f"+marker={_OVERRIDE_MARKER}", *hydra_overrides, "+probe=1"])
+    # Hydra 1.3 uses parse_args(), so flags must precede positional overrides.
+    monkeypatch.setattr(sys, "argv", ["gym", *hydra_overrides, f"+marker={_OVERRIDE_MARKER}", "+probe=1"])
 
     config = GlobalConfigDictParser().parse_global_config_dict_from_cli()
 

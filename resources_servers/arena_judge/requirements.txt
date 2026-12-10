@@ -8,4 +8,5 @@ scipy
 joblib
 threadpoolctl
 pandas
-scikit-learn
+# Match the root lock: 1.10 removes the penalty argument used by the unregularized Elo fit.
+scikit-learn==1.9.0
