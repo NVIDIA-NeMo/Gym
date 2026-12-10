@@ -17,8 +17,7 @@
 A training framework that serves the policy samples the calls of the agents it trains with its own values: its
 training values, or its validation values for a validation rollout. It sets them on each rollout's row under
 ``_ng_model_sampling``, next to ``_ng_rollout_id``. Gym carries them into the URL of every model call the rollout's
-agent makes, as ``/ng-sampling/<values>`` after any other prefix, and the Model Server writes them into the request.
-Gym never interprets them.
+agent makes, as ``/ng-sampling/<values>`` after any other prefix. The model server applies them when serving the call.
 
 In such a run, a call from a caller the framework does not train, such as a verifier's LLM judge, carries
 ``/ng-sampling/null``: it keeps the sampling its caller chose, and its own Model Server's ``sampling_overrides``.
@@ -33,7 +32,7 @@ import re
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -55,6 +54,8 @@ class ModelCallSampling(BaseModel):
     temperature: Optional[float] = Field(default=None, ge=0, le=2, allow_inf_nan=False)
     # vLLM requires 0 < top_p <= 1.
     top_p: Optional[float] = Field(default=None, gt=0, le=1, allow_inf_nan=False)
+    # The trained model's chat-template effort when the call does not select one of its own.
+    reasoning_effort: Literal["medium", "high", "max"] | None = None
     # The largest integer that JSON readers using doubles represent exactly.
     max_output_tokens: Optional[int] = Field(default=None, gt=0, le=2**53 - 1)
 
@@ -126,6 +127,13 @@ _MODEL_SAMPLING_SEGMENT: ContextVar[Optional[str]] = ContextVar("nemo_gym_model_
 def current_model_sampling_segment() -> Optional[str]:
     """Return the segment value for this request's model calls, or ``None`` when they carry no segment."""
     return _MODEL_SAMPLING_SEGMENT.get()
+
+
+def current_model_call_reasoning_effort() -> str | None:
+    """The trained agent's per-call template effort; untrained calls and ordinary runs have none."""
+    segment = current_model_sampling_segment()
+    sampling = decode_model_sampling(segment) if segment is not None else None
+    return sampling.reasoning_effort if sampling is not None else None
 
 
 @contextmanager

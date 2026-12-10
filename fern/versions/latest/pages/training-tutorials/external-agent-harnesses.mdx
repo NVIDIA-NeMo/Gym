@@ -464,6 +464,10 @@ row["_ng_model_sampling"] = {"temperature": 1.0, "top_p": 1.0, "max_output_token
 
 `temperature` and `top_p` replace the values of every model call the rollout's agent makes. `max_output_tokens` caps each call's output limit. Gym leaves a field you omit to the call. The task itself is unchanged.
 
+With a vLLM model server using a chat template, the values can also include `reasoning_effort` (`medium`, `high`, or `max`). This sets the trained agent's per-call template effort. A helper or recovery call can request its own effort. A judge reached through the caller-sampling marker keeps its own settings.
+
+On a `single_agent_turn` environment server, including its flat-row `single_agent_turn_legacy` entrypoint, set `use_task_model_call_sampling: true` to take the effort from the task's `responses_create_params.metadata.chat_template_kwargs` (for example, the JSON string `{"reasoning_effort":"medium"}`) and use its `max_output_tokens` as a per-call cap. This applies when the episode carries framework sampling values. Each model call uses the smallest of the task cap, the framework cap and its own output limit. The verifier still receives the original task.
+
 Also add this block to the Gym config, naming the model servers of the agents you train:
 
 ```yaml

@@ -69,6 +69,7 @@ from nemo_gym.core import (
     NeMoGymResponseOutputText,
     NeMoGymResponseOutputTokensDetails,
     NeMoGymResponseUsage,
+    current_model_call_reasoning_effort,
 )
 from nemo_gym.models import CaptureStore
 from nemo_gym.rollouts import (
@@ -451,8 +452,9 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
         if self.config.bare and not skills_active:
             cmd.append("--bare")
         cmd += ["--model", model]
-        if self.config.reasoning_effort:
-            cmd += ["--effort", self.config.reasoning_effort]
+        effort = current_model_call_reasoning_effort() or self.config.reasoning_effort
+        if effort:
+            cmd += ["--effort", effort]
         effective_mcp_config = mcp_config if mcp_config is not None else self.config.mcp_config
         if effective_mcp_config:
             cmd += ["--mcp-config", effective_mcp_config]

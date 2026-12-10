@@ -27,8 +27,11 @@ from nemo_gym.client import ServerClient
 from nemo_gym.core import (
     AGENT_LIMIT,
     MODEL_CONTEXT_LIMIT,
+    ModelCallSampling,
     NeMoGymChatCompletionCreateParamsNonStreaming,
     NeMoGymResponseCreateParamsNonStreaming,
+    encode_model_sampling,
+    model_sampling_context,
 )
 from nemo_gym.server_runtime import TOKEN_HEADER, maybe_auto_expose
 from nemo_gym.trajectory import AgentInvocation
@@ -913,6 +916,20 @@ def _hermes(**overrides) -> HermesAgent:
         ),
         server_client=MagicMock(spec=ServerClient),
     )
+
+
+def test_row_effort_reaches_solver_but_hermes_can_disable_thinking_for_one_continuation(tmp_path):
+    agent = _hermes()
+    sampling = encode_model_sampling(ModelCallSampling(reasoning_effort="max"))
+    request = NeMoGymResponseCreateParamsNonStreaming(input="task")
+    with model_sampling_context(sampling):
+        params = agent._conversation_params(request)
+    assert agent._conversation_params(request)["reasoning_effort"] is None
+    answers = [_length_cut(1, content=None, reasoning_content="partial thinking"), _completion({"content": "solved"})]
+    with _ModelServer(answers) as model:
+        result = _run(_payload(model.base_url, max_turns=8, **params), tmp_path)
+    assert result["result"]["final_response"] == "solved"
+    assert [body.get("reasoning_effort") for body in model.requests] == ["max", "none"]
 
 
 def test_continuation_ceiling_keeps_every_sampled_fragment_for_training(tmp_path) -> None:

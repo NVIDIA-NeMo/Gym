@@ -84,6 +84,7 @@ from nemo_gym.core import (
     NeMoGymSummary,
     NgFailureEvent,
     UnsupportedContentError,
+    current_model_call_reasoning_effort,
     failure_report_for,
     observe_failure,
     split_text_and_media,
@@ -1234,7 +1235,7 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             "--session-id",
             session_id,
             "--thinking",
-            self.config.thinking,
+            current_model_call_reasoning_effort() or self.config.thinking,
             "--model",
             self._effective_model(),
             "--message-file",
@@ -1779,6 +1780,9 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
                 # Gym returns usage in the final SSE chunk for custom provider URLs.
                 "compat": {"supportsUsageInStreaming": True, **self.config.model_compat},
             }
+            if current_model_call_reasoning_effort() == "max":
+                # OpenClaw otherwise downgrades max to high on custom Chat Completions models.
+                model_entry["thinkingLevelMap"] = {"max": "max"}
             if self.config.context_window is not None:
                 model_entry["contextWindow"] = self.config.context_window
             if self.config.max_output_tokens is not None:
@@ -2015,7 +2019,7 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
                 self.config.openclaw_agent_id,
                 *([] if selects_session else ["--session-id", local_session_id]),
                 "--thinking",
-                self.config.thinking,
+                current_model_call_reasoning_effort() or self.config.thinking,
                 "--model",
                 self._effective_model(),
                 "--message",

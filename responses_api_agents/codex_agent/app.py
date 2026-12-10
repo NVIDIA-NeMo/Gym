@@ -81,6 +81,7 @@ from nemo_gym.core import (
     NeMoGymResponseReasoningItem,
     NeMoGymResponseUsage,
     UnsupportedContentError,
+    current_model_call_reasoning_effort,
     split_text_and_media,
 )
 from nemo_gym.models.token_capture import CONTEXT_LENGTH_EXCEEDED_ERROR_CODE
@@ -1840,6 +1841,9 @@ class CodexAgent(SimpleResponsesAPIAgent):
             config["developer_instructions"] = developer_instructions
         if self.config.extra_config:
             config = _deep_merge(config, deepcopy(self.config.extra_config))
+        row_effort = current_model_call_reasoning_effort()
+        if row_effort:
+            config["model_reasoning_effort"] = row_effort
         if mcp_servers:
             config["mcp_servers"] = {**config.get("mcp_servers", {}), **mcp_servers}
         return config

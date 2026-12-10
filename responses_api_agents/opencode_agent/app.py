@@ -96,6 +96,7 @@ from nemo_gym.core import (
     NeMoGymResponseUsage,
     NgFailureEvent,
     UnsupportedContentError,
+    current_model_call_reasoning_effort,
     split_text_and_media,
 )
 from nemo_gym.models import chat_stream_error_status
@@ -3368,7 +3369,9 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 "output": self.config.max_output_tokens,
             }
         # A task's own effort replaces the configured one for this session, as request sampling does.
-        reasoning_effort = self._task_reasoning_effort(body) or self.config.reasoning_effort
+        reasoning_effort = (
+            current_model_call_reasoning_effort() or self._task_reasoning_effort(body) or self.config.reasoning_effort
+        )
         if reasoning_effort:
             model["options"] = {"reasoningEffort": reasoning_effort}
         if state.declares_image_input:

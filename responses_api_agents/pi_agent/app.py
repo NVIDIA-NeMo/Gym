@@ -72,6 +72,7 @@ from nemo_gym.core import (
     NeMoGymResponseReasoningItem,
     NeMoGymResponseUsage,
     UnsupportedContentError,
+    current_model_call_reasoning_effort,
     split_text_and_media,
 )
 from nemo_gym.models import ChatCompletionsConverter
@@ -1139,8 +1140,9 @@ class PiAgent(SimpleResponsesAPIAgent):
         command += ["--no-skills", "--no-prompt-templates", "--no-themes"]
         if not self.config.enable_tools:
             command.append("--no-builtin-tools")
-        if self.config.thinking:
-            command += ["--thinking", self.config.thinking]
+        thinking = current_model_call_reasoning_effort() or self.config.thinking
+        if thinking:
+            command += ["--thinking", thinking]
         if system:
             flag = "--system-prompt" if self.config.system_prompt_mode == "replace" else "--append-system-prompt"
             command += [flag, system]
@@ -1577,13 +1579,20 @@ class PiAgent(SimpleResponsesAPIAgent):
             "contextWindow": self.config.context_window,
             "maxTokens": self.config.max_output_tokens,
         }
-        if self.config.thinking_level_map:
-            model["thinkingLevelMap"] = dict(self.config.thinking_level_map)
+        compat = {**_DEFAULT_PROVIDER_COMPAT, **self.config.provider_compat}
+        level_map = dict(self.config.thinking_level_map)
+        row_effort = current_model_call_reasoning_effort()
+        if row_effort:
+            # Pi downgrades unsupported levels (including max) before constructing the model call.
+            level_map[row_effort] = row_effort
+            compat["supportsReasoningEffort"] = True
+        if level_map:
+            model["thinkingLevelMap"] = level_map
         providers["nemo"] = {
             "baseUrl": self._resolve_model_base_url(rollout_id),
             "api": "openai-completions",
             "apiKey": "EMPTY",  # pragma: allowlist secret
-            "compat": {**_DEFAULT_PROVIDER_COMPAT, **self.config.provider_compat},
+            "compat": compat,
             "models": [model],
         }
         if rollout_id is not None:
@@ -1648,8 +1657,9 @@ class PiAgent(SimpleResponsesAPIAgent):
             cmd += ["--model", self.config.model]
         if not self.config.enable_tools:
             cmd.append("--no-builtin-tools")
-        if self.config.thinking:
-            cmd += ["--thinking", self.config.thinking]
+        thinking = current_model_call_reasoning_effort() or self.config.thinking
+        if thinking:
+            cmd += ["--thinking", thinking]
         if system_prompt:
             flag = "--system-prompt" if self.config.system_prompt_mode == "replace" else "--append-system-prompt"
             cmd += [flag, system_prompt]

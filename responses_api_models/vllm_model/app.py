@@ -51,6 +51,7 @@ from nemo_gym.core import (
     NeMoGymChoice,
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
+    current_model_call_reasoning_effort,
     current_model_sampling_segment,
     current_rollout_id,
     current_session_key,
@@ -1556,6 +1557,13 @@ class VLLMModel(SimpleResponsesAPIModel):
 
         return tokenizer
 
+    @property
+    def supports_template_effort(self) -> bool:
+        # A raw completion has no chat template; a provider serving Responses directly renders its own.
+        return not self.config.is_responses_native and (
+            not self.config.use_completions_api or self.config.render_chat_template
+        )
+
     def _responses_to_chat_request(
         self, body: NeMoGymResponseCreateParamsNonStreaming, request: Request | None = None
     ) -> NeMoGymChatCompletionCreateParamsNonStreaming:
@@ -1793,6 +1801,12 @@ class VLLMModel(SimpleResponsesAPIModel):
         if self.config.chat_template_kwargs:
             chat_template_kwargs = deepcopy(self.config.chat_template_kwargs)
 
+        # Apply the trained agent's row after server defaults, leaving explicit per-call effort in charge.
+        # A helper (or a recovery that asks for no reasoning) may call the same model with its own effort.
+        row_effort = current_model_call_reasoning_effort()
+        if row_effort is not None:
+            chat_template_kwargs["reasoning_effort"] = row_effort
+
         # Precedence: config baseline -> direct request field -> metadata override.
         # The request field is always popped so it never reaches the engine
         # unmerged; it is applied only when forwarding is enabled.
@@ -1804,7 +1818,9 @@ class VLLMModel(SimpleResponsesAPIModel):
                 self._warn_request_chat_template_kwargs_dropped("forward_request_chat_template_kwargs is false")
 
         # The request's effort, for templates that read it from chat_template_kwargs; metadata below still wins.
-        if self.config.reasoning_effort_to_chat_template_kwargs and body_dict.get("reasoning_effort") is not None:
+        if (row_effort is not None or self.config.reasoning_effort_to_chat_template_kwargs) and body_dict.get(
+            "reasoning_effort"
+        ) is not None:
             chat_template_kwargs["reasoning_effort"] = body_dict["reasoning_effort"]
 
         metadata = body_dict.get("metadata") or {}
@@ -1903,7 +1919,7 @@ class VLLMModel(SimpleResponsesAPIModel):
         self._splice_audio_from_metadata(body_dict, metadata)
 
         self._apply_sampling_overrides(body_dict, api="chat")
-        if self.config.translate_none_reasoning_effort:
+        if self.config.translate_none_reasoning_effort or row_effort is not None:
             template_kwargs = dict(body_dict.get("chat_template_kwargs") or {})
             effort = body_dict.get("reasoning_effort")
             if effort is None:
@@ -2860,9 +2876,16 @@ class VLLMModel(SimpleResponsesAPIModel):
         chat_template_kwargs: Dict[str, Any] = {}
         if self.config.chat_template_kwargs:
             chat_template_kwargs.update(deepcopy(self.config.chat_template_kwargs))
+        row_effort = current_model_call_reasoning_effort()
+        if row_effort is not None:
+            chat_template_kwargs["reasoning_effort"] = body_dict.get("reasoning_effort") or row_effort
         metadata = body_dict.get("metadata") or {}
         metadata_kwargs_str = metadata.get("chat_template_kwargs") or "{}"
         chat_template_kwargs.update(json.loads(metadata_kwargs_str))
+
+        if row_effort is not None and chat_template_kwargs.get("reasoning_effort") == "none":
+            del chat_template_kwargs["reasoning_effort"]
+            chat_template_kwargs["enable_thinking"] = False
 
         return self._chat_template_tokenizer.apply_chat_template(
             messages,

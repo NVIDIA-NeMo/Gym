@@ -32,11 +32,14 @@ import yaml
 from nemo_gym.client import ServerClient
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import (
+    ModelCallSampling,
     NeMoGymEasyInputMessage,
     NeMoGymFunctionCallOutput,
     NeMoGymResponseCreateParamsNonStreaming,
     NeMoGymResponseFunctionToolCall,
     NeMoGymResponseOutputMessage,
+    encode_model_sampling,
+    model_sampling_context,
 )
 from nemo_gym.trajectory import AgentInvocation, ObservationGap
 from responses_api_agents.openclaw_agent.app import (
@@ -375,6 +378,21 @@ class TestBuildOpenclawConfig:
         agent = _make_agent()
         cfg = agent._build_openclaw_config({})
         assert "message" in cfg["tools"]["deny"]
+
+    def test_a_forced_solver_max_preserves_the_native_summary_effort(self):
+        agent = _make_agent(
+            model_server=ModelServerRef(type="responses_api_models", name="policy"),
+            openclaw_config={"agents": {"defaults": {"compaction": {"thinkingLevel": "medium"}}}},
+        )
+        sampling = encode_model_sampling(ModelCallSampling(reasoning_effort="max"))
+        with (
+            model_sampling_context(sampling),
+            patch.object(agent, "_resolve_model_base_url", return_value="http://model/v1"),
+        ):
+            config = agent._build_openclaw_config({})
+        model = config["models"]["providers"]["nemo"]["models"][0]
+        assert model["thinkingLevelMap"]["max"] == "max"
+        assert config["agents"]["defaults"]["compaction"]["thinkingLevel"] == "medium"
 
     def test_preserves_setup_config(self) -> None:
         agent = _make_agent()

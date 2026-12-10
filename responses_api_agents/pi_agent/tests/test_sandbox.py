@@ -54,10 +54,13 @@ from nemo_gym.core import (
     EpisodeId,
     FailureHeader,
     FailureReport,
+    ModelCallSampling,
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
     NgFailureEvent,
     TaskId,
+    encode_model_sampling,
+    model_sampling_context,
     split_text_and_media,
 )
 from nemo_gym.data.tasks.harbor import load_task, materialize_task
@@ -3730,6 +3733,26 @@ def test_thinking_level_map_keeps_the_gym_model_server_route(setup):
     assert provider["compat"] == {"supportsDeveloperRole": False, "supportsReasoningEffort": False}
     assert provider["headers"] == {"x-session-id": "pi-smoke-a2"}
     assert provider["models"][0]["thinkingLevelMap"] == {"max": "max"}
+
+
+@pytest.mark.parametrize("effort", ["medium", "max"])
+async def test_rollout_effort_reaches_pi_cli_and_model(setup, effort):
+    agent, sandbox = setup
+    agent.config.thinking = "high"
+    segment = encode_model_sampling(ModelCallSampling(reasoning_effort=effort))
+    with model_sampling_context(segment):
+        request, session_id, task = await activate(agent, sandbox)
+        await task
+        command = staged(sandbox)["command"]
+        assert command[command.index("--thinking") + 1] == effort
+        provider = json.loads(sandbox.files[f"{sandbox.directory}/home/.pi/agent/models.json"])["providers"]["nemo"]
+        assert provider["compat"]["supportsReasoningEffort"] is True
+        assert provider["models"][0]["thinkingLevelMap"][effort] == effort
+        await agent.close_agent_session(request, AgentCloseSessionRequest(**close_body(session_id)))
+    assert agent.config.thinking == "high"
+    default_provider = agent._build_models_config()["providers"]["nemo"]
+    assert default_provider["compat"]["supportsReasoningEffort"] is False
+    assert "thinkingLevelMap" not in default_provider["models"][0]
 
 
 @pytest.mark.parametrize(
