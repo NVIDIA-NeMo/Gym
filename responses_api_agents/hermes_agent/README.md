@@ -148,6 +148,24 @@ carry the same reason but stay infrastructure failures. When Hermes stops
 continuing a truncated reply, Gym keeps each continuation fragment (with its token IDs) instead of the single
 stitched reply Hermes writes.
 
+Token capture finds the parent of each model call from the assistant turns that the request sends back. Hermes
+stores a rewritten copy of each reply: it removes `<think>` blocks, strips the whitespace around the text, and renames
+vLLM's `chatcmpl-tool-*` tool call IDs in a turn with two or more tool calls. Gym keeps the served reply on each
+Hermes assistant message and sends it back as the Model Server served it, and Hermes keeps the served tool call IDs.
+Hermes' stored history and the response output keep Hermes' text. A turn that Hermes rewrites after it stores the
+turn goes as Hermes sends it. In these cases a call still finds no parent, and capture masks the rollout:
+
+- Context compression rewrites the history. It is on by default.
+- With a model name that Hermes treats as Mistral-family, such as one that contains `mistral` or `devstral`, Hermes
+  maps each tool call ID that is not 9 letters and digits to 9 characters.
+- With the Model Server's `match_chat_tool_reasoning` on, a turn with reasoning and tool calls whose argument keys
+  are not in sorted order does not match. Hermes sorts the keys, and that option compares their order.
+
+Gym removes the top-level `reasoning_effort` from Hermes' model requests, because thinking mode belongs to the Model
+Server. Hermes sets `reasoning_effort: none` for the call after a `length` reply with no text, and a policy endpoint
+can refuse it. Gym also keeps Hermes' session titles off. Hermes titles a session only when it has a session
+database, which the runner does not pass.
+
 Images: user messages, earlier user turns included, may hold base64 data-URI `input_image` parts (PNG, JPEG, GIF
 or WebP). Each is checked with `nemo_gym.core.MediaFile`, and its media type is corrected to match its bytes. Hermes
 gets them as Chat Completions `image_url` parts in their original order and sends them to the model unresized.
