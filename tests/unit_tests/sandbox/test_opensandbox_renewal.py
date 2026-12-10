@@ -74,6 +74,26 @@ async def test_lost_write_acknowledgement_requires_readback_not_replay():
     assert faults.recovered
 
 
+@pytest.mark.parametrize("setup,interval,expected", [(900, 300, 900), (0, 1180, 570)])
+async def test_first_renewal_leaves_time_after_setup(setup, interval, expected):
+    faults = RenewalFaults(outage=0, ttl=1200)
+    faults.now = setup
+    with pytest.raises(asyncio.CancelledError):
+        await renew_until_cancelled(
+            renew=faults.renew,
+            expiration=faults.expiration,
+            retryable=lambda exc: isinstance(exc, ConnectionError),
+            interval_s=interval,
+            recovery_s=600,
+            elapsed_s=setup,
+            clock=lambda: faults.now,
+            wall_clock=lambda: faults.now,
+            sleep=faults.sleep,
+        )
+    assert faults.attempts == [expected]
+    assert faults.recovered
+
+
 @pytest.mark.parametrize("ttl,recovery,deadline", [(28800, 21600, 23400), (7200, 21600, 7140)])
 async def test_stops_at_earlier_recovery_or_confirmed_expiration(ttl, recovery, deadline):
     faults = RenewalFaults(outage=999999, ttl=ttl)

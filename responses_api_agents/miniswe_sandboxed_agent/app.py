@@ -621,7 +621,12 @@ class MiniSWESandboxedAgent(SimpleResponsesAPIAgent):
         else:
             state.result = state.worker.result()
         if state.episode is not None:
-            return self._episode_turn_response(state, state.result)
+            response = self._episode_turn_response(state, state.result)
+            if agent_session_id is not None:
+                response = self.report_rollout_stop(response, record.session)
+                if record.session.expired and record.session.expire_completed and response.status == "completed":
+                    response.metadata = {**(response.metadata or {}), "miniswe_termination": "completed"}
+            return response
         return state.result.response
 
     @staticmethod

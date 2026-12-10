@@ -19,6 +19,7 @@ async def renew_until_cancelled(
     retryable: Callable[[Exception], bool],
     interval_s: float,
     recovery_s: float,
+    elapsed_s: float = 0,
     margin_s: float = 60,
     clock: Callable[[], float] = time.monotonic,
     wall_clock: Callable[[], float] = time.time,
@@ -31,18 +32,22 @@ async def renew_until_cancelled(
     The initial read must succeed: inventing an expiration could keep using an
     already expired sandbox. Callers retain the existing fail-closed behavior.
     """
+    started = clock()
     confirmed = await expiration()
     if not math.isfinite(confirmed):
         raise ValueError("Sandbox expiration must be finite")
     safe_until = clock() + confirmed - wall_clock() - margin_s
     failed_since = None
-    delay = interval_s
+    delay = max(0, interval_s - elapsed_s - (clock() - started))
     while True:
         remaining = safe_until - clock()
         if failed_since is not None:
             remaining = min(remaining, failed_since + recovery_s - clock())
         if remaining <= 0:
             raise TimeoutError("Sandbox renewal recovery exhausted before confirmed expiration")
+        if failed_since is None:
+            # Leave time for a renewal even after slow setup or a short server TTL.
+            delay = min(delay, remaining / 2)
         await sleep(min(delay, remaining))
         if clock() >= safe_until or (failed_since is not None and clock() >= failed_since + recovery_s):
             raise TimeoutError("Sandbox renewal recovery exhausted before confirmed expiration")

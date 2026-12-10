@@ -2786,6 +2786,7 @@ class OpenSandboxProvider:
                     ),
                     interval_s=self._create.renew_interval_s,
                     recovery_s=self._create.renew_recovery_s,
+                    elapsed_s=loop.time() - created_at,
                 )
                 return
             # Only the first wait is shortened by what the create spent since its request was sent.

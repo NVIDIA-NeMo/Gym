@@ -15,8 +15,10 @@ from nemo_gym.sandbox import SandboxExecResult
 from responses_api_agents.miniswe_sandboxed_agent.harness import HarnessContext, MiniSWEConfig, MiniSWEHarness
 from responses_api_agents.miniswe_sandboxed_agent.tests.test_sessions import (
     CLOSE_BODY,
+    FakeHarness,
     capture_path,
     make_agent,
+    response_stub,
     seed_body,
 )
 
@@ -31,6 +33,42 @@ def test_stop_endpoint_before_activation_is_idempotent(tmp_path, monkeypatch):
     assert session.expire_reason == "budget"
     sandbox.disconnect.assert_not_awaited()
     assert client.post("/rollouts/unknown/stop", json={}).status_code == 404
+
+
+@pytest.mark.parametrize("completed", [False, True])
+def test_stop_response_preserves_completed_semantics(tmp_path, monkeypatch, completed):
+    from responses_api_agents.miniswe_sandboxed_agent.harness import HarnessOutcome
+
+    async def stopped(self, budget):
+        session = self.kwargs["session"]
+        assert session.expire_reason == "budget"
+        assert session.expire_completed is completed
+        # The harness boundary supplies the supervisor's timeout receipt.
+        # Real process cleanup is exercised separately below.
+        session.cleanup = {"timed_out": True, "return_code": None, "error": None}
+        response = response_stub()
+        response.status = "incomplete"
+        return response, HarnessOutcome(reason="timeout"), {}
+
+    agent, client, _, _, _ = make_agent(tmp_path, monkeypatch)
+    monkeypatch.setattr(FakeHarness, "execute", stopped)
+    assert client.post("/v1/agent_sessions", json=seed_body()).status_code == 200
+    episode_cookies = dict(client.cookies)
+    rollout = capture_path().split("/")[2]
+    assert client.post(f"/rollouts/{rollout}/stop", json={"reason": "budget", "completed": completed}).json()[
+        "stopped"
+    ]
+    # Stop is an out-of-band caller; the environment keeps its seeded cookie.
+    client.cookies.update(episode_cookies)
+    result = client.post(capture_path(), json={"input": "Do it"})
+    assert result.status_code == 200, result.text
+    response = result.json()
+    assert response["status"] == ("completed" if completed else "incomplete")
+    assert response["metadata"]["miniswe_termination"] == ("completed" if completed else "timeout")
+    expected = {"reason": "budget", **({"completed": True} if completed else {})}
+    assert json.loads(response["metadata"]["ng_rollout_stop"]) == expected
+    assert client.post(capture_path(), json={"input": "Do it"}).json() == response
+    assert client.post("/v1/agent_sessions/close", json=CLOSE_BODY).status_code == 200
 
 
 def test_failed_close_retains_transport_for_retry(tmp_path, monkeypatch):
