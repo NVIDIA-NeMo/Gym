@@ -27,6 +27,7 @@ num_repeats:
 route_failures_to_sidecar: true
 use_absolute_ip: true
 allow_openai_version_skew: true
+uvicorn_reuse_port: true
 
 # One switch for model-call observability and token ID capture: ++observability_enabled=true.
 # Capture directories are only used when enabled; the launcher supplies NEMO_GYM_RUN_ID.
