@@ -269,3 +269,136 @@ def test_stored_zero_se_needs_evidence_specific_to_selected_metric(tmp_path, has
     assert winner.standard_error == expected_se
     row = next(row for row in result.comparisons[0].metrics if row.metric == METRIC)
     assert row.candidates[0].expected_selection_bias == expected_se
+
+
+def test_all_candidates_compare_independently_with_pooled_sources_and_overrides(tmp_path):
+    base_paths = [
+        _write_run(tmp_path, "b1", [_entry([0, 0.2], agent="b")]),
+        _write_run(tmp_path, "b2", [_entry([0.4, 0.6], agent="b")]),
+    ]
+    first = _write_run(tmp_path, "first", [_entry([0, 0.2], agent="other"), _entry([0.6, 0.8], agent="a")])
+    second = _write_run(tmp_path, "second", [_entry([0.9, 0.9], agent="z")])
+    third_entry = _entry([0.3, 0.7], agent="c")
+    third_entry["agent_metrics"][METRIC] = 0.5
+    third = _write_run(tmp_path, "third", [third_entry])
+    # Make the aggregate override necessary to read the final checkpoint.
+    override = aggregate_metrics_path_for(Path(third)).rename(tmp_path / "separate.json")
+    aggregates = [str(aggregate_metrics_path_for(Path(path))) for path in [first, second]] + [str(override)]
+
+    def compare(**candidates):
+        return build_comparison_result(
+            ComparisonConfig(baseline_rollouts_jsonl_fpaths=base_paths, confidence_level=0.90, **candidates),
+            "gym eval compare",
+        )
+
+    result = compare(
+        candidate_rollouts_jsonl_fpaths=[[first, second], third],
+        candidate_agent_names=["a"],
+        candidate_aggregate_metrics_fpaths=aggregates,
+        all_candidates=True,
+    )
+    ordinary = [
+        compare(pooled_candidate_rollouts_jsonl_fpaths=[first, second], candidate_agent_names=["a", "z"]),
+        compare(
+            candidate_rollouts_jsonl_fpaths=[third],
+            candidate_agent_names=["c"],
+            candidate_aggregate_metrics_fpaths=[str(override)],
+        ),
+    ]
+    assert result.selection is None
+    assert [candidate.index for candidate in result.candidates] == [0, 1]
+    assert [comparison.candidate_index for comparison in result.comparisons] == [0, 1]
+    rewards = [next(row for row in comparison.metrics if row.metric == METRIC) for comparison in result.comparisons]
+    assert [row.candidates[0].delta for row in rewards] == pytest.approx([0.5, 0.2])
+    for index, expected in enumerate(ordinary):
+        assert result.baseline == expected.baseline
+        assert result.candidates[index].model_dump(exclude={"index"}) == expected.candidates[0].model_dump(
+            exclude={"index"}
+        )
+        assert (
+            result.comparisons[index].model_dump(exclude={"candidate_index"}) == expected.comparisons[0].model_dump()
+        )
+
+
+def test_all_candidates_rank_once_and_keep_excluded_checkpoint_comparison(tmp_path):
+    def write(name, score, aux):
+        metrics = {"aux": aux}
+        repeats = [{"_ng_rollout_index": i, "aux": aux} for i in range(2)]
+        if score is not None:
+            metrics[METRIC] = score
+            repeats[0][METRIC], repeats[1][METRIC] = score - 1, score + 1
+        entry = {"agent_ref": {"name": name}, "agent_metrics": metrics, "repeat_level_metrics": repeats}
+        return _write_run(tmp_path, name, [entry])
+
+    base = write("baseline", 10, 4)
+    others = [write("first", 12, 3), write("second", 9, 5), write("third", None, 10)]
+    result = build_comparison_result(
+        ComparisonConfig(
+            baseline_rollouts_jsonl_fpath=base,
+            candidate_rollouts_jsonl_fpaths=others,
+            all_candidates=True,
+            minimize=METRIC,
+        ),
+        "gym eval compare",
+    )
+    assert result.selection.winner_index == 1
+    assert result.selection.excluded_indices == [2]
+    assert result.selection.competed == 2
+    assert [candidate.rollouts_jsonl_fpath for candidate in result.candidates] == list(map(Path, others))
+    metrics = [{row.metric: row.candidates[0] for row in comparison.metrics} for comparison in result.comparisons]
+    assert [rows["aux"].delta for rows in metrics] == [-1, 1, 6]
+    assert all(rows["aux"].expected_selection_bias is None for rows in metrics)
+    assert metrics[0][METRIC].delta == 2
+    assert metrics[0][METRIC].expected_selection_bias is None
+    assert metrics[1][METRIC].delta == -1
+    assert metrics[1][METRIC].expected_selection_bias == pytest.approx(-1 / sqrt(pi), abs=0.01)
+    assert metrics[2][METRIC] is None
+
+
+def test_unranked_candidates_can_share_a_source_across_pairs(tmp_path):
+    base_entry = _entry([0, 0])
+    base_entry["agent_metrics"][METRIC] = 0
+    base = _write_run(tmp_path, "baseline", [base_entry])
+    shared = _write_run(tmp_path, "shared", [_entry([0.2, 0.2])])
+    left = _write_run(tmp_path, "left", [_entry([0.4, 0.4])])
+    right = _write_run(tmp_path, "right", [_entry([0.8, 0.8])])
+
+    def compare(groups):
+        return build_comparison_result(
+            ComparisonConfig(
+                baseline_rollouts_jsonl_fpath=base, candidate_rollouts_jsonl_fpaths=groups, all_candidates=True
+            ),
+            "gym eval compare",
+        )
+
+    result = compare([base, [shared, left], [shared, right]])
+    rewards = [next(row for row in comparison.metrics if row.metric == METRIC) for comparison in result.comparisons]
+    assert [row.candidates[0].delta for row in rewards] == pytest.approx([0, 0.3, 0.5])
+    with pytest.raises(ConfigError, match=r"reused by candidate\[1\] and candidate\[2\]"):
+        compare([left, [shared, shared]])
+    with pytest.raises(ConfigError, match=r"reused by baseline\[0\] and candidate\[1\]"):
+        compare([left, [base, shared]])
+
+
+def test_disjoint_metrics_in_one_pair_preserve_other_candidate_comparisons(tmp_path):
+    def write(name, metric, value):
+        entry = {"agent_ref": {"name": "agent"}, "agent_metrics": {metric: value}, "repeat_level_metrics": []}
+        return _write_run(tmp_path, name, [entry])
+
+    base = write("baseline", METRIC, 3)
+    different = write("different", "aux", 8)
+    comparable = write("comparable", METRIC, 7)
+    result = build_comparison_result(
+        ComparisonConfig(
+            baseline_rollouts_jsonl_fpath=base,
+            candidate_rollouts_jsonl_fpaths=[different, comparable],
+            all_candidates=True,
+        ),
+        "gym eval compare",
+    )
+    first, second = result.comparisons
+    only_baseline, only_candidate = first.metrics
+    assert (only_baseline.metric, only_baseline.baseline.value, only_baseline.candidates) == (METRIC, 3, [None])
+    assert (only_candidate.metric, only_candidate.baseline, only_candidate.candidates[0].value) == ("aux", None, 8)
+    assert only_candidate.candidates[0].delta is None
+    assert second.metrics[0].candidates[0].delta == 4

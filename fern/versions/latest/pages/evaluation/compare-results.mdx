@@ -61,6 +61,21 @@ The JSON report records the selected delta confidence level in the top-level `co
 
 Without `--output-dir`, reports are written beside the candidate's rollout file. Repeating the command in the same output directory replaces the report files. See the [CLI Reference](/main/reference/cli-commands#gym-eval-compare) for aggregate-file overrides and all options.
 
+### Compare every candidate with the baseline
+
+Use `--all-candidates` to see a separate comparison for each checkpoint, in the order you supply them.
+
+```bash
+gym eval compare \
+    --baseline base/rollouts.jsonl \
+    --candidates a/rollouts.jsonl,b/rollouts.jsonl \
+    --all-candidates
+```
+
+In A’s **Key metrics** table, Δ is A minus baseline. In B’s table, Δ is B minus the same baseline. To also select the checkpoint with the highest mean reward, add `--maximize mean/reward`. Gym then estimates selection bias only for the selected checkpoint’s mean reward. With one candidate, the flag produces the usual single comparison.
+
+For multiple checkpoints, each JSON entry in `comparisons` contains one checkpoint’s metric values and task flips and identifies that checkpoint by its zero-based `candidate_index` in the top-level `candidates` list.
+
 ### Pool independent runs
 
 Use `--baseline-runs` and `--candidate-runs` to combine independent collections of the same benchmark into one comparison:
