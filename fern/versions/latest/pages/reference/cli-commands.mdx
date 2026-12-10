@@ -1327,7 +1327,7 @@ See [Repeat-Level Metrics](/evaluation/aggregate-metrics#repeat-level-metrics) f
 
 ### `gym eval compare`
 
-Compare a baseline eval run against a candidate run and write a report.
+Compare a candidate checkpoint against a baseline and write a report. To choose the candidate from several checkpoints, pass all of them to `--candidates` and name the metric with `--maximize` or `--minimize`.
 
 The report contains a table of point-estimate metrics (the change, plus each side's value and confidence interval), split into key metrics and all other metrics, and a per-task sample-flips table. Existing statistics such as percentile and confidence interval fields do not get separate rows. Each side's separate intervals stay at 95%: recorded intervals for a single run, recomputed intervals for pooled repeats. For eligible metrics with at least two finite repeat-level values on each side and cross-repeat means, the command also computes a two-sided unpaired Welch confidence interval for candidate minus baseline, at 95% by default. Use `--confidence-level` to change the delta confidence level; the JSON report records it in the top-level `confidence_level` field. The command does not issue a pass/fail verdict.
 
@@ -1339,7 +1339,7 @@ See [Compare Results](/main/evaluation/compare-results) for the evaluation workf
 | `--candidates PATH[,PATH...]` | One candidate for an ordinary comparison. With `--maximize` or `--minimize`, supply all competing checkpoints. Use a quoted list such as `'[a.jsonl,[b1.jsonl,b2.jsonl]]'` to group two runs of B. |
 | `--maximize METRIC`, `--minimize METRIC` | Choose the checkpoint with the highest or lowest score for one metric. The report compares the winner to the baseline and estimates signed selection bias on that metric. |
 | `--selection-simulation-seed N` | Seed for simulating selection bias. Defaults to `7398`. |
-| `--selection-simulation-trials N` | Number of simulated screens. Defaults to 100,000. |
+| `--selection-simulation-trials N` | Number of simulation trials used to estimate selection bias. Defaults to 100,000. |
 | `--baseline-runs PATH[,PATH...]` | Pool independent baseline runs into one repeat sample. Use instead of `--baseline`. |
 | `--candidate-runs PATH[,PATH...]` | Pool independent candidate runs into one repeat sample. Use instead of `--candidates`. |
 | `--baseline-agg-metrics PATH` | Baseline's aggregate-metrics JSON, when it is not the sibling of `--baseline`. |

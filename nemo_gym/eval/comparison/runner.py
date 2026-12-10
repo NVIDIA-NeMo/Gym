@@ -109,7 +109,6 @@ def build_comparison_result(config: ComparisonConfig, command: str) -> Compariso
             pool_loaded_runs(
                 baseline_runs,
                 source_labels=[str(source.aggregate_metrics_fpath) for source in baseline_files],
-                omit_unavailable=winner is not None,
             )
             if baseline_pooled
             else baseline_runs[0]

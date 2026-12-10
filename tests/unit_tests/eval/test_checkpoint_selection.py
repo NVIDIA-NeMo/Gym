@@ -24,6 +24,7 @@ from nemo_gym.config.config_types import ConfigError
 from nemo_gym.eval.comparison.runner import build_comparison_result
 from nemo_gym.eval.comparison.schema import ComparisonConfig
 from nemo_gym.eval.comparison.selection import expected_selection_bias
+from nemo_gym.utils.path_utils import aggregate_metrics_path_for
 from tests.unit_tests.eval.test_comparison_pooling import METRIC, _entry, _write_run
 
 
@@ -110,7 +111,7 @@ def test_selects_ambiguous_environment_and_keeps_different_singletons(tmp_path):
         candidate_rollouts_jsonl_fpaths=[first, excluded],
         maximize=METRIC,
     )
-    with pytest.raises(ConfigError, match="multiple aggregate entries.*chosen_environment"):
+    with pytest.raises(ConfigError, match="multiple aggregate entries.*--candidate-agents.*chosen_environment"):
         build_comparison_result(config, "gym eval compare")
     config.candidate_agent_names = ["chosen_environment"]
     result = build_comparison_result(config, "gym eval compare")
@@ -170,7 +171,7 @@ def test_repeated_source_across_checkpoint_groups_cannot_compete_twice(tmp_path)
         build_comparison_result(config, "gym eval compare")
 
 
-def test_pooled_token_score_uses_accounted_observations_when_another_source_has_no_repeats(tmp_path):
+def test_pooled_tokens_require_repeat_rows_but_accept_missing_token_observations(tmp_path):
     token = "mean_completion_tokens"
     base = _write_run(
         tmp_path, "baseline", [{"agent_ref": {"name": "b"}, "agent_metrics": {token: 12}, "repeat_level_metrics": []}]
@@ -189,19 +190,60 @@ def test_pooled_token_score_uses_accounted_observations_when_another_source_has_
         ],
     )
     empty = _write_run(tmp_path, "empty", [{"agent_ref": {"name": "empty"}, "repeat_level_metrics": []}])
+    unaccounted = _write_run(tmp_path, "unaccounted", [_entry([0.1, 0.2])])
+    # This second checkpoint has token accounting but one of its sources has no repeat rows.
+    lower = _write_run(
+        tmp_path,
+        "lower",
+        [{"agent_ref": {"name": "lower"}, "repeat_level_metrics": [{"_ng_rollout_index": 0, token: 1}]}],
+    )
     config = ComparisonConfig(
         baseline_rollouts_jsonl_fpath=base,
-        candidate_rollouts_jsonl_fpaths=[[empty, measured]],
+        candidate_rollouts_jsonl_fpaths=[[empty, lower], [unaccounted, measured]],
         minimize=token,
     )
     result = build_comparison_result(config, "gym eval compare")
-    (winner,) = result.selection.candidates
+    assert result.selection.winner_index == 1
+    assert result.selection.excluded_indices == [0]
+    excluded, winner = result.selection.candidates
+    assert excluded.exclusion_reason.startswith("No repeat observations in")
+    assert str(aggregate_metrics_path_for(Path(empty))) in excluded.exclusion_reason
     assert (winner.score, winner.standard_error) == (6, 2)
-    (row,) = result.comparisons[0].metrics
+    row = next(row for row in result.comparisons[0].metrics if row.metric == token)
     assert row.candidates[0].delta == -6
-    assert any(
-        "empty" in note and "no recorded repeats" in note and token in note for note in result.comparisons[0].notes
-    )
+
+
+def test_baseline_pooling_has_the_same_observation_requirements_with_selection(tmp_path):
+    left = _write_run(tmp_path, "left", [_entry([0.1, 0.3])])
+    right_entry = _entry([0.6, 0.7, 0.8])
+    right = _write_run(tmp_path, "right", [right_entry])
+    candidate = _write_run(tmp_path, "candidate", [_entry([0.3, 0.7])])
+
+    def compare(**selection):
+        return build_comparison_result(
+            ComparisonConfig(
+                baseline_rollouts_jsonl_fpaths=[left, right],
+                candidate_rollouts_jsonl_fpaths=[candidate],
+                **selection,
+            ),
+            "gym eval compare",
+        )
+
+    ordinary = compare()
+    selected = compare(maximize=METRIC)
+    assert selected.baseline == ordinary.baseline
+    original = next(row for row in ordinary.comparisons[0].metrics if row.metric == METRIC)
+    ranked = next(row for row in selected.comparisons[0].metrics if row.metric == METRIC)
+    assert ranked.baseline == original.baseline
+    assert ranked.candidates[0].delta == original.candidates[0].delta
+
+    del right_entry["repeat_level_metrics"][1][METRIC]
+    _write_run(tmp_path, "right", [right_entry])
+    with pytest.raises(ConfigError, match="Cannot pool metric") as ordinary_error:
+        compare()
+    with pytest.raises(ConfigError) as selection_error:
+        compare(maximize=METRIC)
+    assert str(selection_error.value) == str(ordinary_error.value)
 
 
 @pytest.mark.parametrize(("has_interval", "expected_se"), [(True, 0.0), (False, None)])

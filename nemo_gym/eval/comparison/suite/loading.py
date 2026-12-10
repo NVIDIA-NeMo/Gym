@@ -204,7 +204,11 @@ def load_suite_run(source: SuiteRunSource, *, directory: Path) -> LoadedSuiteRun
     metrics = aggregate_metrics_path_for(rollouts)
     entries = _read_agent_entries(metrics)
     agent, entry = select_aggregate_entry(
-        entries, path=metrics, agent=source.agent, environment_server=source.environment_server
+        entries,
+        path=metrics,
+        agent=source.agent,
+        environment_server=source.environment_server,
+        selector_hint="set 'agent' or 'environment_server' (or both) for this source in the suite manifest",
     )
     environment_server = entry.get(ENVIRONMENT_SERVER_STAMP_KEY_NAME)
     if environment_server is not None and (not isinstance(environment_server, str) or not environment_server):

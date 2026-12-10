@@ -100,11 +100,13 @@ Pool independent collections with the same dataset, task ordering, limit, scorin
 
 ### Select the best checkpoint
 
-Suppose five checkpoints and a baseline all have a true score of **70**. Their measured scores vary from run to run. This time C scores **72.1**, the highest of the five. The baseline scores **69.2**, so you report a gain of **72.1 − 69.2 = 2.9 points**.
+**Which checkpoint should you keep?** Compare all candidates on the metric you care about. Choose the highest measured reward if you want to maximize reward, or the lowest measured latency if you want to minimize latency. Gym compares that checkpoint with a separate baseline and estimates how much the selection can bias the reported difference.
 
-The **72.1** appears twice in your decision. First it makes C the winner. Then it enters the subtraction that gives C’s reported gain. A lucky high score helps a checkpoint win and makes its gain look larger. This is the **winner’s curse**. How much of the 2.9-point gain should you expect on fresh repeats? If you keep C fixed, C and the baseline still have true scores of 70. Their expected gain is **zero**. Any one rerun can land above or below zero.
+Suppose you want the highest score. Of five checkpoints, C scores **72.1**, the highest, so you keep C. The baseline scores **69.2**. C’s observed gain is **72.1 − 69.2 = 2.9 points**.
 
-To estimate how much selection tends to inflate the winner’s reported gain, supply all candidates and the metric you maximized. Each top-level path is one checkpoint. A nested list pools independent runs of the same checkpoint before ranking.
+**How much of that gain should you expect on fresh repeats?** Suppose all five checkpoints and the baseline actually have the same true score of **70**. A lucky high score helps C get picked. The same **72.1** then enters the subtraction that gives C its gain. Selecting the highest score therefore makes the gain look larger on average. Selecting the lowest latency makes the chosen checkpoint look faster on average. This is the **winner’s curse**. With C fixed, a fresh evaluation of C and the baseline has an expected gain of **zero**, though any one rerun can differ.
+
+Supply every candidate to `--candidates`. Here five checkpoints compete on mean reward. The nested list pools C’s two runs as one checkpoint. The baseline list pools two runs as one reference.
 
 ```bash
 gym eval compare \
@@ -113,11 +115,11 @@ gym eval compare \
     --maximize mean/reward
 ```
 
-This compares five checkpoints against one pooled baseline. To select the lowest mean output-token count instead, use `--minimize mean/output_tokens`. The report shows the selected checkpoint’s observed delta and the **estimated selection bias** for the metric that chose it. Each file with a single aggregate entry supplies that entry automatically, even if names differ. For files with several entries, use `--agent` for a shared name, or give the ambiguous files’ agent or environment server names in input order with `--candidate-agents`. Use `--baseline-agent` or, for a pooled baseline, `--baseline-agents` on the baseline side.
+To select the lowest mean output-token count, use `--minimize mean/output_tokens`. Gym ranks unrounded scores, picks the first checkpoint in an exact tie and lists all ties. It excludes and names candidates without a finite score. A candidate with a score but no standard error still competes. The report names it and marks the bias unavailable. A file with one aggregate entry uses it automatically, even if names differ across files. For other files, see the [agent selection options](/main/reference/cli-commands#gym-eval-compare).
 
-Gym ranks the scores before rounding. The first checkpoint in input order wins an exact tie and the report lists the tied checkpoints. It lists checkpoints missing a finite score as excluded and reports how many competed. A checkpoint with a score but no standard error still competes. If any competitor’s standard error is missing, the report names it and marks the bias unavailable. The observed delta is still reported when both sides have scores.
+**Read the two numbers together.** The **screening delta** is the selected checkpoint’s measured score minus the baseline’s. The **estimated selection bias** is the average error from choosing the best if the candidates have equal true scores. For five independent checkpoints with standard errors of 1 point, selecting the highest adds about **+1.16 points** on average. C’s actual error in this example was **72.1 − 70 = +2.1 points**. The report keeps the observed gain and the bias estimate separate. To measure C’s gain, compare C and the baseline on fresh repeats. The ordinary Welch interval treats C as fixed and can miss the true difference more often after selection.
 
-The model assumes equal true checkpoint scores and independent normal measurement errors. Each competitor gets its own standard error, read from its aggregate or estimated as the repeat-score SD divided by the square root of the number of repeats. For a pooled checkpoint, Gym uses the combined repeat sample. The shared baseline drops out of the ranking because every candidate is compared with the same baseline. For each simulated screen, Gym takes the largest error when maximizing or the smallest when minimizing. Their average is the signed estimated bias in the original metric units. It describes the selected checkpoint’s average error across screens under these assumptions. Truly different checkpoint scores can change that average. The reported Welch interval treats the winner as fixed. Selecting the winner can reduce that interval’s coverage. To measure this particular winner’s gain, evaluate the winner and baseline on fresh independent repeats. The simulation defaults to 100,000 trials and seed `7398`. Fewer trials increase Monte Carlo noise.
+Gym simulates independent normal errors using each checkpoint’s own standard error, read from the aggregate or calculated as the repeat-score standard deviation divided by the square root of the repeat count. Pooled checkpoints use the combined repeats. Gym averages the largest error when maximizing or the smallest when minimizing over 100,000 trials by default, with seed `7398`. With few repeats, the estimated standard errors and the bias estimate can be imprecise.
 
 ## Read the Report
 

@@ -131,7 +131,7 @@ class ComparisonConfig(BaseNeMoGymCLIConfig):
         gt=0,
         strict=True,
         exclude_if=lambda value: value == _DEFAULT_SELECTION_TRIALS,
-        description="Simulated screens.",
+        description="Number of simulation trials used to estimate selection bias.",
     )
 
     agent_name: Optional[str] = Field(
@@ -397,6 +397,7 @@ class SelectionCandidate(BaseModel):
     agents: list[str]
     score: float | None = Field(allow_inf_nan=False)
     standard_error: float | None = Field(ge=0, allow_inf_nan=False)
+    exclusion_reason: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class CheckpointSelection(BaseModel):

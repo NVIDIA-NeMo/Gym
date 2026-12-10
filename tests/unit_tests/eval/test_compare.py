@@ -1506,10 +1506,12 @@ class TestEndToEnd:
         (json_fpath,) = write_reports(result, tmp_path / "report", "json")
         payload = orjson.loads(json_fpath.read_bytes())
         assert payload["schema_version"] == "1"
+        assert "selection" not in payload
         # Candidate-varying fields stay list-shaped so a second candidate needs no schema change.
         assert isinstance(payload["candidates"], list)
         assert isinstance(payload["comparisons"][0]["metrics"][0]["candidates"], list)
         rows = {row["metric"]: row for row in payload["comparisons"][0]["metrics"]}
+        assert all("expected_selection_bias" not in row["candidates"][0] for row in rows.values())
         assert rows["mean/reward"]["baseline"]["value"] == pytest.approx(0.75)
         assert rows["mean/reward"]["baseline"]["mean_across_repeats"] == pytest.approx(0.75)
         delta = rows["mean/reward"]["candidates"][0]
@@ -1526,15 +1528,21 @@ class TestEndToEnd:
             write_reports(result, clash, "md")
 
     def test_summary_mentions_flips_and_written_paths(self, tmp_path):
-        _, result = self._result(tmp_path)
+        config, result = self._result(tmp_path)
         written = write_reports(result, tmp_path / "report", "both")
-        text = "\n".join(summary_lines(result, written))
-        assert "Sample flips: 0 fail→pass, 1 pass→fail over 2 common tasks" in text
-        assert "compare_report.md" in text
+        assert summary_lines(result, written) == (
+            f"Baseline:  {aggregate_metrics_path_for(Path(config.baseline_rollouts_jsonl_fpath))}",
+            f"Candidate: {aggregate_metrics_path_for(Path(config.candidate_rollouts_jsonl_fpaths[0]))}",
+            f"Agents compared: {AGENT}",
+            "Sample flips: 0 fail→pass, 1 pass→fail over 2 common tasks",
+            f"Wrote: {tmp_path / 'report' / 'compare_report.md'}",
+            f"Wrote: {tmp_path / 'report' / 'compare_report.json'}",
+        )
 
     def test_markdown_report_renders_the_expected_sections(self, tmp_path):
         _, result = self._result(tmp_path)
         markdown = render_markdown(result)
+        assert "### Checkpoint selection" not in markdown
         assert "# gym eval compare" in markdown
         assert "### Key metrics" in markdown
         assert (
@@ -2122,6 +2130,7 @@ def test_selection_cli_reports_one_metric_for_the_winner(
     assert f"| `score` | {expected_delta:+.4f} | {bias:+.4f} |" in markdown
     for rendered in (terminal, markdown):
         assert "Checkpoints with scores: 3 of 4" in rendered
+        assert "Scores in checkpoint input order: #1: 5.0, #2: 5.0, #3: 1.0." in rendered
         assert f"checkpoint 4 ({excluded})" in rendered
         assert ("Tied for best:" in rendered) == (flag == "--maximize")
 

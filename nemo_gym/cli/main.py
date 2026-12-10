@@ -2308,7 +2308,7 @@ COMMANDS = {
             _value_flag(
                 "selection-simulation-trials",
                 "selection_simulation_trials",
-                "Number of simulated selections for estimating bias (default: 100000).",
+                "Number of simulation trials used to estimate selection bias (default: 100000).",
                 metavar="N",
             ),
             _comma_list_flag(
