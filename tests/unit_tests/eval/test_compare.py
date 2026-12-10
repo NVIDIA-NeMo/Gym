@@ -1322,8 +1322,10 @@ def test_unresolved_screening_agent_names_file_and_available_agents(
 def test_missing_other_candidate_aggregate_explains_how_to_generate_it(tmp_path: Path) -> None:
     baseline = _write_run(tmp_path, "baseline", [_entry()])
     winner = _write_run(tmp_path, "winner", [_entry()])
+    original = tmp_path / "original.jsonl"
+    original.touch()
     other = tmp_path / "other.jsonl"
-    other.touch()
+    other.symlink_to(original)
     config = ComparisonConfig(
         baseline_rollouts_jsonl_fpath=str(baseline),
         candidate_rollouts_jsonl_fpaths=[str(winner)],
@@ -1333,6 +1335,7 @@ def test_missing_other_candidate_aggregate_explains_how_to_generate_it(tmp_path:
         build_comparison_result(config, "gym eval compare")
     message = str(exc.value)
     assert str(other) in message
+    assert str(aggregate_metrics_path_for(original)) in message
     assert "gym eval aggregate" in message
     assert "--candidates-agg-metrics" not in message
 

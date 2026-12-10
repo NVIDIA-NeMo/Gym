@@ -386,7 +386,8 @@ def load_other_candidate_files(
                 source = load_agg_metrics_file(path, role="candidate")
             except ConfigPathNotFoundError as exc:
                 raise ConfigPathNotFoundError(
-                    f"--other-candidate-runs could not find aggregate metrics for '{path}'. "
+                    f"--other-candidate-runs could not find '{resolve_aggregate_metrics_fpath(path, None)}' "
+                    f"for rollout path '{path}'. "
                     "Run `gym eval aggregate` for that run first."
                 ) from exc
             source_paths = {source.rollouts_jsonl_fpath.resolve(), source.aggregate_metrics_fpath.resolve()}
