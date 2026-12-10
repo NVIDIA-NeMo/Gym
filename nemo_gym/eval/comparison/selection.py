@@ -21,16 +21,45 @@ from typing import Literal
 import numpy as np
 
 from nemo_gym.config.config_types import ConfigError
+from nemo_gym.config.global_config import ENVIRONMENT_SERVER_STAMP_KEY_NAME
 from nemo_gym.eval.comparison.diff import selection_score_and_standard_error
 from nemo_gym.eval.comparison.loading import (
     LoadedRun,
     SourceAgentSelection,
     build_loaded_run,
-    select_aggregate_entry,
     validate_independent_sources,
 )
 from nemo_gym.eval.comparison.pooling import pool_loaded_runs
 from nemo_gym.eval.comparison.schema import CheckpointSelection, ComparisonConfig, RunFile, SelectionCandidate
+
+
+def _checkpoint_agent(file: RunFile, selector: str | None, *, flags: str) -> str:
+    """Resolve a compare selector by agent name first, then by environment server name."""
+    entries = file.entries_by_agent
+    if selector is not None and selector in entries:
+        return selector
+    matches = [
+        name
+        for name, entry in entries.items()
+        if selector is None or entry.get(ENVIRONMENT_SERVER_STAMP_KEY_NAME) == selector
+    ]
+    if len(matches) == 1:
+        return matches[0]
+
+    path = file.aggregate_metrics_fpath
+    if selector is None:
+        problem = f"'{path}' contains multiple aggregate entries"
+    elif not matches:
+        problem = f"No aggregate entry in '{path}' matches environment_server={selector!r}"
+    else:
+        problem = f"'{path}' matches multiple aggregate entries for environment_server={selector!r}"
+    available = "; ".join(
+        f"agent={name!r}, environment_server={entry.get(ENVIRONMENT_SERVER_STAMP_KEY_NAME)!r}"
+        for name, entry in sorted(entries.items())
+    )
+    raise ConfigError(
+        f"{problem}; use --agent or {flags} to select one entry by name. Available entries: {available}."
+    )
 
 
 def _source_agents(files: Sequence[RunFile], *, names: Sequence[str] | None, shared: str | None) -> tuple[str, ...]:
@@ -55,16 +84,7 @@ def _source_agents(files: Sequence[RunFile], *, names: Sequence[str] | None, sha
         selector = explicit.get(index)
         if selector is None and len(file.entries_by_agent) > 1:
             selector = shared
-        # The existing --agent options accept the entry label or an environment server stamp.
-        is_label = selector in file.entries_by_agent
-        name, _ = select_aggregate_entry(
-            file.entries_by_agent,
-            path=file.aggregate_metrics_fpath,
-            agent=selector if is_label else None,
-            environment_server=None if is_label else selector,
-            selector_hint=f"use --agent or {flags} to select one entry by name",
-        )
-        agents.append(name)
+        agents.append(_checkpoint_agent(file, selector, flags=flags))
     return tuple(agents)
 
 

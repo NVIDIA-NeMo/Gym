@@ -31,7 +31,6 @@ from nemo_gym import _resolve_under_cwd_or_install
 from nemo_gym.config.config_types import ConfigError, ConfigPathNotFoundError
 from nemo_gym.config.global_config import (
     AGENT_REF_KEY_NAME,
-    ENVIRONMENT_SERVER_STAMP_KEY_NAME,
     EXPECTED_NUM_ROLLOUTS_KEY_NAME,
     ROLLOUT_INDEX_KEY_NAME,
     ROLLOUT_INFOS_KEY_NAME,
@@ -186,41 +185,6 @@ def _task_selection_summary(rollouts: Path) -> Optional[Dict[str, Any]]:
     if record is None:
         return None
     return {key: record.get(key) for key in ("source", "tasks", "rows", "task_ids_sha256")}
-
-
-def select_aggregate_entry(
-    entries: Mapping[str, dict[str, object]],
-    *,
-    path: Path,
-    agent: str | None,
-    environment_server: str | None,
-    selector_hint: str,
-) -> tuple[str, dict[str, object]]:
-    """Resolve optional selectors independently for one source's aggregate file."""
-    matches = [
-        (label, entry)
-        for label, entry in entries.items()
-        if (agent is None or label == agent)
-        and (environment_server is None or entry.get(ENVIRONMENT_SERVER_STAMP_KEY_NAME) == environment_server)
-    ]
-    if len(matches) == 1:
-        return matches[0]
-    available = "; ".join(
-        f"agent={agent!r}, environment_server={entry.get(ENVIRONMENT_SERVER_STAMP_KEY_NAME)!r}"
-        for agent, entry in sorted(entries.items())
-    )
-    selectors = " and ".join(
-        f"{name}={value!r}"
-        for name, value in (("agent", agent), ("environment_server", environment_server))
-        if value is not None
-    )
-    if not matches:
-        problem = f"No aggregate entry in '{path}' matches {selectors}"
-    elif selectors:
-        problem = f"'{path}' matches multiple aggregate entries for {selectors}"
-    else:
-        problem = f"'{path}' contains multiple aggregate entries"
-    raise ConfigError(f"{problem}; {selector_hint}. Available entries: {available}.")
 
 
 def _sole_agent(run_file: RunFile) -> str:
