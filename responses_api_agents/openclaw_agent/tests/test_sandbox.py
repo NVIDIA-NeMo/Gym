@@ -3239,6 +3239,31 @@ def test_memory_search_setting_and_tool_search_follow_the_pinned_release(setup, 
 
 
 @pytest.mark.parametrize(
+    ("version", "has_setting"),
+    [("2026.6.11", False), ("2026.7.35", False), ("2026.8.1", True), ("2026.11.5", True), ("2026.11.5-1", True)],
+)
+def test_compaction_summary_runs_at_the_session_thinking_level(setup, version, has_setting):
+    agent, sandbox = setup
+    agent.config.openclaw_version = version
+    agent.config.thinking = "high"
+    with TestClient(agent.setup_webserver()) as client:
+        created = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json"))
+        created.raise_for_status()
+        response = client.post("/ng-rollout/openclaw-smoke-a2/v1/responses", json={"input": "task"})
+        response.raise_for_status()
+        client.post("/v1/agent_sessions/close", json=close_body(created.json()["agent_session_id"])).raise_for_status()
+    defaults = json.loads(sandbox.files[f"{sandbox.directory}/home/.openclaw/openclaw.json"])["agents"]["defaults"]
+    if has_setting:
+        # `inherit` is OpenClaw's value for "the session's level": the one the command line below sets.
+        assert defaults["compaction"] == {"thinkingLevel": "inherit"}
+    else:
+        # These versions have no such key, and their strict config schema rejects it.
+        assert "compaction" not in defaults
+    command = staged(sandbox)["command"]
+    assert command[command.index("--thinking") + 1] == "high"
+
+
+@pytest.mark.parametrize(
     ("report", "accepted"),
     [
         ("2026.6.11\n24.22.3\n>=22.19.0", True),

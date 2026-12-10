@@ -745,6 +745,11 @@ def _export_launch(command_parts: list[str], *, cwd: Path, path: Optional[str]) 
 # "memorySearch->memory.search" first ships in that tag, and 2026.11.5 rejects the old key.
 _MEMORY_SEARCH_MOVED_IN = (2026, 8, 1)
 
+# OpenClaw 2026.8.1 added agents.defaults.compaction.thinkingLevel and, when the key is unset, asks for a
+# compaction summary at `low` whatever level the session runs at. 2026.7.35 and 2026.6.11 have no such key, and
+# their strict config schema rejects it.
+_COMPACTION_THINKING_LEVEL_ADDED_IN = (2026, 8, 1)
+
 
 class OpenClawAgentConfig(BaseResponsesAPIAgentConfig):
     resources_server: Optional[ResourcesServerRef] = None
@@ -1205,10 +1210,15 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
                 "plugins": {"enabled": False},
             }
         )
-        if tuple(map(int, self.config.openclaw_version.split("-")[0].split("."))) < _MEMORY_SEARCH_MOVED_IN:
+        version = tuple(map(int, self.config.openclaw_version.split("-")[0].split(".")))
+        if version < _MEMORY_SEARCH_MOVED_IN:
             session_config["agents"]["defaults"]["memorySearch"] = {"enabled": False}
         else:
             session_config.setdefault("memory", {})["search"] = {"enabled": False}
+        if version >= _COMPACTION_THINKING_LEVEL_ADDED_IN:
+            # A compaction summary runs at the session's level (`thinking`), like the session's other model calls.
+            # At OpenClaw's own `low`, an endpoint that does not accept that effort rejects the summary request.
+            session_config["agents"]["defaults"]["compaction"] = {"thinkingLevel": "inherit"}
         mcp_servers, required_grants = self._granted_mcp_servers(state.request)
         # The task declares its own MCP servers for its tools: each must connect, as a required grant must.
         task_servers = task_mcp_servers(state.task_context)

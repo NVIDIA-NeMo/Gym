@@ -80,7 +80,11 @@ Session install/close timeouts default to 600/60 seconds.
   prompt images declare it automatically.
 - `workspace_root`: where per-request workspaces are created and deleted
 - `openclaw_agent_id`: passed to `--agent`
-- `thinking`: passed to `--thinking` (off, low, medium, high, ...)
+- `thinking`: passed to `--thinking` (off, low, medium, high, ...). In a sandbox session on OpenClaw
+  2026.8.1 or later, a compaction summary runs at this level too
+  (`agents.defaults.compaction.thinkingLevel: inherit`). Left to itself, OpenClaw asks for the summary
+  at `low`; an endpoint that does not accept `low` rejects that request, and the session can then fail
+  to compact. Earlier versions have no such setting.
 - `system_prompt`: prepended to the user message
 - `setup_timeout`: seconds for `openclaw setup`
 - `timeout`: seconds for the `openclaw agent` run
