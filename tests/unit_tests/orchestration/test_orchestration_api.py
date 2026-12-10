@@ -661,6 +661,41 @@ def test_the_old_key_field_name_is_no_longer_a_service_field():
         SubmitConfig.model_validate(_run(k="service:svc.key"))
 
 
+def _two_ambiguous_pinned(run):
+    pinned = {**SERVICE, "node_pool": "aux"}
+    services = {"a-b": pinned, "a_b": {**pinned, "node_pool": "main", "port": 8001}}
+    return _config(compute=POOLS, services=services, driver={**DRIVER, "benchmarks": {"gsm8k": {"run": run}}})
+
+
+@pytest.mark.parametrize("referenced", ["a-b", "a_b"])
+def test_only_the_referenced_one_of_two_ambiguous_names_is_deferred_and_survives_a_reload(referenced):
+    config = SubmitConfig.model_validate(_two_ambiguous_pinned({"u": f"service:{referenced}.url"}))
+    assert config.deferred_host_services == [referenced]
+    reloaded = SubmitConfig.model_validate(config.model_dump(mode="json"), context={SAVED_CONFIG: True})
+    assert reloaded.deferred_host_services == [referenced]
+
+
+def test_a_benchmark_cannot_write_the_hosts_submit_derives():
+    cfg = _two_ambiguous_pinned({})
+    cfg["driver"]["benchmarks"]["gsm8k"]["deferred_hosts"] = ["a-b"]
+    with pytest.raises(ValidationError, match="deferred_hosts is set by submit"):
+        SubmitConfig.model_validate(cfg)
+
+
+def test_a_saved_config_naming_a_missing_service_in_its_hosts_is_refused():
+    saved = SubmitConfig.model_validate(_two_ambiguous_pinned({"u": "service:a-b.url"})).model_dump(mode="json")
+    saved["driver"]["benchmarks"]["gsm8k"]["deferred_hosts"] = ["gone"]
+    with pytest.raises(ValidationError, match="deferred_hosts names no service: gone"):
+        SubmitConfig.model_validate(saved, context={SAVED_CONFIG: True})
+
+
+def test_hosts_are_kept_per_benchmark_so_each_one_exports_only_what_it_uses():
+    cfg = _two_ambiguous_pinned({"u": "service:a-b.url"})
+    cfg["driver"]["benchmarks"]["other"] = {"run": {"u": "service:a_b.url"}}
+    with pytest.raises(ValidationError, match="GYM_SERVICE_A_B_HOST"):
+        SubmitConfig.model_validate(cfg)
+
+
 def test_unreferenced_pinned_service_defers_nothing():
     config = SubmitConfig.model_validate(_config(compute=POOLS, services={"svc": {**SERVICE, "node_pool": "aux"}}))
     assert config.deferred_host_services == []

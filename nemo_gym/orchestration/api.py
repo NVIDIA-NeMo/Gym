@@ -592,6 +592,10 @@ class BenchmarkRunConfig(_StrictModel):
     # Hydra overrides forwarded to `gym eval run`. policy_model wiring is injected here at
     # validation time so all executors see it uniformly via flatten_run_args.
     run: dict[str, Any] = {}
+    # The services whose pinned hosts this benchmark's `service:` references use. Submit derives it, and a saved config
+    # keeps it, because the references are already resolved when the config is read back and the resolved URL cannot
+    # tell `a-b` from `a_b`.
+    deferred_hosts: list[str] = []
     # A Harbor task TARGET (a task folder, a folder of task folders, or a `harbor:<dataset>` reference) with the
     # harness (`agent`) and sandbox provider that run it. `gym eval run` receives them as its TARGET, `--agent` and
     # `--sandbox`, ahead of the `run` overrides, which are `+key=value` tokens and can carry neither a positional
@@ -615,6 +619,13 @@ class BenchmarkRunConfig(_StrictModel):
     # Reverify steps over this benchmark's rollouts, by step name, run after `gym eval run` succeeds and before
     # the exports (see ReverifyStepConfig).
     reverify: dict[str, ReverifyStepConfig] = {}
+
+    @field_validator("deferred_hosts")
+    @classmethod
+    def _deferred_hosts_are_derived(cls, v: list[str], info: ValidationInfo) -> list[str]:
+        if v and not (info.context and info.context.get(SAVED_CONFIG)):
+            raise ValueError("deferred_hosts is set by submit from the benchmark's `service:` references")
+        return v
 
     @model_validator(mode="after")
     def _validate_command(self, info: ValidationInfo) -> "BenchmarkRunConfig":
@@ -831,8 +842,6 @@ class SubmitConfig(_StrictModel):
     job: JobConfig
     otel: OtelConfig = OtelConfig()
 
-    _deferred_host_services: set[str] = PrivateAttr(default_factory=set)
-
     @property
     def deployed_services(self) -> dict[str, ServiceConfig]:
         """`services` that run in the job, with each vllm_pd service expanded into its two tiers and its router."""
@@ -1020,18 +1029,12 @@ class SubmitConfig(_StrictModel):
                 benchmark.run, deferred = resolve_service_refs(benchmark.run, self.services)
             except ValueError as e:
                 raise ValueError(f"Benchmark '{bench_name}' run config: {e}") from None
-            self._deferred_host_services |= deferred
-        # A saved config holds the resolved references, so the hosts a run needs are read back from its values.
-        runs = repr([benchmark.run for benchmark in self.driver.benchmarks.values()])
-        self._deferred_host_services |= {
-            name
-            for name, service in self.services.items()
-            if isinstance(service, BaseModelServiceConfig)
-            and (service.node_pool is not None or service._defer_host)
-            and f"oc.env:{service_host_env_var(name)}" in runs
-            and service_host_env_var(name) not in {service_host_env_var(n) for n in self._deferred_host_services}
-        }
-        check_host_var_collisions(self._deferred_host_services)
+            if not saved_config:
+                benchmark.deferred_hosts = sorted(deferred)
+            unknown = [name for name in benchmark.deferred_hosts if name not in self.services]
+            if unknown:
+                raise ValueError(f"Benchmark '{bench_name}' deferred_hosts names no service: {', '.join(unknown)}.")
+        check_host_var_collisions(set(self.deferred_host_services))
 
         return self
 
@@ -1046,7 +1049,7 @@ class SubmitConfig(_StrictModel):
     def deferred_host_services(self) -> list[str]:
         """Pinned services whose hostname a `service:` reference needs; the executor exports each one's
         `service_host_env_var` to the driver."""
-        return sorted(self._deferred_host_services)
+        return sorted({name for benchmark in self.driver.benchmarks.values() for name in benchmark.deferred_hosts})
 
     def _validate_pd_services(self, compute: "ComputeConfig") -> None:
         pools = list(compute.node_pools) if isinstance(compute, SlurmComputeConfig) else []

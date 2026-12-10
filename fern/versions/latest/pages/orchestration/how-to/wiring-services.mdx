@@ -4,11 +4,11 @@ description: "Point a benchmark's judge or grader at a deployed or hosted servic
 position: 6
 ---
 
-A benchmark that grades with a model (a judge, a reward model) needs that model's address in its `run` config. Instead of building the URL by hand, declare the model under `services` and refer to it with `service:`. The model can be a deployed service that runs in your job, or a declarative one, an endpoint that already exists. See [Service references](/orchestration/configuration#service-references) for every field.
+A benchmark that grades with a model (a judge, a reward model) needs that model's address in its `run` config. Instead of building the URL by hand, declare the model under `services` and refer to it with `service:`. The model can be a deployed service that runs in your job, or a declarative one, an endpoint that already exists. See [Service references](/main/orchestration/configuration#service-references) for every field.
 
 ## Point a judge at a service you deploy
 
-Deploy the judge, give it a node pool so it has GPUs of its own (see [Node Pools and Ray](/orchestration/how-to/node-pools-and-ray)), and replace the benchmark's judge server with it. The key under `run` is the name the benchmark's own config gives that server.
+Deploy the judge, give it a node pool so it has GPUs of its own (see [Node Pools and Ray](/main/orchestration/how-to/node-pools-and-ray)), and replace the benchmark's judge server with it. The key under `run` is the name the benchmark's own config gives that server.
 
 ```yaml
 services:
