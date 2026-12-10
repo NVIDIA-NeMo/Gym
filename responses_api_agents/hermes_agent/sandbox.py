@@ -142,6 +142,8 @@ class HermesSandboxSession(AgentSessionState):
     runtime_info: HarnessProcessInfo | None = None
     # Failures the activation observed and carried on past; each request that waits for it reports them.
     observed_failures: list[NgFailureEvent] = field(default_factory=list)
+    # The task's own MCP servers and skills directory, as the borrowed sandbox's task context file declares them.
+    task_context: dict[str, JsonValue] = field(default_factory=dict)
 
     async def install_runtime(self, *, install_timeout: float) -> None:
         """Reuse or install the pinned runtime and stage the Hermes harness files.
