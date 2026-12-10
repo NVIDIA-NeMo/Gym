@@ -65,7 +65,9 @@ OTLP_HTTP_PORT = 4318
 GYM_TELEMETRY_EXTRA = "telemetry"
 
 
-def driver_telemetry_env(gym_job_id: str, span_groups: str, *, logs: bool = True) -> dict[str, str]:
+def driver_telemetry_env(
+    gym_job_id: str, span_groups: str, *, logs: bool = True, port_offset: int = 0
+) -> dict[str, str]:
     """Environment that switches on Gym's Lens instrumentation and points it at the collector.
 
     Gym reads these in every server process (`NEMO_GYM_OTEL_*` are Gym's own, the `OTEL_*` ones
@@ -76,7 +78,7 @@ def driver_telemetry_env(gym_job_id: str, span_groups: str, *, logs: bool = True
         "NEMO_GYM_OTEL_RUN_ID": gym_job_id,
         "NEMO_GYM_OTEL_SPAN_GROUPS": span_groups,
         "NEMO_GYM_OTEL_LOGS_ENABLED": "1" if logs else "0",
-        "OTEL_EXPORTER_OTLP_ENDPOINT": f"http://localhost:{OTLP_HTTP_PORT}",
+        "OTEL_EXPORTER_OTLP_ENDPOINT": f"http://localhost:{OTLP_HTTP_PORT + port_offset}",
         "OTEL_EXPORTER_OTLP_PROTOCOL": "http/protobuf",
     }
 
@@ -84,9 +86,9 @@ def driver_telemetry_env(gym_job_id: str, span_groups: str, *, logs: bool = True
 VLLM_TRACES_FLAG = "--otlp-traces-endpoint"
 
 
-def vllm_traces_flag(host: str = "localhost") -> str:
+def vllm_traces_flag(host: str = "localhost", *, port_offset: int = 0) -> str:
     """The `vllm serve` flag that sends one span per request to the collector's OTLP/HTTP receiver."""
-    return f"{VLLM_TRACES_FLAG} http://{host}:{OTLP_HTTP_PORT}/v1/traces"
+    return f"{VLLM_TRACES_FLAG} http://{host}:{OTLP_HTTP_PORT + port_offset}/v1/traces"
 
 
 def vllm_traces_env(component: str, service_name: str) -> dict[str, str]:
@@ -295,14 +297,14 @@ def render_collector_config(
     local_filters = [NODE_METRICS_FILTER] if node_filter else []
     trace_transforms = ["transform/identity"] + (["transform/engine_rollout_id"] if obs.vllm_traces else [])
     doc = {
-        "extensions": {"health_check": {"endpoint": f"0.0.0.0:{COLLECTOR_HEALTH_PORT}"}},
+        "extensions": {"health_check": {"endpoint": f"0.0.0.0:{COLLECTOR_HEALTH_PORT + obs.port_offset}"}},
         "connectors": {"span_metrics": span_metrics},
         "receivers": {
             **({"prometheus": {"config": {"scrape_configs": scrape_configs}}} if scrape_configs else {}),
             "otlp": {
                 "protocols": {
-                    "grpc": {"endpoint": f"0.0.0.0:{OTLP_GRPC_PORT}"},
-                    "http": {"endpoint": f"0.0.0.0:{OTLP_HTTP_PORT}"},
+                    "grpc": {"endpoint": f"0.0.0.0:{OTLP_GRPC_PORT + obs.port_offset}"},
+                    "http": {"endpoint": f"0.0.0.0:{OTLP_HTTP_PORT + obs.port_offset}"},
                 }
             },
         },
@@ -322,7 +324,11 @@ def render_collector_config(
         "service": {
             "extensions": ["health_check"],
             # debug would print every batch, token included, into the collector log.
-            "telemetry": {"logs": {"level": "info"}},
+            # Internal collector metrics otherwise bind the same default port in every process.
+            "telemetry": {
+                "logs": {"level": "info"},
+                **({"metrics": {"level": "none"}} if obs.port_offset else {}),
+            },
             "pipelines": {
                 "metrics": {
                     "receivers": [*local_receivers, "span_metrics"],

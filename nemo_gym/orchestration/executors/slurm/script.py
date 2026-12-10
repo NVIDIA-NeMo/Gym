@@ -762,7 +762,7 @@ def _with_vllm_traces(
     collector_node = driver_node if driver_node is not None else 0
     if _vllm_api_node(service, compute, driver_node, total_nodes) != collector_node:
         return service
-    extra_args = f"{service.extra_args} {vllm_traces_flag()}".strip()
+    extra_args = f"{service.extra_args} {vllm_traces_flag(port_offset=config.otel.port_offset)}".strip()
     env = {**vllm_traces_env(config.otel.component, name), **service.env}
     return service.model_copy(update={"extra_args": extra_args, "env": env})
 
@@ -852,7 +852,7 @@ def _render_collector_health_check(config: SubmitConfig, driver_node: int | None
     # The collector runs beside the driver (see _render_collector_service).
     return render_health_check(
         COLLECTOR_SERVICE_NAME,
-        COLLECTOR_HEALTH_PORT,
+        COLLECTOR_HEALTH_PORT + config.otel.port_offset,
         "/",
         config.otel.health_check_timeout_seconds,
         _probe_host(driver_node or 0),
@@ -880,9 +880,14 @@ def _render_collector_shutdown(
         + shlex.quote(f"\\.[^/]+/{name} --config {config_path}")
     )
     signal = f'pkill -TERM -u "$USER" -f -- {pattern}'
-    if driver_node:
-        # pkill sees only its own node, and the collector runs beside the driver, here not on the batch host.
-        signal = f'srun --overlap --nodelist="${{gym_nodes[{driver_node}]}}" --nodes=1 --ntasks=1 {signal}'
+    shared_allocation = any(
+        isinstance(compute, SlurmComputeConfig) and compute.allocation_launcher is not None
+        for compute in config.compute.values()
+    )
+    if driver_node or (shared_allocation and driver_node is not None):
+        # Shared allocations map gym_nodes[0] to the driver's host, which can differ from the batch host.
+        cpu_flags = ' --exact --gpus=0 --cpus-per-task=1 --account="$SLURM_JOB_ACCOUNT"' if shared_allocation else ""
+        signal = f'srun --overlap --nodelist="${{gym_nodes[{driver_node}]}}" --nodes=1 --ntasks=1{cpu_flags} {signal}'
     return (
         "DRIVER_RC=$?\n"
         f"sleep {FINAL_SCRAPE_GRACE_SECONDS}\n"
@@ -1305,7 +1310,10 @@ def build_sbatch_script(
     if instrumented:
         driver_env = {
             **driver_telemetry_env(
-                remote_bench_dir.parent.name, config.otel.gym_span_groups, logs=config.otel.gym_logs
+                remote_bench_dir.parent.name,
+                config.otel.gym_span_groups,
+                logs=config.otel.gym_logs,
+                port_offset=config.otel.port_offset,
             ),
             **driver_env,
         }

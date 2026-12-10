@@ -699,6 +699,16 @@ class OtelConfig(_StrictModel):
     a token from the submitting shell; without the token, only the local copies are written."""
 
     enabled: bool = True
+    # Shift the collector's listeners when several evaluation drivers share a node.
+    port_offset: int = Field(default=0, ge=0, le=50000)
+
+    @model_serializer(mode="wrap")
+    def _omit_default_port_offset(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data = handler(self)
+        if not self.port_offset:
+            data.pop("port_offset", None)
+        return data
+
     # Keep local JSONL collection when remote export is off. A missing token forces this false.
     remote_export: bool = True
     # Collector binary: a path on the compute nodes (the release tarball's static `otelcol-contrib`

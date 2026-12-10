@@ -132,3 +132,38 @@ def test_shared_allocation_refuses_unsupported_scheduling(tmp_path: Path, kind: 
         document["compute"]["cluster"]["node_pools"]["cpu"]["gpus_per_node"] = 1
     with pytest.raises(ValueError, match="allocation_launcher"):
         SubmitConfig.model_validate(document)
+
+
+def test_collector_port_offset_keeps_shared_drivers_isolated(tmp_path: Path):
+    import yaml
+
+    from nemo_gym.orchestration.api import OtelConfig
+    from nemo_gym.orchestration.executors.otel import render_collector_config
+
+    assert "port_offset" not in OtelConfig().model_dump()
+    ports = []
+    for offset in (10000, 10010):
+        document = config_document(tmp_path)
+        document["otel"] = {"enabled": True, "remote_export": False, "port_offset": offset}
+        config = SubmitConfig.model_validate(document)
+        collector = yaml.safe_load(render_collector_config(config, "tasks", tmp_path))
+        protocols = collector["receivers"]["otlp"]["protocols"]
+        endpoints = {
+            protocols["grpc"]["endpoint"],
+            protocols["http"]["endpoint"],
+            collector["extensions"]["health_check"]["endpoint"],
+        }
+        assert len(endpoints) == 3
+        ports.append(endpoints)
+        assert collector["service"]["telemetry"]["metrics"]["level"] == "none"
+        compute = config.compute["cluster"]
+        script = slurm_script.build_sbatch_script(
+            config, "tasks", config.driver.benchmarks["tasks"], compute, tmp_path
+        )
+        assert f"OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:{4318 + offset}" in script
+        assert f":{4319 + offset}/" in script
+        assert config.otel.model_dump()["port_offset"] == offset
+        shutdown = slurm_script._render_collector_shutdown(config, tmp_path, driver_node=0)
+        assert '--nodelist="${gym_nodes[0]}"' in shutdown
+        assert "--gpus=0" in shutdown
+    assert not ports[0] & ports[1]
