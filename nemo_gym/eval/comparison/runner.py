@@ -28,12 +28,13 @@ from nemo_gym.eval.comparison.loading import (
     build_loaded_run,
     combine_run_files,
     load_agg_metrics_file,
+    load_screened_checkpoints,
     resolve_source_agent_selections,
     validate_independent_sources,
 )
 from nemo_gym.eval.comparison.pooling import pool_loaded_runs
 from nemo_gym.eval.comparison.report import write_reports
-from nemo_gym.eval.comparison.schema import ComparisonConfig, ComparisonResult
+from nemo_gym.eval.comparison.schema import ComparisonConfig, ComparisonResult, ScreeningSelection
 from nemo_gym.package_info import __version__
 
 
@@ -78,6 +79,15 @@ def build_comparison_result(config: ComparisonConfig, command: str) -> Compariso
         candidate_agent_names=config.candidate_agent_names,
     )
 
+    screen_paths = [
+        _resolve_under_cwd_or_install(path).resolve() for path in config.selected_from_aggregate_metrics_fpaths or ()
+    ]
+    checkpoints = (
+        load_screened_checkpoints(screen_paths, candidate_files=candidate_files, baseline_files=baseline_files)
+        if screen_paths
+        else None
+    )
+    selected_from = len(screen_paths) or config.selected_from or 1
     comparisons = []
     for selection in selections:
         if baseline_pooled or candidate_pooled:
@@ -103,7 +113,20 @@ def build_comparison_result(config: ComparisonConfig, command: str) -> Compariso
                     candidate_runs, source_labels=[str(source.aggregate_metrics_fpath) for source in candidate_files]
                 )
             ]
-        comparisons.append(compare_runs(baseline_run, candidate_runs, confidence_level=config.confidence_level))
+        screened_runs = (
+            [checkpoint.get(candidate_runs[0].agent_name) for checkpoint in checkpoints]
+            if checkpoints is not None
+            else None
+        )
+        comparisons.append(
+            compare_runs(
+                baseline_run,
+                candidate_runs,
+                confidence_level=config.confidence_level,
+                selected_from=selected_from,
+                screened_runs=screened_runs,
+            )
+        )
 
     baseline_summary = (
         combine_run_files(
@@ -135,6 +158,13 @@ def build_comparison_result(config: ComparisonConfig, command: str) -> Compariso
         confidence_level=config.confidence_level,
         baseline=baseline_summary,
         candidates=candidate_summaries,
+        selection=ScreeningSelection(
+            k=selected_from,
+            method="aggregate_metrics" if screen_paths else "count",
+            aggregate_metrics_paths=screen_paths,
+        )
+        if selected_from > 1
+        else None,
         comparisons=comparisons,
         skipped_agents=skipped,
         # Run-level warnings only. Per-comparison observations stay on their `AgentComparison.notes`

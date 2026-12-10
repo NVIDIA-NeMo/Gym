@@ -99,6 +99,18 @@ class ComparisonConfig(BaseNeMoGymCLIConfig):
         "same length and order as --candidates or --candidate-runs.",
     )
 
+    selected_from: int | None = Field(
+        default=None,
+        ge=1,
+        strict=True,
+        description="Number of checkpoints screened, including the selected candidate.",
+    )
+    selected_from_aggregate_metrics_fpaths: list[str] | None = Field(
+        default=None,
+        min_length=1,
+        description="One aggregate-metrics JSON per screened checkpoint, including the winner.",
+    )
+
     agent_name: Optional[str] = Field(
         default=None,
         description="Agent to compare on every side. When unset, compares every agent name present in all "
@@ -138,6 +150,8 @@ class ComparisonConfig(BaseNeMoGymCLIConfig):
 
     @model_validator(mode="after")
     def _check_candidate_parallel_lists(self) -> "ComparisonConfig":
+        if self.selected_from is not None and self.selected_from_aggregate_metrics_fpaths is not None:
+            raise ValueError("Give only one of --selected-from or --selected-from-agg-metrics.")
         if (self.baseline_rollouts_jsonl_fpath is not None) == (self.baseline_rollouts_jsonl_fpaths is not None):
             raise ValueError("Give exactly one of --baseline or --baseline-runs.")
         if bool(self.candidate_rollouts_jsonl_fpaths) == (self.pooled_candidate_rollouts_jsonl_fpaths is not None):
@@ -196,6 +210,10 @@ class CandidateMetricValue(MetricValue):
     # repeat-level values. Only available when both runs have `mean_across_repeats/<metric>`.
     delta_ci_low: Optional[float] = None
     delta_ci_high: Optional[float] = None
+    expected_selection_bias: float | None = Field(
+        default=None,
+        description="Estimated magnitude of selection bias in this metric's units, if it picked the winner.",
+    )
 
 
 class MetricRow(BaseModel):
@@ -296,6 +314,35 @@ class RunSource(BaseModel):
     task_counts_by_agent: Dict[str, int] = Field(default_factory=dict)
 
 
+class ScreeningSelection(BaseModel):
+    """Best-of-K screen used to select the candidate compared with the baseline."""
+
+    k: int = Field(ge=2)
+    stage: Literal["screening"] = "screening"
+    method: Literal["count", "aggregate_metrics"]
+    aggregate_metrics_paths: list[Path] = Field(default_factory=list)
+
+    @computed_field
+    @property
+    def interpretation(self) -> str:
+        """Explain the metric-wise screening estimate and how to confirm the winner."""
+        precision = (
+            "The estimate uses the winner’s standard error (SE) for all candidates. "
+            "If candidate SEs differ, this estimate can be too high or too low. "
+            "Provide all candidate aggregate paths with --selected-from-agg-metrics to use their individual SEs."
+            if self.method == "count"
+            else "The estimate uses each candidate’s standard error."
+        )
+        return (
+            f"Screening result from {self.k} candidates. "
+            "Est. bias gives the size of the average selection error if candidates were ranked on that row, "
+            "in the metric’s own units. It assumes equal true means and independent normal errors in the candidate means. "
+            f"{precision} Selecting the highest value favors an upward error and selecting the lowest favors a downward "
+            "error. The Welch interval assumes a prespecified comparison. Confirm the selected candidate against the "
+            "baseline on fresh, independent repeats of both."
+        )
+
+
 class ComparisonResult(BaseModel):
     """The machine-readable artifact written as `compare_report.json`."""
 
@@ -312,6 +359,7 @@ class ComparisonResult(BaseModel):
     )
     baseline: RunFile
     candidates: List[RunFile]
+    selection: ScreeningSelection | None = Field(default=None, exclude_if=lambda value: value is None)
     comparisons: List[AgentComparison] = Field(default_factory=list)
     skipped_agents: Dict[str, List[str]] = Field(default_factory=dict)
     warnings: List[str] = Field(default_factory=list)

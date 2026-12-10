@@ -2298,6 +2298,18 @@ COMMANDS = {
             ),
             _value_flag("agent", "agent_name", "Agent to compare on both sides (default: all shared agents)."),
             _value_flag(
+                "selected-from",
+                "selected_from",
+                "Number of screened checkpoints, including the winner. Estimate selection bias using the winner's SE.",
+            ),
+            _comma_list_flag(
+                "selected-from-agg-metrics",
+                "selected_from_aggregate_metrics_fpaths",
+                "Estimate selection bias using each checkpoint's own SE. Supply one aggregate-metrics JSON path per "
+                "screened checkpoint, including the winner. The number of paths determines the count.",
+                metavar="PATH[,PATH...]",
+            ),
+            _value_flag(
                 "confidence-level",
                 "confidence_level",
                 "Delta confidence level as a fraction between 0 and 1 (default: 0.95). "

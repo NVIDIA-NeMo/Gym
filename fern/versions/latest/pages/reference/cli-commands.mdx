@@ -1342,6 +1342,8 @@ See [Compare Results](/main/evaluation/compare-results) for the evaluation workf
 | `--baseline-agg-metrics PATH` | Baseline's aggregate-metrics JSON, when it is not the sibling of `--baseline`. |
 | `--baseline-runs-agg-metrics PATH[,PATH...]` | Aggregate overrides in `--baseline-runs` order, one per source. |
 | `--candidates-agg-metrics PATH[,PATH...]` | Candidate aggregate overrides in `--candidates` or `--candidate-runs` order, one per source. |
+| `--selected-from K` | Number of distinct candidates screened, including the winner. For K greater than one, show a screening delta and estimate selection bias using the winner's standard error for every candidate. |
+| `--selected-from-agg-metrics PATH[,PATH...]` | Alternative to `--selected-from`. Provide one aggregate per screened candidate, including the winner, to estimate selection bias using each candidate's standard error. Count the baseline separately from the screened candidates. |
 | `--agent NAME` | Agent to compare in every source on both sides. Defaults to every agent present in all sources. |
 | `--baseline-agent NAME` | Agent to read from every baseline source. Takes precedence over `--agent`; use `--baseline-agents` for different names per source. |
 | `--baseline-agents NAME[,NAME...]` | Agent to read from each pooled baseline source, in `--baseline-runs` order. |

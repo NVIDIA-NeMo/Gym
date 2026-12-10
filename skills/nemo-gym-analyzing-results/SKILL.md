@@ -117,6 +117,7 @@ It prints the key metrics and writes `<output_dir>/compare_report.md` and `<outp
 
 Other cases:
 
+- **Best of several candidates.** If the same repeats selected the winner, label its gain a screening delta. With `gym eval compare --selected-from K`, Est. bias uses the winner's precision for all K candidates. Use `--selected-from-agg-metrics` when you have each screened candidate's aggregate. Read the estimate on the metric that determined the ranking. Confirm the chosen candidate and baseline on fresh independent repeats before interpreting the Welch interval as evidence of improvement.
 - **One repeat per run.** There is no interval. One run's standard error is at most `sqrt(p * (1 - p) / n)` for n tasks at pass rate p, about 5 points for 100 tasks at p = 0.5. Collect 2 or more repeats per side before deciding.
 - **A published number.** The Gym run's standard error `se_a` is `se_across_repeats/mean/reward`. Estimate the reference's as `se_b = sd1 / sqrt(k_ref)`, where `sd1` is `std_across_repeats/mean/reward` of the Gym run and `k_ref` is the reference's repeat count (1 if unknown). Put both on the same scale. A gap under about `2 * sqrt(se_a^2 + se_b^2)` is within noise; check settings (step 3) whatever the size of the gap.
 - **Several runs of the same setup.** After 0.7.0, `--baseline-runs` and `--candidate-runs` pool independent runs into one sample. A resumed run, a copy or a re-aggregation of the same rollouts is not an independent run.

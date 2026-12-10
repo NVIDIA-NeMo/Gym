@@ -106,6 +106,25 @@ The sample-flips table helps locate changed tasks. For binary rewards, a task pa
 Check that both runs completed the intended tasks before interpreting the intervals. Comparison warns about incomplete or unequal task coverage across repeats but can still display a CI. Missing tasks can mix a change in task difficulty with a change in model quality. The command does not verify that the two runs used the same dataset or verifier configuration. Use [Rollout Health Checks](/main/evaluation/rollout-health) and the collection completion summary to inspect the evidence.
 </Warning>
 
+### Picking the best of several candidates
+
+If you compared five checkpoints against one shared baseline and kept the one with the highest mean reward, its observed gain is a **screening delta**. A checkpoint that scored unusually high was more likely to win. Declare the total number screened when comparing the winner:
+
+```bash
+gym eval compare \
+    --baseline results/baseline/rollouts.jsonl \
+    --candidates results/winner/rollouts.jsonl \
+    --selected-from 5
+```
+
+The report displays **Est. bias** alongside the screening delta and its Welch interval. It estimates the size of the average error introduced by ranking candidates on that row's metric, assuming tied true means and independent normal errors in the candidate means. The shared baseline cancels out of the ranking. With only a count, NeMo Gym uses the winner's standard error for all five candidates. For example, a reward standard error of 0.0065 gives an estimated bias of about `0.0065 × 1.163 = 0.0076` reward units (0.76 percentage points on a 0–1 accuracy scale).
+
+If candidate standard errors differ, using only the winner's standard error can give an estimate that is too high or too low. Different repeat counts and different variation across repeats can both affect precision. Supply all candidate aggregate paths with `--selected-from-agg-metrics` to use each candidate's standard error. For example, for a screen of two checkpoints use `--selected-from-agg-metrics results/winner/rollouts_aggregate_metrics.json,results/other/rollouts_aggregate_metrics.json`. Include one aggregate per checkpoint, including the winner. Supply the shared baseline separately. If the winner combines multiple files through `--candidate-runs`, use the count form with its pooled standard error. For each row, NeMo Gym simulates the ranking using the matching candidate agent's standard error for that metric in each aggregate.
+
+The estimate is a magnitude in the original metric units. Selecting the highest reward biases its delta upward. Selecting the lowest latency biases its delta downward. For a secondary metric, the number describes a hypothetical screen ranked by that metric. If any screened checkpoint lacks a usable standard error on that row, the Welch interval for the winner versus baseline stays visible and **Est. bias** shows an em dash. The JSON report records the stage, candidate count and method under `selection`, with `expected_selection_bias` on each candidate metric value when available.
+
+The screening delta and its ordinary Welch interval still describe the data used to choose the winner. For a performance claim, fix the chosen checkpoint, collect fresh independent repeats for both it and the baseline on the same tasks, and compare the two fresh runs. The following interval interpretations apply to a candidate specified before those repeats.
+
 ## Interpretation of the Confidence Interval
 
 The example below uses the default 95% confidence level.

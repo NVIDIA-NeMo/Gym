@@ -16,7 +16,8 @@
 
 import math
 import warnings
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from collections.abc import Sequence
+from typing import Any, Dict, List, Optional, Tuple
 
 from scipy import stats
 
@@ -36,6 +37,10 @@ from nemo_gym.eval.comparison.schema import (
     MetricRow,
     MetricValue,
     TaskFlip,
+)
+from nemo_gym.eval.comparison.statistics.selection_bias import (
+    expected_standard_normal_maximum,
+    simulate_selection_bias,
 )
 from nemo_gym.metrics.metrics_config import COMPLETION_TOKEN_METRIC_NAMES, PassMajorityStat, Stat, is_primary_metric
 
@@ -93,6 +98,35 @@ def _repeat_metric_values(run: LoadedRun, name: str) -> List[float]:
     return [value for value in values if value is not None and math.isfinite(value)]
 
 
+def _repeat_standard_error(run: LoadedRun, name: str) -> float | None:
+    """Read the mean's across-repeat SE, or reconstruct it from finite observations of this metric."""
+    stored = _numeric(run.agent_metrics.get(f"{Stat.SE.across_repeats_prefix}{name}"))
+    if stored is not None and math.isfinite(stored) and stored > 0:
+        return stored
+    values = _repeat_metric_values(run, name)
+    if len(values) < 2:
+        # A single contributing repeat can produce a stored zero, without estimating variability.
+        return None
+    standard_error = float(stats.sem(values))
+    return standard_error if math.isfinite(standard_error) else None
+
+
+def _expected_selection_bias(
+    candidate: LoadedRun, name: str, *, selected_from: int, screened_runs: Sequence[LoadedRun | None] | None
+) -> float | None:
+    """Estimate the tied-normal reference for a screen on the named metric in its original units."""
+    if screened_runs is None:
+        standard_error = _repeat_standard_error(candidate, name)
+        return None if standard_error is None else standard_error * expected_standard_normal_maximum(selected_from)
+
+    standard_errors = []
+    for run in screened_runs:
+        if run is None or (standard_error := _repeat_standard_error(run, name)) is None:
+            return None
+        standard_errors.append(standard_error)
+    return simulate_selection_bias(standard_errors)
+
+
 def _warn_if_repeat_samples_differ(run: LoadedRun, label: str) -> None:
     """Warn when repeat estimates cover incomplete or unequal task samples."""
     sample_counts = {
@@ -148,14 +182,21 @@ def _candidate_metric_value(
 
 
 def build_metric_rows(
-    baseline: LoadedRun, candidates: Sequence[LoadedRun], *, confidence_level: float = 0.95
-) -> List[MetricRow]:
+    baseline: LoadedRun,
+    candidates: Sequence[LoadedRun],
+    *,
+    confidence_level: float = 0.95,
+    selected_from: int = 1,
+    screened_runs: Sequence[LoadedRun | None] | None = None,
+) -> list[MetricRow]:
     """One row per metric reported by any side, key metrics flagged.
 
     `key_metrics` can rename or synthesize names that never appear in `agent_metrics` (e.g. an ASR
     server's `corpus_wer@k=N` -> `wer`), so rows are built from the union of both, taking the value
     from `key_metrics` only when `agent_metrics` doesn't already carry that name.
     """
+    if screened_runs is not None and len(screened_runs) != selected_from:
+        raise ValueError("Provide one screened run per candidate counted in selected_from.")
     _warn_if_repeat_samples_differ(baseline, "Baseline")
     for index, candidate in enumerate(candidates):
         _warn_if_repeat_samples_differ(candidate, f"Candidate[{index}]")
@@ -190,6 +231,18 @@ def build_metric_rows(
             )
             for candidate, metrics in zip(candidates, candidate_metrics)
         ]
+        if selected_from > 1:
+            for candidate, value in zip(candidates, candidate_values, strict=True):
+                if (
+                    value is not None
+                    and value.delta_ci_low is not None
+                    and value.delta_ci_high is not None
+                    and math.isfinite(value.delta_ci_low)
+                    and math.isfinite(value.delta_ci_high)
+                ):
+                    value.expected_selection_bias = _expected_selection_bias(
+                        candidate, name, selected_from=selected_from, screened_runs=screened_runs
+                    )
         present_in = ["baseline"] if baseline_value else []
         present_in += [f"candidate[{i}]" for i, value in enumerate(candidate_values) if value is not None]
         rows.append(
@@ -385,10 +438,21 @@ def build_flip_summary(baseline: LoadedRun, candidate: LoadedRun, *, candidate_i
 
 
 def compare_runs(
-    baseline: LoadedRun, candidates: Sequence[LoadedRun], confidence_level: float = 0.95
+    baseline: LoadedRun,
+    candidates: Sequence[LoadedRun],
+    confidence_level: float = 0.95,
+    *,
+    selected_from: int = 1,
+    screened_runs: Sequence[LoadedRun | None] | None = None,
 ) -> AgentComparison:
     """Build one agent's comparison block: metric rows, flips, and anything worth flagging."""
-    rows = build_metric_rows(baseline, candidates, confidence_level=confidence_level)
+    rows = build_metric_rows(
+        baseline,
+        candidates,
+        confidence_level=confidence_level,
+        selected_from=selected_from,
+        screened_runs=screened_runs,
+    )
     if not any(row.baseline is not None and any(row.candidates) for row in rows):
         baseline_only = sorted(row.metric for row in rows if row.baseline is not None)[:5]
         candidate_only = sorted(row.metric for row in rows if row.baseline is None)[:5]
