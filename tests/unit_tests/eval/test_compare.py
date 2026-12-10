@@ -1263,9 +1263,11 @@ def _screening_score_entry(agent_name: str, scores: tuple[float, float]) -> dict
     )
 
 
-@pytest.mark.parametrize("mode", ["count", "sole renamed agent", "explicit agent match"])
+@pytest.mark.parametrize(
+    ("mode", "seed"), [("count", None), ("sole renamed agent", 0), ("explicit agent match", 2**64 - 1)]
+)
 def test_screening_cli_reads_each_candidates_precision(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, seed: int | None
 ) -> None:
     from nemo_gym.cli.main import main
 
@@ -1280,7 +1282,7 @@ def test_screening_cli_reads_each_candidates_precision(
     use_paths = mode != "count"
     selection = ["--other-candidate-runs", str(other)] if use_paths else ["--num-other-candidates", "1"]
     if use_paths:
-        selection += ["--selection-simulation-seed", "0", "--selection-simulation-trials", "3"]
+        selection += ["--selection-simulation-seed", str(seed), "--selection-simulation-trials", "3"]
     output = tmp_path / "report"
     monkeypatch.setattr(
         "sys.argv",
@@ -1303,23 +1305,53 @@ def test_screening_cli_reads_each_candidates_precision(
     report = orjson.loads((output / "compare_report.json").read_bytes())
     selection = report["selection"]
     assert "fresh" in selection.pop("interpretation")
+    if use_paths:
+        assert type(selection["simulation_seed"]) is int
     assert selection == {
         "stage": "screening",
         "k": 2,
         "method": "other_candidate_runs" if use_paths else "count",
         "other_candidate_runs": [[str(other)]] if use_paths else [],
-        **({"run_count": 2, "simulation_seed": 0, "simulation_trials": 3} if use_paths else {}),
+        **({"run_count": 2, "simulation_seed": seed, "simulation_trials": 3} if use_paths else {}),
     }
     row = next(row for row in report["comparisons"][0]["metrics"] if row["metric"] == "score")
     candidate = row["candidates"][0]
     assert candidate["delta"] == 3
     if use_paths:
-        winner_draws, other_draws = np.random.default_rng(0).standard_normal((2, 3))
+        winner_draws, other_draws = np.random.default_rng(seed).standard_normal((2, 3))
         expected = np.maximum(winner_draws, 2 * other_draws).mean()
     else:
         expected = 1 / sqrt(pi)
     assert candidate["expected_selection_bias"] == pytest.approx(expected)
     assert "Est. bias" in (output / "compare_report.md").read_text()
+
+
+def test_unseeded_screen_shares_draws_across_rows_and_refreshes_them_between_reports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def run(name: str, scores: tuple[float, float]) -> str:
+        entry = _screening_score_entry(AGENT, scores)
+        entry["agent_metrics"].update({"score_copy": mean(scores), "mean_across_repeats/score_copy": mean(scores)})
+        for repeat in entry["repeat_level_metrics"]:
+            repeat["score_copy"] = repeat["score"]
+        return str(_write_run(tmp_path, name, [entry], write_rollouts=False))
+
+    config = ComparisonConfig(
+        baseline_rollouts_jsonl_fpath=run("baseline", (20, 24)),
+        candidate_rollouts_jsonl_fpaths=[run("winner", (24, 26))],
+        other_candidate_runs=[run("other", (20, 24))],
+        selection_simulation_trials=5,
+    )
+    entropy = iter((17, 29))
+    monkeypatch.setattr("nemo_gym.eval.comparison.runner.secrets.randbits", lambda _: next(entropy))
+    estimates = []
+    for _ in range(2):
+        report = build_comparison_result(config, "gym eval compare")
+        biases = {row.metric: row.candidates[0].expected_selection_bias for row in report.comparisons[0].metrics}
+        assert biases["score"] is not None
+        assert biases["score"] == biases["score_copy"]
+        estimates.append(biases["score"])
+    assert estimates[0] != estimates[1]
 
 
 @pytest.mark.parametrize(

@@ -14,6 +14,7 @@
 # limitations under the License.
 """End-to-end execution of `gym eval compare`."""
 
+import secrets
 import shlex
 import sys
 from datetime import datetime, timezone
@@ -86,6 +87,10 @@ def build_comparison_result(config: ComparisonConfig, command: str) -> Compariso
     )
     candidate_count = 1 + (config.num_other_candidates or len(other_candidates))
     simulation_trials = config.selection_simulation_trials or DEFAULT_SELECTION_SIMULATION_TRIALS
+    simulation_seed = config.selection_simulation_seed
+    if other_candidates and simulation_seed is None:
+        # Share the same draws across metrics, so equal SEs give equal estimates within this report.
+        simulation_seed = secrets.randbits(64)
     comparisons = []
     for selection in selections:
         if baseline_pooled or candidate_pooled:
@@ -125,7 +130,7 @@ def build_comparison_result(config: ComparisonConfig, command: str) -> Compariso
                 confidence_level=config.confidence_level,
                 candidate_count=candidate_count,
                 other_candidate_runs=other_candidate_runs or None,
-                selection_simulation_seed=config.selection_simulation_seed,
+                selection_simulation_seed=simulation_seed,
                 selection_simulation_trials=simulation_trials,
             )
         )
