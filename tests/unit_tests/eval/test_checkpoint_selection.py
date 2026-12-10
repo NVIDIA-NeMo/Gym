@@ -1,0 +1,229 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+from math import pi, sqrt
+from pathlib import Path
+from statistics import fmean
+
+import numpy as np
+import pytest
+
+from nemo_gym.config.config_types import ConfigError
+from nemo_gym.eval.comparison.runner import build_comparison_result
+from nemo_gym.eval.comparison.schema import ComparisonConfig
+from nemo_gym.eval.comparison.selection import expected_selection_bias
+from tests.unit_tests.eval.test_comparison_pooling import METRIC, _entry, _write_run
+
+
+@pytest.mark.parametrize(("direction", "sign"), [("maximize", 1), ("minimize", -1)])
+def test_two_unequal_standard_errors_match_exact_normal_order_statistic(direction, sign):
+    # max(X,Y) = (X+Y+|X-Y|)/2, with X-Y normal of variance 3²+4².
+    estimate = expected_selection_bias([3, 4], direction=direction, seed=1901, trials=200_000)
+    assert estimate == pytest.approx(sign * 5 / sqrt(2 * pi), abs=0.025)
+
+
+@pytest.mark.parametrize(("direction", "sign", "extreme"), [("maximize", 1, max), ("minimize", -1, min)])
+def test_unit_standard_errors_and_simulation_settings(tmp_path, direction, sign, extreme):
+    # For two repeat values 0 and 2, the mean has SE=1. The tied two-candidate bias is ±1/√π.
+    base, first, second = [_write_run(tmp_path, name, [_entry([0, 2])]) for name in ("b", "first", "second")]
+
+    def reported_bias(**settings):
+        config = ComparisonConfig(
+            baseline_rollouts_jsonl_fpath=base,
+            candidate_rollouts_jsonl_fpaths=[first, second],
+            **{direction: METRIC},
+            **settings,
+        )
+        result = build_comparison_result(config, "gym eval compare")
+        row = next(row for row in result.comparisons[0].metrics if row.metric == METRIC)
+        return row.candidates[0].expected_selection_bias
+
+    default = reported_bias()
+    assert default == pytest.approx(sign / sqrt(pi), abs=0.01)
+    assert default == reported_bias(selection_simulation_seed=7398)
+    # Calculate individual screens directly to check that both overrides reach the estimator.
+    for seed, trials in ((0, 7), (0, 13), (31, 13)):
+        rng = np.random.default_rng(seed)
+        expected = fmean(extreme(rng.normal(), rng.normal()) for _ in range(trials))
+        assert reported_bias(selection_simulation_seed=seed, selection_simulation_trials=trials) == pytest.approx(
+            expected
+        )
+
+
+def test_pooled_candidate_uses_all_repeats_and_skips_incomplete_metrics(tmp_path):
+    baseline, competitor = [
+        _write_run(
+            tmp_path,
+            name,
+            [{"agent_ref": {"name": name}, "agent_metrics": {METRIC: score}, "repeat_level_metrics": []}],
+        )
+        for name, score in (("baseline", 0.1), ("competitor", 0.6))
+    ]
+    first = _entry([0.0, 0.2], agent="alpha")
+    first["repeat_level_metrics"][0]["aux"] = 0.3
+    second = _entry([1.0, 1.0, 1.0, 1.0], agent="beta")
+    left = _write_run(tmp_path, "left", [first])
+    right = _write_run(tmp_path, "right", [second])
+    incomplete = _entry([1.0, 1.0], agent="partial")
+    del incomplete["repeat_level_metrics"][1][METRIC]
+    partial = _write_run(tmp_path, "partial", [incomplete])
+    config = ComparisonConfig(
+        baseline_rollouts_jsonl_fpath=baseline,
+        candidate_rollouts_jsonl_fpaths=[competitor, [left, right], [partial]],
+        maximize=METRIC,
+    )
+    result = build_comparison_result(config, "gym eval compare")
+    assert result.selection.winner_index == 1
+    assert result.selection.excluded_indices == [2]
+    assert result.selection.missing_standard_error_indices == [0]
+    assert result.selection.candidates[1].score == pytest.approx(0.7)
+    assert result.selection.candidates[1].standard_error == pytest.approx(sqrt(1.1 / 30))
+    assert result.selection.candidates[1].agents == ["alpha", "beta"]
+    (row,) = result.comparisons[0].metrics
+    assert row.metric == METRIC
+    assert row.candidates[0].delta == pytest.approx(0.6)
+    assert row.candidates[0].expected_selection_bias is None
+
+
+def test_selects_ambiguous_environment_and_keeps_different_singletons(tmp_path):
+    base = _write_run(tmp_path, "base", [_entry([0.1, 0.2], agent="baseline_agent")])
+    keep = _entry([0.6, 0.8], agent="a")
+    keep.update(_ng_environment_server="chosen_environment")
+    keep["agent_metrics"].update({"mean_across_repeats/mean/reward": 0.7, "se_across_repeats/mean/reward": 0.123})
+    discard = _entry([0.2, 0.3], agent="b")
+    first = _write_run(tmp_path, "first", [discard, keep])
+    excluded = _write_run(tmp_path, "excluded", [{"agent_ref": {"name": "own_agent"}, "repeat_level_metrics": []}])
+    config = ComparisonConfig(
+        baseline_rollouts_jsonl_fpath=base,
+        candidate_rollouts_jsonl_fpaths=[first, excluded],
+        maximize=METRIC,
+    )
+    with pytest.raises(ConfigError, match="multiple aggregate entries.*chosen_environment"):
+        build_comparison_result(config, "gym eval compare")
+    config.candidate_agent_names = ["chosen_environment"]
+    result = build_comparison_result(config, "gym eval compare")
+    assert [record.agents for record in result.selection.candidates] == [["a"], ["own_agent"]]
+    chosen = result.selection.candidates[0]
+    assert (chosen.score, chosen.standard_error) == (0.7, 0.123)
+    row = next(row for row in result.comparisons[0].metrics if row.metric == METRIC)
+    assert row.candidates[0].expected_selection_bias == 0
+
+
+@pytest.mark.parametrize("recorded_se", [None, 0])
+def test_one_finite_score_without_estimable_uncertainty_remains_unavailable(tmp_path, recorded_se):
+    base = _write_run(
+        tmp_path,
+        "base",
+        [{"agent_ref": {"name": "b"}, "agent_metrics": {"different": 17}, "repeat_level_metrics": []}],
+    )
+    entry = _entry([0.5], agent="c")
+    if recorded_se is not None:
+        entry["agent_metrics"][f"se_across_repeats/{METRIC}"] = recorded_se
+    cand = _write_run(tmp_path, "cand", [entry])
+    result = build_comparison_result(
+        ComparisonConfig(
+            baseline_rollouts_jsonl_fpath=base,
+            candidate_rollouts_jsonl_fpaths=[cand],
+            maximize=METRIC,
+        ),
+        "gym eval compare",
+    )
+    assert result.selection.competed == 1
+    assert result.selection.missing_standard_error_indices == [0]
+    row = next(row for row in result.comparisons[0].metrics if row.metric == METRIC)
+    assert row.candidates[0].delta is None
+    assert row.candidates[0].expected_selection_bias is None
+
+
+def test_no_eligible_checkpoint_names_every_exclusion(tmp_path):
+    base, first, second = [_write_run(tmp_path, name, [_entry([0, 1])]) for name in ("b", "first", "second")]
+    config = ComparisonConfig(
+        baseline_rollouts_jsonl_fpath=base, candidate_rollouts_jsonl_fpaths=[first, second], minimize="latency"
+    )
+    with pytest.raises(ConfigError, match="0 competed") as exc:
+        build_comparison_result(config, "gym eval compare")
+    assert first in str(exc.value) and second in str(exc.value)
+
+
+def test_repeated_source_across_checkpoint_groups_cannot_compete_twice(tmp_path):
+    base, first, second = [_write_run(tmp_path, name, [_entry([0, 1])]) for name in ("b", "first", "second")]
+    link = tmp_path / "alias"
+    link.symlink_to(Path(first).parent, target_is_directory=True)
+    config = ComparisonConfig(
+        baseline_rollouts_jsonl_fpath=base,
+        candidate_rollouts_jsonl_fpaths=[first, [second, str(link / "rollouts.jsonl")]],
+        maximize=METRIC,
+    )
+    with pytest.raises(ConfigError, match=r"reused by candidate\[0\] and candidate\[2\]"):
+        build_comparison_result(config, "gym eval compare")
+
+
+def test_pooled_token_score_uses_accounted_observations_when_another_source_has_no_repeats(tmp_path):
+    token = "mean_completion_tokens"
+    base = _write_run(
+        tmp_path, "baseline", [{"agent_ref": {"name": "b"}, "agent_metrics": {token: 12}, "repeat_level_metrics": []}]
+    )
+    measured = _write_run(
+        tmp_path,
+        "measured",
+        [
+            {
+                "agent_ref": {"name": "measured"},
+                "repeat_level_metrics": [
+                    {"_ng_rollout_index": 0, token: 4},
+                    {"_ng_rollout_index": 1, token: 8},
+                ],
+            }
+        ],
+    )
+    empty = _write_run(tmp_path, "empty", [{"agent_ref": {"name": "empty"}, "repeat_level_metrics": []}])
+    config = ComparisonConfig(
+        baseline_rollouts_jsonl_fpath=base,
+        candidate_rollouts_jsonl_fpaths=[[empty, measured]],
+        minimize=token,
+    )
+    result = build_comparison_result(config, "gym eval compare")
+    (winner,) = result.selection.candidates
+    assert (winner.score, winner.standard_error) == (6, 2)
+    (row,) = result.comparisons[0].metrics
+    assert row.candidates[0].delta == -6
+    assert any(
+        "empty" in note and "no recorded repeats" in note and token in note for note in result.comparisons[0].notes
+    )
+
+
+@pytest.mark.parametrize(("has_interval", "expected_se"), [(True, 0.0), (False, None)])
+def test_stored_zero_se_needs_evidence_specific_to_selected_metric(tmp_path, has_interval, expected_se):
+    base = _write_run(tmp_path, "baseline", [_entry([0.1, 0.2])])
+    entry = _entry([0.3, 0.3, 0.3, 0.3])
+    entry["repeat_level_metrics"] = []
+    entry["agent_metrics"] = {METRIC: 0.3, f"se_across_repeats/{METRIC}": 0.0}
+    if has_interval:
+        entry["agent_metrics"].update(
+            {f"ci_low_95_across_repeats/{METRIC}": 0.3, f"ci_high_95_across_repeats/{METRIC}": 0.3}
+        )
+    candidate = _write_run(tmp_path, "candidate", [entry])
+    result = build_comparison_result(
+        ComparisonConfig(
+            baseline_rollouts_jsonl_fpath=base,
+            candidate_rollouts_jsonl_fpaths=[candidate],
+            maximize=METRIC,
+        ),
+        "gym eval compare",
+    )
+    (winner,) = result.selection.candidates
+    assert winner.standard_error == expected_se
+    row = next(row for row in result.comparisons[0].metrics if row.metric == METRIC)
+    assert row.candidates[0].expected_selection_bias == expected_se

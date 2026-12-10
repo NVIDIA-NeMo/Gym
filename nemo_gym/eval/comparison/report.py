@@ -123,6 +123,51 @@ def _candidate_labels(result: ComparisonResult) -> List[str]:
     return [f"Candidate {index + 1}" for index in range(len(result.candidates))]
 
 
+def _selection_lines(result: ComparisonResult, *, markdown: bool = False) -> list[str]:
+    """Describe the ranking and the signed estimate on the metric that chose the winner."""
+    selection = result.selection
+    if selection is None:
+        return []
+
+    def checkpoint(index: int) -> str:
+        paths = ", ".join(map(str, selection.candidates[index].run_paths))
+        return f"checkpoint {index + 1} ({paths})"
+
+    value = next(row for row in result.comparisons[0].metrics if row.metric == selection.metric).candidates[0]
+    direction = "highest" if selection.direction == "maximize" else "lowest"
+    lines = [
+        f"Winner for {direction} {selection.metric}: {checkpoint(selection.winner_index)}.",
+        f"Checkpoints with scores: {selection.competed} of {len(selection.candidates)}.",
+    ]
+    delta, bias = _fmt_signed(value.delta), _fmt_signed(value.expected_selection_bias)
+    if markdown:
+        table = _table(
+            ["Winning metric", "Screening delta (candidate − baseline)", "Estimated selection bias"],
+            ["---", "---:", "---:"],
+            [[f"`{selection.metric}`", delta, bias]],
+        )
+        lines.append("\n".join(table))
+    else:
+        lines.append(
+            f"{selection.metric} · Screening delta (candidate − baseline): {delta}. Estimated selection bias: {bias}."
+        )
+    if selection.tied_indices:
+        tied = ", ".join(checkpoint(index) for index in selection.tied_indices)
+        lines.append(f"Tied for best: {tied}. The first in input order wins.")
+    if selection.excluded_indices:
+        excluded = ", ".join(checkpoint(index) for index in selection.excluded_indices)
+        lines.append(f"Excluded (no finite {selection.metric} score): {excluded}.")
+    if selection.missing_standard_error_indices:
+        missing = ", ".join(checkpoint(index) for index in selection.missing_standard_error_indices)
+        lines.append(f"Bias unavailable. Missing standard error for {selection.metric}: {missing}.")
+    lines.append(
+        "The bias estimates the average winning error across screens assuming equal true scores and independent "
+        "normal errors. The Welch interval treats the winner as fixed. Confirm the observed delta on fresh repeats "
+        "of the winner and baseline."
+    )
+    return lines
+
+
 def _run_summary_table(result: ComparisonResult, comparison: AgentComparison) -> List[str]:
     labels = _candidate_labels(result)
 
@@ -289,6 +334,8 @@ def _select_shown_flips(summary: FlipSummary) -> List:
 def render_markdown(result: ComparisonResult) -> str:
     candidate_labels = _candidate_labels(result)
     lines: List[str] = ["# gym eval compare", ""]
+    if result.selection is not None:
+        lines += ["### Checkpoint selection", "", "\n\n".join(_selection_lines(result, markdown=True)), ""]
     lines += _pooled_source_tables(result)
     if result.baseline.sources or any(run.sources for run in result.candidates):
         lines.append("")
@@ -379,6 +426,9 @@ def write_reports(result: ComparisonResult, output_dir: Path, report_format: str
         for source in (run.sources or [run])
         for path in (source.rollouts_jsonl_fpath, source.aggregate_metrics_fpath)
     }
+    if result.selection is not None:
+        for candidate in result.selection.candidates:
+            inputs.update(path.resolve() for path in (*candidate.run_paths, *candidate.aggregate_metrics_paths))
     destinations = []
     if report_format in ("md", "both"):
         destinations.append(output_dir / MARKDOWN_REPORT_NAME)
@@ -448,6 +498,7 @@ def summary_lines(result: ComparisonResult, written: Sequence[Path]) -> Tuple[st
             for source in (run.sources or [run])
         ),
         f"Agents compared: {', '.join(sorted({c.baseline_agent for c in result.comparisons}))}",
+        *_selection_lines(result),
     ]
     for comparison in result.comparisons:
         for summary in comparison.flips:

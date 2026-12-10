@@ -25,6 +25,7 @@ from nemo_gym._moved_paths import moved_names_getattr
 from nemo_gym.config.secret_utils import hide_secrets_in_overrides
 from nemo_gym.eval.comparison.diff import compare_runs
 from nemo_gym.eval.comparison.loading import (
+    SourceAgentSelection,
     build_loaded_run,
     combine_run_files,
     load_agg_metrics_file,
@@ -34,12 +35,18 @@ from nemo_gym.eval.comparison.loading import (
 from nemo_gym.eval.comparison.pooling import pool_loaded_runs
 from nemo_gym.eval.comparison.report import write_reports
 from nemo_gym.eval.comparison.schema import ComparisonConfig, ComparisonResult
+from nemo_gym.eval.comparison.selection import select_checkpoint
 from nemo_gym.package_info import __version__
 
 
 def invoked_command() -> str:
     """The `gym eval compare` invocation, for provenance in the report."""
     return shlex.join(["gym", "eval", "compare", *hide_secrets_in_overrides(sys.argv[1:])])
+
+
+def _candidate_paths(config: ComparisonConfig) -> list[str]:
+    groups = config.pooled_candidate_rollouts_jsonl_fpaths or config.candidate_rollouts_jsonl_fpaths
+    return [path for group in groups for path in ([group] if isinstance(group, str) else group)]
 
 
 def build_comparison_result(config: ComparisonConfig, command: str) -> ComparisonResult:
@@ -57,7 +64,7 @@ def build_comparison_result(config: ComparisonConfig, command: str) -> Compariso
         )
         for index, fpath in enumerate(baseline_paths)
     ]
-    candidate_paths = config.pooled_candidate_rollouts_jsonl_fpaths or config.candidate_rollouts_jsonl_fpaths
+    candidate_paths = _candidate_paths(config)
     candidate_files = [
         load_agg_metrics_file(
             fpath,
@@ -69,18 +76,29 @@ def build_comparison_result(config: ComparisonConfig, command: str) -> Compariso
         )
         for index, fpath in enumerate(candidate_paths)
     ]
-    selections, warnings, skipped = resolve_source_agent_selections(
-        baseline_files=baseline_files,
-        candidate_files=candidate_files,
-        agent_name=config.agent_name,
-        baseline_agent_name=config.baseline_agent_name,
-        baseline_agent_names=config.baseline_agent_names,
-        candidate_agent_names=config.candidate_agent_names,
-    )
+    winner = None
+    if config.candidate_groups is not None:
+        winner = select_checkpoint(
+            config, groups=config.candidate_groups, baseline_files=baseline_files, candidate_files=candidate_files
+        )
+        record = winner.selection.candidates[winner.selection.winner_index]
+        candidate_files = winner.files
+        candidate_pooled = winner.run.pooled
+        selections = [SourceAgentSelection(winner.baseline_agents, tuple(record.agents))]
+        warnings, skipped = [], {}
+    else:
+        selections, warnings, skipped = resolve_source_agent_selections(
+            baseline_files=baseline_files,
+            candidate_files=candidate_files,
+            agent_name=config.agent_name,
+            baseline_agent_name=config.baseline_agent_name,
+            baseline_agent_names=config.baseline_agent_names,
+            candidate_agent_names=config.candidate_agent_names,
+        )
 
     comparisons = []
     for selection in selections:
-        if baseline_pooled or candidate_pooled:
+        if winner is None and (baseline_pooled or candidate_pooled):
             validate_independent_sources(
                 baseline_files=baseline_files, candidate_files=candidate_files, selection=selection
             )
@@ -89,21 +107,37 @@ def build_comparison_result(config: ComparisonConfig, command: str) -> Compariso
         ]
         baseline_run = (
             pool_loaded_runs(
-                baseline_runs, source_labels=[str(source.aggregate_metrics_fpath) for source in baseline_files]
+                baseline_runs,
+                source_labels=[str(source.aggregate_metrics_fpath) for source in baseline_files],
+                omit_unavailable=winner is not None,
             )
             if baseline_pooled
             else baseline_runs[0]
         )
-        candidate_runs = [
-            build_loaded_run(run_file, agent) for run_file, agent in zip(candidate_files, selection.candidate_agents)
-        ]
-        if candidate_pooled:
+        if winner is not None:
+            candidate_runs = [winner.run]
+        else:
             candidate_runs = [
-                pool_loaded_runs(
-                    candidate_runs, source_labels=[str(source.aggregate_metrics_fpath) for source in candidate_files]
-                )
+                build_loaded_run(run_file, agent)
+                for run_file, agent in zip(candidate_files, selection.candidate_agents)
             ]
-        comparisons.append(compare_runs(baseline_run, candidate_runs, confidence_level=config.confidence_level))
+            if candidate_pooled:
+                candidate_runs = [
+                    pool_loaded_runs(
+                        candidate_runs,
+                        source_labels=[str(source.aggregate_metrics_fpath) for source in candidate_files],
+                    )
+                ]
+        comparison = compare_runs(
+            baseline_run,
+            candidate_runs,
+            confidence_level=config.confidence_level,
+            allow_no_common_metrics=winner is not None,
+        )
+        if winner is not None:
+            row = next(row for row in comparison.metrics if row.metric == winner.selection.metric)
+            row.candidates[0].expected_selection_bias = winner.bias
+        comparisons.append(comparison)
 
     baseline_summary = (
         combine_run_files(
@@ -140,6 +174,7 @@ def build_comparison_result(config: ComparisonConfig, command: str) -> Compariso
         # Run-level warnings only. Per-comparison observations stay on their `AgentComparison.notes`
         # so the report renders each one once, under the agent it applies to.
         warnings=warnings,
+        selection=winner.selection if winner is not None else None,
     )
 
 
@@ -153,8 +188,7 @@ def resolve_output_dir(config: ComparisonConfig) -> Path:
         p = Path(config.output_dirpath)
         return p if p.is_absolute() else Path.cwd() / p
     # if we use the same location as the candidate rollouts, it should be save to write there and we can use _resolve_under_cwd_or_install function
-    paths = config.pooled_candidate_rollouts_jsonl_fpaths or config.candidate_rollouts_jsonl_fpaths
-    return _resolve_under_cwd_or_install(paths[-1]).parent
+    return _resolve_under_cwd_or_install(_candidate_paths(config)[-1]).parent
 
 
 def run_comparison(config: ComparisonConfig, command: str) -> Tuple[ComparisonResult, List[Path]]:

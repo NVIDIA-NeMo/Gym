@@ -19,23 +19,41 @@ Pooled candidate sources produce one result side; candidate-varying result field
 `ComparisonResult.candidates`. Comparison currently supports one candidate side.
 """
 
+import errno
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Optional
+from typing import Annotated, Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, computed_field, model_validator
+import yaml
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, computed_field, model_validator
 
+from nemo_gym import _resolve_under_cwd_or_install
 from nemo_gym.config.config_types import BaseNeMoGymCLIConfig
 
 
 ReportFormat = Literal["md", "json", "both"]
+_Nonblank = Annotated[str, Field(pattern=r"\S")]
+_RunGroup = Annotated[list[_Nonblank], Field(min_length=1)]
+_SimulationSeed = Annotated[int, Field(ge=0, le=2**64 - 1, strict=True)]
+_DEFAULT_SELECTION_SEED = 7398
+_DEFAULT_SELECTION_TRIALS = 100_000
 
-# v0 compares a single candidate. The plumbing is list-shaped throughout so raising this is a
-# one-line change plus renderer work, not a schema migration.
+# An ordinary comparison has one candidate side, which can pool several independent runs.
 MAX_CANDIDATES = 1
 
 # Flips shown per direction in the markdown table, and the cap `diff.py` uses to decide which
 # flips' per-repeat reward lists are worth keeping in the JSON. Shared so the two can't drift.
 MAX_FLIPS_SHOWN = 10
+
+
+def _read_path_list(value: object) -> object:
+    """Read CLI list notation, preserving paths such as 001 and true as literal strings."""
+    if isinstance(value, str) and value.startswith("["):
+        try:
+            return yaml.load(value, Loader=yaml.BaseLoader)
+        except yaml.YAMLError as exc:
+            raise ValueError(f"Invalid bracketed list of rollout paths: {exc}") from exc
+    return value
 
 
 class ComparisonConfig(BaseNeMoGymCLIConfig):
@@ -69,14 +87,15 @@ class ComparisonConfig(BaseNeMoGymCLIConfig):
         description="Baseline run's rollouts JSONL, as passed to `gym eval run --output`. Used to derive "
         "`<stem>_aggregate_metrics.json`; the JSONL itself is not read.",
     )
-    candidate_rollouts_jsonl_fpaths: List[str] = Field(
+    candidate_rollouts_jsonl_fpaths: Annotated[list[str | _RunGroup], BeforeValidator(_read_path_list)] = Field(
         default_factory=list,
-        description="Candidate runs' rollouts JSONL paths (comma-separated via --candidates).",
+        description="Candidate rollout paths. For automatic selection each top-level entry is one checkpoint; "
+        "group independent runs of the same checkpoint in a nested list.",
     )
-    baseline_rollouts_jsonl_fpaths: Optional[List[str]] = Field(
+    baseline_rollouts_jsonl_fpaths: Annotated[list[str], BeforeValidator(_read_path_list)] | None = Field(
         default=None,
         min_length=1,
-        description="Independent baseline runs to pool (--baseline-runs). Mutually exclusive with --baseline.",
+        description="Independent baseline runs to pool (--baseline-runs or a bracketed --baseline).",
     )
     pooled_candidate_rollouts_jsonl_fpaths: Optional[List[str]] = Field(
         default=None,
@@ -95,8 +114,24 @@ class ComparisonConfig(BaseNeMoGymCLIConfig):
     )
     candidate_aggregate_metrics_fpaths: Optional[List[str]] = Field(
         default=None,
-        description="Overrides for the candidates' aggregate-metrics JSON files. When set, must have the "
-        "same length and order as --candidates or --candidate-runs.",
+        description="One aggregate-metrics override per candidate rollout path in input order.",
+    )
+
+    maximize: _Nonblank | None = Field(
+        default=None, description="Select the checkpoint with the highest metric value."
+    )
+    minimize: _Nonblank | None = Field(default=None, description="Select the checkpoint with the lowest metric value.")
+    selection_simulation_seed: _SimulationSeed = Field(
+        default=_DEFAULT_SELECTION_SEED,
+        exclude_if=lambda value: value == _DEFAULT_SELECTION_SEED,
+        description="Seed for the selection simulation.",
+    )
+    selection_simulation_trials: int = Field(
+        default=_DEFAULT_SELECTION_TRIALS,
+        gt=0,
+        strict=True,
+        exclude_if=lambda value: value == _DEFAULT_SELECTION_TRIALS,
+        description="Simulated screens.",
     )
 
     agent_name: Optional[str] = Field(
@@ -110,12 +145,13 @@ class ComparisonConfig(BaseNeMoGymCLIConfig):
     )
     baseline_agent_names: Optional[List[str]] = Field(
         default=None,
-        description="Agent names, one per --baseline-runs source. Overrides baseline_agent_name and agent_name.",
+        description="Agent names in pooled baseline source order. During selection you can name just the files "
+        "with multiple entries. Overrides baseline_agent_name and agent_name.",
     )
     candidate_agent_names: Optional[List[str]] = Field(
         default=None,
-        description="Agent to read from each candidate's metrics, by position. When set, must have the same "
-        "length and order as --candidates or --candidate-runs. Takes precedence over agent_name.",
+        description="Agent names in candidate source order. During selection you can name just the files "
+        "with multiple entries. Takes precedence over agent_name.",
     )
 
     output_dirpath: Optional[str] = Field(
@@ -136,8 +172,48 @@ class ComparisonConfig(BaseNeMoGymCLIConfig):
         "Side intervals stay at 95% and are recomputed for pooled sides.",
     )
 
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_bracketed_baseline(cls, data: object) -> object:
+        """Route a bracketed baseline through the same options and validation as --baseline-runs."""
+        if not isinstance(data, Mapping):
+            return data
+        baseline = data.get("baseline_rollouts_jsonl_fpath")
+        if not isinstance(baseline, str) or not (baseline.startswith("[") and baseline.endswith("]")):
+            return data
+        # A previously usable literal path (including an aggregate override) keeps its original meaning.
+        from nemo_gym.eval.comparison.loading import resolve_aggregate_metrics_fpath
+
+        try:
+            if (
+                _resolve_under_cwd_or_install(baseline).is_file()
+                or resolve_aggregate_metrics_fpath(baseline, data.get("baseline_aggregate_metrics_fpath")).is_file()
+            ):
+                return data
+        except OSError as exc:
+            # A large list can be longer than a single filesystem path.
+            if exc.errno != errno.ENAMETOOLONG:
+                raise
+        if data.get("baseline_rollouts_jsonl_fpaths") is not None:
+            raise ValueError("Give exactly one of --baseline or --baseline-runs.")
+        return {**data, "baseline_rollouts_jsonl_fpath": None, "baseline_rollouts_jsonl_fpaths": baseline}
+
+    @property
+    def candidate_groups(self) -> list[str | list[str]] | None:
+        """Candidate checkpoints in input order for automatic selection."""
+        if self.maximize is not None or self.minimize is not None:
+            return self.candidate_rollouts_jsonl_fpaths
+        return None
+
     @model_validator(mode="after")
     def _check_candidate_parallel_lists(self) -> "ComparisonConfig":
+        if self.maximize is not None and self.minimize is not None:
+            raise ValueError("Give only one of --maximize or --minimize.")
+        selecting = self.candidate_groups is not None
+        if selecting and self.pooled_candidate_rollouts_jsonl_fpaths is not None:
+            raise ValueError("Use --candidates with --maximize or --minimize. Group runs of one checkpoint in a list.")
+        if not selecting and self.model_fields_set & {"selection_simulation_seed", "selection_simulation_trials"}:
+            raise ValueError("Selection simulation options require --maximize or --minimize.")
         if (self.baseline_rollouts_jsonl_fpath is not None) == (self.baseline_rollouts_jsonl_fpaths is not None):
             raise ValueError("Give exactly one of --baseline or --baseline-runs.")
         if bool(self.candidate_rollouts_jsonl_fpaths) == (self.pooled_candidate_rollouts_jsonl_fpaths is not None):
@@ -150,20 +226,32 @@ class ComparisonConfig(BaseNeMoGymCLIConfig):
                 raise ValueError("Use baseline_aggregate_metrics_fpaths with --baseline-runs.")
             for field_name in ("baseline_aggregate_metrics_fpaths", "baseline_agent_names"):
                 value = getattr(self, field_name)
+                if selecting and field_name == "baseline_agent_names":
+                    continue  # The entry resolver also accepts names for just the ambiguous files.
                 if value is not None and len(value) != len(self.baseline_rollouts_jsonl_fpaths):
                     raise ValueError(
                         f"{field_name} must have one entry per --baseline-runs source, in the same order."
                     )
         num_candidates = len(self.pooled_candidate_rollouts_jsonl_fpaths or self.candidate_rollouts_jsonl_fpaths)
-        if self.pooled_candidate_rollouts_jsonl_fpaths is None and num_candidates > MAX_CANDIDATES:
+        if selecting:
+            if any(isinstance(group, str) and not group.strip() for group in self.candidate_rollouts_jsonl_fpaths):
+                raise ValueError("--candidates requires a nonempty rollout path for each checkpoint.")
+            num_candidates = sum(
+                len(group) if isinstance(group, list) else 1 for group in self.candidate_rollouts_jsonl_fpaths
+            )
+        elif any(isinstance(group, list) for group in self.candidate_rollouts_jsonl_fpaths):
+            raise ValueError("Grouped --candidates requires --maximize or --minimize.")
+        elif self.pooled_candidate_rollouts_jsonl_fpaths is None and num_candidates > MAX_CANDIDATES:
             raise ValueError(
                 f"{num_candidates} candidates were given, but comparing more than {MAX_CANDIDATES} candidate "
-                "is not supported yet. Give a single candidate run."
+                "is not supported yet. Give a single candidate run or select one with --maximize or --minimize."
             )
         for field_name, value in (
             ("candidate_agent_names", self.candidate_agent_names),
             ("candidate_aggregate_metrics_fpaths", self.candidate_aggregate_metrics_fpaths),
         ):
+            if selecting and field_name == "candidate_agent_names":
+                continue  # The entry resolver checks names against the loaded candidate files.
             if value is not None and len(value) != num_candidates:
                 raise ValueError(
                     f"{field_name} has {len(value)} entries but {num_candidates} candidate run(s) were given. "
@@ -196,6 +284,11 @@ class CandidateMetricValue(MetricValue):
     # repeat-level values. Only available when both runs have `mean_across_repeats/<metric>`.
     delta_ci_low: Optional[float] = None
     delta_ci_high: Optional[float] = None
+    expected_selection_bias: float | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="Estimated signed selection bias on the metric used to choose the winner.",
+    )
 
 
 class MetricRow(BaseModel):
@@ -296,6 +389,50 @@ class RunSource(BaseModel):
     task_counts_by_agent: Dict[str, int] = Field(default_factory=dict)
 
 
+class SelectionCandidate(BaseModel):
+    """Source files, selected entries and full-precision selection metric for one checkpoint."""
+
+    run_paths: list[Path]
+    aggregate_metrics_paths: list[Path]
+    agents: list[str]
+    score: float | None = Field(allow_inf_nan=False)
+    standard_error: float | None = Field(ge=0, allow_inf_nan=False)
+
+
+class CheckpointSelection(BaseModel):
+    """Outcome of ranking the input checkpoints. All indices refer to input order, starting at zero."""
+
+    metric: str
+    direction: Literal["maximize", "minimize"]
+    candidates: list[SelectionCandidate]
+    winner_index: int
+    tied_indices: list[int]
+    simulation_seed: _SimulationSeed
+    simulation_trials: int = Field(gt=0)
+
+    @computed_field
+    @property
+    def competed(self) -> int:
+        """Number of checkpoints with a finite score on the chosen metric."""
+        return sum(candidate.score is not None for candidate in self.candidates)
+
+    @computed_field
+    @property
+    def excluded_indices(self) -> list[int]:
+        """Checkpoints excluded because they have no finite selection score."""
+        return [i for i, candidate in enumerate(self.candidates) if candidate.score is None]
+
+    @computed_field
+    @property
+    def missing_standard_error_indices(self) -> list[int]:
+        """Competing checkpoints lacking the uncertainty needed for simulation."""
+        return [
+            i
+            for i, candidate in enumerate(self.candidates)
+            if candidate.score is not None and candidate.standard_error is None
+        ]
+
+
 class ComparisonResult(BaseModel):
     """The machine-readable artifact written as `compare_report.json`."""
 
@@ -315,3 +452,4 @@ class ComparisonResult(BaseModel):
     comparisons: List[AgentComparison] = Field(default_factory=list)
     skipped_agents: Dict[str, List[str]] = Field(default_factory=dict)
     warnings: List[str] = Field(default_factory=list)
+    selection: CheckpointSelection | None = Field(default=None, exclude_if=lambda value: value is None)
