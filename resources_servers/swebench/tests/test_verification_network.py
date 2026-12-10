@@ -12,7 +12,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Egress of the sandboxes the SWE-bench resources server starts: verification keeps the internet, the agent does not."""
+"""Egress of the sandboxes the SWE-bench resources server starts: only a benchmark that declares
+``verification_network_mode: public`` gives its verification sandbox the internet, and never the agent's sandbox."""
 
 import asyncio
 from types import SimpleNamespace
@@ -33,7 +34,7 @@ TEST_SPEC = SimpleNamespace(
 ALLOW_ALL = {"defaultAction": "allow", "egress": []}
 
 
-def make_server(provider_options: dict[str, Any] | None = None) -> SwebenchResourcesServer:
+def make_server(provider_options: dict[str, Any] | None = None, *, mode: str = "public") -> SwebenchResourcesServer:
     sandbox_config = {"provider_options": provider_options} if provider_options is not None else {}
     return SwebenchResourcesServer(
         config=SwebenchResourcesServerConfig(
@@ -44,6 +45,7 @@ def make_server(provider_options: dict[str, Any] | None = None) -> SwebenchResou
             sandbox_provider="sandbox",
             sandbox_config=sandbox_config,
             is_verifying_golden_patch=False,
+            verification_network_mode=mode,
         ),
         server_client=MagicMock(spec=ServerClient),
     )
@@ -64,10 +66,18 @@ def started_spec(
     return sandbox.start_with_setup.await_args.args[0]
 
 
-def test_the_verification_sandbox_keeps_the_internet_under_the_default_deny_rule(monkeypatch: MonkeyPatch) -> None:
+def test_a_public_verification_sandbox_keeps_the_internet_under_the_default_deny_rule(
+    monkeypatch: MonkeyPatch,
+) -> None:
     provider = {"opensandbox": {"create": {"network_rule": "model_only", "allowed_hosts": ["archive.ubuntu.com"]}}}
     spec = started_spec(monkeypatch, make_server(), provider, task=False)
     assert spec.provider_options["network_policy"] == ALLOW_ALL
+
+
+def test_by_default_the_verification_sandbox_keeps_the_provider_rule(monkeypatch: MonkeyPatch) -> None:
+    provider = {"opensandbox": {"create": {"network_rule": "model_only"}}}
+    spec = started_spec(monkeypatch, make_server(mode="default"), provider, task=False)
+    assert "network_policy" not in spec.provider_options
 
 
 def test_the_agent_task_sandbox_keeps_the_provider_rule(monkeypatch: MonkeyPatch) -> None:

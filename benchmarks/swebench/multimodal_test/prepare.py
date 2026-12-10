@@ -25,7 +25,7 @@ on hosts that no longer serve them; such an image is left out and its URL stays 
 
 from pathlib import Path
 
-from benchmarks.swebench.multimodal.prepare import DATA_DIR, is_prepared_data_current  # noqa: F401
+from benchmarks.swebench.multimodal.prepare import DATA_DIR
 from benchmarks.swebench.multimodal.prepare import prepare as prepare_split
 
 

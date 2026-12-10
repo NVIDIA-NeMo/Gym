@@ -17,6 +17,9 @@ swebench_multimodal_hermes_resources_server:
   _inherit_from: swebench_resources_server
   resources_servers:
     swebench:
+      # Some test suites download files while they run (p5.js, react-pdf, Chart.js, Carbon), as the upstream harness
+      # allows; the agent's sandbox stays on the provider's rule.
+      verification_network_mode: public
       allowed_agents: [hermes_agent]
       num_workers: 1
       sandbox_config:
