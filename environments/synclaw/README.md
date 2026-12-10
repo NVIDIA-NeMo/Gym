@@ -123,7 +123,7 @@ cannot hold ends early on the endpoint's context refusal. To use a smaller limit
 Match `++num_samples_in_parallel` (or `gym eval run --concurrency`)
 to how many rollout histories your replicas can keep cached.
 
-The patched router accepts the agent's `reasoning_effort` values `low`, `medium`, `high` and
+The patched router accepts the agent's `reasoning_effort` values `low`, `medium`, `high`, `xhigh` and
 `max`.
 
 ### Hosted model endpoint
