@@ -189,7 +189,12 @@ def _task_selection_summary(rollouts: Path) -> Optional[Dict[str, Any]]:
 
 
 def select_aggregate_entry(
-    entries: Mapping[str, dict[str, object]], *, path: Path, agent: str | None, environment_server: str | None
+    entries: Mapping[str, dict[str, object]],
+    *,
+    path: Path,
+    agent: str | None,
+    environment_server: str | None,
+    selector_hint: str,
 ) -> tuple[str, dict[str, object]]:
     """Resolve optional selectors independently for one source's aggregate file."""
     matches = [
@@ -210,16 +215,12 @@ def select_aggregate_entry(
         if value is not None
     )
     if not matches:
-        raise ConfigError(f"No aggregate entry in '{path}' matches {selectors}. Available entries: {available}.")
-    if not selectors:
-        raise ConfigError(
-            f"'{path}' contains multiple aggregate entries; set 'agent' or 'environment_server' "
-            f"for this source. Available entries: {available}."
-        )
-    raise ConfigError(
-        f"'{path}' matches multiple aggregate entries for {selectors}; set both 'agent' and "
-        f"'environment_server' to select one entry. Available entries: {available}."
-    )
+        problem = f"No aggregate entry in '{path}' matches {selectors}"
+    elif selectors:
+        problem = f"'{path}' matches multiple aggregate entries for {selectors}"
+    else:
+        problem = f"'{path}' contains multiple aggregate entries"
+    raise ConfigError(f"{problem}; {selector_hint}. Available entries: {available}.")
 
 
 def _sole_agent(run_file: RunFile) -> str:

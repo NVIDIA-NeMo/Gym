@@ -139,6 +139,12 @@ def _selection_lines(result: ComparisonResult, *, markdown: bool = False) -> lis
         f"Winner for {direction} {selection.metric}: {checkpoint(selection.winner_index)}.",
         f"Checkpoints with scores: {selection.competed} of {len(selection.candidates)}.",
     ]
+    scores = ", ".join(
+        f"#{index}: {candidate.score}"
+        for index, candidate in enumerate(selection.candidates, start=1)
+        if candidate.score is not None
+    )
+    lines.append(f"Scores in checkpoint input order: {scores}.")
     delta, bias = _fmt_signed(value.delta), _fmt_signed(value.expected_selection_bias)
     if markdown:
         table = _table(
@@ -151,12 +157,15 @@ def _selection_lines(result: ComparisonResult, *, markdown: bool = False) -> lis
         lines.append(
             f"{selection.metric} · Screening delta (candidate − baseline): {delta}. Estimated selection bias: {bias}."
         )
+    if value.delta is None:
+        lines.append(f"The baseline has no score for {selection.metric}. The screening delta is unavailable.")
     if selection.tied_indices:
         tied = ", ".join(checkpoint(index) for index in selection.tied_indices)
         lines.append(f"Tied for best: {tied}. The first in input order wins.")
     if selection.excluded_indices:
-        excluded = ", ".join(checkpoint(index) for index in selection.excluded_indices)
-        lines.append(f"Excluded (no finite {selection.metric} score): {excluded}.")
+        for index in selection.excluded_indices:
+            reason = selection.candidates[index].exclusion_reason or f"No finite {selection.metric} score."
+            lines.append(f"Excluded {checkpoint(index)}: {reason}")
     if selection.missing_standard_error_indices:
         missing = ", ".join(checkpoint(index) for index in selection.missing_standard_error_indices)
         lines.append(f"Bias unavailable. Missing standard error for {selection.metric}: {missing}.")

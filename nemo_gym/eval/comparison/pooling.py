@@ -99,10 +99,6 @@ def _pooled_metric_samples(
     notes = []
     token_metric = name in COMPLETION_TOKEN_METRIC_NAMES
     for label, rows in zip(source_labels, rows_by_source, strict=True):
-        if token_metric and not rows:
-            notes.append(
-                f"Source '{label}' has no recorded repeats for '{name}'. Its pooled estimate uses available observations only."
-            )
         missing = []
         for row in rows:
             if token_metric and name not in row:
@@ -259,7 +255,7 @@ def pool_loaded_runs(
     accounting_notes = []
     for name in repeat_metric_names:
         observations = rows_by_source if name in token_names else quality_rows
-        if omit_unavailable and name not in token_names and not all(observations):
+        if omit_unavailable and not all(observations):
             continue
         values, missing_notes = _pooled_metric_samples(
             name, observations, source_labels, omit_unavailable=omit_unavailable

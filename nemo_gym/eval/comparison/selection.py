@@ -47,6 +47,9 @@ def _source_agents(files: Sequence[RunFile], *, names: Sequence[str] | None, sha
                 f"--{files[0].role}-agents expects one selection for each of the {len(ambiguous)} ambiguous files "
                 f"or one for each of the {len(files)} source files, in input order."
             )
+    flags = "--candidate-agents"
+    if files[0].role == "baseline":
+        flags = "--baseline-agent or --baseline-agents" if len(files) > 1 else "--baseline-agent"
     agents = []
     for index, file in enumerate(files):
         selector = explicit.get(index)
@@ -54,16 +57,13 @@ def _source_agents(files: Sequence[RunFile], *, names: Sequence[str] | None, sha
             selector = shared
         # The existing --agent options accept the entry label or an environment server stamp.
         is_label = selector in file.entries_by_agent
-        try:
-            name, _ = select_aggregate_entry(
-                file.entries_by_agent,
-                path=file.aggregate_metrics_fpath,
-                agent=selector if is_label else None,
-                environment_server=None if is_label else selector,
-            )
-        except ConfigError as exc:
-            flag = "--candidate-agents" if file.role == "candidate" else "--baseline-agent"
-            raise ConfigError(f"{exc} Use --agent or {flag} to select the entry by name.") from exc
+        name, _ = select_aggregate_entry(
+            file.entries_by_agent,
+            path=file.aggregate_metrics_fpath,
+            agent=selector if is_label else None,
+            environment_server=None if is_label else selector,
+            selector_hint=f"use --agent or {flags} to select one entry by name",
+        )
         agents.append(name)
     return tuple(agents)
 
@@ -139,6 +139,20 @@ def select_checkpoint(
             else parts[0]
         )
         score, standard_error = selection_score_and_standard_error(run, metric)
+        exclusion_reason = None
+        if score is None and isinstance(group, list):
+            missing_repeats = [
+                str(path) for path, part in zip(aggregate_paths, parts, strict=True) if not part.repeat_level_metrics
+            ]
+            if missing_repeats:
+                exclusion_reason = (
+                    f"No repeat observations in {', '.join(missing_repeats)}. "
+                    "Collect repeats and regenerate these aggregates."
+                )
+            else:
+                exclusion_reason = (
+                    f"Check each source for the repeat observations or counts needed to pool {metric!r}."
+                )
         records.append(
             SelectionCandidate(
                 run_paths=[source.rollouts_jsonl_fpath for source in sources],
@@ -146,6 +160,7 @@ def select_checkpoint(
                 agents=list(labels),
                 score=score,
                 standard_error=standard_error,
+                exclusion_reason=exclusion_reason,
             )
         )
         runs.append(run)
@@ -154,7 +169,11 @@ def select_checkpoint(
 
     competed = [record for record in records if record.score is not None]
     if not competed:
-        listed = "; ".join(", ".join(map(str, record.run_paths)) for record in records)
+        listed = "; ".join(
+            ", ".join(map(str, record.run_paths))
+            + (f" ({record.exclusion_reason})" if record.exclusion_reason else "")
+            for record in records
+        )
         raise ConfigError(f"No checkpoint has a finite score for {metric!r}. 0 competed. Excluded: {listed}.")
     extreme = max if direction == "maximize" else min
     best = extreme(record.score for record in competed)
