@@ -1033,15 +1033,6 @@ def test_two_referenced_pinned_services_sharing_a_host_variable_are_rejected():
         SubmitConfig.model_validate({**cfg, "compute": POOLS, "services": services})
 
 
-def test_an_unreferenced_service_sharing_a_host_variable_is_not_a_collision():
-    pinned = {**SERVICE, "node_pool": "aux"}
-    services = {"a-b": pinned, "a_b": {**pinned, "port": 8001}}
-    config = SubmitConfig.model_validate(
-        {**_run(p="service:a-b.url", policy_model={}), "compute": POOLS, "services": services}
-    )
-    assert config.deferred_host_services == ["a-b"]
-
-
 def test_an_unpinned_service_is_deferred_when_the_job_has_several_pools():
     cfg = _run(url="service:svc.url")
     config = SubmitConfig.model_validate({**cfg, "compute": POOLS, "services": {"svc": SERVICE}})

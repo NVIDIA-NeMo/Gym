@@ -155,6 +155,10 @@ class HealthCheckConfig(_StrictModel):
     # port defaults to None so VllmServiceConfig can fill it from service.port when omitted.
     port: int | None = None
     timeout_seconds: int = 60
+    # On a service with components: `with_components` starts every step together; `after_components` starts the
+    # service's own step only once each component's health check passes. Needed when the front cannot start
+    # before the parts it routes to are up.
+    start: Literal["with_components", "after_components"] = "with_components"
 
 
 class BaseServiceConfig(_HostEnvRefs, _StrictModel):
@@ -188,6 +192,30 @@ class BaseServiceConfig(_HostEnvRefs, _StrictModel):
     @classmethod
     def _resolve_env_prefixes(cls, v: dict[str, str], info: ValidationInfo) -> dict[str, str]:
         return resolve_env_dict(v, saved_config=bool(info.context and info.context.get(SAVED_CONFIG)))
+
+    def components(self, name: str) -> dict[str, "BaseServiceConfig"]:
+        """The services this one declares, by key; none for a leaf service.
+
+        A component is itself a service, with its own settings and addresses. The composite is its own front:
+        the part callers talk to.
+        """
+        return {}
+
+
+def walk_components(name: str, service: "BaseServiceConfig") -> list[tuple[str, "BaseServiceConfig"]]:
+    """The parts of a service, then the service itself, as (path, config).
+
+    A path joins the service name and the component keys with `/`; a leaf service is its own single entry.
+    """
+    parts = [
+        entry for key, part in service.components(name).items() for entry in walk_components(f"{name}/{key}", part)
+    ]
+    return [*parts, (name, service)]
+
+
+def component_step_name(path: str) -> str:
+    """The name a component's srun step, log and health check carry: its path with `-` for `/`."""
+    return path.replace("/", "-")
 
 
 class BaseModelServiceConfig(BaseServiceConfig):
@@ -291,8 +319,8 @@ _DECODE_NIXL_PORT_OFFSET = 1
 class VllmPDServiceConfig(BaseModelServiceConfig):
     """Prefill/decode disaggregated vLLM: two tiers behind a vllm-router.
 
-    Deployed as three services named `<name>-prefill`, `<name>-decode` and `<name>`
-    (the router); the router is the one that serves the model.
+    Its components are the `prefill` and `decode` tiers; the router is the service itself, its front, and
+    the one that serves the model. They run as steps named `<name>-prefill`, `<name>-decode` and `<name>`.
     """
 
     type: Literal["vllm_pd"]
@@ -363,8 +391,8 @@ class VllmPDServiceConfig(BaseModelServiceConfig):
             self.health_check.port = self.port
         return self
 
-    def tiers(self, name: str) -> dict[str, VllmPDTierConfig]:
-        return {f"{name}-prefill": self._tiers["prefill"], f"{name}-decode": self._tiers["decode"]}
+    def components(self, name: str) -> dict[str, VllmPDTierConfig]:
+        return dict(self._tiers)
 
 
 class RayServiceConfig(BaseServiceConfig):
@@ -929,14 +957,12 @@ class SubmitConfig(_StrictModel):
 
     @property
     def deployed_services(self) -> dict[str, ServiceConfig]:
-        """`services` that run in the job, with each vllm_pd service expanded into its two tiers and its router."""
+        """`services` that run in the job, each expanded into its components, by step name."""
         deployed: dict[str, ServiceConfig] = {}
         for name, service in self.services.items():
             if isinstance(service, DeclarativeServiceConfig):
                 continue
-            if isinstance(service, VllmPDServiceConfig):
-                deployed.update(service.tiers(name))
-            deployed[name] = service
+            deployed.update({component_step_name(path): part for path, part in walk_components(name, service)})
         return deployed
 
     @model_validator(mode="after")
@@ -958,12 +984,45 @@ class SubmitConfig(_StrictModel):
 
         for name, service in self.services.items():
             if isinstance(service, VllmPDServiceConfig):
-                taken = sorted(set(service.tiers(name)) & set(self.services))
+                part_names = [component_step_name(path) for path, _ in walk_components(name, service)[:-1]]
+                taken = sorted(set(part_names) & set(self.services))
                 if taken:
                     raise ValueError(
-                        f"vllm_pd service '{name}' deploys its tiers as {', '.join(service.tiers(name))}, "
+                        f"vllm_pd service '{name}' deploys its tiers as {', '.join(part_names)}, "
                         f"but services already has {', '.join(taken)}. Rename one."
                     )
+
+        for name, service in self.services.items():
+            if isinstance(service, DeclarativeServiceConfig):
+                continue
+            for path, part in walk_components(name, service):
+                if (
+                    part.health_check is not None
+                    and part.health_check.start == "after_components"
+                    and not part.components(path)
+                ):
+                    raise ValueError(
+                        f"Service '{path}' sets health_check.start: after_components but has no components."
+                    )
+
+        by_variable: dict[str, str] = {}
+        for name, service in self.services.items():
+            if isinstance(service, DeclarativeServiceConfig):
+                continue
+            for path, _ in walk_components(name, service):
+                first = by_variable.get(bash_var(path))
+                if first is not None:
+                    if first == path:
+                        raise ValueError(
+                            f"Component path '{path}' is claimed twice: a top-level service name contains `/` and "
+                            "equals the path of another service's component. Rename the service."
+                        )
+                    raise ValueError(
+                        f"Components '{first}' and '{path}' both map to the variable name {bash_var(path)} "
+                        f"(exported as GYM_SERVICE_{bash_var(path)}_HOST). "
+                        "Rename a service so the names differ in letters or digits, not only in `-`, `_` or `/`."
+                    )
+                by_variable[bash_var(path)] = path
 
         for service_name, service in self.deployed_services.items():
             if service.placement is None:
@@ -1260,7 +1319,7 @@ class SubmitConfig(_StrictModel):
             if not isinstance(pd, VllmPDServiceConfig):
                 continue
 
-            prefill_name, decode_name = pd.tiers(name)
+            prefill_name, decode_name = (component_step_name(f"{name}/{key}") for key in pd.components(name))
             if pd.prefill.data_parallel_rpc_port == pd.decode.data_parallel_rpc_port:
                 raise ValueError(
                     f"Services '{prefill_name}' and '{decode_name}' share data_parallel_rpc_port "
