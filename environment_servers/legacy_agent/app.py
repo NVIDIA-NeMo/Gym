@@ -20,6 +20,8 @@ from typing_extensions import Self
 from nemo_gym.client import get_response_json, raise_for_status
 from nemo_gym.config import AgentServerRef, AggregateMetrics, AggregateMetricsRequest
 from nemo_gym.core import (
+    ENVIRONMENT_SERVER_FAILED,
+    ENVIRONMENT_SERVER_TIMEOUT,
     BaseEpisodeRequest,
     BaseEpisodeResponse,
     FailureReportRow,
@@ -136,7 +138,7 @@ class LegacyAgentEnvironmentServer(BaseEnvironmentServer):
                 raise
             failure = NgFailureEvent(
                 boundary="environment",
-                failure_kind="environment_server_failed",
+                failure_kind=ENVIRONMENT_SERVER_TIMEOUT,
                 failure_reason="Episode timed out",
                 operation="episode.deadline",
             )
@@ -145,7 +147,8 @@ class LegacyAgentEnvironmentServer(BaseEnvironmentServer):
             return JSONResponse(
                 {
                     **FailureReportRow.fields(report),
-                    "_ng_failure_class": "environment_server_failed",
+                    "_ng_failure_class": ENVIRONMENT_SERVER_FAILED,
+                    "_ng_failure_kind": ENVIRONMENT_SERVER_TIMEOUT,
                     "_ng_failure_terminal": False,
                     "_ng_failure_message": "Episode timed out",
                     "_ng_failure_stage": None,

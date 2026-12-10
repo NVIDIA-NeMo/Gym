@@ -165,9 +165,11 @@ def test_an_episode_past_its_deadline_retains_ambiguous_agent_completion() -> No
     events = payload.pop("_ng_failure_events")
     assert events[selected]["operation"] == "episode.deadline"
     assert events[selected]["boundary"] == "environment"
+    assert events[selected]["failure_kind"] == "environment_server_timeout"
     assert events[selected]["foreign_error"]["exception_type"].endswith("TimeoutError")
     assert payload == {
         "_ng_failure_class": "environment_server_failed",
+        "_ng_failure_kind": "environment_server_timeout",
         "_ng_failure_terminal": False,
         "_ng_failure_message": "Episode timed out",
         "_ng_failure_stage": None,
