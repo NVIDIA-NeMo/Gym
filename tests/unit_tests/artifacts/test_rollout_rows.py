@@ -4,11 +4,14 @@
 
 import base64
 import copy
+import enum
 import hashlib
+import logging
 
+import orjson
 import pytest
 
-from nemo_gym.artifacts.rollout_rows import _without_inline_media
+from nemo_gym.artifacts.rollout_rows import _without_inline_media, dumps_row
 
 
 IMAGE = base64.b64encode(bytes(range(256)) * 20).decode()  # 5,120 bytes
@@ -90,3 +93,66 @@ def test_the_row_given_is_not_changed():
     _without_inline_media(row)
 
     assert row == before
+
+
+class _Level(enum.IntEnum):
+    HIGH = 3
+
+
+def tool_call_with(limit: object) -> dict:
+    """A row whose tool call asks for ``limit`` lines, beside values orjson writes at the edge of its range."""
+    return {"output": [{"arguments": {"limit": limit, "offset": 2**64 - 1, "lines": [limit, -(2**63), True]}}]}
+
+
+@pytest.mark.parametrize(
+    ("wide", "written_as"),
+    [
+        (2**64, float(2**64)),
+        (-(2**63) - 1, float(-(2**63) - 1)),
+        (10**30, 1e30),
+        (10**400, None),
+        (-(10**400), None),
+    ],
+    ids=["above the range", "below the range", "31 digits", "too large for a float", "too small for a float"],
+)
+def test_an_integer_outside_64_bits_is_written_as_a_float_and_replaced_in_the_row(wide, written_as, caplog):
+    # A model can write an integer of any size into a tool call, and orjson refuses to write one outside 64 bits.
+    row = {"_ng_task_index": 7, "_ng_rollout_index": 2, "level": _Level.HIGH, "pair": (wide, "kept")}
+    row |= tool_call_with(wide)
+    with pytest.raises(TypeError, match="64-bit"):
+        orjson.dumps(row)
+
+    with caplog.at_level(logging.WARNING, logger="nemo_gym.artifacts.rollout_rows"):
+        line = dumps_row(row)
+
+    expected = {"_ng_task_index": 7, "_ng_rollout_index": 2, "level": 3, "pair": [written_as, "kept"]}
+    expected |= tool_call_with(written_as)
+    assert orjson.loads(line) == expected
+    # The row in memory is the row that was written, so a later write of it succeeds and agrees.
+    assert row == expected and type(row["output"][0]["arguments"]["limit"]) is type(written_as)
+    assert orjson.dumps(row) == line
+    assert "(task 7, rollout 2) holds an integer outside 64 bits" in caplog.text
+
+
+def test_a_row_orjson_writes_is_written_unchanged_and_without_a_warning(caplog):
+    row = tool_call_with(2**64 - 1) | {"level": _Level.HIGH}
+    before = copy.deepcopy(row)
+
+    with caplog.at_level(logging.WARNING, logger="nemo_gym.artifacts.rollout_rows"):
+        assert dumps_row(row) == orjson.dumps(before)
+
+    assert row == before and caplog.text == ""
+
+
+@pytest.mark.parametrize("wide_first", [False, True], ids=["unwritable value first", "wide integer first"])
+def test_a_row_orjson_refuses_for_another_reason_still_raises(wide_first):
+    row = tool_call_with(10**30) | {"unwritable": object()}
+    if not wide_first:
+        row = {"unwritable": row.pop("unwritable")} | row
+
+    with pytest.raises(TypeError, match="not JSON serializable"):
+        dumps_row(row)
+
+    # orjson reports the first value it cannot write: the integers are replaced only when it met one of them first.
+    assert row["output"][0]["arguments"]["limit"] == (1e30 if wide_first else 10**30)
+    assert type(row["output"][0]["arguments"]["limit"]) is (float if wide_first else int)

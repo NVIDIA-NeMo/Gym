@@ -17467,6 +17467,37 @@ class TestRunRecordWriter:
         for row in failures:
             assert row["ng_trajectory"] == {"model_calls": [{"request": request_with(REFERENCE)}]}
 
+    def test_an_outcome_with_an_integer_outside_64_bits_is_written(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from nemo_gym.rollouts.rollout_collection import _RunRecordWriter
+        from tests.unit_tests.artifacts.test_rollout_rows import tool_call_with
+
+        monkeypatch.setenv("NEMO_GYM_MAX_ROLLOUT_ATTEMPTS", "3")
+        writer = _RunRecordWriter(tmp_path, "step_1", record_omitted_rollouts=True)
+        scored = {TASK_INDEX_KEY_NAME: 0, ROLLOUT_INDEX_KEY_NAME: 0, "reward": 1.0, "response": tool_call_with(10**30)}
+        failed = {
+            TASK_INDEX_KEY_NAME: 1,
+            ROLLOUT_INDEX_KEY_NAME: 0,
+            NG_FAILURE_CLASS_KEY: "agent_run_error",
+            "_ng_failure_partial_response": tool_call_with(10**30),
+        }
+        interrupted = {
+            TASK_INDEX_KEY_NAME: 2,
+            ROLLOUT_INDEX_KEY_NAME: 0,
+            NG_NO_PERSIST_KEY: True,
+            "evidence": tool_call_with(10**30),
+        }
+
+        for result in (scored, failed, interrupted):
+            writer.write(result)
+
+        [rollout] = self._lines(writer.rollouts_fpath)
+        assert rollout["response"] == tool_call_with(1e30)
+        failure, omitted = self._lines(writer.failures_fpath)
+        assert failure["_ng_failure_partial_response"] == tool_call_with(1e30)
+        assert omitted[NG_OMITTED_ROLLOUT_KEY] is True and omitted["evidence"] == tool_call_with(1e30)
+
     def test_a_failure_row_with_referenced_media_restores_them_after_it_is_written(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

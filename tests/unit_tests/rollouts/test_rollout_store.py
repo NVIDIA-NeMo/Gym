@@ -39,7 +39,7 @@ from nemo_gym.rollouts.rollout_recovery import (
 )
 from nemo_gym.rollouts.rollout_store import RolloutStore, incomplete_run_export_error
 from nemo_gym.utils.path_utils import failures_path_for, rerun_masked_journal_path_for
-from tests.unit_tests.artifacts.test_rollout_rows import DATA_URL, REFERENCE, request_with
+from tests.unit_tests.artifacts.test_rollout_rows import DATA_URL, REFERENCE, request_with, tool_call_with
 
 
 @pytest.fixture
@@ -106,6 +106,32 @@ def test_a_failure_row_is_saved_without_inline_media_and_a_scored_row_keeps_it(p
     # One copy of the image is left in the failures file: the saved answer's.
     assert failures_path_for(output).read_text().count(DATA_URL) == 1
     assert saved.selected("success") == [scored | {"reward": 1.0, "response": answer} | evidence]
+
+
+@pytest.mark.parametrize(("wide", "saved_as"), [(10**30, 1e30), (10**400, None)])
+def test_an_outcome_with_an_integer_outside_64_bits_is_saved(prepared_run, wide, saved_as):
+    # A model can write an integer of any size into a tool call, and orjson refuses to write one outside 64 bits.
+    output, prepare = prepared_run
+    with RolloutStore.start_or_resume(output, prepare, resume=False) as store:
+        scored, failed = store.pending(3)
+        store.record_dispatches([scored, failed])
+        result = scored | {"reward": 1.0, "response": tool_call_with(wide)}
+        store.record_outcome(result)
+        # The caller's row holds what was saved, so its later writes of the row succeed.
+        assert result["response"] == tool_call_with(saved_as)
+        store.record_outcome(
+            failed | {"_ng_failure_class": "agent_run_error", "_ng_failure_partial_response": tool_call_with(wide)}
+        )
+        store.record_unstarted(
+            failed | {"_ng_omitted_rollout": True, "_ng_dispatch_drained": True, "evidence": tool_call_with(wide)}
+        )
+
+    saved = RolloutStore.read(output)
+    assert saved.selected("success") == [scored | {"reward": 1.0, "response": tool_call_with(saved_as)}]
+    [failure] = saved.failures()
+    assert failure["_ng_failure_partial_response"] == tool_call_with(saved_as)
+    unstarted = orjson.loads(failures_path_for(output).read_bytes().splitlines()[-1])
+    assert unstarted["_ng_omitted_rollout"] is True and unstarted["evidence"] == tool_call_with(saved_as)
 
 
 def test_a_failed_rollout_runs_again_with_its_full_input(tmp_path):
