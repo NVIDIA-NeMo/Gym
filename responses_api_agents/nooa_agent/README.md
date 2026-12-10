@@ -155,8 +155,10 @@ a bundle does not update its worker code from the controller: prepare a new bund
 
 Without a supplied bundle, the runtime packages the launching Gym checkout with its unchanged root `pyproject.toml`
 and full core dependency set. Tracked package source and assets are copied with their current contents; untracked
-files, Git metadata and caches are excluded. This source-building path still requires Git and a checkout. Both paths
-install into NOOA's private Python, leaving the task's Python environment unchanged.
+files, Git metadata and caches are excluded. Each agent server process packages the checkout once, at its first
+sandboxed session, and its later sessions stage that package: restart the agent server to stage later source edits.
+This source-building path still requires Git and a checkout. Both paths install into NOOA's private Python, leaving
+the task's Python environment unchanged.
 Agent and resource sessions use Gym's existing `single_agent_turn` environment. Agent close returns the evidence and final
 Resources cookies before verification; Resources closes its sandbox afterward.
 
