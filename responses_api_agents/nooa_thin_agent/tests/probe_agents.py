@@ -70,3 +70,13 @@ class RaisingCleanupAgent(ShellAgent):
             return await self.act(task)
         finally:
             raise RuntimeError("teardown failed")
+
+
+class BlockingAgent(ShellAgent):
+    """A tool call that blocks the event loop, so the worker cannot act on SIGTERM and is killed."""
+
+    async def shell(self, command: str) -> str:
+        import time
+
+        time.sleep(600)  # no await: the loop never runs the stop handler
+        return "unreachable"

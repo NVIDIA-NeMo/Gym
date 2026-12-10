@@ -259,6 +259,41 @@ def _task(body: NeMoGymResponseCreateParamsNonStreaming) -> tuple[str, list[Medi
 _INCOMPLETE_STOP_REASONS = frozenset({"policy_budget_exceeded", "max_output_tokens_exceeded", "timeout_exceeded"})
 
 
+# The version of the payload this agent writes for NOOA's worker, and of the result it reads back.
+PAYLOAD_VERSION = 1
+
+
+def _settle_checkpoint(episode: GymEpisode, *, timed_out: bool) -> GymEpisode:
+    """Say what a worker's last checkpoint means, from how the supervisor saw the worker end.
+
+    NOOA's worker writes the episode so far after every model call, under the stop reason ``checkpoint``, and
+    replaces it with its final result. A ``checkpoint`` that is still there means the worker was killed without
+    warning. When the supervisor stopped it at the budget, that is a budget stop like any other: the sandbox holds
+    the work, and the rollout is graded as incomplete. Any other end is a failure, which keeps the records the
+    checkpoint holds.
+    """
+    if episode.stop_reason != "checkpoint":
+        return episode
+    calls = len(episode.model_calls)
+    if timed_out:
+        episode.stop_reason = "timeout_exceeded"
+        episode.error = f"the worker was killed at its budget; its last checkpoint holds {calls} model call(s)"
+    else:
+        episode.stop_reason = "error"
+        episode.error = f"the worker ended without a final result; its last checkpoint holds {calls} model call(s)"
+    return episode
+
+
+def _check_payload_version(episode: GymEpisode) -> None:
+    """Refuse a result written in another version of the format. A worker from before versions wrote none."""
+    written = (episode.runtime or {}).get("payload_version")
+    if written is not None and str(written) != str(PAYLOAD_VERSION):
+        raise RuntimeError(
+            f"NOOA's worker wrote result version {written}, but this agent reads version {PAYLOAD_VERSION}: "
+            "the NOOA in the sandbox and this agent do not match"
+        )
+
+
 def _zero_usage() -> NeMoGymResponseUsage:
     return NeMoGymResponseUsage(
         input_tokens=0,
@@ -503,6 +538,7 @@ class NOOAThinAgent(SimpleResponsesAPIAgent):
     ) -> dict[str, Any]:
         """What ``nooa_bench.gym_worker`` needs for one episode, in either execution mode."""
         return {
+            "payload_version": PAYLOAD_VERSION,
             "task": task,
             "agent": self.config.agent,
             # Gym's model server holds every request; the result need not repeat them.
@@ -572,12 +608,15 @@ class NOOAThinAgent(SimpleResponsesAPIAgent):
                 if session.cleanup["timed_out"]:
                     raise TimeoutError(f"NOOA worker was stopped at its {budget:.0f}s budget; tail: {log}") from error
                 raise RuntimeError(f"NOOA worker exited without a result; output log tail: {log}") from error
+            _check_payload_version(episode)
             # The supervisor's receipt is the authority on budget stops: a `timeout_exceeded` result it
             # does not vouch for (a stop the worker was not asked for, or a forged file) is not gradable.
             if episode.stop_reason == "timeout_exceeded" and not session.cleanup["timed_out"]:
                 raise RuntimeError(
                     "NOOA worker reported a budget stop, but the supervisor did not stop it at the budget"
                 )
+            # A checkpoint that was never replaced: the worker was killed without warning.
+            episode = _settle_checkpoint(episode, timed_out=bool(session.cleanup["timed_out"]))
             if artifacts:
                 await self._collect_artifacts(state, artifacts)
             return episode

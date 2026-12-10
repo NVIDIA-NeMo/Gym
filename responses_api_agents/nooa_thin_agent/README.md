@@ -164,7 +164,7 @@ task with a stdio or SSE server is refused by the environment server.
 - A resources server that lives in another uv workspace needs its own `uv.toml`, because that workspace's
   `exclude-newer` setting breaks Gym's install.
 - The worker this agent starts is NOOA's own (`nooa_bench.gym_worker`). The pin in `pyproject.toml` names the NOOA
-  commit that carries it; today that is a commit of NVIDIA-NeMo/labs-OO-Agents#742, which is not merged.
+  commit that carries it; today that is the head of NVIDIA-NeMo/labs-OO-Agents#754 (checkpoints after every model call, and the payload version), which is not merged; the worker itself (#742) is on NOOA's main branch.
 - To develop against a local NOOA checkout, install all four NOOA packages from that one checkout over the pinned
   ones, in `.venv-host` and in the environment Gym builds for the server (`.venv`): a runtime cannot mix a `nooa`
   pinned to a commit with a local `nooa-bench`.

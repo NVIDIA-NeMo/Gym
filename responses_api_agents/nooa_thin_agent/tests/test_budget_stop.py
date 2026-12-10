@@ -276,6 +276,27 @@ async def test_slow_agent_cleanup_cannot_defeat_the_checkpoint(tmp_path, monkeyp
     assert response.status == "incomplete" and agent_outcome_policy(response) is OutcomeAction.VERIFY
 
 
+async def test_a_worker_that_cannot_act_on_the_stop_is_graded_from_its_last_checkpoint(tmp_path, monkeypatch):
+    """A worker whose event loop is blocked cannot write its result when the supervisor stops it, and is
+    killed after the grace period. NOOA's worker saved the episode after its last model call; the supervisor
+    vouches for the budget stop, so the rollout is graded as incomplete with the calls it made."""
+    log: list[dict] = []
+    release = asyncio.Event()
+    server, task, port = await _serve(_stalling_app(log, release))
+    try:
+        run = await _supervised_worker(tmp_path, port, budget=10, grace=3, agent="probe_agents:BlockingAgent")
+    finally:
+        release.set()
+        server.should_exit = True
+        await task
+    assert len(log) == 1  # one model call, then the tool call blocked
+    assert run.receipt["timed_out"] is True and run.receipt["return_code"] not in (0, None)
+    episode = GymEpisode.from_json(run.result.read_text())
+    assert episode.stop_reason == "checkpoint" and [r.status_code for r in episode.model_calls] == [200]
+    state, response = await _collect_through_the_agent(run, monkeypatch)
+    assert response.status == "incomplete" and agent_outcome_policy(response) is OutcomeAction.VERIFY
+
+
 async def test_a_stop_before_the_run_starts_leaves_no_result_and_fails(tmp_path, monkeypatch):
     """A worker stopped while it is still importing NOOA has no handler installed yet and no
     episode to render: nothing is left behind, and Gym keeps the infrastructure failure (504).

@@ -825,3 +825,40 @@ def test_the_final_text_is_the_agents_report_not_a_dump_of_its_result():
     assert _final_text("DONE") == "DONE"
     assert _final_text({"answer": 42}) == "{'answer': 42}"
     assert _final_text({"report": "  "}) == "{'report': '  '}"
+
+
+@pytest.mark.parametrize(
+    "timed_out, stop_reason, said",
+    [(True, "timeout_exceeded", "killed at its budget"), (False, "error", "ended without a final result")],
+)
+def test_a_checkpoint_left_behind_is_settled_by_how_the_supervisor_saw_the_worker_end(timed_out, stop_reason, said):
+    from responses_api_agents.nooa_thin_agent.app import _settle_checkpoint
+
+    episode = _episode(stop_reason="checkpoint", calls=2)
+    settled = _settle_checkpoint(episode, timed_out=timed_out)
+    assert settled.stop_reason == stop_reason and said in settled.error
+    assert "2 model call(s)" in settled.error and len(settled.model_calls) == 2  # the records are kept
+    # A finished result is left as it is.
+    done = _episode(stop_reason="completed")
+    assert _settle_checkpoint(done, timed_out=timed_out).stop_reason == "completed"
+
+
+def test_a_result_of_another_payload_version_is_refused():
+    from responses_api_agents.nooa_thin_agent.app import PAYLOAD_VERSION, _check_payload_version
+
+    episode = _episode()
+    _check_payload_version(episode)  # a worker from before versions wrote none
+    episode.runtime["payload_version"] = str(PAYLOAD_VERSION)
+    _check_payload_version(episode)
+    episode.runtime["payload_version"] = "2"
+    with pytest.raises(RuntimeError, match="do not match"):
+        _check_payload_version(episode)
+
+
+def test_the_payload_names_its_version():
+    from responses_api_agents.nooa_thin_agent.app import PAYLOAD_VERSION
+
+    agent = _agent()
+    state = NOOAThinSession(request=_seed_request(), sandbox=_Sandbox(), workdir="/app")
+    payload = agent._payload(state, "task", "http://model/v1", _params(input="task"))
+    assert payload["payload_version"] == PAYLOAD_VERSION == 1
