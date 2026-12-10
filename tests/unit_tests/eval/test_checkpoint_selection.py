@@ -21,6 +21,7 @@ import numpy as np
 import pytest
 
 from nemo_gym.config.config_types import ConfigError
+from nemo_gym.eval.comparison.report import render_key_metrics_tables, render_markdown
 from nemo_gym.eval.comparison.runner import build_comparison_result
 from nemo_gym.eval.comparison.schema import ComparisonConfig
 from nemo_gym.eval.comparison.selection import expected_selection_bias
@@ -310,17 +311,28 @@ def test_all_candidates_compare_independently_with_pooled_sources_and_overrides(
     assert [comparison.candidate_index for comparison in result.comparisons] == [0, 1]
     rewards = [next(row for row in comparison.metrics if row.metric == METRIC) for comparison in result.comparisons]
     assert [row.candidates[0].delta for row in rewards] == pytest.approx([0.5, 0.2])
+    # The numbers and per-task movements match a standalone comparison. Only checkpoint references differ.
+    references = {
+        "candidate_index": True,
+        "metrics": {"__all__": {"present_in"}},
+        "flips": {"__all__": {"candidate_index"}},
+    }
     for index, expected in enumerate(ordinary):
         assert result.baseline == expected.baseline
         assert result.candidates[index].model_dump(exclude={"index"}) == expected.candidates[0].model_dump(
             exclude={"index"}
         )
-        assert (
-            result.comparisons[index].model_dump(exclude={"candidate_index"}) == expected.comparisons[0].model_dump()
-        )
+        pair = result.comparisons[index]
+        (standalone,) = expected.comparisons
+        assert pair.model_dump(exclude=references) == standalone.model_dump(exclude=references)
+        assert [summary.candidate_index for summary in pair.flips] == [index]
+        for row, original in zip(pair.metrics, standalone.metrics, strict=True):
+            assert row.present_in == [
+                f"candidate[{index}]" if side == "candidate[0]" else side for side in original.present_in
+            ]
 
 
-def test_all_candidates_rank_once_and_keep_excluded_checkpoint_comparison(tmp_path):
+def test_all_candidates_report_bias_only_for_the_best_metric_and_keep_excluded_checkpoint(tmp_path):
     def write(name, score, aux):
         metrics = {"aux": aux}
         repeats = [{"_ng_rollout_index": i, "aux": aux} for i in range(2)]
@@ -363,17 +375,25 @@ def test_unranked_candidates_can_share_a_source_across_pairs(tmp_path):
     left = _write_run(tmp_path, "left", [_entry([0.4, 0.4])])
     right = _write_run(tmp_path, "right", [_entry([0.8, 0.8])])
 
-    def compare(groups):
+    def compare(groups, *, maximize=None):
         return build_comparison_result(
             ComparisonConfig(
-                baseline_rollouts_jsonl_fpath=base, candidate_rollouts_jsonl_fpaths=groups, all_candidates=True
+                baseline_rollouts_jsonl_fpath=base,
+                candidate_rollouts_jsonl_fpaths=groups,
+                all_candidates=True,
+                maximize=maximize,
             ),
             "gym eval compare",
         )
 
-    result = compare([base, [shared, left], [shared, right]])
+    groups = [[shared, left], [shared, right]]
+    result = compare(groups)
     rewards = [next(row for row in comparison.metrics if row.metric == METRIC) for comparison in result.comparisons]
-    assert [row.candidates[0].delta for row in rewards] == pytest.approx([0, 0.3, 0.5])
+    assert [row.candidates[0].delta for row in rewards] == pytest.approx([0.3, 0.5])
+    self_comparison, _ = compare([base, left]).comparisons
+    assert next(row for row in self_comparison.metrics if row.metric == METRIC).candidates[0].delta == 0
+    with pytest.raises(ConfigError, match=r"reused by candidate\[0\] and candidate\[2\]"):
+        compare(groups, maximize=METRIC)
     with pytest.raises(ConfigError, match=r"reused by candidate\[1\] and candidate\[2\]"):
         compare([left, [shared, shared]])
     with pytest.raises(ConfigError, match=r"reused by baseline\[0\] and candidate\[1\]"):
@@ -381,24 +401,40 @@ def test_unranked_candidates_can_share_a_source_across_pairs(tmp_path):
 
 
 def test_disjoint_metrics_in_one_pair_preserve_other_candidate_comparisons(tmp_path):
-    def write(name, metric, value):
-        entry = {"agent_ref": {"name": "agent"}, "agent_metrics": {metric: value}, "repeat_level_metrics": []}
+    def write(name, metric, value, *, missing_count=0):
+        repeats = [{"_ng_rollout_index": 0, metric: value, "sample_count": 1, "missing_count": missing_count}]
+        entry = {"agent_ref": {"name": "agent"}, "agent_metrics": {metric: value}, "repeat_level_metrics": repeats}
         return _write_run(tmp_path, name, [entry])
 
     base = write("baseline", METRIC, 3)
-    different = write("different", "aux", 8)
     comparable = write("comparable", METRIC, 7)
-    result = build_comparison_result(
-        ComparisonConfig(
-            baseline_rollouts_jsonl_fpath=base,
-            candidate_rollouts_jsonl_fpaths=[different, comparable],
-            all_candidates=True,
-        ),
-        "gym eval compare",
-    )
+    different = write("different", "aux", 8, missing_count=1)
+
+    def compare(candidates):
+        return build_comparison_result(
+            ComparisonConfig(
+                baseline_rollouts_jsonl_fpath=base, candidate_rollouts_jsonl_fpaths=candidates, all_candidates=True
+            ),
+            "gym eval compare",
+        )
+
+    with pytest.warns(UserWarning, match=r"Candidate\[0\] agent 'agent' has incomplete"):
+        with pytest.raises(ConfigError, match="Baseline and candidate share no metric keys"):
+            compare([different])
+    with pytest.warns(UserWarning, match=r"Candidate\[1\] agent 'agent' has incomplete"):
+        result = compare([comparable, different])
     first, second = result.comparisons
-    only_baseline, only_candidate = first.metrics
+    assert first.metrics[0].candidates[0].delta == 4
+    only_baseline, only_candidate = second.metrics
     assert (only_baseline.metric, only_baseline.baseline.value, only_baseline.candidates) == (METRIC, 3, [None])
+    assert only_baseline.present_in == ["baseline"]
     assert (only_candidate.metric, only_candidate.baseline, only_candidate.candidates[0].value) == ("aux", None, 8)
+    assert only_candidate.present_in == ["candidate[1]"]
     assert only_candidate.candidates[0].delta is None
-    assert second.metrics[0].candidates[0].delta == 4
+
+    first_table, second_table = render_key_metrics_tables(result)
+    assert first_table.caption is None
+    assert "no metrics in common" in second_table.caption
+    first_section, second_section = render_markdown(result).split("## Candidate 2 (different) vs baseline\n")
+    assert second_table.caption not in first_section
+    assert second_table.caption in second_section

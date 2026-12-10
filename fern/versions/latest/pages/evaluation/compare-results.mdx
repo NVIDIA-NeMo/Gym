@@ -72,9 +72,9 @@ gym eval compare \
     --all-candidates
 ```
 
-In A’s **Key metrics** table, Δ is A minus baseline. In B’s table, Δ is B minus the same baseline. To also select the checkpoint with the highest mean reward, add `--maximize mean/reward`. Gym then estimates selection bias only for the selected checkpoint’s mean reward. With one candidate, the flag produces the usual single comparison.
+**Candidate 1 (a) vs baseline** is the first checkpoint supplied. Its **Key metrics** table gives Δ as A minus baseline. Under **Candidate 2 (b) vs baseline**, Δ is B minus the same baseline. Add `--maximize mean/reward` to mark the checkpoint with the highest mean reward as **(selected)** and estimate bias for that checkpoint’s mean reward. With one candidate, the flag produces the usual single comparison.
 
-For multiple checkpoints, each JSON entry in `comparisons` contains one checkpoint’s metric values and task flips and identifies that checkpoint by its zero-based `candidate_index` in the top-level `candidates` list.
+With `--all-candidates` and two or more checkpoints, each JSON entry in `comparisons` contains one checkpoint’s metric values and task flips. Its `candidate_index` is the zero-based index in the top-level `candidates` list. The metric rows’ `present_in` labels and the task-flip summary’s `candidate_index` use the same numbering. For example, B is `candidate[1]`, and its value is the sole candidate value in each of B’s metric rows.
 
 ### Pool independent runs
 

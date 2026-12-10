@@ -127,8 +127,21 @@ def _pair_title(result: ComparisonResult, comparison: AgentComparison) -> str:
     index = comparison.candidate_index
     if index is None:
         return ""
-    selected = " (selected)" if result.selection is not None and index == result.selection.winner_index else ""
-    return f"Candidate {index + 1} vs baseline{selected}"
+    title = f"Candidate {index + 1} ({result.candidates[index].label}) vs baseline"
+    if result.selection is not None:
+        if index == result.selection.winner_index:
+            return f"{title} (selected)"
+        if result.selection.candidates[index].score is None:
+            return f"{title} (excluded from selection)"
+    return title
+
+
+def _no_shared_metrics_note(comparison: AgentComparison) -> str | None:
+    if comparison.candidate_index is not None and not any(
+        row.baseline is not None and any(row.candidates) for row in comparison.metrics
+    ):
+        return "This candidate and the baseline have no metrics in common, so no metric delta is available."
+    return None
 
 
 def _selection_lines(result: ComparisonResult, *, markdown: bool = False) -> list[str]:
@@ -139,7 +152,8 @@ def _selection_lines(result: ComparisonResult, *, markdown: bool = False) -> lis
 
     def checkpoint(index: int) -> str:
         paths = ", ".join(map(str, selection.candidates[index].run_paths))
-        return f"checkpoint {index + 1} ({paths})"
+        label = "candidate" if len(result.candidates) > 1 else "checkpoint"
+        return f"{label} {index + 1} ({paths})"
 
     comparison = next(c for c in result.comparisons if c.candidate_index in (None, selection.winner_index))
     value = next(row for row in comparison.metrics if row.metric == selection.metric).candidates[0]
@@ -349,34 +363,42 @@ def _select_shown_flips(summary: FlipSummary) -> List:
 
 def render_markdown(result: ComparisonResult) -> str:
     lines: List[str] = ["# gym eval compare", ""]
+    provenance = [
+        f"Generated {result.generated_at} by nemo-gym {result.nemo_gym_version}.",
+        "",
+        f"Command: `{result.command}`",
+        "",
+    ]
     if result.selection is not None:
         lines += ["### Checkpoint selection", "", "\n\n".join(_selection_lines(result, markdown=True)), ""]
     lines += _pooled_source_tables(result)
     if result.baseline.sources or any(run.sources for run in result.candidates):
         lines.append("")
+    if any(comparison.candidate_index is not None for comparison in result.comparisons):
+        lines += provenance
 
     for comparison in result.comparisons:
         candidates = result.candidates
+        presence_labels = {}
         if comparison.candidate_index is not None:
-            candidates = [result.candidates[comparison.candidate_index]]
+            index = comparison.candidate_index
+            candidates = [result.candidates[index]]
+            presence_labels = {"baseline": "Baseline", f"candidate[{index}]": f"Candidate {index + 1}"}
             lines += [f"## {_pair_title(result, comparison)}", ""]
         elif len(result.comparisons) > 1:
             lines += [f"## Agent: `{comparison.baseline_agent}`", ""]
         candidate_labels = _candidate_labels(candidates)
         lines += _run_summary_table(result.baseline, candidates, comparison)
         lines.append("")
-        if comparison.candidate_index in (None, 0):
-            lines += [
-                f"Generated {result.generated_at} by nemo-gym {result.nemo_gym_version}.",
-                "",
-                f"Command: `{result.command}`",
-                "",
-            ]
+        if comparison.candidate_index is None:
+            lines += provenance
 
         key_rows = [row for row in comparison.metrics if row.is_key_metric]
         other_rows = [row for row in comparison.metrics if not row.is_key_metric]
 
         lines += ["### Key metrics", ""]
+        if note := _no_shared_metrics_note(comparison):
+            lines += [note, ""]
         if key_rows:
             lines += _metric_table(key_rows, candidate_labels, confidence_level=result.confidence_level)
         else:
@@ -410,12 +432,11 @@ def render_markdown(result: ComparisonResult) -> str:
                 "A metric may be unavailable in one run; different `--num-repeats` can also change "
                 "pass@k metric names.",
                 "",
-                *(
-                    f"- `{row.metric}` — {', '.join(row.present_in) or 'no numeric value on either side'}"
-                    for row in one_sided
-                ),
-                "",
             ]
+            for row in one_sided:
+                sources = ", ".join(presence_labels.get(side, side) for side in row.present_in)
+                lines.append(f"- `{row.metric}` — {sources or 'no numeric value on either side'}")
+            lines.append("")
 
         if comparison.notes:
             lines += ["### Notes", "", *(f"- {note}" for note in comparison.notes), ""]
@@ -484,7 +505,8 @@ def render_key_metrics_tables(result: ComparisonResult) -> List["Table"]:
     tables: List["Table"] = []
     for comparison in result.comparisons:
         pair = _pair_title(result, comparison)
-        table = Table(title=f"{pair} — Key metrics" if pair else f"Key metrics — {comparison.baseline_agent}")
+        table = Table(title=f"{escape(pair)} — Key metrics" if pair else f"Key metrics — {comparison.baseline_agent}")
+        table.caption = _no_shared_metrics_note(comparison)
         table.add_column("Metric")
         table.add_column(DELTA_HEADER, justify="right")
         table.add_column(_delta_ci_header(result.confidence_level))
