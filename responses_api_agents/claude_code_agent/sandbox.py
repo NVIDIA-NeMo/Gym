@@ -226,6 +226,8 @@ class ClaudeCodeSandboxSession(AgentSessionState):
 
     async def collect_artifacts(self) -> ClaudeCodeArtifacts:
         """Copy dedicated stdout and transcripts after confirmed harness termination."""
+        if self.session.expired_before_launch:
+            return ClaudeCodeArtifacts("")  # A rollout stop arrived before launch, so Claude Code never ran.
         try:
             self.stderr = (await self.read_text("stderr.log"))[-16000:]
         except Exception:
@@ -233,6 +235,10 @@ class ClaudeCodeSandboxSession(AgentSessionState):
         try:
             events = await self.read_text("events.jsonl")
         except Exception as error:
+            if self.session.expired and await self._events_absent():
+                # A rollout stop can end the runner after launch but before it opens Claude Code's output.
+                LOG.warning("Claude Code wrote no events before a rollout stop ended it; keeping an empty transcript")
+                return ClaudeCodeArtifacts("")
             logs = await self.session.read_output_log()
             raise RuntimeError(f"Claude runner returned no events: {(self.stderr or logs)[-16000:]}") from error
         try:
@@ -258,3 +264,16 @@ class ClaudeCodeSandboxSession(AgentSessionState):
         except Exception:
             LOG.warning("Could not collect Claude native transcripts", exc_info=True)
         return ClaudeCodeArtifacts(events=events, transcripts=transcripts)
+
+    async def _events_absent(self) -> bool:
+        """Whether the session directory exists without events.jsonl; an unclear answer counts as present."""
+        directory = quote(self.session.session_dir)
+        events = quote(f"{self.session.session_dir}/events.jsonl")
+        try:
+            probe = await self.session.sandbox.exec(
+                f"if [ -e {events} ]; then echo present; elif [ -d {directory} ]; then echo absent; fi", timeout_s=10
+            )
+        except Exception:
+            LOG.warning("Could not check for Claude Code events after a rollout stop", exc_info=True)
+            return False
+        return probe.return_code == 0 and not probe.error_type and (probe.stdout or "").strip() == "absent"

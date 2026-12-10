@@ -15,7 +15,14 @@ from fastapi import HTTPException, Request
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
-from nemo_gym.agents import AGENT_SESSION_COOKIE_KEY, AgentSeedRejectedError, AgentSeedSessionRequest
+from nemo_gym.agents import (
+    AGENT_SESSION_COOKIE_KEY,
+    ROLLOUT_STOP_METADATA_KEY,
+    AgentSeedRejectedError,
+    AgentSeedSessionRequest,
+    AgentSessionState,
+    SandboxSession,
+)
 from nemo_gym.client import ServerClient
 from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
 from responses_api_agents.claude_code_agent import app
@@ -311,6 +318,7 @@ async def test_native_events_outcome_and_shared_command_options(monkeypatch, tim
         request=seed(),
         runtime="/runtime",
         session=SimpleNamespace(
+            expired=False,
             session_dir="/tmp/session",
             root_dir="/tmp/session",
             workdir="/app",
@@ -340,12 +348,123 @@ async def test_native_events_outcome_and_shared_command_options(monkeypatch, tim
     assert "model_call_ownership_unavailable" in [gap.code for gap in state.observations.gaps]
 
 
+def stopped_session(*, stopped: bool, sandbox=None, return_code: int | None = -15) -> SandboxSession:
+    """A session whose run ended at its time limit; ``stopped`` makes that end a rollout stop's expiry. A
+    ``return_code`` of None is the supervisor's receipt for a stop that kept the harness from launching."""
+    session = SandboxSession(
+        sandbox=sandbox or SimpleNamespace(), session_dir="/tmp/session", workdir="/app", harness="Claude Code"
+    )
+    session._expire_requested = stopped
+    session.expire_reason = "budget" if stopped else None
+    session.cleanup = {"cleanup_confirmed": True, "return_code": return_code, "timed_out": True, "error": None}
+    return session
+
+
+async def graded_through_collection(monkeypatch, state):
+    """The agent's response when the session's run ends as its receipt says: the real artifact collection, without
+    a harness launch."""
+
+    async def execute(self, payload, *, timeout, close_timeout):
+        return await self.collect_artifacts()
+
+    monkeypatch.setattr(adapter.ClaudeCodeSandboxSession, "execute", execute)
+    body = NeMoGymResponseCreateParamsNonStreaming(input="Question")
+    return await agent()._sandbox_response(state, body, prompt="Question", system=None)
+
+
+@pytest.mark.asyncio
+async def test_rollout_stop_before_launch_collects_nothing_and_is_graded_as_a_stop(monkeypatch):
+    unreachable = AsyncMock(side_effect=ConnectionError("sandbox unreachable"))
+    sandbox = SimpleNamespace(exec=unreachable, download=unreachable)
+    session = stopped_session(stopped=True, sandbox=sandbox, return_code=None)
+    state = adapter.ClaudeCodeSandboxSession(request=seed(), runtime="/runtime", session=session)
+    assert session.expired_before_launch
+    assert await state.collect_artifacts() == adapter.ClaudeCodeArtifacts("")
+    unreachable.assert_not_awaited()
+
+    response = await graded_through_collection(monkeypatch, state)
+    assert response.status == "incomplete" and response.error is None
+    assert json.loads(response.metadata[ROLLOUT_STOP_METADATA_KEY]) == {"reason": "budget"}
+    assert "ng_agent_outcome" not in response.metadata
+
+
+@pytest.mark.asyncio
+async def test_rollout_stop_before_claude_code_opened_its_events_keeps_an_empty_transcript(monkeypatch):
+    commands = []
+
+    async def exec_(command, **kwargs):
+        commands.append(command)
+        return SimpleNamespace(return_code=0, error_type=None, stdout="absent\n", stderr="")
+
+    async def download(source, destination):
+        raise FileNotFoundError(source)
+
+    # The stop ended the runner after launch, before it redirected Claude Code's stdout to events.jsonl.
+    session = stopped_session(stopped=True, sandbox=SimpleNamespace(exec=exec_, download=download), return_code=143)
+    state = adapter.ClaudeCodeSandboxSession(request=seed(), runtime="/runtime", session=session)
+    assert not session.expired_before_launch
+    assert await state.collect_artifacts() == adapter.ClaudeCodeArtifacts("")
+    assert "/tmp/session/events.jsonl" in commands[-1]
+
+    response = await graded_through_collection(monkeypatch, state)
+    assert response.status == "incomplete" and response.error is None
+    assert json.loads(response.metadata[ROLLOUT_STOP_METADATA_KEY]) == {"reason": "budget"}
+
+    # Without the stop, missing events are still a failure.
+    session._expire_requested = False
+    with pytest.raises(RuntimeError, match="no events"):
+        await state.collect_artifacts()
+
+
+def test_rollout_stop_reaches_the_sandbox_session_running_claude_code():
+    instance = agent()
+    session = stopped_session(stopped=False)
+    state = adapter.ClaudeCodeSandboxSession(request=seed(), runtime="/runtime", session=session)
+    assert instance._rollout_sandbox_session(state) is session
+    assert instance._rollout_sandbox_session(AgentSessionState(request=seed())) is None
+
+
+@pytest.mark.asyncio
+async def test_rollout_stop_of_an_unknown_rollout_is_not_found_rather_than_unsupported():
+    with pytest.raises(HTTPException) as error:
+        await agent().stop_rollout("unknown")
+    assert error.value.status_code == 404
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stopped", [True, False])
+async def test_a_run_a_rollout_stop_ended_is_marked_and_a_plain_timeout_is_not(monkeypatch, stopped):
+    instance = agent()
+    state = adapter.ClaudeCodeSandboxSession(
+        request=seed(), runtime="/runtime", session=stopped_session(stopped=stopped)
+    )
+    events = json.dumps(
+        {"type": "assistant", "message": {"id": "served", "content": [{"type": "text", "text": "partial"}]}}
+    )
+    monkeypatch.setattr(
+        adapter.ClaudeCodeSandboxSession, "execute", AsyncMock(return_value=adapter.ClaudeCodeArtifacts(events))
+    )
+    body = NeMoGymResponseCreateParamsNonStreaming(input="Question")
+    response = await instance._sandbox_response(state, body, prompt="Question", system=None)
+    # Either way the run is verified as a timeout; only the stop carries the marker, and neither a failure kind.
+    assert response.status == "incomplete" and response.error is None
+    assert response.output[0].content[0].text == "partial"
+    metadata = response.metadata or {}
+    if stopped:
+        assert json.loads(metadata[ROLLOUT_STOP_METADATA_KEY]) == {"reason": "budget"}
+    else:
+        assert ROLLOUT_STOP_METADATA_KEY not in metadata
+    assert "ng_agent_outcome" not in metadata
+
+
 @pytest.mark.asyncio
 async def test_artifact_capture_reads_separate_stdout_and_process_info(monkeypatch):
     state = adapter.ClaudeCodeSandboxSession(
         request=seed(),
         runtime="/runtime",
         session=SimpleNamespace(
+            expired=False,
+            expired_before_launch=False,
             session_dir="/tmp/session",
             root_dir="/tmp/session",
             sandbox=SimpleNamespace(exec=AsyncMock(return_value=result(code=1))),
@@ -489,7 +608,9 @@ async def test_sandbox_honors_task_timeout_and_server_ceiling(monkeypatch, metad
     state = adapter.ClaudeCodeSandboxSession(
         request=seed(),
         runtime="/runtime",
-        session=SimpleNamespace(session_dir="/tmp/session", root_dir="/tmp/session", workdir="/app", cleanup=None),
+        session=SimpleNamespace(
+            expired=False, session_dir="/tmp/session", root_dir="/tmp/session", workdir="/app", cleanup=None
+        ),
     )
     execute = AsyncMock(return_value=adapter.ClaudeCodeArtifacts(""))
     monkeypatch.setattr(adapter.ClaudeCodeSandboxSession, "execute", execute)
@@ -576,6 +697,7 @@ async def test_empty_sandbox_output_uses_local_padding(monkeypatch):
         request=seed(),
         runtime="/runtime",
         session=SimpleNamespace(
+            expired=False,
             session_dir="/tmp/session",
             root_dir="/tmp/session",
             workdir="/app",
@@ -601,7 +723,9 @@ async def test_sandbox_only_receives_direct_credentials_without_gym_model_server
     state = adapter.ClaudeCodeSandboxSession(
         request=seed(),
         runtime="/runtime",
-        session=SimpleNamespace(session_dir="/tmp/session", root_dir="/tmp/session", workdir="/app", cleanup=None),
+        session=SimpleNamespace(
+            expired=False, session_dir="/tmp/session", root_dir="/tmp/session", workdir="/app", cleanup=None
+        ),
     )
     execute = AsyncMock(return_value=adapter.ClaudeCodeArtifacts(""))
     monkeypatch.setattr(adapter.ClaudeCodeSandboxSession, "execute", execute)
@@ -806,6 +930,7 @@ async def test_continuation_activations_resume_one_conversation_in_the_session_r
             self.session_dir = session_dir
 
     session = Session(
+        expired=False,
         session_dir="/tmp/session",
         workdir="/app",
         cleanup={"timed_out": False, "return_code": 0, "cleanup_confirmed": True},

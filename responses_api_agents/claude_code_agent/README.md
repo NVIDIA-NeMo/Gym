@@ -345,6 +345,11 @@ capped by the configured `timeout`; missing or invalid values use that ceiling.
 Other metadata keys are rejected with HTTP 422. Setup and cleanup keep their
 separate limits.
 
+`POST /rollouts/<id>/stop` ends a running Claude Code like its deadline does, where the sandbox provider
+supports it. The response stays `incomplete`, so it is verified like a timeout, and its metadata gains
+`ng_rollout_stop`. A stop before launch, or before Claude Code writes its first event, is graded the same way with an
+empty transcript.
+
 The shared `SandboxSession` supervisor stops the harness before reading its
 dedicated stdout stream and native transcripts. The runner keeps `events.jsonl`,
 `stderr.log`, and `runtime.json` separate from supervisor diagnostics. Close returns the observation bundle, disconnects

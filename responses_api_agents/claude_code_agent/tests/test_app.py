@@ -1385,6 +1385,7 @@ class TestCapturedUsage:
             ),
             runtime="/runtime",
             session=SimpleNamespace(
+                expired=False,
                 session_dir="/tmp/session",
                 root_dir="/tmp/session",
                 workdir="/app",
@@ -1416,6 +1417,7 @@ class TestCapturedUsage:
             ),
             runtime="/runtime",
             session=SimpleNamespace(
+                expired=False,
                 session_dir="/tmp/session",
                 root_dir="/tmp/session",
                 workdir="/app",
