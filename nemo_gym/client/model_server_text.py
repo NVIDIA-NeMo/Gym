@@ -66,13 +66,13 @@ class ModelServerTextClient:
     Responses API request fields sent with every call, such as `temperature` or `max_output_tokens`; a call's own
     `**params` override them.
 
-    Await `generate` in async code, on one event loop. Call the client itself in synchronous code: `client("prompt")`
-    returns the reply text, so the client can be passed where a library expects a `Callable[[str], str]`, such as
-    GEPA's `reflection_lm`. Synchronous calls work from any number of threads at once. Called from a thread that runs
-    an event loop, a synchronous call blocks that loop until the reply arrives. Synchronous calls run on one
-    background event loop thread that the process's clients share; while it runs, `generate` sends its calls through
-    it too, so Gym's HTTP client stays on one loop. Call `close` (or use the client as a context manager) when done:
-    the last client to close stops that thread, and it is stopped at interpreter exit otherwise.
+    Await `generate` in async code. Call the client itself in synchronous code: `client("prompt")` returns the reply
+    text, so the client can be passed where a library expects a `Callable[[str], str]`, such as GEPA's
+    `reflection_lm`. Both work from any number of threads and event loops at once; a synchronous call made on a
+    thread that runs an event loop blocks that loop until the reply arrives. Every call runs on one background event
+    loop thread that the process's clients share, from a client's first call until it closes, so Gym's process-wide
+    HTTP client stays on that loop. Call `close` (or use the client as a context manager) when done: the last client
+    to close stops that thread, and it is stopped at interpreter exit otherwise.
     """
 
     def __init__(
@@ -100,30 +100,21 @@ class ModelServerTextClient:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._closed = False
 
-    async def generate(self, prompt: Prompt, **params: Any) -> str:
+    async def generate(self, prompt: Prompt, /, **params: Any) -> str:
         """Send `prompt` (text, or Responses API input items) to the model server and return the reply text.
 
         A reply cut off by `max_output_tokens` after some text returns that text. Raises `aiohttp.ClientResponseError`
         when the model server answers with an error, and `ValueError` when its reply has no message, such as a reply
         cut off before any text.
         """
-        self._check_open()
-        loop = _acquire_loop(start=False)
-        if loop is None:
+        loop = self._hold_loop()
+        if _running_loop() is loop:
             return await self._generate(prompt, params)
-        try:
-            return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(self._generate(prompt, params), loop))
-        finally:
-            _release_loop(loop)
+        return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(self._generate(prompt, params), loop))
 
-    def __call__(self, prompt: Prompt, **params: Any) -> str:
+    def __call__(self, prompt: Prompt, /, **params: Any) -> str:
         """The synchronous form of `generate`."""
-        with self._lock:
-            self._check_open()
-            if self._loop is None or not self._loop.is_running():
-                # The first call, or the loop was stopped at interpreter exit.
-                self._loop = _acquire_loop(start=True)
-            loop = self._loop
+        loop = self._hold_loop()
         if _running_loop() is loop:
             raise RuntimeError("A synchronous model server call cannot run on the client's own event loop thread.")
         future: Future[str] = asyncio.run_coroutine_threadsafe(self._generate(prompt, params), loop)
@@ -149,9 +140,15 @@ class ModelServerTextClient:
     def __exit__(self, *exc_info: object) -> None:
         self.close()
 
-    def _check_open(self) -> None:
-        if self._closed:
-            raise RuntimeError(f"The model server client for {self.model_server!r} is closed.")
+    def _hold_loop(self) -> asyncio.AbstractEventLoop:
+        """The background loop this client holds, acquired on its first call. Raises once the client is closed."""
+        with self._lock:
+            if self._closed:
+                raise RuntimeError(f"The model server client for {self.model_server!r} is closed.")
+            if self._loop is None or self._loop is not _loop:
+                # The first call, or the loop this client held was stopped at interpreter exit.
+                self._loop = _acquire_loop()
+            return self._loop
 
     async def _generate(self, prompt: Prompt, params: Mapping[str, Any]) -> str:
         _bind_http_client_to_running_loop(self._server_client)
@@ -223,16 +220,17 @@ def _running_loop() -> asyncio.AbstractEventLoop | None:
         return None
 
 
-def _acquire_loop(*, start: bool) -> asyncio.AbstractEventLoop | None:
-    """Hold the background loop, starting it when `start` is set; None when it is not running and `start` is not."""
+def _acquire_loop() -> asyncio.AbstractEventLoop:
+    """Hold the background loop, starting it first when it is not running."""
     global _loop, _loop_thread, _loop_users
     with _LOOP_LOCK:
         if _loop is None:
-            if not start:
-                return None
             loop = asyncio.new_event_loop()
+            started = threading.Event()
+            loop.call_soon(started.set)
             thread = threading.Thread(target=loop.run_forever, name="nemo-gym-model-server-text", daemon=True)
             thread.start()
+            started.wait()
             _loop, _loop_thread = loop, thread
         _loop_users += 1
         return _loop

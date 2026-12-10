@@ -18,6 +18,7 @@ import asyncio
 import json
 import socket
 import threading
+import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -134,15 +135,17 @@ async def test_generate_returns_the_final_message_text_and_sends_only_the_given_
     deployment: StubDeployment,
 ) -> None:
     client = ModelServerTextClient("policy_model", head_server=deployment.head_server, temperature=0.5)
+    try:
+        assert await client.generate("hello") == "echo hello (temperature 0.5)"
+        assert await client.generate("hello", temperature=0.0, max_output_tokens=64) == "echo hello (temperature 0.0)"
+        assert await client.generate([{"role": "user", "content": "a"}, {"role": "user", "content": "b"}]) == (
+            "echo a / b (temperature 0.5)"
+        )
 
-    assert await client.generate("hello") == "echo hello (temperature 0.5)"
-    assert await client.generate("hello", temperature=0.0, max_output_tokens=64) == "echo hello (temperature 0.0)"
-    assert await client.generate([{"role": "user", "content": "a"}, {"role": "user", "content": "b"}]) == (
-        "echo a / b (temperature 0.5)"
-    )
-
-    assert deployment.bodies[0] == {"input": "hello", "temperature": 0.5}
-    assert deployment.bodies[1] == {"input": "hello", "temperature": 0.0, "max_output_tokens": 64}
+        assert deployment.bodies[0] == {"input": "hello", "temperature": 0.5}
+        assert deployment.bodies[1] == {"input": "hello", "temperature": 0.0, "max_output_tokens": 64}
+    finally:
+        client.close()
     assert not _loop_thread_alive()
 
 
@@ -156,7 +159,7 @@ def test_sync_call_works_in_a_thread_without_an_event_loop(deployment: StubDeplo
 async def test_sync_call_works_in_a_thread_that_runs_an_event_loop(deployment: StubDeployment) -> None:
     with ModelServerTextClient("policy_model", head_server=deployment.head_server) as reflection_lm:
         assert reflection_lm("from async code") == "echo from async code (temperature None)"
-        # Once the background loop runs, generate goes through it, so Gym's HTTP client stays on one loop.
+        # generate runs on the same background loop, so Gym's HTTP client stays on one loop.
         assert await reflection_lm.generate("awaited") == "echo awaited (temperature None)"
         assert http_client._GLOBAL_AIOHTTP_CLIENT_LOOP is model_server_text._loop
 
@@ -253,7 +256,7 @@ def test_a_sync_call_after_an_asyncio_run_keeps_the_deployments_http_client_sett
         assert asyncio.run(client.generate("third")) == "echo third (temperature None)"
 
 
-async def test_a_routed_generate_survives_another_clients_close(deployment: StubDeployment) -> None:
+async def test_a_generate_in_flight_survives_another_clients_close(deployment: StubDeployment) -> None:
     deployment.delay_s = 0.3
     awaiting = ModelServerTextClient("policy_model", head_server=deployment.head_server)
     holder = ModelServerTextClient("judge_model", head_server=deployment.head_server)
@@ -264,6 +267,8 @@ async def test_a_routed_generate_survives_another_clients_close(deployment: Stub
     await asyncio.to_thread(holder.close)
 
     assert await call == "echo in flight (temperature None)"
+    assert _loop_thread_alive()
+    await asyncio.to_thread(awaiting.close)
     assert not _loop_thread_alive()
 
 
@@ -294,3 +299,47 @@ def test_a_sync_call_on_the_clients_own_loop_thread_raises_instead_of_deadlockin
         future = asyncio.run_coroutine_threadsafe(call_synchronously(), model_server_text._loop)
         with pytest.raises(RuntimeError, match="own event loop thread"):
             future.result(timeout=10)
+
+
+async def test_a_generate_in_flight_keeps_its_http_session_when_the_first_sync_call_starts(
+    deployment: StubDeployment,
+) -> None:
+    deployment.delay_s = 0.3
+    with ModelServerTextClient("policy_model", head_server=deployment.head_server) as client:
+        in_flight = asyncio.create_task(client.generate("async first"))
+        await asyncio.sleep(0.1)
+        sync_reply = await asyncio.to_thread(client, "sync second")
+
+        assert await in_flight == "echo async first (temperature None)"
+        assert sync_reply == "echo sync second (temperature None)"
+
+
+def test_first_calls_racing_a_slow_loop_start_hold_the_loop_once(
+    deployment: StubDeployment, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class SlowStartThread(threading.Thread):
+        def run(self) -> None:
+            time.sleep(0.2)
+            super().run()
+
+    monkeypatch.setattr(model_server_text.threading, "Thread", SlowStartThread)
+    client = ModelServerTextClient("policy_model", head_server=deployment.head_server)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        replies = list(pool.map(client, ["a", "b", "c", "d"]))
+    assert replies == [f"echo {prompt} (temperature None)" for prompt in "abcd"]
+    assert model_server_text._loop_users == 1
+
+    client.close()
+    assert model_server_text._loop_users == 0
+    assert not _loop_thread_alive()
+
+
+def test_a_call_can_override_the_responses_prompt_field(deployment: StubDeployment) -> None:
+    with ModelServerTextClient(
+        "policy_model", head_server=deployment.head_server, prompt={"id": "template_a"}
+    ) as client:
+        client("question")
+        client("question", prompt={"id": "template_b"})
+
+    assert deployment.bodies[0]["prompt"] == {"id": "template_a"}
+    assert deployment.bodies[1]["prompt"] == {"id": "template_b"}

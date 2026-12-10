@@ -92,7 +92,7 @@ client.close()
 - A model server name the config does not declare raises `ServerRefNotFoundError`, which lists the declared model servers. A head server that does not answer raises `HeadServerUnreachableError`.
 - An error reply from the model server raises `aiohttp.ClientResponseError`, and a reply with no message, such as one cut off by `max_output_tokens` before any text, raises `ValueError`. A reply cut off after some text returns that text.
 
-Calling the client itself is the synchronous form, so the client works where a library expects a `Callable[[str], str]`. Synchronous calls work from many threads at once. They share one background event loop thread, which the last client to close stops. In async code, await `generate` instead: a synchronous call made there blocks the event loop until the reply arrives.
+Calling the client itself is the synchronous form, so the client works where a library expects a `Callable[[str], str]`. Both forms work from many threads at once. All calls run on one background event loop thread that the process's clients share, which the last client to close stops. In async code, await `generate`: a synchronous call made there blocks the event loop until the reply arrives.
 
 For example, GEPA's reflection model, where `trainset`, `valset` and `adapter` are your GEPA task data and adapter:
 
