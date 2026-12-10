@@ -749,7 +749,7 @@ class _DocumentTool:
     def command(self, scratch: Path) -> tuple[list[str], str]:
         """The command prefix, and the path under which the tool sees ``scratch``.
 
-        A containerized tool sees nothing of the host but ``scratch``: no host /tmp, home or working directory.
+        A containerized tool sees nothing of the host but ``scratch``: no host /tmp, home, working directory or network.
         """
         if self.apptainer is None or self.image is None:
             return [self.executable], str(scratch)
@@ -760,6 +760,10 @@ class _DocumentTool:
             "exec",
             "--cleanenv",
             "--containall",
+            # The tools open files the model wrote (LibreOffice recalculates its formulas), so they get no network.
+            "--net",
+            "--network",
+            "none",
             # Keep the container's /tmp and home on disk inside the scratch directory, not in a small session tmpfs.
             "--workdir",
             str(workdir),
