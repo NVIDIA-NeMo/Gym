@@ -382,12 +382,19 @@ def load_other_candidate_files(
     for group in groups:
         files = []
         for path in [group] if isinstance(group, str) else group:
-            source = load_agg_metrics_file(path, role="candidate")
+            try:
+                source = load_agg_metrics_file(path, role="candidate")
+            except ConfigPathNotFoundError as exc:
+                raise ConfigPathNotFoundError(
+                    f"--other-candidate-runs could not find aggregate metrics for '{path}'. "
+                    "Run `gym eval aggregate` for that run first."
+                ) from exc
             source_paths = {source.rollouts_jsonl_fpath.resolve(), source.aggregate_metrics_fpath.resolve()}
             overlap = source_paths & used_paths
             if overlap:
                 raise ConfigError(
-                    f"--other-candidate-runs reuses '{min(overlap)}': supply each run once and omit the baseline and winner."
+                    f"--other-candidate-runs reuses '{min(overlap)}': supply each run once and omit the baseline and winner. "
+                    "If several candidates share a run file, use --num-other-candidates."
                 )
             used_paths.update(source_paths)
             files.append(source)

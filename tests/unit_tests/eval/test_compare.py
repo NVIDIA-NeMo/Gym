@@ -1230,24 +1230,30 @@ class TestCliFlagTranslation:
         ]
 
 
-@pytest.mark.parametrize("use_paths", [False, True])
+def _screening_score_entry(agent_name: str, scores: tuple[float, float]) -> dict:
+    return _entry(
+        agent=agent_name,
+        agent_metrics={"score": mean(scores), "mean_across_repeats/score": mean(scores)},
+        key_metrics={"score": mean(scores)},
+        repeat_level_metrics=[{"_ng_rollout_index": i, "score": value} for i, value in enumerate(scores)],
+    )
+
+
+@pytest.mark.parametrize("mode", ["count", "sole renamed agent", "explicit agent match"])
 def test_screening_cli_reads_each_candidates_precision(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_paths: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
     from nemo_gym.cli.main import main
 
-    def checkpoint(name: str, scores: tuple[float, float], *, agent_name: str = AGENT) -> Path:
-        entry = _entry(
-            agent=agent_name,
-            agent_metrics={"score": mean(scores), "mean_across_repeats/score": mean(scores)},
-            key_metrics={"score": mean(scores)},
-            repeat_level_metrics=[{"_ng_rollout_index": i, "score": value} for i, value in enumerate(scores)],
-        )
-        return _write_run(tmp_path, name, [entry], write_rollouts=False)
-
-    baseline = checkpoint("baseline", (20, 24))
-    winner = checkpoint("winner", (24, 26))  # SE = 1
-    other = checkpoint("second checkpoint", (20, 24), agent_name="other_agent")  # SE = 2
+    baseline = _write_run(tmp_path, "baseline", [_screening_score_entry(AGENT, (20, 24))], write_rollouts=False)
+    winner = _write_run(tmp_path, "winner", [_screening_score_entry(AGENT, (24, 26))], write_rollouts=False)  # SE = 1
+    if mode == "explicit agent match":
+        # The first agent has SE 20. The --agent match has SE 2.
+        entries = [_screening_score_entry("unselected", (0, 40)), _screening_score_entry(AGENT, (20, 24))]
+    else:
+        entries = [_screening_score_entry("other_agent", (20, 24))]
+    other = _write_run(tmp_path, "second checkpoint", entries, write_rollouts=False)
+    use_paths = mode != "count"
     selection = ["--other-candidate-runs", str(other)] if use_paths else ["--num-other-candidates", "1"]
     output = tmp_path / "report"
     monkeypatch.setattr(
@@ -1260,6 +1266,8 @@ def test_screening_cli_reads_each_candidates_precision(
             str(baseline),
             "--candidates",
             str(winner),
+            "--agent",
+            AGENT,
             *selection,
             "--output-dir",
             str(output),
@@ -1282,6 +1290,51 @@ def test_screening_cli_reads_each_candidates_precision(
     expected = sqrt(5 / (2 * pi)) if use_paths else 1 / sqrt(pi)
     assert candidate["expected_selection_bias"] == pytest.approx(expected, abs=0.01)
     assert "Est. bias" in (output / "compare_report.md").read_text()
+
+
+@pytest.mark.parametrize(
+    "available_agents",
+    [("first_winner_agent", "second_winner_agent"), ("unrelated_a", "unrelated_b")],
+    ids=["ambiguous-match", "no-match"],
+)
+def test_unresolved_screening_agent_names_file_and_available_agents(
+    tmp_path: Path, available_agents: tuple[str, str]
+) -> None:
+    winner_agents = ["first_winner_agent", "second_winner_agent"]
+    baseline = _write_run(tmp_path, "baseline", [_screening_score_entry(AGENT, (1, 2))])
+    winner_sources = [
+        str(_write_run(tmp_path, name, [_screening_score_entry(name, (2, 4))])) for name in winner_agents
+    ]
+    other = _write_run(tmp_path, "other", [_screening_score_entry(name, (0, 1)) for name in available_agents])
+    config = ComparisonConfig(
+        baseline_rollouts_jsonl_fpath=str(baseline),
+        pooled_candidate_rollouts_jsonl_fpaths=winner_sources,
+        candidate_agent_names=winner_agents,
+        other_candidate_runs=[str(other)],
+    )
+    with pytest.raises(ConfigError, match="--other-candidate-runs") as exc:
+        build_comparison_result(config, "gym eval compare")
+    message = str(exc.value)
+    assert str(aggregate_metrics_path_for(other)) in message
+    assert all(agent in message.partition("Available agents:")[2] for agent in available_agents)
+
+
+def test_missing_other_candidate_aggregate_explains_how_to_generate_it(tmp_path: Path) -> None:
+    baseline = _write_run(tmp_path, "baseline", [_entry()])
+    winner = _write_run(tmp_path, "winner", [_entry()])
+    other = tmp_path / "other.jsonl"
+    other.touch()
+    config = ComparisonConfig(
+        baseline_rollouts_jsonl_fpath=str(baseline),
+        candidate_rollouts_jsonl_fpaths=[str(winner)],
+        other_candidate_runs=[str(other)],
+    )
+    with pytest.raises(ConfigPathNotFoundError, match="--other-candidate-runs") as exc:
+        build_comparison_result(config, "gym eval compare")
+    message = str(exc.value)
+    assert str(other) in message
+    assert "gym eval aggregate" in message
+    assert "--candidates-agg-metrics" not in message
 
 
 def test_screening_cli_groups_eight_runs_into_seven_candidates(

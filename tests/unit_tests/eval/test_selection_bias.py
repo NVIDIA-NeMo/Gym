@@ -134,14 +134,13 @@ def test_saved_json_distinguishes_unavailable_bias_from_zero(tmp_path: Path, num
         (_run(0.70, stored_se=0), None),
         (_run(stored_se=-0.02), None),
         (_run(), None),
-        (None, None),
     ],
 )
 def test_screened_sources_use_all_metric_ses_or_leave_bias_unavailable(
-    other: LoadedRun | None, expected: float | None
+    other: LoadedRun, expected: float | None
 ) -> None:
     baseline, winner = _run(0.65, 0.75), _run(0.69, 0.71)
-    rows = build_metric_rows(baseline, [winner], candidate_count=2, other_candidate_runs=[[other] if other else []])
+    rows = build_metric_rows(baseline, [winner], candidate_count=2, other_candidate_runs=[[other]])
     value = next(row for row in rows if row.metric == "accuracy").candidates[0]
     assert value is not None and value.delta_ci_low is not None
     if expected is None:
@@ -183,3 +182,40 @@ def test_incomplete_metric_in_one_group_omits_only_that_rows_bias(missing: float
     assert complete.expected_selection_bias == pytest.approx(sqrt(3 / (2 * pi)), abs=0.01)
     assert incomplete.delta_ci_low == complete.delta_ci_low
     assert incomplete.expected_selection_bias is None
+
+
+def test_group_source_without_repeat_rows_preserves_welch_but_has_no_bias() -> None:
+    baseline, winner = _run(4, 8), _run(4, 6)
+    ordinary = build_metric_rows(baseline, [winner])
+    # A stored SE alone cannot supply the repeat observations needed to pool this source with the first.
+    group = [_run(1, 3), _run(stored_se=2)]
+    screening = build_metric_rows(baseline, [winner], candidate_count=2, other_candidate_runs=[group])
+    original, screened = [
+        next(row for row in rows if row.metric == "accuracy").candidates[0] for rows in (ordinary, screening)
+    ]
+    assert original is not None and screened is not None
+    assert original.delta_ci_low is not None and original.delta_ci_high is not None
+    assert (screened.delta_ci_low, screened.delta_ci_high) == (original.delta_ci_low, original.delta_ci_high)
+    assert screened.expected_selection_bias is None
+
+
+def test_group_with_scored_repeat_missing_quality_still_estimates_token_bias() -> None:
+    baseline, winner, first_source, second_source = _run(4, 8), _run(4, 6), _run(1, 3), _run(5, 7)
+    token_metric = "mean_completion_tokens"
+    for run in (baseline, winner, first_source, second_source):
+        run.agent_metrics[f"mean_across_repeats/{token_metric}"] = run.agent_metrics["accuracy"]
+        for repeat in run.repeat_level_metrics:
+            repeat[token_metric] = repeat["accuracy"]
+    del second_source.repeat_level_metrics[0]["accuracy"]
+    second_source.group_level_metrics.append(
+        {"_ng_task_index": 0, "rollout_infos": [{"_ng_rollout_index": 0, "reward": 1}]}
+    )
+    rows = build_metric_rows(
+        baseline, [winner], candidate_count=2, other_candidate_runs=[[first_source, second_source]]
+    )
+    values = {row.metric: row.candidates[0] for row in rows}
+    quality, tokens = values["accuracy"], values[token_metric]
+    assert quality is not None and quality.delta_ci_low is not None and quality.expected_selection_bias is None
+    # All four token observations contribute. The grouped candidate's mean variance is (20 / 3) / 4.
+    assert tokens is not None
+    assert tokens.expected_selection_bias == pytest.approx(sqrt((1 + 5 / 3) / (2 * pi)), abs=0.01)

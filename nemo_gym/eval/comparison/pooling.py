@@ -119,12 +119,12 @@ def _pooled_metric_samples(
 
 
 def pooled_metric_standard_errors(runs: Sequence[LoadedRun], metric_names: Sequence[str]) -> dict[str, float]:
-    """Return each available mean's SE for a checkpoint pooled from independent sources.
+    """Return each available mean's SE for a candidate pooled from independent sources.
 
     Apply the same observation rules as the primary comparison. A complete quality
     metric uses all scored repeats in every source. Token accounting uses available
     measurements. Return sample SD / sqrt(n), with n the pooled observation count.
-    A missing metric in an auxiliary checkpoint leaves other metrics usable.
+    A missing metric in an auxiliary candidate leaves other metrics usable.
     """
     labels = [run.agent_name for run in runs]
     try:

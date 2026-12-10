@@ -348,10 +348,10 @@ class ScreeningSelection(BaseModel):
         )
         return (
             f"Screening result from {self.k} candidates{inputs}. "
-            "Est. bias gives the size of the average selection error if candidates were ranked on that row, "
-            "in the metric’s own units. It assumes equal true means and independent normal errors in the candidate means. "
-            f"{precision} If every input SE is zero, the estimate is zero. The observed repeats showed no variation "
-            "in those samples, but future repeats can still vary. "
+            "Est. bias averages the selection error of whichever candidate wins across repeated screens on that row’s "
+            "metric, in its original units. The expected error for this particular winner can differ when SEs differ. "
+            "The model assumes equal true means and independent normal errors in the candidate means. "
+            f"{precision} If all input SEs are zero, the model gives zero bias even though future repeats could vary. "
             "Selecting the highest value favors an upward error and selecting the lowest favors a downward "
             "error. The Welch interval assumes a prespecified comparison. Confirm the selected candidate against the "
             "baseline on fresh, independent repeats of both."
