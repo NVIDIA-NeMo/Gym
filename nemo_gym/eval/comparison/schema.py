@@ -419,9 +419,10 @@ class ConfirmationSelection(BaseModel):
     def interpretation(self) -> str:
         """Explain the direction of the observed drop in the report."""
         return (
-            "Confirmation uses fresh repeats of the selected candidate and the baseline. "
-            "Both deltas are candidate minus baseline. Drop is screening delta minus confirmation delta, "
-            "in the metric's original units. The observed drop can differ from the expected selection bias."
+            "Confirmation assumes fresh, independent repeats of the selected candidate and baseline on the same tasks. "
+            "Use the confirmation delta and its Welch interval, when available, to assess the gain. "
+            "Drop is screening delta minus confirmation delta, in the metric's original units. "
+            "This observed change can differ from the expected selection bias."
         )
 
 

@@ -25,6 +25,7 @@ from nemo_gym.cli.main import main
 from nemo_gym.config.config_types import ConfigError
 from nemo_gym.eval.comparison.runner import run_comparison
 from nemo_gym.eval.comparison.schema import ComparisonConfig
+from nemo_gym.rollouts.rollout_records import journal_path_for
 from nemo_gym.utils.path_utils import aggregate_metrics_path_for
 from tests.unit_tests.eval.test_compare import AGENT, _entry, _screening_score_entry, _write_run
 from tests.unit_tests.eval.test_comparison_pooling_cli import _write_source
@@ -169,6 +170,32 @@ def test_confirmation_cli_rejects_screening_options_before_opening_files(
     assert "--screening-report" in diagnostic and flag in diagnostic
 
 
+def test_archived_screen_remains_usable_after_a_recovery_journal_appears_at_an_alias(tmp_path: Path) -> None:
+    old_b, old_w, other, fresh_b, fresh_w = [
+        _score_run(tmp_path, name, (score - 1, score + 1), {})
+        for name, score in (
+            ("original/b", 3),
+            ("original/w", 8),
+            ("original/other", 4),
+            ("fresh/b", 7),
+            ("fresh/w", 9),
+        )
+    ]
+    alias = tmp_path / "other.jsonl"
+    alias.symlink_to(other)
+    screen = _compare(old_b, old_w, tmp_path / "screen", other_candidate_runs=[str(alias)])
+    (tmp_path / "original").rename(tmp_path / "archive")
+    journal_path_for(alias).touch()
+
+    report = _compare(fresh_b, fresh_w, tmp_path / "confirmation", screening_report=str(screen))
+    rows = orjson.loads(report.read_bytes())["comparisons"][0]["metrics"]
+    assert next(row["confirmation"] for row in rows if row["metric"] == "score") == {
+        "screening_delta": 5,
+        "confirmation_delta": 2,
+        "drop": 3,
+    }
+
+
 @pytest.mark.parametrize("source", ["second pooled baseline", "second pooled winner", "loser aggregate"])
 def test_confirmation_names_reused_screening_source(tmp_path: Path, source: str) -> None:
     old = [_write_source(tmp_path / name, [0.2, 0.4]) for name in ("b1", "b2", "w1", "w2", "loser")]
@@ -190,7 +217,10 @@ def test_confirmation_names_reused_screening_source(tmp_path: Path, source: str)
         reused = old[1 if source == "second pooled baseline" else 3]
         alias = fresh[1]
     alias.unlink()
-    alias.symlink_to(reused)
+    if source == "second pooled baseline":
+        alias.hardlink_to(reused)
+    else:
+        alias.symlink_to(reused)
     output = tmp_path / "confirmation"
     with pytest.raises(ConfigError) as caught:
         run_comparison(
@@ -203,6 +233,8 @@ def test_confirmation_names_reused_screening_source(tmp_path: Path, source: str)
             "gym eval compare",
         )
     assert str(reused) in str(caught.value)
+    if source == "second pooled baseline":
+        assert str(alias) in str(caught.value)
     assert not (output / "compare_report.json").exists()
 
 
@@ -221,6 +253,42 @@ def test_confirmation_protects_the_prior_report(tmp_path: Path, create_link: Cal
         _compare(fresh_b, fresh_w, output, screening_report=str(screen))
     assert screen.read_bytes() == saved
     assert not (output / "compare_report.md").exists()
+
+
+def test_markdown_only_confirmation_preserves_the_screening_markdown(tmp_path: Path) -> None:
+    old_b, old_w, fresh_b, fresh_w = [
+        _write_run(tmp_path, name, [_screening_score_entry(AGENT, (1, 2))])
+        for name in ("b", "w", "fresh_b", "fresh_w")
+    ]
+    screen = _compare(old_b, old_w, tmp_path / "screen")
+    markdown = screen.with_suffix(".md")
+    saved = markdown.read_bytes()
+    with pytest.raises(ConfigError, match="overwrite") as caught:
+        _compare(fresh_b, fresh_w, screen.parent, screening_report=str(screen), report_format="md")
+    assert str(markdown) in str(caught.value)
+    assert markdown.read_bytes() == saved
+
+
+def test_disjoint_metric_names_show_both_phases_and_explain_missing_drops(tmp_path: Path) -> None:
+    def run(name: str, metric: str, value: float) -> Path:
+        scores = {metric: value}
+        return _write_run(tmp_path, name, [_entry(agent_metrics=scores, key_metrics=scores)])
+
+    screen = _compare(run("b", "latency", 50), run("w", "latency", 40), tmp_path / "screen")
+    result = _compare(
+        run("fresh_b", "accuracy", 60),
+        run("fresh_w", "accuracy", 65),
+        tmp_path / "fresh",
+        screening_report=str(screen),
+    )
+    comparison = orjson.loads(result.read_bytes())["comparisons"][0]
+    assert {row["metric"]: row["confirmation"] for row in comparison["metrics"]} == {
+        "latency": {"screening_delta": -10, "confirmation_delta": None, "drop": None},
+        "accuracy": {"screening_delta": None, "confirmation_delta": 5, "drop": None},
+    }
+    note = next(note for note in comparison["notes"] if "drop" in note.lower())
+    assert "metric" in note.lower()
+    assert note in result.with_suffix(".md").read_text()
 
 
 def test_confirmation_matches_agents_by_name_in_reordered_screen(tmp_path: Path) -> None:
@@ -256,6 +324,12 @@ def test_confirmation_matches_agents_by_name_in_reordered_screen(tmp_path: Path)
         ("multiple candidates", "exactly one"),
         ("different agent pair", "no comparison"),
         ("invalid JSON", "JSON"),
+        ("missing file", "Cannot read"),
+        ("directory", "Cannot read"),
+        ("duplicate metric", "duplicate.*metric"),
+        ("duplicate agent pair", "duplicate.*agent pair"),
+        ("missing candidate slot", "one candidate"),
+        ("empty candidate agents", "one candidate"),
     ],
 )
 def test_confirmation_rejects_an_unusable_screen(tmp_path: Path, invalid: str, diagnostic: str) -> None:
@@ -265,13 +339,27 @@ def test_confirmation_rejects_an_unusable_screen(tmp_path: Path, invalid: str, d
     ]
     screen = _compare(old_b, old_w, tmp_path / "screen")
     saved = orjson.loads(screen.read_bytes())
+    comparison = saved["comparisons"][0]
     if invalid == "prior confirmation":
         saved["selection"] = {"stage": "confirmation", "screening_report": str(tmp_path / "earlier.json")}
     elif invalid == "multiple candidates":
         saved["candidates"].append(saved["candidates"][0])
     elif invalid == "different agent pair":
-        saved["comparisons"][0]["candidate_agents"] = ["different_winner"]
-    screen.write_bytes(b"not JSON" if invalid == "invalid JSON" else orjson.dumps(saved))
+        comparison["candidate_agents"] = ["different_winner"]
+    elif invalid == "duplicate metric":
+        comparison["metrics"].append(comparison["metrics"][0])
+    elif invalid == "duplicate agent pair":
+        saved["comparisons"].append(comparison)
+    elif invalid == "missing candidate slot":
+        comparison["metrics"][0]["candidates"] = []
+    elif invalid == "empty candidate agents":
+        comparison["candidate_agents"] = []
+    if invalid == "missing file":
+        screen.unlink()
+    elif invalid == "directory":
+        screen = screen.parent
+    else:
+        screen.write_bytes(b"not JSON" if invalid == "invalid JSON" else orjson.dumps(saved))
     output = tmp_path / "confirmation"
     with pytest.raises(ConfigError, match=diagnostic) as caught:
         _compare(fresh_b, fresh_w, output, screening_report=str(screen))

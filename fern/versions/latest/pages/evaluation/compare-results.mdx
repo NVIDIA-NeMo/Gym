@@ -148,13 +148,14 @@ gym eval compare \
 
 | Metric | Screening Δ | Confirmation Δ | Drop (screening − confirmation) |
 |---|---:|---:|---:|
-| Accuracy | +2.9 points | +0.8 points | +2.1 points |
+| `mean/reward` | +0.0290 | +0.0080 | +0.0210 |
+| `mean/output_tokens` | −20.00 | −5.0000 | −15.00 |
 
-Both deltas are candidate minus baseline. Here, 0.8 points of the original 2.9-point gain appeared again. The **drop** is the observed difference. It can be negative, and its sign follows the same subtraction for every metric. Use the confirmation delta and its Welch interval to assess the gain on fresh repeats.
+Both deltas are candidate minus baseline. On a 0–1 reward scale, the fresh runs measured a gain of 0.8 percentage points, 2.1 points below the screening result. For output length, the winner used 20 fewer tokens in screening and 5 fewer on confirmation. The same subtraction gives a **drop** of −15 tokens. Use the confirmation delta and its Welch interval to assess the gain on fresh repeats.
 
-An ordinary single-candidate JSON report can also serve as the screen, even if the original candidate count is unknown. Use `--screening-report` with the fresh run inputs and omit the screening flags. NeMo Gym stops and names a recorded screening file if you reuse it, including as one source of a pooled run. You are responsible for using the same checkpoints and collecting independent repeats.
+An ordinary single-candidate JSON report can also serve as the screen, even if the original candidate count is unknown. Use `--screening-report` with the fresh run inputs and omit the screening flags. Write the new runs to separate paths and keep any screening symlinks pointed at their original targets. NeMo Gym stops if a fresh input matches a recorded screening path or a link to the same file, including within a pooled run. File paths alone cannot identify a copy or verify that the same checkpoints ran on independent repeats.
 
-The table includes metrics from either report. A dash means the corresponding delta is unavailable. The JSON stores the three values under each metric’s `confirmation` object and uses `null` for missing values.
+The table includes metrics from either report. A dash means the corresponding delta is unavailable. In JSON, `selection.stage` is `confirmation`, `selection.screening_report` records the source, and `selection.k` carries over when the screen recorded a candidate count. Each metric’s `confirmation` object stores the three values, with `null` for a missing value.
 
 ## Interpretation of the Confidence Interval
 

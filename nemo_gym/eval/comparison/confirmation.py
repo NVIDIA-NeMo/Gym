@@ -47,12 +47,14 @@ def _read_screening_report(path: Path) -> ComparisonResult:
     return screen
 
 
-def _attach_deltas(fresh: AgentComparison, screen: AgentComparison) -> None:
-    screening_rows = {row.metric: row for row in screen.metrics}
-    if len(screening_rows) != len(screen.metrics):
-        raise ConfigError("--screening-report contains duplicate rows for the same metric and agent comparison.")
-    if any(len(row.candidates) != 1 for row in screening_rows.values()):
-        raise ConfigError("--screening-report must contain one candidate slot per metric.")
+def _attach_deltas(fresh: AgentComparison, screen: AgentComparison, *, path: Path) -> None:
+    screening_rows: dict[str, MetricRow] = {}
+    for row in screen.metrics:
+        if row.metric in screening_rows:
+            raise ConfigError(f"--screening-report '{path}' contains duplicate rows for metric '{row.metric}'.")
+        if len(row.candidates) != 1:
+            raise ConfigError(f"--screening-report '{path}' must contain one candidate for metric '{row.metric}'.")
+        screening_rows[row.metric] = row
 
     # Append missing rows in screening order. Their fresh measurements, including intervals, are unavailable.
     fresh_names = {row.metric for row in fresh.metrics}
@@ -61,6 +63,7 @@ def _attach_deltas(fresh: AgentComparison, screen: AgentComparison) -> None:
         for row in screen.metrics
         if row.metric not in fresh_names
     )
+    has_comparable_deltas = False
     for row in fresh.metrics:
         prior = screening_rows.get(row.metric)
         if prior is not None:
@@ -71,6 +74,10 @@ def _attach_deltas(fresh: AgentComparison, screen: AgentComparison) -> None:
             screening_delta=screened_candidate.delta if screened_candidate is not None else None,
             confirmation_delta=fresh_candidate.delta if fresh_candidate is not None else None,
         )
+        if row.confirmation.drop is not None:
+            has_comparable_deltas = True
+    if not has_comparable_deltas:
+        fresh.notes.append("No metric has a numeric delta in both stages. The observed drop is unavailable.")
 
 
 def attach_screening_report(result: ComparisonResult, path: Path) -> None:
@@ -78,9 +85,13 @@ def attach_screening_report(result: ComparisonResult, path: Path) -> None:
     screen = _read_screening_report(path)
     overlap = find_reused_input(comparison_input_paths(screen), comparison_input_paths(result))
     if overlap is not None:
-        raise ConfigError(f"Confirmation reuses screening input '{overlap}'. Supply fresh winner and baseline runs.")
+        recorded, fresh = overlap
+        alias = f" through '{fresh}'" if fresh != recorded else ""
+        raise ConfigError(
+            f"Confirmation reuses screening input '{recorded}'{alias}. Supply fresh winner and baseline runs."
+        )
 
-    by_agents = {}
+    by_agents: dict[tuple[str, str], AgentComparison] = {}
     for comparison in screen.comparisons:
         if len(comparison.candidate_agents) != 1:
             raise ConfigError(f"--screening-report '{path}' must contain one candidate per agent comparison.")
@@ -94,5 +105,5 @@ def attach_screening_report(result: ComparisonResult, path: Path) -> None:
             raise ConfigError(
                 f"--screening-report '{path}' has no comparison for baseline and candidate agents {pair}."
             )
-        _attach_deltas(comparison, by_agents[pair])
+        _attach_deltas(comparison, by_agents[pair], path=path)
     result.selection = ConfirmationSelection(screening_report=path, k=screen.selection.k if screen.selection else None)

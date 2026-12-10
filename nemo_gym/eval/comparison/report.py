@@ -223,10 +223,12 @@ def _delta_columns(
     return [(DELTA_HEADER, "right"), (_delta_ci_header(confidence_level), "left")]
 
 
-def _delta_cells(row: MetricRow, *, screening: bool) -> list[str]:
+def _delta_cells(row: MetricRow, selection: ScreeningSelection | ConfirmationSelection | None) -> list[str]:
     interval = " / ".join(_fmt_delta_ci(candidate) for candidate in row.candidates)
-    if row.confirmation is not None:
+    if isinstance(selection, ConfirmationSelection):
         values = row.confirmation
+        if values is None:
+            raise ValueError(f"Missing confirmation values for metric {row.metric!r}.")
         return [
             _fmt_signed(values.screening_delta),
             _fmt_signed(values.confirmation_delta),
@@ -234,7 +236,7 @@ def _delta_cells(row: MetricRow, *, screening: bool) -> list[str]:
             interval,
         ]
     cells = [" / ".join(_fmt_delta_cell(candidate) for candidate in row.candidates), interval]
-    if screening:
+    if isinstance(selection, ScreeningSelection):
         cells.append(" / ".join(_fmt_expected_bias(candidate) for candidate in row.candidates))
     return cells
 
@@ -259,7 +261,7 @@ def _metric_table(
     for row in rows:
         cells = [
             f"`{row.metric}`",
-            *_delta_cells(row, screening=isinstance(selection, ScreeningSelection)),
+            *_delta_cells(row, selection),
         ]
         cells += [_fmt_point(row.baseline), _fmt_ci(row.baseline)]
         for candidate in row.candidates:
@@ -436,13 +438,18 @@ def write_reports(result: ComparisonResult, output_dir: Path, report_format: str
         raise ConfigError(f"Cannot write to --output-dir '{output_dir}': {e}") from e
 
     inputs = comparison_input_paths(result)
+    screen = result.selection.screening_report if isinstance(result.selection, ConfirmationSelection) else None
+    if screen is not None and screen.name == JSON_REPORT_NAME:
+        # Keep a saved screen's Markdown and JSON together, even for a Markdown-only confirmation.
+        inputs.add(screen.with_name(MARKDOWN_REPORT_NAME).resolve())
     destinations = []
     if report_format in ("md", "both"):
         destinations.append(output_dir / MARKDOWN_REPORT_NAME)
     if report_format in ("json", "both"):
         destinations.append(output_dir / JSON_REPORT_NAME)
     for destination in destinations:
-        if find_reused_input(inputs, {destination.resolve()}) is not None:
+        resolved = destination.resolve()
+        if resolved in inputs or (screen is not None and find_reused_input(inputs, {resolved}) is not None):
             raise ConfigError(f"Report destination '{destination}' would overwrite a comparison input artifact.")
 
     written: List[Path] = []
@@ -484,7 +491,7 @@ def render_key_metrics_tables(result: ComparisonResult) -> List["Table"]:
             # escape() so the `[avg-of-k]` in pass@k metric names isn't parsed as Rich markup.
             table.add_row(
                 escape(row.metric),
-                *_delta_cells(row, screening=isinstance(result.selection, ScreeningSelection)),
+                *_delta_cells(row, result.selection),
                 _fmt_point(row.baseline),
                 _fmt_ci(row.baseline),
                 _fmt_point(candidate),

@@ -110,21 +110,33 @@ def comparison_input_paths(result: ComparisonResult) -> set[Path]:
     if isinstance(result.selection, ScreeningSelection):
         for group in result.selection.other_candidate_runs:
             for rollout in group:
-                paths.update((rollout.resolve(), resolve_aggregate_metrics_fpath(str(rollout), None).resolve()))
+                # Screens record other candidates' rollout paths only. Protect the aggregate beside
+                # either spelling without consulting recovery sidecars that may have moved since screening.
+                target = rollout.resolve()
+                paths.update(
+                    (
+                        target,
+                        aggregate_metrics_path_for(rollout).resolve(),
+                        aggregate_metrics_path_for(target).resolve(),
+                    )
+                )
     elif isinstance(result.selection, ConfirmationSelection):
         paths.add(result.selection.screening_report.resolve())
     return paths
 
 
-def find_reused_input(inputs: set[Path], paths: set[Path]) -> Path | None:
-    """Identify a shared resolved path, or a hard link to an input that still exists."""
+def find_reused_input(inputs: set[Path], paths: set[Path]) -> tuple[Path, Path] | None:
+    """Return both the recorded path and the proposed path when they identify the same file."""
     overlap = inputs & paths
     if overlap:
-        return min(overlap)
+        path = min(overlap)
+        return path, path
     # A saved report can outlive its run files. Only extant files can establish a hard-link match.
     for path in sorted(paths):
-        if path.exists() and any(previous.exists() and path.samefile(previous) for previous in inputs):
-            return path
+        if path.exists():
+            for previous in inputs:
+                if previous.exists() and path.samefile(previous):
+                    return previous, path
     return None
 
 
