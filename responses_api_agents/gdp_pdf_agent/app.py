@@ -39,6 +39,7 @@ raise, so the row still gets verified (and scores 0, since an empty answer earns
 rather than being dropped from the run entirely.
 """
 
+import asyncio
 import base64
 import io
 import json
@@ -51,7 +52,7 @@ from typing import Any, Literal, Optional
 from aiohttp import ClientResponseError
 from fastapi import Request
 from PIL import Image, ImageDraw
-from pydantic import Field
+from pydantic import Field, PrivateAttr
 
 from nemo_gym import PARENT_DIR
 from nemo_gym.agents.agent_outcome import policy_timeout_failure
@@ -114,6 +115,13 @@ class GdpPdfAgentConfig(SimpleAgentConfig):
         "PNG's base64 size (~28% saved).",
     )
     jpeg_quality: int = Field(default=90, ge=1, le=100, description="JPEG quality when image_format is jpeg.")
+    max_concurrent_renders: int = Field(
+        default=8,
+        ge=1,
+        description="Most documents rendered at once. Rendering runs in worker threads, off the event loop, so a "
+        "large document never holds up other rollouts' requests; this cap bounds the threads and the decoded "
+        "page memory those renders use at one time.",
+    )
     strip_images_from_output: bool = Field(
         default=True,
         description="Remove base64 input_image blocks from serialized rollout artifacts.",
@@ -494,6 +502,17 @@ def _strip_image_blocks(result: SimpleAgentVerifyResponse) -> SimpleAgentVerifyR
 
 class GdpPdfAgent(SimpleAgent):
     config: GdpPdfAgentConfig
+    _render_slots: Optional[asyncio.Semaphore] = PrivateAttr(default=None)
+
+    async def _render_images(self, *args: Any, **kwargs: Any) -> tuple[list[dict[str, Any]], int]:
+        """``_render_manifest_images`` in a worker thread, at most ``max_concurrent_renders`` at a time.
+
+        Decoding, resizing and encoding a large document's pages takes seconds to minutes. On the event loop, that
+        stalls every other rollout of this agent: their connects to other Gym servers then time out."""
+        if self._render_slots is None:
+            self._render_slots = asyncio.Semaphore(self.config.max_concurrent_renders)
+        async with self._render_slots:
+            return await asyncio.to_thread(_render_manifest_images, *args, **kwargs)
 
     async def run(self, request: Request, body: SimpleAgentRunRequest) -> SimpleAgentVerifyResponse:
         resolved_base = Path(self.config.documents_base_dir)
@@ -531,7 +550,7 @@ class GdpPdfAgent(SimpleAgent):
                     f"Document manifest not found: {manifest_path}\n"
                     f"Source documents are not committed. Fetch and render them with:\n  {hint}"
                 )
-            manifest = _load_manifest(manifest_path)
+            manifest = await asyncio.to_thread(_load_manifest, manifest_path)
             manifest_source_dpi = int(manifest.get("source_dpi", self.config.dpi))
             if manifest_source_dpi != self.config.dpi:
                 raise ValueError(
@@ -552,7 +571,7 @@ class GdpPdfAgent(SimpleAgent):
                 # Text-only fallback (delivery.text_only_fallback=True) suppresses image render
                 # after the DPI floor was hit and pages still didn't fit -- see adapt() below.
                 if self.config.include_images and not delivery.text_only_fallback:
-                    image_blocks, image_pages_truncated = _render_manifest_images(
+                    image_blocks, image_pages_truncated = await self._render_images(
                         manifest,
                         manifest_dir,
                         delivery=delivery,
