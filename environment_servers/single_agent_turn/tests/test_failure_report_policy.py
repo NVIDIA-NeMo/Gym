@@ -588,6 +588,8 @@ async def test_confirmed_sandbox_oom_uses_environment_outcome_policy(action):
     else:
         assert result.result is None
         assert result.failure.terminal is (action == "fail")
+        # The trial keeps the kind and the stage, so the run's classification sees an OOM of the agent's sandbox.
+        assert (result.failure.failure_kind, result.failure.stage) == (PROVIDER_OOM_KILLED, "agent")
         partial = result.failure.partial_response
         assert partial.failure_report["events"][failure.event_id]["failure_kind"] == PROVIDER_OOM_KILLED
         saved = SandboxObservation.model_validate_json(partial.metadata[NG_AGENT_SANDBOX_OBSERVATION_KEY])

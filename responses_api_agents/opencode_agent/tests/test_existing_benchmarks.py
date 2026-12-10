@@ -160,7 +160,8 @@ def test_deepswe_runs_opencode_sessions_in_the_resources_sandbox(monkeypatch: py
     # The Environment Server routes the deepswe taskset to the resources server; the agent has no binding of its own.
     assert agent_config.resources_server is None
     assert config.environment_server_routes == {"deepswe": "deepswe_environment_server"}
-    assert list(resources.allowed_agents) == ["opencode_agent"]
+    # The harness presets' agents are listed too (resources_servers/deepswe tests that); OpenCode needs only its own.
+    assert "opencode_agent" in resources.allowed_agents
     assert resources.enforce_agent_no_network is True
     assert resources.sandbox_model_server.name == agent_config.model_server.name
     environment = config.deepswe_environment_server.environment_servers

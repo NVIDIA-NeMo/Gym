@@ -194,10 +194,13 @@ Use absolute paths for OpenCode file tools and shell `workdir`; CLI-side tilde r
 its private HOME. The adapter requires a fresh successful-initialization receipt from
 the task environment hook before accepting a gradable result. A missing or invalid
 receipt fails the activation even if the CLI ignored a plugin-loading error.
-`SandboxAccess.env` is forwarded over the sandbox's values, except `OPENCODE_*`,
-`OPENAI_*` and `NEMO_GYM_*` variables and `PWD`, which stays the task workdir. A `HOME`
-or XDG directory in it is the task's, which tool shells get. `SandboxAccess.user` is
-not applied: OpenCode runs as the sandbox's default user.
+`SandboxAccess.env` is forwarded over the sandbox's values, except `PWD`, which stays the
+task workdir. A seed is rejected with HTTP 422, before the agent connects to the sandbox,
+when an entry's name begins with `OPENCODE_`, `OPENAI_` or `NEMO_GYM_` or is not a shell
+variable name, or when its value holds a NUL character: see
+[Check the environment variables of a borrowed sandbox](../../fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx#check-the-environment-variables-of-a-borrowed-sandbox).
+A `HOME` or XDG directory in `SandboxAccess.env` is the task's, which tool shells get.
+`SandboxAccess.user` is not applied: OpenCode runs as the sandbox's default user.
 
 The session path accepts one user task, optional system/developer text and
 `instructions`. The user task may include images as base64 data-URI `input_image` parts,
@@ -542,6 +545,7 @@ killer's), is a retryable setup error.
 | --- | --- | --- | --- |
 | ripgrep | `sandbox_ripgrep_path`, `sandbox_ripgrep_sha256` | `XDG_CACHE_HOME/opencode/bin/rg` in the session's private directories, where OpenCode 1.17.11 and 1.19.6 look after `PATH`; it stays off task shells' `PATH`. Must answer `--version`. Replaces the installer's package install | ripgrep 15.1.0, which OpenCode 1.17.11 and 1.19.6 would download (`ripgrep-15.1.0-<arch>-unknown-linux-musl`) |
 | Plugin dependencies | `sandbox_plugin_dependencies_path`, `sandbox_plugin_dependencies_sha256` | Unpacked into `XDG_CONFIG_HOME/opencode` before launch by the sandbox's `tar`, once the agent server has checked a download of the verified copy: members must be files, folders or links that stay inside it, no member path or link target may pass through a link, and none may carry setuid, setgid or sticky bits; npm's `node_modules/.bin` links pass | See below |
+| Plugin dependency packages | `sandbox_plugin_dependency_packages_dir` | Instead of that archive, the npm tarballs that `plugin_dependencies/<version>/packages.sha256` lists for the configured release, each in that folder as `<SHA-256>.tgz`. Each is checked like the archive, may hold only files and folders under one top folder, and unpacks without it at its `node_modules` path, and the release's `package.json` and `package-lock.json` follow. Suits a store that mirrors npm tarballs | See below |
 
 With any plugin configured (the adapter always configures `task_environment.mjs`),
 OpenCode 1 installs `@opencode-ai/plugin` of its own release into its config directory at every start

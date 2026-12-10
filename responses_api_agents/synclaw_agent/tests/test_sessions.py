@@ -52,7 +52,6 @@ def _close() -> dict[str, Any]:
 def test_session_turn_builds_the_prompt_and_reaches_tools_through_the_grant(monkeypatch: MonkeyPatch) -> None:
     agent, server_client = _make_agent()
     server_client.global_config_dict = {"observability_enabled": True}
-    agent._fetch_served_max_model_len = AsyncMock(return_value=None)
     tool_reply = _mock_response({"valid": True, "results": []})
     tool_reply.cookies = {"session": "resources-after-tools"}
     tool_request = AsyncMock(return_value=tool_reply)
