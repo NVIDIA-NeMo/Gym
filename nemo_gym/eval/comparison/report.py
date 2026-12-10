@@ -144,7 +144,7 @@ def _selection_lines(result: ComparisonResult, *, markdown: bool = False) -> lis
         for index, candidate in enumerate(selection.candidates, start=1)
         if candidate.score is not None
     )
-    lines.append(f"Scores in checkpoint input order: {scores}.")
+    lines.append(f"Scores in checkpoint input order: {scores}. Ranking uses unrounded scores.")
     delta = _fmt_signed(value.delta)
     bias = f"{value.expected_selection_bias:+.4g}" if value.expected_selection_bias is not None else MISSING
     if markdown:
