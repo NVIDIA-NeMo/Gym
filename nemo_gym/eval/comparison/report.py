@@ -142,7 +142,7 @@ def _selection_lines(result: ComparisonResult, *, markdown: bool = False) -> lis
     delta, bias = _fmt_signed(value.delta), _fmt_signed(value.expected_selection_bias)
     if markdown:
         table = _table(
-            ["Winning metric", "Screening delta (candidate − baseline)", "Estimated selection bias"],
+            ["Selection metric", "Screening delta (candidate − baseline)", "Estimated selection bias"],
             ["---", "---:", "---:"],
             [[f"`{selection.metric}`", delta, bias]],
         )
@@ -161,9 +161,9 @@ def _selection_lines(result: ComparisonResult, *, markdown: bool = False) -> lis
         missing = ", ".join(checkpoint(index) for index in selection.missing_standard_error_indices)
         lines.append(f"Bias unavailable. Missing standard error for {selection.metric}: {missing}.")
     lines.append(
-        "The bias estimates the average winning error across screens assuming equal true scores and independent "
-        "normal errors. The Welch interval treats the winner as fixed. Confirm the observed delta on fresh repeats "
-        "of the winner and baseline."
+        "The bias estimates the selected checkpoint’s average error across screens assuming equal true scores "
+        "and independent normal errors. The Welch interval treats the winner as fixed. Confirm the observed delta "
+        "on fresh repeats of the winner and baseline."
     )
     return lines
 
