@@ -508,11 +508,27 @@ class GdpPdfAgent(SimpleAgent):
         """``_render_manifest_images`` in a worker thread, at most ``max_concurrent_renders`` at a time.
 
         Decoding, resizing and encoding a large document's pages takes seconds to minutes. On the event loop, that
-        stalls every other rollout of this agent: their connects to other Gym servers then time out."""
+        stalls every other rollout of this agent: their connects to other Gym servers then time out.
+
+        A worker thread cannot be cancelled. When the request is cancelled (a client disconnect), its render runs
+        to the end, so the slot is released when the render ends, not when the request does."""
         if self._render_slots is None:
             self._render_slots = asyncio.Semaphore(self.config.max_concurrent_renders)
-        async with self._render_slots:
-            return await asyncio.to_thread(_render_manifest_images, *args, **kwargs)
+        slots = self._render_slots
+        await slots.acquire()
+        try:
+            render = asyncio.ensure_future(asyncio.to_thread(_render_manifest_images, *args, **kwargs))
+        except BaseException:
+            slots.release()
+            raise
+
+        def release(task: asyncio.Future) -> None:
+            slots.release()
+            if not task.cancelled():
+                task.exception()  # retrieved, so an abandoned render's error is not logged as never retrieved
+
+        render.add_done_callback(release)
+        return await asyncio.shield(render)
 
     async def run(self, request: Request, body: SimpleAgentRunRequest) -> SimpleAgentVerifyResponse:
         resolved_base = Path(self.config.documents_base_dir)
