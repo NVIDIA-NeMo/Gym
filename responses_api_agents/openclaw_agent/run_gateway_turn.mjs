@@ -1,31 +1,19 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-// Run one OpenClaw turn through a Gateway of its own, for sessions that offer sub-agents.
-//
-// `openclaw agent --local` cannot run sub-agents: `sessions_spawn` needs a running Gateway. A sub-agent's result
-// also reaches its requester as a later turn of the requester's session, after the `openclaw agent` command that
-// sent the first turn has returned. This script therefore
-//   1. starts `openclaw gateway run` on a free loopback port, with a token it generates,
-//   2. sends the turn with `openclaw agent --json` and the arguments it was given,
-//   3. waits until the Gateway reports no active work: `gateway.suspend.prepare` answers `ready` only when no
-//      run, queued operation, sub-agent completion or pending write is left, and from then on admits no new work.
-//      A background `exec` command that outlives the agents does not hold the turn: it stops with the Gateway,
-//   4. stops the Gateway, and
-//   5. prints the turn's result in the shape `openclaw agent --local --json` prints, `{payloads, meta}`, with the
-//      text of the root session's last assistant message as its payload and that message's stop reason as
-//      `meta.rootSessionStopReason`, so the caller knows how the root session ended without the transcript.
+// Run one OpenClaw turn through a Gateway of its own, for sessions that offer sub-agents (the README's
+// "Sub-agents" section says why). Starts `openclaw gateway run` on a free loopback port with a token it generates,
+// sends the turn with `openclaw agent --json`, waits until the Gateway reports no active work, stops the Gateway
+// and prints the turn's result in the shape `openclaw agent --local --json` prints, `{payloads, meta}`.
 // The Gateway's log goes to stderr. A stop signal stops the turn and the Gateway; the exit status is the
-// `openclaw agent` command's, or 1 when the Gateway did not start or the wait in step 3 failed: the Gateway
-// refused the request, or the request failed `MAX_POLL_FAILURES` times in a row.
+// `openclaw agent` command's, or 1 when the Gateway did not start or the wait for it to finish failed.
 //
-// Usage: node run_gateway_turn.mjs <openclaw launcher> <state dir> <session id> <agent arguments...>
+// Usage: node run_gateway_turn.mjs <openclaw launcher> <agent arguments...>
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { realpath } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { createServer } from "node:net";
-import path from "node:path";
 import { pathToFileURL } from "node:url";
 
 const GATEWAY_START_TIMEOUT_MS = 180_000;
@@ -34,11 +22,11 @@ const POLL_MS = 500;
 // Consecutive polls that must find only background commands running before the turn ends without a `ready` answer,
 // which, unlike `ready`, does not close admission.
 const SETTLED_POLLS = 2;
-// Consecutive `gateway.suspend.prepare` requests that fail, without an answer or with an error the Gateway marks
-// retryable, before the wait gives up. A status the Gateway answers with, `busy` included, starts the count again.
+// Consecutive `gateway.suspend.prepare` requests that fail before the wait gives up. A status the Gateway answers
+// with, `busy` included, starts the count again.
 const MAX_POLL_FAILURES = 10;
 
-const [launcher, stateDir, sessionId, ...agentArgs] = process.argv.slice(2);
+const [launcher, ...agentArgs] = process.argv.slice(2);
 const resolve = createRequire(await realpath(launcher)).resolve;
 const sdk = (name) => import(pathToFileURL(resolve(`openclaw/plugin-sdk/${name}`)).href);
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
@@ -126,13 +114,7 @@ const onlyBackgroundCommandsRun = (prepared) =>
   Array.isArray(prepared.writeCustody) &&
   prepared.writeCustody.every((write) => write?.count === 0);
 
-// The wait cannot go on after an error the Gateway itself answered with, unless the answer says to retry: an
-// unknown method, invalid parameters or a missing permission stays the same on every request. An error without an
-// answer (the connection closed or timed out) can pass, and so can an answer the Gateway marks `retryable`.
-const isPermanentGatewayError = (error, isGatewayClientRequestError) =>
-  isGatewayClientRequestError(error) && error.retryable !== true;
-
-async function waitUntilGatewayIdle(call, isGatewayClientRequestError) {
+async function waitUntilGatewayIdle(call) {
   // One request id: a repeated prepare answers for the same suspension instead of opening another.
   const requestId = `nemo-gym-${randomUUID()}`;
   let settledPolls = 0;
@@ -146,9 +128,6 @@ async function waitUntilGatewayIdle(call, isGatewayClientRequestError) {
       failures = 0;
     } catch (error) {
       if (stopping) return;
-      if (isPermanentGatewayError(error, isGatewayClientRequestError)) {
-        throw new Error(`gateway.suspend.prepare failed: ${error.message} (${error.gatewayCode})`);
-      }
       if (++failures >= MAX_POLL_FAILURES) {
         throw new Error(`gateway.suspend.prepare failed ${failures} times in a row: ${error.message}`);
       }
@@ -167,38 +146,10 @@ async function waitUntilGatewayIdle(call, isGatewayClientRequestError) {
   }
 }
 
-function messageText(message) {
-  const content = message?.content;
-  if (typeof content === "string") return content;
-  if (!Array.isArray(content)) return "";
-  return content
-    .filter((part) => part?.type === "text" && typeof part.text === "string")
-    .map((part) => part.text)
-    .join("");
-}
-
-// The text and stop reason of the root session's last assistant message that a model call produced, or null
-// without one.
-async function lastRootAssistantMessage() {
-  const { listSessionEntriesAsync } = await sdk("session-store-runtime");
-  const { readSessionTranscriptEvents } = await sdk("session-transcript-runtime");
-  const agentDir = path.join(await realpath(stateDir), "agents", "main");
-  const scope = { agentId: "main", storePath: path.join(agentDir, "sessions", "sessions.json") };
-  for (const { sessionKey, entry } of await listSessionEntriesAsync(scope)) {
-    if (entry.sessionId !== sessionId) continue;
-    const events = await readSessionTranscriptEvents({ ...scope, sessionKey, sessionId });
-    const last = events.findLast(
-      (event) => event?.type === "message" && event.message?.role === "assistant" && event.message.api !== "cli",
-    );
-    return last ? { text: messageText(last.message), stopReason: last.message.stopReason } : null;
-  }
-  return null;
-}
-
 let status = 1;
 let stdout = "";
 try {
-  const { callGatewayFromCli, isGatewayClientRequestError } = await sdk("gateway-runtime");
+  const { callGatewayFromCli } = await sdk("gateway-runtime");
   await waitUntilGatewayAnswers(callGatewayFromCli);
   if (stopping) throw new Error("stopped before the turn was sent");
   agent = spawn(process.execPath, [launcher, "agent", "--json", ...agentArgs], {
@@ -207,7 +158,7 @@ try {
   agent.stdout.setEncoding("utf8");
   agent.stdout.on("data", (chunk) => (stdout += chunk));
   status = await exited(agent);
-  await waitUntilGatewayIdle(callGatewayFromCli, isGatewayClientRequestError);
+  await waitUntilGatewayIdle(callGatewayFromCli);
 } catch (error) {
   log(error.message);
   status ||= 1;
@@ -224,20 +175,5 @@ try {
   envelope = parsed?.result && typeof parsed.result === "object" ? parsed.result : parsed;
 } catch {
   // Not one JSON document: print what the command printed.
-}
-if (envelope && Array.isArray(envelope.payloads)) {
-  try {
-    const last = await lastRootAssistantMessage();
-    if (last !== null) {
-      const { text, stopReason } = last;
-      envelope.payloads = text ? [{ text, mediaUrl: null }] : [];
-      if (envelope.meta && typeof envelope.meta === "object") {
-        envelope.meta.finalAssistantVisibleText = text;
-        if (typeof stopReason === "string") envelope.meta.rootSessionStopReason = stopReason;
-      }
-    }
-  } catch (error) {
-    log(`could not read the root session's final message: ${error.message}`);
-  }
 }
 process.stdout.write(envelope ? `${JSON.stringify(envelope, null, 2)}\n` : stdout, () => process.exit(status));

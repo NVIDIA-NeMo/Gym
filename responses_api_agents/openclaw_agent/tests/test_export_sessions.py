@@ -79,43 +79,6 @@ def export(fake: Path, *selection: str) -> tuple[subprocess.CompletedProcess, Pa
     return result, destination / "main" / "sessions"
 
 
-def test_the_index_of_every_session_is_exported_without_reading_a_transcript(openclaw: Path) -> None:
-    result, sessions = export(openclaw, "--index")
-
-    assert result.returncode == 0, result.stderr
-    assert [path.name for path in sessions.iterdir()] == ["sessions.json"]
-    index = json.loads((sessions / "sessions.json").read_text())
-    assert {key: entry["sessionId"] for key, entry in index.items()} == {
-        "agent:main:subagent:a": "child-a",
-        ROOT_KEY: "root",
-        "agent:main:subagent:b": "child-b",
-    }
-    assert index["agent:main:subagent:b"]["spawnedBy"] == ROOT_KEY
-    assert not (openclaw / "read.log").exists()
-
-
-def test_only_the_selected_sessions_are_read_in_the_order_given(openclaw: Path) -> None:
-    result, sessions = export(openclaw, "root", "child-b")
-
-    assert result.returncode == 0, result.stderr
-    assert (openclaw / "read.log").read_text().split() == ["root", "child-b"]
-    assert sorted(path.name for path in sessions.iterdir()) == ["child-b.jsonl", "root.jsonl", "sessions.json"]
-    assert json.loads((sessions / "root.jsonl").read_text().splitlines()[0]) == {"type": "session", "id": "root"}
-    assert set(json.loads((sessions / "sessions.json").read_text())) == {ROOT_KEY, "agent:main:subagent:b"}
-
-
-def test_a_transcript_that_cannot_be_read_does_not_lose_the_others(openclaw: Path) -> None:
-    (openclaw / "unreadable.json").write_text(json.dumps(["child-a"]))
-
-    result, sessions = export(openclaw, "root", "child-a", "child-b")
-
-    # The failure is reported, and the transcripts read before and after it are complete.
-    assert result.returncode == 1
-    assert "Could not export OpenClaw session child-a: locked" in result.stderr
-    assert sorted(path.name for path in sessions.iterdir()) == ["child-b.jsonl", "root.jsonl", "sessions.json"]
-    assert set(json.loads((sessions / "sessions.json").read_text())) == {ROOT_KEY, "agent:main:subagent:b"}
-
-
 def test_without_a_selection_every_session_is_exported(openclaw: Path) -> None:
     result, sessions = export(openclaw)
 
@@ -126,3 +89,42 @@ def test_without_a_selection_every_session_is_exported(openclaw: Path) -> None:
         "root.jsonl",
         "sessions.json",
     ]
+
+
+def test_one_session_is_exported_alone(openclaw: Path) -> None:
+    result, sessions = export(openclaw, "root")
+
+    assert result.returncode == 0, result.stderr
+    assert (openclaw / "read.log").read_text().split() == ["root"]
+    assert sorted(path.name for path in sessions.iterdir()) == ["root.jsonl", "sessions.json"]
+    assert json.loads((sessions / "root.jsonl").read_text().splitlines()[0]) == {"type": "session", "id": "root"}
+    assert set(json.loads((sessions / "sessions.json").read_text())) == {ROOT_KEY}
+
+
+def test_a_session_tree_is_the_index_of_every_session_and_a_bounded_number_of_transcripts(openclaw: Path) -> None:
+    lineage = {"spawnedBy": ROOT_KEY, "parentSessionKey": ROOT_KEY}
+    children = [
+        {"sessionKey": f"agent:main:subagent:{n}", "entry": {"sessionId": f"child-{n}", **lineage}} for n in range(70)
+    ]
+    # The root is exported wherever the store lists it.
+    (openclaw / "sessions.json").write_text(
+        json.dumps([*children, {"sessionKey": ROOT_KEY, "entry": {"sessionId": "root"}}])
+    )
+
+    result, sessions = export(openclaw, "root", "--tree")
+
+    assert result.returncode == 0, result.stderr
+    index = json.loads((sessions / "sessions.json").read_text())
+    assert len(index) == 71 and index["agent:main:subagent:69"]["spawnedBy"] == ROOT_KEY
+    exported = {entry["sessionFile"] for entry in index.values() if "sessionFile" in entry}
+    assert exported == {"root.jsonl", *(f"child-{n}.jsonl" for n in range(64))}
+    assert {path.name for path in sessions.iterdir()} == exported | {"sessions.json"}
+
+
+def test_a_transcript_that_cannot_be_read_fails_the_export(openclaw: Path) -> None:
+    (openclaw / "unreadable.json").write_text(json.dumps(["child-a"]))
+
+    result, _ = export(openclaw, "root", "--tree")
+
+    assert result.returncode != 0
+    assert "locked" in result.stderr

@@ -24,6 +24,7 @@ import re
 import shlex
 import shutil
 import signal
+import tempfile
 from asyncio import Semaphore
 from collections.abc import Mapping
 from pathlib import Path
@@ -110,7 +111,6 @@ from nemo_gym.server_runtime import BaseRunRequest, BaseVerifyResponse, MCPStrea
 from nemo_gym.trajectory import (
     AgentEpisode,
     AgentObservationBundle,
-    ModelCallRecord,
     ObservationGap,
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
@@ -120,18 +120,14 @@ from responses_api_agents.openclaw_agent.observability import (
     build_openclaw_observation_tree,
     build_openclaw_observations,
     discover_openclaw_session_tree,
-    merge_openclaw_observation_gaps,
     openclaw_model_call_messages,
-    openclaw_own_entries,
-    openclaw_stop_status,
+    openclaw_own_events,
     parse_openclaw_session_events,
     reconcile_openclaw_calls,
-    resolve_openclaw_session_tree,
 )
 from responses_api_agents.openclaw_agent.sandbox import (
     _SANDBOX_PATH_CHECK,
     GATEWAY_TURN_SCRIPT,
-    SESSION_INDEX_NAME,
     OpenClawSandboxSession,
 )
 from responses_api_agents.openclaw_agent.sandbox_runtime import (
@@ -715,23 +711,22 @@ def _artifact_session_tree(
 ) -> tuple[OpenClawSessionTree, list[ObservationGap]]:
     """Resolve the session lineage from a sandbox activation's collected session index and transcripts.
 
-    The root session is the tree's first. Without an index that names it, the tree is the root session alone, with
-    a ``subagent_hierarchy_unavailable`` gap (rule 6 in ``observability.py``). This parses every transcript, the
-    root's included, once: call it off the event loop.
+    The root session is the tree's first, under the session ID its model calls carry; sub-agents keep their
+    session key. This writes and parses every transcript: call it off the event loop.
     """
-    store = "home/.openclaw/agents/main/sessions"
-    index = artifacts.get(f"{store}/{SESSION_INDEX_NAME}")
-    tree, gaps = resolve_openclaw_session_tree(
-        [] if index is None else [(store, index)],
-        root_session_id,
-        lambda store, entry: artifacts.get(f"{store}/{entry.get('sessionId')}.jsonl"),
-    )
-    if not tree:
-        root_events = parse_openclaw_session_events(artifacts.get(f"{store}/{root_session_id}.jsonl", ""))
-        tree = [(root_session_id, None, root_events)]
-        if not any(gap.code == "subagent_hierarchy_unavailable" for gap in gaps):
-            gaps.append(ObservationGap(code="subagent_hierarchy_unavailable"))
-    return tree, gaps
+    store = "home/.openclaw/agents/main/sessions/"
+    with tempfile.TemporaryDirectory() as directory:
+        sessions = Path(directory, "main", "sessions")
+        sessions.mkdir(parents=True)
+        for name, text in artifacts.items():
+            if name.startswith(store):
+                (sessions / Path(name).name).write_text(text)
+        tree, gaps = discover_openclaw_session_tree(Path(directory), root_session_id)
+    root_key = tree[0][0] if tree else None
+    return [
+        (root_session_id if key == root_key else key, root_session_id if parent == root_key else parent, events)
+        for key, parent, events in tree
+    ], gaps
 
 
 def _explicit_session_id(args: list[str]) -> Optional[str]:
@@ -763,10 +758,6 @@ def _export_launch(command_parts: list[str], *, cwd: Path, path: Optional[str]) 
 _MEMORY_SEARCH_MOVED_IN = (2026, 8, 1)
 # The first release whose Gateway was checked to run sub-agents for a sandbox session (see run_gateway_turn.mjs).
 _SUBAGENTS_SINCE = (2026, 11, 5)
-_SUBAGENT_TOOLS = ("sessions_spawn", "sessions_yield", "subagents")
-# Where run_gateway_turn.mjs records, in the `meta` of the result it prints, the stop reason of the root session's
-# last model call. OpenClaw's own `meta.stopReason` is the first turn's.
-_ROOT_STOP_REASON_KEY = "rootSessionStopReason"
 
 
 class OpenClawAgentConfig(BaseResponsesAPIAgentConfig):
@@ -1263,17 +1254,15 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             session_config["agents"]["defaults"]["skills"] = list(state.task_skills)
         timeout = resolve_agent_timeout(body.metadata, ceiling=self.config.timeout)
         launcher = f"{state.runtime}/openclaw/node_modules/openclaw/openclaw.mjs"
-        state_dir = f"{state.session.session_dir}/home/.openclaw"
+        launch = [launcher, "agent", "--local", "--json"]
         if self.config.subagents:
-            session_config["tools"]["allow"].extend(_SUBAGENT_TOOLS)
+            session_config["tools"]["allow"].extend(["sessions_spawn", "sessions_yield", "subagents"])
             # `sessions_spawn` takes a `model` argument: only the configured model may run a sub-agent.
             session_config["agents"]["defaults"]["modelPolicy"] = {"allow": [self._effective_model()]}
             # run_gateway_turn.mjs chooses the port and the token and passes both through the environment.
             session_config["gateway"] = {"mode": "local", "bind": "loopback", "auth": {"mode": "token"}}
             # `agent --local` cannot run sub-agents; the script sends the same turn through a Gateway of its own.
-            launch = [f"{state.session.session_dir}/{GATEWAY_TURN_SCRIPT.name}", launcher, state_dir, session_id]
-        else:
-            launch = [launcher, "agent", "--local", "--json"]
+            launch = [f"{state.session.session_dir}/{GATEWAY_TURN_SCRIPT.name}", launcher]
         command = [
             f"{state.runtime}/node/bin/node",
             *launch,
@@ -1298,8 +1287,8 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             "prompt": f"{system}\n\n{prompt}" if system else prompt,
             "cwd": state.session.workdir,
             "env": {
-                "OPENCLAW_STATE_DIR": state_dir,
-                "OPENCLAW_CONFIG_PATH": f"{state_dir}/openclaw.json",
+                "OPENCLAW_STATE_DIR": f"{state.session.session_dir}/home/.openclaw",
+                "OPENCLAW_CONFIG_PATH": f"{state.session.session_dir}/home/.openclaw/openclaw.json",
                 "OPENCLAW_TELEMETRY": "0",
                 "CLAWHUB_DISABLE_TELEMETRY": "1",
                 "OPENCLAW_EXEC_SHELL_SNAPSHOT": "0",
@@ -1488,7 +1477,12 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         )
         params = {
             "cwd": state.session.workdir,
-            "command": [*payload["command"][:2], "mcp", "probe", name, "--json"],
+            # OpenClaw itself, not the activation's command: with sub-agents that is the Gateway script.
+            "command": [
+                f"{state.runtime}/node/bin/node",
+                f"{state.runtime}/openclaw/node_modules/openclaw/openclaw.mjs",
+                *("mcp", "probe", name, "--json"),
+            ],
             "env": payload["env"],
             "stdin": "/dev/null",
             "stdout": f"{probe.session_dir}/stdout.log",
@@ -1562,16 +1556,14 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             gaps.append(ObservationGap(code="agent_stdout_unavailable"))
         session_id = state.session.session_dir.rsplit("/", 1)[-1]
         transcript_name = f"home/.openclaw/agents/main/sessions/{session_id}.jsonl"
-        if transcript_name not in artifacts:
-            gaps.append(ObservationGap(code="agent_transcript_unavailable"))
-        # The root session and the sub-agent sessions it led to, when the session offers sub-agents.
+        # With sub-agents, the root session and the sessions it led to; the root's events are the tree's first.
         tree: OpenClawSessionTree = []
-        tree_gaps: list[ObservationGap] = []
         if state.subagents:
             tree, tree_gaps = await asyncio.to_thread(_artifact_session_tree, artifacts, session_id)
-            events = tree[0][2]
-        else:
-            events = parse_openclaw_session_events(artifacts.get(transcript_name, ""))
+            gaps.extend(tree_gaps)
+        events = tree[0][2] if tree else parse_openclaw_session_events(artifacts.get(transcript_name, ""))
+        if transcript_name not in artifacts:
+            gaps.append(ObservationGap(code="agent_transcript_unavailable"))
         # include_input=True preserves reasoning fields; only remove the input
         # messages when projecting the transcript into Responses output.
         output = [
@@ -1598,23 +1590,12 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         if not output:
             output = fallback
         assistants = openclaw_model_call_messages(events)
-        # Usage counts the sub-agents' model calls too; the outcome below is the root session's own. A forked
-        # sub-agent's transcript starts with a copy of its parent's entries: their calls are its parent's.
-        own_entries = openclaw_own_entries(tree)
+        # Usage counts the sub-agents' own model calls too; the outcome below is the root session's.
         usage_messages, identity_gaps = _unique_usage_messages(
             assistants
-            + [message for key, _, _ in tree[1:] for message in openclaw_model_call_messages(own_entries[key].events)]
+            + [call for _, _, child in tree[1:] for call in openclaw_model_call_messages(openclaw_own_events(child))]
         )
         gaps.extend(identity_gaps)
-        gaps.extend(
-            ObservationGap(
-                code="model_call_usage_unavailable",
-                invocation_id=key,
-                detail="Its own model calls cannot be told from the ones it copied; none is counted",
-            )
-            for key, _, _ in tree[1:]
-            if not own_entries[key].known
-        )
         # Auxiliary summarization can consume tokens and then abort before a
         # compaction event is written, so absent events do not prove coverage.
         gaps.append(
@@ -1658,30 +1639,19 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         if not assistants:
             # The legacy envelope parser defaults missing counters to zero.
             # Harness totals retain valid subtotals without coercing malformed cache values.
-            # The envelope counts the root session's calls in the command's turn. It adds to what the sub-agents'
-            # transcripts measured; the gap stays for the root calls it does not cover.
             cache_read = raw_usage.get("cacheRead")
-            root_cached_tokens = cache_read if type(cache_read) is int and cache_read > 0 else None
+            cached_tokens = cache_read if type(cache_read) is int and cache_read > 0 else None
             input_count, output_count = raw_usage.get("input"), raw_usage.get("output")
-            cache_write = raw_usage.get("cacheWrite")
-            input_tokens += input_count if type(input_count) is int and input_count >= 0 else 0
-            output_tokens += output_count if type(output_count) is int and output_count >= 0 else 0
-            # As in a transcript's counters, input excludes cache reads and writes.
-            input_tokens += root_cached_tokens or 0
-            input_tokens += cache_write if type(cache_write) is int and cache_write >= 0 else 0
-            if not usage_messages:
-                cached_tokens = root_cached_tokens
-            elif cached_tokens is not None and root_cached_tokens is not None:
-                cached_tokens += root_cached_tokens
-            else:
-                cached_tokens = None
-            if root_cached_tokens is None:
+            input_tokens = input_count if type(input_count) is int and input_count >= 0 else 0
+            output_tokens = output_count if type(output_count) is int and output_count >= 0 else 0
+            input_tokens += cached_tokens or 0
+            if cached_tokens is None:
                 gaps.append(ObservationGap(code="cached_token_usage_unavailable"))
             gaps.append(
                 ObservationGap(code="model_call_usage_unavailable", detail="Only CLI envelope totals available")
             )
         # The envelope total counts a call without a reasoning count as zero, so it never stands in for them.
-        reasoning_tokens = _reasoning_tokens(usage_messages) if assistants else None
+        reasoning_tokens = _reasoning_tokens(usage_messages)
         if reasoning_tokens is None:
             gaps.append(ObservationGap(code="reasoning_token_usage_unavailable"))
         result = state.session.cleanup
@@ -1692,13 +1662,6 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             gaps.append(ObservationGap(code="worker_exit_code_unavailable"))
         error = result["error"] if result else "OpenClaw activation ended without a cleanup receipt"
         last = assistants[-1] if assistants else {}
-        if not assistants and state.subagents:
-            # The Gateway wrapper read the root's final message before the export that failed here. A final answer
-            # or a reply cut at its output limit ends the run as that message would; the transcript's gap stays.
-            # Any other stop reason, as of a reply that only starts a sub-agent, still needs a terminal result.
-            stop_reason = meta.get(_ROOT_STOP_REASON_KEY) if isinstance(meta, dict) else None
-            if stop_reason in {"stop", "length"}:
-                last = {"stopReason": stop_reason}
         envelope_error = _envelope_error(envelope)
         context_error = (
             envelope_error
@@ -1727,8 +1690,8 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             # assistant text. Only transcript content can survive this outcome.
             if output is fallback:
                 output = []
-        incomplete = bool(result and result["timed_out"]) or openclaw_stop_status(last) == "incomplete"
-        if not incomplete and not error and openclaw_stop_status(last) != "completed":
+        incomplete = bool(result and result["timed_out"]) or last.get("stopReason") == "length"
+        if not incomplete and not error and last.get("stopReason") != "stop":
             error = "OpenClaw produced no terminal assistant result"
         status = "failed" if error else "incomplete" if incomplete else "completed"
         response = NeMoGymResponse(
@@ -1760,17 +1723,10 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         try:
             conversation = openclaw_session_conversation(events, input_items=input_items, fallback_output=output)
             if tree:
-                # The root invocation keeps the session ID its model calls carry; sub-agents keep their session key.
-                root_key = tree[0][0]
                 state.observations = build_openclaw_observation_tree(
                     [
-                        (
-                            session_id if key == root_key else key,
-                            session_id if parent == root_key else parent,
-                            conversation if parent is None else openclaw_session_conversation(session_events),
-                            session_events,
-                        )
-                        for key, parent, session_events in tree
+                        (key, parent, conversation if parent is None else openclaw_session_conversation(child), child)
+                        for key, parent, child in tree
                     ],
                     model_ref=self.config.model_server,
                     runtime_log=artifacts.get("stderr.log", ""),
@@ -1787,16 +1743,12 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
                     model_ref=self.config.model_server,
                     runtime_log=artifacts.get("stderr.log", ""),
                 )
-                if not self.config.subagents or tree_gaps:
-                    # Without sub-agents there is exactly one invocation; with them, the lineage gaps say more.
-                    state.observations.gaps = [
-                        gap for gap in state.observations.gaps if gap.code != "subagent_hierarchy_unavailable"
-                    ]
+                # Sandbox sessions disable child agents, so there is exactly one invocation.
+                state.observations.gaps = [
+                    gap for gap in state.observations.gaps if gap.code != "subagent_hierarchy_unavailable"
+                ]
             state.observations.records[0].status = status
-            # A gap names the root invocation by its ID here, not by its key in OpenClaw's store.
-            merge_openclaw_observation_gaps(
-                state.observations, [*tree_gaps, *gaps], root_session_key=tree[0][0] if tree else None
-            )
+            state.observations.gaps.extend(gaps)
         except Exception:
             LOG.exception("Could not build OpenClaw observations")
             state.observations = AgentObservationBundle(
@@ -1808,25 +1760,12 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
                 capture_dirs = model_call_capture_dirs_from_config(self.server_client.global_config_dict)
                 if capture_dirs:
                     rollout_id = state.request.episode_id.capture_key
-                    settled = await await_model_call_capture_quiescence(rollout_id, capture_dirs)
-
-                    def read_capture() -> tuple[list[ModelCallRecord], int, bool]:
-                        store = CaptureStore(capture_dirs[0], create=False)
-                        return *read_available_model_call_records(store, rollout_id), store.is_incomplete(rollout_id)
-
-                    calls, unreadable, stopped = await asyncio.to_thread(read_capture)
-                    calls = [call for call in calls if call.model_ref == self.config.model_server]
-                    partial = [
-                        *(["capture writes were still pending"] if not settled else []),
-                        *([f"capture has {unreadable} unreadable records"] if unreadable else []),
-                        *(["capture stopped recording before the run ended"] if stopped else []),
-                    ]
-                    state.observations, usage = reconcile_openclaw_calls(
-                        state.observations,
-                        calls,
-                        transcript_calls=usage_messages,
-                        partial_capture="; ".join(partial) or None,
+                    await await_model_call_capture_quiescence(rollout_id, capture_dirs)
+                    calls, _ = await asyncio.to_thread(
+                        read_available_model_call_records, CaptureStore(capture_dirs[0], create=False), rollout_id
                     )
+                    calls = [call for call in calls if call.model_ref == self.config.model_server]
+                    state.observations, usage = reconcile_openclaw_calls(state.observations, calls)
                     if usage is not None:
                         response.usage = usage
             except Exception:
@@ -2407,6 +2346,7 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
                     tree_inputs,
                     model_ref=self.config.model_server,
                 )
+                observations.gaps.extend(tree_gaps)
             else:
                 transcript_available = any(event.get("type") == "message" for event in session_events)
                 observations = build_openclaw_observations(
@@ -2424,7 +2364,7 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
                     observations.gaps = [
                         gap for gap in observations.gaps if gap.code != "subagent_hierarchy_unavailable"
                     ]
-            merge_openclaw_observation_gaps(observations, tree_gaps)
+                observations.gaps.extend(tree_gaps)
         except Exception:
             LOG.exception("failed to build OpenClaw observations")
             observations = AgentObservationBundle(

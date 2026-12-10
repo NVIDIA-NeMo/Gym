@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 from nemo_gym.sandbox import SandboxExecResult
 from responses_api_agents.openclaw_agent.app import _mcp_probe_problem
 from responses_api_agents.openclaw_agent.tests.test_sandbox import close_body, seed, setup  # noqa: F401
+from responses_api_agents.openclaw_agent.tests.test_subagents import export_session_tree
 
 
 def grant(name: str, *, required: bool) -> dict:
@@ -69,7 +70,7 @@ def install_probe_fake(sandbox, failing: set[str], failure: str) -> list[dict]:
     The probe writes stdout.log/stderr.log in its own directory and its supervisor writes cleanup.json there.
     """
     probes = []
-    run_exec = sandbox.run_exec
+    run_exec = sandbox.exec.side_effect
 
     async def probe_or_run(command, **kwargs):
         match = re.search(r"(/\S*/mcp-probe-\d+)/cleanup\.json", command)
@@ -114,9 +115,14 @@ def skipped(closed) -> list[str]:
 
 @pytest.mark.parametrize("failure", list(_PROBLEM))
 @pytest.mark.parametrize("unreachable", [None, "task_tools", "extra"])
-def test_mcp_grants_are_probed_before_the_agent_runs(setup, unreachable, failure):  # noqa: F811
+@pytest.mark.parametrize("subagents", [False, True])
+def test_mcp_grants_are_probed_before_the_agent_runs(setup, subagents, unreachable, failure):  # noqa: F811
     agent, sandbox = setup
     agent.config.mcp_tool_timeout_seconds = 900
+    if subagents:
+        agent.config.openclaw_version = "2026.11.5"
+        agent.config.subagents = True
+        export_session_tree(sandbox, children={})
     body = seed().model_dump(mode="json")
     body["tool_accesses"] = [grant("task_tools", required=True), grant("extra", required=False)]
     probes = install_probe_fake(sandbox, {unreachable} - {None}, failure)
@@ -140,7 +146,16 @@ def test_mcp_grants_are_probed_before_the_agent_runs(setup, unreachable, failure
         for index, probe in enumerate(probes):
             assert f"--receipt {directory}/mcp-probe-{index}/cleanup.json" in probe["launch"]
             assert "--timeout 120" in probe["launch"]
-            assert probe["input"]["command"][2:] == ["mcp", "probe", probe["name"], "--json"]
+            # The probe runs OpenClaw itself, also when the turn runs through the Gateway script.
+            runtime = f"/tmp/nemo-gym-openclaw-node-24.22.3-{agent.config.openclaw_version}"
+            assert probe["input"]["command"] == [
+                f"{runtime}/node/bin/node",
+                f"{runtime}/openclaw/node_modules/openclaw/openclaw.mjs",
+                "mcp",
+                "probe",
+                probe["name"],
+                "--json",
+            ]
         if unreachable == "task_tools":
             assert result.status_code == 502
             assert result.json()["detail"] == (
@@ -154,7 +169,16 @@ def test_mcp_grants_are_probed_before_the_agent_runs(setup, unreachable, failure
             config = json.loads(sandbox.files[f"{directory}/home/.openclaw/openclaw.json"])
             expected = {"task_tools"} if unreachable == "extra" else {"task_tools", "extra"}
             assert set(config["mcp"]["servers"]) == expected
-            assert config["tools"]["allow"] == ["read", "write", "edit", "exec", "process", "bundle-mcp"]
+            subagent_tools = ["sessions_spawn", "sessions_yield", "subagents"] if subagents else []
+            assert config["tools"]["allow"] == [
+                "read",
+                "write",
+                "edit",
+                "exec",
+                "process",
+                *subagent_tools,
+                "bundle-mcp",
+            ]
             sandbox.launch.assert_awaited_once()
         closed = client.post("/v1/agent_sessions/close", json=close_body(session_id))
         assert closed.status_code == 200, closed.text

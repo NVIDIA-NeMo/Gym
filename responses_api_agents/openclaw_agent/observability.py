@@ -4,12 +4,12 @@
 import json
 import re
 from collections import Counter
-from collections.abc import Callable, Iterable
+from collections.abc import Iterable
 from datetime import datetime, timezone
 from io import StringIO
 from math import isfinite
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any
 
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import NeMoGymResponseInputItem, NeMoGymResponseUsage
@@ -47,59 +47,27 @@ def discover_openclaw_session_tree(
     agents_root: Path,
     root_session_id: str,
 ) -> tuple[OpenClawSessionTree, list[ObservationGap]]:
-    """Read exact retained-session lineage from OpenClaw's session stores on disk."""
+    """Read exact retained-session lineage from OpenClaw's session stores."""
     agents_root = agents_root.resolve()
     stores = sorted(
         store
         for store in agents_root.glob("*/sessions/sessions.json")
         if not store.is_symlink() and store.resolve().is_relative_to(agents_root)
     )
-
-    def read_index(store: Path) -> str | None:
-        try:
-            return store.read_text()
-        except (OSError, UnicodeError):
-            return None
-
-    def read_transcript(directory: Path, entry: dict[str, Any]) -> str | None:
-        names = [Path(name).name for name in (entry.get("sessionFile"),) if isinstance(name, str) and name]
-        session_id = entry.get("sessionId")
-        if isinstance(session_id, str) and session_id:
-            names.append(f"{session_id}.jsonl")
-        for candidate in (directory / name for name in names):
-            if candidate.is_file() and not candidate.is_symlink() and candidate.resolve().is_relative_to(agents_root):
-                return candidate.read_text(errors="replace")
-        return None
-
-    return resolve_openclaw_session_tree(
-        [(store.parent, read_index(store)) for store in stores], root_session_id, read_transcript
-    )
-
-
-def resolve_openclaw_session_tree[Store](
-    indexes: Iterable[tuple[Store, str | None]],
-    root_session_id: str,
-    read_transcript: Callable[[Store, dict[str, Any]], str | None],
-) -> tuple[OpenClawSessionTree, list[ObservationGap]]:
-    """Resolve the lineage of the sessions under ``root_session_id`` from OpenClaw's session indexes.
-
-    ``indexes`` pairs each session store with the text of its index, None when it could not be read.
-    ``read_transcript`` returns the transcript of an index entry of that store, or None when there is none.
-    Every reader of a session tree, from disk or from collected artifacts, resolves it here.
-    """
-    indexes = list(indexes)
-    if not indexes:
+    if not stores:
         return [], [ObservationGap(code="subagent_hierarchy_unavailable")]
 
-    entries: dict[str, tuple[dict[str, Any], Store]] = {}
+    entries: dict[str, tuple[dict[str, Any], Path]] = {}
     duplicate_keys: set[str] = set()
     gaps: list[ObservationGap] = []
     incomplete = False
-    for store, index_text in indexes:
+    for store in stores:
         try:
-            data = json.loads(index_text) if index_text is not None else None
-        except (json.JSONDecodeError, RecursionError):
-            data = None
+            data = json.loads(store.read_text())
+        except (OSError, UnicodeError, json.JSONDecodeError, RecursionError):
+            incomplete = True
+            gaps.append(ObservationGap(code="agent_session_store_unreadable"))
+            continue
         if not isinstance(data, dict):
             incomplete = True
             gaps.append(ObservationGap(code="agent_session_store_unreadable"))
@@ -115,7 +83,7 @@ def resolve_openclaw_session_tree[Store](
                 entries.pop(session_key, None)
                 duplicate_keys.add(session_key)
                 continue
-            entries[session_key] = (entry, store)
+            entries[session_key] = (entry, store.parent)
 
     roots = [key for key, (entry, _) in entries.items() if entry.get("sessionId") == root_session_id]
     if len(roots) != 1:
@@ -166,11 +134,26 @@ def resolve_openclaw_session_tree[Store](
 
     sessions: OpenClawSessionTree = []
     for key in ordered:
-        entry, store = entries[key]
+        entry, directory = entries[key]
         session_id = entry.get("sessionId")
-        transcript = read_transcript(store, entry)
-        events = parse_openclaw_session_events(transcript) if transcript is not None else []
-        if transcript is None:
+        candidates: list[Path] = []
+        session_file = entry.get("sessionFile")
+        if isinstance(session_file, str) and session_file:
+            candidates.append(directory / Path(session_file).name)
+        if isinstance(session_id, str) and session_id:
+            candidates.append(directory / f"{session_id}.jsonl")
+        path = next(
+            (
+                candidate
+                for candidate in candidates
+                if candidate.is_file()
+                and not candidate.is_symlink()
+                and candidate.resolve().is_relative_to(agents_root)
+            ),
+            None,
+        )
+        events = parse_openclaw_session_events(path.read_text(errors="replace")) if path is not None else []
+        if path is None:
             incomplete = True
             gaps.append(
                 ObservationGap(
@@ -186,145 +169,22 @@ def resolve_openclaw_session_tree[Store](
     return sessions, gaps
 
 
-# How the session tree is rebuilt from transcripts and the session index. Every reader of the tree follows these
-# rules, and each rule is implemented once, by the function named with it.
-#
-# 1. Own and copied entries (``openclaw_own_entries``). A sub-agent spawned with ``context="fork"`` starts its
-#    transcript with a copy of its parent's entries, entry IDs included.
-#    - The header names ``inheritedThrough`` (OpenClaw 2026.11.5): the entries on the path to each named entry
-#      are copies, every other entry is the session's own.
-#    - Otherwise (OpenClaw 2026.6.5 writes ``parentSession`` and no ``inheritedThrough``): an entry whose ID an
-#      ancestor's transcript holds is a copy. When the header names ``parentSession`` and the parent's transcript
-#      is missing, the rest cannot be told apart: none of the entries counts as the session's own, and a
-#      ``subagent_copied_entries_unavailable`` gap names the session.
-#    - Without either header field, the entries that match no ancestor are the session's own.
-#    Copied entries stay in the conversation. Model calls, tool executions, context compactions, spawns and
-#    usage come from own entries only.
-# 2. A model call (``openclaw_model_call_messages``): an assistant message that the CLI did not write
-#    (``api`` is not ``"cli"``). Usage counts these messages, and a session ran if it has one among its own
-#    entries.
-# 3. The parent of a spawned sub-agent (``_spawn_parents``), by evidence in this order:
-#    - the session index, for a session that is in it;
-#    - the own entries of the session that hold the ``sessions_spawn`` call and its result;
-#    - a copied spawn result, when exactly one session could have made the call. The sessions that could are
-#      those whose own entries are not known (the transcript is missing, or rule 1 reported the gap) among
-#      every session that holds the copy and its ancestors. With any other number the parent stays unresolved:
-#      the sub-agent gets no invocation and a ``subagent_parent_ambiguous`` gap names it. The immediate parent
-#      of the session that holds the copy is never assumed.
-#    The spawn call's ID comes from the same evidence; the index alone leaves it unknown.
-# 4. A spawn result that is not ``accepted`` reports a sub-agent only if that session ran (rule 2), whether or
-#    not the session is in the index.
-# 5. Gaps (``merge_openclaw_observation_gaps``): one ``agent_transcript_unavailable`` gap per invocation whose
-#    transcript is missing, with that invocation's ID. Every caller adds the gaps it found itself through that
-#    function.
-# 6. Without a session index that names the root session, the tree is the root session alone, with a
-#    ``subagent_hierarchy_unavailable`` gap (``_artifact_session_tree`` in ``app.py``). It goes through the same
-#    builder, so rules 3 and 4 still report the sub-agents that the root's own entries show it spawned.
-# 7. Usage (``reconcile_openclaw_calls``): the total is what the transcripts' model calls (rule 2) measured.
-#    Model call capture replaces it only when capture holds, with its input and output token counts, every call
-#    the transcripts measured: a call with a response ID by that ID, and one more captured call for each measured
-#    call without one. Otherwise the transcripts' total and its gaps stay. A
-#    ``model_call_capture_usage_unavailable`` gap says so, and is reported whenever the capture itself is
-#    partial (writes still pending, unreadable records, or recording stopped), whichever total is used.
-# 8. Status (``openclaw_stop_status``): a session ended as the stop reason of its last own model call (rule 2)
-#    says: ``stop`` completed, ``length`` incomplete, ``error`` failed. A sub-agent whose last own call has another
-#    stop reason, or that has no own call, stays ``unknown``. The root's status also depends on how its command
-#    ended, which its caller knows.
+def openclaw_own_events(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return a session's transcript events without the entries it copied from the session it was forked from.
 
-
-class OpenClawOwnEntries(NamedTuple):
-    """A session's transcript events without the entries it copied from the session it was forked from.
-
-    ``known`` is False when the copies cannot be told from the session's own entries; ``events`` then holds
-    no entry.
+    A sub-agent spawned with ``context="fork"`` starts its transcript with a copy of its parent's entries, and its
+    header's ``inheritedThrough`` (OpenClaw 2026.11.5) names the last of them: the entries on the path to each
+    named entry are copies. They stay in its conversation; its model calls, tool executions, context compactions,
+    spawns and usage are those of its own entries.
     """
-
-    events: list[dict[str, Any]]
-    known: bool = True
-
-
-def _entry_ids(events: Iterable[dict[str, Any]]) -> set[str]:
-    return {
-        entry_id
-        for event in events
-        if event.get("type") != "session" and isinstance((entry_id := event.get("id")), str)
-    }
-
-
-def _ancestors(invocation_id: str, parents: dict[str, str | None]) -> list[str]:
-    """Return the sessions above ``invocation_id`` in the tree, nearest first."""
-    ancestors: list[str] = []
-    parent = parents.get(invocation_id)
-    while parent is not None and parent in parents and parent not in ancestors and parent != invocation_id:
-        ancestors.append(parent)
-        parent = parents[parent]
-    return ancestors
-
-
-def _has_transcript(events: Iterable[dict[str, Any]]) -> bool:
-    return any(event.get("type") == "message" for event in events)
-
-
-def openclaw_own_entries(
-    sessions: Iterable[tuple[str, str | None, Iterable[dict[str, Any]]]],
-) -> dict[str, OpenClawOwnEntries]:
-    """Split each session's transcript events into its own and the entries it copied from its parent.
-
-    ``sessions`` holds each session's ID, its parent's ID and its transcript events. See rule 1 above.
-    """
-    sessions = [(invocation_id, parent_id, list(events)) for invocation_id, parent_id, events in sessions]
-    parents = {invocation_id: parent_id for invocation_id, parent_id, _ in sessions}
-    transcripts = {invocation_id: events for invocation_id, _, events in sessions}
-    owned: dict[str, OpenClawOwnEntries] = {}
-    for invocation_id, parent_id, events in sessions:
-        header = next((event for event in events if event.get("type") == "session"), {})
-        through = header.get("inheritedThrough")
-        through = [entry_id for entry_id in through if isinstance(entry_id, str)] if isinstance(through, list) else []
-        if through:
-            path = {
-                entry_id: event.get("parentId")
-                for event in events
-                if event.get("type") != "session" and isinstance((entry_id := event.get("id")), str)
-            }
-            copied: set[str] = set()
-            for entry_id in through:
-                while isinstance(entry_id, str) and entry_id in path and entry_id not in copied:
-                    copied.add(entry_id)
-                    entry_id = path[entry_id]
-        else:
-            copied = set().union(
-                *(_entry_ids(transcripts[ancestor]) for ancestor in _ancestors(invocation_id, parents))
-            )
-            parent_session = header.get("parentSession")
-            if (
-                isinstance(parent_session, str)
-                and parent_session
-                and parent_id in transcripts
-                and not _has_transcript(transcripts[parent_id])
-            ):
-                owned[invocation_id] = OpenClawOwnEntries(
-                    [event for event in events if event.get("type") == "session"], known=False
-                )
-                continue
-        owned[invocation_id] = OpenClawOwnEntries(
-            [
-                event
-                for event in events
-                if event.get("type") == "session" or not (isinstance(event.get("id"), str) and event["id"] in copied)
-            ]
-        )
-    return owned
-
-
-# How a session ended, by the stop reason of its last model call. Any other stop reason, as of a call that started
-# a tool or one that was aborted, does not say on its own how the session ended.
-_STOP_REASON_STATUS = {"stop": "completed", "length": "incomplete", "error": "failed"}
-
-
-def openclaw_stop_status(model_call: dict[str, Any]) -> str | None:
-    """Return the status that a session's last model call establishes for it, or None when it establishes none."""
-    stop_reason = model_call.get("stopReason")
-    return _STOP_REASON_STATUS.get(stop_reason) if isinstance(stop_reason, str) else None
+    through = next((event.get("inheritedThrough") for event in events if event.get("type") == "session"), None)
+    path = {event["id"]: event.get("parentId") for event in events if isinstance(event.get("id"), str)}
+    copied: set[str] = set()
+    for entry_id in through if isinstance(through, list) else []:
+        while isinstance(entry_id, str) and entry_id in path and entry_id not in copied:
+            copied.add(entry_id)
+            entry_id = path[entry_id]
+    return [event for event in events if event.get("type") == "session" or event.get("id") not in copied]
 
 
 def openclaw_model_call_messages(events: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -342,91 +202,26 @@ def openclaw_model_call_messages(events: Iterable[dict[str, Any]]) -> list[dict[
     ]
 
 
-def _tool_call_ids(events: Iterable[dict[str, Any]], tool_name: str | None = None) -> set[str]:
-    """Return the IDs of the tool calls that assistant messages make, or only of the calls to ``tool_name``."""
-    call_ids: set[str] = set()
-    for event in events:
-        message = event.get("message")
-        if event.get("type") != "message" or not isinstance(message, dict) or message.get("role") != "assistant":
-            continue
-        content = message.get("content")
-        for part in content if isinstance(content, list) else []:
-            if (
-                isinstance(part, dict)
-                and part.get("type") == "toolCall"
-                and isinstance((call_id := part.get("id")), str)
-                and call_id
-                and tool_name in (None, part.get("name"))
-            ):
-                call_ids.add(call_id)
-    return call_ids
-
-
-def _spawn_tool_calls(events: Iterable[dict[str, Any]]) -> dict[str, tuple[str, bool]]:
-    """Map each sub-agent session key a ``sessions_spawn`` result names to that tool call's ID and acceptance.
-
-    The second value says whether the result accepted the spawn: a failed spawn can name the session key it had
-    reserved for a sub-agent that never ran.
-    """
-    events = list(events)
-    spawn_calls = _tool_call_ids(events, "sessions_spawn")
-    spawned: dict[str, tuple[str, bool]] = {}
+def _spawned_sessions(events: Iterable[dict[str, Any]]) -> dict[str, str]:
+    """Map each sub-agent session key that an accepted ``sessions_spawn`` result names to that tool call's ID."""
+    spawned: dict[str, str] = {}
     for event in events:
         message = event.get("message")
         if event.get("type") != "message" or not isinstance(message, dict) or message.get("role") != "toolResult":
             continue
-        call_id = message.get("toolCallId")
         content = message.get("content")
-        if not isinstance(call_id, str) or call_id not in spawn_calls or not isinstance(content, list):
-            continue
-        for part in content:
+        for part in content if isinstance(content, list) else []:
             try:
                 result = json.loads(part["text"])
+                if result["status"] == "accepted" and isinstance(message.get("toolCallId"), str):
+                    spawned.setdefault(result["childSessionKey"], message["toolCallId"])
             except (TypeError, KeyError, ValueError, RecursionError):
                 continue
-            child = result.get("childSessionKey") if isinstance(result, dict) else None
-            if isinstance(child, str) and child:
-                spawned.setdefault(child, (call_id, result.get("status") == "accepted"))
     return spawned
 
 
-def _spawn_parents(
-    sessions: list[tuple[str, str | None, list[dict[str, Any]]]],
-    owned: dict[str, OpenClawOwnEntries],
-) -> tuple[dict[str, dict[str, tuple[str, bool]]], list[str]]:
-    """Say which session made each ``sessions_spawn`` call that names a sub-agent. See rule 3 above.
-
-    Returns, for each session, the sub-agents it spawned with the tool call's ID and acceptance, and the
-    sub-agents missing from ``sessions`` that an accepted spawn names and whose parent is unresolved.
-    """
-    parents = {invocation_id: parent_id for invocation_id, parent_id, _ in sessions}
-    spawned = {invocation_id: _spawn_tool_calls(owned[invocation_id].events) for invocation_id, _, _ in sessions}
-    # The sessions whose own entries are not known: one of them made a call that only copies show.
-    unknown = {
-        invocation_id
-        for invocation_id, _, events in sessions
-        if not owned[invocation_id].known or not _has_transcript(events)
-    }
-    copies: dict[str, tuple[tuple[str, bool], list[set[str]]]] = {}
-    for invocation_id, _, events in sessions:
-        own = {id(event) for event in owned[invocation_id].events}
-        makers = unknown & {invocation_id, *_ancestors(invocation_id, parents)}
-        for child_id, spawn in _spawn_tool_calls(event for event in events if id(event) not in own).items():
-            if not any(child_id in children for children in spawned.values()):
-                copies.setdefault(child_id, (spawn, []))[1].append(makers)
-    unresolved: list[str] = []
-    for child_id, (spawn, holders) in copies.items():
-        if child_id in parents:
-            # The index names the parent; the copy gives its spawn call when that parent could have made it.
-            if parents[child_id] in set().union(*holders):
-                spawned[parents[child_id]][child_id] = spawn
-            continue
-        makers = set.intersection(*holders)
-        if len(makers) == 1:
-            spawned[makers.pop()][child_id] = spawn
-        elif spawn[1]:
-            unresolved.append(child_id)
-    return spawned, unresolved
+# How a sub-agent ended, by the stop reason of its last model call; any other reason does not say.
+_STOP_REASON_STATUS = {"stop": "completed", "length": "incomplete", "error": "failed"}
 
 
 def build_openclaw_observation_tree(
@@ -445,61 +240,29 @@ def build_openclaw_observation_tree(
 ) -> AgentObservationBundle:
     """Combine per-session observations after exact store-based lineage discovery.
 
-    The rules in the comment above ``OpenClawOwnEntries`` say how the tree is rebuilt. ``sessions`` lists each
-    session of the index, parents first, with its parent, conversation and transcript events.
-
-    A sub-agent names the ``sessions_spawn`` call that started it when that call's result is known; otherwise a
-    ``subagent_spawn_tool_unavailable`` gap is reported for it. A sub-agent that a ``sessions_spawn`` result
-    accepted and that is not among ``sessions``, as one spawned with ``cleanup="delete"`` is once it ends, keeps
-    an invocation with its parent and spawn call, and gaps say that its transcript, its usage and which model
-    calls it made are unavailable. When only copied entries show that spawn and more than one session could have
-    made the call, it gets no invocation and a ``subagent_parent_ambiguous`` gap names it. A failed
-    ``sessions_spawn`` reports no sub-agent, also when the session it reserved is among ``sessions``, unless that
-    session's own entries hold a model call.
-
-    A session keeps the entries it copied from its parent in its conversation; the model calls they name, the
-    tool calls they make, the context compactions and the sub-agents they spawn stay with the session that made
-    them. ``runtime_log`` is the root session's run log.
+    ``sessions`` lists parents first. A sub-agent names the ``sessions_spawn`` call that started it when its
+    parent's own entries hold that call's accepted result, and its status is what the stop reason of its last own
+    model call says. ``runtime_log`` is the root session's run log.
     """
     combined = AgentObservationBundle(source=OPENCLAW_OBSERVATION_SOURCE)
-    sessions = [
-        (invocation_id, parent_id, conversation, list(events))
-        for invocation_id, parent_id, conversation, events in sessions
-    ]
-    transcripts = [(invocation_id, parent_id, events) for invocation_id, parent_id, _, events in sessions]
-    owned = openclaw_own_entries(transcripts)
-    spawned, unresolved = _spawn_parents(transcripts, owned)
-    session_ids = {invocation_id for invocation_id, _, _, _ in sessions}
+    spawned: dict[str, str] = {}
     owned_responses: set[str] = set()
     for invocation_id, parent_id, conversation, events in sessions:
-        spawn_call_id, accepted = spawned.get(parent_id, {}).get(invocation_id, (None, True))
-        if not accepted and not openclaw_model_call_messages(owned[invocation_id].events):
-            # The failed spawn left the session it had reserved in the store, and no agent ran in it.
-            continue
+        events = list(events)
+        own_events = openclaw_own_events(events)
+        spawned.update(_spawned_sessions(own_events))
         bundle = build_openclaw_observations(
             invocation_id,
             conversation,
             events,
-            transcript_available=_has_transcript(events),
+            transcript_available=any(event.get("type") == "message" for event in events),
             prefer_openclaw_session_id=False,
             capture_correlated=capture_correlated,
             model_ref=model_ref,
             runtime_log=runtime_log if parent_id is None else "",
-            own_events=owned[invocation_id].events,
+            own_events=own_events,
         )
-        for gap in bundle.gaps:
-            if gap.code == "agent_transcript_unavailable" and gap.invocation_id is None:
-                gap.invocation_id = invocation_id
         combined.gaps.extend(gap for gap in bundle.gaps if gap.code != "subagent_hierarchy_unavailable")
-        if not owned[invocation_id].known:
-            combined.gaps.append(
-                ObservationGap(
-                    code="subagent_copied_entries_unavailable",
-                    invocation_id=invocation_id,
-                    detail="its parent's transcript is missing and its header does not say which entries it copied; "
-                    "its model calls, tool executions, context compactions and spawns are not reported",
-                )
-            )
         invocation = next((record for record in bundle.records if isinstance(record, AgentInvocation)), None)
         if invocation is None:
             combined.gaps.append(
@@ -510,13 +273,14 @@ def build_openclaw_observation_tree(
             )
             continue
         invocation.parent_invocation_id = parent_id
+        # A transcript can repeat calls copied from its parent: the first invocation that names a call owns it.
         invocation.model_calls = [call for call in invocation.model_calls if call.response_id not in owned_responses]
         owned_responses.update(call.response_id for call in invocation.model_calls if call.response_id)
         combined.records.extend(bundle.records)
         if parent_id is not None:
-            own_calls = openclaw_model_call_messages(owned[invocation_id].events)
-            invocation.status = (openclaw_stop_status(own_calls[-1]) if own_calls else None) or "unknown"
-            invocation.spawned_by_tool_call_id = spawn_call_id
+            last_call = (openclaw_model_call_messages(own_events) or [{}])[-1]
+            invocation.status = _STOP_REASON_STATUS.get(str(last_call.get("stopReason")), "unknown")
+            invocation.spawned_by_tool_call_id = spawned.get(invocation_id)
             if invocation.spawned_by_tool_call_id is None:
                 combined.gaps.append(
                     ObservationGap(
@@ -524,73 +288,7 @@ def build_openclaw_observation_tree(
                         invocation_id=invocation_id,
                     )
                 )
-    for parent_id, children in spawned.items():
-        for child_id, (call_id, accepted) in children.items():
-            if child_id in session_ids or not accepted:
-                continue
-            combined.records.append(
-                AgentInvocation(
-                    invocation_id=child_id, parent_invocation_id=parent_id, spawned_by_tool_call_id=call_id
-                )
-            )
-            combined.gaps.extend(
-                ObservationGap(
-                    code=code, invocation_id=child_id, detail="sessions_spawn accepted it; its session was not found"
-                )
-                for code in (
-                    "agent_transcript_unavailable",
-                    "model_call_usage_unavailable",
-                    "model_call_ownership_unavailable",
-                )
-            )
-    combined.gaps.extend(
-        ObservationGap(
-            code="subagent_parent_ambiguous",
-            invocation_id=child_id,
-            detail="a copied sessions_spawn result accepted it; the transcript of the session that made the call "
-            "is missing",
-        )
-        for child_id in unresolved
-    )
-    merge_openclaw_observation_gaps(combined, [])
     return combined
-
-
-def merge_openclaw_observation_gaps(
-    bundle: AgentObservationBundle,
-    gaps: Iterable[ObservationGap],
-    *,
-    root_session_key: str | None = None,
-) -> None:
-    """Add ``gaps`` to the bundle's, so that each missing transcript is reported once and names its invocation.
-
-    ``gaps`` are the ones found outside the bundle: by the session index and by the caller. ``root_session_key``
-    is the root session's key in OpenClaw's store when the root invocation has another ID; a gap that names the
-    key then names the root invocation. An ``agent_transcript_unavailable`` gap without an invocation ID is the
-    root's. One that names a session the bundle does not report, as the session a failed spawn reserved, is
-    dropped.
-    """
-    invocations = [record for record in bundle.records if isinstance(record, AgentInvocation)]
-    reported = {invocation.invocation_id for invocation in invocations}
-    root_id = next(
-        (invocation.invocation_id for invocation in invocations if invocation.parent_invocation_id is None), None
-    )
-    merged: list[ObservationGap] = []
-    missing: dict[str | None, ObservationGap] = {}
-    for gap in [*bundle.gaps, *gaps]:
-        if root_session_key is not None and root_id is not None and gap.invocation_id == root_session_key:
-            gap = gap.model_copy(update={"invocation_id": root_id})
-        if gap.code == "agent_transcript_unavailable":
-            if gap.invocation_id is None and root_id is not None:
-                gap = gap.model_copy(update={"invocation_id": root_id})
-            if gap.invocation_id is not None and gap.invocation_id not in reported:
-                continue
-            first = missing.setdefault(gap.invocation_id, gap)
-            if first is not gap:
-                first.detail = first.detail or gap.detail
-                continue
-        merged.append(gap)
-    bundle.gaps = merged
 
 
 def _timestamp(value: Any) -> float | None:
@@ -646,15 +344,11 @@ def build_openclaw_observations(
 ) -> AgentObservationBundle:
     """Build one session's observations from its conversation and transcript events.
 
-    ``own_events`` holds the events of ``events`` that are the session's own when it copied the others from its
-    parent (see ``openclaw_own_entries``); without it every event is the session's own. Copied entries stay in the
-    conversation; the model calls, tool executions and context compactions reported here are those of the
-    session's own entries, and a copied tool call gets no tool gap.
+    ``own_events`` are the events of a forked session that it did not copy from its parent (see
+    ``openclaw_own_events``). The copies stay in the conversation; the model calls, tool executions and context
+    compactions reported are those of its own events.
     """
     events = list(events)
-    own_events = events if own_events is None else list(own_events)
-    own = {id(event) for event in own_events}
-    inherited_tool_calls = _tool_call_ids(event for event in events if id(event) not in own)
     openclaw_session_id = next(
         (
             event.get("id")
@@ -683,11 +377,27 @@ def build_openclaw_observations(
         bundle.gaps.append(ObservationGap(code="agent_transcript_unavailable"))
         return bundle
 
+    copied_tool_calls: set[Any] = set()
+    if own_events is not None:
+        own_events = list(own_events)
+        own = {id(event) for event in own_events}
+        for message in openclaw_model_call_messages(event for event in events if id(event) not in own):
+            content = message.get("content")
+            copied_tool_calls.update(
+                part["id"]
+                for part in (content if isinstance(content, list) else [])
+                if isinstance(part, dict) and isinstance(part.get("id"), str)
+            )
+        events = own_events
     response_ids = list(
         dict.fromkeys(
             response_id
-            for message in openclaw_model_call_messages(own_events)
-            if isinstance((response_id := message.get("responseId")), str) and response_id
+            for event in events
+            if event.get("type") == "message"
+            and isinstance((message := event.get("message")), dict)
+            and message.get("role") == "assistant"
+            and isinstance((response_id := message.get("responseId")), str)
+            and response_id
         )
     )
     if model_ref is not None and response_ids:
@@ -713,7 +423,7 @@ def build_openclaw_observations(
         r"compactionCount=(\d+) willRetry=(?:true|false)",
         runtime_log,
     )
-    compaction_count = sum(event.get("type") == "compaction" for event in own_events)
+    compaction_count = sum(event.get("type") == "compaction" for event in events)
     automatic = (
         bool(completed)
         and len({run_id for run_id, _ in completed}) == 1
@@ -724,7 +434,7 @@ def build_openclaw_observations(
     tool_metadata = {
         call_id: tool_name
         for call_id, tool_name in visible_tools
-        if tool_counts[call_id] == 1 and call_id not in inherited_tool_calls
+        if tool_counts[call_id] == 1 and call_id not in copied_tool_calls
     }
     for call_id, count in tool_counts.items():
         if count > 1:
@@ -737,7 +447,7 @@ def build_openclaw_observations(
             )
     tools: dict[str, ToolCallObservation] = {}
 
-    for event in own_events:
+    for event in events:
         if not isinstance(event, dict) or "raw" in event:
             bundle.gaps.append(ObservationGap(code="agent_artifact_record_unparseable"))
             continue
@@ -745,8 +455,6 @@ def build_openclaw_observations(
         message = event.get("message") if isinstance(event.get("message"), dict) else {}
         if event.get("type") == "message" and message.get("role") == "toolResult":
             call_id = message.get("toolCallId") or message.get("tool_call_id")
-            if isinstance(call_id, str) and call_id in inherited_tool_calls:
-                continue
             if not isinstance(call_id, str) or call_id not in tool_metadata or call_id in tools:
                 bundle.gaps.append(
                     ObservationGap(
@@ -861,79 +569,14 @@ def build_openclaw_observations(
     return bundle
 
 
-def _measured_usage(message: dict[str, Any]) -> bool:
-    """Whether a transcript's model call carries a token count."""
-    usage = message.get("usage")
-    return isinstance(usage, dict) and any(
-        type(usage.get(name)) is int and usage[name] > 0 for name in ("input", "output", "cacheRead", "cacheWrite")
-    )
-
-
-def _uncovered_transcript_calls(
-    transcript_calls: Iterable[dict[str, Any]], captured: Iterable[ModelCallRecord]
-) -> tuple[int, int]:
-    """Count the measured transcript calls that ``captured`` does not hold, and all of them. See rule 7 above."""
-    measured = [message for message in transcript_calls if _measured_usage(message)]
-    response_ids = {
-        response_id
-        for message in measured
-        if isinstance((response_id := message.get("responseId")), str) and response_id.strip()
-    }
-    unidentified = sum(
-        not (isinstance(message.get("responseId"), str) and message["responseId"].strip()) for message in measured
-    )
-    # A captured call covers a measured one only when it has both of the counts it would replace.
-    captured = [call for call in captured if call.tokens_in is not None and call.tokens_out is not None]
-    missing = len(response_ids - {call.response_id for call in captured})
-    spare = sum(call.response_id not in response_ids for call in captured)
-    return missing + max(0, unidentified - spare), len(response_ids) + unidentified
-
-
-def _capture_usage_gap(*reasons: str | None, capture_used: bool) -> list[ObservationGap]:
-    """The gap that says why capture's usage is not the whole measured usage, when any of ``reasons`` is given."""
-    given = [reason for reason in reasons if reason]
-    if not given:
-        return []
-    outcome = (
-        "usage is the total of the captured calls that remain" if capture_used else "usage is the transcripts' total"
-    )
-    return [ObservationGap(code="model_call_capture_usage_unavailable", detail=f"{'; '.join(given)}; {outcome}")]
-
-
 def reconcile_openclaw_calls(
-    bundle: AgentObservationBundle,
-    calls: list[ModelCallRecord],
-    *,
-    transcript_calls: Iterable[dict[str, Any]] = (),
-    partial_capture: str | None = None,
+    bundle: AgentObservationBundle, calls: list[ModelCallRecord]
 ) -> tuple[AgentObservationBundle, NeMoGymResponseUsage | None]:
-    """Resolve native summaries and measured usage using session-owned captured exchanges.
-
-    ``transcript_calls`` are the transcripts' model call messages that the response's usage counts, and
-    ``partial_capture`` says why ``calls`` may not be every captured call, when that is so. The returned usage is
-    capture's total, or None when the transcripts' total stays: see rule 7 above.
-    """
-    # Every model call of a session tree carries the root session's ID. A call that a sub-agent's transcript names
-    # is that sub-agent's; any other call stays with the root.
-    # A transcript can repeat calls inherited from its parent: the first invocation that names a call owns it.
-    invocations = [record for record in bundle.records if isinstance(record, AgentInvocation)]
-    roots = {invocation.invocation_id for invocation in invocations if invocation.parent_invocation_id is None}
-    owners: dict[str, str] = {}
-    for invocation in invocations:
-        for reference in invocation.model_calls:
-            if reference.response_id:
-                owners.setdefault(reference.response_id, invocation.invocation_id)
-    calls = [
-        call.model_copy(update={"client_session_id": owners[call.response_id]})
-        if call.client_session_id in roots and owners.get(call.response_id, call.client_session_id) not in roots
-        else call
-        for call in calls
-    ]
+    """Resolve native summaries and measured usage using session-owned captured exchanges."""
     bundle = join_agent_model_calls(bundle, calls)
     owners = {record.invocation_id for record in bundle.records if isinstance(record, AgentInvocation)}
     calls = [call for call in calls if call.client_session_id in owners and call.model_call_id]
     if not calls or len({call.model_call_id for call in calls}) != len(calls):
-        bundle.gaps.extend(_capture_usage_gap(partial_capture, capture_used=False))
         return bundle, None
     compactions = [record for record in bundle.records if isinstance(record, ContextCompactionObservation)]
     candidates = []
@@ -997,12 +640,6 @@ def reconcile_openclaw_calls(
         if any(value is not None for value in (call.tokens_in, call.tokens_out, call.tokens_total))
     ]
     if not measured:
-        bundle.gaps.extend(_capture_usage_gap(partial_capture, capture_used=False))
-        return bundle, None
-    uncovered, transcript_count = _uncovered_transcript_calls(transcript_calls, measured)
-    lacks = f"capture lacks {uncovered} of the {transcript_count} measured transcript calls" if uncovered else None
-    bundle.gaps.extend(_capture_usage_gap(lacks, partial_capture, capture_used=not uncovered))
-    if uncovered:
         return bundle, None
     usage = NeMoGymResponseUsage.sum_from_list(
         [
@@ -1018,20 +655,16 @@ def reconcile_openclaw_calls(
             for call in measured
         ]
     )
-    # A complete captured total resolves the rollout's usage gaps. A gap that names an invocation stays: the total
-    # does not say what share of it a sub-agent without a transcript used.
-    if not partial_capture:
-        bundle.gaps = [
-            gap
-            for gap in bundle.gaps
-            if gap.invocation_id is not None
-            or gap.code
-            not in {
-                "auxiliary_model_usage_unavailable",
-                "model_call_usage_identity_unavailable",
-                "model_call_usage_unavailable",
-            }
-        ]
+    bundle.gaps = [
+        gap
+        for gap in bundle.gaps
+        if gap.code
+        not in {
+            "auxiliary_model_usage_unavailable",
+            "model_call_usage_identity_unavailable",
+            "model_call_usage_unavailable",
+        }
+    ]
     if any(value is None for call in calls for value in (call.tokens_in, call.tokens_out, call.tokens_total)):
         bundle.gaps.append(
             ObservationGap(
