@@ -39,6 +39,7 @@ from nemo_gym.rollouts.rollout_recovery import (
 )
 from nemo_gym.rollouts.rollout_store import RolloutStore, incomplete_run_export_error
 from nemo_gym.utils.path_utils import failures_path_for, rerun_masked_journal_path_for
+from tests.unit_tests.artifacts.test_rollout_rows import DATA_URL, REFERENCE, request_with
 
 
 @pytest.fixture
@@ -82,6 +83,60 @@ def test_invalid_outcomes_are_rejected_before_appending_bytes(prepared_run):
                 store.record_outcome(invalid)
             assert snapshot(output) == before
     assert RolloutStore.read(output).selected("success") == [result]
+
+
+def test_a_failure_row_is_saved_without_inline_media_and_a_scored_row_keeps_it(prepared_run):
+    output, prepare = prepared_run
+    answer = {"output": [], "_ng_trajectory": request_with(DATA_URL)}
+    evidence = {"ng_trajectory": {"model_calls": [{"request": request_with(*[DATA_URL] * i)} for i in (1, 2, 3)]}}
+    with RolloutStore.start_or_resume(output, prepare, resume=False) as store:
+        scored, failed = store.pending(3)
+        store.record_dispatches([scored, failed])
+        store.record_outcome(scored | {"reward": 1.0, "response": answer} | evidence)
+        store.record_outcome(
+            failed | {"_ng_failure_class": "agent_run_error", "_ng_failure_partial_response": answer} | evidence
+        )
+
+    saved = RolloutStore.read(output)
+    [failure] = saved.failures()
+    assert failure["ng_trajectory"] == {
+        "model_calls": [{"request": request_with(*[REFERENCE] * i)} for i in (1, 2, 3)]
+    }
+    assert failure["_ng_failure_partial_response"] == answer
+    # One copy of the image is left in the failures file: the saved answer's.
+    assert failures_path_for(output).read_text().count(DATA_URL) == 1
+    assert saved.selected("success") == [scored | {"reward": 1.0, "response": answer} | evidence]
+
+
+def test_a_failed_rollout_runs_again_with_its_full_input(tmp_path):
+    # A retry takes its request from the run's materialized inputs, never from the shortened failure row.
+    rows = [{"_ng_task_index": 0, "_ng_rollout_index": 0, "responses_create_params": request_with(DATA_URL)}]
+    source = tmp_path / "source.jsonl"
+    source.write_bytes(orjson.dumps(rows[0]) + b"\n")
+    output = tmp_path / "rollouts.jsonl"
+
+    def prepare():
+        return rows, RunManifest.create(source, rows, {}, {})
+
+    with RolloutStore.start_or_resume(output, prepare, resume=False) as store:
+        [row] = store.pending(3)
+        store.record_dispatch(row)
+        store.record_outcome(row | {"_ng_failure_class": "agent_run_error"})
+    assert RolloutStore.read(output).failures()[0]["responses_create_params"] == request_with(REFERENCE)
+
+    with RolloutStore.start_or_resume(output, prepare, resume=True) as store:
+        [retry] = store.pending(3)
+    assert retry["responses_create_params"] == request_with(DATA_URL)
+
+
+def test_an_unstarted_row_is_saved_without_inline_media(prepared_run):
+    output, prepare = prepared_run
+    with RolloutStore.start_or_resume(output, prepare, resume=False) as store:
+        row = store.pending(3)[0]
+        store.record_unstarted(row | {"_ng_omitted_rollout": True, "responses_create_params": request_with(DATA_URL)})
+
+    [line] = failures_path_for(output).read_bytes().splitlines()
+    assert orjson.loads(line)["responses_create_params"] == request_with(REFERENCE)
 
 
 def test_a_fresh_run_does_not_inherit_an_earlier_runs_rerun_approvals(prepared_run):
@@ -1937,6 +1992,70 @@ def test_canonical_rejudge_links_new_verifier_and_preserves_history(prepared_run
     assert selected["_ng_rejudge_verifier_invocation_ids"] == ["new-verifier"]
     assert [v["invocation_id"] for v in selected["ng_trajectory"]["verifier_invocations"]] == ["new-verifier"]
     assert selected["response"] == failure["response"] and selected["reward"] == 0.0
+
+
+def test_a_rejudged_row_with_referenced_media_still_restores(prepared_run):
+    """The settled row drops the earlier judge's calls; its media listing must follow, or the row cannot restore."""
+    from nemo_gym.trajectory.row_media import (
+        NG_ROW_MEDIA_KEY,
+        reference_row_media,
+        restore_row_media,
+        rollouts_media_location,
+    )
+
+    output, prepare = prepared_run
+    image, judge_image = ("data:image/png;base64," + text * 3000 for text in ("QUFB", "QkJC"))
+
+    def call(call_id: str, url: str) -> dict:
+        content = [{"type": "input_image", "image_url": url, "detail": "auto"}]
+        return {"model_call_id": call_id, "request": {"input": [{"role": "user", "content": content}]}}
+
+    with RolloutStore.start_or_resume(output, prepare, resume=False) as store:
+        row = store.pending(3)[0]
+        store.record_dispatch(row)
+        failure = row | {
+            "_ng_failure_class": "judge_failed",
+            "_ng_failure_id": "original",
+            "response": {"object": "response", "id": "saved", "status": "completed", "output": []},
+            "ng_trajectory": {
+                "task_id": "t",
+                "rollout_id": "0-0",
+                # The judge's call comes first, so the policy call's index changes when it is dropped.
+                "model_calls": [call("judge-1", judge_image), call("policy-1", image)],
+                "verifier_invocations": [
+                    {
+                        "invocation_id": "old-verifier",
+                        "status": "failed",
+                        "failure_kind": "judge_failure",
+                        "model_calls": [{"model_call_id": "judge-1"}],
+                    }
+                ],
+            },
+        }
+        assert reference_row_media(failure, rollouts_media_location(output, "0-0")).references == 2
+        store.record_outcome(failure)
+    with RolloutStore.open_for_rejudgment(output) as store:
+        pending = store.admit_rejudgment(failure)
+        result = {
+            k: v
+            for k, v in failure.items()
+            if not k.startswith("_ng_failure") and k not in ("ng_trajectory", NG_ROW_MEDIA_KEY)
+        } | {
+            "reward": 0.0,
+            "_ng_rejudged_failure_id": "original",
+            "_ng_rejudge_operation_id": pending.operation_id,
+            "_ng_rejudge_admitted_at": pending.admitted_at,
+            "ng_verifier_invocations": [{"invocation_id": "new-verifier", "status": "completed"}],
+        }
+        assert store.record_rejudgment(failure, result)
+        assert not store.record_rejudgment(failure, result)  # settling again gives the same row
+
+    (selected,) = RolloutStore.read(output).selected("success")
+    assert list(selected)[-1] == NG_ROW_MEDIA_KEY
+    restored = restore_row_media(selected, rollouts_dir=output.parent)
+    [policy] = restored["ng_trajectory"]["model_calls"]
+    assert policy["model_call_id"] == "policy-1"
+    assert policy["request"]["input"][0]["content"][0]["image_url"] == image
 
 
 def test_coverage_reports_masked_failure_records_apart_from_masked_results(prepared_run):

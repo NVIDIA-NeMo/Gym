@@ -35,6 +35,7 @@ if TYPE_CHECKING:
         failure_outcome_policy,
         queued_policy_response_timeout,
         report_rejected_request,
+        reported_agent_outcome,
     )
     from nemo_gym.agents.agent_tools import (
         restricted_network_policy,
@@ -77,6 +78,8 @@ if TYPE_CHECKING:
         ParkingActivation,
         run_with_checkpoint_pauses,
     )
+    from nemo_gym.agents.utils.sandbox_env import check_sandbox_access_env
+    from nemo_gym.agents.utils.sandbox_logs import SandboxLogsDir, copy_sandbox_directory
     from nemo_gym.agents.utils.sandbox_network import SandboxNetworkAccess, restrict_sandbox_network
     from nemo_gym.agents.utils.sandbox_observation import lifecycle_observation
     from nemo_gym.agents.utils.sandbox_python import SandboxPlatform, SandboxPythonRuntime, probe_sandbox_platform
@@ -91,6 +94,7 @@ if TYPE_CHECKING:
         SandboxCommand,
         SandboxSession,
         SandboxSessionCheckpoint,
+        observe_sandbox_oom,
         prefer_oom_kill_setup,
         shell_assignments,
     )
@@ -169,6 +173,7 @@ _PUBLIC_API = {
     "SUPERVISOR_FILE": "utils.supervisor_client",
     "SUPERVISOR_SCRIPT": "utils.supervisor_client",
     "SandboxCommand": "utils.sandbox_session",
+    "SandboxLogsDir": "utils.sandbox_logs",
     "SandboxNetworkAccess": "utils.sandbox_network",
     "SandboxPlatform": "utils.sandbox_python",
     "SandboxPythonRuntime": "utils.sandbox_python",
@@ -182,15 +187,19 @@ _PUBLIC_API = {
     "check_agent_seed_rejected": "testing.agent_session_conformance",
     "check_harness_checkpointing": "testing.checkpoint_conformance",
     "check_restored": "utils.supervisor_client",
+    "check_sandbox_access_env": "utils.sandbox_env",
     "confirmed_policy_response_timeout": "agent_outcome",
+    "copy_sandbox_directory": "utils.sandbox_logs",
     "queued_policy_response_timeout": "agent_outcome",
     "report_rejected_request": "agent_outcome",
+    "reported_agent_outcome": "agent_outcome",
     "exec_idempotent": "utils.setup_retry",
     "exec_timeout": "utils.supervisor_client",
     "failure_outcome_policy": "agent_outcome",
     "harness_termination_failure": "utils.supervisor_client",
     "is_harness_termination_failure": "utils.supervisor_client",
     "lifecycle_observation": "utils.sandbox_observation",
+    "observe_sandbox_oom": "utils.sandbox_session",
     "parse_cleanup_receipt": "utils.supervisor_client",
     "prefer_oom_kill_setup": "utils.sandbox_session",
     "probe_sandbox_platform": "utils.sandbox_python",

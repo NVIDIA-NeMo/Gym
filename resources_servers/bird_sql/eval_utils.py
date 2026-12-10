@@ -37,22 +37,36 @@ _OUTER_TIMEOUT_BUFFER_S = 10.0
 _PROGRESS_HANDLER_INTERVAL = 1000
 
 
+def _deny_other_files(action: int, *_details: Any) -> int:
+    """SQLite authorizer: refuse ``ATTACH`` and ``DETACH``, and with them ``VACUUM INTO``, which open or create
+    files other than the task's database."""
+    return sqlite3.SQLITE_DENY if action in (sqlite3.SQLITE_ATTACH, sqlite3.SQLITE_DETACH) else sqlite3.SQLITE_OK
+
+
 def execute_sqlite(db_path: Path, sql: str, timeout_s: Optional[float] = None) -> Optional[ResultSet]:
     """Execute SQL against a SQLite database file and return all rows.
 
-    Returns ``None`` if execution raises (syntax error, missing table, etc.).
+    Returns ``None`` if execution raises (syntax error, missing table, etc.) or the statement has no result set
+    (``BEGIN``, ``PRAGMA x = y``): there is nothing to compare, and it must not pass as a query that returned no rows.
 
     When ``timeout_s`` is given, a SQLite progress handler aborts the query from *inside* SQLite once it has
     been running that long, and ``TimeoutError`` is raised (distinct from the ``None`` returned for query errors).
     The clock starts when this function starts executing in its thread, so time spent queued for a worker does
     not count. An outer ``asyncio.wait_for`` alone only stops *waiting*: the blocking call keeps running and
     keeps occupying a thread-pool worker, so later queries queue behind it and spuriously time out.
+
+    The file is opened read-only. The databases are shared by every rollout, so a model statement that writes
+    (``DROP TABLE``, ``DELETE``, ...) must not change them: it fails like any other failing query, and a file that
+    does not exist is an error rather than a new empty database. It also keeps a database that is a file of a
+    container image where it is: opened for writing, an overlay filesystem first copies the whole file into the
+    container's writable layer. No other file can be attached or created either (see ``_deny_other_files``).
     """
     # `with sqlite3.connect(...)` only commits/rolls back; it does not close the connection, so close explicitly.
     conn = None
     timed_out = False
     try:
-        conn = sqlite3.connect(str(db_path))
+        conn = sqlite3.connect(f"{Path(db_path).resolve().as_uri()}?mode=ro", uri=True)
+        conn.set_authorizer(_deny_other_files)
         conn.text_factory = lambda b: b.decode(errors="ignore")
         if timeout_s is not None:
             start = time.monotonic()
@@ -65,6 +79,8 @@ def execute_sqlite(db_path: Path, sql: str, timeout_s: Optional[float] = None) -
             conn.set_progress_handler(abort_if_timed_out, _PROGRESS_HANDLER_INTERVAL)
         cur = conn.cursor()
         cur.execute(sql)
+        if cur.description is None:
+            return None
         return cur.fetchall()
     except Exception:
         if timed_out:
@@ -333,6 +349,94 @@ async def execute_postgres_async(
             return None
 
 
+# MySQL errors that mean the server or connection failed, not the query: every client-side error (2000-2999) and the
+# server's out-of-resources, connection-limit and shutdown errors.
+_MYSQL_INFRA_ERRNOS = {
+    1037,
+    1038,
+    1040,
+    1041,
+    1053,
+    1077,
+    1081,
+    1129,
+    1130,
+    1152,
+    1153,
+    1154,
+    1155,
+    1156,
+    1157,
+    1158,
+    1159,
+    1160,
+    1161,
+    1203,
+    1226,
+}
+_MYSQL_TIMEOUT_ERRNO = 3024  # max_execution_time exceeded
+
+
+def _run_mysql(dsn: str, db_id: str, sql: str, timeout_s: float) -> Optional[ResultSet]:
+    """Run one query on MySQL database ``db_id`` in a read-only transaction with a server-side time limit.
+
+    The connection does not allow multiple statements, so ``COMMIT; ...`` is a syntax error rather than a way out of
+    the read-only transaction. ``max_execution_time`` (SELECT only, which is all the read-only user can run) raises
+    ``TimeoutError``; any other error caused by the query returns ``None``. Connection and server failures raise, so
+    they are not scored as the model's mistake. ``read_timeout`` ends the worker thread if the server stops answering.
+    """
+    import pymysql
+
+    from resources_servers.bird_sql.setup_bird_mysql import connect
+
+    conn = connect(dsn, database=db_id, autocommit=False, read_timeout=int(timeout_s + _OUTER_TIMEOUT_BUFFER_S))
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SET SESSION max_execution_time = %s", (int(timeout_s * 1000),))
+            cur.execute("START TRANSACTION READ ONLY")
+            try:
+                cur.execute(sql)
+            except pymysql.err.MySQLError as e:
+                errno = e.args[0] if e.args and isinstance(e.args[0], int) else None
+                if errno == _MYSQL_TIMEOUT_ERRNO:
+                    raise TimeoutError(f"MySQL query exceeded {timeout_s}s") from None
+                if errno is None or 2000 <= errno < 3000 or errno in _MYSQL_INFRA_ERRNOS:
+                    raise
+                return None
+            if cur.description is None:  # e.g. SET: no result set to compare
+                return None
+            return normalize_rows(list(cur.fetchall()))
+    finally:
+        try:
+            conn.rollback()
+        finally:
+            conn.close()
+
+
+async def execute_mysql_async(
+    dsn: str,
+    db_id: str,
+    sql: str,
+    semaphore: asyncio.Semaphore,
+    timeout_s: float = 30.0,
+    raise_on_timeout: bool = False,
+) -> Optional[ResultSet]:
+    """Execute SQL on MySQL database ``db_id`` in a worker thread, bounded by semaphore.
+
+    Returns ``None`` on timeout (unless ``raise_on_timeout`` is True) or query error. ``timeout_s`` is enforced by the
+    server (``max_execution_time``); the outer ``wait_for`` is a backstop.
+    """
+    async with semaphore:
+        try:
+            return await asyncio.wait_for(
+                asyncio.to_thread(_run_mysql, dsn, db_id, sql, timeout_s), timeout=timeout_s + _OUTER_TIMEOUT_BUFFER_S
+            )
+        except (asyncio.TimeoutError, TimeoutError):
+            if raise_on_timeout:
+                raise asyncio.TimeoutError from None
+            return None
+
+
 Runner = Callable[[str], Awaitable[Optional[ResultSet]]]
 
 
@@ -357,19 +461,33 @@ async def _compare(
     return result_sets_match(gold_rows, pred_rows), gold_rows, pred_rows, None
 
 
+def _known_rows(rows: ResultSet) -> Runner:
+    """A gold runner for a result that is already known, so the gold query is not run again."""
+
+    async def run(_sql: str) -> Optional[ResultSet]:
+        return rows
+
+    return run
+
+
 async def execute_and_compare(
     db_path: Path,
     gold_sql: str,
     pred_sql: str,
     semaphore: asyncio.Semaphore,
     timeout_s: float = 30.0,
+    gold_rows: Optional[ResultSet] = None,
 ) -> tuple[bool, Optional[ResultSet], Optional[ResultSet], Optional[str]]:
-    """Execute both queries on SQLite and compare. Returns (match, gold, pred, error_tag)."""
+    """Execute both queries on SQLite and compare. Returns (match, gold, pred, error_tag).
+
+    ``gold_rows`` is the gold query's result on SQLite when it is already known (the rows ``execute_sqlite``
+    returned for it): only the model's query runs then. The Spark and PostgreSQL variants take it the same way.
+    """
 
     async def run(sql: str) -> Optional[ResultSet]:
         return await execute_sqlite_async(db_path, sql, semaphore, timeout_s, raise_on_timeout=True)
 
-    return await _compare(run, run, gold_sql, pred_sql)
+    return await _compare(run if gold_rows is None else _known_rows(gold_rows), run, gold_sql, pred_sql)
 
 
 async def execute_and_compare_spark(
@@ -379,6 +497,7 @@ async def execute_and_compare_spark(
     pred_sql: str,
     semaphore: asyncio.Semaphore,
     timeout_s: float = 30.0,
+    gold_rows: Optional[ResultSet] = None,
 ) -> tuple[bool, Optional[ResultSet], Optional[ResultSet], Optional[str]]:
     """Run the BIRD gold SQL on SQLite and the model's Spark SQL on Spark, then compare. Same return as above.
 
@@ -392,6 +511,8 @@ async def execute_and_compare_spark(
     async def run_pred(sql: str) -> Optional[ResultSet]:
         return await execute_spark_async(session, sql, semaphore, timeout_s, raise_on_timeout=True)
 
+    if gold_rows is not None:
+        run_gold = _known_rows(normalize_rows(gold_rows))
     return await _compare(run_gold, run_pred, gold_sql, pred_sql)
 
 
@@ -403,17 +524,53 @@ async def execute_and_compare_postgres(
     pred_sql: str,
     semaphore: asyncio.Semaphore,
     timeout_s: float = 30.0,
+    gold_rows: Optional[ResultSet] = None,
+    gold_on_postgres: bool = False,
 ) -> tuple[bool, Optional[ResultSet], Optional[ResultSet], Optional[str]]:
     """Run the BIRD gold SQL on SQLite and the model's PostgreSQL on PostgreSQL, then compare. Same return as above.
 
-    No gold transpilation: the gold stays the original SQLite query and only its result set is compared.
+    No gold transpilation: the gold stays the original SQLite query and only its result set is compared. With
+    ``gold_on_postgres`` the gold is itself PostgreSQL (a dataset written per dialect) and runs on the same schema as
+    the model's SQL. ``gold_rows`` is a SQLite result, so it is not used then.
     """
 
     async def run_gold(sql: str) -> Optional[ResultSet]:
+        if gold_on_postgres:
+            return await execute_postgres_async(pool, db_id, sql, semaphore, timeout_s, raise_on_timeout=True)
         rows = await execute_sqlite_async(db_path, sql, semaphore, timeout_s, raise_on_timeout=True)
         return None if rows is None else normalize_rows(rows)
 
     async def run_pred(sql: str) -> Optional[ResultSet]:
         return await execute_postgres_async(pool, db_id, sql, semaphore, timeout_s, raise_on_timeout=True)
+
+    if gold_rows is not None and not gold_on_postgres:
+        run_gold = _known_rows(normalize_rows(gold_rows))
+    return await _compare(run_gold, run_pred, gold_sql, pred_sql)
+
+
+async def execute_and_compare_mysql(
+    db_path: Path,
+    dsn: str,
+    db_id: str,
+    gold_sql: str,
+    pred_sql: str,
+    semaphore: asyncio.Semaphore,
+    timeout_s: float = 30.0,
+    gold_on_mysql: bool = False,
+) -> tuple[bool, Optional[ResultSet], Optional[ResultSet], Optional[str]]:
+    """Run the gold SQL and the model's MySQL, then compare. Same return as above.
+
+    No gold transpilation. With ``gold_on_mysql`` the gold is itself MySQL (a dataset written per dialect) and runs on
+    the same database as the model's SQL; otherwise it is the original SQLite query, run on SQLite.
+    """
+
+    async def run_gold(sql: str) -> Optional[ResultSet]:
+        if gold_on_mysql:
+            return await execute_mysql_async(dsn, db_id, sql, semaphore, timeout_s, raise_on_timeout=True)
+        rows = await execute_sqlite_async(db_path, sql, semaphore, timeout_s, raise_on_timeout=True)
+        return None if rows is None else normalize_rows(rows)
+
+    async def run_pred(sql: str) -> Optional[ResultSet]:
+        return await execute_mysql_async(dsn, db_id, sql, semaphore, timeout_s, raise_on_timeout=True)
 
     return await _compare(run_gold, run_pred, gold_sql, pred_sql)

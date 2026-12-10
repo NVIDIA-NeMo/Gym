@@ -130,6 +130,30 @@ async def test_a_seed_the_crew_cannot_serve_is_refused(seed, reason):
         await _agent()._seed_agent_session_state(seed)
 
 
+@pytest.mark.parametrize(
+    ("env", "rejected"),
+    [
+        ({"NEMO_GYM_SUPERVISOR": "supervisor-value"}, ["NEMO_GYM_SUPERVISOR"]),
+        ({"TASK_VAR": "from-the-owner", "BAD-NAME": "task-value"}, ["BAD-NAME"]),
+        ({"TASK_TOKEN": "secret\0token"}, ["TASK_TOKEN"]),
+    ],
+    ids=["nemo_gym", "invalid_name", "nul_value"],
+)
+async def test_a_sandbox_access_env_entry_that_no_command_can_be_given_is_refused(monkeypatch, env, rejected):
+    # No provider is configured here, so a seed that passes the check of the entries is refused for that reason.
+    monkeypatch.setattr(app, "get_global_config_dict", lambda: {})
+
+    with pytest.raises(AgentSeedRejectedError) as refused:
+        await _agent()._seed_agent_session_state(_seed(sandbox_access=_access(env=env)))
+
+    # A terminal HTTP 422 that names only the rejected entries, and no part of a value.
+    assert refused.value.status_code == 422
+    detail = refused.value.detail
+    assert detail.startswith("CrewAI does not accept these SandboxAccess.env entries: ")
+    assert detail.endswith(f": {rejected}")
+    assert not any(part in detail for value in env.values() for part in value.split("\0"))
+
+
 async def test_a_loopback_model_url_is_refused_for_a_remote_sandbox(monkeypatch):
     monkeypatch.setattr(app, "get_global_config_dict", lambda: {"lender": {"opensandbox": {}}})
     monkeypatch.setattr(

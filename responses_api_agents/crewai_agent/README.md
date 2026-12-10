@@ -183,7 +183,9 @@ it.
 
 Seeds the adapter cannot serve answer 422: a required grant other than `mcp`, no lent sandbox and no
 `sandbox_provider`, a sandbox connection other than `direct`, a relative `workdir` (lent or in `sandbox_config`), a
-`SandboxAccess.user` override, and a loopback model URL for a remote sandbox provider.
+`SandboxAccess.user` override, a loopback model URL for a remote sandbox provider, and a `SandboxAccess.env` entry
+whose name begins with `NEMO_GYM_` or is not a shell variable name, or whose value holds a NUL character (see
+[Check the environment variables of a borrowed sandbox](../../fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx#check-the-environment-variables-of-a-borrowed-sandbox)).
 Activations that ask for tools the grants cannot provide answer 422: tool names that collide (with `shell` or with each
 other) after CrewAI sanitizes them, and request tools that no grant serves. A required MCP grant that does not list its
 tools fails the activation with 503 before the first model call, which the Environment Server retries; an optional one

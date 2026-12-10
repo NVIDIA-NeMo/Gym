@@ -7,6 +7,7 @@ import importlib.metadata
 import io
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tarfile
@@ -20,6 +21,7 @@ import pytest
 from aiohttp import web
 from omegaconf import OmegaConf
 from packaging.requirements import Requirement
+from pydantic import ValidationError
 
 from nemo_gym.agents import AgentSeedRejectedError, AgentSeedSessionRequest, check_agent_seed_rejected
 from nemo_gym.client import ServerClient
@@ -46,6 +48,7 @@ from responses_api_agents.simple_agent.app import (
     SimpleAgentConfig,
     SimpleAgentSessionState,
 )
+from responses_api_agents.simple_agent.python_tool import PythonToolConfig, PythonToolSpec
 
 
 ROLLOUT = "rollout-a1"
@@ -271,12 +274,21 @@ async def test_the_runner_sends_the_tool_grant_and_returns_updated_cookies(monke
             request=_seed(sandbox_access=ACCESS, tool_accesses=[grant]),
             sandbox_loop=loop,
             model_server_endpoint=("127.0.0.1", port),
+            python_tool_specs={
+                "execute_python": PythonToolSpec(
+                    config=PythonToolConfig(type="python"), python="/unused", worker="/unused", workdir="/workspace"
+                )
+            },
             tool_access=grant,
             resources_cookies=grant.cookies,
         )
         arguments = _loop_arguments() | {"tool_access": grant, "resources_server_cookies": grant.cookies}
         response, _, _, cookies = await agent._create_session_episode(
-            state, NeMoGymResponseCreateParamsNonStreaming(input="look it up"), **arguments
+            state,
+            NeMoGymResponseCreateParamsNonStreaming(
+                input="look it up", tools=[{"type": "function", "name": "lookup", "parameters": {}, "strict": False}]
+            ),
+            **arguments,
         )
     assert [path for path, _, _ in seen] == [MODEL_PATH, "/tools/lookup", MODEL_PATH]
     assert all(headers["traceparent"] == traceparent for _, _, headers in seen)
@@ -345,6 +357,9 @@ async def test_the_runner_unpacked_from_the_harness_archive_runs_the_loop(tmp_pa
         "nemo_gym/server_runtime/sandbox_borrow.py",
         "responses_api_agents/simple_agent/app.py",
         "responses_api_agents/simple_agent/sandbox_runner.py",
+        "responses_api_agents/simple_agent/python_tool.py",
+        "responses_api_agents/simple_agent/python_tool_client.py",
+        "responses_api_agents/simple_agent/python_tool_worker.py",
     } <= names
     # The same sources give the same archive.
     sandbox_module._harness_bytes.cache_clear()
@@ -547,6 +562,43 @@ async def test_a_missing_provider_sdk_rejects_the_seed(monkeypatch) -> None:
     agent = SimpleAgent(config=_config(), server_client=_client(1))
     with pytest.raises(AgentSeedRejectedError, match="cannot borrow the lent sandbox: SDK unavailable"):
         await agent._seed_agent_session_state(_seed(sandbox_access=ACCESS))
+
+
+@pytest.mark.parametrize(
+    ("env", "rejected"),
+    [
+        ({"NEMO_GYM_SUPERVISOR": "supervisor-value"}, ["NEMO_GYM_SUPERVISOR"]),
+        ({"HOME": "/task-home", "BAD-NAME": "task-value"}, ["BAD-NAME"]),
+        ({"TASK_TOKEN": "secret\0token"}, ["TASK_TOKEN"]),
+    ],
+    ids=["nemo_gym", "invalid_name", "nul_value"],
+)
+def test_a_sandbox_access_env_entry_that_no_command_can_be_given_is_refused_before_borrowing(
+    monkeypatch, env: dict[str, str], rejected: list[str]
+) -> None:
+    borrowed: list[SandboxAccess] = []
+
+    # No provider SDK is available here, so a seed that passes the check of the entries is refused for that reason.
+    async def borrow(access: SandboxAccess) -> None:
+        borrowed.append(access)
+        raise ModuleNotFoundError("SDK unavailable")
+
+    monkeypatch.setattr("responses_api_agents.simple_agent.app.borrow", borrow)
+    monkeypatch.setattr(
+        "responses_api_agents.simple_agent.app.sandbox_server_url",
+        lambda name, require_reachable: "http://10.0.0.5:8000",
+    )
+    agent = SimpleAgent(config=_config(), server_client=_client(1))
+
+    detail = check_agent_seed_rejected(
+        agent.setup_webserver(), _seed(sandbox_access=ACCESS.model_copy(update={"env": env}))
+    )
+
+    # The refusal names only the rejected entries, and no part of a value.
+    assert detail.startswith("Simple Agent does not accept these SandboxAccess.env entries: ")
+    assert detail.endswith(f": {rejected}")
+    assert not any(part in detail for value in env.values() for part in value.split("\0"))
+    assert borrowed == []
 
 
 async def test_an_agent_whose_model_server_the_sandbox_cannot_reach_is_refused(monkeypatch) -> None:
@@ -874,6 +926,267 @@ def test_the_model_servers_address_must_name_a_host_and_a_port() -> None:
     assert sandbox_module.model_server_endpoint("http://10.0.0.5:8000") == ("10.0.0.5", 8000)
     with pytest.raises(ValueError, match="names no host and port"):
         sandbox_module.model_server_endpoint("http://10.0.0.5")
+
+
+# Agent tools run in the sandbox when the request offers them.
+
+PYTHON_TOOL = PythonToolConfig(
+    type="python",
+    timeout_seconds=5,
+    requirements=["numpy==2.5.5"],
+    preload={"np": "numpy"},
+    builtins=["print", "__import__"],
+)
+EXECUTE_PYTHON = {
+    "type": "function",
+    "name": "execute_python",
+    "parameters": {"type": "object", "properties": {"code": {"type": "string"}}, "required": ["code"]},
+    "strict": False,
+}
+
+
+def _offering_python(text: str) -> NeMoGymResponseCreateParamsNonStreaming:
+    return NeMoGymResponseCreateParamsNonStreaming(input=text, tools=[EXECUTE_PYTHON])
+
+
+def _function_call(code: str) -> dict[str, Any]:
+    reply = _reply("")
+    reply["output"] = [
+        {
+            "type": "function_call",
+            "id": "fc-1",
+            "call_id": "call-1",
+            "name": "execute_python",
+            "arguments": json.dumps({"code": code}),
+            "status": "completed",
+        }
+    ]
+    return reply
+
+
+@pytest.mark.parametrize("tool", [{"preload": {"m": "math"}}, {"type": "javascript", "preload": {"m": "math"}}])
+def test_a_tool_whose_type_is_missing_or_unknown_is_refused(tool: dict[str, Any]) -> None:
+    with pytest.raises(ValidationError, match="type"):
+        _config(tools={"execute_python": tool})
+    # The same tool with the one kind there is loads.
+    assert _config(tools={"execute_python": {**tool, "type": "python"}}).tools["execute_python"].type == "python"
+
+
+async def test_a_seed_installs_the_configured_python_runtime_without_row_metadata(
+    installed_runtime, monkeypatch
+) -> None:
+    sandbox = _FakeSandbox()
+    installs: list[str] = []
+
+    async def is_installed(runtime: Any, sandbox: Any) -> bool:
+        # The loop's runtime is there; the tool's own runtime is not, so the seed installs it.
+        return runtime.harness == "simple_agent"
+
+    async def install(runtime: Any, sandbox: Any, *, timeout_s: float) -> None:
+        installs.append(runtime.harness)
+
+    monkeypatch.setattr(type(sandbox_module.RUNTIME), "is_installed", is_installed)
+    monkeypatch.setattr(type(sandbox_module.RUNTIME), "install", install)
+    monkeypatch.setattr(
+        "responses_api_agents.simple_agent.app.sandbox_server_url",
+        lambda name, require_reachable: "http://10.0.0.5:8000",
+    )
+    monkeypatch.setattr("responses_api_agents.simple_agent.app.borrow", lambda access: _resolved(sandbox))
+    agent = SimpleAgent(
+        config=_config(tools={"execute_python": PYTHON_TOOL}),
+        server_client=_client(1),
+    )
+
+    state = await agent._seed_agent_session_state(_seed(sandbox_access=ACCESS))
+
+    assert installs == ["simple_agent_python_tool"]
+    runtime = sandbox_module.python_tool_runtime(PYTHON_TOOL)
+    assert runtime.requirements == ("numpy==2.5.5",) and runtime.pins == ()
+    (spec,) = state.python_tool_specs.values()
+    assert spec == PythonToolSpec(
+        config=PYTHON_TOOL,
+        python=runtime.python,
+        worker=f"{state.sandbox_loop.session.root_dir}/harness/responses_api_agents/simple_agent/python_tool_worker.py",
+        workdir="/workspace",
+    )
+
+
+@pytest.mark.parametrize(
+    ("warm", "settings", "missing"),
+    [
+        (True, {"preload": {"m": "missing_simple_agent_module"}}, "missing_simple_agent_module"),
+        (False, {"builtins": ["missing_simple_agent_builtin"], "preload": {}}, "missing_simple_agent_builtin"),
+    ],
+)
+async def test_missing_worker_dependencies_refuse_the_seed_for_good(
+    installed_runtime, monkeypatch, warm, settings, missing
+) -> None:
+    sandbox = _FakeSandbox()
+    monkeypatch.setattr(type(sandbox_module.RUNTIME), "is_installed", lambda runtime, sandbox: _resolved(warm))
+
+    async def check(command: str, **kwargs: Any) -> SandboxExecResult:
+        result = subprocess.run([sys.executable, *shlex.split(command)[1:]], capture_output=True, text=True)
+        return SandboxExecResult(stdout=result.stdout, stderr=result.stderr, return_code=result.returncode)
+
+    monkeypatch.setattr(sandbox, "exec", check)
+    loop = sandbox_module.SandboxLoop.borrowed(sandbox, workdir="/workspace")
+    tool = PYTHON_TOOL.model_copy(update=settings)
+
+    with pytest.raises(AgentSeedRejectedError, match=f"execute_python.*{missing}"):
+        await loop.install_python_tools({"execute_python": tool}, timeout=60)
+    assert installed_runtime == ([] if warm else [60])
+
+
+@pytest.mark.parametrize(("return_code", "error_type"), [(None, "timeout"), (137, None), (1, None)])
+async def test_a_sandbox_that_cannot_run_the_import_check_fails_the_seed_for_a_retry(
+    installed_runtime, monkeypatch, return_code, error_type
+) -> None:
+    sandbox = _FakeSandbox()
+    loop = sandbox_module.SandboxLoop.borrowed(sandbox, workdir="/workspace")
+
+    async def timed_out(command: str, **kwargs: Any) -> SandboxExecResult:
+        return SandboxExecResult(stdout="", stderr="", return_code=return_code, error_type=error_type)
+
+    monkeypatch.setattr(sandbox, "exec", timed_out)
+    with pytest.raises(RuntimeError, match="could not check the configuration") as raised:
+        await loop.install_python_tools({"execute_python": PYTHON_TOOL}, timeout=60)
+    assert not isinstance(raised.value, AgentSeedRejectedError)
+
+
+async def test_a_seed_whose_python_tool_install_fails_releases_the_borrowed_sandbox(monkeypatch) -> None:
+    closed: list[float] = []
+
+    async def install(self: Any, *, timeout: float) -> None:
+        return None
+
+    async def install_python_tools(self: Any, tools: Any, *, timeout: float) -> None:
+        raise RuntimeError("upload failed")
+
+    async def close(self: Any, *, timeout: float) -> None:
+        closed.append(timeout)
+
+    monkeypatch.setattr(sandbox_module.SandboxLoop, "install", install)
+    monkeypatch.setattr(sandbox_module.SandboxLoop, "install_python_tools", install_python_tools)
+    monkeypatch.setattr(sandbox_module.SandboxLoop, "close", close)
+    monkeypatch.setattr(
+        "responses_api_agents.simple_agent.app.sandbox_server_url",
+        lambda name, require_reachable: "http://10.0.0.5:8000",
+    )
+    monkeypatch.setattr("responses_api_agents.simple_agent.app.borrow", lambda access: _resolved(_FakeSandbox()))
+    agent = SimpleAgent(config=_config(tools={"execute_python": PYTHON_TOOL}), server_client=_client(1))
+
+    with pytest.raises(RuntimeError, match="upload failed"):
+        await agent._seed_agent_session_state(_seed(sandbox_access=ACCESS))
+
+    assert closed == [agent.config.session_close_timeout_seconds]
+
+
+async def test_a_tool_without_requirements_runs_on_the_loops_runtime(installed_runtime) -> None:
+    sandbox = _FakeSandbox()
+    loop = sandbox_module.SandboxLoop.borrowed(sandbox, workdir="/workspace")
+
+    specs = await loop.install_python_tools(
+        {"calc": PythonToolConfig(type="python", preload={"m": "math"})}, timeout=60
+    )
+
+    assert specs["calc"].python == sandbox_module.RUNTIME.python
+
+
+async def test_the_sandboxed_loop_runs_the_python_tool_beside_itself(tmp_path: Path) -> None:
+    """The model calls execute_python; the runner answers from a real worker, never from a Resources Server."""
+    worker = Path(sandbox_module.__file__).with_name("python_tool_worker.py")
+    spec = PythonToolSpec(
+        config=PythonToolConfig(type="python", preload={"m": "math"}),
+        python=sys.executable,
+        worker=str(worker),
+        workdir=str(tmp_path),
+    )
+    replies = [
+        (200, _function_call("x = m.factorial(5)\nprint(x)")),
+        (200, _function_call("x + 1")),
+        (200, _reply("\\boxed{121}")),
+    ]
+    async with _model_server(replies) as (port, seen):
+        agent = SimpleAgent(config=_config(), server_client=_client(port))
+        loop = _LoopInProcess()
+        state = SimpleAgentSessionState(
+            request=_seed(sandbox_access=ACCESS),
+            tool_access=None,
+            resources_cookies=None,
+            sandbox_loop=loop,
+            model_server_endpoint=("127.0.0.1", port),
+            python_tool_specs={"execute_python": spec},
+        )
+        response, trajectory, _, _ = await agent._create_session_episode(
+            state, _offering_python("What is 5! + 1?"), **_loop_arguments()
+        )
+
+    outputs = [json.loads(item.output) for item in response.output if item.type == "function_call_output"]
+    assert outputs == [
+        {"success": True, "stdout": "120\n", "stderr": "", "error_message": None, "result": None},
+        # The worker kept x between the two calls.
+        {"success": True, "stdout": "", "stderr": "", "error_message": None, "result": "121"},
+    ]
+    # Only the model server was called, and it saw each tool output before its next reply.
+    assert [path for path, _, _ in seen] == [MODEL_PATH] * 3
+    assert seen[1][1]["input"][-1]["output"] == response.output[1].output
+    assert [call.status for call in trajectory.tool_calls] == ["completed", "completed"]
+
+
+async def test_an_installed_python_tool_cannot_run_unless_the_request_offers_it(tmp_path: Path) -> None:
+    """The model calls a tool name it was never offered: it sees a 404's reply, as before, and the turn goes on."""
+    worker = Path(sandbox_module.__file__).with_name("python_tool_worker.py")
+    spec = PythonToolSpec(
+        config=PythonToolConfig(type="python"), python=sys.executable, worker=str(worker), workdir=str(tmp_path)
+    )
+    other = _function_call("print(1)")
+    async with _model_server([(200, other), (200, _reply("\\boxed{1}"))]) as (port, seen):
+        agent = SimpleAgent(config=_config(), server_client=_client(port))
+        state = SimpleAgentSessionState(
+            request=_seed(sandbox_access=ACCESS),
+            tool_access=None,
+            resources_cookies=None,
+            sandbox_loop=_LoopInProcess(),
+            model_server_endpoint=("127.0.0.1", port),
+            python_tool_specs={"execute_python": spec},
+        )
+        response, trajectory, _, _ = await agent._create_session_episode(
+            state, NeMoGymResponseCreateParamsNonStreaming(input="1?"), **_loop_arguments()
+        )
+
+    assert response.output[1].output == '{"detail":"Not Found"}'
+    assert response.output[-1].content[0].text == "\\boxed{1}"
+    assert len(seen) == 2
+    (call,) = trajectory.tool_calls
+    assert (call.tool_name, call.status, call.error_type) == ("execute_python", "failed", "unknown_tool")
+
+
+async def test_python_tool_state_cannot_be_split_across_caller_driven_steps(monkeypatch) -> None:
+    from fastapi import HTTPException, Response
+
+    from responses_api_agents.simple_agent.app import AGENT_ACTIVATION_HEADER, AGENT_EPISODE_STEP_LIMIT_HEADER
+
+    agent = SimpleAgent(config=_config(tools={"execute_python": PYTHON_TOOL}), server_client=_client(1))
+    state = agent._new_session_state(_seed(sandbox_access=ACCESS))
+    monkeypatch.setattr(SimpleAgent, "_agent_session_id_from_request", lambda *args: "session")
+    monkeypatch.setattr(SimpleAgent, "_require_agent_session", lambda *args: state)
+    request = MagicMock(headers={AGENT_ACTIVATION_HEADER: "1", AGENT_EPISODE_STEP_LIMIT_HEADER: "3"})
+    with pytest.raises(HTTPException, match="Unset max_episode_steps") as rejected:
+        await agent.responses(request, Response(), _offering_python("1?"))
+    assert rejected.value.status_code == 422
+
+
+def test_a_request_outside_a_session_that_offers_a_python_tool_is_refused() -> None:
+    from fastapi.testclient import TestClient
+
+    agent = SimpleAgent(config=_config(tools={"execute_python": PYTHON_TOOL}), server_client=_client(1))
+    body = _offering_python("1?").model_dump(mode="json", exclude_none=True)
+
+    # Without a session the call would go to the Resources Server, which does not serve the tool.
+    response = TestClient(agent.setup_webserver()).post("/v1/responses", json=body)
+
+    assert response.status_code == 422
+    assert "execute_python" in response.json()["detail"] and "lent sandbox" in response.json()["detail"]
 
 
 def test_the_runner_reconstructs_the_model_servers_ipv6_address() -> None:

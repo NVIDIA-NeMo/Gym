@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""`scripts/replay_capture_delta.py` converts a full-format capture to the delta format and verifies it."""
+"""`scripts/replay_capture_delta.py` converts a capture to the delta format, verifies it, and times merges."""
 
 import base64
 import importlib.util
@@ -85,6 +85,19 @@ def test_the_command_reports_a_wrong_input_without_a_traceback(tmp_path: Path, c
 
     assert replay_capture_delta.main(["convert", str(missing), "--out-dir", str(tmp_path / "delta")]) == 2
     assert capsys.readouterr().err.startswith("error: ")
+
+
+def test_merge_reports_the_merged_calls(tmp_path: Path, capsys) -> None:
+    source = tmp_path / "source" / "4-0.capture.jsonl"
+    source.parent.mkdir()
+    _full_capture(source, 5)
+
+    assert replay_capture_delta.main(["merge", str(source.parent), "4-0", "--payloads", "reference"]) == 0
+
+    report = orjson.loads(capsys.readouterr().out)
+    assert report["calls"] == 5 and report["gaps"] == [
+        {"code": "model_call_capture_records_unreadable", "detail": "count=1"}
+    ]
 
 
 def test_a_reconstruction_that_changes_a_value_type_fails_verification(tmp_path: Path, monkeypatch, capsys) -> None:

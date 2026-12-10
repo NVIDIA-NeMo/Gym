@@ -356,13 +356,14 @@ through the same command builder used locally. This fallback is sandbox-only:
 local `/run` uses only its explicit `skills_ref`, and unseeded `/v1/responses` does
 not pick up configured skills. The collector's
 run-level skills option remains unsupported for materialized task rows.
-`SandboxAccess.env` is forwarded to Claude Code, except `ANTHROPIC_*`,
-`CLAUDE_CODE_*` and `NEMO_GYM_*` variables, the variables that the agent sets
-itself, and `PWD`, which stays the task workdir. A forwarded entry replaces a
-variable of the same name of the sandbox. The seed is rejected with HTTP 422,
-before the agent connects to the sandbox, when an entry without one of the three
-prefixes has a name that is not a shell variable name or a value that holds a
-NUL character. Client settings belong in `extra_env`.
+`SandboxAccess.env` is forwarded to Claude Code, except the variables that the
+agent sets itself and `PWD`, which stays the task workdir. A forwarded entry
+replaces a variable of the same name of the sandbox. The seed is rejected with
+HTTP 422, before the agent connects to the sandbox, when an entry's name begins
+with `ANTHROPIC_`, `CLAUDE_CODE_` or `NEMO_GYM_` or is not a shell variable
+name, or when its value holds a NUL character: see
+[Check the environment variables of a borrowed sandbox](../../fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx#check-the-environment-variables-of-a-borrowed-sandbox).
+Client settings belong in `extra_env`.
 
 Sandbox requests accept one user text prompt (a string or a single user message),
 optionally preceded by one system message. Assistant/developer messages, multiple
@@ -409,7 +410,10 @@ reply and three that answered its request to resume. The activation is returned 
 `incomplete_details.reason` `max_output_tokens`. It states no cause, and the Environment Server verifies it.
 
 A turn that ended on a request above the model's context window is returned `incomplete`, without an error, with the
-cause `model_context_limit` in `metadata.ng_agent_outcome`. The Environment Server verifies an `incomplete` response,
+cause `model_context_limit` in `metadata.ng_agent_outcome`. `SimpleResponsesAPIAgent.report_context_limit` writes that
+cause: see
+[Report a cause; let the environment decide](../../fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx#report-a-cause-let-the-environment-decide).
+The Environment Server verifies an `incomplete` response,
 whatever its `agent_outcome_policy` holds. The agent recognizes two `result` events of Claude Code 2.1.312. In one,
 Claude Code names the overflow itself with the terminal reason `prompt_too_long`. In the other, vLLM refused the
 request with the status 400 and a message that names the maximum context length or the maximum model length, such as
@@ -459,7 +463,8 @@ container runs it, for benchmarks that grade such a harness.
   claude-code agent pipes it, instead of as an argument. It then never appears on a command line that an
   agent's `pkill -f <word from its task>` could match.
 - `reasoning_effort`: passed to `--effort` (`low`, `medium`, `high`, `xhigh` or `max`), as Harbor passes
-  its reasoning effort.
+  its reasoning effort. Claude Code states the effort in each model request. A Gym model server passes it on
+  to its backend only with `forward_anthropic_reasoning_effort: true`, and drops it otherwise.
 - `max_output_tokens`: the per-call output cap, as `CLAUDE_CODE_MAX_OUTPUT_TOKENS` (null keeps the CLI's
   default).
 - `extra_env`: further client environment, e.g. `{API_TIMEOUT_MS: "3600000", CLAUDE_CODE_AUTO_COMPACT_WINDOW:
@@ -469,9 +474,9 @@ container runs it, for benchmarks that grade such a harness.
   (`CLAUDE_CONFIG_DIR/projects`: one JSONL file for each session and for each subagent, with per-call token
   counts and timestamps, also for a run stopped at its time limit) to `<sandbox_logs_dir>/sessions/projects`
   before the session directory is removed, as Harbor does with `/logs/agent`. The copy runs under `timeout`,
-  which the sandbox image must provide and which ends the copy in the sandbox at its limit. The limit counts
-  from when the sandbox starts the copy, so a copy that starts late and runs to its limit can end after the
-  session closes. Only the agent server logs a copy that fails. Default `null` (not copied).
+  which the sandbox image must provide. For the copy's time limit and for where a failed copy is recorded, see
+  [Keep harness records in a sandbox log directory](../../fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx#keep-harness-records-in-a-sandbox-log-directory).
+  Default `null` (not copied).
 - `allow_root_workdir` (sandbox sessions): accept a task working directory of `/` (images without a
   `WORKDIR`); the runtime and session files stay under `/tmp`, as a harness's own files do there.
 - `harbor_system_dependencies` (sandbox sessions): before installing Claude Code, run Harbor 0.24's
@@ -482,3 +487,8 @@ container runs it, for benchmarks that grade such a harness.
   `system_dependencies_timeout_seconds`, default 1800) fails session setup, so the episode is retried rather
   than graded without those tools. With no supported package manager, Harbor only warns, and so does this
   step.
+- `report_agent_sandbox_oom` (sandbox sessions): return a `failed` response of the failure kind
+  `provider_oom_killed` for a run whose whole sandbox the provider reports killed at its memory limit while
+  Claude Code ran, so that the Environment Server's `agent_outcome_policy` decides the episode. By default
+  the provider's failure is raised as the run's error, and the episode is not verified. See
+  [Report a sandbox killed at its memory limit](../../fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx#report-a-sandbox-killed-at-its-memory-limit).

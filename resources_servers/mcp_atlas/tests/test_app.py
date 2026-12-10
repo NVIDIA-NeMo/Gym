@@ -8,7 +8,6 @@ from unittest.mock import AsyncMock, MagicMock
 
 import orjson
 import pytest
-from aiohttp import web
 from fastapi import HTTPException
 from pydantic import ValidationError
 
@@ -172,14 +171,14 @@ def test_opensandbox_requires_an_explicit_default_deny_policy(options: dict) -> 
         )
 
 
-@pytest.mark.parametrize("networking", [None, {}, {"enforces_network_policy": False}])
-def test_opensandbox_scoring_requires_a_deployment_that_declares_network_enforcement(
-    monkeypatch: pytest.MonkeyPatch, networking: dict | None
+def test_opensandbox_scoring_refuses_a_deployment_that_declares_no_network_enforcement(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A default-deny policy the SDK preserves is a request; without declared enforcement it is not a boundary."""
+    """A default-deny policy the SDK preserves is a request; where the deployment does not enforce it, it is not a
+    boundary."""
     pool_factory = MagicMock()
     monkeypatch.setattr("resources_servers.mcp_atlas.backends.scale_live.SandboxPool", pool_factory)
-    provider = {"opensandbox": {} if networking is None else {"networking": networking}}
+    provider = {"opensandbox": {"networking": {"enforces_network_policy": False}}}
     options = {"network_policy": {"defaultAction": "deny", "egress": []}}
     with pytest.raises(ValueError, match="requires a deployment that enforces network policies"):
         make_server(
@@ -208,6 +207,25 @@ def test_opensandbox_scoring_requires_a_deployment_that_declares_network_enforce
         judge_client(),
         sandbox_image="ghcr.io/scaleapi/mcp-atlas:1.2.7",
         sandbox_provider=ENFORCING_OPENSANDBOX,
+        sandbox_options=options,
+        sandbox_development_mode=False,
+    )
+    assert pool_factory.call_args.kwargs["sandbox_options"] == options
+
+
+@pytest.mark.parametrize("opensandbox", [{}, {"networking": {}}])
+def test_opensandbox_scoring_accepts_a_provider_block_that_leaves_enforcement_at_its_default(
+    monkeypatch: pytest.MonkeyPatch, opensandbox: dict
+) -> None:
+    """The provider declares enforcement unless the deployment says otherwise, so an unset block scores."""
+    pool_factory = MagicMock()
+    monkeypatch.setattr("resources_servers.mcp_atlas.backends.scale_live.SandboxPool", pool_factory)
+    options = {"network_policy": {"defaultAction": "deny", "egress": []}}
+    make_server(
+        "",
+        judge_client(),
+        sandbox_image="ghcr.io/scaleapi/mcp-atlas:1.2.7",
+        sandbox_provider={"opensandbox": opensandbox},
         sandbox_options=options,
         sandbox_development_mode=False,
     )
@@ -666,50 +684,35 @@ async def test_returned_program_deadline_is_scored_at_the_tool_response_boundary
         await env.stop()
 
 
-async def test_default_bridge_budget_allows_a_delayed_program_timeout_response(
-    monkeypatch: pytest.MonkeyPatch,
+async def test_default_per_call_deadline_is_the_upstream_harness_deadline(
+    environment: tuple[FakeAgentEnvironment, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from omegaconf import OmegaConf
 
     import resources_servers.mcp_atlas.backends.scale_live as app_module
     from resources_servers.mcp_atlas.sandbox import call_sandbox_tool
 
-    class DelayedEnvironment(FakeAgentEnvironment):
-        async def _call_tool(self, request: web.Request) -> web.Response:
-            # Scale the real HTTP deadline below, so this exceeds the former 60 s budget without
-            # spending minutes in a unit test. Only the external tool environment is synthetic.
-            await asyncio.sleep(0.12)
-            return await super()._call_tool(request)
-
-    code_tool = "mcp-code-executor_execute_code"
-    text = "Failed to call tool: Timed out running the program"
-    env = DelayedEnvironment([code_tool], {code_tool: (500, {"detail": text})})
-    url = await env.start()
+    _, url = environment
     budgets: list[float] = []
 
-    async def scaled_transport(
+    async def recording_transport(
         box: AtlasSandbox, name: str, arguments: dict[str, object], *, timeout_s: float
     ) -> tuple[int, object]:
         budgets.append(timeout_s)
-        return await call_sandbox_tool(box, name, arguments, timeout_s=timeout_s / 1000)
+        return await call_sandbox_tool(box, name, arguments, timeout_s=timeout_s)
 
-    monkeypatch.setattr(app_module, "call_sandbox_tool", scaled_transport)
-    try:
-        server = make_server(url, judge_client("not_fulfilled", "not_fulfilled"))
-        await seed(server, metadata={**META, "enabled_tools": [code_tool], "servers": ["mcp-code-executor"]})
-        output = await server.call_tool(http_request(), code_tool, {"code": "while True: pass"})
-        result = await server.verify(http_request(), verify_body("wrong answer"))
-        assert text in output and len(env.calls) == 1
-        assert result.reward == 0 and result.mask_sample is False and result.service_errors == []
-        assert budgets and all(budget > 1800 for budget in budgets)
-        official = OmegaConf.load(Path(__file__).resolve().parents[1] / "configs/mcp_atlas.yaml")
-        assert budgets == [official.mcp_atlas.resources_servers.mcp_atlas.tool_call_timeout_s]
-    finally:
-        await env.stop()
+    monkeypatch.setattr(app_module, "call_sandbox_tool", recording_transport)
+    server = make_server(url, judge_client())
+    await seed(server)
+    await server.call_tool(http_request(), "calculator_calculate", {"expression": "1"})
+    # toolCallTimeoutMs in the pinned upstream harness is 60 000.
+    assert budgets == [60]
+    official = OmegaConf.load(Path(__file__).resolve().parents[1] / "configs/mcp_atlas.yaml")
+    assert official.mcp_atlas.resources_servers.mcp_atlas.tool_call_timeout_s == 60
 
 
 @pytest.mark.parametrize("mask_service_errors", [False, True])
-async def test_bridge_timeout_remains_an_infrastructure_failure_even_for_a_code_tool(
+async def test_bridge_timeout_in_a_shared_environment_remains_an_infrastructure_failure_even_for_a_code_tool(
     environment: tuple[FakeAgentEnvironment, str], monkeypatch: pytest.MonkeyPatch, mask_service_errors: bool
 ) -> None:
     import resources_servers.mcp_atlas.backends.scale_live as app_module
@@ -934,6 +937,127 @@ async def test_a_transport_failure_while_the_server_still_answers_is_not_scored_
     assert [error.split(":")[0] for error in result.service_errors] == ["sandbox_unreachable"]
 
 
+@pytest.mark.parametrize("probe_error", ["host_deadline", "reply_deadline"])
+async def test_a_health_probe_that_gets_no_answer_does_not_score_the_rollout_as_destroyed(
+    monkeypatch, probe_error: str
+) -> None:
+    """A program tool ran and the provider is fine, but the probe timed out: it cannot tell, so the row is masked."""
+    import resources_servers.mcp_atlas.backends.scale_live as scale_live_module
+    import resources_servers.mcp_atlas.sandbox as sandbox_module
+
+    errors = {"host_deadline": asyncio.TimeoutError, "reply_deadline": sandbox_module.SandboxReplyTimeoutError}
+    server = make_server("http://unused", judge_client("fulfilled", "fulfilled"))
+    server._backend.pool = pool(PROCESS_TOOLS)
+    await seed(server, metadata=PROCESS_META)
+    assert await server.call_tool(http_request(), "desktop-commander_start_process", {"command": "ls"}) == "ok"
+
+    async def failing_call(box, name, arguments, *, timeout_s):
+        raise SandboxError("sandbox exec failed: error_type=None, return_code=255")
+
+    async def unanswered_probe(box, method, path, timeout_s, payload=None):
+        assert path == "/health"
+        raise errors[probe_error]()
+
+    monkeypatch.setattr(scale_live_module, "call_sandbox_tool", failing_call)
+    monkeypatch.setattr(sandbox_module, "_sandbox_http_json", unanswered_probe)
+    output = await server.call_tool(http_request(), "calculator_calculate", {"expression": "1"})
+    assert output == "Error: tool call failed: SandboxError"
+    assert server._rollouts["s1"].handle.destroyed is False
+    body = verify_body("Created 2013, registered 2006.")
+    body.verifier_metadata = PROCESS_META
+    result = await server.verify(http_request(), body)
+    assert result.mask_sample is True and result.failure_kind == "mcp_atlas:sandbox_unreachable"
+    assert "environment_destroyed" not in result.provenance
+
+
+def _deadline_on(monkeypatch, tool_name: str, error: type[Exception] | None = None) -> None:
+    """Make ``tool_name``'s server leave its calls unanswered past the deadline; other tools answer."""
+    import resources_servers.mcp_atlas.backends.scale_live as scale_live_module
+    from resources_servers.mcp_atlas.sandbox import SandboxReplyTimeoutError
+
+    error = error or SandboxReplyTimeoutError
+
+    real_call = scale_live_module.call_sandbox_tool
+
+    async def call(box, name, arguments, *, timeout_s):
+        if name == tool_name:
+            raise error
+        return await real_call(box, name, arguments, timeout_s=timeout_s)
+
+    monkeypatch.setattr(scale_live_module, "call_sandbox_tool", call)
+
+
+async def test_a_program_that_outruns_the_deadline_in_a_working_sandbox_is_scored_not_masked(monkeypatch) -> None:
+    server = make_server("http://unused", judge_client(*["fulfilled"] * 4))
+    server._backend.pool = pool(PROCESS_TOOLS)
+    await seed(server, metadata=PROCESS_META)
+    _deadline_on(monkeypatch, "desktop-commander_start_process")
+    output = await server.call_tool(http_request(), "desktop-commander_start_process", {"command": "cat"})
+    assert output == "Tool call timed out after 60s"
+    # The environment still works, so the model can go on.
+    assert await server.call_tool(http_request(), "calculator_calculate", {"expression": "1"}) == "ok"
+    body = verify_body("Created 2013, registered 2006.")
+    body.verifier_metadata = PROCESS_META
+    result = await server.verify(http_request(), body)
+    assert result.reward == 1.0 and result.mask_sample is False and result.failure_kind is None
+    assert result.service_errors == [
+        "program_deadline_exceeded: desktop-commander_start_process: no reply within 60 s"
+    ]
+    # A saved row keeps the scored attribution through gym eval reverify.
+    saved = MCPAtlasVerifyRequest.model_validate(result.model_dump(mode="json"))
+    again = await server.verify(http_request("reverify"), saved)
+    assert again.mask_sample is False and again.service_errors == result.service_errors
+
+
+@pytest.mark.parametrize("tool", ["calculator_calculate", "desktop-commander_get_config"])
+async def test_a_deadline_on_a_tool_that_runs_no_program_stays_an_infrastructure_failure(
+    monkeypatch, tool: str
+) -> None:
+    """A program tool ran earlier, but the call left unanswered was not to one, even on a program tool's server."""
+    tools = [*PROCESS_TOOLS, "desktop-commander_get_config"]
+    metadata = {**PROCESS_META, "enabled_tools": tools}
+    server = make_server("http://unused", judge_client("fulfilled", "fulfilled"))
+    server._backend.pool = pool(tools)
+    await seed(server, metadata=metadata)
+    assert await server.call_tool(http_request(), "desktop-commander_start_process", {"command": "ls"}) == "ok"
+    _deadline_on(monkeypatch, tool)
+    assert await server.call_tool(http_request(), tool, {}) == "Error: sandbox transport timed out"
+    body = verify_body("Created 2013, registered 2006.")
+    body.verifier_metadata = metadata
+    result = await server.verify(http_request(), body)
+    assert result.mask_sample is True and result.failure_kind == "mcp_atlas:sandbox_unreachable"
+    assert result.service_errors == [f"sandbox_unreachable: {tool}: transport timeout"]
+
+
+@pytest.mark.parametrize("broken", ["provider", "server", "tools", "host_deadline"])
+async def test_a_program_deadline_the_environment_may_have_caused_stays_an_infrastructure_failure(
+    monkeypatch, broken: str
+) -> None:
+    server = make_server("http://unused", judge_client("fulfilled", "fulfilled"))
+    server._backend.pool = pool(PROCESS_TOOLS)
+    await seed(server, metadata=PROCESS_META)
+    sandbox = server._rollouts["s1"].handle.sandbox
+    if broken == "provider":
+        sandbox.provider_lost = True
+    elif broken == "server":
+        await _destroy_server_inside(server)
+    elif broken == "tools":
+        # The server answers HTTP 200 but reports that its tools do not.
+        sandbox.environment.health_status = "health_and_client_connection_health_check_failed"
+    # With "host_deadline" the sandbox is healthy, but the host's deadline ended the call: the request may
+    # never have reached the tool, as when the provider stalls delivering it.
+    _deadline_on(
+        monkeypatch, "desktop-commander_start_process", asyncio.TimeoutError if broken == "host_deadline" else None
+    )
+    output = await server.call_tool(http_request(), "desktop-commander_start_process", {"command": "cat"})
+    assert output == "Error: sandbox transport timed out"
+    body = verify_body("Created 2013, registered 2006.")
+    body.verifier_metadata = PROCESS_META
+    result = await server.verify(http_request(), body)
+    assert result.mask_sample is True and result.failure_kind == "mcp_atlas:sandbox_unreachable"
+    assert result.service_errors == ["sandbox_unreachable: desktop-commander_start_process: transport timeout"]
+
+
 async def test_a_close_from_another_episode_is_refused_and_leaves_the_sandbox_running(environment) -> None:
     env, url = environment
     server = make_server(url, judge_client("fulfilled", "fulfilled"))
@@ -967,7 +1091,7 @@ async def test_close_ends_a_tool_call_in_flight_instead_of_waiting_for_its_deadl
     call = asyncio.create_task(server.call_tool(http_request(), "calculator_calculate", {"expression": "1"}))
     await asyncio.wait_for(started.wait(), 2)
     box = server._rollouts["s1"].handle
-    # The call holds the session lock for up to tool_call_timeout_s (1860 s); the close must not queue behind it.
+    # The call holds the session lock for up to tool_call_timeout_s; the close must not queue behind it.
     await asyncio.wait_for(server.close_resources_session(http_request(), close_body()), 2)
     assert await asyncio.wait_for(call, 2) == "Error: the session was closed during this tool call"
     assert box.stopped and "s1" not in server._rollouts

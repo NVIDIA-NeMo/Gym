@@ -13,6 +13,10 @@ Invalid credential configuration is rejected separately from scoring. When the e
 model fails (the sandbox does not start, a task tool is missing, or a service has quota/TLS/server errors),
 the rollout still runs but its verify response
 sets ``mask_sample`` with a ``mcp_atlas:<kind>`` ``failure_kind``.
+
+With ``expose_tools_over_mcp`` the same tool route is also served over MCP, for harnesses that take their tools
+from an MCP grant: every tool of the bundled ``tool_catalog.json``, with its description and input schema, and
+each rollout's token lists only its task's ``enabled_tools``.
 """
 
 from __future__ import annotations
@@ -22,7 +26,8 @@ import contextlib
 import json
 import logging
 from dataclasses import dataclass, field
-from typing import Annotated, Any, ClassVar, Literal
+from pathlib import Path
+from typing import Annotated, Any, ClassVar, Literal, Optional
 
 from fastapi import FastAPI, HTTPException, Request
 from pydantic import BeforeValidator, ConfigDict, Field, PositiveFloat, PositiveInt, PrivateAttr
@@ -60,6 +65,7 @@ if __package__:
         BackendTransportError,
         EnvironmentDestroyedError,
         MCPAtlasBackend,
+        ProgramDeadlineExceededError,
         ToolOutcome,
         backend_task,
     )
@@ -76,6 +82,7 @@ else:
         BackendTransportError,
         EnvironmentDestroyedError,
         MCPAtlasBackend,
+        ProgramDeadlineExceededError,
         ToolOutcome,
         backend_task,
     )
@@ -86,13 +93,15 @@ else:
 logger = logging.getLogger(__name__)
 
 DEFAULT_BACKEND = "scale_live"
+# The catalog prepare.py builds the scale_live rows from: every tool the agent-environment image serves.
+TOOL_CATALOG = Path(__file__).resolve().parent / "tool_catalog.json"
 EMPTY_RESULT = "success"
 # Failure kinds, most severe first. The first group means the rollout had no working environment and is
 # always masked; the second is masked when mask_service_errors is set. The third is recorded in
 # service_errors but scored: the model's own program or command ended the environment.
 HARD_FAILURES = ("session_lost", "sandbox_start_failed", "sandbox_unreachable", "tools_missing")
 SOFT_FAILURES = ("service_error", "tool_timeout")
-SCORED_FAILURES = ("environment_destroyed",)
+SCORED_FAILURES = ("environment_destroyed", "program_deadline_exceeded")
 
 
 class MCPAtlasResourcesServerConfig(BaseResourcesServerConfig):
@@ -119,9 +128,9 @@ class MCPAtlasResourcesServerConfig(BaseResourcesServerConfig):
     sandbox_startup_timeout_s: PositiveFloat = 600
     sandbox_ttl_s: PositiveFloat = 3600
     sandbox_scratch_root: str | None = None
-    # Give a tool response the upstream driver's 1800 s task budget plus transport headroom.
-    # This is a bridge deadline, not a claim about every installed tool's execution limit.
-    tool_call_timeout_s: PositiveFloat = 1860
+    # The upstream harness's per-call deadline (toolCallTimeoutMs, 60 s). The tools set none of their own:
+    # a program that never ends, for example one that waits on its standard input, holds the call until this.
+    tool_call_timeout_s: PositiveFloat = 60
     max_tool_calls: PositiveInt = 100
     judge_model_server: ModelServerRef
     judge_max_tokens: PositiveInt | None = None
@@ -256,6 +265,21 @@ class MCPAtlasResourcesServer(SimpleResourcesServer):
         # Registered last, so the protocol routes above match first.
         app.post("/{tool_name}")(self.call_tool)
         return app
+
+    def mcp_tools(self, harvested: list[Any], catchall: Any) -> list[Any]:
+        """Serve the catalog's tools over MCP through the tool route, with their descriptions and input schemas."""
+        if catchall is None:
+            return []
+        catalog = json.loads(TOOL_CATALOG.read_text())
+        return [
+            catchall.tool(tool["name"], tool.get("inputSchema") or None, tool.get("description") or "")
+            for tool in catalog["tools"]
+        ]
+
+    def mcp_allowed_tools_for_session(self, seed_body: dict[str, Any]) -> Optional[list[str]]:
+        """A rollout's MCP token lists only its task's tools; a row without them gets none."""
+        tools = (seed_body.get("verifier_metadata") or {}).get("enabled_tools")
+        return [tool for tool in tools if isinstance(tool, str)] if isinstance(tools, list) else []
 
     async def _start_reaper(self) -> None:
         if self._reaper is None:
@@ -415,6 +439,11 @@ class MCPAtlasResourcesServer(SimpleResourcesServer):
                     return "Error: the session was closed during this tool call"
                 call.cancel()
                 raise
+            except ProgramDeadlineExceededError as exc:
+                # The model's own program outran the deadline in a working environment; the rollout is scored.
+                rollout.failures.append(("program_deadline_exceeded", f"{tool_name}: {exc}"))
+                # The text upstream's harness feeds back, so the model can go on.
+                return f"Tool call timed out after {self.config.tool_call_timeout_s:g}s"
             except asyncio.TimeoutError:
                 # This is an HTTP/provider deadline, not evidence that model-written code timed out.
                 rollout.failures.append(("sandbox_unreachable", f"{tool_name}: transport timeout"))

@@ -27,8 +27,7 @@ from verifiers.clients import NeMoRLChatCompletionsClient
 
 from nemo_gym.client import ServerClient, apply_rollout_prefix
 from nemo_gym.config import OBSERVABILITY_ENABLED_KEY_NAME, ModelServerRef
-from nemo_gym.core import FailureReportRow, StageOutcomePolicyConfig, model_sampling_context
-from nemo_gym.core.outcome_policy import is_policy_counted_zero
+from nemo_gym.core import FailureReportRow, StageOutcomePolicyConfig, is_policy_counted_zero, model_sampling_context
 from nemo_gym.rollouts.rollout_recovery import masked_infrastructure_kind
 from responses_api_agents.verifiers_agent.app import (
     _TOOL_CALL_TIMINGS,
