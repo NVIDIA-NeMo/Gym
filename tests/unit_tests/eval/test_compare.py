@@ -2060,7 +2060,7 @@ def _selection_entry(agent: str, scores: tuple[float, ...]) -> dict:
 
 @pytest.mark.parametrize(
     ("flag", "winner", "expected_delta", "sign"),
-    [("--maximize", 0, 3.0, 1), ("--minimize", 2, -1.0, -1)],
+    [("--maximize", 0, 3.0, 1), ("--minimize", 2, -0.96875, -1)],
 )
 def test_selection_cli_reports_one_metric_for_the_winner(
     tmp_path: Path,
@@ -2079,8 +2079,8 @@ def test_selection_cli_reports_one_metric_for_the_winner(
     baseline = run("baseline", 1, 3)
     # Pooled scores are (1, 3, 5, 7, 9), so the group ties 'single' at 5.
     group = [run("first collection", 1, 3), run("second collection", 5, 7, 9)]
-    single = run("single", 4, 6)
-    lowest = run("lowest", 0, 2)
+    single = run("single", 3, 7)
+    lowest = run("lowest", 0.03125, 2.03125)
     excluded = str(_write_run(tmp_path, "no-score", [_entry()]))
     output = tmp_path / "report"
     paths = orjson.dumps([group, single, lowest, excluded]).decode()
@@ -2108,29 +2108,29 @@ def test_selection_cli_reports_one_metric_for_the_winner(
     assert selection["competed"] == 3
     assert selection["excluded_indices"] == [3]
     assert selection["tied_indices"] == ([0, 1] if flag == "--maximize" else [])
-    assert [entry["score"] for entry in selection["candidates"]] == [5, 5, 1, None]
+    assert [entry["score"] for entry in selection["candidates"]] == [5, 5, 1.03125, None]
     assert selection["candidates"][0]["agents"] == ["first collection", "second collection"]
     assert selection["simulation_seed"] == 7398
     assert selection["simulation_trials"] == 100_000
 
     metrics = {row["metric"]: row["candidates"][0] for row in report["comparisons"][0]["metrics"]}
     assert metrics["score"]["delta"] == expected_delta
-    # For three centered normal draws with SEs sqrt(2), 1 and 1, use the exact expected range.
-    expected_bias = (2 * sqrt(3) + sqrt(2)) / (2 * sqrt(2 * pi))
+    # For three centered normal draws with SEs sqrt(2), 2 and 1, use the exact expected range.
+    expected_bias = (sqrt(6) + sqrt(3) + sqrt(5)) / (2 * sqrt(2 * pi))
     assert metrics["score"]["expected_selection_bias"] == pytest.approx(sign * expected_bias, abs=0.015)
     assert "expected_selection_bias" not in metrics["other"]
     terminal = capsys.readouterr().out
     markdown = (output / "compare_report.md").read_text()
     bias = metrics["score"]["expected_selection_bias"]
     assert (
-        f"score · Screening delta (candidate − baseline): {expected_delta:+.4f}. Estimated selection bias: {bias:+.4f}"
+        f"score · Screening delta (candidate − baseline): {expected_delta:+.4f}. Estimated selection bias: {bias:+.4g}."
         in terminal
     )
     assert "| Selection metric | Screening delta (candidate − baseline) | Estimated selection bias |" in markdown
-    assert f"| `score` | {expected_delta:+.4f} | {bias:+.4f} |" in markdown
+    assert f"| `score` | {expected_delta:+.4f} | {bias:+.4g} |" in markdown
     for rendered in (terminal, markdown):
         assert "Checkpoints with scores: 3 of 4" in rendered
-        assert "Scores in checkpoint input order: #1: 5.0, #2: 5.0, #3: 1.0." in rendered
+        assert "Scores in checkpoint input order: #1: 5, #2: 5, #3: 1.031." in rendered
         assert f"checkpoint 4 ({excluded})" in rendered
         assert ("Tied for best:" in rendered) == (flag == "--maximize")
 
