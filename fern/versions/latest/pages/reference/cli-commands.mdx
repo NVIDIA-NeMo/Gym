@@ -1335,19 +1335,22 @@ See [Compare Results](/main/evaluation/compare-results) for the evaluation workf
 
 | Option | Description |
 | --- | --- |
-| `--baseline PATH` | Baseline run's rollouts JSONL. Its `*_aggregate_metrics.json` sibling is what gets read. |
-| `--candidates PATH[,PATH...]` | Candidate run's rollouts JSONL. Comma-separated; one candidate is supported today. |
+| `--baseline PATH` | Baseline rollout path, or a quoted list such as `'[b1.jsonl,b2.jsonl]'` to pool independent baseline runs. Paths identify the associated aggregate metrics. An existing literal baseline with a bracketed name takes precedence. |
+| `--candidates PATH[,PATH...]` | One candidate for an ordinary comparison. With `--maximize` or `--minimize`, supply all competing checkpoints. Use a quoted list such as `'[a.jsonl,[b1.jsonl,b2.jsonl]]'` to group two runs of B. |
+| `--maximize METRIC`, `--minimize METRIC` | Choose the checkpoint with the highest or lowest score for one metric. The report compares the winner to the baseline and estimates signed selection bias on that metric. |
+| `--selection-simulation-seed N` | Seed for simulating selection bias. Defaults to `7398`. |
+| `--selection-simulation-trials N` | Number of simulated screens. Defaults to 100,000. |
 | `--baseline-runs PATH[,PATH...]` | Pool independent baseline runs into one repeat sample. Use instead of `--baseline`. |
 | `--candidate-runs PATH[,PATH...]` | Pool independent candidate runs into one repeat sample. Use instead of `--candidates`. |
 | `--baseline-agg-metrics PATH` | Baseline's aggregate-metrics JSON, when it is not the sibling of `--baseline`. |
-| `--baseline-runs-agg-metrics PATH[,PATH...]` | Aggregate overrides in `--baseline-runs` order, one per source. |
-| `--candidates-agg-metrics PATH[,PATH...]` | Candidate aggregate overrides in `--candidates` or `--candidate-runs` order, one per source. |
-| `--agent NAME` | Agent to compare in every source on both sides. Defaults to every agent present in all sources. |
+| `--baseline-runs-agg-metrics PATH[,PATH...]` | Aggregate overrides for a pooled baseline, one per source in input order. |
+| `--candidates-agg-metrics PATH[,PATH...]` | Candidate aggregate overrides, one per source in input order across all groups. |
+| `--agent NAME` | Agent to compare across sources. Ordinary comparisons default to shared agents. Winner selection resolves one entry per file and automatically uses a sole entry. |
 | `--baseline-agent NAME` | Agent to read from every baseline source. Takes precedence over `--agent`; use `--baseline-agents` for different names per source. |
-| `--baseline-agents NAME[,NAME...]` | Agent to read from each pooled baseline source, in `--baseline-runs` order. |
-| `--candidate-agents NAME[,NAME...]` | Agent to read from each candidate source, in `--candidates` or `--candidate-runs` order. Takes precedence over `--agent`. |
+| `--baseline-agents NAME[,NAME...]` | One entry per pooled baseline source, in input order. When selecting a winner, you may supply entries only for the ambiguous files. |
+| `--candidate-agents NAME[,NAME...]` | One entry per candidate source, in input order across groups. When selecting a winner, you may supply entries only for the ambiguous files. Takes precedence over `--agent`. |
 | `--confidence-level FLOAT` | Confidence level for delta intervals as a fraction strictly between `0` and `1` (default: `0.95`). For example, `0.90` requests 90%. |
-| `--output-dir DIR`, `-o` | Where to write the report. Defaults to the directory containing the last candidate source, so `--candidate-runs` order affects the default. Use a dedicated directory for pooled reports. |
+| `--output-dir DIR`, `-o` | Where to write the report. Defaults to the directory containing the last candidate source supplied on the command line. Use a dedicated directory for pooled reports. |
 | `--report-format` | `md`, `json`, or `both` (default). |
 
 ```bash

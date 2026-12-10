@@ -147,6 +147,38 @@ def _candidate_metric_value(
     )
 
 
+def _comparison_metrics(run: LoadedRun) -> dict[str, Any]:
+    """Collect metrics exactly as displayed, including key aliases and repeat-level token accounting."""
+    metrics = {**run.key_metrics, **run.agent_metrics}
+    for name in COMPLETION_TOKEN_METRIC_NAMES:
+        repeat_mean = _numeric(metrics.get(f"{Stat.MEAN.across_repeats_prefix}{name}"))
+        if repeat_mean is not None:
+            metrics[name] = repeat_mean
+    return metrics
+
+
+def selection_score_and_standard_error(run: LoadedRun, name: str) -> tuple[float | None, float | None]:
+    """Read the displayed score and the standard error of its mean across independent repeats."""
+    metric = _metric_value(_comparison_metrics(run), name)
+    if metric is None or not is_primary_metric(name):
+        return None, None
+    score = _comparison_value(metric)
+    if not math.isfinite(score):
+        return None, None
+    stored = metric.se_across_repeats
+    if stored is not None and math.isfinite(stored) and stored > 0:
+        return score, stored
+
+    values = _repeat_metric_values(run, name)
+    if len(values) >= 2:
+        se = float(stats.sem(values))
+        return score, se if math.isfinite(se) else None
+    # A stored zero also represents a lone observation. Gym writes a per-metric interval only for n >= 2.
+    if stored == 0 and metric.ci_low is not None and metric.ci_low == metric.ci_high and math.isfinite(metric.ci_low):
+        return score, 0.0
+    return score, None
+
+
 def build_metric_rows(
     baseline: LoadedRun, candidates: Sequence[LoadedRun], *, confidence_level: float = 0.95
 ) -> List[MetricRow]:
@@ -160,13 +192,8 @@ def build_metric_rows(
     for index, candidate in enumerate(candidates):
         _warn_if_repeat_samples_differ(candidate, f"Candidate[{index}]")
 
-    baseline_metrics = {**baseline.key_metrics, **baseline.agent_metrics}
-    candidate_metrics = [{**run.key_metrics, **run.agent_metrics} for run in candidates]
-    for metrics in (baseline_metrics, *candidate_metrics):
-        for name in COMPLETION_TOKEN_METRIC_NAMES:
-            repeat_mean = _numeric(metrics.get(f"{Stat.MEAN.across_repeats_prefix}{name}"))
-            if repeat_mean is not None:
-                metrics[name] = repeat_mean
+    baseline_metrics = _comparison_metrics(baseline)
+    candidate_metrics = [_comparison_metrics(run) for run in candidates]
     headline_metric_names = (
         set(baseline.key_metrics)
         | {name for run in candidates for name in run.key_metrics}
@@ -385,11 +412,15 @@ def build_flip_summary(baseline: LoadedRun, candidate: LoadedRun, *, candidate_i
 
 
 def compare_runs(
-    baseline: LoadedRun, candidates: Sequence[LoadedRun], confidence_level: float = 0.95
+    baseline: LoadedRun,
+    candidates: Sequence[LoadedRun],
+    confidence_level: float = 0.95,
+    *,
+    allow_no_common_metrics: bool = False,
 ) -> AgentComparison:
     """Build one agent's comparison block: metric rows, flips, and anything worth flagging."""
     rows = build_metric_rows(baseline, candidates, confidence_level=confidence_level)
-    if not any(row.baseline is not None and any(row.candidates) for row in rows):
+    if not allow_no_common_metrics and not any(row.baseline is not None and any(row.candidates) for row in rows):
         baseline_only = sorted(row.metric for row in rows if row.baseline is not None)[:5]
         candidate_only = sorted(row.metric for row in rows if row.baseline is None)[:5]
         raise ConfigError(
