@@ -85,6 +85,23 @@ class JudgeGrading:
 _judge_grading: ContextVar[JudgeGrading | None] = ContextVar("judge_grading", default=None)
 
 
+def record_judge_response(response: BaseModel, *, server_name: str) -> None:
+    """Record a received, decoded judge reply in the active grading operation.
+
+    Callers that own their HTTP handling can retain raw receipts and transport limits without losing judge
+    dependencies. Call this only after receiving and decoding a successful reply, never for a cached verdict.
+    Parsing a valid verdict is recorded separately with ``record_parsed_judge_verdict``.
+    """
+    grading = _judge_grading.get()
+    if grading is not None:
+        response_id = getattr(response, "id", None)
+        if isinstance(response_id, str) and response_id:
+            model_ref = ModelServerRef(type="responses_api_models", name=server_name)
+            grading.dependencies.append(ModelCallRef(model_ref=model_ref, response_id=response_id))
+        else:
+            grading.unidentified_calls += 1
+
+
 def record_parsed_judge_verdict() -> None:
     """Mark that the reviewed call site took its explicitly parsed-verdict branch for the active judge grading.
 
@@ -327,15 +344,7 @@ async def call_judge(
         )
         await raise_for_status(http_response)
         parsed = response_model.model_validate(await get_response_json(http_response))
-        grading = _judge_grading.get()
-        if grading is not None:
-            # Only a received, parsed reply is a dependency; failed calls stay failure observations.
-            response_id = getattr(parsed, "id", None)
-            if isinstance(response_id, str) and response_id:
-                model_ref = ModelServerRef(type="responses_api_models", name=server_name)
-                grading.dependencies.append(ModelCallRef(model_ref=model_ref, response_id=response_id))
-            else:
-                grading.unidentified_calls += 1
+        record_judge_response(parsed, server_name=server_name)
         return parsed
 
     operation_id = uuid.uuid4().hex
