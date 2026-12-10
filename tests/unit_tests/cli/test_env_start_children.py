@@ -6,7 +6,7 @@ import signal
 import subprocess
 import sys
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import psutil
 import pytest
@@ -60,6 +60,24 @@ def test_env_start_reaps_detached_child(tmp_path, mode, status):
             assert bystander.poll() is None
         finally:
             bystander.kill()
+
+
+def test_env_start_reports_cleanup_timeout_with_config_error(monkeypatch, capsys):
+    from nemo_gym.cli import env
+    from nemo_gym.config.config_types import ConfigError
+    from nemo_gym.utils import child_processes
+
+    monkeypatch.setattr(child_processes.psutil, "Process", lambda: Mock(pid=42, children=lambda: []))
+    monkeypatch.setattr(child_processes, "_reap_children", Mock(side_effect=TimeoutError("reap deadline expired")))
+    monkeypatch.setattr(env, "get_global_config_dict", Mock(side_effect=ConfigError("invalid server configuration")))
+
+    with pytest.raises(SystemExit) as stopped:
+        env.run()
+
+    assert stopped.value.code == 1
+    output = capsys.readouterr()
+    assert "Error: invalid server configuration" in output.out
+    assert "Child teardown also failed: reap deadline expired" in output.err
 
 
 if __name__ == "__main__":
