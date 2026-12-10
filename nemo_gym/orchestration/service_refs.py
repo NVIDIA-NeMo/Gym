@@ -108,8 +108,9 @@ def _resolve(
                 resolved[key] = {url_field: accessors.url, model_field: accessors.model, key_field: accessors.api_key}
             else:
                 raise ValueError(
-                    f"'{value}' is under '{key}', which is not a server type "
-                    f"({', '.join(SERVER_TYPE_FIELDS)}); name a field instead, like '{value}.url'."
+                    f"'{value}' is under '{key}', but a reference without a field can only fill a "
+                    f"{' or '.join(SERVER_TYPE_FIELDS)} server; other server types are not supported that way. "
+                    f"Name a field instead, like '{value}.url'."
                 )
         else:
             resolved[key] = value

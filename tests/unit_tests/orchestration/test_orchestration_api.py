@@ -671,12 +671,26 @@ def test_unreferenced_pinned_service_defers_nothing():
     [
         ({"u": "service:nope.url"}, "does not match any service"),
         ({"u": "service:svc.bogus"}, "unknown field 'bogus'"),
-        ({"u": "service:svc"}, "not a server type"),
+        ({"u": "service:svc"}, "other server types are not supported"),
     ],
 )
 def test_bad_service_reference_names_the_benchmark(run, match):
     with pytest.raises(ValidationError, match=f"Benchmark 'gsm8k' run config: .*{match}"):
         SubmitConfig.model_validate(_run(**run))
+
+
+def test_a_bare_reference_under_an_unsupported_server_type_says_so():
+    cfg = _run(policy_model={"responses_api_models": {"switchyard_model": "service:svc"}})
+    with pytest.raises(ValidationError, match="'switchyard_model'.*other server types are not supported"):
+        SubmitConfig.model_validate(cfg)
+
+
+def test_a_field_reference_works_under_any_server_type():
+    cfg = _run(policy_model={"responses_api_models": {"switchyard_model": {"switchyard_base_url": "service:svc.url"}}})
+    run = SubmitConfig.model_validate(cfg).driver.benchmarks["gsm8k"].run
+    assert run["policy_model"]["responses_api_models"]["switchyard_model"]["switchyard_base_url"] == (
+        "http://localhost:8000/v1"
+    )
 
 
 def test_reference_to_a_ray_service_is_rejected():

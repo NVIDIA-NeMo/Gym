@@ -198,9 +198,11 @@ A benchmark's `run` config can point a model server at any entry in `services` i
 - **Whole server:** `service:NAME` as the value of a server type replaces it with that server's settings. The type picks the field names.
 
   | Server type | URL field | Takes a list of URLs | Model field | Key field |
-  | --- | --- | --- | --- |
+  | --- | --- | --- | --- | --- |
   | `vllm_model` | `base_url` | yes | `model` | `api_key` |
   | `openai_model` | `openai_base_url` | no | `openai_model` | `openai_api_key` |
+
+  Only these two server types take a whole-server reference. Every other type, such as `switchyard_model`, is not supported that way and is rejected: submit does not read a model server's config, so it cannot know which of its fields hold the URL, the model and the key. Under any other type, fill each field with the one-field form below.
 
 - **One field:** `service:NAME.field` fills a single value. The fields are `url`, `host`, `port`, `model`, and `api_key`.
 
