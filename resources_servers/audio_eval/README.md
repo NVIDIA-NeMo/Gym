@@ -19,6 +19,8 @@ scores, so scoring is corpus-level:
 - `aggregate_metrics` scores all unmasked rows per profile and publishes flat scalar metrics named
   `audio/<profile>/pass@1/<metric>` (and `audio/<profile>-<subset>/...` for each `subset_for_metrics` value).
   These are the benchmark results.
+- `no_answer` is the percentage of scored entries whose extracted answer is empty or `None`: two empty answers out of
+  four report `no_answer` 50.0.
 - A response is scored when it is `completed`, truncated at `max_output_tokens`, or `incomplete` because the model
   ended its turn without an answer (`metadata.ng_termination_reason` of `incomplete_reasoning` or `empty_output`: the
   hypothesis is empty, as in NeMo Skills). Only an infrastructure outcome (`failed`, `cancelled`, or `incomplete` for
@@ -182,7 +184,6 @@ the libraries the scorers of the benchmarks import, so that one environment serv
 The scorers match NeMo Skills at the pinned commit so that results are comparable. These behaviors of that code are kept
 as they are; an upstream issue should track them rather than this series changing them:
 
-- `no_answer` is halved: five empty answers out of five report `no_answer` 50.0.
 - `evaluate_pc_rate` can match several reference punctuation marks to one hypothesis mark, so punctuation F1 can exceed
   100%.
 - A blank hypothesis is replaced by `"empty"` before scoring.
