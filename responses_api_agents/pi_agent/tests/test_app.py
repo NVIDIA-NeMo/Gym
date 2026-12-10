@@ -23,16 +23,19 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import yaml
-from fastapi import Request
+from fastapi import HTTPException, Request
 
 from nemo_gym.client import ServerClient
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import (
+    ModelCallSampling,
     NeMoGymEasyInputMessage,
     NeMoGymFunctionCallOutput,
     NeMoGymResponseCreateParamsNonStreaming,
     NeMoGymResponseFunctionToolCall,
     NeMoGymResponseOutputMessage,
+    encode_model_sampling,
+    model_sampling_context,
 )
 from nemo_gym.trajectory import AgentInvocation, ContextCompactionObservation, ToolCallObservation
 from responses_api_agents.pi_agent.app import (
@@ -239,6 +242,53 @@ class TestLocalRuntimeSetup:
             install.assert_called_once_with("0.80.2", command=["pi"], env={})
             assert spawn.await_count == 2
             assert all(response.output[0].content[0].text == "done" for response in responses)
+
+    @pytest.mark.parametrize(
+        ("pin", "reported", "effort", "supported", "probe_count"),
+        [
+            ("0.80.5", "0.80.5", "max", False, 0),
+            ("0.80.6", "0.80.6", "max", True, 0),
+            ("0.80.5", "0.80.5", "medium", True, 0),
+            ("^0.80", "0.81.0-nightly.1", "max", True, 1),
+            (None, "0.80.5", "max", False, 1),
+            ("^0.80", "0.80.6", "max", True, 1),
+            ("latest", "0.80.6-rc.1", "max", False, 1),
+            (None, "unknown", "max", False, 1),
+            (None, "0.80.2", None, True, 0),
+        ],
+    )
+    async def test_trained_max_checks_the_actual_launcher_for_unpinned_versions(
+        self, tmp_path, pin, reported, effort, supported, probe_count
+    ):
+        launcher = tmp_path / "pi"
+        launcher.write_text(
+            '#!/bin/sh\n[ "$1" = --version ] || exit 1\necho checked >> "$PROBE_LOG"\necho "$REPORTED"\n'
+        )
+        launcher.chmod(0o755)
+        log = tmp_path / "probes"
+        agent = _make_agent(
+            workspace_root=str(tmp_path),
+            pi_version=pin,
+            command=str(launcher),
+            env={"PROBE_LOG": str(log), "REPORTED": reported},
+        )
+        sampling = encode_model_sampling(ModelCallSampling(reasoning_effort=effort)) if effort else None
+        module = "responses_api_agents.pi_agent.app"
+        with (
+            model_sampling_context(sampling),
+            patch(f"{module}.ensure_pi"),
+            patch(f"{module}.asyncio.create_subprocess_exec", AsyncMock()) as spawn,
+        ):
+            if supported:
+                spawn.side_effect = [_exited_process(), _exited_process()]
+                await asyncio.gather(*(agent._run_pi("task", None, collect_observations=False) for _ in range(2)))
+                assert spawn.await_count == 2
+            else:
+                with pytest.raises(HTTPException, match=r"Pi 0.80.6 or later") as refused:
+                    await agent._run_pi("task", None, collect_observations=False)
+                assert refused.value.status_code == 422
+                spawn.assert_not_awaited()
+        assert (len(log.read_text().splitlines()) if log.exists() else 0) == probe_count
 
     async def test_failed_local_setup_can_retry(self, tmp_path) -> None:
         agent = _make_agent(workspace_root=str(tmp_path))

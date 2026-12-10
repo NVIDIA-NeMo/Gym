@@ -3738,6 +3738,8 @@ def test_thinking_level_map_keeps_the_gym_model_server_route(setup):
 @pytest.mark.parametrize("effort", ["medium", "max"])
 async def test_rollout_effort_reaches_pi_cli_and_model(setup, effort):
     agent, sandbox = setup
+    if effort == "max":
+        agent.config.pi_version = "0.80.6"
     agent.config.thinking = "high"
     segment = encode_model_sampling(ModelCallSampling(reasoning_effort=effort))
     with model_sampling_context(segment):
@@ -3753,6 +3755,19 @@ async def test_rollout_effort_reaches_pi_cli_and_model(setup, effort):
     default_provider = agent._build_models_config()["providers"]["nemo"]
     assert default_provider["compat"]["supportsReasoningEffort"] is False
     assert "thinkingLevelMap" not in default_provider["models"][0]
+
+
+async def test_old_sandbox_pi_refuses_trained_max_before_dispatch(setup):
+    agent, sandbox = setup
+    agent.config.pi_version = "0.80.5"
+    request = Request({"type": "http", "headers": [], "session": {}, "path_params": {"rollout_id": "pi-smoke-a2"}})
+    seeded = await agent.seed_agent_session(request, seed())
+    with model_sampling_context(encode_model_sampling(ModelCallSampling(reasoning_effort="max"))):
+        with pytest.raises(HTTPException, match=r"requires Pi 0.80.6 or later") as refused:
+            await agent.responses(request, NeMoGymResponseCreateParamsNonStreaming(input="task"))
+    assert refused.value.status_code == 422
+    assert not sandbox.started.is_set()
+    await agent.close_agent_session(request, AgentCloseSessionRequest(**close_body(seeded.agent_session_id)))
 
 
 @pytest.mark.parametrize(

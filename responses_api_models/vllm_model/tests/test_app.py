@@ -76,6 +76,7 @@ from nemo_gym.core import (
     NeMoGymSummary,
     NgFailureEvent,
     encode_model_sampling,
+    model_sampling_context,
     rollout_context,
 )
 from nemo_gym.models import (
@@ -8043,7 +8044,7 @@ class TestSamplingOverrides:
 
 
 def _sampling_model_server(
-    tmp_path, *, sampling_overrides=None, required: bool = True, policy_checkpoint: bool = False
+    tmp_path, *, sampling_overrides=None, required: bool = True, policy_checkpoint: bool = False, **config
 ) -> VLLMModel:
     global_config = {
         "observability_enabled": True,
@@ -8066,6 +8067,7 @@ def _sampling_model_server(
             uses_reasoning_parser=False,
             sampling_overrides=sampling_overrides,
             checkpoint={"policy": policy_checkpoint},
+            **config,
         ),
         server_client=MagicMock(spec=ServerClient, global_config_dict=global_config),
     )
@@ -8095,6 +8097,74 @@ _SAMPLING_BODIES = {
     # Claude Code's endpoint: Gym serves Anthropic Messages through its own Responses path.
     "messages": ({"messages": [{"role": "user", "content": "task"}], "max_tokens": 1024}, "max_tokens"),
 }
+
+
+@mark.parametrize(
+    ("dialect", "mode", "expected_status"),
+    [
+        ("chat/completions", {"is_responses_native": True}, 200),
+        ("responses", {"is_responses_native": True}, 422),
+        ("messages", {"is_responses_native": True}, 422),
+        ("chat/completions", {"use_completions_api": True, "render_chat_template": False}, 422),
+    ],
+)
+def test_effort_support_follows_the_serving_route(tmp_path, dialect, mode, expected_status):
+    server = _sampling_model_server(tmp_path, **mode)
+    provider = _sampling_provider()
+    server._clients = [provider]
+    client = TestClient(server.setup_webserver())
+    segment = encode_model_sampling(ModelCallSampling(reasoning_effort="max"))
+    response = client.post(f"/ng-sampling/{segment}/v1/{dialect}", json=_SAMPLING_BODIES[dialect][0])
+    assert response.status_code == expected_status, response.text
+    if expected_status == 200:
+        assert provider.create_chat_completion.await_args.kwargs["chat_template_kwargs"]["reasoning_effort"] == "max"
+    else:
+        assert f"/v1/{dialect}" in response.json()["detail"]
+        assert not provider.mock_calls
+
+
+@mark.parametrize("helper_effort", [None, "medium"])
+def test_row_preserves_extra_body_template_settings(tmp_path, helper_effort):
+    defaults = {"truncate_history_thinking": True, "reasoning_effort": "high"}
+    server = _sampling_model_server(tmp_path, extra_body={"chat_template_kwargs": defaults})
+    provider = _sampling_provider()
+    server._clients = [provider]
+    client = TestClient(server.setup_webserver())
+    segment = encode_model_sampling(ModelCallSampling(reasoning_effort="max"))
+    call_kwargs = {"keep_tool_details": True}
+    if helper_effort:
+        call_kwargs["reasoning_effort"] = helper_effort
+    body = _SAMPLING_BODIES["chat/completions"][0] | {
+        "metadata": {"extra_body": json.dumps({"chat_template_kwargs": call_kwargs})}
+    }
+    response = client.post(f"/ng-sampling/{segment}/v1/chat/completions", json=body)
+    assert response.status_code == 200, response.text
+    assert provider.create_chat_completion.await_args.kwargs["chat_template_kwargs"] == {
+        "truncate_history_thinking": True,
+        "reasoning_effort": helper_effort or "max",
+        "keep_tool_details": True,
+    }
+    assert server.config.extra_body["chat_template_kwargs"] == {
+        "truncate_history_thinking": True,
+        "reasoning_effort": "high",
+    }
+
+
+def test_row_preserves_defaults_when_the_tokenizer_renders_locally():
+    model, tokenizer = _make_chat_template_model(chat_template_kwargs={"tool_use_mode": "tool_calls"})
+    model.config.extra_body = {"chat_template_kwargs": {"truncate_history_thinking": True}, "seed": 42}
+    body = {
+        "messages": [{"role": "user", "content": "task"}],
+        "metadata": {"extra_body": json.dumps({"chat_template_kwargs": {"reasoning_effort": "medium"}})},
+    }
+    with model_sampling_context(encode_model_sampling(ModelCallSampling(reasoning_effort="max"))):
+        prompt = model._render_messages_via_chat_template(body)
+        completion = model._build_completion_body_from_chat_body(body, prompt)
+    assert tokenizer.last_call["truncate_history_thinking"] is True
+    assert tokenizer.last_call["tool_use_mode"] == "tool_calls"
+    assert tokenizer.last_call["reasoning_effort"] == "medium"
+    assert "chat_template_kwargs" not in completion
+    assert completion["seed"] == 42
 
 
 @mark.parametrize(

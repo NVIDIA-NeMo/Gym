@@ -97,7 +97,7 @@ from nemo_gym.trajectory import (
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from responses_api_agents.pi_agent.sandbox import PiSandboxSession
-from responses_api_agents.pi_agent.setup_pi import ensure_pi
+from responses_api_agents.pi_agent.setup_pi import ensure_pi, read_pi_version
 
 
 LOG = logging.getLogger(__name__)
@@ -255,6 +255,16 @@ def _merge_settings(base: dict[str, Any], override: Mapping[str, Any]) -> dict[s
         else:
             merged[key] = copy.deepcopy(value)
     return merged
+
+
+def _require_pi_max_effort(version: str) -> None:
+    # Pi is an npm package: build metadata has no precedence and prereleases precede the matching release.
+    match = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?", version)
+    if match:
+        release = tuple(int(part) for part in match.group(1, 2, 3))
+        if release > (0, 80, 6) or (release == (0, 80, 6) and match[4] is None):
+            return
+    raise HTTPException(422, f"A row requesting max reasoning effort requires Pi 0.80.6 or later. Got: {version}")
 
 
 def _sandbox_prepare_command(directory: str, extra_directories: tuple[str, ...] = ()) -> str:
@@ -851,6 +861,8 @@ class PiAgent(SimpleResponsesAPIAgent):
     sem: Semaphore = None
     model_config = ConfigDict(arbitrary_types_allowed=True)
     _local_setup_task: asyncio.Task[None] | None = PrivateAttr(default=None)
+    _local_pi_version: str | None = PrivateAttr(default=None)
+    _local_max_effort_lock: asyncio.Lock = PrivateAttr(default_factory=asyncio.Lock)
 
     async def _seed_agent_session_state(self, body: AgentSeedSessionRequest) -> PiSandboxSession:
         # Match Hermes: session initialization owns the sandbox runtime setup,
@@ -1026,6 +1038,9 @@ class PiAgent(SimpleResponsesAPIAgent):
 
         Returns a copy of the request with ``input`` as a list, and the user prompt's decoded media in order.
         """
+        if current_model_call_reasoning_effort() == "max":
+            # Session seeding installs the exact pin or verifies the preinstalled Pi against it.
+            _require_pi_max_effort(self.config.pi_version or "")
         if body.model is not None and body.model != self.config.model:
             raise HTTPException(422, "Pi model must match the configured model")
         if body.max_output_tokens is not None:
@@ -1613,6 +1628,10 @@ class PiAgent(SimpleResponsesAPIAgent):
         timeout = self.config.timeout if timeout is None else timeout
         # Local callers still get automatic installation. Sandbox sessions never
         # enter this path, so their host does not need Pi, Node, or npm.
+        max_row = current_model_call_reasoning_effort() == "max"
+        exact_version = self.config.pi_version and re.fullmatch(r"\d+\.\d+\.\d+", self.config.pi_version)
+        if max_row and exact_version:
+            _require_pi_max_effort(self.config.pi_version)
         if self._local_setup_task is None:
             # The version check runs the launcher and environment overrides that the run below uses.
             overrides = {key: value for key, value in self.config.env.items() if value}
@@ -1628,6 +1647,20 @@ class PiAgent(SimpleResponsesAPIAgent):
             if self._local_setup_task is setup_task:
                 self._local_setup_task = None
             raise
+        if max_row and not exact_version:
+            # One version probe for concurrent max rows. Ordinary requests and exact pins need no extra CLI process.
+            async with self._local_max_effort_lock:
+                if self._local_pi_version is None:
+                    env = {**os.environ, **{key: value for key, value in self.config.env.items() if value}}
+                    try:
+                        self._local_pi_version = await asyncio.to_thread(
+                            read_pi_version, self.config.command_parts, env
+                        )
+                    except RuntimeError as error:
+                        raise HTTPException(
+                            422, f"Could not verify Pi 0.80.6 or later for max reasoning effort: {error}"
+                        ) from error
+                _require_pi_max_effort(self._local_pi_version)
         effective_model = self._effective_model()
         provider, _, model_id = effective_model.partition("/")
         work_dir = self._workspace_root()

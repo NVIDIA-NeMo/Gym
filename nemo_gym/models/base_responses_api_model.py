@@ -469,9 +469,9 @@ class SimpleResponsesAPIModel(BaseResponsesAPIModel, SimpleServer):
         return False
 
     @property
-    def supports_template_effort(self) -> bool:
-        """Whether the backend applies a trained agent's per-call template effort."""
-        return False
+    def template_effort_routes(self) -> frozenset[str]:
+        """Generation routes on which this server can apply a rollout's chat-template effort."""
+        return frozenset()
 
     def setup_webserver(self) -> FastAPI:
         if self.config.stream_keepalive_s is not None and not self._mints_response_ids():
@@ -543,7 +543,7 @@ class SimpleResponsesAPIModel(BaseResponsesAPIModel, SimpleServer):
         app.add_middleware(
             ModelSamplingMiddleware,
             required=sampling_config is not None and self.config.name in sampling_config.required_model_servers,
-            supports_template_effort=self.supports_template_effort,
+            template_effort_routes=self.template_effort_routes,
         )
         app.add_middleware(GzipRequestMiddleware, max_decoded_bytes=self.config.gzip_max_decoded_bytes)
         return app
