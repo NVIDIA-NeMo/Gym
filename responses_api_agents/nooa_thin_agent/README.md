@@ -29,6 +29,42 @@ receives `run_command` (a shell into the task workspace) and `workdir` when it n
   assistant message is that result's `value` (the exact output the task asked for), or its `report` when `value`
   is empty, so a verifier that grades the final text finds the answer. A plain agent's text answer is used as it is.
 
+### Choosing the NOOA version and the agent's repository
+
+By default the sandbox runs the NOOA this agent server has installed (the commit in `pyproject.toml`). A run can
+name another commit, and a second repository that holds the agent. Sandboxed mode only.
+
+```yaml
+# 1. A NOOA commit, and an agent in it.
+nooa_source: {commit: 0123456789abcdef0123456789abcdef01234567}   # repository: defaults to NOOA's
+agent: nooa_atom.gym:AtomHarness
+agent_kwargs: {turn_method: handle_batch}
+
+# 2. A NOOA commit, a second repository at its own commit, and an agent in that repository.
+nooa_source: {commit: 0123456789abcdef0123456789abcdef01234567}
+agent_sources:
+  - repository: https://github.com/example/my-agents
+    commit: 89abcdef0123456789abcdef0123456789abcdef
+    packages: [""]              # folders with a pyproject.toml to install; "" is the repository root
+    import_paths: [experiments]  # folders put on the import path as they are (loose files)
+agent: my_agents.solver:Solver
+```
+
+- A commit is the full 40-character id. A branch or tag is refused: two runs of one config must run the same code.
+- Gym builds the sandbox's Python environment for these commits on this host, once per set of commits, and
+  installs it in each sandbox. The sandbox needs no network; this host must be able to fetch the repositories
+  (for a private one, with this host's own Git credentials, never in the config).
+- The dependencies of a chosen commit may differ from this server's, so they are not held to this server's
+  versions. They are resolved when the environment is built. For a repeatable build give `runtime_constraints`
+  (requirement lines, for example a `uv pip compile` lock).
+- `import_paths` folders are fetched on this host and copied into the sandbox for each session. They go at the
+  end of the import path: a module in them never replaces one of Python's or NOOA's.
+- What must fit: the NOOA commit must hold NOOA's Gym worker (`nooa_bench.gym_worker`) and read payload version
+  1; the second repository must work with that NOOA. A class that does not import fails the rollout at its
+  start, with the worker's error in the failure, never as a score of 0.
+- This server reads the worker's result with its own NOOA. Fields a newer worker adds are ignored; a result
+  that lacks a field this server needs is refused with a message that says the versions do not fit.
+
 ## Policy model settings
 
 The agent refuses to start unless the run declares the policy model: a run evaluates a model it has described, never
@@ -43,7 +79,7 @@ needs them, `gym eval prepare` included.
 | `max_output_tokens` | reply cap | sent, unless the benchmark request caps the reply itself |
 | `temperature`, `top_p` | sampling | sent, unless the benchmark request sets them |
 | `reasoning_effort` | `none`, `minimal`, `low`, `medium`, `high` or `max` | sent as `reasoning.effort`, unless the request sets `reasoning`; `none` sends nothing |
-| `media_inputs` | media the model accepts: `image`, `audio`, `video`, `pdf`; `[]` is text only | NOOA replaces other media with a short note |
+| `media_inputs` | media the model accepts: `image`, `pdf`; `[]` is text only | NOOA replaces other media with a short note |
 
 ### Images
 

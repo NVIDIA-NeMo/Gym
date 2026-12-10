@@ -18,6 +18,7 @@ holds the authoritative capture, so a lost worker loses no training evidence.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import functools
 import hashlib
 import importlib.metadata
@@ -37,9 +38,9 @@ from urllib.parse import unquote, urlsplit
 from uuid import uuid4
 
 from fastapi import Body, HTTPException, Request
-from nooa_bench.gym import GymEpisode
+from nooa_bench.gym import CompactionRecord, GymEpisode, ModelCallRecord, ToolCallRecord
 from nooa_bench.gym_worker import run_payload
-from pydantic import Field
+from pydantic import BaseModel, Field, model_validator
 
 from nemo_gym.agent_utils.sandbox_session import SandboxCommand, SandboxSession
 from nemo_gym.agent_utils.task_timeout import resolve_agent_timeout
@@ -85,6 +86,38 @@ from nemo_gym.sandbox.utils import read_text, stage_media, upload_text
 from nemo_gym.tool_access import DirectHTTPToolAccess, MCPToolAccess
 
 
+_COMMIT = r"^[0-9a-f]{40}$"
+NOOA_REPOSITORY = "https://github.com/NVIDIA-NeMo/labs-OO-Agents"
+
+
+class NOOASource(BaseModel):
+    """The NOOA that runs in the sandbox: a repository at one commit, in place of this server's own NOOA."""
+
+    repository: str = NOOA_REPOSITORY
+    # The full commit id. A branch or tag would let two runs of one config run different code.
+    commit: str = Field(pattern=_COMMIT)
+
+
+class AgentSource(BaseModel):
+    """A second repository at one commit that holds the agent, installed or put on the import path."""
+
+    repository: str
+    commit: str = Field(pattern=_COMMIT)
+    # Folders of the repository that hold a Python package (a pyproject.toml) to install; "" is its root.
+    packages: tuple[str, ...] = ()
+    # Folders of the repository that are put on the import path as they are; "" is its root.
+    import_paths: tuple[str, ...] = ()
+
+    @model_validator(mode="after")
+    def _names_something(self) -> "AgentSource":
+        if not self.packages and not self.import_paths:
+            raise ValueError("an agent source names `packages` to install, `import_paths` to import from, or both")
+        for folder in (*self.packages, *self.import_paths):
+            if folder.startswith("/") or ".." in Path(folder).parts:
+                raise ValueError(f"{folder!r} must be a folder inside the repository")
+        return self
+
+
 class NOOAThinAgentConfig(BaseResponsesAPIAgentConfig):
     resources_server: ResourcesServerRef | None = None
     model_server: ModelServerRef
@@ -107,7 +140,8 @@ class NOOAThinAgentConfig(BaseResponsesAPIAgentConfig):
     # Media the policy accepts, as NOOA's media_inputs. Empty is text-only: NOOA replaces captured
     # images (Atom's show()) with a short note. Atom puts them in a user turn, which Gym's
     # chat-backed servers downconvert to image_url parts; tool outputs stay text.
-    media_inputs: tuple[Literal["image", "audio", "video", "pdf"], ...]
+    # The Responses API takes no audio or video, so neither can be declared.
+    media_inputs: tuple[Literal["image", "pdf"], ...]
     execution_mode: Literal["embedded", "sandboxed"] = "sandboxed"
     # Embedded mode only. An agent with a shell of its own (Atom, BenchAgent) does not use this server's
     # shell into the sandbox: its commands run in this server's process, with this host's files and
@@ -118,6 +152,14 @@ class NOOAThinAgentConfig(BaseResponsesAPIAgentConfig):
     # runtime for the sandbox's platform on this host and installs it at seed (see stage_runtime).
     runtime_python: str | None = None
     runtime_install_timeout: float = Field(default=1800, gt=0)
+    # Sandboxed mode only. The NOOA to run, as a repository and commit; None runs the NOOA this server has
+    # installed. The commit must hold NOOA's Gym worker and read this agent's payload version.
+    nooa_source: NOOASource | None = None
+    # Sandboxed mode only. Other repositories that hold the agent named by `agent`, each at one commit.
+    agent_sources: tuple[AgentSource, ...] = ()
+    # Versions the sandbox runtime's packages are held to when `nooa_source` or `agent_sources` is set, as
+    # requirement lines (for example a `uv pip compile` lock). None resolves them when the runtime is built.
+    runtime_constraints: tuple[str, ...] | None = None
     # Host directory for NOOA's own trace of each sandboxed rollout, as <artifacts_dir>/<rollout_id>/.
     # None collects nothing. Gym's model-call capture is the record either way; this is for debugging.
     artifacts_dir: Path | None = None
@@ -129,6 +171,22 @@ class NOOAThinAgentConfig(BaseResponsesAPIAgentConfig):
     shell_timeout_seconds: int = Field(default=180, gt=0)
     sandbox_provider: str | None = None
     sandbox_config: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _sources_need_a_runtime_of_their_own(self) -> "NOOAThinAgentConfig":
+        if not (self.nooa_source or self.agent_sources):
+            return self
+        if self.execution_mode != "sandboxed":
+            raise ValueError(
+                "nooa_source and agent_sources choose the code that runs in the sandbox; embedded mode runs "
+                "the NOOA this server has installed"
+            )
+        if self.runtime_python is not None:
+            raise ValueError(
+                "runtime_python names an interpreter the sandbox already has; nooa_source and agent_sources "
+                "build one, so set one or the other"
+            )
+        return self
 
 
 @dataclass
@@ -143,6 +201,8 @@ class NOOAThinSession(AgentSessionState):
     # MCP servers granted to the rollout, in the worker's format: name -> definition.
     mcp_servers: dict[str, dict[str, Any]] = field(default_factory=dict)
     runtime_python: str | None = None
+    # Sandbox folders of the configured agent sources that the worker imports from.
+    import_paths: list[str] = field(default_factory=list)
     model_cookies: dict[str, str] = field(default_factory=dict)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     closing: bool = False
@@ -381,7 +441,9 @@ class NOOAThinAgent(SimpleResponsesAPIAgent):
         if self.config.execution_mode != "sandboxed":
             return
         if self.config.runtime_python is None:
-            state.runtime_python = await stage_runtime(sandbox, timeout_s=self.config.runtime_install_timeout)
+            state.runtime_python = await stage_runtime(
+                sandbox, self.config, timeout_s=self.config.runtime_install_timeout
+            )
         state.session = SandboxSession(
             sandbox=sandbox,
             session_dir=f"/tmp/nemo-gym-nooa/{uuid4().hex}",
@@ -390,6 +452,9 @@ class NOOAThinAgent(SimpleResponsesAPIAgent):
             owns_sandbox=state.owns_sandbox,
         )
         await sandbox.exec(f"mkdir -p -- {shlex.quote(state.session.session_dir)}", cwd="/", timeout_s=30)
+        state.import_paths = await stage_import_paths(
+            sandbox, self.config.agent_sources, f"{state.session.session_dir}/sources"
+        )
 
     async def _release(self, state: NOOAThinSession) -> None:
         """Stop the harness if one ran, then stop an owned sandbox or disconnect a borrowed one."""
@@ -595,14 +660,14 @@ class NOOAThinAgent(SimpleResponsesAPIAgent):
                     atif=self.config.artifact_atif,
                 )
             await upload_text(state.sandbox, path=inputs, text=json.dumps(payload))
-            return SandboxCommand(argv=[python, "-I", "-m", "nooa_bench.gym_worker", inputs, result])
+            return SandboxCommand(argv=worker_argv(python, state.import_paths, inputs, result))
 
         async def collect() -> GymEpisode:
             # A worker stopped at its budget checkpoints the episode it has (stop reason
             # `timeout_exceeded`) during the supervisor's TERM grace; one that left nothing behind
             # is an infrastructure failure, and the supervisor's receipt says which.
             try:
-                episode = GymEpisode.from_json(await read_text(state.sandbox, path=result))
+                episode = read_episode(await read_text(state.sandbox, path=result))
             except Exception as error:
                 log = (await session.read_output_log())[-4000:]
                 if session.cleanup["timed_out"]:
@@ -809,6 +874,13 @@ class NOOAThinAgent(SimpleResponsesAPIAgent):
 
 
 _NOOA_PACKAGES = ("nooa", "nooa-cli", "nooa-bench", "nooa-atom")
+# Where each NOOA package lives in NOOA's repository.
+_NOOA_PACKAGE_FOLDERS = {
+    "nooa": "",
+    "nooa-cli": "packages/nooa-cli",
+    "nooa-bench": "packages/nooa-bench",
+    "nooa-atom": "packages/nooa-atom",
+}
 
 
 def _installed_requirement(package: str) -> str | None:
@@ -865,25 +937,65 @@ def _local_source_state() -> str | None:
     return hashlib.sha256("\0".join(states).encode()).hexdigest()[:16] if states else None
 
 
+def source_requirements(nooa: NOOASource | None, agents: tuple[AgentSource, ...]) -> tuple[str, ...]:
+    """The requirements that install the configured sources: NOOA's packages, then each agent package.
+
+    Without ``nooa`` the NOOA packages are the ones this server has installed. Every requirement names a
+    commit, so one config always installs the same code.
+    """
+    if nooa is None:
+        requirements = list(filter(None, map(_installed_requirement, _NOOA_PACKAGES)))
+    else:
+        base = f"git+{nooa.repository}@{nooa.commit}"
+        requirements = [
+            f"{package} @ {base}" + (f"#subdirectory={folder}" if folder else "")
+            for package, folder in _NOOA_PACKAGE_FOLDERS.items()
+        ]
+    for source in agents:
+        base = f"git+{source.repository}@{source.commit}"
+        requirements += [base + (f"#subdirectory={folder}" if folder else "") for folder in source.packages]
+    return tuple(requirements)
+
+
 @functools.cache
-def nooa_runtime() -> SandboxPythonRuntime:
-    """NOOA's private Python for a task sandbox, with the NOOA packages this server runs."""
-    requirements = tuple(filter(None, map(_installed_requirement, _NOOA_PACKAGES)))
-    state = _local_source_state()
-    # An override file may hold comments; this one changes the runtime's cache key with the checkout.
-    overrides = (f"# NOOA local checkout state {state}",) if state else ()
+def _runtime(
+    requirements: tuple[str, ...], overrides: tuple[str, ...], constraints: tuple[str, ...] | None
+) -> SandboxPythonRuntime:
     return SandboxPythonRuntime(
-        harness="nooa", requirements=requirements, import_check="import nooa_bench.gym_worker", overrides=overrides
+        harness="nooa",
+        requirements=requirements,
+        import_check="import nooa_bench.gym_worker",
+        overrides=overrides,
+        constraints=constraints,
     )
 
 
-async def stage_runtime(sandbox: AsyncSandbox, *, timeout_s: float) -> str:
+def nooa_runtime(config: NOOAThinAgentConfig | None = None) -> SandboxPythonRuntime:
+    """NOOA's private Python for a task sandbox.
+
+    By default it holds the NOOA packages this server runs, at the versions of this server's environment.
+    With ``nooa_source`` or an agent source that installs packages, it holds those commits instead. Their
+    dependencies may differ from this server's, so they are held to ``runtime_constraints`` when the config
+    gives them and resolved at build time when it does not.
+    """
+    nooa = config.nooa_source if config else None
+    agents = config.agent_sources if config else ()
+    if nooa is None and not any(source.packages for source in agents):
+        state = _local_source_state()
+        # An override file may hold comments; this one changes the runtime's cache key with the checkout.
+        overrides = (f"# NOOA local checkout state {state}",) if state else ()
+        return _runtime(source_requirements(None, ()), overrides, None)
+    constraints = config.runtime_constraints if config.runtime_constraints is not None else ()
+    return _runtime(source_requirements(nooa, agents), (), tuple(constraints))
+
+
+async def stage_runtime(sandbox: AsyncSandbox, config: NOOAThinAgentConfig | None = None, *, timeout_s: float) -> str:
     """Install NOOA's runtime in the sandbox unless it is there already; return its interpreter.
 
     Gym builds the runtime on this host for the sandbox's architecture and C library, so the sandbox needs no
     network and no Python of its own.
     """
-    runtime = nooa_runtime()
+    runtime = nooa_runtime(config)
     # A NOOA checkout names its sibling packages as uv workspace sources, which uv installs as links back
     # to the checkout. Those links point nowhere inside a sandbox, so the build must ignore sources and
     # copy every package from the requirement this server recorded.
@@ -891,6 +1003,157 @@ async def stage_runtime(sandbox: AsyncSandbox, *, timeout_s: float) -> str:
     if not await runtime.is_installed(sandbox):
         await runtime.install(sandbox, timeout_s=timeout_s)
     return runtime.python
+
+
+_CHECKOUT_LOCKS: dict[str, asyncio.Lock] = {}
+
+
+def _source_cache() -> Path:
+    return Path(os.environ.get("NEMO_GYM_NOOA_SOURCE_CACHE") or Path(tempfile.gettempdir()) / "nemo-gym-nooa-sources")
+
+
+def _git(directory: Path, *arguments: str) -> None:
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(directory), *arguments], capture_output=True, text=True, errors="replace", timeout=600
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise RuntimeError(f"git {arguments[0]} failed: {type(error).__name__}") from error
+    if result.returncode != 0:
+        raise RuntimeError(f"git {arguments[0]} failed: {result.stderr.strip()[-300:]}")
+
+
+def _fetch_checkout(repository: str, commit: str, target: Path) -> None:
+    """Fetch ``commit`` of ``repository`` into ``target``; it appears there whole or not at all."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=target.parent, prefix=".fetch-") as scratch:
+        work = Path(scratch) / "checkout"
+        work.mkdir()
+        _git(work, "init", "--quiet")
+        try:
+            _git(work, "fetch", "--quiet", "--depth", "1", repository, commit)
+            _git(work, "checkout", "--quiet", "--detach", "FETCH_HEAD")
+        except RuntimeError:
+            # A server that does not hand out a commit by its id: fetch its branches and tags, then ask.
+            _git(work, "fetch", "--quiet", "--tags", repository, "+refs/heads/*:refs/remotes/origin/*")
+            _git(work, "checkout", "--quiet", "--detach", commit)
+        try:
+            work.rename(target)
+        except OSError:
+            if not target.is_dir():  # another process published the same commit first
+                raise
+
+
+async def checkout(source: AgentSource) -> Path:
+    """A host folder that holds ``source``'s repository at its commit, fetched once and kept."""
+    key = hashlib.sha256(f"{source.repository}\0{source.commit}".encode()).hexdigest()[:16]
+    target = _source_cache() / f"{key}-{source.commit[:12]}"
+    async with _CHECKOUT_LOCKS.setdefault(key, asyncio.Lock()):
+        if not target.is_dir():
+            await asyncio.to_thread(_fetch_checkout, source.repository, source.commit, target)
+    return target
+
+
+async def stage_import_paths(sandbox: AsyncSandbox, sources: tuple[AgentSource, ...], directory: str) -> list[str]:
+    """Copy every source's ``import_paths`` folders into the sandbox; return where they are, in order."""
+    staged: list[str] = []
+    for number, source in enumerate(sources):
+        if not source.import_paths:
+            continue
+        root = await checkout(source)
+        for folder in source.import_paths:
+            local = root / folder
+            if not local.is_dir():
+                raise HTTPException(
+                    422, f"agent source {source.repository} at {source.commit[:12]} has no folder {folder!r}"
+                )
+            target = f"{directory}/{number}-{len(staged)}"
+            await _copy_folder(sandbox, local, target)
+            staged.append(target)
+    return staged
+
+
+def _pack_folder(folder: Path, archive: Path) -> None:
+    """Archive ``folder``'s content without its Git history. Links are stored as links, never followed."""
+    with tarfile.open(archive, "w:gz") as bundle:
+        for child in sorted(folder.iterdir()):
+            if child.name != ".git":
+                bundle.add(child, arcname=child.name)
+
+
+async def _copy_folder(sandbox: AsyncSandbox, folder: Path, target: str) -> None:
+    """Copy ``folder``'s content to ``target`` in the sandbox, as the user the worker runs as.
+
+    The session directory belongs to that user, so nothing here needs root, and a sandbox that cannot switch
+    users takes the files the same way.
+    """
+    remote = f"{target}.tar.gz"
+    with tempfile.TemporaryDirectory(prefix="nemo-gym-nooa-source-") as scratch:
+        archive = Path(scratch) / "source.tar.gz"
+        await asyncio.to_thread(_pack_folder, folder, archive)
+        await sandbox.exec(f"mkdir -p -- {shlex.quote(target)}", cwd="/", timeout_s=30)
+        await sandbox.upload(archive, remote)
+    unpacked = await sandbox.exec(
+        f"tar -xzf {shlex.quote(remote)} -C {shlex.quote(target)} && rm -f -- {shlex.quote(remote)}",
+        cwd="/",
+        timeout_s=600,
+    )
+    if unpacked.return_code != 0 or unpacked.error_type is not None:
+        detail = unpacked.error_type or (unpacked.stderr or unpacked.stdout or "").strip()[-300:]
+        raise RuntimeError(f"Could not copy the agent source {folder.name!r} into the sandbox: {detail}")
+
+
+# Runs NOOA's worker with extra folders on the import path. The interpreter is isolated (-I), so
+# PYTHONPATH and the task's own files cannot reach it. The folders go at the end of the path: a module
+# in them never replaces one of Python's or of the runtime's packages (NOOA and its dependencies).
+_WORKER_WITH_IMPORT_PATHS = (
+    "import runpy, sys; n = int(sys.argv[1]); sys.path.extend(sys.argv[2 : 2 + n]); "
+    "sys.argv = ['nooa_bench.gym_worker', *sys.argv[2 + n :]]; "
+    "runpy.run_module('nooa_bench.gym_worker', run_name='__main__', alter_sys=True)"
+)
+
+
+def worker_argv(python: str, import_paths: list[str], inputs: str, result: str) -> list[str]:
+    """The command that runs NOOA's worker for one episode."""
+    if not import_paths:
+        return [python, "-I", "-m", "nooa_bench.gym_worker", inputs, result]
+    return [python, "-I", "-c", _WORKER_WITH_IMPORT_PATHS, str(len(import_paths)), *import_paths, inputs, result]
+
+
+_EPISODE_RECORDS = {
+    "model_calls": ModelCallRecord,
+    "tool_calls": ToolCallRecord,
+    "compactions": CompactionRecord,
+}
+
+
+def _known(cls: type, data: Any) -> Any:
+    """``data`` with only the fields ``cls`` has, so a record a newer NOOA wrote more into still loads."""
+    if not isinstance(data, dict):
+        return data
+    names = {item.name for item in dataclasses.fields(cls)}
+    return {key: value for key, value in data.items() if key in names}
+
+
+def read_episode(text: str) -> GymEpisode:
+    """The episode a worker wrote, read by this server's NOOA.
+
+    The NOOA in the sandbox may be another commit than this server's. Fields this server does not know are
+    left out; a field it needs and the worker did not write fails here, naming it.
+    """
+    data = json.loads(text)
+    if not isinstance(data, dict):
+        raise ValueError("the worker's result is not a JSON object")
+    for name, record in _EPISODE_RECORDS.items():
+        if isinstance(data.get(name), list):
+            data[name] = [_known(record, item) for item in data[name]]
+    try:
+        return GymEpisode.from_json(json.dumps(_known(GymEpisode, data)))
+    except TypeError as error:
+        raise ValueError(
+            f"the worker's result does not fit this server's NOOA ({error}): the NOOA in the sandbox is too "
+            "old or too new for it"
+        ) from error
 
 
 def _tool_schemas(body: NeMoGymResponseCreateParamsNonStreaming) -> list[dict[str, Any]]:

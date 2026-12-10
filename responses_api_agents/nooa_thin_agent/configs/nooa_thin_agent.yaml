@@ -18,11 +18,15 @@ nooa_thin_agent:
       temperature: ???            # sent on every model call
       top_p: ???                  # sent on every model call
       reasoning_effort: ???       # none, minimal, low, medium, high or max; none sends no reasoning setting
-      media_inputs: ???           # what the policy accepts: image, audio, video, pdf; [] is text only
+      media_inputs: ???           # what the policy accepts: image, pdf; [] is text only
       # embedded: NOOA runs in this server and shells into the sandbox.
       # sandboxed: NOOA runs inside the sandbox as `python -m nooa_bench.gym_worker`.
       execution_mode: sandboxed
       runtime_python: null
+      # Sandboxed mode: another NOOA commit, and other repositories that hold the agent (see the README).
+      nooa_source: null           # {commit: <40 hex>} or {repository: <url>, commit: <40 hex>}
+      agent_sources: []           # [{repository: <url>, commit: <40 hex>, packages: [...], import_paths: [...]}]
+      runtime_constraints: null   # requirement lines that pin the sandbox environment of such a run
       timeout: 900
       close_timeout: 30
       max_policy_calls: null
