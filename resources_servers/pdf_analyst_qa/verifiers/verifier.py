@@ -127,6 +127,20 @@ def _string_values_follow_reference(observed, expected) -> bool:
     return not (isinstance(expected, str) and _number(expected) is not None and isinstance(observed, Decimal))
 
 
+def _compact_parameters(task) -> dict | None:
+    program = getattr(task, "answer_program", None)
+    return next(
+        (node.parameters for node in getattr(program, "nodes", []) if "compact_columns" in node.parameters),
+        None,
+    )
+
+
+def _list_answer(task) -> bool:
+    """A list task: its program has answer slots and a list shape. Scalar and date programs have slots too."""
+    parameters = _compact_parameters(task)
+    return parameters is not None and parameters["task"]["answer_shape"] not in {"scalar", "date_or_period"}
+
+
 def _grade_list_answer(task, candidate: str, reference: str) -> tuple[bool, bool]:
     """Use generated slot roles so numeric-looking labels never become numbers."""
     try:
@@ -134,11 +148,7 @@ def _grade_list_answer(task, candidate: str, reference: str) -> tuple[bool, bool
         expected = json.loads(reference, parse_float=Decimal, object_pairs_hook=_unique_keys)
     except ValueError:
         return False, False
-    program = getattr(task, "answer_program", None)
-    parameters = next(
-        (node.parameters for node in getattr(program, "nodes", []) if "compact_columns" in node.parameters),
-        None,
-    )
+    parameters = _compact_parameters(task)
     if parameters is None:
         # These tasks are generated with slot metadata; do not guess missing roles.
         return False, False
@@ -175,7 +185,11 @@ def _grade_list_answer(task, candidate: str, reference: str) -> tuple[bool, bool
 
 def grade_task_answer(task: PdfAnalystQaTask, response: str) -> AnswerGrade:
     """Keep semantic correctness independent of the explicitly requested format."""
-    reference = parse_answer(task.final_answer, answer_format=task.answer_contract, expected_unit=task.units).value
+    # A tagged list holds a bracketed list and is graded by its slots, like bracket_list.
+    tagged_list = task.answer_contract == "tagged" and _list_answer(task)
+    reference = parse_answer(
+        task.final_answer, answer_format=task.answer_contract, expected_unit=task.units, list_answer=tagged_list
+    ).value
     try:
         json.loads(_unwrapped(response), object_pairs_hook=_unique_keys)
     except json.JSONDecodeError:
@@ -183,7 +197,9 @@ def grade_task_answer(task: PdfAnalystQaTask, response: str) -> AnswerGrade:
     except ValueError:
         return {"semantic_correct": False, "format_compliant": False, "value": response}
     try:
-        observed = parse_answer(response, answer_format=task.answer_contract, expected_unit=task.units)
+        observed = parse_answer(
+            response, answer_format=task.answer_contract, expected_unit=task.units, list_answer=tagged_list
+        )
     except ValueError:
         compliant = False
         value = _unwrapped(response)
@@ -210,13 +226,13 @@ def grade_task_answer(task: PdfAnalystQaTask, response: str) -> AnswerGrade:
         re.IGNORECASE,
     ):
         compliant = compliant and _string_values_follow_reference(_value(value), _value(reference))
-    if task.units and task.answer_contract == "bare_value":
+    if task.units and task.answer_contract in {"bare_value", "tagged"}:
         try:
             value = parse_answer(value, answer_format="value_with_unit", expected_unit=task.units).value
         except ValueError:
             pass
     semantic = answer_is_equivalent(value, reference)
-    if task.answer_contract == "bracket_list":
+    if task.answer_contract == "bracket_list" or tagged_list:
         semantic, slot_compliance = _grade_list_answer(task, value, reference)
         compliant = compliant and slot_compliance
     elif _number(reference) is not None and _number(value) is None:
