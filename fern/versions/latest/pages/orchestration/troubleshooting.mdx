@@ -68,11 +68,17 @@ The service's parallelism needs more GPUs than the node pool or allocation has. 
 
 Multi-node data parallelism places an equal share of replicas on each node. Change `number_of_instances` or the node count, or choose a shape where the [Ray Serve gateway](/orchestration/how-to/multi-node-vllm#ray-serve-gateway) is used.
 
-### Policy settings given twice
+### Deprecated policy fields
 
-**Error:** `Benchmark '<name>' run config already sets ['policy_base_url', ...] but driver.policy_model is also set (...)`
+**Warning:** ``driver.policy_model`, `policy_host` and `policy_model_type` are deprecated``
 
-`run` sets a policy key to a value other than the one `driver.policy_model` gives; the message names each key with both values (an API key is shown as `<redacted>`, and a URL without its password or query values). Remove either those keys from `run` or `driver.policy_model`. Submit does not choose between them. A key set to the same value is accepted.
+Submit still accepts the three fields and translates them into each benchmark's `run.policy_model`. The warning prints the form to write instead. See [Migration](/orchestration/migration#policy_fields-driverpolicy_model-policy_host-and-policy_model_type-2026-11-30) for each field, and [Policy wiring](/orchestration/configuration#policy-wiring).
+
+### Several model services and no policy
+
+**Error:** `Benchmark '<name>' has no policy_model and services has several model services (...)` or `runs a `command` and services has several model services`
+
+Submit binds the policy by itself only when there is one model service. Add `run.policy_model.responses_api_models.<type>: service:<name>` to the benchmark, or `run.policy_model: {}` if the benchmark's own config declares a complete policy. A `command` benchmark has no `run` to hold a reference, so with several model services submit fails: keep one model service in `services`, or run the benchmark through `gym eval run`.
 
 ### A custom command combined with run or resumable
 
@@ -232,3 +238,9 @@ It is on by default, but you can disable it with `otel.enabled: false`. Use `ote
 ### Is the interface stable?
 
 No. `gym eval submit` is experimental and warns on every run.
+
+### A config uses a `GYM_POOL_*` variable
+
+**Error:** `uses GYM_POOL_<POOL>_NODES, which was an internal variable of the job script`
+
+The batch script still exports `GYM_POOL_<POOL>_NODES` and `GYM_POOL_<POOL>_NODE_<i>` for its own use, but configs no longer reach into them. Replace the reference with `service:NAME.host` (or `service:NAME.url`) for the service on that pool; the error names the service.

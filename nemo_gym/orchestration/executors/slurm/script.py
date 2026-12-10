@@ -1187,7 +1187,7 @@ def _driver_node(config: SubmitConfig, compute: SlurmComputeConfig) -> int:
     The driver reaches the policy on localhost. A multi-node policy serves its API
     from node 0, and a pinned one from its pool's first node.
     """
-    policy = config.deployed_services.get(config.driver.policy_model or "")
+    policy = config.deployed_services.get(config.policy_service or "")
     if policy is not None and policy.node_pool is not None:
         return _pool_offsets(compute)[policy.node_pool][0]
     return 0
@@ -1373,6 +1373,10 @@ def build_sbatch_script(
     compute: SlurmComputeConfig,
     remote_bench_dir: Path,
 ) -> str:
+    # Placement, the driver's node and the collector's labels follow this job's own policy binding.
+    config = config.model_copy(
+        update={"driver": config.driver.model_copy(update={"benchmarks": {benchmark_name: benchmark}})}
+    )
     directives = _render_directives(compute, remote_bench_dir, benchmark_name)
 
     resume = benchmark.resume_config
@@ -1491,8 +1495,8 @@ def build_sbatch_script(
     # leaves nothing behind. Making the OUTPUT absolute is what keeps artifacts
     # in the job directory without constraining cwd.
     output_path = f"+output_jsonl_fpath={remote_bench_dir}/{ARTIFACTS_DIRNAME}/{ROLLOUTS_FILENAME}"
-    policy_type = config.driver.policy_model_type
-    extra_flags = [f"--model-type {shlex.quote(policy_type)}"] if config.driver.policy_model and policy_type else []
+    policy_type = benchmark.policy_model_type
+    extra_flags = [f"--model-type {shlex.quote(policy_type)}"] if policy_type else []
     driver_env = dict(config.driver.env)
     for name in config.deferred_host_services:
         # The host is the node answering the service's API, which only the running job knows.
@@ -1502,6 +1506,8 @@ def build_sbatch_script(
         else:
             first_node = _vllm_api_node(service, compute, driver_node, total_nodes) or 0
         driver_env[service_host_env_var(name)] = f"{RUNTIME_ENV_PREFIX}gym_nodes[{first_node}]"
+    for var in config.runtime_api_key_vars:
+        driver_env.setdefault(var, f"{RUNTIME_ENV_PREFIX}{var}")
     if instrumented:
         driver_env = {
             **driver_telemetry_env(

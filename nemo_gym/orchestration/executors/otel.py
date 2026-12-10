@@ -190,13 +190,9 @@ def collector_config_path(remote_bench_dir: Path) -> Path:
     return remote_bench_dir / COLLECTOR_DIR / COLLECTOR_CONFIG_NAME
 
 
-def _policy_model_name(config: SubmitConfig) -> str | None:
-    if config.driver.policy_model is None:
-        return None
-    service = config.services[config.driver.policy_model]
-    if not isinstance(service, BaseModelServiceConfig):
-        return None
-    return service.served_model_name or service.model
+def _policy_model_name(config: SubmitConfig, benchmark_name: str) -> str | None:
+    name = config.driver.benchmarks[benchmark_name].policy_service
+    return config.services[name].accessors(name).model if name in config.services else None
 
 
 def render_collector_config(
@@ -305,7 +301,7 @@ def render_collector_config(
         ("benchmark", benchmark_name, "upsert"),
         ("cluster", next(iter(config.compute)), "upsert"),
     ]
-    model = _policy_model_name(config)
+    model = _policy_model_name(config, benchmark_name)
     if model:
         attributes.append(("model", model, "upsert"))
     resource_actions = [{"key": k, "value": v, "action": a} for k, v, a in attributes]

@@ -38,7 +38,6 @@ services:
       tensor_parallel_size: 8
 
 driver:
-  policy_model: llm              # the router
   benchmarks:
     gpqa:
       run:
@@ -54,7 +53,7 @@ This single entry deploys three services:
 | `llm-decode` | Decode tier (`kv_consumer`), `vllm serve` | `port + 2` = 8002 |
 | `llm` | `vllm-router`, listening on all interfaces | `port` = 8000 |
 
-The tiers inherit `container`, `model`, and `served_model_name` from the `vllm_pd` entry. Anything else, such as `tensor_parallel_size`, `number_of_instances`, `extra_args`, `env`, or `mounts`, is set per tier. The router address is what `policy_base_url` points at, so set `driver.policy_model` to the `vllm_pd` name (`llm`), not to a tier.
+The tiers inherit `container`, `model`, and `served_model_name` from the `vllm_pd` entry. Anything else, such as `tensor_parallel_size`, `number_of_instances`, `extra_args`, `env`, or `mounts`, is set per tier. The router is the policy endpoint. With a single model service it is bound implicitly; with several model services, set `run.policy_model.responses_api_models.openai_model` to `service:llm` in each benchmark. Reference the router `llm`, not its generated tiers.
 
 ## Rules
 
