@@ -17,6 +17,7 @@ from uuid import uuid4
 from minisweagent.models.utils.actions_toolcall_response import BASH_TOOL_RESPONSE_API
 from pydantic import BaseModel, Field, TypeAdapter
 
+from nemo_gym.agents import SandboxCommand, SandboxSession
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import (
     AGENT_ROUTE_FAILED,
@@ -32,7 +33,7 @@ from nemo_gym.core import (
     agent_route_failure,
     report_for_current_request,
 )
-from nemo_gym.sandbox import AsyncSandbox
+from nemo_gym.sandbox import AsyncSandbox, SandboxExecResult
 from nemo_gym.trajectory import (
     AgentInvocation,
     AgentObservationBundle,
@@ -171,6 +172,7 @@ class MiniSWEHarness:
         model_name: str,
         directory: Path,
         observability_enabled: bool = False,
+        session: SandboxSession | None = None,
     ) -> None:
         self.sandbox = sandbox
         self.context = context
@@ -180,6 +182,7 @@ class MiniSWEHarness:
         self.model_name = model_name
         self.directory = directory
         self.observability_enabled = observability_enabled
+        self.session = session
         self.extra_instruction = ""
         self.result = None
         # Set once the runtime is installed. After that a missing interpreter means the agent removed it, not that
@@ -327,8 +330,10 @@ for sig in (signal.SIGTERM, signal.SIGKILL):
             user=self.context.user,
             timeout_s=10,
         )
-        if result.return_code:
-            raise RuntimeError(f"mini-SWE process cleanup failed: {result.stderr}")
+        if result.return_code or result.error_type:
+            raise RuntimeError(
+                f"mini-SWE process cleanup failed: {result.error_type or result.return_code}: {result.stderr}"
+            )
 
     async def _download_artifact(self, name: str) -> dict:
         local = self.directory / name
@@ -396,12 +401,31 @@ for sig in (signal.SIGTERM, signal.SIGKILL):
             )
             # --wait keeps this single exec open until mini-SWE exits. There is
             # no host-side request loop or sandbox polling between model calls.
-            run_result = await self.sandbox.exec(
-                f"setsid --fork --wait bash -c {quote(command)}",
-                user=self.context.user,
-                cwd=self.context.workdir,
-                timeout_s=budget,
-            )
+            if self.session is None:
+                run_result = await self.sandbox.exec(
+                    f"setsid --fork --wait bash -c {quote(command)}",
+                    user=self.context.user,
+                    cwd=self.context.workdir,
+                    timeout_s=budget,
+                )
+            else:
+
+                async def stage() -> SandboxCommand:
+                    result = await self.sandbox.exec(f"mkdir -p {quote(self.session.session_dir)}", timeout_s=30)
+                    if result.return_code or result.error_type:
+                        raise RuntimeError("Could not create mini-SWE supervisor directory")
+                    return SandboxCommand(argv=["bash", "-c", command])
+
+                async def collect() -> None:
+                    # Artifacts below are read only after the supervisor confirms process cleanup.
+                    return None
+
+                await self.session.execute(stage_activation=stage, collect=collect, timeout=budget, close_timeout=30)
+                receipt = self.session.cleanup
+                if receipt and receipt["timed_out"]:
+                    termination = HarnessOutcome(reason="timeout")
+                # Keep the same exit-status handling for a naturally completed command.
+                run_result = SandboxExecResult("", "", (receipt["return_code"] or 0) if receipt else 0)
             if run_result.error_type:
                 termination = HarnessOutcome(reason="infrastructure_error", detail=run_result.error_type)
                 execution_failure = NgFailureEvent(
@@ -412,7 +436,7 @@ for sig in (signal.SIGTERM, signal.SIGKILL):
                     operation="harness.run",
                     stage="agent",
                 )
-            elif run_result.return_code:
+            elif run_result.return_code and termination.reason != "timeout":
                 termination = HarnessOutcome(
                     reason="infrastructure_error",
                     detail=f"mini-SWE command exited {run_result.return_code}: {run_result.stderr}",
@@ -443,6 +467,13 @@ for sig in (signal.SIGTERM, signal.SIGKILL):
                 cleanup_termination = HarnessOutcome(
                     reason="infrastructure_error", detail=f"Process cleanup failed: {error}"
                 )
+
+        if self.session is not None and not self.session.cleanup_confirmed:
+            if self.session.termination_error is not None:
+                raise self.session.termination_error
+            raise RuntimeError(
+                "mini-SWE supervisor did not confirm cleanup; refusing artifact capture and verification"
+            )
 
         try:
             await self.sandbox.download(f"{remote}/agent.log", self.directory / "agent.log")
@@ -517,6 +548,10 @@ for sig in (signal.SIGTERM, signal.SIGKILL):
             if responses and all(r.usage is not None for r in responses)
             else None,
         )
+        if self.session is not None and termination.reason == "timeout":
+            response.status = "incomplete"
+        if self.session is not None and self.session.expired:
+            response.metadata = {"ng_rollout_stop": json.dumps({"reason": self.session.expire_reason})}
         extra = {"harness_version": info.get("mini_version")}
         if execution_failure is not None:
             report = report_for_current_request(execution_failure)
