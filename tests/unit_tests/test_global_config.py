@@ -3426,3 +3426,35 @@ class TestRolloutRunLabels:
 
         assert labels == {"judge": "judge", "judge_twin": "judge_twin", "grader": "grader"}
         assert label_runs(dict(reversed(list(agent_by_key.items())))) == labels
+
+
+_OVERRIDE_MARKER = "override-marker-6f1c2a9e"
+
+
+@mark.parametrize(
+    "hydra_overrides",
+    [
+        [],
+        ["hydra.output_subdir=.hydra"],
+        ["++hydra.output_subdir=.hydra"],
+        ["hydra.mode=MULTIRUN"],
+        ["--multirun"],
+    ],
+    ids=["default", "users_output_subdir", "users_forced_output_subdir", "multirun_mode", "multirun_flag"],
+)
+def test_the_cli_parse_saves_no_copy_of_the_config(
+    monkeypatch: MonkeyPatch, tmp_path: Path, hydra_overrides: list[str]
+) -> None:
+    """Hydra's copies of the config and overrides (outputs/<date>/<time>/.hydra/*.yaml, multirun/.../multirun.yaml)
+    are not written with any of the parametrized Hydra settings, so no file the parse leaves behind holds a
+    command-line value."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", ["gym", f"+marker={_OVERRIDE_MARKER}", *hydra_overrides, "+probe=1"])
+
+    config = GlobalConfigDictParser().parse_global_config_dict_from_cli()
+
+    assert config.marker == _OVERRIDE_MARKER
+    assert config.probe == 1
+    saved_files = [path for path in tmp_path.rglob("*") if path.is_file()]
+    assert [path.name for path in saved_files if path.suffix == ".yaml"] == []
+    assert [path for path in saved_files if _OVERRIDE_MARKER in path.read_text(errors="replace")] == []
