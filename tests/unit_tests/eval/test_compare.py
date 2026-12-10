@@ -2140,11 +2140,11 @@ def test_ranked_checkpoint_without_precision_is_named_in_both_reports(tmp_path: 
 
     baseline = _write_run(tmp_path, "baseline", [_selection_entry("baseline-agent", (1.0, 3.0))])
     winner = _write_run(tmp_path, "winner", [_selection_entry("new-agent", (3.0, 5.0))])
-    partial = _write_run(tmp_path, "point-only", [_entry(agent_metrics={"score": 1.0})])
+    partial = _write_run(tmp_path, "point-only", [_entry(agent_metrics={"score": 3.99999})])
     config = ComparisonConfig.model_validate(
         {
             "baseline_rollouts_jsonl_fpath": str(baseline),
-            "candidate_rollouts_jsonl_fpaths": [str(winner), str(partial)],
+            "candidate_rollouts_jsonl_fpaths": [str(partial), str(winner)],
             "maximize": "score",
             "output_dirpath": str(tmp_path / "report"),
         }
@@ -2153,13 +2153,19 @@ def test_ranked_checkpoint_without_precision_is_named_in_both_reports(tmp_path: 
     result, written = run_comparison(config, "gym eval compare")
     serialized = orjson.loads(next(path for path in written if path.suffix == ".json").read_bytes())
     assert serialized["selection"]["competed"] == 2
-    assert serialized["selection"]["missing_standard_error_indices"] == [1]
+    assert serialized["selection"]["missing_standard_error_indices"] == [0]
+    assert serialized["selection"]["winner_index"] == 1
+    assert serialized["selection"]["tied_indices"] == []
     row = next(row for row in serialized["comparisons"][0]["metrics"] if row["metric"] == "score")
     assert row["candidates"][0]["delta"] == 2.0
     assert "expected_selection_bias" not in row["candidates"][0]
-    for rendered in ("\n".join(summary_lines(result, written)), render_markdown(result)):
+    terminal, markdown = "\n".join(summary_lines(result, written)), render_markdown(result)
+    assert "Estimated selection bias: —." in terminal
+    assert "| `score` | +2.0000 | — |" in markdown
+    for rendered in (terminal, markdown):
         assert "Bias unavailable" in rendered
-        assert f"checkpoint 2 ({partial})" in rendered
+        assert f"checkpoint 1 ({partial})" in rendered
+        assert "Scores in checkpoint input order: #1: 4, #2: 4. Ranking uses unrounded scores." in rendered
 
 
 def test_selection_protects_losing_checkpoint_aggregate_from_report_overwrite(tmp_path: Path) -> None:
