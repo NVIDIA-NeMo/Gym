@@ -21,22 +21,24 @@ adds to the schema is the only thing that changes what they print.
 from collections.abc import Sequence
 from decimal import Decimal
 from pathlib import Path
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import TYPE_CHECKING, List, Literal, Optional, Tuple
 
 import orjson
 
 from nemo_gym.config.config_types import ConfigError
 from nemo_gym.eval.comparison.diff import _comparison_value
-from nemo_gym.eval.comparison.loading import resolve_aggregate_metrics_fpath
+from nemo_gym.eval.comparison.loading import comparison_input_paths, find_reused_input
 from nemo_gym.eval.comparison.schema import (
     MAX_FLIPS_SHOWN,
     AgentComparison,
     CandidateMetricValue,
     ComparisonResult,
+    ConfirmationSelection,
     FlipSummary,
     MetricRow,
     MetricValue,
     RunFile,
+    ScreeningSelection,
 )
 
 
@@ -202,14 +204,51 @@ def _delta_ci_header(confidence_level: float) -> str:
     return f"{_confidence_percent(confidence_level)} CI for {DELTA_HEADER}"
 
 
-def _metric_table(
-    rows: Sequence[MetricRow], candidate_labels: Sequence[str], *, confidence_level: float, screening: bool = False
-) -> list[str]:
-    header = ["Metric", _SCREENING_DELTA_HEADER if screening else DELTA_HEADER, _delta_ci_header(confidence_level)]
-    alignments = ["---", "---:", "---"]
+def _delta_columns(
+    selection: ScreeningSelection | ConfirmationSelection | None, confidence_level: float
+) -> list[tuple[str, Literal["left", "right"]]]:
+    if isinstance(selection, ConfirmationSelection):
+        return [
+            ("Screening Δ", "right"),
+            ("Confirmation Δ", "right"),
+            ("Drop (screening − confirmation)", "right"),
+            (f"{_confidence_percent(confidence_level)} CI for confirmation Δ", "left"),
+        ]
+    if isinstance(selection, ScreeningSelection):
+        return [
+            (_SCREENING_DELTA_HEADER, "right"),
+            (_delta_ci_header(confidence_level), "left"),
+            (_BIAS_HEADER, "right"),
+        ]
+    return [(DELTA_HEADER, "right"), (_delta_ci_header(confidence_level), "left")]
+
+
+def _delta_cells(row: MetricRow, *, screening: bool) -> list[str]:
+    interval = " / ".join(_fmt_delta_ci(candidate) for candidate in row.candidates)
+    if row.confirmation is not None:
+        values = row.confirmation
+        return [
+            _fmt_signed(values.screening_delta),
+            _fmt_signed(values.confirmation_delta),
+            _fmt_signed(values.drop),
+            interval,
+        ]
+    cells = [" / ".join(_fmt_delta_cell(candidate) for candidate in row.candidates), interval]
     if screening:
-        header.append(_BIAS_HEADER)
-        alignments.append("---:")
+        cells.append(" / ".join(_fmt_expected_bias(candidate) for candidate in row.candidates))
+    return cells
+
+
+def _metric_table(
+    rows: Sequence[MetricRow],
+    candidate_labels: Sequence[str],
+    *,
+    confidence_level: float,
+    selection: ScreeningSelection | ConfirmationSelection | None,
+) -> list[str]:
+    delta_columns = _delta_columns(selection, confidence_level)
+    header = ["Metric", *(name for name, _ in delta_columns)]
+    alignments = ["---", *("---:" if align == "right" else "---" for _, align in delta_columns)]
     header += ["Baseline", "Baseline 95% CI"]
     alignments += ["---:", "---"]
     for label in candidate_labels:
@@ -220,11 +259,8 @@ def _metric_table(
     for row in rows:
         cells = [
             f"`{row.metric}`",
-            " / ".join(_fmt_delta_cell(candidate) for candidate in row.candidates),
-            " / ".join(_fmt_delta_ci(candidate) for candidate in row.candidates),
+            *_delta_cells(row, screening=isinstance(selection, ScreeningSelection)),
         ]
-        if screening:
-            cells.append(" / ".join(_fmt_expected_bias(candidate) for candidate in row.candidates))
         cells += [_fmt_point(row.baseline), _fmt_ci(row.baseline)]
         for candidate in row.candidates:
             cells += [_fmt_point(candidate), _fmt_ci(candidate)]
@@ -305,7 +341,6 @@ def _select_shown_flips(summary: FlipSummary) -> List:
 def render_markdown(result: ComparisonResult) -> str:
     candidate_labels = _candidate_labels(result)
     lines: List[str] = ["# gym eval compare", ""]
-    screening = result.selection is not None
     lines += _pooled_source_tables(result)
     if result.baseline.sources or any(run.sources for run in result.candidates):
         lines.append("")
@@ -328,7 +363,7 @@ def render_markdown(result: ComparisonResult) -> str:
         lines += ["### Key metrics", ""]
         if key_rows:
             lines += _metric_table(
-                key_rows, candidate_labels, confidence_level=result.confidence_level, screening=screening
+                key_rows, candidate_labels, confidence_level=result.confidence_level, selection=result.selection
             )
         else:
             lines += [
@@ -346,7 +381,7 @@ def render_markdown(result: ComparisonResult) -> str:
                 f"<summary>All other metrics ({len(other_rows)} rows)</summary>",
                 "",
                 *_metric_table(
-                    other_rows, candidate_labels, confidence_level=result.confidence_level, screening=screening
+                    other_rows, candidate_labels, confidence_level=result.confidence_level, selection=result.selection
                 ),
                 "",
                 "</details>",
@@ -357,7 +392,11 @@ def render_markdown(result: ComparisonResult) -> str:
             label = f" — {candidate_labels[index]}" if len(comparison.flips) > 1 else ""
             lines += _flip_section(summary, label)
 
-        one_sided = [row for row in comparison.metrics if len(row.present_in) < 1 + len(result.candidates)]
+        one_sided = [
+            row
+            for row in comparison.metrics
+            if len(row.present_in) < 1 + len(result.candidates) and (row.present_in or row.confirmation is None)
+        ]
         if one_sided:
             lines += [
                 "### Metrics present in only one run",
@@ -396,23 +435,14 @@ def write_reports(result: ComparisonResult, output_dir: Path, report_format: str
     except OSError as e:
         raise ConfigError(f"Cannot write to --output-dir '{output_dir}': {e}") from e
 
-    inputs = {
-        path.resolve()
-        for run in (result.baseline, *result.candidates)
-        for source in (run.sources or [run])
-        for path in (source.rollouts_jsonl_fpath, source.aggregate_metrics_fpath)
-    }
-    if result.selection is not None:
-        for group in result.selection.other_candidate_runs:
-            for rollout in group:
-                inputs.update((rollout.resolve(), resolve_aggregate_metrics_fpath(str(rollout), None).resolve()))
+    inputs = comparison_input_paths(result)
     destinations = []
     if report_format in ("md", "both"):
         destinations.append(output_dir / MARKDOWN_REPORT_NAME)
     if report_format in ("json", "both"):
         destinations.append(output_dir / JSON_REPORT_NAME)
     for destination in destinations:
-        if destination.resolve() in inputs:
+        if find_reused_input(inputs, {destination.resolve()}) is not None:
             raise ConfigError(f"Report destination '{destination}' would overwrite a comparison input artifact.")
 
     written: List[Path] = []
@@ -441,10 +471,8 @@ def render_key_metrics_tables(result: ComparisonResult) -> List["Table"]:
     for comparison in result.comparisons:
         table = Table(title=f"Key metrics — {comparison.baseline_agent}")
         table.add_column("Metric")
-        table.add_column(_SCREENING_DELTA_HEADER if result.selection else DELTA_HEADER, justify="right")
-        table.add_column(_delta_ci_header(result.confidence_level))
-        if result.selection:
-            table.add_column(_BIAS_HEADER, justify="right")
+        for header, align in _delta_columns(result.selection, result.confidence_level):
+            table.add_column(header, justify=align)
         table.add_column("Baseline", justify="right")
         table.add_column("Baseline 95% CI")
         table.add_column("Candidate", justify="right")
@@ -456,9 +484,7 @@ def render_key_metrics_tables(result: ComparisonResult) -> List["Table"]:
             # escape() so the `[avg-of-k]` in pass@k metric names isn't parsed as Rich markup.
             table.add_row(
                 escape(row.metric),
-                _fmt_delta_cell(candidate),
-                _fmt_delta_ci(candidate),
-                *([_fmt_expected_bias(candidate)] if result.selection else []),
+                *_delta_cells(row, screening=isinstance(result.selection, ScreeningSelection)),
                 _fmt_point(row.baseline),
                 _fmt_ci(row.baseline),
                 _fmt_point(candidate),

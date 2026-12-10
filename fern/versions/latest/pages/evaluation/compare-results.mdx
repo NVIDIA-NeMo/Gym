@@ -133,7 +133,26 @@ With a single-run winner, this screen has three candidates from four run files. 
 
 The JSON report records the total candidate count (`selection.k`), method, and interpretation. In path mode it also records the groups (`selection.other_candidate_runs`), total candidate run files (`selection.run_count`), number of simulations (`selection.simulation_trials`), and any seed you supplied (`selection.simulation_seed`). Count mode leaves the path list empty. A numeric `expected_selection_bias` on the candidate metric includes an estimated zero. Unavailable estimates omit that field. An ordinary comparison omits `selection`.
 
-The screening interval uses the same data that picked the winner. To confirm the gain, fix the chosen checkpoint and compare it with the baseline on fresh independent repeats of the same tasks.
+### Confirming the winner on fresh repeats
+
+The screening interval uses the runs that picked the winner. Keep that checkpoint fixed and rerun both it and the baseline on fresh, independent repeats of the same tasks. Pass the JSON from the original comparison when comparing the fresh runs.
+
+```bash
+gym eval compare \
+    --baseline fresh/baseline/rollouts.jsonl \
+    --candidates fresh/winner/rollouts.jsonl \
+    --screening-report results/winner/compare_report.json
+```
+
+| Metric | Screening Δ | Confirmation Δ | Drop (screening − confirmation) |
+|---|---:|---:|---:|
+| Accuracy | +2.9 points | +0.8 points | +2.1 points |
+
+Both deltas are candidate minus baseline. Here, 0.8 points of the original 2.9-point gain appeared again. The **drop** is the observed difference. It can be negative, and its sign follows the same subtraction for every metric. Use the confirmation delta and its Welch interval to assess the gain on fresh repeats.
+
+An ordinary single-candidate JSON report can also serve as the screen, even if the original candidate count is unknown. Use `--screening-report` with the fresh run inputs and omit the screening flags. NeMo Gym stops and names a recorded screening file if you reuse it, including as one source of a pooled run. You are responsible for using the same checkpoints and collecting independent repeats.
+
+The table includes metrics from either report. A dash means the corresponding delta is unavailable. The JSON stores the three values under each metric’s `confirmation` object and uses `null` for missing values.
 
 ## Interpretation of the Confidence Interval
 

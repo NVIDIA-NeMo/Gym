@@ -2326,6 +2326,13 @@ COMMANDS = {
                 "Number of simulated screens per metric with --other-candidate-runs (default: 100000).",
             ),
             _value_flag(
+                "screening-report",
+                "screening_report",
+                "Saved screening or single-candidate compare_report.json to compare with fresh runs of the "
+                "winner and baseline. Use separately from --num-other-candidates and --other-candidate-runs.",
+                quote=True,
+            ),
+            _value_flag(
                 "confidence-level",
                 "confidence_level",
                 "Delta confidence level as a fraction between 0 and 1 (default: 0.95). "

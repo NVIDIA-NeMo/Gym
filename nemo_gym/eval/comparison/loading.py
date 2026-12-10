@@ -35,7 +35,13 @@ from nemo_gym.config.global_config import (
     ROLLOUT_INDEX_KEY_NAME,
     ROLLOUT_INFOS_KEY_NAME,
 )
-from nemo_gym.eval.comparison.schema import RunFile, RunSource
+from nemo_gym.eval.comparison.schema import (
+    ComparisonResult,
+    ConfirmationSelection,
+    RunFile,
+    RunSource,
+    ScreeningSelection,
+)
 from nemo_gym.metrics.metrics_config import COMPLETION_TOKEN_METRIC_NAMES, Stat
 from nemo_gym.rollouts.rollout_records import resolve_rollout_path
 from nemo_gym.utils.path_utils import aggregate_metrics_path_for, task_selection_path_for
@@ -91,6 +97,35 @@ def resolve_aggregate_metrics_fpath(rollouts_jsonl_fpath: str, override: Optiona
         return _resolve_under_cwd_or_install(override)
     output = resolve_rollout_path(_resolve_under_cwd_or_install(rollouts_jsonl_fpath), read_only=True)
     return aggregate_metrics_path_for(output)
+
+
+def comparison_input_paths(result: ComparisonResult) -> set[Path]:
+    """Resolve the recorded input paths, including all sources of pooled runs."""
+    paths = {
+        path.resolve()
+        for run in (result.baseline, *result.candidates)
+        for source in (run.sources or [run])
+        for path in (source.rollouts_jsonl_fpath, source.aggregate_metrics_fpath)
+    }
+    if isinstance(result.selection, ScreeningSelection):
+        for group in result.selection.other_candidate_runs:
+            for rollout in group:
+                paths.update((rollout.resolve(), resolve_aggregate_metrics_fpath(str(rollout), None).resolve()))
+    elif isinstance(result.selection, ConfirmationSelection):
+        paths.add(result.selection.screening_report.resolve())
+    return paths
+
+
+def find_reused_input(inputs: set[Path], paths: set[Path]) -> Path | None:
+    """Identify a shared resolved path, or a hard link to an input that still exists."""
+    overlap = inputs & paths
+    if overlap:
+        return min(overlap)
+    # A saved report can outlive its run files. Only extant files can establish a hard-link match.
+    for path in sorted(paths):
+        if path.exists() and any(previous.exists() and path.samefile(previous) for previous in inputs):
+            return path
+    return None
 
 
 def _read_agent_entries(metrics_fpath: Path) -> Dict[str, Dict[str, Any]]:

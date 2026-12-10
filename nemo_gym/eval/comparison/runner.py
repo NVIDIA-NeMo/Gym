@@ -24,6 +24,7 @@ from typing import List, Tuple
 from nemo_gym import _resolve_under_cwd_or_install
 from nemo_gym._moved_paths import moved_names_getattr
 from nemo_gym.config.secret_utils import hide_secrets_in_overrides
+from nemo_gym.eval.comparison.confirmation import attach_screening_report
 from nemo_gym.eval.comparison.diff import compare_runs
 from nemo_gym.eval.comparison.loading import (
     build_loaded_run,
@@ -158,7 +159,7 @@ def build_comparison_result(config: ComparisonConfig, command: str) -> Compariso
         if candidate_pooled
         else candidate_files
     )
-    return ComparisonResult(
+    result = ComparisonResult(
         generated_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
         nemo_gym_version=__version__,
         command=command,
@@ -181,6 +182,9 @@ def build_comparison_result(config: ComparisonConfig, command: str) -> Compariso
         # so the report renders each one once, under the agent it applies to.
         warnings=warnings,
     )
+    if config.screening_report is not None:
+        attach_screening_report(result, _resolve_under_cwd_or_install(config.screening_report).resolve())
+    return result
 
 
 def resolve_output_dir(config: ComparisonConfig) -> Path:

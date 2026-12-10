@@ -115,6 +115,10 @@ class ComparisonConfig(BaseNeMoGymCLIConfig):
         description="Rollouts JSONL paths of the other screened candidates. Each entry is one candidate: "
         "a single run path or a list of independent runs to pool.",
     )
+    screening_report: _RunPath | None = Field(
+        default=None,
+        description="Saved single-candidate compare_report.json from screening, to compare against fresh repeats.",
+    )
     selection_simulation_seed: _SimulationSeed | None = Field(
         default=None, description="Optional unsigned 64-bit seed to reproduce the selection bias simulation."
     )
@@ -161,8 +165,17 @@ class ComparisonConfig(BaseNeMoGymCLIConfig):
 
     @model_validator(mode="after")
     def _check_candidate_parallel_lists(self) -> "ComparisonConfig":
-        if self.num_other_candidates is not None and self.other_candidate_runs is not None:
-            raise ValueError("Give only one of --num-other-candidates or --other-candidate-runs.")
+        stage_options = [
+            flag
+            for flag, value in (
+                ("--num-other-candidates", self.num_other_candidates),
+                ("--other-candidate-runs", self.other_candidate_runs),
+                ("--screening-report", self.screening_report),
+            )
+            if value is not None
+        ]
+        if len(stage_options) > 1:
+            raise ValueError(f"Give only one of {', '.join(stage_options)}.")
         if self.other_candidate_runs is None and (
             self.selection_simulation_seed is not None or self.selection_simulation_trials is not None
         ):
@@ -234,6 +247,21 @@ class CandidateMetricValue(MetricValue):
     )
 
 
+class ConfirmationDeltas(BaseModel):
+    """Signed deltas in one metric's original units, with null for an unavailable measurement."""
+
+    screening_delta: float | None
+    confirmation_delta: float | None
+
+    @computed_field
+    @property
+    def drop(self) -> float | None:
+        """Screening delta minus confirmation delta, before formatting either value."""
+        if self.screening_delta is None or self.confirmation_delta is None:
+            return None
+        return self.screening_delta - self.confirmation_delta
+
+
 class MetricRow(BaseModel):
     metric: str
     is_key_metric: bool
@@ -241,6 +269,7 @@ class MetricRow(BaseModel):
     present_in: List[str]
     baseline: Optional[MetricValue] = None
     candidates: List[Optional[CandidateMetricValue]] = Field(default_factory=list)
+    confirmation: ConfirmationDeltas | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class TaskFlip(BaseModel):
@@ -378,6 +407,24 @@ class ScreeningSelection(BaseModel):
         )
 
 
+class ConfirmationSelection(BaseModel):
+    """Fresh, fixed-winner comparison linked to the saved screen that selected the winner."""
+
+    stage: Literal["confirmation"] = "confirmation"
+    screening_report: Path
+    k: int | None = Field(default=None, ge=2, exclude_if=lambda value: value is None)
+
+    @computed_field
+    @property
+    def interpretation(self) -> str:
+        """Explain the direction of the observed drop in the report."""
+        return (
+            "Confirmation uses fresh repeats of the selected candidate and the baseline. "
+            "Both deltas are candidate minus baseline. Drop is screening delta minus confirmation delta, "
+            "in the metric's original units. The observed drop can differ from the expected selection bias."
+        )
+
+
 class ComparisonResult(BaseModel):
     """The machine-readable artifact written as `compare_report.json`."""
 
@@ -394,7 +441,9 @@ class ComparisonResult(BaseModel):
     )
     baseline: RunFile
     candidates: List[RunFile]
-    selection: ScreeningSelection | None = Field(default=None, exclude_if=lambda value: value is None)
+    selection: ScreeningSelection | ConfirmationSelection | None = Field(
+        default=None, discriminator="stage", exclude_if=lambda value: value is None
+    )
     comparisons: List[AgentComparison] = Field(default_factory=list)
     skipped_agents: Dict[str, List[str]] = Field(default_factory=dict)
     warnings: List[str] = Field(default_factory=list)
