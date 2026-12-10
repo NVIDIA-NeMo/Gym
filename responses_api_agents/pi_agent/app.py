@@ -1628,7 +1628,8 @@ class PiAgent(SimpleResponsesAPIAgent):
         timeout = self.config.timeout if timeout is None else timeout
         # Local callers still get automatic installation. Sandbox sessions never
         # enter this path, so their host does not need Pi, Node, or npm.
-        max_row = current_model_call_reasoning_effort() == "max"
+        row_effort = current_model_call_reasoning_effort()
+        max_row = row_effort == "max"
         exact_version = self.config.pi_version and re.fullmatch(r"\d+\.\d+\.\d+", self.config.pi_version)
         if max_row and exact_version:
             _require_pi_max_effort(self.config.pi_version)
@@ -1690,13 +1691,17 @@ class PiAgent(SimpleResponsesAPIAgent):
             cmd += ["--model", self.config.model]
         if not self.config.enable_tools:
             cmd.append("--no-builtin-tools")
-        thinking = current_model_call_reasoning_effort() or self.config.thinking
-        if thinking:
-            cmd += ["--thinking", thinking]
+        if self.config.thinking and row_effort is None:
+            cmd += ["--thinking", self.config.thinking]
         if system_prompt:
             flag = "--system-prompt" if self.config.system_prompt_mode == "replace" else "--append-system-prompt"
             cmd += [flag, system_prompt]
-        cmd += self.config.extra_args
+        extra_args = list(self.config.extra_args)
+        if row_effort is not None:
+            # Pi uses the last --thinking option, and treats all tokens following -- as positional.
+            end = extra_args.index("--") if "--" in extra_args else len(extra_args)
+            extra_args[end:end] = ["--thinking", row_effort]
+        cmd += extra_args
         cmd.append(instruction)
 
         try:

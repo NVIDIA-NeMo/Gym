@@ -1324,6 +1324,21 @@ def test_failed_sqlite_export_keeps_the_envelope_answer(tmp_path: Path, export_r
     assert not run.work_dir.exists()
 
 
+@pytest.mark.parametrize("effort", ["max", None])
+@pytest.mark.parametrize("flag", [["--thinking", "medium"], ["--thinking=medium"]])
+def test_host_solver_effort_respects_positional_separator(tmp_path, effort, flag):
+    extra_args = [*flag, "--", "--thinking", "low"]
+    run = _SQLiteHostRun(tmp_path, thinking="high", extra_args=extra_args)
+    sampling = encode_model_sampling(ModelCallSampling(reasoning_effort=effort)) if effort else None
+    with model_sampling_context(sampling), run.stub(agent_result=(0, '{"payloads":[{"text":"42"}]}', "")):
+        run.run()
+    options = run.agent_cmd[: run.agent_cmd.index("--")]
+    expected = ["--thinking", "max"] if effort else flag
+    assert options[-len(expected) :] == expected
+    assert run.agent_cmd[run.agent_cmd.index("--") :] == ["--", "--thinking", "low"]
+    assert run.agent.config.extra_args == extra_args
+
+
 @pytest.mark.parametrize(
     ("extra_args", "forced"),
     [(["--verbose", "on"], True), (["--session-key", "agent:main:custom"], False), (["--to=+15555550123"], False)],

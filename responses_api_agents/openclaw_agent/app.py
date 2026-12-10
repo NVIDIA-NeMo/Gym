@@ -2010,6 +2010,12 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             # A known session id lets the SQLite export find a stopped run's history without an envelope.
             local_session_id = _explicit_session_id(self.config.extra_args) or uuid4().hex
             selects_session = any(arg.split("=", 1)[0] in _SESSION_SELECTOR_ARGS for arg in self.config.extra_args)
+            row_effort = current_model_call_reasoning_effort()
+            extra_args = list(self.config.extra_args)
+            if row_effort is not None:
+                # The last option before the positional separator sets the solver's effort.
+                end = extra_args.index("--") if "--" in extra_args else len(extra_args)
+                extra_args[end:end] = ["--thinking", row_effort]
             cmd = [
                 *self.config.command_parts,
                 "agent",
@@ -2018,13 +2024,12 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
                 "--agent",
                 self.config.openclaw_agent_id,
                 *([] if selects_session else ["--session-id", local_session_id]),
-                "--thinking",
-                current_model_call_reasoning_effort() or self.config.thinking,
+                *(["--thinking", self.config.thinking] if row_effort is None else []),
                 "--model",
                 self._effective_model(),
                 "--message",
                 prompt,
-                *self.config.extra_args,
+                *extra_args,
             ]
             # Run OpenClaw, salvaging a partial transcript if the run is cut short. It can be cut
             # short two ways: our own self.config.timeout (raises TimeoutError), or an outer

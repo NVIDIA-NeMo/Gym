@@ -290,6 +290,27 @@ class TestLocalRuntimeSetup:
                 spawn.assert_not_awaited()
         assert (len(log.read_text().splitlines()) if log.exists() else 0) == probe_count
 
+    @pytest.mark.parametrize("effort", ["max", None])
+    @pytest.mark.parametrize("positional", [[], ["--", "--thinking", "low"]])
+    async def test_host_row_effort_wins_over_extra_options(self, tmp_path, effort, positional):
+        extra_args = ["--thinking", "medium", *positional]
+        agent = _make_agent(workspace_root=str(tmp_path), pi_version="0.85.1", thinking="high", extra_args=extra_args)
+        sampling = encode_model_sampling(ModelCallSampling(reasoning_effort=effort)) if effort else None
+        module = "responses_api_agents.pi_agent.app"
+        with (
+            model_sampling_context(sampling),
+            patch(f"{module}.ensure_pi"),
+            patch(f"{module}.asyncio.create_subprocess_exec", AsyncMock(return_value=_exited_process())) as spawn,
+        ):
+            await agent._run_pi("task", None, collect_observations=False)
+        args = spawn.await_args.args
+        options = args[: args.index("--")] if "--" in args else args
+        values = [options[index + 1] for index, value in enumerate(options) if value == "--thinking"]
+        assert values == (["medium", "max"] if effort else ["high", "medium"])
+        if positional:
+            assert args[args.index("--") :] == (*positional, "task")
+        assert agent.config.extra_args == extra_args
+
     async def test_failed_local_setup_can_retry(self, tmp_path) -> None:
         agent = _make_agent(workspace_root=str(tmp_path))
         module = "responses_api_agents.pi_agent.app"
