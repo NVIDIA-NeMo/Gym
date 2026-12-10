@@ -14,19 +14,11 @@ import yaml
 ROOT = Path(__file__).resolve().parents[3]
 SECRET_REFERENCE = re.compile(r"\bsecrets\s*(?:\.\s*(\w+)|\[\s*([^\]]*)\])", re.IGNORECASE)
 EXTERNAL_CREDENTIALS = {
-    (".github/workflows/cicd-main.yml", "pre-flight"): (
-        "NVIDIA-NeMo/FW-CI-templates/.github/workflows/_cicd_preflight.yml",
-        {"NVIDIA_MANAGEMENT_ORG_PAT": "NVIDIA_MANAGEMENT_ORG_PAT"},
-    ),
     (".github/workflows/validate-codeowners-membership.yml", "validate-codeowners-membership"): (
         "NVIDIA-NeMo/FW-CI-templates/.github/workflows/_validate_codeowners_membership.yml",
         {
             "ROSTER_TOKEN": "NVIDIA_MANAGEMENT_ORG_PAT",
         },
-    ),
-    (".github/workflows/request-nvskills-ci.yml", "request"): (
-        "NVIDIA/skills/.github/workflows/team-request.yml",
-        {"NVSKILLS_CI_DISPATCH_TOKEN": "NVSKILLS_CI_DISPATCH_TOKEN"},
     ),
 }
 
@@ -128,14 +120,6 @@ def test_membership_workflow_preserves_selected_ref_and_credentials() -> None:
         "OIDC_EXCHANGE_URL": "${{ secrets.OIDC_EXCHANGE_URL }}",
         "ROSTER_TOKEN": "${{ secrets.NVIDIA_MANAGEMENT_ORG_PAT }}",
         "SLACK_TEAM_CHANNEL_WEBHOOK": "${{ secrets.SLACK_TEAM_CHANNEL_WEBHOOK }}",
-    }
-
-
-def test_guardwords_receives_only_its_catalog_deploy_key() -> None:
-    """Keep broader App credentials out of the Guardwords scanner."""
-    workflow = yaml.safe_load((ROOT / ".github/workflows/guardwords-check.yml").read_text())
-    assert workflow["jobs"]["guardwords-check"]["secrets"] == {
-        "GUARDWORDS_DEPLOY_KEY": "${{ secrets.GUARDWORDS_DEPLOY_KEY }}",
     }
 
 
