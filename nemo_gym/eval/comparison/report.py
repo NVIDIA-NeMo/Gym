@@ -140,12 +140,13 @@ def _selection_lines(result: ComparisonResult, *, markdown: bool = False) -> lis
         f"Checkpoints with scores: {selection.competed} of {len(selection.candidates)}.",
     ]
     scores = ", ".join(
-        f"#{index}: {candidate.score}"
+        f"#{index}: {candidate.score:.4g}"
         for index, candidate in enumerate(selection.candidates, start=1)
         if candidate.score is not None
     )
     lines.append(f"Scores in checkpoint input order: {scores}.")
-    delta, bias = _fmt_signed(value.delta), _fmt_signed(value.expected_selection_bias)
+    delta = _fmt_signed(value.delta)
+    bias = f"{value.expected_selection_bias:+.4g}" if value.expected_selection_bias is not None else MISSING
     if markdown:
         table = _table(
             ["Selection metric", "Screening delta (candidate − baseline)", "Estimated selection bias"],
