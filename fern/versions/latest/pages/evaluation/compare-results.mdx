@@ -108,7 +108,7 @@ Check that both runs completed the intended tasks before interpreting the interv
 
 ### Picking the best of several candidates
 
-Suppose you compared seven checkpoints against one shared baseline and kept the one with the highest mean reward. Its observed gain is a **screening delta**. A checkpoint that scored unusually high was more likely to win. Supply the winning run as the candidate and count the six other checkpoints:
+Suppose you compared seven checkpoints against one shared baseline and kept the one with the highest mean reward. Its observed gain is a **screening delta**. A checkpoint that scored unusually high was more likely to win. To estimate how much choosing the highest score inflates the reported gain on average, supply the winning run as the candidate and count the six other checkpoints.
 
 ```bash
 gym eval compare \
@@ -117,7 +117,9 @@ gym eval compare \
     --num-other-candidates 6
 ```
 
-**Est. bias** averages the selection error of whichever candidate wins across repeated screens, in the metric’s own units. With unequal standard errors, the expected error for a particular winning candidate can differ from this average. Each row assumes candidates were ranked on that metric, with equal true means and independent normal errors. Selecting the highest reward biases its delta upward. Selecting the lowest latency biases its delta downward. The shared baseline cancels out of the ranking.
+**Estimated selection bias** gives the size of the average selection error across repeated screens, in the metric’s own units. Each row assumes candidates were ranked on that metric, with equal true means and independent normal errors. With unequal standard errors, the expected error for a particular winner can differ from the average across screens.
+
+Gym estimates the expected maximum error. Because the errors are symmetric around zero, the expected minimum has the same magnitude and the opposite sign. Read the estimate as an upward bias if you chose the highest reward, or a downward bias if you chose the lowest latency. The displayed delta is always candidate minus baseline. The shared baseline cancels out of the ranking.
 
 **With a count**, Gym uses the winner’s standard error (SE) for every candidate. For seven candidates, the expected maximum of seven independent standard normal draws is about 1.352. A winner SE of 0.0065 gives an estimated bias of `0.0065 × 1.352 ≈ 0.0088`, or 0.88 percentage points on a 0–1 scale. This estimate can be too high or too low when SEs differ.
 
