@@ -756,12 +756,14 @@ class MiniSWEAgent(SimpleResponsesAPIAgent):
         if projection.usage is None and (projection.responses or projection.model_calls):
             state.observations.gaps.append(ObservationGap(code="usage_unavailable"))
         response = self.report_rollout_stop(response, state.session)
-        if response.status == "incomplete" and termination == "ContextWindowExceededError":
-            return self.report_context_limit(response)
         # A rollout stop is not a limit: its response carries the stop's marker and no failure kind, whatever the
         # run had saved as its own exit status when the stop arrived.
         if ROLLOUT_STOP_METADATA_KEY in (response.metadata or {}):
             return response
+        if response.status == "incomplete" and termination == "ContextWindowExceededError":
+            return self.report_context_limit(response)
+        # A deadline before any model call returned is failed (``AgentDeadline``): it stays ``unknown`` and is
+        # retried, because nothing shows the model had a chance to work.
         deadline = timed_out and not failed and not state.session.expired
         return self.report_outcome(response, {**native_result, "timed_out": deadline})
 

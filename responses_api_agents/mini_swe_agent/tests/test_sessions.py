@@ -669,7 +669,7 @@ async def test_a_deadline_stop_is_incomplete_with_partial_work(agent) -> None:
     assert state.observations.records[-1].outcome == "timeout"
 
 
-@pytest.mark.parametrize("exit_status", ["TimeExceeded", "LimitsExceeded"])
+@pytest.mark.parametrize("exit_status", ["TimeExceeded", "LimitsExceeded", "ContextWindowExceededError"])
 async def test_a_rollout_stop_after_a_saved_limit_states_no_failure_kind(agent, exit_status) -> None:
     trajectory = native_trajectory()
     trajectory["info"]["exit_status"] = exit_status

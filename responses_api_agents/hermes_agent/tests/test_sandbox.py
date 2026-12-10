@@ -1458,6 +1458,38 @@ async def test_runner_recorded_deadline_is_deadline_evidence(agent, state, monke
     assert result.response.metadata["hermes_error_type"] == "TimeoutError"
 
 
+@pytest.mark.parametrize(
+    "error",
+    ["First response truncated due to output length limit", "Error code: 500 - upstream unavailable"],
+    ids=["cut-off-reply", "provider-error"],
+)
+async def test_a_deadline_that_races_an_error_is_incomplete_and_graded_by_default(agent, state, error):
+    """The runner stopped Hermes at the deadline while its last model call was failing. The run is incomplete
+    with ``agent_timeout``, like a deadline with no error, so the default policy grades the work it kept."""
+    state.execute = AsyncMock(
+        return_value={
+            "result": {
+                **_CAPTURED_TRANSCRIPT["result"],
+                "completed": False,
+                "interrupted": True,
+                "failed": True,
+                "partial": True,
+                "stop_reason": "wall_time",
+                "error": error,
+            }
+        }
+    )
+    body = NeMoGymResponseCreateParamsNonStreaming(input="task", metadata={AGENT_TIMEOUT_METADATA_KEY: "900.0"})
+
+    response = (await agent._run_sandbox_episode(body=body, agent_session_id="session", state=state)).response
+
+    assert (response.status, response.error) == ("incomplete", None)
+    assert response.metadata["stop_reason"] == "wall_time"
+    assert response.metadata["hermes_error"] == error
+    assert json.loads(response.metadata["ng_agent_outcome"]) == {"failure_kind": "agent_timeout"}
+    assert agent_outcome_policy(response) == OutcomeAction.VERIFY
+
+
 async def test_cleanup_cancellation_after_an_early_provider_timeout_stays_a_failure(agent, state, monkeypatch):
     """An early provider TimeoutError triggers cleanup: close publishes stop.request and the runner records an
     interrupted transcript with stop_reason "cancelled". That is a consequence of the failure, not evidence
@@ -1883,7 +1915,7 @@ async def test_seed_allows_loopback_model_url_on_local_docker(agent, state, monk
             {"partial": True, "error": "Context length exceeded: max compression attempts (3) reached."},
             "model_context_limit",
         ),
-        # The deadline arrived while the run was ending on a cut-off reply: the output limit is the cause.
+        # The deadline arrived while the run was ending on a cut-off reply: the time limit comes first.
         (
             {
                 "failed": True,
@@ -1891,7 +1923,7 @@ async def test_seed_allows_loopback_model_url_on_local_docker(agent, state, monk
                 "stop_reason": "wall_time",
                 "error": "First response truncated due to output length limit",
             },
-            "model_output_limit",
+            "agent_timeout",
         ),
         ({"partial": True, "error": "Model generated invalid tool call: nonexistent"}, "agent_invalid_output"),
         # Hermes 0.23.2 endings, identified by their `failure_reason` rather than their chat wording.
@@ -1957,12 +1989,10 @@ def test_limit_and_invalid_output_keep_distinct_policy_routes(agent, result, exp
     }
     policy = AgentOutcomePolicyConfig(by_failure_kind=actions)
     assert agent_outcome_policy(reported, config=policy) == actions[expected_kind]
-    # A failed run that the step limit or the output-token limit ended is graded by default. One the time limit ended
-    # keeps the default of its failure class.
+    # A failed run that the step limit or the output-token limit ended is graded by default. A run the time limit
+    # ended is never failed: test_a_deadline_that_races_an_error_is_incomplete_and_graded_by_default.
     if expected_kind in {"agent_limit", "model_output_limit"}:
         assert agent_outcome_policy(reported) == OutcomeAction.VERIFY
-    if expected_kind == "agent_timeout":
-        assert agent_outcome_policy(reported) == OutcomeAction.FAIL
 
 
 @pytest.mark.parametrize(
