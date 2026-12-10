@@ -86,7 +86,7 @@ def attach_screening_report(result: ComparisonResult, path: Path) -> None:
     overlap = find_reused_input(comparison_input_paths(screen), comparison_input_paths(result))
     if overlap is not None:
         recorded, fresh = overlap
-        alias = f" through '{fresh}'" if fresh != recorded else ""
+        alias = f" through confirmation path '{fresh}'" if fresh != recorded else ""
         raise ConfigError(
             f"Confirmation reuses screening input '{recorded}'{alias}. Supply fresh winner and baseline runs."
         )

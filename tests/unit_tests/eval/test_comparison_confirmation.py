@@ -226,6 +226,9 @@ def test_confirmation_names_reused_screening_source(tmp_path: Path, source: str)
         run_comparison(
             ComparisonConfig(
                 baseline_rollouts_jsonl_fpaths=list(map(str, fresh[:2])),
+                # The two original runs have their own recovery sidecars. Use the specified
+                # aggregates so confirmation checks the reused input, independent of sidecar resolution.
+                baseline_aggregate_metrics_fpaths=[str(aggregate_metrics_path_for(path)) for path in fresh[:2]],
                 candidate_rollouts_jsonl_fpaths=[str(fresh[2])],
                 output_dirpath=str(output),
                 screening_report=str(screen_dir / "compare_report.json"),
@@ -233,9 +236,25 @@ def test_confirmation_names_reused_screening_source(tmp_path: Path, source: str)
             "gym eval compare",
         )
     assert str(reused) in str(caught.value)
-    if source == "second pooled baseline":
-        assert str(alias) in str(caught.value)
+    assert str(alias) in str(caught.value)
     assert not (output / "compare_report.json").exists()
+
+
+def test_repointed_screening_alias_names_the_recorded_path_and_fresh_input(tmp_path: Path) -> None:
+    old_b, old_w, fresh_b, fresh_w = [
+        _write_run(tmp_path, name, [_screening_score_entry(AGENT, (1, 2))])
+        for name in ("b", "w", "fresh_b", "fresh_w")
+    ]
+    baseline_alias = tmp_path / "baseline.jsonl"
+    baseline_alias.symlink_to(old_b)
+    screen = _compare(baseline_alias, old_w, tmp_path / "screen")
+
+    baseline_alias.unlink()
+    baseline_alias.symlink_to(fresh_b)
+    with pytest.raises(ConfigError) as caught:
+        _compare(fresh_b, fresh_w, tmp_path / "confirmation", screening_report=str(screen))
+    assert str(baseline_alias) in str(caught.value)
+    assert str(fresh_b) in str(caught.value)
 
 
 @pytest.mark.parametrize("create_link", [Path.symlink_to, Path.hardlink_to], ids=["symlink", "hardlink"])

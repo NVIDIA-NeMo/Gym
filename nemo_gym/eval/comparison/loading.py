@@ -99,44 +99,41 @@ def resolve_aggregate_metrics_fpath(rollouts_jsonl_fpath: str, override: Optiona
     return aggregate_metrics_path_for(output)
 
 
-def comparison_input_paths(result: ComparisonResult) -> set[Path]:
-    """Resolve the recorded input paths, including all sources of pooled runs."""
-    paths = {
-        path.resolve()
+def comparison_input_paths(result: ComparisonResult) -> dict[Path, Path]:
+    """Map resolved input paths to their recorded spellings, including every pooled source."""
+    recorded = [
+        path
         for run in (result.baseline, *result.candidates)
         for source in (run.sources or [run])
         for path in (source.rollouts_jsonl_fpath, source.aggregate_metrics_fpath)
-    }
+    ]
     if isinstance(result.selection, ScreeningSelection):
         for group in result.selection.other_candidate_runs:
             for rollout in group:
                 # Screens record other candidates' rollout paths only. Protect the aggregate beside
                 # either spelling without consulting recovery sidecars that may have moved since screening.
-                target = rollout.resolve()
-                paths.update(
-                    (
-                        target,
-                        aggregate_metrics_path_for(rollout).resolve(),
-                        aggregate_metrics_path_for(target).resolve(),
-                    )
+                recorded.extend(
+                    (rollout, aggregate_metrics_path_for(rollout), aggregate_metrics_path_for(rollout.resolve()))
                 )
     elif isinstance(result.selection, ConfirmationSelection):
-        paths.add(result.selection.screening_report.resolve())
+        recorded.append(result.selection.screening_report)
+    paths = {}
+    for path in recorded:
+        paths.setdefault(path.resolve(), path)
     return paths
 
 
-def find_reused_input(inputs: set[Path], paths: set[Path]) -> tuple[Path, Path] | None:
-    """Return both the recorded path and the proposed path when they identify the same file."""
-    overlap = inputs & paths
-    if overlap:
-        path = min(overlap)
-        return path, path
+def find_reused_input(inputs: dict[Path, Path], paths: dict[Path, Path]) -> tuple[Path, Path] | None:
+    """Return both path spellings when a proposed file resolves or hard-links to a recorded input."""
+    for identity, path in paths.items():
+        if identity in inputs:
+            return inputs[identity], path
     # A saved report can outlive its run files. Only extant files can establish a hard-link match.
-    for path in sorted(paths):
-        if path.exists():
-            for previous in inputs:
-                if previous.exists() and path.samefile(previous):
-                    return previous, path
+    for identity, path in paths.items():
+        if identity.exists():
+            for previous, recorded in inputs.items():
+                if previous.exists() and identity.samefile(previous):
+                    return recorded, path
     return None
 
 

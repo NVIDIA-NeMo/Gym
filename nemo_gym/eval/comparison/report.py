@@ -441,7 +441,8 @@ def write_reports(result: ComparisonResult, output_dir: Path, report_format: str
     screen = result.selection.screening_report if isinstance(result.selection, ConfirmationSelection) else None
     if screen is not None and screen.name == JSON_REPORT_NAME:
         # Keep a saved screen's Markdown and JSON together, even for a Markdown-only confirmation.
-        inputs.add(screen.with_name(MARKDOWN_REPORT_NAME).resolve())
+        markdown = screen.with_name(MARKDOWN_REPORT_NAME)
+        inputs[markdown.resolve()] = markdown
     destinations = []
     if report_format in ("md", "both"):
         destinations.append(output_dir / MARKDOWN_REPORT_NAME)
@@ -449,7 +450,9 @@ def write_reports(result: ComparisonResult, output_dir: Path, report_format: str
         destinations.append(output_dir / JSON_REPORT_NAME)
     for destination in destinations:
         resolved = destination.resolve()
-        if resolved in inputs or (screen is not None and find_reused_input(inputs, {resolved}) is not None):
+        if resolved in inputs or (
+            screen is not None and find_reused_input(inputs, {resolved: destination}) is not None
+        ):
             raise ConfigError(f"Report destination '{destination}' would overwrite a comparison input artifact.")
 
     written: List[Path] = []

@@ -149,7 +149,7 @@ gym eval compare \
 | Metric | Screening Δ | Confirmation Δ | Drop (screening − confirmation) |
 |---|---:|---:|---:|
 | `mean/reward` | +0.0290 | +0.0080 | +0.0210 |
-| `mean/output_tokens` | −20.00 | −5.0000 | −15.00 |
+| `mean/output_tokens` | -20.00 | -5.0000 | -15.00 |
 
 Both deltas are candidate minus baseline. On a 0–1 reward scale, the fresh runs measured a gain of 0.8 percentage points, 2.1 points below the screening result. For output length, the winner used 20 fewer tokens in screening and 5 fewer on confirmation. The same subtraction gives a **drop** of −15 tokens. Use the confirmation delta and its Welch interval to assess the gain on fresh repeats.
 
