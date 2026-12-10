@@ -167,3 +167,57 @@ def test_collector_port_offset_keeps_shared_drivers_isolated(tmp_path: Path):
         assert '--nodelist="${gym_nodes[0]}"' in shutdown
         assert "--gpus=0" in shutdown
     assert not ports[0] & ports[1]
+
+
+@pytest.mark.parametrize("port_offset", [0, 10000])
+def test_shared_collector_health_probe_reaches_evaluation_node(tmp_path: Path, port_offset: int) -> None:
+    document = config_document(tmp_path)
+    document["otel"] = {
+        "enabled": True,
+        "remote_export": False,
+        "port_offset": port_offset,
+        "health_check_timeout_seconds": 5,
+    }
+    config = SubmitConfig.model_validate(document)
+    probe = tmp_path / "probe.txt"
+    driver = tmp_path / "driver.json"
+    expected_url = f"http://inference-2:{4319 + port_offset}/"
+    # Only the collector's actual host answers; a localhost probe must prevent driver startup.
+    curl = tmp_path / "curl"
+    curl.write_text(
+        f"#!{sys.executable}\nimport sys\nfrom pathlib import Path\n"
+        f"Path({str(probe)!r}).write_text(sys.argv[-1])\n"
+        f"sys.exit(0 if sys.argv[-1] == {expected_url!r} else 7)\n"
+    )
+    srun = tmp_path / "srun"
+    srun.write_text(
+        f"#!{sys.executable}\nimport json,sys\nfrom pathlib import Path\n"
+        "if any(arg.startswith('--output=logs/driver-') for arg in sys.argv[1:]):\n"
+        f"    Path({str(driver)!r}).write_text(json.dumps(sys.argv[1:]))\n"
+    )
+    sleep = tmp_path / "sleep"
+    sleep.write_text("#!/bin/sh\nexit 0\n")
+    for stub in (curl, srun, sleep):
+        stub.chmod(0o755)
+    script = slurm_script.build_sbatch_script(
+        config, "tasks", config.driver.benchmarks["tasks"], config.compute["cluster"], tmp_path
+    )
+    result = subprocess.run(
+        ["bash", "-s"],
+        input=script,
+        text=True,
+        capture_output=True,
+        timeout=10,
+        env={
+            "PATH": f"{tmp_path}:{os.environ['PATH']}",
+            "USER": "test-user",
+            "SLURM_JOB_ID": "987",
+            "SLURM_JOB_ACCOUNT": "serving-account",
+            "SLURM_JOB_NODELIST": "inference-[1-2]",
+            "GYM_EVAL_NODE": "inference-2",
+            "GYM_SERVING_BASE_URL": "http://inference-1:8000/v1",
+        },
+    )
+    assert probe.read_text() == expected_url
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "--nodelist=inference-2" in json.loads(driver.read_text())

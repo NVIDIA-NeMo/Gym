@@ -812,9 +812,8 @@ def _render_collector_service(
     """The collector's srun step. Started before the model services so the scrape covers their
     startup.
 
-    Runs on exactly one node, the batch host. That is the first node of the allocation, which is
-    also where the Ray prelude puts the head of a multi-node vLLM service and where the driver runs,
-    so `localhost:<port>` reaches the API server and the OTLP endpoints from the same node. In a
+    Runs on exactly one node, beside the driver. In a shared allocation this may differ from the
+    batch host. The driver reaches the OTLP endpoints over `localhost:<port>`. In a
     container the job directory is mounted for the config and the copied `otel/*.jsonl`; on the
     node it is simply there, so no mounts or workdir are passed.
     """
@@ -848,14 +847,18 @@ def _render_collector_service(
     )
 
 
-def _render_collector_health_check(config: SubmitConfig, driver_node: int | None = None) -> str:
-    # The collector runs beside the driver (see _render_collector_service).
+def _render_collector_health_check(
+    config: SubmitConfig, driver_node: int | None = None, *, shared_allocation: bool = False
+) -> str:
+    # Shared launches remap gym_nodes[0] to GYM_EVAL_NODE, which may not be the batch host.
+    node = driver_node if driver_node is not None else 0
+    host = _pool_head(node) if shared_allocation else _probe_host(node)
     return render_health_check(
         COLLECTOR_SERVICE_NAME,
         COLLECTOR_HEALTH_PORT + config.otel.port_offset,
         "/",
         config.otel.health_check_timeout_seconds,
-        _probe_host(driver_node or 0),
+        host,
     )
 
 
@@ -1264,7 +1267,11 @@ def build_sbatch_script(
     )
 
     health_checks = "\n\n".join(
-        ([_render_collector_health_check(config, driver_node)] if observed else [])
+        (
+            [_render_collector_health_check(config, driver_node, shared_allocation=shared_allocation)]
+            if observed
+            else []
+        )
         + [
             render_health_check(
                 name,
