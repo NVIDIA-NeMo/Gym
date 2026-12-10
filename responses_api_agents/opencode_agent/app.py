@@ -2040,6 +2040,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                     ("reasoning_effort", self.config.reasoning_effort is not None),
                     ("interleaved_reasoning_field", self.config.interleaved_reasoning_field != "reasoning_content"),
                     ("output_token_policy", self.config.output_token_policy != "fixed"),
+                    ("cache_prompt_date", self.config.cache_prompt_date),
                     ("declare_model_limits", not self.config.declare_model_limits),
                     ("argv_prompt_quoting", self.config.argv_prompt_quoting),
                 )
