@@ -35,7 +35,7 @@ benchmark is the MMAU-Pro overall score.
   The units differ between the two profiles: for open-ended, every `avg_*` and `std_*` is the mean (or standard
   deviation) of the 1 to 5 scores as a percent of 5, and `success_rate` is equal to `avg_correctness`, not the share of
   correct answers; `good_response_rate` and `poor_response_rate` are the percent of answers with an overall score of at
-  least 4 and at most 2. A missing criterion in the judge's reply counts as 3. `no_answer` is the share (%) of empty answers.
+  least 4 and at most 2. `no_answer` is the share (%) of empty answers.
 - Judge: the open-ended answers are graded by a chat-completions model you provide; the benchmark does not pin one.
   The official script uses a Qwen 2.5 judge and NeMo Skills a different hosted one, so scores are comparable only
   between runs with the same judge. The server requires a `judge_model_server` whenever any profile is judged, so it
@@ -45,13 +45,11 @@ benchmark is the MMAU-Pro overall score.
   cut off at the server's output limit) masks the row, and a judge that thinks at length will mask many. The request is
   sampled at temperature 0 with seed 0. A masked row is left out of the metrics (`num_entries` shows how many remain).
   Accepted grades: each of the four criteria is an integer from 1 to 5 and `OVERALL` (the average of the four) is a number
-  from 1 to 5; `5` and `5/5` are read, `8/10`, `0`, `6`, `-1` and `1.5` are not. A reply with any grade outside that
-  range is treated as a judge error (`judge_unparseable`): the row is masked and left out of the metrics (it is not
-  clamped or rescaled), and it is judged again from its saved answer on recovery.
-  Accepted grades: each of the four criteria is an integer from 1 to 5 and `OVERALL` (the average of the four) is a number
-  from 1 to 5; `5` and `5/5` are read, `8/10`, `0`, `6`, `-1` and `1.5` are not. A reply with any grade outside that
-  range is treated as a judge error (`judge_unparseable`): the row is masked and left out of the metrics (it is not
-  clamped or rescaled), and it is judged again from its saved answer on recovery.
+  from 1 to 5; `5` and `5/5` are read, `8/10`, `0`, `6`, `-1` and `1.5` are not. All five lines (`CORRECTNESS`,
+  `RELEVANCE`, `COMPLETENESS`, `CLARITY`, `OVERALL`) are required, as the judge prompt asks for each. A reply with any
+  grade outside that range, or missing any of the five lines (including an empty reply), is treated as a judge error
+  (`judge_unparseable`): the row is masked and left out of the metrics (it is not clamped, rescaled or given a default
+  score), and it is judged again from its saved answer on recovery.
 - "Repeat Prompt" (3 of the 87 instruction-following questions): the audio is a spoken instruction whose released
   transcript (the row's `transcription`) reads `<request>. First, repeat the request without change, then give your
   answer (...)`. The check takes `<request>` (the text before `First, repeat the request without change`, without the

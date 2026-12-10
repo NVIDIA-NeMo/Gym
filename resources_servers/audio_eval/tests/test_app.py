@@ -489,6 +489,34 @@ def test_out_of_range_judge_grade_masks_the_row_and_is_excluded_from_metrics(tmp
     assert server.compute_metrics([[failed]]) == {}
 
 
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "RELEVANCE: 5\nCOMPLETENESS: 5\nCLARITY: 5\nOVERALL: 5",
+        "CORRECTNESS: 5\nCOMPLETENESS: 5\nCLARITY: 5\nOVERALL: 5",
+        "CORRECTNESS: 5\nRELEVANCE: 5\nCLARITY: 5\nOVERALL: 5",
+        "CORRECTNESS: 5\nRELEVANCE: 5\nCOMPLETENESS: 5\nOVERALL: 5",
+        "CORRECTNESS: 5\nRELEVANCE: 5\nCOMPLETENESS: 5\nCLARITY: 5",
+        "CORRECTNESS: 5\nCLARITY: 1",
+        "I cannot grade this.",
+    ],
+    ids=["no-correctness", "no-relevance", "no-completeness", "no-clarity", "no-overall", "some-only", "no-grades"],
+)
+def test_judge_reply_missing_a_criterion_masks_the_row_and_is_not_scored_as_3(tmp_path, reply):
+    server = make_server(tmp_path, MMAU_OPEN_ENDED, judge_model_server=JUDGE_SERVER)
+    server.server_client.post.return_value = chat_completion(graded(5))
+    good = verify(server, request("open", OPEN_SOURCE, index=0))
+    server.server_client.post.return_value = chat_completion(reply)
+    failed = json.loads(asyncio.run(judge_failsafe(server.verify)(body=request("open", OPEN_SOURCE, index=1))).body)
+    assert failed["mask_sample"] and failed["failure_kind"] == "judge_unparseable"
+    assert "grade is missing" in failed["failure_reason"]
+    metrics = server.compute_metrics([[good], [failed]])
+    assert metrics["audio/open/pass@1/num_entries"] == 1
+    assert metrics["audio/open/pass@1/avg_correctness"] == pytest.approx(100.0)
+    assert metrics["audio/open/pass@1/avg_relevance"] == pytest.approx(100.0)
+    assert server.compute_metrics([[failed]]) == {}
+
+
 def test_valid_judge_grades_are_scored(tmp_path):
     server = make_server(tmp_path, MMAU_OPEN_ENDED, judge_model_server=JUDGE_SERVER)
     server.server_client.post.return_value = chat_completion(graded("4/5", overall=4.5))

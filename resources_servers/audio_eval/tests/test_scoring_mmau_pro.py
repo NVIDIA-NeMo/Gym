@@ -14,6 +14,7 @@ from resources_servers.audio_eval._scoring.evaluation.evaluator.mmau_pro import 
 )
 from resources_servers.audio_eval._scoring.evaluation.metrics.mmau_pro_metrics import (
     InvalidJudgeGrade,
+    MissingJudgeGrade,
     MMAUProMetrics,
     check_judgement,
     extract_multicriteria_scores,
@@ -176,10 +177,9 @@ def test_extract_multicriteria_scores():
         "clarity": 3.0,
         "overall": 4.25,
     }
-    # Missing criteria default to 3; missing overall is the mean of the four criteria.
-    scores = extract_multicriteria_scores("correctness: 5 clarity: 1")
-    assert scores["relevance"] == 3.0
-    assert scores["overall"] == (5 + 3 + 3 + 1) / 4
+    # The lines are matched case-insensitively and need not be on their own line.
+    lower = "correctness: 5 relevance: 4 completeness: 3 clarity: 1 overall: 3.25"
+    assert extract_multicriteria_scores(lower)["overall"] == 3.25
 
 
 @pytest.mark.parametrize("grade", [1, 2, 3, 4, 5])
@@ -192,7 +192,7 @@ def test_each_rubric_grade_is_accepted_for_every_criterion(grade):
 
 @pytest.mark.parametrize("scale", ["5/5", "5 / 5", "5/5 - good"])
 def test_a_grade_written_out_of_five_is_accepted(scale):
-    assert extract_multicriteria_scores(f"CORRECTNESS: {scale}")["correctness"] == 5.0
+    assert extract_multicriteria_scores(_reply(correctness=scale))["correctness"] == 5.0
 
 
 @pytest.mark.parametrize(
@@ -220,6 +220,46 @@ def test_a_grade_outside_the_rubric_is_rejected_not_scored(bad):
         check_judgement(bad)
     with pytest.raises(InvalidJudgeGrade):
         MMAUProMetrics().update([{"generation": "x", "judgement": bad}])
+
+
+CRITERION_LINES = {
+    "correctness": "CORRECTNESS: 4 - ok",
+    "relevance": "RELEVANCE: 5 - ok",
+    "completeness": "COMPLETENESS: 4 - ok",
+    "clarity": "CLARITY: 5 - ok",
+    "overall": "OVERALL: 4.5 - ok",
+}
+
+
+def _reply(**override):
+    lines = {**CRITERION_LINES, **{k: f"{k.upper()}: {v}" for k, v in override.items()}}
+    return "\n".join(lines.values())
+
+
+def _without(*criteria):
+    return "\n".join(line for key, line in CRITERION_LINES.items() if key not in criteria)
+
+
+MISSING_REPLIES = [
+    *[pytest.param(_without(c), c, id=f"missing-{c}") for c in CRITERION_LINES],
+    pytest.param("", "correctness", id="empty"),
+    pytest.param("The answer is fine.", "correctness", id="prose-only"),
+    pytest.param("CORRECTNESS: 5\nCLARITY: 1", "relevance", id="only-some-criteria"),
+    pytest.param("CORRECTNESS: 5 - ok", "relevance", id="only-correctness"),
+    pytest.param("OVERALL: 5", "correctness", id="only-overall"),
+]
+
+
+@pytest.mark.parametrize(("reply", "first_missing"), MISSING_REPLIES)
+def test_a_reply_missing_a_criterion_is_rejected_not_defaulted(reply, first_missing):
+    with pytest.raises(MissingJudgeGrade, match=first_missing.upper()):
+        extract_multicriteria_scores(reply)
+    with pytest.raises(InvalidJudgeGrade):
+        check_judgement(reply)
+    with pytest.raises(InvalidJudgeGrade):
+        MMAUProMetrics().update([{"generation": "x", "judgement": reply}])
+    with pytest.raises(InvalidJudgeGrade):
+        MMAUProMetrics()._get_score_dict({"judgement": reply})
 
 
 def test_one_invalid_dimension_rejects_the_whole_reply():
@@ -300,8 +340,8 @@ def test_instruction_following_scores_the_original_repeated_output():
 
 def test_get_score_dict_branches():
     metrics = MMAUProMetrics()
-    assert metrics._get_score_dict({"judgement": "CORRECTNESS: 2"}) == {"correct": False}
-    assert metrics._get_score_dict({"judgement": "CORRECTNESS: 3"}) == {"correct": True}
+    assert metrics._get_score_dict({"judgement": _reply(correctness=2)}) == {"correct": False}
+    assert metrics._get_score_dict({"judgement": _reply(correctness=3)}) == {"correct": True}
     assert metrics._get_score_dict({"is_correct": True}) == {"correct": True}
     assert metrics._get_score_dict({}) == {"correct": False}
 

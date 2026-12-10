@@ -8,7 +8,8 @@
 # reporting pipeline) are removed; comments no longer mention the closed-form questions, which this benchmark does not
 # prepare; and the module-level `VARIANTS` is added, so that the metrics names `mmau_pro_instruction_following` and
 # `mmau_pro_open_ended` resolve to this module. The scoring of a valid reply is unchanged; a grade outside the 1 to 5
-# rubric is rejected (`InvalidJudgeGrade`, `check_judgement`) instead of being read as a score.
+# rubric, or a reply missing one of the five graded lines (NeMo Skills assumes 3 for it), is rejected
+# (`InvalidJudgeGrade`, `check_judgement`) instead of being read as a score.
 
 import logging
 import re
@@ -31,6 +32,10 @@ CRITERIA = ("correctness", "relevance", "completeness", "clarity")
 
 class InvalidJudgeGrade(ValueError):
     """The judge reply gave a grade that the 1 to 5 rubric does not allow."""
+
+
+class MissingJudgeGrade(InvalidJudgeGrade):
+    """The judge reply lacks one of the five graded lines, so it has no usable grade for it."""
 
 
 # A grade is a signed number, optionally written as ``score/scale`` (``5/5``); the scale is checked, not ignored.
@@ -60,7 +65,7 @@ def _grade(criterion: str, match: re.Match) -> float:
 def extract_multicriteria_scores(judgement_text: str) -> dict[str, float]:
     """Extract multi-criteria scores (1-5 scale) from LLM judge evaluation.
 
-    Expected format:
+    Expected format (the judge prompt asks for all five lines):
         CORRECTNESS: [score] - [justification]
         RELEVANCE: [score] - [justification]
         COMPLETENESS: [score] - [justification]
@@ -69,33 +74,22 @@ def extract_multicriteria_scores(judgement_text: str) -> dict[str, float]:
 
     Returns:
         Dictionary with keys: correctness, relevance, completeness, clarity, overall
-        Defaults to 3.0 if score not found.
 
     Raises:
+        MissingJudgeGrade: one of the five lines is absent (no value is assumed for it).
         InvalidJudgeGrade: a grade that is present but not on the rubric (see :func:`_grade`).
     """
     scores = {}
-    found_overall = False
-
     for criterion, pattern in _GRADE_PATTERNS.items():
         match = pattern.search(judgement_text)
-        if match:
-            scores[criterion] = _grade(criterion, match)
-            if criterion == "overall":
-                found_overall = True
-        else:
-            scores[criterion] = 3.0
-
-    # Fallback: compute overall only if not explicitly provided by judge
-    if not found_overall:
-        criteria_scores = [scores.get(k, 3.0) for k in CRITERIA]
-        scores["overall"] = sum(criteria_scores) / len(criteria_scores)
-
+        if not match:
+            raise MissingJudgeGrade(f"{criterion.upper()} grade is missing from the judge reply")
+        scores[criterion] = _grade(criterion, match)
     return scores
 
 
 def check_judgement(judgement_text: str) -> None:
-    """Raise ``InvalidJudgeGrade`` when the judge reply has a grade the rubric does not allow.
+    """Raise ``InvalidJudgeGrade`` when a grade is missing from the judge reply or the rubric does not allow it.
 
     The ``audio_eval`` server calls this on every judge reply, so that such a row is masked as a judge error instead
     of being scored.
@@ -126,7 +120,7 @@ class MMAUProMetrics(BaseMetrics):
         # Open-ended: use LLM judge correctness score >= 3 as correct
         if "judgement" in prediction:
             multicriteria = extract_multicriteria_scores(prediction["judgement"])
-            score_dict["correct"] = multicriteria.get("correctness", 3.0) >= 3.0
+            score_dict["correct"] = multicriteria["correctness"] >= 3.0
         # Instruction following: use binary correctness
         elif "is_correct" in prediction:
             score_dict["correct"] = prediction["is_correct"]
@@ -148,7 +142,7 @@ class MMAUProMetrics(BaseMetrics):
             if "judgement" in pred:
                 multicriteria = extract_multicriteria_scores(pred["judgement"])
                 for criterion in self.multicriteria_scores:
-                    self.multicriteria_scores[criterion].append(multicriteria.get(criterion, 3.0))
+                    self.multicriteria_scores[criterion].append(multicriteria[criterion])
 
     def get_metrics(self):
         """Get computed metrics."""
