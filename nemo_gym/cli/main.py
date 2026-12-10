@@ -183,14 +183,18 @@ def _compare_candidates_flag() -> Flag:
     flat = _comma_list_flag(
         "candidates",
         "candidate_rollouts_jsonl_fpaths",
-        "Candidate rollout path. With --maximize or --minimize, supply all checkpoints in order. "
-        "Use 'a,b' for two checkpoints or '[a,[b1,b2]]' to pool two runs of the second checkpoint.",
+        "Candidate rollout paths in checkpoint order. With --all-candidates, --maximize or --minimize, "
+        "use 'a,b' for two checkpoints or '[a,[b1,b2]]' to pool two runs of the second checkpoint.",
         metavar="PATHS",
     )
 
     def to_hydra(args: argparse.Namespace) -> list[str]:
-        if (args.maximize is not None or args.minimize is not None) and args.candidates:
-            paths = args.candidates.strip()
+        paths = (args.candidates or "").strip()
+        if paths and (
+            args.maximize is not None
+            or args.minimize is not None
+            or (args.all_candidates and ("," in paths or paths.startswith("[")))
+        ):
             if paths.startswith("[") and paths.endswith("]"):
                 return [f"+candidate_rollouts_jsonl_fpaths={_hydra_quote(paths)}"]
             items = [_hydra_quote(path.strip()) for path in paths.split(",") if path.strip()]
@@ -2285,6 +2289,12 @@ COMMANDS = {
                 quote=True,
             ),
             _compare_candidates_flag(),
+            _bool_flag(
+                "all-candidates",
+                "all_candidates",
+                "Report each checkpoint against the baseline in input order. "
+                "Optionally select the best checkpoint with --maximize or --minimize.",
+            ),
             _value_flag(
                 "maximize",
                 "maximize",
@@ -2344,7 +2354,8 @@ COMMANDS = {
             _value_flag(
                 "agent",
                 "agent_name",
-                "Agent to compare on both sides. Selection also accepts the environment server name.",
+                "Agent to compare on both sides. When comparing several checkpoints or selecting the best, "
+                "you can also use the environment server name.",
             ),
             _value_flag(
                 "confidence-level",
@@ -2356,13 +2367,15 @@ COMMANDS = {
             _comma_list_flag(
                 "baseline-agents",
                 "baseline_agent_names",
-                "Agent names in pooled baseline source order. During selection you can name only the ambiguous files.",
+                "Agent names in pooled baseline source order. When comparing several checkpoints or selecting the "
+                "best, you can name just the ambiguous files.",
                 metavar="NAME[,NAME...]",
             ),
             _comma_list_flag(
                 "candidate-agents",
                 "candidate_agent_names",
-                "Agent names in candidate source order. During selection you can name only the ambiguous files.",
+                "Agent names in candidate source order. When comparing several checkpoints or selecting the "
+                "best, you can name just the ambiguous files.",
                 metavar="NAME[,NAME...]",
             ),
             _value_flag(

@@ -89,8 +89,8 @@ class ComparisonConfig(BaseNeMoGymCLIConfig):
     )
     candidate_rollouts_jsonl_fpaths: Annotated[list[str | _RunGroup], BeforeValidator(_read_path_list)] = Field(
         default_factory=list,
-        description="Candidate rollout paths. For automatic selection each top-level entry is one checkpoint; "
-        "group independent runs of the same checkpoint in a nested list.",
+        description="Candidate rollout paths in checkpoint order. Group independent runs of the same checkpoint "
+        "in a nested list.",
     )
     baseline_rollouts_jsonl_fpaths: Annotated[list[str], BeforeValidator(_read_path_list)] | None = Field(
         default=None,
@@ -117,6 +117,10 @@ class ComparisonConfig(BaseNeMoGymCLIConfig):
         description="One aggregate-metrics override per candidate rollout path in input order.",
     )
 
+    all_candidates: bool = Field(
+        default=False,
+        description="Report each checkpoint against the baseline in input order.",
+    )
     maximize: _Nonblank | None = Field(
         default=None, description="Select the checkpoint with the highest metric value."
     )
@@ -145,13 +149,13 @@ class ComparisonConfig(BaseNeMoGymCLIConfig):
     )
     baseline_agent_names: Optional[List[str]] = Field(
         default=None,
-        description="Agent names in pooled baseline source order. During selection you can name just the files "
-        "with multiple entries. Overrides baseline_agent_name and agent_name.",
+        description="Agent names in pooled baseline source order. When comparing several checkpoints or selecting "
+        "the best, you can name just the files with multiple entries. Overrides baseline_agent_name and agent_name.",
     )
     candidate_agent_names: Optional[List[str]] = Field(
         default=None,
-        description="Agent names in candidate source order. During selection you can name just the files "
-        "with multiple entries. Takes precedence over agent_name.",
+        description="Agent names in candidate source order. When comparing several checkpoints or selecting the best, "
+        "you can name just the files with multiple entries. Takes precedence over agent_name.",
     )
 
     output_dirpath: Optional[str] = Field(
@@ -200,8 +204,12 @@ class ComparisonConfig(BaseNeMoGymCLIConfig):
 
     @property
     def candidate_groups(self) -> list[str | list[str]] | None:
-        """Candidate checkpoints in input order for automatic selection."""
-        if self.maximize is not None or self.minimize is not None:
+        """Checkpoints in input order when comparing several or selecting the best."""
+        if (
+            self.maximize is not None
+            or self.minimize is not None
+            or (self.all_candidates and len(self.candidate_rollouts_jsonl_fpaths) > 1)
+        ):
             return self.candidate_rollouts_jsonl_fpaths
         return None
 
@@ -209,7 +217,7 @@ class ComparisonConfig(BaseNeMoGymCLIConfig):
     def _check_candidate_parallel_lists(self) -> "ComparisonConfig":
         if self.maximize is not None and self.minimize is not None:
             raise ValueError("Give only one of --maximize or --minimize.")
-        selecting = self.candidate_groups is not None
+        selecting = self.maximize is not None or self.minimize is not None
         if selecting and self.pooled_candidate_rollouts_jsonl_fpaths is not None:
             raise ValueError("Use --candidates with --maximize or --minimize. Group runs of one checkpoint in a list.")
         if not selecting and self.model_fields_set & {"selection_simulation_seed", "selection_simulation_trials"}:
@@ -218,6 +226,13 @@ class ComparisonConfig(BaseNeMoGymCLIConfig):
             raise ValueError("Give exactly one of --baseline or --baseline-runs.")
         if bool(self.candidate_rollouts_jsonl_fpaths) == (self.pooled_candidate_rollouts_jsonl_fpaths is not None):
             raise ValueError("Give exactly one of --candidates or --candidate-runs.")
+        if self.all_candidates and not selecting:
+            match self.candidate_rollouts_jsonl_fpaths:
+                case [list() as runs]:
+                    # The sole checkpoint is a pool, just as if it were supplied with --candidate-runs.
+                    self.pooled_candidate_rollouts_jsonl_fpaths = runs
+                    self.candidate_rollouts_jsonl_fpaths = []
+        candidate_groups = self.candidate_groups
         if self.baseline_rollouts_jsonl_fpaths is None:
             if self.baseline_aggregate_metrics_fpaths is not None or self.baseline_agent_names is not None:
                 raise ValueError("baseline_aggregate_metrics_fpaths and baseline_agent_names require --baseline-runs.")
@@ -226,36 +241,36 @@ class ComparisonConfig(BaseNeMoGymCLIConfig):
                 raise ValueError("Use baseline_aggregate_metrics_fpaths with --baseline-runs.")
             for field_name in ("baseline_aggregate_metrics_fpaths", "baseline_agent_names"):
                 value = getattr(self, field_name)
-                if selecting and field_name == "baseline_agent_names":
+                if candidate_groups is not None and field_name == "baseline_agent_names":
                     continue  # The entry resolver also accepts names for just the ambiguous files.
                 if value is not None and len(value) != len(self.baseline_rollouts_jsonl_fpaths):
                     raise ValueError(
                         f"{field_name} must have one entry per --baseline-runs source, in the same order."
                     )
-        num_candidates = len(self.pooled_candidate_rollouts_jsonl_fpaths or self.candidate_rollouts_jsonl_fpaths)
-        if selecting:
-            if any(isinstance(group, str) and not group.strip() for group in self.candidate_rollouts_jsonl_fpaths):
+        candidate_source_count = len(
+            self.pooled_candidate_rollouts_jsonl_fpaths or self.candidate_rollouts_jsonl_fpaths
+        )
+        if candidate_groups is not None:
+            if any(isinstance(group, str) and not group.strip() for group in candidate_groups):
                 raise ValueError("--candidates requires a nonempty rollout path for each checkpoint.")
-            num_candidates = sum(
-                len(group) if isinstance(group, list) else 1 for group in self.candidate_rollouts_jsonl_fpaths
-            )
+            candidate_source_count = sum(len(group) if isinstance(group, list) else 1 for group in candidate_groups)
         elif any(isinstance(group, list) for group in self.candidate_rollouts_jsonl_fpaths):
-            raise ValueError("Grouped --candidates requires --maximize or --minimize.")
-        elif self.pooled_candidate_rollouts_jsonl_fpaths is None and num_candidates > MAX_CANDIDATES:
+            raise ValueError("Grouped --candidates requires --maximize or --minimize or --all-candidates.")
+        elif self.pooled_candidate_rollouts_jsonl_fpaths is None and candidate_source_count > MAX_CANDIDATES:
             raise ValueError(
-                f"{num_candidates} candidates were given, but comparing more than {MAX_CANDIDATES} candidate "
-                "is not supported yet. Give a single candidate run or select one with --maximize or --minimize."
+                f"{candidate_source_count} candidates were given. Use --all-candidates to report each comparison, "
+                "or select one with --maximize or --minimize."
             )
         for field_name, value in (
             ("candidate_agent_names", self.candidate_agent_names),
             ("candidate_aggregate_metrics_fpaths", self.candidate_aggregate_metrics_fpaths),
         ):
-            if selecting and field_name == "candidate_agent_names":
+            if candidate_groups is not None and field_name == "candidate_agent_names":
                 continue  # The entry resolver checks names against the loaded candidate files.
-            if value is not None and len(value) != num_candidates:
+            if value is not None and len(value) != candidate_source_count:
                 raise ValueError(
-                    f"{field_name} has {len(value)} entries but {num_candidates} candidate run(s) were given. "
-                    "Give one entry per candidate, in the same order."
+                    f"{field_name} has {len(value)} entries but {candidate_source_count} candidate run(s) were given. "
+                    "Give one entry per candidate source, in the same order."
                 )
         return self
 
@@ -338,6 +353,12 @@ class AgentComparison(BaseModel):
     metrics: List[MetricRow] = Field(default_factory=list)
     flips: List[FlipSummary] = Field(default_factory=list)
     notes: List[str] = Field(default_factory=list)
+    candidate_index: int | None = Field(
+        default=None,
+        ge=0,
+        exclude_if=lambda value: value is None,
+        description="Zero-based position in candidates when reporting each checkpoint against the baseline.",
+    )
 
 
 class RunFile(BaseModel):

@@ -113,56 +113,23 @@ def expected_selection_bias(
 
 
 @dataclass(frozen=True)
-class SelectedCheckpoint:
-    """Winning sources for comparison and the evidence from the full selection."""
+class LoadedCheckpoint:
+    """One checkpoint and the individual source runs used to compare and rank it."""
 
-    selection: CheckpointSelection
-    baseline_agents: tuple[str, ...]
-    files: list[RunFile]
     run: LoadedRun
-    bias: float | None
+    files: list[RunFile]
+    parts: list[LoadedRun]
 
-
-def select_checkpoint(
-    config: ComparisonConfig,
-    *,
-    groups: list[str | list[str]],
-    baseline_files: list[RunFile],
-    candidate_files: list[RunFile],
-) -> SelectedCheckpoint:
-    """Rank the supplied groups in input order using each checkpoint's displayed metric."""
-    baseline_agents = _source_agents(
-        baseline_files, names=config.baseline_agent_names, shared=config.baseline_agent_name or config.agent_name
-    )
-    agents = _source_agents(candidate_files, names=config.candidate_agent_names, shared=config.agent_name)
-    validate_independent_sources(
-        baseline_files=baseline_files,
-        candidate_files=candidate_files,
-        selection=SourceAgentSelection(baseline_agents, agents),
-    )
-    direction: Literal["maximize", "minimize"] = "maximize" if config.maximize is not None else "minimize"
-    metric = config.maximize if config.maximize is not None else config.minimize
-    if metric is None:
-        raise ValueError("Selecting a checkpoint requires --maximize or --minimize with a metric.")
-    records = []
-    runs = []
-    source_groups = []
-    start = 0
-    for group in groups:
-        end = start + (len(group) if isinstance(group, list) else 1)
-        sources, labels = candidate_files[start:end], agents[start:end]
-        parts = [build_loaded_run(source, label) for source, label in zip(sources, labels, strict=True)]
-        aggregate_paths = [source.aggregate_metrics_fpath for source in sources]
-        run = (
-            pool_loaded_runs(parts, source_labels=[str(path) for path in aggregate_paths], omit_unavailable=True)
-            if isinstance(group, list)
-            else parts[0]
-        )
-        score, standard_error = selection_score_and_standard_error(run, metric)
+    def selection_candidate(self, metric: str) -> SelectionCandidate:
+        """Record the score, uncertainty and provenance for this selection metric."""
+        aggregate_paths = [source.aggregate_metrics_fpath for source in self.files]
+        score, standard_error = selection_score_and_standard_error(self.run, metric)
         exclusion_reason = None
-        if score is None and isinstance(group, list):
+        if score is None and self.run.pooled:
             missing_repeats = [
-                str(path) for path, part in zip(aggregate_paths, parts, strict=True) if not part.repeat_level_metrics
+                str(path)
+                for path, part in zip(aggregate_paths, self.parts, strict=True)
+                if not part.repeat_level_metrics
             ]
             exclusion_reason = (
                 f"The group has no pooled score for {metric!r}. Pooling requires repeat observations or "
@@ -170,20 +137,70 @@ def select_checkpoint(
             )
             if missing_repeats:
                 exclusion_reason = f"No repeat observations in {', '.join(missing_repeats)}. {exclusion_reason}"
-        records.append(
-            SelectionCandidate(
-                run_paths=[source.rollouts_jsonl_fpath for source in sources],
-                aggregate_metrics_paths=aggregate_paths,
-                agents=list(labels),
-                score=score,
-                standard_error=standard_error,
-                exclusion_reason=exclusion_reason,
-            )
+        return SelectionCandidate(
+            run_paths=[source.rollouts_jsonl_fpath for source in self.files],
+            aggregate_metrics_paths=aggregate_paths,
+            agents=[part.agent_name for part in self.parts],
+            score=score,
+            standard_error=standard_error,
+            exclusion_reason=exclusion_reason,
         )
-        runs.append(run)
-        source_groups.append(sources)
-        start = end
 
+
+def load_checkpoints(
+    config: ComparisonConfig,
+    *,
+    groups: list[str | list[str]],
+    baseline_files: list[RunFile],
+    candidate_files: list[RunFile],
+) -> tuple[tuple[str, ...], list[LoadedCheckpoint]]:
+    """Resolve each source entry and pool runs belonging to the same checkpoint."""
+    baseline_agents = _source_agents(
+        baseline_files, names=config.baseline_agent_names, shared=config.baseline_agent_name or config.agent_name
+    )
+    agents = _source_agents(candidate_files, names=config.candidate_agent_names, shared=config.agent_name)
+    selecting = config.maximize is not None or config.minimize is not None
+    if selecting:
+        # The selection simulation treats every checkpoint's error as independent.
+        validate_independent_sources(
+            baseline_files=baseline_files,
+            candidate_files=candidate_files,
+            selection=SourceAgentSelection(baseline_agents, agents),
+        )
+    checkpoints = []
+    start = 0
+    for group in groups:
+        pooled = isinstance(group, list)
+        end = start + (len(group) if pooled else 1)
+        sources, labels = candidate_files[start:end], agents[start:end]
+        if not selecting and (pooled or config.baseline_rollouts_jsonl_fpaths is not None):
+            # An ordinary pooled comparison requires independent runs within this pair.
+            validate_independent_sources(
+                baseline_files=baseline_files,
+                candidate_files=sources,
+                selection=SourceAgentSelection(baseline_agents, labels),
+            )
+        parts = [build_loaded_run(source, label) for source, label in zip(sources, labels, strict=True)]
+        run = (
+            pool_loaded_runs(
+                parts,
+                source_labels=[str(source.aggregate_metrics_fpath) for source in sources],
+                omit_unavailable=selecting,
+            )
+            if pooled
+            else parts[0]
+        )
+        checkpoints.append(LoadedCheckpoint(run, sources, parts))
+        start = end
+    return baseline_agents, checkpoints
+
+
+def select_checkpoint(
+    checkpoints: list[LoadedCheckpoint], *, metric: str, config: ComparisonConfig
+) -> tuple[CheckpointSelection, float | None]:
+    """Rank the loaded checkpoints by one metric and estimate the signed bias of the selection."""
+    direction: Literal["maximize", "minimize"] = "maximize" if config.maximize is not None else "minimize"
+    records = [checkpoint.selection_candidate(metric) for checkpoint in checkpoints]
     competed = [record for record in records if record.score is not None]
     if not competed:
         listed = "; ".join(
@@ -213,4 +230,4 @@ def select_checkpoint(
             seed=selection.simulation_seed,
             trials=selection.simulation_trials,
         )
-    return SelectedCheckpoint(selection, baseline_agents, source_groups[winner], runs[winner], bias)
+    return selection, bias

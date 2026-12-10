@@ -1040,9 +1040,9 @@ class TestComparisonConfig:
         with pytest.raises(ValueError, match="confidence_level"):
             ComparisonConfig.model_validate(self._config(confidence_level=confidence_level))
 
-    def test_multiple_candidates_are_rejected_for_now(self):
+    def test_multiple_candidates_require_reporting_all_or_selecting_one(self):
         payload = self._config(candidate_rollouts_jsonl_fpaths=["b/r.jsonl", "c/r.jsonl"])
-        with pytest.raises(ValueError, match="is not supported yet"):
+        with pytest.raises(ValueError, match="Use --all-candidates.*--maximize or --minimize"):
             ComparisonConfig.model_validate(payload)
 
     def test_candidate_agent_list_must_match_candidate_count(self):
@@ -1063,6 +1063,7 @@ class TestComparisonConfig:
             ({"maximize": "reward", "candidate_rollouts_jsonl_fpaths": [[]]}, "candidate_rollouts_jsonl_fpaths"),
             ({"maximize": " "}, "maximize"),
             ({"selection_simulation_seed": 7}, "require --maximize or --minimize"),
+            ({"all_candidates": True, "selection_simulation_trials": 500}, "require --maximize or --minimize"),
             ({"minimize": "latency", "selection_simulation_seed": 2**64}, "selection_simulation_seed"),
             ({"minimize": "latency", "selection_simulation_trials": 0}, "selection_simulation_trials"),
             ({"minimize": "latency", "selection_simulation_trials": True}, "selection_simulation_trials"),
@@ -1087,7 +1088,7 @@ class TestComparisonConfig:
         """Both per-candidate lists name their own field and say what to do, in one shared wording."""
         with pytest.raises(ValueError, match=f"{field_name} has 2 entries but 1 candidate"):
             ComparisonConfig.model_validate(self._config(**payload_kwargs))
-        with pytest.raises(ValueError, match="Give one entry per candidate, in the same order"):
+        with pytest.raises(ValueError, match="Give one entry per candidate source, in the same order"):
             ComparisonConfig.model_validate(self._config(**payload_kwargs))
 
 
@@ -1150,6 +1151,37 @@ class TestCliFlagTranslation:
         assert config.candidate_groups == ["x", "y"]
         assert config.minimize == "latency_ms"
         assert (config.selection_simulation_seed, config.selection_simulation_trials) == (7398, 100_000)
+
+    @pytest.mark.parametrize("direction", [[], ["--maximize", "mean/reward"]])
+    def test_all_candidates_preserves_checkpoint_groups_and_source_overrides(self, direction):
+        config = self._config(
+            [
+                "eval",
+                "compare",
+                "--all-candidates",
+                "--baseline",
+                "[b1,b2]",
+                "--candidates",
+                "[a,[c1,c2]]",
+                "--candidates-agg-metrics",
+                "a.json,c1.json,c2.json",
+                "--baseline-agents",
+                "base_agent",
+                "--candidate-agents",
+                "candidate_agent",
+                *direction,
+            ]
+        )
+        assert config.all_candidates
+        assert config.maximize == ("mean/reward" if direction else None)
+        assert config.candidate_groups == ["a", ["c1", "c2"]]
+        assert config.candidate_aggregate_metrics_fpaths == ["a.json", "c1.json", "c2.json"]
+        assert config.baseline_agent_names == ["base_agent"]
+        assert config.candidate_agent_names == ["candidate_agent"]
+
+    def test_all_candidates_with_one_group_matches_pooled_candidate_config(self):
+        args = ["eval", "compare", "--baseline", "base", "--all-candidates", "--candidate-agents", "first,second"]
+        assert self._config([*args, "--candidates", "[[c1,c2]]"]) == self._config([*args, "--candidate-runs", "c1,c2"])
 
     def test_bracketed_baseline_alias_in_ordinary_comparison(self):
         options = ["eval", "compare", "--candidate-runs", "c1,c2"]
@@ -2190,3 +2222,80 @@ def test_selection_protects_losing_checkpoint_aggregate_from_report_overwrite(tm
         run_comparison(config, "gym eval compare")
     assert original.read_bytes() == before
     assert not (output / "compare_report.md").exists()
+
+
+@pytest.mark.parametrize("rank", [False, True])
+def test_all_candidates_cli_displays_each_delta_under_its_checkpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], rank: bool
+) -> None:
+    from nemo_gym.cli.main import main
+
+    def run(name: str, scores: tuple[float, ...]) -> str:
+        entry = _selection_entry(name, scores)
+        entry["key_metrics"] = {"score": mean(scores)}
+        return str(_write_run(tmp_path, name, [entry]))
+
+    base = run("baseline", (1.0, 3.0))
+    low = run("short", (0.0, 2.0))
+    high = run("long", (4.0, 6.0))
+    output = tmp_path / "report"
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "gym",
+            "eval",
+            "compare",
+            "--baseline",
+            base,
+            "--candidates",
+            f"{low},{high}",
+            "--all-candidates",
+            *(["--maximize", "score"] if rank else []),
+            "--output-dir",
+            str(output),
+        ],
+    )
+    main()
+
+    terminal = capsys.readouterr().out
+    markdown = (output / "compare_report.md").read_text()
+    report = orjson.loads((output / "compare_report.json").read_bytes())
+    assert [pair["candidate_index"] for pair in report["comparisons"]] == [0, 1]
+    assert [item["rollouts_jsonl_fpath"] for item in report["candidates"]] == [low, high]
+    first_title = "Candidate 1 vs baseline"
+    second_title = "Candidate 2 vs baseline" + (" (selected)" if rank else "")
+    first_table, second_table = terminal.split(f"{first_title} — Key metrics")[1].split(
+        f"{second_title} — Key metrics"
+    )
+    assert "-1.0000 (-50.0%)" in first_table
+    assert "+3.0000 (+150.0%)" in second_table
+    first, second = markdown.split(f"## {first_title}\n")[1].split(f"## {second_title}\n")
+    for section, name, delta in [(first, "short", "-1.0000"), (second, "long", "+3.0000")]:
+        assert f"| Run | `baseline` | `{name}` |" in section
+        assert f"| `score` | {delta} (" in section
+        assert "Metrics present in only one run" not in section
+    if rank:
+        assert report["selection"]["winner_index"] == 1
+        assert "| `score` | +3.0000 | +" in markdown
+        assert "Screening delta (candidate − baseline): +3.0000." in terminal
+    else:
+        assert "selection" not in report
+        assert "Estimated selection bias" not in markdown
+
+
+@pytest.mark.parametrize("select", [False, True])
+def test_all_candidates_preserves_single_checkpoint_report(tmp_path: Path, select: bool) -> None:
+    baseline = _write_run(tmp_path, "baseline", [_selection_entry(AGENT, (1.0, 3.0))])
+    candidate = _write_run(tmp_path, "candidate", [_selection_entry(AGENT, (2.0, 4.0))])
+    config = ComparisonConfig(
+        baseline_rollouts_jsonl_fpath=str(baseline),
+        candidate_rollouts_jsonl_fpaths=[str(candidate)],
+        maximize="score" if select else None,
+    )
+    ordinary = build_comparison_result(config, "gym eval compare")
+    flagged = build_comparison_result(config.model_copy(update={"all_candidates": True}), "gym eval compare")
+    flagged.generated_at = ordinary.generated_at
+    assert flagged.model_dump_json() == ordinary.model_dump_json()
+    assert render_markdown(flagged) == render_markdown(ordinary)
+    assert summary_lines(flagged, []) == summary_lines(ordinary, [])
+    assert "candidate_index" not in flagged.comparisons[0].model_dump()

@@ -25,7 +25,7 @@ from nemo_gym._moved_paths import moved_names_getattr
 from nemo_gym.config.secret_utils import hide_secrets_in_overrides
 from nemo_gym.eval.comparison.diff import compare_runs
 from nemo_gym.eval.comparison.loading import (
-    SourceAgentSelection,
+    LoadedRun,
     build_loaded_run,
     combine_run_files,
     load_agg_metrics_file,
@@ -34,8 +34,8 @@ from nemo_gym.eval.comparison.loading import (
 )
 from nemo_gym.eval.comparison.pooling import pool_loaded_runs
 from nemo_gym.eval.comparison.report import write_reports
-from nemo_gym.eval.comparison.schema import ComparisonConfig, ComparisonResult
-from nemo_gym.eval.comparison.selection import select_checkpoint
+from nemo_gym.eval.comparison.schema import ComparisonConfig, ComparisonResult, RunFile
+from nemo_gym.eval.comparison.selection import load_checkpoints, select_checkpoint
 from nemo_gym.package_info import __version__
 
 
@@ -47,6 +47,19 @@ def invoked_command() -> str:
 def _candidate_paths(config: ComparisonConfig) -> list[str]:
     groups = config.pooled_candidate_rollouts_jsonl_fpaths or config.candidate_rollouts_jsonl_fpaths
     return [path for group in groups for path in ([group] if isinstance(group, str) else group)]
+
+
+def _load_runs(files: list[RunFile], agents: tuple[str, ...], *, pooled: bool) -> list[LoadedRun]:
+    runs = [build_loaded_run(source, agent) for source, agent in zip(files, agents, strict=True)]
+    if pooled:
+        return [pool_loaded_runs(runs, source_labels=[str(source.aggregate_metrics_fpath) for source in files])]
+    return runs
+
+
+def _summarize_runs(files: list[RunFile], agents: list[tuple[str, ...]], *, pooled: bool) -> list[RunFile]:
+    if pooled:
+        return [combine_run_files(files, agent_names_by_source=list(zip(*agents, strict=True)))]
+    return files
 
 
 def build_comparison_result(config: ComparisonConfig, command: str) -> ComparisonResult:
@@ -76,15 +89,39 @@ def build_comparison_result(config: ComparisonConfig, command: str) -> Compariso
         )
         for index, fpath in enumerate(candidate_paths)
     ]
-    winner = None
+    comparisons = []
+    selection = None
     if config.candidate_groups is not None:
-        winner = select_checkpoint(
+        baseline_agents, checkpoints = load_checkpoints(
             config, groups=config.candidate_groups, baseline_files=baseline_files, candidate_files=candidate_files
         )
-        record = winner.selection.candidates[winner.selection.winner_index]
-        candidate_files = winner.files
-        candidate_pooled = winner.run.pooled
-        selections = [SourceAgentSelection(winner.baseline_agents, tuple(record.agents))]
+        metric = config.maximize or config.minimize
+        if metric is not None:
+            selection, bias = select_checkpoint(checkpoints, metric=metric, config=config)
+        (baseline_run,) = _load_runs(baseline_files, baseline_agents, pooled=baseline_pooled)
+        expanded = config.all_candidates and len(checkpoints) > 1
+        candidate_summaries = []
+        for index, checkpoint in enumerate(checkpoints):
+            if selection is not None and not expanded and index != selection.winner_index:
+                continue
+            comparison = compare_runs(
+                baseline_run,
+                [checkpoint.run],
+                confidence_level=config.confidence_level,
+                allow_no_common_metrics=True,
+            )
+            if selection is not None and index == selection.winner_index:
+                row = next(row for row in comparison.metrics if row.metric == selection.metric)
+                row.candidates[0].expected_selection_bias = bias
+            (summary,) = _summarize_runs(
+                checkpoint.files, [tuple(part.agent_name for part in checkpoint.parts)], pooled=checkpoint.run.pooled
+            )
+            if expanded:
+                comparison.candidate_index = index
+                summary = summary.model_copy(update={"index": index})
+            comparisons.append(comparison)
+            candidate_summaries.append(summary)
+        baseline_agent_selections = [baseline_agents]
         warnings, skipped = [], {}
     else:
         selections, warnings, skipped = resolve_source_agent_selections(
@@ -95,72 +132,20 @@ def build_comparison_result(config: ComparisonConfig, command: str) -> Compariso
             baseline_agent_names=config.baseline_agent_names,
             candidate_agent_names=config.candidate_agent_names,
         )
+        for agents in selections:
+            if baseline_pooled or candidate_pooled:
+                validate_independent_sources(
+                    baseline_files=baseline_files, candidate_files=candidate_files, selection=agents
+                )
+            (baseline_run,) = _load_runs(baseline_files, agents.baseline_agents, pooled=baseline_pooled)
+            candidate_runs = _load_runs(candidate_files, agents.candidate_agents, pooled=candidate_pooled)
+            comparisons.append(compare_runs(baseline_run, candidate_runs, confidence_level=config.confidence_level))
+        candidate_summaries = _summarize_runs(
+            candidate_files, [agents.candidate_agents for agents in selections], pooled=candidate_pooled
+        )
+        baseline_agent_selections = [agents.baseline_agents for agents in selections]
 
-    comparisons = []
-    for selection in selections:
-        if winner is None and (baseline_pooled or candidate_pooled):
-            validate_independent_sources(
-                baseline_files=baseline_files, candidate_files=candidate_files, selection=selection
-            )
-        baseline_runs = [
-            build_loaded_run(source, agent) for source, agent in zip(baseline_files, selection.baseline_agents)
-        ]
-        baseline_run = (
-            pool_loaded_runs(
-                baseline_runs,
-                source_labels=[str(source.aggregate_metrics_fpath) for source in baseline_files],
-            )
-            if baseline_pooled
-            else baseline_runs[0]
-        )
-        if winner is not None:
-            candidate_runs = [winner.run]
-        else:
-            candidate_runs = [
-                build_loaded_run(run_file, agent)
-                for run_file, agent in zip(candidate_files, selection.candidate_agents)
-            ]
-            if candidate_pooled:
-                candidate_runs = [
-                    pool_loaded_runs(
-                        candidate_runs,
-                        source_labels=[str(source.aggregate_metrics_fpath) for source in candidate_files],
-                    )
-                ]
-        comparison = compare_runs(
-            baseline_run,
-            candidate_runs,
-            confidence_level=config.confidence_level,
-            allow_no_common_metrics=winner is not None,
-        )
-        if winner is not None:
-            row = next(row for row in comparison.metrics if row.metric == winner.selection.metric)
-            row.candidates[0].expected_selection_bias = winner.bias
-        comparisons.append(comparison)
-
-    baseline_summary = (
-        combine_run_files(
-            baseline_files,
-            agent_names_by_source=[
-                [selection.baseline_agents[index] for selection in selections] for index in range(len(baseline_files))
-            ],
-        )
-        if baseline_pooled
-        else baseline_files[0]
-    )
-    candidate_summaries = (
-        [
-            combine_run_files(
-                candidate_files,
-                agent_names_by_source=[
-                    [selection.candidate_agents[index] for selection in selections]
-                    for index in range(len(candidate_files))
-                ],
-            )
-        ]
-        if candidate_pooled
-        else candidate_files
-    )
+    (baseline_summary,) = _summarize_runs(baseline_files, baseline_agent_selections, pooled=baseline_pooled)
     return ComparisonResult(
         generated_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
         nemo_gym_version=__version__,
@@ -173,7 +158,7 @@ def build_comparison_result(config: ComparisonConfig, command: str) -> Compariso
         # Run-level warnings only. Per-comparison observations stay on their `AgentComparison.notes`
         # so the report renders each one once, under the agent it applies to.
         warnings=warnings,
-        selection=winner.selection if winner is not None else None,
+        selection=selection,
     )
 
 

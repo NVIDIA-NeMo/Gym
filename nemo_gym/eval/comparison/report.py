@@ -117,10 +117,18 @@ def _table(header: Sequence[str], alignments: Sequence[str], rows: Sequence[Sequ
     ]
 
 
-def _candidate_labels(result: ComparisonResult) -> List[str]:
-    if len(result.candidates) == 1:
+def _candidate_labels(candidates: Sequence[RunFile]) -> list[str]:
+    if len(candidates) == 1:
         return ["Candidate"]
-    return [f"Candidate {index + 1}" for index in range(len(result.candidates))]
+    return [f"Candidate {index + 1}" for index in range(len(candidates))]
+
+
+def _pair_title(result: ComparisonResult, comparison: AgentComparison) -> str:
+    index = comparison.candidate_index
+    if index is None:
+        return ""
+    selected = " (selected)" if result.selection is not None and index == result.selection.winner_index else ""
+    return f"Candidate {index + 1} vs baseline{selected}"
 
 
 def _selection_lines(result: ComparisonResult, *, markdown: bool = False) -> list[str]:
@@ -133,7 +141,8 @@ def _selection_lines(result: ComparisonResult, *, markdown: bool = False) -> lis
         paths = ", ".join(map(str, selection.candidates[index].run_paths))
         return f"checkpoint {index + 1} ({paths})"
 
-    value = next(row for row in result.comparisons[0].metrics if row.metric == selection.metric).candidates[0]
+    comparison = next(c for c in result.comparisons if c.candidate_index in (None, selection.winner_index))
+    value = next(row for row in comparison.metrics if row.metric == selection.metric).candidates[0]
     direction = "highest" if selection.direction == "maximize" else "lowest"
     lines = [
         f"Winner for {direction} {selection.metric}: {checkpoint(selection.winner_index)}.",
@@ -178,23 +187,20 @@ def _selection_lines(result: ComparisonResult, *, markdown: bool = False) -> lis
     return lines
 
 
-def _run_summary_table(result: ComparisonResult, comparison: AgentComparison) -> List[str]:
-    labels = _candidate_labels(result)
-
+def _run_summary_table(baseline: RunFile, runs: Sequence[RunFile], comparison: AgentComparison) -> list[str]:
     def row(name: str, baseline_cell: str, candidate_cells: Sequence[str]) -> List[str]:
         return [name, baseline_cell, *candidate_cells]
 
-    runs: Sequence[RunFile] = result.candidates
     rows = [
-        row("Run", f"`{result.baseline.label}`", [f"`{run.label}`" for run in runs]),
+        row("Run", f"`{baseline.label}`", [f"`{run.label}`" for run in runs]),
         row(
             "Rollouts",
-            "See pooled sources" if result.baseline.sources else f"`{result.baseline.rollouts_jsonl_fpath}`",
+            "See pooled sources" if baseline.sources else f"`{baseline.rollouts_jsonl_fpath}`",
             ["See pooled sources" if run.sources else f"`{run.rollouts_jsonl_fpath}`" for run in runs],
         ),
         row(
             "Aggregate metrics",
-            "See pooled sources" if result.baseline.sources else f"`{result.baseline.aggregate_metrics_fpath}`",
+            "See pooled sources" if baseline.sources else f"`{baseline.aggregate_metrics_fpath}`",
             ["See pooled sources" if run.sources else f"`{run.aggregate_metrics_fpath}`" for run in runs],
         ),
         row(
@@ -209,14 +215,14 @@ def _run_summary_table(result: ComparisonResult, comparison: AgentComparison) ->
             [str(count if count is not None else "unknown") for count in comparison.candidate_repeat_counts],
         ),
     ]
-    header = ["", "Baseline", *labels]
+    header = ["", "Baseline", *_candidate_labels(runs)]
     alignments = ["---"] * len(header)
     return _table(header, alignments, rows)
 
 
 def _pooled_source_tables(result: ComparisonResult) -> List[str]:
     lines: List[str] = []
-    for label, run in (("Baseline", result.baseline), *zip(_candidate_labels(result), result.candidates)):
+    for label, run in (("Baseline", result.baseline), *zip(_candidate_labels(result.candidates), result.candidates)):
         if not run.sources:
             continue
         lines += ["", f"### {label} pooled sources", ""]
@@ -342,7 +348,6 @@ def _select_shown_flips(summary: FlipSummary) -> List:
 
 
 def render_markdown(result: ComparisonResult) -> str:
-    candidate_labels = _candidate_labels(result)
     lines: List[str] = ["# gym eval compare", ""]
     if result.selection is not None:
         lines += ["### Checkpoint selection", "", "\n\n".join(_selection_lines(result, markdown=True)), ""]
@@ -351,16 +356,22 @@ def render_markdown(result: ComparisonResult) -> str:
         lines.append("")
 
     for comparison in result.comparisons:
-        if len(result.comparisons) > 1:
+        candidates = result.candidates
+        if comparison.candidate_index is not None:
+            candidates = [result.candidates[comparison.candidate_index]]
+            lines += [f"## {_pair_title(result, comparison)}", ""]
+        elif len(result.comparisons) > 1:
             lines += [f"## Agent: `{comparison.baseline_agent}`", ""]
-        lines += _run_summary_table(result, comparison)
-        lines += [
-            "",
-            f"Generated {result.generated_at} by nemo-gym {result.nemo_gym_version}.",
-            "",
-            f"Command: `{result.command}`",
-            "",
-        ]
+        candidate_labels = _candidate_labels(candidates)
+        lines += _run_summary_table(result.baseline, candidates, comparison)
+        lines.append("")
+        if comparison.candidate_index in (None, 0):
+            lines += [
+                f"Generated {result.generated_at} by nemo-gym {result.nemo_gym_version}.",
+                "",
+                f"Command: `{result.command}`",
+                "",
+            ]
 
         key_rows = [row for row in comparison.metrics if row.is_key_metric]
         other_rows = [row for row in comparison.metrics if not row.is_key_metric]
@@ -371,7 +382,7 @@ def render_markdown(result: ComparisonResult) -> str:
         else:
             lines += [
                 "No key metrics could be pooled for this agent; see Notes."
-                if result.baseline.sources or any(run.sources for run in result.candidates)
+                if result.baseline.sources or any(run.sources for run in candidates)
                 else "No key metrics were recorded for this agent."
             ]
         lines += ["", _ci_footnote(result.confidence_level), ""]
@@ -391,7 +402,7 @@ def render_markdown(result: ComparisonResult) -> str:
             label = f" — {candidate_labels[index]}" if len(comparison.flips) > 1 else ""
             lines += _flip_section(summary, label)
 
-        one_sided = [row for row in comparison.metrics if len(row.present_in) < 1 + len(result.candidates)]
+        one_sided = [row for row in comparison.metrics if len(row.present_in) < 1 + len(candidates)]
         if one_sided:
             lines += [
                 "### Metrics present in only one run",
@@ -466,13 +477,14 @@ def write_reports(result: ComparisonResult, output_dir: Path, report_format: str
 
 
 def render_key_metrics_tables(result: ComparisonResult) -> List["Table"]:
-    """One Rich table of key metrics per compared agent, for the terminal recap."""
+    """Render a terminal table of key metrics for each baseline and candidate comparison."""
     from rich.markup import escape
     from rich.table import Table
 
     tables: List["Table"] = []
     for comparison in result.comparisons:
-        table = Table(title=f"Key metrics — {comparison.baseline_agent}")
+        pair = _pair_title(result, comparison)
+        table = Table(title=f"{pair} — Key metrics" if pair else f"Key metrics — {comparison.baseline_agent}")
         table.add_column("Metric")
         table.add_column(DELTA_HEADER, justify="right")
         table.add_column(_delta_ci_header(result.confidence_level))
@@ -503,14 +515,17 @@ def summary_lines(result: ComparisonResult, written: Sequence[Path]) -> Tuple[st
     lines = [
         *(f"Baseline:  {source.aggregate_metrics_fpath}" for source in (result.baseline.sources or [result.baseline])),
         *(
-            f"Candidate: {source.aggregate_metrics_fpath}"
-            for run in result.candidates
+            f"{label}: {source.aggregate_metrics_fpath}"
+            for label, run in zip(_candidate_labels(result.candidates), result.candidates)
             for source in (run.sources or [run])
         ),
         f"Agents compared: {', '.join(sorted({c.baseline_agent for c in result.comparisons}))}",
         *_selection_lines(result),
     ]
     for comparison in result.comparisons:
+        pair = _pair_title(result, comparison)
+        if pair and comparison.flips:
+            lines.append(pair)
         for summary in comparison.flips:
             if summary.mode == "binary":
                 lines.append(

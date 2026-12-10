@@ -389,7 +389,7 @@ def test_grouped_input_contracts_are_validated(payload, message):
 
 
 def test_existing_candidates_argument_still_means_separate_candidates():
-    with pytest.raises(ValueError, match="comparing more than 1 candidate is not supported yet"):
+    with pytest.raises(ValueError, match="2 candidates were given.*--all-candidates"):
         ComparisonConfig(baseline_rollouts_jsonl_fpath="base", candidate_rollouts_jsonl_fpaths=["c1", "c2"])
 
 
