@@ -260,7 +260,7 @@ def build_openclaw_observation_tree(
             capture_correlated=capture_correlated,
             model_ref=model_ref,
             runtime_log=runtime_log if parent_id is None else "",
-            own_events=own_events,
+            own_events=own_events if len(own_events) < len(events) else None,
         )
         combined.gaps.extend(gap for gap in bundle.gaps if gap.code != "subagent_hierarchy_unavailable")
         invocation = next((record for record in bundle.records if isinstance(record, AgentInvocation)), None)
@@ -377,18 +377,16 @@ def build_openclaw_observations(
         bundle.gaps.append(ObservationGap(code="agent_transcript_unavailable"))
         return bundle
 
-    copied_tool_calls: set[Any] = set()
+    visible_tools = _model_visible_tool_calls(conversation)
     if own_events is not None:
-        own_events = list(own_events)
-        own = {id(event) for event in own_events}
-        for message in openclaw_model_call_messages(event for event in events if id(event) not in own):
-            content = message.get("content")
-            copied_tool_calls.update(
-                part["id"]
-                for part in (content if isinstance(content, list) else [])
-                if isinstance(part, dict) and isinstance(part.get("id"), str)
-            )
-        events = own_events
+        # A fork's records come from its own events; the entries it copied only stay in its conversation.
+        events = list(own_events)
+        visible_tools = [
+            (part["id"], part.get("name"))
+            for message in openclaw_model_call_messages(events)
+            for part in (message["content"] if isinstance(message.get("content"), list) else [])
+            if isinstance(part, dict) and part.get("type") == "toolCall" and isinstance(part.get("id"), str)
+        ]
     response_ids = list(
         dict.fromkeys(
             response_id
@@ -429,13 +427,8 @@ def build_openclaw_observations(
         and len({run_id for run_id, _ in completed}) == 1
         and [int(count) for _, count in completed] == list(range(1, compaction_count + 1))
     )
-    visible_tools = _model_visible_tool_calls(conversation)
     tool_counts = Counter(call_id for call_id, _ in visible_tools)
-    tool_metadata = {
-        call_id: tool_name
-        for call_id, tool_name in visible_tools
-        if tool_counts[call_id] == 1 and call_id not in copied_tool_calls
-    }
+    tool_metadata = {call_id: tool_name for call_id, tool_name in visible_tools if tool_counts[call_id] == 1}
     for call_id, count in tool_counts.items():
         if count > 1:
             bundle.gaps.append(

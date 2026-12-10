@@ -146,15 +146,14 @@ def test_turn_ends_when_the_gateway_is_idle_and_prints_the_commands_result(openc
         "payloads": [{"text": "I'll wait for its completion event.", "mediaUrl": None}],
         "meta": {"yielded": True, "agentMeta": {"usage": {"input": 7, "output": 3}}},
     }
-    (openclaw / "agent.stdout").write_text(
-        json.dumps({"runId": "run-1", "status": "ok", "summary": "completed", "result": first_turn})
-    )
+    printed = json.dumps({"runId": "run-1", "status": "ok", "summary": "completed", "result": first_turn})
+    (openclaw / "agent.stdout").write_text(printed)
     process = start(openclaw)
     stdout, stderr = process.communicate(timeout=60)
 
     assert process.returncode == 0, stderr
-    # The shape `openclaw agent --local --json` prints: the result alone.
-    assert json.loads(stdout) == first_turn
+    # What the command printed, once the Gateway is idle; the adapter reads the result from it.
+    assert stdout == printed
     gateway = json.loads((openclaw / "gateway.json").read_text())
     agent = json.loads((openclaw / "agent.json").read_text())
     assert gateway["args"] == ["run", "--port", gateway["port"]]
@@ -182,7 +181,7 @@ def test_turn_ends_with_its_answer_while_a_background_command_still_runs(opencla
     stdout, stderr = process.communicate(timeout=60)
 
     assert process.returncode == 0, stderr
-    assert json.loads(stdout)["payloads"] == answer["payloads"]
+    assert json.loads(stdout)["result"] == answer
     # The wait lasts while a run is active beside the background command, then two more polls confirm that only
     # the background command is left. The Gateway never answered `ready`.
     prepares = [call for call in calls(openclaw) if call["method"] == "gateway.suspend.prepare"]
@@ -299,7 +298,7 @@ def test_failed_requests_are_retried_below_the_limit(openclaw: Path, script: lis
 
     assert process.returncode == 0, stderr
     assert prepares(openclaw) == requests
-    assert json.loads(stdout) == {"payloads": [], "meta": {}}
+    assert json.loads(stdout) == {"result": {"payloads": [], "meta": {}}}
     assert (openclaw / "order.log").read_text().splitlines() == ["agent ran", "gateway idle", "gateway stopped"]
 
 

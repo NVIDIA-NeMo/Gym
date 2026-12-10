@@ -4,7 +4,7 @@
 // Run one OpenClaw turn through a Gateway of its own, for sessions that offer sub-agents (the README's
 // "Sub-agents" section says why). Starts `openclaw gateway run` on a free loopback port with a token it generates,
 // sends the turn with `openclaw agent --json`, waits until the Gateway reports no active work, stops the Gateway
-// and prints the turn's result in the shape `openclaw agent --local --json` prints, `{payloads, meta}`.
+// and prints what that command printed: `{runId, status, summary, result}`, whose `result` the adapter reads.
 // The Gateway's log goes to stderr. A stop signal stops the turn and the Gateway; the exit status is the
 // `openclaw agent` command's, or 1 when the Gateway did not start or the wait for it to finish failed.
 //
@@ -167,13 +167,4 @@ try {
 }
 // A stopped turn has no result: the signal handler ends the process.
 if (stopping) await new Promise(() => {});
-
-// The Gateway prints {runId, status, summary, result}; `--local` prints the result alone.
-let envelope = null;
-try {
-  const parsed = JSON.parse(stdout);
-  envelope = parsed?.result && typeof parsed.result === "object" ? parsed.result : parsed;
-} catch {
-  // Not one JSON document: print what the command printed.
-}
-process.stdout.write(envelope ? `${JSON.stringify(envelope, null, 2)}\n` : stdout, () => process.exit(status));
+process.stdout.write(stdout, () => process.exit(status));

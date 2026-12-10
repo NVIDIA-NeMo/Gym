@@ -65,6 +65,7 @@ from nemo_gym.config import ModelServerRef, ResourcesServerRef, get_global_confi
 from nemo_gym.core import (
     AGENT_INVALID_OUTPUT,
     AGENT_ROUTE_FAILED,
+    AGENT_RUN_ERROR,
     AGENT_RUNTIME_UNSUPPORTED,
     AGENT_TIMEOUT,
     MODEL_CONTEXT_LIMIT,
@@ -1573,6 +1574,9 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         ]
         try:
             envelope = _decode_last_json_dict_suffix(stdout) or {}
+            if state.subagents and isinstance(envelope.get("result"), dict):
+                # The Gateway prints {runId, status, summary, result}; `--local` prints the result alone.
+                envelope = envelope["result"]
             fallback = _openclaw_output_items(envelope)
         except (TypeError, ValueError, AttributeError):
             fallback = []
@@ -1732,6 +1736,19 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
                     runtime_log=artifacts.get("stderr.log", ""),
                     capture_correlated=capture_correlated,
                 )
+                for record in state.observations.records:
+                    if getattr(record, "parent_invocation_id", None) and record.status == "failed":
+                        # Observed for the activation: the root session's response stays its own.
+                        observe_failure(
+                            NgFailureEvent(
+                                boundary="harness",
+                                failure_kind=AGENT_RUN_ERROR,
+                                failure_reason=f"OpenClaw sub-agent {record.invocation_id} failed",
+                                operation="openclaw.subagent",
+                                operation_id=record.invocation_id[:128],
+                                stage="agent",
+                            )
+                        )
             else:
                 state.observations = build_openclaw_observations(
                     session_id,

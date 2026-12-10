@@ -11,6 +11,7 @@ import pytest
 from fastapi.testclient import TestClient
 from omegaconf import OmegaConf
 
+from nemo_gym.core import FailureHeader
 from nemo_gym.models import CaptureStore
 from responses_api_agents.openclaw_agent import app as openclaw_app
 from responses_api_agents.openclaw_agent import observability as openclaw_observability
@@ -124,7 +125,10 @@ def export_session_tree(
 
 def run_session(agent, *, prompt: str = "task"):
     """Seed a session, run one activation and close it; return the response and the close response."""
-    with TestClient(agent.setup_webserver()) as client:
+    webserver = agent.setup_webserver()
+    # The server's failure middleware, so a reply carries its failure report.
+    agent.setup_exception_middleware(webserver)
+    with TestClient(webserver) as client:
         created = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json"))
         created.raise_for_status()
         response = client.post("/ng-rollout/openclaw-smoke-a2/v1/responses", json={"input": prompt})
@@ -143,6 +147,7 @@ def test_subagents_are_off_by_default_and_the_turn_runs_locally(setup):
     response, _ = run_session(agent)
 
     assert response.status_code == 200, response.text
+    assert FailureHeader.decode(response.headers) is None
     directory = sandbox.directory
     runtime = f"/tmp/nemo-gym-openclaw-node-24.22.3-{agent.config.openclaw_version}"
     payload = staged(sandbox)
@@ -270,6 +275,22 @@ def test_a_sub_agents_calls_and_transcript_are_reported_with_the_root_sessions_a
     assert "subagent_spawn_tool_unavailable" not in codes
     assert "subagent_hierarchy_unavailable" not in codes
     assert "agent_transcript_unavailable" not in codes
+
+
+def test_the_result_is_read_from_the_envelope_the_gateway_prints(setup):
+    agent, sandbox = setup
+    agent.config.openclaw_version = "2026.11.5"
+    agent.config.subagents = True
+    # The transcript's last call holds no text, so the answer is the one in the command's output.
+    final = message("assistant", responseId="call-1", content=[], usage={"input": 1, "output": 1}, stopReason="stop")
+    sandbox.events = "\n".join(json.dumps(event) for event in [message("user", content="task"), final])
+    result = {"payloads": [{"text": "PONG"}], "meta": {}}
+    sandbox.stdout = json.dumps({"runId": "run-1", "status": "ok", "summary": "completed", "result": result})
+    export_session_tree(sandbox, children={})
+
+    response, _ = run_session(agent)
+
+    assert response.json()["output"][-1]["content"][0]["text"] == "PONG"
 
 
 def test_two_sub_agents_one_nested_under_the_other_are_reported_with_their_parents_and_usage(setup):
@@ -411,6 +432,14 @@ def test_a_sub_agents_status_is_what_its_last_own_model_call_establishes(setup, 
         record for record in closed.json()["agent_observations"]["records"] if record["kind"] == "agent_invocation"
     ]
     assert (root["status"], sub_agent["invocation_id"], sub_agent["status"]) == ("completed", CHILD_KEY, status)
+    # A failed sub-agent is one observed failure of the activation, which names it and fails nothing.
+    report = FailureHeader.decode(response.headers)
+    assert (report is not None) == (status == "failed")
+    if report is not None:
+        assert report.failure_id is None
+        assert [(event.failure_kind, event.operation, event.operation_id) for event in report.events.values()] == [
+            ("agent_run_error", "openclaw.subagent", CHILD_KEY)
+        ]
     # A gap names a sub-agent whose transcript was not exported.
     gaps = [(gap["code"], gap["invocation_id"]) for gap in closed.json()["agent_observations"]["gaps"]]
     assert (("agent_transcript_unavailable", CHILD_KEY) in gaps) == (child is None)

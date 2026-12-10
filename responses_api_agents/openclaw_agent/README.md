@@ -529,6 +529,10 @@ What the adapter reports:
   transcript with a copy of its parent's entries, which the transcript header's `inheritedThrough` field
   identifies. It keeps them in its conversation; the model calls, tool executions and context compactions they
   name stay with the session that made them, and their usage is counted once.
+- **Failures:** each `failed` sub-agent is one observed failure in the activation reply's failure report: a
+  harness failure of kind `agent_run_error` at stage `agent`, with the operation `openclaw.subagent` and the
+  sub-agent's invocation ID as its `operation_id`. The report selects no failure, so the root session's response
+  is unchanged.
 - **Collection:** one export of the session tree: the session index, the root's transcript and the transcripts of
   up to 64 other sessions. It fails as the export of a session without sub-agents does: without a transcript the
   run has no terminal assistant result and the request fails. A session the index lists without a transcript,
