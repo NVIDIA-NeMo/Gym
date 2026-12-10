@@ -282,28 +282,26 @@ def test_a_rejected_run_recomputes_its_aggregate_and_keeps_its_batch_status_in_l
 
 
 @pytest.mark.parametrize(
-    ("replies", "stop_after", "regrade", "dispatched", "kind"),
+    ("replies", "regrade", "dispatched", "kind"),
     [
-        pytest.param("ddddddd", 3, "", 3, "provider_credentials_rejected", id="still-refused"),
-        pytest.param("ddddddd", 3, "gg", 3, None, id="mixed"),
-        pytest.param("ddddddd", 3, "ggg", 3, None, id="provider-back"),
-        pytest.param("ddddddd", 3, "qqq", 3, "provider_quota_exhausted", id="refused-then-spent"),
-        pytest.param("fdddddd", 3, "g", 4, "provider_credentials_rejected", id="graded-then-refused"),
-        pytest.param("Qdddddd", 3, "d", 1, None, id="spent-then-one-refusal"),
-        pytest.param("Qdddddd", 0, "d", 1, None, id="spent-then-refusal-stop-off"),
+        pytest.param("ddddddd", "", 3, "provider_credentials_rejected", id="still-refused"),
+        pytest.param("ddddddd", "ggg", 3, "provider_credentials_rejected", id="graded-by-the-pass"),
+        pytest.param("ddddddd", "dgd", 3, "provider_credentials_rejected", id="refusals-between-grades"),
+        pytest.param("ddddddd", "qqq", 3, "provider_credentials_rejected", id="refused-then-spent"),
+        pytest.param("Qdddddd", "d", 1, "provider_quota_exhausted", id="spent-then-refused"),
+        pytest.param("Qdddddd", "g", 1, "provider_quota_exhausted", id="spent-then-graded"),
     ],
 )
-def test_a_strict_run_keeps_a_provider_stop_only_while_the_settled_run_shows_it(
-    tmp_path, monkeypatch, capsys, replies, stop_after, regrade, dispatched, kind
+def test_a_strict_run_keeps_the_collections_provider_stop_after_the_saved_answer_pass(
+    tmp_path, monkeypatch, capsys, replies, regrade, dispatched, kind
 ) -> None:
-    """After the saved-answer pass, a stop stands (exit 76, its diagnosis, its kind for the chain guard) while the
-    settled run shows it: a spent quota, or at least ``judge_access_denied_stop_after`` saved answers still refused.
-    Otherwise the run is retryable with no kind, so the chain's next segment runs the tasks the stop never started.
+    """A provider stop the collection raised stands after the saved-answer pass, whatever the pass grades: exit 76,
+    its diagnosis, and its kind for the chain guard, as on a run that is not strict. A provider that answers again
+    continues with gym eval resubmit --recover, as the stop's message says.
 
-    Replies, from the collector or the pass: d = judge 403, f = judge 500, q = spent judge quota with a reset ahead
-    (not graded again before it), Q = spent quota without a reset time (graded again by the pass). The pass acts on
-    the saved failures in order: g = graded, any other letter = failed again with that reply; failures past the
-    string stay as they were."""
+    Replies, from the collector or the pass: d = judge 403, q = spent judge quota with a reset ahead (not graded again
+    before it), Q = spent quota without a reset time (graded again by the pass). The pass acts on the saved failures
+    in order: g = graded, any other letter = failed again with that reply; failures past the string stay as they were."""
     from datetime import datetime, timedelta, timezone
 
     import orjson
@@ -332,12 +330,7 @@ def test_a_strict_run_keeps_a_provider_stop_only_while_the_settled_run_shows_it(
             "reward": 0.0,
         }
 
-    rows = {
-        "d": lambda: _judge_failed_row(403),
-        "f": lambda: _judge_failed_row(500),
-        "q": spent_row,
-        "Q": lambda: spent_row(resets=False),
-    }
+    rows = {"d": lambda: _judge_failed_row(403), "q": spent_row, "Q": lambda: spent_row(resets=False)}
     monkeypatch.setattr(collection, "get_global_config_dict", lambda: {})
     input_fpath = tmp_path / "input.jsonl"
     input_fpath.write_text(
@@ -363,7 +356,6 @@ def test_a_strict_run_keeps_a_provider_stop_only_while_the_settled_run_shows_it(
         "disable_aggregation": True,
         "require_complete": True,
         "num_samples_in_parallel": 1,
-        "judge_access_denied_stop_after": stop_after,
     }
     config = RolloutCollectionConfig(**run_config)
     calls = []
@@ -406,15 +398,10 @@ def test_a_strict_run_keeps_a_provider_stop_only_while_the_settled_run_shows_it(
 
     assert "were not re-judged" not in capsys.readouterr().out  # the pass saved every grade it was given
     assert len(calls) == dispatched and RolloutStore.read(output, import_legacy=False).coverage()["retryable"] > 0
-    assert raised.value.failure_kind == kind
-    if kind is None:
-        # No guarded kind is left, so the chain's next segment runs the remaining tasks.
-        assert raised.value.exit_code == 75 and "Resume unfinished work" in str(raised.value)
-        assert not marker.exists()
+    assert raised.value.exit_code == 76 and raised.value.failure_kind == kind
+    assert kind in GUARDED_DRIVER_FAILURE_KINDS and marker.read_text() == f"{kind}\n"
+    assert "gym eval resubmit --recover" in str(raised.value)
+    if kind == "provider_quota_exhausted":
+        assert "quota is exhausted (provider_quota_exhausted)" in str(raised.value)
     else:
-        assert raised.value.exit_code == 76 and kind in GUARDED_DRIVER_FAILURE_KINDS
-        assert marker.read_text() == f"{kind}\n"
-        if kind == "provider_quota_exhausted":
-            assert f"resets at {reset}" in str(raised.value)
-        else:
-            assert "denied access (HTTP 403)" in str(raised.value) and "Fix the key" in str(raised.value)
+        assert "denied access (HTTP 403)" in str(raised.value) and "Fix the key" in str(raised.value)

@@ -891,37 +891,35 @@ def _collect_and_rejudge(
         if not config.require_complete or _terminated:
             raise
         if not _rejudge_saved_judge_failures(global_config_dict, output, config, complete_only=True):
-            stop_after = getattr(config, "judge_access_denied_stop_after", 0)
-            raise _settled_rejection(output, rejected, stop_after=stop_after) from None
+            raise _settled_rejection(output, rejected) from None
         return
     _rejudge_saved_judge_failures(global_config_dict, output, config)
 
 
-def _settled_rejection(output: Path, rejected: BaseException, *, stop_after: int = 0) -> BaseException:
+_PROVIDER_STOP_KINDS = (PROVIDER_CREDENTIALS_REJECTED, PROVIDER_QUOTA_EXHAUSTED)
+
+
+def _settled_rejection(output: Path, rejected: BaseException) -> BaseException:
     """The rejection of a strict run as its settled state decides it, after the saved-answer pass.
 
     Whether unfinished work remains retryable is read from the Store again, so a pass that settled rows decides the
     retry, not the state before it. The collection's own progress still counts. Unreadable evidence keeps the
-    original rejection, and so does a provider stop whose cause the settled run still shows: its exit code and
-    message say what the operator must fix before another attempt can help. A provider stop the pass met instead
-    (a refused judge whose quota is now spent, say) ends the run with its own kind. ``stop_after`` is the run's
-    ``judge_access_denied_stop_after``.
+    original rejection. So does a provider stop (a spent quota or refused credentials): the pass does not overturn the
+    collection's evidence, and the stop's exit code and message say what the operator must fix before the run
+    continues with gym eval resubmit --recover.
     """
     from nemo_gym.rollouts import IncompleteEvaluationError, RolloutStore
     from nemo_gym.rollouts.rollout_recovery import unsettled_masked_note
 
+    if getattr(rejected, "exit_code", None) == 76 and getattr(rejected, "failure_kind", None) in _PROVIDER_STOP_KINDS:
+        return rejected
     try:
         store = RolloutStore.read(output, import_legacy=False)
         coverage = store.coverage() if store is not None else None
-        stops = _current_provider_stops(store.failures(), stop_after=stop_after) if coverage is not None else []
     except Exception:
         return rejected
     if coverage is None:
         return rejected
-    kind = getattr(rejected, "failure_kind", None)
-    provider_stop = getattr(rejected, "exit_code", None) == 76 and kind in _PROVIDER_STOP_KINDS
-    if provider_stop and stops:
-        return rejected if any(stop.failure_kind == kind for stop in stops) else stops[0]
     retryable = coverage["retryable"] > 0
     guidance = (
         "Resume unfinished work after resolving failures."
@@ -936,34 +934,8 @@ def _settled_rejection(output: Path, rejected: BaseException, *, stop_after: int
         retryable=retryable,
         # exit code 1 is a retryable rejection that made no progress; any other rejection keeps progress.
         made_progress=getattr(rejected, "exit_code", 75) != 1,
-        # A resolved provider stop must not stop the chain's next segment before it runs the remaining work.
-        failure_kind=None if provider_stop else kind,
+        failure_kind=getattr(rejected, "failure_kind", None),
     )
-
-
-_PROVIDER_STOP_KINDS = (PROVIDER_CREDENTIALS_REJECTED, PROVIDER_QUOTA_EXHAUSTED)
-
-
-def _current_provider_stops(failures: Sequence[Mapping[str, Any]], *, stop_after: int) -> list[BaseException]:
-    """The provider stops the settled run shows after the saved-answer pass, whichever stop ended its collection.
-
-    Judge refusals stop the run as in the collector: only ``stop_after`` or more saved answers still refused, and
-    never with ``stop_after`` 0. Fewer are per-call failures, whatever else the pass graded.
-    """
-    from nemo_gym.rollouts.rollout_collection import (
-        _credentials_rejected_stop,
-        _judge_access_denied_status,
-        _judge_access_denied_stop,
-        _quota_exhausted_stop,
-    )
-
-    denied = [status for row in failures if (status := _judge_access_denied_status(row))] if stop_after else []
-    stops = (
-        _quota_exhausted_stop(failures),
-        _credentials_rejected_stop(failures),
-        _judge_access_denied_stop(denied) if stop_after and len(denied) >= stop_after else None,
-    )
-    return [stop for stop in stops if stop is not None]
 
 
 def _saved_run_complete(output: Path) -> bool:
