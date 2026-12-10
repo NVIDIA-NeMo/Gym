@@ -19,9 +19,12 @@ mcp_atlas:
       sandbox_options: ${oc.select:mcp_atlas_sandbox_options,{}}
       sandbox_max_concurrency: 32
       sandbox_startup_timeout_s: 600
-      tool_call_timeout_s: 1860
+      tool_call_timeout_s: 60
       max_tool_calls: 100
       pass_threshold: 0.75
+      # pass: reward is 1 when coverage reaches pass_threshold (the upstream pass rate). coverage: reward is
+      # the claim coverage itself, for training. Scores are comparable only between runs of the same mode.
+      reward_mode: pass
       mask_service_errors: true
       judge_model_server:
         type: responses_api_models

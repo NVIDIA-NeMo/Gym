@@ -169,8 +169,11 @@ Running the sandboxed mode outside `gym` needs Gym's `sandbox` extra (`uv sync -
   - Verify extracts the actor's patch, stops its sandbox and runs Scale-SWE's native tests as a diagnostic, kept
     in `task_outcome`. That takes up to two more sandboxes of up to `evaluation_timeout` (1200 s) each, since an
     inconclusive result is retried once on a fresh sandbox. The native verdict never changes the reward.
-  - A run `opencode_agent` reports as `completed` is graded. One its deadline stopped (`incomplete`) or that
-    broke (`failed`) is masked as `partner_if:unscorable`.
+  - A run `opencode_agent` reports as `completed` is graded. One whose last reply was cut off at the output-token
+    limit (`incomplete` with `incomplete_details.reason: max_output_tokens`) fails every item as
+    `partner_if:truncated`, without a judge call. With `benchmarks/partner_if/config.yaml`, whose policy model server
+    sets no output cap, that is a reply that ran out of a vLLM endpoint's context window. Another `incomplete` run,
+    such as one its deadline stopped, or one that broke (`failed`) is masked as `partner_if:unscorable`.
   - Close, retire and shutdown stop any sandbox that verify did not, and `sandbox_config.ttl_s` is the backstop.
     Sandboxes live in the server's memory, so it requires `num_workers: 1`.
   - `VERIFIER_FIXTURE` grades `tests/swe_verifier_cases.jsonl` through `grade_if`, without the native tests.
