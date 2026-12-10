@@ -154,11 +154,16 @@ apt-get or apk when running as root; otherwise preinstall it.
 Online installation needs GitHub access, curl, tar, gzip and a Debian or RHEL CA
 bundle, and `sha256sum` for a release whose digests are pinned (`OPENCODE_RELEASE_SHA256` in `runtime.py`: 1.17.11,
 1.19.6, 2.2.7 and 2.3.2), which setup does not install. Missing required packages are installed with apt-get or apk as root;
-non-root images must preinstall them. OpenCode's grep and glob tools need `rg`:
-setup tries apt-get or apk as root and fails if `rg` is still missing, since those
-tools would otherwise fail inside the trajectory with no failure recorded. Preinstall
-it, pin one (see [Owner extensions](#owner-extensions)), or set
-`sandbox_ripgrep_download: true` to let OpenCode download ripgrep on demand, which
+non-root images must preinstall them. OpenCode's grep and glob tools need `rg`, and
+would otherwise fail inside the trajectory with no failure recorded. Setup runs
+`rg --version` on the task `PATH` and keeps a working `rg`. Without one, the agent
+server downloads ripgrep 15.1.0 on its own host (`x86_64` and `aarch64`), checks the
+release archive against its pinned SHA-256, caches it under
+`~/.cache/nemo_gym/opencode/ripgrep`, and uploads the executable, which is then staged
+like a pinned rg (see [Owner extensions](#owner-extensions)); a sandbox without network
+still gets one (`sandbox_ripgrep_upload`, on by default). With the upload off, setup tries
+apt-get or apk as root and fails if `rg` is still missing, unless
+`sandbox_ripgrep_download: true` lets OpenCode download ripgrep on demand, which
 needs GitHub access from the sandbox. Cached matching OpenCode runtimes need no
 runtime download. A pinned binary is never downloaded. Task dependencies are preserved.
 
@@ -540,7 +545,7 @@ killer's), is a retryable setup error.
 
 | Item | Fields | Where it goes | How to build it |
 | --- | --- | --- | --- |
-| ripgrep | `sandbox_ripgrep_path`, `sandbox_ripgrep_sha256` | `XDG_CACHE_HOME/opencode/bin/rg` in the session's private directories, where OpenCode 1.17.11 and 1.19.6 look after `PATH`; it stays off task shells' `PATH`. Must answer `--version`. Replaces the installer's package install | ripgrep 15.1.0, which OpenCode 1.17.11 and 1.19.6 would download (`ripgrep-15.1.0-<arch>-unknown-linux-musl`) |
+| ripgrep | `sandbox_ripgrep_path`, `sandbox_ripgrep_sha256` | `XDG_CACHE_HOME/opencode/bin/rg` in the session's private directories, where OpenCode 1.17.11 and 1.19.6 look after `PATH`; it stays off task shells' `PATH`. Must answer `--version`. Replaces the installer's package install and the agent server's upload (`sandbox_ripgrep_upload`) | ripgrep 15.1.0, which OpenCode 1.17.11 and 1.19.6 would download (`ripgrep-15.1.0-<arch>-unknown-linux-musl`) |
 | Plugin dependencies | `sandbox_plugin_dependencies_path`, `sandbox_plugin_dependencies_sha256` | Unpacked into `XDG_CONFIG_HOME/opencode` before launch by the sandbox's `tar`, once the agent server has checked a download of the verified copy: members must be files, folders or links that stay inside it, no member path or link target may pass through a link, and none may carry setuid, setgid or sticky bits; npm's `node_modules/.bin` links pass | See below |
 | Plugin dependency packages | `sandbox_plugin_dependency_packages_dir` | Instead of that archive, the npm tarballs that `plugin_dependencies/<version>/packages.sha256` lists for the configured release, each in that folder as `<SHA-256>.tgz`. Each is checked like the archive, may hold only files and folders under one top folder, and unpacks without it at its `node_modules` path, and the release's `package.json` and `package-lock.json` follow. Suits a store that mirrors npm tarballs | See below |
 
