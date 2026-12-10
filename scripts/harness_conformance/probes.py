@@ -7,6 +7,7 @@ import asyncio
 import json
 import shlex
 from dataclasses import dataclass, field
+from itertools import pairwise
 from pathlib import Path
 from time import time
 from uuid import uuid4
@@ -604,6 +605,34 @@ class Probe:
             app.post(prefix + "/verify")(observe_verifier(verify, enabled=True))
             app.post(prefix + "/bash")(bash)
         return app
+
+
+class OpenCodeCompactionProbe(Probe):
+    """Recognize the call and result pairs OpenCode flattens into its summary request."""
+
+    def _observe_tool_results(self, body: dict) -> None:
+        super()._observe_tool_results(body)
+        index = len(self.attempts)
+        if index >= len(self.responses) or self.responses[index]["kind"] != "summary":
+            return
+        messages = body.get("messages") or []
+        if not messages or messages[-1].get("role") != "user":
+            return
+        content = messages[-1].get("content")
+        if not isinstance(content, str):
+            return
+        _, start, rest = content.partition("\n<conversation>\n")
+        transcript, end, _ = rest.partition("\n</conversation>")
+        if not (start and end):
+            return
+        pairs = set(pairwise(transcript.splitlines()))
+        for call in self.tool_calls:
+            arguments = json.dumps(call["arguments"], separators=(",", ":"), ensure_ascii=False)
+            invocation = f"[Assistant tool call]: {call['name']}({arguments})"
+            result = f"[Tool result]: {call['token']}"
+            if not call["result_seen"] and (invocation, result) in pairs:
+                call["result_seen"] = True
+                call["outputs"].append(call["token"])
 
 
 @dataclass

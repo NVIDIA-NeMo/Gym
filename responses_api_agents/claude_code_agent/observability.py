@@ -145,15 +145,13 @@ def _is_answered_compaction_request(call: ModelCallRecord) -> bool:
 def _compaction_request_used_tokens(call: ModelCallRecord) -> bool:
     """Whether a request for the summary of a compaction used tokens, as far as the capture can tell.
 
-    An answered request used tokens. A request that was not answered is taken to have used tokens too where the
-    model server began a successful answer, unless the record counts zero input tokens and zero output tokens. Such
-    a record holds the counts that the stream of the answer stated before it ended, or no count where the capture
-    read none, as for a stream that raised or was cancelled. A model server writes zeros for a request that its
-    backend refused before the model ran.
+    A request is taken to have used tokens where the model server began a successful answer, also where the answer
+    was not completed. The exception is an answer whose record states the ``response_source`` ``local``: the model
+    server wrote that answer itself. To a request for a summary that Claude Code sends, ``vllm_model`` writes such
+    an answer only where its backend refused the request for its length, so the model did not run. The token
+    counts of the record are not read, because a model server also writes zeros where its backend states no usage.
     """
-    return _is_answered_compaction_request(call) or (
-        _began_compaction_answer(call) and (call.tokens_in, call.tokens_out) != (0, 0)
-    )
+    return _began_compaction_answer(call) and call.response_source != "local"
 
 
 def _request_session(call: ModelCallRecord) -> str | None:
@@ -986,8 +984,8 @@ def captured_claude_code_usage(
     - the invocations name no call;
     - a named call lacks a token count.
 
-    A request for a summary used tokens where it was answered. A request that was not answered is taken to have
-    used tokens too where the model server began a successful answer, unless its record counts zero tokens
+    A request for a summary is taken to have used tokens where the model server began a successful answer, also
+    where the answer was not completed, unless its record states the ``response_source`` ``local``
     (``_compaction_request_used_tokens``). ``associate_claude_code_compaction_calls`` names an unowned request for
     a summary only where the request was answered, the run has one invocation, that invocation has a compaction and
     the request states its session. So the third case arises with a request that was not answered, in a run with

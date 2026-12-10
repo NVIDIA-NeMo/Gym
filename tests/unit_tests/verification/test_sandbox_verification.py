@@ -12,6 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import asyncio
 import json
 import sys
 from pathlib import Path
@@ -19,10 +20,12 @@ from pathlib import Path
 import pytest
 
 from nemo_gym.core.failure_kinds import PROVIDER_UNAVAILABLE, VERIFIER_ERROR
+from nemo_gym.sandbox.api import AsyncSandbox
 from nemo_gym.sandbox.providers.base import SandboxCreateError, SandboxExecResult, SandboxHandle, SandboxSpec
 from nemo_gym.verification.sandbox_verification import (
     SandboxVerificationConfig,
     SandboxVerificationError,
+    run_verification_in_sandbox,
     run_verification_sandbox,
 )
 from tests.unit_tests.sandbox.test_sandbox import FakeSandboxProvider
@@ -42,9 +45,13 @@ class _VerificationProvider(FakeSandboxProvider):
         create_error: Exception | None = None,
         runner_result: SandboxExecResult | None = None,
         result_json: str = '{"ok": 42}',
+        mkdir_result: SandboxExecResult | None = None,
+        upload_error: Exception | None = None,
     ) -> None:
         super().__init__()
         self._create_error = create_error
+        self._mkdir_result = mkdir_result or SandboxExecResult(stdout="", stderr="", return_code=0)
+        self._upload_error = upload_error
         self._runner_result = runner_result or SandboxExecResult(stdout="", stderr="", return_code=0)
         self._result_json = result_json
         self.uploaded: dict[str, str] = {}
@@ -55,6 +62,8 @@ class _VerificationProvider(FakeSandboxProvider):
         return await super().create(spec)
 
     async def upload_file(self, handle: SandboxHandle, source_path: Path, target_path: str) -> None:
+        if self._upload_error is not None:
+            raise self._upload_error
         await super().upload_file(handle, source_path, target_path)
         self.uploaded[target_path] = Path(source_path).read_text()
 
@@ -62,6 +71,8 @@ class _VerificationProvider(FakeSandboxProvider):
         await super().exec(handle, command, **kwargs)
         if command.startswith("tail "):
             return SandboxExecResult(stdout="Traceback: boom\n", stderr="", return_code=0)
+        if command.startswith("mkdir "):
+            return self._mkdir_result
         return self._runner_result
 
     async def download_file(self, handle: SandboxHandle, source_path: str, target_path: Path) -> None:
@@ -194,3 +205,85 @@ async def test_runs_the_runner_through_the_local_provider(tmp_path: Path) -> Non
         work_dir=str(tmp_path / "work"),
     )
     assert result == 42
+
+
+async def _held(provider: _VerificationProvider) -> AsyncSandbox:
+    sandbox = AsyncSandbox(provider)
+    await sandbox.start(SandboxSpec(image="attempt:test"))
+    return sandbox
+
+
+async def _run_in(sandbox: AsyncSandbox, *, files=None, work_dir="/tmp/verify", timeout_s=120):
+    return await run_verification_in_sandbox(
+        sandbox,
+        files=files or {"sandbox_runner.py": _RUNNER},
+        request={"x": 21},
+        exec_timeout_s=timeout_s,
+        parse_result=_parse,
+        work_dir=work_dir,
+        python=sys.executable,
+    )
+
+
+class TestHeldSandbox:
+    """run_verification_in_sandbox: the same runner contract in a sandbox the caller holds, left running."""
+
+    async def test_two_grades_can_use_the_same_sandbox_without_sharing_files(self, tmp_path: Path) -> None:
+        # A second run in the same directory would fail with FileExistsError.
+        runner = "from pathlib import Path\nPath('graded').touch(exist_ok=False)\n" + _RUNNER
+        files = {"sandbox_runner.py": runner}
+        async with AsyncSandbox({"local": {}}) as sandbox:
+            await sandbox.start(SandboxSpec())
+            for _ in range(2):
+                assert await _run_in(sandbox, files=files, work_dir=str(tmp_path)) == 42
+
+    async def test_cancelling_the_runner_leaves_the_borrowed_sandbox_running(self) -> None:
+        running = asyncio.Event()
+
+        class BlockingRunner(_VerificationProvider):
+            async def exec(self, handle: SandboxHandle, command: str, **kwargs: object) -> SandboxExecResult:
+                if "sandbox_runner.py request.json" in command:
+                    running.set()
+                    await asyncio.Future()
+                return await super().exec(handle, command, **kwargs)
+
+        provider = BlockingRunner()
+        sandbox = await _held(provider)
+        try:
+            grade = asyncio.create_task(_run_in(sandbox))
+            await asyncio.wait_for(running.wait(), timeout=5)
+            grade.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await grade
+            assert provider.closed == []
+        finally:
+            await sandbox.stop()
+
+    @pytest.mark.parametrize(
+        "provider",
+        [
+            _VerificationProvider(mkdir_result=SandboxExecResult(stdout="", stderr="read-only", return_code=1)),
+            _VerificationProvider(upload_error=OSError("connection reset")),
+        ],
+        ids=["mkdir", "upload"],
+    )
+    async def test_a_sandbox_that_takes_no_files_is_provider_unavailable(self, provider) -> None:
+        sandbox = await _held(provider)
+        with pytest.raises(SandboxVerificationError) as info:
+            await _run_in(sandbox)
+        assert info.value.failure_kind == PROVIDER_UNAVAILABLE
+        assert not any("sandbox_runner.py" in call["command"] for call in provider.exec_calls)
+        assert provider.closed == []
+
+    async def test_runner_timeout_leaves_the_held_sandbox_usable(self, tmp_path: Path) -> None:
+        files = {"sandbox_runner.py": "import time\ntime.sleep(2)\n" + _RUNNER}
+        async with AsyncSandbox({"local": {}}) as sandbox:
+            await sandbox.start(SandboxSpec())
+            with pytest.raises(SandboxVerificationError, match="timeout") as info:
+                await _run_in(sandbox, files=files, work_dir=str(tmp_path), timeout_s=0.05)
+            assert info.value.failure_kind == VERIFIER_ERROR
+            assert await _run_in(sandbox, work_dir=str(tmp_path)) == 42
+
+    async def test_files_without_runner_are_rejected(self) -> None:
+        with pytest.raises(ValueError, match="sandbox_runner.py"):
+            await _run_in(await _held(_VerificationProvider()), files={"lib/helper.py": ""})

@@ -11,8 +11,9 @@ import pytest
 from fastapi import HTTPException
 
 from nemo_gym.client import SESSION_ID_KEY, ServerClient
+from nemo_gym.core import HARNESS_TERMINATION_UNCONFIRMED, FailureReportRow
 from nemo_gym.rollouts.trajectory_builder import _attach_trajectory_record, _trajectory_identity
-from resources_servers.terminal_bench_4 import lifecycle
+from resources_servers.terminal_bench_4 import lifecycle, verifier
 from resources_servers.terminal_bench_4.app import (
     TerminalBench4Config,
     TerminalBench4ResourcesServer,
@@ -21,6 +22,7 @@ from resources_servers.terminal_bench_4.app import (
 from resources_servers.terminal_bench_4.models import SandboxedVerifyRequest
 from resources_servers.terminal_bench_4.task import TaskSettings
 from resources_servers.terminal_bench_4.tests.test_environment import environment_config
+from resources_servers.terminal_bench_4.tests.test_verified_response import _cleanup_failure_metadata
 from responses_api_agents.miniswe_sandboxed_agent import app as module
 from responses_api_agents.miniswe_sandboxed_agent.harness import HarnessOutcome
 
@@ -378,6 +380,64 @@ async def test_collection_past_the_deadline_keeps_a_kill(fixture, monkeypatch, r
         assert result.reward == 0.75
         f.grade.assert_awaited_once()
     assert all(env.closed for env in f.envs)
+
+
+@pytest.mark.parametrize("selected", [False, True])
+async def test_a_harness_failure_past_the_agent_deadline_survives_a_verifier_timeout(fixture, monkeypatch, selected):
+    f = fixture
+    offset = [0.0]
+    monkeypatch.setattr(module, "monotonic", lambda: time.monotonic() + offset[0])
+    original_harness = module.MiniSWEHarness
+    original_environment = lifecycle.Environment
+    metadata = _cleanup_failure_metadata("process cleanup failed")
+    if not selected:
+        metadata.pop(FailureReportRow.FAILURE_ID)
+
+    def harness(**kw):
+        h = original_harness(**kw)
+
+        async def execute(budget):
+            offset[0] += budget
+            outcome = HarnessOutcome(
+                reason="infrastructure_error" if selected else "timeout", detail="process cleanup failed"
+            )
+            return module.empty_response(kw["params"], "model"), outcome, metadata
+
+        h.execute.side_effect = execute
+        return h
+
+    def environment(*args, **kwargs):
+        env = original_environment(*args, **kwargs)
+        env.task.config.verifier.timeout_sec = 0.05
+
+        async def execute(command, **kwargs):
+            if command.startswith("/tests/test.sh"):
+                await asyncio.sleep(1)
+            return SimpleNamespace(return_code=0, error_type=None, stderr="", stdout="")
+
+        env.exec = execute
+        return env
+
+    monkeypatch.setattr(module, "MiniSWEHarness", harness)
+    monkeypatch.setattr(lifecycle, "Environment", environment)
+    monkeypatch.setattr(lifecycle, "run_verifier", verifier.run_verifier)
+    row = (await f.agent.run(f.request, f.body)).model_dump()
+
+    assert row["termination"]["reason"] == ("infrastructure_error" if selected else "timeout")
+    assert any(d.get("exception_type") == "VerifierTimeoutError" for d in row["verifier_diagnostics"])
+    assert row["reward"] == 0.0
+    assert row["evaluation_completed"] is not selected
+    assert row[FailureReportRow.EVENTS] == metadata[FailureReportRow.EVENTS]
+    assert all(env.closed for env in f.envs)
+    if selected:
+        assert row["failure_kind"] == HARNESS_TERMINATION_UNCONFIRMED
+        assert row["failure_reason"] == "process cleanup failed"
+        assert row[FailureReportRow.FAILURE_ID] == metadata[FailureReportRow.FAILURE_ID]
+        assert row["_ng_failure_class"] == "infrastructure_error"
+    else:
+        assert row["mask_sample"] is False
+        assert row["failure_kind"] is None and row["infrastructure_error"] is None
+        assert FailureReportRow.FAILURE_ID not in row
 
 
 @pytest.mark.parametrize("stage", ["setup", "execute", "grade"])

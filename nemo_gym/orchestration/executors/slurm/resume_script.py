@@ -269,6 +269,7 @@ _gym_end_if_complete() {{
     fi
     rm -f "$_incomplete_file"
     echo "Run complete: the Store covers all $_gym_complete_rollouts expected rollouts and $_gym_export_note; job ${{SLURM_JOB_ID:-}} ends the chain with nothing to recover."
+    _gym_retire_own_sentinel "ended the complete run"
     _gym_record_own_allocation
     exit 0
 }}
@@ -460,6 +461,24 @@ _gym_record_own_allocation() {{
     [[ -z "${{_gym_own_allocation_recorded:-}}" && "${{SLURM_JOB_ID:-}}" =~ ^[0-9]+$ ]] || return 0
     _gym_own_allocation_recorded=1
     _gym_record_allocations "$SLURM_JOB_ID"
+}}
+# The sentinel the previous job queued for this job, once this job has handed the chain on (follow-up and sentinel
+# queued) or ended a complete run: its guard below would find nothing to do, so it is cancelled instead of waiting
+# for an allocation. Only the recorded follow-up of the previous job, in the chain, cancels the sentinel recorded
+# next to it; a sentinel that took over cancels nothing.
+_gym_retire_own_sentinel() {{
+    local _id _queued
+    [[ -z "${{_gym_sentinel_for:-}}" && "$_prev_slurm_job_id" =~ ^[0-9]+$ && "${{SLURM_JOB_ID:-}}" =~ ^[0-9]+$ ]] || return 0
+    _queued=$(head -n 1 "$OUTPUT_DIR/.gym_followup_queued.$_prev_slurm_job_id" 2>/dev/null) || return 0
+    [[ "$_queued" == "$SLURM_JOB_ID" ]] || return 0
+    grep -qxF -- "$SLURM_JOB_ID" "$OUTPUT_DIR/{job_chain_name}" 2>/dev/null || return 0
+    _id=$(head -n 1 "$OUTPUT_DIR/.gym_followup_sentinel.$_prev_slurm_job_id" 2>/dev/null) || return 0
+    [[ "$_id" =~ ^[0-9]{{1,15}}$ && "$_id" != "$SLURM_JOB_ID" ]] || return 0
+    if scancel "$_id"; then
+        echo "Cancelled sentinel $_id of job $_prev_slurm_job_id: job $SLURM_JOB_ID $1, so it has nothing to do."
+    else
+        echo "WARNING: could not cancel sentinel $_id of job $_prev_slurm_job_id; if it starts, its guard exits."
+    fi
 }}
 
 # The previous job queues a sentinel next to its follow-up F (afterany:F). F records itself in the chain before
@@ -882,6 +901,7 @@ if [[ $_gym_queue_followup == 1 ]]; then
                 _sentinel_id="${{_sentinel_output##* }}"
                 if [[ "$_sentinel_id" =~ ^[0-9]+$ ]]; then
                     echo "$_sentinel_id" > "$OUTPUT_DIR/.gym_followup_sentinel.$SLURM_JOB_ID" || true
+                    _gym_retire_own_sentinel "queued follow-up $_next_id and its sentinel $_sentinel_id"
                 fi
                 echo "Follow-up sentinel queued: $_sentinel_id (afterany:$_next_id)"
             else

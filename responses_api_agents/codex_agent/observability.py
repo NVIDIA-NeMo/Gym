@@ -71,6 +71,10 @@ def _token_usage(payload: dict) -> NeMoGymResponseUsage | None:
     usage = info["total_token_usage"]
     if any(type(usage[key]) is not int or usage[key] < 0 for key in ("input_tokens", "output_tokens", "total_tokens")):
         raise ValueError("invalid Codex token totals")
+    # When Codex 0.144.4 or 0.172.0 reports its own message for a model request above the context window, it
+    # records the window's size as the total, with no input or output tokens. That record is not a usage snapshot.
+    if usage["total_tokens"] and not (usage["input_tokens"] or usage["output_tokens"]):
+        return None
     cached = usage.get("cached_input_tokens")
     reasoning = usage.get("reasoning_output_tokens")
     return NeMoGymResponseUsage(
