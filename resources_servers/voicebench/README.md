@@ -51,14 +51,19 @@ adapter. An entirely empty prediction is scored as `"nan"`, matching the referen
 Original response content and `candidate_thinking` remain available. Incomplete candidates can retain
 a legacy raw score but have zero completed-status-safe reward.
 
-The legacy open parser accepts any float, including out-of-range and nonfinite values, and ignores
-judge finish reasons. Nonfinite legacy metrics are encoded as JSON strings (`"NaN"`, `"Infinity"`,
-`"-Infinity"`); the Gym scalar reward is zero for a nonfinite mean. `judge_numeric_valid` reports
-whether the returned grades are finite and within 1–5 without changing the legacy score.
-Unparseable grades and empty SD-QA choices preserve an inspectable `legacy_scoring_error` and prevent
-aggregate score publication, matching the original evaluation failure rather than averaging a
-partial result. Transport failures use Gym's masked `judge_failed` sidecar and can be recovered with
-`gym eval reverify`; coverage diagnostics identify partial received evaluations.
+The open judge accepts a rating only when it is a bare number, `[[N]]` or `\boxed{N}` that is finite and within the
+1 to 5 rubric; judge finish reasons are ignored. A reply with no rating, a nonfinite number (`nan`, `inf`) or an
+out-of-range grade (`0`, `6`, `8`, `-1`, `[[8]]`) is a judge that answered without a verdict: the scorer raises
+`JudgeError` with failure kind `judge_unparseable`, so `judge_failsafe` masks the row (`mask_sample`, reward 0) and Gym
+leaves it out of the metrics. It is reported under the judge-failure sidecar, counts as an invalid score in coverage, and
+can be judged again from its saved answer with `gym eval reverify`. One invalid choice among the `n` choices masks the
+row. This departs from the public VoiceBench evaluator, which averages any float: there a reply of `8` scores 1.6
+(160 after scaling) and a reply with no number aborts the whole evaluation. Valid grades and their means are unchanged.
+The remaining nonfinite metric is the empty-choice mean (`NaN`), encoded as a JSON string (`"NaN"`, `"Infinity"`,
+`"-Infinity"`); the Gym scalar reward is zero for it. `judge_numeric_valid` stays in the row details and is true for
+every scored row. Empty SD-QA choices keep an inspectable `legacy_scoring_error` and prevent aggregate score
+publication. Transport failures use the same masked sidecar; coverage diagnostics identify partial received
+evaluations.
 
 Full completion requires exactly `expected_num_rows` distinct source sample IDs, valid scores and
 completed candidate responses. Optional `expected_sample_ids_file` accepts a JSON array of source
@@ -93,8 +98,8 @@ real audio request from `openbookqa.tar` completed through the same adapter.
 
 Live judge smoke checks also used an audio-capable model with both versioned judge prompts and
 `n=3`. SD-QA majority voting completed. The open judge returned one choice containing unboxed
-reasoning text; verification preserved the parser error and aggregation refused a score, as the
-legacy evaluator would. This checks transport and failure behavior; the local model is not the
+reasoning text; at that time the row kept the parser error and aggregation refused a score, as the public
+evaluator would (a reply without a valid rating is now a masked `judge_unparseable` row, as described above). This checks transport and failure behavior; the local model is not the
 historical GPT judge and these smoke outputs are not benchmark baseline scores.
 
 ## All subsets in one runtime, and other additions
@@ -106,8 +111,8 @@ These options are off by default; the single-subset behavior above is unchanged.
   (`{open: ..., reference_qa: ...}`) and share one `judge_max_concurrency` budget, and every metric moves under
   `voicebench/<subset>/` (`voicebench/<subset>/legacy/gpt`, `voicebench/<subset>/complete`, ...). Relative prompt paths
   resolve against the working directory, then the Gym install. The config's `scoring_type` and `expected_num_rows`
-  default to `null`, which is what `all` mode requires. A subset that cannot aggregate (for example one unparseable
-  open-judge grade, which a single-subset runtime refuses as described above) reports
+  default to `null`, which is what `all` mode requires. A subset that cannot aggregate (for example a row carrying
+  a `legacy_scoring_error`, which a single-subset runtime refuses as described above) reports
   `voicebench/<subset>/aggregation_error` with the reason and leaves every other subset's metrics intact.
 - `verifier_metadata.split` (SD-QA region, AlpacaEval speaker voice, MMSU category) adds per-split metrics,
   `voicebench/split/<split>/legacy/...` (`voicebench/<subset>/split/<split>/...` in `subset: all` mode), when a
