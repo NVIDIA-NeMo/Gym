@@ -48,7 +48,7 @@ VLLM_COMMON_ARGS=(
     --prefix-match-unit 128
     --linear-backend auto
     --kv-cache-dtype fp8
-    --gpu-memory-utilization 0.95
+    --gpu-memory-utilization 0.92
     --prefix-cache-retention-interval 0
     --quantization nvfp4_per_token
     --model-loader-extra-config '{"enable_multithread_load":false}'
