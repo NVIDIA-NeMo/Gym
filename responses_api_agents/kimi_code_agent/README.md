@@ -81,8 +81,11 @@ should provide `rg`. Kimi's native assets are extracted under the runtime direct
 
 Kimi runs in `SandboxAccess.workdir` through the shared `harness_runner.sh` under the process supervisor. Its config,
 global `AGENTS.md`, sessions and logs live under `KIMI_CODE_HOME` in a private session directory, so tool shells keep
-the task's `HOME`. `SandboxAccess.env` is forwarded, except `KIMI_*`, `OPENAI_*` and `MOONSHOT_*` variables. Close
-removes only the session directory.
+the task's `HOME`. `SandboxAccess.env` is forwarded. A seed is rejected with HTTP 422, before the agent connects to
+the sandbox, when an entry's name begins with `KIMI_`, `OPENAI_`, `MOONSHOT_` or `NEMO_GYM_` or is not a shell
+variable name, or when its value holds a NUL character: see
+[Check the environment variables of a borrowed sandbox](../../fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx#check-the-environment-variables-of-a-borrowed-sandbox).
+Close removes only the session directory.
 
 `network_access: model_only` limits an agent-owned sandbox's egress to the model servers' host (every port). The agent server uploads Kimi, so setup needs no
 other host. The

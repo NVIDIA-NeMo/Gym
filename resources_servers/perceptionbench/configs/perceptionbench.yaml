@@ -3,7 +3,7 @@ perceptionbench_resources_server:
     perceptionbench:
       entrypoint: app.py
       domain: other
-      verified: true
+      verified: false
       description: PerceptionBench short-answer visual perception VQA across ten atomic capabilities, graded 0/1 by an LLM judge
       value: Measure atomic visual perception accuracy across ten perception error categories without conflating reasoning or domain knowledge
       judge_model_server:

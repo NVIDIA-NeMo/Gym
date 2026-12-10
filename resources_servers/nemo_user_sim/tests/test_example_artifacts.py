@@ -79,6 +79,15 @@ def test_rollouts_match_examples_and_do_not_duplicate_episode_evidence() -> None
         verification = rollout["verification"]
         assert verification["usersim_result"] is None
         assert not {"invocations", "resolved_row", "usersim_result"} & verification["verifier_data"].keys()
-        assert verification["verifier_data"]["resolved_row_sha256"] == _row_digest(example["resolved_row"])
-        provenance = json.loads(rollout["usersim_result"]["usersim_provenance"])
+        # Reconstruct the inputs used by the saved rollouts using only the two known changes.
+        row = example["resolved_row"]
+        config = dict(row["usersim_config"])
+        assert config.pop("storage_encoding") is None
+        provenance = json.loads(row["usersim_provenance"])
+        assert provenance["code_sha"] == "ab06fd5c873c"
         assert provenance["nemotron_personas_version"] == "synthetic"
+        provenance["code_sha"] = "c91d9b2d9daa"
+        historical_provenance = json.dumps(provenance)
+        assert rollout["usersim_result"]["usersim_provenance"] == historical_provenance
+        historical_row = {**row, "usersim_config": config, "usersim_provenance": historical_provenance}
+        assert verification["verifier_data"]["resolved_row_sha256"] == _row_digest(historical_row)

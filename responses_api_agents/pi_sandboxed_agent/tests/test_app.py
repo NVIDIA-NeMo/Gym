@@ -491,8 +491,7 @@ async def test_a_returned_command_deadline_is_still_graded(agent):
 
 
 async def test_a_configured_rule_counts_a_provider_failure_as_a_zero_and_the_result_says_so(agent):
-    from nemo_gym.core import RequestFailureLog, StageOutcomePolicyConfig
-    from nemo_gym.core.outcome_policy import is_policy_counted_zero
+    from nemo_gym.core import RequestFailureLog, StageOutcomePolicyConfig, is_policy_counted_zero
 
     server, sandbox = agent
     server.config = server.config.model_copy(
@@ -542,7 +541,7 @@ async def test_the_default_policy_counts_an_agent_stage_oom_as_a_zero(agent):
     ids=["masked_verifier", "verifier_exception"],
 )
 async def test_a_selected_zero_does_not_depend_on_a_second_grading_call(agent, verifier_error):
-    from nemo_gym.core.outcome_policy import is_policy_counted_zero
+    from nemo_gym.core import is_policy_counted_zero
 
     server, sandbox = agent
 
