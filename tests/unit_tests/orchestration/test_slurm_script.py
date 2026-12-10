@@ -32,14 +32,8 @@ import pytest
 from hydra.core.override_parser.overrides_parser import OverridesParser
 from omegaconf import OmegaConf
 
-from nemo_gym.orchestration.api import (
-    SAVED_CONFIG,
-    DeclarativeServiceConfig,
-    NodePool,
-    RayServiceConfig,
-    SubmitConfig,
-    VllmPDTierConfig,
-)
+from nemo_gym.orchestration.api import NodePool, SubmitConfig
+from nemo_gym.orchestration.config_base import SAVED_CONFIG
 from nemo_gym.orchestration.executors.otel import COLLECTOR_SERVICE_NAME
 from nemo_gym.orchestration.executors.script_templates import (
     RAY_SYMMETRIC_RUN_CLUSTER_WAIT_TIMEOUT_S,
@@ -48,14 +42,6 @@ from nemo_gym.orchestration.executors.script_templates import (
 )
 from nemo_gym.orchestration.executors.slurm.resume_script import render_resume_epilogue
 from nemo_gym.orchestration.executors.slurm.script import (
-    _RAY_SERVE_GATEWAY_SOURCE_PATH,
-    _build_ray_command,
-    _build_service_command,
-    _build_vllm_command,
-    _build_vllm_multi_instance_multi_node_command,
-    _build_vllm_ray_command,
-    _build_vllm_ray_serve_command,
-    _kv_transfer_flag,
     _node_totals,
     _render_directives,
     _render_pool_directives,
@@ -67,6 +53,13 @@ from nemo_gym.orchestration.executors.slurm.script import (
     planned_log_sources,
 )
 from nemo_gym.orchestration.executors.utils import flatten_run_args as _flatten_run_args
+from nemo_gym.orchestration.plan import Plan, PlannedComponent
+from nemo_gym.orchestration.services import (
+    _RAY_SERVE_GATEWAY_SOURCE_PATH,
+    DeclarativeServiceConfig,
+    RayServiceConfig,
+    VllmPDTierConfig,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -269,13 +262,38 @@ def test_render_service_command_log_file():
     assert "--output=logs/my_service-$SLURM_JOB_ID.log" in out
 
 
+def _launch(service, *, nodes=1, gpus_per_node=None, pool=None, name="svc"):
+    """The launch specs of a component placed on `nodes` nodes, without placing anything else."""
+    planned = PlannedComponent(
+        path=name, service=name, nodes=list(range(nodes)), pool=pool, gpus_per_node=gpus_per_node
+    )
+    plan = Plan(components=[planned], pools={pool: planned.nodes} if pool else {})
+    return service.launch(planned, plan)
+
+
+def _command(service, *, nodes=1, gpus_per_node=None, pool=None):
+    """The command a vLLM service's launch builds when it runs on `nodes` nodes."""
+    return _launch(service, nodes=nodes, gpus_per_node=gpus_per_node, pool=pool)[0].processes[0].command
+
+
+def _ray_commands(service, *, pools=None, name="ray"):
+    """The head command and the worker commands (by step name) a ray service launches with the head on node 0."""
+    planned = PlannedComponent(path=name, service=name, nodes=[0])
+    specs = service.launch(planned, Plan(components=[planned], pools=pools or {}))
+    return specs[0].processes[0].command, {spec.name: spec.processes[0].command for spec in specs[1:]}
+
+
+def _with_ray_serve(service):
+    return service.model_copy(update={"use_ray_serve": True})
+
+
 # ---------------------------------------------------------------------------
 # _build_vllm_command
 # ---------------------------------------------------------------------------
 
 
 def test_build_vllm_command_basic(vllm_service):
-    cmd = _build_vllm_command(vllm_service)
+    cmd = _command(vllm_service)
     assert "vllm serve" in cmd
     assert "--port 8000" in cmd
     assert "--tensor-parallel-size 1" in cmd
@@ -283,12 +301,12 @@ def test_build_vllm_command_basic(vllm_service):
 
 def test_build_vllm_command_trust_remote_code(vllm_service):
     vllm_service.trust_remote_code = True
-    cmd = _build_vllm_command(vllm_service)
+    cmd = _command(vllm_service)
     assert "--trust-remote-code" in cmd
 
 
 def test_build_vllm_command_no_trust_remote_code_by_default(vllm_service):
-    cmd = _build_vllm_command(vllm_service)
+    cmd = _command(vllm_service)
     assert "--trust-remote-code" not in cmd
 
 
@@ -299,7 +317,7 @@ def test_build_vllm_command_multi_instance():
         model="org/model",
         number_of_instances=4,
     )
-    cmd = _build_vllm_command(service)
+    cmd = _command(service)
     assert "--data-parallel-size 4" in cmd
 
 
@@ -312,7 +330,7 @@ def test_multi_node_dp_worker_drops_the_traces_endpoint_the_head_keeps():
         number_of_instances=4,
         extra_args="--otlp-traces-endpoint http://localhost:4318/v1/traces --max-model-len 8192",
     )
-    cmd = _build_vllm_multi_instance_multi_node_command(service, total_nodes=2)
+    cmd = _command(service, nodes=2)
     head, worker = cmd.split("else", 1)
     assert "--otlp-traces-endpoint http://localhost:4318/v1/traces" in head
     assert "--otlp-traces-endpoint" not in worker
@@ -320,18 +338,18 @@ def test_multi_node_dp_worker_drops_the_traces_endpoint_the_head_keeps():
 
 
 def test_build_vllm_command_single_instance_omits_dp_flag(vllm_service):
-    cmd = _build_vllm_command(vllm_service)
+    cmd = _command(vllm_service)
     assert "--data-parallel-size" not in cmd
 
 
 def test_build_vllm_command_pipeline_parallel():
     service = VllmServiceConfig(type="vllm", container="vllm:latest", model="org/model", pipeline_parallel_size=2)
-    cmd = _build_vllm_command(service)
+    cmd = _command(service)
     assert "--pipeline-parallel-size 2" in cmd
 
 
 def test_build_vllm_command_pipeline_parallel_1_omits_flag(vllm_service):
-    cmd = _build_vllm_command(vllm_service)
+    cmd = _command(vllm_service)
     assert "--pipeline-parallel-size" not in cmd
 
 
@@ -342,12 +360,12 @@ def test_build_vllm_command_extra_args():
         model="org/model",
         extra_args="--max-model-len 8192",
     )
-    cmd = _build_vllm_command(service)
+    cmd = _command(service)
     assert "--max-model-len 8192" in cmd
 
 
 def test_build_vllm_command_no_extra_args_by_default(vllm_service):
-    cmd = _build_vllm_command(vllm_service)
+    cmd = _command(vllm_service)
     assert cmd.endswith("--tensor-parallel-size 1")
 
 
@@ -358,12 +376,12 @@ def test_build_vllm_command_served_model_name():
         model="/checkpoint",
         served_model_name="super-bf16",
     )
-    cmd = _build_vllm_command(service)
+    cmd = _command(service)
     assert "--served-model-name super-bf16" in cmd
 
 
 def test_build_vllm_command_no_served_model_name_by_default(vllm_service):
-    cmd = _build_vllm_command(vllm_service)
+    cmd = _command(vllm_service)
     assert "--served-model-name" not in cmd
 
 
@@ -374,7 +392,7 @@ def test_build_vllm_command_served_model_name_quoted_if_needed():
         model="/checkpoint",
         served_model_name="name with spaces",
     )
-    cmd = _build_vllm_command(service)
+    cmd = _command(service)
     assert "--served-model-name 'name with spaces'" in cmd
 
 
@@ -384,13 +402,13 @@ def test_build_vllm_command_served_model_name_quoted_if_needed():
 
 
 def test_build_vllm_ray_command_uses_ray_distributed_executor(vllm_service):
-    cmd = _build_vllm_ray_command(vllm_service, total_nodes=2)
+    cmd = _command(vllm_service, nodes=2)
     assert "--distributed-executor-backend ray" in cmd
     assert "vllm serve" in cmd
 
 
 def test_build_vllm_ray_command_wraps_in_symmetric_run(vllm_service):
-    cmd = _build_vllm_ray_command(vllm_service, total_nodes=2)
+    cmd = _command(vllm_service, nodes=2)
     assert "ray symmetric-run" in cmd
     assert "--min-nodes 2" in cmd
     assert '--address "$RAY_HEAD_NODE_IP"' in cmd
@@ -399,27 +417,27 @@ def test_build_vllm_ray_command_wraps_in_symmetric_run(vllm_service):
 def test_build_vllm_ray_command_not_ray_serve_library():
     # Sanity check the plan constraint: this must not shell out to `serve` / ray.serve.
     service = VllmServiceConfig(type="vllm", container="vllm:latest", model="org/model")
-    cmd = _build_vllm_ray_command(service, total_nodes=2)
+    cmd = _command(service, nodes=2)
     assert "ray.serve" not in cmd
     assert "serve.run" not in cmd
 
 
 def test_build_vllm_ray_command_installs_ray_if_missing(vllm_service):
     # Model-serving images (e.g. vllm/vllm-openai) don't necessarily bundle the ray CLI.
-    cmd = _build_vllm_ray_command(vllm_service, total_nodes=2)
+    cmd = _command(vllm_service, nodes=2)
     assert 'command -v ray >/dev/null 2>&1 || pip install -q "ray[default,serve]==2.59.0"' in cmd
 
 
 def test_build_vllm_ray_command_raises_symmetric_run_node_wait_timeout(vllm_service):
     # Default 30s node-join wait is too short for slow image pulls; must be exported before use.
-    cmd = _build_vllm_ray_command(vllm_service, total_nodes=2)
+    cmd = _command(vllm_service, nodes=2)
     assert "export RAY_SYMMETRIC_RUN_CLUSTER_WAIT_TIMEOUT=" in cmd
     assert cmd.index("export RAY_SYMMETRIC_RUN_CLUSTER_WAIT_TIMEOUT=") < cmd.index("ray symmetric-run")
 
 
 def test_build_vllm_ray_command_worker_waits_for_head_port(vllm_service):
     # Worker nodes poll RAY_HEAD_NODE_IP before calling ray symmetric-run or ray start.
-    cmd = _build_vllm_ray_command(vllm_service, total_nodes=2)
+    cmd = _command(vllm_service, nodes=2)
     assert "/dev/tcp/${RAY_HEAD_NODE_IP%:*}/${RAY_HEAD_NODE_IP##*:}" in cmd
     assert "${SLURM_NODEID:-0}" in cmd
     # Wait must precede the symmetric-run --help probe, covering both Ray branches.
@@ -462,7 +480,7 @@ def test_build_vllm_ray_command_worker_waits_for_late_head(vllm_service, tmp_pat
     # must not start Ray until the head's GCS port accepts connections.
     port = _free_port()
     argv, env = _ray_bootstrap(
-        _build_vllm_ray_command(vllm_service, total_nodes=2),
+        _command(vllm_service, nodes=2),
         tmp_path,
         node_id=1,
         port=port,
@@ -484,9 +502,7 @@ def test_build_vllm_ray_command_worker_waits_for_late_head(vllm_service, tmp_pat
 
 
 def test_build_vllm_ray_command_worker_fails_when_head_never_comes_up(vllm_service, tmp_path):
-    argv, env = _ray_bootstrap(
-        _build_vllm_ray_command(vllm_service, total_nodes=2), tmp_path, node_id=1, port=_free_port(), wait_s=2
-    )
+    argv, env = _ray_bootstrap(_command(vllm_service, nodes=2), tmp_path, node_id=1, port=_free_port(), wait_s=2)
     result = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=15)
 
     assert result.returncode == 1
@@ -498,9 +514,7 @@ def test_build_vllm_ray_command_worker_fails_when_head_never_comes_up(vllm_servi
 def test_build_vllm_ray_command_head_does_not_wait_for_itself(vllm_service, tmp_path):
     # Head's port is closed until Ray starts; a head that waited would time out here.
     port = _free_port()
-    argv, env = _ray_bootstrap(
-        _build_vllm_ray_command(vllm_service, total_nodes=2), tmp_path, node_id=0, port=port, wait_s=30
-    )
+    argv, env = _ray_bootstrap(_command(vllm_service, nodes=2), tmp_path, node_id=0, port=port, wait_s=30)
     result = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=10)
 
     assert result.returncode == 0, result.stderr
@@ -521,7 +535,7 @@ def test_build_vllm_ray_command_dp_does_not_use_ray():
         model="org/model",
         number_of_instances=4,
     )
-    cmd = _build_vllm_ray_command(service, total_nodes=2)
+    cmd = _command(service, nodes=2)
     assert "ray" not in cmd
     assert "symmetric-run" not in cmd
 
@@ -533,7 +547,7 @@ def test_build_vllm_ray_command_dp_head_and_worker_branches():
         model="org/model",
         number_of_instances=4,
     )
-    cmd = _build_vllm_ray_command(service, total_nodes=2)
+    cmd = _command(service, nodes=2)
     assert 'if [ "$SLURM_NODEID" = "0" ]; then' in cmd
     assert "--headless" in cmd
     assert "--data-parallel-size 4" in cmd
@@ -549,7 +563,7 @@ def test_build_vllm_ray_command_dp_head_and_worker_branches():
 
 
 def test_build_vllm_ray_serve_command_single_node_no_ray_bootstrap(vllm_service):
-    cmd = _build_vllm_ray_serve_command(vllm_service, total_nodes=1, gpus_per_node_values=[])
+    cmd = _command(_with_ray_serve(vllm_service), nodes=1)
     assert "ray_serve_gateway.py" in cmd
     assert "base64 -d" in cmd
     assert "git clone" not in cmd  # no gym_install needed - the gateway's source is embedded
@@ -559,7 +573,7 @@ def test_build_vllm_ray_serve_command_single_node_no_ray_bootstrap(vllm_service)
 
 def test_build_vllm_ray_serve_command_embeds_actual_gateway_source(vllm_service):
     # The base64 blob must decode back to the real, current ray_serve_gateway.py source.
-    cmd = _build_vllm_ray_serve_command(vllm_service, total_nodes=1, gpus_per_node_values=[])
+    cmd = _command(_with_ray_serve(vllm_service), nodes=1)
     match = re.search(r"printf '%s' '([A-Za-z0-9+/=]+)' \| base64 -d > ray_serve_gateway\.py", cmd)
     assert match, cmd
     decoded = base64.b64decode(match.group(1)).decode()
@@ -591,7 +605,7 @@ def test_embedded_gateway_imports_nothing_from_nemo_gym():
 def test_build_vllm_ray_serve_command_single_node_ensures_ray_installed(vllm_service):
     # Regression test: the single-node path invokes python3 directly, so ray isn't guaranteed
     # importable there unlike the multi-node path (gated via `ray symmetric-run`/`ray start`).
-    cmd = _build_vllm_ray_serve_command(vllm_service, total_nodes=1, gpus_per_node_values=[])
+    cmd = _command(_with_ray_serve(vllm_service), nodes=1)
     assert 'command -v ray >/dev/null 2>&1 || pip install -q \\"ray[default,serve]==2.59.0\\"' in cmd
     assert cmd.index("command -v ray") < cmd.index("python3 ray_serve_gateway.py")
 
@@ -599,7 +613,7 @@ def test_build_vllm_ray_serve_command_single_node_ensures_ray_installed(vllm_ser
 def test_build_vllm_ray_serve_command_single_node_ray_guard_does_not_bypass_earlier_failure(vllm_service, tmp_path):
     # Regression test: without parens around the ray guard, && and || precedence would let an
     # earlier step's failure be masked by the ray-install fallback, launching the gateway anyway.
-    cmd = _build_vllm_ray_serve_command(vllm_service, total_nodes=1, gpus_per_node_values=[])
+    cmd = _command(_with_ray_serve(vllm_service), nodes=1)
 
     inner = cmd.replace("pip install --quiet aiohttp", "false").replace(
         "python3 ray_serve_gateway.py", "echo GATEWAY_LAUNCHED"
@@ -615,7 +629,7 @@ def test_build_vllm_ray_serve_command_single_node_model_with_space_survives_quot
     # Regression test: shlex.quote() wraps a model name with a space in literal single quotes,
     # which would terminate the outer bash -lc '...' wrapper early if not double-quote-escaped.
     service = VllmServiceConfig(type="vllm", container="vllm:latest", model="org/my model")
-    cmd = _build_vllm_ray_serve_command(service, total_nodes=1, gpus_per_node_values=[])
+    cmd = _command(_with_ray_serve(service), nodes=1)
 
     # Stub pip so the aiohttp install and the ray fallback (taken when ray isn't on PATH) never install for real.
     inner = cmd.replace("python3 ray_serve_gateway.py", "fake_gateway")
@@ -633,7 +647,7 @@ def test_build_vllm_ray_serve_command_single_node_model_with_space_survives_quot
 
 
 def test_build_vllm_ray_serve_command_multi_node_wraps_in_symmetric_run(vllm_service):
-    cmd = _build_vllm_ray_serve_command(vllm_service, total_nodes=2, gpus_per_node_values=[8])
+    cmd = _command(_with_ray_serve(vllm_service), nodes=2, gpus_per_node=8)
     assert "ray symmetric-run" in cmd
     assert "--min-nodes 2" in cmd
     assert "ray_serve_gateway.py" in cmd
@@ -643,7 +657,7 @@ def test_build_vllm_ray_serve_command_multi_node_wraps_in_symmetric_run(vllm_ser
 def test_build_vllm_ray_serve_command_multi_node_raises_queue_length_response_deadline(vllm_service):
     # Default replica queue-length RPC deadline (0.1s) is too tight for cross-node hops; must be
     # exported before `ray start`/`ray symmetric-run` runs so every node's raylet has it from birth.
-    cmd = _build_vllm_ray_serve_command(vllm_service, total_nodes=2, gpus_per_node_values=[8])
+    cmd = _command(_with_ray_serve(vllm_service), nodes=2, gpus_per_node=8)
     assert "export RAY_SERVE_QUEUE_LENGTH_RESPONSE_DEADLINE_S=" in cmd
     assert cmd.index("export RAY_SERVE_QUEUE_LENGTH_RESPONSE_DEADLINE_S=") < cmd.index("ray symmetric-run")
 
@@ -651,7 +665,7 @@ def test_build_vllm_ray_serve_command_multi_node_raises_queue_length_response_de
 def test_build_vllm_ray_serve_command_multi_node_spreads_requests_over_all_replicas(vllm_service):
     # The head node's proxy would otherwise keep every request on its local replica, which never
     # fills, so it must be switched off before `ray start`/`ray symmetric-run` starts the proxy.
-    cmd = _build_vllm_ray_serve_command(vllm_service, total_nodes=2, gpus_per_node_values=[8])
+    cmd = _command(_with_ray_serve(vllm_service), nodes=2, gpus_per_node=8)
     assert "export RAY_SERVE_PROXY_PREFER_LOCAL_NODE_ROUTING=0" in cmd
     assert cmd.index("export RAY_SERVE_PROXY_PREFER_LOCAL_NODE_ROUTING=0") < cmd.index("ray symmetric-run")
 
@@ -659,7 +673,7 @@ def test_build_vllm_ray_serve_command_multi_node_spreads_requests_over_all_repli
 def test_build_vllm_ray_serve_command_multi_node_chain_survives_symmetric_run_entrypoint(vllm_service):
     # Regression test: the whole write-then-install-then-launch chain must reach `ray symmetric-run`
     # as one opaque token, not get split by the outer bash -lc live-parsing its own && operators.
-    cmd = _build_vllm_ray_serve_command(vllm_service, total_nodes=2, gpus_per_node_values=[8])
+    cmd = _command(_with_ray_serve(vllm_service), nodes=2, gpus_per_node=8)
 
     script = cmd.replace(
         "ray symmetric-run",
@@ -677,16 +691,12 @@ def test_build_vllm_ray_serve_command_multi_node_chain_survives_symmetric_run_en
 
 
 def test_build_vllm_ray_serve_command_passes_gpus_per_node():
-    cmd = _build_vllm_ray_serve_command(
-        VllmServiceConfig(type="vllm", container="vllm:latest", model="org/model"),
-        total_nodes=2,
-        gpus_per_node_values=[8],
-    )
-    assert "--gpus-per-node 8" in cmd
+    service = VllmServiceConfig(type="vllm", container="vllm:latest", model="org/model", use_ray_serve=True)
+    assert "--gpus-per-node 8" in _command(service, nodes=2, gpus_per_node=8)
 
 
 def test_build_vllm_ray_serve_command_omits_gpus_per_node_when_unknown(vllm_service):
-    cmd = _build_vllm_ray_serve_command(vllm_service, total_nodes=1, gpus_per_node_values=[])
+    cmd = _command(_with_ray_serve(vllm_service), nodes=1)
     assert "--gpus-per-node" not in cmd
 
 
@@ -701,7 +711,7 @@ def test_build_vllm_ray_serve_command_passes_flags():
         number_of_instances=2,
         trust_remote_code=True,
     )
-    cmd = _build_vllm_ray_serve_command(service, total_nodes=4, gpus_per_node_values=[8])
+    cmd = _command(_with_ray_serve(service), nodes=4, gpus_per_node=8)
     assert "--model org/model" in cmd
     assert "--port 9000" in cmd
     assert "--tensor-parallel-size 8" in cmd
@@ -718,19 +728,19 @@ def test_build_vllm_ray_serve_command_passes_served_model_name_and_extra_args():
         served_model_name="my-model",
         extra_args="--max-model-len 8192",
     )
-    cmd = _build_vllm_ray_serve_command(service, total_nodes=1, gpus_per_node_values=[])
+    cmd = _command(_with_ray_serve(service), nodes=1)
     assert "--served-model-name my-model" in cmd
     assert "--extra-args '--max-model-len 8192'" in cmd
 
 
 def test_build_service_command_uses_ray_serve_when_opted_in(vllm_service):
     vllm_service.use_ray_serve = True
-    cmd = _build_service_command(vllm_service, total_nodes=1, gpus_per_node_values=[8])
+    cmd = _command(vllm_service, nodes=1, gpus_per_node=8)
     assert "ray_serve_gateway.py" in cmd
 
 
 def test_build_service_command_default_ignores_ray_serve_single_node(vllm_service):
-    cmd = _build_service_command(vllm_service, total_nodes=1, gpus_per_node_values=[8])
+    cmd = _command(vllm_service, nodes=1, gpus_per_node=8)
     assert "ray_serve_gateway" not in cmd
     assert "vllm serve" in cmd
 
@@ -745,7 +755,7 @@ def test_build_service_command_mandatory_ray_serve_when_instance_spans_nodes():
         pipeline_parallel_size=2,
         number_of_instances=2,
     )
-    cmd = _build_service_command(service, total_nodes=4, gpus_per_node_values=[8])
+    cmd = _command(service, nodes=4, gpus_per_node=8)
     assert "ray_serve_gateway.py" in cmd
 
 
@@ -758,7 +768,7 @@ def test_build_service_command_default_multi_instance_multi_node_unchanged():
         tensor_parallel_size=8,
         number_of_instances=4,
     )
-    cmd = _build_service_command(service, total_nodes=2, gpus_per_node_values=[8])
+    cmd = _command(service, nodes=2, gpus_per_node=8)
     assert "ray_serve_gateway" not in cmd
     assert "--headless" in cmd
 
@@ -1071,7 +1081,7 @@ def test_worker_command_drops_api_server_count():
         number_of_instances=2,
         extra_args="--api-server-count 1 --enable-prefix-caching",
     )
-    block = _build_vllm_multi_instance_multi_node_command(service, total_nodes=2)
+    block = _command(service, nodes=2)
     head, worker = block.split("else")
 
     assert "--api-server-count 1" in head
@@ -1096,7 +1106,7 @@ def test_multi_instance_multi_node_command_survives_the_shell():
         number_of_instances=2,
         extra_args='--hf-overrides \'{"architectures":["Custom"],"norm_mean":[0.5,0.5]}\'',
     )
-    block = _build_vllm_multi_instance_multi_node_command(service, total_nodes=2)
+    block = _command(service, nodes=2)
 
     # Replace `vllm serve` with a printf that dumps one argument per line, so the
     # test observes what the shell actually passed rather than the rendered text.
@@ -2025,7 +2035,8 @@ def test_build_sbatch_script_vllm_service_backend_omits_ray_prelude(submit_confi
 # Fixtures
 # ---------------------------------------------------------------------------
 
-from nemo_gym.orchestration.api import SlurmComputeConfig, VllmServiceConfig
+from nemo_gym.orchestration.api import SlurmComputeConfig
+from nemo_gym.orchestration.services import VllmServiceConfig
 
 
 @pytest.fixture
@@ -2350,7 +2361,16 @@ def test_a_pinned_single_node_service_is_not_built_as_multi_node(tmp_path):
 def test_an_unpinned_service_keeps_the_whole_allocation(tmp_path):
     script = _render(
         tmp_path,
-        {"policy": {"type": "vllm", "container": "img", "model": "/ckpt", "port": 8000, "tensor_parallel_size": 8}},
+        {
+            "policy": {
+                "type": "vllm",
+                "container": "img",
+                "model": "/ckpt",
+                "port": 8000,
+                "tensor_parallel_size": 4,
+                "pipeline_parallel_size": 2,
+            }
+        },
     )
     policy_line = script.split("# service: policy")[1].splitlines()[1]
     assert "--nodelist" not in policy_line
@@ -2362,7 +2382,16 @@ def test_the_driver_runs_on_node_0_of_a_multi_node_job(tmp_path):
     # localhost. Left unpinned, Slurm may start the driver on any node.
     script = _render(
         tmp_path,
-        {"policy": {"type": "vllm", "container": "img", "model": "/ckpt", "port": 8000, "tensor_parallel_size": 8}},
+        {
+            "policy": {
+                "type": "vllm",
+                "container": "img",
+                "model": "/ckpt",
+                "port": 8000,
+                "tensor_parallel_size": 4,
+                "pipeline_parallel_size": 2,
+            }
+        },
     )
     driver_line = next(line for line in script.splitlines() if "logs/driver-$SLURM_JOB_ID.log" in line)
     assert '--nodelist="${gym_nodes[0]}" --nodes=1 --ntasks=1' in driver_line
@@ -2393,15 +2422,16 @@ def test_an_unknown_node_pool_is_named(tmp_path):
 def test_a_ray_head_blocks_so_slurm_keeps_the_step_alive():
     # `ray start` daemonises and returns; without --block the srun step exits the
     # moment the node is up and the service is torn down again.
-    command = _build_ray_command(RayServiceConfig(type="ray", container="img"))
-    assert command == "ray start --block --head --port 6379"
+    head, _ = _ray_commands(RayServiceConfig(type="ray", container="img"))
+    assert head == 'ray start --block --head --port 6379 --node-ip-address "${GYM_RAY_ADDRESS_RAY%:*}"'
 
 
 def test_a_ray_worker_joins_the_head_and_advertises_its_pools_resources():
     service = RayServiceConfig(
         type="ray", container="img", node_pools=["aux"], num_gpus=0, resources={"aux": {"extra_gpu": 4}}
     )
-    command = _build_ray_command(service, pool="aux", address_var="GYM_RAY_ADDRESS_RAY", worker=True)
+    _, workers = _ray_commands(service, pools={"aux": [1]})
+    command = workers["ray_aux_workers"]
     assert command == (
         'ray start --block --address "$GYM_RAY_ADDRESS_RAY" --num-gpus 0 --resources=\'{"extra_gpu": 4}\''
     )
@@ -2411,9 +2441,10 @@ def test_a_ray_worker_drops_the_flags_ray_allows_only_on_a_head():
     service = RayServiceConfig(
         type="ray", container="img", extra_args="--include-dashboard=false --port 1 --node-manager-port=8366"
     )
-    command = _build_ray_command(service, address_var="A", worker=True)
-    assert command == 'ray start --block --address "$A" --node-manager-port=8366'
-    assert _build_ray_command(service).endswith("--include-dashboard=false --port 1 --node-manager-port=8366")
+    service = service.model_copy(update={"node_pools": ["aux"]})
+    head, workers = _ray_commands(service, pools={"aux": [1]})
+    assert workers["ray_aux_workers"] == 'ray start --block --address "$GYM_RAY_ADDRESS_RAY" --node-manager-port=8366'
+    assert head.endswith("--include-dashboard=false --port 1 --node-manager-port=8366")
 
 
 def test_the_old_head_and_worker_fields_are_gone():
@@ -2753,7 +2784,7 @@ def test_an_empty_kv_config_renders_no_kv_transfer_flag():
         server_per_node=False,
         kv_transfer_config={},
     )
-    assert _kv_transfer_flag(tier) == ""
+    assert tier._kv_transfer_flag() == ""
 
 
 def test_a_plain_vllm_service_gets_no_kv_transfer_config(tmp_path):
@@ -2906,6 +2937,15 @@ def test_the_router_lists_every_node_of_a_per_node_tier(tmp_path):
     assert [f'--prefill "http://${{gym_nodes[{i}]}}:8001"' in router for i in range(4)] == [True] * 4
     assert [f'--decode "http://${{gym_nodes[{i}]}}:8002"' in router for i in range(4, 10)] == [True] * 6
     assert "gym_nodes[10]" not in router
+
+
+def test_a_router_that_starts_after_its_components_waits_for_every_node_of_a_per_node_tier(tmp_path):
+    services = _per_node_services()
+    services["policy"]["health_check"] = {"start": "after_components"}
+    script = _pd_script(tmp_path, services=services)
+    router = script.index("# service: policy\n")
+    assert [script.index(f"Wait for policy-prefill-node{i}") < router for i in range(1, 4)] == [True] * 3
+    assert [script.index(f"Wait for policy-decode-node{i}") < router for i in range(1, 6)] == [True] * 5
 
 
 def test_a_per_node_tier_is_sized_as_one_node(tmp_path):

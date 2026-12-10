@@ -404,7 +404,7 @@ Schema validation runs when the config is composed, before anything is rendered 
 - **Node pool references.** A service's `node_pool`, and every pool in a ray service's `node_pools`, must exist in the compute's `node_pools`.
 - **Tier name collisions.** A `vllm_pd` service `X` deploys `X-prefill` and `X-decode`; `services` must not already contain those names.
 - **Prefill/decode tiers** each need a `node_pool`, must use different `data_parallel_rpc_port` values, and with `server_per_node` must have `number_of_instances: 1`. The router, if pinned, must be pinned to the first pool, since the driver reaches it over localhost on the first node.
-- **vLLM GPU footprint** (when pools declare `gpus_per_node`). The GPUs a service needs are compared with what it can use. Too few is an error that names the footprint; too many is a warning that GPUs would idle. The calculation depends on the deployment shape:
+- **vLLM GPU footprint** (when pools declare `gpus_per_node`). A tensor-parallel group must share one node: `tensor_parallel_size` above `gpus_per_node` is an error (use `pipeline_parallel_size` to span nodes). The GPUs a service needs are compared with what it can use. Too few is an error that names the footprint; too many is a warning that GPUs would idle. The calculation depends on the deployment shape:
   - single node: `tensor_parallel_size x pipeline_parallel_size x number_of_instances` against one node's GPUs;
   - one instance across nodes: `tensor_parallel_size x pipeline_parallel_size` against all GPUs of the nodes;
   - multi-node data parallel: the per-node share of replicas against one node's GPUs; and

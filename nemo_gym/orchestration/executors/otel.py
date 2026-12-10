@@ -42,7 +42,8 @@ from pathlib import Path
 
 import yaml
 
-from nemo_gym.orchestration.api import BaseModelServiceConfig, SubmitConfig
+from nemo_gym.orchestration.api import SubmitConfig
+from nemo_gym.orchestration.services import BaseModelServiceConfig
 from nemo_gym.telemetry.endpoints import ROLLOUT_ID_ATTRIBUTE
 
 

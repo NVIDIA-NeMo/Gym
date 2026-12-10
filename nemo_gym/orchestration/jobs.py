@@ -58,6 +58,7 @@ from typing import Literal, NamedTuple
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, StrictBool, field_validator
 
 from nemo_gym._moved_paths import moved_names_getattr
+from nemo_gym.orchestration.plan import Plan
 
 
 logger = logging.getLogger(__name__)
@@ -74,6 +75,8 @@ MANIFEST_NAME = "gym-job.json"
 # disk, which may have changed since, or the overrides, which are meaningless
 # without the file they were applied to.
 RESOLVED_CONFIG_NAME = "resolved-config.yaml"
+# A dump of the `Plan` the job record carries: where the planner put each component.
+PLAN_NAME = "plan.yaml"
 
 # What a benchmark's directory (`<run dir>/<benchmark>/`) holds, by name. The executors create it, the job script
 # writes into it and the exports read from it, so the names live in one place.
@@ -134,6 +137,9 @@ class BenchmarkJob(BaseModel):
     # Set by a recovery that raised the walltime: the Slurm walltime this benchmark's job now runs with.
     walltime: str | None = None
     log_sources: list[LogSource] = []
+    # Where each component runs, planned at submit. Output only: nothing reads it back to place anything. A record
+    # written before the field existed has none, and an executor without a planner leaves it unset.
+    plan: Plan | None = None
 
 
 class SubmissionTelemetry(BaseModel):
