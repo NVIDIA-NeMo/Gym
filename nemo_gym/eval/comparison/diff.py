@@ -40,6 +40,7 @@ from nemo_gym.eval.comparison.schema import (
     TaskFlip,
 )
 from nemo_gym.eval.comparison.statistics.selection_bias import (
+    DEFAULT_SELECTION_SIMULATION_TRIALS,
     expected_standard_normal_maximum,
     simulate_selection_bias,
 )
@@ -118,6 +119,8 @@ def _expected_selection_bias(
     *,
     candidate_count: int,
     other_standard_errors: Sequence[Mapping[str, float | None]] | None,
+    selection_simulation_seed: int | None,
+    selection_simulation_trials: int,
 ) -> float | None:
     """Estimate the tied-normal reference for a screen on the named metric in its original units."""
     winner_standard_error = _repeat_standard_error(candidate, name)
@@ -131,7 +134,7 @@ def _expected_selection_bias(
         if (standard_error := metric_errors.get(name)) is None:
             return None
         standard_errors.append(standard_error)
-    return simulate_selection_bias(standard_errors)
+    return simulate_selection_bias(standard_errors, seed=selection_simulation_seed, trials=selection_simulation_trials)
 
 
 def _warn_if_repeat_samples_differ(run: LoadedRun, label: str) -> None:
@@ -195,6 +198,8 @@ def build_metric_rows(
     confidence_level: float = 0.95,
     candidate_count: int = 1,
     other_candidate_runs: Sequence[Sequence[LoadedRun]] | None = None,
+    selection_simulation_seed: int | None = None,
+    selection_simulation_trials: int = DEFAULT_SELECTION_SIMULATION_TRIALS,
 ) -> list[MetricRow]:
     """One row per metric reported by any side, key metrics flagged.
 
@@ -258,7 +263,12 @@ def build_metric_rows(
                     and math.isfinite(value.delta_ci_high)
                 ):
                     value.expected_selection_bias = _expected_selection_bias(
-                        candidate, name, candidate_count=candidate_count, other_standard_errors=other_standard_errors
+                        candidate,
+                        name,
+                        candidate_count=candidate_count,
+                        other_standard_errors=other_standard_errors,
+                        selection_simulation_seed=selection_simulation_seed,
+                        selection_simulation_trials=selection_simulation_trials,
                     )
         present_in = ["baseline"] if baseline_value else []
         present_in += [f"candidate[{i}]" for i, value in enumerate(candidate_values) if value is not None]
@@ -461,6 +471,8 @@ def compare_runs(
     *,
     candidate_count: int = 1,
     other_candidate_runs: Sequence[Sequence[LoadedRun]] | None = None,
+    selection_simulation_seed: int | None = None,
+    selection_simulation_trials: int = DEFAULT_SELECTION_SIMULATION_TRIALS,
 ) -> AgentComparison:
     """Build one agent's comparison block: metric rows, flips, and anything worth flagging."""
     rows = build_metric_rows(
@@ -469,6 +481,8 @@ def compare_runs(
         confidence_level=confidence_level,
         candidate_count=candidate_count,
         other_candidate_runs=other_candidate_runs,
+        selection_simulation_seed=selection_simulation_seed,
+        selection_simulation_trials=selection_simulation_trials,
     )
     if not any(row.baseline is not None and any(row.candidates) for row in rows):
         baseline_only = sorted(row.metric for row in rows if row.baseline is not None)[:5]

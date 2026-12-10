@@ -16,6 +16,7 @@
 from math import pi, sqrt
 from pathlib import Path
 
+import numpy as np
 import orjson
 import pytest
 
@@ -41,22 +42,37 @@ def test_simulation_matches_unequal_precision_three_candidate_reference() -> Non
     # For three symmetric draws, the expected maximum equals one quarter of the sum
     # of the three expected pairwise absolute differences.
     expected = (sqrt(2) + 2 * sqrt(5)) / (2 * sqrt(2 * pi))
-    bias = simulate_selection_bias([1, 2, 1])
+    bias = simulate_selection_bias([1, 2, 1], seed=7398)
     assert bias == pytest.approx(expected, abs=0.01)
-    assert simulate_selection_bias([2, 1, 1]) == bias
+    assert simulate_selection_bias([2, 1, 1], seed=7398) == bias
+
+
+def test_omitting_seed_requests_fresh_entropy_each_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Control the entropy source while keeping the real normal draws and estimator.
+    real_rng = np.random.default_rng
+    entropy = iter((17, 29))
+
+    def controlled_rng(seed: int | None = None) -> np.random.Generator:
+        return real_rng(next(entropy) if seed is None else seed)
+
+    monkeypatch.setattr("nemo_gym.eval.comparison.statistics.selection_bias.np.random.default_rng", controlled_rng)
+    unseeded = [simulate_selection_bias([1, 2], trials=5) for _ in range(2)]
+    seeded = [simulate_selection_bias([1, 2], seed=seed, trials=5) for seed in (17, 29)]
+    assert unseeded == seeded
+    assert unseeded[0] != unseeded[1]
 
 
 def test_eight_equal_precision_checkpoints_match_count_estimate() -> None:
     standard_error = 2.0
     predicted = standard_error * expected_standard_normal_maximum(8)
     assert predicted == pytest.approx(2.8472, abs=0.0001)
-    assert simulate_selection_bias([standard_error] * 8) == pytest.approx(predicted, abs=0.015)
+    assert simulate_selection_bias([standard_error] * 8, seed=7398) == pytest.approx(predicted, abs=0.015)
 
 
 def test_zero_variance_screening_checkpoints() -> None:
     assert simulate_selection_bias([0, 0]) == 0
     # A noiseless checkpoint clips negative errors from the other checkpoint to zero.
-    assert simulate_selection_bias([0, 2]) == pytest.approx(2 / sqrt(2 * pi), abs=0.01)
+    assert simulate_selection_bias([0, 2], seed=7398) == pytest.approx(2 / sqrt(2 * pi), abs=0.01)
 
 
 def _run(*scores: float, stored_se: float | None = None) -> LoadedRun:
@@ -91,10 +107,10 @@ def test_count_uses_winner_standard_error_in_metric_units_on_welch_rows() -> Non
     assert whole_run.expected_selection_bias is None
 
 
-@pytest.mark.parametrize("num_other_candidates", [None, 0, 4])
-def test_saved_json_distinguishes_unavailable_bias_from_zero(tmp_path: Path, num_other_candidates: int | None) -> None:
-    baseline, candidate = tmp_path / "baseline.jsonl", tmp_path / "candidate.jsonl"
-    for path, run in [(baseline, _run(0.65, 0.75)), (candidate, _run(0, 0))]:
+@pytest.mark.parametrize("screen", ["prespecified", "zero others", "count", "paths"])
+def test_saved_json_distinguishes_unavailable_bias_from_zero(tmp_path: Path, screen: str) -> None:
+    baseline, candidate, other = (tmp_path / f"{side}.jsonl" for side in ("baseline", "candidate", "other"))
+    for path, run in [(baseline, _run(0.65, 0.75)), (candidate, _run(0, 0)), (other, _run(0, 0))]:
         entry = {
             "agent_ref": {"name": run.agent_name},
             "agent_metrics": run.agent_metrics,
@@ -107,15 +123,19 @@ def test_saved_json_distinguishes_unavailable_bias_from_zero(tmp_path: Path, num
         baseline_rollouts_jsonl_fpath=str(baseline),
         candidate_rollouts_jsonl_fpaths=[str(candidate)],
         report_format="json",
-        num_other_candidates=num_other_candidates,
+        num_other_candidates={"count": 4, "zero others": 0}.get(screen),
+        other_candidate_runs=[str(other)] if screen == "paths" else None,
     )
     _, [output] = run_comparison(config, "gym eval compare")
     report = orjson.loads(output.read_bytes())
     values = {row["metric"]: row["candidates"][0] for row in report["comparisons"][0]["metrics"]}
     assert values["accuracy"]["delta_ci_low"] is not None
     assert "expected_selection_bias" not in values["whole_run_score"]
-    if num_other_candidates == 4:
-        assert report["selection"]["k"] == 5
+    if screen in ("count", "paths"):
+        assert report["selection"]["k"] == (2 if screen == "paths" else 5)
+        if screen == "paths":
+            assert report["selection"]["simulation_trials"] == 100_000
+            assert "simulation_seed" not in report["selection"]
         bias = values["accuracy"]["expected_selection_bias"]
         assert isinstance(bias, (int, float)) and not isinstance(bias, bool)
         assert bias == 0
@@ -140,7 +160,9 @@ def test_screened_sources_use_all_metric_ses_or_leave_bias_unavailable(
     other: LoadedRun, expected: float | None
 ) -> None:
     baseline, winner = _run(0.65, 0.75), _run(0.69, 0.71)
-    rows = build_metric_rows(baseline, [winner], candidate_count=2, other_candidate_runs=[[other]])
+    rows = build_metric_rows(
+        baseline, [winner], candidate_count=2, other_candidate_runs=[[other]], selection_simulation_seed=7398
+    )
     value = next(row for row in rows if row.metric == "accuracy").candidates[0]
     assert value is not None and value.delta_ci_low is not None
     if expected is None:
@@ -152,7 +174,9 @@ def test_screened_sources_use_all_metric_ses_or_leave_bias_unavailable(
 def test_grouped_checkpoint_standard_error_uses_all_repeat_observations() -> None:
     baseline, winner = _run(4, 8), _run(4, 6)
     groups = [[_run(1, 3), _run(5, 7, 9)], [_run(stored_se=2)]]
-    rows = build_metric_rows(baseline, [winner], candidate_count=3, other_candidate_runs=groups)
+    rows = build_metric_rows(
+        baseline, [winner], candidate_count=3, other_candidate_runs=groups, selection_simulation_seed=7398
+    )
     score = next(row for row in rows if row.metric == "accuracy").candidates[0]
     # The grouped checkpoint has five repeats with sample variance 10. The three SEs are 1, sqrt(10 / 5), and 2.
     expected = (sqrt(3) + sqrt(5) + sqrt(6)) / (2 * sqrt(2 * pi))
@@ -174,7 +198,11 @@ def test_incomplete_metric_in_one_group_omits_only_that_rows_bias(missing: float
         second_source.repeat_level_metrics[1]["second_metric"] = missing
 
     rows = build_metric_rows(
-        baseline, [winner], candidate_count=2, other_candidate_runs=[[first_source, second_source]]
+        baseline,
+        [winner],
+        candidate_count=2,
+        other_candidate_runs=[[first_source, second_source]],
+        selection_simulation_seed=7398,
     )
     values = {row.metric: row.candidates[0] for row in rows}
     complete, incomplete = values["accuracy"], values["second_metric"]
@@ -211,7 +239,11 @@ def test_group_with_scored_repeat_missing_quality_still_estimates_token_bias() -
         {"_ng_task_index": 0, "rollout_infos": [{"_ng_rollout_index": 0, "reward": 1}]}
     )
     rows = build_metric_rows(
-        baseline, [winner], candidate_count=2, other_candidate_runs=[[first_source, second_source]]
+        baseline,
+        [winner],
+        candidate_count=2,
+        other_candidate_runs=[[first_source, second_source]],
+        selection_simulation_seed=7398,
     )
     values = {row.metric: row.candidates[0] for row in rows}
     quality, tokens = values["accuracy"], values[token_metric]

@@ -36,6 +36,7 @@ from nemo_gym.eval.comparison.loading import (
 from nemo_gym.eval.comparison.pooling import pool_loaded_runs
 from nemo_gym.eval.comparison.report import write_reports
 from nemo_gym.eval.comparison.schema import ComparisonConfig, ComparisonResult, ScreeningSelection
+from nemo_gym.eval.comparison.statistics.selection_bias import DEFAULT_SELECTION_SIMULATION_TRIALS
 from nemo_gym.package_info import __version__
 
 
@@ -84,6 +85,7 @@ def build_comparison_result(config: ComparisonConfig, command: str) -> Compariso
         config.other_candidate_runs or [], comparison_files=[*baseline_files, *candidate_files]
     )
     candidate_count = 1 + (config.num_other_candidates or len(other_candidates))
+    simulation_trials = config.selection_simulation_trials or DEFAULT_SELECTION_SIMULATION_TRIALS
     comparisons = []
     for selection in selections:
         if baseline_pooled or candidate_pooled:
@@ -123,6 +125,8 @@ def build_comparison_result(config: ComparisonConfig, command: str) -> Compariso
                 confidence_level=config.confidence_level,
                 candidate_count=candidate_count,
                 other_candidate_runs=other_candidate_runs or None,
+                selection_simulation_seed=config.selection_simulation_seed,
+                selection_simulation_trials=simulation_trials,
             )
         )
 
@@ -160,6 +164,8 @@ def build_comparison_result(config: ComparisonConfig, command: str) -> Compariso
             k=candidate_count,
             method="other_candidate_runs" if other_candidates else "count",
             run_count=len(candidate_files) + sum(map(len, other_candidates)) if other_candidates else None,
+            simulation_seed=config.selection_simulation_seed,
+            simulation_trials=simulation_trials if other_candidates else None,
             other_candidate_runs=[[source.rollouts_jsonl_fpath for source in group] for group in other_candidates],
         )
         if candidate_count > 1

@@ -2315,6 +2315,17 @@ COMMANDS = {
                 allow_groups=True,
             ),
             _value_flag(
+                "selection-simulation-seed",
+                "selection_simulation_seed",
+                "Unsigned 64-bit seed to reproduce the simulation with --other-candidate-runs "
+                "(default: fresh randomness).",
+            ),
+            _value_flag(
+                "selection-simulation-trials",
+                "selection_simulation_trials",
+                "Number of simulated screens per metric with --other-candidate-runs (default: 100000).",
+            ),
+            _value_flag(
                 "confidence-level",
                 "confidence_level",
                 "Delta confidence level as a fraction between 0 and 1 (default: 0.95). "

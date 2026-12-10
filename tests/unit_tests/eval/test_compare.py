@@ -20,6 +20,7 @@ from pathlib import Path
 from statistics import mean, variance
 from typing import Any, Dict, List, Optional
 
+import numpy as np
 import orjson
 import pytest
 from scipy.stats import t
@@ -1047,6 +1048,29 @@ class TestComparisonConfig:
             ComparisonConfig.model_validate(self._config(num_other_candidates=0, other_candidate_runs=["c.jsonl"]))
 
     @pytest.mark.parametrize(
+        ("setting", "value"),
+        [
+            ("selection_simulation_seed", -1),
+            ("selection_simulation_seed", 2**64),
+            ("selection_simulation_seed", True),
+            ("selection_simulation_seed", 0.5),
+            ("selection_simulation_trials", 0),
+            ("selection_simulation_trials", -1),
+            ("selection_simulation_trials", True),
+            ("selection_simulation_trials", 1.5),
+        ],
+    )
+    def test_invalid_simulation_settings_are_rejected(self, setting: str, value: int | float) -> None:
+        with pytest.raises(ValueError, match=setting):
+            ComparisonConfig.model_validate(self._config(other_candidate_runs=["c.jsonl"], **{setting: value}))
+
+    @pytest.mark.parametrize("setting", ["selection_simulation_seed", "selection_simulation_trials"])
+    @pytest.mark.parametrize("count", [None, 2])
+    def test_simulation_settings_require_candidate_run_paths(self, setting: str, count: int | None) -> None:
+        with pytest.raises(ValueError, match="other.candidate.runs"):
+            ComparisonConfig.model_validate(self._config(num_other_candidates=count, **{setting: 1}))
+
+    @pytest.mark.parametrize(
         "confidence_level", [-0.1, 0.0, 1.0, 1.1, float("nan"), float("inf"), -float("inf"), True, False]
     )
     def test_invalid_confidence_levels_are_rejected(self, confidence_level):
@@ -1255,6 +1279,8 @@ def test_screening_cli_reads_each_candidates_precision(
     other = _write_run(tmp_path, "second checkpoint", entries, write_rollouts=False)
     use_paths = mode != "count"
     selection = ["--other-candidate-runs", str(other)] if use_paths else ["--num-other-candidates", "1"]
+    if use_paths:
+        selection += ["--selection-simulation-seed", "0", "--selection-simulation-trials", "3"]
     output = tmp_path / "report"
     monkeypatch.setattr(
         "sys.argv",
@@ -1282,13 +1308,17 @@ def test_screening_cli_reads_each_candidates_precision(
         "k": 2,
         "method": "other_candidate_runs" if use_paths else "count",
         "other_candidate_runs": [[str(other)]] if use_paths else [],
-        **({"run_count": 2} if use_paths else {}),
+        **({"run_count": 2, "simulation_seed": 0, "simulation_trials": 3} if use_paths else {}),
     }
     row = next(row for row in report["comparisons"][0]["metrics"] if row["metric"] == "score")
     candidate = row["candidates"][0]
     assert candidate["delta"] == 3
-    expected = sqrt(5 / (2 * pi)) if use_paths else 1 / sqrt(pi)
-    assert candidate["expected_selection_bias"] == pytest.approx(expected, abs=0.01)
+    if use_paths:
+        winner_draws, other_draws = np.random.default_rng(0).standard_normal((2, 3))
+        expected = np.maximum(winner_draws, 2 * other_draws).mean()
+    else:
+        expected = 1 / sqrt(pi)
+    assert candidate["expected_selection_bias"] == pytest.approx(expected)
     assert "Est. bias" in (output / "compare_report.md").read_text()
 
 
@@ -1374,6 +1404,8 @@ def test_screening_cli_groups_eight_runs_into_seven_candidates(
             winner,
             "--other-candidate-runs",
             orjson.dumps([others[0], pool, *others[1:]]).decode(),
+            "--selection-simulation-seed",
+            "7398",
             "--output-dir",
             str(output),
         ],
@@ -1429,7 +1461,9 @@ def test_pooled_winner_screening_uses_the_pool_as_one_checkpoint(tmp_path: Path)
     pooled_se = sqrt(variance([0.5, 0.6, 0.7, 0.8]) / 4)
     assert row.candidates[0].expected_selection_bias == pytest.approx(pooled_se / sqrt(pi))
     other = run("other", (0.25, 0.75))
-    result = build_comparison_result(ComparisonConfig(**inputs, other_candidate_runs=[other]), "gym eval compare")
+    result = build_comparison_result(
+        ComparisonConfig(**inputs, other_candidate_runs=[other], selection_simulation_seed=7398), "gym eval compare"
+    )
     assert result.selection.k == 2
     assert result.selection.run_count == 3
     row = next(row for row in result.comparisons[0].metrics if row.metric == "mean/reward")

@@ -30,6 +30,8 @@ from nemo_gym.config.config_types import BaseNeMoGymCLIConfig
 ReportFormat = Literal["md", "json", "both"]
 _RunPath = Annotated[str, Field(pattern=r"\S")]
 _PooledRunPaths = Annotated[list[_RunPath], Field(min_length=1)]
+# orjson writes unsigned integers up to 64 bits to the comparison report.
+_SimulationSeed = Annotated[int, Field(ge=0, le=2**64 - 1, strict=True)]
 
 # v0 compares a single candidate. The plumbing is list-shaped throughout so raising this is a
 # one-line change plus renderer work, not a schema migration.
@@ -113,6 +115,12 @@ class ComparisonConfig(BaseNeMoGymCLIConfig):
         description="Rollouts JSONL paths of the other screened candidates. Each entry is one candidate: "
         "a single run path or a list of independent runs to pool.",
     )
+    selection_simulation_seed: _SimulationSeed | None = Field(
+        default=None, description="Optional unsigned 64-bit seed to reproduce the selection bias simulation."
+    )
+    selection_simulation_trials: int | None = Field(
+        default=None, gt=0, strict=True, description="Number of trials in the selection bias simulation."
+    )
 
     agent_name: Optional[str] = Field(
         default=None,
@@ -155,6 +163,12 @@ class ComparisonConfig(BaseNeMoGymCLIConfig):
     def _check_candidate_parallel_lists(self) -> "ComparisonConfig":
         if self.num_other_candidates is not None and self.other_candidate_runs is not None:
             raise ValueError("Give only one of --num-other-candidates or --other-candidate-runs.")
+        if self.other_candidate_runs is None and (
+            self.selection_simulation_seed is not None or self.selection_simulation_trials is not None
+        ):
+            raise ValueError(
+                "--selection-simulation-seed and --selection-simulation-trials require --other-candidate-runs."
+            )
         if (self.baseline_rollouts_jsonl_fpath is not None) == (self.baseline_rollouts_jsonl_fpaths is not None):
             raise ValueError("Give exactly one of --baseline or --baseline-runs.")
         if bool(self.candidate_rollouts_jsonl_fpaths) == (self.pooled_candidate_rollouts_jsonl_fpaths is not None):
@@ -328,6 +342,12 @@ class ScreeningSelection(BaseModel):
         default=None,
         exclude_if=lambda value: value is None,
         description="Total number of winner and other candidate run files in path mode.",
+    )
+    simulation_seed: _SimulationSeed | None = Field(
+        default=None, exclude_if=lambda value: value is None, description="Explicit seed, when supplied."
+    )
+    simulation_trials: int | None = Field(
+        default=None, gt=0, exclude_if=lambda value: value is None, description="Simulated screens per metric."
     )
     other_candidate_runs: list[list[Path]] = Field(
         default_factory=list,
