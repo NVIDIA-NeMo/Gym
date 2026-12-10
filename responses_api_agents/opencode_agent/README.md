@@ -74,7 +74,8 @@ It requires `resources_server` and refuses sandbox-session `/run` calls.
 New configurations should use the default `app.py` and agent sessions below.
 
 A local run that OpenCode ends with a nonzero exit is reported as a sandbox session reports it. The response is
-`failed`, with the endpoint's HTTP status when OpenCode recorded one; a context overflow leaves it `incomplete`.
+`failed`, with the endpoint's HTTP status when OpenCode recorded one; a context overflow leaves it `incomplete`,
+with the cause `model_context_limit`.
 This entry point verifies only the responses the agent outcome policy grades: an endpoint outage or an unexplained
 exit fails the rollout with HTTP 502 and no reward instead of scoring 0, while a rejected request (400, 413, 422)
 and a context overflow are graded.
@@ -294,6 +295,11 @@ SSE error whose message starts with `HTTP <status>: `. The adapter classifies th
 like an API error, with and without `verify_after_agent_error`: the response is `failed` and states the outcome
 `model_request_error` with that status. The refusal of a request above the context window states no status in its
 message and is not classified this way.
+A turn that OpenCode ended with its own context overflow error (`ContextOverflowError`) is returned `incomplete`,
+without an error, with the cause `model_context_limit` in `metadata.ng_agent_outcome`.
+`SimpleResponsesAPIAgent.report_context_limit` writes that cause: see
+[Report a cause; let the environment decide](../../fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx#report-a-cause-let-the-environment-decide).
+The Environment Server verifies an `incomplete` response under every outcome policy.
 For training, enable run-level and agent-level `token_id_capture`: Gym records each call's
 prompt token IDs, generated token IDs and log probabilities at the model server, and a call whose backend returns
 none leaves the capture incomplete. OpenCode’s session store supplies turn and tool evidence. On 1.19.6 and 2.3.2 the
@@ -348,7 +354,10 @@ sessions refuse `reasoning_effort`, `interleaved_reasoning_field`, `output_token
 `declare_model_limits` and `argv_prompt_quoting`, which set OpenCode 1's provider configuration and launch.
 
 - `reasoning_effort`: sent as chat `reasoning_effort` on every request (the model's `reasoningEffort`
-  option), e.g. `max`.
+  option), e.g. `max`. A task that sets `reasoning_effort` in its `metadata.chat_template_kwargs` (a JSON object as a
+  string, as rows of single-turn environments carry a per-task effort) overrides it for its session, as request
+  `temperature` and `top_p` override sampling. Any other key there is refused (422), as is a task effort in an
+  OpenCode 2 session.
 - `interleaved_reasoning_field`: the assistant-message field that replays each turn's reasoning
   (default `reasoning_content`; set the field the endpoint reads, e.g. `reasoning`).
 - `output_token_policy: remaining_context`: requests carry no `max_tokens`, so the endpoint chooses the
@@ -533,6 +542,7 @@ killer's), is a retryable setup error.
 | --- | --- | --- | --- |
 | ripgrep | `sandbox_ripgrep_path`, `sandbox_ripgrep_sha256` | `XDG_CACHE_HOME/opencode/bin/rg` in the session's private directories, where OpenCode 1.17.11 and 1.19.6 look after `PATH`; it stays off task shells' `PATH`. Must answer `--version`. Replaces the installer's package install | ripgrep 15.1.0, which OpenCode 1.17.11 and 1.19.6 would download (`ripgrep-15.1.0-<arch>-unknown-linux-musl`) |
 | Plugin dependencies | `sandbox_plugin_dependencies_path`, `sandbox_plugin_dependencies_sha256` | Unpacked into `XDG_CONFIG_HOME/opencode` before launch by the sandbox's `tar`, once the agent server has checked a download of the verified copy: members must be files, folders or links that stay inside it, no member path or link target may pass through a link, and none may carry setuid, setgid or sticky bits; npm's `node_modules/.bin` links pass | See below |
+| Plugin dependency packages | `sandbox_plugin_dependency_packages_dir` | Instead of that archive, the npm tarballs that `plugin_dependencies/<version>/packages.sha256` lists for the configured release, each in that folder as `<SHA-256>.tgz`. Each is checked like the archive, may hold only files and folders under one top folder, and unpacks without it at its `node_modules` path, and the release's `package.json` and `package-lock.json` follow. Suits a store that mirrors npm tarballs | See below |
 
 With any plugin configured (the adapter always configures `task_environment.mjs`),
 OpenCode 1 installs `@opencode-ai/plugin` of its own release into its config directory at every start

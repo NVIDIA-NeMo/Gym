@@ -66,6 +66,7 @@ from nemo_gym.eval.rollout_reverification import (
     _prepare_atif_payloads,
     _prepare_output_fpaths,
     _prepare_payloads,
+    _project_reverification_row,
     _recovery_rollout_predicate,
     _reject_multistage_recovery_source,
     _resources_server_exposes_tools_over_mcp,
@@ -1170,6 +1171,99 @@ class TestSeedOutputWithSuccesses:
         seeded = [orjson.loads(line) for line in out.read_bytes().splitlines() if line.strip()]
         assert sorted(r[TASK_INDEX_KEY_NAME] for r in seeded) == [0, 1, 2]  # no duplicate of task 0
 
+    @pytest.mark.parametrize("managed", [False, True], ids=["rows file", "managed run"])
+    def test_a_seeded_row_restores_the_media_it_keeps_beside_its_source(self, tmp_path: Path, managed: bool) -> None:
+        """A recovery's output is in another directory than its source. A row that keeps its media beside the source
+        (``row_media: reference`` without a capture dir) names it relative to the source's directory, so the seeded
+        copy must still restore; the source stays as it was."""
+        from unittest.mock import Mock
+
+        from nemo_gym.rollouts.rollout_recovery import RunManifest
+        from nemo_gym.rollouts.rollout_store import RolloutStore
+        from nemo_gym.trajectory.row_media import (
+            reference_row_media,
+            restore_row_media,
+            rollouts_media_location,
+            row_media_dirs,
+        )
+
+        def outcome(task: int) -> dict:
+            image = {"type": "input_image", "image_url": "data:image/png;base64," + "QUJD"[task] * 4000}
+            return {"reward": 1.0, "ng_trajectory": {"tool_calls": [{"output": [image]}]}}
+
+        source = tmp_path / "run" / "rollouts.jsonl"
+        source.parent.mkdir()
+        rows = [{TASK_INDEX_KEY_NAME: task, ROLLOUT_INDEX_KEY_NAME: 0} for task in range(2)]
+        inline = []
+        if managed:
+            (source.parent / "input.jsonl").write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in rows))
+            prepare = Mock(
+                side_effect=lambda: (
+                    rows,
+                    RunManifest.create(
+                        source.parent / "input.jsonl", rows, {}, {"agent": {"responses_api_agents": {}}}
+                    ),
+                )
+            )
+            with RolloutStore.start_or_resume(source, prepare, resume=False) as store:
+                for row in store.pending():
+                    store.record_dispatch(row)
+                    row = row | outcome(row[TASK_INDEX_KEY_NAME])
+                    inline.append(_project_reverification_row(deepcopy(row)))
+                    reference_row_media(row, rollouts_media_location(source, f"{row[TASK_INDEX_KEY_NAME]}-0"))
+                    store.record_outcome(row)
+        else:
+            lines = []
+            for row in rows:
+                row = row | outcome(row[TASK_INDEX_KEY_NAME])
+                inline.append(deepcopy(row))
+                reference_row_media(row, rollouts_media_location(source, f"{row[TASK_INDEX_KEY_NAME]}-0"))
+                lines.append(orjson.dumps(row) + b"\n")
+            source.write_bytes(b"".join(lines))
+        saved = source.read_bytes()
+        out = source.parent / "reverification" / "pass" / "rollouts.jsonl"
+        out.parent.mkdir(parents=True)
+
+        assert _seed_output_with_successes(source, out) == {(0, 0), (1, 0)}
+
+        assert source.read_bytes() == saved
+        capture_dirs, rollouts_dir = row_media_dirs(out)
+        seeded = [orjson.loads(line) for line in out.read_bytes().splitlines()]
+        restored = [restore_row_media(row, capture_dirs=capture_dirs, rollouts_dir=rollouts_dir) for row in seeded]
+        assert restored == inline
+
+    def test_a_blob_that_cannot_be_hard_linked_is_copied(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Another file system, or one without hard links: the seeded row's blob is written as a copy instead."""
+        import errno
+
+        from nemo_gym.trajectory.row_media import reference_row_media, restore_row_media, rollouts_media_location
+
+        def cross_device(source, target):
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+
+        monkeypatch.setattr("nemo_gym.trajectory.row_media.os.link", cross_device)
+        image = {"type": "input_image", "image_url": "data:image/png;base64," + "QUFB" * 4000}
+        inline = {
+            TASK_INDEX_KEY_NAME: 0,
+            ROLLOUT_INDEX_KEY_NAME: 0,
+            "ng_trajectory": {"tool_calls": [{"output": [image]}]},
+        }
+        row = deepcopy(inline)
+        source = tmp_path / "run" / "rollouts.jsonl"
+        source.parent.mkdir()
+        reference_row_media(row, rollouts_media_location(source, "0-0"))
+        source.write_bytes(orjson.dumps(row) + b"\n")
+        out = tmp_path / "recovered" / "rollouts.jsonl"
+        out.parent.mkdir()
+
+        _seed_output_with_successes(source, out)
+
+        [blob] = (out.parent / "rollouts_blobs" / "0-0").iterdir()
+        assert blob.stat().st_nlink == 1 and blob.read_text() == image["image_url"]
+        assert restore_row_media(orjson.loads(out.read_bytes()), rollouts_dir=out.parent) == inline
+
 
 # ---------------------------------------------------------------------------
 # Cache / resume-from-cache helpers
@@ -1417,8 +1511,9 @@ class TestPreparePayloads:
         build_calls: list = []
         monkeypatch.setattr(
             "nemo_gym.eval.rollout_reverification._build_verify_payload",
-            lambda p, *, forward_agent_evidence: (
-                build_calls.append((p, forward_agent_evidence)) or {TASK_INDEX_KEY_NAME: 0, ROLLOUT_INDEX_KEY_NAME: 0}
+            lambda p, *, forward_agent_evidence, media_dirs: (
+                build_calls.append((p, forward_agent_evidence, media_dirs))
+                or {TASK_INDEX_KEY_NAME: 0, ROLLOUT_INDEX_KEY_NAME: 0}
             ),
         )
 
@@ -1427,6 +1522,7 @@ class TestPreparePayloads:
         assert len(build_calls) == 1
         assert build_calls[0][0] is pair
         assert build_calls[0][1] is False
+        assert build_calls[0][2] is None  # nothing is forwarded, so no row media is read
 
     def test_resume_from_cache_drops_already_completed_keys(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path

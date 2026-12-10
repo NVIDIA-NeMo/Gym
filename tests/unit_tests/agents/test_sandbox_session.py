@@ -424,6 +424,24 @@ async def test_oom_confirmed_after_the_launch_status_became_unavailable_is_recor
     assert session.sandbox.exec.await_count == 1 + len(asks)
 
 
+async def test_confirmed_oom_first_seen_by_the_stop_is_the_execution_oom(session, receipt_reader):
+    # The launch returns when the sandbox dies, and the provider confirms the OOM to the stop's first exec.
+    error = sandbox_oom("OpenSandbox reason='OOMKilled'; sandbox_id='task-5'")
+    session.sandbox.exec.side_effect = [OK, error, error]
+    receipt_reader.side_effect = OSError("sandbox is gone")
+    collector = AsyncMock()
+
+    with pytest.raises(NgFailureEvent) as caught:
+        await execute(session, collect=collector)
+
+    assert caught.value is error
+    assert session.execution_oom is error
+    collector.assert_not_awaited()
+    await session.close(timeout=1)
+    assert session.closed
+    session.sandbox.disconnect.assert_awaited_once()
+
+
 @pytest.mark.parametrize("phase", ["stage", "capture"])
 async def test_oom_outside_supervised_execution_is_not_classified_as_agent_oom(session, phase):
     error = sandbox_oom("OpenSandbox reason='OOMKilled'; sandbox_id='task-5'")

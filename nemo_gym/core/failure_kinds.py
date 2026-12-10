@@ -214,6 +214,9 @@ PROVIDER_QUOTA_EXHAUSTED = "provider_quota_exhausted"
 PROVIDER_OOM_KILLED = "provider_oom_killed"
 # The provider answered HTTP 401 or 403: the credentials were refused (a sandbox provider's, or the grading API's).
 PROVIDER_CREDENTIALS_REJECTED = "provider_credentials_rejected"
+# The provider refused the request itself, for example a sandbox spec its policy does not admit, so the same request
+# fails again.
+PROVIDER_REQUEST_REJECTED = "provider_request_rejected"
 
 # --- resources session ------------------------------------------------------------------ #
 SESSION_LOST = "session_lost"
@@ -275,6 +278,7 @@ PROVIDER_FAILURE_KINDS: frozenset[str] = frozenset(
         PROVIDER_QUOTA_EXHAUSTED,
         PROVIDER_OOM_KILLED,
         PROVIDER_CREDENTIALS_REJECTED,
+        PROVIDER_REQUEST_REJECTED,
     }
 )
 """Registered provider observations; membership does not assign responsibility."""

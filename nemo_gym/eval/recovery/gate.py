@@ -39,6 +39,7 @@ from nemo_gym.core.failure_kinds import (
     PROVIDER_CREATE_UNRECORDED,
     PROVIDER_CREDENTIALS_REJECTED,
     PROVIDER_QUOTA_EXHAUSTED,
+    PROVIDER_REQUEST_REJECTED,
     ROLLOUT_ALLOCATION_ENDED,
     SERVER_SPINUP_TIMEOUT,
     SERVER_START_FAILED,
@@ -1412,6 +1413,7 @@ _NO_KNOWN_COMMAND = "read the stop reason; no recovery command is known for it"
 # The fix each typed stop needs before the recovery, as Gym's own stop texts give it, and the options it adds to it.
 _TYPED_REMEDIES: dict[str, tuple[str, tuple[str, ...]]] = {
     PROVIDER_CREDENTIALS_REJECTED: ("fix the credentials, then run", ()),
+    PROVIDER_REQUEST_REJECTED: ("fix the sandbox request (for example its network policy), then run", ()),
     DRIVER_INSTALL_FAILED: (
         "fix the driver install (the ref, the network or the image; logs/driver-<job id>.log has the installer's "
         "output), then run",
@@ -1430,6 +1432,7 @@ _TYPED_REMEDIES: dict[str, tuple[str, tuple[str, ...]]] = {
 # The typed stops a fresh restart repeats until their fix is made.
 _RESTART_FIXES = (
     PROVIDER_CREDENTIALS_REJECTED,
+    PROVIDER_REQUEST_REJECTED,
     DRIVER_INSTALL_FAILED,
     ENVIRONMENT_PREPARE_FAILED,
     PROVIDER_CREATE_UNRECORDED,

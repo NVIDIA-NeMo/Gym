@@ -202,6 +202,65 @@ def _resolve_env(env: dict[str, str]) -> str:
     return f"env {pairs} "
 
 
+# The file is read as data, never run. A line is `NAME=value`, optionally after `export`; the value loses its
+# surrounding spaces and one pair of matching quotes. The last line that sets a name wins.
+_ENV_FILE_READ_TEMPLATE = """\
+# --- Re-read forwarded variables from compute.env_file ---
+# Match names case-sensitively and trace no value, whatever shell options the job inherited; both come back below.
+_gym_env_nocase=; shopt -q nocasematch && _gym_env_nocase=1
+shopt -u nocasematch
+_gym_env_trace=; [[ $- == *x* ]] && _gym_env_trace=1
+{{ set +x; }} 2>/dev/null
+_gym_env_file={path}
+if [[ -f "$_gym_env_file" && -r "$_gym_env_file" ]]; then
+    _gym_env_read=
+    while IFS= read -r _gym_env_line || [[ -n "$_gym_env_line" ]]; do
+        _gym_env_line=${{_gym_env_line#"${{_gym_env_line%%[![:space:]]*}}"}}
+        _gym_env_line=${{_gym_env_line%"${{_gym_env_line##*[![:space:]]}}"}}
+        if [[ $_gym_env_line == export[[:space:]]* ]]; then
+            _gym_env_line=${{_gym_env_line#export}}
+            _gym_env_line=${{_gym_env_line#"${{_gym_env_line%%[![:space:]]*}}"}}
+        fi
+        [[ $_gym_env_line == *=* ]] || continue
+        _gym_env_name=${{_gym_env_line%%=*}}
+        case $_gym_env_name in
+            {names}) ;;
+            *) continue ;;
+        esac
+        _gym_env_value=${{_gym_env_line#*=}}
+        _gym_env_value=${{_gym_env_value#"${{_gym_env_value%%[![:space:]]*}}"}}
+        if [[ ${{#_gym_env_value}} -gt 1 && ( $_gym_env_value == \\"*\\" || $_gym_env_value == \\'*\\' ) ]]; then
+            _gym_env_value=${{_gym_env_value:1:${{#_gym_env_value}}-2}}
+        fi
+        export "$_gym_env_name=$_gym_env_value"
+        [[ " $_gym_env_read " == *" $_gym_env_name "* ]] || _gym_env_read+=" $_gym_env_name"
+    done < "$_gym_env_file"
+    if [[ -n "$_gym_env_read" ]]; then
+        echo "Re-read from $_gym_env_file:$_gym_env_read"
+    else
+        echo "WARNING: $_gym_env_file sets none of the forwarded variables; this job keeps the values it started with."
+    fi
+else
+    echo "WARNING: cannot read $_gym_env_file; this job keeps the forwarded values it started with."
+fi
+[[ -z "$_gym_env_nocase" ]] || shopt -s nocasematch
+[[ -z "$_gym_env_trace" ]] || set -x
+unset _gym_env_file _gym_env_line _gym_env_name _gym_env_value _gym_env_read _gym_env_nocase _gym_env_trace"""
+
+
+def _render_env_file_read(compute: SlurmComputeConfig) -> str:
+    """Re-export the forward_env variables from `compute.env_file`, or '' without one.
+
+    It runs first in every job of the run, chain segments and judge jobs included, so a value changed in the file
+    after submit reaches the next job, while one the file does not set keeps the value the job started with.
+    """
+    if compute.env_file is None:
+        return ""
+    return _ENV_FILE_READ_TEMPLATE.format(
+        path=shlex.quote(compute.env_file), names="|".join(sorted(set(compute.forward_env)))
+    )
+
+
 # Every srun step of a job writes one log per job, in the job directory. This is the one place that
 # layout is written down: the `--output` flags in the job script and the LogSource entries planned
 # for the record both come from `log_path`, so the two cannot disagree.
@@ -1616,6 +1675,9 @@ def build_sbatch_script(
             for part in (resume_prologue, _render_lustre_md_stats_start(compute, remote_bench_dir, total_nodes))
             if part
         )
+
+    # Ahead of the prologue, so the chain's checks and the follow-up it queues already see the re-read values.
+    resume_prologue = "\n\n".join(part for part in (_render_env_file_read(compute), resume_prologue) if part)
 
     return _SCRIPT_TEMPLATE.format(
         directives=directives,

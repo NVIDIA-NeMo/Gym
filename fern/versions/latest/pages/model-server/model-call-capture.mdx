@@ -355,6 +355,14 @@ A call that a Gym server made while handling a rollout, such as a judge call fro
 `NEMO_GYM_CONFIG_PATH`. The field is
 absent when the caller is not a Gym server. It is in the raw record only, not in `ModelCallRecord`.
 
+`latency_ttft_ms` is the time from the start of the call to its first answer chunk, in milliseconds. Every
+non-empty chunk of a response body is an answer chunk, except a chunk that consists of one keepalive event: the
+`: keep-alive` comment of a Chat Completions stream, a `response.created` or `response.in_progress` event of a
+Responses stream, or the `ping` event of a Messages stream. The comment and the `ping` event are compared byte for
+byte with what a Gym model server writes, so a `ping` with the compact data `{"type":"ping"}` counts as an answer
+chunk. The policy checkpoint gate finds the first answer chunk of an event stream with the same function,
+`is_keepalive_chunk` of `nemo_gym.models`.
+
 Writes are flushed and fsynced. Capture failures are logged without failing model requests. Resume
 attempts use an `-a<n>` suffix so their data does not mix with an earlier attempt. Before dispatch,
 the collector clears any existing capture for the exact rollout-attempt id.
@@ -410,6 +418,7 @@ The CLI workflow above sets these top-level fields in Gym's [global config](/mai
 | `token_ids_in_all_trajectory_fields` | `bool` | `false` | Also keeps each call's token IDs, log-probs, and routed experts in model-call capture, trajectory, and agent-observation copies. See [Keep token metadata once in a rollout](#keep-token-metadata-once-in-a-rollout). |
 | `model_call_capture_format` | `str` | `full` | `full` stores each exchange whole. `delta` stores each request's history as the items earlier calls of the rollout did not hold, and large `data:` URLs once per rollout under `blobs/`. See [Store long sessions](#store-long-sessions). |
 | `model_call_payloads` | `str` | `inline` | What rollout rows copy from the capture. `inline` copies requests and responses, `reference` copies responses and names each request's capture line in `payload_ref`, `none` copies neither and keeps call metadata and each model call's `payload_ref`. |
+| `row_media` | `str` | `inline` | Where rollout rows keep large image `data:` URLs, such as screenshots. `inline` keeps them in place. `reference` stores each one once per rollout and lists where it was under `ng_row_media`. See [Store long sessions](#store-long-sessions). |
 
 You can put the same settings in a YAML config instead:
 
@@ -478,13 +487,14 @@ separate capture directory for concurrent collection jobs whose indices can over
 
 An agent re-sends its whole conversation on every call, so a capture in the `full` format grows with the square of
 the session. A Codex session that re-sends its screenshots can write tens of gigabytes per hour, and rows that copy
-every request grow the same way. For long agentic runs, set both opt-in fields:
+every request grow the same way. For long agentic runs, set the opt-in fields:
 
 ```yaml
 observability_enabled: true
 model_call_capture_dir: /absolute/path/to/model-calls
 model_call_capture_format: delta
 model_call_payloads: reference
+row_media: reference
 ```
 
 With `delta`, each line keeps a `capture_format` key that names an earlier line of the same file
@@ -504,12 +514,28 @@ now holds another call, in every directory given stays a reference. The rows dep
 
 - Keep the capture directory with the rows, and keep `model_call_capture_dir` the same when a run is resubmitted.
   Rows written before a change name lines in the earlier directory; pass every directory to restore them.
+- Give each run its own capture directory. A later run that reuses it for the same rollouts starts their capture
+  files again, and earlier rows' references then stay unresolved. Blobs are kept, so row media
+  (`row_media: reference`) still restores.
 - `delete_model_call_capture` needs `inline`.
 - Resolve the rows before reading their requests elsewhere: ATIF export refuses referenced turns, and harness
   conformance checks and recovery trial evidence read `request` and find none.
 
 The design and measurements are in
 [Linear Model-Call Capture](/main/infrastructure/engineering-notes/linear-model-call-capture).
+
+A Codex row can still hold every screenshot three times: in the agent's observation records, in the trajectory's
+invocation conversation, and in its tool call outputs. With `row_media: reference`, those places hold `null` instead,
+and the row lists each one under `ng_row_media` with the image's SHA-256. The image is stored once in the capture
+directory's `blobs/<rollout_id>/`. With the `delta` format, that directory already holds every image the model was
+sent, so the row adds no image bytes.
+A run without a capture directory keeps them in `<rollouts stem>_blobs/` next to the rollouts file. The harness output
+(`response`) and the task input stay inline. Restore a row with
+`nemo_gym.trajectory.restore_row_media(row, capture_dirs=[capture_dir], rollouts_dir=rollouts_file.parent)`;
+`nemo_gym.trajectory.row_media_dirs(rollouts_file)` finds both directories from the run's saved config. ATIF export
+and the harness conformance bundle check restore rows themselves. Exporters (W&B, MLflow) send the observation
+records with those images as `null` and do not upload the blobs; use `inline` if the exported rows must carry the
+images. `delete_model_call_capture` needs `inline`.
 
 ## Keep token metadata once in a rollout
 
