@@ -397,16 +397,18 @@ def _rs_for_row(
                 return str(resources_ref["name"])
         self_judging = str(server)
     agent_name = (row.get(AGENT_REF_KEY_NAME) or {}).get("name")
-    # `in` reads only real bindings: the fallback of a config without agent bindings answers every lookup.
-    if self_judging is not None and agent_name not in agent_to_rs:
+    # `get` reads only real bindings: indexing the fallback of a config without agent bindings would add the name.
+    bound = agent_to_rs.get(agent_name)
+    if bound is not None:
+        return bound
+    if self_judging is not None:
         return self_judging
-    try:
-        return agent_to_rs[agent_name]
-    except KeyError:
-        raise ConfigError(
-            f"reverify: cannot find a resources server for row (agent_ref.name={agent_name!r}, "
-            f"task_source={ts!r}). Known agents: {sorted(agent_to_rs)}."
-        ) from None
+    if isinstance(agent_to_rs, defaultdict) and agent_to_rs.default_factory is not None:
+        return agent_to_rs.default_factory()
+    raise ConfigError(
+        f"reverify: cannot find a resources server for row (agent_ref.name={agent_name!r}, "
+        f"task_source={ts!r}). Known agents: {sorted(agent_to_rs)}."
+    )
 
 
 def _build_agent_to_resources_server_mapping(

@@ -377,6 +377,15 @@ class TestBuildAgentToResourcesServerMapping:
         ]
         assert [_rs_for_row(row, mapping, config) for row in rows] == ["swe_together", "swe_together", "math"]
 
+    @pytest.mark.parametrize("agent_ref", [{AGENT_REF_KEY_NAME: {"name": "candidate"}}, {}])
+    def test_a_fallback_row_first_does_not_send_a_later_self_judging_row_to_the_fallback(self, agent_ref) -> None:
+        config = self._self_judging_config() | {"math": {"resources_servers": {"math_with_judge": {}}}}
+        with pytest.warns(UserWarning, match="routing EVERY rollout agent name"):
+            mapping = _build_agent_to_resources_server_mapping(config)
+        rows = [dict(agent_ref), {"_ng_environment_server": "swe_together", **agent_ref}]
+        assert [_rs_for_row(row, mapping, config) for row in rows] == ["math", "swe_together"]
+        assert dict(mapping) == {}
+
     def test_only_an_environment_server_whose_agent_binds_nothing_judges_itself(self) -> None:
         config = self._self_judging_config() | {
             "agent": {"responses_api_agents": {"simple_agent": {"resources_server": {"name": "math"}}}},
