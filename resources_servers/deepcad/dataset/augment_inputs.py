@@ -12,7 +12,7 @@ from functools import cache
 from pathlib import Path
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageColor
 
 
 FOREGROUND_COLORS = {
@@ -51,7 +51,7 @@ def colorize_image(image: Image.Image, *, color: str) -> Image.Image:
     opaque = Image.alpha_composite(Image.new("RGBA", rgba.size, "white"), rgba)
     rgb = np.asarray(opaque.convert("RGB"), dtype=float)
     gray = rgb.min(axis=2, keepdims=True)
-    foreground = np.array(FOREGROUND_COLORS[color], dtype=float)
+    foreground = np.array(ImageColor.getrgb(color) if color.startswith("#") else FOREGROUND_COLORS[color], dtype=float)
     tinted = np.where(
         gray <= 128,
         foreground * gray / 128,
