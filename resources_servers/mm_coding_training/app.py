@@ -13,7 +13,7 @@ from typing import Any, ClassVar, Literal
 from fastapi import Request
 from pydantic import ConfigDict, Field, PrivateAttr, ValidationError
 
-from nemo_gym.agents import AGENT_OUTCOME_METADATA_KEY, AgentOutcome
+from nemo_gym.agents import reported_agent_outcome
 from nemo_gym.client import SESSION_ID_KEY
 from nemo_gym.config import ModelServerRef, get_global_config_dict
 from nemo_gym.core import (
@@ -346,8 +346,10 @@ class CodingTrainingServer(SimpleResourcesServer):
             return True
         if response.status != "failed":
             return False
+        outcome = reported_agent_outcome(response)
+        if outcome is None:
+            return False
         try:
-            outcome = AgentOutcome.model_validate_json((response.metadata or {}).get(AGENT_OUTCOME_METADATA_KEY, ""))
             # The calling boundary selected verification, possibly through a custom outcome policy.
             if (
                 classify_failure(failure_kind=outcome.failure_kind, http_status=outcome.status_code)

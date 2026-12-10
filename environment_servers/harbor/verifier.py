@@ -73,6 +73,7 @@ from nemo_gym.sandbox import (
     upload_path,
 )
 from nemo_gym.trajectory import encode_atif_trajectory, transcript_to_atif
+from nemo_gym.verification import unreachable_host_before_tests
 
 
 LOGGER = logging.getLogger(__name__)
@@ -410,6 +411,8 @@ def _separate_mode(task: HarborTask, separate: bool | None) -> bool:
 
 
 # The agent transcript in ATIF v1.7, written under AGENT_LOGS_DIR before every verify; Harbor verifiers may read it.
+# The oracle's runs get it too, unlike under Harbor, whose oracle writes none: a task verifier that reads it keeps
+# working when ``harbor_oracle_agent`` validates the task.
 TRAJECTORY_FILE_NAME = "trajectory.json"
 
 # Top-level names in a verification's host logs folder that this server writes itself, beside what it downloads from
@@ -1253,6 +1256,20 @@ class HarborVerificationMixin:
                 )
                 | extras
             )
+        unreachable_host = None
+        if rewards is None or select_reward(rewards) == 0.0:
+            stdout = logs_dir / Path(VERIFIER_STDOUT).name
+            unreachable_host = unreachable_host_before_tests(
+                stdout.read_text(errors="replace") if stdout.is_file() else ""
+            )
+        if unreachable_host is not None:
+            # No test ran because test.sh could not download what it runs the tests with. A fresh verifier sandbox
+            # is the infrastructure's, so the sample is masked. In the agent's sandbox the agent could have broken
+            # the network itself: the 0 stands and the failure is only named.
+            reason = f"test.sh could not reach {unreachable_host} and ran no tests; tail: {_stdout_tail(logs_dir)}"
+            if separate:
+                return self._masked(failure_kinds.VERIFIER_ERROR, reason) | extras
+            return self._measured(0.0, failure_kinds.VERIFIER_ERROR, reason) | extras
         if rewards is None:
             exit_record = parse_exit_record(logs_dir)
             unavailable = exit_record is not None and exit_record[0] == VERIFIER_UNAVAILABLE_EXIT_CODE

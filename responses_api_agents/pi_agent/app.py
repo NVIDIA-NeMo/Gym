@@ -47,6 +47,7 @@ from nemo_gym.agents import (
     AgentSessionState,
     BaseResponsesAPIAgentConfig,
     Body,
+    SandboxLogsDir,
     SandboxNetworkAccess,
     SandboxSession,
     SimpleResponsesAPIAgent,
@@ -767,7 +768,7 @@ class PiAgentConfig(BaseResponsesAPIAgentConfig):
     # events without the streaming deltas (pi.txt), its stderr (pi_stderr.txt) and, with log_requests,
     # every model request without its conversation (pi-requests.jsonl, the first one in full in
     # pi-requests.first.json). None keeps them in the private session directory, removed at close.
-    sandbox_logs_dir: Optional[str] = None
+    sandbox_logs_dir: SandboxLogsDir | None = None
     log_requests: bool = False
     # Sandbox sessions: raise the oom_score_adj of Pi and everything it starts to 1000 (0 when the
     # sandbox starts it below zero), so a memory-cgroup OOM kill picks agent work rather than the
@@ -799,16 +800,6 @@ class PiAgentConfig(BaseResponsesAPIAgentConfig):
         if managed:
             raise ValueError(f"sandbox_env cannot set {', '.join(managed)}")
         return value
-
-    @field_validator("sandbox_logs_dir")
-    @classmethod
-    def _absolute_logs_dir(cls, value: Optional[str]) -> Optional[str]:
-        if value is None:
-            return None
-        path = PurePosixPath(value)
-        if not path.is_absolute() or ".." in path.parts or path == PurePosixPath("/"):
-            raise ValueError("sandbox_logs_dir must be an absolute sandbox directory other than /")
-        return str(path)
 
     @model_validator(mode="after")
     def _request_log_needs_logs_dir(self) -> "PiAgentConfig":

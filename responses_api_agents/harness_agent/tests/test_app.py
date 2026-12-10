@@ -723,6 +723,13 @@ def test_runner_marker_survives_redirected_stdout(tmp_path, capture):
     assert json.loads((tmp_path / "response.json").read_text()) == {}
 
 
+def test_runner_config_carries_the_resolved_hermes_fork():
+    sha = "b" * 40
+    agent = _make_agent(agent="hermes", agent_kwargs={"hermes_version": sha, "hermes_repo": "https://github.com/f/r"})
+    _, runner_config, _ = agent._runner()
+    assert runner_config["hermes_source"] == f"git+https://github.com/f/r.git@{sha}"
+
+
 @pytest.mark.parametrize("capture", [False, True])
 def test_runner_config_carries_agent_symbols(capture):
     agent = _make_agent(
