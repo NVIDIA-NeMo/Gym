@@ -46,7 +46,7 @@ gym eval compare \
     --report-format both
 ```
 
-For an ordinary comparison, supply one candidate. Omit `--agent` to compare every agent name shared by the two runs. When the names differ, select each side with `--baseline-agent` and `--candidate-agents` instead. To choose a checkpoint from several candidates, see [Select a winning checkpoint](#select-a-winning-checkpoint).
+For an ordinary comparison, supply one candidate. Omit `--agent` to compare every agent name shared by the two runs. When the names differ, select each side with `--baseline-agent` and `--candidate-agents` instead. To choose the best checkpoint from several candidates, see [Select the best checkpoint](#select-the-best-checkpoint).
 
 Delta confidence intervals default to 95%. To request 90%, add `--confidence-level 0.90`. Supply a fraction strictly between `0` and `1`. This option changes the delta intervals; each run's separate confidence intervals remain the recorded 95% intervals.
 
@@ -98,7 +98,7 @@ In `compare_report.json`, a pooled baseline or candidate's top-level `rollouts_j
 Pool independent collections with the same dataset, task ordering, limit, scoring settings, and configuration within each side. A copy, symlink, resumed history, or re-aggregation of the same observations does not provide additional independent repeats. Gym rejects reused source identities where artifact paths reveal the duplication; it cannot establish independence or identical experimental settings from aggregate files alone.
 </Note>
 
-### Select a winning checkpoint
+### Select the best checkpoint
 
 Suppose five checkpoints and a baseline all have a true score of **70**. Their measured scores vary from run to run. This time C scores **72.1**, the highest of the five. The baseline scores **69.2**, so you report a gain of **72.1 − 69.2 = 2.9 points**.
 
@@ -113,11 +113,11 @@ gym eval compare \
     --maximize mean/reward
 ```
 
-This compares five checkpoints against one pooled baseline. To select the lowest mean output-token count instead, use `--minimize mean/output_tokens`. The report shows the winning checkpoint’s observed delta and the **estimated selection bias** for the metric that chose it. Each file with a single aggregate entry supplies that entry automatically, even if names differ. For files with several entries, use `--agent` for a shared name, or give the ambiguous files’ agent or environment server names in input order with `--candidate-agents`. Use `--baseline-agent` or, for a pooled baseline, `--baseline-agents` on the baseline side.
+This compares five checkpoints against one pooled baseline. To select the lowest mean output-token count instead, use `--minimize mean/output_tokens`. The report shows the selected checkpoint’s observed delta and the **estimated selection bias** for the metric that chose it. Each file with a single aggregate entry supplies that entry automatically, even if names differ. For files with several entries, use `--agent` for a shared name, or give the ambiguous files’ agent or environment server names in input order with `--candidate-agents`. Use `--baseline-agent` or, for a pooled baseline, `--baseline-agents` on the baseline side.
 
 Gym ranks the scores before rounding. The first checkpoint in input order wins an exact tie and the report lists the tied checkpoints. It lists checkpoints missing a finite score as excluded and reports how many competed. A checkpoint with a score but no standard error still competes. If any competitor’s standard error is missing, the report names it and marks the bias unavailable. The observed delta is still reported when both sides have scores.
 
-The model assumes equal true checkpoint scores and independent normal measurement errors. Each competitor gets its own standard error, read from its aggregate or estimated as the repeat-score SD divided by the square root of the number of repeats. For a pooled checkpoint, Gym uses the combined repeat sample. The shared baseline drops out of the ranking because every candidate is compared with the same baseline. For each simulated screen, Gym takes the largest error when maximizing or the smallest when minimizing. Their average is the signed estimated bias in the original metric units. It describes the average winning error across screens under these assumptions. Truly different checkpoint scores can change that average. The reported Welch interval treats the winner as fixed. Selecting the winner can reduce that interval’s coverage. To measure this particular winner’s gain, evaluate the winner and baseline on fresh independent repeats. The simulation defaults to 100,000 trials and seed `7398`. Fewer trials increase Monte Carlo noise.
+The model assumes equal true checkpoint scores and independent normal measurement errors. Each competitor gets its own standard error, read from its aggregate or estimated as the repeat-score SD divided by the square root of the number of repeats. For a pooled checkpoint, Gym uses the combined repeat sample. The shared baseline drops out of the ranking because every candidate is compared with the same baseline. For each simulated screen, Gym takes the largest error when maximizing or the smallest when minimizing. Their average is the signed estimated bias in the original metric units. It describes the selected checkpoint’s average error across screens under these assumptions. Truly different checkpoint scores can change that average. The reported Welch interval treats the winner as fixed. Selecting the winner can reduce that interval’s coverage. To measure this particular winner’s gain, evaluate the winner and baseline on fresh independent repeats. The simulation defaults to 100,000 trials and seed `7398`. Fewer trials increase Monte Carlo noise.
 
 ## Read the Report
 

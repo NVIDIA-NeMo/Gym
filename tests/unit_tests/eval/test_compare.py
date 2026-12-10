@@ -2118,7 +2118,7 @@ def test_selection_cli_reports_one_metric_for_the_winner(
         f"score · Screening delta (candidate − baseline): {expected_delta:+.4f}. Estimated selection bias: {bias:+.4f}"
         in terminal
     )
-    assert "| Winning metric | Screening delta (candidate − baseline) | Estimated selection bias |" in markdown
+    assert "| Selection metric | Screening delta (candidate − baseline) | Estimated selection bias |" in markdown
     assert f"| `score` | {expected_delta:+.4f} | {bias:+.4f} |" in markdown
     for rendered in (terminal, markdown):
         assert "Checkpoints with scores: 3 of 4" in rendered
