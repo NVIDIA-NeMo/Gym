@@ -30,7 +30,7 @@ from nemo_gym.config.global_config import (
     ROLLOUT_INDEX_KEY_NAME,
     TASK_INDEX_KEY_NAME,
 )
-from nemo_gym.eval.comparison.loading import _read_agent_entries, select_aggregate_entry
+from nemo_gym.eval.comparison.loading import _read_agent_entries
 from nemo_gym.eval.comparison.statistics.unpaired_welch_fixed_suite import MetricScale, normalize_score
 from nemo_gym.eval.comparison.suite.schema import (
     SuiteBenchmarkDefinition,
@@ -126,6 +126,43 @@ def _index(value: object, *, context: str) -> int:
     return value
 
 
+def _select_entry(
+    entries: Mapping[str, dict[str, object]], source: SuiteRunSource, *, path: Path
+) -> tuple[str, dict[str, object]]:
+    """Resolve optional selectors independently for one source's aggregate file."""
+    matches = [
+        (agent, entry)
+        for agent, entry in entries.items()
+        if (source.agent is None or agent == source.agent)
+        and (
+            source.environment_server is None
+            or entry.get(ENVIRONMENT_SERVER_STAMP_KEY_NAME) == source.environment_server
+        )
+    ]
+    if len(matches) == 1:
+        return matches[0]
+    available = "; ".join(
+        f"agent={agent!r}, environment_server={entry.get(ENVIRONMENT_SERVER_STAMP_KEY_NAME)!r}"
+        for agent, entry in sorted(entries.items())
+    )
+    selectors = " and ".join(
+        f"{name}={value!r}"
+        for name, value in (("agent", source.agent), ("environment_server", source.environment_server))
+        if value is not None
+    )
+    if not matches:
+        raise ConfigError(f"No aggregate entry in '{path}' matches {selectors}. Available entries: {available}.")
+    if not selectors:
+        raise ConfigError(
+            f"'{path}' contains multiple aggregate entries; set 'agent' or 'environment_server' "
+            f"on this source in the suite manifest. Available entries: {available}."
+        )
+    raise ConfigError(
+        f"'{path}' matches multiple aggregate entries for {selectors}; set both 'agent' and "
+        f"'environment_server' to select one entry. Available entries: {available}."
+    )
+
+
 def _read_planned_tasks(path: Path, agent: str, *, environment_server: str | None) -> dict[int, frozenset[int]]:
     """Select the plan using the same server identity as aggregation, with unstamped-row fallback."""
     tasks: dict[int, set[int]] = {}
@@ -203,13 +240,7 @@ def load_suite_run(source: SuiteRunSource, *, directory: Path) -> LoadedSuiteRun
     rollouts = resolve_rollout_path(directory / source.rollouts, read_only=True)
     metrics = aggregate_metrics_path_for(rollouts)
     entries = _read_agent_entries(metrics)
-    agent, entry = select_aggregate_entry(
-        entries,
-        path=metrics,
-        agent=source.agent,
-        environment_server=source.environment_server,
-        selector_hint="set 'agent' or 'environment_server' (or both) for this source in the suite manifest",
-    )
+    agent, entry = _select_entry(entries, source, path=metrics)
     environment_server = entry.get(ENVIRONMENT_SERVER_STAMP_KEY_NAME)
     if environment_server is not None and (not isinstance(environment_server, str) or not environment_server):
         raise ConfigError(f"'{metrics}' aggregate entry '{agent}' has invalid _ng_environment_server.")
