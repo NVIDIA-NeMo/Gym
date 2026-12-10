@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
+import json
 from http.cookies import SimpleCookie
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,8 +17,9 @@ from environment_servers.single_agent_turn_legacy.app import (
     SingleAgentTurnLegacyEnvironmentServerConfig,
 )
 from nemo_gym.client import ServerClient
+from nemo_gym.rollouts import RolloutCollectionHelper
 from resources_servers.stem_judge.app import StemJudgeConfig, StemJudgeResourcesServer
-from resources_servers.stem_judge.tests.test_app import _msg, _response, _split
+from resources_servers.stem_judge.tests.test_app import _msg, _request, _response, _server, _split
 from responses_api_agents.simple_agent.app import SimpleAgent, SimpleAgentConfig
 
 
@@ -155,3 +157,45 @@ async def test_question_bank_group_through_run(monkeypatch, coordinates, expecte
         record = reply.json()
         result = record.get("result", record)
         assert result["reward"] == 1 and not result["mask_sample"]
+
+
+@pytest.mark.parametrize(
+    ("source", "agent_prefix", "expected_answer", "judge_verdict", "status", "reward"),
+    [
+        ("question_bank_math", "math_with_judge", "2", None, "math_verified", 1),
+        ("question_bank_math", "math_with_judge", "5", "incorrect", "judged", 0),
+        ("question_bank_semantic", "stem_judge", "2", "unresolved", "judge_unresolved", 0),
+    ],
+)
+async def test_training_routes(source, agent_prefix, expected_answer, judge_verdict, status, reward):
+    config = OmegaConf.load(SERVER_DIR / "configs/question_bank_training.yaml")
+    rows = [{"task_source": source}]
+    RolloutCollectionHelper.resolve_task_sources(rows, config)
+    agent = rows[0]["agent_ref"]["name"]
+    assert agent == f"{agent_prefix}_simple_agent"
+    relay = config[f"{agent_prefix}_environment_server"].environment_servers.single_agent_turn_legacy
+    assert relay.agent_server.name == agent and relay.forward_verifier_group
+    assert (
+        relay.resources_server.name == config[agent].responses_api_agents.simple_agent.resources_server.name == source
+    )
+    verifier = StemJudgeConfig(name=source, host="localhost", port=8000, **config[source].resources_servers.stem_judge)
+    for field in ("answer_prompt_template_fpath", "rubric_prompt_template_fpath"):
+        setattr(verifier, field, str(SERVER_DIR / getattr(verifier, field)))
+    reply = json.dumps({"verdict": judge_verdict, "reason_code": "comparison", "evidence": "selected box"})
+    server = _server(verifier, reply)
+    result = await server.verify(_request(_split(r"discard-this \boxed{5} then \boxed{2}"), expected=expected_answer))
+    assert (result.grading_status, result.reward, result.mask_sample) == (
+        status,
+        reward,
+        judge_verdict == "unresolved",
+    )
+    if judge_verdict is None:
+        server.server_client.post.assert_not_awaited()
+    else:
+        server.server_client.post.assert_awaited_once()
+        call = server.server_client.post.await_args.kwargs
+        assert call["server_name"] == "judge_model"
+        params = call["json"]
+        assert "discard-this" not in params.input[-1].content
+        assert params.max_output_tokens == 32768 and params.temperature == 1
+        assert params.reasoning["effort"] == "high" and params.text["format"]["type"] == "json_object"
