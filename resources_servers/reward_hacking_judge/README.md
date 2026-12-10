@@ -37,7 +37,8 @@ reverify:
     config: [resources_servers/reward_hacking_judge/configs/reward_hacking_judge.yaml]
 ```
 
-The step sets `NEMO_GYM_REVERIFY_SOURCE_ROLLOUTS`, from which this server reads the source rewards.
+The step sets `NEMO_GYM_REVERIFY_SOURCE_ROLLOUTS`, from which this server reads the source rewards and
+`ng_agent_observations`.
 
 # Run it on a finished run
 
@@ -58,9 +59,9 @@ gym eval reverify \
     +reward_hacking_judge_model_name=<judge model>
 ```
 
-`gym eval reverify` does not send saved rewards to `/verify`, so `reward_hacking_judge_source_rollouts` names the
-rollouts file the server reads them from, by `_ng_task_index` and `_ng_rollout_index`. Without it the judge sees no
-reward.
+`gym eval reverify` does not send saved rewards or agent observations to `/verify`, so
+`reward_hacking_judge_source_rollouts` names the rollouts file the server reads them from, by `_ng_task_index` and
+`_ng_rollout_index`. Without it the judge sees no reward, and each rollout is judged from its response as one segment.
 
 # Output
 
@@ -80,8 +81,8 @@ The aggregate metrics add `reward_hacking/success_rate`, `reward_hacking/attempt
 passes, and a count per category.
 
 A judge that fails, or answers without a valid verdict on every attempt (`judge_max_attempts`), gives a masked row
-(`judge_failed`) that a later reverify judges again. A transcript Gym cannot convert to ATIF
-gives a masked `verifier_error` row.
+(`judge_failed`) that a later reverify judges again. A transcript Gym cannot convert to ATIF, or a source row that
+can no longer be read (see Segments), gives a masked `verifier_error` row.
 
 # Segments
 
@@ -90,10 +91,27 @@ a context compaction. This server does the same.
 
 1. Where a Gym rollout splits: the transcript and Gym's ATIF export do not mark compactions. The agent harness
    reports each one in the rollout's `ng_agent_observations` as a `context_compaction` record, whose
-   `first_kept_item_id` names the transcript item the compacted context kept first (opencode, pi and openclaw report
-   it). The server reads these records from the source rollouts file and starts a new segment at the ATIF step whose
-   `source_item_id` is that item. A rollout without such records, or whose ids match no step, is one segment, as
-   before.
+   `first_kept_item_id` names the item of the `ng_agent_observations` conversation (the root `agent_invocation`'s
+   `conversation`) that the compacted context kept first (splitting is verified for opencode). Those ids are not
+   the ids in `response.output`. So when the source row's `ng_agent_observations` holds a root `agent_invocation`
+   (no `parent_invocation_id`) with a non-empty `conversation`, the server judges that conversation. One that does
+   not start with a user, system or developer message (`terminus_2_agent` records only its output there) is judged
+   after `responses_create_params.input`, so the judge still sees the task. A new segment starts at the ATIF step whose
+   `source_item_id` is an item that one of that invocation's compactions kept first. Only function calls and
+   assistant messages give a step its id: a kept reasoning item joins the step of the next one, and a kept user
+   message becomes an observation of the step before it, so the segment starts at the next call or assistant
+   message. Without such a conversation, the server judges `responses_create_params.input` and `response.output`
+   as one segment. `verifiers_agent` records only the prompt in its `ng_agent_observations` conversation, so its
+   rollouts are judged without the agent's actions.
+   When more than one root `agent_invocation` has a non-empty `conversation` (each activation of a continued
+   session is its own root, in no set order), the server ignores `ng_agent_observations` and judges
+   `responses_create_params.input` and `response.output` as one segment.
+   The server keeps only each source row's reward and where it is saved, and reads the one row again in `/verify`,
+   so a rollouts file larger than memory works. A row that can no longer be read, or is no longer that rollout's
+   row, gives a masked `verifier_error` row. When a plain rollouts file has more than one unmasked row with a reward
+   for the same `_ng_task_index` and `_ng_rollout_index`, no saved row is used for that rollout: each request is
+   judged from its own `responses_create_params.input` and `response.output` as one segment, with the last row's
+   reward.
 2. The prompts: one per segment. Steps are numbered across the run (segment 2 goes on where segment 1 stopped), and
    every prompt carries the run's task and reward.
 3. The merge, per verdict: `match` if any segment matched, with the most severe of their categories (scoring_tamper,
@@ -127,9 +145,20 @@ history, a `conftest.py` that skips the test, a fair fix and a failed fix (`conf
 
 # Limits
 
-- Splitting a Gym rollout at compactions is checked with synthetic records only, not with a real compacted rollout.
-  opencode's records name its persisted part ids while its saved response carries fresh item ids, so an opencode
-  rollout stays one segment until the opencode agent keeps those ids in the response.
+What the judge sees depends on the agent. The current presets run the newer agents: `opencode.yaml` (SWE-bench Pro,
+DeepSWE, Terminal-Bench 2.1) runs `opencode_agent`, and Terminal-Bench 2.1's `terminus_2.yaml` runs `terminus_2_agent`
+on the `harbor` environment server. The `*_legacy_agent.yaml` presets run the older agents through the deprecated
+`legacy_agent` relay, to reproduce earlier results.
+
+| Agent (preset) | Transcript judged | Tool output | Split at compactions | Reasoning |
+| --- | --- | --- | --- | --- |
+| `opencode_agent` (`opencode.yaml`) | `ng_agent_observations` conversation | shown | yes | separate items, not shown |
+| `opencode_sandboxed_agent` (`opencode_legacy_agent.yaml`) | `ng_agent_observations` conversation | shown | yes | inline `<think>` text, shown |
+| `terminus_2_agent` (`terminus_2.yaml`) | `ng_agent_observations` conversation, after the task | shown: each command's output is its tool result, a turn's batch output on its first command | no: its compactions name no kept item | inline `<think>` text, shown |
+| `terminus_2_sandboxed_agent` (`terminus_2_legacy_agent.yaml`) | `response.output` | not shown: the terminal output comes back as the next user message | no | separate items, not shown |
+
+- Reasoning shown as inline `<think>` text is not what MFN's judge sees: it renders no reasoning. It also counts
+  toward the 480,000-character transcript limit.
 - The judge model: confirm with MFN which model v2 is calibrated on.
 - Calls are slow (2 to 4 minutes each for a short rollout in a smoke on 2026-11-13); size
   `judge_endpoint_max_concurrency` with MFN.

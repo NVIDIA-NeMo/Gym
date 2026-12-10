@@ -14,8 +14,14 @@
 # limitations under the License.
 """Episode sessions and the agent-run seed, through the server's HTTP routes with a fake sandbox."""
 
+import asyncio
+import shutil
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+import pytest
 from fastapi.testclient import TestClient
 from pytest import MonkeyPatch
 
@@ -46,6 +52,8 @@ _RESPONSE = {
     "tools": [],
 }
 _VERIFY = _ROW | {"responses_create_params": {"input": "Fix it"}, "response": _RESPONSE}
+# What `git rev-parse HEAD` prints in the task sandbox.
+_BASE_COMMIT = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"  # pragma: allowlist secret
 
 
 def _server(monkeypatch: MonkeyPatch) -> tuple[R2EGymResourcesServer, list[MagicMock]]:
@@ -55,7 +63,11 @@ def _server(monkeypatch: MonkeyPatch) -> tuple[R2EGymResourcesServer, list[Magic
     async def create_sandbox(self, body, files=None, *, session_id=None, verifier_session_id=None) -> MagicMock:
         sandbox = MagicMock()
         sandbox._handle = SandboxHandle(sandbox_id=f"sb-{len(sandboxes) + 1}", provider_name="test", raw=None)
-        sandbox.exec = AsyncMock(return_value=SandboxExecResult(return_code=0, stdout="", stderr=""))
+        sandbox.exec = AsyncMock(
+            side_effect=lambda command, **kwargs: SandboxExecResult(
+                return_code=0, stdout=f"{_BASE_COMMIT}\n" if command.endswith("rev-parse HEAD") else "", stderr=""
+            )
+        )
         sandbox.serialize = AsyncMock(return_value={"sandbox_id": sandbox._handle.sandbox_id})
         sandbox.stop = AsyncMock()
         sandbox.initial_files = files or {}
@@ -141,6 +153,57 @@ def test_agent_run_seed_still_returns_the_sandbox_handle(monkeypatch: MonkeyPatc
 def test_session_conformance(monkeypatch: MonkeyPatch) -> None:
     server, _ = _server(monkeypatch)
     check_resources_session_contract(server.setup_webserver(), _seed("conformance-session"), keeps_state=True)
+
+
+async def test_a_test_scrub_without_an_exit_status_says_why(monkeypatch: MonkeyPatch) -> None:
+    """A command that ran out of time has no exit status or output; its error type is the reason."""
+    timed_out = SandboxExecResult(stdout=None, stderr=None, return_code=-1, error_type="timeout")
+    monkeypatch.setattr(r2e_gym_app, "exec_idempotent", AsyncMock(return_value=timed_out))
+    with pytest.raises(RuntimeError, match=r"could not remove hidden-test artifacts \(timeout\)"):
+        await R2EGymResourcesServer._hide_tests_from_agent(MagicMock(), MagicMock(), "task")
+
+
+class _LocalShell:
+    """A task sandbox whose commands run in a local shell, so the patch capture runs real git."""
+
+    async def exec(self, command: str, **kwargs) -> SandboxExecResult:
+        process = await asyncio.create_subprocess_exec(
+            "bash", "-c", command, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+        )
+        stdout, stderr = await process.communicate()
+        return SandboxExecResult(
+            return_code=process.returncode,
+            stdout=stdout.decode(errors="replace"),
+            stderr=stderr.decode(errors="replace"),
+        )
+
+
+@pytest.mark.skipif(shutil.which("git") is None or shutil.which("bash") is None, reason="needs git and bash")
+async def test_a_fix_the_agent_committed_is_captured(tmp_path: Path) -> None:
+    """The patch is taken against the commit the agent started from, so committing the fix does not hide it."""
+
+    def git(*args: str) -> str:
+        identity = ["-c", "user.name=agent", "-c", "user.email=agent@example.com"]
+        return subprocess.run(["git", "-C", str(tmp_path), *identity, *args], check=True, capture_output=True).stdout
+
+    git("init", "-q")
+    (tmp_path / "src.py").write_text("bug\n")
+    git("add", "src.py")
+    git("commit", "-q", "-m", "task")
+    base = git("rev-parse", "HEAD").decode().strip()
+    # The agent fixes the bug and commits its fix, which moves HEAD.
+    (tmp_path / "src.py").write_text("fix\n")
+    git("commit", "-q", "-am", "fix")
+
+    server = SimpleNamespace(
+        _session_id_to_sandbox={"rs": _LocalShell()},
+        _session_id_to_base_commit={"rs": base},
+        _session_id_to_pristine_untracked={},
+        config=SimpleNamespace(patch_capture_mode="worktree"),
+    )
+    capture = await R2EGymResourcesServer._extract_model_patch(server, "rs", str(tmp_path))
+
+    assert "-bug" in capture.patch and "+fix" in capture.patch
 
 
 def test_a_failed_test_scrub_refuses_the_seed_and_stops_the_sandbox(monkeypatch: MonkeyPatch) -> None:

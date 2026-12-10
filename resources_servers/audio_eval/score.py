@@ -235,33 +235,85 @@ def flatten_metrics(results: dict, prefix: str = "audio") -> dict[str, Any]:
     return flat
 
 
+CLEANUP_SETTING = "cleanup_generation_loops"
+REPORT_SETTING = "report_loop_cleaned"
+LOOP_CLEANED_SUFFIX = ".loop_cleaned"
+# Settings of the audio_eval server itself; the evaluator never sees them.
+SERVER_SETTINGS = (CLEANUP_SETTING, REPORT_SETTING)
+
+
+def loop_options(settings: dict) -> tuple[bool, bool]:
+    """``(cleanup_generation_loops, report_loop_cleaned)`` of a profile's settings, validated.
+
+    Both are booleans (``true``/``false``), and they exclude each other: ``cleanup_generation_loops=true`` makes the
+    loop-cleaned text the primary scored text, ``report_loop_cleaned=true`` keeps the original text primary and adds
+    the loop-cleaned scores as an auxiliary group. Anything else raises ``ValueError``.
+    """
+    options = []
+    for key in SERVER_SETTINGS:
+        value = settings.get(key, False)
+        if not isinstance(value, bool):
+            raise ValueError(f"++eval_config.{key} must be true or false, got {value!r}")
+        options.append(value)
+    if all(options):
+        raise ValueError(
+            f"++eval_config.{CLEANUP_SETTING}=true and ++eval_config.{REPORT_SETTING}=true exclude each other: "
+            "the first scores only the loop-cleaned text, the second scores the original text and adds "
+            "the loop-cleaned scores as an auxiliary group"
+        )
+    return options[0], options[1]
+
+
+def _evaluate(rows: list[dict], name: str | None, settings: dict, concurrency: int) -> list[dict]:
+    """The rows with the profile evaluator's per-row fields."""
+    if name is None:
+        # Judged profiles carry their per-row judgement from ``verify``; metrics read it directly.
+        return rows
+    evaluator = resolve("evaluators", name)
+    if inspect.isclass(evaluator):
+        return asyncio.run(score_samples(rows, evaluator, settings, concurrency))
+    with tempfile.TemporaryDirectory(prefix="audio-score-") as directory:
+        path = Path(directory) / "predictions.jsonl"
+        path.write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows))
+        evaluator({**settings, "input_file": str(path)})
+        scored = load_jsonl(path)
+    if len(scored) != len(rows):
+        raise ValueError("Batch evaluator changed the row count")
+    return scored
+
+
 def score_rows(rows: list[dict], *, profile: str, contract: dict, concurrency: int = 8) -> tuple[list[dict], dict]:
-    """Score the rows of one profile: per-row evaluator, then corpus metrics. Returns the scored rows and metrics."""
+    """Score the rows of one profile: per-row evaluator, then corpus metrics. Returns the scored rows and metrics.
+
+    The metrics are of the generation the model produced, unless the profile sets
+    ``++eval_config.cleanup_generation_loops=true`` (the cleaned text replaces ``generation``, the model's text
+    stays in ``generation_raw``). With ``++eval_config.report_loop_cleaned=true`` the rows are scored twice by the same
+    evaluator and metrics: the original text under ``profile`` (and its ``subset_for_metrics`` groups), the cleaned
+    text under ``profile + ".loop_cleaned"`` (and ``profile + ".loop_cleaned-<subset>"``). The returned rows are those
+    of the original text; each also carries the cleaned text as ``generation_loop_cleaned``.
+    """
     if not rows or concurrency < 1:
         raise ValueError("Scoring requires nonempty rows and positive concurrency")
     name, settings = evaluator_settings(contract)
-    # Scorer-independent opt-in (++eval_config.cleanup_generation_loops=true).
-    if settings.pop("cleanup_generation_loops", False):
+    cleanup, report_cleaned = loop_options(settings)
+    settings = {key: value for key, value in settings.items() if key not in SERVER_SETTINGS}
+    if cleanup:
         rows = [
             {**row, "generation_raw": row["generation"], "generation": cleanup_generation_loops(row["generation"])}
             for row in rows
         ]
-    if name is None:
-        # Judged profiles carry their per-row judgement from ``verify``; metrics read it directly.
-        scored = rows
-    else:
-        evaluator = resolve("evaluators", name)
-        if inspect.isclass(evaluator):
-            scored = asyncio.run(score_samples(rows, evaluator, settings, concurrency))
-        else:
-            with tempfile.TemporaryDirectory(prefix="audio-score-") as directory:
-                path = Path(directory) / "predictions.jsonl"
-                path.write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows))
-                evaluator({**settings, "input_file": str(path)})
-                scored = load_jsonl(path)
-            if len(scored) != len(rows):
-                raise ValueError("Batch evaluator changed the row count")
-    return scored, aggregate(scored, profile, contract)
+    scored = _evaluate(rows, name, settings, concurrency)
+    results = aggregate(scored, profile, contract)
+    if report_cleaned:
+        cleaned = [cleanup_generation_loops(row["generation"]) for row in rows]
+        auxiliary = [
+            {**row, "generation_raw": row["generation"], "generation": text} for row, text in zip(rows, cleaned)
+        ]
+        results |= aggregate(
+            _evaluate(auxiliary, name, settings, concurrency), profile + LOOP_CLEANED_SUFFIX, contract
+        )
+        scored = [{**row, "generation_loop_cleaned": text} for row, text in zip(scored, cleaned)]
+    return scored, results
 
 
 # ``ng_termination_reason`` values the agent sets when the model ended its turn without an answer.

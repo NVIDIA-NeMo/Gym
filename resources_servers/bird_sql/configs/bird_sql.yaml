@@ -11,6 +11,36 @@ bird_sql_resources_server:
       bird_sql_dir: resources_servers/bird_sql/.bird_sql
       max_concurrency: 32
       sql_execution_timeout_s: 30.0
+      # Set to `sandbox` (with a provider config such as
+      # nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml) to run the gold and the model's SQL in a
+      # fresh sandbox per verification instead of on this host, in any dialect. The server then needs no databases,
+      # Spark or PostgreSQL of its own, and max_concurrency caps the sandboxes running at once. See the README
+      # ("Running SQL in a sandbox").
+      sandbox_provider: null
+      sandbox_config:
+        image: ${oc.env:BIRD_SQL_SANDBOX_IMAGE,null}
+        # Enough for SQLite and PostgreSQL. dialect: spark starts a JVM: use about cpu: 4 and memory_mib: 6144.
+        resources:
+          cpu: 1
+          memory_mib: 4096
+        metadata:
+          benchmark: bird-sql
+        provider_options:
+          # The model's SQL needs no network. OpenSandbox enforces this; Docker ignores it (set its `network: none`
+          # instead), and Daytona, E2B and OpenShell reject the key, so remove it for them.
+          network_policy:
+            defaultAction: deny
+            egress: []
+      # Where the image holds the databases: <sandbox_databases_dir>/<db_id>/<db_id>.sqlite, the Parquet tables
+      # for dialect: spark, and the PostgreSQL data directory and read-only login for dialect: postgres.
+      sandbox_databases_dir: /data/bird_sql/databases
+      sandbox_spark_warehouse_dir: /data/bird_sql/spark_warehouse
+      sandbox_postgres_data_dir: /data/bird_sql/pgdata
+      sandbox_postgres_dsn: postgresql://bird_reader@/bird?host=/var/run/postgresql
+      # Gold results stored in the image (build_sandbox_image.py --gold-queries): a row that has one runs only the
+      # model's query.
+      sandbox_gold_results_dir: /data/bird_sql/gold_results
+      sandbox_retries: 2
       domain: coding
       verified: false
       description: Text-to-SQL with execution-based evaluation on BIRD dev (1534 SQLite tasks). Binary reward from unordered result-set equality.
