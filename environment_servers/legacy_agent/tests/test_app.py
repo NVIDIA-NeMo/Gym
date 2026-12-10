@@ -159,7 +159,7 @@ def test_an_episode_past_its_deadline_retains_ambiguous_agent_completion() -> No
 
     assert 0.2 <= elapsed < 5
     assert response.status_code == 200
-    # The shape and classification single_agent_turn_legacy gives an episode its deadline ended.
+    # The relay reports its deadline kind while retaining the compatibility routing class.
     payload = response.json()
     selected = payload.pop("_ng_failure_id")
     events = payload.pop("_ng_failure_events")

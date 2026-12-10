@@ -119,7 +119,7 @@ class LegacyAgentEnvironmentServer(BaseEnvironmentServer):
 
         This is an opaque relay that connects unmigrated agent servers to the
         new environment server infrastructure. An episode that outlives ``default_episode_timeout_seconds``
-        ends as the same retryable failure ``single_agent_turn_legacy`` returns when its deadline fires.
+        ends with ``environment_server_timeout``, retaining ``environment_server_failed`` as its routing class.
         """
         data = await request.body()
         deadline = asyncio.timeout(self.config.default_episode_timeout_seconds)
