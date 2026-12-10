@@ -485,6 +485,12 @@ elif [[ -f /opt/flashinfer-slim.json ]]; then
     echo "FlashInfer slim build=\$flashinfer_build_id workspace=\$FLASHINFER_WORKSPACE_BASE on \$(hostname)"
 fi
 
+# Restore FlashInfer CuTe objects after resolving the image's workspace namespace.
+# Each module retains its source/compiler metadata; changed kernels still rebuild.
+if [[ -d "\$baked_cache/flashinfer_cute" ]]; then
+    python3 -c "\$warm_cache_helper" restore
+fi
+
 # CuTe-DSL has its own cache, separate from the FlashInfer native module cache.
 prims_cache=/opt/prims-cute-cache
 if [[ -n "$SAVE_WARMED_CONTAINER" || -f "\$baked_cache/.cute-cache-baked" ]]; then

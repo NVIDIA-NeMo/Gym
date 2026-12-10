@@ -529,3 +529,52 @@ def test_baked_kernels_resolve_as_aot_before_load(
     with pytest.raises(ValueError, match="does not resolve baked module"):
         helper.verify_libraries([library])
     load.assert_not_called()
+
+
+@pytest.mark.parametrize("conflicting_metadata", [False, True])
+def test_flashinfer_cute_roundtrip_and_metadata_isolation(
+    helper: ModuleType, tmp_path: Path, conflicting_metadata: bool
+) -> None:
+    stream = io.BytesIO()
+    module = "0.7.0.post1/103a/cached_ops/sdsa_top_k_sm103a_cute_dsl"
+    metadata = {"arch": "sm103a", "cute_dsl_version": "test", "source_sha256": "a" * 64}
+    for rank in range(2):
+        root = tmp_path / f"rank{rank}"
+        cache = root / "cache"
+        config = cache / ("a" * 64)
+        config.mkdir(parents=True)
+        (cache / ".warmup-start").touch()
+        (config / "autotune_configs.json").write_text('{"op": 1}')
+        objects = root / "jit/.cache/flashinfer" / module
+        objects.mkdir(parents=True)
+        current = dict(metadata, source_sha256="b" * 64) if conflicting_metadata and rank else metadata
+        (objects / "meta.json").write_text(json.dumps(current))
+        (objects / f"kernel_{rank}.o").write_bytes(bytes([rank + 1]))
+        (objects / "build.ninja").write_text("do not export")
+        helper.dump_warmup(cache, root / "jit", root / "startup", stream, allow_empty=False)
+    stream.seek(0)
+    cache, aot, startup = (tmp_path / name for name in ("installed", "aot", "startup"))
+    if conflicting_metadata:
+        with pytest.raises(ValueError, match="Incompatible FlashInfer CuTe metadata"):
+            helper.install_warmup(cache, aot, startup, stream)
+        return
+    helper.install_warmup(cache, aot, startup, stream)
+    helper.write_manifest(cache, aot, startup, [])
+    assert helper.inspect_manifest(cache, aot, startup) == []
+    workspace = tmp_path / "relocated-workspace"
+    restored = workspace / ".cache/flashinfer" / module
+    restored.mkdir(parents=True)
+    (restored / "stale.o").write_bytes(b"stale source")
+    helper.restore_flashinfer_cute(cache, workspace)
+    assert {p.name for p in restored.iterdir()} == {"meta.json", "kernel_0.o", "kernel_1.o"}
+    assert json.loads((restored / "meta.json").read_text()) == metadata
+    assert (restored / "kernel_1.o").read_bytes() == b"\x02"
+    (cache / "flashinfer_cute" / module / "kernel_0.o").write_bytes(b"corrupted")
+    with pytest.raises(ValueError, match="Baked FlashInfer CuTe cache missing or changed"):
+        helper.inspect_manifest(cache, aot, startup)
+
+
+@pytest.mark.parametrize("name", ["../outside.o", "v/a/cached_ops/kernel_cute_dsl/../../evil.o"])
+def test_flashinfer_cute_rejects_path_traversal(helper: ModuleType, tmp_path: Path, name: str) -> None:
+    with pytest.raises(ValueError):
+        helper.flashinfer_cute_path(tmp_path, name)

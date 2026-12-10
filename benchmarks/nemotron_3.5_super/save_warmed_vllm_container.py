@@ -192,6 +192,32 @@ def cute_cache_files(root: Path) -> list[Path]:
     return files
 
 
+def flashinfer_cute_path(root: Path, name: str) -> Path:
+    """Validate a version/architecture-scoped FlashInfer CuTe cache entry."""
+    path = cute_cache_path(root, name)
+    if not re.fullmatch(
+        r"[A-Za-z0-9_.-]+/[A-Za-z0-9_]+/cached_ops/[A-Za-z0-9_]+_cute_dsl/(meta\.json|[A-Za-z0-9_]+\.o)",
+        name,
+    ):
+        raise ValueError(f"Invalid FlashInfer CuTe cache path: {name}")
+    return path
+
+
+def restore_flashinfer_cute(cache_root: Path, workspace: Path) -> None:
+    """Restore baked object/metadata groups before any workers compile kernels."""
+    source = cache_root / "flashinfer_cute"
+    destination = workspace / ".cache" / "flashinfer"
+    for meta in sorted(source.glob("*/*/cached_ops/*/meta.json")):
+        relative = str(meta.relative_to(source))
+        target = flashinfer_cute_path(destination, relative).parent
+        # Replacing metadata while retaining old objects could authorize stale
+        # kernels. Replace the whole module as one source/compiler group.
+        shutil.rmtree(target, ignore_errors=True)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(meta.parent, target)
+    print(f"Restored FlashInfer CuTe modules into {destination}", flush=True)
+
+
 def dump_warmup(
     cache_root: Path,
     jit_workspace: Path,
@@ -214,6 +240,19 @@ def dump_warmup(
             if library.name != f"{library.parent.name}.so" or library.is_symlink():
                 raise ValueError(f"Unexpected FlashInfer library: {library}")
             archive.add(library, arcname=f"jit/{library.name}", recursive=False)
+        # FlashInfer's CuTe loader uses .o + meta.json in cached_ops, separately
+        # from native .so modules and NVIDIA CuTe's general compiler cache.
+        for meta in sorted(jit_workspace.glob("**/cached_ops/*_cute_dsl/meta.json")):
+            module = meta.parent
+            objects = sorted(module.glob("*.o"))
+            if not objects:
+                continue
+            for path in [meta, *objects]:
+                if path.is_symlink():
+                    raise ValueError(f"Unexpected symlink in FlashInfer CuTe cache: {path}")
+                relative = f"{module.parents[2].name}/{module.parents[1].name}/cached_ops/{module.name}/{path.name}"
+                flashinfer_cute_path(Path("/"), relative)
+                archive.add(path, arcname=f"flashinfer_cute/{relative}", recursive=False)
         for plan in sorted(startup_root.glob("startup_plan_*.json")):
             archive.add(plan, arcname=f"startup/{plan.name}", recursive=False)
         compile_root = startup_root.parent / "torch_compile_cache"
@@ -253,6 +292,8 @@ def install_warmup(
     plans: dict[str, dict] = {}
     compile_groups: dict[str, int] = {}
     cute_files: set[str] = set()
+    flashinfer_cute_metadata: dict[str, bytes] = {}
+    flashinfer_cute_objects: set[str] = set()
     compile_root = startup_root.parent / "torch_compile_cache"
     # Each dump is a standalone tar stream. ignore_zeros reads past its end
     # markers into the next node's stream without buffering large libraries.
@@ -265,6 +306,36 @@ def install_warmup(
             with contents:
                 if entry.name == "autotune.json":
                     caches.append(contents.read().decode())
+                elif entry.name.startswith("flashinfer_cute/"):
+                    relative = entry.name.removeprefix("flashinfer_cute/")
+                    destination = flashinfer_cute_path(cache_root / "flashinfer_cute", relative)
+                    group = str(Path(relative).parent)
+                    if destination.name == "meta.json":
+                        metadata = contents.read()
+                        parsed = json.loads(metadata)
+                        if not isinstance(parsed, dict) or any(
+                            not isinstance(parsed.get(key), str) or not parsed[key]
+                            for key in ("arch", "cute_dsl_version", "source_sha256")
+                        ):
+                            raise ValueError(f"Invalid FlashInfer CuTe metadata: {relative}")
+                        if group in flashinfer_cute_metadata:
+                            if json.loads(flashinfer_cute_metadata[group]) != parsed:
+                                raise ValueError(f"Incompatible FlashInfer CuTe metadata: {group}")
+                            continue
+                        flashinfer_cute_metadata[group] = metadata
+                        shutil.rmtree(destination.parent, ignore_errors=True)
+                        destination.parent.mkdir(parents=True, exist_ok=True)
+                        destination.write_bytes(metadata)
+                    else:
+                        if group not in flashinfer_cute_metadata:
+                            raise ValueError(f"FlashInfer CuTe object has no metadata: {relative}")
+                        if relative in flashinfer_cute_objects:
+                            continue
+                        if entry.size == 0:
+                            raise ValueError(f"Empty FlashInfer CuTe object: {relative}")
+                        flashinfer_cute_objects.add(relative)
+                        with destination.open("wb") as output:
+                            shutil.copyfileobj(contents, output)
                 elif entry.name.startswith("cute/"):
                     if cute_root is None:
                         raise ValueError("CuTe archive entries require a destination cache directory")
@@ -377,6 +448,10 @@ def write_manifest(
             for path in sorted((startup_root.parent / "torch_compile_cache").rglob("*"))
             if path.is_file()
         },
+        "flashinfer_cute_files": {
+            str(path.relative_to(cache_root / "flashinfer_cute")): hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in cute_cache_files(cache_root / "flashinfer_cute")
+        },
         "cute_files": {
             str(path.relative_to(cute_root)): hashlib.sha256(path.read_bytes()).hexdigest()
             for path in cute_cache_files(cute_root)
@@ -418,6 +493,10 @@ def inspect_manifest(
         path = startup_root.parent / "torch_compile_cache" / name
         if not path.is_file() or path.stat().st_size != size:
             raise ValueError(f"Baked Torch compilation cache missing or changed: {path}")
+    for name, digest in manifest.get("flashinfer_cute_files", {}).items():
+        path = flashinfer_cute_path(cache_root / "flashinfer_cute", name)
+        if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+            raise ValueError(f"Baked FlashInfer CuTe cache missing or changed: {path}")
     cute_files = manifest.get("cute_files", {})
     if cute_files and cute_root is None:
         raise ValueError("Manifest contains CuTe cache files but no cache directory was provided")
@@ -449,11 +528,14 @@ def main() -> None:
     dump.add_argument("--output", type=Path, required=True, help="Archive to append to; writers must run sequentially")
     install = commands.add_parser("install")
     install.add_argument("--input", type=Path, required=True, help="Archive containing all nodes' warmup artifacts")
+    commands.add_parser("restore")
     commands.add_parser("inspect")
     commands.add_parser("verify")
     args = parser.parse_args()
     if args.command == "wait":
         wait_for_engines(args.urls, args.timeout)
+    elif args.command == "restore":
+        restore_flashinfer_cute(CACHE_ROOT, Path(os.environ.get("FLASHINFER_WORKSPACE_BASE", str(Path.home()))))
     elif args.command == "dump":
         with args.output.open("ab") as output:
             dump_warmup(
