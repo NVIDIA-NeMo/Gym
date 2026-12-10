@@ -13,16 +13,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import importlib.metadata
+import json
 import os
+import re
 import shlex
 import sys
+import tomllib
 from os import environ
 from pathlib import Path
 from subprocess import Popen
 from sys import stderr, stdout
-from typing import IO, Any, Mapping
+from typing import IO, Any, Iterable, Mapping
 
 from omegaconf import DictConfig
+from packaging.utils import canonicalize_name
 
 from nemo_gym import PARENT_DIR
 from nemo_gym.global_config import (
@@ -104,6 +108,70 @@ def _get_nemo_gym_version_spec(is_editable_install: bool) -> str:
         return ""
 
 
+_NEMO_GYM_REQUIREMENT_ERE = r"^[[:space:]]*(-e[[:space:]]+)?nemo[-_.]+gym([^A-Za-z0-9_.-]|$)"
+_NEMO_GYM_REQUIREMENT_RE = re.compile(
+    r"^\s*(?:-e\s+)?nemo[-_.]+gym(?![A-Za-z0-9_.-])\s*(?:\[(?P<extras>[^\]]*)\])?", re.IGNORECASE
+)
+
+
+def _local_nemo_gym_extras(requirements_fpath: Path) -> str:
+    """The extras a server requests on its Gym requirement lines, formatted as `[a,b]`, or "" for none.
+
+    A server outside a Gym checkout gets Gym from its parent installation instead of its own `nemo-gym[...]` line, so
+    the line's extras must be carried over or their dependencies are never installed.
+    """
+    return _nemo_gym_extras(requirements_fpath.read_text().splitlines())
+
+
+def _nemo_gym_extras(requirements: Iterable[str]) -> str:
+    """The extras requested on the Gym requirements among ``requirements``, formatted as `[a,b]`, or "" for none."""
+    extras: list[str] = []
+    for line in requirements:
+        match = _NEMO_GYM_REQUIREMENT_RE.match(line)
+        if match is None or not match.group("extras"):
+            continue
+        for extra in match.group("extras").split(","):
+            extra = extra.strip()
+            if extra and extra not in extras:
+                extras.append(extra)
+    return f"[{','.join(extras)}]" if extras else ""
+
+
+def _is_gym_checkout(root: Path) -> bool:
+    """Whether ``root`` is a NeMo Gym source checkout, not just any project with a ``pyproject.toml``.
+
+    A server directory two levels below a Gym checkout installs Gym from that checkout. An external
+    repository that keeps its own servers in ``resources_servers/<name>`` has a ``pyproject.toml`` of its
+    own and gets Gym from the parent installation instead.
+    """
+    try:
+        with open(root / "pyproject.toml", "rb") as f:
+            project = tomllib.load(f).get("project")
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return False
+    name = project.get("name") if isinstance(project, dict) else None
+    return isinstance(name, str) and canonicalize_name(name) == "nemo-gym"
+
+
+def _get_nemo_gym_git_spec() -> str | None:
+    """Return a direct reference suffix for the parent's recorded Git commit."""
+    try:
+        direct_url = importlib.metadata.distribution("nemo-gym").read_text("direct_url.json")
+        source = json.loads(direct_url or "{}")
+    except (importlib.metadata.PackageNotFoundError, OSError, ValueError):
+        return None
+
+    vcs = source.get("vcs_info") if isinstance(source, dict) else None
+    if isinstance(vcs, dict) and vcs.get("vcs") == "git":
+        url = source.get("url")
+        commit = vcs.get("commit_id")
+        if isinstance(url, str) and url and isinstance(commit, str) and commit:
+            subdirectory = source.get("subdirectory")
+            fragment = f"#subdirectory={subdirectory}" if isinstance(subdirectory, str) and subdirectory else ""
+            return f" @ git+{url}@{commit}{fragment}"
+    return None
+
+
 def get_venv_path(dir_path: Path, global_config_dict: DictConfig) -> Path:
     """Resolve the venv a server runs from: ``uv_venv_dir/<type>/<name>/.venv``, else ``<server dir>/.venv``.
 
@@ -144,7 +212,12 @@ def setup_env_command(dir_path: Path, global_config_dict: DictConfig, prefix: st
 
     verbose_flag = "-v " if global_config_dict.get(PIP_INSTALL_VERBOSE_KEY_NAME) else ""
 
-    is_editable_install = (dir_path.resolve() / "../../pyproject.toml").exists()
+    git_spec = _get_nemo_gym_git_spec()
+    server_root = dir_path.resolve().parent.parent
+    is_editable_install = (server_root / "pyproject.toml").exists()
+    if git_spec:
+        # A Git-installed parent must not mistake an external project's manifest for Gym's checkout.
+        is_editable_install = _is_gym_checkout(server_root)
 
     try:
         has_pyproject_toml = (dir_path / "pyproject.toml").exists()
@@ -159,13 +232,33 @@ def setup_env_command(dir_path: Path, global_config_dict: DictConfig, prefix: st
                     f"""uv pip install {verbose_flag}{uv_pip_python_flag}'-e .' {" ".join(head_server_deps)}"""
                 )
             else:
-                # install nemo-gym from pypi instead of relative path in pyproject.toml
-                # with support for pre-releases, custom indexes, and version pinning
+                # Use the parent Git commit when recorded, otherwise its version from the package index.
                 install_flags = _get_nemo_gym_install_flags()
                 version_spec = _get_nemo_gym_version_spec(is_editable_install)
+                gym_install = f"nemo-gym{version_spec}"
+                no_sources = "--no-sources "
+                target = "'-e .'"
+                git_options = ""
+                if git_spec:
+                    metadata = tomllib.loads((dir_path / "pyproject.toml").read_text())
+                    extras = _nemo_gym_extras(metadata.get("project", {}).get("dependencies", []))
+                    if metadata.get("tool", {}).get("uv", {}).get("package") is False:
+                        target = "--requirements pyproject.toml"
+                    gym_install = shlex.quote(f"nemo-gym{extras}{git_spec}")
+                    # Override the server's version pin, but let an explicit server URL override win.
+                    gym_override = shlex.quote(f"nemo-gym{extras}{version_spec}")
+                    git_options = f"--overrides <(printf '%s\\n' {gym_override}) "
+                    # A CLI constraint replaces UV_CONSTRAINT, so forward its existing files.
+                    git_options += "".join(
+                        f"--constraint={shlex.quote(path)} " for path in environ.get("UV_CONSTRAINT", "").split()
+                    )
+                    git_options += f"--constraint <(printf '%s\\n' {shlex.quote(f'nemo-gym{git_spec}')}) "
+                    if not dir_path.resolve().is_relative_to(PARENT_DIR.resolve()):
+                        no_sources = "--no-sources-package nemo-gym "
                 install_cmd = (
-                    f"""uv pip install {verbose_flag}{uv_pip_python_flag}{install_flags}nemo-gym{version_spec} && """
-                    f"""uv pip install {verbose_flag}{uv_pip_python_flag}--no-sources '-e .' {" ".join(head_server_deps)}"""
+                    f"""uv pip install {verbose_flag}{uv_pip_python_flag}{install_flags}{gym_install} && """
+                    f"""uv pip install {verbose_flag}{uv_pip_python_flag}{no_sources}{git_options}"""
+                    f"""{target} {" ".join(head_server_deps)}"""
                 )
         elif has_requirements_txt:
             has_overrides_txt = (dir_path / "overrides.txt").exists()
@@ -173,12 +266,20 @@ def setup_env_command(dir_path: Path, global_config_dict: DictConfig, prefix: st
             if is_editable_install:
                 install_cmd = f"""uv pip install {verbose_flag}{uv_pip_python_flag}{override_flag}-r requirements.txt {" ".join(head_server_deps)}"""
             else:
-                # install nemo-gym from pypi instead of relative path in requirements.txt
-                # with support for pre-releases, custom indexes, and version pinning
+                # Use the parent Git commit when recorded, otherwise its version from the package index.
                 install_flags = _get_nemo_gym_install_flags()
                 version_spec = _get_nemo_gym_version_spec(is_editable_install)
+                gym_requirement = f"'nemo-gym{version_spec}'"
+                other_requirements = "grep -v -F '../..' requirements.txt"
+                if git_spec:
+                    extras = _local_nemo_gym_extras(dir_path / "requirements.txt")
+                    gym_requirement = shlex.quote(f"nemo-gym{extras}{git_spec}")
+                    if not dir_path.resolve().is_relative_to(PARENT_DIR.resolve()):
+                        # Replace only Gym in an external repository, keeping unrelated local paths.
+                        other_requirements = f"grep -v -i -E {shlex.quote(_NEMO_GYM_REQUIREMENT_ERE)} requirements.txt"
+                    other_requirements = f"{{ {other_requirements} || [ $? -eq 1 ]; }}"
                 install_cmd = (
-                    f"""(echo 'nemo-gym{version_spec}' && grep -v -F '../..' requirements.txt) | """
+                    f"""(echo {gym_requirement} && {other_requirements}) | """
                     f"""uv pip install {verbose_flag}{uv_pip_python_flag}{install_flags}{override_flag}-r /dev/stdin {" ".join(head_server_deps)}"""
                 )
         else:
