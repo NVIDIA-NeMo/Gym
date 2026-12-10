@@ -1345,10 +1345,10 @@ See [Compare Results](/main/evaluation/compare-results) for the evaluation workf
 | `--baseline-agg-metrics PATH` | Baseline's aggregate-metrics JSON, when it is not the sibling of `--baseline`. |
 | `--baseline-runs-agg-metrics PATH[,PATH...]` | Aggregate overrides for a pooled baseline, one per source in input order. |
 | `--candidates-agg-metrics PATH[,PATH...]` | Candidate aggregate overrides, one per source in input order across all groups. |
-| `--agent NAME` | Agent to compare across sources. Ordinary comparisons default to shared agents. Winner selection resolves one entry per file and automatically uses a sole entry. |
+| `--agent NAME` | Agent to compare across sources. Ordinary comparisons default to shared agents. When selecting the best checkpoint, use an agent or environment server name for files with multiple entries. A file with one entry uses it automatically. |
 | `--baseline-agent NAME` | Agent to read from every baseline source. Takes precedence over `--agent`; use `--baseline-agents` for different names per source. |
-| `--baseline-agents NAME[,NAME...]` | One entry per pooled baseline source, in input order. When selecting a winner, you may supply entries only for the ambiguous files. |
-| `--candidate-agents NAME[,NAME...]` | One entry per candidate source, in input order across groups. When selecting a winner, you may supply entries only for the ambiguous files. Takes precedence over `--agent`. |
+| `--baseline-agents NAME[,NAME...]` | One entry per pooled baseline source, in input order. When selecting the best checkpoint, you may supply agent or environment server names only for the ambiguous files. |
+| `--candidate-agents NAME[,NAME...]` | One entry per candidate source, in input order across groups. When selecting the best checkpoint, you may supply agent or environment server names only for the ambiguous files. Takes precedence over `--agent`. |
 | `--confidence-level FLOAT` | Confidence level for delta intervals as a fraction strictly between `0` and `1` (default: `0.95`). For example, `0.90` requests 90%. |
 | `--output-dir DIR`, `-o` | Where to write the report. Defaults to the directory containing the last candidate source supplied on the command line. Use a dedicated directory for pooled reports. |
 | `--report-format` | `md`, `json`, or `both` (default). |
