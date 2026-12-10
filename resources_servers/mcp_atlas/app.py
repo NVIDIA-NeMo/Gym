@@ -13,6 +13,10 @@ Invalid credential configuration is rejected separately from scoring. When the e
 model fails (the sandbox does not start, a task tool is missing, or a service has quota/TLS/server errors),
 the rollout still runs but its verify response
 sets ``mask_sample`` with a ``mcp_atlas:<kind>`` ``failure_kind``.
+
+With ``expose_tools_over_mcp`` the same tool route is also served over MCP, for harnesses that take their tools
+from an MCP grant: every tool of the bundled ``tool_catalog.json``, with its description and input schema, and
+each rollout's token lists only its task's ``enabled_tools``.
 """
 
 from __future__ import annotations
@@ -22,7 +26,8 @@ import contextlib
 import json
 import logging
 from dataclasses import dataclass, field
-from typing import Annotated, Any, ClassVar, Literal
+from pathlib import Path
+from typing import Annotated, Any, ClassVar, Literal, Optional
 
 from fastapi import FastAPI, HTTPException, Request
 from pydantic import BeforeValidator, ConfigDict, Field, PositiveFloat, PositiveInt, PrivateAttr
@@ -88,6 +93,8 @@ else:
 logger = logging.getLogger(__name__)
 
 DEFAULT_BACKEND = "scale_live"
+# The catalog prepare.py builds the scale_live rows from: every tool the agent-environment image serves.
+TOOL_CATALOG = Path(__file__).resolve().parent / "tool_catalog.json"
 EMPTY_RESULT = "success"
 # Failure kinds, most severe first. The first group means the rollout had no working environment and is
 # always masked; the second is masked when mask_service_errors is set. The third is recorded in
@@ -258,6 +265,21 @@ class MCPAtlasResourcesServer(SimpleResourcesServer):
         # Registered last, so the protocol routes above match first.
         app.post("/{tool_name}")(self.call_tool)
         return app
+
+    def mcp_tools(self, harvested: list[Any], catchall: Any) -> list[Any]:
+        """Serve the catalog's tools over MCP through the tool route, with their descriptions and input schemas."""
+        if catchall is None:
+            return []
+        catalog = json.loads(TOOL_CATALOG.read_text())
+        return [
+            catchall.tool(tool["name"], tool.get("inputSchema") or None, tool.get("description") or "")
+            for tool in catalog["tools"]
+        ]
+
+    def mcp_allowed_tools_for_session(self, seed_body: dict[str, Any]) -> Optional[list[str]]:
+        """A rollout's MCP token lists only its task's tools; a row without them gets none."""
+        tools = (seed_body.get("verifier_metadata") or {}).get("enabled_tools")
+        return [tool for tool in tools if isinstance(tool, str)] if isinstance(tools, list) else []
 
     async def _start_reaper(self) -> None:
         if self._reaper is None:

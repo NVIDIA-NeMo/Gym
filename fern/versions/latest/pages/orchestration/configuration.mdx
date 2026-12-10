@@ -224,6 +224,14 @@ Each key under `driver.benchmarks` is a benchmark name. It must match `^[A-Za-z0
 
 `prepare` and `run` are nested mappings that are flattened to Hydra overrides: `{split: benchmark, config_paths: [a.yaml, b.yaml]}` becomes `+split=benchmark` and `+config_paths=[a.yaml,b.yaml]`, and nested keys become dotted paths.
 
+To pass a regex as a literal in `prepare` or `run`, include single quotes in the YAML value so Hydra receives them. YAML consumes quotes used as string delimiters. A `|-` block scalar preserves the quotes and backslashes, as in this illustrative HLE override.
+
+```yaml
+run:
+  hle_equivalence_llm_judge_resources_server.resources_servers.equivalence_llm_judge.response_extract_regex: |-
+    '\A(answer){1,2}\Z'
+```
+
 Submit sets a few defaults on `run` that you can override:
 
 | Key | Default | Effect |

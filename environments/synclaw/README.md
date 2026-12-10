@@ -116,9 +116,10 @@ directly at that endpoint instead.
 
 Keep the model's sampling, tool parser, and context limit configured for your deployment.
 Each task sets its own budgets (turns, tool calls, output tokens and context limit), and its prompt states
-them; the agent has no budget settings of its own. A task's session is refused if the endpoint's
-`/v1/models` reports a smaller context than the task states, so serve at least the largest context limit
-in your task set. To use a smaller limit, build the task set with it (see [Collecting rollouts](#collecting-rollouts)).
+them; the agent has no budget settings of its own. The agent does not ask the endpoint for its context
+limit, so serve at least the largest context limit in your task set: a task whose context the endpoint
+cannot hold ends early on the endpoint's context refusal. To use a smaller limit, build the task set with it
+(see [Collecting rollouts](#collecting-rollouts)).
 Match `++num_samples_in_parallel` (or `gym eval run --concurrency`)
 to how many rollout histories your replicas can keep cached.
 
@@ -164,7 +165,8 @@ Each input row provides:
   message naming the target
 - `question` and `system_prompt`: the task text the prompt is built from
 - `max_turns`, `max_tool_calls`, `max_model_len` and `max_tokens`: the task's budgets; `inf` lifts a limit and
-  leaves it out of the prompt (an unstated context is enforced at the endpoint's limit)
+  leaves it out of the prompt (an unstated context is left to the endpoint: each response's output cap is the
+  task's `max_tokens`, none if that is `inf` too, and the rollout ends when the endpoint refuses the context)
 - `available_tools`: tools exposed to the model for this task
 - `target_smiles`: the target molecule the submitted pathway is scored against
 - `agent_context`: the task fields the agent reads (`SynClawAgentContext` in

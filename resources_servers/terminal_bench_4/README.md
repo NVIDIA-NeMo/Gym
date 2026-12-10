@@ -75,9 +75,12 @@ either ends the attempt.
 A verifier that runs past its own deadline, or that leaves no reward file, an
 empty one or one that cannot be parsed, scores `reward: 0.0` and counts in the
 pass-rate denominator. This is how Terminal-Bench scores it: Harbor never retries
-these outcomes and counts a trial without a reward as 0. The response keeps
-`evaluation_completed: false`, names the exception in `failure_reason`, and sets
-`failure_kind: verifier_error`. Only the verifier's own deadline makes a timeout:
+these outcomes and counts a trial without a reward as 0. A native verifier timeout
+returns `evaluation_completed: true`, `mask_sample: false`, and no failure kind or
+reason; its timeout evidence stays in `verifier_diagnostics`. Missing, empty, or
+malformed reward files keep `evaluation_completed: false`, name the exception in
+`failure_reason`, and set `failure_kind: verifier_error`.
+Only the verifier's own deadline makes a timeout:
 a provider call that times out inside it, or a sandbox that reports no command
 outcome, stays ungraded. So does a trial whose agent ended on an infrastructure
 failure, whatever its verifier did next, because Harbor decides a retry from the
