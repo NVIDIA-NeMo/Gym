@@ -144,15 +144,12 @@ def select_checkpoint(
             missing_repeats = [
                 str(path) for path, part in zip(aggregate_paths, parts, strict=True) if not part.repeat_level_metrics
             ]
+            exclusion_reason = (
+                f"The group has no pooled score for {metric!r}. Pooling requires repeat observations or "
+                "additive counts. A whole-run score alone cannot be pooled."
+            )
             if missing_repeats:
-                exclusion_reason = (
-                    f"No repeat observations in {', '.join(missing_repeats)}. "
-                    "Collect repeats and regenerate these aggregates."
-                )
-            else:
-                exclusion_reason = (
-                    f"Check each source for the repeat observations or counts needed to pool {metric!r}."
-                )
+                exclusion_reason = f"No repeat observations in {', '.join(missing_repeats)}. {exclusion_reason}"
         records.append(
             SelectionCandidate(
                 run_paths=[source.rollouts_jsonl_fpath for source in sources],
