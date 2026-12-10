@@ -1,7 +1,10 @@
 {
   "schema_version": 1,
   "integration": "single_agent_turn_legacy + SaaS resources server",
-  "real_model_evaluation": "pending",
-  "optimizer_smoke": "pending",
-  "historical_results_qualify_this_revision": false
+  "real_model_evaluation": "completed on a7387be3; rerun pending after grading-readiness correction",
+  "optimizer_smoke": "pending; previous attempt stopped in launcher config precheck before optimizer startup",
+  "historical_results_qualify_this_revision": false,
+  "evaluation_evidence": "evaluation-evidence.json",
+  "evaluation_source_commit": "a7387be3f65e0a8d18a8e81f809a3f56d407ffa0",
+  "corrected_grader_before_after_comparison": "pending"
 }

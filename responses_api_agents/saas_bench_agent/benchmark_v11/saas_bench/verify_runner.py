@@ -529,7 +529,7 @@ def _stopped_apps(task: dict, port_map: dict[str, int], hostname: str) -> list[s
     """Only score live app state: a stopped app makes the result inconclusive."""
     import yaml
 
-    from saas_bench.slot import _wait_ready
+    from saas_bench.slot import _wait_app_ready
 
     apps = yaml.safe_load(Path(__file__).with_name("apps.yaml").read_text())["apps"]
     errors = []
@@ -538,7 +538,7 @@ def _stopped_apps(task: dict, port_map: dict[str, int], hostname: str) -> list[s
             errors.append(f"Missing grading readiness binding: {site}")
             continue
         try:
-            _wait_ready(port_map[site], apps[site].get("health_path", "/"), 30, hostname)
+            _wait_app_ready(port_map[site], apps[site], 30, hostname)
         except Exception as exc:
             errors.append(f"{site} stopped answering during grading: {type(exc).__name__}: {exc}")
     return errors

@@ -214,3 +214,69 @@ def test_app_registry_markers_and_extra_readiness_paths_are_probed(native, monke
     manager._start_one("fixture", "localhost")
     assert [path for path, _ in probes] == ["/health", "/api/ready"]
     assert all(options["contains"] == ["ready"] and options["not_contains"] == ["booting"] for _, options in probes)
+
+
+@pytest.mark.parametrize("fault", ["bad_marker", "missing_marker", "extra_path"])
+def test_grading_rechecks_readiness_after_successful_startup(native, tmp_path, monkeypatch, fault):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+
+    slot = importlib.import_module("saas_bench.slot")
+    runner = importlib.import_module("saas_bench.verify_runner")
+    verifier = importlib.import_module("saas_bench.opencode.verifier")
+    state = {"healthy": True}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            broken = not state["healthy"]
+            self.send_response(503 if broken and fault == "extra_path" and self.path == "/api/ready" else 200)
+            self.end_headers()
+            body = "ready"
+            if broken and fault == "bad_marker":
+                body = "ready Internal Server Error"
+            elif broken and fault == "missing_marker":
+                body = "booting"
+            self.wfile.write(body.encode())
+
+        def log_message(self, *args):
+            pass
+
+    http = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = Thread(target=http.serve_forever, daemon=True)
+    thread.start()
+    probe = slot._wait_ready
+    monkeypatch.setattr(slot, "_READY_INTERVAL", 0.001)
+    monkeypatch.setattr(
+        slot, "_wait_ready", lambda port, path, timeout, host, **kw: probe(port, path, 0.04, host, **kw)
+    )
+    cfg = {
+        "health_path": "/",
+        "health_bad_markers": ["Internal Server Error"],
+        "health_required_markers": ["ready"],
+        "extra_health_paths": ["/api/ready"],
+    }
+    import yaml
+
+    load = yaml.safe_load
+    monkeypatch.setattr(
+        yaml, "safe_load", lambda text: {"apps": {"fixture": cfg}} if "roundcubemail:" in text else load(text)
+    )
+    script = tmp_path / "verify.py"
+    script.write_text("import sys\nprint('[PASS] (1pt) state\\nSCORE: 1.000 PASS: True (1/1)',file=sys.stderr)\n")
+    task = {"task_id": "fixture", "verify_py_path": str(script), "meta": {"meta_data": {"sites": ["fixture"]}}}
+    try:
+        slot._wait_app_ready(http.server_port, cfg, 1, "127.0.0.1")
+        state["healthy"] = False
+        result = runner.run_verify(task, 0, {"fixture": http.server_port}, "127.0.0.1", str(tmp_path))
+        assert result["status"] == "ERROR" and result["score"] == 0
+        outcome = verifier.native_verification_outcome(result)
+        assert outcome["mask_sample"] is True
+        assert outcome["reward"] == 0
+        assert outcome["verifier_diagnostics"]["unavailable"] is True
+        state["healthy"] = True
+        recovered = runner.run_verify(task, 0, {"fixture": http.server_port}, "127.0.0.1", str(tmp_path))
+        assert recovered["score"] == 1 and recovered["status"] == "PASS"
+    finally:
+        http.shutdown()
+        http.server_close()
+        thread.join()

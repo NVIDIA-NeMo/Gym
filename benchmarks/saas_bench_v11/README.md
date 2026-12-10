@@ -114,3 +114,9 @@ Follow the [qualification procedure](qualification.md) for ten real evaluation
 rows and a two-update GRPO smoke. Unit and config tests do not qualify a model
 rollout. Record source pins, sample rows, finite rewards/gradients and cleanup
 evidence; publish only sanitized evidence.
+
+The evaluation preset has portable local path defaults so catalog and offline
+verifier checks can resolve its configuration without cluster credentials. Live
+runs still require a prepared bundle, admitted images, installed worker and
+Enroot helpers, reachable policy endpoint and all three `JUDGE_*` settings. Set
+the `SAAS_BENCH_*` variables above to override the local defaults.

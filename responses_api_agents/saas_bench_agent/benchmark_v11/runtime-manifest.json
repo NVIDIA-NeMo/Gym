@@ -369,7 +369,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/slot.py": {
-      "sha256": "70ee771aae7391296f651f0815276f2436dcaf4b940338513671538769ba7d18",
+      "sha256": "5c3215eb30d898af366b096092c9941c0bea4bbeaa550e5087554014f57390b2",
       "source": "https://github.com/UniPat-AI/SaaS-Bench/blob/48c22deb18b98c0ed78f81e7f3be82bc162de2c8/saas_bench/slot.py",
       "origin": "qualified_v11_evaluation",
       "license": "Apache-2.0",
@@ -804,7 +804,7 @@
       "qualification_artifact": "wrapper_20261123T215027Z/runtime-qualified/saas_bench/verifier_pristine.py"
     },
     "saas_bench/verify_runner.py": {
-      "sha256": "d2f47f45fa85fb8286089c56685d2556080990d40940897f4458553c3bd2630a",
+      "sha256": "603e0eb171ad44557ae7b2791d9f76ada3b8e507e22ed4d96b2081939182ab11",
       "source": "https://github.com/UniPat-AI/SaaS-Bench/blob/48c22deb18b98c0ed78f81e7f3be82bc162de2c8/saas_bench/verify_runner.py",
       "origin": "qualified_v11_evaluation",
       "license": "Apache-2.0",

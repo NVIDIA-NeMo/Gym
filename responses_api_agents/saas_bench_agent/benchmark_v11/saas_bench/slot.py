@@ -313,6 +313,28 @@ def _wait_ready(
     )
 
 
+def _wait_app_ready(port: int, cfg: dict, timeout: int, hostname: str = "localhost") -> float:
+    """Apply the app registry's full readiness contract at startup and grading."""
+    not_contains = cfg.get("health_bad_markers") or cfg.get("ready_not_contains") or []
+    contains = cfg.get("health_required_markers") or cfg.get("ready_contains") or []
+    if isinstance(not_contains, str):
+        not_contains = [not_contains]
+    if isinstance(contains, str):
+        contains = [contains]
+    elapsed = 0.0
+    for path in [cfg.get("health_path", "/"), *cfg.get("extra_health_paths", [])]:
+        elapsed += _wait_ready(
+            port,
+            path,
+            timeout,
+            hostname,
+            consecutive=int(cfg.get("ready_consecutive", 1) or 1),
+            not_contains=list(not_contains),
+            contains=list(contains),
+        )
+    return elapsed
+
+
 def _nrt_rewrite_docker_run(cmd: str) -> str:
     """Adapt a docker-run start line for rootless Podman on NRT."""
     if not _NRT:
@@ -597,36 +619,9 @@ class SlotManager:
                 raise RuntimeError(f"[slot {self.slot_id}] failed to start {app}: {r.stderr.strip()}")
 
         # Readiness probe (replaces fixed sleep)
-        health_path = cfg.get("health_path", "/")
-        timeout = cfg.get("startup_wait", 600)
-        consecutive = int(cfg.get("ready_consecutive", 1) or 1)
-        not_contains = cfg.get("health_bad_markers") or cfg.get("ready_not_contains") or []
-        contains = cfg.get("health_required_markers") or cfg.get("ready_contains") or []
-        if isinstance(not_contains, str):
-            not_contains = [not_contains]
-        if isinstance(contains, str):
-            contains = [contains]
         try:
-            elapsed = _wait_ready(
-                port,
-                health_path,
-                timeout,
-                hostname,
-                consecutive=consecutive,
-                not_contains=list(not_contains),
-                contains=list(contains),
-            )
+            elapsed = _wait_app_ready(port, cfg, cfg.get("startup_wait", 600), hostname)
             print(f"  [slot {self.slot_id}] {app} ready in {elapsed}s", flush=True)
-            for extra_path in cfg.get("extra_health_paths", []):
-                _wait_ready(
-                    port,
-                    extra_path,
-                    timeout,
-                    hostname,
-                    consecutive=consecutive,
-                    not_contains=list(not_contains),
-                    contains=list(contains),
-                )
             if _ENROOT and app == "openproject":
                 # Preserve the official peer-auth verifier commands under the
                 # rootless single-UID runtime, without changing their SQL.

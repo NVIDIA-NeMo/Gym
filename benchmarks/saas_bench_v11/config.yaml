@@ -4,9 +4,9 @@ saas_v11_purpose: evaluation
 saas_v11_token_profile: teammate
 saas_v11_context_tokens: 65536
 saas_v11_output_tokens: 4096
-saas_v11_bundle_root: ${oc.env:SAAS_BENCH_V11_RUNTIME}
-saas_v11_run_root: ${oc.env:SAAS_BENCH_RUN_ROOT}
-policy_base_url: ${oc.env:SAAS_BENCH_POLICY_BASE_URL}
+saas_v11_bundle_root: ${oc.env:SAAS_BENCH_V11_RUNTIME,responses_api_agents/saas_bench_agent/data/runtime_v11}
+saas_v11_run_root: ${oc.env:SAAS_BENCH_RUN_ROOT,results/saas_bench_v11}
+policy_base_url: ${oc.env:SAAS_BENCH_POLICY_BASE_URL,http://127.0.0.1:8000/v1}
 policy_model_name: ${oc.env:SAAS_BENCH_POLICY_MODEL,policy}
 policy_api_key: ${oc.env:SAAS_BENCH_MODEL_API_KEY,EMPTY}
 observability_enabled: true
@@ -28,12 +28,12 @@ saas_bench_agent:
         name: saas_v11_policy_model
       model_name: ${policy_model_name}
       output_root: ${saas_v11_run_root}/episodes
-      cache_root: ${oc.env:SAAS_BENCH_CACHE_ROOT}
-      worker_python: ${oc.env:SAAS_BENCH_WORKER_PYTHON}
+      cache_root: ${oc.env:SAAS_BENCH_CACHE_ROOT,cache/saas_bench_v11}
+      worker_python: ${oc.env:SAAS_BENCH_WORKER_PYTHON,python3}
       command: ${oc.env:SAAS_BENCH_OPENCODE,opencode}
       opencode_version: 1.17.11
-      app_images_dir: ${oc.env:SAAS_BENCH_APP_IMAGES}
-      enroot_helper_dir: ${oc.env:SAAS_BENCH_ENROOT_HELPERS}
+      app_images_dir: ${oc.env:SAAS_BENCH_APP_IMAGES,data/saas_bench/images}
+      enroot_helper_dir: ${oc.env:SAAS_BENCH_ENROOT_HELPERS,data/saas_bench/enroot-helpers}
       enroot_platform_root: ${oc.env:SAAS_BENCH_ENROOT_PLATFORM_ROOT,/raid/enroot}
       browser_executable: ${oc.env:SAAS_BENCH_CHROMIUM,null}
       browser_libs_dir: ${oc.env:SAAS_BENCH_BROWSER_LIBS,""}
@@ -48,8 +48,9 @@ saas_bench_agent:
       datasets:
       - name: saas_bench_v11
         type: benchmark
-        jsonl_fpath: ${oc.env:SAAS_BENCH_V11_DATASET,data/saas_bench_v11.jsonl}
+        jsonl_fpath: ${oc.env:SAAS_BENCH_V11_DATASET,benchmarks/saas_bench_v11/data/saas_bench_v11_benchmark.jsonl}
         license: CC-BY-4.0
+        prepare_script: benchmarks/saas_bench_v11/prepare.py
         prompt_config: null
         num_repeats: 1
       resources_server:

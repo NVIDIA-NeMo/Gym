@@ -16,6 +16,7 @@ from pydantic import Field, PrivateAttr, model_validator
 from nemo_gym.core import StageOutcomePolicyConfig, current_rollout_id, maybe_rollout_id_from_run_body
 from nemo_gym.server_runtime import BaseResourcesServerConfig, SimpleResourcesServer
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
+from nemo_gym.verification import VerifierFixture
 from resources_servers.saas_bench.schemas import SaasVerifyRequest
 from responses_api_agents.saas_bench_agent.app import default_outcome_policy
 from responses_api_agents.saas_bench_agent.schemas import SaasBenchVerifyResponse
@@ -183,6 +184,19 @@ class SaasResources(SaasV11Results, SimpleResourcesServer):
             output / "llm_judge",
             config=config,
         )
+
+
+def _fixture_server() -> SaasResources:
+    from resources_servers.saas_bench.tests.fixture_support import fixture_server
+
+    return fixture_server()
+
+
+VERIFIER_FIXTURE = VerifierFixture(
+    server_factory=_fixture_server,
+    request_model=SaasVerifyRequest,
+    cases_path=Path(__file__).parent / "tests" / "verifier_cases.jsonl",
+)
 
 
 if __name__ == "__main__":

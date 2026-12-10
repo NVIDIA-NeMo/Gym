@@ -330,3 +330,14 @@ def test_judge_reads_closed_worker_evidence_and_configured_model(server, tmp_pat
     assert evidence["complete"] and evidence["image_count"] == len(images) == 1
     assert evidence["browser_observations"][0]["observation"]["url"] == "http://app"
     assert config["models"]["judge"]["model"] == "configured-vision-judge"
+
+
+@pytest.mark.asyncio
+async def test_committed_verifier_fixtures():
+    from nemo_gym.verification import exercise_verifier_fixture
+    from resources_servers.saas_bench.app import VERIFIER_FIXTURE
+
+    results = await exercise_verifier_fixture(
+        VERIFIER_FIXTURE, reward_range=(0.0, 1.0), higher_is_better=True, determinism="stochastic"
+    )
+    assert {result.kind for result in results} == {"full_reward", "zero_reward", "malformed"}
