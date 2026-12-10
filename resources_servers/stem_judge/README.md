@@ -219,6 +219,12 @@ If recovery rejudges a saved answer, a parsed `unresolved` verdict completes the
 regrade once. The saved answer stays masked with unknown correctness. A malformed
 judge reply leaves the original answer eligible for another grading attempt.
 
+A judge reply marked incomplete or reporting more tokens than its output limit
+also leaves the answer ungraded. A completed reply exactly at the limit is eligible.
+An unparseable three-way rubric masks the rollout. When the grader sets the
+instance mask, it reserves `prior_instance_mask` to restore the previous setting
+on a successful regrade. Older exports without that record keep their existing mask.
+
 An omitted `math_verify` in the resolved configuration means the shortcut is disabled.
 With `math_verify: {}`, STEM checks the complete box and reference before awarding
 credit. It recognizes signed integers and decimals, integer fractions written as
@@ -326,5 +332,3 @@ gym env test --resources-server stem_judge +should_validate_data=true
 
 The code and the example data are Apache 2.0. The example rows were written for
 this server.
-
-In the three-way profile, an incomplete judge reply or reported usage above the requested or model-reported output limit leaves the answer ungraded. A completed reply exactly at the limit is eligible. An unparseable rubric also masks the rollout for training. A later successful verification restores the original instance mask.
