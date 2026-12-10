@@ -23,13 +23,15 @@ import base64
 import json
 import logging
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass, field
+from itertools import groupby
 from typing import Any, ClassVar, Collection, Dict, List, Literal, Optional, Tuple
 from uuid import uuid4
 
 from openai.types.completion_usage import CompletionUsage
 from openai.types.responses.response_create_params import ToolParam
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from nemo_gym._moved_paths import moved_names_getattr
 from nemo_gym.core.responses_api_types import (
@@ -38,6 +40,7 @@ from nemo_gym.core.responses_api_types import (
     NeMoGymChatCompletionAssistantMessageForTrainingParam,
     NeMoGymChatCompletionAssistantMessageParam,
     NeMoGymChatCompletionContentPartImageParam,
+    NeMoGymChatCompletionContentPartVideoUrlParam,
     NeMoGymChatCompletionCreateParamsNonStreaming,
     NeMoGymChatCompletionDeveloperMessageParam,
     NeMoGymChatCompletionMessageParam,
@@ -68,8 +71,10 @@ from nemo_gym.core.responses_api_types import (
     Reasoning,
     TokenIDLogProbMixin,
     _validate_atomic_token_metadata,
+    chat_content_part_to_responses,
     training_variant_of,
 )
+from nemo_gym.trajectory.model_call_record import extract_cache_write_tokens
 
 
 logger = logging.getLogger(__name__)
@@ -146,7 +151,8 @@ def chat_completion_usage_to_response_usage(usage: Optional[CompletionUsage]) ->
         input_tokens=usage.prompt_tokens,
         input_tokens_details=NeMoGymResponseInputTokensDetails(
             cached_tokens=cached_tokens,
-            cache_write_tokens=_usage_detail(usage, "prompt_tokens_details", "cache_write_tokens"),
+            # The model-call record's lookup, so the raw call and its converted usage record the same count.
+            cache_write_tokens=extract_cache_write_tokens(usage.model_dump()),
         ),
         output_tokens=usage.completion_tokens,
         output_tokens_details=NeMoGymResponseOutputTokensDetails(reasoning_tokens=reasoning_tokens),
@@ -324,6 +330,60 @@ CustomToolStrategy = Literal["passthrough", "function_bridge"]
 # so an unguarded warning would repeat each turn.
 _BRIDGE_GRAMMAR_DROP_WARNED: set = set()
 
+# The JSON types that `tool_parameter_types` can name for a tool parameter.
+ToolParameterType = Literal["integer", "boolean"]
+
+
+def _retype_tool_arguments(arguments: Any, parameter_types: Optional[Dict[str, ToolParameterType]]) -> Any:
+    """Convert string parameters of one tool call to the JSON types in `parameter_types`.
+
+    `arguments` is the JSON text of the call's arguments, and `parameter_types`
+    maps a parameter name to its type. A parameter is converted only when its
+    value is a string that spells a whole number of at most 18 ASCII digits,
+    which every 64-bit integer type holds (for `integer`), or `true` or `false`
+    in any letter case (for `boolean`). Whitespace and quote characters around
+    the value are ignored, because a model also writes `"1000"` or `False`.
+    Every other value is kept, and arguments that are not the text of a JSON
+    object are returned unchanged. When nothing was converted the same text is
+    returned, so a call that the backend already typed is not rewritten.
+    """
+    if not parameter_types or not isinstance(arguments, str):
+        return arguments
+    try:
+        parsed = json.loads(arguments)
+    except ValueError:
+        return arguments
+    if not isinstance(parsed, dict):
+        return arguments
+    changed = False
+    for key, kind in parameter_types.items():
+        value = parsed.get(key)
+        if not isinstance(value, str):
+            continue
+        text = value.strip().strip("\"'").strip()
+        if kind == "integer" and re.fullmatch(r"-?[0-9]{1,18}", text):
+            parsed[key] = int(text)
+            changed = True
+        elif kind == "boolean" and text.lower() in ("true", "false"):
+            parsed[key] = text.lower() == "true"
+            changed = True
+    return json.dumps(parsed) if changed else arguments
+
+
+def _input_items_with_video_results(items: list[dict]) -> Iterator[tuple[dict, bool]]:
+    """Keep screenshots returned beside a video, including from a sibling parallel call in the same turn."""
+    for is_tool_result, group in groupby(items, key=lambda item: item.get("type") == "function_call_output"):
+        if is_tool_result:
+            group = list(group)
+            has_video = any(
+                isinstance(item["output"], list) and any(part["type"] == "input_video" for part in item["output"])
+                for item in group
+            )
+        else:
+            has_video = False
+        for item in group:
+            yield item, has_video
+
 
 class ChatCompletionsConverter(BaseModel):
     """Converts between OpenAI Responses API and Chat Completions API formats."""
@@ -350,6 +410,14 @@ class ChatCompletionsConverter(BaseModel):
     # default: OpenAI's chat tool messages carry text only, so such an output fails the conversion, or
     # becomes a text placeholder with ``drop_unrepresentable_request_fields``.
     inline_tool_output_images: bool = False
+    # The JSON type of tool parameters, by tool name and then parameter name.
+    # A backend's tool parser types a parameter from the schema that the
+    # request declares, so it returns every parameter of a tool that the
+    # request did not declare as a string. A harness that runs such a call all
+    # the same needs the types back: a returned function call to a tool named
+    # here has the listed parameters converted (`_retype_tool_arguments`).
+    # Empty leaves every call as the backend returned it.
+    tool_parameter_types: Dict[str, Dict[str, ToolParameterType]] = Field(default_factory=dict)
 
     THINK_TAG_PATTERN: ClassVar = re.compile(r"<think>(.*?)</think>", re.DOTALL)
     THINKING_BLOCKS_PREFIX: ClassVar[str] = "gym.thinking_blocks.v1:"
@@ -394,7 +462,8 @@ class ChatCompletionsConverter(BaseModel):
         ``reasoning.generate_summary``, a ``reasoning.context`` of ``auto`` or ``all_turns`` (see
         ``_DROPPABLE_REASONING_CONTEXTS``), and a message ``phase``. An image part in a tool's output
         becomes the text placeholder ``_IMAGE_OUTPUT_PLACEHOLDER``, which does replace that part
-        of the prompt, unless ``inline_tool_output_images`` keeps it as an image. Every other
+        of the prompt, unless ``inline_tool_output_images`` keeps it as an image. A tool result
+        batch containing a video retains its media in the corresponding tool messages. Every other
         unrepresentable field, a ``current_turn`` reasoning context included, is still refused.
         """
         # Token metadata is the bulk of a long training transcript, and validating the request already
@@ -463,8 +532,13 @@ class ChatCompletionsConverter(BaseModel):
             input_messages = [wrapped_input]
         else:
             input_messages = response_input
+            # Local tools often construct their result with the default discriminator.
+            # exclude_unset omits it even though the input union already identified the item.
+            for item, wire in zip(input_models, input_messages):
+                if isinstance(item, NeMoGymFunctionCallOutput):
+                    wire.setdefault("type", "function_call_output")
 
-        for index, m in enumerate(input_messages):
+        for index, (m, video_results) in enumerate(_input_items_with_video_results(input_messages)):
             if not m.get("type") and m.get("role"):
                 m["type"] = "message"
 
@@ -479,7 +553,10 @@ class ChatCompletionsConverter(BaseModel):
                     self._format_function_call(m, state)
                 case "function_call_output":
                     self._format_function_call_output(
-                        m, state, drop_unrepresentable_request_fields=drop_unrepresentable_request_fields
+                        m,
+                        state,
+                        inline_images=self.inline_tool_output_images or video_results,
+                        drop_unrepresentable_request_fields=drop_unrepresentable_request_fields,
                     )
                 case "custom_tool_call" if self.custom_tool_strategy == "function_bridge":
                     self._format_custom_tool_call(m, state)
@@ -487,7 +564,9 @@ class ChatCompletionsConverter(BaseModel):
                     # The wire shape matches a function result: a call_id plus a
                     # string or structured-content output.
                     self._format_function_call_output(
-                        m, state, drop_unrepresentable_request_fields=drop_unrepresentable_request_fields
+                        m,
+                        state,
+                        drop_unrepresentable_request_fields=drop_unrepresentable_request_fields,
                     )
                 case _:
                     # This fires mid-rollout, on whichever model server downconverts.
@@ -660,6 +739,7 @@ class ChatCompletionsConverter(BaseModel):
         m: dict,
         state: ChatCompletionsConverterState,
         *,
+        inline_images: bool | None = None,
         drop_unrepresentable_request_fields: bool = False,
     ) -> None:
         if (m.get("caller") or {}).get("type", "direct") != "direct":
@@ -671,13 +751,10 @@ class ChatCompletionsConverter(BaseModel):
         if isinstance(output, str):
             content = output
         elif isinstance(output, list):
-            # Chat tool messages carry text only in OpenAI's API, so every other part type fails the
-            # conversion. Image parts are the exception: `inline_tool_output_images` keeps each one as an
-            # image part, which engines such as vLLM accept, and otherwise
-            # `drop_unrepresentable_request_fields` replaces it with a text placeholder that keeps its
-            # position in the tool's output.
-            representable_types = {"input_text"}
-            if self.inline_tool_output_images or drop_unrepresentable_request_fields:
+            if inline_images is None:
+                inline_images = self.inline_tool_output_images
+            representable_types = {"input_text", "input_video"}
+            if inline_images or drop_unrepresentable_request_fields:
                 representable_types.add("input_image")
             unsupported_types = sorted(
                 {part.get("type", "<missing>") for part in output if part.get("type") not in representable_types}
@@ -689,21 +766,29 @@ class ChatCompletionsConverter(BaseModel):
                     "Chat tool messages cannot represent content part type(s) "
                     f"{', '.join(repr(part_type) for part_type in unsupported_types)}"
                 )
-            if not self.inline_tool_output_images and any(part["type"] == "input_image" for part in output):
+            if not inline_images and any(part["type"] == "input_image" for part in output):
                 # Debug, like the other drops: the conversion re-converts the whole transcript on
                 # every later turn, so one returned image would otherwise warn on every turn after it.
                 logger.debug(
                     "Rendering the image output of call %r as a text placeholder: chat tool messages carry text only.",
                     m["call_id"],
                 )
-            content = [
-                {"type": "text", "text": part["text"]}
-                if part["type"] == "input_text"
-                else self._tool_output_image_to_chat(
-                    part, drop_unrepresentable_request_fields=drop_unrepresentable_request_fields
-                )
-                for part in output
-            ]
+            content = []
+            for part in output:
+                match part["type"]:
+                    case "input_text":
+                        content.append({"type": "text", "text": part["text"]})
+                    case "input_video":
+                        content.append(self._input_video_to_chat(part))
+                    case "input_image":
+                        if inline_images:
+                            content.append(
+                                self._tool_output_image_to_chat(
+                                    part, drop_unrepresentable_request_fields=drop_unrepresentable_request_fields
+                                )
+                            )
+                        else:
+                            content.append({"type": "text", "text": _IMAGE_OUTPUT_PLACEHOLDER})
         else:  # pragma: no cover - guarded by NeMoGymFunctionCallOutput validation
             raise TypeError(
                 "Responses function_call_output must be a string or a list of structured content parts, "
@@ -719,8 +804,6 @@ class ChatCompletionsConverter(BaseModel):
 
     def _tool_output_image_to_chat(self, part: dict, *, drop_unrepresentable_request_fields: bool) -> dict:
         """What the chat tool message carries for an ``input_image`` part of a tool call output."""
-        if not self.inline_tool_output_images:
-            return {"type": "text", "text": _IMAGE_OUTPUT_PLACEHOLDER}
         image_url = part.get("image_url")
         if isinstance(image_url, dict):
             image_url = image_url.get("url")
@@ -733,6 +816,15 @@ class ChatCompletionsConverter(BaseModel):
             # asks view_image for it; "high" is the closest chat level.
             part = {**part, "detail": "high"}
         return self._input_image_to_chat(part)
+
+    @staticmethod
+    def _input_video_to_chat(part: dict) -> NeMoGymChatCompletionContentPartVideoUrlParam:
+        source_key = "video_url" if "video_url" in part else "video"
+        source = part[source_key]
+        url = source.get("url") if isinstance(source, dict) else source
+        if not url:
+            raise ValueError(f"input_video.{source_key} requires a non-empty URL")
+        return {"type": "video_url", "video_url": {"url": url}}
 
     @staticmethod
     def _input_image_to_chat(part_param: dict) -> NeMoGymChatCompletionContentPartImageParam:
@@ -777,13 +869,9 @@ class ChatCompletionsConverter(BaseModel):
                     case "input_image":
                         converted_parts.append(self._input_image_to_chat(part_param))
                     case "input_video":
-                        source_key = "video_url" if "video_url" in part_param else "video"
-                        video_url = part_param[source_key]
-                        if isinstance(video_url, dict):
-                            video_url = video_url.get("url", "")
-                        if not video_url:
-                            raise ValueError(f"input_video.{source_key} requires a non-empty URL")
-                        converted_parts.append({"type": "video_url", "video_url": {"url": video_url}})
+                        converted_parts.append(self._input_video_to_chat(part_param))
+                    case "text" | "image_url" | "video_url" if m["role"] == "tool":
+                        converted_parts.append(part_param)
                     case _:
                         raise NotImplementedError(f"Unsupported part param type: {part_param['type']}")
             content = converted_parts
@@ -1365,7 +1453,9 @@ class ChatCompletionsConverter(BaseModel):
                 response_output.append(
                     NeMoGymResponseFunctionToolCall(
                         name=tc["function"]["name"],
-                        arguments=tc["function"]["arguments"],
+                        arguments=_retype_tool_arguments(
+                            tc["function"]["arguments"], self.tool_parameter_types.get(tc["function"]["name"])
+                        ),
                         call_id=tc["id"],
                         type="function_call",
                         status="completed",
@@ -1378,14 +1468,6 @@ class ChatCompletionsConverter(BaseModel):
     def _extract_reasoning_from_content(self, content: str) -> Tuple[List[str], str]:
         return self._parse_think_tags(content)
 
-    @staticmethod
-    def _chat_tool_content_part_to_responses(part: Dict[str, Any]) -> Dict[str, Any]:
-        """A Chat tool message's text or image part as the matching ``function_call_output`` part."""
-        if part["type"] == "image_url":
-            image_url = part["image_url"]
-            return {"type": "input_image", "image_url": image_url["url"], "detail": image_url.get("detail", "auto")}
-        return {"type": "input_text", "text": part["text"]}
-
     def chat_completions_messages_to_responses_items(
         self, messages: List[Dict[str, Any]]
     ) -> List[NeMoGymResponseOutputItem]:
@@ -1394,19 +1476,23 @@ class ChatCompletionsConverter(BaseModel):
         for message in messages:
             role = message["role"]
             if role in ("user", "system", "developer"):
-                if message["content"] is None:
-                    message["content"] = ""
+                content = message["content"]
+                if isinstance(content, list):
+                    message = {**message, "content": [chat_content_part_to_responses(part) for part in content]}
+                elif content is None:
+                    message = {**message, "content": ""}
                 output_items.append(NeMoGymEasyInputMessage.model_validate(message))
             elif role == "assistant":
                 output_items.extend(self.postprocess_assistant_message_dict(message))
             elif role == "tool":
                 content = message["content"]
                 if isinstance(content, list):
-                    content = [self._chat_tool_content_part_to_responses(part) for part in content]
+                    content = [chat_content_part_to_responses(part) for part in content]
                 output_items.append(
                     NeMoGymFunctionCallOutput(
                         call_id=message["tool_call_id"],
                         output=content,
+                        type="function_call_output",
                         status="completed",
                     )
                 )

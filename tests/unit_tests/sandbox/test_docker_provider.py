@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
 import shutil
 from pathlib import Path
 from typing import Any, Callable
@@ -20,6 +21,8 @@ from typing import Any, Callable
 import anyio
 import pytest
 
+from nemo_gym.core.failure_kinds import PROVIDER_UNAVAILABLE
+from nemo_gym.core.typed_exceptions import NgFailureEvent
 from nemo_gym.sandbox.api import AsyncSandbox
 from nemo_gym.sandbox.providers.base import (
     SandboxExecResult,
@@ -49,9 +52,14 @@ class RunRecorder:
         self._responder = responder
 
     async def __call__(
-        self, argv: list[str], *, timeout_s: float | None, stdin: bytes | None = None
+        self,
+        argv: list[str],
+        *,
+        timeout_s: float | None,
+        stdin: bytes | None = None,
+        semaphore: asyncio.Semaphore | None = None,
     ) -> tuple[int, str, str]:
-        self.calls.append({"argv": list(argv), "timeout_s": timeout_s, "stdin": stdin})
+        self.calls.append({"argv": list(argv), "timeout_s": timeout_s, "stdin": stdin, "semaphore": semaphore})
         return self._responder(list(argv))
 
 
@@ -708,6 +716,38 @@ async def test_exec_uses_handle_shell(fake_binary: str, monkeypatch: pytest.Monk
     assert rec.calls[0]["argv"][-4:] == ["nemo-gym-x", "bash", "-c", "source x && echo hi"]
 
 
+async def test_exec_hands_an_argument_list_to_docker_without_the_shell(
+    fake_binary: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The list is the tail of the ``docker exec`` command line: the program's argv, with no ``<shell> -c``."""
+    provider, rec = _make_provider(monkeypatch, lambda argv: (0, "", ""))
+    assert provider.exec_takes_argv()
+    handle = _make_handle(shell="bash", env={"BASE": "1"})
+
+    await provider.exec(handle, ("printf", "%s", "a;b $HOME"), cwd="/work", env={"KEY": "v"}, user="alice", stdin=b"")
+    await provider.exec(handle, "printf %s $HOME", user="root")
+
+    # User, environment, working directory and stdin are handled as for shell text.
+    assert rec.calls[0]["argv"] == [
+        fake_binary,
+        "exec",
+        "-i",
+        "-w",
+        "/work",
+        "--env",
+        "BASE=1",
+        "--env",
+        "KEY=v",
+        "--user",
+        "alice",
+        "nemo-gym-x",
+        "printf",
+        "%s",
+        "a;b $HOME",
+    ]
+    assert rec.calls[1]["argv"][-4:] == ["nemo-gym-x", "bash", "-c", "printf %s $HOME"]
+
+
 @pytest.mark.parametrize(
     "user,expect_user_flag",
     [(None, None), ("root", "0"), (0, "0"), ("alice", "alice"), (1000, "1000")],
@@ -803,6 +843,64 @@ async def test_upload_builds_mkdir_and_cp(fake_binary: str, monkeypatch: pytest.
     assert cp_calls[0]["argv"] == [FAKE_BINARY, "cp", str(src), "nemo-gym-x:/etc/app.conf"]
 
 
+async def test_uploads_take_their_own_bound_not_the_exec_bound(
+    fake_binary: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A running harness holds an exec slot for as long as it runs, so an upload (a rollout stop's marker) must not
+    wait for one: both of its commands take the upload bound."""
+    provider, rec = _make_provider(monkeypatch, lambda argv: (0, "", ""))
+    src = tmp_path / "src.txt"
+    src.write_bytes(b"payload")
+
+    await provider.upload_file(_make_handle(), src, "/session/expire.request")
+
+    assert provider.uploads_independent_of_execs() is True
+    assert [call["semaphore"] for call in rec.calls] == [provider._upload_semaphore] * 2
+    assert provider._upload_semaphore is not provider._semaphore
+
+
+async def test_an_upload_runs_while_a_command_holds_every_exec_slot(
+    fake_binary: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    provider = docker_provider.DockerProvider(exec={"exec_shell": "sh", "concurrency": 1})
+    started: list[list[str]] = []
+
+    class _Process:
+        returncode = 0
+        pid = 1
+
+        async def communicate(self, input: bytes | None = None) -> tuple[bytes, bytes]:
+            return b"", b""
+
+    async def fake_exec(*argv: str, **_kwargs: Any) -> _Process:
+        started.append(list(argv))
+        return _Process()
+
+    monkeypatch.setattr(docker_provider.asyncio, "create_subprocess_exec", fake_exec)
+    src = tmp_path / "src.txt"
+    src.write_bytes(b"payload")
+
+    async with provider._semaphore:  # a harness's command holds the only exec slot
+        await asyncio.wait_for(provider.upload_file(_make_handle(), src, "/session/expire.request"), timeout=5)
+
+    assert [argv[1] for argv in started] == ["exec", "cp"]
+
+
+async def test_upload_mkdir_timeout_raises_the_upload_error(
+    fake_binary: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def responder(argv: list[str]) -> tuple[int, str, str]:
+        if "exec" in argv:
+            raise TimeoutError("docker command timed out")
+        return 0, "", ""
+
+    provider, _rec = _make_provider(monkeypatch, responder)
+    src = tmp_path / "src.txt"
+    src.write_bytes(b"x")
+    with pytest.raises(RuntimeError, match="mkdir parent.*timed out"):
+        await provider.upload_file(_make_handle(), src, "/etc/app.conf")
+
+
 async def test_upload_no_parent_skips_mkdir(fake_binary: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     provider, rec = _make_provider(monkeypatch, lambda argv: (0, "", ""))
     src = tmp_path / "src.txt"
@@ -844,6 +942,45 @@ async def test_download_cp_failure_raises(fake_binary: str, monkeypatch: pytest.
     provider, _rec = _make_provider(monkeypatch, lambda argv: (1, "", "missing"))
     with pytest.raises(RuntimeError, match="docker cp download"):
         await provider.download_file(_make_handle(), "/var/log/app.log", tmp_path / "local.txt")
+
+
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?",
+        "Error response from daemon: No such container: nemo-gym-x",
+        "Error response from daemon: container abc is not running",
+        "error during connect: Get http://docker.sock/v1.41/containers: connection refused",
+    ],
+)
+async def test_download_daemon_or_container_unavailable_is_a_typed_provider_failure(
+    fake_binary: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, stderr: str
+) -> None:
+    provider, _rec = _make_provider(monkeypatch, lambda argv: (1, "", stderr))
+    with pytest.raises(NgFailureEvent) as caught:
+        await provider.download_file(_make_handle(), "/tmp/workspace.tar.gz", tmp_path / "local.tar.gz")
+
+    assert caught.value.failure_kind == PROVIDER_UNAVAILABLE
+    assert caught.value.operation == "download"
+    assert caught.value.details.provider == "docker"
+    assert caught.value.details.sandbox_id == "nemo-gym-x"
+
+
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        "Error response from daemon: Could not find the file /tmp/workspace.tar.gz in container nemo-gym-x",
+        "lstat /tmp/workspace.tar.gz: no such file or directory",
+    ],
+)
+async def test_download_of_a_missing_file_stays_a_plain_error(
+    fake_binary: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, stderr: str
+) -> None:
+    provider, _rec = _make_provider(monkeypatch, lambda argv: (1, "", stderr))
+    with pytest.raises(RuntimeError, match="docker cp download") as caught:
+        await provider.download_file(_make_handle(), "/tmp/workspace.tar.gz", tmp_path / "local.tar.gz")
+
+    assert not isinstance(caught.value, NgFailureEvent)
 
 
 # --------------------------------------------------------------------------- #

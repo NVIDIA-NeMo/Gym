@@ -22,7 +22,13 @@ linux_only = pytest.mark.skipif(sys.platform != "linux", reason="Linux /proc is 
 
 
 def _supervise(
-    tmp_path: Path, *command: str, timeout: str = "10", cleanup_timeout: str = "0.5", **kwargs
+    tmp_path: Path,
+    *command: str,
+    timeout: str = "10",
+    cleanup_timeout: str = "0.5",
+    run_timeout: float = 20,
+    subreaper_python: str | None = None,
+    **kwargs,
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [
@@ -35,11 +41,12 @@ def _supervise(
             "--receipt",
             str(tmp_path / "cleanup.json"),
         ]
+        + (["--subreaper-python", subreaper_python] if subreaper_python else [])
         + ["--stop-file", str(tmp_path / "stop.request"), "--", *command],
         capture_output=True,
         text=True,
         errors="replace",
-        timeout=20,
+        timeout=run_timeout,
         **kwargs,
     )
 
@@ -131,6 +138,7 @@ def test_natural_exit_reports_the_harness_status(tmp_path: Path, command: str, r
         "return_code": return_code,
         "error": None,
         "timed_out": False,
+        "stopped": False,
     }
 
 
@@ -164,6 +172,30 @@ def _running(pid: int) -> bool:
 
 
 @linux_only
+@pytest.mark.parametrize("ending", ["normal", "SIGTERM", "SIGKILL"])
+def test_python_tool_supervisor_reaps_orphaned_workers(tmp_path: Path, ending: str) -> None:
+    # A Python tool is an independent process group. The activation may finish or be interrupted
+    # before its own finally block can close the tool.
+    command = (
+        "import os, signal, subprocess; from pathlib import Path; "
+        "worker = subprocess.Popen(['sleep', '30'], start_new_session=True); "
+        "Path('worker.pid').write_text(str(worker.pid))"
+    )
+    if ending != "normal":
+        command += f"; os.kill(os.getpid(), signal.{ending})"
+    try:
+        result = _supervise(tmp_path, sys.executable, "-c", command, subreaper_python=sys.executable, cwd=tmp_path)
+        assert result.returncode == 0, result.stderr
+        assert _receipt(tmp_path)["cleanup_confirmed"]
+        assert not _running(int((tmp_path / "worker.pid").read_text()))
+    finally:
+        if (tmp_path / "worker.pid").exists():
+            pid = int((tmp_path / "worker.pid").read_text())
+            if _running(pid):
+                os.kill(pid, signal.SIGKILL)
+
+
+@linux_only
 @pytest.mark.parametrize("escape", ["term_handler", "forking_tool"])
 def test_forced_stop_reaches_processes_that_leave_the_harness_during_the_stop(tmp_path: Path, escape: str) -> None:
     # Each daemon starts its own session while its parent exits or is killed, so neither the harness
@@ -177,8 +209,11 @@ def test_forced_stop_reaches_processes_that_leave_the_harness_during_the_stop(tm
     (tmp_path / "worker.sh").write_text(worker)
     try:
         # The worker must install its trap before the stop, then get time to record its spawned child.
+        # The cleanup scans every process on the machine; on a busy one a few seconds can be less than one scan.
         for timeout in ("1", "4", "10"):
-            result = _supervise(tmp_path, "bash", "worker.sh", timeout=timeout, cleanup_timeout="5", cwd=tmp_path)
+            result = _supervise(
+                tmp_path, "bash", "worker.sh", timeout=timeout, cleanup_timeout="15", run_timeout=60, cwd=tmp_path
+            )
             if (tmp_path / "ready").exists():
                 break
         assert (tmp_path / "ready").exists(), "the worker never set its trap before the stop"
@@ -255,7 +290,13 @@ def test_provider_group_kill_leaves_supervisor_alive_to_stop_the_harness(tmp_pat
         while not (tmp_path / "cleanup.json").exists():
             assert time.monotonic() < deadline, (tmp_path / "output.log").read_text()
             time.sleep(0.01)
-        assert _receipt(tmp_path) == {"cleanup_confirmed": True, "return_code": 143, "error": None, "timed_out": False}
+        assert _receipt(tmp_path) == {
+            "cleanup_confirmed": True,
+            "return_code": 143,
+            "error": None,
+            "timed_out": False,
+            "stopped": True,
+        }
         assert not _running(worker_pid)
     finally:
         if process.poll() is None:
@@ -280,7 +321,13 @@ def test_existing_stop_file_fences_the_launch(tmp_path: Path) -> None:
         timeout=10,
     )
     assert result.returncode == 0, result.stderr
-    assert _receipt(tmp_path) == {"cleanup_confirmed": True, "return_code": None, "error": None, "timed_out": False}
+    assert _receipt(tmp_path) == {
+        "cleanup_confirmed": True,
+        "return_code": None,
+        "error": None,
+        "timed_out": False,
+        "stopped": True,
+    }
     assert not (tmp_path / "started").exists()
 
 
@@ -321,7 +368,13 @@ def test_stop_file_stops_the_harness_with_term_first(tmp_path: Path, initial_sca
         _, stderr = process.communicate(timeout=20)
         assert process.returncode == 0, stderr
         receipt = _receipt(tmp_path)
-        assert receipt == {"cleanup_confirmed": True, "return_code": 0, "error": None, "timed_out": False}
+        assert receipt == {
+            "cleanup_confirmed": True,
+            "return_code": 0,
+            "error": None,
+            "timed_out": False,
+            "stopped": True,
+        }
         assert (tmp_path / "checkpoint").read_text() == "saved\n"
     finally:
         if process.poll() is None:
@@ -390,11 +443,23 @@ def test_expire_file_ends_the_harness_as_a_timeout(tmp_path: Path, requested: st
         assert process.returncode == 0, stderr
         receipt = _receipt(tmp_path)
         if requested == "before_launch":
-            assert receipt == {"cleanup_confirmed": True, "return_code": None, "error": None, "timed_out": True}
+            assert receipt == {
+                "cleanup_confirmed": True,
+                "return_code": None,
+                "error": None,
+                "timed_out": True,
+                "stopped": False,
+            }
             assert not (tmp_path / "ready").exists()
         else:
             # Ended through the timeout path: TERM first, so the harness could save its work.
-            assert receipt == {"cleanup_confirmed": True, "return_code": 0, "error": None, "timed_out": True}
+            assert receipt == {
+                "cleanup_confirmed": True,
+                "return_code": 0,
+                "error": None,
+                "timed_out": True,
+                "stopped": False,
+            }
             assert (tmp_path / "checkpoint").read_text() == "saved\n"
         assert expire.exists(), "the supervisor never deletes the expire file"
     finally:
@@ -416,7 +481,13 @@ def test_stop_file_wins_over_an_expire_file_before_launch(tmp_path: Path) -> Non
         timeout=10,
     )
     assert result.returncode == 0, result.stderr
-    assert _receipt(tmp_path) == {"cleanup_confirmed": True, "return_code": None, "error": None, "timed_out": False}
+    assert _receipt(tmp_path) == {
+        "cleanup_confirmed": True,
+        "return_code": None,
+        "error": None,
+        "timed_out": False,
+        "stopped": True,
+    }
     assert not (tmp_path / "started").exists()
 
 

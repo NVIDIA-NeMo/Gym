@@ -69,10 +69,10 @@ def test_launch_uses_local_endpoints_and_isolated_workspaces(harness, use_agent_
     )
     from omegaconf import OmegaConf
 
-    from nemo_gym.rollouts.rollout_collection import _environment_server_for_agent, _environment_servers_by_agent
+    from nemo_gym.config import environment_server_for_agent, environment_servers_by_agent
 
     assert (
-        _environment_server_for_agent("probe_agent", _environment_servers_by_agent(OmegaConf.create(config)))
+        environment_server_for_agent("probe_agent", environment_servers_by_agent(OmegaConf.create(config)))
         == "probe_environment"
     )
     agent = config["probe_agent"]["responses_api_agents"][f"{harness}_agent"]
@@ -121,6 +121,22 @@ def test_session_runtime_does_not_require_host_cli(monkeypatch):
     assert episode.check_runtime("pi", use_agent_sessions=True) == {"installation": "agent_session"}
     with pytest.raises(RuntimeError, match="install the pi runtime"):
         episode.check_runtime("pi")
+
+
+def test_hermes_runtime_records_its_pinned_worker_without_importing_hermes(monkeypatch, tmp_path):
+    from scripts.harness_conformance import episode
+
+    from responses_api_agents.hermes_agent import runtime as hermes_runtime
+
+    (tmp_path / "uv.lock").write_text("locked\n")
+    monkeypatch.setattr(hermes_runtime, "source_checkout", lambda: tmp_path)
+    expected = {
+        "hermes_source": hermes_runtime.HERMES_SOURCE,
+        "python_version": hermes_runtime.HERMES_PYTHON_VERSION,
+        "lock_sha256": episode.digest_file(tmp_path / "uv.lock"),
+    }
+    assert episode.check_runtime("hermes", use_agent_sessions=True) == {"installation": "agent_session", **expected}
+    assert episode.check_runtime("hermes") == {"installation": "host_worker", **expected}
 
 
 @pytest.mark.parametrize(

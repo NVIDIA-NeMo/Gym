@@ -124,7 +124,8 @@ def job_identity():
         return None
 initial_job_identity = job_identity()
 a = os.path.join(d, "artifacts")
-KEEP = ("_ng_task_index", "_ng_rollout_index", "_ng_rollout_id", "_ng_attempt_index", "_ng_failure_class", "failure_kind",
+KEEP = ("_ng_task_index", "_ng_rollout_index", "_ng_rollout_id", "_ng_attempt_index", "_ng_failure_class",
+        "_ng_failure_legacy_class", "failure_kind",
         "_ng_failure_terminal", "_ng_failure_counts_as_zero", "_ng_failure_max_attempts", "_ng_failure_id", "_ng_failure_stage",
         "stage_index", "_ng_failure_events", "_ng_failure_events_omitted", "_ng_omitted_rollout", "_ng_unrouted_run_error", "_ng_dispatch_drained", "_line", "reward",
         "mask_sample", "evaluation_completed", "_ng_failure_http_status", "accepted_stage_omission", "_ng_elapsed_s",
@@ -157,6 +158,7 @@ def model_call_facts(r):
         events = report.get("events") if isinstance(report, dict) else None
         category = meta.get("error_category")
         out.append({"status_code": count(meta.get("status_code")), "upstream_status_code": count(meta.get("upstream_status_code")),
+                    "local_status_code": count(meta.get("local_status_code")),
                     "error_category": category[:64] if isinstance(category, str) else None,
                     "failure_events": [{"failure_kind": event.get("failure_kind") if isinstance(event.get("failure_kind"), str) else None,
                                         "http_status": count(event.get("http_status")), "stage": event.get("stage")}
@@ -447,7 +449,8 @@ def session_reward(r):
 def trial_grading(value):
     if not isinstance(value, list):
         return None
-    return [({k: item.get(k) for k in ("operation_id", "kind", "outcome", "result_binding_sha256")}
+    return [({k: item.get(k) for k in ("operation_id", "kind", "outcome", "result_binding_sha256",
+                                        "rejected_dependencies")}
              | {"dependencies": trial_refs(item.get("dependencies"))}) if isinstance(item, dict) else None
             for item in value]
 def trial_items(value, key, fields):
@@ -503,7 +506,8 @@ def kept_paths():
     add("ng_trajectory verifier_invocations sandbox_observations",
         "role provider sandbox_id outcome exit_code teardown_confirmed error_type")
     add("ng_trajectory gaps", "code")
-    add("ng_trajectory model_calls", "model_call_id started_at status_code upstream_status_code error_category")
+    add("ng_trajectory model_calls",
+        "model_call_id started_at status_code upstream_status_code local_status_code error_category")
     add("ng_trajectory model_calls response output", "type role status call_id name")
     add("ng_trajectory model_calls request input", "type call_id")
     for call in ("model_calls", "model_calls response_metadata"):
@@ -864,7 +868,10 @@ def rows(name, skip=0):
                                             if isinstance(item, dict) else None for item in trajectory.get("verifier_invocations")] if isinstance(trajectory.get("verifier_invocations"), list) else None,
                     "model_calls": [{"model_call_id": item.get("model_call_id"), "started_at": finite(item.get("started_at")), "response_metadata": trial_metadata(item.get("response_metadata")), "repetition_stop": repetition_stop(item),
                                      "output_items": trial_items(item.get("response"), "output", ("type", "role", "status", "call_id", "name")),
-                                     "input_items": trial_items(item.get("request"), "input", ("type", "call_id"))}
+                                     "input_items": trial_items(item.get("request"), "input", ("type", "call_id")),
+                                     # A request the row only names (model_call_payloads reference or none) stays in
+                                     # the capture: its input items are unknown here, not missing.
+                                     "request_referenced": item.get("request") is None and isinstance(item.get("payload_ref"), dict)}
                                     if isinstance(item, dict) else None for item in trajectory.get("model_calls")] if isinstance(trajectory.get("model_calls"), list) else None,
                     "turns": [({k: item.get(k) for k in ("invocation_id", "task_id", "rollout_id", "turn_no", "step_count")} | {"model_calls": trial_refs(item.get("model_calls"))}) if isinstance(item, dict) else None for item in trajectory.get("turns")] if isinstance(trajectory.get("turns"), list) else None,
                     "tool_calls": [{k: item.get(k) for k in ("invocation_id", "tool_call_id", "tool_name", "status", "error_type")}
@@ -1615,9 +1622,14 @@ def select_managed_evidence(collected: CollectedEvidence, job_dir: Path) -> Coll
                 )
             )
         selected = {"rollouts.jsonl": set(), "rollouts_failures.jsonl": set()}
+        # Resolve each path once: a realpath per record is slow on shared filesystems.
+        sources = {name: (artifacts / name).resolve() for name in selected}
+        resolved: dict[Path, Path] = {}
         for disposition in ("success", "failure", "omitted"):
             for record in store.selected_records(disposition).values():
-                matches = [name for name in selected if (artifacts / name).resolve() == record.path.resolve()]
+                if record.path not in resolved:
+                    resolved[record.path] = record.path.resolve()
+                matches = [name for name in selected if sources[name] == resolved[record.path]]
                 if len(matches) != 1:
                     raise ValueError("selected outcome is outside the collected source files")
                 selected[matches[0]].add(record.line_number - 1)

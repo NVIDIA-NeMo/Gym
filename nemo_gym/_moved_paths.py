@@ -67,6 +67,9 @@ class MovedPath:
 # Old module path -> new module path.
 # A key also covers every submodule under it.
 MOVED_MODULES: dict[str, MovedPath] = {
+    "nemo_gym.server_runtime._checkpoint.sandbox": MovedPath(
+        new="nemo_gym.server_runtime.owned_sandboxes", since="0.8.0"
+    ),
     "nemo_gym.context_management": MovedPath(new="nemo_gym.agents.context_management", since="0.8.0"),
     "nemo_gym.cli_setup_command": MovedPath(new="nemo_gym.server_runtime.supervisor.server_venv", since="0.8.0"),
     "nemo_gym.benchmarks": MovedPath(new="nemo_gym.environment.benchmarks", since="0.8.0"),
@@ -202,6 +205,11 @@ def _names(new: str, since: str, names: str) -> dict[str, MovedPath]:
 
 # Old module path -> {old name -> new location}, for names split out of a module that still exists.
 MOVED_NAMES: dict[str, dict[str, MovedPath]] = {
+    "nemo_gym.server_runtime.owned_sandboxes": {
+        "SandboxSessionCheckpointer": MovedPath(
+            new="nemo_gym.server_runtime.owned_sandboxes:OwnedSandboxes", since="0.8.0"
+        ),
+    },
     "nemo_gym.eval.eval_plan": {
         # The planner's private id lookup, replaced by the shared row_task_id (which also reads materialized rows).
         "_row_task_id": MovedPath(new="nemo_gym.data.task_selection:row_task_id", since="0.8.0"),
@@ -537,6 +545,19 @@ MOVED_NAMES: dict[str, dict[str, MovedPath]] = {
     },
     "nemo_gym.rollout_collection": {
         **_names("nemo_gym.artifacts.rollout_rows", "0.8.0", "_MODEL_CALL_PAYLOAD_KEYS _strip_capture_payloads"),
+        # rollout_collection imported these for routing code that moved to global_config.
+        **_names(
+            "nemo_gym.config.config_types",
+            "0.8.0",
+            "AgentWithoutEnvironmentServerError AmbiguousEnvironmentServerError",
+        ),
+        # Moved to global_config, and lost their leading underscore because other modules call them now.
+        "_environment_servers_by_agent": MovedPath(
+            new="nemo_gym.config.global_config:environment_servers_by_agent", since="0.8.0"
+        ),
+        "_environment_server_for_agent": MovedPath(
+            new="nemo_gym.config.global_config:environment_server_for_agent", since="0.8.0"
+        ),
         # Moved, and still imported by rollout_collection for its own use.
         **_names(
             "nemo_gym.artifacts.rollout_rows",
@@ -606,7 +627,7 @@ MOVED_NAMES: dict[str, dict[str, MovedPath]] = {
             CaptureStore ModelExecutionOutcome _CaptureMiddleware _OBSERVED_PATHS
             _PENDING_SUFFIX _TERMINAL_SSE_LINES _classify_exception _classify_status
             _consume_terminal_sse_event _exception_http_details _fail_uncommitted_external_call
-            _headers_content_type _parse_sse_events _pending_token _preserve_capture_prefix_on_redirect
+            _headers_content_type _parse_sse_events _preserve_capture_prefix_on_redirect
             _reconstruct_anthropic_sse _reconstruct_chat_sse _reconstruct_responses_sse
             _reconstruct_streamed_response _record _unique_request_header _validate_rollout_id
             make_capture_store start_model_execution
@@ -639,6 +660,11 @@ MOVED_NAMES: dict[str, dict[str, MovedPath]] = {
     "nemo_gym.chat_streaming": {
         # Split out of chat_streaming.
         **_names("nemo_gym.core.responses_api_types", "0.8.0", "SSE_KEEPALIVE"),
+    },
+    "nemo_gym._checkpoint.model": {
+        # _checkpoint.model imported these for code that moved out of it.
+        **_names("nemo_gym.core.responses_api_types", "0.8.0", "SSE_KEEPALIVE"),
+        **_names("nemo_gym.models.responses_streaming", "0.8.0", "is_responses_lifecycle_chunk"),
     },
     "nemo_gym.tasks.harbor.cli": {
         # Split out of cli.
@@ -781,13 +807,8 @@ MOVED_NAMES: dict[str, dict[str, MovedPath]] = {
             H2PingSidecarManager start_h2_ping_sidecar
             """,
         ),
-        **_names(
-            "nemo_gym.server_runtime.supervisor.server_supervisor",
-            "0.8.0",
-            """
-            ListConfig _resolve_under_cwd_or_install pprint
-            """,
-        ),
+        **_names("nemo_gym", "0.8.0", "_resolve_under_cwd_or_install"),
+        **_names("nemo_gym.server_runtime.supervisor.server_supervisor", "0.8.0", "ListConfig pprint"),
         **_names(
             "nemo_gym.server_runtime.ray_support",
             "0.8.0",
@@ -824,6 +845,10 @@ MOVED_NAMES: dict[str, dict[str, MovedPath]] = {
     # Staging's public API serves only staging's own modules, so token capture's public API serves the resolver.
     "nemo_gym.token_id_capture.staging": {
         **_names("nemo_gym.models.token_capture.terminal", "0.8.0", "TerminalAttribution resolve_terminal"),
+    },
+    # Staging capture imported the extras digest before record builds moved into the staged record.
+    "nemo_gym.token_id_capture.staging.capture": {
+        **_names("nemo_gym.models.token_capture.staging.digest", "0.8.0", "compute_extras_digest"),
     },
     "nemo_gym.orchestration.executors.kubernetes": {
         # Split into the executors/kubernetes package by part; served by the package's __getattr__ with a warning.
@@ -1193,6 +1218,14 @@ for _module, _renamed in _RENAMED_CONVERTER_NAMES.items():
     _listed = MOVED_NAMES.setdefault(_module, {})
     assert not set(_listed) & set(_renamed), f"{_module} lists a renamed converter name twice"
     _listed.update(_renamed)
+
+# SandboxSessionCheckpointer renamed OwnedSandboxes: besides checkpointing the sandboxes a server owns, it starts,
+# lends and stops them. Its constructor takes the same arguments.
+_listed = MOVED_NAMES.setdefault("nemo_gym.server_runtime", {})
+assert "SandboxSessionCheckpointer" not in _listed
+_listed["SandboxSessionCheckpointer"] = MovedPath(
+    new="nemo_gym.server_runtime.owned_sandboxes:OwnedSandboxes", since="0.8.0"
+)
 
 
 def _running_version() -> str:

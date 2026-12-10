@@ -35,21 +35,24 @@ import shlex
 import threading
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 from nemo_gym.sandbox.attribution import PROCESS_KEY, AttributionConfig, resolve_process_id, sanitize_label_value
 from nemo_gym.sandbox.providers.base import (
+    SandboxCapabilities,
     SandboxCreateError,
     SandboxCreateVerificationError,
     SandboxExecResult,
     SandboxHandle,
+    SandboxProviderOptionTypeError,
     SandboxSpec,
     SandboxStatus,
 )
+from nemo_gym.sandbox.providers.utils import require_shell_text
 
 
 LOGGER = logging.getLogger(__name__)
@@ -354,20 +357,24 @@ class OpenShellProviderOptions:
         if isinstance(providers, str):
             providers = [providers]
         if not isinstance(providers, (list, tuple)):
-            raise TypeError(f"provider_options['providers'] must be a string or list, got {type(providers).__name__}")
+            raise SandboxProviderOptionTypeError(
+                f"provider_options['providers'] must be a string or list, got {type(providers).__name__}"
+            )
         policy = options.get("policy")
         if policy is not None and not isinstance(policy, (str, Mapping)):
-            raise TypeError(
+            raise SandboxProviderOptionTypeError(
                 f"provider_options['policy'] must be a policy YAML path or a mapping, got {type(policy).__name__}"
             )
         template_resources = options.get("template_resources") or {}
         if not isinstance(template_resources, Mapping):
-            raise TypeError(
+            raise SandboxProviderOptionTypeError(
                 f"provider_options['template_resources'] must be a mapping, got {type(template_resources).__name__}"
             )
         driver_config = options.get("driver_config") or {}
         if not isinstance(driver_config, Mapping):
-            raise TypeError(f"provider_options['driver_config'] must be a mapping, got {type(driver_config).__name__}")
+            raise SandboxProviderOptionTypeError(
+                f"provider_options['driver_config'] must be a mapping, got {type(driver_config).__name__}"
+            )
         return cls(
             providers=[str(p) for p in providers],
             policy=policy,
@@ -564,6 +571,8 @@ def _wait_deleted(client: Any, inst: _OpenShellSandbox, operations: OpenShellOpe
 
 class OpenShellProvider:
     """Sandbox provider backed by an OpenShell gateway's gRPC control plane."""
+
+    capabilities: ClassVar[SandboxCapabilities] = SandboxCapabilities()
 
     name = "openshell"
 
@@ -840,7 +849,7 @@ class OpenShellProvider:
     async def exec(
         self,
         handle: SandboxHandle,
-        command: str,
+        command: str | Sequence[str],
         *,
         cwd: str | None = None,
         env: dict[str, str] | None = None,
@@ -854,6 +863,7 @@ class OpenShellProvider:
         deadline past it. ``user`` is ignored with a warning: the OpenShell exec API has no user
         field, so commands run as the sandbox's default user.
         """
+        command = require_shell_text(command, provider=self.name)
         inst = handle.raw
         if user is not None:
             LOGGER.warning(
