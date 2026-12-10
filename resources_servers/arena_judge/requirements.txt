@@ -8,5 +8,4 @@ scipy
 joblib
 threadpoolctl
 pandas
-# Match Gym's locked version; 1.10 removes LogisticRegression(penalty=None).
-scikit-learn==1.9.0
+scikit-learn
