@@ -1521,6 +1521,7 @@ def _managed_trial_metadata(
     try:
         import yaml
 
+        from nemo_gym.core.episode_types import TaskId, is_materialized_task_row
         from nemo_gym.data.task_materialization import materialize_task
         from nemo_gym.server_runtime._checkpoint.settings import checkpoint_settings
 
@@ -1540,6 +1541,12 @@ def _managed_trial_metadata(
                 taskset = original.get("_ng_task_source", agent["resources_server"])
                 task = materialize_task(original, taskset=taskset)
                 projected["materialized_task_id"] = task["task_id"]["task_id"]
+            elif result.get("_ng_result_type") == "single_agent_turn":
+                # The Store joins each result to its manifest-bound input by rollout identity, not row order.
+                # Read the expected task ID from that input, independently of the observed trajectory.
+                if not is_materialized_task_row(original) or not isinstance(original["task_input"], dict):
+                    raise ValueError("session input has no materialized task envelope")
+                projected["materialized_task_id"] = TaskId.model_validate(original["task_id"]).task_id
             bound_results.append(projected)
         return bound_results, checkpoint_enabled
     except (ImportError, AttributeError, OSError, ValueError, KeyError, TypeError):
