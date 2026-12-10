@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """A judge failure keeps its submission with the run, and ``/verify`` judges that saved answer again."""
 
+import asyncio
 import hashlib
 import json
 from pathlib import Path
@@ -199,8 +200,8 @@ def saved_episode(tmp_path: Path, *, kept: bool = True) -> tuple[Path, dict]:
     return episode, body
 
 
-def rejudge_server(tmp_path: Path, monkeypatch, *, judge) -> tuple[SWETEnvironmentServer, SimpleNamespace]:
-    environment = server(tmp_path, dependency_proxy_url="http://10.0.0.3:3128")
+def rejudge_server(tmp_path: Path, monkeypatch, *, judge, **config) -> tuple[SWETEnvironmentServer, SimpleNamespace]:
+    environment = server(tmp_path, dependency_proxy_url="http://10.0.0.3:3128", **config)
     environment.server_client = SimpleNamespace(global_config_dict={})
     calls = SimpleNamespace(
         runtime=SimpleNamespace(prepare=AsyncMock(), restore_submission=AsyncMock(), release=AsyncMock()),
@@ -308,6 +309,59 @@ async def test_a_lease_whose_reply_was_lost_is_still_revoked(tmp_path, monkeypat
     assert result["failure_kind"] == app.JUDGE_FAILED
     judge.assert_not_awaited()
     calls.access.revoke.assert_awaited_once_with(calls.access.lease.await_args.args[0])
+
+
+@pytest.mark.asyncio
+async def test_rejudges_wait_for_the_servers_episode_slots(tmp_path, monkeypatch):
+    _, body = saved_episode(tmp_path)
+    judging, finish = asyncio.Event(), asyncio.Event()
+
+    async def judge(**kwargs):
+        judging.set()
+        await finish.wait()
+        return {"judge_score": 0.9}
+
+    environment, calls = rejudge_server(
+        tmp_path, monkeypatch, judge=judge, max_concurrent_episodes=1, queue_timeout_seconds=30
+    )
+
+    first = asyncio.create_task(environment.verify(body))
+    await judging.wait()
+    second = asyncio.create_task(environment.verify(body))
+    await asyncio.sleep(0.05)
+    assert calls.runtime.prepare.await_count == 1
+    finish.set()
+
+    assert [result["judge_score"] for result in await asyncio.gather(first, second)] == [0.9, 0.9]
+    assert calls.runtime.prepare.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_a_rejudge_that_found_no_free_slot_is_a_judge_failure_without_a_sandbox(tmp_path, monkeypatch):
+    _, body = saved_episode(tmp_path)
+    environment, calls = rejudge_server(
+        tmp_path, monkeypatch, judge=AsyncMock(), max_concurrent_episodes=1, queue_timeout_seconds=0.01
+    )
+
+    async with environment._admission:
+        result = await environment.verify(body)
+
+    assert result["failure_kind"] == app.JUDGE_FAILED and result["_ng_failure_id"]
+    assert result["judge_failure_cause"] == "judge_error" and result["failure_reason"].startswith("TimeoutError")
+    calls.runtime.prepare.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_cleanup_that_failed_after_the_verdict_is_named_in_the_reply(tmp_path, monkeypatch):
+    _, body = saved_episode(tmp_path)
+    environment, calls = rejudge_server(tmp_path, monkeypatch, judge=AsyncMock(return_value={"judge_score": 0.9}))
+    calls.runtime.release.side_effect = RuntimeError("bundle busy")
+
+    result = await environment.verify(body)
+
+    assert result["judge_score"] == 0.9 and result["mask_sample"] is False and result["failure_kind"] is None
+    [event] = result["rejudge_cleanup_failure_report"]["events"].values()
+    assert event["failure_kind"] == "session_release_failed" and event["failure_reason"].endswith("runtime bundle")
 
 
 @pytest.mark.asyncio

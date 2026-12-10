@@ -938,8 +938,9 @@ class SWETEnvironmentServer(BaseEnvironmentServer[SWETRequest, SWETResponse]):
             "rejudge_artifact_directory": str(state.directory),
         }
         invocation = VerifierInvocation(invocation_id=f"verify-{uuid4().hex}")
-        deadline = monotonic() + self.config.grading_timeout_seconds
-        grading = asyncio.timeout(self.config.grading_timeout_seconds)
+        # The grading clock starts once an episode slot is free: waiting for one is no grading timeout.
+        grading = asyncio.timeout(None)
+        cleanup = None
         lease_tried = False
 
         async def revoke_dependency_access() -> None:
@@ -952,13 +953,15 @@ class SWETEnvironmentServer(BaseEnvironmentServer[SWETRequest, SWETResponse]):
             if state.runtime is not None:
                 await state.runtime.release(state.session_id)
 
-        async with self.saved_episode_cleanup(request.episode_id) as cleanup:
-            cleanup.register_cleanup("dependency access", revoke_dependency_access)
-            cleanup.register_cleanup("runtime bundle", release_runtime)
-            judge_cleanup = cleanup.register_cleanup(
-                "judge sandbox", partial(self._stop_owned_sandbox, state, "judge")
-            )
-            try:
+        try:
+            async with self.saved_episode_cleanup(request.episode_id) as cleanup:
+                cleanup.register_cleanup("dependency access", revoke_dependency_access)
+                cleanup.register_cleanup("runtime bundle", release_runtime)
+                judge_cleanup = cleanup.register_cleanup(
+                    "judge sandbox", partial(self._stop_owned_sandbox, state, "judge")
+                )
+                deadline = monotonic() + self.config.grading_timeout_seconds
+                grading = asyncio.timeout(self.config.grading_timeout_seconds)
                 with verifier_invocation_context(invocation.invocation_id):
                     async with grading:
                         manifest = await kept_submission(episode / "submission")
@@ -976,12 +979,15 @@ class SWETEnvironmentServer(BaseEnvironmentServer[SWETRequest, SWETResponse]):
                         )
                         patch = (episode / "patches" / "final.patch").read_text().removesuffix("\n")
                         await self._judge(state, sandbox, patch, result, deadline)
-                result.update(mask_sample=False, failure_kind=None, failure_reason=None)
-                invocation.status = "completed"
-            except Exception as error:
-                self._judge_failed(error, result, grading)
-                invocation.status, invocation.failure_kind = "failed", JUDGE_FAILED
+            result.update(mask_sample=False, failure_kind=None, failure_reason=None)
+            invocation.status = "completed"
+        except Exception as error:
+            self._judge_failed(error, result, grading)
+            invocation.status, invocation.failure_kind = "failed", JUDGE_FAILED
         result["rejudge_cleanup_receipts"] = state.cleanup_receipts
+        if cleanup is not None and cleanup.failure_report.events:
+            # A cleanup that failed leaves the grade as it is, and the reply still names it.
+            result["rejudge_cleanup_failure_report"] = cleanup.failure_report.model_dump(mode="json")
         if result.get("judge_capture_episode"):
             await collect_judge_evidence(
                 TrajectoryRecord(task_id=task.task_id, rollout_id=episode.name),

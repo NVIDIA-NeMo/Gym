@@ -976,6 +976,24 @@ async def test_a_saved_episodes_cleanups_run_at_exit_and_one_that_failed_waits_f
     assert sandbox.stopped and sandbox.stops_started == 1
 
 
+async def test_a_saved_episode_holds_an_episode_slot_until_its_cleanups_end() -> None:
+    server = _environment_server(max_concurrent_episodes=1, queue_timeout_seconds=0.05)
+    slots_held_at_stop = []
+
+    async def stop() -> None:
+        slots_held_at_stop.append(server._admission.active)
+
+    async with server.saved_episode_cleanup(_request().episode_id) as cleanup:
+        cleanup.register_cleanup("sandbox", stop)
+        with pytest.raises(TimeoutError):
+            async with server.saved_episode_cleanup(_request().episode_id):
+                pass
+        response = await server.run_request(_request())
+
+    assert response.failure.failure_reason == "Episode admission timed out"
+    assert slots_held_at_stop == [1] and (server._admission.active, server._admission.queued) == (0, 0)
+
+
 async def test_shutdown_during_an_interrupted_stop_waits_for_it_in_uvicorns_order() -> None:
     """Uvicorn cancels /run once, then exits the lifespan while the request's own cleanup still stops the sandbox."""
     server, sandbox, started = _sandbox_server(hold=True)
