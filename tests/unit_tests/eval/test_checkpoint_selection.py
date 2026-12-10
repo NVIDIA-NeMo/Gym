@@ -365,6 +365,9 @@ def test_all_candidates_report_bias_only_for_the_best_metric_and_keep_excluded_c
     assert metrics[1][METRIC].delta == -1
     assert metrics[1][METRIC].expected_selection_bias == pytest.approx(-1 / sqrt(pi), abs=0.01)
     assert metrics[2][METRIC] is None
+    markdown = render_markdown(result)
+    assert "## Candidate 3 (third) vs baseline (excluded from selection)" in markdown
+    assert f"Excluded candidate 3 ({others[2]})" in markdown
 
 
 def test_unranked_candidates_can_share_a_source_across_pairs(tmp_path):
