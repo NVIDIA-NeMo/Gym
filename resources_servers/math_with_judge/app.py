@@ -28,7 +28,7 @@ from math_verify import grader
 from math_verify.errors import TimeoutException
 from math_verify.metric import math_metric
 from math_verify.parser import ExprExtractionConfig, LatexExtractionConfig
-from pydantic import BaseModel, Field, PositiveFloat, PositiveInt
+from pydantic import BaseModel, Field, PositiveFloat, PositiveInt, model_validator
 
 from nemo_gym.client import ServerClient
 from nemo_gym.config import ModelServerRef
@@ -58,9 +58,16 @@ class LibraryJudgeMathResourcesServerConfig(BaseResourcesServerConfig):
     judge_model_server: ModelServerRef
     judge_responses_create_params: NeMoGymResponseCreateParamsNonStreaming
     should_use_judge: bool = True
+    should_skip_library_verifier: bool = False
     format_tolerant_answer_extraction: bool = False
     library_verifier_timeout_seconds: PositiveFloat = 10.0
     library_verifier_max_concurrency: PositiveInt = 32
+
+    @model_validator(mode="after")
+    def _validate_grading_paths(self) -> "LibraryJudgeMathResourcesServerConfig":
+        if self.should_skip_library_verifier and not self.should_use_judge:
+            raise ValueError("Enable the symbolic verifier, the judge, or both.")
+        return self
 
 
 class LibraryJudgeMathRunRequest(BaseRunRequest):
@@ -87,7 +94,7 @@ class LibraryJudgeMathVerifyResponse(BaseVerifyResponse):
     question: str
     expected_answer: str
     extracted_answer: Optional[str]
-    library_reward: float
+    library_reward: float | None
     judge_evaluations: Optional[list[JudgeEvaluation]]
 
 
@@ -519,7 +526,7 @@ Example output: "My final verdict is different [[A!=B]]"."""
 
     async def _verify_answer(
         self, question: str, expected_answer: str, generated_answer: str
-    ) -> tuple[float, Optional[str], float, Optional[list[JudgeEvaluation]]]:
+    ) -> tuple[float, str | None, float | None, list[JudgeEvaluation] | None]:
         """Verify the correctness of a generated answer.
 
         Verify the correctness of the specified model-generated answer to the
@@ -539,28 +546,32 @@ Example output: "My final verdict is different [[A!=B]]"."""
                 _prepare_unboxed_verification_response(answer_candidate) if answer_candidate else ""
             )
         if answer_candidate is None or not answer_candidate.strip():
-            return 0.0, None, 0.0, None
+            library_reward = None if self.config.should_skip_library_verifier else 0.0
+            return 0.0, None, library_reward, None
 
-        try:
-            library_reward, extracted_answer = await self._verify_answer_with_library_async(
-                expected_answer, verification_response, raise_on_failure=True
-            )
-        except LibraryVerifierError as error:
-            if not self.config.should_use_judge:
-                if not isinstance(error, LibraryVerifierTimeout):
-                    raise
-                # The timed-out child cannot check the reference. Use a fresh, equally bounded child.
-                gold = _boxed_reference(expected_answer)
-                gold_reward, gold_extracted = await self._verify_answer_with_library_async(expected_answer, gold)
-                if gold_reward != 1.0:
-                    raise
-                if verification_response == gold:
-                    return gold_reward, gold_extracted, gold_reward, None
-                return 0.0, None, 0.0, None
-            # The judge grades the answer in math-verify's place.
-            library_reward, extracted_answer = 0.0, None
-        if not self.config.should_use_judge or library_reward > 0.5:
-            return library_reward, extracted_answer, library_reward, None
+        library_reward = None
+        extracted_answer = answer_candidate
+        if not self.config.should_skip_library_verifier:
+            try:
+                library_reward, extracted_answer = await self._verify_answer_with_library_async(
+                    expected_answer, verification_response, raise_on_failure=True
+                )
+            except LibraryVerifierError as error:
+                if not self.config.should_use_judge:
+                    if not isinstance(error, LibraryVerifierTimeout):
+                        raise
+                    # The timed-out child cannot check the reference. Use a fresh, equally bounded child.
+                    gold = _boxed_reference(expected_answer)
+                    gold_reward, gold_extracted = await self._verify_answer_with_library_async(expected_answer, gold)
+                    if gold_reward != 1.0:
+                        raise
+                    if verification_response == gold:
+                        return gold_reward, gold_extracted, gold_reward, None
+                    return 0.0, None, 0.0, None
+                # The judge grades the answer in math-verify's place.
+                library_reward, extracted_answer = 0.0, None
+            if not self.config.should_use_judge or library_reward > 0.5:
+                return library_reward, extracted_answer, library_reward, None
 
         judge_reward, judge_evaluations = await self._verify_answer_with_judge(
             question, expected_answer, answer_candidate
@@ -775,7 +786,7 @@ Example output: "My final verdict is different [[A!=B]]"."""
     @staticmethod
     def _math_score_fn(r: dict) -> Dict[str, Union[float, bool]]:
         scores: Dict[str, Union[float, bool]] = {}
-        if "library_reward" in r:
+        if r.get("library_reward") is not None:
             scores["symbolic_accuracy"] = r["library_reward"]
         if "judge_evaluations" in r and r["judge_evaluations"] is not None:
             scores["judge_accuracy"] = r["reward"]

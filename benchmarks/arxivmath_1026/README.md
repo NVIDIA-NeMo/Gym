@@ -44,7 +44,7 @@ gym eval run --benchmark arxivmath_1026 --model-type openai_model \
     --split benchmark --limit 5 --num-repeats 1 --output results/arxivmath_1026_smoke.jsonl
 ```
 
-Use `arxivmath_1026/config_with_system` for the system-prompt variant. Gym uses
-June's boxed-answer scoring with symbolic comparison and a Luna fallback.
+Use `arxivmath_1026/config_with_system` for the system-prompt variant. Luna
+grades the boxed answer directly and confirms an initial match in reverse order.
 The 12-hour policy deadline starts after sandbox setup and counts expiry as
 zero. The $100 cap and five-minute final-answer window are deferred.
