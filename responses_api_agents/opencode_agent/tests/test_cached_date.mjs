@@ -1,13 +1,27 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 import assert from "node:assert/strict";
+import { copyFile, mkdir, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
-import { CachedDate } from "../cached_date.mjs";
+import { pathToFileURL } from "node:url";
 
 const environment = (date, workdir = "/workspace/repo", newline = "\n") =>
   ["<env>", `  Working directory: ${workdir}`, `  Today's date: ${date}`, "</env>"].join(newline);
 
-test("keeps the prompt prefix stable across midnight, including subagents", async () => {
+// The plugin saves the session's date beside itself, so each session gets its own copy in a temporary session root.
+const session = async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "cached-date-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const plugin = join(root, "cached_date.mjs");
+  await copyFile(new URL("../cached_date.mjs", import.meta.url), plugin);
+  const { CachedDate } = await import(pathToFileURL(plugin).href);
+  return { root, CachedDate };
+};
+
+test("keeps the prompt prefix stable across midnight, including subagents", async (t) => {
+  const { CachedDate } = await session(t);
   const hooks = await CachedDate();
   const transform = hooks["experimental.chat.system.transform"];
   const first = ["Instructions\n" + environment("Wed Nov 25 2026")];
@@ -21,7 +35,8 @@ test("keeps the prompt prefix stable across midnight, including subagents", asyn
   }
 });
 
-test("caches only the environment date and preserves other prompt changes", async () => {
+test("caches only the environment date and preserves other prompt changes", async (t) => {
+  const { CachedDate } = await session(t);
   const hooks = await CachedDate();
   const transform = hooks["experimental.chat.system.transform"];
   const withoutDate = ["Today's date: custom instruction", "<env>\nPlatform: linux\n</env>"];
@@ -37,11 +52,36 @@ test("caches only the environment date and preserves other prompt changes", asyn
   ]);
 });
 
-test("a new runtime gets its own date", async () => {
+test("a later activation of the session keeps the saved date", async (t) => {
+  const { CachedDate } = await session(t);
   const first = await CachedDate();
   await first["experimental.chat.system.transform"]({}, { system: [environment("Wed Nov 25 2026")] });
-  const second = await CachedDate();
+  // Each activation runs its own OpenCode process, which initializes the plugin again.
+  const later = await CachedDate();
   const system = [environment("Thu Nov 26 2026")];
-  await second["experimental.chat.system.transform"]({}, { system });
+  await later["experimental.chat.system.transform"]({}, { system });
+  assert.deepEqual(system, [environment("Wed Nov 25 2026")]);
+});
+
+test("a new session gets its own date", async (t) => {
+  const first = await session(t);
+  await (await first.CachedDate())["experimental.chat.system.transform"]({}, {
+    system: [environment("Wed Nov 25 2026")],
+  });
+  const second = await session(t);
+  const system = [environment("Thu Nov 26 2026")];
+  await (await second.CachedDate())["experimental.chat.system.transform"]({}, { system });
   assert.deepEqual(system, [environment("Thu Nov 26 2026")]);
+});
+
+test("a date that cannot be saved is still kept for the process", async (t) => {
+  const { root, CachedDate } = await session(t);
+  // A directory where the saved date belongs can be neither read nor replaced.
+  await mkdir(join(root, "cached-date.txt"));
+  const hooks = await CachedDate();
+  const transform = hooks["experimental.chat.system.transform"];
+  await transform({}, { system: [environment("Wed Nov 25 2026")] });
+  const system = [environment("Thu Nov 26 2026")];
+  await transform({}, { system });
+  assert.deepEqual(system, [environment("Wed Nov 25 2026")]);
 });

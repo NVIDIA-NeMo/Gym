@@ -401,10 +401,13 @@ reuse its cached prompt prefix (the attention state it computed for the tokens b
 the whole conversation. Every session that crosses midnight does so at the same moment.
 
 `cache_prompt_date: true` (sandbox sessions; off by default) stages `cached_date.mjs`, which rewrites that line to
-the first date the OpenCode process rendered, for every model call of the process, subagents included. Nothing else
-in the system prompt changes, and the date keeps OpenCode's format and the sandbox's time zone, so after midnight
-the model sees that first date. OpenCode 2 has no hook that rewrites its system prompt, so OpenCode 2 sessions
-refuse the setting. Local calls ignore it.
+the first date the session rendered, for every model call of the session, subagents included. Nothing else in the
+system prompt changes, and the date keeps OpenCode's format and the sandbox's time zone, so after midnight the model
+sees that first date. Each activation runs its own OpenCode process, so the plugin saves the date beside itself in
+the session root (`cached-date.txt`), where later activations of a multi-turn session and a relaunch after a
+checkpoint restore read it. A new session, including one that imports an exported session, renders its own date. If
+the date cannot be saved, the process still keeps it for its own calls. OpenCode 2 has no hook that rewrites its
+system prompt, so OpenCode 2 sessions refuse the setting. Local calls ignore it.
 
 ## Configuration compatibility
 

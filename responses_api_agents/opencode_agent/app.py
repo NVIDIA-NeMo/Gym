@@ -973,7 +973,7 @@ class OpenCodeAgentConfig(BaseResponsesAPIAgentConfig):
     # Sandbox sessions: "remaining_context" sends no max_tokens, so the endpoint chooses the output
     # budget from the context left; "fixed" caps every call at max_output_tokens.
     output_token_policy: Literal["fixed", "remaining_context"] = "fixed"
-    # Sandbox sessions: keep OpenCode's first rendered environment date for the runtime, including subagent calls.
+    # Sandbox sessions: keep OpenCode's first rendered environment date for the session, including subagent calls.
     # A date that changes at midnight near the start of the prompt invalidates the endpoint's whole cached prefix.
     cache_prompt_date: bool = False
     # Sandbox sessions: declare context_window and max_output_tokens as the model's limits. False leaves
