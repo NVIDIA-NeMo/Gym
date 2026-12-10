@@ -14,9 +14,9 @@
 # limitations under the License.
 """Config and result schema for `gym eval compare`.
 
-Configuration lists follow source order, including agent selectors and aggregate overrides.
-Pooled candidate sources produce one result side; candidate-varying result fields follow
-`ComparisonResult.candidates`. Comparison currently supports one candidate side.
+Agent selectors and aggregate overrides follow source order. Pooling several runs of one
+checkpoint produces one candidate in the report. With multiple checkpoints and
+`--all-candidates`, each comparison pairs the baseline with one checkpoint in input order.
 """
 
 import errno
@@ -255,7 +255,7 @@ class ComparisonConfig(BaseNeMoGymCLIConfig):
                 raise ValueError("--candidates requires a nonempty rollout path for each checkpoint.")
             candidate_source_count = sum(len(group) if isinstance(group, list) else 1 for group in candidate_groups)
         elif any(isinstance(group, list) for group in self.candidate_rollouts_jsonl_fpaths):
-            raise ValueError("Grouped --candidates requires --maximize or --minimize or --all-candidates.")
+            raise ValueError("Grouped --candidates requires --all-candidates, --maximize or --minimize.")
         elif self.pooled_candidate_rollouts_jsonl_fpaths is None and candidate_source_count > MAX_CANDIDATES:
             raise ValueError(
                 f"{candidate_source_count} candidates were given. Use --all-candidates to report each comparison, "
@@ -309,9 +309,10 @@ class CandidateMetricValue(MetricValue):
 class MetricRow(BaseModel):
     metric: str
     is_key_metric: bool
-    # Which sides carried this metric: "baseline" and/or "candidate[<i>]".
+    # "baseline" and/or "candidate[i]", where i is the zero-based index in ComparisonResult.candidates.
     present_in: List[str]
     baseline: Optional[MetricValue] = None
+    # Values within this comparison. For a baseline/checkpoint pair, element 0 holds the checkpoint's value.
     candidates: List[Optional[CandidateMetricValue]] = Field(default_factory=list)
 
 
@@ -327,6 +328,7 @@ class TaskFlip(BaseModel):
 
 
 class FlipSummary(BaseModel):
+    # Zero-based index of the checkpoint in ComparisonResult.candidates.
     candidate_index: int
     mode: Literal["binary", "continuous", "unavailable"]
     reason: Optional[str] = None
@@ -357,7 +359,7 @@ class AgentComparison(BaseModel):
         default=None,
         ge=0,
         exclude_if=lambda value: value is None,
-        description="Zero-based position in candidates when reporting each checkpoint against the baseline.",
+        description="Zero-based index in ComparisonResult.candidates when reporting multiple checkpoint comparisons.",
     )
 
 

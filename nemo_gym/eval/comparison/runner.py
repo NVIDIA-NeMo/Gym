@@ -91,6 +91,7 @@ def build_comparison_result(config: ComparisonConfig, command: str) -> Compariso
     ]
     comparisons = []
     selection = None
+    bias = None
     if config.candidate_groups is not None:
         baseline_agents, checkpoints = load_checkpoints(
             config, groups=config.candidate_groups, baseline_files=baseline_files, candidate_files=candidate_files
@@ -109,6 +110,7 @@ def build_comparison_result(config: ComparisonConfig, command: str) -> Compariso
                 [checkpoint.run],
                 confidence_level=config.confidence_level,
                 allow_no_common_metrics=True,
+                candidate_index_offset=index if expanded else 0,
             )
             if selection is not None and index == selection.winner_index:
                 row = next(row for row in comparison.metrics if row.metric == selection.metric)

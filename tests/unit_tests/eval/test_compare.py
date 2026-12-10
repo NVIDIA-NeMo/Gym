@@ -1059,7 +1059,10 @@ class TestComparisonConfig:
         "overrides, message",
         [
             ({"maximize": "reward", "minimize": "latency"}, "only one of --maximize or --minimize"),
-            ({"candidate_rollouts_jsonl_fpaths": [["c1", "c2"]]}, "requires --maximize or --minimize"),
+            (
+                {"candidate_rollouts_jsonl_fpaths": [["c1", "c2"]]},
+                "requires --all-candidates, --maximize or --minimize",
+            ),
             ({"maximize": "reward", "candidate_rollouts_jsonl_fpaths": [[]]}, "candidate_rollouts_jsonl_fpaths"),
             ({"maximize": " "}, "maximize"),
             ({"selection_simulation_seed": 7}, "require --maximize or --minimize"),
@@ -2230,14 +2233,16 @@ def test_all_candidates_cli_displays_each_delta_under_its_checkpoint(
 ) -> None:
     from nemo_gym.cli.main import main
 
-    def run(name: str, scores: tuple[float, ...]) -> str:
+    def run(name: str, scores: tuple[float, ...], *, extra_metric: bool = False) -> str:
         entry = _selection_entry(name, scores)
         entry["key_metrics"] = {"score": mean(scores)}
+        if extra_metric:
+            entry["agent_metrics"]["steps"] = 4
         return str(_write_run(tmp_path, name, [entry]))
 
     base = run("baseline", (1.0, 3.0))
     low = run("short", (0.0, 2.0))
-    high = run("long", (4.0, 6.0))
+    high = run("long", (4.0, 6.0), extra_metric=True)
     output = tmp_path / "report"
     monkeypatch.setattr(
         "sys.argv",
@@ -2262,8 +2267,8 @@ def test_all_candidates_cli_displays_each_delta_under_its_checkpoint(
     report = orjson.loads((output / "compare_report.json").read_bytes())
     assert [pair["candidate_index"] for pair in report["comparisons"]] == [0, 1]
     assert [item["rollouts_jsonl_fpath"] for item in report["candidates"]] == [low, high]
-    first_title = "Candidate 1 vs baseline"
-    second_title = "Candidate 2 vs baseline" + (" (selected)" if rank else "")
+    first_title = "Candidate 1 (short) vs baseline"
+    second_title = "Candidate 2 (long) vs baseline" + (" (selected)" if rank else "")
     first_table, second_table = terminal.split(f"{first_title} — Key metrics")[1].split(
         f"{second_title} — Key metrics"
     )
@@ -2273,7 +2278,10 @@ def test_all_candidates_cli_displays_each_delta_under_its_checkpoint(
     for section, name, delta in [(first, "short", "-1.0000"), (second, "long", "+3.0000")]:
         assert f"| Run | `baseline` | `{name}` |" in section
         assert f"| `score` | {delta} (" in section
-        assert "Metrics present in only one run" not in section
+    assert "Metrics present in only one run" not in first
+    assert "- `steps` — Candidate 2" in second
+    assert markdown.index("Command:") < markdown.index(f"## {first_title}")
+    assert markdown.count("Command:") == 1
     if rank:
         assert report["selection"]["winner_index"] == 1
         assert "| `score` | +3.0000 | +" in markdown

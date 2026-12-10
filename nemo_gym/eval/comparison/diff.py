@@ -180,16 +180,21 @@ def selection_score_and_standard_error(run: LoadedRun, name: str) -> tuple[float
 
 
 def build_metric_rows(
-    baseline: LoadedRun, candidates: Sequence[LoadedRun], *, confidence_level: float = 0.95
-) -> List[MetricRow]:
+    baseline: LoadedRun,
+    candidates: Sequence[LoadedRun],
+    *,
+    confidence_level: float = 0.95,
+    candidate_index_offset: int = 0,
+) -> list[MetricRow]:
     """One row per metric reported by any side, key metrics flagged.
 
     `key_metrics` can rename or synthesize names that never appear in `agent_metrics` (e.g. an ASR
     server's `corpus_wer@k=N` -> `wer`), so rows are built from the union of both, taking the value
     from `key_metrics` only when `agent_metrics` doesn't already carry that name.
+    Candidate labels start at their input index, including when a pair is reported separately.
     """
     _warn_if_repeat_samples_differ(baseline, "Baseline")
-    for index, candidate in enumerate(candidates):
+    for index, candidate in enumerate(candidates, start=candidate_index_offset):
         _warn_if_repeat_samples_differ(candidate, f"Candidate[{index}]")
 
     baseline_metrics = _comparison_metrics(baseline)
@@ -218,7 +223,11 @@ def build_metric_rows(
             for candidate, metrics in zip(candidates, candidate_metrics)
         ]
         present_in = ["baseline"] if baseline_value else []
-        present_in += [f"candidate[{i}]" for i, value in enumerate(candidate_values) if value is not None]
+        present_in += [
+            f"candidate[{index}]"
+            for index, value in enumerate(candidate_values, start=candidate_index_offset)
+            if value is not None
+        ]
         rows.append(
             MetricRow(
                 metric=name,
@@ -417,9 +426,12 @@ def compare_runs(
     confidence_level: float = 0.95,
     *,
     allow_no_common_metrics: bool = False,
+    candidate_index_offset: int = 0,
 ) -> AgentComparison:
     """Build one agent's comparison block: metric rows, flips, and anything worth flagging."""
-    rows = build_metric_rows(baseline, candidates, confidence_level=confidence_level)
+    rows = build_metric_rows(
+        baseline, candidates, confidence_level=confidence_level, candidate_index_offset=candidate_index_offset
+    )
     if not allow_no_common_metrics and not any(row.baseline is not None and any(row.candidates) for row in rows):
         baseline_only = sorted(row.metric for row in rows if row.baseline is not None)[:5]
         candidate_only = sorted(row.metric for row in rows if row.baseline is None)[:5]
@@ -431,7 +443,7 @@ def compare_runs(
         )
 
     notes: List[str] = [f"Baseline: {note}" if baseline.pooled else note for note in baseline.notes]
-    for index, run in enumerate(candidates):
+    for index, run in enumerate(candidates, start=candidate_index_offset):
         label = "Candidate" if len(candidates) == 1 else f"Candidate {index + 1}"
         notes.extend(f"{label}: {note}" if run.pooled else note for note in run.notes)
     repeat_counts = [run.num_repeats for run in candidates]
@@ -463,6 +475,9 @@ def compare_runs(
         baseline_repeat_count=baseline.num_repeats,
         candidate_repeat_counts=list(repeat_counts),
         metrics=rows,
-        flips=[build_flip_summary(baseline, run, candidate_index=index) for index, run in enumerate(candidates)],
+        flips=[
+            build_flip_summary(baseline, run, candidate_index=index)
+            for index, run in enumerate(candidates, start=candidate_index_offset)
+        ],
         notes=notes,
     )
