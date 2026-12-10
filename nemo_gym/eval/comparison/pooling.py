@@ -32,6 +32,9 @@ from nemo_gym.eval.comparison.loading import LoadedRun, is_token_accounting_only
 from nemo_gym.metrics.metrics_config import COMPLETION_TOKEN_METRIC_NAMES, Stat, is_primary_metric
 
 
+_MAX_OMITTED_METRIC_NAMES = 5
+
+
 def _finite_number(value: object) -> TypeGuard[int | float]:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and isfinite(value)
 
@@ -326,10 +329,11 @@ def pool_loaded_runs(
                     "token accounting and are excluded from quality estimates."
                 )
     if omitted:
+        names = ", ".join(f"`{name}`" for name in omitted[:_MAX_OMITTED_METRIC_NAMES])
+        ending = ", ..." if len(omitted) > _MAX_OMITTED_METRIC_NAMES else "."
         notes.append(
             "Metrics without complete observations or required counts were omitted from the pooled side: "
-            + ", ".join(f"`{name}`" for name in omitted)
-            + "."
+            f"{names}{ending}"
         )
     if any(tasks != known_task_sets[0] for tasks in known_task_sets[1:]):
         notes.append(
