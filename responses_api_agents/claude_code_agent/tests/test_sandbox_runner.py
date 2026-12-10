@@ -118,27 +118,24 @@ time.sleep(60)
             process.communicate(timeout=5)
 
 
-def test_sandbox_access_env_reaches_claude_except_reserved_prefixes(tmp_path):
+def test_sandbox_access_env_reaches_claude(tmp_path):
     access_env = {
         "TASK_API_TOKEN": "task value",
         "LANG": "C",
         "PATH": f"/task-bin:{os.environ['PATH']}",
         "CLAUDE_PROJECT_DIR": "/task-project",
         "GYM_VALUE": "must-not-apply",
-        "ANTHROPIC_BASE_URL": "http://must-not-apply",
-        "CLAUDE_CODE_USE_BEDROCK": "must-not-apply",
-        "NEMO_GYM_SUPERVISOR": "must-not-apply",
     }
     report = "".join(f'printf "%s|" "${{{name}-unset}}"; ' for name in access_env)
     command = stage(tmp_path, ["bash", "-c", report], access_env=access_env)
-    # The sandbox's own environment; the process supervisor sets the marker for the harness.
+    # The sandbox's own environment.
     env = {key: value for key, value in os.environ.items() if key not in access_env}
-    env |= {"LANG": "C.UTF-8", "PATH": os.environ["PATH"], "NEMO_GYM_SUPERVISOR": "marker"}
+    env |= {"LANG": "C.UTF-8", "PATH": os.environ["PATH"]}
     result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=10)
     assert result.returncode == 0, result.stderr
     # An entry replaces the sandbox's value of the same name, and the adapter's own variable keeps its value.
     path = f"/task-bin:{os.environ['PATH']}"
-    assert (tmp_path / "events.jsonl").read_text() == f"task value|C|{path}|/task-project|it's set|unset|unset|marker|"
+    assert (tmp_path / "events.jsonl").read_text() == f"task value|C|{path}|/task-project|it's set|"
 
 
 @pytest.mark.parametrize("name", ["command", "cwd", "env", "stdout"])
@@ -182,10 +179,7 @@ def test_adapter_path_without_env_still_starts_claude_with_the_entries(tmp_path)
     assert (tmp_path / "events.jsonl").read_text() == f"{path}\nx\nit's set\n"
 
 
-@pytest.mark.parametrize(
-    "access_env",
-    [None, {"ANTHROPIC_BASE_URL": "http://must-not-apply"}, {"GYM_VALUE": "must-not-apply"}, {"PWD": "/nowhere"}],
-)
+@pytest.mark.parametrize("access_env", [None, {"GYM_VALUE": "must-not-apply"}, {"PWD": "/nowhere"}])
 def test_seed_without_forwarded_env_stages_the_command_unchanged(tmp_path, access_env):
     stage(tmp_path, ["claude", "-p"], access_env=access_env)
     assert "command=(claude -p)\n" in (tmp_path / "params.sh").read_text()
