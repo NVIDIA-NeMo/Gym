@@ -33,7 +33,7 @@ from typing import Annotated, Any, Optional, get_type_hints
 from unittest.mock import MagicMock
 
 import pytest
-from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
+from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Request, Security
 from fastapi.responses import PlainTextResponse
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
@@ -1046,6 +1046,30 @@ def test_refuses_a_catchall_tool_whose_route_has_dependencies():
         install_auto_exposure(server, server.setup_webserver())
 
 
+def _current_user() -> EchoBody:
+    raise HTTPException(status_code=401, detail="not signed in")
+
+
+def test_refuses_a_tool_whose_model_parameter_is_filled_by_a_dependency():
+    # Bound as the body model, the parameter would take the caller's arguments as the user the dependency establishes.
+    class SignedIn(SimpleResourcesServer):
+        async def verify(self, body):
+            pass
+
+        def setup_webserver(self) -> FastAPI:
+            app = super().setup_webserver()
+
+            @app.post("/whoami")
+            async def whoami(user: EchoBody = Depends(_current_user)):
+                return {"user": user.value}
+
+            return app
+
+    server = _server(SignedIn, "signed_in")
+    with pytest.raises(ValueError, match=r"tool 'whoami' .*dependency on parameter 'user' would not run"):
+        install_auto_exposure(server, server.setup_webserver())
+
+
 def test_dispatcher_ignoring_catchall_soft_warns_instead_of_raising(caplog):
     class NoInventoryDispatcher(SimpleResourcesServer):
         async def verify(self, body):
@@ -1227,6 +1251,9 @@ def test_bind_route_refusal_reasons():
     async def di_default(ok: bool = Depends(lambda: True)):
         pass
 
+    async def header_default(token: str = Header()):
+        pass
+
     async def bare_required(x: int):
         pass
 
@@ -1234,7 +1261,8 @@ def test_bind_route_refusal_reasons():
         "*args/**kwargs": var_args,
         "multiple body models": two_models,
         "union/optional body param": ambiguous_union,
-        "DI marker default": di_default,
+        "dependency on parameter 'ok'": di_default,
+        "DI marker default": header_default,
         "unsupported required param": bare_required,
     }
     for expected, endpoint in cases.items():
@@ -1265,6 +1293,57 @@ def test_bind_route_refuses_dependencies_declared_outside_the_handler(declared_o
     assert any("dependencies ['_deny']" in reason for reason in bound.reasons), bound.reasons
     assert bound.body_model is EchoBody  # the advertised schema stays typed for an override that drops the tool
     assert TestClient(app).post("/guarded", json={"value": "x"}).status_code == 403  # the guard, over plain HTTP
+
+
+async def _model_default(user: EchoBody = Depends(_current_user)):
+    return {"user": user.value}
+
+
+async def _model_annotated(user: Annotated[EchoBody, Depends(_current_user)]):
+    return {"user": user.value}
+
+
+async def _request_default(request: Request = Depends(_deny)):
+    return {}
+
+
+async def _request_annotated(request: Annotated[Request, Depends(_deny)]):
+    return {}
+
+
+async def _dict_default(body: dict = Depends(_deny)):
+    return {}
+
+
+async def _security_default(request: Request = Security(_deny)):
+    return {}
+
+
+@pytest.mark.parametrize(
+    ("handler", "parameter", "status"),
+    [
+        (_model_default, "user", 401),
+        (_model_annotated, "user", 401),
+        (_request_default, "request", 403),
+        (_request_annotated, "request", 403),
+        (_dict_default, "body", 403),
+        (_security_default, "request", 403),
+    ],
+)
+def test_bind_route_refuses_a_dependency_on_a_parameter_whatever_its_annotation(handler, parameter, status) -> None:
+    app = FastAPI()
+    app.post("/tool")(handler)
+    route = next(r for r in app.routes if isinstance(r, APIRoute) and r.path == "/tool")
+
+    bound = bind_route(route)
+
+    assert bound.binding is None
+    assert bound.reasons == [
+        f"dependency on parameter {parameter!r} would not run "
+        "(call it from the handler, or leave the tool out of mcp_tools())"
+    ]
+    assert bound.body_model is None  # what the dependency returns is not what a caller sends
+    assert TestClient(app).post("/tool", json={"value": "x"}).status_code == status  # the dependency, over plain HTTP
 
 
 def test_bind_route_names_a_dependency_that_is_a_callable_object():

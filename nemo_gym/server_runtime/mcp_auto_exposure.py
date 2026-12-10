@@ -89,7 +89,7 @@ from uuid import uuid4
 import jsonschema
 import mcp.types as types
 from aiohttp import ClientResponseError
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, params
 from fastapi.encoders import jsonable_encoder
 from fastapi.routing import APIRoute
 from itsdangerous import URLSafeSerializer
@@ -242,6 +242,16 @@ def bind_route(route: APIRoute) -> BindResult:
 
     for name, param in signature.parameters.items():
         annotation = _resolve_annotation(name, param.annotation, hints)
+        # FastAPI fills a parameter that carries a dependency from that dependency, whatever its annotation. Check
+        # the marker before the annotation: ``user: User = Depends(current_user)`` would otherwise bind as the body
+        # model, and an MCP call would supply the user that ``current_user`` is there to establish.
+        metadata = get_args(annotation)[1:] if get_origin(annotation) is Annotated else ()
+        if any(isinstance(marker, params.Depends) for marker in (param.default, *metadata)):
+            reasons.append(
+                f"dependency on parameter {name!r} would not run "
+                "(call it from the handler, or leave the tool out of mcp_tools())"
+            )
+            continue
         if isinstance(annotation, str):
             reasons.append(f"unresolvable string annotation on {name!r}: {annotation!r}")
             continue
