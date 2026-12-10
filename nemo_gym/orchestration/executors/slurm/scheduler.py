@@ -92,7 +92,25 @@ def _partition_time_limit(conn: Connection, compute: SlurmComputeConfig) -> dict
         return limit | {"error": str(error).strip().splitlines()[-1] if str(error).strip() else type(error).__name__}
     bounded = [item for item in parsed if item[0] is not None]
     seconds, text, name = min(bounded) if bounded else (None, parsed[0][1], parsed[0][2])
-    return limit | {"partition": name, "max_time": text, "max_time_s": seconds}
+    limit |= {"partition": name, "max_time": text, "max_time_s": seconds}
+    return _bound_by_qos(conn, compute, limit)
+
+
+def _bound_by_qos(conn: Connection, compute: SlurmComputeConfig, limit: dict[str, Any]) -> dict[str, Any]:
+    """``limit`` lowered to the MaxWall of the job's QoS (``extra_args.qos``) when that is shorter: a QoS with
+    DenyOnLimit refuses a longer job at sbatch even though the partition allows it. ``qos`` names the QoS whose
+    MaxWall applies, else None; a QoS that sacctmgr cannot read leaves the partition's limit."""
+    limit = limit | {"qos": None}
+    if not (qos := compute.extra_args.get("qos")):
+        return limit
+    try:
+        answer = conn.run([f"sacctmgr -n -P show qos {shlex.quote(str(qos))} format=MaxWall"]).strip()
+        seconds = _slurm_time_limit_seconds(answer.splitlines()[0]) if answer else None
+    except (RuntimeError, OSError, ValueError, IndexError):
+        return limit
+    if seconds is not None and (limit["max_time_s"] is None or seconds < limit["max_time_s"]):
+        return limit | {"max_time": answer.splitlines()[0], "max_time_s": seconds, "qos": str(qos)}
+    return limit
 
 
 # Each sbatch reports its own result on a line that names its benchmark, so a
