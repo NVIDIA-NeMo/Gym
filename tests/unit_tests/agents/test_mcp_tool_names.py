@@ -25,13 +25,16 @@ from pydantic import BaseModel
 from nemo_gym.agents.mcp_tool_names import (
     MCPToolIdentity,
     MCPToolNaming,
+    SessionMCPToolNames,
     record_mcp_tool_identities,
-    resolve_observed_mcp_tools,
 )
 from nemo_gym.client.server_client import ServerClient
 from nemo_gym.core.mcp_tool_identities import (
     MCP_TOOL_IDENTITIES_METADATA_KEY,
+    MCP_TOOL_NAME_PREFIXES_METADATA_KEY,
+    match_mcp_tool_name,
     recorded_mcp_tool_identities,
+    recorded_mcp_tool_name_prefixes,
     unresolved_mcp_tool_names,
 )
 from nemo_gym.core.responses_api_types import NeMoGymResponse
@@ -163,12 +166,17 @@ def test_recording_keeps_the_emitted_names_and_adds_their_identities() -> None:
     assert recorded_mcp_tool_identities(stored) == {emitted[0]: (SERVER, TOOL)}
 
 
-def test_a_response_without_mcp_calls_gets_no_record() -> None:
-    for servers in ([SERVER], []):
-        response = _response(["terminal"] if servers else ["workplace_assistant__email_reply_email"])
-        record_mcp_tool_identities(response, OPENCLAW, servers)
-        assert response.metadata is None
-        assert recorded_mcp_tool_identities(response) == {}
+def test_a_response_without_mcp_calls_records_no_identity() -> None:
+    # A session with MCP servers records their prefixes alone; one without them leaves the response as it is.
+    response = _response(["terminal"])
+    record_mcp_tool_identities(response, OPENCLAW, [SERVER])
+    assert list(response.metadata) == [MCP_TOOL_NAME_PREFIXES_METADATA_KEY]
+    assert recorded_mcp_tool_identities(response) == {}
+
+    response = _response(["workplace_assistant__email_reply_email"])
+    record_mcp_tool_identities(response, OPENCLAW, [])
+    assert response.metadata is None
+    assert recorded_mcp_tool_identities(response) == {}
 
 
 def test_names_of_the_sessions_servers_that_do_not_resolve_are_recorded_as_unresolved() -> None:
@@ -189,7 +197,7 @@ def test_names_of_the_sessions_servers_that_do_not_resolve_are_recorded_as_unres
     # The harness's own tools are not MCP tools, resolved or not.
     response = _response(["terminal", "read"])
     record_mcp_tool_identities(response, OPENCLAW, [SERVER])
-    assert response.metadata is None and unresolved_mcp_tool_names(response) == []
+    assert recorded_mcp_tool_identities(response) == {} and unresolved_mcp_tool_names(response) == []
 
 
 @pytest.mark.parametrize("recorded", ["not json", "[]", '{"a": "b"}', '{"a": ["only-server"]}', '{"a": [1, 2]}'])
@@ -305,39 +313,6 @@ def test_verify_keeps_a_harness_tool_whose_name_starts_like_this_server() -> Non
     assert _verified("store_append", {"append"}, recorded) == "append"
 
 
-def test_observed_tool_calls_get_their_mcp_server_and_tool_whoever_made_them() -> None:
-    """A subagent's calls and an earlier activation's calls are in the session's observations, not in a response."""
-    from nemo_gym.trajectory.trajectory_record import AgentObservationBundle, ToolCallObservation
-
-    cut = "workplace_assistant__" + "t" * 43
-    bundle = AgentObservationBundle(
-        source="test",
-        records=[
-            ToolCallObservation(invocation_id="root", tool_call_id="c1", tool_name=f"{SERVER}__{TOOL}"),
-            ToolCallObservation(invocation_id="child", tool_call_id="c2", tool_name=f"{SERVER}__calendar_list"),
-            ToolCallObservation(invocation_id="child", tool_call_id="c3", tool_name="exec"),
-            ToolCallObservation(invocation_id="child", tool_call_id="c4", tool_name=cut),
-            ToolCallObservation(invocation_id="child", tool_call_id="c5", tool_name=cut),
-        ],
-    )
-
-    resolved = resolve_observed_mcp_tools(bundle, OPENCLAW, [[SERVER]])
-
-    assert [(r.tool_name, r.mcp_server, r.mcp_tool) for r in resolved.records] == [
-        (f"{SERVER}__{TOOL}", SERVER, TOOL),
-        (f"{SERVER}__calendar_list", SERVER, "calendar_list"),
-        ("exec", None, None),
-        (cut, None, None),
-        (cut, None, None),
-    ]
-    assert [(gap.code, gap.detail) for gap in resolved.gaps] == [("mcp_tool_name_unresolved", cut)]
-    # Resolving again, as a later close of the same session would, adds nothing.
-    assert resolve_observed_mcp_tools(resolved, OPENCLAW, [[SERVER]]) == resolved
-    # A session without MCP servers is left as it is.
-    assert resolve_observed_mcp_tools(bundle, OPENCLAW, []) is bundle
-    assert resolve_observed_mcp_tools(bundle, OPENCLAW, [[]]) is bundle
-
-
 def test_reverifying_an_exported_trajectory_credits_only_this_servers_tool() -> None:
     """Two servers may serve a tool of one name; the export names both calls by it and keeps each server."""
     from nemo_gym.trajectory.atif_export import transcript_to_atif
@@ -374,30 +349,50 @@ def test_reverifying_an_exported_trajectory_credits_only_this_servers_tool() -> 
     assert _verify(foreign)["reward"] == 0.0
 
 
-def test_observed_calls_are_resolved_with_the_server_lists_the_harness_ran_with() -> None:
-    """A harness that skips a server writes the remaining names by the shorter list: `a.b` and `a-b` are both
-    written `a-b`, and the second is numbered only while the first is configured."""
-    from nemo_gym.trajectory.trajectory_record import AgentObservationBundle, ToolCallObservation
+def test_a_response_records_the_name_prefix_of_each_server_the_harness_ran_with() -> None:
+    """A subagent's tool calls are in no response; the prefixes let a rollout's trajectory resolve their names."""
+    response = _response(["exec"])
+    record_mcp_tool_identities(response, OPENCLAW, [SERVER, "docs"])
+    prefixes, max_length = recorded_mcp_tool_name_prefixes(response)
+    assert prefixes == {f"{SERVER}__": SERVER, "docs__": "docs"} and max_length == 64
+    assert recorded_mcp_tool_identities(response) == {} and unresolved_mcp_tool_names(response) == []
+    assert match_mcp_tool_name("docs__find", prefixes, max_length) == (("docs", "find"), True)
+    assert match_mcp_tool_name("exec", prefixes, max_length) == (None, False)
+    assert match_mcp_tool_name("docs__" + "t" * 58, prefixes, max_length) == (None, True)
+    # Two servers the harness writes alike share a prefix, which then names neither.
+    alike = _response(["exec"])
+    record_mcp_tool_identities(alike, OLD_HERMES, ["a.b", "a_b"])
+    assert recorded_mcp_tool_name_prefixes(alike)[0] == {"mcp_a_b_": None}
+    # A malformed record is ignored whole.
+    assert recorded_mcp_tool_name_prefixes({"metadata": {"nemo_gym_mcp_tool_name_prefixes": "[1]"}}) == ({}, None)
 
-    written = MCPToolNaming(
-        separator="__",
-        written_servers=lambda servers: {
-            server: name if index == 0 else f"{name}-{index + 1}"
-            for index, (server, name) in enumerate((server, server.replace(".", "-")) for server in servers)
-        },
-    )
-    bundle = AgentObservationBundle(
-        source="test", records=[ToolCallObservation(invocation_id="root", tool_call_id="c1", tool_name="a-b__x")]
-    )
 
-    def observed(server_lists: list[list[str]]) -> tuple[tuple, list[str | None]]:
-        resolved = resolve_observed_mcp_tools(bundle, written, server_lists)
-        record = resolved.records[0]
-        return (record.mcp_server, record.mcp_tool), [gap.detail for gap in resolved.gaps]
+def test_a_sessions_last_response_speaks_for_its_earlier_activations() -> None:
+    """A rollout keeps the last response only; a server skipped in one activation changes what a prefix means."""
 
-    # Both servers configured: `a-b__x` is the first server's tool.
-    assert observed([["a.b", "a-b"]]) == (("a.b", "x"), [])
-    # The first one skipped: the same emitted name is the second server's tool, as the response recorded it.
-    assert observed([["a-b"]]) == (("a-b", "x"), [])
-    # A session that ran with both lists cannot say which the call was made under.
-    assert observed([["a.b", "a-b"], ["a-b"]]) == ((None, None), ["a-b__x"])
+    def written(servers: list[str]) -> dict[str, str]:
+        """Dots become dashes, and a name an earlier server already took is numbered."""
+        names: dict[str, str] = {}
+        for server in servers:
+            base, name, n = server.replace(".", "-"), server.replace(".", "-"), 2
+            while name in names.values():
+                name, n = f"{base}-{n}", n + 1
+            names[server] = name
+        return names
+
+    numbered = MCPToolNaming(separator="__", written_servers=written)
+    session = SessionMCPToolNames()
+    first = _response(["a-b__x", "docs__find"])
+    record_mcp_tool_identities(first, numbered, ["a-b", "docs"], session=session)
+    assert recorded_mcp_tool_identities(first) == {"a-b__x": ("a-b", "x"), "docs__find": ("docs", "find")}
+
+    # The second activation also connected `a.b`, which the harness writes `a-b` and numbers `a-b` after it.
+    last = _response(["a-b__x", "exec"])
+    record_mcp_tool_identities(last, numbered, ["a.b", "a-b", "docs"], session=session)
+    # The emitted name stood for `a-b` then and stands for `a.b` now: the session cannot say which call was which.
+    assert recorded_mcp_tool_identities(last) == {"docs__find": ("docs", "find")}
+    assert unresolved_mcp_tool_names(last) == ["a-b__x"]
+    prefixes, _ = recorded_mcp_tool_name_prefixes(last)
+    assert prefixes == {"a-b__": None, "docs__": "docs", "a-b-2__": "a-b"}
+    assert match_mcp_tool_name("a-b__y", prefixes, None) == (None, True)
+    assert match_mcp_tool_name("docs__read", prefixes, None) == (("docs", "read"), True)

@@ -796,87 +796,39 @@ def test_session_detection_distinguishes_base_stubs_and_inherited_implementation
     assert PublicSessionAgent.supports_agent_sessions()
 
 
-def test_a_session_close_names_the_mcp_server_and_tool_of_every_observed_call() -> None:
-    """A subagent's calls and an earlier activation's calls appear only in the session's observations."""
+def test_an_agent_records_mcp_tool_identities_for_its_whole_session() -> None:
+    """Each response of a session carries what its earlier responses recorded, and the session's close leaves the
+    observations as the harness reported them."""
     from nemo_gym.agents.mcp_tool_names import MCPToolNaming
+    from nemo_gym.core.mcp_tool_identities import recorded_mcp_tool_identities, recorded_mcp_tool_name_prefixes
     from nemo_gym.trajectory.trajectory_record import ToolCallObservation
 
     observations = AgentObservationBundle(
         source="harness",
-        records=[
-            ToolCallObservation(invocation_id="activation-1", tool_call_id="c1", tool_name="weather__get_weather"),
-            ToolCallObservation(invocation_id="child", tool_call_id="c2", tool_name="weather__forecast"),
-            ToolCallObservation(invocation_id="activation-2", tool_call_id="c3", tool_name="exec"),
-            ToolCallObservation(invocation_id="activation-2", tool_call_id="c4", tool_name="other__get_weather"),
-        ],
+        records=[ToolCallObservation(invocation_id="child", tool_call_id="c1", tool_name="weather_b_get")],
     )
 
-    class Agent(_StoppableAgent):
-        mcp_tool_naming = MCPToolNaming(separator="__")
-
-        async def _close_agent_session_state(self, state: AgentSessionState) -> AgentCloseSessionResponse:
-            return AgentCloseSessionResponse(
-                agent_session_id=state.request.agent_session_id, agent_observations=observations
-            )
-
-    async def scenario() -> AgentCloseSessionResponse:
-        agent = Agent.model_construct(config=MagicMock(num_workers=1, tool_accesses=[]), server_client=MagicMock())
-        agent._installed = asyncio.Event()
-        agent._installed.set()
-        agent._sandbox_session = MagicMock(expired=False, expire_completed=False)
-        grant = MCPToolAccess(
-            name="weather", required=True, connection=MCPStreamableHTTPConnection(url="http://resources:8000/mcp")
-        )
-        await agent.seed_agent_session(MagicMock(session={}), _seed_request(tool_accesses=[grant]))
-        return await agent.close_agent_session(
-            MagicMock(session={}),
-            AgentCloseSessionRequest(
-                agent_session_id="agent-session", episode_id=EpisodeId(rollout_id="rollout", attempt=2)
-            ),
+    def response(name: str) -> NeMoGymResponse:
+        return NeMoGymResponse(
+            id="response",
+            created_at=0,
+            model="model",
+            object="response",
+            output=[{"type": "function_call", "name": name, "arguments": "{}", "call_id": "c0"}],
+            tool_choice="auto",
+            parallel_tool_calls=True,
+            tools=[],
         )
 
-    records = asyncio.run(scenario()).agent_observations.records
-    assert [(record.tool_name, record.mcp_server, record.mcp_tool) for record in records] == [
-        ("weather__get_weather", "weather", "get_weather"),
-        ("weather__forecast", "weather", "forecast"),
-        ("exec", None, None),
-        # A server the session was not granted is not one of its MCP servers.
-        ("other__get_weather", None, None),
-    ]
-
-
-def test_a_session_close_resolves_observed_calls_with_the_lists_its_responses_used() -> None:
-    """A granted server the harness skipped is not one the session ran with."""
-    from nemo_gym.agents.mcp_tool_names import MCPToolNaming
-    from nemo_gym.core.mcp_tool_identities import recorded_mcp_tool_identities
-    from nemo_gym.trajectory.trajectory_record import ToolCallObservation
-
-    observations = AgentObservationBundle(
-        source="harness",
-        records=[
-            ToolCallObservation(invocation_id="child", tool_call_id="c1", tool_name="weather_b_get"),
-            ToolCallObservation(invocation_id="child", tool_call_id="c2", tool_name="static_lookup"),
-        ],
-    )
-    responses: list[NeMoGymResponse] = []
+    responses = [response("static_lookup"), response("weather_b_get")]
 
     class Agent(_StoppableAgent):
         mcp_tool_naming = MCPToolNaming(separator="_")
 
         async def _close_agent_session_state(self, state: AgentSessionState) -> AgentCloseSessionResponse:
-            response = NeMoGymResponse(
-                id="response",
-                created_at=0,
-                model="model",
-                object="response",
-                output=[{"type": "function_call", "name": "weather_b_get", "arguments": "{}", "call_id": "c0"}],
-                tool_choice="auto",
-                parallel_tool_calls=True,
-                tools=[],
-            )
-            # The harness skipped the optional grant `weather` and ran with `weather_b` and its own `static`.
-            self.record_mcp_tool_identities(state, response, ["static", "weather_b"])
-            responses.append(response)
+            # Two activations: the harness skipped the optional grant `weather` and ran with its own `static`.
+            for answered in responses:
+                self.record_mcp_tool_identities(state, answered, ["static", "weather_b"])
             return AgentCloseSessionResponse(
                 agent_session_id=state.request.agent_session_id, agent_observations=observations
             )
@@ -900,11 +852,12 @@ def test_a_session_close_resolves_observed_calls_with_the_lists_its_responses_us
             ),
         )
 
-    closed = asyncio.run(scenario()).agent_observations
-    # With the grants alone `weather_b_get` could be `b_get` of `weather`, and `static` would be unknown.
-    assert [(record.tool_name, record.mcp_server, record.mcp_tool) for record in closed.records] == [
-        ("weather_b_get", "weather_b", "get"),
-        ("static_lookup", "static", "lookup"),
-    ]
-    assert not [gap for gap in closed.gaps if gap.code == "mcp_tool_name_unresolved"]
-    assert recorded_mcp_tool_identities(responses[0]) == {"weather_b_get": ("weather_b", "get")}
+    closed = asyncio.run(scenario())
+    assert recorded_mcp_tool_identities(responses[0]) == {"static_lookup": ("static", "lookup")}
+    # The last response also holds the first activation's call, and the prefixes of the servers the harness ran with.
+    assert recorded_mcp_tool_identities(responses[1]) == {
+        "static_lookup": ("static", "lookup"),
+        "weather_b_get": ("weather_b", "get"),
+    }
+    assert recorded_mcp_tool_name_prefixes(responses[1])[0] == {"static_": "static", "weather_b_": "weather_b"}
+    assert closed.agent_observations == observations

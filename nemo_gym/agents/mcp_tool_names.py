@@ -30,15 +30,16 @@ named ``workplace_assistant``. A name that two of the session's servers could ha
 import json
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import NamedTuple
 
 from nemo_gym.core.mcp_tool_identities import (
     MCP_TOOL_IDENTITIES_METADATA_KEY,
+    MCP_TOOL_NAME_PREFIXES_METADATA_KEY,
     UNRESOLVED_MCP_TOOL_NAMES_METADATA_KEY,
+    match_mcp_tool_name,
 )
 from nemo_gym.core.responses_api_types import NeMoGymResponse
-from nemo_gym.trajectory.trajectory_record import AgentObservationBundle, ObservationGap, ToolCallObservation
 
 
 class MCPToolIdentity(NamedTuple):
@@ -73,98 +74,86 @@ class MCPToolNaming:
         ``store`` serving ``b_x`` beside ``store_b`` serving ``x`` under a ``_`` separator. Only the servers' tool
         lists tell those apart, and adapters whose harness joins with ``_`` refuse such grants at seed.
         """
-        matches = self._matches(name, servers)
-        cut = self.max_length is not None and len(name) >= self.max_length
-        return matches[0] if len(matches) == 1 and not cut else None
+        identity, _ = match_mcp_tool_name(name, self.prefixes(servers), self.max_length)
+        return MCPToolIdentity(*identity) if identity is not None else None
 
     def is_unresolved(self, name: str, servers: Iterable[str]) -> bool:
         """Whether `name` is a tool of one of `servers` that `resolve` cannot name: the harness may have cut it, or
         more than one server's prefix matches it. False for a tool of no such server."""
-        servers = list(servers)
-        return bool(self._matches(name, servers)) and self.resolve(name, servers) is None
+        identity, known = match_mcp_tool_name(name, self.prefixes(servers), self.max_length)
+        return known and identity is None
 
-    def _matches(self, name: str, servers: Iterable[str]) -> list[MCPToolIdentity]:
-        """The tool `name` would be on each server whose prefix it carries."""
+    def prefixes(self, servers: Iterable[str]) -> dict[str, str | None]:
+        """What an emitted name starts with for each of `servers`, to that server; None where two share it."""
         servers = list(servers)
         if self.written_servers is not None:
             written = self.written_servers(servers)
         else:
             written = {server: re.sub(self.unsafe, "_", server) if self.unsafe else server for server in servers}
-        matches = []
+        prefixes: dict[str, str | None] = {}
         for server in servers:
             prefix = f"{self.prefix}{written[server]}{self.separator}"
-            if name.startswith(prefix) and len(name) > len(prefix):
-                matches.append(MCPToolIdentity(server, name[len(prefix) :]))
-        return matches
+            prefixes[prefix] = server if prefix not in prefixes else None
+        return prefixes
 
 
-def record_mcp_tool_identities(response: NeMoGymResponse, naming: MCPToolNaming, servers: Iterable[str]) -> None:
+@dataclass
+class SessionMCPToolNames:
+    """What an agent session has recorded on its responses so far, so each response speaks for the whole session.
+
+    A continued session answers several activations, and the last response is the one a rollout keeps. An
+    activation that skipped a server ran with a shorter server list, under which the harness may have written the
+    remaining names differently: a prefix or an emitted name that two activations give to different servers stands
+    for neither.
+    """
+
+    prefixes: dict[str, str | None] = field(default_factory=dict)
+    identities: dict[str, list[str] | None] = field(default_factory=dict)
+
+
+def record_mcp_tool_identities(
+    response: NeMoGymResponse,
+    naming: MCPToolNaming,
+    servers: Iterable[str],
+    *,
+    session: SessionMCPToolNames | None = None,
+) -> None:
     """Record in `response`'s metadata the MCP server and tool behind each function call `naming` resolves.
 
     The calls keep the names the model emitted. Calls of tools that belong to no server in `servers` (the
-    harness's own tools) are not recorded, and a response without a resolved call is left as it is. A name that
-    belongs to one of `servers` but cannot be resolved is recorded as unresolved, so the rollout says that a
-    verifier checking for the tool's own name would not find that call.
+    harness's own tools) are not recorded. A name that belongs to one of `servers` but cannot be resolved is
+    recorded as unresolved, so the rollout says that a verifier checking for the tool's own name would not find
+    that call. The prefixes `naming` gives `servers` are recorded too: they resolve the session's tool calls that
+    no response lists, such as a subagent's.
+
+    `servers` are the MCP servers the harness ran this activation with, in configuration order: grants it skipped
+    left out, its own servers added. With `session`, the record also holds what the session's earlier responses
+    recorded, and `session` is updated. A response of a session without MCP servers is left as it is.
     """
     servers = list(servers)
-    identities: dict[str, list[str]] = {}
-    unresolved: list[str] = []
+    prefixes = naming.prefixes(servers)
+    identities: dict[str, list[str] | None] = {}
     for item in response.output if servers else []:
-        if getattr(item, "type", None) != "function_call" or item.name in identities or item.name in unresolved:
+        if getattr(item, "type", None) != "function_call" or item.name in identities:
             continue
-        identity = naming.resolve(item.name, servers)
-        if identity is not None:
-            identities[item.name] = list(identity)
-        elif naming.is_unresolved(item.name, servers):
-            unresolved.append(item.name)
-    recorded = {}
-    if identities:
-        recorded[MCP_TOOL_IDENTITIES_METADATA_KEY] = json.dumps(identities)
+        identity, known = match_mcp_tool_name(item.name, prefixes, naming.max_length)
+        if known:
+            identities[item.name] = list(identity) if identity is not None else None
+    if session is not None:
+        for prefix, server in prefixes.items():
+            session.prefixes[prefix] = server if session.prefixes.get(prefix, server) == server else None
+        for name, identity in identities.items():
+            session.identities[name] = identity if session.identities.get(name, identity) == identity else None
+        prefixes, identities = session.prefixes, session.identities
+    if not prefixes:
+        return
+    recorded = {
+        MCP_TOOL_NAME_PREFIXES_METADATA_KEY: json.dumps({"prefixes": prefixes, "max_length": naming.max_length})
+    }
+    resolved = {name: identity for name, identity in identities.items() if identity is not None}
+    unresolved = [name for name, identity in identities.items() if identity is None]
+    if resolved:
+        recorded[MCP_TOOL_IDENTITIES_METADATA_KEY] = json.dumps(resolved)
     if unresolved:
         recorded[UNRESOLVED_MCP_TOOL_NAMES_METADATA_KEY] = json.dumps(unresolved)
-    if recorded:
-        response.metadata = {**(response.metadata or {}), **recorded}
-
-
-def resolve_observed_mcp_tools(
-    observations: AgentObservationBundle, naming: MCPToolNaming, server_lists: Iterable[Sequence[str]]
-) -> AgentObservationBundle:
-    """`observations` with the MCP server and tool of each tool call `naming` resolves.
-
-    A session's observations hold every tool call of the session: those of each activation, and those a
-    subagent made, which no response lists. Each call keeps the name the model emitted as ``tool_name`` and gains
-    ``mcp_server`` and ``mcp_tool``.
-
-    `server_lists` are the server lists the harness ran with during the session, each in configuration order: an
-    activation that skipped a server that did not connect ran with a shorter list, and the harness may then have
-    written the remaining names differently. A name gets a server and tool only when every list that knows it
-    gives the same ones. Any other name of the session's servers is added as an ``mcp_tool_name_unresolved`` gap,
-    once per name.
-    """
-    lists = [list(servers) for servers in server_lists if servers]
-    if not lists:
-        return observations
-    resolved: dict[str, MCPToolIdentity | None] = {}
-
-    def identity(name: str) -> MCPToolIdentity | None:
-        if name not in resolved:
-            found = {naming.resolve(name, servers) for servers in lists} - {None}
-            undecided = any(naming.is_unresolved(name, servers) for servers in lists)
-            resolved[name] = found.pop() if len(found) == 1 and not undecided else None
-            if resolved[name] is None and (found or undecided):
-                unresolved.append(name)
-        return resolved[name]
-
-    records = []
-    unresolved: list[str] = []
-    for record in observations.records:
-        if isinstance(record, ToolCallObservation) and record.tool_name and record.mcp_tool is None:
-            found = identity(record.tool_name)
-            if found is not None:
-                record = record.model_copy(update={"mcp_server": found.server, "mcp_tool": found.tool})
-        records.append(record)
-    reported = {gap.detail for gap in observations.gaps if gap.code == "mcp_tool_name_unresolved"}
-    gaps = [
-        ObservationGap(code="mcp_tool_name_unresolved", detail=name) for name in unresolved if name not in reported
-    ]
-    return observations.model_copy(update={"records": records, "gaps": [*observations.gaps, *gaps]})
+    response.metadata = {**(response.metadata or {}), **recorded}
