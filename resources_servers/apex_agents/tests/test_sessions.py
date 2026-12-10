@@ -10,8 +10,11 @@ import pytest
 from fastapi.testclient import TestClient
 
 from nemo_gym.core import EpisodeId, TaskId
-from nemo_gym.server_runtime import ResourcesCloseSessionRequest, ResourcesSeedSessionRequest
-from nemo_gym.server_runtime.testing.session_conformance import check_resources_session_contract
+from nemo_gym.server_runtime import (
+    ResourcesCloseSessionRequest,
+    ResourcesSeedSessionRequest,
+    check_resources_session_contract,
+)
 from resources_servers.apex_agents.app import DEFAULT_DATASET_REVISION, ApexResourcesServer
 from resources_servers.apex_agents.tests.test_app import _body, _server, _snapshot
 

@@ -15,8 +15,8 @@ from pathlib import Path
 from typing import Any
 
 
-try:
-    from stirrup_runtime import (
+if __package__:
+    from responses_api_agents.apex_agent.stirrup_runtime import (
         FILESYSTEM_ROOT,
         MCP_ROOT,
         configure_gateway,
@@ -30,8 +30,8 @@ try:
         write_snapshot,
         zip_manifest,
     )
-except ImportError:  # Imported as a Gym package during host-side tests.
-    from responses_api_agents.apex_agent.stirrup_runtime import (
+else:
+    from stirrup_runtime import (
         FILESYSTEM_ROOT,
         MCP_ROOT,
         configure_gateway,

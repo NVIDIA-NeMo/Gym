@@ -26,7 +26,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from starlette.responses import FileResponse
 
 from nemo_gym import PARENT_DIR
-from nemo_gym.client.server_client import SESSION_ID_KEY
+from nemo_gym.client import SESSION_ID_KEY
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import VERIFIER_ERROR
 from nemo_gym.server_runtime import (

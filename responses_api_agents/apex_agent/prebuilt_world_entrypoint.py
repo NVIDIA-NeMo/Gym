@@ -18,14 +18,14 @@ from pathlib import Path
 from typing import Any
 
 
-try:
-    from stirrup_runtime import require_live_tool_plane, run_stirrup_rollout, wait_for_gateway
-except ImportError:  # Imported as a Gym package during host-side tests.
+if __package__:
     from responses_api_agents.apex_agent.stirrup_runtime import (
         require_live_tool_plane,
         run_stirrup_rollout,
         wait_for_gateway,
     )
+else:
+    from stirrup_runtime import require_live_tool_plane, run_stirrup_rollout, wait_for_gateway
 
 
 ROOT = Path("/app/apex-gym")
