@@ -20,7 +20,7 @@ Pooled candidate sources produce one result side; candidate-varying result field
 """
 
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Optional
+from typing import Annotated, Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, computed_field, model_validator
 
@@ -28,6 +28,8 @@ from nemo_gym.config.config_types import BaseNeMoGymCLIConfig
 
 
 ReportFormat = Literal["md", "json", "both"]
+_RunPath = Annotated[str, Field(pattern=r"\S")]
+_PooledRunPaths = Annotated[list[_RunPath], Field(min_length=1)]
 
 # v0 compares a single candidate. The plumbing is list-shaped throughout so raising this is a
 # one-line change plus renderer work, not a schema migration.
@@ -99,16 +101,17 @@ class ComparisonConfig(BaseNeMoGymCLIConfig):
         "same length and order as --candidates or --candidate-runs.",
     )
 
-    selected_from: int | None = Field(
+    num_other_candidates: int | None = Field(
         default=None,
-        ge=1,
+        ge=0,
         strict=True,
-        description="Number of checkpoints screened, including the selected candidate.",
+        description="Number of other candidates screened alongside the selected candidate.",
     )
-    selected_from_aggregate_metrics_fpaths: list[str] | None = Field(
+    other_candidate_runs: list[_RunPath | _PooledRunPaths] | None = Field(
         default=None,
         min_length=1,
-        description="One aggregate-metrics JSON per screened checkpoint, including the winner.",
+        description="Rollouts JSONL paths of the other screened candidates. Each entry is one candidate: "
+        "a single run path or a list of independent runs to pool.",
     )
 
     agent_name: Optional[str] = Field(
@@ -150,8 +153,8 @@ class ComparisonConfig(BaseNeMoGymCLIConfig):
 
     @model_validator(mode="after")
     def _check_candidate_parallel_lists(self) -> "ComparisonConfig":
-        if self.selected_from is not None and self.selected_from_aggregate_metrics_fpaths is not None:
-            raise ValueError("Give only one of --selected-from or --selected-from-agg-metrics.")
+        if self.num_other_candidates is not None and self.other_candidate_runs is not None:
+            raise ValueError("Give only one of --num-other-candidates or --other-candidate-runs.")
         if (self.baseline_rollouts_jsonl_fpath is not None) == (self.baseline_rollouts_jsonl_fpaths is not None):
             raise ValueError("Give exactly one of --baseline or --baseline-runs.")
         if bool(self.candidate_rollouts_jsonl_fpaths) == (self.pooled_candidate_rollouts_jsonl_fpaths is not None):
@@ -212,6 +215,7 @@ class CandidateMetricValue(MetricValue):
     delta_ci_high: Optional[float] = None
     expected_selection_bias: float | None = Field(
         default=None,
+        exclude_if=lambda value: value is None,
         description="Estimated magnitude of selection bias in this metric's units, if it picked the winner.",
     )
 
@@ -319,25 +323,36 @@ class ScreeningSelection(BaseModel):
 
     k: int = Field(ge=2)
     stage: Literal["screening"] = "screening"
-    method: Literal["count", "aggregate_metrics"]
-    aggregate_metrics_paths: list[Path] = Field(default_factory=list)
+    method: Literal["count", "other_candidate_runs"]
+    run_count: int | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="Total number of winner and other candidate run files in path mode.",
+    )
+    other_candidate_runs: list[list[Path]] = Field(
+        default_factory=list,
+        description="Rollout paths grouped by other candidate. The selected candidate is separate.",
+    )
 
     @computed_field
     @property
     def interpretation(self) -> str:
         """Explain the metric-wise screening estimate and how to confirm the winner."""
+        inputs = f" ({self.run_count} run files)" if self.run_count is not None else ""
         precision = (
             "The estimate uses the winner’s standard error (SE) for all candidates. "
             "If candidate SEs differ, this estimate can be too high or too low. "
-            "Provide all candidate aggregate paths with --selected-from-agg-metrics to use their individual SEs."
+            "Provide --other-candidate-runs to use each candidate’s own estimated SE."
             if self.method == "count"
             else "The estimate uses each candidate’s standard error."
         )
         return (
-            f"Screening result from {self.k} candidates. "
+            f"Screening result from {self.k} candidates{inputs}. "
             "Est. bias gives the size of the average selection error if candidates were ranked on that row, "
             "in the metric’s own units. It assumes equal true means and independent normal errors in the candidate means. "
-            f"{precision} Selecting the highest value favors an upward error and selecting the lowest favors a downward "
+            f"{precision} If every input SE is zero, the estimate is zero. The observed repeats showed no variation "
+            "in those samples, but future repeats can still vary. "
+            "Selecting the highest value favors an upward error and selecting the lowest favors a downward "
             "error. The Welch interval assumes a prespecified comparison. Confirm the selected candidate against the "
             "baseline on fresh, independent repeats of both."
         )

@@ -159,15 +159,19 @@ def _csv_list_flag(name: str, hydra_key: str, flag_help: str) -> Flag:
     )
 
 
-def _comma_list_flag(name: str, hydra_key: str, flag_help: str, *, metavar: str) -> Flag:
-    """A `--name "A,B"` flag that maps to the Hydra override `+<hydra_key>=["A","B"]`"""
+def _comma_list_flag(name: str, hydra_key: str, flag_help: str, *, metavar: str, allow_groups: bool = False) -> Flag:
+    """Translate comma-separated values to a Hydra list, optionally accepting an explicit grouped list."""
     dest = name.replace("-", "_")
 
     def to_hydra(args: argparse.Namespace) -> list[str]:
         raw = getattr(args, dest)
         if raw is None:
             return []
-        items = [item.strip() for item in raw.split(",") if item.strip()]
+        raw = raw.strip()
+        if allow_groups and raw.startswith("[") and raw.endswith("]"):
+            # Hydra already parses lists of strings and nested lists, including quoted paths.
+            return [f"+{hydra_key}={raw}"]
+        items = [item.strip() for item in raw.split(",") if allow_groups or item.strip()]
         return [f"+{hydra_key}=[{','.join(json.dumps(item) for item in items)}]"]
 
     return Flag(
@@ -2298,16 +2302,17 @@ COMMANDS = {
             ),
             _value_flag("agent", "agent_name", "Agent to compare on both sides (default: all shared agents)."),
             _value_flag(
-                "selected-from",
-                "selected_from",
-                "Number of screened checkpoints, including the winner. Estimate selection bias using the winner's SE.",
+                "num-other-candidates",
+                "num_other_candidates",
+                "Number of other candidates screened alongside the compared candidate. Use the winner's SE for all.",
             ),
             _comma_list_flag(
-                "selected-from-agg-metrics",
-                "selected_from_aggregate_metrics_fpaths",
-                "Estimate selection bias using each checkpoint's own SE. Supply one aggregate-metrics JSON path per "
-                "screened checkpoint, including the winner. The number of paths determines the count.",
+                "other-candidate-runs",
+                "other_candidate_runs",
+                "Rollouts JSONL paths of the other screened candidates, one per candidate. To pool independent "
+                "runs of a candidate, group its paths in a quoted Hydra list, e.g. '[a.jsonl,[b1.jsonl,b2.jsonl]]'.",
                 metavar="PATH[,PATH...]",
+                allow_groups=True,
             ),
             _value_flag(
                 "confidence-level",

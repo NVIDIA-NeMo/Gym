@@ -27,6 +27,7 @@ import orjson
 
 from nemo_gym.config.config_types import ConfigError
 from nemo_gym.eval.comparison.diff import _comparison_value
+from nemo_gym.eval.comparison.loading import resolve_aggregate_metrics_fpath
 from nemo_gym.eval.comparison.schema import (
     MAX_FLIPS_SHOWN,
     AgentComparison,
@@ -402,7 +403,9 @@ def write_reports(result: ComparisonResult, output_dir: Path, report_format: str
         for path in (source.rollouts_jsonl_fpath, source.aggregate_metrics_fpath)
     }
     if result.selection is not None:
-        inputs.update(path.resolve() for path in result.selection.aggregate_metrics_paths)
+        for group in result.selection.other_candidate_runs:
+            for rollout in group:
+                inputs.update((rollout.resolve(), resolve_aggregate_metrics_fpath(str(rollout), None).resolve()))
     destinations = []
     if report_format in ("md", "both"):
         destinations.append(output_dir / MARKDOWN_REPORT_NAME)

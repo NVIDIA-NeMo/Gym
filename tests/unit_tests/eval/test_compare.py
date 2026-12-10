@@ -1032,16 +1032,19 @@ class TestComparisonConfig:
         assert config.output_dirpath is None
         assert config.confidence_level == 0.95
 
-    @pytest.mark.parametrize("count", [0, -1, 2.5, True])
-    def test_selected_from_requires_a_positive_integer(self, count):
-        with pytest.raises(ValueError, match="selected_from"):
-            ComparisonConfig.model_validate(self._config(selected_from=count))
+    @pytest.mark.parametrize("count", [-1, 2.5, True])
+    def test_num_other_candidates_requires_a_nonnegative_integer(self, count):
+        with pytest.raises(ValueError, match="num_other_candidates"):
+            ComparisonConfig.model_validate(self._config(num_other_candidates=count))
+
+    @pytest.mark.parametrize("runs", [[], [[]], ["  "], [["a.jsonl", ""]], [[["a.jsonl"]]]])
+    def test_other_candidates_require_nonempty_run_paths_and_groups(self, runs):
+        with pytest.raises(ValueError, match="other_candidate_runs"):
+            ComparisonConfig.model_validate(self._config(other_candidate_runs=runs))
 
     def test_screening_inputs_are_mutually_exclusive(self):
         with pytest.raises(ValueError, match="only one"):
-            ComparisonConfig.model_validate(
-                self._config(selected_from=2, selected_from_aggregate_metrics_fpaths=["b.json"])
-            )
+            ComparisonConfig.model_validate(self._config(num_other_candidates=0, other_candidate_runs=["c.jsonl"]))
 
     @pytest.mark.parametrize(
         "confidence_level", [-0.1, 0.0, 1.0, 1.1, float("nan"), float("inf"), -float("inf"), True, False]
@@ -1149,6 +1152,36 @@ class TestCliFlagTranslation:
         overrides = self._overrides(["eval", "compare", "--baseline", "a.jsonl", "--candidates", "b.jsonl, c.jsonl"])
         assert '+candidate_rollouts_jsonl_fpaths=["b.jsonl","c.jsonl"]' in overrides
 
+    def test_comma_separated_other_runs_remain_separate_candidates(self):
+        config = self._config(
+            [
+                "eval",
+                "compare",
+                "--baseline",
+                "b.jsonl",
+                "--candidates",
+                "w.jsonl",
+                "--other-candidate-runs",
+                "[v2]/one run.jsonl,other[v2].jsonl",
+            ]
+        )
+        assert config.other_candidate_runs == ["[v2]/one run.jsonl", "other[v2].jsonl"]
+
+    def test_empty_flat_other_run_is_rejected(self):
+        with pytest.raises(ValueError, match="other_candidate_runs"):
+            self._config(
+                [
+                    "eval",
+                    "compare",
+                    "--baseline",
+                    "b.jsonl",
+                    "--candidates",
+                    "w.jsonl",
+                    "--other-candidate-runs",
+                    "one.jsonl,,three.jsonl",
+                ]
+            )
+
     def test_report_format_and_agent_flags_translate(self):
         overrides = self._overrides(
             [
@@ -1203,21 +1236,19 @@ def test_screening_cli_reads_each_candidates_precision(
 ) -> None:
     from nemo_gym.cli.main import main
 
-    def checkpoint(name: str, scores: tuple[float, float]) -> Path:
+    def checkpoint(name: str, scores: tuple[float, float], *, agent_name: str = AGENT) -> Path:
         entry = _entry(
+            agent=agent_name,
             agent_metrics={"score": mean(scores), "mean_across_repeats/score": mean(scores)},
             key_metrics={"score": mean(scores)},
-            repeat_level_metrics=[{"score": value} for value in scores],
+            repeat_level_metrics=[{"_ng_rollout_index": i, "score": value} for i, value in enumerate(scores)],
         )
         return _write_run(tmp_path, name, [entry], write_rollouts=False)
 
     baseline = checkpoint("baseline", (20, 24))
     winner = checkpoint("winner", (24, 26))  # SE = 1
-    other = checkpoint("second checkpoint", (20, 24))  # SE = 2
-    aggregates = [aggregate_metrics_path_for(path) for path in (other, winner)]
-    selection = (
-        ["--selected-from-agg-metrics", ",".join(map(str, aggregates))] if use_paths else ["--selected-from", "2"]
-    )
+    other = checkpoint("second checkpoint", (20, 24), agent_name="other_agent")  # SE = 2
+    selection = ["--other-candidate-runs", str(other)] if use_paths else ["--num-other-candidates", "1"]
     output = tmp_path / "report"
     monkeypatch.setattr(
         "sys.argv",
@@ -1241,8 +1272,9 @@ def test_screening_cli_reads_each_candidates_precision(
     assert selection == {
         "stage": "screening",
         "k": 2,
-        "method": "aggregate_metrics" if use_paths else "count",
-        "aggregate_metrics_paths": [str(path) for path in aggregates] if use_paths else [],
+        "method": "other_candidate_runs" if use_paths else "count",
+        "other_candidate_runs": [[str(other)]] if use_paths else [],
+        **({"run_count": 2} if use_paths else {}),
     }
     row = next(row for row in report["comparisons"][0]["metrics"] if row["metric"] == "score")
     candidate = row["candidates"][0]
@@ -1252,23 +1284,73 @@ def test_screening_cli_reads_each_candidates_precision(
     assert "Est. bias" in (output / "compare_report.md").read_text()
 
 
-@pytest.mark.parametrize("invalid", ["alias", "baseline", "missing winner"])
-def test_screening_rejects_miscounted_paths(tmp_path: Path, invalid: str) -> None:
+def test_screening_cli_groups_eight_runs_into_seven_candidates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from nemo_gym.cli.main import main
+
+    def run(name: str, scores: tuple[float, float], *, with_latency: bool = True) -> str:
+        rows = [{"_ng_rollout_index": i, "score": score} for i, score in enumerate(scores)]
+        metrics = {"score": mean(scores), "mean_across_repeats/score": mean(scores)}
+        if with_latency:
+            for row, latency in zip(rows, (10, 12), strict=True):
+                row["latency"] = latency
+            metrics.update({"latency": 11.0, "mean_across_repeats/latency": 11.0})
+        return str(
+            _write_run(tmp_path, name, [_entry(agent_metrics=metrics, key_metrics={}, repeat_level_metrics=rows)])
+        )
+
+    baseline = run("baseline", (0.25, 0.75))
+    winner = run("winner", (0.0, 0.0))
+    # This candidate alone varies across its combined repeats; each isolated run appears constant.
+    pool = [run("A, first", (-1.0, -1.0)), run("A second", (0.0, 0.0), with_latency=False)]
+    others = [run(f"other-{i}", (-0.25, -0.25)) for i in range(5)]
+    output = tmp_path / "report"
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "gym",
+            "eval",
+            "compare",
+            "--baseline",
+            baseline,
+            "--candidates",
+            winner,
+            "--other-candidate-runs",
+            orjson.dumps([others[0], pool, *others[1:]]).decode(),
+            "--output-dir",
+            str(output),
+        ],
+    )
+    main()
+    report = orjson.loads((output / "compare_report.json").read_bytes())
+    assert report["selection"]["k"] == 7
+    assert report["selection"]["run_count"] == 8
+    assert report["selection"]["other_candidate_runs"] == [[others[0]], pool, *[[path] for path in others[1:]]]
+    metrics = {row["metric"]: row["candidates"][0] for row in report["comparisons"][0]["metrics"]}
+    # E[max(0, sZ)] = s / sqrt(2π); s = SD(-1,-1,0,0) / sqrt(4) for the pooled checkpoint.
+    assert metrics["score"]["expected_selection_bias"] == pytest.approx(1 / sqrt(24 * pi), abs=0.001)
+    assert metrics["latency"]["delta_ci_low"] is not None
+    assert metrics["latency"].get("expected_selection_bias") is None
+
+
+@pytest.mark.parametrize("reused", ["baseline", "winner", "other", "other aggregate", "duplicate path"])
+def test_screening_rejects_run_and_aggregate_aliases(tmp_path: Path, reused: str) -> None:
     baseline, winner, other = [_write_run(tmp_path, name, [_entry()]) for name in ("b", "w", "o")]
-    baseline_agg, winner_agg, other_agg = map(aggregate_metrics_path_for, (baseline, winner, other))
-    alias = tmp_path / "alias.json"
-    alias.symlink_to(winner_agg)
-    paths, message = {
-        "alias": ([winner_agg, alias], "distinct"),
-        "baseline": ([winner_agg, baseline_agg], "baseline"),
-        "missing winner": ([other_agg], "include the selected candidate"),
-    }[invalid]
-    with pytest.raises(ConfigError, match=message):
+    alias = tmp_path / "alias.jsonl"
+    if reused == "duplicate path":
+        alias = other
+    else:
+        original = {"baseline": baseline, "winner": winner, "other": other, "other aggregate": other}[reused]
+        if reused != "other aggregate":
+            alias.symlink_to(original)
+        aggregate_metrics_path_for(alias).symlink_to(aggregate_metrics_path_for(original))
+    with pytest.raises(ConfigError, match="--other-candidate-runs"):
         build_comparison_result(
             ComparisonConfig(
                 baseline_rollouts_jsonl_fpath=str(baseline),
                 candidate_rollouts_jsonl_fpaths=[str(winner)],
-                selected_from_aggregate_metrics_fpaths=list(map(str, paths)),
+                other_candidate_runs=[str(other), [str(alias)]],
             ),
             "gym eval compare",
         )
@@ -1286,18 +1368,20 @@ def test_pooled_winner_screening_uses_the_pool_as_one_checkpoint(tmp_path: Path)
     baseline = run("baseline", (0.25, 0.75))
     sources = [run("first", (0.5, 0.6)), run("second", (0.7, 0.8))]
     inputs = {"baseline_rollouts_jsonl_fpath": baseline, "pooled_candidate_rollouts_jsonl_fpaths": sources}
-    result = build_comparison_result(ComparisonConfig(**inputs, selected_from=2), "gym eval compare")
+    result = build_comparison_result(ComparisonConfig(**inputs, num_other_candidates=1), "gym eval compare")
     row = next(row for row in result.comparisons[0].metrics if row.metric == "mean/reward")
     pooled_se = sqrt(variance([0.5, 0.6, 0.7, 0.8]) / 4)
     assert row.candidates[0].expected_selection_bias == pytest.approx(pooled_se / sqrt(pi))
-    with pytest.raises(ConfigError, match="winner pooled from multiple candidate runs"):
-        build_comparison_result(
-            ComparisonConfig(
-                **inputs,
-                selected_from_aggregate_metrics_fpaths=[str(aggregate_metrics_path_for(Path(p))) for p in sources],
-            ),
-            "gym eval compare",
-        )
+    other = run("other", (0.25, 0.75))
+    result = build_comparison_result(ComparisonConfig(**inputs, other_candidate_runs=[other]), "gym eval compare")
+    assert result.selection.k == 2
+    assert result.selection.run_count == 3
+    row = next(row for row in result.comparisons[0].metrics if row.metric == "mean/reward")
+    assert row.candidates[0].expected_selection_bias == pytest.approx(
+        sqrt((pooled_se**2 + 0.25**2) / (2 * pi)), abs=0.001
+    )
+    prespecified = build_comparison_result(ComparisonConfig(**inputs, num_other_candidates=0), "gym eval compare")
+    assert prespecified.selection is None
 
 
 class TestEndToEnd:
@@ -1611,7 +1695,7 @@ class TestReportEdgeCases:
                 repeat_level_metrics=[{"mean/reward": value, "mean/latency": 10 * value} for value in values],
             )
 
-        result = self._result(tmp_path, entry((0.0, 0.5)), entry((0.0, 1.0)), selected_from=2)
+        result = self._result(tmp_path, entry((0.0, 0.5)), entry((0.0, 1.0)), num_other_candidates=1)
         markdown = render_markdown(result)
         assert "Screening result from 2 candidates" in markdown
         assert "If candidate SEs differ, this estimate can be too high or too low" in markdown
@@ -1628,17 +1712,16 @@ class TestReportEdgeCases:
         assert columns["Screening Δ (cand − base)"] == ["+0.2500 (+100.0%)"]
         assert columns["Est. bias"] == ["0.2821"]
 
-    def test_report_cannot_overwrite_screened_candidate_aggregate(self, tmp_path: Path) -> None:
-        winner = tmp_path / "edge" / "run_b" / "rollouts_aggregate_metrics.json"
-        other = tmp_path / "compare_report.json"
-        original = orjson.dumps([_entry(agent_metrics={"mean/reward": 0.1})])
-        other.write_bytes(original)
-        result = self._result(
-            tmp_path, _entry(), _entry(), selected_from_aggregate_metrics_fpaths=[str(winner), str(other)]
-        )
+    @pytest.mark.parametrize("source_type", ["rollouts", "aggregate"])
+    def test_report_cannot_overwrite_other_candidate_source(self, tmp_path: Path, source_type: str) -> None:
+        other = _write_run(tmp_path, "other", [_entry(agent_metrics={"mean/reward": 0.1})])
+        source = aggregate_metrics_path_for(other) if source_type == "aggregate" else other
+        original = source.read_bytes()
+        (tmp_path / "compare_report.json").symlink_to(source)
+        result = self._result(tmp_path, _entry(), _entry(), other_candidate_runs=[str(other)])
         with pytest.raises(ConfigError, match="would overwrite a comparison input"):
             write_reports(result, tmp_path, "both")
-        assert other.read_bytes() == original
+        assert source.read_bytes() == original
         assert not (tmp_path / "compare_report.md").exists()
 
     @pytest.mark.parametrize(

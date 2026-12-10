@@ -16,7 +16,7 @@
 
 import math
 import warnings
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any, Dict, List, Optional, Tuple
 
 from scipy import stats
@@ -29,6 +29,7 @@ from nemo_gym.config.global_config import (
     TASK_INDEX_KEY_NAME,
 )
 from nemo_gym.eval.comparison.loading import LoadedRun
+from nemo_gym.eval.comparison.pooling import pooled_metric_standard_errors
 from nemo_gym.eval.comparison.schema import (
     MAX_FLIPS_SHOWN,
     AgentComparison,
@@ -112,16 +113,22 @@ def _repeat_standard_error(run: LoadedRun, name: str) -> float | None:
 
 
 def _expected_selection_bias(
-    candidate: LoadedRun, name: str, *, selected_from: int, screened_runs: Sequence[LoadedRun | None] | None
+    candidate: LoadedRun,
+    name: str,
+    *,
+    candidate_count: int,
+    other_standard_errors: Sequence[Mapping[str, float | None]] | None,
 ) -> float | None:
     """Estimate the tied-normal reference for a screen on the named metric in its original units."""
-    if screened_runs is None:
-        standard_error = _repeat_standard_error(candidate, name)
-        return None if standard_error is None else standard_error * expected_standard_normal_maximum(selected_from)
+    winner_standard_error = _repeat_standard_error(candidate, name)
+    if winner_standard_error is None:
+        return None
+    if other_standard_errors is None:
+        return winner_standard_error * expected_standard_normal_maximum(candidate_count)
 
-    standard_errors = []
-    for run in screened_runs:
-        if run is None or (standard_error := _repeat_standard_error(run, name)) is None:
+    standard_errors = [winner_standard_error]
+    for metric_errors in other_standard_errors:
+        if (standard_error := metric_errors.get(name)) is None:
             return None
         standard_errors.append(standard_error)
     return simulate_selection_bias(standard_errors)
@@ -186,8 +193,8 @@ def build_metric_rows(
     candidates: Sequence[LoadedRun],
     *,
     confidence_level: float = 0.95,
-    selected_from: int = 1,
-    screened_runs: Sequence[LoadedRun | None] | None = None,
+    candidate_count: int = 1,
+    other_candidate_runs: Sequence[Sequence[LoadedRun]] | None = None,
 ) -> list[MetricRow]:
     """One row per metric reported by any side, key metrics flagged.
 
@@ -195,8 +202,8 @@ def build_metric_rows(
     server's `corpus_wer@k=N` -> `wer`), so rows are built from the union of both, taking the value
     from `key_metrics` only when `agent_metrics` doesn't already carry that name.
     """
-    if screened_runs is not None and len(screened_runs) != selected_from:
-        raise ValueError("Provide one screened run per candidate counted in selected_from.")
+    if other_candidate_runs is not None and len(other_candidate_runs) + 1 != candidate_count:
+        raise ValueError("The candidate count must include the winner and every other candidate.")
     _warn_if_repeat_samples_differ(baseline, "Baseline")
     for index, candidate in enumerate(candidates):
         _warn_if_repeat_samples_differ(candidate, f"Candidate[{index}]")
@@ -214,10 +221,20 @@ def build_metric_rows(
         | set(COMPLETION_TOKEN_METRIC_NAMES)
     )
 
+    metric_names = [
+        name for name in _ordered_metric_names(baseline_metrics, candidate_metrics) if is_primary_metric(name)
+    ]
+    other_standard_errors = None
+    if other_candidate_runs is not None:
+        other_standard_errors = [
+            {name: _repeat_standard_error(runs[0], name) for name in metric_names}
+            if len(runs) == 1
+            else pooled_metric_standard_errors(runs, metric_names)
+            for runs in other_candidate_runs
+        ]
+
     rows: List[MetricRow] = []
-    for name in _ordered_metric_names(baseline_metrics, candidate_metrics):
-        if not is_primary_metric(name):
-            continue
+    for name in metric_names:
         baseline_value = _metric_value(baseline_metrics, name)
         baseline_point = _comparison_value(baseline_value) if baseline_value else None
         candidate_values = [
@@ -231,7 +248,7 @@ def build_metric_rows(
             )
             for candidate, metrics in zip(candidates, candidate_metrics)
         ]
-        if selected_from > 1:
+        if candidate_count > 1:
             for candidate, value in zip(candidates, candidate_values, strict=True):
                 if (
                     value is not None
@@ -241,7 +258,7 @@ def build_metric_rows(
                     and math.isfinite(value.delta_ci_high)
                 ):
                     value.expected_selection_bias = _expected_selection_bias(
-                        candidate, name, selected_from=selected_from, screened_runs=screened_runs
+                        candidate, name, candidate_count=candidate_count, other_standard_errors=other_standard_errors
                     )
         present_in = ["baseline"] if baseline_value else []
         present_in += [f"candidate[{i}]" for i, value in enumerate(candidate_values) if value is not None]
@@ -442,16 +459,16 @@ def compare_runs(
     candidates: Sequence[LoadedRun],
     confidence_level: float = 0.95,
     *,
-    selected_from: int = 1,
-    screened_runs: Sequence[LoadedRun | None] | None = None,
+    candidate_count: int = 1,
+    other_candidate_runs: Sequence[Sequence[LoadedRun]] | None = None,
 ) -> AgentComparison:
     """Build one agent's comparison block: metric rows, flips, and anything worth flagging."""
     rows = build_metric_rows(
         baseline,
         candidates,
         confidence_level=confidence_level,
-        selected_from=selected_from,
-        screened_runs=screened_runs,
+        candidate_count=candidate_count,
+        other_candidate_runs=other_candidate_runs,
     )
     if not any(row.baseline is not None and any(row.candidates) for row in rows):
         baseline_only = sorted(row.metric for row in rows if row.baseline is not None)[:5]

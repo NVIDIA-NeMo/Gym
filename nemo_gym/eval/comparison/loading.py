@@ -141,21 +141,6 @@ def _compute_repeat_metrics(entry: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def _read_aggregate_metrics(metrics_path: Path) -> dict[str, dict[str, Any]]:
-    """Read each agent's aggregate, reconstructing legacy repeat statistics when needed."""
-    entries = _read_agent_entries(metrics_path)
-    if any("repeat_level_metrics" not in entry for entry in entries.values()):
-        warnings.warn(
-            f"Repeat-level metrics are missing in '{metrics_path}'; calculating them from stored rollout summaries.",
-            stacklevel=2,
-        )
-        return {
-            name: entry if "repeat_level_metrics" in entry else _compute_repeat_metrics(entry)
-            for name, entry in entries.items()
-        }
-    return entries
-
-
 def load_agg_metrics_file(
     rollouts_jsonl_fpath: str,
     role: RunRole,
@@ -173,13 +158,23 @@ def load_agg_metrics_file(
             "--baseline-agg-metrics for --baseline, --baseline-runs-agg-metrics for --baseline-runs, "
             "or --candidates-agg-metrics for either candidate option."
         )
+    entries_by_agent = _read_agent_entries(metrics_path)
+    if any("repeat_level_metrics" not in entry for entry in entries_by_agent.values()):
+        warnings.warn(
+            f"Repeat-level metrics are missing in '{metrics_path}'; calculating them from stored rollout summaries.",
+            stacklevel=2,
+        )
+        entries_by_agent = {
+            name: entry if "repeat_level_metrics" in entry else _compute_repeat_metrics(entry)
+            for name, entry in entries_by_agent.items()
+        }
     rollouts = _resolve_under_cwd_or_install(rollouts_jsonl_fpath)
     return RunFile(
         role=role,
         index=index,
         rollouts_jsonl_fpath=rollouts,
         aggregate_metrics_fpath=metrics_path,
-        entries_by_agent=_read_aggregate_metrics(metrics_path),
+        entries_by_agent=entries_by_agent,
         task_selection=_task_selection_summary(rollouts),
     )
 
@@ -357,12 +352,9 @@ def _derive_num_repeats(
 def build_loaded_run(run_file: RunFile, agent_name: str) -> LoadedRun:
     """Narrow a parsed run file to one agent."""
     entry = run_file.entries_by_agent[agent_name]
-    return _loaded_agent_entry(agent_name, entry, group_level_metrics=entry.get("group_level_metrics") or [])
-
-
-def _loaded_agent_entry(agent_name: str, entry: dict, *, group_level_metrics: list[dict]) -> LoadedRun:
     agent_metrics = entry.get("agent_metrics") or {}
     key_metrics = entry.get("key_metrics") or {}
+    group_level_metrics = entry.get("group_level_metrics") or []
     repeat_level_metrics = entry.get("repeat_level_metrics") or []
 
     return LoadedRun(
@@ -377,32 +369,45 @@ def _loaded_agent_entry(agent_name: str, entry: dict, *, group_level_metrics: li
     )
 
 
-def load_screened_checkpoints(
-    aggregate_paths: list[Path], *, candidate_files: list[RunFile], baseline_files: list[RunFile]
-) -> list[dict[str, LoadedRun]]:
-    """Read each screened checkpoint once, retaining only the repeat statistics needed for the screen."""
-    if len(set(aggregate_paths)) != len(aggregate_paths):
-        raise ConfigError("--selected-from-agg-metrics requires one distinct aggregate path per screened checkpoint.")
-    if any(source.aggregate_metrics_fpath.resolve() in aggregate_paths for source in baseline_files):
-        raise ConfigError("The baseline is separate from the checkpoints in --selected-from-agg-metrics.")
-    if len(candidate_files) != 1:
-        raise ConfigError(
-            "--selected-from-agg-metrics needs one aggregate per checkpoint, including the selected candidate. "
-            "For a winner pooled from multiple candidate runs, use --selected-from K."
-        )
-    winner = candidate_files[0]
-    winner_path = winner.aggregate_metrics_fpath.resolve()
-    if winner_path not in aggregate_paths:
-        raise ConfigError("--selected-from-agg-metrics must include the selected candidate's aggregate-metrics path.")
+def load_other_candidate_files(
+    groups: list[str | list[str]], *, comparison_files: list[RunFile]
+) -> list[list[RunFile]]:
+    """Read each other candidate's runs once and reject overlaps with the comparison or another group."""
+    used_paths = {
+        path.resolve()
+        for source in comparison_files
+        for path in (source.rollouts_jsonl_fpath, source.aggregate_metrics_fpath)
+    }
+    candidate_groups = []
+    for group in groups:
+        files = []
+        for path in [group] if isinstance(group, str) else group:
+            source = load_agg_metrics_file(path, role="candidate")
+            source_paths = {source.rollouts_jsonl_fpath.resolve(), source.aggregate_metrics_fpath.resolve()}
+            overlap = source_paths & used_paths
+            if overlap:
+                raise ConfigError(
+                    f"--other-candidate-runs reuses '{min(overlap)}': supply each run once and omit the baseline and winner."
+                )
+            used_paths.update(source_paths)
+            files.append(source)
+        candidate_groups.append(files)
+    return candidate_groups
 
-    checkpoints = []
-    for path in aggregate_paths:
-        entries = winner.entries_by_agent if path == winner_path else _read_aggregate_metrics(path)
-        # A large screen needs the aggregate and repeat measurements, but never its per-task rollouts.
-        checkpoints.append(
-            {name: _loaded_agent_entry(name, entry, group_level_metrics=[]) for name, entry in entries.items()}
-        )
-    return checkpoints
+
+def load_other_candidate_agent(
+    source: RunFile, winner_agents: tuple[str, ...], *, single_comparison: bool
+) -> LoadedRun:
+    """Match the winner's agent, allowing distinct single-agent harnesses in a single comparison."""
+    matching = set(winner_agents).intersection(source.entries_by_agent)
+    if len(matching) == 1:
+        return build_loaded_run(source, matching.pop())
+    if single_comparison and len(source.entries_by_agent) == 1:
+        return build_loaded_run(source, _sole_agent(source))
+    raise ConfigError(
+        f"--other-candidate-runs cannot identify one agent in '{source.aggregate_metrics_fpath}' "
+        f"for the selected candidate ({', '.join(winner_agents)}). Available agents: {', '.join(source.agent_names)}."
+    )
 
 
 def validate_independent_sources(

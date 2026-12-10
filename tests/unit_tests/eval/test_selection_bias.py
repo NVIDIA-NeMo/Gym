@@ -14,15 +14,20 @@
 # limitations under the License.
 
 from math import pi, sqrt
+from pathlib import Path
 
+import orjson
 import pytest
 
 from nemo_gym.eval.comparison.diff import build_metric_rows
 from nemo_gym.eval.comparison.loading import LoadedRun
+from nemo_gym.eval.comparison.runner import run_comparison
+from nemo_gym.eval.comparison.schema import ComparisonConfig
 from nemo_gym.eval.comparison.statistics.selection_bias import (
     expected_standard_normal_maximum,
     simulate_selection_bias,
 )
+from nemo_gym.utils.path_utils import aggregate_metrics_path_for
 
 
 @pytest.mark.parametrize(
@@ -64,7 +69,7 @@ def _run(*scores: float, stored_se: float | None = None) -> LoadedRun:
         agent_metrics=metrics,
         key_metrics={},
         group_level_metrics=[],
-        repeat_level_metrics=[{"accuracy": value} for value in scores],
+        repeat_level_metrics=[{"_ng_rollout_index": index, "accuracy": value} for index, value in enumerate(scores)],
     )
 
 
@@ -72,7 +77,7 @@ def test_count_uses_winner_standard_error_in_metric_units_on_welch_rows() -> Non
     # Candidate SE = 0.01, baseline SE = 0.05. Selection depends only on the candidate noise.
     baseline, winner = _run(0.65, 0.75), _run(0.69, 0.71)
     ordinary = next(row for row in build_metric_rows(baseline, [winner]) if row.metric == "accuracy").candidates[0]
-    screening = build_metric_rows(baseline, [winner], selected_from=5)
+    screening = build_metric_rows(baseline, [winner], candidate_count=5)
     by_name = {row.metric: row.candidates[0] for row in screening}
     score, whole_run = by_name["accuracy"], by_name["whole_run_score"]
     assert ordinary is not None and score is not None and whole_run is not None
@@ -84,6 +89,39 @@ def test_count_uses_winner_standard_error_in_metric_units_on_welch_rows() -> Non
         ordinary.delta_ci_high,
     )
     assert whole_run.expected_selection_bias is None
+
+
+@pytest.mark.parametrize("num_other_candidates", [None, 0, 4])
+def test_saved_json_distinguishes_unavailable_bias_from_zero(tmp_path: Path, num_other_candidates: int | None) -> None:
+    baseline, candidate = tmp_path / "baseline.jsonl", tmp_path / "candidate.jsonl"
+    for path, run in [(baseline, _run(0.65, 0.75)), (candidate, _run(0, 0))]:
+        entry = {
+            "agent_ref": {"name": run.agent_name},
+            "agent_metrics": run.agent_metrics,
+            "group_level_metrics": run.group_level_metrics,
+            "key_metrics": run.key_metrics,
+            "repeat_level_metrics": run.repeat_level_metrics,
+        }
+        aggregate_metrics_path_for(path).write_bytes(orjson.dumps([entry]))
+    config = ComparisonConfig(
+        baseline_rollouts_jsonl_fpath=str(baseline),
+        candidate_rollouts_jsonl_fpaths=[str(candidate)],
+        report_format="json",
+        num_other_candidates=num_other_candidates,
+    )
+    _, [output] = run_comparison(config, "gym eval compare")
+    report = orjson.loads(output.read_bytes())
+    values = {row["metric"]: row["candidates"][0] for row in report["comparisons"][0]["metrics"]}
+    assert values["accuracy"]["delta_ci_low"] is not None
+    assert "expected_selection_bias" not in values["whole_run_score"]
+    if num_other_candidates == 4:
+        assert report["selection"]["k"] == 5
+        bias = values["accuracy"]["expected_selection_bias"]
+        assert isinstance(bias, (int, float)) and not isinstance(bias, bool)
+        assert bias == 0
+    else:
+        assert "selection" not in report
+        assert all("expected_selection_bias" not in value for value in values.values())
 
 
 @pytest.mark.parametrize(
@@ -103,10 +141,45 @@ def test_screened_sources_use_all_metric_ses_or_leave_bias_unavailable(
     other: LoadedRun | None, expected: float | None
 ) -> None:
     baseline, winner = _run(0.65, 0.75), _run(0.69, 0.71)
-    rows = build_metric_rows(baseline, [winner], selected_from=2, screened_runs=[winner, other])
+    rows = build_metric_rows(baseline, [winner], candidate_count=2, other_candidate_runs=[[other] if other else []])
     value = next(row for row in rows if row.metric == "accuracy").candidates[0]
     assert value is not None and value.delta_ci_low is not None
     if expected is None:
         assert value.expected_selection_bias is None
     else:
         assert value.expected_selection_bias == pytest.approx(expected, abs=0.0001)
+
+
+def test_grouped_checkpoint_standard_error_uses_all_repeat_observations() -> None:
+    baseline, winner = _run(4, 8), _run(4, 6)
+    groups = [[_run(1, 3), _run(5, 7, 9)], [_run(stored_se=2)]]
+    rows = build_metric_rows(baseline, [winner], candidate_count=3, other_candidate_runs=groups)
+    score = next(row for row in rows if row.metric == "accuracy").candidates[0]
+    # The grouped checkpoint has five repeats with sample variance 10. The three SEs are 1, sqrt(10 / 5), and 2.
+    expected = (sqrt(3) + sqrt(5) + sqrt(6)) / (2 * sqrt(2 * pi))
+    assert score is not None
+    assert score.expected_selection_bias == pytest.approx(expected, abs=0.01)
+
+
+@pytest.mark.parametrize("missing", [None, float("nan")])
+def test_incomplete_metric_in_one_group_omits_only_that_rows_bias(missing: float | None) -> None:
+    baseline, winner, first_source, second_source = _run(4, 8), _run(4, 6), _run(1, 3), _run(5, 7, 9)
+    for run in (baseline, winner, first_source, second_source):
+        run.agent_metrics["second_metric"] = run.agent_metrics["accuracy"]
+        run.agent_metrics["mean_across_repeats/second_metric"] = run.agent_metrics["accuracy"]
+        for repeat in run.repeat_level_metrics:
+            repeat["second_metric"] = repeat["accuracy"]
+    if missing is None:
+        del second_source.repeat_level_metrics[1]["second_metric"]
+    else:
+        second_source.repeat_level_metrics[1]["second_metric"] = missing
+
+    rows = build_metric_rows(
+        baseline, [winner], candidate_count=2, other_candidate_runs=[[first_source, second_source]]
+    )
+    values = {row.metric: row.candidates[0] for row in rows}
+    complete, incomplete = values["accuracy"], values["second_metric"]
+    assert complete is not None and incomplete is not None
+    assert complete.expected_selection_bias == pytest.approx(sqrt(3 / (2 * pi)), abs=0.01)
+    assert incomplete.delta_ci_low == complete.delta_ci_low
+    assert incomplete.expected_selection_bias is None

@@ -1342,8 +1342,8 @@ See [Compare Results](/main/evaluation/compare-results) for the evaluation workf
 | `--baseline-agg-metrics PATH` | Baseline's aggregate-metrics JSON, when it is not the sibling of `--baseline`. |
 | `--baseline-runs-agg-metrics PATH[,PATH...]` | Aggregate overrides in `--baseline-runs` order, one per source. |
 | `--candidates-agg-metrics PATH[,PATH...]` | Candidate aggregate overrides in `--candidates` or `--candidate-runs` order, one per source. |
-| `--selected-from K` | Number of distinct candidates screened, including the winner. For K greater than one, show a screening delta and estimate selection bias using the winner's standard error for every candidate. |
-| `--selected-from-agg-metrics PATH[,PATH...]` | Alternative to `--selected-from`. Provide one aggregate per screened candidate, including the winner, to estimate selection bias using each candidate's standard error. Count the baseline separately from the screened candidates. |
+| `--num-other-candidates N` | Number of other distinct candidates screened alongside the winner. For example, `6` means seven candidates competed. Estimates selection bias using the winner's standard error for every candidate. |
+| `--other-candidate-runs PATH[,PATH...]` | Alternative to `--num-other-candidates`. Supply the other checkpoints' rollout paths to use their individual standard errors. Each comma-separated path represents one checkpoint. A nested group pools independent runs of one checkpoint, e.g. `'[[A/1/rollouts.jsonl,A/2/rollouts.jsonl],B/rollouts.jsonl]'`. Supply the winner with `--candidates` or `--candidate-runs` and the shared baseline separately with `--baseline` or `--baseline-runs`. |
 | `--agent NAME` | Agent to compare in every source on both sides. Defaults to every agent present in all sources. |
 | `--baseline-agent NAME` | Agent to read from every baseline source. Takes precedence over `--agent`; use `--baseline-agents` for different names per source. |
 | `--baseline-agents NAME[,NAME...]` | Agent to read from each pooled baseline source, in `--baseline-runs` order. |
