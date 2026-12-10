@@ -42,7 +42,7 @@ from environment_servers.harbor.tests.conftest import (
     write_image_config,
 )
 from environment_servers.harbor.verifier import COLLECT_HOOK_GRACE_S
-from nemo_gym.agents import AGENT_OUTCOME_METADATA_KEY
+from nemo_gym.agents import AGENT_OUTCOME_METADATA_KEY, ROLLOUT_STOP_METADATA_KEY
 from nemo_gym.data.tasks.harbor import (
     BUILT_IMAGES_FILE,
     STEP_METADATA_KEY,
@@ -3352,6 +3352,75 @@ async def test_stop_on_reward_is_not_an_early_stop_on_the_last_step_or_without_s
     rewards_per_turn(server, sandbox, ["0", "0", "0"])
     result = (await server.run_request(request_for(task, rollout="r2"))).result
     assert len(result.turns) == 3 and result.reward == 0.0 and result.stopped_on_reward is None
+
+
+def stop_the_rollout_in_turn(server, stopped: int) -> None:
+    """Make the agent's response to the ``stopped``-th turn (1-based) the one of a run that
+    ``POST /rollouts/{rollout_id}/stop`` ended: a timeout's ``incomplete`` status plus the stop's marker."""
+    turns = iter(range(1, 100))
+
+    def respond():
+        response = agent_response().model_dump(mode="json")
+        if next(turns) == stopped:
+            response |= {"status": "incomplete", "metadata": {ROLLOUT_STOP_METADATA_KEY: '{"reason":"budget"}'}}
+        server.server_client.turn_response = response
+
+    server.server_client.turn_hooks.append(respond)
+
+
+@pytest.mark.parametrize("turn_sessions", ["fresh", "continue"])
+async def test_a_rollout_stop_verifies_its_step_and_starts_no_later_steps_agent(tmp_path, monkeypatch, turn_sessions):
+    server, task, sandbox, _ = multi_turn_server(
+        tmp_path,
+        monkeypatch,
+        RETRIES,
+        RETRY_STEPS,
+        head='multi_step_reward_strategy = "final"\n',
+        turn_sessions=turn_sessions,
+    )
+    server.server_client.continuation_capabilities = CONTINUES
+    rewards_per_turn(server, sandbox, ["0", "0.5", "1"])
+    stop_the_rollout_in_turn(server, 2)
+
+    result = (await server.run_request(request_for(task))).result
+
+    # The stopped step is verified like a timeout and scored; the third step's agent never starts.
+    assert [turn.name for turn in result.turns] == ["attempt-1", "attempt-2"]
+    assert result.turns[1].verifier_rewards == {"reward": 0.5}
+    assert result.turns[1].response.metadata[ROLLOUT_STOP_METADATA_KEY] == '{"reason":"budget"}'
+    assert (result.stopped_after_turn, result.stopped_on_reward) == ("attempt-2", None)
+    assert (result.reward, result.mask_sample, result.failure_kind) == (0.5, False, None)
+    assert sum(path.endswith("/v1/responses") for path in server.server_client.paths()) == 2
+    if turn_sessions == "continue":
+        assert server.server_client.paths().count("/v1/agent_sessions/close") == 1
+
+
+async def test_a_rollout_stop_in_the_last_step_is_not_an_early_stop(tmp_path, monkeypatch):
+    server, task, sandbox, _ = multi_turn_server(
+        tmp_path, monkeypatch, RETRIES, RETRY_STEPS, head='multi_step_reward_strategy = "final"\n'
+    )
+    rewards_per_turn(server, sandbox, ["0", "0", "1"])
+    stop_the_rollout_in_turn(server, 3)
+
+    result = (await server.run_request(request_for(task))).result
+
+    assert [turn.name for turn in result.turns] == ["attempt-1", "attempt-2", "attempt-3"]
+    assert ROLLOUT_STOP_METADATA_KEY in result.turns[2].response.metadata
+    assert (result.stopped_after_turn, result.stopped_on_reward) == (None, None)
+    assert result.reward == 1.0
+
+
+async def test_a_rollout_stop_under_mean_averages_only_the_turns_that_ran(tmp_path, monkeypatch):
+    """As with the other early stops, the steps after a stop never ran and are not in the mean's denominator."""
+    server, task, sandbox, _ = multi_turn_server(tmp_path, monkeypatch, RETRIES, RETRY_STEPS)
+    rewards_per_turn(server, sandbox, ["0.5", "1", "1"])
+    stop_the_rollout_in_turn(server, 1)
+
+    result = (await server.run_request(request_for(task))).result
+
+    assert result.turn_reward_strategy == "mean"
+    assert [turn.name for turn in result.turns] == ["attempt-1"] and result.stopped_after_turn == "attempt-1"
+    assert (result.reward, result.mask_sample, result.failure_kind) == (0.5, False, None)
 
 
 async def test_turn_feedback_puts_the_previous_verdict_before_the_next_instruction(tmp_path, monkeypatch):

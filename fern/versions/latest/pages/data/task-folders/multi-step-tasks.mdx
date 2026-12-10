@@ -180,6 +180,12 @@ the reward file's `reward` key, so a `reward.json` with only component keys alwa
 `{ core_pass_rate = 0.5 }` gates each key it names. An agent failure that `agent_outcome_policy` retries or fails
 ends the episode ungraded.
 
+A turn whose agent `POST /rollouts/{rollout_id}/stop` ended (its response carries `ng_rollout_stop`) is verified and
+graded like a timeout, then ends the episode: no later step's agent starts. A stop in the last step is not an early
+stop. As with the other early stops, `mean` averages over the turns that ran, so a stop in step 1 of 3 scores step
+1's reward alone. A stop that arrives while no step's agent runs, such as during a step's verification, does not
+carry over to the next step (see [Add or update a harness](/main/agent-server/add-or-update-a-harness)).
+
 ## Retries as steps
 
 A task whose steps are attempts at one problem can stop at the first success and show the agent why the previous

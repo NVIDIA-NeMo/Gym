@@ -87,6 +87,7 @@ from environment_servers.harbor.verifier import (
 from nemo_gym import RESULTS_DIR
 from nemo_gym.agents import (
     AGENT_ACTIVATION_HEADER,
+    ROLLOUT_STOP_METADATA_KEY,
     AgentCloseSessionRequest,
     AgentCloseSessionResponse,
     AgentContinuationRequirements,
@@ -277,8 +278,9 @@ class HarborEpisodeResult(SingleAgentTurnResult):
     turns: list[HarborTurnResult] | None = None
     turn_reward_strategy: Literal["mean", "final"] | None = None
     turns_without_verifier_result: int | None = None
-    # The turn after which the episode stopped early: a mask, no verifier result, a missed min_reward, or a turn that
-    # met the deployment's `stop_on_reward` (then `stopped_on_reward` is true).
+    # The turn after which the episode stopped early: a mask, no verifier result, a missed min_reward, a turn whose
+    # agent `POST /rollouts/{rollout_id}/stop` ended, or a turn that met the deployment's `stop_on_reward` (then
+    # `stopped_on_reward` is true).
     stopped_after_turn: str | None = None
     stopped_on_reward: bool | None = Field(default=None, exclude_if=lambda value: value is None)
     # How the turns reached the harness: a session per turn, or one continuation session (see `turn_sessions`).
@@ -1646,6 +1648,12 @@ class HarborEnvironmentServer(
                 name=turn.name, response=response, agent_observations=observations, trajectory=trajectory, **outcome
             )
             results.append(result)
+            if (response.metadata or {}).get(ROLLOUT_STOP_METADATA_KEY) and len(results) < len(task.turns):
+                # POST /rollouts/{rollout_id}/stop ended this step's agent, for example because a caller that
+                # enforces a time budget stopped the rollout: the step is verified like a timeout, and the episode
+                # ends here instead of starting the next step's agent, which the stop was meant to prevent.
+                stopped_after = turn.name
+                break
             if (
                 result.mask_sample
                 or result.verifier_rewards is None
