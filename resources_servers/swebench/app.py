@@ -49,6 +49,7 @@ from nemo_gym.sandbox import (
     cpu_cap_env,
     resolve_provider_config,
     resolve_provider_metadata,
+    rewrite_image,
 )
 from nemo_gym.server_runtime import (
     BaseResourcesServerConfig,
@@ -440,7 +441,8 @@ class SwebenchResourcesServer(CheckpointedSandboxSessionResourcesServer):
         patch_swebench_verified_env_vars(test_spec.repo, env)
 
         eval_sandbox_spec = SandboxSpec(
-            image=test_spec.instance_image_key,
+            # sandbox_config.image_rewrites: ordered {from, to} prefix rules, e.g. an instance image pinned by digest.
+            image=rewrite_image(test_spec.instance_image_key, self.config.sandbox_config.get("image_rewrites", [])),
             ttl_s=self.config.sandbox_config.get("ttl_s", None),
             ready_timeout_s=self.config.sandbox_config.get("ready_timeout_s", None),
             workdir=None,  # Default to container's WORKDIR
