@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from collections.abc import Callable
 from pathlib import Path
 from statistics import mean
 
@@ -205,7 +206,8 @@ def test_confirmation_names_reused_screening_source(tmp_path: Path, source: str)
     assert not (output / "compare_report.json").exists()
 
 
-def test_confirmation_protects_the_prior_report(tmp_path: Path) -> None:
+@pytest.mark.parametrize("create_link", [Path.symlink_to, Path.hardlink_to], ids=["symlink", "hardlink"])
+def test_confirmation_protects_the_prior_report(tmp_path: Path, create_link: Callable[[Path, Path], None]) -> None:
     old_b, old_w, fresh_b, fresh_w = [
         _write_run(tmp_path, name, [_screening_score_entry(AGENT, (1, 2))])
         for name in ("old_b", "old_w", "fresh_b", "fresh_w")
@@ -214,7 +216,7 @@ def test_confirmation_protects_the_prior_report(tmp_path: Path) -> None:
     saved = screen.read_bytes()
     output = tmp_path / "confirmation"
     output.mkdir()
-    (output / "compare_report.json").symlink_to(screen)
+    create_link(output / "compare_report.json", screen)
     with pytest.raises(ConfigError, match="overwrite"):
         _compare(fresh_b, fresh_w, output, screening_report=str(screen))
     assert screen.read_bytes() == saved
