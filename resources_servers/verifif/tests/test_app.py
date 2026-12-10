@@ -24,6 +24,7 @@ from nemo_gym.client import ServerClient
 from nemo_gym.core import NeMoGymResponse
 from nemo_gym.verification import JudgeError
 from resources_servers.verifif.app import (
+    AggregationMode,
     LLMJudgeItem,
     TuringVIFResourcesServer,
     TuringVIFResourcesServerConfig,
@@ -500,16 +501,40 @@ class TestEdgeCases:
         )
 
     def test_empty_instructions(self):
-        """Test with empty instructions list - should pass with reward 1.0."""
+        """A task with no instructions and no judge items checks nothing and must not pay reward."""
         server = self._create_server()
         request = self._create_real_request(
             instructions=[],
-            response_content="Any response should pass with no constraints.",
+            response_content="Any response content.",
         )
         result = asyncio.run(server.verify(request))
-        assert result.follow_all_instructions is True
-        assert result.reward == 1.0
-        assert result.follow_instruction_list == []
+        assert result.follow_all_instructions is False
+        assert result.reward == 0.0
+        assert result.follow_instruction_list == [False]
+        assert result.validation_results[0].instruction == "no_instructions"
+        assert result.validation_results[0].status == "Failed"
+
+    def test_empty_instructions_empty_response(self):
+        """The no-op rollout on a zero-check task scores 0.0, not 1.0."""
+        server = self._create_server()
+        request = self._create_real_request(instructions=[], response_content="")
+        result = asyncio.run(server.verify(request))
+        assert result.follow_all_instructions is False
+        assert result.reward == 0.0
+        assert result.follow_instruction_list == [False]
+
+    def test_aggregate_scores_empty_list(self):
+        """Aggregating zero check scores yields 0.0 in every aggregation mode."""
+        for mode in AggregationMode:
+            config = TuringVIFResourcesServerConfig(
+                host="0.0.0.0",
+                port=8080,
+                entrypoint="",
+                name="",
+                aggregation_mode=mode,
+            )
+            server = TuringVIFResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+            assert server._aggregate_scores([]) == 0.0, f"Failed for mode {mode}"
 
     def test_empty_response(self):
         """Test with empty response content."""
