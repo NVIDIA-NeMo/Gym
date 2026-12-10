@@ -70,38 +70,42 @@ An embedding model is usually distinct from the policy model, so wire it as a se
 
 ## Call a model server from a script
 
-A script that is not a NeMo Gym server, such as a prompt optimizer, a data generator or a judge in a script, can send its model calls through a model server of a running deployment instead of calling a provider directly. Gym servers call model servers through their own `server_client` instead. The calls then use the deployment's model, endpoint and credentials, as its rollouts do.
+A script that is not a NeMo Gym server, such as a prompt optimizer, a data generator or a judge, can send its model calls through a model server of a running deployment instead of calling a provider directly. The calls then use the deployment's model, endpoint and credentials, as its rollouts do. Gym servers call model servers through their own `server_client` instead.
 
-`ModelServerTextClient` sends text to a model server and returns the reply text. Start the servers first, for example with `gym env start --config <config>`, then name a model server from that config:
+Start the servers first, for example with `gym env start --config <config>`, then build a `ModelServerClient` for a model server from that config:
 
 ```python
 import asyncio
 
-from nemo_gym.client import ModelServerTextClient
+from nemo_gym.client import ModelServerClient
 
-client = ModelServerTextClient("policy_model", temperature=0.0)
+client = ModelServerClient("policy_model", temperature=0.0)
 
-print(asyncio.run(client.generate("Name a prime number greater than 10.")))
-print(client("Name a prime number greater than 10.", max_output_tokens=64))  # synchronous form
+response = asyncio.run(client.responses("Name a prime number greater than 10."))
+print(response.output, response.usage)
+
+print(asyncio.run(client.generate_text("Name a prime number greater than 10.")))
+print(client("Name a prime number greater than 10.", max_output_tokens=64))  # synchronous generate_text
 client.close()
 ```
 
-- The prompt is text or a list of Responses API input messages, such as `[{"role": "user", "content": "..."}]`.
-- Keyword arguments are Responses API request fields, such as `temperature` or `max_output_tokens`. Those given to the constructor apply to every call, and those given to a call override them for that call. An unknown field fails when the client is built.
+- `responses` returns the whole Responses API response: its output items, such as reasoning, messages and tool calls, and its token usage.
+- `generate_text` returns only the reply text. A reply with no message, such as one cut off by `max_output_tokens` before any text, raises `ValueError`; a reply cut off after some text returns that text.
+- The prompt is text or a list of Responses API input items, such as `[{"role": "user", "content": "..."}]`.
+- Keyword arguments are Responses API request fields, such as `temperature`, `max_output_tokens` or `tools`. Those given to the constructor apply to every call, and those given to a call override them for that call. An unknown field raises a pydantic `ValidationError`: when the client is built for a constructor field, and at the call for a call's field.
 - The client reads the deployment's config once, from the head server at `127.0.0.1:11000`, the default of `gym env start`. For another address, pass `head_server=BaseServerConfig(host=..., port=...)` from `nemo_gym.config`.
-- A model server name the config does not declare raises `ServerRefNotFoundError`, which lists the declared model servers. A head server that does not answer raises `HeadServerUnreachableError`.
-- An error reply from the model server raises `aiohttp.ClientResponseError`, and a reply with no message, such as one cut off by `max_output_tokens` before any text, raises `ValueError`. A reply cut off after some text returns that text.
+- A model server name the config does not declare raises `ServerRefNotFoundError`, which lists the declared model servers. A head server that does not answer raises `HeadServerUnreachableError`. An error reply from the model server raises `aiohttp.ClientResponseError`.
 
-Calling the client itself is the synchronous form, so the client works where a library expects a `Callable[[str], str]`. Both forms work from many threads at once. All calls run on one background event loop thread that the process's clients share, which the last client to close stops. In async code, await `generate`: a synchronous call made there blocks the event loop until the reply arrives.
+Calling the client itself is the synchronous form of `generate_text`, so the client works where a library expects a `Callable[[str], str]`. All forms work from many threads at once. They run on one background event loop thread that the process's clients share, which the last client to close stops, cancelling any call still running. In async code, await the methods: a synchronous call made there blocks the event loop until the reply arrives.
 
 For example, GEPA's reflection model, where `trainset`, `valset` and `adapter` are your GEPA task data and adapter:
 
 ```python
 import gepa
 
-from nemo_gym.client import ModelServerTextClient
+from nemo_gym.client import ModelServerClient
 
-with ModelServerTextClient("policy_model", temperature=1.0) as reflection_lm:
+with ModelServerClient("policy_model", temperature=1.0) as reflection_lm:
     result = gepa.optimize(
         seed_candidate={"system_prompt": "You are a helpful assistant."},
         trainset=trainset,
@@ -111,6 +115,8 @@ with ModelServerTextClient("policy_model", temperature=1.0) as reflection_lm:
         max_metric_calls=150,
     )
 ```
+
+A library that takes an OpenAI-compatible endpoint, such as the OpenAI SDK or one built on LiteLLM, can use `client.openai_base_url` as its base URL. The model server serves `/v1/responses` and `/v1/chat/completions` there with its own configured model and credentials, so the library's model name and API key are not used.
 
 ## Observe model calls
 

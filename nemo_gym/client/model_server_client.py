@@ -12,14 +12,14 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""`ModelServerTextClient`: send text to a model server of a running Gym deployment from a script, get text back."""
+"""`ModelServerClient`: call a model server of a running Gym deployment from a script."""
 
 import asyncio
 import atexit
 import threading
-from collections.abc import Mapping
+from collections.abc import Coroutine, Mapping
 from concurrent.futures import Future
-from typing import Any
+from typing import Any, TypeVar
 
 from omegaconf import DictConfig
 
@@ -36,26 +36,32 @@ from nemo_gym.client.http_client import (
 from nemo_gym.client.server_client import ServerClient
 from nemo_gym.config.config_types import BaseServerConfig, HeadServerUnreachableError, ServerRefNotFoundError
 from nemo_gym.config.global_config import DEFAULT_HEAD_SERVER_PORT, MODEL_SERVER_TYPE_KEY_NAME
-from nemo_gym.core.responses_api_types import NeMoGymResponseCreateParamsNonStreaming, NeMoGymResponseInput
+from nemo_gym.core.responses_api_types import (
+    NeMoGymResponse,
+    NeMoGymResponseCreateParamsNonStreaming,
+    NeMoGymResponseInput,
+)
 from nemo_gym.verifiers import final_text
 
 
 Prompt = str | NeMoGymResponseInput
 
+_T = TypeVar("_T")
+
 _RESPONSES_PATH = "/v1/responses"
 
-# One event loop thread serves the synchronous calls of every client in the process. Gym's HTTP client is
-# process-wide and bound to the loop it was made on, so a loop per client, or `asyncio.run` per call, would close
-# and rebuild it on every switch. `_loop_users` counts the clients and routed calls that hold the loop; the last
-# release stops it.
+# One event loop thread serves the calls of every client in the process. Gym's HTTP client is process-wide and bound
+# to the loop it was made on, so a loop per client, or `asyncio.run` per call, would close and rebuild it on every
+# switch. `_loop_users` counts the clients that hold the loop; the last release stops it. A loop stops while
+# `_LOOP_LOCK` is held, so a new loop cannot start and bind the HTTP client until the old loop has closed its own.
 _LOOP_LOCK = threading.Lock()
 _loop: asyncio.AbstractEventLoop | None = None
 _loop_thread: threading.Thread | None = None
 _loop_users = 0
 
 
-class ModelServerTextClient:
-    """Send text to a model server declared in a running Gym deployment and get the reply text back.
+class ModelServerClient:
+    """Call a model server declared in a running Gym deployment from a script.
 
     For a script that is not a Gym server, such as a prompt optimizer, a data generator or a judge, so that its model
     calls go through Gym's model server as rollouts' calls do. Start the servers first (`gym env start`). A Gym server
@@ -66,13 +72,17 @@ class ModelServerTextClient:
     Responses API request fields sent with every call, such as `temperature` or `max_output_tokens`; a call's own
     `**params` override them.
 
-    Await `generate` in async code. Call the client itself in synchronous code: `client("prompt")` returns the reply
-    text, so the client can be passed where a library expects a `Callable[[str], str]`, such as GEPA's
-    `reflection_lm`. Both work from any number of threads and event loops at once; a synchronous call made on a
-    thread that runs an event loop blocks that loop until the reply arrives. Every call runs on one background event
-    loop thread that the process's clients share, from a client's first call until it closes, so Gym's process-wide
-    HTTP client stays on that loop. Call `close` (or use the client as a context manager) when done: the last client
-    to close stops that thread, and it is stopped at interpreter exit otherwise.
+    - `responses` returns the model server's whole Responses API response, with its output items and usage.
+    - `generate_text` returns only the reply text.
+    - Calling the client itself is the synchronous form of `generate_text`, so the client can be passed where a
+      library expects a `Callable[[str], str]`, such as GEPA's `reflection_lm`.
+    - `openai_base_url` is the model server's OpenAI-compatible base URL, for a library that takes one instead.
+
+    The methods work from any number of threads and event loops at once; a synchronous call made on a thread that
+    runs an event loop blocks that loop until the reply arrives. Every call runs on one background event loop thread
+    that the process's clients share, from a client's first call until it closes, so Gym's process-wide HTTP client
+    stays on that loop. Call `close` (or use the client as a context manager) when done: the last client to close
+    stops that thread, and it is stopped at interpreter exit otherwise.
     """
 
     def __init__(
@@ -100,24 +110,40 @@ class ModelServerTextClient:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._closed = False
 
-    async def generate(self, prompt: Prompt, /, **params: Any) -> str:
+    @property
+    def openai_base_url(self) -> str:
+        """The model server's base URL for an OpenAI-compatible client, ending in `/v1`.
+
+        The model server serves `/v1/responses` and `/v1/chat/completions` under it and uses its own configured model
+        and credentials, so the client's model name and API key are not used. Calls through it do not use this client's
+        `**params` or background loop.
+        """
+        return self._server_client._resolve_base_url(self.model_server) + "/v1"
+
+    async def responses(self, prompt: Prompt, /, **params: Any) -> NeMoGymResponse:
+        """Send `prompt` (text, or Responses API input items) to the model server and return its whole response.
+
+        Raises `aiohttp.ClientResponseError` when the model server answers with an error, and a pydantic
+        `ValidationError` when `params` are not Responses API request fields or the reply is not a Responses API
+        response.
+        """
+        return NeMoGymResponse.model_validate(await self._on_loop(self._post(prompt, params)))
+
+    async def generate_text(self, prompt: Prompt, /, **params: Any) -> str:
         """Send `prompt` (text, or Responses API input items) to the model server and return the reply text.
 
         A reply cut off by `max_output_tokens` after some text returns that text. Raises `aiohttp.ClientResponseError`
-        when the model server answers with an error, and `ValueError` when its reply has no message, such as a reply
-        cut off before any text.
+        when the model server answers with an error, `ValueError` when its reply has no message, such as a reply cut off
+        before any text, and a pydantic `ValidationError` when `params` are not Responses API request fields.
         """
-        loop = self._hold_loop()
-        if _running_loop() is loop:
-            return await self._generate(prompt, params)
-        return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(self._generate(prompt, params), loop))
+        return await self._on_loop(self._text(prompt, params))
 
     def __call__(self, prompt: Prompt, /, **params: Any) -> str:
-        """The synchronous form of `generate`."""
+        """The synchronous form of `generate_text`."""
         loop = self._hold_loop()
         if _running_loop() is loop:
             raise RuntimeError("A synchronous model server call cannot run on the client's own event loop thread.")
-        future: Future[str] = asyncio.run_coroutine_threadsafe(self._generate(prompt, params), loop)
+        future: Future[str] = asyncio.run_coroutine_threadsafe(self._text(prompt, params), loop)
         try:
             return future.result()
         except BaseException:
@@ -125,16 +151,19 @@ class ModelServerTextClient:
             raise
 
     def close(self) -> None:
-        """Release the background loop thread; the last client to close stops it. Later calls raise."""
+        """Release the background loop thread; the last client to close stops it. Later calls raise.
+
+        Calls of any client still running when the last client closes are cancelled.
+        """
         with self._lock:
+            if self._loop is not None and _running_loop() is self._loop:
+                raise RuntimeError("A model server client cannot be closed from its own event loop thread.")
             loop, self._loop = self._loop, None
             self._closed = True
         if loop is not None:
-            if _running_loop() is loop:
-                raise RuntimeError("A model server client cannot be closed from its own event loop thread.")
             _release_loop(loop)
 
-    def __enter__(self) -> "ModelServerTextClient":
+    def __enter__(self) -> "ModelServerClient":
         return self
 
     def __exit__(self, *exc_info: object) -> None:
@@ -150,13 +179,27 @@ class ModelServerTextClient:
                 self._loop = _acquire_loop()
             return self._loop
 
-    async def _generate(self, prompt: Prompt, params: Mapping[str, Any]) -> str:
+    async def _on_loop(self, call: Coroutine[Any, Any, _T]) -> _T:
+        """Await `call` on the background loop."""
+        try:
+            loop = self._hold_loop()
+        except BaseException:
+            call.close()
+            raise
+        if _running_loop() is loop:
+            return await call
+        return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(call, loop))
+
+    async def _post(self, prompt: Prompt, params: Mapping[str, Any]) -> Any:
         _bind_http_client_to_running_loop(self._server_client)
         body = NeMoGymResponseCreateParamsNonStreaming(input=prompt, **{**self._params, **params})
         response = await self._server_client.post(server_name=self.model_server, url_path=_RESPONSES_PATH, json=body)
         content = await response.read()
         await raise_for_status(response, content)
-        reply = await get_response_json(response)
+        return await get_response_json(response)
+
+    async def _text(self, prompt: Prompt, params: Mapping[str, Any]) -> str:
+        reply = await self._post(prompt, params)
         output = reply.get("output") if isinstance(reply, Mapping) else None
         if not any(isinstance(item, Mapping) and item.get("type", "message") == "message" for item in output or []):
             status = reply.get("status") if isinstance(reply, Mapping) else None
@@ -228,7 +271,7 @@ def _acquire_loop() -> asyncio.AbstractEventLoop:
             loop = asyncio.new_event_loop()
             started = threading.Event()
             loop.call_soon(started.set)
-            thread = threading.Thread(target=loop.run_forever, name="nemo-gym-model-server-text", daemon=True)
+            thread = threading.Thread(target=loop.run_forever, name="nemo-gym-model-server-client", daemon=True)
             thread.start()
             started.wait()
             _loop, _loop_thread = loop, thread
@@ -247,7 +290,7 @@ def _release_loop(loop: asyncio.AbstractEventLoop) -> None:
             return
         thread = _loop_thread
         _loop = _loop_thread = None
-    _shutdown_loop(loop, thread)
+        _shutdown_loop(loop, thread)
 
 
 def _stop_loop() -> None:
@@ -257,8 +300,8 @@ def _stop_loop() -> None:
         loop, thread = _loop, _loop_thread
         _loop = _loop_thread = None
         _loop_users = 0
-    if loop is not None:
-        _shutdown_loop(loop, thread)
+        if loop is not None:
+            _shutdown_loop(loop, thread)
 
 
 def _shutdown_loop(loop: asyncio.AbstractEventLoop, thread: threading.Thread | None) -> None:

@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Tests for `nemo_gym.client.model_server_text`, against a real HTTP head server and model server on localhost."""
+"""Tests for `nemo_gym.client.model_server_client`, against a real HTTP head server and model server on localhost."""
 
 import asyncio
 import json
@@ -28,13 +28,14 @@ from aiohttp import ClientResponseError, web
 from pydantic import ValidationError
 
 import nemo_gym.client.http_client as http_client
-import nemo_gym.client.model_server_text as model_server_text
-from nemo_gym.client.model_server_text import ModelServerTextClient
+import nemo_gym.client.model_server_client as model_server_client
+from nemo_gym.client.model_server_client import ModelServerClient
 from nemo_gym.config.config_types import BaseServerConfig, HeadServerUnreachableError, ServerRefNotFoundError
 from nemo_gym.config.global_config import NEMO_GYM_CONFIG_DICT_ENV_VAR_NAME, NEMO_GYM_CONFIG_DICT_FILE_ENV_VAR_NAME
+from nemo_gym.core.responses_api_types import NeMoGymResponse
 
 
-_LOOP_THREAD_NAME = "nemo-gym-model-server-text"
+_LOOP_THREAD_NAME = "nemo-gym-model-server-client"
 
 
 @dataclass
@@ -65,6 +66,42 @@ def _reply_text(body: dict) -> str:
     return f"echo {prompt} (temperature {body.get('temperature')})"
 
 
+def _message(item_id: str, text: str) -> dict:
+    return {
+        "type": "message",
+        "id": item_id,
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": text, "annotations": []}],
+    }
+
+
+def _full_reply(text: str) -> dict:
+    """A complete Responses API response: reasoning, a first message, then the final one."""
+    return {
+        "id": "resp_1",
+        "object": "response",
+        "created_at": 0,
+        "model": "stub-model",
+        "status": "completed",
+        "parallel_tool_calls": True,
+        "tool_choice": "auto",
+        "tools": [],
+        "output": [
+            {"type": "reasoning", "id": "rs_1", "summary": [{"type": "summary_text", "text": "thinking"}]},
+            _message("msg_1", "draft"),
+            _message("msg_2", text),
+        ],
+        "usage": {
+            "input_tokens": 3,
+            "output_tokens": 5,
+            "total_tokens": 8,
+            "input_tokens_details": {"cached_tokens": 0},
+            "output_tokens_details": {"reasoning_tokens": 2},
+        },
+    }
+
+
 @pytest.fixture
 def deployment(monkeypatch: pytest.MonkeyPatch) -> Iterator[StubDeployment]:
     monkeypatch.delenv(NEMO_GYM_CONFIG_DICT_ENV_VAR_NAME, raising=False)
@@ -75,6 +112,7 @@ def deployment(monkeypatch: pytest.MonkeyPatch) -> Iterator[StubDeployment]:
         "global_aiohttp_connector_limit": 4321,
         "policy_model": {"responses_api_models": {"openai_model": {"host": "127.0.0.1", "port": stub.port}}},
         "judge_model": {"responses_api_models": {"openai_model": {"host": "127.0.0.1", "port": stub.port}}},
+        "wildcard_model": {"responses_api_models": {"openai_model": {"host": "0.0.0.0", "port": stub.port}}},
         "math": {"resources_servers": {"math_with_judge": {"host": "127.0.0.1", "port": stub.port}}},
     }
 
@@ -96,15 +134,7 @@ def deployment(monkeypatch: pytest.MonkeyPatch) -> Iterator[StubDeployment]:
             return web.json_response(
                 {"output": [], "status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}}
             )
-        message = {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "draft"}]}
-        final = {
-            "type": "message",
-            "role": "assistant",
-            "content": [{"type": "output_text", "text": _reply_text(body)}],
-        }
-        return web.json_response(
-            {"output": [{"type": "reasoning", "summary": []}, message, final], "status": "completed"}
-        )
+        return web.json_response(_full_reply(_reply_text(body)))
 
     app = web.Application()
     app.router.add_get("/global_config_dict_yaml", global_config)
@@ -119,7 +149,7 @@ def deployment(monkeypatch: pytest.MonkeyPatch) -> Iterator[StubDeployment]:
     try:
         yield stub
     finally:
-        model_server_text._stop_loop()
+        model_server_client._stop_loop()
         http_client.global_aiohttp_client_exit()
         asyncio.run_coroutine_threadsafe(runner.cleanup(), loop).result(timeout=10)
         loop.call_soon_threadsafe(loop.stop)
@@ -134,11 +164,14 @@ def _loop_thread_alive() -> bool:
 async def test_generate_returns_the_final_message_text_and_sends_only_the_given_fields(
     deployment: StubDeployment,
 ) -> None:
-    client = ModelServerTextClient("policy_model", head_server=deployment.head_server, temperature=0.5)
+    client = ModelServerClient("policy_model", head_server=deployment.head_server, temperature=0.5)
     try:
-        assert await client.generate("hello") == "echo hello (temperature 0.5)"
-        assert await client.generate("hello", temperature=0.0, max_output_tokens=64) == "echo hello (temperature 0.0)"
-        assert await client.generate([{"role": "user", "content": "a"}, {"role": "user", "content": "b"}]) == (
+        assert await client.generate_text("hello") == "echo hello (temperature 0.5)"
+        assert (
+            await client.generate_text("hello", temperature=0.0, max_output_tokens=64)
+            == "echo hello (temperature 0.0)"
+        )
+        assert await client.generate_text([{"role": "user", "content": "a"}, {"role": "user", "content": "b"}]) == (
             "echo a / b (temperature 0.5)"
         )
 
@@ -150,24 +183,24 @@ async def test_generate_returns_the_final_message_text_and_sends_only_the_given_
 
 
 def test_sync_call_works_in_a_thread_without_an_event_loop(deployment: StubDeployment) -> None:
-    with ModelServerTextClient("policy_model", head_server=deployment.head_server) as reflection_lm:
+    with ModelServerClient("policy_model", head_server=deployment.head_server) as reflection_lm:
         assert reflection_lm("improve this prompt") == "echo improve this prompt (temperature None)"
         assert reflection_lm("again", temperature=1.0) == "echo again (temperature 1.0)"
         assert _loop_thread_alive()
 
 
 async def test_sync_call_works_in_a_thread_that_runs_an_event_loop(deployment: StubDeployment) -> None:
-    with ModelServerTextClient("policy_model", head_server=deployment.head_server) as reflection_lm:
+    with ModelServerClient("policy_model", head_server=deployment.head_server) as reflection_lm:
         assert reflection_lm("from async code") == "echo from async code (temperature None)"
-        # generate runs on the same background loop, so Gym's HTTP client stays on one loop.
-        assert await reflection_lm.generate("awaited") == "echo awaited (temperature None)"
-        assert http_client._GLOBAL_AIOHTTP_CLIENT_LOOP is model_server_text._loop
+        # generate_text runs on the same background loop, so Gym's HTTP client stays on one loop.
+        assert await reflection_lm.generate_text("awaited") == "echo awaited (temperature None)"
+        assert http_client._GLOBAL_AIOHTTP_CLIENT_LOOP is model_server_client._loop
 
 
 def test_sync_calls_from_many_threads_run_concurrently(deployment: StubDeployment) -> None:
     deployment.delay_s = 0.2
     prompts = [f"candidate {index}" for index in range(8)]
-    with ModelServerTextClient("policy_model", head_server=deployment.head_server) as reflection_lm:
+    with ModelServerClient("policy_model", head_server=deployment.head_server) as reflection_lm:
         with ThreadPoolExecutor(max_workers=len(prompts)) as pool:
             replies = list(pool.map(reflection_lm, prompts))
 
@@ -177,17 +210,17 @@ def test_sync_calls_from_many_threads_run_concurrently(deployment: StubDeploymen
 
 def test_an_undeclared_model_server_is_named_with_the_declared_ones(deployment: StubDeployment) -> None:
     with pytest.raises(ServerRefNotFoundError) as error:
-        ModelServerTextClient("polcy_model", head_server=deployment.head_server)
+        ModelServerClient("polcy_model", head_server=deployment.head_server)
 
     message = str(error.value)
     assert "'polcy_model' is not declared" in message
     assert f"127.0.0.1:{deployment.port}" in message
-    assert "judge_model, policy_model." in message
+    assert "judge_model, policy_model, wildcard_model." in message
 
 
 def test_a_resources_server_is_not_a_model_server(deployment: StubDeployment) -> None:
     with pytest.raises(ServerRefNotFoundError, match="'math' is not declared"):
-        ModelServerTextClient("math", head_server=deployment.head_server)
+        ModelServerClient("math", head_server=deployment.head_server)
 
 
 def test_an_unreachable_head_server_names_the_model_server_and_the_address(
@@ -198,7 +231,7 @@ def test_an_unreachable_head_server_names_the_model_server_and_the_address(
     port = _free_port()
 
     with pytest.raises(HeadServerUnreachableError) as error:
-        ModelServerTextClient("policy_model", head_server=BaseServerConfig(host="127.0.0.1", port=port))
+        ModelServerClient("policy_model", head_server=BaseServerConfig(host="127.0.0.1", port=port))
 
     message = str(error.value)
     assert f"head server at 127.0.0.1:{port}" in message
@@ -208,11 +241,11 @@ def test_an_unreachable_head_server_names_the_model_server_and_the_address(
 
 def test_request_fields_are_checked_when_the_client_is_built(deployment: StubDeployment) -> None:
     with pytest.raises(ValidationError, match="temprature"):
-        ModelServerTextClient("policy_model", head_server=deployment.head_server, temprature=0.5)
+        ModelServerClient("policy_model", head_server=deployment.head_server, temprature=0.5)
 
 
 def test_model_server_errors_and_replies_without_a_message_raise(deployment: StubDeployment) -> None:
-    with ModelServerTextClient("policy_model", head_server=deployment.head_server) as reflection_lm:
+    with ModelServerClient("policy_model", head_server=deployment.head_server) as reflection_lm:
         with pytest.raises(ClientResponseError) as http_error:
             reflection_lm("fail")
         assert http_error.value.status == 400
@@ -223,8 +256,8 @@ def test_model_server_errors_and_replies_without_a_message_raise(deployment: Stu
 def test_close_stops_the_loop_thread_after_the_last_client_and_closes_the_http_client(
     deployment: StubDeployment,
 ) -> None:
-    first = ModelServerTextClient("policy_model", head_server=deployment.head_server)
-    second = ModelServerTextClient("judge_model", head_server=deployment.head_server)
+    first = ModelServerClient("policy_model", head_server=deployment.head_server)
+    second = ModelServerClient("judge_model", head_server=deployment.head_server)
     assert first("one") == "echo one (temperature None)"
     assert second("two") == "echo two (temperature None)"
 
@@ -239,7 +272,7 @@ def test_close_stops_the_loop_thread_after_the_last_client_and_closes_the_http_c
         first("after close")
 
     # A new client after shutdown starts the loop thread again.
-    with ModelServerTextClient("policy_model", head_server=deployment.head_server) as third:
+    with ModelServerClient("policy_model", head_server=deployment.head_server) as third:
         assert third("four") == "echo four (temperature None)"
     assert not _loop_thread_alive()
 
@@ -247,22 +280,22 @@ def test_close_stops_the_loop_thread_after_the_last_client_and_closes_the_http_c
 def test_a_sync_call_after_an_asyncio_run_keeps_the_deployments_http_client_settings(
     deployment: StubDeployment,
 ) -> None:
-    with ModelServerTextClient("policy_model", head_server=deployment.head_server) as client:
-        assert asyncio.run(client.generate("first")) == "echo first (temperature None)"
+    with ModelServerClient("policy_model", head_server=deployment.head_server) as client:
+        assert asyncio.run(client.generate_text("first")) == "echo first (temperature None)"
         assert client("second") == "echo second (temperature None)"
 
-        assert http_client._GLOBAL_AIOHTTP_CLIENT_LOOP is model_server_text._loop
+        assert http_client._GLOBAL_AIOHTTP_CLIENT_LOOP is model_server_client._loop
         assert http_client._GLOBAL_AIOHTTP_CLIENT_CONFIG.global_aiohttp_connector_limit == 4321
-        assert asyncio.run(client.generate("third")) == "echo third (temperature None)"
+        assert asyncio.run(client.generate_text("third")) == "echo third (temperature None)"
 
 
 async def test_a_generate_in_flight_survives_another_clients_close(deployment: StubDeployment) -> None:
     deployment.delay_s = 0.3
-    awaiting = ModelServerTextClient("policy_model", head_server=deployment.head_server)
-    holder = ModelServerTextClient("judge_model", head_server=deployment.head_server)
+    awaiting = ModelServerClient("policy_model", head_server=deployment.head_server)
+    holder = ModelServerClient("judge_model", head_server=deployment.head_server)
     assert holder("start the loop") == "echo start the loop (temperature None)"
 
-    call = asyncio.create_task(awaiting.generate("in flight"))
+    call = asyncio.create_task(awaiting.generate_text("in flight"))
     await asyncio.sleep(0.1)
     await asyncio.to_thread(holder.close)
 
@@ -276,27 +309,27 @@ def test_clients_opening_and_closing_concurrently_keep_the_loop_for_open_clients
     deployment: StubDeployment,
 ) -> None:
     def open_call_close(index: int) -> str:
-        with ModelServerTextClient("policy_model", head_server=deployment.head_server) as client:
+        with ModelServerClient("policy_model", head_server=deployment.head_server) as client:
             return client(f"round {index}")
 
     with ThreadPoolExecutor(max_workers=8) as pool:
         replies = list(pool.map(open_call_close, range(40)))
 
     assert replies == [f"echo round {index} (temperature None)" for index in range(40)]
-    assert model_server_text._loop_users == 0
+    assert model_server_client._loop_users == 0
     assert not _loop_thread_alive()
 
 
 def test_a_sync_call_on_the_clients_own_loop_thread_raises_instead_of_deadlocking(
     deployment: StubDeployment,
 ) -> None:
-    with ModelServerTextClient("policy_model", head_server=deployment.head_server) as client:
+    with ModelServerClient("policy_model", head_server=deployment.head_server) as client:
         client("start the loop")
 
         async def call_synchronously() -> str:
             return client("from the loop thread")
 
-        future = asyncio.run_coroutine_threadsafe(call_synchronously(), model_server_text._loop)
+        future = asyncio.run_coroutine_threadsafe(call_synchronously(), model_server_client._loop)
         with pytest.raises(RuntimeError, match="own event loop thread"):
             future.result(timeout=10)
 
@@ -305,8 +338,8 @@ async def test_a_generate_in_flight_keeps_its_http_session_when_the_first_sync_c
     deployment: StubDeployment,
 ) -> None:
     deployment.delay_s = 0.3
-    with ModelServerTextClient("policy_model", head_server=deployment.head_server) as client:
-        in_flight = asyncio.create_task(client.generate("async first"))
+    with ModelServerClient("policy_model", head_server=deployment.head_server) as client:
+        in_flight = asyncio.create_task(client.generate_text("async first"))
         await asyncio.sleep(0.1)
         sync_reply = await asyncio.to_thread(client, "sync second")
 
@@ -322,24 +355,87 @@ def test_first_calls_racing_a_slow_loop_start_hold_the_loop_once(
             time.sleep(0.2)
             super().run()
 
-    monkeypatch.setattr(model_server_text.threading, "Thread", SlowStartThread)
-    client = ModelServerTextClient("policy_model", head_server=deployment.head_server)
+    monkeypatch.setattr(model_server_client.threading, "Thread", SlowStartThread)
+    client = ModelServerClient("policy_model", head_server=deployment.head_server)
     with ThreadPoolExecutor(max_workers=4) as pool:
         replies = list(pool.map(client, ["a", "b", "c", "d"]))
     assert replies == [f"echo {prompt} (temperature None)" for prompt in "abcd"]
-    assert model_server_text._loop_users == 1
+    assert model_server_client._loop_users == 1
 
     client.close()
-    assert model_server_text._loop_users == 0
+    assert model_server_client._loop_users == 0
     assert not _loop_thread_alive()
 
 
 def test_a_call_can_override_the_responses_prompt_field(deployment: StubDeployment) -> None:
-    with ModelServerTextClient(
-        "policy_model", head_server=deployment.head_server, prompt={"id": "template_a"}
-    ) as client:
+    with ModelServerClient("policy_model", head_server=deployment.head_server, prompt={"id": "template_a"}) as client:
         client("question")
         client("question", prompt={"id": "template_b"})
 
     assert deployment.bodies[0]["prompt"] == {"id": "template_a"}
     assert deployment.bodies[1]["prompt"] == {"id": "template_b"}
+
+
+async def test_responses_returns_the_whole_response_with_output_items_and_usage(deployment: StubDeployment) -> None:
+    with ModelServerClient("policy_model", head_server=deployment.head_server) as client:
+        response = await client.responses("hello", max_output_tokens=64)
+
+    assert isinstance(response, NeMoGymResponse)
+    assert [item.type for item in response.output] == ["reasoning", "message", "message"]
+    assert response.usage.output_tokens_details.reasoning_tokens == 2
+    assert deployment.bodies == [{"input": "hello", "max_output_tokens": 64}]
+
+
+def test_openai_base_url_is_the_model_servers_v1_root(deployment: StubDeployment) -> None:
+    with ModelServerClient("policy_model", head_server=deployment.head_server) as client:
+        assert client.openai_base_url == f"http://127.0.0.1:{deployment.port}/v1"
+
+
+def test_openai_base_url_maps_a_wildcard_bind_host_to_loopback(deployment: StubDeployment) -> None:
+    with ModelServerClient("wildcard_model", head_server=deployment.head_server) as client:
+        assert client.openai_base_url == f"http://127.0.0.1:{deployment.port}/v1"
+
+
+def test_an_unknown_field_given_to_a_call_raises_at_the_call(deployment: StubDeployment) -> None:
+    with ModelServerClient("policy_model", head_server=deployment.head_server) as client:
+        with pytest.raises(ValidationError, match="temprature"):
+            client("hello", temprature=0.5)
+    assert deployment.bodies == []
+
+
+def test_close_on_the_loop_thread_raises_and_keeps_the_client_open(deployment: StubDeployment) -> None:
+    client = ModelServerClient("policy_model", head_server=deployment.head_server)
+    client("start the loop")
+
+    async def close_on_loop() -> None:
+        client.close()
+
+    with pytest.raises(RuntimeError, match="own event loop thread"):
+        asyncio.run_coroutine_threadsafe(close_on_loop(), model_server_client._loop).result(timeout=10)
+    assert client("still open") == "echo still open (temperature None)"
+    client.close()
+    assert model_server_client._loop_users == 0
+    assert not _loop_thread_alive()
+
+
+def test_a_client_starting_while_the_last_one_closes_keeps_its_http_session(
+    deployment: StubDeployment, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    close_http_client = model_server_client.close_global_aiohttp_client
+
+    async def slow_close() -> None:
+        await asyncio.sleep(0.3)
+        await close_http_client()
+
+    monkeypatch.setattr(model_server_client, "close_global_aiohttp_client", slow_close)
+    first = ModelServerClient("policy_model", head_server=deployment.head_server)
+    second = ModelServerClient("judge_model", head_server=deployment.head_server)
+    first("start the loop")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        closing = pool.submit(first.close)
+        time.sleep(0.1)
+        calling = pool.submit(second, "during shutdown")
+        closing.result(timeout=10)
+        assert calling.result(timeout=10) == "echo during shutdown (temperature None)"
+    second.close()
