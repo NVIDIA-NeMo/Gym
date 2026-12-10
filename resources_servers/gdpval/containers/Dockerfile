@@ -76,6 +76,7 @@ COPY gdpval_aa_v2_python_requirements.txt /opt/gdpval/aa_v2_python_requirements.
 COPY gdpval_aa_v2_apt_closure.txt /opt/gdpval/aa_v2_apt_closure.txt
 COPY gdpval_aa_v2_arm64_exclusions.txt /opt/gdpval/aa_v2_arm64_exclusions.txt
 COPY verify_gdpval_sandbox.py /opt/gdpval/verify_gdpval_sandbox.py
+COPY gdpval_python_overrides.txt /opt/gdpval/python_overrides.txt
 
 # Top-level packages only. The published 762-entry list is a transitive
 # closure, so most of it arrives as dependencies of the names below;
@@ -221,14 +222,15 @@ EOF
 # Deliberately NOT upgrading pip. Debian installs pip without a RECORD
 # file, so `pip install --upgrade pip` fails at the uninstall step with
 # `uninstall-no-record-file` and takes the whole build down. Debian's pip
-# resolves the pinned manifest fine, and pinning the resolver to whatever
-# trixie ships is one less thing drifting between builds.
-# --ignore-installed is load-bearing, not defensive. Several pins are also
+# bootstraps the pinned uv resolver, which supports the Pillow override
+# required by MoviePy's upper bound.
+# --ignore-installed protects the pip bootstrap. Several manifest pins are also
 # shipped as dpkg-managed python3-* packages pulled in by gdal-bin and yq
 # (tomlkit, xmltodict, yaml, numpy, argcomplete). Those have no RECORD
 # file, so pip cannot uninstall them to put its own version on top and
-# aborts the whole install with uninstall-no-record-file. Installing over
-# them puts the pinned copy in /usr/local/lib/python3/dist-packages, which
+# aborts the whole install with uninstall-no-record-file. uv handles the
+# manifest installation below. Installing over these distributions puts
+# the pinned copy in /usr/local/lib/python3/dist-packages, which
 # Debian places ahead of /usr/lib/python3/dist-packages on sys.path, so the
 # pinned version is the one that imports. The published closure has the
 # same overlap (python3-numpy 2.2.4 alongside the numpy 2.4.4 pin), so this
@@ -268,7 +270,9 @@ echo "[gdpval sandbox] installing $(wc -l < "$EFFECTIVE") pins on $ARCH"
 # This MUST fully succeed: a pin that will not install means this image is not
 # the advertised sandbox, and shipping it anyway would silently invalidate
 # every rollout run in it.
-$PIP -r "$EFFECTIVE"
+$PIP uv==0.11.29
+uv --no-config pip install --system --break-system-packages --reinstall \
+    --overrides /opt/gdpval/python_overrides.txt -r "$EFFECTIVE"
 EOF
 
 # Fail loud if the pinned install did not land what the prompt advertises.

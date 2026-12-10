@@ -1,18 +1,15 @@
-# GDPval-AA v2 Python package manifest — VERBATIM SNAPSHOT, DO NOT HAND-EDIT.
+# GDPval-AA v2 Python package manifest with targeted security updates.
 #
 # Source: https://artificialanalysis.ai/methodology/intelligence-benchmarking#gdpval-aa
 #         ("GDPval-AA v2" -> "View all 419 Python packages")
-# Snapshot taken: 2026-09-11. 419 packages, exactly as published.
+# Snapshot taken: 2026-09-11. 419 packages before and after the targeted updates.
 #
-# This is a full `pip freeze` of the reference E2B sandbox (x86_64, Debian 13
-# trixie, CPython 3.13), so it includes transitive dependencies as well as the
-# packages Artificial Analysis installs directly. Installing it verbatim is what
-# makes our Apptainer sandbox byte-comparable to the one the published scores
-# were produced in; re-resolving it loosely lets versions drift away from the
-# reference environment.
+# Gym PR #7375 updates dnspython, fsspec, nltk, pillow and weasyprint.
+# Other pins keep the published reference sandbox's package versions.
+# The Pillow override permits MoviePy's stale upper bound during installation.
 #
-# To refresh: re-extract the list from the methodology page and replace this
-# file wholesale. Do not add or remove individual pins by hand.
+# To refresh the baseline, re-extract the list from the methodology page and
+# carry forward the targeted security updates.
 CairoSVG==2.9.0
 Deprecated==1.3.1
 Faker==40.13.0
@@ -102,7 +99,7 @@ debugpy==1.8.20
 decorator==5.2.1
 defusedxml==0.7.1
 distro==1.9.0
-dnspython==2.8.0
+dnspython==2.9.2
 docx2txt==0.9
 duckdb==1.5.2
 einops==0.8.2
@@ -129,7 +126,7 @@ fpdf2==2.8.7
 fqdn==1.5.1
 freetype-py==2.5.1
 frozenlist==1.8.0
-fsspec==2026.3.0
+fsspec==2026.6.0
 future==1.0.0
 gTTS==2.5.4
 gensim==4.4.0
@@ -227,7 +224,7 @@ ndindex==1.10.1
 nest-asyncio==1.6.0
 networkx==3.6.1
 nlopt==2.10.0
-nltk==3.9.4
+nltk==3.10.4
 notebook==7.5.5
 notebook_shim==0.2.4
 numba==0.65.0
@@ -256,7 +253,7 @@ pdfplumber==0.11.9
 pdfrw==0.4
 pedalboard==0.9.22
 pexpect==4.9.0
-pillow==11.3.0
+pillow==13.0.0
 platformdirs==4.9.6
 playwright==1.59.0
 plotly==6.7.0
@@ -413,7 +410,7 @@ wasabi==1.1.3
 watchfiles==1.1.1
 wcwidth==0.6.0
 weasel==1.0.0
-weasyprint==68.1
+weasyprint==70.0
 webcolors==25.10.0
 webencodings==0.5.1
 websocket-client==1.9.0
