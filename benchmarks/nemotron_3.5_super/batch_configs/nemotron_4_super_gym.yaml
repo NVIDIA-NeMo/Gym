@@ -31,7 +31,7 @@ allow_openai_version_skew: true
 # One switch for model-call observability and token ID capture: ++observability_enabled=true.
 # Capture directories are only used when enabled; the launcher supplies NEMO_GYM_RUN_ID.
 observability_enabled: false
-model_call_capture_dir: ${oc.select:results_dir,${oc.env:PWD}/results}/model-calls/${oc.env:NEMO_GYM_RUN_ID,local}
+model_call_capture_dir: ${oc.select:results_dir,results}/model-calls/${oc.env:NEMO_GYM_RUN_ID,local}
 token_id_capture:
   enabled: ${observability_enabled}
   all_agents: ${observability_enabled}
