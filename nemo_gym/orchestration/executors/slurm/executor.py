@@ -193,7 +193,12 @@ class SlurmExecutor(ChainRecovery, JudgeJobs, BaseExecutor, Resubmittable, Termi
                 output = conn.run(
                     submission_env
                     + token_export
-                    + [_sbatch_command(name, remote_run_dir / name / "job.sh") for name in benchmark_names]
+                    + [
+                        _sbatch_command(
+                            name, remote_run_dir / name / "job.sh", allocation_launcher=compute.allocation_launcher
+                        )
+                        for name in benchmark_names
+                    ]
                 )
                 record = self._build_record(
                     cluster,

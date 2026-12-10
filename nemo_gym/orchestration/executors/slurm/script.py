@@ -234,6 +234,7 @@ def _render_service_command(
     end_step_on_task_exit: bool = True,
     *,
     account: str | None = None,
+    allocation_step: bool = False,
 ) -> str:
     var = bash_var(name)
     env_prefix = _resolve_env(env) if env else ""
@@ -271,6 +272,9 @@ def _render_service_command(
     # Some sites validate each step against the user default account unless it is explicit.
     # Use the owning allocation account consistently for services, telemetry and drivers.
     account_flag = f" --account={shlex.quote(account)}" if account else ""
+    if allocation_step:
+        step_flags += " --exact --gpus=0 --cpus-per-task=1"
+        account_flag = ' --account="${SLURM_JOB_ACCOUNT:?}"'
     return (
         f"# service: {name}\n"
         f"{env_prefix}srun --overlap{node_flags}{container_flags}{step_flags}{account_flag}"
@@ -837,6 +841,9 @@ def _render_collector_service(
         # Not watched: losing the collector costs telemetry, not the run, so its step keeps Slurm's defaults.
         end_step_on_task_exit=False,
         account=account,
+        allocation_step=any(
+            isinstance(c, SlurmComputeConfig) and c.allocation_launcher is not None for c in config.compute.values()
+        ),
         **container_kwargs,
     )
 
@@ -1177,7 +1184,8 @@ def build_sbatch_script(
     resume_prologue = render_resume_prologue(resume) if resume else ""
 
     total_nodes, total_ntasks = _node_totals(compute)
-    is_multi_node = total_nodes > 1
+    shared_allocation = compute.allocation_launcher is not None
+    is_multi_node = total_nodes > 1 or shared_allocation
     gpus_per_node_values = [
         pool.gpus_per_node for pool in compute.node_pools.values() if pool.gpus_per_node is not None
     ]
@@ -1193,6 +1201,8 @@ def build_sbatch_script(
         )
         if block
     )
+    if shared_allocation:
+        ray_prelude = 'set -uo pipefail\ngym_nodes=("${GYM_EVAL_NODE:?allocation launcher must set GYM_EVAL_NODE}")'
 
     offsets = _pool_offsets(compute)
     observed = otel_active(config)
@@ -1388,6 +1398,11 @@ def build_sbatch_script(
     driver_node_flags = (
         f' --nodelist="${{gym_nodes[{driver_node}]}}" --nodes=1 --ntasks=1' if driver_node is not None else ""
     )
+    account_flag = f" --account={shlex.quote(compute.account)}"
+    if shared_allocation:
+        cpus = next(iter(compute.node_pools.values())).extra_args.get("cpus-per-task", "1")
+        driver_node_flags += f" --exact --gpus=0 --cpus-per-task={shlex.quote(cpus)}"
+        account_flag = ' --account="${SLURM_JOB_ACCOUNT:?}"'
     # The driver writes everything relative to the job directory -- `output_path`
     # above is `artifacts/rollouts.jsonl`. `#SBATCH --chdir` sets the cwd of the
     # BATCH script on the host, but inside a Pyxis container the cwd is whatever
@@ -1401,9 +1416,17 @@ def build_sbatch_script(
     driver_mounts_flag = f" --container-mounts={','.join(shlex.quote(m) for m in driver_mounts)}"
     driver_srun = (
         f"{driver_env_prefix}{failure_file}srun --overlap --no-container-mount-home{driver_node_flags}{driver_mounts_flag}"
-        f" --account={shlex.quote(compute.account)} --container-image={shlex.quote(config.driver.container)} "
+        f"{account_flag} --container-image={shlex.quote(config.driver.container)} "
         f"--output={log_path(DRIVER_STEP, _RUNTIME_JOB_ID)} {entrypoint}"
     )
+    if shared_allocation:
+        driver_srun = (
+            f"{driver_srun} &\n_gym_driver_pid=$!\n"
+            "trap 'kill \"$_gym_driver_pid\" 2>/dev/null || :; exit 143' TERM\n"
+            "trap 'kill \"$_gym_driver_pid\" 2>/dev/null || :; exit 130' INT\n"
+            'wait "$_gym_driver_pid"\n_gym_driver_status=$?\n'
+            'trap - TERM INT\n(exit "$_gym_driver_status")'
+        )
     if resume and benchmark.command is None:
         # Run only the saved-state reader, with the same pinned install, image and mounted artifacts as the
         # driver. This step precedes every service; plain host Python need not have Gym installed.

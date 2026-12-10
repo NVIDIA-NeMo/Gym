@@ -121,6 +121,7 @@ Other features use some of these words in their own senses and keep them:
 | --- | --- |
 | **Evaluation** | Run an agent on tasks, score results, and measure performance. See [Evaluation](/about/concepts/evaluation) and the [Evaluate](/evaluation) workflow. |
 | **Benchmark** | Repeatable, versioned evaluation built on an environment: canonical dataset split, prompt configuration, metrics, and comparison protocol. Not every environment is used as a benchmark. See [Benchmarks](/evaluation/benchmarks). |
+| **Allocation launcher** | An orchestration command that submits a Slurm allocation containing a rendered evaluation script and returns its job ID. The script runs inside that allocation. Do not call it an evaluation backend or model server. |
 | **pass@k** | Fraction of tasks with at least one success among *k* rollouts. See [Aggregate Metrics](/evaluation/aggregate-metrics). |
 
 ### Training

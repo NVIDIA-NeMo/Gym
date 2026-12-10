@@ -229,7 +229,14 @@ if (( VLLM_PREFILL_ENGINES_PER_NODE > 1 || VLLM_DECODE_ENGINES_PER_NODE > 1 )) &
     exit 1
 fi
 
-should_run_eval=$(( $# > 0 ))
+EVAL_JOB_SCRIPT=${EVAL_JOB_SCRIPT:-}
+if [[ -n "$EVAL_JOB_SCRIPT" ]]; then
+    if [[ "$EVAL_JOB_SCRIPT" != /* || ! -r "$EVAL_JOB_SCRIPT" || $# != 0 || -n "$SAVE_WARMED_CONTAINER" ]]; then
+        echo "ERROR: EVAL_JOB_SCRIPT requires a readable absolute path, no Gym arguments, and no warmup export." >&2
+        exit 1
+    fi
+fi
+should_run_eval=$(( $# > 0 || ${#EVAL_JOB_SCRIPT} > 0 ))
 if (( should_run_eval )); then
     EXPERIMENT_NAME=$EXPERIMENT_NAME
 
@@ -1407,11 +1414,16 @@ srun --nodes=$NUM_NODES --ntasks=$NUM_NODES --ntasks-per-node=1 --kill-on-bad-ex
     ' bash bash -c "\$vllm_command" &
 server_step=\$!
 cache_warmup_step=""
+eval_step=""
 
 cleanup_server() {
     job_status=\$?
     trap - EXIT INT TERM
     set +e
+    if [[ -n "\$eval_step" ]]; then
+        kill "\$eval_step" 2>/dev/null || true
+        wait "\$eval_step" 2>/dev/null || true
+    fi
     if [[ -n "\$cache_warmup_step" ]]; then
         kill "\$cache_warmup_step" 2>/dev/null || true
         wait "\$cache_warmup_step" 2>/dev/null || true
@@ -1520,20 +1532,31 @@ if (( $should_run_eval )); then
         EVAL_NODE=\${nodes[0]}
     fi
 
-    # @bxyu-nvidia: We need --cpus-per-task=SLURM_CPUS_ON_NODE, otherwise we run into a lot of ServerDisconnectedError and ConnectionResetByPeer errors from Gym servers and vLLM. Not sure what the correlation is
-    ROUTER_NODE="\${nodes[0]}" \
-    ALL_NODES="\${nodes[*]}" \
-    srun --overlap --exact --nodes=1 --ntasks=1 --cpus-per-task=\$SLURM_CPUS_ON_NODE --nodelist="\$EVAL_NODE" --gpus=0 \
-        --container-image=$CONTAINER \
-        --container-name="eval-\$container_attempt" \
-        --container-mounts=$MOUNTS \
-        --container-workdir="\$SLURM_SUBMIT_DIR" \
-        --no-container-mount-home \
-        bash -c '
-            set -euo pipefail
-            cd "\$SLURM_SUBMIT_DIR"
-            exec bash -c "\$eval_command"
-        ' &
+    if [[ -n "\$EVAL_JOB_SCRIPT" ]]; then
+        # The rendered evaluation script owns its srun, image, prepare and export commands.
+        # Its #SBATCH directives are comments here; serving owns the allocation.
+        export GYM_EVAL_NODE="\$EVAL_NODE"
+        export GYM_SERVING_BASE_URL="http://\$(getent hosts "\${nodes[0]}" | awk 'NR == 1 {print \$1}'):$ROUTER_SERVER_PORT/v1"
+        (
+            cd "\$(dirname "\$EVAL_JOB_SCRIPT")"
+            exec bash "\$EVAL_JOB_SCRIPT"
+        ) > "\$(dirname "\$EVAL_JOB_SCRIPT")/logs/slurm-\$SLURM_JOB_ID.out" 2>&1 &
+    else
+        # @bxyu-nvidia: We need --cpus-per-task=SLURM_CPUS_ON_NODE, otherwise we run into a lot of ServerDisconnectedError and ConnectionResetByPeer errors from Gym servers and vLLM. Not sure what the correlation is
+        ROUTER_NODE="\${nodes[0]}" \
+        ALL_NODES="\${nodes[*]}" \
+        srun --overlap --exact --nodes=1 --ntasks=1 --cpus-per-task=\$SLURM_CPUS_ON_NODE --nodelist="\$EVAL_NODE" --gpus=0 \
+            --container-image=$CONTAINER \
+            --container-name="eval-\$container_attempt" \
+            --container-mounts=$MOUNTS \
+            --container-workdir="\$SLURM_SUBMIT_DIR" \
+            --no-container-mount-home \
+            bash -c '
+                set -euo pipefail
+                cd "\$SLURM_SUBMIT_DIR"
+                exec bash -c "\$eval_command"
+            ' &
+    fi
     eval_step=\$!
 
     completed_pid=""
@@ -1576,6 +1599,7 @@ main_job_id=$(
     NEMO_GYM_USER="$cleanup_user" \
     vllm_command="$vllm_command" \
     eval_command="$eval_command" \
+    EVAL_JOB_SCRIPT="$EVAL_JOB_SCRIPT" \
     batch_command="$batch_command" \
     warm_cache_helper="$warm_cache_helper" \
     sbatch \

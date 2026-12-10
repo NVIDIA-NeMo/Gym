@@ -407,6 +407,16 @@ class SlurmComputeConfig(BaseComputeConfig):
     # Snapshot every node's Lustre metadata request counters at each phase of a benchmark's job into
     # `<benchmark dir>/logs/lustre-md-stats-<slurm job id>.tsv`; `gym eval lustre-stats` reads it.
     lustre_md_stats: bool = False
+    # A launcher replaces sbatch and receives the rendered job.sh via {job_script}.
+    # It returns a parsable Slurm job ID and sets GYM_EVAL_NODE inside that allocation.
+    allocation_launcher: list[str] | None = None
+
+    @field_validator("allocation_launcher")
+    @classmethod
+    def _validate_allocation_launcher(cls, command: list[str] | None) -> list[str] | None:
+        if command is not None and (not command or not command[0] or "{job_script}" not in command):
+            raise ValueError("allocation_launcher must be a command containing a separate {job_script} argument")
+        return command
 
     @model_serializer(mode="wrap")
     def _omit_unset_lustre_md_stats(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
@@ -414,6 +424,8 @@ class SlurmComputeConfig(BaseComputeConfig):
         data = handler(self)
         if not self.lustre_md_stats:
             data.pop("lustre_md_stats", None)
+        if self.allocation_launcher is None:
+            data.pop("allocation_launcher", None)
         return data
 
 
@@ -780,6 +792,13 @@ class SubmitConfig(_StrictModel):
         if isinstance(compute, SlurmComputeConfig):
             total_nodes = sum(p.nodes for p in compute.node_pools.values())
             pool_names = set(compute.node_pools)
+            if compute.allocation_launcher is not None:
+                if self.services or self.driver.policy_model:
+                    raise ValueError("allocation_launcher requires an endpoint evaluation without managed services")
+                if total_nodes != 1 or any(p.gpus_per_node for p in compute.node_pools.values()):
+                    raise ValueError("allocation_launcher requires a single CPU evaluation node")
+                if any(b.resume_config is not None for b in self.driver.benchmarks.values()):
+                    raise ValueError("allocation_launcher cannot auto-resume; set benchmark resumable=false")
         else:
             # Kubernetes v1: always exactly one implicit node/pool, sized by gpus_per_node.
             total_nodes = 1

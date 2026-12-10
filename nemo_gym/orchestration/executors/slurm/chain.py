@@ -696,6 +696,11 @@ class ChainRecovery:
         )
         with get_connection(record.hostname) as conn:
             config = self._saved_config(conn, Path(record.run_dir))
+            if any(c.allocation_launcher is not None for c in config.compute.values()):
+                raise ValueError(
+                    "This run uses an allocation launcher; submit it through that launcher again so serving "
+                    "and evaluation share the same lifetime. Standalone evaluation resubmission is unsupported."
+                )
             repin_commands, journals = (
                 self._rerender_commands(
                     record,

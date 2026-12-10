@@ -139,7 +139,7 @@ def _chain_live_check(chain: list[str], live_error: str) -> list[str]:
     ]
 
 
-def _sbatch_command(benchmark: str, script: Path) -> str:
+def _sbatch_command(benchmark: str, script: Path, *, allocation_launcher: list[str] | None = None) -> str:
     """One `sbatch` that reports its own benchmark, exit status and output.
 
     `rc` is captured immediately: `$?` after the `tr` pipeline would be *tr's*
@@ -151,11 +151,12 @@ def _sbatch_command(benchmark: str, script: Path) -> str:
             f"Invalid benchmark name {benchmark!r}: names must match {_VALID_BENCHMARK_NAME.pattern} "
             "so they can be reported back from the submit script."
         )
-    return (
-        f"out=$(sbatch --parsable {shlex.quote(str(script))} 2>&1); rc=$?; "
-        "out=$(echo \"$out\" | tr '\\n' ' '); "
-        f'echo "{_MARKER}{benchmark}:$rc:$out"'
+    command = (
+        shlex.join([str(script) if token == "{job_script}" else token for token in allocation_launcher])
+        if allocation_launcher is not None
+        else f"sbatch --parsable {shlex.quote(str(script))}"
     )
+    return f"out=$({command} 2>&1); rc=$?; out=$(echo \"$out\" | tr '\\n' ' '); echo \"{_MARKER}{benchmark}:$rc:$out\""
 
 
 def _parse_sbatch_results(output: str) -> dict[str, tuple[str | None, str | None]]:
