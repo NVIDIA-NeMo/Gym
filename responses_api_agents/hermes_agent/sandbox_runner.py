@@ -57,6 +57,26 @@ def _connect_mcp_servers(required: list[str]) -> None:
         raise RuntimeError("Required MCP servers did not connect: " + ", ".join(missing))
 
 
+def _keep_background_jobs() -> None:
+    """Let a job the model starts with ``terminal(background=true)`` outlive this worker.
+
+    The verifier runs after the worker, so a server the agent left running must still answer then. A Hermes process
+    that is not a gateway ends such a job in two ways when it exits: it kills the jobs it owns, and the pipe that
+    carries a job's output closes, so the job's next write fails. Hermes has a setting for each: a gateway keeps
+    its jobs, and a managed worker, which like this worker lives for one turn, has its jobs write to a log file.
+    Closing the sandbox ends the jobs.
+    """
+    import tools.process_registry as registry
+    from tools.process_registry_output_log import output_dir
+
+    def output_log(session_id: str) -> Path:
+        output_dir().mkdir(mode=0o700, parents=True, exist_ok=True)
+        return output_dir() / f"{session_id}.log"
+
+    registry.process_registry._jobs_outlive_host = True
+    registry.worker_output_log = output_log
+
+
 def _run(
     payload: dict[str, Any],
     session_dir: Path,
@@ -110,12 +130,7 @@ def _run(
         _connect_mcp_servers(payload["required_mcp_servers"])
 
     if keep_background_jobs:
-        # A Hermes process that is not a gateway owns the jobs terminal(background=true) starts: they end the
-        # moment it exits. The verifier runs after this worker, so a server the agent left running must still
-        # answer then. A gateway sets the same switch for its own jobs; closing the sandbox ends these.
-        from tools.process_registry import process_registry
-
-        process_registry._jobs_outlive_host = True
+        _keep_background_jobs()
 
     # Hermes runs top-level delegations in the background and delivers their results between turns, which a
     # one-turn run never reaches. The joined delegate_task finishes its children inside the tool call.

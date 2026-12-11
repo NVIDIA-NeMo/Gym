@@ -184,7 +184,7 @@ Sessions use MCP tool grants and reject other required grants. Each granted MCP 
 
 The Hermes runner and the model's terminal tool execute as the same user in the same sandbox. The host reads the final result, including token IDs, from `/tmp/nemo-gym-hermes-sessions/<session-id>/output.json`; commands issued by the model can also write that file. Sandbox mode is suitable for evaluation, but it must not be used to produce RL training data until results are returned through a channel the model cannot modify.
 
-A process the model starts with `terminal(background=true)` keeps running after the sandboxed Hermes worker exits by itself, so the verifier, which runs after the agent, can reach a server the agent left running. Closing the sandbox ends it. On the Gym host such a process ends with the worker, which is Hermes's default for a process that is not a gateway.
+A process the model starts with `terminal(background=true)` keeps running after the sandboxed Hermes worker exits by itself, and its output goes to a log file under the session's Hermes home instead of a pipe to the worker. The verifier, which runs after the agent, can therefore reach a server the agent left running. Closing the sandbox ends the process. A later activation in the same sandbox finds it still running, but Hermes there does not list it. Where Hermes runs through the host path, on the Gym host or inside a task image, such a process ends with the worker, which is Hermes's default for a process that is not a gateway.
 
 ## Local compatibility
 

@@ -1036,7 +1036,7 @@ def _runs(pid: int) -> bool:
     """Whether the process exists and has not ended; a zombie has ended."""
     try:
         state = Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0]
-    except FileNotFoundError:
+    except (FileNotFoundError, ProcessLookupError):
         return False
     return state not in "ZX"
 
@@ -1045,10 +1045,13 @@ def _runs(pid: int) -> bool:
 @pytest.mark.parametrize("in_sandbox", [True, False])
 def test_background_job_outlives_only_the_sandboxed_worker(tmp_path: Path, in_sandbox: bool) -> None:
     """The verifier runs after the sandboxed worker, so a server the agent left running must still be there."""
+    # Like a server that logs each request, the job writes to its output after the worker has exited: a job whose
+    # output is a pipe to the worker ends at that write. It ends by itself after 20 seconds.
+    command = "for i in $(seq 100); do echo tick; sleep 0.2; done"
     start = {
         "id": "t",
         "type": "function",
-        "function": {"name": "terminal", "arguments": json.dumps({"command": "sleep 300", "background": True})},
+        "function": {"name": "terminal", "arguments": json.dumps({"command": command, "background": True})},
     }
     answers = [_completion({"content": None, "tool_calls": [start]}), _completion({"content": "started"})]
     with _ModelServer(answers) as model:
@@ -1068,11 +1071,13 @@ def test_background_job_outlives_only_the_sandboxed_worker(tmp_path: Path, in_sa
     started = next(message for message in model.requests[1]["messages"] if message["role"] == "tool")
     pid = json.loads(started["content"])["pid"]
     try:
-        # Hermes ends a job it owns the moment its owner exits; wait long enough for that to show.
-        deadline = time.monotonic() + 5
+        # Hermes ends a job it owns the moment its owner exits, and a job writing to a closed pipe ends at its next
+        # write; wait long enough for either to show.
+        deadline = time.monotonic() + 3
         while _runs(pid) and time.monotonic() < deadline:
             time.sleep(0.1)
         assert _runs(pid) is in_sandbox
     finally:
-        with suppress(ProcessLookupError):
-            os.killpg(pid, signal.SIGKILL)
+        if _runs(pid):
+            with suppress(ProcessLookupError):
+                os.killpg(pid, signal.SIGKILL)
