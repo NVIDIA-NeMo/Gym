@@ -14,10 +14,10 @@
 # limitations under the License.
 """OCSR verifier: score a SMILES string read from a molecule image against the gold SMILES.
 
-The policy is asked for ``{"smiles": "<SMILES>", "confidence": <0-1>}``. The answer is read
-from the last such JSON object; if there is none, from the last RDKit-valid SMILES in a
-backtick span or a loose ``"smiles"`` field, or from the whole answer when it is one RDKit-valid
-SMILES string (``salvaged``). Reasoning blocks are removed first.
+The policy is asked for ``{"smiles": "<SMILES>", "confidence": <0-1>}``. Only the last assistant
+message is read. The answer is the last such JSON object in it; if there is none, a loose
+``"smiles"`` field, the last RDKit-valid SMILES in a backtick span, or the whole message when it
+is one RDKit-valid SMILES string (``salvaged``, ``format_ok`` = 0). Reasoning blocks are removed first.
 
 Reward is ``exact``: RDKit canonical isomeric SMILES of prediction and gold are equal.
 Diagnostics returned with every row: ``graph`` (equal without stereo), ``inchikey``
@@ -68,17 +68,17 @@ class OcsrVerifyResponse(BaseVerifyResponse):
 
 
 def _final_text(body: BaseVerifyRequest) -> str:
-    """Text of the assistant message(s); reasoning items are not part of the answer."""
-    texts: list[str] = []
-    for item in body.response.output:
+    """Text of the last assistant message; earlier messages and reasoning items are not part of the answer."""
+    for item in reversed(body.response.output):
         if getattr(item, "type", None) != "message" or getattr(item, "role", None) != "assistant":
             continue
         content = getattr(item, "content", None)
         if isinstance(content, str):
-            texts.append(content)
-        elif isinstance(content, list):
-            texts.extend(c.text for c in content if isinstance(getattr(c, "text", None), str))
-    return "\n".join(texts)
+            return content
+        if isinstance(content, list):
+            return "\n".join(c.text for c in content if isinstance(getattr(c, "text", None), str))
+        return ""
+    return ""
 
 
 class OcsrVerifier:

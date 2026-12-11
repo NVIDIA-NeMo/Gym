@@ -35,9 +35,10 @@ OCSRGlyph ([`EdisonScientific/glyph-datasets`](https://huggingface.co/datasets/E
 
 ## Scoring (`resources_servers/ocsr`)
 
-- Answer = the last `{"smiles": ...}` object in the final message (reasoning removed); otherwise the last
-  RDKit-valid SMILES in backticks, or the whole message when it is one RDKit-valid SMILES string
-  (`format_ok` = 0 in both cases).
+- Only the last assistant message is read (reasoning removed); an answer in an earlier message does not count.
+- Answer = the last `{"smiles": ...}` object in that message; otherwise a `"smiles"` field outside a parsable
+  JSON object, the last RDKit-valid SMILES in backticks, or the whole message when it is one RDKit-valid SMILES
+  string (`format_ok` = 0 in these three cases).
 - **Reward = `exact`**: RDKit canonical isomeric SMILES of prediction and gold are equal (stereo must be right).
 - Diagnostics: `graph` (equal without stereo), `inchikey` (standard InChIKey equal), `tanimoto`
   (Morgan r=2, 2048 bits), `valid`, `format_ok`.
@@ -58,15 +59,18 @@ OCSRGlyph ([`EdisonScientific/glyph-datasets`](https://huggingface.co/datasets/E
 - **Time contract:** no episode deadline. An episode is one model call with no tools, bounded by
   `max_output_tokens` (65,536) and by the model server's own request timeout. Verification is synchronous and
   takes milliseconds per row.
-- **Resume identity:** rows are keyed by `verifier_metadata.id`. Data, repeats, model, prompt, sampling and
-  grading are material settings.
+- **Resume identity:** rows are keyed by `task_id`, the source row's id (also kept in `verifier_metadata.id`).
+  Data, repeats, model, prompt, sampling and grading are material settings.
 
 ## Reference numbers
 
 Published by Edison for OCSRGlyph (arXiv:2607.28532): canonical SMILES 93.8%, graph 96.2%, over all
 5,719 rows with their own metric definitions. This benchmark scores the 5,711 scoreable rows, so treat
-those numbers as a calibration point, not a target. A reference run of this config on one frontier
-model is still to be done (Gym exit check).
+those numbers as a calibration point, not a target.
+
+Reference run of this config (GPT-6 Sol through `openai_model`, all 5,711 rows, default reasoning effort,
+`max_output_tokens` 65,536, one repeat, November 2026): `exact` 79.9%, `graph` 89.1%, `inchikey` 80.8%,
+`valid` 99.8%, `format_ok` 100%; no failed, masked or errored rows.
 
 ## Commands
 

@@ -70,6 +70,7 @@ def to_row(rid: str, png: bytes, smiles: str, source_of_label: str) -> dict:
     if png[:4] != b"\x89PNG":
         raise ValueError(f"{rid}: image is not a PNG")
     return {
+        "task_id": rid,
         "responses_create_params": {
             "input": [
                 {"role": "system", "content": SYSTEM_PROMPT},

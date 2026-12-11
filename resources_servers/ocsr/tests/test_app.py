@@ -16,12 +16,15 @@ import asyncio
 import json
 from pathlib import Path
 
+from benchmarks.ocsr.prepare import to_row
+from nemo_gym.data import materialize_task
 from nemo_gym.server_runtime import verifier_observability
 from nemo_gym.trajectory import VerifierInvocation
 from nemo_gym.verification import exercise_verifier_fixture
 
 from ..app import VERIFIER_FIXTURE, OcsrVerifier, OcsrVerifyRequest
 from ..chem import extract_answer, score, strip_reasoning
+from ..task_data import TaskData
 
 
 CASES = [json.loads(line) for line in (Path(__file__).parent / "verifier_cases.jsonl").open()]
@@ -65,6 +68,9 @@ def test_extraction_rules() -> None:
     assert extract_answer('{"smiles": "CCO", "confidence": 1}') == ("CCO", "json")
     assert extract_answer('first {"smiles": "CC"} then {"smiles": "CCO"}') == ("CCO", "json")
     assert extract_answer("answer: `CCO` and `not a smiles((`") == ("CCO", "salvage")
+    # a "smiles" field outside a parsable JSON object is used, but is not the requested format
+    assert extract_answer('"smiles": "CCO"') == ("CCO", "salvage")
+    assert extract_answer('{"smiles": "CCO", "confidence": }') == ("CCO", "salvage")
     assert extract_answer('<think>{"smiles": "CC"}</think>no answer') == (None, None)
     assert extract_answer("") == (None, None)
     # the whole answer is one SMILES string: used only when there is no JSON object and no backtick span
@@ -91,6 +97,42 @@ def _with_answer(text: str) -> OcsrVerifyRequest:
     request = OcsrVerifyRequest.model_validate(CASES[0]["request"])
     request.response.output[0].content[0].text = text
     return request
+
+
+def _with_messages(*texts: str) -> OcsrVerifyRequest:
+    """The first fixture case with one assistant message per text, in order."""
+    body = json.loads(json.dumps(CASES[0]["request"]))
+    message = body["response"]["output"][0]
+    body["response"]["output"] = [
+        {**message, "id": f"fixture_message_{i}", "content": [{**message["content"][0], "text": text}]}
+        for i, text in enumerate(texts)
+    ]
+    return OcsrVerifyRequest.model_validate(body)
+
+
+def test_only_the_last_assistant_message_is_scored() -> None:
+    answer, refusal = '{"smiles": "COc1ccc2cc([C@H](C)C(O)=O)ccc2c1"}', "I cannot read this image."
+    refused = asyncio.run(OcsrVerifier().verify(_with_messages(answer, refusal)))
+    assert refused.reward == 0.0 and refused.extracted_smiles is None and not refused.mask_sample
+    answered = asyncio.run(OcsrVerifier().verify(_with_messages(refusal, answer)))
+    assert answered.reward == 1.0 and answered.format_ok == 1.0
+
+
+def test_a_loose_smiles_field_is_scored_but_is_not_the_requested_format() -> None:
+    out = asyncio.run(OcsrVerifier().verify(_with_answer('"smiles": "COc1ccc2cc([C@H](C)C(O)=O)ccc2c1"')))
+    assert out.reward == 1.0 and out.format_ok == 0.0
+
+
+def test_a_prepared_row_carries_a_task_id_and_the_fields_the_schema_and_the_verifier_read() -> None:
+    row = to_row("US0000000-20080101-C00001", b"\x89PNG fixture", "C[C@H](C(=O)O)c1ccc2cc(OC)ccc2c1", "fixture")
+    assert row["task_id"] == row["verifier_metadata"]["id"] == "US0000000-20080101-C00001"
+    assert materialize_task(row, taskset="ocsr")["task_id"]["task_id"] == "US0000000-20080101-C00001"
+    # Every field of the row's metadata is declared by the schema, and the gold label is where the verifier reads it.
+    task_data = TaskData.model_validate({"task_id": row["task_id"], **row["verifier_metadata"]})
+    assert not task_data.model_extra and task_data.gold_smiles == row["verifier_metadata"]["gold_smiles"]
+    request = _with_answer('{"smiles": "COc1ccc2cc([C@H](C)C(O)=O)ccc2c1"}')
+    request.verifier_metadata = row["verifier_metadata"]
+    assert asyncio.run(OcsrVerifier().verify(request)).reward == 1.0
 
 
 def test_a_scored_verify_records_one_programmatic_grade_bound_to_the_response() -> None:

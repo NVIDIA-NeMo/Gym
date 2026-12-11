@@ -14,9 +14,10 @@
 # limitations under the License.
 """SMILES extraction and OCSR scoring.
 
-Answer extraction: the requested {"smiles": ...} JSON object first, else the last RDKit-valid SMILES
-in a backtick span, else the whole answer when it is one RDKit-valid SMILES string. Scores: exact
-(canonical isomeric SMILES), graph (no stereo), InChIKey, Tanimoto.
+Answer extraction: the requested {"smiles": ...} JSON object first, else a "smiles" field outside a
+parsable JSON object, else the last RDKit-valid SMILES in a backtick span, else the whole answer when it
+is one RDKit-valid SMILES string. Scores: exact (canonical isomeric SMILES), graph (no stereo), InChIKey,
+Tanimoto.
 """
 
 import json
@@ -104,9 +105,9 @@ def extract_answer(text: str) -> tuple[Optional[str], Optional[str]]:
             return obj["smiles"].strip(), "json"
     fields = _SMILES_FIELD.findall(text)
     if fields:
-        return fields[-1].strip(), "json"
-    cands = _BACKTICK.findall(text) + fields
-    valid = [c.strip() for c in cands if _mol(c.strip()) is not None]
+        # A "smiles" field outside a parsable JSON object: the answer is used, but it is not the requested format.
+        return fields[-1].strip(), "salvage"
+    valid = [c.strip() for c in _BACKTICK.findall(text) if _mol(c.strip()) is not None]
     if valid:
         return valid[-1], "salvage"
     bare = _bare_smiles(text)
