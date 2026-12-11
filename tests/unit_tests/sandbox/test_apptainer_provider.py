@@ -188,6 +188,8 @@ def test_config_validation() -> None:
         apptainer_provider.ApptainerCreateConfig(start_timeout_s=0)
     with pytest.raises(ValueError, match="absolute"):
         apptainer_provider.ApptainerCreateConfig(mount_point="relative")
+    with pytest.raises(ValueError, match="direct_shell"):
+        apptainer_provider.ApptainerCreateConfig(direct_shell="")
     with pytest.raises(ValueError, match="default_timeout_s"):
         apptainer_provider.ApptainerExecConfig(default_timeout_s=-1)
     with pytest.raises(ValueError, match="timeout_grace_s"):
@@ -1621,3 +1623,211 @@ async def test_a_cancelled_apptainer_command_is_killed(fake_binary: str, tmp_pat
     assert not is_running(cli.last_pid())
     cli.hang.unlink()
     assert (await provider._run([str(cli.path)], timeout_s=10, daemonize=daemonize))[0] == 0
+
+
+# --------------------------------------------------------------------------- #
+# direct-exec and create failure paths
+# --------------------------------------------------------------------------- #
+async def test_create_rejects_an_invalid_environment(fake_binary: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    provider, rec = _make_provider(monkeypatch, lambda argv: (0, "", ""))
+    with pytest.raises(apptainer_provider.ApptainerCreateError, match="invalid Apptainer environment"):
+        await provider.create(SandboxSpec(image="docker://img", env={"NOT-VALID": "value"}))
+    assert rec.calls == []
+
+
+def test_private_env_file_closes_and_removes_it_when_writing_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def refuse(_fd: int, _mode: int) -> None:
+        raise PermissionError("chmod refused")
+
+    monkeypatch.setattr(apptainer_provider.os, "fchmod", refuse)
+    with pytest.raises(PermissionError, match="chmod refused"):
+        with apptainer_provider._private_env_file(tmp_path, b"A=1\n"):
+            pass
+    assert list(tmp_path.iterdir()) == []
+
+
+@requires_sh
+async def test_run_daemonizing_timeout_kills_a_process_that_ignores_sigterm(fake_binary: str, tmp_path: Path) -> None:
+    provider = apptainer_provider.ApptainerProvider(exec={"timeout_grace_s": 0.1})
+    pid_file = tmp_path / "pid"
+    argv = [
+        shutil.which("sh"),
+        "-c",
+        f"trap '' TERM; echo $$ > {shlex.quote(str(pid_file))}; while :; do sleep 0.05; done",
+    ]
+    with pytest.raises(TimeoutError, match="timed out after 0.3s"):
+        await provider._run(argv, timeout_s=0.3, daemonize=True)
+    await _wait_until_gone(int(pid_file.read_text()))
+
+
+async def test_direct_create_start_timeout_is_a_create_error_and_cleans_up(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    provider, staging = _direct_provider(monkeypatch, tmp_path)
+    provider._create_config = apptainer_provider.ApptainerCreateConfig(
+        direct_exec=True, mount_point=str(staging), start_timeout_s=0.05
+    )
+    stderr_files: list[Any] = []
+
+    async def never_starts(*_argv: Any, stderr: Any, **_kwargs: Any) -> Any:
+        stderr_files.append(stderr)
+        await anyio.sleep_forever()
+
+    monkeypatch.setattr(apptainer_provider.asyncio, "create_subprocess_exec", never_starts)
+    with pytest.raises(apptainer_provider.ApptainerCreateError, match="timed out while starting"):
+        await provider.create(SandboxSpec(image="unused.sif", env={"DIRECT_ENV": "a b"}))
+    assert stderr_files[0].closed
+    assert not staging.exists()
+
+
+async def test_direct_create_keeps_a_private_env_file_for_the_shell(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    provider, staging = _direct_provider(monkeypatch, tmp_path)
+    handle = await provider.create(SandboxSpec(image="unused.sif", env={"DIRECT_ENV": "a b"}))
+    try:
+        env_file = staging / ".apptainer-direct-env"
+        assert shlex.split(env_file.read_text()) == ["DIRECT_ENV=a b"]
+        assert env_file.stat().st_mode & 0o777 == 0o600
+    finally:
+        await provider.close(handle)
+    assert not staging.exists()
+
+
+async def test_direct_create_cleans_up_the_shell_when_the_probe_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    provider, staging = _direct_provider(monkeypatch, tmp_path, probe={"command": "exit 3"})
+    started: list[Any] = []
+    start_direct = provider._start_direct
+
+    async def recording_start(argv: list[str], stderr: Any) -> Any:
+        started.append((await start_direct(argv, stderr), stderr))
+        return started[-1][0]
+
+    monkeypatch.setattr(provider, "_start_direct", recording_start)
+    with pytest.raises(apptainer_provider.ApptainerCreateVerificationError, match="return_code=3"):
+        await provider.create(SandboxSpec(image="unused.sif"))
+    (shell, stderr_file) = started[0]
+    assert shell.returncode is not None
+    assert stderr_file.closed
+    assert not staging.exists()
+
+
+def test_direct_stderr_tail_without_a_readable_stream_is_empty(tmp_path: Path) -> None:
+    inst = _make_handle(tmp_path).raw
+    assert apptainer_provider.ApptainerProvider._direct_stderr_tail(inst) == ""
+    closed = (tmp_path / "stderr").open("w+b")
+    closed.close()
+    inst.direct_stderr = closed
+    assert apptainer_provider.ApptainerProvider._direct_stderr_tail(inst) == ""
+
+
+async def test_terminate_direct_process_kills_a_shell_that_outlives_sigterm(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    class StubbornShell:
+        pid = 4242
+        returncode: int | None = None
+        waits = 0
+
+        async def wait(self) -> int:
+            self.waits += 1
+            if self.waits == 1:
+                raise TimeoutError
+            self.returncode = -9
+            return -9
+
+    signals: list[int] = []
+    monkeypatch.setattr(apptainer_provider.os, "getpgid", lambda pid: pid)
+    monkeypatch.setattr(apptainer_provider.os, "killpg", lambda _pgid, sig: signals.append(sig))
+    inst = _make_handle(tmp_path).raw
+    inst.direct_process = StubbornShell()
+    await apptainer_provider.ApptainerProvider._terminate_direct_process(inst)
+    assert signals == [apptainer_provider.signal.SIGTERM, apptainer_provider.signal.SIGKILL]
+    assert inst.direct_process.returncode == -9
+
+
+async def test_connect_rejects_an_unusable_descriptor(
+    fake_binary: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    provider = apptainer_provider.ApptainerProvider()
+    descriptor = await provider.serialize_handle(_make_handle(tmp_path))
+    with pytest.raises(ValueError, match="staging directory is unavailable"):
+        await provider.connect(descriptor | {"staging_dir": str(tmp_path / "missing")})
+    with pytest.raises(ValueError, match="Invalid Apptainer mount point"):
+        await provider.connect(descriptor | {"mount_point": "relative"})
+    monkeypatch.setattr(provider, "status", AsyncMock(return_value=SandboxStatus.STOPPED))
+    with pytest.raises(RuntimeError, match="is not running"):
+        await provider.connect(descriptor)
+
+
+async def test_direct_exec_rejects_an_invalid_environment_and_stays_usable(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    provider, _staging = _direct_provider(monkeypatch, tmp_path)
+    handle = await provider.create(SandboxSpec(image="unused.sif"))
+    try:
+        rejected = await provider.exec(handle, "printf never", env={"NOT-VALID": "value"})
+        assert (rejected.return_code, rejected.error_type) == (
+            apptainer_provider.SANDBOX_RUNTIME_RETURN_CODE,
+            "sandbox",
+        )
+        assert "invalid Apptainer environment" in rejected.stderr
+        after = await provider.exec(handle, "printf ok", timeout_s=5)
+        assert (after.return_code, after.stdout) == (0, "ok")
+    finally:
+        await provider.close(handle)
+
+
+async def test_direct_exec_switches_to_a_non_root_user_through_su(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    provider, _staging = _direct_provider(monkeypatch, tmp_path)
+    # The fake CLI's directory is first on the shell's PATH; a stand-in su prints the arguments it received.
+    fake_su = tmp_path / "bin" / "su"
+    fake_su.write_text("#!/bin/sh\nprintf '%s|' \"$@\"\n", encoding="utf-8")
+    fake_su.chmod(0o755)
+    handle = await provider.create(SandboxSpec(image="unused.sif"))
+    try:
+        result = await provider.exec(handle, "printf 'hi there'", user="alice", timeout_s=5)
+        assert result.return_code == 0
+        assert result.stdout == "-s|/bin/sh|-c|printf 'hi there'|alice|"
+    finally:
+        await provider.close(handle)
+
+
+async def test_direct_exec_reports_a_broken_shell_pipe(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    provider, _staging = _direct_provider(monkeypatch, tmp_path)
+    handle = await provider.create(SandboxSpec(image="unused.sif"))
+    try:
+
+        def broken(_data: bytes) -> None:
+            raise BrokenPipeError("pipe closed")
+
+        monkeypatch.setattr(handle.raw.direct_process.stdin, "write", broken)
+        result = await provider.exec(handle, "printf never", timeout_s=5)
+        assert (result.return_code, result.error_type) == (apptainer_provider.SANDBOX_RUNTIME_RETURN_CODE, "sandbox")
+        assert "shell pipe failed: pipe closed" in result.stderr
+    finally:
+        monkeypatch.undo()
+        await provider.close(handle)
+
+
+async def test_direct_close_logs_a_staging_dir_it_cannot_remove(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    provider, staging = _direct_provider(monkeypatch, tmp_path)
+    handle = await provider.create(SandboxSpec(image="unused.sif"))
+    shell = handle.raw.direct_process
+
+    def locked(path: Any, ignore_errors: bool = False) -> None:
+        raise OSError("locked")
+
+    monkeypatch.setattr(apptainer_provider.shutil, "rmtree", locked)
+    await provider.close(handle)
+    assert shell.returncode is not None
+    assert handle.raw.direct_stderr.closed
+    assert f"failed to remove staging dir {staging}: locked" in caplog.text
