@@ -292,22 +292,54 @@ class TestApp:
         assert local.get_instruction_args() == upstream.get_instruction_args()
         assert local.get_instruction_args_keys() == upstream.get_instruction_args_keys()
 
+    @pytest.mark.parametrize(
+        ("response_content", "expected"),
+        [
+            pytest.param("Birds sing softly at dawn.\nBirds sing loudly at dawn.", False, id="first-is-verbatim"),
+            pytest.param("Birds sing loudly at dawn.\nBirds sing softly at dawn.", False, id="last-is-verbatim"),
+            pytest.param("Birds sing loudly at dawn.\nBirds sing sweetly at dawn.", True, id="both-changed"),
+            pytest.param("Birds chirp loudly at dawn.\nBirds sing sweetly at dawn.", False, id="two-replacements"),
+            pytest.param("Birds sing loudly at dawn.", False, id="too-few-occurrences"),
+            pytest.param(
+                "Birds sing loudly at dawn.\nBirds sing sweetly at dawn.\nBirds sing gently at dawn.",
+                False,
+                id="too-many-occurrences",
+            ),
+        ],
+    )
+    def test_repeat_phrase_requires_one_replacement_per_occurrence(
+        self, response_content: str, expected: bool
+    ) -> None:
+        request = self._create_real_request(
+            instruction_ids=["copy:repeat_phrase"],
+            prompt=(
+                "Repeat the phrase Birds sing softly at dawn exactly 2 times, transforming it slightly each time "
+                "by replacing only one word in the center of the phrase."
+            ),
+            kwargs=[{"phrase": "Birds sing softly at dawn", "small_n": 2}],
+            response_content=response_content,
+        )
+        self._run_verify_test(request, expected, float(expected), [expected])
+
     def test_only_local_checkers_replace_upstream(self):
-        """Only the two local count: checkers are overridden; every other instruction uses the upstream checker."""
+        """Only the three local checkers replace upstream classes."""
         from verifiable_instructions import instructions_registry
 
         from resources_servers.instruction_following.app import INSTRUCTION_DICT
         from resources_servers.instruction_following.count_unique import CountUniqueChecker
         from resources_servers.instruction_following.counting_composition import CountingCompositionChecker
+        from resources_servers.instruction_following.repeat_phrase import RepeatPhraseChecker
 
         upstream = instructions_registry.INSTRUCTION_DICT
         assert INSTRUCTION_DICT.keys() == upstream.keys()
         assert {key for key, cls in INSTRUCTION_DICT.items() if cls is not upstream[key]} == {
             "count:counting_composition",
             "count:count_unique",
+            "copy:repeat_phrase",
         }
         assert INSTRUCTION_DICT["count:counting_composition"] is CountingCompositionChecker
         assert INSTRUCTION_DICT["count:count_unique"] is CountUniqueChecker
+        assert INSTRUCTION_DICT["copy:repeat_phrase"] is RepeatPhraseChecker
 
     def test_multiple_constraints_positive(self):
         """Test multiple constraints together - should pass both."""
