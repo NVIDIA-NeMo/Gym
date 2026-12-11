@@ -540,9 +540,10 @@ class MiniSWESandboxedAgent(SimpleResponsesAPIAgent):
                         deadline = monotonic() + self._agent_timeout_sec(state, body)
                         agent_started = True
                         response, termination, extra = await harness.execute(max(0, deadline - monotonic()))
-                        # A kill is read from an exit code the sandbox returned before the deadline; only collecting
-                        # its artifacts afterwards can cross it.
-                        if monotonic() >= deadline and termination.reason != "killed":
+                        # Collecting artifacts after a terminal outcome must not replace a kill or infrastructure failure.
+                        if monotonic() >= deadline and termination.reason not in INFRASTRUCTURE_TERMINATIONS | {
+                            "killed"
+                        }:
                             termination.reason = "timeout"
                 except asyncio.CancelledError:
                     termination = HarnessOutcome(reason="cancelled")
@@ -553,6 +554,12 @@ class MiniSWESandboxedAgent(SimpleResponsesAPIAgent):
                         else "infrastructure_error",
                         detail=f"{type(exc).__name__}: {exc}",
                     )
+                    if isinstance(exc, TimeoutError) and not agent_started:
+                        LOGGER.warning(
+                            f"mini-SWE setup for session {seed.session_id} did not finish within "
+                            f"setup_timeout_sec={self.config.setup_timeout_sec}",
+                            exc_info=exc,
+                        )
                     if not isinstance(exc, TimeoutError):
                         failure = agent_route_failure(
                             exc, operation="harness.run", stage="agent" if agent_started else "seed"

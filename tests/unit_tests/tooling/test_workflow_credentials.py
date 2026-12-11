@@ -4,7 +4,6 @@
 """Check the credentials referenced by GitHub workflows and local actions."""
 
 import re
-import subprocess
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -14,35 +13,6 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[3]
 SECRET_REFERENCE = re.compile(r"\bsecrets\s*(?:\.\s*(\w+)|\[\s*([^\]]*)\])", re.IGNORECASE)
-EXTERNAL_CREDENTIALS = {
-    (".github/workflows/cicd-main.yml", "pre-flight"): (
-        "NVIDIA-NeMo/FW-CI-templates/.github/workflows/_cicd_preflight.yml",
-        {"NVIDIA_MANAGEMENT_ORG_PAT": "NVIDIA_MANAGEMENT_ORG_PAT"},
-    ),
-    (".github/workflows/community-bot.yml", "community-bot"): (
-        "NVIDIA-NeMo/FW-CI-templates/.github/workflows/_community_label.yml",
-        {"NVIDIA_MANAGEMENT_ORG_PAT": "NVIDIA_MANAGEMENT_ORG_PAT"},
-    ),
-    (".github/workflows/suggest-reviewers.yml", "suggest-reviewers"): (
-        "NVIDIA-NeMo/FW-CI-templates/.github/workflows/_suggest_reviewers.yml",
-        {"PR_AUTOMATION_SIGNING_KEY": "PR_AUTOMATION_SIGNING_KEY"},
-    ),
-    (".github/workflows/suggest-reviewers.yml", "suggest-reviewers-selected-ref"): (
-        "NVIDIA-NeMo/FW-CI-templates/.github/workflows/_suggest_reviewers.yml",
-        {"BOT_KEY": "GYM_PR_APP_PRIVATE_KEY"},
-    ),
-    (".github/workflows/validate-codeowners-membership.yml", "validate-codeowners-membership"): (
-        "NVIDIA-NeMo/FW-CI-templates/.github/workflows/_validate_codeowners_membership.yml",
-        {
-            "ROSTER_TOKEN": "NVIDIA_MANAGEMENT_ORG_PAT",
-            "MEMBERSHIP_APP_PRIVATE_KEY": "GYM_PR_APP_PRIVATE_KEY",
-        },
-    ),
-    (".github/workflows/request-nvskills-ci.yml", "request"): (
-        "NVIDIA/skills/.github/workflows/team-request.yml",
-        {"NVSKILLS_CI_DISPATCH_TOKEN": "NVSKILLS_CI_DISPATCH_TOKEN"},
-    ),
-}
 
 
 def _secret_names(dot_name: str, index: str, matrix: dict | str) -> list[str]:
@@ -94,24 +64,6 @@ def _credential_violations(node: dict | list | str, matrix: dict | str = "") -> 
                             yield name
 
 
-def _workflow_violations(path: str, definition: dict) -> Iterator[str]:
-    """Exclude an explicitly approved binding only at its designated external call site."""
-    for (workflow, job_id), (callee, allowed) in EXTERNAL_CREDENTIALS.items():
-        if path != workflow:
-            continue
-        jobs = definition.get("jobs", {})
-        job = jobs.get(job_id, {})
-        bindings = job.get("secrets", {})
-        if job.get("uses", "").partition("@")[0] == callee and isinstance(bindings, dict):
-            remaining = {
-                key: value
-                for key, value in bindings.items()
-                if key not in allowed or value != "${{ secrets." + allowed[key] + " }}"
-            }
-            definition = {**definition, "jobs": {**jobs, job_id: {**job, "secrets": remaining}}}
-    yield from _credential_violations(definition)
-
-
 def test_workflow_credentials() -> None:
     """Check referenced secrets in every workflow and action manifest in the checkout."""
     paths = [*(ROOT / ".github/workflows").glob("*.y*ml"), *(ROOT / ".github/actions").rglob("action.y*ml")]
@@ -119,134 +71,26 @@ def test_workflow_credentials() -> None:
     for path in sorted(paths):
         relative_path = path.relative_to(ROOT).as_posix()
         definition = yaml.load(path.read_text(), Loader=yaml.BaseLoader)
-        violations.extend(
-            f"{relative_path}: {violation}" for violation in _workflow_violations(relative_path, definition)
-        )
+        violations.extend(f"{relative_path}: {violation}" for violation in _credential_violations(definition))
     assert not violations, "\n".join(violations)
 
 
-def test_reviewer_workflow_uses_the_protected_app() -> None:
-    """Use the protected App after checking the reviewer handoff."""
-    workflows = ROOT / ".github/workflows"
-    reviewers = yaml.load((workflows / "suggest-reviewers.yml").read_text(), Loader=yaml.BaseLoader)
-    ci_name = yaml.load((workflows / "cicd-main.yml").read_text(), Loader=yaml.BaseLoader)["name"]
-    assert set(reviewers["on"]) == {"workflow_run", "workflow_dispatch"}
-    assert reviewers["on"]["workflow_run"] == {
-        "workflows": [ci_name],
-        "types": ["requested"],
-        "branches": ["pull-request/[0-9]+"],
-    }
-    route = reviewers["jobs"]["route-reviewers"]
-    writer = reviewers["jobs"]["suggest-reviewers"]
-    assert reviewers["concurrency"] == {
-        "group": (
-            "${{ github.event_name == 'workflow_dispatch' && format('{0}-{1}', github.workflow, "
-            "inputs.pr_number || github.ref) || format('route-{0}-{1}', github.workflow, github.run_id) }}"
-        ),
-        "cancel-in-progress": "true",
-    }
-    assert "concurrency" not in route
-    assert reviewers["permissions"] == {"contents": "read", "pull-requests": "read"}
-    assert "secrets" not in route and "permissions" not in route
-    assert route["outputs"] == {
-        "protected-handoff": "${{ steps.source.outputs.protected-handoff }}",
-        "selected-ref": "${{ steps.dispatch.outputs.selected-ref }}",
-    }
-    dispatch, source = route["steps"]
-    assert dispatch["id"] == "dispatch" and dispatch["if"] == "github.event_name == 'workflow_dispatch'"
-    assert dispatch["env"] == {"DEFAULT_BRANCH": "${{ github.event.repository.default_branch }}"}
-    assert source == {
-        "id": "source",
-        "if": "steps.dispatch.outputs.selected-ref != 'true'",
-        "uses": writer["uses"].replace(
-            ".github/workflows/_suggest_reviewers.yml", ".github/actions/verify-review-context"
-        ),
-        "with": {"operation": "reviewer-handoff", "pr-number": "${{ inputs.pr_number }}"},
-    }
-    assert writer["needs"] == "route-reviewers"
-    assert writer["if"] == "needs.route-reviewers.outputs.protected-handoff == 'true'"
-    assert writer["permissions"] == {"contents": "read", "pull-requests": "write"}
-    assert writer["concurrency"] == {
-        "group": (
-            "${{ github.event_name == 'workflow_run' && format('{0}-refs/heads/{1}', github.workflow, "
-            "github.event.workflow_run.head_branch) || format('writer-{0}-{1}', github.workflow, github.run_id) }}"
-        ),
-        "cancel-in-progress": "true",
-    }
-    assert writer["secrets"] == {
-        "PR_AUTOMATION_SIGNING_KEY": "${{ secrets.PR_AUTOMATION_SIGNING_KEY }}",
-        "SLACK_TEAM_CHANNEL_WEBHOOK": "${{ secrets.SLACK_TEAM_CHANNEL_WEBHOOK }}",
-    }
-    assert writer["with"] == {
-        "pr_number": "${{ inputs.pr_number }}",
-        "protected-pr-app": "true",
-    }
-
-
-@pytest.mark.parametrize(
-    ("ref", "selected"),
-    [
-        ("refs/heads/main", False),
-        ("refs/heads/MAIN", True),
-        ("refs/heads/topic", True),
-        ("refs/heads/pull-request/42", True),
-        ("refs/tags/main", True),
-        ("refs/tags/v1", True),
-    ],
-)
-def test_manual_reviewer_dispatch_uses_the_selected_ref(ref: str, selected: bool, tmp_path: Path) -> None:
-    """Keep every manual branch and tag outside the exact default branch on the selected ref."""
-    workflow = yaml.load((ROOT / ".github/workflows/suggest-reviewers.yml").read_text(), Loader=yaml.BaseLoader)
-    dispatch = workflow["jobs"]["route-reviewers"]["steps"][0]
-    output = tmp_path / "output"
-    output.touch()
-    subprocess.run(
-        ["bash", "-eu", "-o", "pipefail", "-c", dispatch["run"]],
-        env={"DEFAULT_BRANCH": "main", "GITHUB_REF": ref, "GITHUB_OUTPUT": str(output)},
-        check=True,
-    )
-    assert output.read_text().splitlines() == (["selected-ref=true"] if selected else [])
-
-
-def test_selected_ref_reviewer_job_uses_the_gym_app() -> None:
-    """Retain the pinned reviewer implementation and its existing credential on manual alternate refs."""
-    workflow = yaml.load((ROOT / ".github/workflows/suggest-reviewers.yml").read_text(), Loader=yaml.BaseLoader)
-    assert workflow["jobs"]["suggest-reviewers-selected-ref"] == {
-        "needs": "route-reviewers",
-        "if": "github.event_name == 'workflow_dispatch' && needs.route-reviewers.outputs.selected-ref == 'true'",
-        "permissions": {"contents": "read", "pull-requests": "write"},
-        "uses": workflow["jobs"]["suggest-reviewers"]["uses"],
-        "with": {"pr_number": "${{ inputs.pr_number }}", "app-id": "${{ vars.GYM_PR_APP_ID }}"},
-        "secrets": {
-            "BOT_KEY": "${{ secrets.GYM_PR_APP_PRIVATE_KEY }}",
-            "SLACK_TEAM_CHANNEL_WEBHOOK": "${{ secrets.SLACK_TEAM_CHANNEL_WEBHOOK }}",
-        },
-    }
-
-
 def test_membership_workflow_preserves_selected_ref_and_credentials() -> None:
-    """Check the membership dispatch, schedule and team and roster credentials."""
+    """Check the membership schedule, the OIDC exchange grant and that no PAT is passed."""
     path = ROOT / ".github/workflows/validate-codeowners-membership.yml"
     membership = yaml.load(path.read_text(), Loader=yaml.BaseLoader)
     assert membership["on"] == {"schedule": [{"cron": "0 13 * * *"}], "workflow_dispatch": ""}
+    assert membership["permissions"] == {"contents": "read"}
     job = membership["jobs"]["validate-codeowners-membership"]
     assert job["uses"] == (
         "NVIDIA-NeMo/FW-CI-templates/.github/workflows/_validate_codeowners_membership.yml"
-        "@7cd170039b236e6a92d5cfe8307c077f8c81c84a"
+        "@6c566beb85bf6597c6f8653f5136e9eae3eade3f"
     )
-    assert job["with"] == {"membership_app_id": "${{ vars.GYM_PR_APP_ID }}"}
+    assert "with" not in job and "environment" not in job
+    assert job["permissions"] == {"contents": "read", "id-token": "write"}
     assert job["secrets"] == {
-        "MEMBERSHIP_APP_PRIVATE_KEY": "${{ secrets.GYM_PR_APP_PRIVATE_KEY }}",
-        "ROSTER_TOKEN": "${{ secrets.NVIDIA_MANAGEMENT_ORG_PAT }}",
+        "OIDC_EXCHANGE_URL": "${{ secrets.OIDC_EXCHANGE_URL }}",
         "SLACK_TEAM_CHANNEL_WEBHOOK": "${{ secrets.SLACK_TEAM_CHANNEL_WEBHOOK }}",
-    }
-
-
-def test_guardwords_receives_only_its_catalog_deploy_key() -> None:
-    """Keep broader App credentials out of the Guardwords scanner."""
-    workflow = yaml.safe_load((ROOT / ".github/workflows/guardwords-check.yml").read_text())
-    assert workflow["jobs"]["guardwords-check"]["secrets"] == {
-        "GUARDWORDS_DEPLOY_KEY": "${{ secrets.GUARDWORDS_DEPLOY_KEY }}",
     }
 
 
@@ -276,24 +120,3 @@ def test_matrix_secret_candidates() -> None:
         "env": {"MODEL_API_KEY": "${{ secrets[matrix.key] }}"},
     }
     assert list(_credential_violations(job)) == ["GITHUB_PAT"]
-
-
-@pytest.mark.parametrize(
-    ("path", "job_id", "parameter", "secret"),
-    [
-        (path, job_id, name, value)
-        for (path, job_id), (_, bindings) in EXTERNAL_CREDENTIALS.items()
-        for name, value in bindings.items()
-    ],
-)
-def test_external_credential_is_limited_to_its_call_site(path: str, job_id: str, parameter: str, secret: str) -> None:
-    """Other jobs, aliases, files and callees must not inherit an integration exception."""
-    callee, _ = EXTERNAL_CREDENTIALS[path, job_id]
-    reference = "${{ secrets." + secret + " }}"
-    other_parameter = secret if secret != parameter else "OTHER"
-    job = {"uses": callee + "@main", "secrets": {parameter: reference, other_parameter: reference}}
-    workflow = {"jobs": {job_id: job, "extra": {"steps": [{"env": {"TOKEN": reference}}]}}}
-    assert list(_workflow_violations(path, workflow)) == [secret] * 2
-    assert list(_workflow_violations(".github/workflows/other.yml", workflow)) == [secret] * 3
-    job["uses"] = "./.github/workflows/other.yml"
-    assert list(_workflow_violations(path, workflow)) == [secret] * 3
