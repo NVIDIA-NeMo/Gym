@@ -29,7 +29,9 @@ def test_lock_mirrors_dockerfile_manifest(stack: str) -> None:
         assert re.fullmatch(r"\^\d+\.\d+\.\d+", spec), f"{name} should be a caret floor, got {spec}"
         floor = tuple(map(int, spec[1:].split(".")))
         resolved = tuple(map(int, lock["packages"][f"node_modules/{name}"]["version"].split(".")))
-        assert resolved >= floor and resolved[0] == floor[0], f"{name} resolved {resolved} outside {spec}"
+        # Caret semantics: everything left of the first non-zero part of the floor must stay the same.
+        fixed = next((i for i, part in enumerate(floor) if part), len(floor) - 1) + 1
+        assert resolved >= floor and resolved[:fixed] == floor[:fixed], f"{name} resolved {resolved} outside {spec}"
     # npm does not record overrides in the lock root, so check their effect: exactly one copy of each overridden package.
     # An exact override pins that version; "$name" ties the override to the direct dependency's floor.
     for name, version in manifest.get("overrides", {}).items():
