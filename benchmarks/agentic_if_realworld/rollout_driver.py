@@ -318,7 +318,9 @@ async def run_rollout_collection(rollout_collection_config, global_config_dict) 
                     server_name="agentic_if_realworld_resources",
                     url_path="/verify",
                     json=body,
-                    _max_num_tries=1,
+                    # Cache validation cannot dispatch a judge request, so a dropped connection is safe to retry.
+                    _max_num_tries=3 if cached_only or validate_only else 1,
+                    _retry_other_errors=False,
                 )
                 try:
                     try:
