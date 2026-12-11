@@ -757,6 +757,23 @@ def test_the_verify_route_records_a_judge_outage_as_judge_failed(world):
     assert record.judge_calls and {call.error for call in record.judge_calls} == {"ClientConnectionError"}
 
 
+def test_the_verify_route_masks_a_spent_judge_key_and_sends_no_more_judge_calls(world):
+    spent = http_error(422)
+    spent.response_content = b'{"error": {"type": "budget_exceeded", "message": "Budget has been exceeded!"}}'
+    world.backends.judge_error = spent
+    row = swe_row(checks=JUDGED)
+    client = TestClient(world.server.setup_webserver())
+    assert client.post("/seed_session", json=seed_body(row).model_dump(mode="json")).status_code == 200
+    reply = client.post("/verify", json=verify_body(row))
+    assert reply.status_code == 200
+    stopped = reply.json()
+    # The kind on which the collector stops the run; the vote's retries and the other checks send no more calls.
+    assert stopped["failure_kind"] == "provider_quota_exhausted" and stopped["mask_sample"] is True
+    assert len([call for call in world.backends.calls if call["server_name"] == "judge"]) == 1
+    record = load_episode_record(Path(stopped["deliverables_dir"]))
+    assert [call.error for call in record.judge_calls] == ["ClientResponseError (HTTP 422)"]
+
+
 @pytest.mark.asyncio
 async def test_an_unparseable_judge_reply_stays_a_graded_check_error(world):
     world.backends.judge_text = "I cannot decide."

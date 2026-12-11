@@ -38,7 +38,7 @@ from nemo_gym.server_runtime import (
     SimpleResourcesServer,
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
-from nemo_gym.verification import JUDGE_FAILURES, call_judge, is_judge_failure
+from nemo_gym.verification import JUDGE_FAILURES, call_judge, is_judge_failure, is_judge_provider_stop
 from resources_servers.terminus_judge.schemas import TERMINUS_1_SCHEMA, TERMINUS_2_SCHEMA
 
 
@@ -491,7 +491,8 @@ class TerminusJudgeResourcesServer(SimpleResourcesServer):
                 failure_reason = FailureCode.NONE
 
         except JUDGE_FAILURES as error:
-            if is_judge_failure(error):
+            # judge_failsafe masks a judge failure; a provider stop (a spent judge key) also stops the run.
+            if is_judge_failure(error) or is_judge_provider_stop(error):
                 raise
             else:
                 failure_reason = FailureCode.UNKNOWN_ERROR

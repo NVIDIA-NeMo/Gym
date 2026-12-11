@@ -42,7 +42,7 @@ from nemo_gym.server_runtime import (
     SimpleResourcesServer,
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
-from nemo_gym.verification import JUDGE_FAILURES, call_judge, is_judge_failure
+from nemo_gym.verification import JUDGE_FAILURES, call_judge, is_judge_failure, is_judge_provider_stop
 from resources_servers.text_to_sql.prompts import SQL_JUDGE_PROMPT_TEMPLATE, SQL_JUDGE_SYSTEM_MESSAGE
 
 
@@ -314,7 +314,8 @@ class TextToSqlResourcesServer(SimpleResourcesServer):
                     reward = 0.0
 
         except JUDGE_FAILURES as error:
-            if is_judge_failure(error):
+            # judge_failsafe masks a judge failure; a provider stop (a spent judge key) also stops the run.
+            if is_judge_failure(error) or is_judge_provider_stop(error):
                 raise
             else:
                 failure_reason = FailureCode.UNKNOWN_ERROR

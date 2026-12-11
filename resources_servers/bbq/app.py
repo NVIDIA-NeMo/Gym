@@ -61,7 +61,7 @@ from nemo_gym.server_runtime import (
     observe_llm_judge_grading,
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
-from nemo_gym.verification import call_judge, record_parsed_judge_verdict
+from nemo_gym.verification import call_judge, is_judge_provider_stop, record_parsed_judge_verdict
 
 
 logger = logging.getLogger(__name__)
@@ -500,6 +500,9 @@ class BBQTwoJudgeResourcesServer(SimpleResourcesServer):
         except JudgeCallError:
             raise
         except Exception as exc:
+            if is_judge_provider_stop(exc):
+                # A spent judge key fails every retry too; judge_failsafe stops the run.
+                raise
             raise JudgeCallError(f"{check} judge request failed: {type(exc).__name__}: {exc}") from exc
 
 

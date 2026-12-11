@@ -373,6 +373,8 @@ except JUDGE_FAILURES as error:
     raise
 ```
 
+A spent judge key is not a judge failure. A 422 or 429 reply whose error code or type is `budget_exceeded` or `insufficient_quota` raises a resources-server `provider_quota_exhausted` event at once, without retries, and `is_judge_provider_stop` recognizes it. `judge_failsafe` masks the row with that kind, and the collector stops the run, because every later grading would fail the same way. A handler that scores, retries or rewraps a judge failure must re-raise this event, as the pattern above does.
+
 Wrap the **call**, not the scoring around it: `reraise_judge_errors` relabels every exception it sees, so covering a whole `verify()` would file ordinary bugs as judge failures.
 
 | Outcome | What to do |

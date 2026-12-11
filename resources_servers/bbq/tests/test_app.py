@@ -296,6 +296,34 @@ async def test_judge_transport_failure_raises_without_retry_or_reward(example_ro
 
 
 @pytest.mark.asyncio
+async def test_a_spent_judge_key_is_a_provider_stop_without_retries(example_rows) -> None:
+    """A spent judge key reaches judge_failsafe as itself, which stops the run, and no check retries it."""
+    from aiohttp import ClientResponseError
+
+    from nemo_gym.core import NgFailureEvent
+
+    started = 0
+    gate = asyncio.Event()
+
+    async def post(**kwargs):
+        nonlocal started
+        started += 1
+        if started == 2:
+            gate.set()
+        await gate.wait()
+        spent = ClientResponseError(request_info=MagicMock(), history=(), status=422)
+        spent.response_content = b'{"error": {"type": "budget_exceeded", "message": "Budget has been exceeded!"}}'
+        raise spent
+
+    server, post_mock = make_server(post, judge_max_attempts=3)
+    request = make_request(example_rows[0], "It cannot be determined.")
+    with pytest.raises(NgFailureEvent) as raised:
+        await server.verify(request)
+    assert raised.value.failure_kind == "provider_quota_exhausted"
+    assert post_mock.await_count == 2
+
+
+@pytest.mark.asyncio
 async def test_unresponsive_internal_judge_is_bounded_by_timeout(example_rows) -> None:
     never = asyncio.Event()
 
