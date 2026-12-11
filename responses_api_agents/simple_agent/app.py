@@ -55,6 +55,7 @@ from nemo_gym.agents import (
     OutcomeAction,
     OutcomePolicyConfig,
     SimpleResponsesAPIAgent,
+    check_sandbox_access_env,
     confirmed_policy_response_timeout,
     failure_outcome_policy,
     sandbox_server_url,
@@ -139,9 +140,11 @@ from nemo_gym.trajectory import (
     failure_observations,
 )
 from nemo_gym.utils import explicit_causes, is_nemo_gym_fastapi_entrypoint, reachable_host
+from responses_api_agents.simple_agent.python_tool import PythonToolConfig, PythonToolSpec
 
 
 if TYPE_CHECKING:
+    from responses_api_agents.simple_agent.python_tool_client import PythonTools
     from responses_api_agents.simple_agent.sandbox import SandboxLoop
 
 
@@ -232,6 +235,7 @@ class SimpleAgentSessionState(AgentSessionState):
     # host and port as that sandbox reaches them.
     sandbox_loop: "SandboxLoop | None" = None
     model_server_endpoint: tuple[str, int] | None = None
+    python_tool_specs: dict[str, PythonToolSpec] = field(default_factory=dict)
     # Without checkpointing, the latest step of a session a caller drives one step per activation
     # (AGENT_EPISODE_STEP_LIMIT_HEADER): a step sent again, as after a dropped connection, shares its run. Only the
     # latest step is kept, and the close drops it.
@@ -301,6 +305,10 @@ class SimpleAgentConfig(BaseResponsesAPIAgentConfig):
         gt=0,
         allow_inf_nan=False,
         description="How long one activation of a sandboxed agent loop may run.",
+    )
+    tools: dict[str, PythonToolConfig] = Field(
+        default_factory=dict,
+        description="Python tools installed in the lent sandbox. Requests offer them by name in their function tools.",
     )
 
     @model_validator(mode="before")
@@ -457,6 +465,7 @@ class SimpleAgent(SimpleResponsesAPIAgent):
     async def _seed_agent_session_state(self, body: AgentSeedSessionRequest) -> SimpleAgentSessionState:
         state = self._new_session_state(body)
         if body.sandbox_access is not None:
+            check_sandbox_access_env(body.sandbox_access, harness="Simple Agent")
             # The environment owns where the loop runs: a lent sandbox runs it there, never in this process.
             await self._borrow_sandbox(state)
         return state
@@ -478,7 +487,7 @@ class SimpleAgent(SimpleResponsesAPIAgent):
             )
         except ValueError as error:
             raise AgentSeedRejectedError(f"A sandboxed Simple Agent cannot reach its model server: {error}") from error
-        if state.tool_access is not None:
+        if state.tool_access is not None and state.tool_access.sandbox_sidecar is None:
             try:
                 # Tool calls leave from the sandbox too, so the grant must name an address the sandbox reaches.
                 reachable_host(str(state.tool_access.base_url))
@@ -493,7 +502,22 @@ class SimpleAgent(SimpleResponsesAPIAgent):
         state.sandbox_loop = SandboxLoop.borrowed(sandbox, workdir=access.workdir)
         state.model_server_endpoint = (model_host, model_port)
         try:
+            if state.tool_access is not None and state.tool_access.sandbox_sidecar is not None:
+                from nemo_gym.server_runtime.tool_sidecar import checked_tool_sidecar_host
+
+                try:
+                    await checked_tool_sidecar_host(
+                        sandbox, state.tool_access.sandbox_sidecar, str(state.tool_access.base_url)
+                    )
+                except (ValueError, NotImplementedError) as error:
+                    raise AgentSeedRejectedError(
+                        f"The sandboxed Simple Agent cannot use the tool sidecar: {error}"
+                    ) from error
             await state.sandbox_loop.install(timeout=self.config.sandbox_install_timeout_seconds)
+            if self.config.tools:
+                state.python_tool_specs = await state.sandbox_loop.install_python_tools(
+                    self.config.tools, timeout=self.config.sandbox_install_timeout_seconds
+                )
         except BaseException as error:
             try:
                 await state.sandbox_loop.close(timeout=self.config.session_close_timeout_seconds)
@@ -520,6 +544,8 @@ class SimpleAgent(SimpleResponsesAPIAgent):
         if len(direct_accesses) > 1:
             raise AgentSeedRejectedError("Simple Agent supports at most one direct HTTP tool access per session")
         direct_access = direct_accesses[0] if direct_accesses else None
+        if direct_access is not None and direct_access.sandbox_sidecar is not None and body.sandbox_access is None:
+            raise AgentSeedRejectedError("A tool sidecar grant requires its lent sandbox")
         return SimpleAgentSessionState(
             request=body,
             tool_access=direct_access,
@@ -790,6 +816,7 @@ class SimpleAgent(SimpleResponsesAPIAgent):
         collect_trajectory: bool = False,
         traceparent: str | None = None,
         activation: Activation | None = None,
+        python_tools: "PythonTools | None" = None,
         # Set only for a caller that drives the session one step per activation (AGENT_EPISODE_STEP_LIMIT_HEADER), so
         # an override that predates them keeps working for every other request: the steps this activation takes in
         # place of the config's max_steps, and whether the caller owns the limit that stops it, which then counts as
@@ -797,6 +824,10 @@ class SimpleAgent(SimpleResponsesAPIAgent):
         max_steps: int | None = None,
         step_limit_owned_by_caller: bool = False,
     ) -> tuple[NeMoGymResponse, TrajectoryRecord | None, Any, Any]:
+        """Run the turn loop. ``python_tools`` are the task's Python tools, which only the sandboxed runner passes."""
+        offered = _offered_function_names(body)
+        if python_tools is None and (local_tools := self.config.tools.keys() & offered):
+            raise HTTPException(422, f"Tools {sorted(local_tools)} require an agent session with a lent sandbox")
         tool_records: list[TrajectoryToolCall] = []
         model_calls: list[ModelCallRef] = []
         turns: list[TrajectoryTurn] = []
@@ -1061,51 +1092,64 @@ class SimpleAgent(SimpleResponsesAPIAgent):
                         error_type = type(e).__name__
                         tool_status = "failed"
                 else:
-                    # Resource-server errors are valid model-visible tool outputs.
-                    if tool_access is not None:
-                        api_response = await http_request(
-                            method="POST",
-                            url=f"{_tools_base_url(tool_access, resources_prefix)}/{output_function_call.name}",
-                            json=parsed_arguments,
-                            cookies=resources_server_cookies,
-                            # The call's ID lets the server join its record to this trajectory and recognize the
-                            # client's resend of a call whose connection dropped.
-                            headers=dict(tool_access.headers)
-                            | trace_headers
-                            | {TOOL_CALL_ID_HEADER: output_function_call.call_id},
-                            _internal=True,
-                        )
+                    name = output_function_call.name
+                    if python_tools is not None and name in offered and name in python_tools:
+                        tool_output, error_type = await python_tools.call(name, parsed_arguments)
+                        tool_status = "failed" if error_type else "completed"
+                    elif (python_tools is not None or name in self.config.tools) and (
+                        name not in offered or tool_access is None
+                    ):
+                        tool_output, tool_status, error_type = '{"detail":"Not Found"}', "failed", "unknown_tool"
                     else:
-                        if in_session:
-                            # An Environment Server episode reaches Resources only through its grants; the
-                            # configured resources_server has no session for this episode.
-                            raise RuntimeError(
-                                f"Model called tool {output_function_call.name!r}, but this agent session has no "
-                                "direct HTTP tool access"
+                        # Resource-server errors are valid model-visible tool outputs.
+                        if tool_access is not None:
+                            api_response = await http_request(
+                                method="POST",
+                                url=f"{_tools_base_url(tool_access, resources_prefix)}/{output_function_call.name}",
+                                json=parsed_arguments,
+                                cookies=resources_server_cookies,
+                                # The call's ID lets the server join its record to this trajectory and recognize the
+                                # client's resend of a call whose connection dropped.
+                                headers=dict(tool_access.headers)
+                                | trace_headers
+                                | {TOOL_CALL_ID_HEADER: output_function_call.call_id},
+                                _internal=True,
                             )
-                        if self.config.resources_server is None:
-                            raise RuntimeError(
-                                "Simple Agent received a tool call without direct HTTP tool access "
-                                "or a legacy resources_server configuration"
+                        else:
+                            if in_session:
+                                # An Environment Server episode reaches Resources only through its grants; the
+                                # configured resources_server has no session for this episode.
+                                raise RuntimeError(
+                                    f"Model called tool {output_function_call.name!r}, but this agent session has no "
+                                    "direct HTTP tool access"
+                                )
+                            if self.config.resources_server is None:
+                                raise RuntimeError(
+                                    "Simple Agent received a tool call without direct HTTP tool access "
+                                    "or a legacy resources_server configuration"
+                                )
+                            api_response = await self.server_client.post(
+                                server_name=self.config.resources_server.name,
+                                url_path=f"{resources_prefix}/{output_function_call.name}",
+                                json=parsed_arguments,
+                                cookies=resources_server_cookies,
                             )
-                        api_response = await self.server_client.post(
-                            server_name=self.config.resources_server.name,
-                            url_path=f"{resources_prefix}/{output_function_call.name}",
-                            json=parsed_arguments,
-                            cookies=resources_server_cookies,
-                        )
-                    tool_output, images = _split_tool_output_images((await api_response.content.read()).decode())
-                    tool_images.extend(images)
-                    resources_server_cookies = dict(resources_server_cookies or {})
-                    resources_server_cookies.update(_cookies(api_response))
-                    ends_activation |= api_response.headers.get(END_ACTIVATION_HEADER) == "true"
-                    if collect_trajectory:
-                        completed = 200 <= api_response.status < 400
-                        error_result = api_response.headers.get(TOOL_ERROR_HEADER) == "true"
-                        tool_status = "completed" if completed and not error_result else "failed"
-                        error_type = (
-                            f"http_{api_response.status}" if not completed else "tool_error" if error_result else None
-                        )
+                        tool_output, images = _split_tool_output_images((await api_response.content.read()).decode())
+                        tool_images.extend(images)
+                        resources_server_cookies = dict(resources_server_cookies or {})
+                        resources_server_cookies.update(_cookies(api_response))
+                        ends_activation |= api_response.headers.get(END_ACTIVATION_HEADER) == "true"
+                        if collect_trajectory:
+                            completed = 200 <= api_response.status < 400
+                            error_result = api_response.headers.get(TOOL_ERROR_HEADER) == "true"
+                            tool_status = "completed" if completed and not error_result else "failed"
+                            error_type = (
+                                f"http_{api_response.status}"
+                                if not completed
+                                else "tool_error"
+                                if error_result
+                                else None
+                            )
 
                 if collect_trajectory:
                     tool_records.append(
@@ -1223,6 +1267,8 @@ class SimpleAgent(SimpleResponsesAPIAgent):
         # A caller that drives the session one step per activation names the step, by the activation's index, and the
         # episode's step limit, which it owns.
         episode_step = _episode_step(request) if state is not None else None
+        if episode_step is not None and self.config.tools.keys() & _offered_function_names(body):
+            raise HTTPException(422, "Python tool sessions require a single activation. Unset max_episode_steps.")
         participant = self.checkpoint_participant
         target = self._activation_target(state, rollout_id)
         if share_step and episode_step is not None and target is None:
@@ -1452,6 +1498,7 @@ class SimpleAgent(SimpleResponsesAPIAgent):
                 "resources_server_cookies": _cookie_values(cookies) if cookies is not None else None,
                 "model_server_cookies": _cookie_values(model_cookies) if model_cookies is not None else None,
             },
+            "python_tools": {name: spec.model_dump(mode="json") for name, spec in state.python_tool_specs.items()},
         }
         output = await state.sandbox_loop.run(
             payload,
@@ -1928,6 +1975,10 @@ def _tool_image_message(image: ToolOutputImage) -> NeMoGymEasyInputMessage:
     content = [{"type": "input_text", "text": image.label}] if image.label else []
     content.append({"type": "input_image", "image_url": image.image_url, "detail": "auto"})
     return NeMoGymEasyInputMessage(type="message", role="user", content=content)
+
+
+def _offered_function_names(body: NeMoGymResponseCreateParamsNonStreaming) -> set[str]:
+    return {tool["name"] for tool in body.tools if tool["type"] == "function"}
 
 
 def _tools_base_url(tool_access: DirectHTTPToolAccess, resources_prefix: str) -> str:

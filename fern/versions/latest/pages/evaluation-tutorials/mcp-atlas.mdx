@@ -36,10 +36,10 @@ secret configuration, and use the OCI image `ghcr.io/scaleapi/mcp-atlas:1.2.7` o
 rewrite. Follow the [resources-server setup](https://github.com/NVIDIA-NeMo/Gym/blob/main/resources_servers/mcp_atlas/README.md#setup)
 to validate image architecture, user permissions and filesystem access on the deployment.
 
-Supply an operator-reviewed YAML overlay that declares the deployment's enforcement,
-`sandbox.opensandbox.networking.enforces_network_policy: true`, and sets
-`mcp_atlas_sandbox_options.network_policy` with explicit `defaultAction: deny`. Without the declaration the
-server refuses to start for scoring, before any sandbox is allocated; make it only after the checks below. The server rejects fields the installed OpenSandbox SDK drops or changes,
+Supply an operator-reviewed YAML overlay that sets `mcp_atlas_sandbox_options.network_policy` with explicit
+`defaultAction: deny`. The provider declares the deployment's enforcement by default
+(`sandbox.opensandbox.networking.enforces_network_policy: true`); set it to `false` for a deployment that
+fails the checks below, and the server then refuses to start for scoring, before any sandbox is allocated. The server rejects fields the installed OpenSandbox SDK drops or changes,
 including unsupported port restrictions. Allow only the task-service and bootstrap endpoints actually
 needed on the deployment; cached tools may start without package downloads. The deployed boundary must
 protect peer, host, provider and NeMo Gym destinations.
@@ -144,15 +144,55 @@ Raw `--env`/`--env-file` extra arguments are also rejected on both paths. Set wo
 
 Tool calls within one rollout run serially under its session lock. Verification waits for the active
 call; a close ends it, so an abandoned episode frees its sandbox without waiting for the bridge deadline.
-`tool_call_timeout_s` is a fresh per-call bridge/provider budget (1860 s by default); cancellation cleanup
-can add delay, and the sandbox's remaining TTL can expire earlier. Different
+`tool_call_timeout_s` is a fresh per-call deadline for the tool's reply (60 s by default); the provider gets
+10 s more to deliver the request, cancellation cleanup can add delay, and the sandbox's remaining TTL can expire earlier. Different
 rollouts can run concurrently.
 The [pinned upstream evaluation driver](https://github.com/scaleapi/mcp-atlas/blob/5c11ac44e96d31b91b92a0affad5f2648255907a/run_eval.py#L344-L345)
 uses a default 1800 s per-task request deadline and records timeout as an `ERROR` response. This resources
-server sets no per-task wall-clock deadline. The bridge default gives a response that task budget plus
-60 s of transport headroom; it is not a limit enforced on every tool's program. The bridge timeout and
-sandbox TTL do not reproduce the upstream task deadline. Real program deadlines still need runtime
-qualification before scores are accepted.
+server sets no per-task wall-clock deadline. The per-call default is the
+[upstream harness's per-call deadline](https://github.com/scaleapi/mcp-atlas/blob/5c11ac44e96d31b91b92a0affad5f2648255907a/services/agent-harness/src/config.ts#L25); the tools enforce no
+execution limit of their own, so it is what ends a call to a program that never finishes. The per-call
+deadline and sandbox TTL do not reproduce the upstream task deadline.
+
+## Run other harnesses
+
+`benchmarks/mcp_atlas/` has a preset for each of OpenCode, OpenClaw, Hermes, Pi and Codex. A preset runs this
+benchmark's resources server, backend, judge and tasks with that harness in place of the Simple Agent. The harness runs
+in a sandbox of its own and takes the task's tools over MCP from the resources server, which grants each rollout only
+its task's tools. Prepare the preset's rows and pass the harness as the agent type:
+
+```bash
+gym eval prepare --benchmark mcp_atlas/opencode
+gym eval run --benchmark mcp_atlas/opencode --agent-type opencode_agent \
+  --config /absolute/path/mcp-atlas-network.yaml \
+  --model-type vllm_model --model-url http://POLICY_HOST:8000/v1 --model POLICY_MODEL \
+  --output results/mcp_atlas/opencode.jsonl \
+  ++mcp_atlas_sandbox_image=ghcr.io/scaleapi/mcp-atlas:1.2.7 \
+  ++mcp_atlas_judge_api_key='${oc.env:MCP_ATLAS_JUDGE_API_KEY}' \
+  '++policy_model.responses_api_models.vllm_model.sampling_overrides={temperature: 1.0, top_p: 0.95}' \
+  ++policy_model.responses_api_models.vllm_model.propagate_context_overflow_errors=true
+```
+
+The harnesses refuse sampling settings and tool lists in the request, so set sampling on the model server as above,
+not with `--temperature` or `--top-p`. `propagate_context_overflow_errors` lets a harness compact when its prompt
+fills the context; Pi needs it, and it applies to every benchmark in the run. These runs are not comparable with the
+Simple Agent's: the harness's own loop, prompt and built-in tools replace it. There is no NOOA preset.
+
+Each preset limits the harness's sandbox to the model server and the resources server
+(`network_access: model_and_tools`), so it needs an OpenSandbox deployment that enforces egress policies, and
+OpenCode, Pi and Codex need a sandbox image that carries their runtime. The benchmark README lists the images, and a
+development-only override for a deployment without enforcement, whose runs are not reportable.
+
+<Warning>
+The harness reaches the resources server from its sandbox, so code the model runs there can also reach the server's
+session routes, including `/verify`. The presets set `mcp_bearer_token: true`, so the server signs its sessions with
+a secret made for the run and that code cannot forge its rollout's session. The routes still answer it until the
+runtime can require the run's token on them; inspect masked rollouts before reporting a score.
+</Warning>
+
+The [benchmark README](https://github.com/NVIDIA-NeMo/Gym/blob/main/benchmarks/mcp_atlas/README.md#session-harnesses)
+lists each preset's agent type, tool names, context and time limits, images, concurrency and the routes a harness's
+sandbox can reach.
 
 ## Inspect results and failures
 
@@ -173,7 +213,12 @@ the [rollout-health artifacts](/main/evaluation/rollout-health). Environment or 
 separately from model failures. An execution-deadline error actually returned by an MCP tool for
 model-written code is scored. Returned errors from local program, command, file and state tools also
 remain model observations even when their text says `Client failed to connect` or `session was closed`.
-An actual bridge/provider transport timeout is an infrastructure failure.
+An actual bridge/provider transport timeout is an infrastructure failure, with one exception: when a tool
+that runs a model-written program or command received the call and gave no reply within
+`tool_call_timeout_s`, and the sandbox and its server then pass `scale_live`'s health probes, the model's
+own program outran the deadline: the model sees
+`Tool call timed out after 60s`, as upstream's harness returns it, and that rollout is scored with
+`program_deadline_exceeded` in `service_errors`.
 When a transport failure follows a call to a program or command tool, `scale_live` probes the sandbox
 through its provider: a sandbox that still answers while its own server does not was ended from inside,
 and that rollout is scored with `environment_destroyed` in `service_errors`, as upstream feeds every tool

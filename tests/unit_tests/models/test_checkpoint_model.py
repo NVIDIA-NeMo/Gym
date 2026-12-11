@@ -59,6 +59,7 @@ from nemo_gym.server_runtime._checkpoint.generation_cut import (
     GenerationCutReceipt,
 )
 from nemo_gym.server_runtime.request_handling.rollout_context import RolloutContextMiddleware
+from tests.unit_tests.models.test_streaming import KEEPALIVE_EVENTS
 from tests.unit_tests.models.test_token_capture_ledger import (
     ASSISTANT_1,
     ASSISTANT_2,
@@ -1702,6 +1703,26 @@ async def test_messages_ping_events_are_liveness_not_the_answer(tmp_path: Path) 
     assert [message.get("body") for message in sent[1:]] == [MESSAGES_PING_EVENT, MESSAGE_START_EVENT]
     assert published == [(2, [contexts[0].model_call_id])], "one row, published before the message leaves"
     assert contexts[0].committed
+
+
+@pytest.mark.parametrize("chunk", KEEPALIVE_EVENTS.values(), ids=KEEPALIVE_EVENTS)
+async def test_a_response_that_is_no_event_stream_starts_its_answer_at_its_first_chunk(chunk: bytes) -> None:
+    """Only an event stream has keepalive events: the same bytes in another response are its answer."""
+    participant = PolicyModelParticipant()
+    delivering = watch_delivery(participant.gate)
+
+    async def app(scope, receive, send):
+        await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"application/json")]})
+        await send({"type": "http.response.body", "body": chunk, "more_body": False})
+
+    async def send(message):
+        pass
+
+    await PolicyAdmissionMiddleware(app, participant.gate)(
+        {"type": "http", "path": "/ng-rollout/r/v1/chat/completions"}, None, send
+    )
+
+    assert delivering.is_set()
 
 
 async def test_a_call_that_leaves_before_its_response_starts_leaves_no_row_and_is_not_poisoned(tmp_path: Path) -> None:

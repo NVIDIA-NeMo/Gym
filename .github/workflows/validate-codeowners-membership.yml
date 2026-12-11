@@ -16,9 +16,11 @@ name: Validate CODEOWNERS Membership
 # history, its own schedule, and never affects cicd-main.yml's status.
 #
 # Implementation lives in NVIDIA-NeMo/FW-CI-templates. See that repo's
-# .github/workflows/_validate_codeowners_membership.yml. Team expansion
-# requests a short-lived members:read App token from the organization's OIDC
-# exchange service, so the calling job grants id-token: write.
+# .github/workflows/_validate_codeowners_membership.yml. The organization's
+# OIDC exchange service answers both lookups: team expansion gets a
+# short-lived members:read App token from it, and the roster check asks it
+# about every CODEOWNERS login in one request. The calling job grants
+# id-token: write and passes no PAT.
 
 on:
   schedule:
@@ -30,11 +32,10 @@ permissions:
 
 jobs:
   validate-codeowners-membership:
-    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_validate_codeowners_membership.yml@03b8dbf75a54aa539e1af6c1ca8c565540a02b7b
+    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_validate_codeowners_membership.yml@6c566beb85bf6597c6f8653f5136e9eae3eade3f
     permissions:
       contents: read
       id-token: write
     secrets:
       OIDC_EXCHANGE_URL: ${{ secrets.OIDC_EXCHANGE_URL }}
-      ROSTER_TOKEN: ${{ secrets.NVIDIA_MANAGEMENT_ORG_PAT }}
       SLACK_TEAM_CHANNEL_WEBHOOK: ${{ secrets.SLACK_TEAM_CHANNEL_WEBHOOK }}

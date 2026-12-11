@@ -38,9 +38,10 @@ exposure refuses to start if an override of ``get_session_secret()`` returns tha
 Dispatch is direct: the route's handler runs exactly once per MCP call, invoked with a fabricated
 ``Request`` whose ``.session`` is materialized directly — no middleware, no routing, no second app
 pass. Where that cannot be proven equivalent to a real HTTP request (the server installs custom
-middleware, or a handler uses a shape direct dispatch does not reproduce — FastAPI dependency
-injection, multiple body models, ...), exposure refuses loudly at startup, naming the route and the
-reason: a wrong dispatch would corrupt rollouts silently, while a startup error is a small fix.
+middleware, or a route uses a shape direct dispatch does not reproduce — a FastAPI dependency, as a
+handler parameter or declared on the route, its router or the app; multiple body models, ...),
+exposure refuses loudly at startup, naming the route and the reason: a wrong dispatch would corrupt
+rollouts silently, while a startup error is a small fix.
 
 MCP-side engine: the official SDK's public low-level ``mcp.server.lowlevel.Server`` +
 ``StreamableHTTPSessionManager`` — no private-attribute access.
@@ -88,7 +89,7 @@ from uuid import uuid4
 import jsonschema
 import mcp.types as types
 from aiohttp import ClientResponseError
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, params
 from fastapi.encoders import jsonable_encoder
 from fastapi.routing import APIRoute
 from itsdangerous import URLSafeSerializer
@@ -201,7 +202,7 @@ def _is_request(annotation: Any) -> bool:
 
 
 def bind_route(route: APIRoute) -> BindResult:
-    """Classify one route's handler signature for direct dispatch (see :class:`BindResult`).
+    """Classify one route's handler signature and dependencies for direct dispatch (see :class:`BindResult`).
     Public introspection only.
 
     Annotation resolution matches FastAPI's own: ``inspect.signature`` first (it honors a
@@ -218,6 +219,14 @@ def bind_route(route: APIRoute) -> BindResult:
     """
     endpoint = route.endpoint
     reasons: list[str] = []
+    # FastAPI runs these before the handler: the route's own, and those of its router and of the app, which FastAPI
+    # adds to the route. Direct dispatch calls the handler alone, so a guard declared this way would not run.
+    if route.dependencies:
+        names = [getattr(d.dependency, "__name__", None) or type(d.dependency).__name__ for d in route.dependencies]
+        reasons.append(
+            f"dependencies {names} declared on the route, its router or the app would not run "
+            "(call them from the handler, or leave the tool out of mcp_tools())"
+        )
     try:
         hints = get_type_hints(endpoint, include_extras=True)
     except Exception:  # unresolvable forward refs; only fatal if a needed annotation is a string
@@ -233,6 +242,16 @@ def bind_route(route: APIRoute) -> BindResult:
 
     for name, param in signature.parameters.items():
         annotation = _resolve_annotation(name, param.annotation, hints)
+        # FastAPI fills a parameter that carries a dependency from that dependency, whatever its annotation. Check
+        # the marker before the annotation: ``user: User = Depends(current_user)`` would otherwise bind as the body
+        # model, and an MCP call would supply the user that ``current_user`` is there to establish.
+        metadata = get_args(annotation)[1:] if get_origin(annotation) is Annotated else ()
+        if any(isinstance(marker, params.Depends) for marker in (param.default, *metadata)):
+            reasons.append(
+                f"dependency on parameter {name!r} would not run "
+                "(call it from the handler, or leave the tool out of mcp_tools())"
+            )
+            continue
         if isinstance(annotation, str):
             reasons.append(f"unresolvable string annotation on {name!r}: {annotation!r}")
             continue

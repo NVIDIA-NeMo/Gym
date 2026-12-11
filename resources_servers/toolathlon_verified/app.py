@@ -24,6 +24,7 @@ from typing import Any, ClassVar
 from fastapi import FastAPI, Request
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, PrivateAttr, field_validator
+from tenacity import AsyncRetrying, retry_if_result, stop_after_attempt, wait_chain, wait_fixed
 
 from nemo_gym.client import SESSION_ID_KEY
 from nemo_gym.sandbox import AsyncSandbox, create_provider, resolve_provider_config, resolve_provider_metadata
@@ -149,6 +150,12 @@ class ToolathlonVerifiedResourcesServerConfig(BaseResourcesServerConfig):
         description="Texts in a failed evaluation's reason that show an account refused the evaluation script's "
         "own requests. The script then checked nothing, so with mask_account_errors the rollout is masked.",
     )
+    evaluation_rate_limit_backoff_s: list[float] = Field(
+        default_factory=lambda: [15, 30, 60, 60, 60, 60],
+        description="Waits before each rerun of an evaluation that was rate limited: one rerun per entry, so the "
+        "reruns outlast a per-minute quota window. The rollout is masked only if the last rerun is rate limited "
+        "too. Empty: no rerun.",
+    )
     REVERIFY_MODE: ClassVar[ReverifyMode] = ReverifyMode.UNSUPPORTED
 
     @field_validator("sandbox_config")
@@ -158,6 +165,14 @@ class ToolathlonVerifiedResourcesServerConfig(BaseResourcesServerConfig):
         if unknown:
             raise ValueError(f"sandbox_config supports only provider_options, metadata and env, not {unknown}")
         return value
+
+
+async def _wait_before_rerun(seconds: float) -> None:
+    await asyncio.sleep(seconds)
+
+
+def _evaluation_details(result: dict[str, Any]) -> object:
+    return result.get("failure") if result.get("failure") is not None else result.get("details")
 
 
 # One schema for a prepared row's task fields: what collation validates is what seed and verify parse.
@@ -364,7 +379,8 @@ class ToolathlonVerifiedResourcesServer(SimpleResourcesServer):
             + config.preprocess_timeout_s
             + config.bridge_ready_timeout_s
             + config.task_time_limit_s
-            + config.evaluation_timeout_s
+            + config.evaluation_timeout_s * (1 + len(config.evaluation_rate_limit_backoff_s))
+            + sum(config.evaluation_rate_limit_backoff_s)
             + config.cleanup_timeout_s
         )
         spec = task_sandbox_spec(
@@ -416,6 +432,38 @@ class ToolathlonVerifiedResourcesServer(SimpleResourcesServer):
         if missing:
             log = await state.box.log_tail(BRIDGE_LOG, limit=2000)
             raise TaskSandboxError("tools_unavailable", f"the task container does not serve {missing}\n{log}")
+
+    def _rate_limit_marker(self, result: dict[str, Any]) -> str | None:
+        """The text that shows a failed evaluation was refused by an account, so it checked nothing."""
+        if result.get("pass") is True:
+            return None
+        details = str(_evaluation_details(result))
+        return next((marker for marker in self.config.evaluation_rate_limit_markers if marker in details), None)
+
+    async def _evaluate(self, state: _Session, trajectory: dict[str, Any]) -> dict[str, Any]:
+        """Run the task's evaluation, and run it again after each backoff wait while it is rate limited.
+
+        Returns the last result, which is still rate limited when every rerun was.
+        """
+        assert state.box is not None
+        waits = self.config.evaluation_rate_limit_backoff_s
+        reruns = AsyncRetrying(
+            retry=retry_if_result(lambda result: self._rate_limit_marker(result) is not None),
+            wait=wait_chain(*(wait_fixed(seconds) for seconds in waits)) if waits else wait_fixed(0),
+            stop=stop_after_attempt(len(waits) + 1),
+            retry_error_callback=lambda retry_state: retry_state.outcome.result(),
+            sleep=_wait_before_rerun,
+            before_sleep=lambda retry_state: LOGGER.warning(
+                "The evaluation of %s was rate limited; rerun %d of %d in %.0f s",
+                state.task.task_id,
+                retry_state.attempt_number,
+                len(waits),
+                retry_state.next_action.sleep,
+            ),
+        )
+        return await reruns(
+            state.box.evaluate, trajectory, agent_succeeded=True, timeout_s=self.config.evaluation_timeout_s
+        )
 
     async def _release_resources(self, state: _Session) -> None:
         if state.box is not None:
@@ -556,21 +604,15 @@ class ToolathlonVerifiedResourcesServer(SimpleResourcesServer):
         if status != STATUS_SUCCESS:
             # As in the upstream harness, only an agent that ended the task itself is evaluated.
             return outcome | {"evaluation_completed": True}
-        assert state.box is not None
         try:
-            result = await state.box.evaluate(
-                trajectory_log(_task_prompt(body), body.response, status=status),
-                agent_succeeded=True,
-                timeout_s=self.config.evaluation_timeout_s,
-            )
+            result = await self._evaluate(state, trajectory_log(_task_prompt(body), body.response, status=status))
         except TaskSandboxError as error:
             return masked(error.kind, error.detail)
         passed = result.get("pass") is True
-        details = result.get("failure") if result.get("failure") is not None else result.get("details")
-        if not passed and self.config.mask_account_errors:
-            marker = next((m for m in self.config.evaluation_rate_limit_markers if m in str(details)), None)
-            if marker is not None:
-                return masked("evaluation_rate_limited", f"the evaluation was rate limited ({marker}): {details}")
+        details = _evaluation_details(result)
+        marker = self._rate_limit_marker(result)
+        if marker is not None and self.config.mask_account_errors:
+            return masked("evaluation_rate_limited", f"the evaluation was rate limited ({marker}): {details}")
         return outcome | {
             "reward": float(passed),
             "evaluation_completed": True,
