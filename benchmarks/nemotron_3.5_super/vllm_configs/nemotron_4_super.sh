@@ -11,6 +11,10 @@ unset RAY_ADDRESS VLLM_SDSA_CONFIG VLLM_AGGREGATED_ARGS
 export VLLM_USE_RUST_FRONTEND=1
 export VLLM_ALLOW_LONG_MAX_MODEL_LEN=1
 export VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES=4294967296
+# GDP.pdf includes documents above 32 MiB of base64 and up to 192 pages.
+# This bounds the HTTP body separately from decoded media and model context.
+export VLLM_HTTP_MAX_REQUEST_BODY_BYTES="${VLLM_HTTP_MAX_REQUEST_BODY_BYTES:-268435456}"
+VLLM_MAX_IMAGES_PER_PROMPT="${VLLM_MAX_IMAGES_PER_PROMPT:-256}"
 export VLLM_WORKER_MULTIPROC_METHOD=spawn
 export VLLM_USE_FASTOKENS=1
 export TOKENIZERS_PARALLELISM=false
@@ -39,7 +43,7 @@ VLLM_COMMON_ARGS=(
     --enable-auto-tool-choice
     --tool-call-parser nemotron4_tool
     --reasoning-parser nemotron4
-    --limit-mm-per-prompt '{"image":64}'
+    --limit-mm-per-prompt "{\"image\":${VLLM_MAX_IMAGES_PER_PROMPT}}"
     --no-disable-hybrid-kv-cache-manager
     --mamba-cache-mode align
     --mamba-ssm-cache-dtype float32

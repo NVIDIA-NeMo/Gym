@@ -1,0 +1,26 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+config_paths:
+- benchmarks/nemotron_3.5_super/build_container_configs/nemotron_4_super.yaml
+
+# Reuse the built NT4 image and install the Rust multimodal frontend fixes.
+input_container_fpath: results/vllm/vllm-openai:v0.32.0___nt4-super-sota.sqsh
+output_container_fpath: results/vllm/vllm-openai:v0.32.0___nt4-super-sota-mm.sqsh
+
+gym: null
+flashinfer: null
+vllm_router: null
+mooncake: null
+
+vllm:
+  branch: bxyu/v0.32.0-nt4-mm
+
+shared_run_warmup_env_vars:
+  # Allow large base64 documents; context length remains 1M tokens.
+  VLLM_HTTP_MAX_REQUEST_BODY_BYTES: 268435456
+  VLLM_MAX_IMAGES_PER_PROMPT: 256
+
+run:
+  env:
+    EXPERIMENT_NAME: opencode_swe_verified/nt4-super-mm-p2d2
