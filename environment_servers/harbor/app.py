@@ -57,7 +57,7 @@ from uuid import uuid4
 
 from aiohttp import ClientResponseError
 from fastapi import Body, FastAPI, HTTPException
-from pydantic import BaseModel, ConfigDict, Field, PositiveFloat, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PositiveFloat, model_validator
 
 from environment_servers.harbor.entrypoint import (
     ENTRYPOINT_FAILED_KIND,
@@ -88,7 +88,6 @@ from environment_servers.harbor.verifier import (
 from nemo_gym import RESULTS_DIR
 from nemo_gym.agents import (
     AGENT_ACTIVATION_HEADER,
-    AGENT_OUTCOME_METADATA_KEY,
     AgentCloseSessionRequest,
     AgentCloseSessionResponse,
     AgentContinuationRequirements,
@@ -98,8 +97,10 @@ from nemo_gym.agents import (
     AgentSeedSessionResponse,
     AgentSessionCapabilitiesResponse,
     OutcomeAction,
+    agent_outcome_credentials_rejected,
     agent_outcome_policy,
     agent_outcome_quota_exhausted,
+    reported_agent_outcome,
 )
 from nemo_gym.client import get_response_json, raise_boundary_failure, raise_for_status
 from nemo_gym.config import (
@@ -149,7 +150,13 @@ from nemo_gym.data.tasks.harbor import (
     wrap_first_instruction,
 )
 from nemo_gym.metrics import AggregateMetricsMixin, compute_aggregate_metrics
-from nemo_gym.sandbox import AsyncSandbox, AsyncSandboxCompose, SandboxAccess, sandbox_credentials_rejected
+from nemo_gym.sandbox import (
+    AsyncSandbox,
+    AsyncSandboxCompose,
+    SandboxAccess,
+    sandbox_credentials_rejected,
+    sandbox_request_rejected,
+)
 from nemo_gym.server_runtime import (
     BaseEnvironmentServer,
     BaseEnvironmentServerConfig,
@@ -904,9 +911,14 @@ class HarborEnvironmentServer(
             await self._seed_solution(session)
             access = await self._sandbox_access(session)
         except HTTPException as error:
-            # 4xx: the task or row is at fault and a retry would fail the same way. 5xx: the provider failed.
+            # 4xx: the task or row is at fault and a retry would fail the same way. 5xx: the provider failed, unless
+            # it refused the sandbox request itself, which it refuses again.
+            rejected = sandbox_request_rejected(error.__cause__) if error.__cause__ is not None else None
             raise self._failure(
-                stage="seed", failure_reason=str(error.detail), terminal=error.status_code < 500
+                stage="seed",
+                failure_reason=str(error.detail),
+                terminal=error.status_code < 500 or rejected is not None,
+                failure_kind=rejected.failure_kind if rejected is not None else None,
             ) from error
         except Exception as error:
             # The sandbox exists but cannot be described to the harness (serialize failed): a provider-side
@@ -1394,6 +1406,8 @@ class HarborEnvironmentServer(
             failure_kind = None
             if quota_exhausted:
                 failure_kind = PROVIDER_QUOTA_EXHAUSTED
+            elif agent_outcome_credentials_rejected(agent_response):
+                failure_kind = failure_kinds.PROVIDER_CREDENTIALS_REJECTED
             elif cause is not None and cause.failure_kind == MODEL_REQUEST_REJECTED:
                 failure_kind = MODEL_REQUEST_REJECTED
             raise self._failure(
@@ -2096,20 +2110,23 @@ class HarborEnvironmentServer(
             except Exception:
                 LOGGER.exception("Failed to stop Harbor sandbox after failed seed")
             LOGGER.exception("Sandbox setup failed for %s", task.task_id)
-            setup_failure = sandbox_credentials_rejected(
-                exc,
-                operation="sandbox.setup",
-                stage="seed",
-                sdk_message=_opensandbox_message(exc),
-            ) or NgFailureEvent(
-                boundary=FailureBoundary.ENVIRONMENT,
-                failure_kind=EPISODE_FAILED,
-                failure_reason="Sandbox setup failed",
-                operation="sandbox.setup",
-                stage="seed",
-                foreign_error=sdk_error_details(exc, message=_opensandbox_message(exc)),
-            )
-            setup_failure.__cause__ = exc
+            # A provider's typed refusal of the request is already the failure event; it is its own cause.
+            setup_failure = sandbox_request_rejected(exc)
+            if setup_failure is None:
+                setup_failure = sandbox_credentials_rejected(
+                    exc,
+                    operation="sandbox.setup",
+                    stage="seed",
+                    sdk_message=_opensandbox_message(exc),
+                ) or NgFailureEvent(
+                    boundary=FailureBoundary.ENVIRONMENT,
+                    failure_kind=EPISODE_FAILED,
+                    failure_reason="Sandbox setup failed",
+                    operation="sandbox.setup",
+                    stage="seed",
+                    foreign_error=sdk_error_details(exc, message=_opensandbox_message(exc)),
+                )
+                setup_failure.__cause__ = exc
             raise HTTPException(503, f"Could not set up sandbox for {task.task_id!r}: {exc}") from setup_failure
         self._sessions[episode_key] = session
         return session
@@ -2168,11 +2185,8 @@ class HarborEnvironmentServer(
 def _reported_cause(response: NeMoGymResponse) -> AgentOutcome | None:
     """The registered cause a failed response's harness reported (``ng_agent_outcome``), or ``None`` when it
     reported none, an ``unknown`` one, or malformed metadata."""
-    try:
-        outcome = AgentOutcome.model_validate_json((response.metadata or {}).get(AGENT_OUTCOME_METADATA_KEY) or "")
-    except ValidationError:
-        return None
-    return outcome if failure_kinds.is_registered(outcome.failure_kind) else None
+    outcome = reported_agent_outcome(response)
+    return outcome if outcome is not None and failure_kinds.is_registered(outcome.failure_kind) else None
 
 
 def _opensandbox_message(exc: Exception) -> str | None:

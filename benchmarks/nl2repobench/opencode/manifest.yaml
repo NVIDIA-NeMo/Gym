@@ -1,0 +1,56 @@
+name: nl2repobench/opencode
+version: 0.1.0
+experimental: true
+kind: benchmark
+integration_profile: custom-gym-agent-loop
+domain: coding
+description: NL2RepoBench greenfield "0-to-1" repository-generation tasks (natural-language
+  spec to a complete, installable Python package, no base repository or reference solution)
+  with OpenCode running in the task sandbox and execution-based pytest verification against each
+  task's hidden test suite.
+modality:
+- text
+licensing: unknown
+authors:
+- NVIDIA NeMo Gym contributors
+maintainers:
+- fayejf
+capabilities:
+- coding
+- coding/repository_coding
+- coding/code_generation
+- coding/debugging_and_testing
+- tool_and_computer_use
+- tool_and_computer_use/terminal_and_cli_use
+- tool_and_computer_use/file_operations
+- instruction_and_format_following
+- instruction_and_format_following/instruction_following
+domains:
+- computer_science
+primary_metric: mean/reward
+requirements:
+  gpu: false
+  network: allowlist
+reward:
+  range:
+  - 0.0
+  - 1.0
+  higher_is_better: true
+determinism: unknown
+config_path: ../opencode.yaml
+resources_server: nl2repobench
+agent_server: opencode_agent
+datasets:
+- name: nl2repobench_v1
+  type: benchmark
+  jsonl_fpath: benchmarks/nl2repobench/data/nl2repobench_benchmark.jsonl
+  prepare_script: benchmarks/nl2repobench/prepare.py
+  num_repeats: 1
+model_server: policy_model
+canonical_split: full
+prompt_source: prepared
+adopted_from:
+  source: https://github.com/multimodal-art-projection/NL2RepoBench
+  ref: 781a1da1ee41fb8edb0bed22f586d69111610edf  # pragma: allowlist secret
+  reconciled: '2026-11-20'
+lifecycle: active

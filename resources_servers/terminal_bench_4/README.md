@@ -58,8 +58,11 @@ termination and diagnostics are preserved, but the result carries no
 infrastructure-failure marker: the harness's failure events (such as a process
 cleanup the dead sandbox could not confirm) stay on the row as observations,
 with none selected as its failure. Recognition requires an explicit provider
-death report. OpenSandbox's report of an unavailable sandbox names no container,
-so it counts only when it carries the pod's own ephemeral-storage-limit eviction.
+death report. For memory limits, the provider must confirm the current sandbox
+container's OOM death, including its sandbox and pod identity. Historical,
+init-container, sidecar, and mismatched-identity reports stay ungraded. A generic
+unavailable-sandbox report counts only when it carries the pod's own
+ephemeral-storage-limit eviction.
 Setup failures, node-pressure evictions, unrelated sandbox losses, and a
 verifier that fails to start retain their existing infrastructure-error handling.
 
@@ -72,9 +75,12 @@ either ends the attempt.
 A verifier that runs past its own deadline, or that leaves no reward file, an
 empty one or one that cannot be parsed, scores `reward: 0.0` and counts in the
 pass-rate denominator. This is how Terminal-Bench scores it: Harbor never retries
-these outcomes and counts a trial without a reward as 0. The response keeps
-`evaluation_completed: false`, names the exception in `failure_reason`, and sets
-`failure_kind: verifier_error`. Only the verifier's own deadline makes a timeout:
+these outcomes and counts a trial without a reward as 0. A native verifier timeout
+returns `evaluation_completed: true`, `mask_sample: false`, and no failure kind or
+reason; its timeout evidence stays in `verifier_diagnostics`. Missing, empty, or
+malformed reward files keep `evaluation_completed: false`, name the exception in
+`failure_reason`, and set `failure_kind: verifier_error`.
+Only the verifier's own deadline makes a timeout:
 a provider call that times out inside it, or a sandbox that reports no command
 outcome, stays ungraded. So does a trial whose agent ended on an infrastructure
 failure, whatever its verifier did next, because Harbor decides a retry from the

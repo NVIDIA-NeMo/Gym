@@ -33,7 +33,7 @@ from typing import Annotated, Any, Optional, get_type_hints
 from unittest.mock import MagicMock
 
 import pytest
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Request, Security
 from fastapi.responses import PlainTextResponse
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
@@ -45,6 +45,7 @@ from starlette.routing import Mount
 pytest.importorskip("mcp")
 
 from nemo_gym.client.server_client import SESSION_ID_KEY, ServerClient  # noqa: E402
+from nemo_gym.server_runtime.attempt_sandbox import ResourcesPrepareSandboxRequest  # noqa: E402
 from nemo_gym.server_runtime.base_resources_server import (  # noqa: E402
     BaseResourcesServerConfig,
     BaseSeedSessionRequest,
@@ -980,6 +981,95 @@ def test_refuses_dependency_injection_handler():
         install_auto_exposure(server, app)
 
 
+def _deny() -> None:
+    raise HTTPException(status_code=403, detail="denied")
+
+
+class GuardedRoute(SimpleResourcesServer):
+    """A tool route that FastAPI guards with a dependency declared on the route, beside a tool with none."""
+
+    async def verify(self, body):
+        pass
+
+    def setup_webserver(self) -> FastAPI:
+        app = super().setup_webserver()
+
+        @app.post("/append")
+        async def append(body: EchoBody):
+            return {"value": body.value}
+
+        @app.post("/guarded", dependencies=[Depends(_deny)])
+        async def guarded(body: EchoBody):
+            return {"value": body.value}
+
+        return app
+
+
+def test_refuses_a_tool_route_with_route_dependencies():
+    # Direct dispatch calls the handler alone, so serving this tool would let an MCP call past its guard.
+    server = _server(GuardedRoute, "guarded")
+    with pytest.raises(ValueError, match=r"tool 'guarded' .*dependencies \['_deny'\]"):
+        install_auto_exposure(server, server.setup_webserver())
+
+
+def test_excluded_route_with_route_dependencies_is_not_a_tool_and_stays_guarded():
+    class ExcludesGuarded(GuardedRoute):
+        def mcp_tools(self, harvested, catchall):
+            return [t for t in harvested if t.name != "guarded"]
+
+    with _mcp(ExcludesGuarded, "guarded") as (client, token):
+        assert {t["name"] for t in _list(client, token)} == {"append"}
+        r = _call(client, "guarded", {"value": "x"}, token=token)
+        assert r["isError"] is True and "Unknown tool" in r["content"][0]["text"]
+        assert client.post("/guarded", json={"value": "x"}).status_code == 403
+
+
+def test_refuses_a_catchall_tool_whose_route_has_dependencies():
+    class GuardedDispatcher(SimpleResourcesServer):
+        async def verify(self, body):
+            pass
+
+        def setup_webserver(self) -> FastAPI:
+            app = super().setup_webserver()
+
+            @app.post("/{tool_name}", dependencies=[Depends(_deny)])
+            async def dispatch(tool_name: str, request: Request):
+                return {"tool": tool_name}
+
+            return app
+
+        def mcp_tools(self, harvested, catchall):
+            return harvested + [catchall.tool("lookup")]
+
+    server = _server(GuardedDispatcher, "guarded")
+    with pytest.raises(ValueError, match=r"catch-all route '/\{tool_name\}' .*dependencies \['_deny'\]"):
+        install_auto_exposure(server, server.setup_webserver())
+
+
+def _current_user() -> EchoBody:
+    raise HTTPException(status_code=401, detail="not signed in")
+
+
+def test_refuses_a_tool_whose_model_parameter_is_filled_by_a_dependency():
+    # Bound as the body model, the parameter would take the caller's arguments as the user the dependency establishes.
+    class SignedIn(SimpleResourcesServer):
+        async def verify(self, body):
+            pass
+
+        def setup_webserver(self) -> FastAPI:
+            app = super().setup_webserver()
+
+            @app.post("/whoami")
+            async def whoami(user: EchoBody = Depends(_current_user)):
+                return {"user": user.value}
+
+            return app
+
+    server = _server(SignedIn, "signed_in")
+    with pytest.raises(ValueError, match=r"tool 'whoami' .*dependency on parameter 'user' would not run"):
+        install_auto_exposure(server, server.setup_webserver())
+
+
 def test_dispatcher_ignoring_catchall_soft_warns_instead_of_raising(caplog):
     class NoInventoryDispatcher(SimpleResourcesServer):
         async def verify(self, body):
@@ -1001,10 +1091,23 @@ def test_dispatcher_ignoring_catchall_soft_warns_instead_of_raising(caplog):
     assert "catch-all" in caplog.text
 
 
-def test_refuses_reserved_tool_name():
+def test_prepare_sandbox_is_excluded_from_mcp_tools() -> None:
+    class PreparingStore(Store):
+        async def prepare_sandbox(self, body: ResourcesPrepareSandboxRequest) -> None:
+            pytest.fail("MCP entered the preparation hook")
+
+    with _mcp(PreparingStore) as (client, token):
+        assert "prepare_sandbox" not in {tool["name"] for tool in _list(client, token)}
+        refused = _call(client, "prepare_sandbox", {}, token)
+        assert refused["isError"] and "Unknown tool" in refused["content"][0]["text"]
+        assert _payload(_call(client, "append", {"value": "ok"}, token)) == {"values": ["ok"]}
+
+
+@pytest.mark.parametrize("name", ["verify", "prepare_sandbox"])
+def test_refuses_reserved_tool_name(name: str) -> None:
     class ReservedInventory(Store):
         def mcp_tools(self, harvested, catchall):
-            return harvested + [catchall.tool("verify")]
+            return harvested + [catchall.tool(name)]
 
     server = _server(ReservedInventory)
     with pytest.raises(ValueError, match="reserved"):
@@ -1130,9 +1233,9 @@ def test_missing_seed_session_raises_a_clear_error():
 
 
 def _stub_route(endpoint, path="/t", response_model=None):
-    """bind_route only reads endpoint/path/response_model, so a stub covers shapes FastAPI itself
-    would reject at registration."""
-    return SimpleNamespace(endpoint=endpoint, path=path, response_model=response_model)
+    """bind_route only reads endpoint/path/response_model/dependencies, so a stub covers shapes FastAPI
+    itself would reject at registration."""
+    return SimpleNamespace(endpoint=endpoint, path=path, response_model=response_model, dependencies=[])
 
 
 def test_bind_route_refusal_reasons():
@@ -1148,6 +1251,9 @@ def test_bind_route_refusal_reasons():
     async def di_default(ok: bool = Depends(lambda: True)):
         pass
 
+    async def header_default(token: str = Header()):
+        pass
+
     async def bare_required(x: int):
         pass
 
@@ -1155,13 +1261,104 @@ def test_bind_route_refusal_reasons():
         "*args/**kwargs": var_args,
         "multiple body models": two_models,
         "union/optional body param": ambiguous_union,
-        "DI marker default": di_default,
+        "dependency on parameter 'ok'": di_default,
+        "DI marker default": header_default,
         "unsupported required param": bare_required,
     }
     for expected, endpoint in cases.items():
         bound = bind_route(_stub_route(endpoint))
         assert bound.binding is None, expected
         assert any(expected in reason for reason in bound.reasons), (expected, bound.reasons)
+
+
+@pytest.mark.parametrize("declared_on", ["route", "router", "include_router", "app"])
+def test_bind_route_refuses_dependencies_declared_outside_the_handler(declared_on: str) -> None:
+    # FastAPI adds a router's and the app's dependencies to each route, so the route's list holds every level.
+    def guard_on(level: str) -> list:
+        return [Depends(_deny)] if declared_on == level else []
+
+    app = FastAPI(dependencies=guard_on("app"))
+    router = APIRouter(dependencies=guard_on("router"))
+
+    @router.post("/guarded", dependencies=guard_on("route"))
+    async def guarded(body: EchoBody):
+        return {"value": body.value}
+
+    app.include_router(router, dependencies=guard_on("include_router"))
+    route = next(r for r in app.routes if isinstance(r, APIRoute) and r.path == "/guarded")
+
+    bound = bind_route(route)
+
+    assert bound.binding is None
+    assert any("dependencies ['_deny']" in reason for reason in bound.reasons), bound.reasons
+    assert bound.body_model is EchoBody  # the advertised schema stays typed for an override that drops the tool
+    assert TestClient(app).post("/guarded", json={"value": "x"}).status_code == 403  # the guard, over plain HTTP
+
+
+async def _model_default(user: EchoBody = Depends(_current_user)):
+    return {"user": user.value}
+
+
+async def _model_annotated(user: Annotated[EchoBody, Depends(_current_user)]):
+    return {"user": user.value}
+
+
+async def _request_default(request: Request = Depends(_deny)):
+    return {}
+
+
+async def _request_annotated(request: Annotated[Request, Depends(_deny)]):
+    return {}
+
+
+async def _dict_default(body: dict = Depends(_deny)):
+    return {}
+
+
+async def _security_default(request: Request = Security(_deny)):
+    return {}
+
+
+@pytest.mark.parametrize(
+    ("handler", "parameter", "status"),
+    [
+        (_model_default, "user", 401),
+        (_model_annotated, "user", 401),
+        (_request_default, "request", 403),
+        (_request_annotated, "request", 403),
+        (_dict_default, "body", 403),
+        (_security_default, "request", 403),
+    ],
+)
+def test_bind_route_refuses_a_dependency_on_a_parameter_whatever_its_annotation(handler, parameter, status) -> None:
+    app = FastAPI()
+    app.post("/tool")(handler)
+    route = next(r for r in app.routes if isinstance(r, APIRoute) and r.path == "/tool")
+
+    bound = bind_route(route)
+
+    assert bound.binding is None
+    assert bound.reasons == [
+        f"dependency on parameter {parameter!r} would not run "
+        "(call it from the handler, or leave the tool out of mcp_tools())"
+    ]
+    assert bound.body_model is None  # what the dependency returns is not what a caller sends
+    assert TestClient(app).post("/tool", json={"value": "x"}).status_code == status  # the dependency, over plain HTTP
+
+
+def test_bind_route_names_a_dependency_that_is_a_callable_object():
+    class RequireRole:
+        def __call__(self) -> None:
+            raise HTTPException(status_code=403, detail="denied")
+
+    app = FastAPI()
+
+    @app.post("/guarded", dependencies=[Depends(RequireRole())])
+    async def guarded():
+        return {}
+
+    route = next(r for r in app.routes if isinstance(r, APIRoute) and r.path == "/guarded")
+    assert any("dependencies ['RequireRole']" in reason for reason in bind_route(route).reasons)
 
 
 def test_bind_route_refuses_defaulted_query_param():

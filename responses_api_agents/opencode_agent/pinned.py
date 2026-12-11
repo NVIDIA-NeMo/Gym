@@ -53,6 +53,11 @@ UNPACK_ARCHIVE = """command -v tar >/dev/null 2>&1 || { echo 'Unpacking a pinned
 mkdir -p -- "$2" && tar -x -o -f "$1" -C "$2" && rm -f -- "$1"
 """
 
+# As UNPACK_ARCHIVE, for an npm package tarball: its one top folder (npm's ``package/``) becomes the folder "$2".
+UNPACK_PACKAGE = """command -v tar >/dev/null 2>&1 || { echo 'Unpacking a pinned archive requires tar' >&2; exit 1; }
+mkdir -p -- "$2" && tar -x -o -f "$1" -C "$2" --strip-components=1 && rm -f -- "$1"
+"""
+
 
 def _archive_path(folder: str, path: str, links: frozenset[str]) -> str:
     """Where ``path``, read from the archive folder ``folder``, leads in the extraction directory.
@@ -110,3 +115,22 @@ def check_archive(path: Path, digest: str) -> None:
                 _archive_path(folder, member.linkname, links)
             except ValueError as error:
                 raise ValueError(f"archive member {member.name!r} -> {member.linkname!r} {error}") from None
+
+
+def check_package(path: Path, digest: str) -> None:
+    """As :func:`check_archive`, for an npm package tarball that UNPACK_PACKAGE unpacks without its top folder.
+
+    Stripping that folder moves every member up one level, so the tarball may hold only files and folders under one
+    top folder, with no ``..`` in any path. npm packs packages that way.
+    """
+    check_archive(path, digest)
+    with tarfile.open(path) as archive:
+        members = archive.getmembers()
+    tops = set()
+    for member in members:
+        parts = [part for part in member.name.split("/") if part not in ("", ".")]
+        if not (member.isfile() or member.isdir()) or ".." in parts or not parts:
+            raise ValueError(f"package member {member.name!r} is not a file or folder inside the package")
+        tops.add(parts[0])
+    if len(tops) != 1:
+        raise ValueError(f"package has {len(tops)} top folders, not one")
