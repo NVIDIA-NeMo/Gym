@@ -39,16 +39,18 @@ from responses_api_models.agentic_if_text import app as text_model
 
 
 @pytest.mark.parametrize(
-    "complete_stage,fail_last_dispatch,interrupted,fresh_resume,multiple,shared",
+    "complete_stage,fail_last_dispatch,interrupted,fresh_resume,multiple,shared,num_repeats",
     [
-        (1, False, False, False, False, False),
-        (3, False, False, False, False, False),
-        (None, False, False, False, False, False),
-        (None, True, False, False, False, False),
-        (1, False, True, False, False, False),
-        (1, False, False, True, False, False),
-        (1, False, False, False, True, False),
-        (1, False, False, False, False, True),
+        (1, False, False, False, False, False, 1),
+        (3, False, False, False, False, False, 1),
+        (None, False, False, False, False, False, 1),
+        (None, True, False, False, False, False, 1),
+        (1, False, True, False, False, False, 1),
+        (1, False, False, True, False, False, 1),
+        (1, False, False, False, True, False, 1),
+        (1, False, False, False, False, True, 1),
+        (1, False, False, False, False, False, 8),
+        (3, False, False, False, False, False, 8),
     ],
 )
 @pytest.mark.parametrize("reasoning_effort", [None, "max"])
@@ -62,6 +64,7 @@ def test_adaptive_capture_selected_parameters_and_resume(
     multiple,
     shared,
     reasoning_effort,
+    num_repeats,
 ):
     monkeypatch.setattr(gym_commit, "installed_gym_commit", lambda: "runtime-revision")
     # Keep checkout-wide identity fixed while exercising adaptive dispatch and resume.
@@ -126,16 +129,7 @@ def test_adaptive_capture_selected_parameters_and_resume(
     async def status(response):
         return None
 
-    def preprocess(self, rows, **kwargs):
-        return [
-            {
-                **copy.deepcopy(row),
-                "_ng_task_index": index,
-                "_ng_rollout_index": 0,
-                "agent_ref": {"name": "agentic_if_realworld_agent"},
-            }
-            for index, row in enumerate(rows)
-        ]
+    preprocess = rollout_collection.RolloutCollectionHelper.preprocess_examples
 
     def run_examples(self, rows, **kwargs):
         async def completed():
@@ -145,7 +139,9 @@ def test_adaptive_capture_selected_parameters_and_resume(
             params = row["responses_create_params"]
             metadata = params["metadata"]
             receipt_id = metadata["receipt_id"]
-            stage = core.PHASES.index((int(metadata["seed"]), params["max_output_tokens"]))
+            stage = core.PHASES.index(
+                (int(metadata["seed"]) - 100 * row["_ng_rollout_index"], params["max_output_tokens"])
+            )
             capture_key = maybe_rollout_id_from_run_body(row)
             calls.append((int(metadata["seed"]), params["max_output_tokens"], capture_key))
             complete = stage == complete_stage
@@ -250,7 +246,7 @@ def test_adaptive_capture_selected_parameters_and_resume(
     monkeypatch.setattr(http_client, "request", judge_request)
     monkeypatch.setenv("SYNTHETIC", "synthetic")
     config = SimpleNamespace(
-        num_repeats=1,
+        num_repeats=num_repeats,
         fan_out=None,
         responses_create_params=None,
         input_jsonl_fpath=str(prepared),
@@ -311,20 +307,52 @@ def test_adaptive_capture_selected_parameters_and_resume(
     inventory_path = materialized_path_for(tmp_path / "out.jsonl")
     inventory_bytes = inventory_path.read_bytes()
     inventory = [json.loads(line) for line in inventory_bytes.splitlines()]
-    assert len(inventory) == (2 if interrupted or multiple else 1)
+    assert len(inventory) == (2 if interrupted or multiple else 1) * num_repeats
     assert inventory_path.stat().st_mode & 0o777 == result_mode
     assert all(
         (tmp_path / name).stat().st_mode & 0o777 == result_mode
         for name in ["out.jsonl", "out.summary.json", "out_aggregate_metrics.json"]
     )
     assert all("_ng_attempt_index" not in row for row in inventory)
-    assert [row["_ng_task_index"] for row in inventory] == list(range(len(inventory)))
+    assert [row["_ng_task_index"] for row in inventory] == [
+        i for i in range(len(inventory) // num_repeats) for _ in range(num_repeats)
+    ]
     health = run_health_checks(tmp_path / "out.jsonl", workers=1).summary["run"]["artifacts"]
     assert health["expected"] == len(inventory) and health["missing"] == int(interrupted)
     assert health["healthy"] is (not interrupted)
     artifacts = {
         path: path.read_bytes() for path in tmp_path.iterdir() if path.is_file() and path.name != "prepared.jsonl"
     }
+    if num_repeats > 1:
+        output = tmp_path / "out.jsonl"
+        results = [json.loads(line) for line in output.read_text().splitlines()]
+        assert {row["_ng_rollout_index"] for row in results} == set(range(8))
+        assert {row["_ng_task_index"] for row in results} == {0}
+        assert {row[core.NUM_REPEATS_KEY] for row in results} == {8}
+        assert len({maybe_rollout_id_from_run_body(row) for row in results}) == 8
+        assert len(list((verifier.receipt_dir / "cells").glob("*.json"))) == 8
+        assert len(list((verifier.receipt_dir / "model").glob("*.json"))) == len(calls)
+        expected = [
+            (seed + 100 * repeat, cap) for repeat in range(8) for seed, cap in core.PHASES[: complete_stage + 1]
+        ]
+        assert [(seed, cap) for seed, cap, _ in calls] == expected
+        summary = core.read(tmp_path / "out.summary.json")
+        assert summary["expected_items"] == summary["pass"] == 8
+        assert summary["complete_accuracy"] == 1
+        aggregate = core.read(tmp_path / "out_aggregate_metrics.json")[0]["key_metrics"]
+        assert aggregate["expected_items"] == aggregate["pass"] == 8
+        before = len(calls), len(judge_calls)
+        config.resume_from_cache = True
+        asyncio.run(rollout_driver.run_rollout_collection(config, settings))
+        assert (len(calls), len(judge_calls)) == before
+        assert [json.loads(line) for line in output.read_text().splitlines()] == results
+        resumed_output = output.read_bytes()
+        config.num_repeats = 4
+        with pytest.raises(ValueError, match="Missing journal|inventory"):
+            asyncio.run(rollout_driver.run_rollout_collection(config, settings))
+        assert (len(calls), len(judge_calls)) == before
+        assert output.read_bytes() == resumed_output
+        return
     if multiple:
         assert len((tmp_path / "out.jsonl").read_text().splitlines()) == 2
         config.resume_from_cache = True
@@ -388,11 +416,11 @@ def test_adaptive_capture_selected_parameters_and_resume(
 
         reports = rollout_driver.write_reports
 
-        def failed_report(output, results, dataset):
+        def failed_report(output, results, dataset, **kwargs):
             assert output.parent != tmp_path and output.parent.stat().st_mode & 0o077 == 0
             if len(results) == 2:
                 raise OSError("Synthetic report write failed")
-            return reports(output, results, dataset)
+            return reports(output, results, dataset, **kwargs)
 
         with monkeypatch.context() as context:
             context.setattr(rollout_driver, "write_reports", failed_report)

@@ -13,12 +13,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from nemo_gym.client import ServerClient
-from nemo_gym.config import ATTEMPT_INDEX_KEY_NAME, AggregateMetrics, AggregateMetricsRequest
+from nemo_gym.config import ATTEMPT_INDEX_KEY_NAME, ROLLOUT_INDEX_KEY_NAME, AggregateMetrics, AggregateMetricsRequest
 from nemo_gym.core import JUDGE_FAILED
 from nemo_gym.core.failure_kinds import PROVIDER_CREDENTIALS_REJECTED
 from nemo_gym.trajectory import NG_AGENT_OBSERVATIONS_KEY, NG_TRAJECTORY_KEY
 from nemo_gym.verification import judge_provider_stopped
 from resources_servers.agentic_if_realworld.benchmark.core import (
+    NUM_REPEATS_KEY,
     Dataset,
     digest,
     indexed,
@@ -30,7 +31,7 @@ from resources_servers.agentic_if_realworld.benchmark.core import (
     write,
 )
 from resources_servers.agentic_if_realworld.benchmark.registry import private_path
-from resources_servers.agentic_if_realworld.benchmark.runner import run_cell
+from resources_servers.agentic_if_realworld.benchmark.runner import cell_path, run_cell
 from resources_servers.agentic_if_realworld.benchmark.scoring import validate_judge_config
 from resources_servers.agentic_if_realworld.benchmark.transport import (
     RetryableTransportError,
@@ -65,8 +66,10 @@ async def run_rollout_collection(rollout_collection_config, global_config_dict) 
     from nemo_gym.utils import materialized_path_for
 
     config = rollout_collection_config
-    if config.num_repeats != 1 or config.fan_out or config.responses_create_params:
-        raise ValueError("Frozen benchmark prohibits repeats, fan-out, or prompt/sampling overrides")
+    if type(config.num_repeats) is not int or config.num_repeats < 1:
+        raise ValueError("Adaptive delivery requires a positive integer num_repeats")
+    if config.fan_out or config.responses_create_params:
+        raise ValueError("Frozen benchmark prohibits fan-out or prompt/sampling overrides")
     resource = global_config_dict["agentic_if_realworld_resources"]["resources_servers"]["agentic_if_realworld"]
     validate_judge_config(resource["judge_endpoint"], resource["judge_model"])
     if not os.environ.get(resource["judge_api_key_env"]):
@@ -143,6 +146,8 @@ async def run_rollout_collection(rollout_collection_config, global_config_dict) 
     if resource.get("judge_evidence_transport", "quotes") != "quotes":
         settings["judge"]["judge_evidence_transport"] = resource["judge_evidence_transport"]
     settings = OmegaConf.to_container(OmegaConf.create(settings), resolve=True)
+    if config.num_repeats > 1:
+        settings["num_repeats"] = config.num_repeats
     helper = RolloutCollectionHelper()
     capture_dirs = model_call_capture_dirs_from_config(global_config_dict)
     for capture_dir in capture_dirs:
@@ -157,10 +162,14 @@ async def run_rollout_collection(rollout_collection_config, global_config_dict) 
     selected_rows = raw_rows[: config.limit] if config.limit else raw_rows
     rows = helper.preprocess_examples(
         selected_rows,
+        num_repeats=config.num_repeats,
         agent_map={"_default": "agentic_if_realworld_agent"},
         global_config_dict=global_config_dict,
     )
-    by_id = {r["task_id"]: r for r in rows}
+    if config.num_repeats > 1:
+        for row in rows:
+            row[NUM_REPEATS_KEY] = config.num_repeats
+    by_id = {rollout_key(row): row for row in rows}
     output = private_path(Path(config.output_jsonl_fpath))
     published_before = output.exists()
     if published_before and not config.resume_from_cache:
@@ -170,8 +179,14 @@ async def run_rollout_collection(rollout_collection_config, global_config_dict) 
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if config.resume_from_cache and output.exists():
-            for identifier in indexed(output, "task_id"):
-                if identifier not in by_id or not (directory / "cells" / (judge.sha(identifier) + ".json")).exists():
+            published = [json.loads(line) for line in output.read_text().splitlines() if line.strip()]
+            keys = [rollout_key(row) for row in published]
+            if len(set(keys)) != len(keys):
+                raise ValueError("Duplicate published task/repeat; reconcile this run before resuming")
+            for identifier, repeat_index in keys:
+                if (identifier, repeat_index) not in by_id or not cell_path(
+                    directory, identifier, repeat_index
+                ).exists():
                     raise ValueError("Missing journal for published rollout; reconcile this run before resuming")
         snapshot = OmegaConf.create(global_config_dict)
         OmegaConf.resolve(snapshot)
@@ -212,10 +227,10 @@ async def run_rollout_collection(rollout_collection_config, global_config_dict) 
 
         async def collect(row: dict, *, validate_only: bool = False) -> dict | None:
             nonlocal writing_failed
-            identifier = row["task_id"]
+            identifier, repeat_index = rollout_key(row)
 
             async def generate(prepared, seed, cap, receipt_id, attempt_index):
-                attempt = copy.deepcopy(by_id[prepared["task_id"]])
+                attempt = copy.deepcopy(row)
                 attempt[ATTEMPT_INDEX_KEY_NAME] = attempt_index
                 attempt["responses_create_params"].update(
                     max_output_tokens=cap,
@@ -305,7 +320,7 @@ async def run_rollout_collection(rollout_collection_config, global_config_dict) 
                 if digest(path) != selected["receipt_sha256"]:
                     raise ValueError("Saved delivery receipt changed")
                 body = {
-                    **by_id[identifier],
+                    **row,
                     ATTEMPT_INDEX_KEY_NAME: selected["rollout"][ATTEMPT_INDEX_KEY_NAME],
                     "responses_create_params": selected["rollout"]["responses_create_params"],
                     "response": selected["rollout"]["response"],
@@ -346,6 +361,7 @@ async def run_rollout_collection(rollout_collection_config, global_config_dict) 
                     dataset,
                     identifier,
                     directory=directory,
+                    repeat_index=repeat_index,
                     settings=settings,
                     generate=generate,
                     verify=verify,
@@ -357,19 +373,20 @@ async def run_rollout_collection(rollout_collection_config, global_config_dict) 
                 if failures:
                     return
                 try:
-                    result = validated_results.get(identifier)
+                    result = validated_results.get((identifier, repeat_index))
                     if result is None:
                         result = await run_cell(
                             dataset,
                             identifier,
                             directory=directory,
+                            repeat_index=repeat_index,
                             settings=settings,
                             generate=generate,
                             verify=verify,
                             resume=config.resume_from_cache,
                         )
-                    # Exactly one canonical row per task; attempt placeholders never enter metrics.
-                    state = read(directory / "cells" / (judge.sha(identifier) + ".json"))
+                    # Exactly one canonical row per task and repeat; attempt placeholders never enter metrics.
+                    state = read(cell_path(directory, identifier, repeat_index))
                     landed = state.get("selected", state["attempts"][-1]).get("rollout", {})
                     record = {**row, **landed, **result}
                     # The agent skips inline judging; the driver verifies each selected delivery.
@@ -388,7 +405,7 @@ async def run_rollout_collection(rollout_collection_config, global_config_dict) 
                             results.append(record)
                             stream.write(json.dumps(record, ensure_ascii=False) + "\n")
                             stream.flush()
-                            write_reports(staged_output, results, dataset)
+                            write_reports(staged_output, results, dataset, num_repeats=config.num_repeats)
                         except Exception:
                             writing_failed = True
                             raise
@@ -402,7 +419,7 @@ async def run_rollout_collection(rollout_collection_config, global_config_dict) 
         if config.resume_from_cache:
             # Reject any saved task before dispatching new work or replacing published artifacts.
             for row in rows:
-                validated_results[row["task_id"]] = await collect(row, validate_only=True)
+                validated_results[rollout_key(row)] = await collect(row, validate_only=True)
         with tempfile.TemporaryDirectory(dir=output.parent, prefix=f".{output.stem}-") as pending:
             staged_output = Path(pending) / output.name
             stream = os.fdopen(os.open(staged_output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w")
@@ -411,7 +428,7 @@ async def run_rollout_collection(rollout_collection_config, global_config_dict) 
                 await asyncio.gather(*(collect(row) for row in rows))
                 if failures or deferred:
                     raise (failures or deferred)[0]
-                write_reports(staged_output, results, dataset)
+                write_reports(staged_output, results, dataset, num_repeats=config.num_repeats)
                 write(
                     staged_output.with_suffix(".run.json"),
                     {
@@ -430,8 +447,8 @@ async def run_rollout_collection(rollout_collection_config, global_config_dict) 
                 publish = completed or not (writing_failed or keep_published)
                 try:
                     if publish:
-                        write_reports(staged_output, results, dataset)
-                        await write_aggregate_metrics(staged_output, results, client)
+                        write_reports(staged_output, results, dataset, num_repeats=config.num_repeats)
+                        await write_aggregate_metrics(staged_output, results, client, num_repeats=config.num_repeats)
                 finally:
                     try:
                         stream.flush()
@@ -484,14 +501,21 @@ def model_responded(receipt: dict, rollout: dict) -> bool:
     )
 
 
-def write_reports(output: Path, results: list[dict], dataset: Dataset) -> None:
+def rollout_key(row: dict) -> tuple[str, int]:
+    return row["task_id"], row.get(ROLLOUT_INDEX_KEY_NAME, 0)
+
+
+def write_reports(output: Path, results: list[dict], dataset: Dataset, *, num_repeats: int = 1) -> None:
     """Save full-denominator progress while task collection is still running."""
-    write(output.with_suffix(".summary.json"), summarize(results, dataset))
+    write(output.with_suffix(".summary.json"), summarize(results, dataset, num_repeats=num_repeats))
 
 
-async def write_aggregate_metrics(output: Path, records: list[dict], client: ServerClient) -> None:
+async def write_aggregate_metrics(
+    output: Path, records: list[dict], client: ServerClient, *, num_repeats: int = 1
+) -> None:
     """Aggregate settled full records through the resource server and save Gym's artifact shape."""
     from nemo_gym.client import get_response_json, raise_for_status
+    from resources_servers.agentic_if_realworld.app import AggregateRequest
 
     stripped = []
     for record in records:
@@ -517,7 +541,11 @@ async def write_aggregate_metrics(output: Path, records: list[dict], client: Ser
     response = await client.post(
         server_name="agentic_if_realworld_resources",
         url_path="/aggregate_metrics",
-        json=AggregateMetricsRequest(verify_responses=stripped),
+        json=(
+            AggregateRequest(verify_responses=stripped, num_repeats=num_repeats)
+            if num_repeats > 1
+            else AggregateMetricsRequest(verify_responses=stripped)
+        ),
     )
     try:
         await raise_for_status(response)
