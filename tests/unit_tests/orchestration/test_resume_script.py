@@ -27,6 +27,7 @@ from pathlib import Path
 import pytest
 
 from nemo_gym.orchestration.api import ResumeConfig
+from nemo_gym.orchestration.executors.slurm import resume_script
 from nemo_gym.orchestration.executors.slurm.resume_script import (
     ACCOUNTING_UNKNOWN_PREFIX,
     CHAIN_END_JOURNAL_NAME,
@@ -2088,6 +2089,23 @@ def test_a_server_start_failure_with_saved_rollouts_keeps_the_saved_evidence_pat
     assert "restarting the run fresh" not in result.stdout
     assert not (tmp_path / f"{FRESH_RESTART_MARKER_NAME}.200").exists()
     assert result.returncode == 1 and "no eligible retries" in result.stdout
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not installed")
+@pytest.mark.parametrize("verdict,continues", [("segment", True), ("stop", False)])
+def test_a_slow_saved_evidence_read_logs_its_progress_and_keeps_its_decision(
+    tmp_path, monkeypatch, verdict, continues
+):
+    monkeypatch.setattr(resume_script, "ADMISSION_PROGRESS_INTERVAL_S", 1)
+    (tmp_path / "artifacts").mkdir()
+    (tmp_path / "artifacts" / "rollouts_manifest.json").write_text("{}")
+    slow_reader = f"{shlex.quote(sys.executable)} -c 'import time; time.sleep(2.5)'; echo __GYM_CONTINUATION:{verdict}"
+
+    result = _run_prologue(tmp_path, ResumeConfig(max_retries=2), "FAILED", admission_command=slow_reader)
+
+    assert re.search(r"^Still reading saved recovery evidence: [12]s elapsed\.$", result.stdout, re.M), result.stdout
+    assert re.search(r"^Read saved recovery evidence in [23]s\.$", result.stdout, re.M), result.stdout
+    assert ("REACHED_WORK" in result.stdout) == continues, result.stdout + result.stderr
 
 
 # ---------------------------------------------------------------------------
