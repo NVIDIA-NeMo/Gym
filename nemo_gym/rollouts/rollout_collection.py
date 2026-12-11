@@ -66,8 +66,6 @@ from nemo_gym.artifacts.rollout_rows import (
 )
 from nemo_gym.artifacts.run_files import AGGREGATION_ERROR_KEY
 from nemo_gym.config.config_types import (
-    AgentWithoutEnvironmentServerError,
-    AmbiguousEnvironmentServerError,
     BaseNeMoGymCLIConfig,
     BaseServerConfig,
     ConfigError,
@@ -93,10 +91,14 @@ from nemo_gym.config.global_config import (
     TASK_SOURCE_KEY_NAME,
     TASKSET_STAMP_KEY_NAME,
     TOKEN_IDS_IN_ALL_TRAJECTORY_FIELDS_KEY_NAME,
+    EnvironmentRoutingMode,
     allowed_agents_for,
     dataset_agent_pins,
     environment_server_agent_names,
     environment_server_attributed_agent,
+    environment_server_for_agent,
+    environment_server_for_row,
+    environment_servers_by_agent,
     get_first_server_config_dict,
     get_global_config_dict,
     label_runs,
@@ -128,6 +130,7 @@ from nemo_gym.core.failure_records import EpisodeFailure, FailureBoundary, Failu
 from nemo_gym.core.failure_transport import SCORED_DESPITE_FAILURE_OPERATION, FailureHeader, FailureReportRow
 from nemo_gym.core.typed_exceptions import NgFailureEvent, failure_report_for
 from nemo_gym.data.prompt import apply_prompt_to_row, load_prompt_config, validate_prompt_compatibility
+from nemo_gym.metrics.looping import LOOPING_EXCLUDED_KEY, looping_metrics
 from nemo_gym.models.model_call_capture import ModelCallCaptureConfig
 from nemo_gym.rollouts.batch_status import (
     BatchStatusTracker,
@@ -139,6 +142,7 @@ from nemo_gym.rollouts.batch_status import (
     disable_run_status,
 )
 from nemo_gym.rollouts.health.types import RunHealthConfig
+from nemo_gym.rollouts.looping import LoopingAssessmentConfig, LoopingAssessor
 from nemo_gym.rollouts.model_calls import (
     CaptureSnapshot,
     await_model_call_capture_quiescence,
@@ -148,6 +152,7 @@ from nemo_gym.rollouts.model_calls import (
     model_call_capture_dirs_from_config,
     model_call_payloads_from_config,
     observability_enabled_from_config,
+    reference_rollout_row_media,
     snapshot_model_call_capture,
 )
 from nemo_gym.rollouts.omitted_rollouts import omitted_rollout_record
@@ -157,9 +162,9 @@ from nemo_gym.rollouts.rollout_records import (
     RUN_ID_KEY,
     RolloutRecord,
     coverage_path_for,
+    iter_record_rows,
     journal_path_for,
     logical_rollout_id,
-    read_record_rows,
     read_records,
     resolve_rollout_path,
 )
@@ -273,6 +278,7 @@ from nemo_gym.models.token_capture.delivery import (
 from nemo_gym.models.token_capture.protocols import installed_token_source
 from nemo_gym.models.token_capture.store import TokenCaptureStore
 from nemo_gym.rollouts.health.timeouts import ELAPSED_S_KEY, classify_timeout, export_run_health_timeouts
+from nemo_gym.trajectory.row_media import NG_ROW_MEDIA_KEY, link_row_media, row_media_from_config
 
 
 logger = logging.getLogger(__name__)
@@ -396,45 +402,6 @@ _NO_RESULT_FAILURE_CLASSES = frozenset(
 )
 
 
-def _environment_servers_by_agent(global_config_dict: DictConfig) -> dict[str, list[str]]:
-    """Map each agent name to the environment servers that front it."""
-    servers_by_agent: dict[str, list[str]] = {}
-    for name, instance in global_config_dict.items():
-        if not isinstance(instance, DictConfig):
-            continue
-        servers = instance.get(ENVIRONMENT_SERVER_TYPE_KEY_NAME)
-        if not isinstance(servers, DictConfig):
-            continue
-        for server in servers.values():
-            if not isinstance(server, DictConfig):
-                continue
-            for agent_name in environment_server_agent_names(server):
-                servers_by_agent.setdefault(agent_name, []).append(str(name))
-    return servers_by_agent
-
-
-def _environment_server_for_agent(agent_name: str, servers_by_agent: Mapping[str, list[str]]) -> str:
-    """Return the one environment server that fronts an agent.
-
-    A row routed by its agent cannot choose between several environment servers.
-    Several servers may still front one agent when every row names its server directly.
-    Materialized tasksets name their environment server through ``environment_server_routes``.
-    """
-    servers = servers_by_agent.get(agent_name, [])
-    if len(servers) == 1:
-        return servers[0]
-    if not servers:
-        raise AgentWithoutEnvironmentServerError(
-            f"Agent '{agent_name}' has no environment server, so collection cannot reach it. "
-            "Config validation should have caught this before any server started."
-        )
-    raise AmbiguousEnvironmentServerError(
-        f"Agent '{agent_name}' is fronted by several environment servers: {sorted(servers)}. "
-        "Rows that route by agent cannot choose between them. "
-        "Set environment_routing_mode=legacy with environment_server_name, or route these rows by taskset."
-    )
-
-
 def _materialized_taskset(row: Mapping[str, Any]) -> str | None:
     if not is_materialized_task_row(row):
         return None
@@ -517,29 +484,15 @@ def _environment_server_routes_of(global_config_dict: Optional[DictConfig]) -> d
 def _environment_server_for_config_row(row: Mapping[str, Any], config: Any) -> str | None:
     """Pick the environment server a row is dispatched to, or None for today's agent path.
 
-    A materialized task (``task_id.taskset`` plus ``task_input``) always routes by its taskset:
-    it is already an episode request and no agent-server ``/run`` accepts it. A flat row follows
-    ``environment_routing_mode``: ``agent`` keeps today's routing (its agent's environment server
-    is resolved at dispatch), ``legacy`` sends every flat row to ``environment_server_name``, and
-    ``taskset`` refuses flat rows so a run of materialized rows cannot silently pick up legacy input.
-
-    One batch may therefore hold both kinds of rows in ``agent`` and ``legacy`` mode. The chosen
-    server is stamped on the row as ``_ng_environment_server`` and travels with it through the
-    materialized input file, retries, and results.
+    The rule lives in ``environment_server_for_row``.
+    The chosen server is stamped on the row as ``_ng_environment_server``.
+    It travels with the row through the materialized input file, retries, and results.
     """
-    taskset = _materialized_taskset(row)
-    if taskset is not None:
-        try:
-            return config.environment_server_routes[taskset]
-        except KeyError as error:
-            raise ValueError(f"No environment server route is configured for taskset {taskset!r}") from error
-    if config.environment_routing_mode == "agent":
-        return None
-    if config.environment_routing_mode == "legacy":
-        return config.environment_server_name
-    raise ValueError(
-        "taskset routing requires rows containing task_id.taskset and task_input; "
-        "use environment_routing_mode=agent to mix materialized and flat rows in one batch"
+    return environment_server_for_row(
+        _materialized_taskset(row),
+        routing_mode=config.environment_routing_mode,
+        environment_server_name=config.environment_server_name,
+        routes=config.environment_server_routes,
     )
 
 
@@ -910,6 +863,7 @@ class _CompletedRollout:
     failure_report: Optional[FailureReport] = None
     # A failed `/run` with route_failures_to_sidecar off: the writer keeps evidence of it, then raises this error.
     run_error: Optional[BaseException] = None
+    is_looping: bool | None = None
 
 
 def _collection_failure_report(exc: BaseException, failure_class: str, headers: Any) -> FailureReport:
@@ -1233,6 +1187,24 @@ def _returned_observation_envelopes(result: Any) -> list[tuple[dict[str, Any], s
     return envelopes
 
 
+async def _reference_rollout_row_media(
+    record: dict[str, Any], capture_dirs: Sequence[Path], rollouts_fpath: Path | None
+) -> None:
+    """Store a finished record's large data URLs once and reference them (``row_media: reference``), in place.
+
+    Runs off the event loop: it hashes every image and writes the new ones durably. A failure is logged and leaves
+    the record's media inline, so the row is still written whole.
+    """
+    try:
+        await asyncio.to_thread(reference_rollout_row_media, record, capture_dirs, rollouts_fpath)
+    except Exception:
+        logger.warning(
+            "Could not reference the media of rollout %s; its row keeps them inline.",
+            record.get(ROLLOUT_ID_KEY_NAME),
+            exc_info=True,
+        )
+
+
 async def _enrich_returned_result(
     row: dict[str, Any], result: dict[str, Any], rollout_latency_ms: Optional[float], **options: Any
 ) -> dict[str, Any]:
@@ -1454,7 +1426,9 @@ class _RunRecordWriter:
     nothing: it gets the shard's records when they are published, so a writer another writer replaced delivers none.
     A record that arrives after publishing (a row the caller awaits after an early close) is written in place, as
     without staging. Until publishing, each record costs no operation on the run folder's file system, which matters
-    on a shared one (Lustre) with many writers.
+    on a shared one (Lustre) with many writers. The one exception is ``row_media: reference`` without a capture dir:
+    a row's new images are written beside the final rollouts file as it is staged, so its published rows name blobs
+    that are already there, and the writes are spread over the run rather than all made at publishing.
     """
 
     def __init__(
@@ -1814,7 +1788,11 @@ def _normalize_health_check_ignored_checks(value) -> List[str]:
 
 
 class SharedRolloutCollectionConfig(
-    RemovedRolloutOptionsMixin, UploadRolloutsConfigMixin, RunHealthConfig, BaseNeMoGymCLIConfig
+    RemovedRolloutOptionsMixin,
+    UploadRolloutsConfigMixin,
+    RunHealthConfig,
+    LoopingAssessmentConfig,
+    BaseNeMoGymCLIConfig,
 ):
     output_jsonl_fpath: str = Field(description="The output data jsonl file path.")
     batch_manifest_fpath: Optional[str] = Field(
@@ -1856,8 +1834,12 @@ class SharedRolloutCollectionConfig(
         default=True,
         description=(
             "Retain completed rollout rows and results in driver memory and return the full ordered result list. "
-            "When false, completed results are not retained during collection, are persisted incrementally, and "
-            "run_from_config returns an empty list. Aggregation and upload may still load all applicable results."
+            "When false, each completed row is written once and dropped, and run_from_config returns an empty list; "
+            "aggregation reads saved rows back one at a time, keeping only what /aggregate_metrics receives, so "
+            "memory follows the largest in-flight rows rather than the run. `gym eval run` and `ng_collect_rollouts` "
+            "discard the returned list, so long runs should set this to false. Rollout upload to an exporter, the "
+            "end-of-run health check's reads of failed rows, and the aggregation repeated after a re-judgment settles "
+            "a judge failure still load every row they read."
         ),
     )
     responses_create_params: Dict[str, Any] = Field(
@@ -1960,7 +1942,7 @@ class SharedRolloutCollectionConfig(
             "``resume_from_cache`` itself; one that ignores it restarts from zero on an auto-resumed job."
         ),
     )
-    environment_routing_mode: Literal["agent", "legacy", "taskset"] = Field(
+    environment_routing_mode: EnvironmentRoutingMode = Field(
         default="agent",
         description=(
             "How flat (non-materialized) rows are routed. `agent`: today's routing, each row through its "
@@ -2075,7 +2057,7 @@ class SharedRolloutCollectionConfig(
         return None
 
 
-def _credentials_rejected_stop(failures: Sequence[Mapping[str, Any]]) -> IncompleteEvaluationError | None:
+def _credentials_rejected_stop(failures: Iterable[Mapping[str, Any]]) -> IncompleteEvaluationError | None:
     """The end of a run whose provider (sandbox, or the grading API) refused its credentials: no attempt succeeds
     until they are fixed."""
     rejected = sum(row.get("failure_kind") == PROVIDER_CREDENTIALS_REJECTED for row in failures)
@@ -2102,7 +2084,7 @@ def _protocol_violation_stop(server: str, answered: int) -> IncompleteEvaluation
     )
 
 
-def _quota_exhausted_stop(failures: Sequence[Mapping[str, Any]]) -> IncompleteEvaluationError | None:
+def _quota_exhausted_stop(failures: Iterable[Mapping[str, Any]]) -> IncompleteEvaluationError | None:
     """The end of a run whose grading provider's quota is exhausted: nothing can be graded until it resets."""
     exhausted = [row for row in failures if row.get("failure_kind") == PROVIDER_QUOTA_EXHAUSTED]
     if not exhausted:
@@ -2622,6 +2604,30 @@ class RolloutCollectionConfig(SharedRolloutCollectionConfig):
         return self
 
     @model_validator(mode="after")
+    def _validate_looping_workers(self) -> "RolloutCollectionConfig":
+        if not self.assess_looping:
+            return self
+        # Resident tasks include assessment; request concurrency alone is only a sizing heuristic.
+        limit_name = (
+            "max_resident_rollout_tasks" if self.max_resident_rollout_tasks is not None else "num_samples_in_parallel"
+        )
+        responses = getattr(self, limit_name)
+        if responses is None:
+            logger.warning(
+                "Looping assessment is enabled without max_resident_rollout_tasks or num_samples_in_parallel; "
+                "cannot check nominal assessment load. Set max_resident_rollout_tasks for an end-to-end admission "
+                "cap, or num_samples_in_parallel for a request concurrency sizing heuristic."
+            )
+        elif responses > 256 * self.looping_workers:
+            raise ValueError(
+                f"{limit_name}={responses} exceeds 256 nominal responses per looping worker "
+                f"with looping_workers={self.looping_workers}. "
+                f"Set looping_workers to at least {(responses + 255) // 256}, "
+                f"or lower {limit_name} to at most {256 * self.looping_workers}."
+            )
+        return self
+
+    @model_validator(mode="after")
     def _validate_fan_out(self) -> "RolloutCollectionConfig":
         for key, agents in (self.fan_out or {}).items():
             if not agents:
@@ -2762,7 +2768,8 @@ class RolloutCollectionConfig(SharedRolloutCollectionConfig):
         ge=0,
         description=(
             "Print the run timing summary every this many seconds while rollouts are collected. "
-            "Requires dispatch_start_report_within_s; 0 or null disables the periodic print."
+            "Run timing requires dispatch_start_report_within_s. Looping assessment uses the same interval "
+            "when enabled. 0 or null disables periodic summaries."
         ),
     )
     timed_out_max_fraction: float = Field(
@@ -3277,7 +3284,7 @@ def _matches_failure_class(row: Mapping[str, Any], failure_classes: Collection[s
     return matches_failure_class(row, failure_classes)
 
 
-def _counted_failure_rows(rows: List[Dict], failure_classes: List[str]) -> List[Dict]:
+def _counted_failure_rows(rows: Iterable[dict], failure_classes: list[str]) -> list[dict]:
     wanted = set(failure_classes)
     return [_counted_failure_row(row) for row in rows if _counts_as_zero(row, wanted)]
 
@@ -3343,8 +3350,41 @@ def _counted_failure_row(row: Dict[str, Any]) -> Dict[str, Any]:
     scored["mask_sample"] = False
     if _matches_failure_class(row, {JUDGE_FAILED}):
         scored["reward"] = 0.0
+    scored[LOOPING_EXCLUDED_KEY] = True
     scored.setdefault("reward", 0.0)
     return scored
+
+
+# Generated content /aggregate_metrics is never sent. The response's provider metrics are kept: see `_metric_input_row`.
+_AGGREGATION_DROPPED_KEYS = frozenset(
+    {
+        "response",
+        "responses_create_params",
+        NG_AGENT_OBSERVATIONS_KEY,
+        "ng_model_call_capture",
+        NG_TRAJECTORY_KEY,
+        # Lists places inside the evidence keys above.
+        NG_ROW_MEDIA_KEY,
+    }
+)
+
+
+def _metric_input_row(result: Mapping[str, Any]) -> dict[str, Any]:
+    """The part of a result `/aggregate_metrics` receives (its metric input): the result without generated content.
+
+    The response keeps the provider metrics a request-level aggregation reads (e.g. SPEED-Bench), with its usage and
+    truncation status. Applying this to a row it returned gives an equal row, in the same key order.
+    """
+    entry = {k: v for k, v in result.items() if k not in _AGGREGATION_DROPPED_KEYS}
+    response = result.get("response") or {}
+    response_metadata = {}
+    for key in ("usage", "incomplete_details", "metrics"):
+        value = response.get(key)
+        if value is not None:
+            response_metadata[key] = value
+    if response_metadata:
+        entry["response"] = response_metadata
+    return entry
 
 
 def _rollout_order_key(row: Dict[str, Any]) -> tuple:
@@ -3478,6 +3518,7 @@ def _missing_rollout_rows_counted_as_zero(
                     ROLLOUT_INDEX_KEY_NAME: row.get(ROLLOUT_INDEX_KEY_NAME),
                     AGENT_REF_KEY_NAME: row.get(AGENT_REF_KEY_NAME),
                     "reward": 0.0,
+                    LOOPING_EXCLUDED_KEY: True,
                 }
                 if NG_ENVIRONMENT_SERVER_KEY in row:
                     zero[NG_ENVIRONMENT_SERVER_KEY] = row[NG_ENVIRONMENT_SERVER_KEY]
@@ -3525,6 +3566,12 @@ AGENT_COMPLETE_SCHEMA_VERSION = "1"
 AGENT_COMPLETE_AGGREGATION_TIMEOUT_S = 1800.0
 
 
+async def _report_looping_progress(assessor: LoopingAssessor, interval_s: float) -> None:
+    while True:
+        await asyncio.sleep(interval_s)
+        print(assessor.stats.summary(), flush=True)
+
+
 async def _cancel_and_join(tasks: List[asyncio.Task]) -> None:
     """Cancel the tasks still running and wait for all of them, so none outlives the caller that started them."""
     for task in tasks:
@@ -3558,7 +3605,7 @@ def refresh_agent_complete_files(output_fpath: Path, global_config_dict: DictCon
     store = RolloutStore.read(output_fpath, import_legacy=False)
     if store is None:
         raise RuntimeError(f"{output_fpath} has no Store to count its agents' rollouts from.")
-    servers_by_agent = _environment_servers_by_agent(global_config_dict)
+    servers_by_agent = environment_servers_by_agent(global_config_dict)
     # Scored and failed rollouts per environment server, grouped and counted as ``_write_agent_complete`` does.
     counts: Dict[str, List[int]] = defaultdict(lambda: [0, 0])
     for disposition, column in (("success", 0), ("failure", 1), ("omitted", 1)):
@@ -4426,9 +4473,16 @@ class RolloutCollectionHelper(BaseModel):
         self,
         config: RolloutCollectionConfig,
         *,
-        retain_results_in_memory: bool = True,
+        retain_results_in_memory: bool | None = None,
         success_keys: Optional[set] = None,
     ) -> Tuple[List[Dict], List[Dict], List[Dict], List[List[bytes]]]:
+        """The rows a resume would still run, then the saved successes with their inputs and serialized lines.
+
+        The saved successes are loaded only when ``retain_results_in_memory`` is true, which defaults to the
+        config's setting: a caller that keeps no results (one counting what is left, say) reads none back.
+        """
+        if retain_results_in_memory is None:
+            retain_results_in_memory = config.retain_results_in_memory
         output = Path(config.output_jsonl_fpath)
         if manifest_path_for(output).exists():
             store = RolloutStore.read(output)
@@ -4769,7 +4823,7 @@ executions → not run again (left to recovery)
                     _batch_status_row(record.read(), batch_agent_refs)
                     for record in store.selected_records("success").values()
                 ]
-                batch_failure_rows = [_batch_status_row(row, batch_agent_refs) for row in store.failures()]
+                batch_failure_rows = [_batch_status_row(row, batch_agent_refs) for row in store.iter_failures()]
                 written = batch_tracker.write_status(batch_completed_rows, batch_failure_rows, force=True)
             except Exception as error:
                 if config.batch_manifest_fpath:
@@ -4806,6 +4860,7 @@ executions → not run again (left to recovery)
         self._health_capture_dirs = capture_dirs
         observability_enabled = observability_enabled_from_config(global_config)
         model_call_payloads = model_call_payloads_from_config(global_config)
+        row_media = row_media_from_config(global_config)
         strip_token_metadata = not bool(global_config.get(TOKEN_IDS_IN_ALL_TRAJECTORY_FIELDS_KEY_NAME, False))
         # Live health metrics follow the metrics exporter alone: `disable_health_check` only gates the post-run
         # report. A traced dispatch also gets a `gym.rollout.health` span, whatever the metrics exporter does.
@@ -4905,7 +4960,7 @@ executions → not run again (left to recovery)
         agent_complete_tasks: List[asyncio.Task] = []
         completion_servers_by_agent: Mapping[str, list[str]] = {}
         if not config.disable_aggregation:
-            completion_servers_by_agent = _environment_servers_by_agent(identity_client.global_config_dict)
+            completion_servers_by_agent = environment_servers_by_agent(identity_client.global_config_dict)
             agent_expected_keys, agent_samples = self._agent_completion_plan(
                 input_rows if store.started_fresh else _iter_jsonl(config.materialized_jsonl_fpath),
                 completion_servers_by_agent,
@@ -5017,6 +5072,14 @@ executions → not run again (left to recovery)
             if owned_token_source is not None:
                 output_files.push_async_callback(owned_token_source.close)
             output_files.enter_context(store)
+            looping_assessor = LoopingAssessor(max_workers=config.looping_workers) if config.assess_looping else None
+            if looping_assessor is not None:
+                output_files.callback(looping_assessor.close)
+                if config.timing_summary_interval_s:
+                    heartbeat = asyncio.create_task(
+                        _report_looping_progress(looping_assessor, config.timing_summary_interval_s)
+                    )
+                    output_files.push_async_callback(_cancel_and_join, [heartbeat])
             output_files.push_async_callback(_cancel_and_join, agent_complete_tasks)
 
             def write_final_status() -> None:
@@ -5092,6 +5155,7 @@ executions → not run again (left to recovery)
                 drain_margin_s=config.drain_margin_s,
                 dispatch_reservation_interval_s=config.dispatch_reservation_interval_s,
                 latency_tracker=latency_tracker,
+                **({"looping_assessor": looping_assessor} if looping_assessor is not None else {}),
                 **({"run_timing": run_timing} if run_timing is not None else {}),
             )
             if hasattr(dispatches, "aclose"):
@@ -5146,6 +5210,9 @@ executions → not run again (left to recovery)
 
                 _record_policy_model_server(result, global_config, self._agent_name_for_row(row, global_config))
 
+                if looping_assessor is not None:
+                    result["is_looping"] = completed.is_looping
+
                 # Fold this rollout's captured model calls into its record (uniform across agents; no-op
                 # when capture is off), project ng_trajectory and assemble ng_perf. Never alters the
                 # harness output/reward already in `result`.
@@ -5160,6 +5227,10 @@ executions → not run again (left to recovery)
                         global_config.get("model_call_capture") or {}
                     ).trajectory_schema_version,
                 )
+                if row_media == "reference":
+                    # Before anything reads or keeps the record, so the row, the retained result and the upload
+                    # spool all hold the same references.
+                    await _reference_rollout_row_media(result, capture_dirs, output_fpath)
 
                 # Freeze and rebuild tokens only for participating agents.
                 # This step does not retire the frozen snapshot.
@@ -5409,6 +5480,15 @@ executions → not run again (left to recovery)
 
             collection_succeeded = True
 
+        if looping_assessor is not None:
+            print(looping_assessor.stats.summary(), flush=True)
+            assessment_metrics = looping_assessor.stats.metrics()
+            assessment_path = output_fpath.with_name(f"{output_fpath.stem}_looping_assessment.json")
+            try:
+                _atomic_write_json(assessment_path, assessment_metrics)
+            except OSError:
+                logger.exception("Could not write looping assessment summary %s.", assessment_path)
+
         # The collection API already retains returned results. Reuse those
         # objects instead of rereading another copy of every saved trajectory.
         selected_attempts = store.selected_records("success")
@@ -5431,8 +5511,15 @@ executions → not run again (left to recovery)
         )
         # Explicitly counted failures can provide a score even when no rollout
         # succeeded. Select attempts before applying that scoring policy.
+        # Without retained results, the aggregation is handed only the part of each row it reads, so the saved
+        # failures are read one at a time and only that part of a counted one is kept.
         counted = await asyncio.to_thread(
-            lambda: _counted_failure_rows(store.failures(), config.count_failure_classes_as_zero)
+            lambda: _counted_failure_rows(
+                store.iter_failures()
+                if config.retain_results_in_memory
+                else map(_metric_input_row, store.iter_failures()),
+                config.count_failure_classes_as_zero,
+            )
         )
         missing = (
             await asyncio.to_thread(
@@ -5453,7 +5540,9 @@ executions → not run again (left to recovery)
                 else ""
             )
             stop = await asyncio.to_thread(
-                lambda: _credentials_rejected_stop(store.failures()) or _quota_exhausted_stop(store.failures())
+                lambda: (
+                    _credentials_rejected_stop(store.iter_failures()) or _quota_exhausted_stop(store.iter_failures())
+                )
             )
             if stop is not None:
                 raise stop
@@ -5482,8 +5571,12 @@ executions → not run again (left to recovery)
                     upload_spool_fpath.unlink(missing_ok=True)
 
         if not config.retain_results_in_memory and not config.disable_aggregation:
-            # Aggregation consumes only successful rows from the main artifact.
-            persisted_results = await asyncio.to_thread(store.selected, "success")
+            # Aggregation consumes only successful rows from the main artifact, and only part of each: read them
+            # back one at a time and keep that part, so memory follows the largest row rather than the run.
+            # `_fill_task_fields` reads these entries' keys; a key they drop is never sent to the aggregation.
+            persisted_results = await asyncio.to_thread(
+                lambda: [_metric_input_row(row) for row in store.iter_selected("success")]
+            )
 
         print("Sorting results to ensure consistent ordering")
         rows.sort(key=lambda r: (r[TASK_INDEX_KEY_NAME], r[ROLLOUT_INDEX_KEY_NAME]))
@@ -5501,7 +5594,9 @@ executions → not run again (left to recovery)
         rejection: Optional[BaseException] = None
         if config.require_complete:
             rejection = await asyncio.to_thread(
-                lambda: _credentials_rejected_stop(store.failures()) or _quota_exhausted_stop(store.failures())
+                lambda: (
+                    _credentials_rejected_stop(store.iter_failures()) or _quota_exhausted_stop(store.iter_failures())
+                )
             )
         provider_stop = rejection is not None
         if rejection is None:
@@ -5669,7 +5764,7 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
         )
 
         # Group results by the environment server they ran through.
-        servers_by_agent = _environment_servers_by_agent(global_config_dict)
+        servers_by_agent = environment_servers_by_agent(global_config_dict)
         server_results: Dict[str, List[Dict]] = {}
         server_rows: List[Tuple[str, Optional[str]]] = []
         for row, result in zip(rows, results):
@@ -5678,7 +5773,7 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
             if not isinstance(server_name, str):
                 if not agent_name:
                     continue
-                server_name = _environment_server_for_agent(agent_name, servers_by_agent)
+                server_name = environment_server_for_agent(agent_name, servers_by_agent)
             elif server_name not in available_servers:
                 # Shards aggregated under a config that no longer declares the server that produced them.
                 raise ValueError(
@@ -5697,36 +5792,7 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
 
         async def _fetch_agent_metrics(server_name: str, agent_name: str, agent_result_list: List[Dict]) -> Dict:
             nonlocal first_error
-            # Strip generated content, but keep provider metrics for request-level
-            # aggregation (e.g. SPEED-Bench), along with usage and truncation status.
-            stripped = []
-            for r in agent_result_list:
-                entry = {
-                    k: v
-                    for k, v in r.items()
-                    if k
-                    not in (
-                        "response",
-                        "responses_create_params",
-                        NG_AGENT_OBSERVATIONS_KEY,
-                        "ng_model_call_capture",
-                        NG_TRAJECTORY_KEY,
-                    )
-                }
-                response = r.get("response") or {}
-                response_metadata = {}
-                usage = response.get("usage")
-                if usage is not None:
-                    response_metadata["usage"] = usage
-                incomplete_details = response.get("incomplete_details")
-                if incomplete_details is not None:
-                    response_metadata["incomplete_details"] = incomplete_details
-                metrics = response.get("metrics")
-                if metrics is not None:
-                    response_metadata["metrics"] = metrics
-                if response_metadata:
-                    entry["response"] = response_metadata
-                stripped.append(entry)
+            stripped = [_metric_input_row(r) for r in agent_result_list]
 
             agg_response = None
             try:
@@ -5739,6 +5805,9 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
                     )
                     await raise_for_status(agg_response)
                     agg_result = AggregateMetrics.model_validate(await get_response_json(agg_response))
+                    looping = looping_metrics(agent_result_list)
+                    agg_result.agent_metrics.update(looping)
+                    agg_result.key_metrics.update(looping)
             except Exception as exc:
                 if first_error is None:
                     first_error = exc
@@ -5860,7 +5929,7 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
         reads, so a subset aggregation labels an entry the way the whole run does.
         """
         global_config_dict = self.setup_server_client().global_config_dict
-        servers_by_agent = _environment_servers_by_agent(global_config_dict)
+        servers_by_agent = environment_servers_by_agent(global_config_dict)
         server_rows = [
             (server_name, (sample.get(AGENT_REF_KEY_NAME) or {}).get("name"))
             for sample in samples.values()
@@ -5929,12 +5998,28 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
                     if (row[TASK_INDEX_KEY_NAME], row[ROLLOUT_INDEX_KEY_NAME]) in keys
                 ]
 
+            # Rows are read one at a time, and only what the aggregation and the counts below read is kept: of a
+            # scored row, what `/aggregate_metrics` receives; of a failed or omitted one, its identity, and the
+            # metric input of a failure the run counts as zero (as at the end of the run; ``store.failures`` leaves
+            # intentional omissions out). An agent's rows can be most of a run's, and a failure can carry the
+            # agent's whole response.
+            def aggregation_entries(records: list[RolloutRecord]) -> list[dict]:
+                return [_metric_input_row(row) for row in iter_record_rows(records)]
+
+            def failed_keys_and_counted(records: list[RolloutRecord]) -> tuple[set[tuple[int, int]], list[dict]]:
+                failed, counted = set(), []
+                count_as_zero = set(config.count_failure_classes_as_zero)
+                for row in iter_record_rows(records):
+                    failed.add((row[TASK_INDEX_KEY_NAME], row[ROLLOUT_INDEX_KEY_NAME]))
+                    if not row.get("_ng_omitted") and _counts_as_zero(row, count_as_zero):
+                        counted.append(_counted_failure_row(_metric_input_row(row)))
+                return failed, counted
+
             success_records = agent_records("success")
             other_records = agent_records("failure") + agent_records("omitted")
-            results = await asyncio.to_thread(read_record_rows, success_records)
-            others = await asyncio.to_thread(read_record_rows, other_records)
+            results = await asyncio.to_thread(aggregation_entries, success_records)
+            failed_keys, counted = await asyncio.to_thread(failed_keys_and_counted, other_records)
             scored_keys = {(r[TASK_INDEX_KEY_NAME], r[ROLLOUT_INDEX_KEY_NAME]) for r in results}
-            failed_keys = {(r[TASK_INDEX_KEY_NAME], r[ROLLOUT_INDEX_KEY_NAME]) for r in others}
             if scored_keys | failed_keys != keys:
                 raise RuntimeError(
                     f"Agent '{agent_name}' has every expected rollout settled, but the store holds "
@@ -5946,11 +6031,8 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
             if any(type(result.get("reward")) not in (int, float) for result in results):
                 logger.info("Agent '%s' has a rollout without a reward, so it gets no completion file.", agent_name)
                 return None
-            # The failures the run's policy counts as zero enter the score as they do at the end of the run
-            # (``store.failures`` leaves intentional omissions out), with their task's dataset fields.
-            counted = _counted_failure_rows(
-                [row for row in others if not row.get("_ng_omitted")], config.count_failure_classes_as_zero
-            )
+            # The failures the run's policy counts as zero enter the score as they do at the end of the run, with
+            # their task's dataset fields.
             if counted:
                 await asyncio.to_thread(
                     _fill_task_fields, counted, results, [config.materialized_jsonl_fpath], _routing_identity
@@ -6297,6 +6379,7 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
         run_timing: Optional[RunTimingReport] = None,
         record_unrouted_failures: bool = False,
         _connect_grace_s: Optional[float] = None,
+        looping_assessor: LoopingAssessor | None = None,
     ) -> Iterator[Future]:  # pragma: no cover
         """
         Internal dispatch shared by ``run_examples`` and Gym's own collection paths.
@@ -6337,9 +6420,9 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
         # Resolve every agent-routed row before dispatch, so an unroutable agent fails the run instead of one future.
         if interleave_by_agent:
             examples = _round_robin_by_agent(examples)
-        servers_by_agent = _environment_servers_by_agent(server_client.global_config_dict)
+        servers_by_agent = environment_servers_by_agent(server_client.global_config_dict)
         server_for_agent = {
-            agent_name: _environment_server_for_agent(agent_name, servers_by_agent)
+            agent_name: environment_server_for_agent(agent_name, servers_by_agent)
             for agent_name in {row[AGENT_REF_KEY_NAME]["name"] for row in direct_agent_examples}
         }
         server_types = {
@@ -6586,12 +6669,28 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
                     else:
                         tracker.record_failure(elapsed)
 
+        async def assessed_post(row: Dict) -> _CompletedRollout:
+            completed = await _post_subroutine(row)
+            result = completed.result
+            if isinstance(result, dict) and result.get(NG_DISPATCH_DRAINED_KEY):
+                return completed
+            response = None
+            if isinstance(result, dict):
+                response = result.get("response")
+            else:
+                response = completed.verification_response
+            if looping_assessor is not None:
+                completed = replace(completed, is_looping=await looping_assessor.assess(response))
+            return completed
+
+        post = assessed_post if looping_assessor is not None else _post_subroutine
+
         async def observed_post(row: Dict) -> _CompletedRollout:
             # Create the inner coroutine only after the task starts: cancellation
             # before admission must not leave an unawaited request coroutine.
-            return await count_resident(_post_subroutine(row), observer)
+            return await count_resident(post(row), observer)
 
-        awaitables = map(observed_post if observer is not None else _post_subroutine, examples)
+        awaitables = map(observed_post if observer is not None else post, examples)
         if max_resident_tasks is not None:
             return _BoundedCompletionIterator(awaitables, max_resident_tasks=max_resident_tasks, total=len(examples))
 
@@ -6815,6 +6914,11 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
             model_call_payloads = model_call_payloads_from_config(global_config)
             if delete_model_call_capture and model_call_payloads != "inline":
                 raise ValueError("delete_model_call_capture needs model_call_payloads: inline")
+            row_media = row_media_from_config(global_config)
+            # Only a recorded shard's rows reference media, possibly in the capture's blob directory; the results
+            # returned to the caller keep theirs inline.
+            if delete_model_call_capture and row_media != "inline" and record_output_dir is not None:
+                raise ValueError("delete_model_call_capture with record_output_dir needs row_media: inline")
 
             async def enrich(completed: _CompletedRollout) -> None:
                 options = dict(
@@ -6847,6 +6951,12 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
                 if not bool(global_config.get(TOKEN_IDS_IN_ALL_TRAJECTORY_FIELDS_KEY_NAME, False)):
                     strip_duplicate_token_metadata(record)
                 _reflect_enrichment(completed.result, record)
+                if row_media == "reference":
+                    # Only the shard's row references its media; the returned result keeps it inline. A staged
+                    # shard's blobs still go to their final place (the capture dir, or beside the run folder's
+                    # rollouts file) as each row is written, so its published rows name blobs that are there.
+                    record = dict(record)
+                    await _reference_rollout_row_media(record, capture_dirs, writer.rollouts_fpath)
                 # Deleted only once the row is saved: never for a row the shard does not keep, and for a staged row
                 # only when its shard is published.
                 if writer.write(record) is not None and snapshot is not None:
@@ -7228,6 +7338,8 @@ class RolloutAggregationHelper(BaseModel):
         run_ids: set[str] = set()
         # Each shard's size and SHA-256 as read, for the merged file's shard list to name.
         shard_digests: Dict[str, Tuple[int, str]] = {}
+        # Rows that reference row media, with the directory of the file they were read from.
+        media_rows: list[tuple[dict[str, Any], Path]] = []
         for shard_path in input_paths:
             shard = Path(shard_path)
             history = RolloutStore.read(
@@ -7245,6 +7357,7 @@ class RolloutAggregationHelper(BaseModel):
                     row | {RUN_ID_KEY: history.manifest.run_id} for row in history.selected("success")
                 ]
                 results.extend(selected)
+                media_rows.extend((row, history.output.parent) for row in selected if NG_ROW_MEDIA_KEY in row)
                 with open(shard_path, "rb") as f:
                     sha256 = hashlib.file_digest(f, "sha256").hexdigest()
                     shard_digests[shard_path] = (f.tell(), sha256)
@@ -7262,6 +7375,8 @@ class RolloutAggregationHelper(BaseModel):
                     keys.add((result.get(TASK_INDEX_KEY_NAME), result.get(ROLLOUT_INDEX_KEY_NAME)))
                     results.append(result)
                     legacy_results.append(result)
+                    if NG_ROW_MEDIA_KEY in result:
+                        media_rows.append((result, shard.parent))
                 shard_digests[shard_path] = (f.tell(), digest.hexdigest())
         print(f"Loaded {len(results)} rollout record(s) from {len(input_paths)} shard(s)")
 
@@ -7305,6 +7420,10 @@ class RolloutAggregationHelper(BaseModel):
             # the shards. Their list names what was read from them and the merged contents, and is written before
             # those take their place. A symlinked output keeps its link, and the merged rows replace its target.
             merged_fpath = output_fpath.resolve()
+            # A row that keeps its media beside its shard (row_media: reference without a capture dir) names it
+            # relative to the shard's directory, so its blobs are linked beside the merged file before it names them.
+            for row, shard_dir in media_rows:
+                link_row_media(row, shard_dir, merged_fpath.parent)
             # Replacing a merged file keeps its mode, as writing through it did.
             prior_mode = merged_fpath.stat().st_mode & 0o7777 if merged_fpath.exists() else None
             # Created anew under a name no one can guess, and owner-only while it takes an existing output's rows,
@@ -7342,7 +7461,7 @@ class RolloutAggregationHelper(BaseModel):
             # agent's name does for that: the head server is reached for scoring alone.
             if not (results or config.count_failure_classes_as_zero or config.count_missing_rollouts_as_zero):
                 return {}
-            return _environment_servers_by_agent(helper.setup_server_client().global_config_dict)
+            return environment_servers_by_agent(helper.setup_server_client().global_config_dict)
 
         def group(row: Mapping[str, Any]) -> Optional[str]:
             return _metrics_group(row, servers_by_agent)

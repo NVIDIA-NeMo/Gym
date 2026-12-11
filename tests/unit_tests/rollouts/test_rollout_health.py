@@ -2213,6 +2213,59 @@ def test_another_models_answer_does_not_excuse_an_overflow(tmp_path):
     assert "rollout_ended_on_failed_model_call" in {finding.check for finding in digest.findings}
 
 
+@pytest.mark.parametrize("read", ["in memory", "from JSONL"])
+@pytest.mark.parametrize("session", [None, "session-1"], ids=["no session", "one session"])
+@pytest.mark.parametrize("openings", ["different", "identical"])
+def test_referenced_image_openings_compare_as_their_images(tmp_path, openings, session, read):
+    """With ``row_media: reference`` a request's images are null in the row. Two conversations that open with
+    different images are still two conversations, so an overflow in one is not excused by an answer in the other;
+    two that open with the same image are one, as with the images inline."""
+    from nemo_gym.rollouts.rollout_health import evaluate_record
+    from nemo_gym.trajectory.row_media import NG_ROW_MEDIA_KEY, reference_row_media, rollouts_media_location
+
+    def opening(seed: str) -> dict:
+        image = {"type": "input_image", "image_url": "data:image/png;base64," + seed * 2000, "detail": "auto"}
+        return {"role": "user", "content": [image]}
+
+    answered = _call(
+        model_call_id="first",
+        started_at=1.0,
+        model_ref=_POLICY_REF,
+        client_session_id=session,
+        request={"input": [opening("QUFB")]},
+    )
+    overflow = _call(
+        model_call_id="last",
+        started_at=2.0,
+        tokens_in=None,
+        tokens_out=0,
+        model_ref=_POLICY_REF,
+        client_session_id=session,
+        request={"input": [opening("QkJC" if openings == "different" else "QUFB"), {"role": "user", "content": "go"}]},
+        **CONTEXT_OVERFLOWS["propagated"],
+    )
+    inline = _owned_attempts(answered, overflow)
+    inline["ng_trajectory"]["model_calls"] = [_trajectory_call(call) for call in (answered, overflow)]
+    referenced = deepcopy(inline)
+    rollout_path = tmp_path / "rollouts.jsonl"
+    assert reference_row_media(referenced, rollouts_media_location(rollout_path, "0-0")).references == 2
+    assert referenced["ng_trajectory"]["model_calls"][1]["request"]["input"][0]["content"][0]["image_url"] is None
+
+    def checks(record: dict) -> tuple[set[str], list[str]]:
+        if read == "in memory":
+            digest = evaluate_record(record, frozenset())
+        else:
+            rollout_path.write_bytes(orjson.dumps(record, option=orjson.OPT_APPEND_NEWLINE))
+            [digest] = run_health_checks(rollout_path, workers=1).rollouts
+        return {finding.check for finding in digest.findings}, digest.unobserved
+
+    found, unobserved = checks(referenced)
+    assert (found, unobserved) == checks(inline)
+    assert ("rollout_ended_on_failed_model_call" in found) is (openings == "different")
+    assert "rollout_ended_on_failed_model_call" not in unobserved
+    assert NG_ROW_MEDIA_KEY in referenced  # the checks read the row without changing it
+
+
 def _conversation(dialect: str, opening: str, *messages: str) -> dict:
     """A chat or Responses request whose conversation opens with `opening`."""
     turns = [{"role": "user", "content": message} for message in messages]

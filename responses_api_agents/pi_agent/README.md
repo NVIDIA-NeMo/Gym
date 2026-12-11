@@ -306,7 +306,8 @@ benchmarks that grade such a harness:
   events without the streaming deltas (`pi.txt`, written when the run is collected), its stderr
   (`pi_stderr.txt`) and, with `log_requests`,
   every model request without its conversation (`pi-requests.jsonl`; the first in full in
-  `pi-requests.first.json`)
+  `pi-requests.first.json`). For the directories that the setting accepts, see
+  [Keep harness records in a sandbox log directory](../../fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx#keep-harness-records-in-a-sandbox-log-directory).
 - `raise_oom_score_adj`: make Pi and its tools the memory-cgroup OOM killer's preferred victims
   (`oom_score_adj` 1000, or 0 when the sandbox starts below zero)
 - `report_agent_sandbox_oom`: return a `failed` response of the failure kind `provider_oom_killed` for a

@@ -127,6 +127,7 @@ from responses_api_models.vllm_model.app import (
     _transport_images,
     _transport_log_context,
     apply_sampling_overrides,
+    fold_nonleading_system_messages,
     merge_chat_extra_body,
 )
 
@@ -5070,6 +5071,65 @@ class TestChatCompletionsConverter:
         assert captured_kwargs["reasoning_effort"] == "medium"
         assert captured_kwargs["chat_template_kwargs"] == {"reasoning_effort": "none", "enable_thinking": True}
 
+    @mark.parametrize(
+        ("enabled", "request_fields", "expected_kwargs"),
+        [
+            # The request's effort joins the configured template arguments, over a configured effort.
+            (True, {"reasoning_effort": "max"}, {"enable_thinking": True, "reasoning_effort": "max"}),
+            # A row's metadata.chat_template_kwargs still wins over the request's effort.
+            (
+                True,
+                {
+                    "reasoning_effort": "max",
+                    "metadata": {"chat_template_kwargs": json.dumps({"reasoning_effort": "medium"})},
+                },
+                {"enable_thinking": True, "reasoning_effort": "medium"},
+            ),
+            (True, {}, {"enable_thinking": True, "reasoning_effort": "high"}),
+            (False, {"reasoning_effort": "max"}, {"enable_thinking": True, "reasoning_effort": "high"}),
+        ],
+    )
+    def test_reasoning_effort_to_chat_template_kwargs(
+        self, enabled: bool, request_fields: dict, expected_kwargs: dict
+    ) -> None:
+        client, captured_kwargs = self._chat_client_capturing_upstream(
+            chat_template_kwargs={"enable_thinking": True, "reasoning_effort": "high"},
+            reasoning_effort_to_chat_template_kwargs=enabled,
+        )
+
+        response = client.post(
+            "/v1/chat/completions",
+            json={"messages": [{"role": "user", "content": "hi"}], **request_fields},
+        )
+
+        assert response.status_code == 200, response.text
+        assert captured_kwargs["chat_template_kwargs"] == expected_kwargs
+        # The top-level field is kept for engines that read it.
+        assert captured_kwargs.get("reasoning_effort") == request_fields.get("reasoning_effort")
+
+    @mark.parametrize(
+        ("fields", "message"),
+        [
+            ({"is_responses_native": True}, "requires is_responses_native=false"),
+            ({"use_completions_api": True}, "requires use_completions_api=false"),
+        ],
+    )
+    def test_reasoning_effort_to_chat_template_kwargs_needs_the_chat_conversion(self, fields, message) -> None:
+        with raises(ValueError, match=message):
+            VLLMModelConfig(
+                host="0.0.0.0",
+                port=8081,
+                base_url="http://localhost:8000/v1",
+                api_key="dummy_key",  # pragma: allowlist secret
+                model="dummy_model",
+                entrypoint="",
+                name="",
+                return_token_id_information=False,
+                uses_reasoning_parser=False,
+                reasoning_effort_to_chat_template_kwargs=True,
+                **fields,
+            )
+
     def test_provider_reasoning_extensions_forwarded_unchanged(self):
         """``thinking`` / ``output_config`` pass ingress and reach vLLM as sent on the chat path."""
         client, captured_kwargs = self._chat_client_capturing_upstream()
@@ -8551,7 +8611,12 @@ class TestPrefixSupply:
 
     @staticmethod
     def _server(
-        monkeypatch: MonkeyPatch, *, enabled: bool, match_chat_tool_reasoning: bool = False, **config_overrides: Any
+        monkeypatch: MonkeyPatch,
+        *,
+        enabled: bool,
+        match_chat_tool_reasoning: bool = False,
+        match_hermes_parallel_tool_ids: bool = False,
+        **config_overrides: Any,
     ) -> VLLMModel:
         config = VLLMModelConfig(
             host="0.0.0.0",
@@ -8564,6 +8629,7 @@ class TestPrefixSupply:
             return_token_id_information=enabled,
             uses_reasoning_parser=match_chat_tool_reasoning,
             match_chat_tool_reasoning=match_chat_tool_reasoning,
+            match_hermes_parallel_tool_ids=match_hermes_parallel_tool_ids,
             supply_prefix_token_ids=enabled,
             **config_overrides,
         )
@@ -8633,6 +8699,28 @@ class TestPrefixSupply:
                 match_chat_tool_reasoning=True,
                 sampling_overrides={"messages": [{"role": "user", "content": "Replacement"}]},
             )
+
+    @mark.parametrize(
+        ("mode", "expected"),
+        [("fingerprint", True), ("source_history", False)],
+    )
+    def test_hermes_parallel_tool_ids_require_fingerprint_parent_resolution(
+        self, monkeypatch, tmp_path, mode, expected
+    ):
+        server = self._server(
+            monkeypatch, enabled=False, match_chat_tool_reasoning=True, match_hermes_parallel_tool_ids=True
+        )
+        context = self._armed("hermes-ids", tmp_path)
+        context.parent_resolution_mode = mode
+        body = NeMoGymChatCompletionCreateParamsNonStreaming(
+            messages=[{"role": "user", "content": "Use tools"}],
+        )
+        token = set_token_sink(context)
+        try:
+            server._validate_capture_request(body)
+            assert context.match_hermes_parallel_tool_ids is expected
+        finally:
+            reset_token_sink(token)
 
     def test_rejects_completions_api_prefix_supply(self) -> None:
         with raises(ValueError, match="not supported with use_completions_api=true"):
@@ -9359,6 +9447,78 @@ class TestPreserveEnvelopeIdFollowsCaptureContext:
             assert model._preserve_envelope_id() is False
         finally:
             reset_token_sink(token)
+
+
+class TestFoldNonleadingSystemMessages:
+    @staticmethod
+    def _model(**overrides: Any) -> VLLMModel:
+        config = VLLMModelConfig(
+            host="0.0.0.0",
+            port=8080,
+            entrypoint="",
+            name="vllm_model",
+            base_url="http://localhost:9999/v1",
+            api_key="dummy_key",  # pragma: allowlist secret
+            model="dummy-model",
+            return_token_id_information=False,
+            uses_reasoning_parser=False,
+            **overrides,
+        )
+        return VLLMModel(config=config, server_client=MagicMock(spec=ServerClient))
+
+    @staticmethod
+    def _messages() -> list[dict[str, Any]]:
+        # The Responses conversion merges `instructions` and the leading system/developer messages into one system
+        # message; a harness adds the later ones after a tool turn.
+        return [
+            {"role": "system", "content": "You are a coding agent."},
+            {"role": "user", "content": "Fix the bug."},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "Bash", "arguments": "{}"}}],
+            },
+            {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+            {"role": "developer", "content": "Prefer small diffs."},
+            {"role": "system", "content": "Background task finished."},
+        ]
+
+    def test_leading_system_block_kept_later_system_becomes_user(self) -> None:
+        messages = fold_nonleading_system_messages(self._messages())
+
+        assert [m["role"] for m in messages] == ["system", "user", "assistant", "tool", "user", "user"]
+        assert messages[-1]["content"] == "Background task finished."  # only the role changes
+
+    def test_without_leading_system_every_system_message_is_folded(self) -> None:
+        messages = [{"role": "user", "content": "hi"}, {"role": "system", "content": "note"}]
+        assert [m["role"] for m in fold_nonleading_system_messages(messages)] == ["user", "user"]
+
+    def test_leading_system_and_developer_messages_are_kept(self) -> None:
+        # A Chat Completions request is not converted, so it can reach the fold with several leading messages.
+        messages = [
+            {"role": "system", "content": "You are a coding agent."},
+            {"role": "developer", "content": "Prefer small diffs."},
+            {"role": "user", "content": "Fix the bug."},
+        ]
+        assert [m["role"] for m in fold_nonleading_system_messages(messages)] == ["system", "developer", "user"]
+
+    def test_preprocess_applies_fold_only_when_enabled(self) -> None:
+        default = self._model()._preprocess_chat_completion_create_params(MagicMock(), {"messages": self._messages()})
+        assert [m["role"] for m in default["messages"]][-1] == "system"
+
+        folded = self._model(fold_nonleading_system_messages=True)._preprocess_chat_completion_create_params(
+            MagicMock(), {"messages": self._messages()}
+        )
+        assert [m["role"] for m in folded["messages"]] == ["system", "user", "assistant", "tool", "user", "user"]
+
+    def test_fold_runs_after_developer_to_system_replacement(self) -> None:
+        model = self._model(fold_nonleading_system_messages=True, replace_developer_role_with_system=True)
+        result = model._preprocess_chat_completion_create_params(MagicMock(), {"messages": self._messages()})
+        assert [m["role"] for m in result["messages"]] == ["system", "user", "assistant", "tool", "user", "user"]
+
+    def test_responses_native_rejects_fold(self) -> None:
+        with raises(ValueError, match="fold_nonleading_system_messages applies to the Chat Completions conversion"):
+            self._model(fold_nonleading_system_messages=True, is_responses_native=True)
 
 
 def _control_url_config(**overrides: Any) -> VLLMModelConfig:
