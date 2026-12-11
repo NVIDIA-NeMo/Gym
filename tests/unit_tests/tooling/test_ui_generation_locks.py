@@ -24,14 +24,20 @@ def test_lock_mirrors_dockerfile_manifest(stack: str) -> None:
 
     assert lock["lockfileVersion"] == 3
     assert lock["packages"][""]["dependencies"] == manifest["dependencies"]
-    # Every pin is exact, so the hoisted copy must resolve to exactly the pinned version.
-    resolved = {name: lock["packages"][f"node_modules/{name}"]["version"] for name in manifest["dependencies"]}
-    assert resolved == manifest["dependencies"]
-    # npm does not record overrides in the lock root, so check their effect: exactly one copy, at the pinned version.
+    # Direct dependencies are caret floors; the lock pins the exact tree, so each hoisted copy must satisfy its floor.
+    for name, spec in manifest["dependencies"].items():
+        assert re.fullmatch(r"\^\d+\.\d+\.\d+", spec), f"{name} should be a caret floor, got {spec}"
+        floor = tuple(map(int, spec[1:].split(".")))
+        resolved = tuple(map(int, lock["packages"][f"node_modules/{name}"]["version"].split(".")))
+        assert resolved >= floor and resolved[0] == floor[0], f"{name} resolved {resolved} outside {spec}"
+    # npm does not record overrides in the lock root, so check their effect: exactly one copy of each overridden package.
+    # An exact override pins that version; "$name" ties the override to the direct dependency's floor.
     for name, version in manifest.get("overrides", {}).items():
         copies = {
             path: entry["version"]
             for path, entry in lock["packages"].items()
             if path == f"node_modules/{name}" or path.endswith(f"/node_modules/{name}")
         }
-        assert copies == {f"node_modules/{name}": version}, f"override {name}={version} not applied: {copies}"
+        assert list(copies) == [f"node_modules/{name}"], f"override {name} not applied: {copies}"
+        if not version.startswith("$"):
+            assert copies[f"node_modules/{name}"] == version, f"override {name}={version} not applied: {copies}"
