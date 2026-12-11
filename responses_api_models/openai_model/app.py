@@ -148,7 +148,12 @@ class SimpleModelServerConfig(BaseResponsesAPIModelConfig):
     extra_body: Dict[str, Any] = Field(default_factory=dict)
     provider_refusal_codes: frozenset[Literal["bio_policy", "content_filter", "content_policy_violation"]] = Field(
         default_factory=frozenset,
-        description="Opt-in HTTP 400 policy-refusal codes represented as refusal content, preserving error evidence and unknown usage.",
+        description=(
+            "Opt-in HTTP 400 policy-refusal codes. On the Responses and chat completions routes, a matching error "
+            "is returned as a refusal with no content, unknown usage and the error evidence in "
+            "metrics.provider_http_refusal. A chat completion has finish_reason content_filter. A judge that "
+            "calls this model server must treat such a reply as no verdict, not as a wrong answer."
+        ),
     )
     openai_default_headers: Dict[str, str] = Field(default_factory=dict)
     session_key_headers: List[str] = Field(
