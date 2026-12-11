@@ -244,6 +244,8 @@ def taskset_mapping(tasks: list[HarborTask], folder: Path) -> dict[str, Any]:
 def dataset_entry(taskset: str, rows_path: Path, dataset: GymDatasetConfig | None = None) -> dict[str, Any]:
     """The ``datasets:`` entry that declares a taskset's rows, from the dataset's ``[gym]`` table.
 
+    ``name`` uses the explicit dataset identity when declared, otherwise the taskset name.
+    When the two differ, ``taskset`` preserves schema lookup and agent admission for the original taskset.
     ``type`` is the split the rows enter (``GymDatasetConfig.effective_type``: the declared one, else
     ``validation`` with a license, else ``benchmark``) and ``license`` the declared one, so a hub dataset
     without a license is a benchmark that evaluates and never trains, and a ``train`` or ``validation``
@@ -257,7 +259,9 @@ def dataset_entry(taskset: str, rows_path: Path, dataset: GymDatasetConfig | Non
     written by the preparation that generates this entry.
     """
     dataset = dataset or GymDatasetConfig()
-    entry: dict[str, Any] = {"name": taskset, "type": dataset.effective_type}
+    entry: dict[str, Any] = {"name": dataset.name or taskset, "type": dataset.effective_type}
+    if entry["name"] != taskset:
+        entry["taskset"] = taskset
     if dataset.license is not None:
         entry["license"] = dataset.license
     if dataset.domain is not None:
