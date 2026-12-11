@@ -110,9 +110,11 @@ sandbox. `inherit_sandbox_environment: true` instead passes the sandbox's whole 
 as a harness started in the task container sees it (task variables such as `VIRTUAL_ENV` or
 `OMP_NUM_THREADS`), keeping only `CODEX_HOME` private. Use it only with remote providers,
 where that environment is the task's own.
-In both cases `SandboxAccess.env` is forwarded over the sandbox's values. A seed whose
-`SandboxAccess.env` holds a `CODEX_*`, `OPENAI_*` or `NEMO_GYM_*` variable is rejected with
-HTTP 422, and the error lists those names without their values.
+In both cases `SandboxAccess.env` is forwarded over the sandbox's values. A seed is rejected
+with HTTP 422, before the agent connects to the sandbox, when an entry's name begins with
+`CODEX_`, `OPENAI_` or `NEMO_GYM_` or is not a shell variable name, or when its value holds a
+NUL character: see
+[Check the environment variables of a borrowed sandbox](../../fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx#check-the-environment-variables-of-a-borrowed-sandbox).
 Installation errors retain the command, exit status, stdout, and stderr. Runtime compatibility
 must still be checked on actual task images; a mocked installer test is not image validation.
 
@@ -171,9 +173,9 @@ supplied order before all prompt text, uses `detail: high` regardless of the req
 over 2048 px on a side or 2,500 tiles of 32 px. For example, a 2400x2400 PNG becomes 1600x1600. GIF is re-encoded
 as PNG. These native processing limits cannot be disabled. Image-only prompts are supported in sessions;
 local execution rejects images with HTTP 422. Exported conversations retain images as data URIs. When the native
-transcript shows fewer images than supplied, completed and output-limit runs fail with HTTP 502 instead of
-scoring an answer made without all prompt images. Wall-time limits and reported model failures keep their
-existing outcomes.
+transcript shows fewer images than supplied, completed, output-limit and context-limit runs fail with HTTP 502
+instead of scoring an answer made without all prompt images. Wall-time limits and other reported model failures
+keep their existing outcomes.
 
 Request `max_output_tokens`, `temperature`, `top_p`, reasoning controls, and unsupported tool
 policies are rejected rather than ignored. Codex cannot enforce these request-level controls
@@ -279,6 +281,30 @@ Responses and close observations preserve text, reasoning, tool events, partial 
 CLI aggregate usage, and sandbox hostname/PID/version. Wall-time and the pinned CLI's explicit
 model-output-limit event yield incomplete, potentially gradable work. Reported provider failures retain partial output and classified cause; the Environment Server decides grading and episode retries. Worker and cleanup failures remain execution errors. Only Resources determines reward.
 
+A turn that ended on a model request above the model's context window is returned `incomplete`,
+without an error, with the cause `model_context_limit` in `metadata.ng_agent_outcome`.
+`SimpleResponsesAPIAgent.report_context_limit` writes that cause: see
+[Report a cause; let the environment decide](../../fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx#report-a-cause-let-the-environment-decide).
+The Environment Server verifies an `incomplete` response under every outcome policy. The invocation in
+the close observations is `incomplete` with the error type `context_limit`. The agent reads this
+ending from Codex's final error. Codex 0.144.4 and 0.172.0 have their own message for the error
+code `context_length_exceeded`: `Codex ran out of room in the model's context window. Start a new
+thread or clear earlier history before retrying.` Both report it when the code arrives in a
+`response.failed` event. Codex 0.172.0 also reports it when the code arrives with the HTTP status
+400. Codex 0.144.4 reports the body of that answer instead, and the agent reads the code from the
+body. The response keeps the usage of the turn's answered requests. When Codex reports its own
+message for this ending, the last token total in its session file is the size of the context window
+that Codex assumes. The agent does not read that total as usage. `vllm_model` sends the code when
+`propagate_context_overflow_errors` is true and the engine's refusal names the context window. It
+sends the code in a `response.failed` event when `stream_keepalive_s` had already opened the
+stream. Without `propagate_context_overflow_errors` it answers such a request with an empty
+response at the output limit, and the turn ends as at the output cap. A request that was refused
+with the status 400 without that code stays `failed` with `model_request_error`. The agent does not
+read the engine's message. `vllm_model` also sends the code when the engine names the context
+window because the request's own output budget exceeds it. `refit_output_budget_to_window`, on by
+default, first sends such a request once more with a lower budget. A turn that still ends on that
+refusal is returned `incomplete` too.
+
 `verify_after_agent_error: true` grades a failed run the way Harbor grades after any agent
 exit: a nonzero or signalled Codex exit, a failed turn, or a missing `turn.completed` returns a
 `failed` response (`incomplete` if the run also hit its time limit; the error is in
@@ -307,6 +333,14 @@ that completed or hit its time limit is not a failed run, so the check never app
 when the sandbox starts it below zero), so a memory-cgroup OOM kill picks agent work rather
 than the sandbox's exec daemon or the supervisor. Docker's equivalent daemon runs outside the
 container's memory cgroup. The runner records the change in the supervisor's `output.log`.
+
+`report_agent_sandbox_oom: true` returns a `failed` response of the failure kind
+`provider_oom_killed` for a run whose whole sandbox the provider reports killed at its memory
+limit while Codex ran. The Environment Server's `agent_outcome_policy` then decides the episode.
+`SimpleResponsesAPIAgent` builds that response for every adapter whose sandbox session it finds:
+see [Report a sandbox killed at its memory limit](../../fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx#report-a-sandbox-killed-at-its-memory-limit).
+With the default `false`, the provider's failure is raised as the run's error. The episode is
+then not verified.
 
 Native session transcripts supply tool-call IDs and outcomes. Codex disables its native HTTP 429 retries, so `sandbox_launcher.mjs` runs it behind a loopback forwarder on the runtime's Node that retries a 429 twice, honoring `Retry-After` up to 30 seconds. The forwarder retains request statuses and invocation correlation across retries; the cumulative totals in Codex's session files supplement CLI totals when a failed turn omits them. A turn stopped at its output or wall-time limit reports unknown usage, because neither total covers every call: Codex records no usage for an output-limited response and writes a call's token count only after the call's tools finish. A run stopped before any model call reports zero. Missing/default-zero cache and reasoning details remain unknown, with observation gaps.
 Compare CLI totals with captured model calls; do not interpret unavailable usage as zero.
@@ -461,7 +495,7 @@ codex_agent:
 - `features`: the generated `[features]` table. The defaults turn off `multi_agent` and `code_mode`, whose tools reach an engine only through a model server that carries them ([Subagents](#subagents) states what the subagent tools need). A `null` entry is left out, so the CLI uses its own default, as a launch without a Gym config does; set that only for such a model server or for one that relays Codex's requests unchanged. Codex 0.168.0 to 0.172.0 mark `multi_agent` as deprecated and print a notice for the key before the turn starts. The notice says that the key keeps its effect, so a sandbox session reports it as an observation gap and does not fail the turn. A deprecation notice with another text fails the turn. Codex 0.172.0 prints no notice and offers no subagent tools with `multi_agent: null` and `agents_enabled: false`. Unlike `extra_config`, it also applies to sandbox sessions
 - `model_catalog_json`: absolute path of a model catalog file, written into the generated config under the same name. Codex then takes its model catalog from that file instead of its bundled one, so a `model` the bundled catalog does not list gets the metadata of the file's entry with that `slug` (for example its tool set and base instructions) rather than Codex's fallback metadata. The entry decides the tool set ahead of `features`: with an entry copied from a bundled code-mode model, Codex offers the free-form `exec` tool although `features` sets `code_mode: false`, so name such a catalog only when the model server can carry that tool. `codex debug models --bundled` prints the bundled catalog in the file's format, `{"models": [...]}`. The file must exist where Codex runs (in a sandbox session, inside the sandbox) and be in the format of `codex_version`; the adapter does not write it, and Codex stops before its first model call when it cannot read the file. Codex resolves a relative path against its per-run `CODEX_HOME`, so only an absolute path is accepted. `null` (the default) leaves the key out. Unlike `extra_config`, it also applies to sandbox sessions
 - `agents_enabled`: the `enabled` key of the generated `[agents]` table. `true` writes `enabled = true`, `false` writes `enabled = false`, and `null` (the default) leaves the table out, so the CLI uses its own default. `false` removes Codex's subagent tools (the `collaboration` namespace), which a catalog entry with a `multi_agent_version` adds to the request even when `features` turns `multi_agent` off; an entry without that key adds none. The setting needs a Codex version that knows the key, and it is verified with Codex 0.163.0. Codex 0.144.4, the `codex_version` that `configs/codex_agent.yaml` pins, does not know the key and stops with a configuration error. Configuration validation therefore refuses `true` or `false` together with a `codex_version` of 0.144.4 or older. An older version is assumed not to know the key. A version between 0.144.4 and 0.163.0 is unverified and is not refused. Only a `codex_version` of three numbers, such as `0.144.4`, is compared; another form, such as `latest`, is not refused. Unlike `extra_config`, it also applies to sandbox sessions
-- `sandbox_logs_dir`: sandbox sessions only. After Codex stops, copy its session rollouts (`CODEX_HOME/sessions/**/rollout-*.jsonl`, with per-call token counts and timestamps, also for a run stopped at its time limit) to `<sandbox_logs_dir>/sessions` before the session directory is removed, as Harbor does with `/logs/agent`. Default `null` (not copied)
+- `sandbox_logs_dir`: sandbox sessions only. After Codex stops, copy its session rollouts (`CODEX_HOME/sessions/**/rollout-*.jsonl`, with per-call token counts and timestamps, also for a run stopped at its time limit) to `<sandbox_logs_dir>/sessions` before the session directory is removed, as Harbor does with `/logs/agent`. The copy runs under `timeout`, which the sandbox image must provide. For the copy's time limit and for where a failed copy is recorded, see [Keep harness records in a sandbox log directory](../../fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx#keep-harness-records-in-a-sandbox-log-directory). Default `null` (not copied)
 - `tool_pid_namespace`, `tool_pid_namespace_bwrap_path`: task-sandbox sessions only (ignored on the local `/run` path). Run Codex's tool commands in a nested bwrap pid namespace; see [Tool commands versus the harness](#tool-commands-versus-the-harness). The bwrap path defaults to the bwrap sandbox provider's `bwrap_path` and must be an executable on the agent host
 - `failure_artifacts_dir`: task-sandbox sessions only. An agent-host directory where a failed activation (or one whose supervisor left no receipt) keeps the session's supervisor and Codex logs and a `failure.json` before the sandbox is released. Default `null` (off)
 - `mcp_tool_timeout_seconds`: per-call timeout for Gym MCP tools, written as `tool_timeout_sec`; a call that runs longer returns an error to the model. At most `timeout`. `null` leaves the pinned CLI's default of 300 seconds

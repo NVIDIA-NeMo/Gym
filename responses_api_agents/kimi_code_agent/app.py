@@ -36,6 +36,7 @@ from nemo_gym.agents import (
     SandboxNetworkAccess,
     SandboxSession,
     SimpleResponsesAPIAgent,
+    check_sandbox_access_env,
     resolve_agent_timeout,
     restrict_sandbox_network,
 )
@@ -195,6 +196,8 @@ class KimiCodeAgent(SimpleResponsesAPIAgent):
                 raise AgentSeedRejectedError("Kimi Code requires direct SandboxAccess")
             if access.user is not None:
                 raise AgentSeedRejectedError("Kimi Code does not support a SandboxAccess user override")
+            # Variables with these prefixes could redirect Kimi Code's configuration or model calls.
+            check_sandbox_access_env(access, harness="Kimi Code", reserved_prefixes=("KIMI_", "OPENAI_", "MOONSHOT_"))
             provider_ref = access.connection.provider_config_ref
             workdir = access.workdir
         path = PurePosixPath(workdir) if isinstance(workdir, str) else None
@@ -360,11 +363,8 @@ class KimiCodeAgent(SimpleResponsesAPIAgent):
 
     def _env(self, state: KimiSession) -> dict[str, str]:
         access = state.request.sandbox_access
-        env = {
-            key: value
-            for key, value in (access.env if access else {}).items()
-            if not key.startswith(("KIMI_", "OPENAI_", "MOONSHOT_"))
-        }
+        # SandboxAccess.env, which the seed has checked with check_sandbox_access_env.
+        env = dict(access.env) if access else {}
         env |= {
             # Kimi's config, sessions and logs live in the session directory, so tool shells keep the task's HOME.
             "KIMI_CODE_HOME": state.home,

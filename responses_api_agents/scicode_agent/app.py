@@ -23,8 +23,6 @@ sub-steps it sends the accumulated per-step solutions to the resources server's 
 The full step loop — building each step's prompt, extracting the Python code block,
 prefilled-steps handling, context-window-exhaustion handling, and the accumulation/verify
 call — is not yet implemented (see run()).
-
-Templated on responses_api_agents/proof_refinement_agent (the multi-turn run() skeleton).
 """
 
 import logging

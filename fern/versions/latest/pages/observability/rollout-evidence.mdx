@@ -47,10 +47,11 @@ evidence with these opt-in options:
 
 - `enrich_results=True` attaches what collection records to each result before it is returned: the row's rollout
   identity, the captured model calls (`ng_model_call_capture`, with request and response bodies unless
-  `include_model_call_payloads=False`), the standardized `ng_trajectory` and `ng_perf`. Model calls are captured only
-  when the global config enables `observability_enabled`. A failed `/run` under `route_failures_to_sidecar=True` comes
-  back as the typed `RolloutFailureRecord`. `delete_model_call_capture=True` removes a rollout's capture file once its
-  calls are on the record, and needs the payloads kept.
+  `include_model_call_payloads=False`, or as the global config's `model_call_payloads` places them), the standardized
+  `ng_trajectory` and `ng_perf`. Model calls are captured only when the global config enables
+  `observability_enabled`. A failed `/run` under `route_failures_to_sidecar=True` comes back as the typed
+  `RolloutFailureRecord`. `delete_model_call_capture=True` removes a rollout's capture file once its calls are on the
+  record, and needs the payloads kept with `model_call_payloads: inline`.
 - `record_output_dir` with `record_shard` also writes each rollout to that folder as collection lays out a run:
   `rollouts-<shard>.jsonl`, its failures sidecar with the typed failure rows collection writes, the rows as the shard's
   materialized inputs, the shard's run manifest, and its saved progress (`rollouts-<shard>_batch_status.json`, read by

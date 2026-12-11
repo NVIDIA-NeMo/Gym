@@ -497,10 +497,6 @@ class AudioMetrics(BaseMetrics):
         metrics_dict = super().get_metrics()
 
         for agg_metrics in metrics_dict.values():
-            if "no_answer" in agg_metrics:
-                # Divide by 2.0 to compensate for double-counting in base metrics #MEL
-                agg_metrics["no_answer"] = agg_metrics["no_answer"] / 2.0
-
             # Set success_rate based on correct field
             if "correct" in agg_metrics:
                 agg_metrics["success_rate"] = agg_metrics["correct"]
