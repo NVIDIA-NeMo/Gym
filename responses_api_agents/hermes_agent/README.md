@@ -138,10 +138,10 @@ Request `model` must match the configured model. Unsupported non-default control
 HTTP 422, including `top_p` (even `1.0`), `store`, `service_tier`, and request metadata.
 `max_output_tokens` also returns 422: Hermes does not enforce a total response token budget.
 Config `max_tokens` limits each model call, including the truncation retries where Hermes would otherwise
-double it, so a truncated tool call is retried at the same budget before the turn ends as an agent limit. `context_length` sets Hermes' `model.context_length`, the window context compression reads (at `compression_threshold` of it, raised to at least 0.75 below 512,000 tokens; `compression_threshold_tokens` sets an absolute trigger below that). Hermes refuses windows under 64,000 tokens. Unset, Hermes probes the endpoint, which the Gym model server does not answer, and assumes its built-in window for a model name it recognizes, else 256,000 tokens (the previous pin assumed 128,000), so set it for models with a smaller window. `developer` messages
+double it, so a truncated tool call is retried at the same budget before the turn ends at the model's output limit. `context_length` sets Hermes' `model.context_length`, the window context compression reads (at `compression_threshold` of it, raised to at least 0.75 below 512,000 tokens; `compression_threshold_tokens` sets an absolute trigger below that). Hermes refuses windows under 64,000 tokens. Unset, Hermes probes the endpoint, which the Gym model server does not answer, and assumes its built-in window for a model name it recognizes, else 256,000 tokens (the previous pin assumed 128,000), so set it for models with a smaller window. `developer` messages
 are rejected.
 
-Hermes ends a failed turn with a `failure_reason`. Gym reports `truncated` as `agent_limit`, and
+Hermes ends a failed turn with a `failure_reason`. Gym reports `truncated` as `model_output_limit`, and
 `context_overflow` as `model_context_limit` when compression ran out of room or is turned off; both keep their
 partial trajectory for verification. A compression call that timed out and an output cap the endpoint rejected
 carry the same reason but stay infrastructure failures. When Hermes stops

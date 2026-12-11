@@ -841,7 +841,7 @@ Preserve the model's HTTP status and error bodies, so that context-limit handlin
 
 | Outcome | Handling |
 | --- | --- |
-| Model or configured execution limit reached | Keep partial work and mark it incomplete. It may still be gradable. |
+| Model or configured execution limit reached | Keep partial work and mark it incomplete. It may still be gradable. Report which limit it was (see below). |
 | Provider or runtime failure | Keep failure evidence. The Environment Server decides whether to verify or make the episode retryable from the reported cause. |
 | Harness termination not confirmed | Fail the activation and skip verification. The sandbox owner tears the sandbox down. |
 | Verification completed | Report the score, including valid zeros. |
@@ -886,16 +886,24 @@ that passes it on, such as `vllm_model`, has the harness report it as a graded `
 or `unknown`; unregistered names are rejected. The shared names describe causes,
 not retry or grading policy.
 
+Report the limit that ended a run with one of three names, on a failed response and on an
+incomplete one alike: `agent_timeout` when the run's time limit passed, `agent_limit` when the
+harness reached its own cap on steps or turns, and `model_output_limit` when a model reply stopped
+at its output-token limit and the harness could not continue from it. `report_outcome` writes these
+three on an incomplete response too, so a reader of the results finds the limit in the same place
+whether a harness calls such a run incomplete or failed. A context-limit stop is the fourth cause an
+incomplete response reports; see the next paragraph.
+
 Use `model_context_limit` only when a provider or harness explicitly reports that the
 model's context window was exceeded. HTTP 400 or 413 alone does not establish that
 cause. Report a context-limit stop as `status="incomplete"` with this reason: the
 partial work proceeds to verification without an automatic episode retry.
-`report_outcome` states the cause of a `failed` response only, so call
+On an `incomplete` response `report_outcome` writes only the three limits above, so call
 `report_context_limit(response)` on the `incomplete` response of such a stop. The adapter
 decides from the harness's own evidence that the turn ended this way, and it sets the
 status and no error. The method adds `model_context_limit` to the response's metadata
-and changes nothing else. `codex_agent`, `claude_code_agent`, `droid_agent` and
-`opencode_agent` call it.
+and changes nothing else. `codex_agent`, `claude_code_agent`, `droid_agent`,
+`opencode_agent` and `mini_swe_agent` call it.
 
 `report_outcome` and `report_context_limit` write JSON to
 `response.metadata.ng_agent_outcome`; `status_code` is the
@@ -909,7 +917,7 @@ failed responses after closing the agent:
 
 | Reported cause | Verify | Eligible for episode retry |
 | --- | --- | --- |
-| `agent_invalid_output`, `agent_limit`, or model request errors 400/413/422 | Yes | No |
+| `agent_invalid_output`, `agent_limit`, `model_output_limit`, or model request errors 400/413/422 | Yes | No |
 | Model request errors 408/425/429/5xx, `model_transport_error`, or `unknown` | No | Yes |
 | Transient sandbox provider failures classified for retry or `model_server_queue_timeout` | No | Yes |
 | `provider_oom_killed` | Yes | No |

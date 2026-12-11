@@ -219,3 +219,30 @@ async def test_reported_rejection_preserves_other_response_metadata(monkeypatch:
     }
     assert rejected.episode.response.metadata == {"existing": "retained"}
     await close(instance)
+
+
+@pytest.mark.parametrize(
+    ("reason", "expected_kind"),
+    [
+        (NOOATerminationReason.TIMEOUT_EXCEEDED, "agent_timeout"),
+        (NOOATerminationReason.POLICY_BUDGET_EXCEEDED, "agent_limit"),
+        (NOOATerminationReason.MAX_ITERATIONS_EXCEEDED, "agent_limit"),
+        (NOOATerminationReason.MAX_OUTPUT_TOKENS_EXCEEDED, "model_output_limit"),
+        # A run that stopped for another reason is incomplete without naming a limit.
+        (NOOATerminationReason.LOOP_DETECTED, None),
+        (NOOATerminationReason.INVALID_POLICY_OUTPUT, None),
+    ],
+)
+async def test_a_run_ended_by_a_limit_names_the_limit_on_its_incomplete_response(
+    monkeypatch: pytest.MonkeyPatch, reason: NOOATerminationReason, expected_kind: str | None
+) -> None:
+    instance, run = agent(monkeypatch)
+    run.return_value = result(reason=reason)
+    request = await open_session(instance)
+
+    response = await instance.responses(request, NeMoGymResponseCreateParamsNonStreaming(input="task"))
+
+    assert response.status == "incomplete"
+    outcome = (response.metadata or {}).get(AGENT_OUTCOME_METADATA_KEY)
+    assert (orjson.loads(outcome) if outcome else None) == ({"failure_kind": expected_kind} if expected_kind else None)
+    await close(instance)

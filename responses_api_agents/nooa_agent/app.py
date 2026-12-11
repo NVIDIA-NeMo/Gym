@@ -35,6 +35,9 @@ from nemo_gym.agents import (
     restrict_sandbox_network,
 )
 from nemo_gym.core import (
+    AGENT_LIMIT,
+    AGENT_TIMEOUT,
+    MODEL_OUTPUT_LIMIT,
     MODEL_REQUEST_ERROR,
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
@@ -63,6 +66,15 @@ from responses_api_agents.nooa_agent.runner import (
 from responses_api_agents.nooa_agent.sandbox_runner import SandboxNOOARunner
 from responses_api_agents.nooa_agent.sandbox_runtime import prepare_nooa_runtime
 from responses_api_agents.nooa_agent.termination import NOOATerminationReason
+
+
+# The failure kind of each NOOA limit that ends a run.
+_LIMIT_KINDS = {
+    NOOATerminationReason.TIMEOUT_EXCEEDED: AGENT_TIMEOUT,
+    NOOATerminationReason.POLICY_BUDGET_EXCEEDED: AGENT_LIMIT,
+    NOOATerminationReason.MAX_ITERATIONS_EXCEEDED: AGENT_LIMIT,
+    NOOATerminationReason.MAX_OUTPUT_TOKENS_EXCEEDED: MODEL_OUTPUT_LIMIT,
+}
 
 
 @dataclass
@@ -95,6 +107,9 @@ class NOOAAgent(SimpleResponsesAPIAgent):
             and 400 <= status <= 599
         ):
             return AgentOutcome(failure_kind=MODEL_REQUEST_ERROR, status_code=status)
+        limit = _LIMIT_KINDS.get(native_result.get("termination_reason"))
+        if limit is not None:
+            return AgentOutcome(failure_kind=limit)
         return AgentOutcome(failure_kind="unknown")
 
     async def _seed_agent_session_state(self, body: AgentSeedSessionRequest) -> NOOASessionState:

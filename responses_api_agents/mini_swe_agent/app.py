@@ -43,6 +43,7 @@ from pydantic import ConfigDict, Field, JsonValue
 
 from nemo_gym.agents import (
     AGENT_TIMEOUT_METADATA_KEY,
+    ROLLOUT_STOP_METADATA_KEY,
     AgentCloseSessionResponse,
     AgentOutcome,
     AgentSeedRejectedError,
@@ -68,7 +69,9 @@ from nemo_gym.config import (
 )
 from nemo_gym.core import (
     AGENT_INVALID_OUTPUT,
+    AGENT_LIMIT,
     AGENT_RUN_ERROR,
+    AGENT_TIMEOUT,
     MODEL_CONTEXT_LIMIT,
     MODEL_REQUEST_ERROR,
     MODEL_TRANSPORT_ERROR,
@@ -255,8 +258,15 @@ class MiniSWEAgent(SimpleResponsesAPIAgent):
         return True
 
     def classify_outcome(self, native_result: Mapping[str, Any]) -> AgentOutcome:
-        """Read the exit status mini-SWE 2.4.6 records when a model call fails; tested on that release."""
+        """Read the limit that ended the run, or the exit status mini-SWE 2.4.6 records when a model call fails.
+
+        Tested on that release. ``timed_out`` says the run's deadline stopped mini-SWE after a model call returned.
+        """
         exit_status = native_result.get("exit_status")
+        if native_result.get("timed_out") or exit_status == "TimeExceeded":
+            return AgentOutcome(failure_kind=AGENT_TIMEOUT)
+        if exit_status == "LimitsExceeded":
+            return AgentOutcome(failure_kind=AGENT_LIMIT)
         if _context_overflow(exit_status, str(native_result.get("error") or "")):
             return AgentOutcome(failure_kind=MODEL_CONTEXT_LIMIT)
         status = native_result.get("status_code")
@@ -748,7 +758,16 @@ class MiniSWEAgent(SimpleResponsesAPIAgent):
         if projection.usage is None and (projection.responses or projection.model_calls):
             state.observations.gaps.append(ObservationGap(code="usage_unavailable"))
         response = self.report_rollout_stop(response, state.session)
-        return self.report_outcome(response, native_result)
+        # A rollout stop is not a limit: its response carries the stop's marker and no failure kind, whatever the
+        # run had saved as its own exit status when the stop arrived.
+        if ROLLOUT_STOP_METADATA_KEY in (response.metadata or {}):
+            return response
+        if response.status == "incomplete" and termination == "ContextWindowExceededError":
+            return self.report_context_limit(response)
+        # A deadline before any model call returned is failed (``AgentDeadline``): it stays ``unknown`` and is
+        # retried, because nothing shows the model had a chance to work.
+        deadline = timed_out and not failed and not state.session.expired
+        return self.report_outcome(response, {**native_result, "timed_out": deadline})
 
     async def responses(
         self,

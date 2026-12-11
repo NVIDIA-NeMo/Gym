@@ -65,7 +65,9 @@ from nemo_gym.core import (
     AGENT_INVALID_OUTPUT,
     AGENT_ROUTE_FAILED,
     AGENT_RUNTIME_UNSUPPORTED,
+    AGENT_TIMEOUT,
     MODEL_CONTEXT_LIMIT,
+    MODEL_OUTPUT_LIMIT,
     MODEL_REQUEST_ERROR,
     MODEL_TRANSPORT_ERROR,
     FailureHeader,
@@ -847,6 +849,10 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
 
     def classify_outcome(self, native_result: Mapping[str, Any]) -> AgentOutcome:
         """Read pinned assistant errors or the CLI's typed context-overflow envelope; tested on 2026.11.5."""
+        if native_result.get("timed_out"):
+            return AgentOutcome(failure_kind=AGENT_TIMEOUT)
+        if native_result.get("stopReason") == "length":
+            return AgentOutcome(failure_kind=MODEL_OUTPUT_LIMIT)
         context_overflow = native_result.get("kind") == "context_overflow"
         message = str(native_result.get("message" if context_overflow else "errorMessage") or "")
         match = re.match(r"^(?:HTTP )?([45]\d{2})(?::|\s|$)", message)
@@ -1739,6 +1745,9 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             # An idle watchdog abort is a model failure; the supervisor's whole-run
             # deadline and unrelated aborts must not be classified as transport errors.
             return self.report_outcome(response, terminal_result)
+        if status == "incomplete":
+            # The limit that ended the run: the whole-run deadline, or a reply that stopped at its output-token limit.
+            return self.report_outcome(response, {**last, "timed_out": bool(result and result["timed_out"])})
         return response
 
     def model_post_init(self, __context: Any) -> None:

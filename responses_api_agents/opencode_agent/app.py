@@ -79,7 +79,9 @@ from nemo_gym.agents import (
 from nemo_gym.config import ModelServerRef, ResourcesServerRef, get_global_config_dict
 from nemo_gym.core import (
     AGENT_ROUTE_FAILED,
+    AGENT_TIMEOUT,
     MODEL_CONTEXT_LIMIT,
+    MODEL_OUTPUT_LIMIT,
     MODEL_REQUEST_ERROR,
     MODEL_TRANSPORT_ERROR,
     EpisodeId,
@@ -1077,6 +1079,10 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         interrupted streams retryable without an HTTP status. Preserve that evidence;
         the Environment Server still decides whether to retry the episode.
         """
+        if native_result.get("timed_out"):
+            return AgentOutcome(failure_kind=AGENT_TIMEOUT)
+        if native_result.get("incomplete_reason") == "max_output_tokens":
+            return AgentOutcome(failure_kind=MODEL_OUTPUT_LIMIT)
         error = native_result.get("error") or {}
         if error.get("name") == _CONTEXT_OVERFLOW_ERROR:
             return AgentOutcome(failure_kind=MODEL_CONTEXT_LIMIT)
@@ -3818,6 +3824,12 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             # The environment decides whether an answer given at or after the step limit is scored.
             response = response.model_copy(
                 update={"metadata": {**(response.metadata or {}), HARNESS_STEP_LIMIT_METADATA_KEY: "true"}}
+            )
+        if response.status == "incomplete" and not context_limit:
+            # The limit that ended the run: the whole-run deadline, or a reply that stopped at its output-token limit.
+            # A context-limit stop is reported below.
+            return self.report_outcome(
+                response, {"timed_out": timed_out, "incomplete_reason": outcome.incomplete_reason}
             )
         if graded_error is not None:
             # A graded run is the agent's result, not a provider report for the outcome policy.
