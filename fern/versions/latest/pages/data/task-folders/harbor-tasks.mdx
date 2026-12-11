@@ -51,8 +51,8 @@ gym dataset init my-dataset
 ```
 
 The command writes `my-dataset/` with a `dataset.toml` and one task, `hello`, which asks the agent to create
-`hello.txt`. The next commands it prints leave out `--sandbox` and the run's `--model-api-key`, so use the ones
-on this page.
+`hello.txt`. The next commands it prints use the `docker` sandbox provider. The run command leaves out
+`--model-api-key`, which the one in [Run an agent](#run-an-agent) adds.
 
 | Option | What it does |
 | --- | --- |
@@ -184,7 +184,7 @@ results to `results/harbor/validation/my-dataset/`, apart from any agent run. Se
 `--exclude-tasks` (comma-separated names or globs), and add `-v` for debug logs. When a reward is wrong, start from
 `rollouts_run_summary.json` in that folder, which names each task's verifier logs (see
 [The run summary](/main/reference/task-folder-storage#the-run-summary)). When no rollout produces a result, for
-example because `--sandbox` was left out or Docker is missing, the command prints no table and stops with
+example because Docker is missing or not running, the command prints no table and stops with
 `None of the N dispatched rollouts produced a result`; each task's `failure.message` in the summary says why.
 
 ## Run an agent

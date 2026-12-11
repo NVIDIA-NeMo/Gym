@@ -45,6 +45,13 @@ from tests.unit_tests.data.tasks.harbor.test_harbor_tasks import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _skip_the_sandbox_block_check(monkeypatch):
+    """These tests drive task-folder commands without a sandbox provider to check later steps; the check that
+    refuses such a run is covered in tests/unit_tests/cli/test_cli_eval.py."""
+    monkeypatch.setattr("nemo_gym.cli.eval.require_sandbox_block", lambda *args, **kwargs: None)
+
+
 TB4_REF = "harbor:terminal-bench/terminal-bench@4.0.0"
 # What environments/harbor/terminal_bench_4/dataset.toml declares.
 COMMITTED_TB4_REF = "harbor:terminal-bench/terminal-bench@4.1.0"
