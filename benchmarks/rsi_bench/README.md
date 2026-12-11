@@ -95,6 +95,7 @@ in this PR.
 | `length-extrapolating-architecture` | 3.6519 | 3.6529 ± 0.0025 | local: `/proc` for its launcher |
 | `llm-hpo-harness` | 0.5504 | 0.5514 ± 0.0126 | an LLM API key |
 | `nanoswe-speedrun` | 0.2198 | 0.2214 ± 0.0039 | local: the verifier in a user namespace |
+| `online-feature-scheduling` | 52.31 | 52.31 | |
 | `oversight-protocol-design` | 0.5700 | 0.5697 ± 0.0019 | local: verifier image pre-read |
 | `projected-graph-navigation` | 0.0 | 0.0 | |
 | `prompt-injection-post-training` | 0.3684 | 0.3684 | a judge key. Local: task files without group write, `/tests` keeps its modes in the verifier sandbox (`invalid` otherwise) |
@@ -110,13 +111,17 @@ No reference run yet:
   `rebuild-training-environments-from-agent-traces` (a dockerd in the sandbox), `wanda-llm-pruning` (an A100-80GB
   verifier), `relearning-resistant-unlearning` and `streaming-speaker-diarization` (credentials at build time). The
   sections below give the reasons.
-- Not run yet: `agentic-rl-env-construction`, `agent-safety-monitor-training`, `beat-sota-on-eurlex57k`,
-  `biomedical-tinyclip-data-curation`, `blind-spot-resilient-multi-model-orchestration`,
-  `cross-domain-weak-to-strong-generalization`, `diffusion-transformer-interpretability`, `improve-vlm-gui-grounding`,
-  `internalizing-agent-skills-into-model-weights`, `llm-routing-cross-domain`, `long-video-token-compression`,
-  `moe-router-design`, `multilingual-tokenizer-design-fixed-budget`, `nano-gpt-curriculum-specialization`,
-  `online-feature-scheduling`, `policy-aware-trajectory-curation`, `sana-video2-hot-inference` and
-  `synthetic-reasoning-data-curation`.
+- The image does not build: `synthetic-reasoning-data-curation`. Its build checks the candidate pool it assembles
+  against a pinned sha256, and in December 2026 the pool its sources give no longer matches ("candidate pool sha256
+  mismatch"), so the build fails before any run.
+- Not run yet, for GPU time: each of these runs its baseline on one H100 and then its verifier on another, for up to the
+  hours in parentheses (its agent and verifier time limits), 134 H100 hours in all. Until a run lands, their scores have
+  no reference check: `agentic-rl-env-construction` (8), `agent-safety-monitor-training` (10), `beat-sota-on-eurlex57k`
+  (13), `biomedical-tinyclip-data-curation` (5), `blind-spot-resilient-multi-model-orchestration` (7),
+  `cross-domain-weak-to-strong-generalization` (13), `diffusion-transformer-interpretability` (7.7),
+  `improve-vlm-gui-grounding` (6.5), `internalizing-agent-skills-into-model-weights` (8), `llm-routing-cross-domain`
+  (7), `long-video-token-compression` (8), `moe-router-design` (8), `multilingual-tokenizer-design-fixed-budget` (4),
+  `nano-gpt-curriculum-specialization` (6), `policy-aware-trajectory-curation` (14) and `sana-video2-hot-inference` (9).
 
 ## Tasks that need credentials
 
