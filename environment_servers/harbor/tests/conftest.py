@@ -21,7 +21,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 
-import orjson
 from aiohttp import ClientResponseError
 from omegaconf import OmegaConf
 from pydantic import ConfigDict
@@ -47,6 +46,7 @@ from nemo_gym.data.tasks.harbor import (
     load_task,
 )
 from nemo_gym.sandbox import SandboxExecResult, SandboxSpec
+from nemo_gym.utils import json_codec
 
 
 TASK_TOML = """
@@ -313,7 +313,7 @@ class _Response:
     cookies = {"session": _Cookie()}
 
     def __init__(self, body: dict) -> None:
-        self.body = orjson.dumps(body)
+        self.body = json_codec.dumps(body)
 
     async def read(self) -> bytes:
         return self.body

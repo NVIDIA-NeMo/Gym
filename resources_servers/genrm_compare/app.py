@@ -42,7 +42,6 @@ from functools import lru_cache
 from math import isfinite
 from typing import Any, ClassVar, Dict, List, Literal, Mapping, Optional, Sequence, Tuple
 
-import orjson
 from aiohttp import ClientConnectionError, ClientPayloadError, ClientResponseError
 from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, PrivateAttr, field_validator, model_validator
@@ -65,6 +64,7 @@ from nemo_gym.server_runtime import (
     ReverifyMode,
     SimpleResourcesServer,
 )
+from nemo_gym.utils import json_codec
 from nemo_gym.verification import JUDGE_FAILURES, JudgeError, is_judge_failure
 from resources_servers.genrm_compare.utils import (
     GenRMOutputParseError,
@@ -929,16 +929,16 @@ class GenRMCompareResourcesServer(SimpleResourcesServer):
         canonical = None
         if scheme == RESPONSE_DIGEST_SCHEME:
             try:
-                canonical = orjson.dumps(payload, option=orjson.OPT_SORT_KEYS)
+                canonical = json_codec.dumps(payload, option=json_codec.OPT_SORT_KEYS)
             except TypeError:
                 # json.dumps supports lone surrogates and wide integers, and reports cycles clearly.
                 canonical = None
-            # Models can retain NaN/infinities too; orjson would collapse those distinct values to null.
+            # Models can retain NaN/infinities too; json_codec would collapse those distinct values to null.
             # Serialize first so a cyclic Python payload never enters the non-finite scan.
             if canonical is not None and _contains_non_finite(payload):
                 canonical = None
         if canonical is None:
-            # The previous scheme, and this scheme's fallback for payloads orjson cannot represent exactly.
+            # The previous scheme, and this scheme's fallback for payloads json_codec cannot represent exactly.
             canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
         return hashlib.sha256(canonical).hexdigest()
 

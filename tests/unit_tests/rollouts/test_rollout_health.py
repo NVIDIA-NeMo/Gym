@@ -13,7 +13,6 @@ from copy import deepcopy
 from pathlib import Path
 from threading import get_ident
 
-import orjson
 import pytest
 
 import nemo_gym.cli.eval as cli_eval
@@ -32,6 +31,7 @@ from nemo_gym.rollouts.rollout_health import CHECK_REGISTRY, RolloutStore, run_h
 from nemo_gym.rollouts.rollout_recovery import RunManifest
 from nemo_gym.trajectory.model_call_record import build_model_call_record
 from nemo_gym.trajectory.trajectory_record import AgentInvocation, TrajectoryModelCall, TrajectoryRecord
+from nemo_gym.utils import json_codec
 
 
 MODEL_CALL_CHECKS = {
@@ -140,7 +140,7 @@ def _write_fixture(root: Path, rows: list[tuple[dict, list[dict]]]) -> Path:
         for record, calls in rows:
             stored = deepcopy(record)
             stored["ng_trajectory"]["model_calls"] = [_trajectory_call(call) for call in calls]
-            rollouts.write(orjson.dumps(stored, option=orjson.OPT_APPEND_NEWLINE))
+            rollouts.write(json_codec.dumps(stored, option=json_codec.OPT_APPEND_NEWLINE))
     return rollout_path
 
 
@@ -365,7 +365,7 @@ def test_each_canonical_model_call_unobserved_state_is_not_unhealthy(tmp_path: P
         record["ng_trajectory"]["turns"][0]["model_calls"] = []
         record["ng_trajectory"]["model_calls"] = [_trajectory_call(_call())]
     rollout_path = tmp_path / "rollouts.jsonl"
-    rollout_path.write_bytes(orjson.dumps(record, option=orjson.OPT_APPEND_NEWLINE))
+    rollout_path.write_bytes(json_codec.dumps(record, option=json_codec.OPT_APPEND_NEWLINE))
 
     result = run_health_checks(rollout_path, workers=1)
 
@@ -382,7 +382,7 @@ def test_missing_canonical_trajectory_makes_trajectory_checks_unobserved(tmp_pat
     record.pop("ng_trajectory")
     record["ng_model_call_capture"] = {"calls": [_call()]}
     rollout_path = tmp_path / "rollouts.jsonl"
-    rollout_path.write_bytes(orjson.dumps(record, option=orjson.OPT_APPEND_NEWLINE))
+    rollout_path.write_bytes(json_codec.dumps(record, option=json_codec.OPT_APPEND_NEWLINE))
 
     [digest] = run_health_checks(rollout_path, workers=1).rollouts
 
@@ -449,7 +449,7 @@ async def test_health_on_and_off_leave_collection_and_metrics_byte_identical(
             self, results, rows, output_fpath, *, raise_on_error: bool = True, export: bool = True, timeout_s=None
         ):
             metrics_path = output_fpath.with_stem(output_fpath.stem + "_aggregate_metrics").with_suffix(".json")
-            metrics_path.write_bytes(orjson.dumps([{"key_metrics": {"reward": 1.0}}]))
+            metrics_path.write_bytes(json_codec.dumps([{"key_metrics": {"reward": 1.0}}]))
             return metrics_path
 
     artifacts: dict[bool, dict[str, bytes]] = {}
@@ -457,7 +457,7 @@ async def test_health_on_and_off_leave_collection_and_metrics_byte_identical(
         run_dir = tmp_path / ("off" if disabled else "on")
         run_dir.mkdir()
         input_path = run_dir / "input.jsonl"
-        input_path.write_bytes(orjson.dumps(source, option=orjson.OPT_APPEND_NEWLINE))
+        input_path.write_bytes(json_codec.dumps(source, option=json_codec.OPT_APPEND_NEWLINE))
         output_path = run_dir / "rollouts.jsonl"
         config = RolloutCollectionConfig(
             input_jsonl_fpath=str(input_path),
@@ -492,7 +492,7 @@ async def test_health_on_and_off_leave_collection_and_metrics_byte_identical(
     failed_run_dir = tmp_path / "health-failure"
     failed_run_dir.mkdir()
     failed_input_path = failed_run_dir / "input.jsonl"
-    failed_input_path.write_bytes(orjson.dumps(source, option=orjson.OPT_APPEND_NEWLINE))
+    failed_input_path.write_bytes(json_codec.dumps(source, option=json_codec.OPT_APPEND_NEWLINE))
     failed_output_path = failed_run_dir / "rollouts.jsonl"
     failed_config = RolloutCollectionConfig(
         input_jsonl_fpath=str(failed_input_path),
@@ -574,7 +574,7 @@ def test_health_check_cli_accepts_run_dir_workers_and_ignored_checks(
 
 def test_health_check_json_output_is_machine_readable(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     rollout_path = tmp_path / "rollouts.jsonl"
-    rollout_path.write_bytes(orjson.dumps(_record(0, 0), option=orjson.OPT_APPEND_NEWLINE))
+    rollout_path.write_bytes(json_codec.dumps(_record(0, 0), option=json_codec.OPT_APPEND_NEWLINE))
 
     result = health.health_check_run_dir(tmp_path, workers=1, json_output=True)
 
@@ -587,7 +587,7 @@ def test_invalid_canonical_trajectory_is_unreadable_without_fallback(tmp_path: P
     record["ng_model_call_capture"] = {"calls": [_call()]}
     record["response"]["output"] = [{"role": "assistant", "content": "fallback answer"}]
     rollout_path = tmp_path / "stored.jsonl"
-    rollout_path.write_bytes(orjson.dumps(record, option=orjson.OPT_APPEND_NEWLINE))
+    rollout_path.write_bytes(json_codec.dumps(record, option=json_codec.OPT_APPEND_NEWLINE))
 
     result = run_health_checks(rollout_path, workers=1)
 
@@ -643,7 +643,7 @@ def test_current_trajectory_turn_shape_recognizes_reasoning_and_function_calls(t
         "ng_trajectory": trajectory.model_dump(mode="json"),
     }
     rollout_path = tmp_path / "rollouts.jsonl"
-    rollout_path.write_bytes(orjson.dumps(record, option=orjson.OPT_APPEND_NEWLINE))
+    rollout_path.write_bytes(json_codec.dumps(record, option=json_codec.OPT_APPEND_NEWLINE))
 
     result = run_health_checks(rollout_path, workers=1)
 
@@ -667,7 +667,7 @@ def test_trajectory_projection_failure_makes_trajectory_checks_unobserved(tmp_pa
     record["ng_trajectory"]["turns"] = []
     record["ng_trajectory"]["gaps"] = [{"code": "trajectory_projection_failed", "detail": "ValidationError"}]
     rollout_path = tmp_path / "rollouts.jsonl"
-    rollout_path.write_bytes(orjson.dumps(record, option=orjson.OPT_APPEND_NEWLINE))
+    rollout_path.write_bytes(json_codec.dumps(record, option=json_codec.OPT_APPEND_NEWLINE))
 
     [digest] = run_health_checks(rollout_path, workers=1).rollouts
 
@@ -775,7 +775,7 @@ def test_noncanonical_embedded_capture_is_ignored(tmp_path: Path) -> None:
     record["ng_trajectory"]["turns"][0]["model_calls"] = []
     record["ng_model_call_capture"] = {"calls": [_call()]}
     rollout_path = tmp_path / "rollouts.jsonl"
-    rollout_path.write_bytes(orjson.dumps(record, option=orjson.OPT_APPEND_NEWLINE))
+    rollout_path.write_bytes(json_codec.dumps(record, option=json_codec.OPT_APPEND_NEWLINE))
 
     result = run_health_checks(rollout_path, workers=1)
 
@@ -867,9 +867,9 @@ def test_current_producer_response_reference_binds_to_captured_call_id(tmp_path:
     trajectory = trajectory_builder._build_trajectory_record(row, result)
     rollout_path = tmp_path / "rollouts.jsonl"
     rollout_path.write_bytes(
-        orjson.dumps(
+        json_codec.dumps(
             {**row, "response": response, "ng_trajectory": trajectory.model_dump(mode="json")},
-            option=orjson.OPT_APPEND_NEWLINE,
+            option=json_codec.OPT_APPEND_NEWLINE,
         )
     )
 
@@ -1558,7 +1558,7 @@ def test_malformed_records_and_check_failures_become_findings(tmp_path: Path, mo
     # A malformed line must not be grouped with a valid rollout whose numeric
     # task index happens to equal the malformed line's global ordinal.
     collision = tmp_path / "collision.jsonl"
-    collision.write_bytes(orjson.dumps(_record(1, 0), option=orjson.OPT_APPEND_NEWLINE) + b"[]\n")
+    collision.write_bytes(json_codec.dumps(_record(1, 0), option=json_codec.OPT_APPEND_NEWLINE) + b"[]\n")
     collision_result = run_health_checks(collision, workers=1)
     assert {digest.task_index for digest in collision_result.rollouts} == {
         1,
@@ -1567,7 +1567,7 @@ def test_malformed_records_and_check_failures_become_findings(tmp_path: Path, mo
     assert set(collision_result.summary["tasks"]) == {"1", "__unreadable_record__:input-0:line-2"}
 
     healthy = tmp_path / "healthy.jsonl"
-    healthy.write_bytes(orjson.dumps(_record(0, 0), option=orjson.OPT_APPEND_NEWLINE))
+    healthy.write_bytes(json_codec.dumps(_record(0, 0), option=json_codec.OPT_APPEND_NEWLINE))
 
     def broken_check(*args, **kwargs):
         raise TypeError("bad shape")
@@ -1657,8 +1657,8 @@ def test_process_pool_success_path_and_explicit_rollout_file(
     rollout_path = run_dir / "rollouts.jsonl"
     rollout_path.write_bytes(
         b"\n"
-        + orjson.dumps(_record(0, 0), option=orjson.OPT_APPEND_NEWLINE)
-        + orjson.dumps(_record(1, 0), option=orjson.OPT_APPEND_NEWLINE)
+        + json_codec.dumps(_record(0, 0), option=json_codec.OPT_APPEND_NEWLINE)
+        + json_codec.dumps(_record(1, 0), option=json_codec.OPT_APPEND_NEWLINE)
     )
 
     result = health.health_check_run_dir(run_dir, workers=2)
@@ -1690,7 +1690,7 @@ def test_health_rejects_replaced_files_but_allows_append(
                 store.record_dispatch(row)
                 store.record_outcome(row | result | {"reward": 1.0})
     else:
-        path.write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in rows))
+        path.write_bytes(b"".join(json_codec.dumps(row) + b"\n" for row in rows))
 
     def change_source():
         if change == "replace":
@@ -1699,7 +1699,7 @@ def test_health_rejects_replaced_files_but_allows_append(
             replacement.replace(path)
         else:
             with path.open("ab") as file:
-                file.write(orjson.dumps(_record(9, 0)) + b"\n")
+                file.write(json_codec.dumps(_record(9, 0)) + b"\n")
 
     if timing == "indexed":
         index = health._index_jsonl
@@ -1738,7 +1738,7 @@ def test_journal_health_workers_read_selected_offsets_from_original_shards(tmp_p
         output = tmp_path / f"shard-{shard}.jsonl"
         rows = [{"_ng_task_index": shard * 10 + index, "_ng_rollout_index": 0} for index in range(3)]
         source = tmp_path / f"source-{shard}.jsonl"
-        source.write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in rows))
+        source.write_bytes(b"".join(json_codec.dumps(row) + b"\n" for row in rows))
         manifest = RunManifest.create(source, rows, {}, {})
         with RolloutStore.start_or_resume(output, lambda: (rows, manifest), resume=False) as store:
             for index, row in enumerate(store.pending(3)):
@@ -1757,7 +1757,7 @@ def test_journal_health_workers_read_selected_offsets_from_original_shards(tmp_p
         paths.append(output)
     legacy = tmp_path / "legacy.jsonl"
     legacy_row = _record(100, 0, answer="legacy 雪")
-    legacy.write_bytes(b"\n" + orjson.dumps(legacy_row) + b"\n[]\n")
+    legacy.write_bytes(b"\n" + json_codec.dumps(legacy_row) + b"\n[]\n")
     paths.append(legacy)
     original_bytes = [path.read_bytes() for path in paths]
 
@@ -1779,7 +1779,7 @@ def test_journal_health_workers_read_selected_offsets_from_original_shards(tmp_p
     for line, expected in zip(slices, [*selected, legacy_row]):
         with open(line.path, "rb") as file:
             file.seek(line.offset)
-            assert orjson.loads(file.read(line.length)) == expected
+            assert json_codec.loads(file.read(line.length)) == expected
     assert slices[-1].line_number == 3
 
     report_dir = tmp_path / "reports"
@@ -2255,7 +2255,7 @@ def test_referenced_image_openings_compare_as_their_images(tmp_path, openings, s
         if read == "in memory":
             digest = evaluate_record(record, frozenset())
         else:
-            rollout_path.write_bytes(orjson.dumps(record, option=orjson.OPT_APPEND_NEWLINE))
+            rollout_path.write_bytes(json_codec.dumps(record, option=json_codec.OPT_APPEND_NEWLINE))
             [digest] = run_health_checks(rollout_path, workers=1).rollouts
         return {finding.check for finding in digest.findings}, digest.unobserved
 
@@ -2339,7 +2339,7 @@ def _referenced_overflow_fixture(tmp_path: Path, answered_opening: str, *, captu
         for index, call in enumerate((answered, overflow))
     ]
     rollout_path = tmp_path / "rollouts.jsonl"
-    rollout_path.write_bytes(orjson.dumps(stored, option=orjson.OPT_APPEND_NEWLINE))
+    rollout_path.write_bytes(json_codec.dumps(stored, option=json_codec.OPT_APPEND_NEWLINE))
     return rollout_path
 
 
@@ -2417,7 +2417,7 @@ def test_a_referenced_rollout_that_recovered_from_a_failure_needs_no_capture(tmp
         for index, call in enumerate((failed, answered))
     ]
     rollout_path = tmp_path / "rollouts.jsonl"
-    rollout_path.write_bytes(orjson.dumps(stored, option=orjson.OPT_APPEND_NEWLINE))
+    rollout_path.write_bytes(json_codec.dumps(stored, option=json_codec.OPT_APPEND_NEWLINE))
 
     [digest] = run_health_checks(rollout_path, workers=1).rollouts
 
@@ -2483,7 +2483,7 @@ def test_an_unavailable_comparison_keeps_another_models_failure(tmp_path: Path) 
         _referenced_call(overflow, 2),
     ]
     rollout_path = tmp_path / "rollouts.jsonl"
-    rollout_path.write_bytes(orjson.dumps(stored, option=orjson.OPT_APPEND_NEWLINE))
+    rollout_path.write_bytes(json_codec.dumps(stored, option=json_codec.OPT_APPEND_NEWLINE))
 
     [digest] = run_health_checks(rollout_path, workers=1).rollouts
 
@@ -2525,7 +2525,7 @@ def test_an_unavailable_comparison_keeps_another_turns_hollow_finding(tmp_path: 
         _trajectory_call(empty),
     ]
     rollout_path = tmp_path / "rollouts.jsonl"
-    rollout_path.write_bytes(orjson.dumps(record, option=orjson.OPT_APPEND_NEWLINE))
+    rollout_path.write_bytes(json_codec.dumps(record, option=json_codec.OPT_APPEND_NEWLINE))
 
     [digest] = run_health_checks(rollout_path, workers=1).rollouts
 
@@ -3268,14 +3268,14 @@ def test_health_cli_reports_config_error_without_traceback(monkeypatch, capsys):
 def test_summary_counts_expected_failed_and_missing_rollouts(tmp_path: Path) -> None:
     rollout_path = _write_fixture(tmp_path, [(_record(task, 0), [_call()]) for task in range(4)])
     (tmp_path / "rollouts_materialized_inputs.jsonl").write_bytes(
-        b"".join(orjson.dumps({"_ng_task_index": task, "_ng_rollout_index": 0}) + b"\n" for task in range(8))
+        b"".join(json_codec.dumps({"_ng_task_index": task, "_ng_rollout_index": 0}) + b"\n" for task in range(8))
     )
     # Task 0 failed and then landed, so it is not failed; task 4's last attempt is the one that stands.
     failures = [(0, "agent_run_error"), (4, "agent_run_error"), (4, "agent_timeout"), (5, "agent_run_error")]
     failures += [(6, "judge_failed")]
     (tmp_path / "rollouts_failures.jsonl").write_bytes(
         b"".join(
-            orjson.dumps({"_ng_task_index": task, "_ng_rollout_index": 0, "_ng_failure_class": kind}) + b"\n"
+            json_codec.dumps({"_ng_task_index": task, "_ng_rollout_index": 0, "_ng_failure_class": kind}) + b"\n"
             for task, kind in failures
         )
         + b'{"_ng_task_index": 7'  # A killed writer's truncated tail is not a failure.
@@ -3302,13 +3302,13 @@ def _run_with_outcomes(
     assert landed + not_final + final + missing == 100
     rollout_path = _write_fixture(root, [(_record(task, 0), [_call()]) for task in range(landed)])
     (root / "rollouts_materialized_inputs.jsonl").write_bytes(
-        b"".join(orjson.dumps({"_ng_task_index": task, "_ng_rollout_index": 0}) + b"\n" for task in range(100))
+        b"".join(json_codec.dumps({"_ng_task_index": task, "_ng_rollout_index": 0}) + b"\n" for task in range(100))
     )
     failures = [(task, False) for task in range(landed, landed + not_final)]
     failures += [(task, True) for task in range(landed + not_final, landed + not_final + final)]
     (root / "rollouts_failures.jsonl").write_bytes(
         b"".join(
-            orjson.dumps(
+            json_codec.dumps(
                 {
                     "_ng_task_index": task,
                     "_ng_rollout_index": 0,
@@ -3329,7 +3329,7 @@ def _run_with_outcomes(
 def test_an_agent_deadline_that_kept_its_answer_is_a_final_failure_without_a_store(tmp_path: Path) -> None:
     rollout_path = _write_fixture(tmp_path, [(_record(task, 0), [_call()]) for task in range(97)])
     (tmp_path / "rollouts_materialized_inputs.jsonl").write_bytes(
-        b"".join(orjson.dumps({"_ng_task_index": task, "_ng_rollout_index": 0}) + b"\n" for task in range(100))
+        b"".join(json_codec.dumps({"_ng_task_index": task, "_ng_rollout_index": 0}) + b"\n" for task in range(100))
     )
     answer = {"id": "agent-1", "object": "response", "output": [{"type": "message", "role": "assistant"}]}
     timeout = {"_ng_failure_class": "agent_timeout", "failure_kind": "agent_timeout", "mask_sample": True}
@@ -3338,7 +3338,7 @@ def test_an_agent_deadline_that_kept_its_answer_is_a_final_failure_without_a_sto
         {"_ng_task_index": 98, "_ng_rollout_index": 0, **timeout},
         {"_ng_task_index": 99, "_ng_rollout_index": 0, "_ng_failure_class": "agent_run_error", "response": answer},
     ]
-    (tmp_path / "rollouts_failures.jsonl").write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in rows))
+    (tmp_path / "rollouts_failures.jsonl").write_bytes(b"".join(json_codec.dumps(row) + b"\n" for row in rows))
 
     result = run_health_checks(rollout_path, workers=1)
     artifacts = json.loads(result.summary_path.read_text())["run"]["artifacts"]
@@ -3412,7 +3412,7 @@ def _all_failed_run(root: Path) -> Path:
     _inventory(root, 8)
     (root / "rollouts_failures.jsonl").write_bytes(
         b"".join(
-            orjson.dumps(
+            json_codec.dumps(
                 {
                     "_ng_task_index": task,
                     "_ng_rollout_index": 0,
@@ -3493,7 +3493,7 @@ def test_failed_collection_still_writes_quality_summary_with_counts(
 ) -> None:
     output_path = tmp_path / "rollouts.jsonl"
     (tmp_path / "rollouts_materialized_inputs.jsonl").write_bytes(
-        b"".join(orjson.dumps({"_ng_task_index": task, "_ng_rollout_index": 0}) + b"\n" for task in range(3))
+        b"".join(json_codec.dumps({"_ng_task_index": task, "_ng_rollout_index": 0}) + b"\n" for task in range(3))
     )
     seen = {}
 
@@ -3502,7 +3502,8 @@ def test_failed_collection_still_writes_quality_summary_with_counts(
         seen["disable_health_check"] = config.disable_health_check
         _write_fixture(tmp_path, [(_record(0, 0), [_call()])])
         (tmp_path / "rollouts_failures.jsonl").write_bytes(
-            orjson.dumps({"_ng_task_index": 1, "_ng_rollout_index": 0, "_ng_failure_class": "agent_run_error"}) + b"\n"
+            json_codec.dumps({"_ng_task_index": 1, "_ng_rollout_index": 0, "_ng_failure_class": "agent_run_error"})
+            + b"\n"
         )
         raise RuntimeError("EVAL FAILED: 1/3 samples completed.")
 
@@ -3529,7 +3530,7 @@ def test_failed_collection_still_writes_quality_summary_with_counts(
 
 def _inventory(root: Path, tasks: int) -> None:
     (root / "rollouts_materialized_inputs.jsonl").write_bytes(
-        b"".join(orjson.dumps({"_ng_task_index": task, "_ng_rollout_index": 0}) + b"\n" for task in range(tasks))
+        b"".join(json_codec.dumps({"_ng_task_index": task, "_ng_rollout_index": 0}) + b"\n" for task in range(tasks))
     )
 
 
@@ -3623,7 +3624,7 @@ def test_only_inventory_rows_count_and_non_object_sidecar_lines_are_skipped(tmp_
     _inventory(tmp_path, 4)
     (tmp_path / "rollouts_failures.jsonl").write_bytes(
         b'"x"\n[1]\n'
-        + orjson.dumps({"_ng_task_index": 9, "_ng_rollout_index": 0, "_ng_failure_class": "agent_run_error"})
+        + json_codec.dumps({"_ng_task_index": 9, "_ng_rollout_index": 0, "_ng_failure_class": "agent_run_error"})
         + b"\n"
     )
 
@@ -3675,7 +3676,7 @@ class TestOneSourceOfLimits:
         _inventory(root, 100)
         (root / "rollouts_failures.jsonl").write_bytes(
             b"".join(
-                orjson.dumps(
+                json_codec.dumps(
                     {
                         "_ng_task_index": task,
                         "_ng_rollout_index": 0,
@@ -3800,7 +3801,7 @@ class TestPerFlagLimitOverride:
         _inventory(root, 100)
         (root / "rollouts_failures.jsonl").write_bytes(
             b"".join(
-                orjson.dumps(
+                json_codec.dumps(
                     {
                         "_ng_task_index": task,
                         "_ng_rollout_index": 0,
@@ -4156,7 +4157,7 @@ class TestFailureGroupsAreNamedByRetry:
         _inventory(tmp_path, 100)
         (tmp_path / "rollouts_failures.jsonl").write_bytes(
             b"".join(
-                orjson.dumps({"_ng_task_index": task, "_ng_rollout_index": 0, "_ng_failure_class": "judge_failed"})
+                json_codec.dumps({"_ng_task_index": task, "_ng_rollout_index": 0, "_ng_failure_class": "judge_failed"})
                 + b"\n"
                 for task in (98, 99)
             )
@@ -4508,7 +4509,7 @@ def test_raw_responses_stream_capture_preserves_response_population(
         b"event: response."
         + stream_status.encode()
         + b"\ndata: "
-        + orjson.dumps({"type": "response." + stream_status, "response": response})
+        + json_codec.dumps({"type": "response." + stream_status, "response": response})
         + b"\n\n"
     )
 

@@ -19,7 +19,6 @@ import re
 from types import MappingProxyType, SimpleNamespace
 from unittest.mock import MagicMock
 
-import orjson
 import pytest
 from fastapi import Body, FastAPI, Request, Response
 from fastapi.testclient import TestClient
@@ -40,7 +39,7 @@ from nemo_gym.models.base_responses_api_model import (
     BaseResponsesAPIModel,
     BaseResponsesAPIModelConfig,
     SimpleResponsesAPIModel,
-    _orjson_dispatch_response,
+    _json_dispatch_response,
     _request_messages,
 )
 from nemo_gym.models.model_call_capture import (
@@ -51,6 +50,7 @@ from nemo_gym.models.model_call_capture import (
 )
 from nemo_gym.models.token_capture.replay import replay_context
 from nemo_gym.rollouts.model_calls import read_model_call_records
+from nemo_gym.utils import json_codec
 
 
 @pytest.mark.parametrize("text", ["What is 2 + 2?", ""])
@@ -154,15 +154,15 @@ class _AliasedDispatchPayload(BaseModel):
         (_AliasedDispatchPayload(schema={"type": "object"}), {"schema": {"type": "object"}}),
     ],
 )
-def test_orjson_dispatch_response_serializes_json(content, expected):
-    response = _orjson_dispatch_response(content)
+def test_json_dispatch_response_serializes_json(content, expected):
+    response = _json_dispatch_response(content)
 
     assert type(response) is Response
-    assert response.body == orjson.dumps(expected)
+    assert response.body == json_codec.dumps(expected)
     assert response.headers["content-type"] == "application/json"
 
 
-def test_orjson_dispatch_response_preserves_pydantic_aliases():
+def test_json_dispatch_response_preserves_pydantic_aliases():
     content = NeMoGymResponse(
         id="resp_1",
         created_at=0,
@@ -181,20 +181,20 @@ def test_orjson_dispatch_response_preserves_pydantic_aliases():
         },
     )
 
-    body = orjson.loads(_orjson_dispatch_response(content).body)
+    body = json_codec.loads(_json_dispatch_response(content).body)
     wire_format = body["text"]["format"]
 
     assert "schema" in wire_format
     assert "schema_" not in wire_format
 
 
-def test_orjson_dispatch_response_preserves_existing_response():
+def test_json_dispatch_response_preserves_existing_response():
     existing_response = Response(content=b"already encoded", media_type="application/octet-stream", status_code=202)
 
-    assert _orjson_dispatch_response(existing_response) is existing_response
+    assert _json_dispatch_response(existing_response) is existing_response
 
 
-def test_orjson_dispatch_response_preserves_json_schema_alias() -> None:
+def test_json_dispatch_response_preserves_json_schema_alias() -> None:
     """Structured judge replies must retain API field names across the HTTP boundary."""
     schema = {
         "type": "object",
@@ -215,7 +215,7 @@ def test_orjson_dispatch_response_preserves_json_schema_alias() -> None:
         text={"format": {"type": "json_schema", "name": "judge", "schema": schema, "strict": True}},
     )
 
-    payload = orjson.loads(_orjson_dispatch_response(original).body)
+    payload = json_codec.loads(_json_dispatch_response(original).body)
 
     assert payload["text"]["format"]["schema"] == schema
     assert "schema_" not in payload["text"]["format"]
@@ -303,7 +303,7 @@ def test_capture_store_raises_on_malformed_nonblank_json(tmp_path):
     store = CaptureStore(tmp_path)
     store.path_for("rollout-1").write_bytes(b'{"request": {}}\n{not-json}\n')
 
-    with pytest.raises(orjson.JSONDecodeError):
+    with pytest.raises(json_codec.JSONDecodeError):
         store.read("rollout-1")
 
 
@@ -1952,7 +1952,7 @@ def test_record_releases_the_claim_after_the_row_is_written(tmp_path, monkeypatc
     # The claim is still open right after the row is written, and released only then.
     assert pending_after_write == [True]
     assert store.has_pending("r") is False
-    assert [orjson.loads(line) for line in store.claims_path_for("r").read_bytes().splitlines() if line] == [
+    assert [json_codec.loads(line) for line in store.claims_path_for("r").read_bytes().splitlines() if line] == [
         {"claim": "call-1"},
         {"release": "call-1"},
     ]

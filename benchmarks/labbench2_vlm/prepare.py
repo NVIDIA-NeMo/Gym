@@ -28,8 +28,7 @@ metrics are emitted by the resource server's ``compute_metrics`` using the
 
 from pathlib import Path
 
-import orjson
-
+from nemo_gym.utils import json_codec
 from resources_servers.labbench2_vlm.prepare_data import TAGS, prepare_tag
 
 
@@ -55,7 +54,7 @@ def prepare() -> Path:
 
     with open(OUTPUT_FPATH, "wb") as f:
         for row in all_rows:
-            f.write(orjson.dumps(row) + b"\n")
+            f.write(json_codec.dumps(row) + b"\n")
 
     print(f"Wrote {len(all_rows)} problems to {OUTPUT_FPATH}")
     return OUTPUT_FPATH

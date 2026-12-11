@@ -18,10 +18,10 @@ import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 
-import orjson
 import pytest
 from omegaconf import OmegaConf
 
+from nemo_gym.utils import json_codec
 from resources_servers.gdpval.multistage_orchestrator import (
     MultiStageRunConfig,
     _prepare_resume,
@@ -167,14 +167,16 @@ class TestPruneQuarantine:
             {"stage_index": 0, "task_id": "keep"},
             {"stage_index": 1, "task_id": "pruned"},
         ]
-        output.write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in rows))
-        failures_path_for(output).write_bytes(orjson.dumps({"stage_index": 2, "task_id": "pruned_failure"}) + b"\n")
+        output.write_bytes(b"".join(json_codec.dumps(row) + b"\n" for row in rows))
+        failures_path_for(output).write_bytes(
+            json_codec.dumps({"stage_index": 2, "task_id": "pruned_failure"}) + b"\n"
+        )
 
         _prune_downstream_files(output, restart_stage=0)
 
-        assert orjson.loads(output.read_bytes())["task_id"] == "keep"
+        assert json_codec.loads(output.read_bytes())["task_id"] == "keep"
         main_quarantine = sorted(tmp_path.glob("rollouts.jsonl.pruned.*"))
-        assert main_quarantine and orjson.loads(main_quarantine[0].read_bytes())["task_id"] == "pruned"
+        assert main_quarantine and json_codec.loads(main_quarantine[0].read_bytes())["task_id"] == "pruned"
         sidecar_quarantine = sorted(tmp_path.glob("*failures*.pruned.*"))
         assert sidecar_quarantine
 

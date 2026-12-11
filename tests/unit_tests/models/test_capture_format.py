@@ -12,11 +12,11 @@ import time
 import tracemalloc
 from pathlib import Path
 
-import orjson
 import pytest
 
 from nemo_gym.models.capture_format import BLOB_MIN_CHARS, CAPTURE_FORMAT_KEY
 from nemo_gym.models.model_call_capture import CaptureStore, ModelCallCaptureConfig, make_capture_store
+from nemo_gym.utils import json_codec
 
 
 def _image(seed: int, size: int = 6000) -> str:
@@ -82,13 +82,13 @@ def _write(store: CaptureStore, rollout_id: str, exchanges: list[dict]) -> list[
     """Record each exchange; return what a reader must get back (the exchange as written, JSON-normalized)."""
     expected = []
     for exchange in exchanges:
-        expected.append(orjson.loads(orjson.dumps(exchange)))
+        expected.append(json_codec.loads(json_codec.dumps(exchange)))
         store.record(rollout_id, exchange)
     return expected
 
 
 def _stored_lines(store: CaptureStore, rollout_id: str) -> list[dict]:
-    return [orjson.loads(line) for line in store.path_for(rollout_id).read_bytes().splitlines() if line.strip()]
+    return [json_codec.loads(line) for line in store.path_for(rollout_id).read_bytes().splitlines() if line.strip()]
 
 
 def _names(fd: int, path: Path) -> bool:
@@ -107,7 +107,9 @@ def test_delta_round_trip_with_images_and_compaction(tmp_path: Path) -> None:
 
     assert store.read("0-0") == expected
     # Byte-identical once rebuilt: the key order of every exchange is kept.
-    assert [orjson.dumps(exchange) for exchange in store.read("0-0")] == [orjson.dumps(item) for item in expected]
+    assert [json_codec.dumps(exchange) for exchange in store.read("0-0")] == [
+        json_codec.dumps(item) for item in expected
+    ]
     lines = _stored_lines(store, "0-0")
     specs = [line[CAPTURE_FORMAT_KEY] for line in lines]
     assert all(spec["version"] == 2 for spec in specs)
@@ -230,12 +232,12 @@ def test_full_format_reads_never_swap_in_an_item_that_only_compares_equal(tmp_pa
     earlier = [{"role": "user", "content": "hi", "n": 1, "ok": True}]
     later = [{"content": "hi", "role": "user", "n": 1.0, "ok": 1}]  # == earlier in Python, different JSON
     lines = [
-        orjson.dumps({"model_call_id": call_id, "request": {"input": items}}) + b"\n"
+        json_codec.dumps({"model_call_id": call_id, "request": {"input": items}}) + b"\n"
         for call_id, items in (("a", earlier), ("b", later))
     ]
     store.path_for("0-0").write_bytes(b"".join(lines))
 
-    assert [orjson.dumps(exchange) for exchange in store.read("0-0")] == [line.rstrip(b"\n") for line in lines]
+    assert [json_codec.dumps(exchange) for exchange in store.read("0-0")] == [line.rstrip(b"\n") for line in lines]
 
 
 @pytest.mark.parametrize("rollout_id", [".", ".."])
@@ -252,7 +254,7 @@ def test_a_rollout_forgotten_while_still_writing_is_logged_once(tmp_path: Path, 
     expected = {}
     for rollout_id in ("0-0", "1-0", "2-0", "0-0", "1-0"):  # 0-0 and 1-0 are forgotten, then write again
         index = 0 if rollout_id not in expected else 1
-        expected.setdefault(rollout_id, []).append(orjson.loads(orjson.dumps(exchanges[index])))
+        expected.setdefault(rollout_id, []).append(json_codec.loads(json_codec.dumps(exchanges[index])))
         store.record(rollout_id, exchanges[index])
 
     assert [record.getMessage() for record in caplog.records].count(caplog.records[0].getMessage()) == 1
@@ -362,7 +364,7 @@ def test_concurrent_threads_write_readable_lines(tmp_path: Path) -> None:
     for thread in threads:
         thread.join()
 
-    expected = {exchange["model_call_id"]: orjson.loads(orjson.dumps(exchange)) for exchange in exchanges}
+    expected = {exchange["model_call_id"]: json_codec.loads(json_codec.dumps(exchange)) for exchange in exchanges}
     read = store.read("0-0")
     assert {exchange["model_call_id"]: exchange for exchange in read} == expected
 
@@ -459,7 +461,7 @@ def test_a_partial_line_left_by_a_killed_writer_costs_only_itself(tmp_path: Path
         # The writer still extends its own lines across the damaged one.
         lines = store.path_for("0-0").read_bytes().splitlines()
         del lines[2]
-        bases = [orjson.loads(line)[CAPTURE_FORMAT_KEY].get("base_model_call_id") for line in lines]
+        bases = [json_codec.loads(line)[CAPTURE_FORMAT_KEY].get("base_model_call_id") for line in lines]
         assert bases == [None, "c0", "c1", "c2", "c3", "c4"]
 
 
@@ -501,7 +503,7 @@ def test_a_blob_reference_cannot_leave_the_blob_directory(tmp_path: Path) -> Non
         "request": {"input": [{"image_url": None}]},
         CAPTURE_FORMAT_KEY: {"version": 2, "blobs": [[["request", "input", 0, "image_url"], "../../secret"]]},
     }
-    store.path_for("0-0").write_bytes(orjson.dumps(line) + b"\n")
+    store.path_for("0-0").write_bytes(json_codec.dumps(line) + b"\n")
 
     assert store.read_available("0-0") == ([], 1)
 
@@ -525,7 +527,7 @@ def test_copy_full_writes_a_self_contained_full_format_file(tmp_path: Path) -> N
 
     store.copy_full("0-0", destination)
 
-    assert [orjson.loads(line) for line in destination.read_bytes().splitlines()] == expected
+    assert [json_codec.loads(line) for line in destination.read_bytes().splitlines()] == expected
 
 
 def test_reading_shares_history_items_so_memory_follows_unique_content(tmp_path: Path) -> None:
@@ -548,7 +550,7 @@ def test_reading_shares_history_items_so_memory_follows_unique_content(tmp_path:
             tracemalloc.stop()
 
     unshared_peak, unshared = peak(
-        lambda: [orjson.loads(line) for line in full.path_for("0-0").read_bytes().splitlines()]
+        lambda: [json_codec.loads(line) for line in full.path_for("0-0").read_bytes().splitlines()]
     )
     delta_peak, from_delta = peak(lambda: delta.read("0-0"))
     full_peak, from_full = peak(lambda: full.read("0-0"))
@@ -661,7 +663,7 @@ def test_a_reader_that_opened_a_capture_replaced_before_its_lock_reads_the_new_o
 
     _run_before_the_readers_lock(monkeypatch, store, "0-0", replace)
 
-    assert store.read("0-0") == [orjson.loads(orjson.dumps(second))]
+    assert store.read("0-0") == [json_codec.loads(json_codec.dumps(second))]
 
 
 @pytest.mark.parametrize("capture_format", ["full", "delta"])
@@ -770,7 +772,7 @@ def test_malformed_format_metadata_makes_only_its_line_unreadable(tmp_path: Path
     store = CaptureStore(tmp_path)
     damaged = {"model_call_id": "bad", "request": {"input": [{"image_url": None}]}, CAPTURE_FORMAT_KEY: spec}
     intact = {"model_call_id": "ok", "status_code": 200, "request": {"model": "m", "input": []}}
-    store.path_for("0-0").write_bytes(orjson.dumps(damaged) + b"\n" + orjson.dumps(intact) + b"\n")
+    store.path_for("0-0").write_bytes(json_codec.dumps(damaged) + b"\n" + json_codec.dumps(intact) + b"\n")
 
     read = list(store.iter_available("0-0", payloads=payloads))
 
@@ -795,12 +797,12 @@ def test_a_blob_whose_content_does_not_match_its_name_is_refused(tmp_path: Path)
 def test_full_format_reads_keep_the_sign_of_zero(tmp_path: Path) -> None:
     store = CaptureStore(tmp_path)
     lines = [
-        orjson.dumps({"model_call_id": call_id, "request": {"input": [{"role": "user", "x": zero}]}}) + b"\n"
+        json_codec.dumps({"model_call_id": call_id, "request": {"input": [{"role": "user", "x": zero}]}}) + b"\n"
         for call_id, zero in (("a", 0.0), ("b", -0.0))
     ]
     store.path_for("0-0").write_bytes(b"".join(lines))
 
-    assert [orjson.dumps(exchange) for exchange in store.read("0-0")] == [line.rstrip(b"\n") for line in lines]
+    assert [json_codec.dumps(exchange) for exchange in store.read("0-0")] == [line.rstrip(b"\n") for line in lines]
 
 
 def test_the_capture_format_is_read_from_the_global_config(tmp_path: Path) -> None:

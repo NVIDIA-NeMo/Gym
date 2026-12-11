@@ -22,8 +22,6 @@ from decimal import Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING, List, Optional, Sequence, Tuple
 
-import orjson
-
 from nemo_gym.config.config_types import ConfigError
 from nemo_gym.eval.comparison.diff import _comparison_value
 from nemo_gym.eval.comparison.schema import (
@@ -35,6 +33,7 @@ from nemo_gym.eval.comparison.schema import (
     MetricValue,
     RunFile,
 )
+from nemo_gym.utils import json_codec
 
 
 if TYPE_CHECKING:
@@ -398,7 +397,7 @@ def write_reports(result: ComparisonResult, output_dir: Path, report_format: str
             written.append(markdown_fpath)
         if report_format in ("json", "both"):
             json_fpath = output_dir / JSON_REPORT_NAME
-            json_fpath.write_bytes(orjson.dumps(result.model_dump(mode="json"), option=orjson.OPT_INDENT_2))
+            json_fpath.write_bytes(json_codec.dumps(result.model_dump(mode="json"), option=json_codec.OPT_INDENT_2))
             written.append(json_fpath)
     except OSError as e:
         raise ConfigError(f"Cannot write the report into '{output_dir}': {e}") from e

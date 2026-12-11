@@ -25,8 +25,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Mapping, Optional, Sequence, Tuple
 
-import orjson
-
 from nemo_gym import _resolve_under_cwd_or_install
 from nemo_gym.config.config_types import ConfigError, ConfigPathNotFoundError
 from nemo_gym.config.global_config import (
@@ -38,6 +36,7 @@ from nemo_gym.config.global_config import (
 from nemo_gym.eval.comparison.schema import RunFile, RunSource
 from nemo_gym.metrics.metrics_config import COMPLETION_TOKEN_METRIC_NAMES, Stat
 from nemo_gym.rollouts.rollout_records import resolve_rollout_path
+from nemo_gym.utils import json_codec
 from nemo_gym.utils.path_utils import aggregate_metrics_path_for, task_selection_path_for
 from nemo_gym.utils.task_ids import read_task_selection_record
 from nemo_gym.utils.text import did_you_mean
@@ -100,8 +99,8 @@ def _read_agent_entries(metrics_fpath: Path) -> Dict[str, Dict[str, Any]]:
         raise ConfigError(f"Cannot read aggregate metrics at '{metrics_fpath}': {e}") from e
 
     try:
-        payload = orjson.loads(raw)
-    except orjson.JSONDecodeError as e:
+        payload = json_codec.loads(raw)
+    except json_codec.JSONDecodeError as e:
         raise ConfigError(f"'{metrics_fpath}' is not valid JSON: {e}") from e
 
     if not isinstance(payload, list):

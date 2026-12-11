@@ -34,7 +34,6 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
-import orjson
 import pytest
 from fastapi import Body, Request
 from fastapi.responses import RedirectResponse, Response
@@ -103,6 +102,7 @@ from nemo_gym.models.token_capture.sink import (
 )
 from nemo_gym.models.token_capture.store import TokenCaptureStore, make_token_store
 from nemo_gym.rollouts.model_calls import read_model_call_records
+from nemo_gym.utils import json_codec
 
 
 # An unnamed agent on a model server without a configured name: the lineage scope of these tests' calls.
@@ -316,13 +316,13 @@ def test_token_store_recovers_an_unindexed_durable_tail(tmp_path):
         generation_token_ids=GTOKS,
         generation_log_probs=LPS,
     )
-    payload = orjson.dumps(entry.model_dump(mode="json"), option=orjson.OPT_SORT_KEYS) + b"\n"
+    payload = json_codec.dumps(entry.model_dump(mode="json"), option=json_codec.OPT_SORT_KEYS) + b"\n"
     store.path_for("r0").write_bytes(payload)
 
     store.append(entry)
 
     assert store.read_entries("r0") == [entry]
-    state = orjson.loads(store.state_path_for("r0").read_bytes())
+    state = json_codec.loads(store.state_path_for("r0").read_bytes())
     assert state["indexed_size"] == len(payload)
     assert set(state["entry_digests"]) == {"c0"}
 
@@ -397,7 +397,7 @@ def test_a_refused_call_resolves_its_intent_and_the_snapshot_reports_it(tmp_path
     ]
     assert snapshot.engine_refusals[0].created_at > 0
     # The refusal is a lifecycle fact and lives in the fsynced state file; there is no payload file for it.
-    state = orjson.loads(store.state_path_for("refused").read_bytes())
+    state = json_codec.loads(store.state_path_for("refused").read_bytes())
     assert [record["model_call_id"] for record in state["engine_refusals"]] == ["c2"]
     assert sorted(path.suffix for path in tmp_path.iterdir()) == [".intents", ".json", ".jsonl", ".lock"]
 
@@ -436,7 +436,7 @@ def test_retire_clears_the_recorded_engine_refusals(tmp_path):
 
     assert store.retire_now(["r0"]) == {"removed": ["r0"], "absent": []}
 
-    state = orjson.loads(store.state_path_for("r0").read_bytes())
+    state = json_codec.loads(store.state_path_for("r0").read_bytes())
     assert state["retired"] is True
     assert state["engine_refusals"] == []
 
@@ -575,7 +575,7 @@ def test_token_store_freeze_is_atomic_and_conditional_drop_is_race_safe(tmp_path
     assert updated.incomplete
     assert asyncio.run(store.drop("r0", snapshot_id=updated.snapshot_id, version=updated.version))
     assert store.read_entries("r0") == []
-    state = orjson.loads(store.state_path_for("r0").read_bytes())
+    state = json_codec.loads(store.state_path_for("r0").read_bytes())
     assert state["retired"] is True
     assert state["indexed_size"] == 0
     assert state["entry_digests"] == {}
@@ -3282,7 +3282,7 @@ def test_the_finish_reason_round_trips_through_the_store_when_stated(tmp_path):
     older["model_call_id"] = "older"
     del older["finish_reason"]
     with store.path_for("r0").open("ab") as handle:
-        handle.write(orjson.dumps(older) + b"\n")
+        handle.write(json_codec.dumps(older) + b"\n")
 
     by_id = {entry.model_call_id: entry for entry in store.read_entries("r0")}
     assert by_id["c1"].finish_reason == "length"
@@ -3294,7 +3294,7 @@ def test_a_version_1_record_in_the_store_reads_its_rollout_id_as_the_capture_key
     store = TokenCaptureStore(tmp_path)
     older = TokenEntry(**_entry_fields()).model_dump(mode="json")
     older.update(schema_version=1, rollout_id=older.pop("capture_key"), model_call_id="older")
-    store.path_for("r0").write_bytes(orjson.dumps(older) + b"\n")
+    store.path_for("r0").write_bytes(json_codec.dumps(older) + b"\n")
     store.append(TokenEntry(**_entry_fields()))
 
     entries = {entry.model_call_id: entry for entry in store.freeze_now("r0").entries}

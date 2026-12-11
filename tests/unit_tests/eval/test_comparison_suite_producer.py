@@ -16,7 +16,6 @@
 
 from pathlib import Path
 
-import orjson
 import pytest
 import yaml
 
@@ -25,6 +24,7 @@ from nemo_gym.eval.comparison.suite.report import write_suite_reports
 from nemo_gym.eval.comparison.suite.runner import build_suite_comparison
 from nemo_gym.eval.comparison.suite.schema import SuiteComparisonConfig, SuiteComparisonResult
 from nemo_gym.metrics.reward_profile import compute_aggregate_metrics
+from nemo_gym.utils import json_codec
 from nemo_gym.utils.path_utils import aggregate_metrics_path_for, materialized_path_for
 
 
@@ -54,14 +54,14 @@ def _write_masked_source(
                 row["ng_perf"] = {"completion_tokens": 10 * (repeat + 1), "num_turns": 2}
             rows.append(row)
     rollouts = directory / "rollouts.jsonl"
-    rollouts.write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in rows))
+    rollouts.write_bytes(b"".join(json_codec.dumps(row) + b"\n" for row in rows))
     entry = {
         "agent_ref": {"name": directory.name + "_agent"},
         "_ng_environment_server": server,
         **compute_aggregate_metrics(rows).model_dump(mode="json", exclude_none=True),
     }
-    aggregate_metrics_path_for(rollouts).write_bytes(orjson.dumps([entry]))
-    materialized_path_for(rollouts).write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in inputs))
+    aggregate_metrics_path_for(rollouts).write_bytes(json_codec.dumps([entry]))
+    materialized_path_for(rollouts).write_bytes(b"".join(json_codec.dumps(row) + b"\n" for row in inputs))
     return {"rollouts": str(rollouts), "environment_server": server}
 
 
@@ -102,16 +102,16 @@ def test_suite_compares_metrics_generated_from_rollout_records(tmp_path: Path) -
             for task in range(3)
             for repeat in range(3)
         ]
-        rollouts.write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in rows))
+        rollouts.write_bytes(b"".join(json_codec.dumps(row) + b"\n" for row in rows))
         # Only attach the identities the collector adds around the real producer output.
         entry = {
             "agent_ref": {"name": f"{role}_agent"},
             "_ng_environment_server": server,
             **compute_aggregate_metrics(rows).model_dump(mode="json", exclude_none=True),
         }
-        aggregate_metrics_path_for(rollouts).write_bytes(orjson.dumps([entry]))
+        aggregate_metrics_path_for(rollouts).write_bytes(json_codec.dumps([entry]))
         inputs = [{key: value for key, value in row.items() if key != "reward"} for row in rows]
-        materialized_path_for(rollouts).write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in inputs))
+        materialized_path_for(rollouts).write_bytes(b"".join(json_codec.dumps(row) + b"\n" for row in inputs))
         return {"rollouts": str(rollouts), "environment_server": server}
 
     manifest = tmp_path / "suite.yaml"
@@ -194,7 +194,7 @@ def test_masked_repeat_token_accounting_preserves_scores_and_coverage(tmp_path: 
             assert run.repeat_count == 2
             assert run.coverage.status == "incomplete"
             assert any("coverage/masked_rollouts=3" in note for note in run.coverage.notes)
-            entry = orjson.loads(run.aggregate_metrics.read_bytes())[0]
+            entry = json_codec.loads(run.aggregate_metrics.read_bytes())[0]
             if with_perf:
                 token_only = next(row for row in entry["repeat_level_metrics"] if row["_ng_rollout_index"] == 1)
                 assert token_only["mean_completion_tokens"] == 20
@@ -245,7 +245,7 @@ def test_unscored_repeat_identity_alone_marks_coverage_incomplete(tmp_path: Path
     for source in sources["benchmark"].values():
         rollouts = Path(source["rollouts"])
         aggregate = aggregate_metrics_path_for(rollouts)
-        entries = orjson.loads(aggregate.read_bytes())
+        entries = json_codec.loads(aggregate.read_bytes())
         entry = entries[0]
         # Remove the independent completeness evidence so only the omitted token-only
         # repeat can suppress the interval; scored task summaries remain unchanged.
@@ -255,9 +255,9 @@ def test_unscored_repeat_identity_alone_marks_coverage_incomplete(tmp_path: Path
             if not key.startswith("coverage/") and key != "num_repeats"
         }
         materialized_path_for(rollouts).unlink()
-        with_token_rows[aggregate] = orjson.dumps(entries)
+        with_token_rows[aggregate] = json_codec.dumps(entries)
         entry["repeat_level_metrics"] = [row for row in entry["repeat_level_metrics"] if row["_ng_rollout_index"] != 1]
-        aggregate.write_bytes(orjson.dumps(entries))
+        aggregate.write_bytes(json_codec.dumps(entries))
     manifest = _write_manifest(tmp_path, sources)
     control = _compare(manifest)
     for run in (control.cells[0].baseline, control.cells[0].candidate):
@@ -348,7 +348,7 @@ def test_entirely_masked_producer_entry_is_excluded_without_regeneration(tmp_pat
     ]
     before = {path: path.read_bytes() for path in aggregate_paths}
     for source in sources["unscored"].values():
-        entry = orjson.loads(aggregate_metrics_path_for(Path(source["rollouts"])).read_bytes())[0]
+        entry = json_codec.loads(aggregate_metrics_path_for(Path(source["rollouts"])).read_bytes())[0]
         assert entry["repeat_level_metrics"] == []
         assert entry["group_level_metrics"] == []
         assert entry["agent_metrics"]["coverage/measured_rollouts"] == 0
@@ -443,10 +443,10 @@ def test_score_rows_without_sample_counts_remain_valid_observations(tmp_path: Pa
     # Custom/older writers may omit counts while still storing genuine score metrics.
     for source in sources["benchmark"].values():
         aggregate = aggregate_metrics_path_for(Path(source["rollouts"]))
-        entries = orjson.loads(aggregate.read_bytes())
+        entries = json_codec.loads(aggregate.read_bytes())
         for row in entries[0]["repeat_level_metrics"]:
             row.pop("sample_count")
-        aggregate.write_bytes(orjson.dumps(entries))
+        aggregate.write_bytes(json_codec.dumps(entries))
     result = _compare(_write_manifest(tmp_path, sources))
     cell = result.cells[0]
     assert cell.baseline.repeat_scores == pytest.approx([30, 50])
@@ -475,7 +475,7 @@ def test_missing_reward_metric_on_scored_producer_row_still_fails(tmp_path: Path
         }
     }
     candidate_path = aggregate_metrics_path_for(Path(sources["benchmark"]["candidate"]["rollouts"]))
-    entry = orjson.loads(candidate_path.read_bytes())[0]
+    entry = json_codec.loads(candidate_path.read_bytes())[0]
     missing = next(row for row in entry["repeat_level_metrics"] if row["_ng_rollout_index"] == 2)
     assert missing["sample_count"] == 3
     assert "mean/reward" not in missing

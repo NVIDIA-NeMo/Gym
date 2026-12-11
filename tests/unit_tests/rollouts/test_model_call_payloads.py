@@ -8,7 +8,6 @@ import os
 import tracemalloc
 from pathlib import Path
 
-import orjson
 import pytest
 
 from nemo_gym.config.global_config import ROLLOUT_INDEX_KEY_NAME, TASK_INDEX_KEY_NAME
@@ -21,6 +20,7 @@ from nemo_gym.rollouts.model_calls import (
 )
 from nemo_gym.rollouts.rollout_collection import _enrich_run_result, enrich_run_result
 from nemo_gym.trajectory.trajectory_record import TrajectoryRecord
+from nemo_gym.utils import json_codec
 
 
 _POLICY = {"type": "responses_api_models", "name": "policy_model"}
@@ -52,7 +52,7 @@ def _capture_session(
     for index in range(calls):
         history = history + [{"type": "function_call_output", "call_id": f"t{index}", "output": "o" * item_chars}]
         exchange = _exchange(f"{prefix}{index}", history, f"step {index}")
-        written.append(orjson.loads(orjson.dumps(exchange)))
+        written.append(json_codec.loads(json_codec.dumps(exchange)))
         store.record(rollout_id, exchange)
     return written
 
@@ -188,7 +188,7 @@ async def test_a_none_row_lets_health_compare_conversations_through_the_capture(
         _row(), record, capture_dirs=[captures], observability_enabled=True, model_call_payloads="none"
     )
     rollout_path = tmp_path / "rollouts.jsonl"
-    rollout_path.write_bytes(orjson.dumps(record, option=orjson.OPT_APPEND_NEWLINE))
+    rollout_path.write_bytes(json_codec.dumps(record, option=json_codec.OPT_APPEND_NEWLINE))
 
     [with_capture] = run_health_checks(rollout_path, workers=1, model_call_capture_dirs=[captures]).rollouts
     [without] = run_health_checks(rollout_path, workers=1).rollouts
@@ -219,7 +219,7 @@ async def test_referenced_rows_resolve_to_the_inline_rows(tmp_path: Path, schema
         turn["answer"] for turn in inline_trajectory["turns"]
     ]
     TrajectoryRecord.model_validate(referenced_trajectory)
-    assert len(orjson.dumps(referenced)) * 3 < len(orjson.dumps(inline))
+    assert len(json_codec.dumps(referenced)) * 3 < len(json_codec.dumps(inline))
 
     resolved = resolve_model_call_payloads(referenced_trajectory, [tmp_path])
 
@@ -312,8 +312,8 @@ def test_the_merge_holds_one_call_at_a_time_unless_it_keeps_payloads(tmp_path: P
     _capture_session(full, "0-0", 100, item_chars=4000)
     _capture_session(delta, "0-0", 100, item_chars=4000)
     lines = full.path_for("0-0").read_bytes().splitlines()
-    every_line_parsed = _peak(lambda: [orjson.loads(line) for line in lines])
-    largest_line_parsed = _peak(lambda: orjson.loads(max(lines, key=len)))
+    every_line_parsed = _peak(lambda: [json_codec.loads(line) for line in lines])
+    largest_line_parsed = _peak(lambda: json_codec.loads(max(lines, key=len)))
 
     def merge_peak(directory: Path, payloads: str) -> int:
         return _peak(

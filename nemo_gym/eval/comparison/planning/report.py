@@ -16,11 +16,10 @@
 
 from pathlib import Path
 
-import orjson
-
 from nemo_gym.config.config_types import ConfigError
 from nemo_gym.eval.comparison.planning.schema import RepeatPlanningResult
 from nemo_gym.eval.comparison.schema import ReportFormat
+from nemo_gym.utils import json_codec
 
 
 def _number(value: float) -> str:
@@ -200,5 +199,5 @@ def write_repeat_planning_reports(
         if path.suffix == ".md":
             path.write_text(render_repeat_planning_markdown(result), encoding="utf-8")
         else:
-            path.write_bytes(orjson.dumps(result.model_dump(mode="json"), option=orjson.OPT_INDENT_2) + b"\n")
+            path.write_bytes(json_codec.dumps(result.model_dump(mode="json"), option=json_codec.OPT_INDENT_2) + b"\n")
     return paths

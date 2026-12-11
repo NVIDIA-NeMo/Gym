@@ -10,7 +10,6 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
-import orjson
 import pytest
 from fastapi import Request
 from fastapi.exceptions import RequestValidationError
@@ -34,6 +33,7 @@ from nemo_gym.server_runtime import (
     base_server,
     check_resources_session_contract,
 )
+from nemo_gym.utils import json_codec
 from resources_servers.critpt_custom_grader import app as adapter
 from resources_servers.critpt_custom_grader import task_data as task_schema
 from resources_servers.critpt_custom_grader.execution import (
@@ -1283,7 +1283,7 @@ async def test_exact_number_materialization_and_http_round_trip(make_server):
     assert not conflicts
     materialized = TaskData.model_validate(normalized).model_dump(mode="json")
     # No comparator/codec execution: schema normalization alone creates the tags.
-    persisted = orjson.loads(orjson.dumps(materialized))
+    persisted = json_codec.loads(json_codec.dumps(materialized))
     assert persisted["test_cases"][0]["args"][0]["value"] == ["int", str(large)]
     for task in (fields, persisted):
         row = {**payload(), **task}

@@ -7,7 +7,6 @@ import re
 from types import SimpleNamespace
 from typing import Any
 
-import orjson
 import pytest
 from aiohttp import ClientConnectionError, ClientResponseError
 from omegaconf import OmegaConf
@@ -26,6 +25,7 @@ from nemo_gym.core.failure_transport import RequestFailureLog
 from nemo_gym.core.responses_api_types import NeMoGymResponse
 from nemo_gym.server_runtime.base_environment_server import dependency_failure
 from nemo_gym.server_runtime.base_resources_server import RESOURCES_TASK_STATE_PATH
+from nemo_gym.utils import json_codec
 from tests.helpers.single_agent_turn import _request
 
 
@@ -37,7 +37,9 @@ USAGE = {
     "input_tokens_details": {"cached_tokens": 0},
     "output_tokens_details": {"reasoning_tokens": 1},
 }
-SESSION_LOST_BODY = orjson.dumps({"detail": {"failure_kind": "session_lost", "message": "This session has ended."}})
+SESSION_LOST_BODY = json_codec.dumps(
+    {"detail": {"failure_kind": "session_lost", "message": "This session has ended."}}
+)
 
 
 class _Cookie:
@@ -50,7 +52,7 @@ class _Response:
     status = 200
 
     def __init__(self, body: dict, cookies: dict[str, str] | None = None) -> None:
-        self.body = orjson.dumps(body)
+        self.body = json_codec.dumps(body)
         self.headers: dict[str, str] = {}
         self.cookies = {name: _Cookie(value) for name, value in (cookies or {}).items()}
 
@@ -490,7 +492,7 @@ async def test_a_lost_resources_session_ends_the_episode_and_goes_on_to_verifica
     ("status", "body", "terminal"),
     [
         (404, b'{"detail": "Not Found"}', True),
-        (404, orjson.dumps({"detail": {"failure_kind": "verifier_error", "message": "no"}}), True),
+        (404, json_codec.dumps({"detail": {"failure_kind": "verifier_error", "message": "no"}}), True),
         (404, b"[]", True),
         (404, b"not json", True),
         (500, SESSION_LOST_BODY, False),

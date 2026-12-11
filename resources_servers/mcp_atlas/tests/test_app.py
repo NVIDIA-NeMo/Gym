@@ -6,7 +6,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
-import orjson
 import pytest
 from fastapi import HTTPException
 from pydantic import ValidationError
@@ -21,6 +20,7 @@ from nemo_gym.server_runtime import (
     ResourcesSeedSessionResponse,
     ResourcesSessionConflictError,
 )
+from nemo_gym.utils import json_codec
 from nemo_gym.verification import JudgeError, judge_failsafe
 from resources_servers.mcp_atlas.app import (
     SERVICE_ENV_NAMES,
@@ -81,7 +81,7 @@ def judge_client(*outcomes: str) -> MagicMock:
         }
         reply = AsyncMock()
         reply.ok = True
-        reply.read = AsyncMock(return_value=orjson.dumps(completion))
+        reply.read = AsyncMock(return_value=json_codec.dumps(completion))
         replies.append(reply)
     client.post = AsyncMock(side_effect=replies)
     return client

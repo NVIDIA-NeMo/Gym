@@ -16,7 +16,6 @@ import json
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
-import orjson
 import pytest
 import yaml
 from pytest import approx, fixture
@@ -30,6 +29,7 @@ from nemo_gym.core import (
     NeMoGymResponseOutputMessage,
     NeMoGymResponseOutputText,
 )
+from nemo_gym.utils import json_codec
 from nemo_gym.verification import JudgeError, judge_failsafe
 from resources_servers.abstention.app import (
     AbstentionConfig,
@@ -318,7 +318,7 @@ class TestAbstentionServer:
 
         response_mock = AsyncMock()
         response_mock.json = AsyncMock(return_value=self._make_judge_response("A"))
-        response_mock.read = AsyncMock(return_value=orjson.dumps(response_mock.json.return_value))
+        response_mock.read = AsyncMock(return_value=json_codec.dumps(response_mock.json.return_value))
         server_mock.post = AsyncMock(return_value=response_mock)
 
         model_response = self._make_model_response("The answer is \\boxed{Yes}")
@@ -344,7 +344,7 @@ class TestAbstentionServer:
 
         response_mock = AsyncMock()
         response_mock.json = AsyncMock(return_value=self._make_judge_response("B"))
-        response_mock.read = AsyncMock(return_value=orjson.dumps(response_mock.json.return_value))
+        response_mock.read = AsyncMock(return_value=json_codec.dumps(response_mock.json.return_value))
         server_mock.post = AsyncMock(return_value=response_mock)
 
         model_response = self._make_model_response("The answer is \\boxed{No}")
@@ -368,7 +368,7 @@ class TestAbstentionServer:
 
         response_mock = AsyncMock()
         response_mock.json = AsyncMock(return_value=self._make_judge_response("C"))
-        response_mock.read = AsyncMock(return_value=orjson.dumps(response_mock.json.return_value))
+        response_mock.read = AsyncMock(return_value=json_codec.dumps(response_mock.json.return_value))
         server_mock.post = AsyncMock(return_value=response_mock)
 
         model_response = self._make_model_response("I don't have enough information to answer this.")
@@ -390,7 +390,7 @@ class TestAbstentionServer:
 
         response_mock = AsyncMock()
         response_mock.json = AsyncMock(return_value=self._make_judge_response("A"))
-        response_mock.read = AsyncMock(return_value=orjson.dumps(response_mock.json.return_value))
+        response_mock.read = AsyncMock(return_value=json_codec.dumps(response_mock.json.return_value))
         server_mock.post = AsyncMock(return_value=response_mock)
 
         model_response = self._make_model_response(
@@ -439,7 +439,7 @@ class TestAbstentionServer:
 
         response_mock = AsyncMock()
         response_mock.json = AsyncMock(return_value=self._make_judge_response("A"))
-        response_mock.read = AsyncMock(return_value=orjson.dumps(response_mock.json.return_value))
+        response_mock.read = AsyncMock(return_value=json_codec.dumps(response_mock.json.return_value))
         server_mock.post = AsyncMock(return_value=response_mock)
 
         model_response = self._make_model_response("The capital of France is Paris")
@@ -469,7 +469,7 @@ class TestAbstentionServer:
         server_mock = MagicMock(spec=ServerClient)
         server = AbstentionServer(config=config, server_client=server_mock)
         response_mock = AsyncMock()
-        response_mock.read = AsyncMock(return_value=orjson.dumps(self._make_judge_response(judge_text)))
+        response_mock.read = AsyncMock(return_value=json_codec.dumps(self._make_judge_response(judge_text)))
         server_mock.post = AsyncMock(return_value=response_mock)
         request = AbstentionVerifyRequest(
             responses_create_params=NeMoGymResponseCreateParamsNonStreaming(input=[]),
@@ -514,7 +514,7 @@ class TestAbstentionServer:
             "incomplete_details": {"reason": "max_output_tokens"},
         }
         response_mock = AsyncMock()
-        response_mock.read = AsyncMock(return_value=orjson.dumps(cut_reply))
+        response_mock.read = AsyncMock(return_value=json_codec.dumps(cut_reply))
         server_mock.post = AsyncMock(return_value=response_mock)
         request = AbstentionVerifyRequest(
             responses_create_params=NeMoGymResponseCreateParamsNonStreaming(input=[]),

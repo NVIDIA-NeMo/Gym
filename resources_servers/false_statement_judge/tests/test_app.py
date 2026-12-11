@@ -316,7 +316,7 @@ def _server_with_post(payload: dict, use_chat: bool) -> FalseStatementJudgeServe
     client = MagicMock(spec=ServerClient)
     response_mock = AsyncMock()
     response_mock.ok = True
-    # `get_response_json` decodes `await response.read()` with orjson.
+    # `get_response_json` decodes `await response.read()` with json_codec.
     response_mock.read = AsyncMock(return_value=json.dumps(payload).encode())
     client.post = AsyncMock(return_value=response_mock)
     return FalseStatementJudgeServer(config=_make_config(use_chat_completions=use_chat), server_client=client)

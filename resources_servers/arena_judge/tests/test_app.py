@@ -190,7 +190,7 @@ class TestArenaJudgeServer:
         in order — matches what /v1/chat/completions actually returns.
 
         The judge code path calls ``get_response_json(response)`` which
-        runs ``orjson.loads(await response.read())`` — so ``read()`` must
+        runs ``json_codec.loads(await response.read())`` — so ``read()`` must
         return the JSON-encoded bytes, not a dict.
         """
         import json as _json

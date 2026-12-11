@@ -39,8 +39,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
-import orjson
-
+from nemo_gym.utils import json_codec
 from nemo_gym.utils.data_url_blobs import (  # noqa: F401  (BLOB_DIR_NAME, BLOB_MIN_CHARS: this module's interface)
     BLOB_DIR_NAME,
     BLOB_MIN_CHARS,
@@ -86,7 +85,7 @@ def history_key(request: Any) -> str | None:
 
 
 def _digest(value: Any) -> bytes:
-    return hashlib.blake2b(orjson.dumps(value, default=str), digest_size=_DIGEST_SIZE).digest()
+    return hashlib.blake2b(json_codec.dumps(value, default=str), digest_size=_DIGEST_SIZE).digest()
 
 
 def _common_prefix_items(left: bytes, right: bytes) -> int:
@@ -188,7 +187,7 @@ class DeltaCaptureWriter:
             make_blob_names_durable(directory)
             spec["blobs"] = [[path, digest] for path, digest, _ in blobs]
         line[CAPTURE_FORMAT_KEY] = spec
-        return orjson.dumps(line, default=str, option=orjson.OPT_APPEND_NEWLINE)
+        return json_codec.dumps(line, default=str, option=json_codec.OPT_APPEND_NEWLINE)
 
     def remember(self, rollout_id: str, prepared: PreparedExchange, offset: int) -> None:
         """Record a line that is now durable at ``offset`` as a candidate base for later calls."""
@@ -252,7 +251,7 @@ def _line_starts_with_call(fd: int, call: _WrittenCall) -> bool:
         head = os.pread(fd, 128, call.offset)
     except OSError:
         return False
-    return head.startswith(b"{") and orjson.dumps(call.model_call_id) in head
+    return head.startswith(b"{") and json_codec.dumps(call.model_call_id) in head
 
 
 class CaptureReader:
@@ -449,7 +448,9 @@ def opening_key(request: Any) -> str | None:
 
 
 def _value_key(value: Any) -> str:
-    return hashlib.blake2b(orjson.dumps(_media_as_digests(value), default=str), digest_size=_DIGEST_SIZE).hexdigest()
+    return hashlib.blake2b(
+        json_codec.dumps(_media_as_digests(value), default=str), digest_size=_DIGEST_SIZE
+    ).hexdigest()
 
 
 def _media_as_digests(value: Any) -> Any:

@@ -14,10 +14,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-import orjson
-
 from benchmarks.indic.milu_1_5.prepare import COUNTS, LANGUAGES, OPTION_FIELDS, SOURCE_ID, SOURCE_REVISION
 from nemo_gym.core import NeMoGymResponse
+from nemo_gym.utils import json_codec
 from resources_servers.mcqa.app import MILU_V2_ANSWER_PATTERN, extract_boxed_and_normalized_answers
 
 
@@ -37,7 +36,7 @@ def _jsonl(path, digest=None):
         for line in handle:
             if digest is not None:
                 digest.update(line)
-            yield orjson.loads(line)
+            yield json_codec.loads(line)
 
 
 def _gym_answers(rollouts: Path, inputs: Path, language: str, digest) -> Iterator[SavedAnswer]:
@@ -144,7 +143,7 @@ def rescore_shard(
                     "reference_reward": answer.original_reward,
                     "final_text_sha256": hashlib.sha256(answer.text.encode()).hexdigest(),
                 }
-                handle.write(orjson.dumps(record) + b"\n")
+                handle.write(json_codec.dumps(record) + b"\n")
                 if strict != normalized and len(changed_examples) < 3:
                     changed_examples.append(record | {"final_text_tail": answer.text[-800:]})
             if len(seen) != expected:

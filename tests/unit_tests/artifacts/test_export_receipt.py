@@ -22,7 +22,6 @@ import sys
 from pathlib import Path
 from typing import Any, ClassVar, Optional
 
-import orjson
 import pytest
 from omegaconf import DictConfig, OmegaConf
 
@@ -33,6 +32,7 @@ from nemo_gym.eval.recovery.evidence import (
     CollectedEvidence,
 )
 from nemo_gym.eval.recovery.gate import mlflow_errors
+from nemo_gym.utils import json_codec
 
 
 ARTIFACT_NAMES = (
@@ -94,13 +94,13 @@ def _run(tmp_path: Path) -> RunArtifacts:
         {"_ng_task_index": 0, "_ng_rollout_index": 0, "reward": 1.0},
         {"_ng_task_index": 1, "_ng_rollout_index": 0, "reward": 0.0},
     ]
-    artifacts.rollouts_jsonl_fpath.write_bytes(b"".join(orjson.dumps(r) + b"\n" for r in rows))
+    artifacts.rollouts_jsonl_fpath.write_bytes(b"".join(json_codec.dumps(r) + b"\n" for r in rows))
     artifacts.materialized_inputs_jsonl_fpath.write_bytes(
-        b"".join(orjson.dumps({"_ng_task_index": t, "_ng_rollout_index": 0}) + b"\n" for t in range(2))
+        b"".join(json_codec.dumps({"_ng_task_index": t, "_ng_rollout_index": 0}) + b"\n" for t in range(2))
     )
     artifacts.failures_jsonl_fpath.write_bytes(b"")
     artifacts.aggregate_metrics_json_fpath.write_bytes(
-        orjson.dumps([{"agent_ref": {"name": "a"}, "agent_metrics": {"mean/reward": 0.5}, "key_metrics": {}}])
+        json_codec.dumps([{"agent_ref": {"name": "a"}, "agent_metrics": {"mean/reward": 0.5}, "key_metrics": {}}])
     )
     artifacts.resolved_config_yaml_fpath.write_text("model: m\n")
     stamp = artifacts.rollouts_jsonl_fpath.stat().st_mtime + 10
@@ -131,7 +131,7 @@ def test_a_complete_export_writes_a_version_1_receipt_of_what_it_sent(tmp_path: 
     artifacts = _run(tmp_path)
     result = _backend(artifacts).export(artifacts)
     assert result.state is ExportState.SUCCEEDED
-    receipt = orjson.loads(artifacts.export_done_fpath("mlflow").read_bytes())
+    receipt = json_codec.loads(artifacts.export_done_fpath("mlflow").read_bytes())
     assert receipt == {
         "version": 1,
         "run_id": "run-1",
@@ -189,7 +189,7 @@ def test_an_export_without_rollouts_cannot_claim_row_delivery(tmp_path: Path) ->
     backend = _backend(artifacts, upload_rollouts=False)
     assert backend.export(artifacts).state is ExportState.SUCCEEDED
     assert "rollouts" not in backend.calls
-    receipt = orjson.loads(artifacts.export_done_fpath("mlflow").read_bytes())
+    receipt = json_codec.loads(artifacts.export_done_fpath("mlflow").read_bytes())
     assert receipt["uploaded_rollouts"] is False
     errors = mlflow_errors(_collected_mlflow(artifacts), "FINISHED", observed_run_id="run-1")
     assert errors and all("upload" in e for e in errors)
@@ -261,12 +261,12 @@ def test_a_receipt_with_a_coerced_or_missing_field_fails_closed(tmp_path: Path, 
     artifacts = _run(tmp_path)
     assert _backend(artifacts).export(artifacts).state is ExportState.SUCCEEDED
     marker = artifacts.export_done_fpath("mlflow")
-    receipt = orjson.loads(marker.read_bytes())
+    receipt = json_codec.loads(marker.read_bytes())
     if change == "drop uploaded_rollouts":
         del receipt["uploaded_rollouts"]
     else:
         receipt.update(change)
-    marker.write_bytes(orjson.dumps(receipt))
+    marker.write_bytes(json_codec.dumps(receipt))
     written = marker.read_bytes()
     backend = _backend(artifacts)
     result = backend.export(artifacts)

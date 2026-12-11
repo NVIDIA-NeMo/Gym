@@ -14,7 +14,6 @@
 # limitations under the License.
 from urllib.parse import urlsplit
 
-import orjson
 import pytest
 from fastapi import Body, FastAPI, Request
 from fastapi.responses import JSONResponse
@@ -42,6 +41,7 @@ from nemo_gym.server_runtime.base_resources_server import (
     BaseVerifyResponse,
     SimpleResourcesServer,
 )
+from nemo_gym.utils import json_codec
 
 
 def _model_response(model: str, text: str = "") -> dict:
@@ -118,7 +118,7 @@ class _Agent(SimpleResponsesAPIAgent):
             url_path="/v1/responses",
             json=body.responses_create_params,
         )
-        response = orjson.loads(await policy.read())
+        response = json_codec.loads(await policy.read())
         tool = await self.server_client.post(
             server_name="resources",
             url_path="/tool",
@@ -133,7 +133,7 @@ class _Agent(SimpleResponsesAPIAgent):
                 "response": response,
             },
         )
-        return BaseVerifyResponse.model_validate(orjson.loads(await verify.read()))
+        return BaseVerifyResponse.model_validate(json_codec.loads(await verify.read()))
 
 
 class _Response:
@@ -207,7 +207,7 @@ async def test_verify_correlates_policy_and_judge_calls_and_preserves_raw_captur
             "responses_create_params": {"input": "solve"},
         },
     )
-    assert orjson.loads(await verify.read())["reward"] == 1.0
+    assert json_codec.loads(await verify.read())["reward"] == 1.0
 
     store = CaptureStore(capture_dir)
     capture_path = store.path_for("4-2")

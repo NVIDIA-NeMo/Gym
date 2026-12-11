@@ -40,7 +40,7 @@ import hashlib
 import json
 from typing import Any
 
-import orjson
+from nemo_gym.utils import json_codec
 
 
 # Increment when fingerprint canonicalization or hash layout changes.
@@ -286,10 +286,10 @@ def _tool_results_of(message: dict) -> list[tuple[str, str]]:
 def _canonical_json(value: Any) -> str:
     """Serialize JSON-compatible prompt content without losing structure."""
     try:
-        return orjson.dumps(value, option=orjson.OPT_SORT_KEYS).decode("utf-8")
-    except (TypeError, orjson.JSONEncodeError):
+        return json_codec.dumps(value, option=json_codec.OPT_SORT_KEYS).decode("utf-8")
+    except (TypeError, json_codec.JSONEncodeError):
         pass
-    # Valid JSON can contain integers beyond orjson's 64-bit range. Keep
+    # Valid JSON can contain integers beyond json_codec's 64-bit range. Keep
     # the fast path unchanged, but do not let the fallback coerce object
     # keys (e.g. 1 and "1") into the same fingerprint.
     try:

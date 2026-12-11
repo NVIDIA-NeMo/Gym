@@ -33,7 +33,7 @@ import zlib
 from pathlib import Path
 from typing import Callable, Optional
 
-import orjson
+from nemo_gym.utils import json_codec
 
 
 # From LiveCodeBench lcb_runner/prompts/code_generation.py — tells the model which code style to use
@@ -158,6 +158,6 @@ def _write_rows(rows: list, output_path: Path) -> Path:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with open(output_path, "wb") as f:
         for row in rows:
-            f.write(orjson.dumps(row) + b"\n")
+            f.write(json_codec.dumps(row) + b"\n")
     print(f"Wrote {len(rows)} problems to {output_path}")
     return output_path

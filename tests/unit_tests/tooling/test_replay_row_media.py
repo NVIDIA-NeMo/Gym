@@ -7,10 +7,10 @@ import importlib.util
 import sys
 from pathlib import Path
 
-import orjson
 import pytest
 
 from nemo_gym.models.model_call_capture import CaptureStore
+from nemo_gym.utils import json_codec
 from tests.unit_tests.rollouts.harness_capabilities.synthetic import evidence_record
 
 
@@ -32,7 +32,7 @@ def _rows(path: Path) -> list[bytes]:
     record["ng_agent_observations"]["records"][0]["conversation"][2]["output"] = image_output
     record["ng_trajectory"]["invocations"][0]["conversation"][2]["output"] = image_output
     record["ng_trajectory"]["tool_calls"][0]["output"] = image_output
-    lines = [orjson.dumps({"_ng_rollout_id": "9-0", "reward": 0.0}), orjson.dumps(record)]
+    lines = [json_codec.dumps({"_ng_rollout_id": "9-0", "reward": 0.0}), json_codec.dumps(record)]
     path.write_bytes(b"".join(line + b"\n" for line in lines))
     return lines
 
@@ -48,7 +48,7 @@ def test_convert_verifies_a_row_and_reports_what_it_stored(tmp_path: Path) -> No
 
     report = replay_row_media.convert(source, tmp_path / "out", line=1, capture_dir=capture_dir)
 
-    assert report["restored_identical"] and report["orjson_round_trip_identical"]
+    assert report["restored_identical"] and report["json_codec_round_trip_identical"]
     assert report["original_row_bytes"] == len(lines[1])
     assert (report["image_references"], report["unique_images"], report["blobs_written"]) == (3, 1, 1)
     assert report["referenced_row_bytes"] < report["original_row_bytes"] - 2 * len(IMAGE)
@@ -74,7 +74,7 @@ def test_main_exits_zero_on_a_verified_row(tmp_path: Path, capsys) -> None:
     _rows(source)
 
     assert replay_row_media.main(["convert", str(source), "--line", "0", "--out-dir", str(tmp_path / "out")]) == 0
-    assert orjson.loads(capsys.readouterr().out)["image_references"] == 0
+    assert json_codec.loads(capsys.readouterr().out)["image_references"] == 0
 
 
 @pytest.mark.parametrize("alias", ["same directory", "symlinked directory", "symlink", "hard link"])

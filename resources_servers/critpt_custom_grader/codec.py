@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Integration-owned value transport. Encode before JSON/orjson dataset boundaries.
+"""Integration-owned value transport. Encode before JSON dataset boundaries.
 
 Nodes: ["null"], ["bool", b], ["int", int_text], ["float", float_hex], ["fraction", num, den],
 ["decimal", decimal_text], ["nonfinite", "nan" | "inf" | "-inf"], ["complex", real_node, imag_node],

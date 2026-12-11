@@ -49,7 +49,6 @@ from enum import Enum
 from pathlib import Path
 from typing import Annotated, Any, ClassVar, Literal, Optional, Protocol, TypeVar, get_args
 
-import orjson
 from fastapi import APIRouter, FastAPI, Header, Request
 from fastapi.responses import JSONResponse
 from pydantic import (
@@ -85,6 +84,7 @@ from nemo_gym.telemetry.gym_metrics import (
     record_checkpoint_event,
     record_checkpoint_volume,
 )
+from nemo_gym.utils import json_codec
 
 
 LOGGER = logging.getLogger(__name__)
@@ -178,14 +178,14 @@ class ReleaseRequest(CheckpointRequest):
 def _check_json(value: Any) -> Any:
     """Accept only what JSON carries back unchanged, as ``JsonValue`` would, usually without walking the value.
 
-    ``orjson`` is the fast check.
+    ``json_codec`` is the fast check.
     It also rejects integers beyond 64 bits and values nested deeper than it supports, which JSON carries fine,
     so a rejection is checked again in Python.
-    ``orjson`` accepts some values the writer's ``json`` cannot write, such as ``datetime``;
+    ``json_codec`` accepts some values the writer's ``json`` cannot write, such as ``datetime``;
     for those the writer fails the commit with a ``CheckpointStateError`` naming the episode.
     """
     try:
-        orjson.dumps(value)
+        json_codec.dumps(value)
     except TypeError as error:
         try:
             plain = _plain_json(value)

@@ -9,7 +9,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-import orjson
 import pytest
 from fastapi.testclient import TestClient
 from multidict import CIMultiDict
@@ -20,6 +19,7 @@ from environment_servers.legacy_agent.app import LegacyAgentEnvironmentServer, L
 from nemo_gym.client import ServerClient
 from nemo_gym.config import AgentServerRef, BaseServerConfig
 from nemo_gym.server_runtime import SimpleServer
+from nemo_gym.utils import json_codec
 
 
 class _Upstream:
@@ -68,7 +68,7 @@ def _app(*responses: _Upstream) -> tuple[TestClient, _Client]:
 
 
 def test_run_relays_body_headers_and_cookies_to_the_agent() -> None:
-    body = orjson.dumps({"responses_create_params": {"input": "task"}, "_ng_task_index": 3})
+    body = json_codec.dumps({"responses_create_params": {"input": "task"}, "_ng_task_index": 3})
     app, client = _app(_Upstream(b'{"reward": 1.0}'))
 
     response = app.post(
@@ -102,7 +102,7 @@ def test_run_returns_upstream_status_and_repeated_set_cookie_headers() -> None:
 
 
 def test_aggregate_metrics_is_forwarded_to_the_agent() -> None:
-    app, client = _app(_Upstream(orjson.dumps({"agent_metrics": {"mean/reward": 0.5}})))
+    app, client = _app(_Upstream(json_codec.dumps({"agent_metrics": {"mean/reward": 0.5}})))
 
     response = app.post("/aggregate_metrics", json={"verify_responses": [{"_ng_task_index": 0, "reward": 0.5}]})
 
@@ -257,7 +257,7 @@ async def test_deadline_includes_response_body_read() -> None:
     server = LegacyAgentEnvironmentServer(config=_config(default_episode_timeout_seconds=0.01), server_client=client)
     request = SimpleNamespace(body=AsyncMock(return_value=b"{}"), headers={}, cookies={})
     response = await server.run_legacy(request)
-    payload = orjson.loads(response.body)
+    payload = json_codec.loads(response.body)
     event = payload["_ng_failure_events"][payload["_ng_failure_id"]]
     assert event["operation"] == "episode.deadline"
     assert "reward" not in payload

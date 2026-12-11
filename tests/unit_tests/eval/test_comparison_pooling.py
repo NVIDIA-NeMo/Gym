@@ -17,7 +17,6 @@ from math import sqrt
 from pathlib import Path
 from statistics import fmean, variance
 
-import orjson
 import pytest
 from scipy.stats import t, ttest_ind
 
@@ -28,6 +27,7 @@ from nemo_gym.eval.comparison.report import render_markdown, summary_lines, writ
 from nemo_gym.eval.comparison.runner import build_comparison_result, resolve_output_dir
 from nemo_gym.eval.comparison.schema import ComparisonConfig
 from nemo_gym.metrics.reward_profile import compute_aggregate_metrics
+from nemo_gym.utils import json_codec
 from nemo_gym.utils.path_utils import aggregate_metrics_path_for
 
 
@@ -65,7 +65,7 @@ def _write_run(tmp_path: Path, name: str, entries: list[dict]) -> str:
     path.parent.mkdir(parents=True, exist_ok=True)
     # The aggregation artifacts are sufficient; compare must never read this file.
     path.write_text("not JSONL", encoding="utf-8")
-    aggregate_metrics_path_for(path).write_bytes(orjson.dumps(entries))
+    aggregate_metrics_path_for(path).write_bytes(json_codec.dumps(entries))
     return str(path)
 
 
@@ -136,7 +136,7 @@ def test_sources_paths_counts_and_pooling_semantics_survive_reports(tmp_path):
         assert f"`{run_path}`" in markdown
         assert str(aggregate_metrics_path_for(Path(run_path))) in recap
     written = write_reports(result, tmp_path / "reports", "both")
-    payload = orjson.loads(next(path for path in written if path.suffix == ".json").read_bytes())
+    payload = json_codec.loads(next(path for path in written if path.suffix == ".json").read_bytes())
     assert len(payload["baseline"]["sources"]) == 2
     assert len(payload["candidates"]) == 1
     assert len(payload["candidates"][0]["sources"]) == 3

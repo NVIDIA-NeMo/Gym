@@ -8,7 +8,6 @@ import json
 from pathlib import Path
 from typing import Any
 
-import orjson
 import pytest
 
 from nemo_gym.artifacts.rollout_rows import _rollout_for_export
@@ -28,6 +27,7 @@ from nemo_gym.trajectory.row_media import (
     row_media_dirs,
     row_media_from_config,
 )
+from nemo_gym.utils import json_codec
 from tests.unit_tests.rollouts.harness_capabilities.synthetic import evidence_record
 
 
@@ -69,13 +69,13 @@ def _blobs(directory: Path) -> list[Path]:
 
 def test_a_referenced_row_restores_to_the_exact_bytes_it_was_written_as(tmp_path: Path) -> None:
     row = _row()
-    original = orjson.dumps(row)
+    original = json_codec.dumps(row)
     location = rollouts_media_location(tmp_path / "rollouts.jsonl", "3-0")
 
     stats = reference_row_media(row, location)
 
-    written = orjson.dumps(row)
-    evidence = orjson.dumps({key: row[key] for key in ("ng_agent_observations", "ng_trajectory")})
+    written = json_codec.dumps(row)
+    evidence = json_codec.dumps({key: row[key] for key in ("ng_agent_observations", "ng_trajectory")})
     assert SCREENSHOT.encode() not in evidence and OTHER.encode() not in evidence
     # Seven copies of two images were written; the two the harness output and task input hold remain.
     assert len(written) < len(original) * 2 // 7 + 4096
@@ -84,8 +84,8 @@ def test_a_referenced_row_restores_to_the_exact_bytes_it_was_written_as(tmp_path
     assert row[NG_ROW_MEDIA_KEY]["root"] == "rollouts_dir"
     assert row[NG_ROW_MEDIA_KEY]["dir"] == "rollouts_blobs/3-0"
     assert stats.references == len(row[NG_ROW_MEDIA_KEY]["blobs"]) == 5
-    restored = restore_row_media(orjson.loads(written), rollouts_dir=tmp_path)
-    assert orjson.dumps(restored) == original
+    restored = restore_row_media(json_codec.loads(written), rollouts_dir=tmp_path)
+    assert json_codec.dumps(restored) == original
 
 
 def test_each_image_is_stored_once_however_many_places_hold_it(tmp_path: Path) -> None:
@@ -219,7 +219,7 @@ async def test_the_exporter_projection_reads_rows_whose_files_and_videos_stay_in
     # The collector's own step, then the projection its upload spool writes.
     await _reference_rollout_row_media(record, [], rollouts)
     spooled = _rollout_for_export(record)
-    rollouts.write_bytes(orjson.dumps(record) + b"\n")
+    rollouts.write_bytes(json_codec.dumps(record) + b"\n")
     [exported] = BaseExporter._read_rollouts(RunArtifacts(rollouts))
 
     content = record["ng_trajectory"]["invocations"][0]["conversation"][-1]["content"]
@@ -242,12 +242,12 @@ def test_the_threshold_can_be_raised(tmp_path: Path) -> None:
 
 def test_a_row_without_large_data_urls_is_left_byte_identical(tmp_path: Path) -> None:
     row = {"reward": 0.5, "ng_trajectory": {"tool_calls": [{"output": "plain text"}]}}
-    original = orjson.dumps(row)
+    original = json_codec.dumps(row)
     location = rollouts_media_location(tmp_path / "r.jsonl", "1-0")
 
     stats = reference_row_media(row, location)
 
-    assert stats.references == 0 and orjson.dumps(row) == original
+    assert stats.references == 0 and json_codec.dumps(row) == original
     assert not location.directory.exists()
     assert restore_row_media(row) is row
 
@@ -275,7 +275,7 @@ def test_restoring_in_place_reuses_the_row(tmp_path: Path) -> None:
     restored = restore_row_media(row, rollouts_dir=tmp_path, in_place=True)
 
     assert restored is row and NG_ROW_MEDIA_KEY not in row
-    assert orjson.dumps(row) == orjson.dumps(_row())
+    assert json_codec.dumps(row) == json_codec.dumps(_row())
 
 
 def test_a_missing_blob_names_itself_and_where_it_was_looked_for(tmp_path: Path) -> None:
@@ -538,9 +538,9 @@ def test_a_conformance_bundle_restores_its_rows(tmp_path: Path) -> None:
     inline_dir, referenced_dir = tmp_path / "inline", tmp_path / "referenced"
     inline_dir.mkdir()
     referenced_dir.mkdir()
-    (inline_dir / "rollouts.jsonl").write_bytes(orjson.dumps(record) + b"\n")
+    (inline_dir / "rollouts.jsonl").write_bytes(json_codec.dumps(record) + b"\n")
     reference_row_media(record, rollouts_media_location(referenced_dir / "rollouts.jsonl", "0-0"))
-    (referenced_dir / "rollouts.jsonl").write_bytes(orjson.dumps(record) + b"\n")
+    (referenced_dir / "rollouts.jsonl").write_bytes(json_codec.dumps(record) + b"\n")
 
     _, inline_summary = conformance_cli.inspect_bundle(inline_dir / "rollouts.jsonl", output=tmp_path / "a")
     _, summary = conformance_cli.inspect_bundle(referenced_dir / "rollouts.jsonl", output=tmp_path / "b")
@@ -568,11 +568,11 @@ def test_atif_export_restores_referenced_rows_from_the_run(tmp_path: Path) -> No
     referenced = tmp_path / "referenced" / "rollouts.jsonl"
     inline.parent.mkdir()
     referenced.parent.mkdir()
-    inline.write_bytes(orjson.dumps(_atif_rollout()) + b"\n")
+    inline.write_bytes(json_codec.dumps(_atif_rollout()) + b"\n")
     row = _atif_rollout()
     reference_row_media(row, rollouts_media_location(referenced, "3-7"))
     assert row[NG_ROW_MEDIA_KEY]["blobs"]
-    referenced.write_bytes(orjson.dumps(row) + b"\n")
+    referenced.write_bytes(json_codec.dumps(row) + b"\n")
 
     export_rollouts_to_atif(_atif_config(inline, tmp_path / "inline-atif"))
     export_rollouts_to_atif(_atif_config(referenced, tmp_path / "referenced-atif"))
@@ -593,10 +593,10 @@ def test_atif_export_takes_the_capture_dir_of_a_file_without_a_saved_config(tmp_
     shard = tmp_path / "shard" / "rollouts-step_1.jsonl"
     inline.parent.mkdir()
     shard.parent.mkdir()
-    inline.write_bytes(orjson.dumps(_atif_rollout()) + b"\n")
+    inline.write_bytes(json_codec.dumps(_atif_rollout()) + b"\n")
     row = _atif_rollout()
     reference_row_media(row, capture_media_location(tmp_path / "captures", "3-7"))
-    shard.write_bytes(orjson.dumps(row) + b"\n")
+    shard.write_bytes(json_codec.dumps(row) + b"\n")
     export_rollouts_to_atif(_atif_config(inline, tmp_path / "inline-atif"))
 
     with pytest.raises(AtifExportError, match=r"\+model_call_capture_dir"):
@@ -715,7 +715,7 @@ def test_a_conformance_bundle_restores_rows_that_keep_their_media_with_the_captu
     record = _conformance_record()
     reference_row_media(record, capture_media_location(capture_dir, "0-0"))
     assert record[NG_ROW_MEDIA_KEY]["root"] == "model_call_capture_dir"
-    (run / "rollouts.jsonl").write_bytes(orjson.dumps(record) + b"\n")
+    (run / "rollouts.jsonl").write_bytes(json_codec.dumps(record) + b"\n")
     if found_through == "saved config":
         (run / "rollouts_resolved_config.yaml").write_text(f"model_call_capture_dir: {capture_dir}\n")
 
@@ -743,7 +743,7 @@ def test_a_conformance_report_never_shares_its_id_with_other_media(tmp_path: Pat
         (run / "rollouts_resolved_config.yaml").write_text(f"model_call_capture_dir: {capture_dir}\n")
     reference_row_media(record, location)
     bundle = run / "rollouts.jsonl"
-    bundle.write_bytes(orjson.dumps(record) + b"\n")
+    bundle.write_bytes(json_codec.dumps(record) + b"\n")
 
     first, _ = conformance_cli.inspect_bundle(bundle, output=tmp_path / "out")
     again, _ = conformance_cli.inspect_bundle(bundle, output=tmp_path / "out")

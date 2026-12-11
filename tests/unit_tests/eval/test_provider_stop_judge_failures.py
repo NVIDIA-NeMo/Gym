@@ -10,8 +10,6 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import Mock
 
-import orjson
-
 from nemo_gym.core.failure_kinds import quota_reset_text, quota_reset_unix
 from nemo_gym.eval.recovery.decision import RecoveryAction
 from nemo_gym.eval.rollout_reverification import due_judge_failures, rejudge_saved_judge_failures
@@ -19,6 +17,7 @@ from nemo_gym.rollouts.rollout_collection import _credentials_rejected_stop, _qu
 from nemo_gym.rollouts.rollout_records import logical_rollout_id
 from nemo_gym.rollouts.rollout_recovery import RunManifest
 from nemo_gym.rollouts.rollout_store import RolloutStore
+from nemo_gym.utils import json_codec
 from tests.unit_tests.eval.test_rejudge_saved_judge_failures import ANSWER, _decision, _verifier
 
 
@@ -39,7 +38,7 @@ def _job(tmp_path: Path, kind: str, reason: str, *, rollouts: int = 3) -> tuple[
     (job / "artifacts").mkdir(parents=True)
     rows = [{"_ng_task_index": i, "_ng_rollout_index": 0, "agent_ref": {"name": "agent"}} for i in range(rollouts)]
     source = job / "artifacts" / "source.jsonl"
-    source.write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in rows))
+    source.write_bytes(b"".join(json_codec.dumps(row) + b"\n" for row in rows))
     prepare = Mock(
         side_effect=lambda: (rows, RunManifest.create(source, rows, {}, {"agent": {"responses_api_agents": {}}}))
     )

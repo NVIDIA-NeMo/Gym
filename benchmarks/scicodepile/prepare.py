@@ -25,7 +25,7 @@ See this benchmark's README.
 import argparse
 from pathlib import Path
 
-import orjson
+from nemo_gym.utils import json_codec
 
 
 BENCHMARK_DIR = Path(__file__).parent
@@ -109,7 +109,7 @@ def prepare(output_path: Path = OUTPUT_FPATH) -> Path:
                     "primary_score_eligible": meta.get("primary_score_eligible"),
                 },
             }
-            f.write(orjson.dumps(out) + b"\n")
+            f.write(json_codec.dumps(out) + b"\n")
             n_written += 1
 
     print(f"Wrote {n_written} problems to {output_path}")

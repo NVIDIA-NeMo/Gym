@@ -18,12 +18,13 @@ The prepare_* functions in this file are written to exactly match the input obse
 
 from collections import Counter
 
-import orjson
 from app import VlmEvalKitResourcesServer
 from pandas import DataFrame
 from vlmeval.dataset.image_mcq import ImageMCQDataset
 from vlmeval.dataset.image_vqa import OCRBench
 from vlmeval.dataset.utils.multiple_choice import build_choices
+
+from nemo_gym.utils import json_codec
 
 
 def prepare_OCRBench():
@@ -61,7 +62,7 @@ def prepare_OCRBench():
             "category": vlmevalkit_row["category"],
             "benchmark_name": dataset_name,
         }
-        f.write(orjson.dumps(gym_row) + b"\n")
+        f.write(json_codec.dumps(gym_row) + b"\n")
 
 
 def prepare_MMBench_DEV_EN_V11():
@@ -139,7 +140,7 @@ Data head:
             # Choices is built here https://github.com/open-compass/VLMEvalKit/blob/00804217f868058f871f5ff252a7b9623c3475d9/vlmeval/dataset/utils/multiple_choice.py#L337
             "choices": build_choices(vlmevalkit_row),
         }
-        f.write(orjson.dumps(gym_row) + b"\n")
+        f.write(json_codec.dumps(gym_row) + b"\n")
 
 
 if __name__ == "__main__":

@@ -19,7 +19,7 @@ import struct
 from pathlib import Path
 from typing import Any
 
-import orjson
+from nemo_gym.utils import json_codec
 
 
 BENCHMARK_DIR = Path(__file__).resolve().parent
@@ -429,7 +429,7 @@ def prepare(
             if limit is not None and written >= limit:
                 break
             row = convert_record(
-                orjson.loads(raw_line),
+                json_codec.loads(raw_line),
                 include_hints=include_hints,
                 normalize_coords_1000=normalize_coords_1000,
             )
@@ -437,7 +437,7 @@ def prepare(
             if task_id in seen_ids:
                 raise ValueError(f"Duplicate task_id {task_id} in {source_jsonl}")
             seen_ids.add(task_id)
-            dst.write(orjson.dumps(row) + b"\n")
+            dst.write(json_codec.dumps(row) + b"\n")
             written += 1
 
     if limit is None and written != EXPECTED_TASK_COUNT:

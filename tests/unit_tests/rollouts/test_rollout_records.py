@@ -19,7 +19,6 @@ from contextlib import contextmanager
 from itertools import permutations, product
 from pathlib import Path
 
-import orjson
 import pytest
 
 from nemo_gym.config.config_types import ConfigError
@@ -35,6 +34,7 @@ from nemo_gym.rollouts.rollout_records import (
 )
 from nemo_gym.rollouts.rollout_recovery import RunManifest, manifest_path_for
 from nemo_gym.rollouts.rollout_store import RolloutStore
+from nemo_gym.utils import json_codec
 from nemo_gym.utils.path_utils import failures_path_for
 
 
@@ -42,7 +42,7 @@ from nemo_gym.utils.path_utils import failures_path_for
 def run(tmp_path):
     rows = [{"_ng_task_index": i, "_ng_rollout_index": 0, "agent_ref": {"name": "agent"}} for i in range(5)]
     output = tmp_path / "rollouts.jsonl"
-    materialized_path_for(output).write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in rows))
+    materialized_path_for(output).write_bytes(b"".join(json_codec.dumps(row) + b"\n" for row in rows))
     manifest = RunManifest.create(
         materialized_path_for(output), rows, {}, {"agent": {"responses_api_agents": {"impl": {}}}}
     )
@@ -74,7 +74,7 @@ def save(run, history, row, *, failure=None, reward=0.0, record_outcome=True):
         result.update(reward=reward, response={})
         target = output
     with target.open("ab") as file:
-        raw = orjson.dumps(result) + b"\n"
+        raw = json_codec.dumps(result) + b"\n"
         record = RolloutRecord(target, file.tell(), len(raw))
         file.write(raw)
         file.flush()
@@ -303,7 +303,7 @@ def test_large_tail_repair_scans_a_linear_amount_of_data(tmp_path, monkeypatch, 
     path.write_bytes(prefix + tail)
     scanned = 0
     original_open = Path.open
-    original_loads = orjson.loads
+    original_loads = json_codec.loads
 
     class CountedBytes(bytes):
         def __add__(self, other):
@@ -331,8 +331,8 @@ def test_large_tail_repair_scans_a_linear_amount_of_data(tmp_path, monkeypatch, 
 
     with monkeypatch.context() as patch:
         patch.setattr(Path, "open", tracked_open)
-        # orjson requires an exact built-in bytes object, not our scan counter.
-        patch.setattr(orjson, "loads", lambda raw: original_loads(bytes(raw)))
+        # json_codec requires an exact built-in bytes object, not our scan counter.
+        patch.setattr(json_codec, "loads", lambda raw: original_loads(bytes(raw)))
         if complete:
             prepare_append(path)
         else:
@@ -458,7 +458,7 @@ async def test_aggregation_can_replace_a_plain_projection_without_recovery_histo
         history.record_dispatch(rows[0])
         result = save(run, history, rows[0], reward=1.0)
     target = source.with_name("combined.jsonl")
-    target.write_bytes(orjson.dumps(result | {"reward": 0.0}) + b"\n")
+    target.write_bytes(json_codec.dumps(result | {"reward": 0.0}) + b"\n")
     target.chmod(0o640)
     destination = target
     if alias:
@@ -493,7 +493,7 @@ async def test_failed_merge_keeps_the_original_projection(run, monkeypatch, fail
     target = source.with_name("combined.jsonl")
     target.write_bytes(b'{"old": true}\n')
     before = {path.name: path.read_bytes() for path in source.parent.iterdir()}
-    dumps = orjson.dumps
+    dumps = json_codec.dumps
     replace = Path.replace
 
     def serialize(row, *args, **kwargs):
@@ -508,7 +508,7 @@ async def test_failed_merge_keeps_the_original_projection(run, monkeypatch, fail
             raise OSError("interrupted publication")
         return replace(path, destination)
 
-    monkeypatch.setattr(collection.orjson, "dumps", serialize)
+    monkeypatch.setattr(collection.json_codec, "dumps", serialize)
     if failure == "publication":
         monkeypatch.setattr(Path, "replace", publish)
     aggregate = AsyncMock()
@@ -523,7 +523,7 @@ async def test_failed_merge_keeps_the_original_projection(run, monkeypatch, fail
     if failure == "publication":
         # The shard list is written before the merged rows take their place. They never did, so it names
         # contents that are not there, and a recheck refuses rather than lend the shards to the old rows.
-        sources = orjson.loads(after.pop("combined_sources.json"))
+        sources = json_codec.loads(after.pop("combined_sources.json"))
         assert sources["merged_sha256"] != hashlib.sha256(target.read_bytes()).hexdigest()
     assert after == before
     aggregate.assert_not_called()
@@ -589,7 +589,7 @@ async def test_offline_aggregation_uses_newest_attempt_and_full_inventory(
     assert failures_path_for(output).read_bytes() == original_failures
     if merge_shards:
         assert [row["reward"] for row in read_records(merged)] == [0.0]
-    report = orjson.loads(
+    report = json_codec.loads(
         coverage_path_for(merged if merge_shards else merged.with_stem("merged_aggregate")).read_bytes()
     )
     assert (report["expected"], report["successful"], report["missing"], report["not_started"]) == (5, 1, 1, 1)
@@ -637,7 +637,7 @@ async def test_offline_aggregation_uses_newest_attempt_and_full_inventory(
     assert recorded == [(exported[-1], run_id)]
     assert report["coverage_known"] and not report["complete"]
     assert len(list(read_records(output))) == 2  # Aggregating does not rewrite history.
-    health = orjson.loads((merged.parent / "quality_summary.json").read_bytes())["run"]
+    health = json_codec.loads((merged.parent / "quality_summary.json").read_bytes())["run"]
     assert health["issues"]["rollout_duplicate_identity"] == 0
     assert health["artifacts"]["records"] == 1  # Same selected success as the score; not both attempts.
 
@@ -670,7 +670,7 @@ async def test_health_excludes_late_success_from_superseded_attempt(run, monkeyp
         )
     )
     assert scored == []
-    automatic = orjson.loads((target.parent / "quality_summary.json").read_bytes())["run"]
+    automatic = json_codec.loads((target.parent / "quality_summary.json").read_bytes())["run"]
     standalone = run_health_checks(output, workers=1, output_dir=output.parent / "standalone").summary["run"]
     assert (automatic["artifacts"]["records"], standalone["artifacts"]["records"]) == (0, 0)
 
@@ -682,7 +682,7 @@ async def test_legacy_aggregation_cannot_claim_complete_without_inventory(tmp_pa
 
     output = tmp_path / "legacy.jsonl"
     output.write_bytes(
-        orjson.dumps({"_ng_task_index": 0, "_ng_rollout_index": 0, "reward": 1.0, "mask_sample": masked}) + b"\n"
+        json_codec.dumps({"_ng_task_index": 0, "_ng_rollout_index": 0, "reward": 1.0, "mask_sample": masked}) + b"\n"
     )
 
     async def aggregate(*args, raise_on_error=True, export=True, timeout_s=None):
@@ -698,7 +698,7 @@ async def test_legacy_aggregation_cannot_claim_complete_without_inventory(tmp_pa
             input_glob=str(output), output_jsonl_fpath=str(merged), disable_health_check=True
         )
     )
-    report = orjson.loads(coverage_path_for(merged).read_bytes())
+    report = json_codec.loads(coverage_path_for(merged).read_bytes())
     assert report["expected"] is None and report["missing"] is None and report["not_started"] is None
     assert (report["measured"], report["masked"]) == (int(not masked), int(masked))
     assert not report["coverage_known"] and not report["complete"]
@@ -723,7 +723,7 @@ async def test_aggregation_records_the_run_summary_for_otel_with_or_without_a_tr
     import nemo_gym.rollouts.rollout_collection as collection
 
     output = tmp_path / "legacy.jsonl"
-    output.write_bytes(orjson.dumps({"_ng_task_index": 0, "_ng_rollout_index": 0, "reward": 1.0}) + b"\n")
+    output.write_bytes(json_codec.dumps({"_ng_task_index": 0, "_ng_rollout_index": 0, "reward": 1.0}) + b"\n")
 
     async def aggregate(*args, raise_on_error=True, export=True, timeout_s=None):
         return None
@@ -762,9 +762,9 @@ async def test_legacy_repeated_explicit_ids_remain_aggregatable(tmp_path, monkey
         for index in range(2)
     ]
     records = [row | {"reward": float(index), "response": {}} for index, row in enumerate(rows)]
-    output.write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in records))
+    output.write_bytes(b"".join(json_codec.dumps(row) + b"\n" for row in records))
     inventory = materialized_path_for(output)
-    inventory.write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in rows))
+    inventory.write_bytes(b"".join(json_codec.dumps(row) + b"\n" for row in rows))
     original = output.read_bytes(), inventory.read_bytes()
     scored = []
 
@@ -780,12 +780,12 @@ async def test_legacy_repeated_explicit_ids_remain_aggregatable(tmp_path, monkey
         )
     )
     assert scored == records
-    coverage = orjson.loads(
+    coverage = json_codec.loads(
         coverage_path_for(target if merge_shards else target.with_stem(target.stem + "_aggregate")).read_bytes()
     )
     assert coverage["successful"] == 2 and not coverage["coverage_known"]
     assert coverage["expected"] is None
-    automatic = orjson.loads((target.parent / "quality_summary.json").read_bytes())["run"]
+    automatic = json_codec.loads((target.parent / "quality_summary.json").read_bytes())["run"]
     standalone = run_health_checks(output, workers=1, output_dir=tmp_path / "health").summary["run"]
     assert automatic == standalone
     assert automatic["artifacts"]["records"] == 2
@@ -805,7 +805,7 @@ async def test_aggregation_reports_journal_failure_classes(run, monkeypatch, cap
         save(run, history, rows[1], failure="judge_failed")
     if mixed_legacy:
         output.with_name("rollouts_legacy.jsonl").write_bytes(
-            orjson.dumps(rows[0] | {"reward": 0, "response": {}}) + b"\n"
+            json_codec.dumps(rows[0] | {"reward": 0, "response": {}}) + b"\n"
         )
 
     async def aggregate(*args, raise_on_error=True, export=True, timeout_s=None):
@@ -871,7 +871,7 @@ def test_resume_rejects_incompatible_saved_failure_contract(run, invalid, import
         "failure": {"failure_reason": "Judge unavailable", "terminal": False, "failure_kind": "judge_failed"},
     } | invalid
     sidecar = failures_path_for(output)
-    sidecar.write_bytes(orjson.dumps(saved) + b"\n")
+    sidecar.write_bytes(json_codec.dumps(saved) + b"\n")
     before = sidecar.read_bytes()
     with pytest.raises(ConfigError, match="Invalid saved failure record"):
         RolloutRecords.load(output, manifest, import_legacy=import_legacy)

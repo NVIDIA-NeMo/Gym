@@ -23,7 +23,6 @@ from pathlib import Path
 from time import gmtime, strftime, time
 from typing import Any, ClassVar, Iterator, Optional
 
-import orjson
 from mlflow import MlflowClient
 from mlflow.entities import Metric, Param, RunTag
 from mlflow.exceptions import MlflowException
@@ -68,6 +67,7 @@ from nemo_gym.artifacts.run_artifacts import RunArtifacts
 from nemo_gym.config.config_types import ConfigError, MLFlowConfig, RunExportConfig, UploadRolloutsConfigMixin
 from nemo_gym.config.global_config import ROLLOUT_INDEX_KEY_NAME, TASK_INDEX_KEY_NAME
 from nemo_gym.config.secret_utils import hide_secrets_in_container
+from nemo_gym.utils import json_codec
 from nemo_gym.utils.path_utils import task_selection_path_for
 from nemo_gym.utils.task_ids import read_task_selection_record, task_ids_digest, task_selection
 
@@ -112,7 +112,7 @@ def _config_payload(config_dict: DictConfig) -> dict[str, Any]:
             result[key] = value
         return result
 
-    encoded = orjson.dumps(OmegaConf.to_container(config_dict, resolve=False), option=orjson.OPT_NON_STR_KEYS)
+    encoded = json_codec.dumps(OmegaConf.to_container(config_dict, resolve=False), option=json_codec.OPT_NON_STR_KEYS)
     return json.loads(encoded, object_pairs_hook=unique_keys)
 
 
@@ -308,7 +308,7 @@ class MLflowExporter(BaseExporter):
 
     @staticmethod
     def _payload_digest(payload: Any) -> bytes:
-        return hashlib.sha256(orjson.dumps(payload, option=orjson.OPT_SORT_KEYS)).digest()
+        return hashlib.sha256(json_codec.dumps(payload, option=json_codec.OPT_SORT_KEYS)).digest()
 
     def _log_metrics(self, metrics: dict[str, Any], step: Optional[int] = None) -> None:
         client, run_id = self._active()
@@ -347,10 +347,10 @@ class MLflowExporter(BaseExporter):
                 return
         # One JSON blob per row, matching the W&B rollouts table: rollouts have no stable column
         # set across environments. `log_table` appends when the artifact already exists.
-        rows = [orjson.dumps(rollout).decode() for rollout in rollouts]
+        rows = [json_codec.dumps(rollout).decode() for rollout in rollouts]
         client.log_table(run_id, data={"Rollout": rows}, artifact_file=self.ROLLOUTS_ARTIFACT_FILE)
         # log_table uploads synchronously. Record only the exact serialized payload acknowledged by that call.
-        self._delivered_rollouts.update(self._payload_digest(orjson.loads(row)) for row in rows)
+        self._delivered_rollouts.update(self._payload_digest(json_codec.loads(row)) for row in rows)
 
     def _retain_operation(self, operation: Any) -> None:
         if operation is not None:
@@ -402,7 +402,7 @@ class MLflowExporter(BaseExporter):
                 from nemo_gym.artifacts.rollout_rows import NG_DISPATCH_DRAINED_KEY, _rollout_for_export
 
                 with artifacts.rollouts_jsonl_fpath.open("rb") as stream:
-                    rows = (orjson.loads(line) for line in stream if line.strip())
+                    rows = (json_codec.loads(line) for line in stream if line.strip())
                     expected = Counter(
                         self._payload_digest(_rollout_for_export(row))
                         for row in rows
@@ -415,7 +415,7 @@ class MLflowExporter(BaseExporter):
                 raise RuntimeError("Tracking service returned a different run.")
             health_version = health_source_artifacts(artifacts, version)
             metrics = flatten_aggregate_metrics(
-                orjson.loads(artifacts.aggregate_metrics_json_fpath.read_bytes()), source_artifacts=health_version
+                json_codec.loads(artifacts.aggregate_metrics_json_fpath.read_bytes()), source_artifacts=health_version
             )
             if not metrics:
                 raise RuntimeError("Final aggregate has no delivery evidence.")
@@ -440,7 +440,7 @@ class MLflowExporter(BaseExporter):
                 raise RuntimeError("Run artifacts changed during live delivery verification.")
             _write_marker_atomically(
                 marker,
-                orjson.dumps(
+                json_codec.dumps(
                     {
                         "version": 1,
                         "run_id": run_id,
@@ -465,7 +465,7 @@ class MLflowExporter(BaseExporter):
                 Path(client.download_artifacts(run_id, self.ROLLOUTS_ARTIFACT_FILE, tmpdir)).read_text()
             )
         column = table["columns"].index("Rollout")
-        rollouts = (orjson.loads(row[column]) for row in table["data"])
+        rollouts = (json_codec.loads(row[column]) for row in table["data"])
         return {_rollout_key(rollout) for rollout in rollouts if _landed(rollout)}
 
 

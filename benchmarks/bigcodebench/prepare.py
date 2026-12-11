@@ -22,7 +22,8 @@ import argparse
 from pathlib import Path
 
 import datasets
-import orjson
+
+from nemo_gym.utils import json_codec
 
 
 BIGCODEBENCH_VERSION = "v0.1.4"
@@ -75,7 +76,7 @@ def prepare(output_path: Path = DATA_DIR / "bigcodebench_benchmark.jsonl", split
                     "split": split,
                 },
             }
-            f.write(orjson.dumps(out) + b"\n")
+            f.write(json_codec.dumps(out) + b"\n")
             n_written += 1
 
     print(f"Wrote {n_written} problems to {output_path}")

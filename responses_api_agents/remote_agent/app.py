@@ -43,7 +43,6 @@ from traceback import print_exc
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
-import orjson
 from aiohttp import ClientOSError, ClientTimeout, ServerDisconnectedError
 from fastapi import Body, Request, Response
 from pydantic import ConfigDict, PrivateAttr, field_validator
@@ -75,7 +74,7 @@ from nemo_gym.core import (
 from nemo_gym.rollouts import NG_TERMINAL_KEY
 from nemo_gym.rollouts.health.timeouts import TimeoutEvent
 from nemo_gym.server_runtime import BaseRunRequest, BaseVerifyResponse
-from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
+from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint, json_codec
 
 
 REMOTE_AGENT_FAILURE_CLASS = "remote_agent_error"
@@ -317,7 +316,7 @@ class RemoteAgent(SimpleResponsesAPIAgent):
         remote_url = f"{self.config.agent_base_url}/v1/responses"
         # exclude_unset keeps the wire payload to the fields the dataset row (and the loop)
         # actually set, never materialized None defaults.
-        data = orjson.dumps(new_body.model_dump(exclude_unset=True))
+        data = json_codec.dumps(new_body.model_dump(exclude_unset=True))
         headers = {"Content-Type": "application/json"}
         timeout = ClientTimeout(total=self.config.remote_responses_timeout_secs)
 
@@ -386,8 +385,8 @@ class RemoteAgent(SimpleResponsesAPIAgent):
                 + f": {content[:500].decode(errors='replace')}"
             )
         try:
-            result = orjson.loads(content)
-        except orjson.JSONDecodeError as e:
+            result = json_codec.loads(content)
+        except json_codec.JSONDecodeError as e:
             raise RemoteAgentError(f"response is not valid JSON: {e}") from e
         if not isinstance(result, dict):
             raise RemoteAgentError(f"expected a JSON object from /v1/responses, got {type(result).__name__}")

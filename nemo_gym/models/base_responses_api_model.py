@@ -31,7 +31,6 @@ from contextlib import asynccontextmanager
 from typing import Any, ClassVar, Iterable, Optional, TypedDict
 from uuid import uuid4
 
-import orjson
 from aiohttp import ClientResponseError
 from anyio import CancelScope
 from fastapi import Body, FastAPI, HTTPException, Request, Response
@@ -111,6 +110,7 @@ from nemo_gym.server_runtime.request_handling.model_sampling import ModelSamplin
 from nemo_gym.server_runtime.request_handling.request_gzip import GzipRequestMiddleware
 from nemo_gym.telemetry.endpoints import traced_endpoint
 from nemo_gym.telemetry.span_groups import GymSpanGroup
+from nemo_gym.utils import json_codec
 from nemo_gym.utils.server_process import is_nemo_gym_fastapi_worker
 
 
@@ -266,8 +266,8 @@ class _BackendStreamingResponse(StreamingResponse):
             await _cancel_and_wait_for_backend(self.backend)
 
 
-def _orjson_dispatch_response(content: Any) -> Any:
-    """Serialize a completed non-streaming model response with orjson.
+def _json_dispatch_response(content: Any) -> Any:
+    """Serialize a completed non-streaming model response with ``json_codec``.
 
     FastAPI serializes a bare dictionary or Pydantic model with ``jsonable_encoder``.
     That function recursively visits every token ID and log probability before standard-library ``json.dumps`` runs.
@@ -280,7 +280,7 @@ def _orjson_dispatch_response(content: Any) -> Any:
         return content
     if isinstance(content, BaseModel):
         content = content.model_dump(mode="json", by_alias=True)
-    return Response(content=orjson.dumps(content), media_type="application/json")
+    return Response(content=json_codec.dumps(content), media_type="application/json")
 
 
 class ModelCheckpointConfig(BaseModel):
@@ -680,7 +680,7 @@ class SimpleResponsesAPIModel(BaseResponsesAPIModel, SimpleServer):
         if not body.get("stream"):
             params = _validate_responses_params(body)
             response = await self._invoke_responses(request, params)
-            dispatched = _orjson_dispatch_response(response)
+            dispatched = _json_dispatch_response(response)
             await self._finalize_served_response(response)
             return dispatched
 
@@ -858,7 +858,7 @@ class SimpleResponsesAPIModel(BaseResponsesAPIModel, SimpleServer):
         if body.get("stream") is not True:
             params = _validate_chat_params(body)
             response = await self._invoke_chat_completions(request, params)
-            dispatched = _orjson_dispatch_response(response)
+            dispatched = _json_dispatch_response(response)
             await self._finalize_served_response(response)
             return dispatched
 
@@ -1026,7 +1026,7 @@ class SimpleResponsesAPIModel(BaseResponsesAPIModel, SimpleServer):
         if body.get("stream"):
             return await self._stream_messages(request, body, params)
         anthropic_response = self._anthropic_response(body, await self._invoke_responses(request, params))
-        dispatched = _orjson_dispatch_response(anthropic_response)
+        dispatched = _json_dispatch_response(anthropic_response)
         await self._finalize_served_response(anthropic_response)
         return dispatched
 

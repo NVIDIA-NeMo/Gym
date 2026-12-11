@@ -12,7 +12,6 @@ import time
 from pathlib import Path
 from unittest.mock import AsyncMock
 
-import orjson
 import pytest
 from omegaconf import OmegaConf
 
@@ -34,6 +33,7 @@ from nemo_gym.rollouts.rollout_records import (
 )
 from nemo_gym.rollouts.rollout_recovery import IncompleteEvaluationError, RunManifest, manifest_path_for, run_lock
 from nemo_gym.rollouts.rollout_store import RolloutStore
+from nemo_gym.utils import json_codec
 from nemo_gym.utils.path_utils import failures_path_for
 from tests.unit_tests.rollouts.test_rollout_collection import FakeResponse, install_fake_server_client
 from tests.unit_tests.rollouts.test_rollout_recovery import runner_config  # noqa: F401
@@ -64,7 +64,7 @@ async def test_invalid_http_success_never_completes_evaluation(runner_config, mo
     runner_config.route_failures_to_sidecar = routing
     if native:
         Path(runner_config.input_jsonl_fpath).write_text(
-            orjson.dumps(
+            json_codec.dumps(
                 {
                     "task_id": {"taskset": "native", "task_id": "0"},
                     "task_input": {},
@@ -105,7 +105,7 @@ async def test_builtin_native_judge_failure_preserves_answer(runner_config, monk
     from omegaconf import OmegaConf
 
     Path(runner_config.input_jsonl_fpath).write_text(
-        orjson.dumps(
+        json_codec.dumps(
             {
                 "task_id": {"taskset": "native", "task_id": "0"},
                 "task_input": {},
@@ -343,7 +343,7 @@ def test_indexed_read_detects_in_place_identity_rewrite(prepared_run, field):
     before_inode = output.stat().st_ino
     [payload] = read_records(output)
     payload[field] = "x" * len(payload[field]) if field == "_ng_run_id" else 9
-    output.write_bytes(orjson.dumps(payload) + b"\n")
+    output.write_bytes(json_codec.dumps(payload) + b"\n")
     assert output.stat().st_ino == before_inode
     with pytest.raises(ConfigError, match="identity changed"):
         reader.selected("success")
@@ -353,10 +353,10 @@ def test_cli_incomplete_status_after_saved_budget_drain(tmp_path):
     from nemo_gym.cli.eval import _check_saved_completion
 
     output = tmp_path / "out.jsonl"
-    coverage_path_for(output).write_bytes(orjson.dumps({"complete": False, "successful": 2, "expected": 3}))
+    coverage_path_for(output).write_bytes(json_codec.dumps({"complete": False, "successful": 2, "expected": 3}))
     with pytest.raises(IncompleteEvaluationError, match="2/3"):
         _check_saved_completion(output)
-    coverage_path_for(output).write_bytes(orjson.dumps({"complete": True, "successful": 3, "expected": 3}))
+    coverage_path_for(output).write_bytes(json_codec.dumps({"complete": True, "successful": 3, "expected": 3}))
     _check_saved_completion(output)
 
 
@@ -483,7 +483,7 @@ async def test_native_result_schema_survives_collection_read_and_resume(runner_c
     from omegaconf import OmegaConf
 
     Path(runner_config.input_jsonl_fpath).write_bytes(
-        orjson.dumps({"task_id": {"taskset": "native", "task_id": "0"}, "task_input": {}}) + b"\n"
+        json_codec.dumps({"task_id": {"taskset": "native", "task_id": "0"}, "task_input": {}}) + b"\n"
     )
     runner_config.environment_server_routes = {"native": "environment"}
 
@@ -556,7 +556,7 @@ def test_interrupted_fresh_replacement_requires_repeating_fresh_command(prepared
     rows, _ = prepare()
     changed = [row | {"task": "new"} for row in rows]
     source = output.with_name("source.jsonl")
-    source.write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in changed))
+    source.write_bytes(b"".join(json_codec.dumps(row) + b"\n" for row in changed))
 
     def prepare_new():
         return changed, RunManifest.create(source, changed, {}, {"agent": {"responses_api_agents": {"impl": {}}}})
@@ -805,7 +805,7 @@ async def test_production_dispatch_reserves_before_http_when_the_write_is_delaye
 
     output = Path(runner_config.output_jsonl_fpath)
     Path(runner_config.input_jsonl_fpath).write_bytes(
-        b"".join(orjson.dumps(failing_row(task) | {"task": task}) + b"\n" for task in range(5))
+        b"".join(json_codec.dumps(failing_row(task) | {"task": task}) + b"\n" for task in range(5))
     )
     runner_config.num_samples_in_parallel = 2
     runner_config.dispatch_reservation_interval_s = 0.1
@@ -878,7 +878,7 @@ async def test_aggregate_output_alias_remains_readable_with_health_enabled(tmp_p
 
     source = tmp_path / "source.jsonl"
     source.write_bytes(
-        orjson.dumps({"_ng_task_index": 0, "_ng_rollout_index": 0, "reward": 1.0, "response": {}}) + b"\n"
+        json_codec.dumps({"_ng_task_index": 0, "_ng_rollout_index": 0, "reward": 1.0, "response": {}}) + b"\n"
     )
     target = tmp_path / "merged.jsonl"
     target.touch()
@@ -916,11 +916,11 @@ async def test_legacy_alias_readers_keep_the_alias_companions(prepared_run, fake
 
     output, prepare = prepared_run
     rows, _ = prepare()
-    output.write_bytes(orjson.dumps(rows[0] | {"reward": 0.0, "response": {"answer": "saved"}}) + b"\n")
+    output.write_bytes(json_codec.dumps(rows[0] | {"reward": 0.0, "response": {"answer": "saved"}}) + b"\n")
     alias = output.with_name("latest.jsonl")
     alias.symlink_to(output)
-    materialized_path_for(alias).write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in rows))
-    failures_path_for(alias).write_bytes(orjson.dumps(rows[1] | {"_ng_failure_class": "agent_run_error"}) + b"\n")
+    materialized_path_for(alias).write_bytes(b"".join(json_codec.dumps(row) + b"\n" for row in rows))
+    failures_path_for(alias).write_bytes(json_codec.dumps(rows[1] | {"_ng_failure_class": "agent_run_error"}) + b"\n")
     before = snapshot(output)
     assert run_health_checks(alias, workers=1).summary["run"]["artifacts"]["records"] == 1
     assert collection._expand_input_glob(f"{output},{alias}") == [str(alias)]
@@ -1147,7 +1147,7 @@ def test_cli_keeps_legacy_coverage_retryable(tmp_path, monkeypatch, report):
     import nemo_gym.cli.eval as cli
 
     output = tmp_path / "out.jsonl"
-    coverage_path_for(output).write_bytes(orjson.dumps(report))
+    coverage_path_for(output).write_bytes(json_codec.dumps(report))
     monkeypatch.setattr(
         cli,
         "get_global_config_dict",
@@ -1176,14 +1176,14 @@ async def test_resuming_without_new_outcomes_resets_progress(runner_config, monk
     client = install_fake_server_client(monkeypatch, AsyncMock(side_effect=post))
     await collection.RolloutCollectionHelper().run_from_config(runner_config)
     output = Path(runner_config.output_jsonl_fpath)
-    assert orjson.loads(coverage_path_for(output).read_bytes())["outcomes_recorded"] == 3
+    assert json_codec.loads(coverage_path_for(output).read_bytes())["outcomes_recorded"] == 3
     client.post.reset_mock()
     runner_config.resume_from_cache = True
     runner_config.dispatch_budget_s = 0
     runner_config.num_samples_in_parallel = 1
     await collection.RolloutCollectionHelper().run_from_config(runner_config)
     client.post.assert_not_awaited()
-    assert orjson.loads(coverage_path_for(output).read_bytes())["outcomes_recorded"] == 0
+    assert json_codec.loads(coverage_path_for(output).read_bytes())["outcomes_recorded"] == 0
     from nemo_gym.cli.eval import _check_saved_completion
 
     with pytest.raises(IncompleteEvaluationError) as error:
@@ -1262,7 +1262,7 @@ async def test_stale_reply_without_routing_explains_retry(runner_config, monkeyp
 
     runner_config.route_failures_to_sidecar = False
     Path(runner_config.input_jsonl_fpath).write_bytes(
-        orjson.dumps(
+        json_codec.dumps(
             {
                 "task_id": {"taskset": "native", "task_id": "0"},
                 "task_input": {},
@@ -1296,19 +1296,19 @@ async def test_reverify_writes_unambiguous_legacy_alias_layout(prepared_run, fak
     reverify = fake_reverification
     source, prepare = prepared_run
     rows, _ = prepare()
-    source.write_bytes(b"".join(orjson.dumps(row | {"reward": 0.0, "response": {}}) + b"\n" for row in rows))
-    materialized_path_for(source).write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in rows))
+    source.write_bytes(b"".join(json_codec.dumps(row | {"reward": 0.0, "response": {}}) + b"\n" for row in rows))
+    materialized_path_for(source).write_bytes(b"".join(json_codec.dumps(row) + b"\n" for row in rows))
     if mode == "append":
-        source.write_bytes(orjson.dumps(rows[0] | {"reward": 0.0, "response": {}}) + b"\n")
+        source.write_bytes(json_codec.dumps(rows[0] | {"reward": 0.0, "response": {}}) + b"\n")
         failures_path_for(source).write_bytes(
-            orjson.dumps(rows[1] | {"_ng_failure_class": "judge_failed", "response": {}}) + b"\n"
+            json_codec.dumps(rows[1] | {"_ng_failure_class": "judge_failed", "response": {}}) + b"\n"
         )
     target = source.with_name("rescored.jsonl")
-    target.write_bytes(orjson.dumps(rows[0] | {"reward": 0.5, "response": {}}) + b"\n")
+    target.write_bytes(json_codec.dumps(rows[0] | {"reward": 0.5, "response": {}}) + b"\n")
     alias = source.with_name("latest.jsonl")
     alias.symlink_to(target)
     failures = failures_path_for(alias)
-    failures.write_bytes(orjson.dumps(rows[1] | {"_ng_failure_class": "judge_failed"}) + b"\n")
+    failures.write_bytes(json_codec.dumps(rows[1] | {"_ng_failure_class": "judge_failed"}) + b"\n")
     before = failures.read_bytes()
     await reverify.RolloutReverificationHelper().run_from_config(
         reverify.RolloutReverificationConfig(
@@ -1671,7 +1671,7 @@ def test_reverify_fresh_overwrite_refuses_competing_legacy_alias_companions(tmp_
 def test_saved_coverage_without_progress_or_retries_exits_76(tmp_path):
     output = tmp_path / "out.jsonl"
     coverage_path_for(output).write_bytes(
-        orjson.dumps(
+        json_codec.dumps(
             {
                 "complete": False,
                 "expected": 2,
@@ -1692,7 +1692,7 @@ def test_saved_coverage_without_progress_or_retries_exits_76(tmp_path):
 def test_exit_1_message_names_the_infrastructure_retry_limit(tmp_path):
     output = tmp_path / "out.jsonl"
     coverage_path_for(output).write_bytes(
-        orjson.dumps({"complete": False, "expected": 2, "successful": 1, "retryable": 1, "outcomes_recorded": 0})
+        json_codec.dumps({"complete": False, "expected": 2, "successful": 1, "retryable": 1, "outcomes_recorded": 0})
     )
     with pytest.raises(IncompleteEvaluationError) as error:
         _check_saved_completion(output)
@@ -1784,7 +1784,7 @@ def test_reply_without_episode_result_or_failure_carries_a_typed_cause(reply):
 async def test_flat_reply_to_an_episode_request_becomes_a_typed_failure_row(runner_config, monkeypatch):
     runner_config.route_failures_to_sidecar = True
     Path(runner_config.input_jsonl_fpath).write_text(
-        orjson.dumps({"task_id": {"taskset": "native", "task_id": "0"}, "task_input": {}}).decode() + "\n"
+        json_codec.dumps({"task_id": {"taskset": "native", "task_id": "0"}, "task_input": {}}).decode() + "\n"
     )
     runner_config.environment_server_routes = {"native": "environment"}
     client = install_fake_server_client(
@@ -1808,7 +1808,8 @@ def _native_run(runner_config, monkeypatch, tasks, reply_for):
     runner_config.route_failures_to_sidecar = True
     Path(runner_config.input_jsonl_fpath).write_text(
         "".join(
-            orjson.dumps({"task_id": {"taskset": "native", "task_id": str(i)}, "task_input": {}}).decode() + chr(10)
+            json_codec.dumps({"task_id": {"taskset": "native", "task_id": str(i)}, "task_input": {}}).decode()
+            + chr(10)
             for i in range(tasks)
         )
     )

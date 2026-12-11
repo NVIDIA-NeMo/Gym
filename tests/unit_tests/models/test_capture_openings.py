@@ -7,11 +7,11 @@ import hashlib
 from pathlib import Path
 from typing import Any
 
-import orjson
 import pytest
 
 from nemo_gym.models.capture_format import CAPTURE_FORMAT_KEY, OPENING_KEY, opening_key
 from nemo_gym.models.model_call_capture import CaptureStore
+from nemo_gym.utils import json_codec
 
 
 _POLICY = {"type": "responses_api_models", "name": "policy_model"}
@@ -135,7 +135,9 @@ def test_no_blob_is_read(tmp_path: Path) -> None:
 
 
 def _write_lines(store: CaptureStore, *lines: dict) -> None:
-    store.path_for("0-0").write_bytes(b"".join(orjson.dumps(line, option=orjson.OPT_APPEND_NEWLINE) for line in lines))
+    store.path_for("0-0").write_bytes(
+        b"".join(json_codec.dumps(line, option=json_codec.OPT_APPEND_NEWLINE) for line in lines)
+    )
 
 
 _VALID = {"model_call_id": "valid", "request": {"input": [{"role": "user", "content": "task"}]}}

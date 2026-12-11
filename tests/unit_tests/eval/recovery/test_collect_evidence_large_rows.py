@@ -300,10 +300,9 @@ def test_an_identity_above_the_cap_still_fails_loudly(tmp_path: Path) -> None:
 
 
 def _tool_call_trajectory(output: Any) -> bytes:
-    """A trajectory whose one tool call holds ``output``, serialized with ``orjson`` as ``RolloutStore`` writes it."""
-    import orjson
-
+    """A trajectory whose one tool call holds ``output``, serialized with ``json_codec`` as ``RolloutStore`` writes it."""
     from nemo_gym.trajectory.trajectory_record import TrajectoryToolCall
+    from nemo_gym.utils import json_codec
 
     call = TrajectoryToolCall(
         invocation_id="i0", tool_call_id="tc0", tool_name="read", status="completed", output=output
@@ -311,7 +310,7 @@ def _tool_call_trajectory(output: Any) -> bytes:
     assert TrajectoryToolCall.model_validate(call.model_dump(mode="json")).output == output
     trajectory = json.loads(_trajectory("a", b"y"))
     trajectory["tool_calls"] = [call.model_dump(mode="json")]
-    return orjson.dumps(trajectory)
+    return json_codec.dumps(trajectory)
 
 
 @pytest.mark.parametrize(

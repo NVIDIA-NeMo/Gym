@@ -16,8 +16,6 @@
 
 from pathlib import Path
 
-import orjson
-
 from nemo_gym.config.config_types import ConfigError
 from nemo_gym.eval.comparison.schema import ReportFormat
 from nemo_gym.eval.comparison.suite.schema import (
@@ -26,6 +24,7 @@ from nemo_gym.eval.comparison.suite.schema import (
     SuiteStatistics,
     summary_sources,
 )
+from nemo_gym.utils import json_codec
 
 
 def _number(value: float | None) -> str:
@@ -206,6 +205,6 @@ def write_suite_reports(result: SuiteComparisonResult, output_dir: Path, report_
         written.append(path)
     if report_format in ("json", "both"):
         path = output_dir / "suite_compare_report.json"
-        path.write_bytes(orjson.dumps(result.model_dump(mode="json"), option=orjson.OPT_INDENT_2) + b"\n")
+        path.write_bytes(json_codec.dumps(result.model_dump(mode="json"), option=json_codec.OPT_INDENT_2) + b"\n")
         written.append(path)
     return written

@@ -14,12 +14,12 @@
 # limitations under the License.
 from unittest.mock import AsyncMock, MagicMock
 
-import orjson
 import pytest
 from pydantic import BaseModel, ConfigDict
 
 from nemo_gym.core.episode_context import VERIFIER_INVOCATION_HEADER
 from nemo_gym.core.typed_exceptions import NgFailureEvent
+from nemo_gym.utils import json_codec
 from nemo_gym.verification.judge import (
     JudgeError,
     _judge_retry_wait_s,
@@ -123,7 +123,7 @@ class TestJudgeFailsafe:
         req = _Req(response={"final": "answer"})
         # FastAPI injects by keyword (kwargs["body"]); direct callers pass positionally.
         out = await (judge_failsafe(verify)(body=req) if by_keyword else judge_failsafe(verify)(req))
-        data = orjson.loads(out.body)
+        data = json_codec.loads(out.body)
         assert data["reward"] == 0.0
         assert data["mask_sample"] is True
         assert data["failure_kind"] == "judge_failed"
@@ -141,7 +141,7 @@ class TestJudgeFailsafe:
         async def verify(body):
             raise JudgeError("judge 503")
 
-        data = orjson.loads((await judge_failsafe(verify, placeholder_reward=3.0)(_Req(response={}))).body)
+        data = json_codec.loads((await judge_failsafe(verify, placeholder_reward=3.0)(_Req(response={}))).body)
         assert (data["reward"], data["mask_sample"], data["_ng_failure_class"]) == (3.0, True, "judge_failed")
 
     @pytest.mark.asyncio
@@ -149,7 +149,7 @@ class TestJudgeFailsafe:
         async def verify(body):
             raise JudgeError("no verdict in 3 attempts", failure_kind="judge_unparseable")
 
-        data = orjson.loads((await judge_failsafe(verify)(_Req(response={"final": "answer"}))).body)
+        data = json_codec.loads((await judge_failsafe(verify)(_Req(response={"final": "answer"}))).body)
         # The kind is the parser's; the routing class stays judge_failed, so --judge-failed-only re-judges it.
         assert (data["failure_kind"], data["_ng_failure_class"], data["mask_sample"]) == (
             "judge_unparseable",
@@ -176,7 +176,7 @@ class TestJudgeFailsafe:
             instance_config=instance_config,
         )
         original = request.model_dump()
-        data = orjson.loads((await judge_failsafe(verify)(request)).body)
+        data = json_codec.loads((await judge_failsafe(verify)(request)).body)
         assert data["mask_sample"] is True and data["failure_kind"] == "judge_failed"
         assert data["instance_config"] == {
             **(instance_config if isinstance(instance_config, dict) else {}),
@@ -210,7 +210,7 @@ async def test_failsafe_keeps_judge_boundary_above_typed_model_cause():
         await reraise_judge_errors(rejected())
 
     result = await verify(_Req(response={"saved": "answer"}))
-    data = orjson.loads(result.body)
+    data = json_codec.loads(result.body)
     assert data["failure_kind"] == "judge_failed"
     assert data["_ng_failure_class"] == "judge_failed"
     assert data["mask_sample"] is True
@@ -243,7 +243,7 @@ async def test_failsafe_preserves_specific_typed_judge_error_under_own_boundary(
 
         return await reraise_judge_errors(failed_call())
 
-    data = orjson.loads((await verify(_Req())).body)
+    data = json_codec.loads((await verify(_Req())).body)
     assert data["failure_kind"] == "judge_failed"
     events = data["_ng_failure_events"]
     boundary = events[data["_ng_failure_id"]]
@@ -277,7 +277,7 @@ async def test_a_judge_unparseable_event_is_a_judge_failure_and_keeps_its_kind()
         raise event
 
     assert is_judge_failure(event)
-    data = orjson.loads((await judge_failsafe(verify)(_Req(response={"final": "answer"}))).body)
+    data = json_codec.loads((await judge_failsafe(verify)(_Req(response={"final": "answer"}))).body)
     assert (data["failure_kind"], data["_ng_failure_class"], data["mask_sample"]) == (
         "judge_unparseable",
         "judge_failed",
@@ -467,7 +467,7 @@ async def test_three_503s_mask_the_row_and_journal_all_three_attempts(judge_back
         reply = await _graded_verify(client)(_Req(response={"saved": "answer"}))
         observed = log.reply_report(None)
 
-    row = orjson.loads(reply.body)
+    row = json_codec.loads(reply.body)
     assert (row["reward"], row["mask_sample"], row["failure_kind"]) == (0.0, True, "judge_failed")
     assert row["response"] == {"saved": "answer"}
     assert client.post.await_count == 3
@@ -485,7 +485,7 @@ async def test_a_400_masks_the_row_after_one_attempt(judge_backoffs):
 
     client = _judge(_http_reply(400), _http_reply(200, b'{"verdict": "CORRECT"}'))
     with RequestFailureLog.capture() as log:
-        row = orjson.loads((await _graded_verify(client)(_Req())).body)
+        row = json_codec.loads((await _graded_verify(client)(_Req())).body)
         observed = log.reply_report(None)
 
     assert row["mask_sample"] is True and row["failure_kind"] == "judge_failed"

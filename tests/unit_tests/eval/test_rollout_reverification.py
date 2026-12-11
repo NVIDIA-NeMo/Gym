@@ -22,7 +22,6 @@ from copy import deepcopy
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
-import orjson
 import pytest
 from pydantic import ValidationError
 
@@ -80,6 +79,7 @@ from nemo_gym.eval.rollout_reverification import (
 from nemo_gym.rollouts.rollout_collection import NG_OMITTED_ROLLOUT_KEY, NG_TERMINAL_KEY
 from nemo_gym.server_runtime.base_resources_server import ReverifyMode
 from nemo_gym.trajectory.atif_reverification import AtifProjectionError
+from nemo_gym.utils import json_codec
 from nemo_gym.utils.path_utils import aggregation_sources_path_for
 from tests.helpers.reverification import build_reverification_payload
 
@@ -670,7 +670,7 @@ class TestRolloutVerifyDebugSummary:
 
 class TestYieldInputsAndRolloutsPaired:
     def _write_jsonl(self, path: Path, rows: list) -> None:
-        path.write_bytes(b"\n".join(orjson.dumps(r) for r in rows) + b"\n")
+        path.write_bytes(b"\n".join(json_codec.dumps(r) for r in rows) + b"\n")
 
     def test_pairs_input_and_rollout_by_task_and_rollout_index(self, tmp_path: Path) -> None:
         inputs = [
@@ -1108,24 +1108,24 @@ class TestSeedOutputWithSuccesses:
     def test_copies_all_rows_verbatim_and_returns_their_keys(self, tmp_path: Path) -> None:
         src = tmp_path / "successes.jsonl"
         rows = [{TASK_INDEX_KEY_NAME: i, ROLLOUT_INDEX_KEY_NAME: 0, "reward": float(i)} for i in range(3)]
-        src.write_bytes(b"\n".join(orjson.dumps(r) for r in rows) + b"\n")
+        src.write_bytes(b"\n".join(json_codec.dumps(r) for r in rows) + b"\n")
         out = tmp_path / "output.jsonl"
 
         keys = _seed_output_with_successes(src, out)
 
         assert keys == {(0, 0), (1, 0), (2, 0)}
-        seeded = [orjson.loads(line) for line in out.read_bytes().splitlines() if line.strip()]
+        seeded = [json_codec.loads(line) for line in out.read_bytes().splitlines() if line.strip()]
         assert seeded == rows
 
     @pytest.mark.parametrize("seeds", [True, False], ids=["seeds a row", "seeds nothing"])
     def test_drops_the_shard_list_only_when_it_seeds(self, tmp_path: Path, seeds: bool) -> None:
         """Seeded rows are not the merged ones an aggregation listed shards for; with none seeded, they still are."""
         out = tmp_path / "output.jsonl"
-        out.write_bytes(orjson.dumps({TASK_INDEX_KEY_NAME: 0, ROLLOUT_INDEX_KEY_NAME: 0}) + b"\n")
+        out.write_bytes(json_codec.dumps({TASK_INDEX_KEY_NAME: 0, ROLLOUT_INDEX_KEY_NAME: 0}) + b"\n")
         src = tmp_path / "successes.jsonl"
         tasks = (0, 1) if seeds else (0,)
         src.write_bytes(
-            b"".join(orjson.dumps({TASK_INDEX_KEY_NAME: t, ROLLOUT_INDEX_KEY_NAME: 0}) + b"\n" for t in tasks)
+            b"".join(json_codec.dumps({TASK_INDEX_KEY_NAME: t, ROLLOUT_INDEX_KEY_NAME: 0}) + b"\n" for t in tasks)
         )
         aggregation_sources_path_for(out).write_text("{}")
 
@@ -1147,28 +1147,28 @@ class TestSeedOutputWithSuccesses:
     def test_normalizes_missing_trailing_newline_and_skips_blanks(self, tmp_path: Path) -> None:
         src = tmp_path / "successes.jsonl"
         # two keyless rows (no task/rollout index), second without a trailing newline, plus a blank line
-        src.write_bytes(orjson.dumps({"a": 1}) + b"\n\n" + orjson.dumps({"a": 2}))
+        src.write_bytes(json_codec.dumps({"a": 1}) + b"\n\n" + json_codec.dumps({"a": 2}))
         out = tmp_path / "output.jsonl"
 
         keys = _seed_output_with_successes(src, out)
 
         assert keys == set()  # keyless rows contribute no dedup keys
         lines = out.read_bytes().splitlines()
-        assert [orjson.loads(line) for line in lines] == [{"a": 1}, {"a": 2}]  # still written
+        assert [json_codec.loads(line) for line in lines] == [{"a": 1}, {"a": 2}]  # still written
 
     def test_returns_all_output_keys_incl_prior_rows_and_does_not_duplicate(self, tmp_path: Path) -> None:
         """The returned set is every key present in the output afterward — including a row already in the
         output that is NOT in the successes source (e.g. a prior-recovered row) — and nothing is duplicated."""
         row = lambda t: {TASK_INDEX_KEY_NAME: t, ROLLOUT_INDEX_KEY_NAME: 0, "reward": 1.0}
         src = tmp_path / "successes.jsonl"
-        src.write_bytes(b"\n".join(orjson.dumps(row(t)) for t in (1, 2)) + b"\n")  # successes = tasks 1, 2
+        src.write_bytes(b"\n".join(json_codec.dumps(row(t)) for t in (1, 2)) + b"\n")  # successes = tasks 1, 2
         out = tmp_path / "output.jsonl"
-        out.write_bytes(orjson.dumps(row(0)) + b"\n")  # task 0 already in output, NOT in the source
+        out.write_bytes(json_codec.dumps(row(0)) + b"\n")  # task 0 already in output, NOT in the source
 
         keys = _seed_output_with_successes(src, out)
 
         assert keys == {(0, 0), (1, 0), (2, 0)}  # union of pre-existing (0) + seeded successes (1, 2)
-        seeded = [orjson.loads(line) for line in out.read_bytes().splitlines() if line.strip()]
+        seeded = [json_codec.loads(line) for line in out.read_bytes().splitlines() if line.strip()]
         assert sorted(r[TASK_INDEX_KEY_NAME] for r in seeded) == [0, 1, 2]  # no duplicate of task 0
 
     @pytest.mark.parametrize("managed", [False, True], ids=["rows file", "managed run"])
@@ -1196,7 +1196,7 @@ class TestSeedOutputWithSuccesses:
         rows = [{TASK_INDEX_KEY_NAME: task, ROLLOUT_INDEX_KEY_NAME: 0} for task in range(2)]
         inline = []
         if managed:
-            (source.parent / "input.jsonl").write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in rows))
+            (source.parent / "input.jsonl").write_bytes(b"".join(json_codec.dumps(row) + b"\n" for row in rows))
             prepare = Mock(
                 side_effect=lambda: (
                     rows,
@@ -1218,7 +1218,7 @@ class TestSeedOutputWithSuccesses:
                 row = row | outcome(row[TASK_INDEX_KEY_NAME])
                 inline.append(deepcopy(row))
                 reference_row_media(row, rollouts_media_location(source, f"{row[TASK_INDEX_KEY_NAME]}-0"))
-                lines.append(orjson.dumps(row) + b"\n")
+                lines.append(json_codec.dumps(row) + b"\n")
             source.write_bytes(b"".join(lines))
         saved = source.read_bytes()
         out = source.parent / "reverification" / "pass" / "rollouts.jsonl"
@@ -1228,7 +1228,7 @@ class TestSeedOutputWithSuccesses:
 
         assert source.read_bytes() == saved
         capture_dirs, rollouts_dir = row_media_dirs(out)
-        seeded = [orjson.loads(line) for line in out.read_bytes().splitlines()]
+        seeded = [json_codec.loads(line) for line in out.read_bytes().splitlines()]
         restored = [restore_row_media(row, capture_dirs=capture_dirs, rollouts_dir=rollouts_dir) for row in seeded]
         assert restored == inline
 
@@ -1254,7 +1254,7 @@ class TestSeedOutputWithSuccesses:
         source = tmp_path / "run" / "rollouts.jsonl"
         source.parent.mkdir()
         reference_row_media(row, rollouts_media_location(source, "0-0"))
-        source.write_bytes(orjson.dumps(row) + b"\n")
+        source.write_bytes(json_codec.dumps(row) + b"\n")
         out = tmp_path / "recovered" / "rollouts.jsonl"
         out.parent.mkdir()
 
@@ -1262,7 +1262,7 @@ class TestSeedOutputWithSuccesses:
 
         [blob] = (out.parent / "rollouts_blobs" / "0-0").iterdir()
         assert blob.stat().st_nlink == 1 and blob.read_text() == image["image_url"]
-        assert restore_row_media(orjson.loads(out.read_bytes()), rollouts_dir=out.parent) == inline
+        assert restore_row_media(json_codec.loads(out.read_bytes()), rollouts_dir=out.parent) == inline
 
 
 # ---------------------------------------------------------------------------
@@ -1272,15 +1272,15 @@ class TestSeedOutputWithSuccesses:
 
 class TestParseOutputLineKey:
     def test_extracts_task_and_rollout_index(self) -> None:
-        line = orjson.dumps({TASK_INDEX_KEY_NAME: 3, ROLLOUT_INDEX_KEY_NAME: 7, "reward": 1.0})
+        line = json_codec.dumps({TASK_INDEX_KEY_NAME: 3, ROLLOUT_INDEX_KEY_NAME: 7, "reward": 1.0})
         assert _parse_output_line_key(line) == (3, 7)
 
     def test_tolerates_trailing_newline(self) -> None:
-        line = orjson.dumps({TASK_INDEX_KEY_NAME: 1, ROLLOUT_INDEX_KEY_NAME: 2}) + b"\n"
+        line = json_codec.dumps({TASK_INDEX_KEY_NAME: 1, ROLLOUT_INDEX_KEY_NAME: 2}) + b"\n"
         assert _parse_output_line_key(line) == (1, 2)
 
     def test_missing_indices_return_none(self) -> None:
-        line = orjson.dumps({"reward": 1.0})
+        line = json_codec.dumps({"reward": 1.0})
         assert _parse_output_line_key(line) is None
 
 
@@ -1289,7 +1289,7 @@ class TestLoadCacheKeysByStatus:
         return OutputPaths(output=tmp_path / "out.jsonl", failures=tmp_path / "out_failures.jsonl")
 
     def _write(self, path: Path, rows: list[dict]) -> None:
-        path.write_bytes(b"".join(orjson.dumps(r) + b"\n" for r in rows))
+        path.write_bytes(b"".join(json_codec.dumps(r) + b"\n" for r in rows))
 
     def test_no_cache_files_returns_empty_and_prints_skip(self, tmp_path: Path, capsys: pytest.CaptureFixture) -> None:
         cache = _load_cache_keys_by_status(self._paths(tmp_path))
@@ -1385,9 +1385,9 @@ class TestLoadCacheKeysByStatus:
     def test_failure_rows_without_indices_or_blank_lines_are_skipped(self, tmp_path: Path) -> None:
         paths = self._paths(tmp_path)
         paths.failures.write_bytes(
-            orjson.dumps({TASK_INDEX_KEY_NAME: 1, ROLLOUT_INDEX_KEY_NAME: 0, NG_TERMINAL_KEY: True})
+            json_codec.dumps({TASK_INDEX_KEY_NAME: 1, ROLLOUT_INDEX_KEY_NAME: 0, NG_TERMINAL_KEY: True})
             + b"\n"
-            + orjson.dumps({"reward": 0.0})  # no indices -> skipped
+            + json_codec.dumps({"reward": 0.0})  # no indices -> skipped
             + b"\n"
             + b"\n"  # blank line -> skipped
         )
@@ -1529,7 +1529,7 @@ class TestPreparePayloads:
     ) -> None:
         """With an existing output file marking (0,0) done, resuming re-verifies only the missing keys."""
         paths = self._paths(tmp_path)
-        paths.output.write_bytes(orjson.dumps({TASK_INDEX_KEY_NAME: 0, ROLLOUT_INDEX_KEY_NAME: 0}) + b"\n")
+        paths.output.write_bytes(json_codec.dumps({TASK_INDEX_KEY_NAME: 0, ROLLOUT_INDEX_KEY_NAME: 0}) + b"\n")
         self._patch_yield(monkeypatch, [self._pair(0), self._pair(1)])
 
         payloads = _prepare_payloads(tmp_path / "in.jsonl", tmp_path / "r.jsonl", paths, resume_from_cache=True)
@@ -1583,7 +1583,7 @@ class TestPrepareAtifPayloads:
         trajectory.write_bytes(fixture.read_bytes())
         materialized = tmp_path / "materialized.jsonl"
         materialized.write_bytes(
-            orjson.dumps(
+            json_codec.dumps(
                 {
                     TASK_INDEX_KEY_NAME: 7,
                     ROLLOUT_INDEX_KEY_NAME: 2,
@@ -1598,7 +1598,7 @@ class TestPrepareAtifPayloads:
         )
         manifest = tmp_path / "manifest.jsonl"
         manifest.write_bytes(
-            orjson.dumps(
+            json_codec.dumps(
                 {
                     "trajectory_path": trajectory.name,
                     TASK_INDEX_KEY_NAME: 7,
@@ -1657,7 +1657,7 @@ class TestPrepareAtifPayloads:
         materialized.write_bytes(b"\n" + materialized.read_bytes() + b"\n")
         manifest.write_bytes(
             manifest.read_bytes()
-            + orjson.dumps(
+            + json_codec.dumps(
                 {
                     "trajectory_path": "excluded-missing-trajectory.json",
                     TASK_INDEX_KEY_NAME: 999,
@@ -1858,7 +1858,7 @@ class TestRunVerificationPayloads:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, context_location: str
     ) -> None:
         materialized, manifest = TestPrepareAtifPayloads()._write_inputs_and_manifest(tmp_path)
-        row = orjson.loads(materialized.read_bytes())
+        row = json_codec.loads(materialized.read_bytes())
         row |= {"verifier_metadata": {"answer": "sunny"}, "task_data": {"answer": 42}}
         expected_fields = deepcopy(row)
         context = {"agent": {"values": {"tag": "figqa2"}}}
@@ -1866,7 +1866,7 @@ class TestRunVerificationPayloads:
             row["agent_context"] = context
         if context_location in ("task_data", "both"):
             row["task_data"]["agent_context"] = context
-        materialized.write_bytes(orjson.dumps(row) + b"\n")
+        materialized.write_bytes(json_codec.dumps(row) + b"\n")
         [payload] = _prepare_atif_payloads(materialized, manifest)
         original_payload = deepcopy(payload)
         mock_client = MagicMock(global_config_dict={})
@@ -1885,7 +1885,7 @@ class TestRunVerificationPayloads:
         assert result == {"reward": 1.0}
         assert returned == original_payload
         assert ATIF_PROVENANCE_KEY not in sent and ATIF_PROVENANCE_KEY in returned
-        assert orjson.loads(materialized.read_bytes()) == row
+        assert json_codec.loads(materialized.read_bytes()) == row
 
     async def test_returns_row_and_response_json_for_each_payload(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rows = [self._make_row("agent_a", i) for i in range(3)]
@@ -2268,13 +2268,13 @@ class TestLoadReverifiedResults:
         source = tmp_path / "source.jsonl"
         source.write_bytes(
             b"\n \t\n"
-            + orjson.dumps({"error": "legacy transport diagnostic"})
+            + json_codec.dumps({"error": "legacy transport diagnostic"})
             + b"\n"
-            + orjson.dumps(cached | stamps | {"reward": 1.0})
+            + json_codec.dumps(cached | stamps | {"reward": 1.0})
             + b"\n"
         )
         output = tmp_path / "rescored.jsonl"
-        output.write_bytes(orjson.dumps(cached) + b"\n")
+        output.write_bytes(json_codec.dumps(cached) + b"\n")
         before = {path: path.read_bytes() for path in (source, output)}
 
         results, rows = _load_reverified_results(output, (tmp_path / "absent_failures.jsonl", source, source))
@@ -2287,11 +2287,11 @@ class TestLoadReverifiedResults:
         out = tmp_path / "out.jsonl"
         # written out of (task, rollout) order; the helper must sort
         out.write_bytes(
-            orjson.dumps(
+            json_codec.dumps(
                 {AGENT_REF_KEY_NAME: {"name": "a"}, TASK_INDEX_KEY_NAME: 1, ROLLOUT_INDEX_KEY_NAME: 0, "reward": 0.0}
             )
             + b"\n"
-            + orjson.dumps(
+            + json_codec.dumps(
                 {AGENT_REF_KEY_NAME: {"name": "b"}, TASK_INDEX_KEY_NAME: 0, ROLLOUT_INDEX_KEY_NAME: 0, "reward": 1.0}
             )
             + b"\n"
@@ -2311,7 +2311,7 @@ class TestLoadReverifiedResults:
         assert _load_reverified_results(out) == ([], [])
 
         out.write_bytes(
-            orjson.dumps({AGENT_REF_KEY_NAME: {"name": "a"}, TASK_INDEX_KEY_NAME: 0, ROLLOUT_INDEX_KEY_NAME: 0})
+            json_codec.dumps({AGENT_REF_KEY_NAME: {"name": "a"}, TASK_INDEX_KEY_NAME: 0, ROLLOUT_INDEX_KEY_NAME: 0})
             + b"\n\n"
         )
         results, rows = _load_reverified_results(out)
@@ -2410,7 +2410,7 @@ class TestCallAggregateMetrics:
         mock_client.post = capture_post
 
         written = await _call_aggregate_metrics(results, rows, tmp_path / "rollouts.jsonl")
-        by_agent = {entry[AGENT_REF_KEY_NAME]["name"]: entry for entry in orjson.loads(written.read_bytes())}
+        by_agent = {entry[AGENT_REF_KEY_NAME]["name"]: entry for entry in json_codec.loads(written.read_bytes())}
         for name in ("agent_metrics", "key_metrics"):
             assert by_agent["agent_a"][name]["looping/rate"] == 0.5
             assert by_agent["agent_a"][name]["looping/coverage"] == 1.0
@@ -2796,7 +2796,7 @@ class TestRolloutReverificationRunFromConfig:
     def _read_jsonl(self, path: Path) -> list[dict]:
         if not path.exists():
             return []
-        return [orjson.loads(line) for line in path.read_bytes().splitlines() if line.strip()]
+        return [json_codec.loads(line) for line in path.read_bytes().splitlines() if line.strip()]
 
     # ------------------------------------------------------------------ tests
 
@@ -2810,7 +2810,7 @@ class TestRolloutReverificationRunFromConfig:
         )
         materialized = tmp_path / "inputs.jsonl"
         materialized.write_bytes(
-            orjson.dumps(
+            json_codec.dumps(
                 {
                     TASK_INDEX_KEY_NAME: 0,
                     ROLLOUT_INDEX_KEY_NAME: 0,
@@ -2826,7 +2826,7 @@ class TestRolloutReverificationRunFromConfig:
         )
         manifest = tmp_path / "manifest.jsonl"
         manifest.write_bytes(
-            orjson.dumps(
+            json_codec.dumps(
                 {
                     "trajectory_path": str(fixture),
                     TASK_INDEX_KEY_NAME: 0,
@@ -3413,7 +3413,7 @@ class TestRunFromConfigResumeFromCache:
         monkeypatch.setattr("nemo_gym.eval.rollout_reverification.get_exporters", list)
 
     def _read_jsonl(self, path: Path) -> list[dict]:
-        return [orjson.loads(line) for line in path.read_bytes().splitlines() if line.strip()]
+        return [json_codec.loads(line) for line in path.read_bytes().splitlines() if line.strip()]
 
     @pytest.mark.parametrize("forward", [None, False, True])
     @pytest.mark.parametrize("resume", [False, True])
@@ -3450,7 +3450,7 @@ class TestRunFromConfigResumeFromCache:
     ) -> None:
         out = tmp_path / "output.jsonl"
         # task 0 already completed by a prior run, with a distinctive reward
-        out.write_bytes(orjson.dumps({**self._row("agent_a", 0), "reward": 1.0}) + b"\n")
+        out.write_bytes(json_codec.dumps({**self._row("agent_a", 0), "reward": 1.0}) + b"\n")
 
         pairs = [
             InputRolloutPair(input=self._row("agent_a", 0), rollout={"response": {"o": 0}}),
@@ -3490,7 +3490,9 @@ class TestRunFromConfigResumeFromCache:
         expected_dispatch: list[int],
     ) -> None:
         (tmp_path / "output_failures.jsonl").write_bytes(
-            orjson.dumps({**self._row("agent_a", 1), NG_FAILURE_CLASS_KEY: "timeout_exceeded", NG_TERMINAL_KEY: True})
+            json_codec.dumps(
+                {**self._row("agent_a", 1), NG_FAILURE_CLASS_KEY: "timeout_exceeded", NG_TERMINAL_KEY: True}
+            )
             + b"\n"
         )
         pairs = [InputRolloutPair(input=self._row("agent_a", t), rollout={"response": {}}) for t in range(2)]
@@ -3507,7 +3509,7 @@ class TestRunFromConfigResumeFromCache:
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
         out = tmp_path / "output.jsonl"
-        out.write_bytes(orjson.dumps({**self._row("agent_a", 0), "reward": 1.0}) + b"\n")
+        out.write_bytes(json_codec.dumps({**self._row("agent_a", 0), "reward": 1.0}) + b"\n")
 
         pairs = [
             InputRolloutPair(input=self._row("agent_a", 0), rollout={"response": {}}),
@@ -3536,7 +3538,7 @@ class TestRunFromConfigResumeFromCache:
     ) -> None:
         """The safety guard end-to-end: a default (no resume, no overwrite) run raises on an existing file."""
         out = tmp_path / "output.jsonl"
-        out.write_bytes(orjson.dumps({**self._row("agent_a", 0), "reward": 1.0}) + b"\n")
+        out.write_bytes(json_codec.dumps({**self._row("agent_a", 0), "reward": 1.0}) + b"\n")
 
         pairs = [InputRolloutPair(input=self._row("agent_a", 0), rollout={"response": {}})]
         dispatched: list = []
@@ -3556,9 +3558,9 @@ class TestRunFromConfigResumeFromCache:
     ) -> None:
         out = tmp_path / "output.jsonl"
         out.write_bytes(
-            orjson.dumps({**self._row("agent_a", 0), "reward": 1.0})
+            json_codec.dumps({**self._row("agent_a", 0), "reward": 1.0})
             + b"\n"
-            + orjson.dumps({**self._row("agent_a", 1), "reward": 0.0})
+            + json_codec.dumps({**self._row("agent_a", 1), "reward": 0.0})
             + b"\n"
         )
 
@@ -3591,9 +3593,9 @@ class TestRunFromConfigResumeFromCache:
         out = tmp_path / "output.jsonl"
         # tasks 0 and 1 already done in a prior run
         out.write_bytes(
-            orjson.dumps({**self._row("agent_a", 0), "reward": 1.0})
+            json_codec.dumps({**self._row("agent_a", 0), "reward": 1.0})
             + b"\n"
-            + orjson.dumps({**self._row("agent_a", 1), "reward": 1.0})
+            + json_codec.dumps({**self._row("agent_a", 1), "reward": 1.0})
             + b"\n"
         )
 
@@ -3630,7 +3632,7 @@ class TestResumeOfOutputCachedWithoutIdentityStamps:
         return {TASK_INDEX_KEY_NAME: task, ROLLOUT_INDEX_KEY_NAME: 0}
 
     def _write(self, path: Path, rows: list[dict]) -> None:
-        path.write_bytes(b"".join(orjson.dumps(r) + b"\n" for r in rows))
+        path.write_bytes(b"".join(json_codec.dumps(r) + b"\n" for r in rows))
 
     def _fixture(self, tmp_path: Path, *, source_stamp: dict, cached_tasks: list[int], drop_source: int | None = None):
         agent = {AGENT_REF_KEY_NAME: {"name": "agent_a"}}
@@ -3706,7 +3708,7 @@ class TestResumeOfOutputCachedWithoutIdentityStamps:
         # The cached rows keep their verdicts, and the file keeps its bytes: only the new rows were appended.
         assert [r["reward"] for r in returned] == [1.0, 1.0, 0.5, 0.5]
         assert (tmp_path / "output.jsonl").read_bytes().startswith(on_disk)
-        assert [orjson.loads(line) for line in on_disk.splitlines()] == cached
+        assert [json_codec.loads(line) for line in on_disk.splitlines()] == cached
 
     async def test_append_recovers_cached_identity_from_the_failures_sidecar(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
@@ -3714,7 +3716,7 @@ class TestResumeOfOutputCachedWithoutIdentityStamps:
         cached = self._fixture(tmp_path, source_stamp=self._STAMP, cached_tasks=[0, 1])
         cached[1]["verdict"] = "cached-correct"
         self._write(tmp_path / "output.jsonl", cached)
-        producing = [orjson.loads(line) for line in (tmp_path / "rollouts.jsonl").read_bytes().splitlines()]
+        producing = [json_codec.loads(line) for line in (tmp_path / "rollouts.jsonl").read_bytes().splitlines()]
         self._write(tmp_path / "rollouts.jsonl", producing[:1])
         self._write(
             tmp_path / "rollouts_failures.jsonl",
@@ -3735,7 +3737,7 @@ class TestResumeOfOutputCachedWithoutIdentityStamps:
         assert {(r["_ng_environment_server"], r["_ng_result_type"]) for r in returned} == {("env_a", "legacy_agent")}
         assert [r["reward"] for r in returned] == [1.0, 1.0, 0.5, 0.5]
         assert (tmp_path / "output.jsonl").read_bytes().startswith(on_disk)
-        assert [orjson.loads(line) for line in on_disk.splitlines()] == cached
+        assert [json_codec.loads(line) for line in on_disk.splitlines()] == cached
         assert {name: (tmp_path / name).read_bytes() for name in source_bytes} == source_bytes
 
     async def test_a_fresh_reverification_groups_the_same_way(
@@ -3784,7 +3786,7 @@ class TestResumeOfOutputCachedWithoutIdentityStamps:
 
         assert posted == [] and not upload.called and not metrics.called
         assert dispatched == [2, 3]
-        rows = [orjson.loads(line) for line in (tmp_path / "output.jsonl").read_bytes().splitlines()]
+        rows = [json_codec.loads(line) for line in (tmp_path / "output.jsonl").read_bytes().splitlines()]
         assert (tmp_path / "output.jsonl").read_bytes().startswith(on_disk) and rows[:2] == cached
         assert sorted(r[TASK_INDEX_KEY_NAME] for r in rows) == [0, 1, 2, 3]
 
@@ -3866,7 +3868,7 @@ class TestRunFromConfigJudgeFailedOnly:
         }
 
     def _write(self, path: Path, rows: list) -> None:
-        path.write_bytes(b"\n".join(orjson.dumps(r) for r in rows) + b"\n" if rows else b"")
+        path.write_bytes(b"\n".join(json_codec.dumps(r) for r in rows) + b"\n" if rows else b"")
 
     def _setup_fixture(self, tmp_path: Path, materialized: list, successes: list, failures: list) -> None:
         self._write(tmp_path / "inputs.jsonl", materialized)
@@ -3904,7 +3906,7 @@ class TestRunFromConfigJudgeFailedOnly:
     def _read_jsonl(self, path: Path) -> list[dict]:
         if not path.exists():
             return []
-        return [orjson.loads(line) for line in path.read_bytes().splitlines() if line.strip()]
+        return [json_codec.loads(line) for line in path.read_bytes().splitlines() if line.strip()]
 
     async def test_recovered_and_carried_rows_preserve_collection_identity(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
@@ -4162,9 +4164,9 @@ class TestRunFromConfigJudgeFailedOnly:
         # a prior recovery invocation already produced this output (seeded success 0 + recovered 1)
         out = tmp_path / "recovered.jsonl"
         out.write_bytes(
-            orjson.dumps(self._success(0, reward=1.0))
+            json_codec.dumps(self._success(0, reward=1.0))
             + b"\n"
-            + orjson.dumps({**self._success(1), "reward": 0.9})
+            + json_codec.dumps({**self._success(1), "reward": 0.9})
             + b"\n"
         )
         self._setup_fixture(
@@ -4346,7 +4348,7 @@ class TestVerifyAggregationRoutingConsistency:
     def test_load_reverified_results_retains_task_source(self, tmp_path: Path) -> None:
         out = tmp_path / "out.jsonl"
         out.write_bytes(
-            orjson.dumps(
+            json_codec.dumps(
                 {
                     AGENT_REF_KEY_NAME: {"name": "a"},
                     TASK_SOURCE_KEY_NAME: "math_rs",

@@ -19,7 +19,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping
 
-import orjson
 import yaml
 from pydantic import ValidationError
 
@@ -39,6 +38,7 @@ from nemo_gym.eval.comparison.suite.schema import (
     SuiteRunSource,
 )
 from nemo_gym.rollouts.rollout_records import resolve_rollout_path
+from nemo_gym.utils import json_codec
 from nemo_gym.utils.path_utils import aggregate_metrics_path_for, materialized_path_for
 
 
@@ -171,7 +171,7 @@ def _read_planned_tasks(path: Path, agent: str, *, environment_server: str | Non
             for line_number, line in enumerate(stream, 1):
                 if not line.strip():
                     continue
-                row = orjson.loads(line)
+                row = json_codec.loads(line)
                 if not isinstance(row, dict):
                     raise ConfigError(f"'{path}' line {line_number} is not an input object.")
                 server = row.get(ENVIRONMENT_SERVER_STAMP_KEY_NAME)
@@ -201,7 +201,7 @@ def _read_planned_tasks(path: Path, agent: str, *, environment_server: str | Non
                         f"'{path}' duplicates task {task}, repeat {repeat} for aggregate entry '{agent}'."
                     )
                 target.add(task)
-    except (OSError, orjson.JSONDecodeError) as error:
+    except (OSError, json_codec.JSONDecodeError) as error:
         raise ConfigError(f"Cannot read materialized inputs '{path}': {error}") from error
     if not tasks:
         raise ConfigError(

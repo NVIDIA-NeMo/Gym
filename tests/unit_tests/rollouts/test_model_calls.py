@@ -3,11 +3,11 @@
 
 import os
 
-import orjson
 import pytest
 from omegaconf import OmegaConf
 
 from nemo_gym.models.model_call_capture import CaptureStore
+from nemo_gym.utils import json_codec
 
 
 def test_observability_enabled_from_config(tmp_path):
@@ -202,7 +202,7 @@ def test_merge_capture_preserves_valid_records_around_malformed_data(tmp_path):
     store = CaptureStore(tmp_path)
     first = _capture_exchange("responses", "A", {}, {"id": "resp-A"})
     third = _capture_exchange("responses", "B", {}, {"id": "resp-B"})
-    store.path_for("9-8").write_bytes(orjson.dumps(first) + b"\n{not-json}\n" + orjson.dumps(third) + b"\n")
+    store.path_for("9-8").write_bytes(json_codec.dumps(first) + b"\n{not-json}\n" + json_codec.dumps(third) + b"\n")
     record = {"_ng_task_index": 9, "_ng_rollout_index": 8}
 
     merge_model_call_capture_into_record(record, [tmp_path])

@@ -14,7 +14,6 @@ from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
-import orjson
 import pytest
 from omegaconf import OmegaConf
 
@@ -28,6 +27,7 @@ from environment_servers.single_agent_turn.tests.test_app import (
 from nemo_gym.metrics import compute_aggregate_metrics
 from nemo_gym.rollouts import RolloutCollectionConfig, RolloutCollectionHelper, RolloutStore
 from nemo_gym.sandbox import SandboxExecResult
+from nemo_gym.utils import json_codec
 from resources_servers.terminal_bench_4 import lifecycle, verifier
 from resources_servers.terminal_bench_4.app import TerminalBench4ResourcesServer, atomic_json
 from resources_servers.terminal_bench_4.environment import Environment
@@ -242,7 +242,7 @@ async def persisted(tmp_path, monkeypatch, case, reward, measured):
             pass
 
         async def read(self):
-            return orjson.dumps(self.data)
+            return json_codec.dumps(self.data)
 
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=environment_server.setup_webserver()), base_url="http://environment"

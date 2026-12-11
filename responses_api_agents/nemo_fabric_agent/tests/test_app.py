@@ -63,9 +63,9 @@ class _FakeHttpResponse:
         self.cookies = cookies or {}
 
     async def read(self) -> bytes:
-        import orjson
+        from nemo_gym.utils import json_codec
 
-        return orjson.dumps(self.payload)
+        return json_codec.dumps(self.payload)
 
 
 class _FakeOutput(dict):

@@ -19,8 +19,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import AsyncIterator, Literal
 
-import orjson
-
+from nemo_gym.utils import json_codec
 from resources_servers.cuagym.app import TerminalOperationRegistry
 from resources_servers.cuagym.schemas import (
     WebArenaFinalizeRequest,
@@ -183,8 +182,8 @@ async def _run_case(
         async with _admit(semaphore, counters):
             if mode == "legacy":
                 request_payload = _legacy_payload(env_id, filler)
-                encoded_request = orjson.dumps(request_payload)
-                orjson.loads(encoded_request)
+                encoded_request = json_codec.dumps(request_payload)
+                json_codec.loads(encoded_request)
                 counters.evaluations += 1
                 await asyncio.sleep(evaluation_delay_s)
                 leases.discard(env_id)
@@ -193,23 +192,23 @@ async def _run_case(
                     "reward": 1.0,
                     "evaluator_details": {"message": "synthetic"},
                 }
-                encoded_response = orjson.dumps(response_payload)
-                orjson.loads(encoded_response)
+                encoded_response = json_codec.dumps(response_payload)
+                json_codec.loads(encoded_response)
             else:
                 finalize_request_id = f"finalize-{env_id}"
                 request = WebArenaFinalizeRequest(
                     env_id=env_id,
                     finalize_request_id=finalize_request_id,
                 )
-                encoded_request = orjson.dumps(request.model_dump(mode="json"))
-                orjson.loads(encoded_request)
+                encoded_request = json_codec.dumps(request.model_dump(mode="json"))
+                json_codec.loads(encoded_request)
                 response = await registry.execute(
                     env_id,
                     finalize_request_id,
                     lambda: evaluate_once(env_id, finalize_request_id),
                 )
-                encoded_response = orjson.dumps(response.model_dump(mode="json"))
-                orjson.loads(encoded_response)
+                encoded_response = json_codec.dumps(response.model_dump(mode="json"))
+                json_codec.loads(encoded_response)
 
         completed = time.perf_counter()
         return _RequestResult(
@@ -321,7 +320,7 @@ async def _main(args: argparse.Namespace) -> None:
                         evaluation_delay_s=args.evaluation_delay_s,
                     )
                     record = asdict(result)
-                    output.write(orjson.dumps(record) + b"\n")
+                    output.write(json_codec.dumps(record) + b"\n")
                     print(
                         f"{shape:5s} {mode:18s} concurrency={concurrency:3d} "
                         f"admitted={result.admitted_concurrency:3d} "

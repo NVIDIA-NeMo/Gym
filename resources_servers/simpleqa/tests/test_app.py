@@ -14,7 +14,6 @@
 # limitations under the License.
 from unittest.mock import AsyncMock, MagicMock
 
-import orjson
 from pytest import approx, fixture
 
 from nemo_gym.client import ServerClient
@@ -26,6 +25,7 @@ from nemo_gym.core import (
     NeMoGymResponseOutputText,
 )
 from nemo_gym.server_runtime import ReverifyMode
+from nemo_gym.utils import json_codec
 from resources_servers.simpleqa.app import (
     SimpleQAConfig,
     SimpleQAServer,
@@ -203,7 +203,7 @@ class TestSimpleQAServer:
         server = SimpleQAServer(config=config, server_client=server_mock)
         response_mock = AsyncMock()
         response_mock.json = AsyncMock(return_value=_make_judge_response_dict("A"))
-        response_mock.read = AsyncMock(return_value=orjson.dumps(response_mock.json.return_value))
+        response_mock.read = AsyncMock(return_value=json_codec.dumps(response_mock.json.return_value))
         server_mock.post = AsyncMock(return_value=response_mock)
 
         request = SimpleQAVerifyRequest(
@@ -225,7 +225,7 @@ class TestSimpleQAServer:
         server = SimpleQAServer(config=config, server_client=server_mock)
         response_mock = AsyncMock()
         response_mock.json = AsyncMock(return_value=_make_judge_response_dict("B"))
-        response_mock.read = AsyncMock(return_value=orjson.dumps(response_mock.json.return_value))
+        response_mock.read = AsyncMock(return_value=json_codec.dumps(response_mock.json.return_value))
         server_mock.post = AsyncMock(return_value=response_mock)
 
         request = SimpleQAVerifyRequest(
@@ -245,7 +245,7 @@ class TestSimpleQAServer:
         server = SimpleQAServer(config=config, server_client=server_mock)
         response_mock = AsyncMock()
         response_mock.json = AsyncMock(return_value=_make_judge_response_dict("C"))
-        response_mock.read = AsyncMock(return_value=orjson.dumps(response_mock.json.return_value))
+        response_mock.read = AsyncMock(return_value=json_codec.dumps(response_mock.json.return_value))
         server_mock.post = AsyncMock(return_value=response_mock)
 
         request = SimpleQAVerifyRequest(
@@ -268,7 +268,7 @@ class TestSimpleQAServer:
         server = SimpleQAServer(config=config, server_client=server_mock)
         response_mock = AsyncMock()
         response_mock.json = AsyncMock(return_value=_make_judge_response_dict("A"))
-        response_mock.read = AsyncMock(return_value=orjson.dumps(response_mock.json.return_value))
+        response_mock.read = AsyncMock(return_value=json_codec.dumps(response_mock.json.return_value))
         server_mock.post = AsyncMock(return_value=response_mock)
 
         request = SimpleQAVerifyRequest(
@@ -288,7 +288,7 @@ class TestSimpleQAServer:
         server = SimpleQAServer(config=config, server_client=server_mock)
         response_mock = AsyncMock()
         response_mock.json = AsyncMock(return_value=_make_chat_response_dict("A"))
-        response_mock.read = AsyncMock(return_value=orjson.dumps(response_mock.json.return_value))
+        response_mock.read = AsyncMock(return_value=json_codec.dumps(response_mock.json.return_value))
         server_mock.post = AsyncMock(return_value=response_mock)
 
         request = SimpleQAVerifyRequest(
@@ -309,7 +309,7 @@ class TestSimpleQAServer:
         server = SimpleQAServer(config=config, server_client=server_mock)
         response_mock = AsyncMock()
         response_mock.json = AsyncMock(return_value=_make_judge_response_dict("A"))
-        response_mock.read = AsyncMock(return_value=orjson.dumps(response_mock.json.return_value))
+        response_mock.read = AsyncMock(return_value=json_codec.dumps(response_mock.json.return_value))
         server_mock.post = AsyncMock(return_value=response_mock)
 
         request = SimpleQAVerifyRequest(
@@ -334,7 +334,7 @@ class TestSimpleQAServer:
         response_mock.json = AsyncMock(
             return_value=_make_judge_response_dict("Garbled output with no recognizable grade")
         )
-        response_mock.read = AsyncMock(return_value=orjson.dumps(response_mock.json.return_value))
+        response_mock.read = AsyncMock(return_value=json_codec.dumps(response_mock.json.return_value))
         server_mock.post = AsyncMock(return_value=response_mock)
 
         request = SimpleQAVerifyRequest(

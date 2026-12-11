@@ -10,13 +10,13 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import aiohttp
-import orjson
 import pytest
 from fastapi import HTTPException, Request
 from PIL import Image
 
 from nemo_gym.config_types import ModelServerRef, ResourcesServerRef
 from nemo_gym.server_utils import ServerClient
+from nemo_gym.utils import json_codec
 from resources_servers.cuagym.app import WebArenaResourcesServer
 from resources_servers.cuagym.schemas import (
     WebArenaAgentRunRequest,
@@ -120,7 +120,7 @@ async def test_step_crash_retires_session_and_agent_masks_instead_of_500() -> No
 
     async def fake_post(server_name: str, url_path: str, json: dict | None = None, cookies=None):
         if server_name == "policy_model":
-            return _HTTPResponse(200, orjson.dumps(model_payload))
+            return _HTTPResponse(200, json_codec.dumps(model_payload))
         endpoint = routes[url_path]
         ann = endpoint.__annotations__
         body_cls = next(v for k, v in ann.items() if k not in {"request", "return"})
@@ -131,9 +131,9 @@ async def test_step_crash_retires_session_and_agent_masks_instead_of_500() -> No
         req = MagicMock(spec=Request)
         try:
             res = await endpoint(req, body_cls.model_validate(json))
-            return _HTTPResponse(200, orjson.dumps(res.model_dump(mode="json")))
+            return _HTTPResponse(200, json_codec.dumps(res.model_dump(mode="json")))
         except HTTPException as exc:
-            return _HTTPResponse(exc.status_code, orjson.dumps({"detail": exc.detail}))
+            return _HTTPResponse(exc.status_code, json_codec.dumps({"detail": exc.detail}))
 
     client = MagicMock(spec=ServerClient)
     client.global_config_dict = {}

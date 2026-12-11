@@ -33,7 +33,6 @@ from threading import get_ident
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
-import orjson
 import pytest
 import uvicorn
 import yaml
@@ -163,6 +162,7 @@ from nemo_gym.server_runtime.base_resources_server import AggregateMetrics, Aggr
 from nemo_gym.server_runtime.request_handling.disconnect import ClientDisconnectCancellationMiddleware
 from nemo_gym.telemetry.gym_metrics import ROLLOUT_COMPLETED_INSTRUMENT
 from nemo_gym.trajectory.trajectory_record import NG_AGENT_SANDBOX_OBSERVATION_KEY, SandboxObservation
+from nemo_gym.utils import json_codec
 from nemo_gym.utils.path_utils import aggregation_sources_path_for, failures_path_for, materialized_path_for
 
 # Not from a telemetry test module: its module-level importorskip would skip this whole module without the OTel SDK.
@@ -244,7 +244,7 @@ class FakeResponse:
         self.released = True
 
     async def read(self) -> bytes:
-        return orjson.dumps(self.payload)
+        return json_codec.dumps(self.payload)
 
 
 def _guarded_replies(replies: list) -> Callable[..., Awaitable]:
@@ -878,11 +878,11 @@ class TestRolloutCollection:
             assert peak_assessments == 1
         else:
             assert peak_assessments >= 2
-        saved = [orjson.loads(line) for line in Path(config.output_jsonl_fpath).read_bytes().splitlines()]
+        saved = [json_codec.loads(line) for line in Path(config.output_jsonl_fpath).read_bytes().splitlines()]
         assert len(saved) == 8
         assert all(row["is_looping"] is True for row in saved)
         assert all(row["reward"] == 1.0 and row["response"] == {"output": []} for row in saved)
-        stats = orjson.loads((tmp_path / "output_looping_assessment.json").read_bytes())
+        stats = json_codec.loads((tmp_path / "output_looping_assessment.json").read_bytes())
         assert stats["looping/attempted_total"] == stats["looping/assessed_total"] == 8
         assert stats["looping/coverage"] == 1
         assert stats["looping/timeout_budget_exceeded"] == 0
@@ -907,7 +907,7 @@ class TestRolloutCollection:
             ("alpha", 1, 0, 0),
             ("alpha", 1, 1, 1),
         ]
-        materialized = [orjson.loads(line) for line in config.materialized_jsonl_fpath.read_bytes().splitlines()]
+        materialized = [json_codec.loads(line) for line in config.materialized_jsonl_fpath.read_bytes().splitlines()]
         assert [row[AGENT_REF_KEY_NAME]["name"] for row in materialized] == [
             "alpha",
             "alpha",
@@ -1046,12 +1046,12 @@ class TestRolloutCollection:
         materialized_rows = RolloutCollectionHelper._preprocess_rows_from_config(None, config)
         if resume_from_cache:
             config.materialized_jsonl_fpath.write_bytes(
-                b"".join(orjson.dumps(row) + b"\n" for row in materialized_rows)
+                b"".join(json_codec.dumps(row) + b"\n" for row in materialized_rows)
             )
-            output_fpath.write_bytes(orjson.dumps({**materialized_rows[0], "reward": 1.0}) + b"\n")
+            output_fpath.write_bytes(json_codec.dumps({**materialized_rows[0], "reward": 1.0}) + b"\n")
         observations = observe_materialized_rows(materialized_rows)
         manifest_fpath.write_bytes(
-            orjson.dumps(
+            json_codec.dumps(
                 {
                     "schema_version": "1",
                     "members": {
@@ -1098,15 +1098,15 @@ class TestRolloutCollection:
         with pytest.raises(RuntimeError, match="Aggregation failed for agents: beta"):
             await RolloutCollectionHelper().run_from_config(config)
 
-        assert [orjson.loads(line) for line in config.materialized_jsonl_fpath.read_bytes().splitlines()] == (
+        assert [json_codec.loads(line) for line in config.materialized_jsonl_fpath.read_bytes().splitlines()] == (
             materialized_rows
         )
         assert len(output_fpath.read_bytes().splitlines()) == 2
-        metrics = orjson.loads((tmp_path / "rollouts_aggregate_metrics.json").read_bytes())
+        metrics = json_codec.loads((tmp_path / "rollouts_aggregate_metrics.json").read_bytes())
         assert metrics[0]["key_metrics"]["mean/reward"] == 1.0
         assert AGGREGATION_ERROR_KEY not in metrics[0]
         status_fpath = tmp_path / "batch_status.json"
-        status = orjson.loads(status_fpath.read_bytes())
+        status = json_codec.loads(status_fpath.read_bytes())
         assert status["members"]["alpha"]["completed_rollout_count"] == 1
         assert status["members"]["alpha"]["aggregation_status"] == "complete"
         assert status["members"]["beta"]["completed_rollout_count"] == 1
@@ -1130,14 +1130,14 @@ class TestRolloutCollection:
         )
         with pytest.raises(RuntimeError, match="Aggregation failed for agents: beta"):
             await RolloutAggregationHelper().run_from_config(aggregate_config)
-        failed_status = orjson.loads(status_fpath.read_bytes())
+        failed_status = json_codec.loads(status_fpath.read_bytes())
         assert failed_status["members"]["alpha"]["aggregation_status"] == "complete"
         assert failed_status["members"]["beta"]["aggregation_status"] == "error"
 
         fail_beta_aggregation = False
         await RolloutAggregationHelper().run_from_config(aggregate_config)
 
-        repaired_status = orjson.loads(status_fpath.read_bytes())
+        repaired_status = json_codec.loads(status_fpath.read_bytes())
         assert repaired_status["members"]["alpha"]["aggregation_status"] == "complete"
         assert repaired_status["members"]["beta"]["aggregation_status"] == "complete"
         assert repaired_status["members"]["alpha"]["observed_metric_keys"] == ["mean/reward"]
@@ -1207,7 +1207,7 @@ class TestRolloutCollection:
 
         assert seen == {"alpha_complete": True, "beta_complete": False, "run_aggregate": False}
         assert sorted(path.name for path in complete_dir.iterdir()) == ["alpha.json", "beta.json"]
-        alpha = orjson.loads((complete_dir / "alpha.json").read_bytes())
+        alpha = json_codec.loads((complete_dir / "alpha.json").read_bytes())
         assert alpha["schema_version"] == "1"
         assert alpha[AGENT_REF_KEY_NAME] == {"name": "alpha"}
         assert alpha[NG_ENVIRONMENT_SERVER_KEY] == "alpha_environment_server"
@@ -1216,10 +1216,10 @@ class TestRolloutCollection:
         assert alpha["aggregate"]["key_metrics"]["mean/reward"] == 1.0
         run_aggregate = {
             entry[AGENT_REF_KEY_NAME]["name"]: entry
-            for entry in orjson.loads((tmp_path / "rollouts_aggregate_metrics.json").read_bytes())
+            for entry in json_codec.loads((tmp_path / "rollouts_aggregate_metrics.json").read_bytes())
         }
         for agent in ("alpha", "beta"):
-            assert orjson.loads((complete_dir / f"{agent}.json").read_bytes())["aggregate"] == run_aggregate[agent]
+            assert json_codec.loads((complete_dir / f"{agent}.json").read_bytes())["aggregate"] == run_aggregate[agent]
 
     async def test_agent_finished_by_an_earlier_job_is_complete_when_the_run_resumes(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, empty_global_config: MagicMock
@@ -1234,10 +1234,12 @@ class TestRolloutCollection:
             allow_unsafe_resume=True,
         )
         materialized_rows = RolloutCollectionHelper._preprocess_rows_from_config(None, config)
-        config.materialized_jsonl_fpath.write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in materialized_rows))
+        config.materialized_jsonl_fpath.write_bytes(
+            b"".join(json_codec.dumps(row) + b"\n" for row in materialized_rows)
+        )
         output_fpath.write_bytes(
             b"".join(
-                orjson.dumps({**row, "reward": 1.0}) + b"\n"
+                json_codec.dumps({**row, "reward": 1.0}) + b"\n"
                 for row in materialized_rows
                 if row[AGENT_REF_KEY_NAME]["name"] == "alpha"
             )
@@ -1257,7 +1259,7 @@ class TestRolloutCollection:
         await RolloutCollectionHelper().run_from_config(config)
 
         assert dispatched == ["beta_environment_server"]
-        alpha = orjson.loads((tmp_path / "rollouts_agent_complete" / "alpha.json").read_bytes())
+        alpha = json_codec.loads((tmp_path / "rollouts_agent_complete" / "alpha.json").read_bytes())
         assert (alpha["expected_rollouts"], alpha["completed_rollouts"]) == (2, 2)
         assert alpha["aggregate"]["key_metrics"]["mean/reward"] == 1.0
 
@@ -1318,10 +1320,10 @@ class TestRolloutCollection:
             await RolloutCollectionHelper().run_from_config(config)
 
         complete_dir = tmp_path / "rollouts_agent_complete"
-        alpha = orjson.loads((complete_dir / "alpha.json").read_bytes())
+        alpha = json_codec.loads((complete_dir / "alpha.json").read_bytes())
         assert alpha["aggregation_status"] == "error"
         assert alpha["aggregate"][AGGREGATION_ERROR_KEY]["http_status"] == 500
-        assert orjson.loads((complete_dir / "beta.json").read_bytes())["aggregation_status"] == "complete"
+        assert json_codec.loads((complete_dir / "beta.json").read_bytes())["aggregation_status"] == "complete"
 
     @pytest.mark.parametrize("retain_results_in_memory", [False, True])
     async def test_agent_completion_file_reads_repeats_in_rollout_order(
@@ -1367,12 +1369,12 @@ class TestRolloutCollection:
 
         await RolloutCollectionHelper().run_from_config(config)
 
-        alpha = orjson.loads((tmp_path / "rollouts_agent_complete" / "alpha.json").read_bytes())
+        alpha = json_codec.loads((tmp_path / "rollouts_agent_complete" / "alpha.json").read_bytes())
         assert alpha["completed_rollouts"] == 3
         assert alpha["aggregate"]["agent_metrics"]["first_repeat_reward"] == 1.0
         run_aggregate = {
             entry[AGENT_REF_KEY_NAME]["name"]: entry
-            for entry in orjson.loads((tmp_path / "rollouts_aggregate_metrics.json").read_bytes())
+            for entry in json_codec.loads((tmp_path / "rollouts_aggregate_metrics.json").read_bytes())
         }
         assert alpha["aggregate"] == run_aggregate["alpha"]
 
@@ -1410,7 +1412,7 @@ class TestRolloutCollection:
 
         assert "Could not write the completion file of agent 'alpha'" in caplog.text
         assert sorted(path.name for path in (tmp_path / "rollouts_agent_complete").iterdir()) == ["beta.json"]
-        run_aggregate = orjson.loads((tmp_path / "rollouts_aggregate_metrics.json").read_bytes())
+        run_aggregate = json_codec.loads((tmp_path / "rollouts_aggregate_metrics.json").read_bytes())
         assert sorted(entry[AGENT_REF_KEY_NAME]["name"] for entry in run_aggregate) == ["alpha", "beta"]
 
     @staticmethod
@@ -1492,12 +1494,12 @@ class TestRolloutCollection:
 
         assert alpha_file_while_the_agent_row_runs == [False]
         assert sorted(path.name for path in complete_dir.iterdir()) == ["alpha.json", "beta.json"]
-        alpha = orjson.loads((complete_dir / "alpha.json").read_bytes())
+        alpha = json_codec.loads((complete_dir / "alpha.json").read_bytes())
         assert (alpha["expected_rollouts"], alpha["completed_rollouts"]) == (2, 2)
         assert alpha["aggregate"]["key_metrics"]["mean/reward"] == 0.5
         run_aggregate = {
             entry[NG_ENVIRONMENT_SERVER_KEY]: entry
-            for entry in orjson.loads((tmp_path / "rollouts_aggregate_metrics.json").read_bytes())
+            for entry in json_codec.loads((tmp_path / "rollouts_aggregate_metrics.json").read_bytes())
         }
         assert alpha["aggregate"] == run_aggregate["alpha_environment_server"]
 
@@ -1652,7 +1654,7 @@ class TestRolloutCollection:
         await RolloutCollectionHelper().run_from_config(config)
 
         complete_dir = tmp_path / "rollouts_agent_complete"
-        written = {orjson.loads(path.read_bytes())[AGENT_REF_KEY_NAME]["name"] for path in complete_dir.iterdir()}
+        written = {json_codec.loads(path.read_bytes())[AGENT_REF_KEY_NAME]["name"] for path in complete_dir.iterdir()}
         assert written == {"alpha beta", "alpha_beta"}
 
     # A result the Environment Server masked because its provider failed: saved, but a resume runs it again.
@@ -1736,12 +1738,12 @@ class TestRolloutCollection:
             )
 
         assert alpha_file_during_rerun == [False]
-        alpha = orjson.loads((complete_dir / "alpha.json").read_bytes())
+        alpha = json_codec.loads((complete_dir / "alpha.json").read_bytes())
         assert (alpha["expected_rollouts"], alpha["completed_rollouts"]) == (2, 2)
         assert alpha["aggregate"]["key_metrics"]["mean/reward"] == 0.5
         run_aggregate = {
             entry[AGENT_REF_KEY_NAME]["name"]: entry
-            for entry in orjson.loads((tmp_path / "rollouts_aggregate_metrics.json").read_bytes())
+            for entry in json_codec.loads((tmp_path / "rollouts_aggregate_metrics.json").read_bytes())
         }
         assert alpha["aggregate"] == run_aggregate["alpha"]
 
@@ -1759,10 +1761,12 @@ class TestRolloutCollection:
             allow_unsafe_resume=True,
         )
         materialized_rows = RolloutCollectionHelper._preprocess_rows_from_config(None, config)
-        config.materialized_jsonl_fpath.write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in materialized_rows))
+        config.materialized_jsonl_fpath.write_bytes(
+            b"".join(json_codec.dumps(row) + b"\n" for row in materialized_rows)
+        )
         output_fpath.write_bytes(
             b"".join(
-                orjson.dumps({**row, "reward": 0.0}) + b"\n"
+                json_codec.dumps({**row, "reward": 0.0}) + b"\n"
                 for row in materialized_rows
                 if row[AGENT_REF_KEY_NAME]["name"] == "beta"
             )
@@ -1784,7 +1788,7 @@ class TestRolloutCollection:
         await RolloutCollectionHelper().run_from_config(config)
 
         assert alpha_file_during_rerun == [False]
-        alpha = orjson.loads((complete_dir / "alpha.json").read_bytes())
+        alpha = json_codec.loads((complete_dir / "alpha.json").read_bytes())
         assert (alpha["expected_rollouts"], alpha["completed_rollouts"]) == (1, 1)
 
     async def test_an_early_aggregation_that_never_answers_is_recorded_as_an_error(
@@ -1814,13 +1818,13 @@ class TestRolloutCollection:
 
         await asyncio.wait_for(RolloutCollectionHelper().run_from_config(config), timeout=30)
 
-        alpha = orjson.loads((tmp_path / "rollouts_agent_complete" / "alpha.json").read_bytes())
+        alpha = json_codec.loads((tmp_path / "rollouts_agent_complete" / "alpha.json").read_bytes())
         assert alpha["aggregation_status"] == "error"
         assert alpha["aggregate"][AGGREGATION_ERROR_KEY]["type"] == "TimeoutError"
         # The run-wide aggregate is not bounded, and its own call answers.
         run_aggregate = {
             entry[AGENT_REF_KEY_NAME]["name"]: entry
-            for entry in orjson.loads((tmp_path / "rollouts_aggregate_metrics.json").read_bytes())
+            for entry in json_codec.loads((tmp_path / "rollouts_aggregate_metrics.json").read_bytes())
         }
         assert run_aggregate["alpha"]["key_metrics"]["mean/reward"] == 1.0
 
@@ -1900,12 +1904,12 @@ class TestRolloutCollection:
         await RolloutCollectionHelper().run_from_config(config)
 
         assert alpha_file_while_beta_runs == [True]
-        alpha = orjson.loads((complete_dir / "alpha.json").read_bytes())
+        alpha = json_codec.loads((complete_dir / "alpha.json").read_bytes())
         assert (alpha["expected_rollouts"], alpha["completed_rollouts"], alpha["failed_rollouts"]) == (2, 1, 1)
         assert alpha["aggregate"]["key_metrics"]["mean/reward"] == (0.5 if count_failures_as_zero else 1.0)
         run_aggregate = {
             entry[AGENT_REF_KEY_NAME]["name"]: entry
-            for entry in orjson.loads((tmp_path / "rollouts_aggregate_metrics.json").read_bytes())
+            for entry in json_codec.loads((tmp_path / "rollouts_aggregate_metrics.json").read_bytes())
         }
         assert alpha["aggregate"] == run_aggregate["alpha"]
 
@@ -1949,12 +1953,12 @@ class TestRolloutCollection:
             alpha_file_after_job.append((complete_dir / "alpha.json").exists())
 
         assert alpha_file_after_job == [False, True]
-        alpha = orjson.loads((complete_dir / "alpha.json").read_bytes())
+        alpha = json_codec.loads((complete_dir / "alpha.json").read_bytes())
         assert (alpha["expected_rollouts"], alpha["completed_rollouts"], alpha["failed_rollouts"]) == (2, 2, 0)
         assert alpha["aggregate"]["key_metrics"]["mean/reward"] == 0.75
         run_aggregate = {
             entry[AGENT_REF_KEY_NAME]["name"]: entry
-            for entry in orjson.loads((tmp_path / "rollouts_aggregate_metrics.json").read_bytes())
+            for entry in json_codec.loads((tmp_path / "rollouts_aggregate_metrics.json").read_bytes())
         }
         assert alpha["aggregate"] == run_aggregate["alpha"]
 
@@ -2004,10 +2008,10 @@ class TestRolloutCollection:
 
         run_aggregate = {
             entry[NG_ENVIRONMENT_SERVER_KEY]: entry
-            for entry in orjson.loads((tmp_path / "rollouts_aggregate_metrics.json").read_bytes())
+            for entry in json_codec.loads((tmp_path / "rollouts_aggregate_metrics.json").read_bytes())
         }
         complete_dir = tmp_path / "rollouts_agent_complete"
-        files = {path.name: orjson.loads(path.read_bytes()) for path in complete_dir.iterdir()}
+        files = {path.name: json_codec.loads(path.read_bytes()) for path in complete_dir.iterdir()}
         assert sorted(files) == ["env_a.json", "env_b.json"]
         for server in ("env_a", "env_b"):
             completion = files[f"{server}.json"]
@@ -2029,7 +2033,7 @@ class TestRolloutCollection:
             for task, agent in enumerate(("alpha", "alpha", "beta"))
         ]
         source = tmp_path / "source.jsonl"
-        source.write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in rows))
+        source.write_bytes(b"".join(json_codec.dumps(row) + b"\n" for row in rows))
         agents = {name: {"responses_api_agents": {}} for name in ("alpha", "beta")}
         output = tmp_path / "rollouts.jsonl"
         with RolloutStore.start_or_resume(
@@ -2067,7 +2071,7 @@ class TestRolloutCollection:
         }
         for agent, (completed, failed, aggregate) in before.items():
             (complete_dir / f"{agent}.json").write_bytes(
-                orjson.dumps(
+                json_codec.dumps(
                     {
                         "schema_version": "1",
                         AGENT_REF_KEY_NAME: {"name": agent},
@@ -2087,11 +2091,11 @@ class TestRolloutCollection:
         # beta is unchanged, and gamma has no entry. The first entry carries the run-level health summary.
         _settle(output, judge_failure, 0.5)
         recomputed = [entry("alpha", 0.75) | {"_ng_run_health_metrics": {"metrics": {}}}, entry("beta", 1.0)]
-        (tmp_path / "rollouts_aggregate_metrics.json").write_bytes(orjson.dumps(recomputed))
+        (tmp_path / "rollouts_aggregate_metrics.json").write_bytes(json_codec.dumps(recomputed))
 
         refresh_agent_complete_files(output, OmegaConf.create({}))
 
-        alpha = orjson.loads((complete_dir / "alpha.json").read_bytes())
+        alpha = json_codec.loads((complete_dir / "alpha.json").read_bytes())
         assert (alpha["expected_rollouts"], alpha["completed_rollouts"], alpha["failed_rollouts"]) == (2, 2, 0)
         assert alpha["aggregate"] == entry("alpha", 0.75)
         assert alpha["aggregation_status"] == "complete"
@@ -2139,19 +2143,19 @@ class TestRolloutCollection:
         cached_row = deepcopy(materialized_rows[0])
         cached_row["responses_create_params"]["input"] = [{"role": "user", "content": "original prompt"}]
         saved_artifacts = {
-            config.materialized_jsonl_fpath: orjson.dumps(cached_row) + b"\n",
-            failures_fpath: orjson.dumps({**cached_row, "_ng_failure_class": "agent_error"}) + b"\n",
+            config.materialized_jsonl_fpath: json_codec.dumps(cached_row) + b"\n",
+            failures_fpath: json_codec.dumps({**cached_row, "_ng_failure_class": "agent_error"}) + b"\n",
             tmp_path / "batch_status.json": b'{"members": {}}\n',
         }
         if existing_rollouts:
-            saved_artifacts[output_fpath] = orjson.dumps({**cached_row, "reward": 1.0}) + b"\n"
+            saved_artifacts[output_fpath] = json_codec.dumps({**cached_row, "reward": 1.0}) + b"\n"
         for path, content in saved_artifacts.items():
             path.write_bytes(content)
 
         observations = observe_materialized_rows(materialized_rows)
         observed = observations["alpha"]
         manifest_fpath.write_bytes(
-            orjson.dumps(
+            json_codec.dumps(
                 {
                     "schema_version": "1",
                     "members": {
@@ -2361,7 +2365,7 @@ class TestRolloutCollection:
             },
         }
         original_row = deepcopy(source_row)
-        source_bytes = orjson.dumps(source_row) + b"\n"
+        source_bytes = json_codec.dumps(source_row) + b"\n"
         input_fpath = tmp_path / "input.jsonl"
         input_fpath.write_bytes(source_bytes)
         sampling_extra_body = json.dumps({"top_k": 20})
@@ -2376,7 +2380,7 @@ class TestRolloutCollection:
 
         await RolloutCollectionHelper().run_from_config(config)
 
-        [materialized] = [orjson.loads(line) for line in config.materialized_jsonl_fpath.read_bytes().splitlines()]
+        [materialized] = [json_codec.loads(line) for line in config.materialized_jsonl_fpath.read_bytes().splitlines()]
         expected_params = {
             "input": original_row["responses_create_params"]["input"],
             "temperature": 0.6,
@@ -2756,7 +2760,7 @@ class TestRolloutCollection:
                 "step_count": 1,
             }
         ]
-        assert b"secret" not in orjson.dumps(sanitized)
+        assert b"secret" not in json_codec.dumps(sanitized)
         assert sanitized["ng_model_call_capture"]["calls"] == [{"model_call_id": "model-1"}]
         assert sanitized["response"] == result["response"]
         assert result["ng_model_call_capture"]["calls"][0]["request"] == {"input": "request secret"}
@@ -2768,7 +2772,7 @@ class TestRolloutCollection:
         )
         for malformed_result in malformed:
             sanitized = _rollout_for_export(malformed_result)
-            assert b"secret" not in orjson.dumps(sanitized)
+            assert b"secret" not in json_codec.dumps(sanitized)
 
     def test_build_ng_perf_absent_without_trajectory(self) -> None:
         assert _build_ng_perf({}, rollout_latency_ms=12.0) is None
@@ -3374,7 +3378,7 @@ class TestRolloutCollection:
             (http_error(503), 503, AGENT_REQUEST_FAILED_FAILURE_CLASS),
             (http_error(500), 500, AGENT_RUN_ERROR_FAILURE_CLASS),
             (http_error(400), 400, AGENT_RUN_ERROR_FAILURE_CLASS),
-            (orjson.JSONDecodeError("unexpected end of data", "", 0), 200, AGENT_RUN_ERROR_FAILURE_CLASS),
+            (json_codec.JSONDecodeError("unexpected end of data", "", 0), 200, AGENT_RUN_ERROR_FAILURE_CLASS),
         ],
         ids=["connection refused", "dropped mid-flight", "gateway 503", "agent 500", "agent 400", "unreadable body"],
     )
@@ -3985,7 +3989,7 @@ class TestRolloutCollection:
         _, result = await next(RolloutCollectionHelper().run_examples([failing_row()], route_failures_to_sidecar=True))
 
         assert pickle.loads(pickle.dumps(result)) == result
-        assert orjson.loads(orjson.dumps(result)) == result
+        assert json_codec.loads(json_codec.dumps(result)) == result
 
     @pytest.mark.parametrize("require_complete", [False, True])
     async def test_run_from_config_routes_agent_failure_to_sidecar_and_out_of_metrics(
@@ -4041,11 +4045,13 @@ class TestRolloutCollection:
             results = await RolloutCollectionHelper().run_from_config(config)
             assert len(results) == 2
 
-        persisted = [orjson.loads(line) for line in output_jsonl_fpath.read_bytes().splitlines()]
+        persisted = [json_codec.loads(line) for line in output_jsonl_fpath.read_bytes().splitlines()]
         assert [r[TASK_INDEX_KEY_NAME] for r in persisted] == [1]
         assert [r["reward"] for r in persisted] == [1.0]
 
-        failures = [orjson.loads(line) for line in _failures_path_for(output_jsonl_fpath).read_bytes().splitlines()]
+        failures = [
+            json_codec.loads(line) for line in _failures_path_for(output_jsonl_fpath).read_bytes().splitlines()
+        ]
         assert len(failures) == 1
         assert failures[0][NG_FAILURE_CLASS_KEY] == AGENT_RUN_ERROR_FAILURE_CLASS
         assert failures[0][TASK_INDEX_KEY_NAME] == 0
@@ -4081,7 +4087,7 @@ class TestRolloutCollection:
             return
         # The failed rollout reaches neither the aggregator's input nor its denominator.
         assert [r[TASK_INDEX_KEY_NAME] for r in aggregated["verify_responses"]] == [1]
-        agent_metrics = orjson.loads(metrics_fpath.read_bytes())[0]["key_metrics"]
+        agent_metrics = json_codec.loads(metrics_fpath.read_bytes())[0]["key_metrics"]
         assert agent_metrics["mean/reward"] == 1.0
 
         # The run says the setting is on, names each dropped rollout once, and closes with the count.
@@ -4137,19 +4143,19 @@ class TestRolloutCollection:
 
         assert not metrics_fpath.exists()
         assert not any("mean/reward" in str(metrics) for metrics in exported)
-        assert [orjson.loads(line)[TASK_INDEX_KEY_NAME] for line in output_jsonl_fpath.read_bytes().splitlines()] == [
-            1
-        ]
+        assert [
+            json_codec.loads(line)[TASK_INDEX_KEY_NAME] for line in output_jsonl_fpath.read_bytes().splitlines()
+        ] == [1]
         assert len(_failures_path_for(output_jsonl_fpath).read_bytes().splitlines()) == 1
 
         # The recovery that completes the run publishes the score as a complete run always has.
         first_run["failing"] = False
         await RolloutCollectionHelper().run_from_config(config(resume_from_cache=True))
 
-        agent_metrics = orjson.loads(metrics_fpath.read_bytes())[0]["key_metrics"]
+        agent_metrics = json_codec.loads(metrics_fpath.read_bytes())[0]["key_metrics"]
         assert agent_metrics["mean/reward"] == 1.0
         assert any("mean/reward" in str(metrics) for metrics in exported)
-        persisted = [orjson.loads(line) for line in output_jsonl_fpath.read_bytes().splitlines()]
+        persisted = [json_codec.loads(line) for line in output_jsonl_fpath.read_bytes().splitlines()]
         assert sorted(r[TASK_INDEX_KEY_NAME] for r in persisted) == [0, 1]
 
     async def test_allow_incomplete_aggregate_waits_until_nothing_is_left_to_retry(
@@ -4209,13 +4215,16 @@ class TestRolloutCollection:
             }
             for task_index in range(3)
         ]
-        (tmp_path / "output_materialized_inputs.jsonl").write_bytes(b"\n".join(orjson.dumps(r) for r in rows) + b"\n")
+        (tmp_path / "output_materialized_inputs.jsonl").write_bytes(
+            b"\n".join(json_codec.dumps(r) for r in rows) + b"\n"
+        )
         # Two rollouts are scored (or none), and the rest are out of attempts: nothing is left to retry.
         scored = 0 if aggregation == "nothing-scored" else 2
-        output_jsonl_fpath.write_bytes(b"".join(orjson.dumps({**r, "reward": 1.0}) + b"\n" for r in rows[:scored]))
+        output_jsonl_fpath.write_bytes(b"".join(json_codec.dumps({**r, "reward": 1.0}) + b"\n" for r in rows[:scored]))
         _failures_path_for(output_jsonl_fpath).write_bytes(
             b"".join(
-                orjson.dumps({**r, NG_FAILURE_CLASS_KEY: AGENT_RUN_ERROR_FAILURE_CLASS, NG_TERMINAL_KEY: True}) + b"\n"
+                json_codec.dumps({**r, NG_FAILURE_CLASS_KEY: AGENT_RUN_ERROR_FAILURE_CLASS, NG_TERMINAL_KEY: True})
+                + b"\n"
                 for r in rows[scored:]
             )
         )
@@ -4263,9 +4272,9 @@ class TestRolloutCollection:
         assert metrics_fpath.exists() == (allow and scored > 0)
         assert ("allow_incomplete_aggregate is set" in capsys.readouterr().out) == allow
         if allow and aggregation == "answers":
-            assert orjson.loads(metrics_fpath.read_bytes())[0]["key_metrics"]["mean/reward"] == 1.0
+            assert json_codec.loads(metrics_fpath.read_bytes())[0]["key_metrics"]["mean/reward"] == 1.0
         if aggregation in ("fails", "stalls"):
-            assert "aggregation_error" in orjson.loads(metrics_fpath.read_bytes())[0]
+            assert "aggregation_error" in json_codec.loads(metrics_fpath.read_bytes())[0]
         # No exporter receives the incomplete aggregate as the run's score, live or after the run.
         assert not any(key.endswith("mean/reward") for key in exported)
         (tmp_path / "output_resolved_config.yaml").write_text("require_complete: true\n")  # as the CLI saves it
@@ -4273,7 +4282,7 @@ class TestRolloutCollection:
             output_jsonl_fpath
         )
         # The coverage file beside the score is what marks the run as incomplete.
-        coverage = orjson.loads((tmp_path / "output_coverage.json").read_bytes())
+        coverage = json_codec.loads((tmp_path / "output_coverage.json").read_bytes())
         assert (coverage["complete"], coverage["successful"], coverage["expected"]) == (False, scored, 3)
 
     async def test_a_complete_strict_run_writes_its_aggregate(
@@ -4301,7 +4310,7 @@ class TestRolloutCollection:
         )
 
         metrics_fpath = output_jsonl_fpath.with_stem("output_aggregate_metrics").with_suffix(".json")
-        assert orjson.loads(metrics_fpath.read_bytes())[0]["key_metrics"]["mean/reward"] == 1.0
+        assert json_codec.loads(metrics_fpath.read_bytes())[0]["key_metrics"]["mean/reward"] == 1.0
 
     @pytest.mark.parametrize("count_as_zero", [False, True])
     async def test_agent_sandbox_oom_policy_controls_denominator_and_terminal_resume(
@@ -4385,9 +4394,11 @@ class TestRolloutCollection:
         )
         await RolloutCollectionHelper().run_from_config(config)
 
-        persisted = [orjson.loads(line) for line in output_jsonl_fpath.read_bytes().splitlines()]
+        persisted = [json_codec.loads(line) for line in output_jsonl_fpath.read_bytes().splitlines()]
         assert sorted(dispatched) == [0, 1]
-        failures = [orjson.loads(line) for line in _failures_path_for(output_jsonl_fpath).read_bytes().splitlines()]
+        failures = [
+            json_codec.loads(line) for line in _failures_path_for(output_jsonl_fpath).read_bytes().splitlines()
+        ]
         if count_as_zero:
             assert len(persisted) == 2 and not failures
             assert sorted(row["reward"] for row in persisted) == [0.0, 1.0]
@@ -4413,7 +4424,7 @@ class TestRolloutCollection:
         metrics_fpath = output_jsonl_fpath.with_stem(output_jsonl_fpath.stem + "_aggregate_metrics").with_suffix(
             ".json"
         )
-        assert orjson.loads(metrics_fpath.read_bytes())[0]["key_metrics"]["mean/reward"] == (
+        assert json_codec.loads(metrics_fpath.read_bytes())[0]["key_metrics"]["mean/reward"] == (
             0.5 if count_as_zero else 1.0
         )
 
@@ -4443,7 +4454,7 @@ class TestRolloutCollection:
         output_jsonl_fpath.write_bytes(b"")
         materialized_fpath = tmp_path / "output_materialized_inputs.jsonl"
         materialized_fpath.write_bytes(
-            orjson.dumps(
+            json_codec.dumps(
                 {
                     "responses_create_params": {"input": []},
                     AGENT_REF_KEY_NAME: {"name": "my_agent"},
@@ -4454,7 +4465,7 @@ class TestRolloutCollection:
             + b"\n"
         )
         _failures_path_for(output_jsonl_fpath).write_bytes(
-            orjson.dumps(
+            json_codec.dumps(
                 {
                     TASK_INDEX_KEY_NAME: 0,
                     ROLLOUT_INDEX_KEY_NAME: 0,
@@ -4487,7 +4498,7 @@ class TestRolloutCollection:
 
         assert len(dispatched) == 1
         assert dispatched[0][ATTEMPT_INDEX_KEY_NAME] == 1
-        persisted = [orjson.loads(line) for line in output_jsonl_fpath.read_bytes().splitlines()]
+        persisted = [json_codec.loads(line) for line in output_jsonl_fpath.read_bytes().splitlines()]
         assert [r["reward"] for r in persisted] == [0.0]
 
     async def test_run_from_config_resume_drops_a_truncated_final_line(
@@ -4498,7 +4509,7 @@ class TestRolloutCollection:
         materialized_fpath = tmp_path / "output_materialized_inputs.jsonl"
         materialized_fpath.write_bytes(
             b"".join(
-                orjson.dumps(
+                json_codec.dumps(
                     {
                         "responses_create_params": {"input": []},
                         AGENT_REF_KEY_NAME: {"name": "my_agent"},
@@ -4511,7 +4522,9 @@ class TestRolloutCollection:
             )
         )
         done = {TASK_INDEX_KEY_NAME: 0, ROLLOUT_INDEX_KEY_NAME: 0, AGENT_REF_KEY_NAME: {"name": "my_agent"}}
-        output_jsonl_fpath.write_bytes(orjson.dumps({**done, "reward": 1.0}) + b"\n" + b'{"_ng_task_index": 1, "rew')
+        output_jsonl_fpath.write_bytes(
+            json_codec.dumps({**done, "reward": 1.0}) + b"\n" + b'{"_ng_task_index": 1, "rew'
+        )
 
         dispatched: list[dict] = []
 
@@ -4534,7 +4547,7 @@ class TestRolloutCollection:
         await RolloutCollectionHelper().run_from_config(config)
 
         assert [row[TASK_INDEX_KEY_NAME] for row in dispatched] == [1]
-        persisted = [orjson.loads(line) for line in output_jsonl_fpath.read_bytes().splitlines()]
+        persisted = [json_codec.loads(line) for line in output_jsonl_fpath.read_bytes().splitlines()]
         assert sorted((r[TASK_INDEX_KEY_NAME], r["reward"]) for r in persisted) == [(0, 1.0), (1, 0.0)]
 
     @pytest.mark.parametrize(
@@ -4568,7 +4581,7 @@ class TestRolloutCollection:
 
         failures_fpath.write_bytes(
             b"\n".join(
-                orjson.dumps(row)
+                json_codec.dumps(row)
                 for row in [
                     attempt(0, AGENT_RUN_ERROR_FAILURE_CLASS),
                     attempt(1, AGENT_RUN_ERROR_FAILURE_CLASS),
@@ -4595,7 +4608,7 @@ class TestRolloutCollection:
         scoreless = next(row for row in rows if row[TASK_INDEX_KEY_NAME] == 2)
         assert scoreless["reward"] == 0.0
         assert not any(key.startswith("_ng_failure_") for key in scoreless)
-        sidecar = [orjson.loads(line) for line in failures_fpath.read_bytes().splitlines()]
+        sidecar = [json_codec.loads(line) for line in failures_fpath.read_bytes().splitlines()]
         assert "reward" not in sidecar[3]
         assert sidecar[3]["_ng_failure_http_status"] == 500
 
@@ -4613,8 +4626,8 @@ class TestRolloutCollection:
                 "responses_create_params": {"input": []},
             }
 
-        first.write_bytes(b"\n".join(orjson.dumps(materialized(i)) for i in range(3)) + b"\n")
-        second.write_bytes(orjson.dumps(materialized(2)) + b"\n")
+        first.write_bytes(b"\n".join(json_codec.dumps(materialized(i)) for i in range(3)) + b"\n")
+        second.write_bytes(json_codec.dumps(materialized(2)) + b"\n")
 
         # Task 0 was scored and task 2 appears in both shards, so neither may be counted twice.
         rows = _missing_rollout_rows_counted_as_zero([first, second], [], {(0, 0)})
@@ -4645,8 +4658,8 @@ class TestRolloutCollection:
                 "task_name": f"task-{task_index}",
             }
 
-        materialized.write_bytes(b"\n".join(orjson.dumps(row(i)) for i in range(3)) + b"\n")
-        failures.write_bytes(orjson.dumps(row(1) | {NG_FAILURE_CLASS_KEY: "agent_request_failed"}) + b"\n")
+        materialized.write_bytes(b"\n".join(json_codec.dumps(row(i)) for i in range(3)) + b"\n")
+        failures.write_bytes(json_codec.dumps(row(1) | {NG_FAILURE_CLASS_KEY: "agent_request_failed"}) + b"\n")
 
         # Task 0 scored, task 1 failed in a class the caller left out, task 2 produced nothing.
         counted = _missing_rollout_rows_counted_as_zero([materialized], [failures], {(0, 0)})
@@ -4662,7 +4675,7 @@ class TestRolloutCollection:
             for task_index in range(2)
         ]
         materialized = tmp_path / "output_materialized_inputs.jsonl"
-        materialized.write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in planned))
+        materialized.write_bytes(b"".join(json_codec.dumps(row) + b"\n" for row in planned))
 
         # Task 0 scored 1.0, task 1 produced nothing.
         missing = _missing_rollout_rows_counted_as_zero([materialized], [], {(0, 0)})
@@ -4761,11 +4774,11 @@ class TestRolloutCollection:
         )
         await RolloutCollectionHelper().run_from_config(config)
 
-        persisted = [orjson.loads(line) for line in output_jsonl_fpath.read_bytes().splitlines()]
+        persisted = [json_codec.loads(line) for line in output_jsonl_fpath.read_bytes().splitlines()]
         assert [row["reward"] for row in persisted] == [1.0]
 
         failures_fpath = _failures_path_for(output_jsonl_fpath)
-        sidecar = [orjson.loads(line) for line in failures_fpath.read_bytes().splitlines()]
+        sidecar = [json_codec.loads(line) for line in failures_fpath.read_bytes().splitlines()]
         assert sidecar == []
 
         assert len(aggregated["verify_responses"]) == expected_scored
@@ -4775,7 +4788,7 @@ class TestRolloutCollection:
         metrics_fpath = output_jsonl_fpath.with_stem(output_jsonl_fpath.stem + "_aggregate_metrics").with_suffix(
             ".json"
         )
-        assert orjson.loads(metrics_fpath.read_bytes())[0]["key_metrics"] == {"mean/reward": expected_mean}
+        assert json_codec.loads(metrics_fpath.read_bytes())[0]["key_metrics"] == {"mean/reward": expected_mean}
 
     @pytest.mark.parametrize("count_missing", [False, True], ids=["off by default", "opted in"])
     async def test_a_run_whose_every_rollout_went_missing_is_scored_only_when_opted_in(
@@ -4811,7 +4824,7 @@ class TestRolloutCollection:
             metrics_fpath = output_jsonl_fpath.with_stem(output_jsonl_fpath.stem + "_aggregate_metrics").with_suffix(
                 ".json"
             )
-            assert orjson.loads(metrics_fpath.read_bytes())[0]["key_metrics"] == {"mean/reward": 0.0}
+            assert json_codec.loads(metrics_fpath.read_bytes())[0]["key_metrics"] == {"mean/reward": 0.0}
         else:
             with pytest.raises(RuntimeError, match="produced a result"):
                 await RolloutCollectionHelper().run_from_config(config)
@@ -4950,7 +4963,7 @@ class TestRolloutCollection:
         metrics_fpath = output_jsonl_fpath.with_stem(output_jsonl_fpath.stem + "_aggregate_metrics").with_suffix(
             ".json"
         )
-        agent_metrics = orjson.loads(metrics_fpath.read_bytes())[0]["agent_metrics"]
+        agent_metrics = json_codec.loads(metrics_fpath.read_bytes())[0]["agent_metrics"]
         assert agent_metrics["easy/pass@1[avg-of-2]/accuracy"] == 50.0
 
     async def test_rows_and_results_stay_aligned_across_two_servers(
@@ -5078,11 +5091,13 @@ class TestRolloutCollection:
             }
             for task_index in range(3)
         ]
-        (tmp_path / "output_materialized_inputs.jsonl").write_bytes(b"".join(orjson.dumps(r) + b"\n" for r in rows))
+        (tmp_path / "output_materialized_inputs.jsonl").write_bytes(
+            b"".join(json_codec.dumps(r) + b"\n" for r in rows)
+        )
         earlier = [(0, AGENT_REQUEST_FAILED_FAILURE_CLASS)] * 2 + [(1, AGENT_REQUEST_FAILED_FAILURE_CLASS)] * 2
         _failures_path_for(output_jsonl_fpath).write_bytes(
             b"".join(
-                orjson.dumps(
+                json_codec.dumps(
                     {
                         TASK_INDEX_KEY_NAME: task_index,
                         ROLLOUT_INDEX_KEY_NAME: 0,
@@ -5223,10 +5238,12 @@ class TestRolloutCollection:
         )
         await RolloutCollectionHelper().run_from_config(config)
 
-        persisted = [orjson.loads(line) for line in output_jsonl_fpath.read_bytes().splitlines()]
+        persisted = [json_codec.loads(line) for line in output_jsonl_fpath.read_bytes().splitlines()]
         assert [row["reward"] for row in persisted] == [1.0]
 
-        failures = [orjson.loads(line) for line in _failures_path_for(output_jsonl_fpath).read_bytes().splitlines()]
+        failures = [
+            json_codec.loads(line) for line in _failures_path_for(output_jsonl_fpath).read_bytes().splitlines()
+        ]
         assert failures[0][NG_FAILURE_CLASS_KEY] == AGENT_RUN_ERROR_FAILURE_CLASS
         assert "reward" not in failures[0]
 
@@ -5234,7 +5251,7 @@ class TestRolloutCollection:
         metrics_fpath = output_jsonl_fpath.with_stem(output_jsonl_fpath.stem + "_aggregate_metrics").with_suffix(
             ".json"
         )
-        assert orjson.loads(metrics_fpath.read_bytes())[0]["key_metrics"] == {"mean/reward": expected_mean}
+        assert json_codec.loads(metrics_fpath.read_bytes())[0]["key_metrics"] == {"mean/reward": expected_mean}
 
     @pytest.mark.parametrize(
         "counted_classes",
@@ -5294,7 +5311,7 @@ class TestRolloutCollection:
         assert output_path.read_bytes() == saved_results
         failures_path = _failures_path_for(output_path)
         saved_failures = failures_path.read_bytes()
-        for failure in map(orjson.loads, saved_failures.splitlines()):
+        for failure in map(json_codec.loads, saved_failures.splitlines()):
             assert failure[NG_FAILURE_CLASS_KEY] == "gdpval:reference_missing"
             assert failure["_ng_failure_legacy_class"] == "reference_missing"
             assert failure["_ng_failure_record"]["failure"]["failure_kind"] == "gdpval:reference_missing"
@@ -5342,7 +5359,7 @@ class TestRolloutCollection:
             )
         )
 
-        [failure] = [orjson.loads(line) for line in _failures_path_for(output_path).read_bytes().splitlines()]
+        [failure] = [json_codec.loads(line) for line in _failures_path_for(output_path).read_bytes().splitlines()]
         assert failure[NG_FAILURE_CLASS_KEY] == "judge_failed"
         assert "_ng_failure_legacy_class" not in failure
         assert failure["_ng_failure_record"]["failure"]["failure_kind"] == "judge_failed"
@@ -5421,7 +5438,7 @@ class TestRolloutCollection:
             assert len(inputs) == (4 if count_judge_failure else 3)
             assert all("failure_kind" not in row and "failure_reason" not in row for row in inputs)
         assert sidecar_path.read_bytes() == original_sidecar
-        saved_failure = orjson.loads(original_sidecar)
+        saved_failure = json_codec.loads(original_sidecar)
         assert all(saved_failure[key] == value for key, value in failure.items() if key != "reward")
         assert "reward" not in saved_failure
         assert saved_failure["_ng_failure_record"]["failure"]["failure_kind"] == "judge_failed"
@@ -5485,7 +5502,7 @@ class TestRolloutCollection:
 
         sidecar_path = _failures_path_for(output_path)
         original_sidecar = sidecar_path.read_bytes()
-        saved = [orjson.loads(line) for line in original_sidecar.splitlines()]
+        saved = [json_codec.loads(line) for line in original_sidecar.splitlines()]
         assert len(saved) == num_failures
         assert all(all(row[key] == value for key, value in failure.items() if key != "reward") for row in saved)
         assert all(
@@ -5495,7 +5512,7 @@ class TestRolloutCollection:
         assert output_path.read_bytes() == b""
         online_path = output_path.with_stem("output_aggregate_metrics").with_suffix(".json")
         if counted and not disable_aggregation:
-            assert orjson.loads(online_path.read_bytes())[0]["key_metrics"] == {"mean/reward": 0.0}
+            assert json_codec.loads(online_path.read_bytes())[0]["key_metrics"] == {"mean/reward": 0.0}
         else:
             assert not online_path.exists() and not metric_inputs
 
@@ -5508,7 +5525,7 @@ class TestRolloutCollection:
             )
         )
         if counted:
-            assert orjson.loads(offline_path.read_bytes())[0]["key_metrics"] == {"mean/reward": 0.0}
+            assert json_codec.loads(offline_path.read_bytes())[0]["key_metrics"] == {"mean/reward": 0.0}
             assert len(metric_inputs) == (1 if disable_aggregation else 2)
             for inputs in metric_inputs:
                 assert len(inputs) == num_failures
@@ -5540,7 +5557,9 @@ class TestRolloutCollection:
             await RolloutCollectionHelper().run_from_config(config)
 
         # The attempt is still on disk, so resume can pick it up.
-        failures = [orjson.loads(line) for line in _failures_path_for(output_jsonl_fpath).read_bytes().splitlines()]
+        failures = [
+            json_codec.loads(line) for line in _failures_path_for(output_jsonl_fpath).read_bytes().splitlines()
+        ]
         assert [row[NG_FAILURE_CLASS_KEY] for row in failures] == [AGENT_RUN_ERROR_FAILURE_CLASS]
 
     async def test_aggregate_counts_a_shard_rollout_that_produced_no_row_as_zero(
@@ -5549,7 +5568,7 @@ class TestRolloutCollection:
         """`gym eval aggregate` reads each shard's own materialized inputs for what is owed."""
         shard_fpath = tmp_path / "rollouts-chunk0.jsonl"
         shard_fpath.write_bytes(
-            orjson.dumps(
+            json_codec.dumps(
                 {
                     TASK_INDEX_KEY_NAME: 0,
                     ROLLOUT_INDEX_KEY_NAME: 0,
@@ -5561,7 +5580,7 @@ class TestRolloutCollection:
         )
         materialized_path_for(shard_fpath).write_bytes(
             b"\n".join(
-                orjson.dumps(
+                json_codec.dumps(
                     {
                         TASK_INDEX_KEY_NAME: task_index,
                         ROLLOUT_INDEX_KEY_NAME: 0,
@@ -5597,7 +5616,7 @@ class TestRolloutCollection:
         """pass@k reads a task's repeats positionally, so a zero appended at the end shifts them."""
         shard_fpath = tmp_path / "rollouts-chunk0.jsonl"
         shard_fpath.write_bytes(
-            orjson.dumps(
+            json_codec.dumps(
                 {
                     TASK_INDEX_KEY_NAME: 0,
                     ROLLOUT_INDEX_KEY_NAME: 1,
@@ -5609,7 +5628,7 @@ class TestRolloutCollection:
         )
         materialized_path_for(shard_fpath).write_bytes(
             b"\n".join(
-                orjson.dumps(
+                json_codec.dumps(
                     {
                         TASK_INDEX_KEY_NAME: 0,
                         ROLLOUT_INDEX_KEY_NAME: rollout_index,
@@ -5688,7 +5707,7 @@ class TestRolloutCollection:
             attempt(2, marked=False),
             attempt(3, marked=True),
         ]
-        failures_fpath.write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in rows))
+        failures_fpath.write_bytes(b"".join(json_codec.dumps(row) + b"\n" for row in rows))
 
         counted = _failure_rows_counted_as_zero([failures_fpath], [], {(3, 0)})
 
@@ -5705,15 +5724,15 @@ class TestRolloutCollection:
         shard_fpath = tmp_path / "rollouts-chunk0.jsonl"
         agent = {AGENT_REF_KEY_NAME: {"name": "my_agent"}}
         shard_fpath.write_bytes(
-            orjson.dumps({TASK_INDEX_KEY_NAME: 0, ROLLOUT_INDEX_KEY_NAME: 0, **agent, "reward": 1.0}) + b"\n"
+            json_codec.dumps({TASK_INDEX_KEY_NAME: 0, ROLLOUT_INDEX_KEY_NAME: 0, **agent, "reward": 1.0}) + b"\n"
         )
         failure = {NG_FAILURE_CLASS_KEY: AGENT_RUN_ERROR_FAILURE_CLASS, **agent}
         _failures_path_for(shard_fpath).write_bytes(
-            orjson.dumps(
+            json_codec.dumps(
                 {TASK_INDEX_KEY_NAME: 1, ROLLOUT_INDEX_KEY_NAME: 0, **failure, NG_FAILURE_COUNTS_AS_ZERO_KEY: True}
             )
             + b"\n"
-            + orjson.dumps({TASK_INDEX_KEY_NAME: 2, ROLLOUT_INDEX_KEY_NAME: 0, **failure})
+            + json_codec.dumps({TASK_INDEX_KEY_NAME: 2, ROLLOUT_INDEX_KEY_NAME: 0, **failure})
             + b"\n"
         )
         aggregated: dict[str, list[dict]] = {}
@@ -5740,7 +5759,7 @@ class TestRolloutCollection:
         """`gym eval aggregate` applies the same option offline, over the shards' own sidecars."""
         shard_fpath = tmp_path / "rollouts-chunk0.jsonl"
         shard_fpath.write_bytes(
-            orjson.dumps(
+            json_codec.dumps(
                 {
                     TASK_INDEX_KEY_NAME: 0,
                     ROLLOUT_INDEX_KEY_NAME: 0,
@@ -5751,7 +5770,7 @@ class TestRolloutCollection:
             + b"\n"
         )
         _failures_path_for(shard_fpath).write_bytes(
-            orjson.dumps(
+            json_codec.dumps(
                 {
                     TASK_INDEX_KEY_NAME: 1,
                     ROLLOUT_INDEX_KEY_NAME: 0,
@@ -5781,7 +5800,7 @@ class TestRolloutCollection:
 
         assert sorted(row["reward"] for row in aggregated["verify_responses"]) == [0.0, 1.0]
         # The merged rollouts file keeps only the rollouts that produced a result.
-        merged = [orjson.loads(line) for line in merged_fpath.read_bytes().splitlines()]
+        merged = [json_codec.loads(line) for line in merged_fpath.read_bytes().splitlines()]
         assert [row["reward"] for row in merged] == [1.0]
 
     async def test_run_examples_never_leaks_rollout_latency_into_result(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -5944,7 +5963,7 @@ class TestRolloutCollection:
         with pytest.raises(ClientResponseError):
             await RolloutCollectionHelper().run_from_config(config)
 
-        rows = [orjson.loads(line) for line in _failures_path_for(output_jsonl_fpath).read_bytes().splitlines()]
+        rows = [json_codec.loads(line) for line in _failures_path_for(output_jsonl_fpath).read_bytes().splitlines()]
         assert rows and all(is_omitted_rollout_row(row) for row in rows)
 
     async def test_run_from_config_reports_rollouts_dropped_by_the_agent_with_routing_off(
@@ -6023,11 +6042,13 @@ class TestRolloutCollection:
             }
             for task_index in range(3)
         ]
-        materialized_fpath.write_bytes(b"\n".join(orjson.dumps(row) for row in rows) + b"\n")
+        materialized_fpath.write_bytes(b"\n".join(json_codec.dumps(row) for row in rows) + b"\n")
         # Two rollouts are already scored, and the third is out of attempts, so this hop runs nothing.
-        output_jsonl_fpath.write_bytes(b"\n".join(orjson.dumps({**row, "reward": 1.0}) for row in rows[:2]) + b"\n")
+        output_jsonl_fpath.write_bytes(
+            b"\n".join(json_codec.dumps({**row, "reward": 1.0}) for row in rows[:2]) + b"\n"
+        )
         _failures_path_for(output_jsonl_fpath).write_bytes(
-            orjson.dumps({**rows[2], NG_FAILURE_CLASS_KEY: AGENT_RUN_ERROR_FAILURE_CLASS, NG_TERMINAL_KEY: True})
+            json_codec.dumps({**rows[2], NG_FAILURE_CLASS_KEY: AGENT_RUN_ERROR_FAILURE_CLASS, NG_TERMINAL_KEY: True})
             + b"\n"
         )
 
@@ -6078,8 +6099,8 @@ class TestRolloutCollection:
             }
             for task_index in range(2)
         ]
-        materialized_fpath.write_bytes(b"\n".join(orjson.dumps(row) for row in rows) + b"\n")
-        output_fpath.write_bytes(orjson.dumps({**rows[0], "reward": 1.0}) + b"\n")
+        materialized_fpath.write_bytes(b"\n".join(json_codec.dumps(row) for row in rows) + b"\n")
+        output_fpath.write_bytes(json_codec.dumps({**rows[0], "reward": 1.0}) + b"\n")
 
         class Helper(RolloutCollectionHelper):
             def _run_examples_with_metadata(self, examples: list[dict], *args, **kwargs):
@@ -6391,11 +6412,11 @@ class TestRolloutCollection:
         # Preprocess stamps skills_ref, then we persist exactly what a prior run would have written.
         rows = RolloutCollectionHelper._preprocess_rows_from_config(None, config)
         stamped_skills_ref = rows[0]["skills_ref"]
-        config.materialized_jsonl_fpath.write_bytes(b"\n".join(orjson.dumps(r) for r in rows) + b"\n")
+        config.materialized_jsonl_fpath.write_bytes(b"\n".join(json_codec.dumps(r) for r in rows) + b"\n")
 
         # Only the first task's rollout is "done" in the main output jsonl.
         done = {k: rows[0][k] for k in (TASK_INDEX_KEY_NAME, ROLLOUT_INDEX_KEY_NAME)} | {"reward": 1.0}
-        Path(config.output_jsonl_fpath).write_bytes(orjson.dumps(done) + b"\n")
+        Path(config.output_jsonl_fpath).write_bytes(json_codec.dumps(done) + b"\n")
 
         # The source skill dir disappears before resume (e.g. an optimizer overwrote /tmp).
         shutil.rmtree(skills_dir)
@@ -6415,7 +6436,7 @@ class TestRolloutCollection:
             {"responses_create_params": {"input": []}, "_ng_rollout_id": rollout_id}
             for rollout_id in ("job", "job-a2")
         ]
-        fpath.write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in rows))
+        fpath.write_bytes(b"".join(json_codec.dumps(row) + b"\n" for row in rows))
         config = RolloutCollectionConfig(
             agent_name="my_agent", input_jsonl_fpath=str(fpath), output_jsonl_fpath=str(tmp_path / "out.jsonl")
         )
@@ -6436,9 +6457,9 @@ class TestRolloutCollection:
         identity = {TASK_INDEX_KEY_NAME: 0, ROLLOUT_INDEX_KEY_NAME: 0, AGENT_REF_KEY_NAME: {"name": "my_agent"}}
         # The run that wrote these inputs predates the check at input load.
         row = {"responses_create_params": {"input": []}, "_ng_rollout_id": rollout_id, **identity}
-        config.materialized_jsonl_fpath.write_bytes(orjson.dumps(row) + b"\n")
+        config.materialized_jsonl_fpath.write_bytes(json_codec.dumps(row) + b"\n")
         Path(config.output_jsonl_fpath).write_bytes(b"")
-        _failures_path_for(Path(config.output_jsonl_fpath)).write_bytes(orjson.dumps(identity) + b"\n")
+        _failures_path_for(Path(config.output_jsonl_fpath)).write_bytes(json_codec.dumps(identity) + b"\n")
         return config
 
     def test_a_resume_retry_of_a_row_whose_rollout_id_names_an_attempt_fails_when_the_input_loads(
@@ -6919,11 +6940,11 @@ class TestRolloutCollection:
             for i in range(3)
         ]
         materialized_path = tmp_path / "output_materialized_inputs.jsonl"
-        materialized_path.write_bytes(b"\n".join(orjson.dumps(row) for row in rows) + b"\n")
-        output_path.write_bytes(orjson.dumps({**rows[0], "reward": 1.0}) + b"\n")
+        materialized_path.write_bytes(b"\n".join(json_codec.dumps(row) for row in rows) + b"\n")
+        output_path.write_bytes(json_codec.dumps({**rows[0], "reward": 1.0}) + b"\n")
         failure_path = _failures_path_for(output_path)
         failure_path.write_bytes(
-            orjson.dumps(
+            json_codec.dumps(
                 {
                     **rows[1],
                     NG_FAILURE_CLASS_KEY: AGENT_RUN_ERROR_FAILURE_CLASS,
@@ -6959,9 +6980,12 @@ class TestRolloutCollection:
         assert dispatched == [2]
         assert sorted(row[TASK_INDEX_KEY_NAME] for row in aggregated) == [0, 1, 2]
         assert sorted(row["reward"] for row in aggregated) == [0.0, 1.0, 1.0]
-        assert [orjson.loads(line)[TASK_INDEX_KEY_NAME] for line in output_path.read_bytes().splitlines()] == [0, 2]
+        assert [json_codec.loads(line)[TASK_INDEX_KEY_NAME] for line in output_path.read_bytes().splitlines()] == [
+            0,
+            2,
+        ]
         assert failure_path.read_bytes().splitlines() == [
-            orjson.dumps(
+            json_codec.dumps(
                 {
                     **rows[1],
                     NG_FAILURE_CLASS_KEY: AGENT_RUN_ERROR_FAILURE_CLASS,
@@ -7123,7 +7147,7 @@ class TestRolloutCollection:
             observed = observe_materialized_rows(materialized_rows)["agent"]
             manifest_fpath = tmp_path / "batch_manifest.json"
             manifest_fpath.write_bytes(
-                orjson.dumps(
+                json_codec.dumps(
                     {
                         "schema_version": "1",
                         "members": {
@@ -7146,7 +7170,7 @@ class TestRolloutCollection:
         results = await RolloutCollectionHelper().run_from_config(config)
         assert len(output_fpath.read_bytes().splitlines()) == offered
         if with_batch_manifest:
-            status = orjson.loads((tmp_path / "batch_status.json").read_bytes())["members"]["agent"]
+            status = json_codec.loads((tmp_path / "batch_status.json").read_bytes())["members"]["agent"]
             assert status["completed_rollout_count"] == offered
             assert status["remaining_rollout_count"] == 0
             assert status["aggregation_status"] == "deferred"
@@ -7245,10 +7269,10 @@ class TestRolloutCollection:
                     for task_index, case in enumerate(("success", "failure", "no-persist"))
                 ]
                 config.materialized_jsonl_fpath.write_bytes(
-                    b"\n".join(orjson.dumps(row) for row in materialized_rows) + b"\n"
+                    b"\n".join(json_codec.dumps(row) for row in materialized_rows) + b"\n"
                 )
                 output_fpath.write_bytes(
-                    orjson.dumps(
+                    json_codec.dumps(
                         {
                             **materialized_rows[0],
                             "reward": 1.0,
@@ -7259,7 +7283,7 @@ class TestRolloutCollection:
                 if record_omitted:
                     # The row an earlier run recorded for the rollout that produced no result.
                     _failures_path_for(output_fpath).write_bytes(
-                        orjson.dumps(
+                        json_codec.dumps(
                             {**materialized_rows[2], NG_NO_PERSIST_KEY: True, NG_FAILURE_CLASS_KEY: KILL_SHAPED}
                         )
                         + b"\n"
@@ -7280,7 +7304,8 @@ class TestRolloutCollection:
         assert sorted(result[TASK_INDEX_KEY_NAME] for result in non_retaining) == [0, 1, 2]
         assert not (tmp_path / "non-retaining-upload.jsonl.upload.tmp").exists()
         assert [
-            orjson.loads(line)["case"] for line in (tmp_path / "non-retaining-upload.jsonl").read_bytes().splitlines()
+            json_codec.loads(line)["case"]
+            for line in (tmp_path / "non-retaining-upload.jsonl").read_bytes().splitlines()
         ] == ["success"]
 
         retaining_resume = await run(
@@ -7378,7 +7403,7 @@ class TestRolloutCollection:
         assert non_retaining_results == []
 
         def without_run_id(data):
-            records = [orjson.loads(line) for line in data.splitlines()]
+            records = [json_codec.loads(line) for line in data.splitlines()]
             for record in records:
                 record.pop("_ng_run_id")
                 if "_ng_failure_record" in record:
@@ -7390,8 +7415,8 @@ class TestRolloutCollection:
             retaining_failures
         )
 
-        main_rows = [orjson.loads(line) for line in retaining_main.splitlines()]
-        failure_rows = [orjson.loads(line) for line in retaining_failures.splitlines()]
+        main_rows = [json_codec.loads(line) for line in retaining_main.splitlines()]
+        failure_rows = [json_codec.loads(line) for line in retaining_failures.splitlines()]
         assert [row["case"] for row in main_rows] == ["success"]
         assert [row[TASK_INDEX_KEY_NAME] for row in failure_rows] == [1, 2]
         assert failure_rows[1]["_ng_omitted"] is True
@@ -7578,17 +7603,17 @@ class TestRolloutCollection:
     ) -> None:
         rows = [{"i": i, "text": "x" * i} for i in range(20)]
         path = tmp_path / "rows.jsonl"
-        path.write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in rows) + b"\n")
+        path.write_bytes(b"".join(json_codec.dumps(row) + b"\n" for row in rows) + b"\n")
         monkeypatch.setattr(nemo_gym.rollouts.rollout_collection, "_READ_JSONL_YIELD_INTERVAL_S", 0)
         parsed_when_ticked: list[int] = []
         parsed: list[dict] = []
-        loads = orjson.loads
+        loads = json_codec.loads
 
         def recording_loads(line: bytes) -> dict:
             parsed.append(loads(line))
             return parsed[-1]
 
-        monkeypatch.setattr(nemo_gym.rollouts.rollout_collection.orjson, "loads", recording_loads)
+        monkeypatch.setattr(nemo_gym.rollouts.rollout_collection.json_codec, "loads", recording_loads)
 
         async def tick() -> None:
             while True:
@@ -7660,7 +7685,7 @@ class TestRolloutCollection:
         # Explicit observations survive a legacy no-persist marker on a saved failure.
         assert sorted(merged) == [0, 1, 2]
         failures = [
-            orjson.loads(line)
+            json_codec.loads(line)
             for line in _failures_path_for(Path(config.output_jsonl_fpath)).read_bytes().splitlines()
         ]
         assert len(failures) == 2
@@ -7759,7 +7784,7 @@ class TestRolloutCollection:
 
         [line] = output_fpath.read_bytes().splitlines()
         [record] = retained
-        written = orjson.loads(line)
+        written = json_codec.loads(line)
         # What collection keeps in memory is what it wrote.
         assert written == record
         if row_media != "reference":
@@ -7819,7 +7844,7 @@ class TestRolloutCollection:
         await TestRolloutCollectionHelper().run_from_config(config)
 
         [line] = output_fpath.read_bytes().splitlines()
-        written = orjson.loads(line)
+        written = json_codec.loads(line)
         [rollout_id] = rollout_ids
         assert image.encode() not in line
         assert (written[NG_ROW_MEDIA_KEY]["root"], written[NG_ROW_MEDIA_KEY]["dir"]) == (
@@ -7832,7 +7857,7 @@ class TestRolloutCollection:
         places = [path for path, _ in written[NG_ROW_MEDIA_KEY]["blobs"]]
         assert len(places) >= 2  # the observation record and the trajectory built from it
         restored = restore_row_media(written, capture_dirs=[capture_dir])
-        assert orjson.dumps(restored).count(image.encode()) == len(places)
+        assert json_codec.dumps(restored).count(image.encode()) == len(places)
 
     async def test_run_from_config_sanity(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, empty_global_config: MagicMock
@@ -7871,7 +7896,7 @@ class TestRolloutCollection:
 
                 from nemo_gym.utils.path_utils import provenance_path_for
 
-                provenance = orjson.loads(provenance_path_for(output_jsonl_fpath).read_bytes())
+                provenance = json_codec.loads(provenance_path_for(output_jsonl_fpath).read_bytes())
                 assert (
                     provenance["materialized_inputs_sha256"]
                     == sha256(config.materialized_jsonl_fpath.read_bytes()).hexdigest()
@@ -7898,8 +7923,8 @@ class TestRolloutCollection:
                 agg = compute_aggregate_metrics(stripped)
                 metrics_fpath = output_fpath.with_stem(output_fpath.stem + "_aggregate_metrics").with_suffix(".json")
                 metrics_fpath.write_bytes(
-                    orjson.dumps(
-                        [{"agent_ref": {"name": "my agent name"}, **agg.model_dump()}], option=orjson.OPT_INDENT_2
+                    json_codec.dumps(
+                        [{"agent_ref": {"name": "my agent name"}, **agg.model_dump()}], option=json_codec.OPT_INDENT_2
                     )
                 )
                 return metrics_fpath
@@ -8057,8 +8082,8 @@ class TestRolloutCollection:
                 agg = compute_aggregate_metrics(stripped)
                 metrics_fpath = output_fpath.with_stem(output_fpath.stem + "_aggregate_metrics").with_suffix(".json")
                 metrics_fpath.write_bytes(
-                    orjson.dumps(
-                        [{"agent_ref": {"name": "my agent name"}, **agg.model_dump()}], option=orjson.OPT_INDENT_2
+                    json_codec.dumps(
+                        [{"agent_ref": {"name": "my agent name"}, **agg.model_dump()}], option=json_codec.OPT_INDENT_2
                     )
                 )
                 return metrics_fpath
@@ -8142,8 +8167,8 @@ class TestRolloutCollection:
                 agg = compute_aggregate_metrics(stripped)
                 metrics_fpath = output_fpath.with_stem(output_fpath.stem + "_aggregate_metrics").with_suffix(".json")
                 metrics_fpath.write_bytes(
-                    orjson.dumps(
-                        [{"agent_ref": {"name": "my agent name"}, **agg.model_dump()}], option=orjson.OPT_INDENT_2
+                    json_codec.dumps(
+                        [{"agent_ref": {"name": "my agent name"}, **agg.model_dump()}], option=json_codec.OPT_INDENT_2
                     )
                 )
                 return metrics_fpath
@@ -8177,7 +8202,7 @@ class TestRolloutCollection:
     ) -> None:
         input_fpath = tmp_path / "input.jsonl"
         input_fpath.write_bytes(
-            orjson.dumps(
+            json_codec.dumps(
                 {
                     "responses_create_params": {"input": []},
                     AGENT_REF_KEY_NAME: {"name": "agent"},
@@ -8189,7 +8214,7 @@ class TestRolloutCollection:
         output_fpath.write_text('{"stale":true}\n')
         failures_fpath = _failures_path_for(output_fpath)
         failures_fpath.write_text(
-            orjson.dumps(
+            json_codec.dumps(
                 {
                     TASK_INDEX_KEY_NAME: 0,
                     ROLLOUT_INDEX_KEY_NAME: 0,
@@ -8219,7 +8244,7 @@ class TestRolloutCollection:
         await Helper().run_from_config(config)
 
         assert [
-            {k: v for k, v in orjson.loads(line).items() if k != "_ng_run_id"}
+            {k: v for k, v in json_codec.loads(line).items() if k != "_ng_run_id"}
             for line in output_fpath.read_bytes().splitlines()
         ] == [
             {
@@ -8239,7 +8264,7 @@ class TestRolloutCollection:
         monkeypatch.setenv("NEMO_GYM_MAX_ROLLOUT_ATTEMPTS", "2")
         input_fpath = tmp_path / "input.jsonl"
         input_fpath.write_bytes(
-            orjson.dumps({"responses_create_params": {"input": []}, AGENT_REF_KEY_NAME: {"name": "agent"}}) + b"\n"
+            json_codec.dumps({"responses_create_params": {"input": []}, AGENT_REF_KEY_NAME: {"name": "agent"}}) + b"\n"
         )
         output_fpath = tmp_path / "output.jsonl"
         # An offset left by a resubmit of an older run on this output path.
@@ -8286,7 +8311,7 @@ class TestRolloutCollection:
         monkeypatch.setenv("NEMO_GYM_MAX_ROLLOUT_ATTEMPTS", "2")
         row = lambda i: {"responses_create_params": {"input": []}, AGENT_REF_KEY_NAME: {"name": "agent"}, "i": i}
         input_fpath = tmp_path / "input.jsonl"
-        input_fpath.write_bytes(b"".join(orjson.dumps(row(i)) + b"\n" for i in range(2)))
+        input_fpath.write_bytes(b"".join(json_codec.dumps(row(i)) + b"\n" for i in range(2)))
         output_fpath = tmp_path / "output.jsonl"
         dispatched: list[list[int]] = []
         recovered = False
@@ -8340,7 +8365,7 @@ class TestRolloutCollection:
         """The exporters reopened the run recorded next to the output, but collection starts the output anew."""
         input_fpath = tmp_path / "input.jsonl"
         input_fpath.write_bytes(
-            orjson.dumps({"responses_create_params": {"input": []}, AGENT_REF_KEY_NAME: {"name": "agent"}}) + b"\n"
+            json_codec.dumps({"responses_create_params": {"input": []}, AGENT_REF_KEY_NAME: {"name": "agent"}}) + b"\n"
         )
         output_fpath = tmp_path / "output.jsonl"
 
@@ -8417,7 +8442,7 @@ class TestRolloutCollection:
                 self, results, rows, output_fpath, *, raise_on_error: bool = True, export: bool = True, timeout_s=None
             ):
                 metrics_fpath = output_fpath.with_stem(output_fpath.stem + "_aggregate_metrics").with_suffix(".json")
-                metrics_fpath.write_bytes(orjson.dumps([]))
+                metrics_fpath.write_bytes(json_codec.dumps([]))
                 return metrics_fpath
 
         await Helper().run_from_config(config)
@@ -8460,9 +8485,9 @@ class TestRolloutCollection:
         )
         if resume_from_cache:
             output_fpath.touch()
-            config.materialized_jsonl_fpath.write_bytes(orjson.dumps(row) + b"\n")
+            config.materialized_jsonl_fpath.write_bytes(json_codec.dumps(row) + b"\n")
         else:
-            input_fpath.write_bytes(orjson.dumps(source_row) + b"\n")
+            input_fpath.write_bytes(json_codec.dumps(source_row) + b"\n")
 
         store = CaptureStore(capture_dir)
         store.record("0-0", {"model_call_id": "stale", "dialect": "responses", "request": {}, "response": {}})
@@ -8502,7 +8527,7 @@ class TestRolloutCollection:
         assert "request" not in results[0]["ng_model_call_capture"]["calls"][0]
         assert store.read("0-0")[0]["request"]["input"][0]["type"] == "input_image"
         if redact_payloads:
-            assert "data:image/png;base64,secret" not in orjson.dumps(results[0]).decode()
+            assert "data:image/png;base64,secret" not in json_codec.dumps(results[0]).decode()
 
     @pytest.mark.parametrize("keep_copies", [False, True])
     @pytest.mark.usefixtures("empty_global_config")
@@ -8516,7 +8541,7 @@ class TestRolloutCollection:
         )
         source_row = {"responses_create_params": {"input": []}, AGENT_REF_KEY_NAME: {"name": "agent"}}
         input_fpath = tmp_path / "input.jsonl"
-        input_fpath.write_bytes(orjson.dumps(source_row) + b"\n")
+        input_fpath.write_bytes(json_codec.dumps(source_row) + b"\n")
         output_fpath = tmp_path / "output.jsonl"
         config = RolloutCollectionConfig(
             input_jsonl_fpath=str(input_fpath), output_jsonl_fpath=str(output_fpath), disable_aggregation=True
@@ -8562,7 +8587,7 @@ class TestRolloutCollection:
 
         await Helper().run_from_config(config)
 
-        written = orjson.loads(output_fpath.read_bytes().splitlines()[0])
+        written = json_codec.loads(output_fpath.read_bytes().splitlines()[0])
         assert written["response"]["output"][0]["generation_token_ids"] == [201, 202, 203]
         # The canonical output is the only copy by default; the compatibility option keeps all three.
         assert output_fpath.read_bytes().count(b"[201,202,203]") == (3 if keep_copies else 1)
@@ -8589,7 +8614,7 @@ class TestRolloutCollection:
             ROLLOUT_ID_KEY_NAME: "step7.0-0",
         }
         input_fpath = tmp_path / "input.jsonl"
-        input_fpath.write_bytes(orjson.dumps(source_row) + b"\n")
+        input_fpath.write_bytes(json_codec.dumps(source_row) + b"\n")
         config = RolloutCollectionConfig(
             input_jsonl_fpath=str(input_fpath),
             output_jsonl_fpath=str(tmp_path / "output.jsonl"),
@@ -8634,7 +8659,7 @@ class TestRolloutCollection:
         )
         input_fpath = tmp_path / "input.jsonl"
         input_fpath.write_bytes(
-            orjson.dumps(
+            json_codec.dumps(
                 {
                     "responses_create_params": {"input": []},
                     AGENT_REF_KEY_NAME: {"name": "agent"},
@@ -8729,7 +8754,7 @@ class TestRolloutCollection:
             input_fpath = tmp_path / f"input_{rows_per_agent}.jsonl"
             input_fpath.write_bytes(
                 b"".join(
-                    orjson.dumps({"responses_create_params": {"input": []}, AGENT_REF_KEY_NAME: {"name": agent}})
+                    json_codec.dumps({"responses_create_params": {"input": []}, AGENT_REF_KEY_NAME: {"name": agent}})
                     + b"\n"
                     for _ in range(rows_per_agent)
                     for agent in ("captured", "ordinary")
@@ -8787,7 +8812,7 @@ class TestRolloutCollection:
         input_fpath = tmp_path / "input.jsonl"
         input_fpath.write_bytes(
             b"".join(
-                orjson.dumps(
+                json_codec.dumps(
                     {
                         "responses_create_params": {"input": []},
                         AGENT_REF_KEY_NAME: {"name": "agent"},
@@ -8833,7 +8858,7 @@ class TestRolloutCollection:
         )
         input_fpath = tmp_path / "input.jsonl"
         input_fpath.write_bytes(
-            orjson.dumps(
+            json_codec.dumps(
                 {
                     "responses_create_params": {"input": []},
                     AGENT_REF_KEY_NAME: {"name": "agent"},
@@ -8887,7 +8912,7 @@ class TestRolloutCollection:
 
         input_fpath = tmp_path / "input-owned-source.jsonl"
         input_fpath.write_bytes(
-            orjson.dumps(
+            json_codec.dumps(
                 {
                     "responses_create_params": {"input": []},
                     AGENT_REF_KEY_NAME: {"name": "agent"},
@@ -8959,7 +8984,7 @@ class TestRolloutCollection:
         )
         input_fpath = tmp_path / "input.jsonl"
         input_fpath.write_bytes(
-            orjson.dumps(
+            json_codec.dumps(
                 {
                     "responses_create_params": {"input": []},
                     AGENT_REF_KEY_NAME: {"name": "agent"},
@@ -9030,7 +9055,7 @@ class TestRolloutCollection:
         monkeypatch.setattr(nemo_gym.rollouts.rollout_collection, "finalize_rollout_token_capture", finalize)
         input_fpath = tmp_path / "input.jsonl"
         input_fpath.write_bytes(
-            orjson.dumps(
+            json_codec.dumps(
                 {
                     "responses_create_params": {"input": []},
                     AGENT_REF_KEY_NAME: {"name": "agent"},
@@ -9255,14 +9280,16 @@ class TestRolloutCollection:
             }
             for task_index in (0, 1)
         ]
-        config.materialized_jsonl_fpath.write_bytes(b"\n".join(orjson.dumps(row) for row in materialized_rows) + b"\n")
+        config.materialized_jsonl_fpath.write_bytes(
+            b"\n".join(json_codec.dumps(row) for row in materialized_rows) + b"\n"
+        )
         cached_result = {
             TASK_INDEX_KEY_NAME: 1,
             ROLLOUT_INDEX_KEY_NAME: 0,
             AGENT_REF_KEY_NAME: {"name": "my agent name"},
             "case": "cached",
         }
-        output_jsonl_fpath.write_bytes(orjson.dumps(cached_result) + b"\n")
+        output_jsonl_fpath.write_bytes(json_codec.dumps(cached_result) + b"\n")
 
         captured: dict[str, list[dict]] = {}
 
@@ -9298,7 +9325,7 @@ class TestRolloutCollection:
             {"_ng_task_index": 2, "_ng_rollout_index": 0, "input": True},
             {"_ng_task_index": 2, "_ng_rollout_index": 1, "input": True},
         ]
-        materialized_inputs_jsonl_fpath.write_bytes(b"\n".join(map(orjson.dumps, materialized_inputs)) + b"\n")
+        materialized_inputs_jsonl_fpath.write_bytes(b"\n".join(map(json_codec.dumps, materialized_inputs)) + b"\n")
 
         outputs = [
             {"_ng_task_index": 0, "_ng_rollout_index": 0, "output": True},
@@ -9306,7 +9333,7 @@ class TestRolloutCollection:
             {"_ng_task_index": 1, "_ng_rollout_index": 1, "output": True},
         ]
         output_jsonl_fpath = tmp_path / "output.jsonl"
-        output_jsonl_fpath.write_bytes(b"\n".join(map(orjson.dumps, outputs)) + b"\n")
+        output_jsonl_fpath.write_bytes(b"\n".join(map(json_codec.dumps, outputs)) + b"\n")
 
         config = RolloutCollectionConfig(
             input_jsonl_fpath=str(input_jsonl_fpath),
@@ -9334,9 +9361,9 @@ class TestRolloutCollection:
                 {"_ng_task_index": 1, "_ng_rollout_index": 1, "output": True},
             ],
             [
-                [orjson.dumps({"_ng_task_index": 0, "_ng_rollout_index": 0, "output": True})],
-                [orjson.dumps({"_ng_task_index": 0, "_ng_rollout_index": 1, "output": True})],
-                [orjson.dumps({"_ng_task_index": 1, "_ng_rollout_index": 1, "output": True})],
+                [json_codec.dumps({"_ng_task_index": 0, "_ng_rollout_index": 0, "output": True})],
+                [json_codec.dumps({"_ng_task_index": 0, "_ng_rollout_index": 1, "output": True})],
+                [json_codec.dumps({"_ng_task_index": 1, "_ng_rollout_index": 1, "output": True})],
             ],
         )
 
@@ -9396,7 +9423,7 @@ class TestRolloutCollection:
 
         mock_response = AsyncMock()
         mock_response.raise_for_status = MagicMock()
-        mock_response.read = AsyncMock(return_value=orjson.dumps(agg.model_dump()))
+        mock_response.read = AsyncMock(return_value=json_codec.dumps(agg.model_dump()))
         mock_response.status = 200
 
         mock_server_client = MagicMock()
@@ -9511,7 +9538,7 @@ class TestRolloutCollection:
 
         mock_response = AsyncMock()
         mock_response.raise_for_status = MagicMock()
-        mock_response.read = AsyncMock(return_value=orjson.dumps(agg.model_dump()))
+        mock_response.read = AsyncMock(return_value=json_codec.dumps(agg.model_dump()))
         mock_response.status = 200
 
         mock_server_client = MagicMock()
@@ -9551,7 +9578,7 @@ class TestRolloutCollection:
 
         mock_response = AsyncMock()
         mock_response.raise_for_status = MagicMock()
-        mock_response.read = AsyncMock(return_value=orjson.dumps(agg.model_dump()))
+        mock_response.read = AsyncMock(return_value=json_codec.dumps(agg.model_dump()))
         mock_response.status = 200
 
         mock_server_client = MagicMock()
@@ -9605,7 +9632,7 @@ class TestRolloutCollection:
             agg = agg_a if server_name == "agent_a_environment_server" else agg_b
             resp = AsyncMock()
             resp.raise_for_status = MagicMock()
-            resp.read = AsyncMock(return_value=orjson.dumps(agg.model_dump()))
+            resp.read = AsyncMock(return_value=json_codec.dumps(agg.model_dump()))
             resp.status = 200
             return resp
 
@@ -9711,7 +9738,7 @@ class TestRolloutCollection:
             assert exc_info.value is original_error
             assert exc_info.traceback[-1].name == "post"
 
-        written = orjson.loads(metrics_fpath.read_bytes())
+        written = json_codec.loads(metrics_fpath.read_bytes())
         expected_agents = ["agent_a", "agent_b"] if include_successful_agent else ["agent_b"]
         assert [entry[AGENT_REF_KEY_NAME]["name"] for entry in written] == expected_agents
         if include_successful_agent:
@@ -9746,7 +9773,7 @@ class TestRolloutCollection:
         assert exc_info.value is original_error
 
         metrics_fpath = tmp_path / "output_aggregate_metrics.json"
-        written = orjson.loads(metrics_fpath.read_bytes())
+        written = json_codec.loads(metrics_fpath.read_bytes())
         assert written[0][AGGREGATION_ERROR_KEY]["type"] == error_type.__name__
         assert written[0][AGGREGATION_ERROR_KEY]["message"] == "aggregator bug"
 
@@ -9774,7 +9801,7 @@ class TestRolloutCollection:
             )
         assert exc_info.value is first_error
 
-        written = orjson.loads((tmp_path / "output_aggregate_metrics.json").read_bytes())
+        written = json_codec.loads((tmp_path / "output_aggregate_metrics.json").read_bytes())
         assert [entry[AGENT_REF_KEY_NAME]["name"] for entry in written] == ["agent_a", "agent_b"]
         assert [entry[AGGREGATION_ERROR_KEY]["type"] for entry in written] == ["ClientResponseError", "ValueError"]
         assert written[0][AGGREGATION_ERROR_KEY]["http_status"] == 500
@@ -9786,7 +9813,7 @@ class TestRolloutCollection:
         """Unstamped flat rows resolve their server from one map instead of scanning the config per row."""
         agg = AggregateMetrics(agent_metrics={"mean/reward": 1.0}, key_metrics={}, group_level_metrics=[])
         mock_response = AsyncMock()
-        mock_response.read = AsyncMock(return_value=orjson.dumps(agg.model_dump()))
+        mock_response.read = AsyncMock(return_value=json_codec.dumps(agg.model_dump()))
         mock_response.status = 200
         mock_server_client = MagicMock()
         mock_server_client.post = AsyncMock(return_value=mock_response)
@@ -10740,7 +10767,7 @@ class TestDispatchBudget:
         input_fpath = tmp_path / "input.jsonl"
         input_fpath.write_bytes(
             b"".join(
-                orjson.dumps(
+                json_codec.dumps(
                     {"responses_create_params": {"input": []}, AGENT_REF_KEY_NAME: {"name": "my_agent"}, "x": i}
                 )
                 + b"\n"
@@ -10818,7 +10845,7 @@ class TestDispatchBudget:
         assert len(finalized) == 3
         assert not any(NG_DISPATCH_DRAINED_KEY in result for result in finalized)
         assert sum(bool(result.get(NG_DISPATCH_DRAINED_KEY)) for result in results) == 4
-        persisted = [orjson.loads(line) for line in output_fpath.read_bytes().splitlines()]
+        persisted = [json_codec.loads(line) for line in output_fpath.read_bytes().splitlines()]
         assert [row[TASK_INDEX_KEY_NAME] for row in persisted] == [0, 1, 2]
         assert _failures_path_for(output_fpath).read_bytes() == b""
         out = capsys.readouterr().out
@@ -10886,14 +10913,14 @@ class TestDispatchBudget:
 
         await RolloutCollectionHelper().run_from_config(config(dispatch_budget_s=0.0))
         assert posted == []
-        assert orjson.loads(metrics_fpath.read_bytes())[0]["key_metrics"] == {"mean/reward": 0.0}
+        assert json_codec.loads(metrics_fpath.read_bytes())[0]["key_metrics"] == {"mean/reward": 0.0}
         sidecar = _failures_path_for(output_fpath).read_bytes().splitlines()
         assert len(sidecar) == (2 if record_omitted else 0)
 
         # The zeros lived in the metrics only, so the resumed run dispatches both rows and scores them.
         await RolloutCollectionHelper().run_from_config(config(resume_from_cache=True))
         assert len(posted) == 2
-        assert orjson.loads(metrics_fpath.read_bytes())[0]["key_metrics"] == {"mean/reward": 1.0}
+        assert json_codec.loads(metrics_fpath.read_bytes())[0]["key_metrics"] == {"mean/reward": 1.0}
 
 
 class TestDispatchOrderReachesTheServer:
@@ -10974,14 +11001,14 @@ class TestLongestFirstDispatch:
     def _write_resume_state(tmp_path: Path, failures: list, **config_overrides: bool) -> RolloutCollectionConfig:
         materialized = [{TASK_INDEX_KEY_NAME: i, ROLLOUT_INDEX_KEY_NAME: 0, "input": True} for i in range(4)]
         (tmp_path / "output_materialized_inputs.jsonl").write_bytes(
-            b"\n".join(map(orjson.dumps, materialized)) + b"\n"
+            b"\n".join(map(json_codec.dumps, materialized)) + b"\n"
         )
         output_jsonl_fpath = tmp_path / "output.jsonl"
         output_jsonl_fpath.write_bytes(b"")
 
         failures_fpath = _failures_path_for(output_jsonl_fpath)
         if failures:
-            failures_fpath.write_bytes(b"\n".join(map(orjson.dumps, failures)) + b"\n")
+            failures_fpath.write_bytes(b"\n".join(map(json_codec.dumps, failures)) + b"\n")
 
         return RolloutCollectionConfig(
             input_jsonl_fpath=str(tmp_path / "input.jsonl"),
@@ -11084,7 +11111,7 @@ class TestResubmitAttemptBudget:
         monkeypatch.delenv("NEMO_GYM_MAX_ROLLOUT_ATTEMPTS", raising=False)
         key = lambda i: {TASK_INDEX_KEY_NAME: i, ROLLOUT_INDEX_KEY_NAME: 0}
         (tmp_path / "output_materialized_inputs.jsonl").write_bytes(
-            b"".join(orjson.dumps(key(i)) + b"\n" for i in range(3))
+            b"".join(json_codec.dumps(key(i)) + b"\n" for i in range(3))
         )
         output = tmp_path / "output.jsonl"
         output.write_bytes(b"")
@@ -11092,7 +11119,7 @@ class TestResubmitAttemptBudget:
         rows = [key(0)] * _DEFAULT_MAX_ROLLOUT_ATTEMPTS + [{**key(1), "_ng_failure_terminal": True}]
         (tmp_path / "output_resubmit_offset").write_text(f"{len(rows)}\n")
         rows.append(key(2))
-        _failures_path_for(output).write_bytes(b"".join(orjson.dumps(r) + b"\n" for r in rows))
+        _failures_path_for(output).write_bytes(b"".join(json_codec.dumps(r) + b"\n" for r in rows))
         config = RolloutCollectionConfig(
             input_jsonl_fpath=str(tmp_path / "input.jsonl"), output_jsonl_fpath=str(output), resume_from_cache=True
         )
@@ -11401,7 +11428,7 @@ class TestRolloutAggregationHelper:
             shard.parent.mkdir(exist_ok=True)
             row = deepcopy(inline[task])
             assert reference_row_media(row, rollouts_media_location(shard, f"{task}-0")).references == 1
-            shard.write_bytes(orjson.dumps(row) + b"\n")
+            shard.write_bytes(json_codec.dumps(row) + b"\n")
         # And a managed run's shard, read through its store.
         from nemo_gym.rollouts.rollout_recovery import RunManifest
         from nemo_gym.rollouts.rollout_store import RolloutStore
@@ -11409,7 +11436,7 @@ class TestRolloutAggregationHelper:
         managed, task = tmp_path / "c" / "rollouts.jsonl", len(shards)
         managed.parent.mkdir()
         rows = [{TASK_INDEX_KEY_NAME: task, ROLLOUT_INDEX_KEY_NAME: 0, AGENT_REF_KEY_NAME: inline[0]["agent_ref"]}]
-        (managed.parent / "source.jsonl").write_bytes(orjson.dumps(rows[0]) + b"\n")
+        (managed.parent / "source.jsonl").write_bytes(json_codec.dumps(rows[0]) + b"\n")
         agents = {"simple_agent": {"responses_api_agents": {}}}
         with RolloutStore.start_or_resume(
             managed,
@@ -11440,11 +11467,11 @@ class TestRolloutAggregationHelper:
 
         assert {shard: shard.read_bytes() for shard in shards} == saved
         capture_dirs, rollouts_dir = row_media_dirs(merged)
-        rows = [orjson.loads(line) for line in merged.read_bytes().splitlines()]
+        rows = [json_codec.loads(line) for line in merged.read_bytes().splitlines()]
         assert [restore_row_media(row, capture_dirs=capture_dirs, rollouts_dir=rollouts_dir) for row in rows] == inline
         reference = tmp_path / "inline" / "rollouts.jsonl"
         reference.parent.mkdir()
-        reference.write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in inline))
+        reference.write_bytes(b"".join(json_codec.dumps(row) + b"\n" for row in inline))
         for source, atif in ((merged, tmp_path / "merged-atif"), (reference, tmp_path / "inline-atif")):
             export_rollouts_to_atif(
                 ExportAtifConfig(rollouts_jsonl_fpath=source, output_dirpath=atif, session_id="s", agent_version="1")
@@ -11577,7 +11604,7 @@ class TestRolloutAggregationHelper:
         ]
         if not include_successful_agent:
             records = records[1:]
-        shard.write_bytes(b"\n".join(orjson.dumps(record) for record in records) + b"\n")
+        shard.write_bytes(b"\n".join(json_codec.dumps(record) for record in records) + b"\n")
         fail_agent_b = True
 
         async def post(server_name: str, url_path: str, json: AggregateMetricsRequest) -> FakeResponse:
@@ -11596,7 +11623,7 @@ class TestRolloutAggregationHelper:
         with pytest.raises(RuntimeError, match="Aggregation failed for agents: agent_b"):
             await RolloutAggregationHelper().run_from_config(config)
         metrics_fpath = tmp_path / "rollouts_aggregate_metrics.json"
-        first_attempt = orjson.loads(metrics_fpath.read_bytes())
+        first_attempt = json_codec.loads(metrics_fpath.read_bytes())
         assert first_attempt[-1][AGGREGATION_ERROR_KEY]["http_status"] == 500
         if include_successful_agent:
             assert AGGREGATION_ERROR_KEY not in first_attempt[0]
@@ -11606,7 +11633,7 @@ class TestRolloutAggregationHelper:
         repaired_fpath = await RolloutAggregationHelper().run_from_config(config)
 
         assert repaired_fpath == metrics_fpath
-        repaired = orjson.loads(repaired_fpath.read_bytes())
+        repaired = json_codec.loads(repaired_fpath.read_bytes())
         assert not any(AGGREGATION_ERROR_KEY in entry for entry in repaired)
         assert repaired[-1]["key_metrics"]["mean/reward"] == 0.0
         if include_successful_agent:
@@ -11688,7 +11715,7 @@ class TestRolloutAggregationHelper:
     @staticmethod
     def _write_rows(fpath: Path, *rows: dict) -> None:
         fpath.parent.mkdir(parents=True, exist_ok=True)
-        fpath.write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in rows))
+        fpath.write_bytes(b"".join(json_codec.dumps(row) + b"\n" for row in rows))
 
     @staticmethod
     def _rollout(task_index: int, agent: str, **fields) -> dict:
@@ -11725,7 +11752,7 @@ class TestRolloutAggregationHelper:
 
         await RolloutAggregationHelper().run_from_config(config)
 
-        artifacts = orjson.loads((tmp_path / "quality_summary.json").read_bytes())["run"]["artifacts"]
+        artifacts = json_codec.loads((tmp_path / "quality_summary.json").read_bytes())["run"]["artifacts"]
         assert (artifacts["expected"], artifacts["failed"]["total"], artifacts["healthy"]) == (2, 1, True)
 
     @pytest.mark.parametrize(("superseded", "legacy_import"), [(False, False), (True, False), (True, True)])
@@ -11758,7 +11785,7 @@ class TestRolloutAggregationHelper:
                             store.record_outcome(latest | {"reward": 0.0, "response": {}})
             if legacy_import:
                 # Imported results can predate run tags; the manifest owns their identity.
-                rows = [orjson.loads(line) for line in output.read_bytes().splitlines()]
+                rows = [json_codec.loads(line) for line in output.read_bytes().splitlines()]
                 for row in rows:
                     row.pop("_ng_run_id")
                 self._write_rows(output, *rows)
@@ -11766,7 +11793,7 @@ class TestRolloutAggregationHelper:
             shards.append(output)
         before = {p: p.read_bytes() for shard in shards for p in shard.parent.iterdir() if p.is_file()}
         merged_dir = tmp_path / "merged"
-        aggregated = orjson.loads((await self._merge(monkeypatch, merged_dir, *shards)).read_bytes())["run"]
+        aggregated = json_codec.loads((await self._merge(monkeypatch, merged_dir, *shards)).read_bytes())["run"]
         rechecked = health_check_run_dir(merged_dir, workers=1).summary["run"]
         assert self._accounting(aggregated) == self._accounting(rechecked)
         for run in (aggregated, rechecked):
@@ -11778,7 +11805,7 @@ class TestRolloutAggregationHelper:
             assert run["artifacts"]["failed"]["by_class"] == {"timeout_exceeded": 1}
             assert run["stats"]["timeouts"]["timed_out"] == 1
             assert sum(run["verdicts"].values()) == 2
-        coverage = orjson.loads((merged_dir / "rollouts_coverage.json").read_bytes())
+        coverage = json_codec.loads((merged_dir / "rollouts_coverage.json").read_bytes())
         assert coverage["retry_terminal_timeouts"] is retry_timeouts
         assert coverage["failed_final"] == int(not retry_timeouts)
         # A timeout the policy retries has no final result yet; a terminal one is final, so not open.
@@ -11833,7 +11860,7 @@ class TestRolloutAggregationHelper:
         run_a, run_b = self._landed_and_failed_runs(tmp_path, same_indices=same_indices)
         merged_dir = tmp_path / "merged"
 
-        aggregated = orjson.loads((await self._merge(monkeypatch, merged_dir, run_a, run_b)).read_bytes())["run"]
+        aggregated = json_codec.loads((await self._merge(monkeypatch, merged_dir, run_a, run_b)).read_bytes())["run"]
         rechecked = health_check_run_dir(merged_dir).summary["run"]
 
         assert self._accounting(rechecked) == self._accounting(aggregated)
@@ -11848,7 +11875,7 @@ class TestRolloutAggregationHelper:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, empty_global_config: MagicMock
     ) -> None:
         run_a, run_b = self._landed_and_failed_runs(tmp_path / "tree", same_indices=True)
-        aggregated = orjson.loads(
+        aggregated = json_codec.loads(
             (await self._merge(monkeypatch, tmp_path / "tree" / "merged", run_a, run_b)).read_bytes()
         )
         shutil.move(tmp_path / "tree", tmp_path / "moved")
@@ -11856,7 +11883,7 @@ class TestRolloutAggregationHelper:
         rechecked = health_check_run_dir(tmp_path / "moved" / "merged").summary["run"]
 
         assert self._accounting(rechecked) == self._accounting(aggregated["run"])
-        sources = orjson.loads(
+        sources = json_codec.loads(
             aggregation_sources_path_for(tmp_path / "moved" / "merged" / "rollouts.jsonl").read_bytes()
         )
         assert [shard for shard, _, _ in sources["shards"]] == ["../run_a/rollouts.jsonl", "../run_b/rollouts.jsonl"]
@@ -11880,7 +11907,7 @@ class TestRolloutAggregationHelper:
         recheck of the merged directory count the same timeout; the merged file checked alone has none."""
         run_a, run_b = self._landed_and_failed_runs(tmp_path, same_indices=True)
         merged_dir = tmp_path / "merged"
-        aggregated = orjson.loads((await self._merge(monkeypatch, merged_dir, run_a, run_b)).read_bytes())["run"]
+        aggregated = json_codec.loads((await self._merge(monkeypatch, merged_dir, run_a, run_b)).read_bytes())["run"]
         rechecked = health_check_run_dir(merged_dir).summary["run"]
 
         for run in (aggregated, rechecked):
@@ -11919,7 +11946,7 @@ class TestRolloutAggregationHelper:
             await self._merge(monkeypatch, merged_dir, run_a, run_b, disable_health_check=True)
             if change == "appended":
                 with merged.open("ab") as out:
-                    out.write(orjson.dumps(self._rollout(5, "agent_a", reward=1.0)) + b"\n")
+                    out.write(json_codec.dumps(self._rollout(5, "agent_a", reward=1.0)) + b"\n")
             elif change == "edited, same size":
                 size = merged.stat().st_size
                 merged.write_bytes(merged.read_bytes().replace(b'"reward":1.0', b'"reward":0.0'))
@@ -11970,14 +11997,14 @@ class TestRolloutAggregationHelper:
             patched.setattr(os, "replace", interrupted)
             with pytest.raises(OSError, match="interrupted"):
                 await self._merge(monkeypatch, merged_dir, run_c, run_b)
-        sources = orjson.loads(aggregation_sources_path_for(merged_dir / "rollouts.jsonl").read_bytes())
+        sources = json_codec.loads(aggregation_sources_path_for(merged_dir / "rollouts.jsonl").read_bytes())
         assert sources["merged_bytes"] == (merged_dir / "rollouts.jsonl").stat().st_size
 
         with pytest.raises(ValueError, match="is not the file `gym eval aggregate`"):
             health_check_run_dir(merged_dir)
         assert {name: (merged_dir / name).read_bytes() for name in reports} == reports
 
-        aggregated = orjson.loads((await self._merge(monkeypatch, merged_dir, run_c, run_b)).read_bytes())["run"]
+        aggregated = json_codec.loads((await self._merge(monkeypatch, merged_dir, run_c, run_b)).read_bytes())["run"]
         assert self._accounting(health_check_run_dir(merged_dir).summary["run"]) == self._accounting(aggregated)
 
     @pytest.mark.parametrize(
@@ -12003,7 +12030,7 @@ class TestRolloutAggregationHelper:
         )
         merged_dir = tmp_path / "merged"
 
-        aggregated = orjson.loads((await self._merge(monkeypatch, merged_dir, shard)).read_bytes())["run"]
+        aggregated = json_codec.loads((await self._merge(monkeypatch, merged_dir, shard)).read_bytes())["run"]
         rechecked = health_check_run_dir(merged_dir).summary["run"]
 
         assert self._accounting(rechecked) == self._accounting(aggregated)
@@ -12143,7 +12170,7 @@ class TestRolloutAggregationHelper:
         aggregated = summary_fpath.read_bytes()
         if change == "appended":
             with run_a.open("ab") as out:
-                out.write(orjson.dumps(self._rollout(1, "agent_a", reward=1.0)) + b"\n")
+                out.write(json_codec.dumps(self._rollout(1, "agent_a", reward=1.0)) + b"\n")
         else:
             run_a.write_bytes(run_a.read_bytes().replace(b'"reward":1.0', b'"reward":0.0'))
 
@@ -12229,14 +12256,14 @@ class TestRolloutAggregationHelper:
 
         run_a, run_b = self._landed_and_failed_runs(tmp_path, same_indices=False)
         merged_dir = tmp_path / "merged"
-        aggregated = orjson.loads((await self._merge(monkeypatch, merged_dir, run_a, run_b)).read_bytes())["run"]
+        aggregated = json_codec.loads((await self._merge(monkeypatch, merged_dir, run_a, run_b)).read_bytes())["run"]
         config = SimpleNamespace(
             health_check_workers=1, health_check_ignored_checks=[], run_health_limits=RunHealthLimits()
         )
 
         _health_check_collected_rollouts(merged_dir / "rollouts.jsonl", config)
 
-        checked = orjson.loads((merged_dir / "quality_summary.json").read_bytes())["run"]
+        checked = json_codec.loads((merged_dir / "quality_summary.json").read_bytes())["run"]
         assert checked["artifacts"]["expected"] == aggregated["artifacts"]["expected"] == 2
         assert checked["artifacts"]["failed"] == aggregated["artifacts"]["failed"]
 
@@ -12274,7 +12301,7 @@ class TestRolloutAggregationHelper:
         link.symlink_to(target)
 
         await self._merge(monkeypatch, link.parent, run_a, run_b)
-        aggregated = orjson.loads((target.parent / "quality_summary.json").read_bytes())["run"]
+        aggregated = json_codec.loads((target.parent / "quality_summary.json").read_bytes())["run"]
 
         assert link.is_symlink() and target.read_bytes() == run_a.read_bytes()
         assert aggregation_sources_path_for(target).is_file()
@@ -13255,7 +13282,7 @@ class TestTaskSourcePreprocess:
 
         source_row = {"responses_create_params": {"input": []}, "task_source": "math_rs"}
         input_fpath = tmp_path / "input.jsonl"
-        input_fpath.write_bytes(orjson.dumps(source_row) + b"\n")
+        input_fpath.write_bytes(json_codec.dumps(source_row) + b"\n")
         config = RolloutCollectionConfig(
             input_jsonl_fpath=str(input_fpath),
             output_jsonl_fpath=str(tmp_path / "output.jsonl"),
@@ -13284,7 +13311,7 @@ class TestTaskSourcePreprocess:
 
         await Helper().run_from_config(config)
 
-        [materialized] = [orjson.loads(line) for line in config.materialized_jsonl_fpath.read_bytes().splitlines()]
+        [materialized] = [json_codec.loads(line) for line in config.materialized_jsonl_fpath.read_bytes().splitlines()]
         assert materialized["agent_ref"] == {"name": "math_agent"}
         assert materialized["task_source"] == "math_rs"
 
@@ -13940,7 +13967,7 @@ class TestEnvironmentServerRouting:
         )
 
         rows = RolloutCollectionHelper._preprocess_raw_rows(
-            [(0, orjson.dumps(row).decode(), row)],
+            [(0, json_codec.dumps(row).decode(), row)],
             config,
         )
 
@@ -13973,7 +14000,7 @@ class TestEnvironmentServerRouting:
             num_repeats=1,
         )
         rows = RolloutCollectionHelper._preprocess_raw_rows(
-            [(0, orjson.dumps(materialized).decode(), materialized)],
+            [(0, json_codec.dumps(materialized).decode(), materialized)],
             config,
         )
 
@@ -14032,7 +14059,7 @@ class TestEnvironmentServerRouting:
             num_repeats=1,
         )
         rows = RolloutCollectionHelper._preprocess_raw_rows(
-            [(0, orjson.dumps(materialized).decode(), materialized)], config
+            [(0, json_codec.dumps(materialized).decode(), materialized)], config
         )
         report = RunTimingReport(
             total=1,
@@ -14093,7 +14120,7 @@ class TestEnvironmentServerRouting:
 
         with pytest.raises(ValueError, match="No environment server route.*swe_pro"):
             RolloutCollectionHelper._preprocess_raw_rows(
-                [(0, orjson.dumps(row).decode(), row)],
+                [(0, json_codec.dumps(row).decode(), row)],
                 config,
             )
 
@@ -14246,7 +14273,7 @@ class TestEnvironmentServerRouting:
         assert config.environment_routing_mode == "agent"
 
         rows = RolloutCollectionHelper._preprocess_raw_rows(
-            [(0, orjson.dumps(materialized).decode(), materialized), (1, orjson.dumps(flat).decode(), flat)],
+            [(0, json_codec.dumps(materialized).decode(), materialized), (1, json_codec.dumps(flat).decode(), flat)],
             config,
         )
 
@@ -14279,7 +14306,7 @@ class TestEnvironmentServerRouting:
 
         with pytest.raises(ValueError, match="No environment server route is configured for taskset 'swe_pro'"):
             RolloutCollectionHelper._preprocess_raw_rows(
-                [(0, orjson.dumps(materialized).decode(), materialized)],
+                [(0, json_codec.dumps(materialized).decode(), materialized)],
                 config,
             )
 
@@ -14303,7 +14330,7 @@ class TestEnvironmentServerRouting:
         )
 
         rows = RolloutCollectionHelper._preprocess_raw_rows(
-            [(0, orjson.dumps(materialized).decode(), materialized), (1, orjson.dumps(flat).decode(), flat)],
+            [(0, json_codec.dumps(materialized).decode(), materialized), (1, json_codec.dumps(flat).decode(), flat)],
             config,
         )
 
@@ -14340,7 +14367,7 @@ class TestEnvironmentServerRouting:
         )
 
         rows = RolloutCollectionHelper._preprocess_raw_rows(
-            [(0, orjson.dumps(materialized).decode(), materialized)], config
+            [(0, json_codec.dumps(materialized).decode(), materialized)], config
         )
 
         assert len(rows) == 2
@@ -14373,7 +14400,7 @@ class TestEnvironmentServerRouting:
         )
 
         rows = RolloutCollectionHelper._preprocess_raw_rows(
-            [(0, orjson.dumps(materialized).decode(), materialized), (1, orjson.dumps(flat).decode(), flat)],
+            [(0, json_codec.dumps(materialized).decode(), materialized), (1, json_codec.dumps(flat).decode(), flat)],
             config,
         )
 
@@ -14406,7 +14433,7 @@ class TestEnvironmentServerRouting:
 
         with pytest.raises(ValueError, match="num_repeats_add_seed is not supported for materialized task rows"):
             RolloutCollectionHelper._preprocess_raw_rows(
-                [(0, orjson.dumps(materialized).decode(), materialized)],
+                [(0, json_codec.dumps(materialized).decode(), materialized)],
                 config,
             )
 
@@ -14421,7 +14448,7 @@ class TestEnvironmentServerRouting:
         )
 
         with pytest.raises(ValueError, match="environment_routing_mode=agent to mix"):
-            RolloutCollectionHelper._preprocess_raw_rows([(0, orjson.dumps(flat).decode(), flat)], config)
+            RolloutCollectionHelper._preprocess_raw_rows([(0, json_codec.dumps(flat).decode(), flat)], config)
 
     # -- Identity through episode failures, retries and aggregation -------------------------------
 
@@ -14533,7 +14560,7 @@ class TestEnvironmentServerRouting:
         }
         row["task_input"]["task_data"] = task_data
         input_fpath = tmp_path / "input.jsonl"
-        input_fpath.write_bytes(orjson.dumps(row) + b"\n")
+        input_fpath.write_bytes(json_codec.dumps(row) + b"\n")
         output_fpath = tmp_path / "rollouts.jsonl"
         config = RolloutCollectionConfig(
             input_jsonl_fpath=str(input_fpath),
@@ -14574,14 +14601,14 @@ class TestEnvironmentServerRouting:
 
         await Helper().run_from_config(config)
 
-        [record] = [orjson.loads(line) for line in output_fpath.read_bytes().splitlines()]
+        [record] = [json_codec.loads(line) for line in output_fpath.read_bytes().splitlines()]
         assert record["reward"] == 1.0
         assert (record[NG_DIGEST_KEY], record[NG_DATASET_DIGEST_KEY]) == ("a" * 64, "b" * 64)
         assert not {NG_NO_PERSIST_KEY, NG_FAILURE_CLASS_KEY, NG_RESULT_TYPE_KEY, "_ng_other"} & record.keys()
         failures_fpath = _failures_path_for(output_fpath)
         assert not failures_fpath.exists() or failures_fpath.read_bytes() == b""
         # The materialized row keeps its task_data as written; only the record is filtered.
-        [materialized] = [orjson.loads(line) for line in config.materialized_jsonl_fpath.read_bytes().splitlines()]
+        [materialized] = [json_codec.loads(line) for line in config.materialized_jsonl_fpath.read_bytes().splitlines()]
         assert materialized["task_input"]["task_data"] == task_data
 
     def test_episode_result_from_a_failed_judge_keeps_its_failure_class(self) -> None:
@@ -14737,7 +14764,7 @@ class TestEnvironmentServerRouting:
             for name in ("first", "second")
         ]
         source = tmp_path / "input.jsonl"
-        source.write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in inputs))
+        source.write_bytes(b"".join(json_codec.dumps(row) + b"\n" for row in inputs))
         output = tmp_path / ("rollouts-shard.jsonl" if mode == "recorded_shard" else "rollouts.jsonl")
         config = RolloutCollectionConfig(
             input_jsonl_fpath=str(source),
@@ -14774,11 +14801,11 @@ class TestEnvironmentServerRouting:
         else:
             await helper.run_from_config(config)
 
-        [entry] = orjson.loads(output.with_name(output.stem + "_aggregate_metrics.json").read_bytes())
+        [entry] = json_codec.loads(output.with_name(output.stem + "_aggregate_metrics.json").read_bytes())
         assert entry[AGENT_REF_KEY_NAME] == {"name": "hermes"}
         assert entry[NG_ENVIRONMENT_SERVER_KEY] == "environment"
         assert entry["key_metrics"]["mean/reward"] == 0.5
-        status = orjson.loads(output.with_name(output.stem + "_batch_status.json").read_bytes())
+        status = json_codec.loads(output.with_name(output.stem + "_batch_status.json").read_bytes())
         assert set(status["members"]) == {"environment"}
         member = status["members"]["environment"]
         assert member["expected_rollout_count"] == member["completed_rollout_count"] == 2
@@ -14786,7 +14813,7 @@ class TestEnvironmentServerRouting:
         assert member["aggregation_status"] == "complete"
         assert len(aggregate_requests) == 1
         for path in (output, materialized_path_for(output)):
-            rows = [orjson.loads(line) for line in path.read_bytes().splitlines()]
+            rows = [json_codec.loads(line) for line in path.read_bytes().splitlines()]
             assert len(rows) == 2
             assert all(AGENT_REF_KEY_NAME not in row for row in rows)
             assert all(row[NG_ENVIRONMENT_SERVER_KEY] == "environment" for row in rows)
@@ -14818,14 +14845,14 @@ class TestEnvironmentServerRouting:
         assert rows == original
         output = tmp_path / "rollouts-flat.jsonl"
         status_path = output.with_name(output.stem + "_batch_status.json")
-        live = orjson.loads(status_path.read_bytes())
+        live = json_codec.loads(status_path.read_bytes())
         assert live["tracking"] == "enabled"
         assert set(live["members"]) == {"hermes"}
         member = live["members"]["hermes"]
         assert member["expected_rollout_count"] == member["completed_rollout_count"] == 1
         assert member["remaining_rollout_count"] == 0
         materialized = materialized_path_for(output)
-        [saved_row] = [orjson.loads(line) for line in materialized.read_bytes().splitlines()]
+        [saved_row] = [json_codec.loads(line) for line in materialized.read_bytes().splitlines()]
         assert saved_row[AGENT_REF_KEY_NAME] == {"name": "hermes"}
         if trailing_input_fragment:
             with materialized.open("ab") as f:
@@ -14841,11 +14868,11 @@ class TestEnvironmentServerRouting:
             )
         )
 
-        offline = orjson.loads(status_path.read_bytes())
+        offline = json_codec.loads(status_path.read_bytes())
         assert offline["tracking"] == "enabled"
         assert set(offline["members"]) == {"hermes"}
         assert offline["members"]["hermes"] == {**member, "aggregation_status": "complete"}
-        [entry] = orjson.loads(output.with_name(output.stem + "_aggregate_metrics.json").read_bytes())
+        [entry] = json_codec.loads(output.with_name(output.stem + "_aggregate_metrics.json").read_bytes())
         assert entry[AGENT_REF_KEY_NAME] == {"name": "hermes"}
         assert entry[NG_ENVIRONMENT_SERVER_KEY] == "environment"
         assert entry["key_metrics"]["mean/reward"] == 1.0
@@ -14952,7 +14979,7 @@ class TestEnvironmentServerRouting:
         """A flat row routed by its agent is stamped with the relay that ran it, so readers need not use agent_ref."""
         input_jsonl_fpath = tmp_path / "input.jsonl"
         input_jsonl_fpath.write_bytes(
-            orjson.dumps({"responses_create_params": {"input": []}, AGENT_REF_KEY_NAME: {"name": "hermes_legacy"}})
+            json_codec.dumps({"responses_create_params": {"input": []}, AGENT_REF_KEY_NAME: {"name": "hermes_legacy"}})
             + b"\n"
         )
         output_jsonl_fpath = tmp_path / "output.jsonl"
@@ -14977,7 +15004,7 @@ class TestEnvironmentServerRouting:
             )
         )
 
-        [record] = [orjson.loads(line) for line in output_jsonl_fpath.read_bytes().splitlines()]
+        [record] = [json_codec.loads(line) for line in output_jsonl_fpath.read_bytes().splitlines()]
         assert record[NG_ENVIRONMENT_SERVER_KEY] == "legacy_environment"
         assert record[nemo_gym.rollouts.rollout_collection.NG_RESULT_TYPE_KEY] == "legacy_agent"
         assert record[AGENT_REF_KEY_NAME] == {"name": "hermes_legacy"}
@@ -14991,7 +15018,7 @@ class TestEnvironmentServerRouting:
         """
         input_jsonl_fpath = tmp_path / "input.jsonl"
         input_jsonl_fpath.write_bytes(
-            orjson.dumps(
+            json_codec.dumps(
                 {
                     "responses_create_params": {"input": []},
                     AGENT_REF_KEY_NAME: {"name": "hermes_legacy"},
@@ -15023,7 +15050,7 @@ class TestEnvironmentServerRouting:
             )
         )
 
-        [record] = [orjson.loads(line) for line in output_jsonl_fpath.read_bytes().splitlines()]
+        [record] = [json_codec.loads(line) for line in output_jsonl_fpath.read_bytes().splitlines()]
         assert record[TASKSET_STAMP_KEY_NAME] == "aime24"
         assert record[NG_ENVIRONMENT_SERVER_KEY] == "legacy_environment"
 
@@ -15054,7 +15081,7 @@ class TestEnvironmentServerRouting:
         input_jsonl_fpath = tmp_path / "input.jsonl"
         input_jsonl_fpath.write_bytes(
             b"".join(
-                orjson.dumps(
+                json_codec.dumps(
                     {
                         "responses_create_params": {"input": [{"role": "user", "content": str(i)}]},
                         AGENT_REF_KEY_NAME: {"name": "hermes_legacy"},
@@ -15110,7 +15137,8 @@ class TestEnvironmentServerRouting:
         input_jsonl_fpath = tmp_path / "input.jsonl"
         input_jsonl_fpath.write_bytes(
             b"".join(
-                orjson.dumps(self._materialized_row() | {"task_id": {"taskset": "swe_pro", "task_id": task}}) + b"\n"
+                json_codec.dumps(self._materialized_row() | {"task_id": {"taskset": "swe_pro", "task_id": task}})
+                + b"\n"
                 for task in ("a", "b")
             )
         )
@@ -15160,13 +15188,15 @@ class TestEnvironmentServerRouting:
         await RolloutCollectionHelper().run_from_config(config(resume=False))
 
         assert [server for server, _ in dispatched] == ["environment", "environment"]
-        persisted = [orjson.loads(line) for line in output_jsonl_fpath.read_bytes().splitlines()]
+        persisted = [json_codec.loads(line) for line in output_jsonl_fpath.read_bytes().splitlines()]
         assert [r[nemo_gym.rollouts.rollout_collection.NG_TASK_ID_KEY]["task_id"] for r in persisted] == ["b"]
         assert persisted[0]["reward"] == 1.0
         assert persisted[0][NG_ENVIRONMENT_SERVER_KEY] == "environment"
         assert persisted[0][nemo_gym.rollouts.rollout_collection.NG_RESULT_TYPE_KEY] == "single_agent"
         assert "result" not in persisted[0] and "episode_id" not in persisted[0]
-        failures = [orjson.loads(line) for line in _failures_path_for(output_jsonl_fpath).read_bytes().splitlines()]
+        failures = [
+            json_codec.loads(line) for line in _failures_path_for(output_jsonl_fpath).read_bytes().splitlines()
+        ]
         assert len(failures) == 1
         assert failures[0][NG_FAILURE_CLASS_KEY] == ENVIRONMENT_SERVER_FAILURE_CLASS
         assert failures[0][NG_TERMINAL_KEY] is False
@@ -15175,7 +15205,7 @@ class TestEnvironmentServerRouting:
         metrics_fpath = output_jsonl_fpath.with_stem(output_jsonl_fpath.stem + "_aggregate_metrics").with_suffix(
             ".json"
         )
-        entries = orjson.loads(metrics_fpath.read_bytes())
+        entries = json_codec.loads(metrics_fpath.read_bytes())
         assert [entry[NG_ENVIRONMENT_SERVER_KEY] for entry in entries] == ["environment"]
         assert entries[0]["key_metrics"]["mean/reward"] == 1.0
 
@@ -15188,7 +15218,7 @@ class TestEnvironmentServerRouting:
         assert server_name == "environment"
         assert body["task"]["task_id"]["task_id"] == "a"
         assert body["episode_id"]["attempt"] == 1
-        persisted = [orjson.loads(line) for line in output_jsonl_fpath.read_bytes().splitlines()]
+        persisted = [json_codec.loads(line) for line in output_jsonl_fpath.read_bytes().splitlines()]
         assert sorted(r[nemo_gym.rollouts.rollout_collection.NG_TASK_ID_KEY]["task_id"] for r in persisted) == [
             "a",
             "b",
@@ -15207,7 +15237,8 @@ class TestEnvironmentServerRouting:
         input_jsonl_fpath = tmp_path / "input.jsonl"
         input_jsonl_fpath.write_bytes(
             b"".join(
-                orjson.dumps(self._materialized_row() | {"task_id": {"taskset": "swe_pro", "task_id": task}}) + b"\n"
+                json_codec.dumps(self._materialized_row() | {"task_id": {"taskset": "swe_pro", "task_id": task}})
+                + b"\n"
                 for task in ("judge", "seed", "ok")
             )
         )
@@ -15254,7 +15285,7 @@ class TestEnvironmentServerRouting:
 
         failures = {
             row[nemo_gym.rollouts.rollout_collection.NG_TASK_ID_KEY]["task_id"]: row
-            for row in map(orjson.loads, _failures_path_for(output_jsonl_fpath).read_bytes().splitlines())
+            for row in map(json_codec.loads, _failures_path_for(output_jsonl_fpath).read_bytes().splitlines())
         }
         judge, seed = failures["judge"], failures["seed"]
         assert judge[NG_FAILURE_CLASS_KEY] == "judge_failed" and "_ng_failure_legacy_class" not in judge
@@ -15557,7 +15588,7 @@ class TestLiveHealthEvaluation:
             for task in ("a", "b")
         ]
         input_path = tmp_path / "native.jsonl"
-        input_path.write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in rows))
+        input_path.write_bytes(b"".join(json_codec.dumps(row) + b"\n" for row in rows))
         evaluated: list[tuple[str, dict]] = []
 
         async def post(server_name: str, url_path: str, json, **kwargs):
@@ -15607,10 +15638,12 @@ class TestLiveHealthEvaluation:
         assert sorted(outcome for outcome, _ in evaluated) == ["failed", "scored"]
         [failed] = [result for outcome, result in evaluated if outcome == "failed"]
         assert "reward" not in failed and NG_AGENT_OBSERVATIONS_KEY in failed
-        [saved_failure] = [orjson.loads(line) for line in _failures_path_for(output_path).read_bytes().splitlines()]
+        [saved_failure] = [
+            json_codec.loads(line) for line in _failures_path_for(output_path).read_bytes().splitlines()
+        ]
         assert saved_failure["_ng_failure_record"]["failure"].get("failure_kind") == failure_kind
         assert "reward" not in saved_failure
-        assert [orjson.loads(line)["reward"] for line in output_path.read_bytes().splitlines()] == [1.0]
+        assert [json_codec.loads(line)["reward"] for line in output_path.read_bytes().splitlines()] == [1.0]
 
     @pytest.mark.parametrize(
         ("span_group", "exporter", "expected"),
@@ -15693,7 +15726,7 @@ class TestLiveHealthEvaluation:
         assert sorted(outcome for outcome, _ in evaluated) == expected
         # The failure stays in the sidecar either way; evaluating it does not score it.
         persisted = Path(tmp_path / "output.jsonl").read_bytes().splitlines()
-        assert [orjson.loads(line)["reward"] for line in persisted] == [1.0]
+        assert [json_codec.loads(line)["reward"] for line in persisted] == [1.0]
 
     async def test_a_failed_episode_with_agent_evidence_gets_a_health_verdict(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, empty_global_config: MagicMock
@@ -15761,7 +15794,7 @@ class TestFailureExportMetrics:
         sidecar = tmp_path / "rollouts_failures.jsonl"
         sidecar.write_bytes(
             b"".join(
-                orjson.dumps({TASK_INDEX_KEY_NAME: task, ROLLOUT_INDEX_KEY_NAME: 0, NG_FAILURE_CLASS_KEY: name})
+                json_codec.dumps({TASK_INDEX_KEY_NAME: task, ROLLOUT_INDEX_KEY_NAME: 0, NG_FAILURE_CLASS_KEY: name})
                 + b"\n"
                 for task, name in classes
             )
@@ -15789,7 +15822,7 @@ class TestRecordedAttemptCap:
     @staticmethod
     def _retries(tmp_path: Path, rows: list[dict]) -> dict:
         sidecar = tmp_path / "rollouts_failures.jsonl"
-        sidecar.write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in rows))
+        sidecar.write_bytes(b"".join(json_codec.dumps(row) + b"\n" for row in rows))
         identity = lambda row: (row[TASK_INDEX_KEY_NAME], row[ROLLOUT_INDEX_KEY_NAME])
         metrics = _failure_export_metrics([sidecar], identity, set())
         return {k: v for k, v in metrics.items() if k.startswith("retries/")}
@@ -15910,7 +15943,7 @@ async def test_collection_persists_policy_alias_for_offline_failed_rollout_timin
                 require_complete=False,
             )
         )
-    failures = [orjson.loads(line) for line in _failures_path_for(output).read_bytes().splitlines()]
+    failures = [json_codec.loads(line) for line in _failures_path_for(output).read_bytes().splitlines()]
     assert [r.get("ng_policy_model_server") for r in failures] == ["policy"]
     assert "ng_model_call_capture" not in failures[0]
     assert failures[0]["_ng_elapsed_s"] == 100.0
@@ -15978,7 +16011,7 @@ class TestOmittedRolloutRecords:
 
         install_fake_server_client(monkeypatch, AsyncMock(side_effect=post))
         input_fpath = tmp_path / "input.jsonl"
-        input_fpath.write_bytes(orjson.dumps(failing_row(0)) + b"\n")
+        input_fpath.write_bytes(json_codec.dumps(failing_row(0)) + b"\n")
         output_fpath = tmp_path / "output.jsonl"
 
         with pytest.raises(RuntimeError, match="produced a result"):
@@ -15988,7 +16021,7 @@ class TestOmittedRolloutRecords:
 
         assert posted == []
         assert output_fpath.read_bytes() == b""
-        (row,) = [orjson.loads(line) for line in _failures_path_for(output_fpath).read_bytes().splitlines()]
+        (row,) = [json_codec.loads(line) for line in _failures_path_for(output_fpath).read_bytes().splitlines()]
         assert row[NG_NO_PERSIST_KEY] is True
         assert row[NG_OMITTED_ROLLOUT_KEY] is True
         assert row[NG_DISPATCH_DRAINED_KEY] is True
@@ -16009,7 +16042,7 @@ class TestOmittedRolloutRecords:
             self._config(input_fpath, output_fpath, record_omitted_rollouts=True, resume_from_cache=True)
         )
         assert posted[-1].get(ATTEMPT_INDEX_KEY_NAME, 0) == 0
-        assert [orjson.loads(line)["reward"] for line in output_fpath.read_bytes().splitlines()] == [1.0]
+        assert [json_codec.loads(line)["reward"] for line in output_fpath.read_bytes().splitlines()] == [1.0]
         assert RolloutStore.read(output_fpath).coverage()["complete"]
 
     @pytest.mark.parametrize("record_omitted", [False, True], ids=["omitted unrecorded", "omitted recorded"])
@@ -16034,7 +16067,7 @@ class TestOmittedRolloutRecords:
 
         install_fake_server_client(monkeypatch, AsyncMock(side_effect=post))
         input_fpath = tmp_path / "input.jsonl"
-        input_fpath.write_bytes(orjson.dumps(failing_row(0)) + b"\n")
+        input_fpath.write_bytes(json_codec.dumps(failing_row(0)) + b"\n")
         output_fpath = tmp_path / "output.jsonl"
 
         with pytest.raises(RuntimeError, match="produced a result"):
@@ -16043,7 +16076,7 @@ class TestOmittedRolloutRecords:
             )
 
         # One row, the history's own: the option adds no second record of the same interruption.
-        (row,) = [orjson.loads(line) for line in _failures_path_for(output_fpath).read_bytes().splitlines()]
+        (row,) = [json_codec.loads(line) for line in _failures_path_for(output_fpath).read_bytes().splitlines()]
         assert row[NG_FAILURE_CLASS_KEY] == KILL_SHAPED
         assert NG_OMITTED_ROLLOUT_KEY not in row and NG_NO_PERSIST_KEY not in row
         coverage = RolloutStore.read(output_fpath).coverage()
@@ -16073,7 +16106,7 @@ class TestSidecarReadersSkipOmittedRows:
         output_fpath = tmp_path / "rollouts.jsonl"
         output_fpath.write_bytes(b"")
         materialized_path_for(output_fpath).write_bytes(
-            b"".join(orjson.dumps(failing_row(task)) + b"\n" for task in range(3))
+            b"".join(json_codec.dumps(failing_row(task)) + b"\n" for task in range(3))
         )
         failure = {**failing_row(0), NG_FAILURE_CLASS_KEY: AGENT_RUN_ERROR_FAILURE_CLASS}
         killed = {
@@ -16091,7 +16124,7 @@ class TestSidecarReadersSkipOmittedRows:
             NG_TERMINAL_KEY: True,
         }
         _failures_path_for(output_fpath).write_bytes(
-            b"".join(orjson.dumps(row) + b"\n" for row in [failure, killed, *[never_started] * 5])
+            b"".join(json_codec.dumps(row) + b"\n" for row in [failure, killed, *[never_started] * 5])
         )
         return output_fpath
 
@@ -16161,7 +16194,7 @@ class TestOmittedRowsAndTheLatestAttempt:
         output_fpath = tmp_path / "rollouts.jsonl"
         output_fpath.write_bytes(b"")
         materialized_path_for(output_fpath).write_bytes(
-            b"".join(orjson.dumps(failing_row(task)) + b"\n" for task in range(3))
+            b"".join(json_codec.dumps(failing_row(task)) + b"\n" for task in range(3))
         )
         judge_failed = lambda task: {**failing_row(task), NG_FAILURE_CLASS_KEY: "judge_failed"}
         omitted = {NG_NO_PERSIST_KEY: True, NG_OMITTED_ROLLOUT_KEY: True}
@@ -16172,7 +16205,7 @@ class TestOmittedRowsAndTheLatestAttempt:
             {**failing_row(1), **omitted, NG_DISPATCH_DRAINED_KEY: True, NG_FAILURE_CLASS_KEY: CANCELLED},
             {**failing_row(2), NG_NO_PERSIST_KEY: True, NG_FAILURE_CLASS_KEY: KILL_SHAPED},
         ]
-        _failures_path_for(output_fpath).write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in rows))
+        _failures_path_for(output_fpath).write_bytes(b"".join(json_codec.dumps(row) + b"\n" for row in rows))
         return output_fpath
 
     def test_scoring(self, tmp_path: Path) -> None:
@@ -16253,7 +16286,7 @@ class TestCompletionCountsFinalZeros:
     @staticmethod
     def _sidecar(tmp_path: Path, rows: list[dict]) -> Path:
         path = tmp_path / "output_failures.jsonl"
-        path.write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in rows))
+        path.write_bytes(b"".join(json_codec.dumps(row) + b"\n" for row in rows))
         return path
 
     def test_only_final_marked_latest_rows_of_unscored_rollouts_are_selected(self, tmp_path: Path) -> None:
@@ -16402,7 +16435,7 @@ class TestCompletionCountsFinalZeros:
             assert not (tmp_path / "output_aggregate_metrics.json").exists()
 
         [failure] = [
-            orjson.loads(line)
+            json_codec.loads(line)
             for line in _failures_path_for(Path(config.output_jsonl_fpath)).read_bytes().splitlines()
         ]
         # The store saves the canonical class and keeps the producer's routing class as its alias, so class selectors
@@ -16492,8 +16525,8 @@ class TestUnroutedRunFailure:
         assert raised.value is failure
         assert runs[1] == 1 and runs[2] <= 1
         output = Path(config.output_jsonl_fpath)
-        assert [orjson.loads(line)[TASK_INDEX_KEY_NAME] for line in output.read_bytes().splitlines()] == [0]
-        [row] = [orjson.loads(line) for line in _failures_path_for(output).read_bytes().splitlines()]
+        assert [json_codec.loads(line)[TASK_INDEX_KEY_NAME] for line in output.read_bytes().splitlines()] == [0]
+        [row] = [json_codec.loads(line) for line in _failures_path_for(output).read_bytes().splitlines()]
         assert (row[TASK_INDEX_KEY_NAME], row[ROLLOUT_INDEX_KEY_NAME], row[AGENT_REF_KEY_NAME]) == (
             1,
             0,
@@ -16579,7 +16612,7 @@ class TestUnroutedRunFailure:
 
         output = Path(config.output_jsonl_fpath)
         sidecar = _failures_path_for(output)
-        prior_failure, evidence = [orjson.loads(line) for line in sidecar.read_bytes().splitlines()]
+        prior_failure, evidence = [json_codec.loads(line) for line in sidecar.read_bytes().splitlines()]
         assert (
             prior_failure[TASK_INDEX_KEY_NAME],
             prior_failure[NG_FAILURE_CLASS_KEY],
@@ -16591,7 +16624,7 @@ class TestUnroutedRunFailure:
         )
         assert evidence[TASK_INDEX_KEY_NAME] == 1 and evidence[NG_UNROUTED_RUN_ERROR_KEY] is True
         # Scoring: the rewards the aggregation receives, and no missing zero for a rollout that has a failure.
-        [scored] = [orjson.loads(line) for line in output.read_bytes().splitlines()]
+        [scored] = [json_codec.loads(line) for line in output.read_bytes().splitlines()]
         counted = _failure_rows_counted_as_zero([sidecar], ["provider_unavailable"], {(0, 0)})
         assert [scored["reward"]] + [row["reward"] for row in counted] == [1.0, 0.0]
         assert _missing_rollout_rows_counted_as_zero([materialized_path_for(output)], [sidecar], {(0, 0)}) == []
@@ -16659,7 +16692,7 @@ class TestUnroutedRunErrorRowsAndTheLatestAttempt:
         output_fpath = tmp_path / "rollouts.jsonl"
         output_fpath.write_bytes(b"")
         materialized_path_for(output_fpath).write_bytes(
-            b"".join(orjson.dumps(failing_row(task)) + b"\n" for task in range(4))
+            b"".join(json_codec.dumps(failing_row(task)) + b"\n" for task in range(4))
         )
         judge_failed = lambda task: {**failing_row(task), NG_FAILURE_CLASS_KEY: "judge_failed"}
         evidence = lambda task: (
@@ -16677,7 +16710,7 @@ class TestUnroutedRunErrorRowsAndTheLatestAttempt:
             evidence(3),
             judge_failed(3),
         ]
-        _failures_path_for(output_fpath).write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in rows))
+        _failures_path_for(output_fpath).write_bytes(b"".join(json_codec.dumps(row) + b"\n" for row in rows))
         return output_fpath
 
     def test_scoring(self, tmp_path: Path) -> None:
@@ -16737,7 +16770,7 @@ def test_unrouted_run_error_evidence_neither_hides_nor_settles_a_final_zero(tmp_
         {**key(2), NG_FAILURE_CLASS_KEY: "judge_failed", "reward": 0.0},
         evidence(2),  # a judge failure, then evidence: the judge failure stands and is not settled
     ]
-    sidecar.write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in rows))
+    sidecar.write_bytes(b"".join(json_codec.dumps(row) + b"\n" for row in rows))
 
     final_zero_rows = _final_zero_failure_rows([sidecar], set(), retry_terminal_timeouts=False)
     assert [row[TASK_INDEX_KEY_NAME] for row in final_zero_rows] == [0]
@@ -16800,7 +16833,7 @@ async def test_review_provenance_skipped_metadata_does_not_prevent_dispatch(
 
     class Helper(RolloutCollectionHelper):
         def _run_examples_with_metadata(self, examples, *args, **kwargs):
-            provenance = orjson.loads(provenance_path_for(output).read_bytes())
+            provenance = json_codec.loads(provenance_path_for(output).read_bytes())
             assert provenance["status"] == "available"
             assert provenance["input_sampling_rows_skipped"] == 1
             assert provenance["materialized_inputs_sha256"]
@@ -16818,7 +16851,7 @@ async def test_review_provenance_skipped_metadata_does_not_prevent_dispatch(
         )
     )
     assert len(dispatched) == 1
-    assert orjson.loads(output.read_bytes())["reward"] == 1.0
+    assert json_codec.loads(output.read_bytes())["reward"] == 1.0
     assert "secret" not in caplog.text
 
 
@@ -16835,9 +16868,9 @@ class TestResumeTerminalGateUsesTheLatestAttempt:
         tmp_path: Path, sidecar: list[dict], *, scored: tuple[int, ...] = (0,)
     ) -> tuple[RolloutCollectionConfig, dict]:
         output = tmp_path / "output.jsonl"
-        materialized_path_for(output).write_bytes(b"".join(orjson.dumps(failing_row(t)) + b"\n" for t in range(3)))
-        output.write_bytes(b"".join(orjson.dumps({**failing_row(t), "reward": 1.0}) + b"\n" for t in scored))
-        _failures_path_for(output).write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in sidecar))
+        materialized_path_for(output).write_bytes(b"".join(json_codec.dumps(failing_row(t)) + b"\n" for t in range(3)))
+        output.write_bytes(b"".join(json_codec.dumps({**failing_row(t), "reward": 1.0}) + b"\n" for t in scored))
+        _failures_path_for(output).write_bytes(b"".join(json_codec.dumps(row) + b"\n" for row in sidecar))
         config = RolloutCollectionConfig(
             input_jsonl_fpath="in.jsonl", output_jsonl_fpath=str(output), resume_from_cache=True, require_complete=True
         )
@@ -16912,7 +16945,7 @@ class TestResumeTerminalGateUsesTheLatestAttempt:
         rerun = scored + [{**failing_row(1), "reward": 0.0}] * 2
         config.check_completion(expected=3, results=rerun, retryable=False, made_progress=True)
         output = Path(config.output_jsonl_fpath)
-        output.write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in rerun))
+        output.write_bytes(b"".join(json_codec.dumps(row) + b"\n" for row in rerun))
         assert RolloutCollectionHelper()._load_from_cache(config)[0] == []
 
 
@@ -16972,7 +17005,7 @@ def test_historical_unrouted_diagnostic_does_not_erase_judge_zero(tmp_path):
         diagnostic = omitted_rollout_record(later | {NG_FAILURE_CLASS_KEY: "agent_request_failed"})
         store.record_unstarted(diagnostic | {NG_UNROUTED_RUN_ERROR_KEY: True})
     sidecar = _failures_path_for(output)
-    failure, evidence = [orjson.loads(line) for line in sidecar.read_bytes().splitlines()]
+    failure, evidence = [json_codec.loads(line) for line in sidecar.read_bytes().splitlines()]
     assert failure[NG_FAILURE_CLASS_KEY] == "judge_failed"
     assert evidence[NG_UNROUTED_RUN_ERROR_KEY] is True
     counted = _failure_rows_counted_as_zero([sidecar], ["judge_failed"], {(0, 0)})
@@ -17410,7 +17443,7 @@ class TestRunRecordWriter:
 
     @staticmethod
     def _lines(fpath: Path) -> list[dict]:
-        return [orjson.loads(line) for line in fpath.read_bytes().splitlines()] if fpath.exists() else []
+        return [json_codec.loads(line) for line in fpath.read_bytes().splitlines()] if fpath.exists() else []
 
     @pytest.mark.parametrize("record_omitted", [False, True], ids=["omitted rows off", "omitted rows on"])
     def test_each_outcome_goes_where_collection_puts_it(
@@ -17491,7 +17524,7 @@ class TestRunRecordWriter:
         writer.write(failed)
 
         [row] = self._lines(writer.failures_fpath)
-        assert DATA_URL not in orjson.dumps(row).decode() and "<omitted" not in orjson.dumps(row).decode()
+        assert DATA_URL not in json_codec.dumps(row).decode() and "<omitted" not in json_codec.dumps(row).decode()
         assert restore_row_media(row, capture_dirs=[capture_dir])["ng_trajectory"] == trajectory
 
     def test_the_sink_receives_each_record_as_the_shard_holds_it(
@@ -18617,7 +18650,7 @@ class TestRunRecordWriter:
         assert {row[RUN_ID_KEY] for row in materialized} == {run_id}
         assert (run_dir / "rollouts-step_1_manifest.json").is_file()
         # The shard's saved progress, as gym eval status and aggregation read it for any run.
-        status = orjson.loads((run_dir / "rollouts-step_1_batch_status.json").read_bytes())
+        status = json_codec.loads((run_dir / "rollouts-step_1_batch_status.json").read_bytes())
         assert status["tracking"] == "enabled"
         member = status["members"]["agent"]
         assert (member["completed_rollout_count"], member["remaining_rollout_count"]) == (1, 1)
@@ -18718,7 +18751,7 @@ class TestRunRecordWriter:
         writer = _RunRecordWriter(tmp_path, "step_1", rows=rows, status_rows=[dict(row) for row in rows])
 
         def completed() -> int:
-            status = orjson.loads(writer.status_fpath.read_bytes())
+            status = json_codec.loads(writer.status_fpath.read_bytes())
             return status["members"]["a"]["completed_rollout_count"]
 
         assert completed() == 0
@@ -18737,7 +18770,7 @@ class TestRunRecordWriter:
         writer.write({**rows[1], "reward": 1.0})
         assert completed() == 1
         assert writer.write({**rows[2], NG_FAILURE_CLASS_KEY: "cancelled", NG_NO_PERSIST_KEY: True}) is None
-        member = orjson.loads(writer.status_fpath.read_bytes())["members"]["a"]
+        member = json_codec.loads(writer.status_fpath.read_bytes())["members"]["a"]
         assert (member["completed_rollout_count"], member["remaining_rollout_count"]) == (2, 1)
 
     async def test_a_reused_row_is_recorded_under_the_shard_run(self, tmp_path: Path, monkeypatch) -> None:
@@ -18854,7 +18887,7 @@ class TestRunRecordWriter:
         with pytest.raises(RuntimeError, match="replaced by another writer"):
             first.write({**rows[1], "reward": 1.0})
         assert second.status_fpath.read_bytes() == before
-        assert orjson.loads(before)["members"]["a"]["completed_rollout_count"] == 0
+        assert json_codec.loads(before)["members"]["a"]["completed_rollout_count"] == 0
 
 
 @pytest.mark.parametrize("retain_results", [False, True])
@@ -18864,7 +18897,8 @@ async def test_run_status_is_written_without_a_manifest_and_recovers_on_resume(
     source = tmp_path / "input.jsonl"
     source.write_bytes(
         b"".join(
-            orjson.dumps({"agent_ref": {"name": "a"}, "responses_create_params": {"input": []}, "x": index}) + b"\n"
+            json_codec.dumps({"agent_ref": {"name": "a"}, "responses_create_params": {"input": []}, "x": index})
+            + b"\n"
             for index in range(2)
         )
     )
@@ -18879,7 +18913,7 @@ async def test_run_status_is_written_without_a_manifest_and_recovers_on_resume(
 
     class Helper(RolloutCollectionHelper):
         def _run_examples_with_metadata(self, examples, *args, **kwargs):
-            status = orjson.loads((tmp_path / "rollouts_batch_status.json").read_bytes())
+            status = json_codec.loads((tmp_path / "rollouts_batch_status.json").read_bytes())
             assert status["members"]["a"]["expected_rollout_count"] == 2
             futures = []
             for row in examples:
@@ -18892,14 +18926,14 @@ async def test_run_status_is_written_without_a_manifest_and_recovers_on_resume(
             return futures
 
     await Helper().run_from_config(config)
-    member = orjson.loads((tmp_path / "rollouts_batch_status.json").read_bytes())["members"]["a"]
+    member = json_codec.loads((tmp_path / "rollouts_batch_status.json").read_bytes())["members"]["a"]
     assert member["completed_rollout_count"] == member["remaining_rollout_count"] == 1
     assert member["failures_by_class"] == {AGENT_RUN_ERROR_FAILURE_CLASS: 1}
     assert member["aggregation_status"] == "deferred"
 
     config.resume_from_cache = True
     await Helper().run_from_config(config)
-    member = orjson.loads((tmp_path / "rollouts_batch_status.json").read_bytes())["members"]["a"]
+    member = json_codec.loads((tmp_path / "rollouts_batch_status.json").read_bytes())["members"]["a"]
     assert member["expected_rollout_count"] == member["completed_rollout_count"] == 2
     assert member["remaining_rollout_count"] == 0
     assert member["failures_by_class"] == {}
@@ -18938,7 +18972,7 @@ async def test_run_status_ends_current_when_a_step_after_collection_fails(tmp_pa
 
     with pytest.raises(RuntimeError, match="aggregation failed"):
         await Helper().run_from_config(config)
-    member = orjson.loads((tmp_path / "rollouts_batch_status.json").read_bytes())["members"]["a"]
+    member = json_codec.loads((tmp_path / "rollouts_batch_status.json").read_bytes())["members"]["a"]
     assert (member["completed_rollout_count"], member["remaining_rollout_count"]) == (2, 0)
 
 
@@ -18976,8 +19010,8 @@ async def test_run_status_errors_do_not_abort_collection(tmp_path, empty_global_
             return futures
 
     await Helper().run_from_config(config)
-    assert orjson.loads(output.read_bytes())["reward"] == 1.0
-    status = orjson.loads((tmp_path / "rollouts_batch_status.json").read_bytes())
+    assert json_codec.loads(output.read_bytes())["reward"] == 1.0
+    status = json_codec.loads((tmp_path / "rollouts_batch_status.json").read_bytes())
     assert status["tracking"] == "disabled" and status["reason"] == "ConfigError"
     assert caplog.text.count("Run status disabled") == 1
 
@@ -18990,7 +19024,9 @@ async def test_review_run_status_keeps_payloads_out_and_uses_separate_output_nam
     source = tmp_path / "input.jsonl"
     source.write_bytes(
         b"".join(
-            orjson.dumps({"agent_ref": {"name": "a"}, "responses_create_params": {"input": "x" * 1000}, "x": index})
+            json_codec.dumps(
+                {"agent_ref": {"name": "a"}, "responses_create_params": {"input": "x" * 1000}, "x": index}
+            )
             + b"\n"
             for index in range(2)
         )
@@ -19033,7 +19069,7 @@ async def test_review_run_status_keeps_payloads_out_and_uses_separate_output_nam
         await Helper().run_from_config(config)
     assert len(compact_rows) == 6
     for stem, expected in (("math", 1), ("gsm8k", 2)):
-        status = orjson.loads((tmp_path / f"{stem}_batch_status.json").read_bytes())
+        status = json_codec.loads((tmp_path / f"{stem}_batch_status.json").read_bytes())
         assert status["members"]["a"]["expected_rollout_count"] == expected
         assert status["members"]["a"]["completed_rollout_count"] == expected
 
@@ -19067,12 +19103,12 @@ async def test_fresh_run_clears_old_status_before_tracker_construction(tmp_path,
         )
     )
     assert previous_status_exists == [False]
-    status = orjson.loads(status_path.read_bytes())
+    status = json_codec.loads(status_path.read_bytes())
     assert status["tracking"] == "disabled"
     assert status["reason"] == "ValueError"
     assert status["updated_at"] != "old-run"
     assert "private configuration" not in status_path.read_text()
-    assert orjson.loads(output.read_bytes())["reward"] == 1.0
+    assert json_codec.loads(output.read_bytes())["reward"] == 1.0
 
 
 class TestRunStatusFiles:
@@ -19114,15 +19150,15 @@ class TestRunStatusFiles:
         shard = tmp_path / "rollouts-rs0.jsonl"
         status_fpath = tmp_path / "rollouts-rs0_batch_status.json"
         member = {"expected_rollout_count": 2, "completed_rollout_count": 2, "aggregation_status": "deferred"}
-        status_fpath.write_bytes(orjson.dumps({"tracking": "enabled", "members": {"a": member}}))
+        status_fpath.write_bytes(json_codec.dumps({"tracking": "enabled", "members": {"a": member}}))
         metrics_fpath = None
         if metrics is not None:
             metrics_fpath = tmp_path / "rollouts_aggregate_metrics.json"
-            metrics_fpath.write_bytes(orjson.dumps(metrics))
+            metrics_fpath.write_bytes(json_codec.dumps(metrics))
 
         _refresh_shard_status_aggregation([str(shard)], metrics_fpath)
 
-        refreshed = orjson.loads(status_fpath.read_bytes())["members"]["a"]
+        refreshed = json_codec.loads(status_fpath.read_bytes())["members"]["a"]
         assert refreshed == {**member, "aggregation_status": expected}
         assert not (tmp_path / "rollouts_batch_status.json").exists(), "the merged output gets no status of its own"
 
@@ -19135,7 +19171,7 @@ class TestRunStatusFiles:
         for shard in shards:
             member = {"expected_rollout_count": 1, "aggregation_status": "deferred"}
             (tmp_path / f"{shard.stem}_batch_status.json").write_bytes(
-                orjson.dumps({"tracking": "enabled", "members": {"a": member}})
+                json_codec.dumps({"tracking": "enabled", "members": {"a": member}})
             )
         real_write = rollout_collection._atomic_write_json
 
@@ -19149,7 +19185,7 @@ class TestRunStatusFiles:
         rollout_collection._refresh_shard_status_aggregation([str(shard) for shard in shards], None)
 
         assert "Could not update the run status" in caplog.text
-        second = orjson.loads((tmp_path / "rollouts-rs1_batch_status.json").read_bytes())
+        second = json_codec.loads((tmp_path / "rollouts-rs1_batch_status.json").read_bytes())
         assert second["members"]["a"]["aggregation_status"] == "error"
 
 
@@ -19159,7 +19195,8 @@ async def test_run_status_keeps_results_persisted_inside_the_throttle_when_the_r
     source = tmp_path / "input.jsonl"
     source.write_bytes(
         b"".join(
-            orjson.dumps({"agent_ref": {"name": "a"}, "responses_create_params": {"input": []}, "x": index}) + b"\n"
+            json_codec.dumps({"agent_ref": {"name": "a"}, "responses_create_params": {"input": []}, "x": index})
+            + b"\n"
             for index in range(3)
         )
     )
@@ -19185,7 +19222,7 @@ async def test_run_status_keeps_results_persisted_inside_the_throttle_when_the_r
     with pytest.raises(RuntimeError, match="the cluster went away"):
         await Helper().run_from_config(config)
 
-    member = orjson.loads((tmp_path / "rollouts_batch_status.json").read_bytes())["members"]["a"]
+    member = json_codec.loads((tmp_path / "rollouts_batch_status.json").read_bytes())["members"]["a"]
     assert (member["completed_rollout_count"], member["remaining_rollout_count"]) == (2, 1)
 
 
@@ -19327,7 +19364,7 @@ async def test_a_run_that_is_not_a_shard_keeps_its_rollout_ids_and_capture_keys(
 
     if path == "gym eval run":
         source = tmp_path / "input.jsonl"
-        source.write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in rows))
+        source.write_bytes(b"".join(json_codec.dumps(row) + b"\n" for row in rows))
         output = tmp_path / "rollouts.jsonl"
         config = RolloutCollectionConfig(
             input_jsonl_fpath=str(source),
@@ -19336,7 +19373,7 @@ async def test_a_run_that_is_not_a_shard_keeps_its_rollout_ids_and_capture_keys(
             upload_rollouts=False,
         )
         await Helper().run_from_config(config)
-        saved = [orjson.loads(line) for line in output.read_bytes().splitlines()]
+        saved = [json_codec.loads(line) for line in output.read_bytes().splitlines()]
     else:
         given = [{**row, TASK_INDEX_KEY_NAME: index, ROLLOUT_INDEX_KEY_NAME: 0} for index, row in enumerate(rows)]
         saved = [
@@ -19489,17 +19526,17 @@ async def test_offline_environment_status_is_independent_of_input_companion(
         "reward": 1.0,
     }
     counted_failure = companion == "counted_failure"
-    output.write_bytes(b"" if counted_failure else orjson.dumps(row) + b"\n")
+    output.write_bytes(b"" if counted_failure else json_codec.dumps(row) + b"\n")
     if counted_failure:
         failure = {key: value for key, value in row.items() if key != "reward"}
         failure.update({AGENT_REF_KEY_NAME: None, NG_FAILURE_CLASS_KEY: AGENT_RUN_ERROR_FAILURE_CLASS})
-        failures_path_for(output).write_bytes(orjson.dumps(failure) + b"\n")
+        failures_path_for(output).write_bytes(json_codec.dumps(failure) + b"\n")
     counted_missing = companion == "counted_missing"
     if companion not in ("absent", "counted_failure"):
         inputs = [row]
         if counted_missing:
             inputs.append(row | {TASK_INDEX_KEY_NAME: 1})
-        materialized_path_for(output).write_bytes(b"".join(orjson.dumps(r) + b"\n" for r in inputs))
+        materialized_path_for(output).write_bytes(b"".join(json_codec.dumps(r) + b"\n" for r in inputs))
     status_path = output.with_name(output.stem + "_batch_status.json")
     member = {
         "expected_rollout_count": 2 if counted_missing else 1,
@@ -19508,7 +19545,7 @@ async def test_offline_environment_status_is_independent_of_input_companion(
         "aggregation_status": "deferred",
         "failures_by_class": {AGENT_RUN_ERROR_FAILURE_CLASS: 1} if counted_failure else {},
     }
-    status_path.write_bytes(orjson.dumps({"tracking": "enabled", "members": {"environment": member}}))
+    status_path.write_bytes(json_codec.dumps({"tracking": "enabled", "members": {"environment": member}}))
     before = {
         p: p.read_bytes() for p in (output, materialized_path_for(output), failures_path_for(output)) if p.exists()
     }
@@ -19524,9 +19561,9 @@ async def test_offline_environment_status_is_independent_of_input_companion(
         )
     )
 
-    status = orjson.loads(status_path.read_bytes())
+    status = json_codec.loads(status_path.read_bytes())
     assert status["members"]["environment"] == {**member, "aggregation_status": "complete"}
-    [entry] = orjson.loads(output.with_name(output.stem + "_aggregate_metrics.json").read_bytes())
+    [entry] = json_codec.loads(output.with_name(output.stem + "_aggregate_metrics.json").read_bytes())
     assert entry[AGENT_REF_KEY_NAME] == {"name": "hermes"}
     assert entry[NG_ENVIRONMENT_SERVER_KEY] == "environment"
     assert entry["key_metrics"]["mean/reward"] == (0.0 if counted_failure else 0.5 if counted_missing else 1.0)
@@ -19561,15 +19598,15 @@ async def test_offline_mixed_agent_routes_do_not_poison_unrelated_status(
         if route is not None:
             row[NG_ENVIRONMENT_SERVER_KEY] = route
         output = tmp_path / f"rollouts-{index}.jsonl"
-        output.write_bytes(orjson.dumps(row) + b"\n")
+        output.write_bytes(json_codec.dumps(row) + b"\n")
         member = {"expected_rollout_count": 1, "completed_rollout_count": 1, "aggregation_status": "deferred"}
         output.with_name(output.stem + "_batch_status.json").write_bytes(
-            orjson.dumps({"tracking": "enabled", "members": {agent: member}})
+            json_codec.dumps({"tracking": "enabled", "members": {agent: member}})
         )
         sources.append((output, agent, member))
     if unroutable_row:
         (tmp_path / "rollouts-unroutable.jsonl").write_bytes(
-            orjson.dumps({TASK_INDEX_KEY_NAME: 99, ROLLOUT_INDEX_KEY_NAME: 0, "reward": 0.0}) + b"\n"
+            json_codec.dumps({TASK_INDEX_KEY_NAME: 99, ROLLOUT_INDEX_KEY_NAME: 0, "reward": 0.0}) + b"\n"
         )
     before = {p: p.read_bytes() for p in tmp_path.glob("rollouts-*.jsonl")}
     merged = tmp_path / "merged.jsonl"
@@ -19583,9 +19620,9 @@ async def test_offline_mixed_agent_routes_do_not_poison_unrelated_status(
     )
 
     for output, agent, member in sources:
-        status = orjson.loads(output.with_name(output.stem + "_batch_status.json").read_bytes())
+        status = json_codec.loads(output.with_name(output.stem + "_batch_status.json").read_bytes())
         assert status["members"][agent] == {**member, "aggregation_status": "complete"}
-    entries = orjson.loads(merged.with_name("merged_aggregate_metrics.json").read_bytes())
+    entries = json_codec.loads(merged.with_name("merged_aggregate_metrics.json").read_bytes())
     assert {e[AGENT_REF_KEY_NAME]["name"]: e["key_metrics"]["mean/reward"] for e in entries} == {
         "hermes": 1.0,
         "other": 1.0,

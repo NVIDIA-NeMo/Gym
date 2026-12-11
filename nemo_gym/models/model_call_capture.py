@@ -40,7 +40,6 @@ from typing import Any, Literal, NotRequired, Optional, TypedDict
 from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
-import orjson
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, model_validator
@@ -78,6 +77,7 @@ from nemo_gym.models.token_capture.records import UNCOMMITTED_CALL_REASON, CallI
 from nemo_gym.models.token_capture.sink import CaptureContext, reset_token_sink, set_token_sink
 from nemo_gym.models.token_capture.store import make_token_store
 from nemo_gym.server_runtime.request_handling.rollout_context import scope_with_routed_path
+from nemo_gym.utils import json_codec
 
 
 logger = logging.getLogger(__name__)
@@ -278,8 +278,8 @@ def _has_outstanding_claim(content: bytes) -> bool:
     released: set[str] = set()
     for line in content.splitlines():
         try:
-            entry = orjson.loads(line)
-        except orjson.JSONDecodeError:
+            entry = json_codec.loads(line)
+        except json_codec.JSONDecodeError:
             continue  # A torn claim was never forwarded; a torn release leaves its claim outstanding.
         if isinstance(entry, dict) and isinstance(entry.get("claim"), str):
             claimed.add(entry["claim"])
@@ -340,7 +340,7 @@ class CaptureStore:
     def _append_claim_line(self, rollout_id: str, entry: dict[str, str]) -> None:
         path = self.claims_path_for(rollout_id)
         # The leading newline ends a torn previous append, so it cannot swallow this entry.
-        line = b"\n" + orjson.dumps(entry, option=orjson.OPT_APPEND_NEWLINE)
+        line = b"\n" + json_codec.dumps(entry, option=json_codec.OPT_APPEND_NEWLINE)
         for _ in range(_CLAIM_APPEND_ATTEMPTS):
             # No fsync: readers on other nodes see the line without one, and a crash that loses it ends the call too.
             with path.open("ab") as handle:
@@ -579,7 +579,9 @@ class CaptureStore:
         path = self.path_for(rollout_id)
         writer = self._delta_writer
         # Serialized and hashed before the lock, so a large request never holds up other writers or readers.
-        full_line = orjson.dumps(exchange, default=str, option=orjson.OPT_APPEND_NEWLINE) if writer is None else b""
+        full_line = (
+            json_codec.dumps(exchange, default=str, option=json_codec.OPT_APPEND_NEWLINE) if writer is None else b""
+        )
         prepared = writer.prepare(exchange) if writer is not None else None
         # Readable as well: the last byte shows a partial line, and the delta writer reads back its base line's head.
         with path.open("a+b") as handle:
@@ -672,8 +674,8 @@ class CaptureStore:
         with closing(self._lines(rollout_id)) as lines:
             for capture_index, line in enumerate(lines):
                 try:
-                    parsed = orjson.loads(line)
-                except orjson.JSONDecodeError:
+                    parsed = json_codec.loads(line)
+                except json_codec.JSONDecodeError:
                     yield capture_index, None
                     continue
                 if not isinstance(parsed, dict):
@@ -695,7 +697,7 @@ class CaptureStore:
         exchanges: list[dict[str, Any]] = []
         with closing(self._lines(rollout_id)) as lines:
             for line in lines:
-                parsed = orjson.loads(line)
+                parsed = json_codec.loads(line)
                 exchanges.append(reader.decode(parsed) if isinstance(parsed, dict) else parsed)
         return exchanges
 
@@ -721,22 +723,22 @@ class CaptureStore:
         fails leaves no ``destination``.
         """
         reader = CaptureReader(self.blob_dir_for(rollout_id))
-        marker = orjson.dumps(CAPTURE_FORMAT_KEY)
+        marker = json_codec.dumps(CAPTURE_FORMAT_KEY)
         try:
             with closing(self._raw_lines(rollout_id, missing_ok=False)) as lines, destination.open("wb") as output:
                 for line in lines:
                     exchange = None
                     if marker in line:
                         try:
-                            parsed = orjson.loads(line)
+                            parsed = json_codec.loads(line)
                             if isinstance(parsed, dict) and CAPTURE_FORMAT_KEY in parsed:
                                 exchange = reader.decode(parsed)
-                        except (orjson.JSONDecodeError, CaptureDecodeError):
+                        except (json_codec.JSONDecodeError, CaptureDecodeError):
                             exchange = None
                     if exchange is None:
                         output.write(line)
                     else:
-                        output.write(orjson.dumps(exchange, default=str, option=orjson.OPT_APPEND_NEWLINE))
+                        output.write(json_codec.dumps(exchange, default=str, option=json_codec.OPT_APPEND_NEWLINE))
         except BaseException:
             destination.unlink(missing_ok=True)
             raise

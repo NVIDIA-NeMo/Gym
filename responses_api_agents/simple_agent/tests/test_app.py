@@ -23,7 +23,6 @@ from unittest.mock import AsyncMock, MagicMock, call
 from uuid import uuid4
 
 import httpx
-import orjson
 import pytest
 from aiohttp import ClientResponseError, RequestInfo
 from fastapi import HTTPException, Request, Response
@@ -115,6 +114,7 @@ from nemo_gym.server_runtime import (
     seed_restarts,
 )
 from nemo_gym.trajectory import AgentObservationBundle, TrajectoryRecord
+from nemo_gym.utils import json_codec
 from responses_api_agents.simple_agent.app import (
     POLICY_TIMEOUT_OPERATION,
     ModelServerRef,
@@ -1187,7 +1187,7 @@ class TestApp:
         }
         row = {TASK_INDEX_KEY_NAME: 4, ROLLOUT_INDEX_KEY_NAME: 1, "instance_id": 0}
         _attach_trajectory_record(row, result_data)
-        serialized = orjson.loads(orjson.dumps(result_data))
+        serialized = json_codec.loads(json_codec.dumps(result_data))
         trajectory = TrajectoryRecord.model_validate(serialized["ng_trajectory"])
 
         assert trajectory.schema_version == "1.0"

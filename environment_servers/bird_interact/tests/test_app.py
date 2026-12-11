@@ -17,7 +17,6 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-import orjson
 import pytest
 from aiohttp import ClientResponseError, RequestInfo
 from fastapi import FastAPI
@@ -78,6 +77,7 @@ from nemo_gym.core import EpisodeId, MaterializedTask, NeMoGymResponse, TaskId
 from nemo_gym.sandbox import AsyncSandbox, SandboxExecResult, SandboxSpec
 from nemo_gym.server_runtime import END_ACTIVATION_HEADER
 from nemo_gym.trajectory import AgentObservationBundle
+from nemo_gym.utils import json_codec
 
 
 DATA = Path(__file__).parents[1] / "data"
@@ -147,7 +147,7 @@ class _HTTPResponse:
     def __init__(self, body: dict, *, cookies: dict[str, str] | None = None) -> None:
         self.status = 200
         self.ok = True
-        self.body = orjson.dumps(body)
+        self.body = json_codec.dumps(body)
         self.content = _Content(self.body)
         self.cookies = {name: _Cookie(value) for name, value in (cookies or {}).items()}
         self.headers: dict[str, str] = {}
@@ -241,7 +241,7 @@ class _Client(ServerClient):
     async def post(self, server_name: str, url_path: str, **kwargs: Any) -> _HTTPResponse:
         body = kwargs.get("json")
         if isinstance(body, BaseModel):
-            body = orjson.loads(orjson.dumps(body.model_dump(mode="json", exclude_unset=True)))
+            body = json_codec.loads(json_codec.dumps(body.model_dump(mode="json", exclude_unset=True)))
         if server_name == "user_model":
             self.user_requests.append(body)
             reply = self.user_replies.pop(0)

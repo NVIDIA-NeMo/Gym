@@ -9,7 +9,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, Optional, Tuple
 
-import orjson
 import pytest
 
 import nemo_gym.rollouts.rollout_collection as rollout_collection_module
@@ -17,6 +16,7 @@ import resources_servers.gdpval.multistage_orchestrator as multistage_module
 from nemo_gym.artifacts import NG_FAILURE_CLASS_KEY
 from nemo_gym.config import AGENT_REF_KEY_NAME, ROLLOUT_INDEX_KEY_NAME, TASK_INDEX_KEY_NAME
 from nemo_gym.rollouts import NG_ENVIRONMENT_SERVER_KEY
+from nemo_gym.utils import json_codec
 from resources_servers.gdpval.multistage_elo import StageSpec
 from resources_servers.gdpval.multistage_orchestrator import (
     FINGERPRINT_COMPONENTS_KEY,
@@ -116,7 +116,7 @@ def _journal(tmp_path: Path, fingerprint: str, components: Optional[Dict[str, st
     ]
     if components is None:
         journal.write_bytes(
-            b"".join(orjson.dumps({**record, "fingerprint": fingerprint}) + b"\n" for record in records)
+            b"".join(json_codec.dumps({**record, "fingerprint": fingerprint}) + b"\n" for record in records)
         )
     else:
         resume = build_file_resume(out, journal, fingerprint, fingerprint_components=components)
@@ -157,7 +157,7 @@ def test_components_are_the_hashed_inputs_with_one_entry_per_server_block() -> N
         "stages",
         "transport_assignment_repair",
     ]
-    assert components["seed"] == hashlib.sha256(orjson.dumps(7, option=orjson.OPT_SORT_KEYS)).hexdigest()
+    assert components["seed"] == hashlib.sha256(json_codec.dumps(7, option=json_codec.OPT_SORT_KEYS)).hexdigest()
 
     def rebind_policy(inputs: Dict[str, Any]) -> None:
         server = inputs["resolved_global_config"]["policy_model"]["responses_api_models"]["vllm_model"]
@@ -265,7 +265,7 @@ def test_every_record_carries_the_digests_and_readers_that_predate_them_ignore_t
     resume.on_plan(0, {**replayed, "fingerprint": "f" * 64, FINGERPRINT_COMPONENTS_KEY: {"seed": "0" * 64}})
     resume.on_outcome(0, {"stage_index": 0, "status": "complete"})
 
-    records = [orjson.loads(line) for line in journal.read_bytes().splitlines()]
+    records = [json_codec.loads(line) for line in journal.read_bytes().splitlines()]
     assert [record["status"] for record in records] == [
         "planned",
         "attempt_dispositions",
@@ -284,7 +284,7 @@ def test_every_record_carries_the_digests_and_readers_that_predate_them_ignore_t
     stripped.parent.mkdir()
     stripped.write_bytes(
         b"".join(
-            orjson.dumps({k: v for k, v in record.items() if k != FINGERPRINT_COMPONENTS_KEY}) + b"\n"
+            json_codec.dumps({k: v for k, v in record.items() if k != FINGERPRINT_COMPONENTS_KEY}) + b"\n"
             for record in records
         )
     )
@@ -356,7 +356,7 @@ async def test_the_driver_journals_the_digests_and_names_a_changed_block(
     journal = journal_path_for(Path(config.output_jsonl_fpath))
 
     await run_e2e_multistage(config, global_config)
-    first = [orjson.loads(line) for line in journal.read_bytes().splitlines()]
+    first = [json_codec.loads(line) for line in journal.read_bytes().splitlines()]
     assert first and all(FINGERPRINT_COMPONENTS_KEY in record for record in first)
     assert {"runtime_components.gdpval", "runtime_components.policy_model"} <= set(
         first[0][FINGERPRINT_COMPONENTS_KEY]
@@ -367,7 +367,7 @@ async def test_the_driver_journals_the_digests_and_names_a_changed_block(
     capsys.readouterr()
     await run_e2e_multistage(config, global_config)
 
-    second = [orjson.loads(line) for line in journal.read_bytes().splitlines()]
+    second = [json_codec.loads(line) for line in journal.read_bytes().splitlines()]
     old_fingerprint, new_fingerprint = first[-1]["fingerprint"], second[-1]["fingerprint"]
     assert old_fingerprint != new_fingerprint
     assert all(record["fingerprint"] == new_fingerprint for record in second)

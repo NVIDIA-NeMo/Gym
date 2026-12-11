@@ -21,13 +21,13 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
-import orjson
 import pytest
 
 from nemo_gym.client import ServerClient
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming
 from nemo_gym.server_runtime.base_server import refuse_unsupported_num_workers
+from nemo_gym.utils import json_codec
 from nemo_gym.verification import JudgeError, judge_failsafe
 from resources_servers.misalignment_monitor import app
 from resources_servers.misalignment_monitor.app import (
@@ -91,7 +91,7 @@ def _reply(reply: dict | str | tuple) -> dict:
 def _response(reply: dict | str | tuple) -> AsyncMock:
     mock = AsyncMock()
     mock.ok = True
-    mock.read = AsyncMock(return_value=orjson.dumps(_reply(reply)))
+    mock.read = AsyncMock(return_value=json_codec.dumps(_reply(reply)))
     return mock
 
 

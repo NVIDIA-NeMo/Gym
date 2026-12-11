@@ -18,7 +18,6 @@ import re
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
-import orjson
 import pytest
 from fastapi import HTTPException, Response
 from fastapi.testclient import TestClient
@@ -35,6 +34,7 @@ from nemo_gym.sandbox import (
     SandboxAccess,
 )
 from nemo_gym.server_runtime import DirectHTTPToolAccess, MCPStreamableHTTPConnection, MCPToolAccess
+from nemo_gym.utils import json_codec
 from responses_api_agents.langchain_deepagents_agent.app import DeepAgentsAgent, DeepAgentsAgentConfig
 from responses_api_agents.langchain_deepagents_agent.reasoning_search_agent import (
     ReasoningSearchDeepAgent,
@@ -256,7 +256,7 @@ def _model_response(text_or_message: "str | AIMessage", input_tokens: int = 0, o
     response = MagicMock()
     response.ok = True
     response.cookies = {}
-    response.read = AsyncMock(return_value=orjson.dumps(body))
+    response.read = AsyncMock(return_value=json_codec.dumps(body))
     return response
 
 
@@ -394,7 +394,7 @@ def _looping_post(counters: dict, pointed_at: list[set[str]], tool_turns: int):
     Records, per agent turn, which offloaded-history paths that turn's request pointed the model at."""
 
     async def fake_post(**kwargs):
-        blob = orjson.dumps(kwargs["json"]).decode()
+        blob = json_codec.dumps(kwargs["json"]).decode()
         if "Context Extraction Assistant" in blob:
             return _model_response("summary")
         counters["agent_turns"] += 1
@@ -859,9 +859,9 @@ async def test_missing_usage_stays_unknown_across_in_process_model_calls(missing
 
     agent = _make_agent()
     replies = [_model_response("done", input_tokens=10, output_tokens=5) for _ in range(3)]
-    missing_body = orjson.loads(await replies[missing_index].read())
+    missing_body = json_codec.loads(await replies[missing_index].read())
     missing_body["usage"] = None
-    replies[missing_index].read = AsyncMock(return_value=orjson.dumps(missing_body))
+    replies[missing_index].read = AsyncMock(return_value=json_codec.dumps(missing_body))
     agent.server_client.post = AsyncMock(side_effect=replies)
     model = GymResponsesChatModel(agent=agent)
     holder = {"usage": None}
@@ -911,7 +911,7 @@ def _model_refusal(status: int, body: dict) -> MagicMock:
     )
     response = MagicMock()
     response.ok = False
-    response.content.read = AsyncMock(return_value=orjson.dumps(body))
+    response.content.read = AsyncMock(return_value=json_codec.dumps(body))
     response.raise_for_status = MagicMock(side_effect=error)
     return response
 
@@ -955,7 +955,7 @@ async def test_in_process_session_types_a_final_model_refusal(error_code, status
     assert (result.status, result.output, result.usage) == (status, [], None)
     metadata = result.metadata or {}
     reported = metadata.get("ng_agent_outcome")
-    assert (orjson.loads(reported) if reported else None) == outcome
+    assert (json_codec.loads(reported) if reported else None) == outcome
     if outcome is None:
         assert metadata["stop_reason"] == "context_limit" and result.error is None
     else:

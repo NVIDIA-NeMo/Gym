@@ -45,8 +45,9 @@ from copy import deepcopy
 from pathlib import Path
 
 import httpx
-import orjson
 from datasets import load_dataset
+
+from nemo_gym.utils import json_codec
 
 
 LABBENCH2_HF_DATASET = "EdisonScientific/labbench2"
@@ -302,7 +303,7 @@ def prepare_tag(tag: str, output_path: Path, media_dir: Path, limit: int | None 
                 },
             }
 
-            line = orjson.dumps(gym_row) + b"\n"
+            line = json_codec.dumps(gym_row) + b"\n"
             f.write(line)
             rows.append(gym_row)
 
@@ -375,5 +376,5 @@ if __name__ == "__main__":
         example_path = args.output_dir / "example.jsonl"
         with open(example_path, "wb") as f:
             for row in test_rows:
-                f.write(orjson.dumps(row) + b"\n")
+                f.write(json_codec.dumps(row) + b"\n")
         print(f"Wrote {len(test_rows)} rows to {example_path}")

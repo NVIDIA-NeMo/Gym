@@ -19,7 +19,6 @@ import tomllib
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import orjson
 import pytest
 import yaml
 from fastapi import HTTPException, Request
@@ -35,6 +34,7 @@ from nemo_gym.core import (
     NeMoGymResponseOutputMessage,
 )
 from nemo_gym.trajectory import AgentObservationBundle
+from nemo_gym.utils import json_codec
 from responses_api_agents.codex_agent.app import (
     CodexAgent,
     CodexAgentConfig,
@@ -348,7 +348,7 @@ class _FakeHttpResp:
         self.ok = True
 
     async def read(self) -> bytes:
-        return orjson.dumps(self._payload)
+        return json_codec.dumps(self._payload)
 
 
 def _gym_response(text: str = "done") -> dict:

@@ -1071,7 +1071,7 @@ async def test_worker_messages_carry_what_the_checkpoint_writer_carries() -> Non
     import math
 
     reader = asyncio.StreamReader()
-    # A -inf logprob and an integer beyond 64 bits, which orjson would turn into null or refuse.
+    # A -inf logprob and an integer beyond 64 bits, which json_codec would turn into null or refuse.
     reader.feed_data(workers_module._frame({"logprobs": [-math.inf, -0.5], "nan": math.nan, "hash": 2**70}))
 
     message = await workers_module._read_frame(reader)
@@ -1308,10 +1308,10 @@ async def test_after_a_restore_every_worker_refuses_the_replaced_attempt_even_on
 async def test_a_worker_does_not_check_a_restored_payload_again(
     socket_dir: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import orjson
+    from nemo_gym.utils import json_codec
 
     checked: list[object] = []
-    real_dumps = orjson.dumps
+    real_dumps = json_codec.dumps
 
     def counting(value: Any, *args: Any, **kwargs: Any) -> bytes:
         if value == {"next": "verify"}:
@@ -1319,7 +1319,7 @@ async def test_a_worker_does_not_check_a_restored_payload_again(
         return real_dumps(value, *args, **kwargs)
 
     async with restored_environment(socket_dir, tmp_path) as deployment:
-        monkeypatch.setattr(orjson, "dumps", counting)
+        monkeypatch.setattr(json_codec, "dumps", counting)
         replacement = EpisodeId(rollout_id="r", attempt=1)
         await deployment.links[0].participant.claim(replacement)
         deployment.links[0].participant.begin(replacement, TASK, None)
