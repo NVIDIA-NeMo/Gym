@@ -1,0 +1,8 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# What every Inspect worker environment holds, beside the eval's own package. The inspect_ai pin is the tested
+# version (see SUPPORTED_FLOOR and TESTED_CEILING in inspect_worker/precheck.py); Inspect's OpenAI-compatible
+# client needs openai 3.4 or later, which is why the worker has its own environment apart from Gym's.
+inspect_ai==0.3.292
+openai>=3.4.0
