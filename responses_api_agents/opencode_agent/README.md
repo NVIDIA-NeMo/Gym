@@ -515,7 +515,8 @@ in the sandbox, setup needs Bash and `sha256sum` only.
   upload is a setup error to retry. A ripgrep pinned with `sandbox_ripgrep_path` is kept.
   ripgrep 15.1.0 has no aarch64 build for musl: such a sandbox uses its own `rg`, as
   without this setting. OpenCode 1 still installs its plugin dependencies from the npm
-  registry at every start unless `sandbox_plugin_dependencies_path` supplies them.
+  registry at every start unless `sandbox_plugin_dependencies_path` or
+  `sandbox_plugin_dependency_packages_dir` supplies them.
 
 `sandbox_model_id` selects the native OpenCode model ID. It defaults to the existing
 `dummy_model` compatibility alias. Benchmarks can set the native ID to retain
