@@ -290,6 +290,14 @@ row keeps the model's answer and is masked instead of scored: `mask_sample=true`
 `unknown_error`). These are `failure_reason` values, not failure kinds in the
 registry.
 
+The ground-truth query runs once per database and query: the repeats of a task
+share its result, and a ground-truth timeout or error is not kept, so the next
+repeat runs it again. It has the same time limit as the predicted query unless
+`gold_sql_execution_timeout_s` sets its own. A few BIRD dev ground-truth queries
+need more than the default 30 s, so a higher gold limit keeps their rows scored.
+That limit does not apply with `sandbox_provider`; there, store slow gold results
+in the image instead (`--gold-queries`).
+
 ## Input JSONL format
 
 Each task must provide:

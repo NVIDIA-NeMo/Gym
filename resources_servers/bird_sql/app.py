@@ -64,6 +64,7 @@ from nemo_gym.server_runtime import (
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from nemo_gym.verification import SandboxVerificationConfig, SandboxVerificationError
 from resources_servers.bird_sql.eval_utils import (
+    GoldResultCache,
     PostgresPool,
     SparkUnavailableError,
     execute_and_compare,
@@ -185,6 +186,9 @@ class BirdSqlResourcesServerConfig(BaseResourcesServerConfig):
     mysql_gold: bool = False
     max_concurrency: int = 32
     sql_execution_timeout_s: float = 30.0
+    # The gold query is the reference, not the answer: a gold timeout masks the row, so it may get a longer budget
+    # than the model's query. Unset, it uses ``sql_execution_timeout_s``. Not used with ``sandbox_provider``.
+    gold_sql_execution_timeout_s: float | None = None
     # Run the gold and the model's SQL in a fresh provider sandbox per verification instead of on this host. Names a
     # top-level sandbox block, such as `sandbox` from nemo_gym/sandbox/providers/<provider>/configs/<provider>.yaml,
     # or is an inline provider mapping. The server then downloads and opens no database itself and starts no Spark
@@ -273,6 +277,8 @@ class BirdSqlResourcesServer(SimpleResourcesServer):
             raise ValueError("mysql_gold needs dialect: mysql")
         gold_on_server = self.config.postgres_gold or self.config.mysql_gold
         self._semaphore = asyncio.Semaphore(self.config.max_concurrency)
+        # The repeats of a task share one gold run instead of each running it again.
+        self._gold_cache = GoldResultCache()
         self._spark_sessions: Dict[str, Any] = {}
         self._verified_count = 0
         self._failure_counts: Dict[str, int] = {label: 0 for label in _EXECUTION_FAILURE_LABELS.values()}
@@ -471,6 +477,8 @@ class BirdSqlResourcesServer(SimpleResourcesServer):
                     pred_sql=extracted_sql,
                     semaphore=self._semaphore,
                     timeout_s=self.config.sql_execution_timeout_s,
+                    gold_timeout_s=self.config.gold_sql_execution_timeout_s,
+                    gold_cache=self._gold_cache,
                 )
             elif self.config.dialect == "postgres":
                 match, _gold, _pred, err = await execute_and_compare_postgres(
@@ -482,6 +490,8 @@ class BirdSqlResourcesServer(SimpleResourcesServer):
                     semaphore=self._semaphore,
                     timeout_s=self.config.sql_execution_timeout_s,
                     gold_on_postgres=self.config.postgres_gold,
+                    gold_timeout_s=self.config.gold_sql_execution_timeout_s,
+                    gold_cache=self._gold_cache,
                 )
             elif self.config.dialect == "mysql":
                 match, _gold, _pred, err = await execute_and_compare_mysql(
@@ -493,6 +503,8 @@ class BirdSqlResourcesServer(SimpleResourcesServer):
                     semaphore=self._semaphore,
                     timeout_s=self.config.sql_execution_timeout_s,
                     gold_on_mysql=self.config.mysql_gold,
+                    gold_timeout_s=self.config.gold_sql_execution_timeout_s,
+                    gold_cache=self._gold_cache,
                 )
             else:
                 match, _gold, _pred, err = await execute_and_compare(
@@ -501,6 +513,8 @@ class BirdSqlResourcesServer(SimpleResourcesServer):
                     pred_sql=extracted_sql,
                     semaphore=self._semaphore,
                     timeout_s=self.config.sql_execution_timeout_s,
+                    gold_timeout_s=self.config.gold_sql_execution_timeout_s,
+                    gold_cache=self._gold_cache,
                 )
         except SparkUnavailableError as e:
             logger.error("BIRD verify on id=%s db_id=%s: %s", body.id, body.db_id, e)
