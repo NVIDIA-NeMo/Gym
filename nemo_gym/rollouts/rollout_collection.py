@@ -1235,9 +1235,8 @@ async def _enrich_returned_result(
     """
     if _materialized_taskset(row) is not None and _is_episode_response(result):
         record = _episode_record(copy.deepcopy(result))
-        was_policy_deadline_zero = is_policy_deadline_zero(record)
         await enrich_run_result(row, record, rollout_latency_ms=rollout_latency_ms, **options)
-        _reflect_enrichment(result, record, was_policy_deadline_zero=was_policy_deadline_zero)
+        _reflect_enrichment(result, record)
         return record
     await enrich_run_result(row, result, rollout_latency_ms=rollout_latency_ms, **options)
     return result
@@ -1380,15 +1379,19 @@ def _shard_record(
     return record
 
 
-def _reflect_enrichment(result: Any, record: dict[str, Any], *, was_policy_deadline_zero: bool) -> None:
+def _reflect_enrichment(result: Any, record: dict[str, Any]) -> None:
     """Add a stored record's enrichment and identity keys to the reply ``run_examples`` returns in its own shape."""
     if record is result or not isinstance(result, dict):
         return
-    if was_policy_deadline_zero and record.get(NG_TERMINAL_KEY) is False:
-        if result.get(NG_FAILURE_COUNTS_AS_ZERO_KEY) is True:
+    if record.get(NG_TERMINAL_KEY) is False:
+        if result.get(NG_TERMINAL_KEY) is True and result.get(NG_FAILURE_COUNTS_AS_ZERO_KEY) is True:
             del result[NG_FAILURE_COUNTS_AS_ZERO_KEY]
             result[NG_TERMINAL_KEY] = False
-        elif isinstance(failure := result.get("failure"), dict) and failure.get("counts_as_zero") is True:
+        elif (
+            isinstance(failure := result.get("failure"), dict)
+            and failure.get("terminal") is True
+            and failure.get("counts_as_zero") is True
+        ):
             del failure["counts_as_zero"]
             failure["terminal"] = False
     # Enrichment already made one projection decision over the collected evidence.
@@ -6973,13 +6976,12 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
                     global_config=global_config,
                     agent_name=self._agent_name_for_row(completed.row, global_config),
                 )
-                was_policy_deadline_zero = is_policy_deadline_zero(record)
                 snapshot = await _enrich_run_result(
                     completed.row, record, rollout_latency_ms=completed.rollout_latency_ms, **options
                 )
                 if not bool(global_config.get(TOKEN_IDS_IN_ALL_TRAJECTORY_FIELDS_KEY_NAME, False)):
                     strip_duplicate_token_metadata(record)
-                _reflect_enrichment(completed.result, record, was_policy_deadline_zero=was_policy_deadline_zero)
+                _reflect_enrichment(completed.result, record)
                 if row_media == "reference":
                     # Only the shard's row references its media; the returned result keeps it inline. A staged
                     # shard's blobs still go to their final place (the capture dir, or beside the run folder's
