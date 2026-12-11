@@ -555,7 +555,10 @@ A raw response string that could not be parsed keeps whatever it contains.
 
 Harnesses built on litellm keep each answer's token metadata in its chat message's `provider_specific_fields` and
 send it back on every later call. The model server drops that field, and the capture leaves these copies out of the
-request it stores. Each answer's token metadata stays in its own line's response.
+request it stores. Other harnesses send it back at the top level: in chat training messages, or in the Responses
+output items they return in `input`. The model server reads at most the last of these, as the prefix of the next
+prompt, so the capture keeps that one and leaves the earlier copies out. Each answer's token metadata stays in its own
+line's response.
 
 <Warning>
 Consumers that previously read token metadata from model-call capture, trajectory, or agent

@@ -717,7 +717,7 @@ def test_invalid_request_body_does_not_drop_capture(tmp_path, request_bytes):
 
 def test_capture_drops_token_metadata_that_history_resends(tmp_path):
     """litellm-based harnesses re-send each answer's token metadata in ``provider_specific_fields``.
-    The capture keeps it once, in the answer's own response."""
+    The capture keeps it once, in the answer's own response, and at the top level only on the last message."""
     token_metadata = {"prompt_token_ids": [1, 2], "generation_token_ids": [3], "generation_log_probs": [-0.5]}
     answer = {"role": "assistant", "content": "done", **token_metadata}
     received = []
@@ -734,9 +734,10 @@ def test_capture_drops_token_metadata_that_history_resends(tmp_path):
         "content": "ls",
         "provider_specific_fields": {**token_metadata, "routed_experts": None, "refusal": None},
     }
-    # The training message form carries token metadata the model server reads, so it stays.
+    # The model server reads at most the last top-level copy, as the next prompt's prefix, so only that one stays.
+    earlier = {"role": "assistant", "content": "cd /", **token_metadata}
     training = {"role": "assistant", "content": "pwd", **token_metadata}
-    request = {"model": "m", "messages": [{"role": "user", "content": "go"}, resent, training]}
+    request = {"model": "m", "messages": [{"role": "user", "content": "go"}, earlier, resent, training]}
     assert TestClient(app).post("/ng-rollout/resent/v1/chat/completions", json=request).status_code == 200
 
     assert received == [request]
@@ -745,11 +746,55 @@ def test_capture_drops_token_metadata_that_history_resends(tmp_path):
         "model": "m",
         "messages": [
             {"role": "user", "content": "go"},
+            {"role": "assistant", "content": "cd /"},
             {"role": "assistant", "content": "ls", "provider_specific_fields": {"refusal": None}},
             training,
         ],
     }
     assert exchange["response"]["choices"][0]["message"] == answer
+
+
+def test_capture_keeps_only_the_last_resent_token_metadata_on_the_responses_route(tmp_path):
+    """A Responses harness re-sends earlier output items with their token metadata at the top level.
+    The model server reads at most the last of these, so the capture keeps only that one."""
+
+    def function_call(call: int) -> dict:
+        return {
+            "type": "function_call",
+            "call_id": f"call_{call}",
+            "name": "bash",
+            "arguments": "{}",
+            "prompt_token_ids": [call],
+            "generation_token_ids": [call + 1],
+            "generation_log_probs": [-0.5],
+            "routed_experts": None,
+        }
+
+    answer = {**function_call(3), "id": "fc_3"}
+    received = []
+    app = FastAPI()
+
+    @app.post("/v1/responses")
+    async def _responses(body: dict = Body()) -> dict:
+        received.append(body)
+        return {"id": "resp-3", "object": "response", "output": [answer]}
+
+    _install_capture(app, tmp_path)
+    history = [
+        {"role": "user", "content": "go"},
+        function_call(1),
+        {"type": "function_call_output", "call_id": "call_1", "output": "ok"},
+        function_call(2),
+        {"type": "function_call_output", "call_id": "call_2", "output": "ok"},
+    ]
+    request = {"model": "m", "input": history}
+    assert TestClient(app).post("/ng-rollout/responses/v1/responses", json=request).status_code == 200
+
+    assert received == [request]
+    [exchange] = CaptureStore(tmp_path).read("responses")
+    first = {"type": "function_call", "call_id": "call_1", "name": "bash", "arguments": "{}"}
+    assert exchange["request"] == {"model": "m", "input": [history[0], first, *history[2:]]}
+    assert exchange["response"]["output"] == [answer]
 
 
 def test_per_rollout_url_prefix_correlates_and_is_openai_compatible(tmp_path):

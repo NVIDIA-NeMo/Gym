@@ -1121,17 +1121,23 @@ def _reconstruct_streamed_response(raw: bytes, dialect: str) -> Optional[dict[st
 
 
 def _drop_resent_token_metadata(request: dict[str, Any]) -> None:
-    """Drop the token metadata that a request's message history re-sends inside ``provider_specific_fields``.
+    """Drop the copies of earlier answers' token metadata that a request's history re-sends.
 
-    litellm-based harnesses re-send each answer's token metadata there, so each line would repeat every earlier
-    prompt's token IDs. The model server never reads these copies, and each answer's own line keeps its token metadata.
+    Otherwise each line repeats every earlier prompt's token IDs. The model server never reads the copies in
+    ``provider_specific_fields`` and reads at most the last top-level copy, as the next prompt's prefix, so that one
+    stays. Each answer's own line keeps its token metadata.
     """
-    messages = request.get("messages")
-    for message in messages if isinstance(messages, list) else ():
-        fields = message.get("provider_specific_fields") if isinstance(message, dict) else None
+    history = request.get("messages", request.get("input"))
+    items = [item for item in history if isinstance(item, dict)] if isinstance(history, list) else []
+    for item in items:
+        fields = item.get("provider_specific_fields")
         if isinstance(fields, dict):
             for field in TOKEN_METADATA_FIELDS:
                 fields.pop(field, None)
+    copies = [item for item in items if any(item.get(field) is not None for field in TOKEN_METADATA_FIELDS)]
+    for item in copies[:-1]:
+        for field in TOKEN_METADATA_FIELDS:
+            item.pop(field, None)
 
 
 def _record(
