@@ -46,3 +46,4 @@ brokenarxiv_1026_environment_server:
         name: brokenarxiv_1026_false_statement_judge_resources_server
       agent_server:
         name: brokenarxiv_1026_codex_agent
+      max_concurrent_episodes: ${brokenarxiv_1026_codex_agent.responses_api_agents.codex_agent.concurrency}

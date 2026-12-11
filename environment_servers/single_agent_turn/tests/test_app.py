@@ -1257,6 +1257,32 @@ async def test_admission_timeout_is_retryable_without_starting_sessions() -> Non
     assert client.calls == []
 
 
+async def test_waiting_for_admission_does_not_spend_the_policy_deadline() -> None:
+    environment, client = _environment_server()
+    policy_deadline_seconds = 0.05
+    environment = SingleAgentTurnLegacyEnvironmentServer(
+        config=environment.config.model_copy(
+            update={
+                "max_concurrent_episodes": 1,
+                "queue_timeout_seconds": 5,
+                "policy_deadline_seconds": policy_deadline_seconds,
+            }
+        ),
+        server_client=client,
+    )
+
+    async with asyncio.TaskGroup() as tasks:
+        async with environment._admission:
+            queued = tasks.create_task(environment.run_request(_request()))
+            await asyncio.sleep(2 * policy_deadline_seconds)
+            assert not queued.done()
+            assert client.calls == []
+
+    result = queued.result()
+    assert result.failure is None
+    assert result.result.reward == 1.0
+
+
 @pytest.mark.parametrize("cancel", [False, True], ids=["episode-timeout", "caller-cancellation"])
 async def test_interrupted_activation_closes_agent_before_resources(
     monkeypatch: pytest.MonkeyPatch, *, cancel: bool

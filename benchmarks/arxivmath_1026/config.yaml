@@ -32,3 +32,4 @@ arxivmath_1026_environment_server:
         name: arxivmath_1026_math_correctness_llm_judge
       agent_server:
         name: arxivmath_1026_codex_agent
+      max_concurrent_episodes: ${arxivmath_1026_codex_agent.responses_api_agents.codex_agent.concurrency}

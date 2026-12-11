@@ -40,6 +40,8 @@ arxiv_october_environment_server:
       agent_server:
         type: responses_api_agents
         name: ???
+      # Each preset caps admission at Codex's capacity. Queue before sandbox setup and the solver deadline.
+      queue_timeout_seconds: 86400
       default_episode_timeout_seconds: null
       policy_deadline_seconds: 43200
       policy_deadline_prompt: |-
