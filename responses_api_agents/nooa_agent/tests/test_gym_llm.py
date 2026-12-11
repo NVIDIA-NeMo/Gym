@@ -102,6 +102,7 @@ def make_llm(
     max_policy_calls: int | None = 2,
     sampling_overrides: dict | None = None,
     context_window: int | None = None,
+    media_inputs: tuple[str, ...] = (),
 ) -> tuple[GymResponsesLLM, MagicMock, RolloutLLMState]:
     server_client = MagicMock()
     server_client.post = AsyncMock(return_value=FakeHTTPResponse(payload))
@@ -114,6 +115,7 @@ def make_llm(
         cookies={},
         sampling_overrides=sampling_overrides,
         context_window=context_window,
+        media_inputs=media_inputs,
     )
     return llm, server_client, state
 
@@ -723,6 +725,29 @@ def test_rejects_synchronous_policy_calls() -> None:
 
     with pytest.raises(RuntimeError, match="async"):
         llm.call([])
+    with pytest.raises(RuntimeError, match="async"):
+        llm._call_once([])
+
+
+@pytest.mark.asyncio
+async def test_one_request_hooks_send_the_same_gym_request() -> None:
+    # NOOA releases after the pinned one build UnifiedLLM.acall on _acall_once and refuse a subclass without it.
+    assert not GymResponsesLLM.__abstractmethods__
+    output = NeMoGymResponseOutputMessageForTraining(
+        id="msg-1",
+        content=[NeMoGymResponseOutputText(annotations=[], text="Cold", logprobs=[])],
+        prompt_token_ids=[1, 2],
+        generation_token_ids=[3],
+        generation_log_probs=[-0.2],
+    )
+    llm, client, state = make_llm(model_response(output))
+
+    result = await llm._acall_once([{"role": "user", "content": "Weather?"}], temperature=0.3)
+
+    assert result.content == "Cold"
+    assert client.post.await_args.kwargs["json"].temperature == 0.3
+    assert llm.calls == 1
+    assert [call.response_id for call in state.model_calls] == ["resp-1"]
 
 
 @pytest.mark.asyncio
@@ -1294,3 +1319,114 @@ async def test_invalid_reply_caps_fail_planning_and_call_before_model_transport(
         await llm.acall([{"role": "user", "content": "hello"}], **params)
     client.post.assert_not_awaited()
     assert state.used == 0
+
+
+# What NOOA's show() puts in a message: portable Chat-style blocks, not Responses blocks.
+SHOWN_IMAGE = {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo=", "format": "image/png"}}
+
+
+@pytest.mark.asyncio
+async def test_media_the_declared_model_does_not_accept_is_replaced_with_nooas_note() -> None:
+    llm, client, _ = make_llm(model_response())
+    await llm.acall(
+        [
+            {"role": "user", "content": [{"type": "text", "text": "Output:"}, SHOWN_IMAGE]},
+            {"role": "tool", "tool_call_id": "call-1", "content": [{"type": "text", "text": "ran"}, SHOWN_IMAGE]},
+        ]
+    )
+    request = client.post.await_args.kwargs["json"].model_dump(mode="json", exclude_none=True)
+    user, tool = request["input"]
+    assert user["content"][0] == {"type": "input_text", "text": "Output:"}
+    assert user["content"][1]["type"] == "input_text" and "image was removed" in user["content"][1]["text"]
+    assert tool["output"][0] == {"type": "input_text", "text": "ran"}
+    assert "image was removed" in tool["output"][1]["text"]
+    assert "data:image/png" not in json.dumps(request)
+
+
+@pytest.mark.asyncio
+async def test_images_the_declared_model_accepts_reach_it_as_responses_input_images() -> None:
+    llm, client, _ = make_llm(model_response(), media_inputs=("image",))
+    await llm.acall([{"role": "user", "content": [{"type": "text", "text": "Output:"}, SHOWN_IMAGE]}])
+    (user,) = client.post.await_args.kwargs["json"].model_dump(mode="json", exclude_none=True)["input"]
+    assert user["content"][1] == {
+        "type": "input_image",
+        "image_url": "data:image/png;base64,iVBORw0KGgo=",
+        "detail": "auto",
+    }
+
+
+class FakePolicyGuard:
+    """Records the episode policy calls Atom's BenchmarkPolicyGuard receives from the client."""
+
+    def __init__(self, refuse_model: bool = False) -> None:
+        self.refuse_model = refuse_model
+        self.client = None
+        self.models: list[tuple[str | None, type | None]] = []
+        self.dispatches: list[tuple[str | None, dict]] = []
+
+    def bind_client(self, client) -> None:
+        self.client = client
+
+    def check_model(self, invocation_id, output_model=None) -> None:
+        self.models.append((invocation_id, output_model))
+        if self.refuse_model:
+            raise PermissionError("reflection")
+
+    def check_dispatch(self, invocation_id, request) -> None:
+        self.dispatches.append((invocation_id, request))
+
+
+def guarded_llm(guard: FakePolicyGuard, payload: dict) -> tuple[GymResponsesLLM, MagicMock, RolloutLLMState]:
+    llm, client, state = make_llm(payload)
+    llm._current_invocation = lambda: "invocation-1"
+    llm.bind_episode_policy(guard)
+    return llm, client, state
+
+
+def test_episode_policy_binds_once() -> None:
+    guard = FakePolicyGuard()
+    llm, _, _ = guarded_llm(guard, model_response())
+    assert guard.client is llm and llm._episode_policy_guard is guard
+    with pytest.raises(RuntimeError, match="already bound"):
+        llm.bind_episode_policy(FakePolicyGuard())
+    assert llm._episode_policy_guard is guard
+
+
+@pytest.mark.asyncio
+async def test_episode_policy_checks_each_call_and_its_exact_request() -> None:
+    guard = FakePolicyGuard()
+    output = NeMoGymResponseOutputMessage(
+        id="msg-1",
+        content=[NeMoGymResponseOutputText(annotations=[], text=json.dumps({"verdict": "ok"}))],
+    )
+    llm, client, state = guarded_llm(guard, model_response(output))
+
+    async def post(**kwargs):
+        # Both checks ran before the request went out.
+        assert guard.models and guard.dispatches
+        return FakeHTTPResponse(model_response(output))
+
+    client.post = AsyncMock(side_effect=post)
+    await llm.acall([{"role": "user", "content": "judge"}], output_model=StructuredAnswer)
+
+    assert guard.models == [("invocation-1", StructuredAnswer)]
+    [(invocation_id, request)] = guard.dispatches
+    assert invocation_id == "invocation-1"
+    assert request == client.post.await_args.kwargs["json"].model_dump(mode="json", exclude_none=True)
+    assert request["text"]["format"]["name"] == "StructuredAnswer"
+    assert state.used == 1
+
+
+@pytest.mark.asyncio
+async def test_episode_policy_refusal_never_reaches_or_charges_the_model() -> None:
+    guard = FakePolicyGuard(refuse_model=True)
+    llm, client, state = guarded_llm(guard, model_response())
+
+    with pytest.raises(PermissionError, match="reflection"):
+        await llm.acall([{"role": "user", "content": "reflect"}])
+
+    client.post.assert_not_awaited()
+    assert guard.dispatches == []
+    assert state.used == 0 and state.calls == [] and llm.calls == 0
+    # A policy refusal is not a model transport failure.
+    assert state.fatal_error is None

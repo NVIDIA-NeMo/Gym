@@ -15,9 +15,25 @@ from fastapi import HTTPException, Request
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
-from nemo_gym.agents import AGENT_SESSION_COOKIE_KEY, AgentSeedRejectedError, AgentSeedSessionRequest
+from nemo_gym.agents import (
+    AGENT_OUTCOME_METADATA_KEY,
+    AGENT_SESSION_COOKIE_KEY,
+    AgentOutcome,
+    AgentSeedRejectedError,
+    AgentSeedSessionRequest,
+    OutcomeAction,
+    agent_outcome_policy,
+)
 from nemo_gym.client import ServerClient
-from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
+from nemo_gym.core import (
+    PROVIDER_OOM_KILLED,
+    FailureHeader,
+    FailureReport,
+    NeMoGymResponse,
+    NeMoGymResponseCreateParamsNonStreaming,
+)
+from nemo_gym.sandbox import sandbox_failure
+from nemo_gym.trajectory import NG_AGENT_SANDBOX_OBSERVATION_KEY, SandboxObservation
 from responses_api_agents.claude_code_agent import app
 from responses_api_agents.claude_code_agent import sandbox as adapter
 
@@ -238,6 +254,43 @@ async def test_unusable_network_access_is_rejected_before_connecting(monkeypatch
     constructor.connect.assert_not_awaited()
 
 
+@pytest.mark.parametrize(
+    ("env", "rejected"),
+    [
+        ({"HOME": "/task-home", "ANTHROPIC_BASE_URL": "http://secret.invalid"}, ["ANTHROPIC_BASE_URL"]),
+        ({"CLAUDE_CODE_USE_BEDROCK": "secret"}, ["CLAUDE_CODE_USE_BEDROCK"]),
+        ({"NEMO_GYM_SUPERVISOR": "secret"}, ["NEMO_GYM_SUPERVISOR"]),
+        ({"HOME": "/task-home", "BAD-NAME": "secret"}, ["BAD-NAME"]),
+        ({"-i": "secret"}, ["-i"]),
+        ({"TASK_TOKEN": "secret\0"}, ["TASK_TOKEN"]),
+    ],
+    ids=["allowed_and_reserved", "claude_code", "nemo_gym", "invalid_name", "option_like_name", "nul_value"],
+)
+def test_invalid_sandbox_access_env_entry_is_a_terminal_seed_refusal(monkeypatch, env, rejected):
+    # The sandbox would accept the runtime setup, so a seed that is not refused answers HTTP 200.
+    remote = SimpleNamespace(sandbox_id="sandbox-actual", exec=AsyncMock(return_value=result()), upload=AsyncMock())
+    constructor = MagicMock()
+    constructor.connect = AsyncMock(return_value=remote)
+    monkeypatch.setattr(app, "AsyncSandbox", constructor)
+    create_provider = MagicMock()
+    monkeypatch.setattr(app, "create_provider", create_provider)
+    monkeypatch.setattr(app, "install_sandbox_runtime", AsyncMock())
+    instance = agent()
+    body = seed()
+    body.sandbox_access.env = env
+    with TestClient(instance.setup_webserver()) as client:
+        refused = client.post("/v1/agent_sessions", json=body.model_dump(mode="json"))
+    # An input another attempt cannot fix: HTTP 422 fails the episode once instead of a retried 500 at activation.
+    assert refused.status_code == 422, refused.text
+    # The refusal lists names only: a value can be a credential.
+    detail = refused.json()["detail"]
+    assert detail.endswith(f": {rejected}")
+    assert "secret" not in detail
+    create_provider.assert_not_called()
+    constructor.connect.assert_not_awaited()
+    assert body.agent_session_id not in instance._session_records
+
+
 def test_setup_without_bash_names_it(tmp_path):
     # A non-root image without bash must fail at setup with a message, not with a bare 127 later.
     bindir = tmp_path / "bin"
@@ -347,7 +400,12 @@ async def test_native_events_outcome_and_shared_command_options(monkeypatch, tim
     assert response.output[0].content[0].text == "partial"
     assert response.status == status
     assert response.usage.total_tokens == 12
-    assert response.metadata is None  # no adapter-specific runtime policy fields
+    # The fields that the other harness adapters state; the stubbed execution reports no runner.
+    assert response.metadata == {
+        "harness_execution": "sandbox",
+        "claude_code_version": "2.1.108",
+        "agent_timeout_sec": str(float(instance.config.timeout)),
+    }
     assert "model_call_ownership_unavailable" in [gap.code for gap in state.observations.gaps]
 
     assert next(r for r in state.observations.records if r.kind == "sandbox").sandbox_id == "sandbox-actual"
@@ -783,3 +841,83 @@ async def test_close_distinguishes_borrowed_release_from_confirmed_termination(c
     remote.disconnect.assert_awaited_once()
     assert close.cleanup_confirmed is confirmed
     assert close.model_dump(mode="json")["cleanup_confirmed"] is confirmed
+
+
+def activate_killed_session(monkeypatch, instance):
+    """Seed a session on a borrowed sandbox, run its activation, whose launch the provider answers with an OOM kill
+    of the sandbox, and close it. Return the kill, the sandbox, and the replies to the activation and the close."""
+    kill = sandbox_failure(
+        operation="exec", failure_kind=PROVIDER_OOM_KILLED, provider="opensandbox", sandbox_id="borrowed"
+    )
+
+    async def execute(command, **kwargs):
+        if "exec bash " in command and "process_supervisor.sh" in command:
+            raise kill
+        return result()
+
+    remote = SimpleNamespace(
+        sandbox_id="borrowed", exec=AsyncMock(side_effect=execute), upload=AsyncMock(), disconnect=AsyncMock()
+    )
+    constructor = MagicMock()
+    constructor.connect = AsyncMock(return_value=remote)
+    monkeypatch.setattr(app, "AsyncSandbox", constructor)
+    monkeypatch.setattr(app, "create_provider", lambda config: SimpleNamespace(name="opensandbox", aclose=AsyncMock()))
+    monkeypatch.setattr(app, "install_sandbox_runtime", AsyncMock())
+    webapp = instance.setup_webserver()
+    instance.setup_exception_middleware(webapp)
+    with TestClient(webapp) as client:
+        created = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json"))
+        assert created.status_code == 200, created.text
+        reply = client.post("/ng-rollout/rollout/v1/responses", json={"input": "Fix the code"})
+        closed = client.post(
+            "/v1/agent_sessions/close", json={"agent_session_id": "session", "episode_id": {"rollout_id": "rollout"}}
+        )
+        assert closed.status_code == 200, closed.text
+    return kill, remote, reply, closed.json()
+
+
+def test_a_sandbox_killed_at_its_memory_limit_is_a_failed_turn_of_that_kind(monkeypatch):
+    """With report_agent_sandbox_oom, the turn of a sandbox that the provider reports killed at its memory limit is
+    `failed` with the failure kind provider_oom_killed, which the default `agent_outcome_policy` verifies. The reply
+    and the close hold the kill as the sandbox's observation, and the reply holds it as a failure event."""
+    kill, remote, reply, closed = activate_killed_session(monkeypatch, agent(report_agent_sandbox_oom=True))
+
+    assert reply.status_code == 200, reply.text
+    response = NeMoGymResponse.model_validate(reply.json())
+    assert (response.status, response.output, response.usage) == ("failed", [], None)
+    outcome = AgentOutcome.model_validate_json(response.metadata[AGENT_OUTCOME_METADATA_KEY])
+    assert outcome == AgentOutcome(failure_kind=PROVIDER_OOM_KILLED)
+    assert agent_outcome_policy(response) == OutcomeAction.VERIFY
+    observation = SandboxObservation.model_validate_json(response.metadata[NG_AGENT_SANDBOX_OBSERVATION_KEY])
+    assert observation == SandboxObservation(
+        role="agent",
+        provider="opensandbox",
+        sandbox_id="borrowed",
+        outcome="oom",
+        stage="agent",
+        failure_id=kill.event_id,
+    )
+    # The reply carries the kill as an observed failure that it does not select, in the body and in the header.
+    for report in (FailureReport.model_validate(reply.json()["failure_report"]), FailureHeader.decode(reply.headers)):
+        assert report.failure_id is None
+        assert report.events[kill.event_id].failure_kind == PROVIDER_OOM_KILLED
+    assert closed["agent_observations"]["records"] == [observation.model_dump(mode="json")]
+    assert [gap["code"] for gap in closed["agent_observations"]["gaps"]] == [
+        "agent_artifact_unavailable",
+        "runtime_info_unavailable",
+    ]
+    # The dead sandbox is borrowed, so the session only disconnects from it.
+    remote.disconnect.assert_awaited_once()
+
+
+def test_an_unreported_kill_ends_the_turn_with_the_providers_failure(monkeypatch):
+    """By default the failure of a sandbox killed at its memory limit ends the activation with that error, and the
+    close holds no observation of the kill."""
+    kill, remote, reply, closed = activate_killed_session(monkeypatch, agent())
+
+    assert reply.status_code == 500 and reply.json() == repr(kill)
+    # The route's own failure is the reply's failure, and the provider's failure is its cause.
+    failure = FailureHeader.decode(reply.headers)
+    assert failure.events[failure.failure_id].cause_id == kill.event_id
+    assert closed["agent_observations"]["records"] == []
+    remote.disconnect.assert_awaited_once()

@@ -47,6 +47,7 @@ from nemo_gym.agents import (
     AgentSessionState,
     BaseResponsesAPIAgentConfig,
     Body,
+    SandboxLogsDir,
     SandboxNetworkAccess,
     SandboxSession,
     SimpleResponsesAPIAgent,
@@ -767,7 +768,7 @@ class PiAgentConfig(BaseResponsesAPIAgentConfig):
     # events without the streaming deltas (pi.txt), its stderr (pi_stderr.txt) and, with log_requests,
     # every model request without its conversation (pi-requests.jsonl, the first one in full in
     # pi-requests.first.json). None keeps them in the private session directory, removed at close.
-    sandbox_logs_dir: Optional[str] = None
+    sandbox_logs_dir: SandboxLogsDir | None = None
     log_requests: bool = False
     # Sandbox sessions: raise the oom_score_adj of Pi and everything it starts to 1000 (0 when the
     # sandbox starts it below zero), so a memory-cgroup OOM kill picks agent work rather than the
@@ -799,16 +800,6 @@ class PiAgentConfig(BaseResponsesAPIAgentConfig):
         if managed:
             raise ValueError(f"sandbox_env cannot set {', '.join(managed)}")
         return value
-
-    @field_validator("sandbox_logs_dir")
-    @classmethod
-    def _absolute_logs_dir(cls, value: Optional[str]) -> Optional[str]:
-        if value is None:
-            return None
-        path = PurePosixPath(value)
-        if not path.is_absolute() or ".." in path.parts or path == PurePosixPath("/"):
-            raise ValueError("sandbox_logs_dir must be an absolute sandbox directory other than /")
-        return str(path)
 
     @model_validator(mode="after")
     def _request_log_needs_logs_dir(self) -> "PiAgentConfig":
@@ -1013,6 +1004,9 @@ class PiAgent(SimpleResponsesAPIAgent):
                 raise AgentSessionSetupError(state, error=error) from error
             raise
         return state
+
+    def _rollout_sandbox_session(self, state: AgentSessionState) -> SandboxSession | None:
+        return state.session if isinstance(state, PiSandboxSession) else None
 
     async def _close_agent_session_state(self, state: AgentSessionState) -> AgentCloseSessionResponse:
         """Stop Pi-owned work before verification, retaining the borrowed sandbox."""
@@ -1484,8 +1478,13 @@ class PiAgent(SimpleResponsesAPIAgent):
                 "pi_version": self.config.pi_version,
                 AGENT_TIMEOUT_METADATA_KEY: str(timeout),
                 **({"graded_agent_error": graded_error[:500]} if graded_error is not None else {}),
-                # Stirrup's timeout report: the deadline stopped a run that had neither ended nor submitted.
-                **({"stop_reason": "wall_time"} if cleanup["timed_out"] and _was_still_working(events) else {}),
+                # Stirrup's timeout report: the deadline stopped a run that had neither ended nor submitted. A run
+                # a rollout stop ended (POST /rollouts/{rollout_id}/stop) says so in ng_rollout_stop instead.
+                **(
+                    {"stop_reason": "wall_time"}
+                    if cleanup["timed_out"] and not state.session.expired and _was_still_working(events)
+                    else {}
+                ),
             },
         )
         conversation_input = [NeMoGymEasyInputMessage(role="system", content=system)] if system else []
@@ -1530,7 +1529,7 @@ class PiAgent(SimpleResponsesAPIAgent):
             if reported_error:
                 return self.report_outcome(response, assistant)
             raise RuntimeError(f"Pi agent failed: {error}")
-        return response
+        return self.report_rollout_stop(response, state.session)
 
     def model_post_init(self, __context: Any) -> None:
         self.sem = Semaphore(self.config.concurrency)

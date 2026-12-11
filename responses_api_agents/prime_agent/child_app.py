@@ -170,11 +170,8 @@ class PrimeChildAgent(PrimeAgent):
             await state.session.sandbox.upload(HERE / "child_runtime.mjs", f"{directory}/child_runtime.mjs")
             await upload_text(state.session.sandbox, path=f"{directory}/input.json", text=json.dumps(config))
             access = state.request.sandbox_access
-            environment = {
-                key: value
-                for key, value in (access.env if access else {}).items()
-                if not key.startswith(("PRIME_AGENT_", "PI_", "OPENAI_"))
-            }
+            # SandboxAccess.env, which the seed has checked with check_sandbox_access_env.
+            environment = dict(access.env) if access else {}
             package = f"{state.runtime}/lib/node_modules/prime-agent"
             environment |= {
                 "PRIME_AGENT_CODING_AGENT_DIR": state.agent_dir,

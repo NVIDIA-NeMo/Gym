@@ -33,6 +33,7 @@ from nemo_gym.agents import (
     SandboxNetworkAccess,
     SandboxSession,
     SimpleResponsesAPIAgent,
+    check_sandbox_access_env,
     resolve_agent_timeout,
     restrict_sandbox_network,
 )
@@ -192,6 +193,8 @@ class QwenCodeAgent(SimpleResponsesAPIAgent):
                 raise AgentSeedRejectedError("Qwen Code requires direct SandboxAccess")
             if access.user is not None:
                 raise AgentSeedRejectedError("Qwen Code does not support a SandboxAccess user override")
+            # Variables with these prefixes could redirect Qwen Code's configuration or model calls.
+            check_sandbox_access_env(access, harness="Qwen Code", reserved_prefixes=("QWEN_", "OPENAI_"))
             provider_ref = access.connection.provider_config_ref
             workdir = access.workdir
         path = PurePosixPath(workdir) if isinstance(workdir, str) else None
@@ -376,11 +379,8 @@ class QwenCodeAgent(SimpleResponsesAPIAgent):
 
     def _env(self, state: QwenSession) -> dict[str, str]:
         access = state.request.sandbox_access
-        env = {
-            key: value
-            for key, value in (access.env if access else {}).items()
-            if not key.startswith(("QWEN_", "OPENAI_")) and key != API_KEY_ENV
-        }
+        # SandboxAccess.env, which the seed has checked with check_sandbox_access_env.
+        env = access.env if access else {}
         # Qwen Code's settings, agents and transcripts live in the session directory, so tool shells keep the task's HOME.
         return env | {
             "QWEN_HOME": state.qwen_home,
