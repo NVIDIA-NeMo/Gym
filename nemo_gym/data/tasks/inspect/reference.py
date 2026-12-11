@@ -12,6 +12,11 @@ from typing import Any, Literal
 
 
 REF_PREFIX = "inspect:"
+# The block of run settings on the command line: ``+inspect.<setting>=<value>``.
+SETTINGS_KEY = "inspect"
+# Where the run keeps the rows and run config it prepares, as a setting of that block. A submitted run sets it to a
+# folder in its job directory, so a continuation in a fresh checkout finds the same rows.
+OUTPUT_ROOT_KEY = f"{SETTINGS_KEY}.output_root"
 
 _NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _PACKAGE = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]*")

@@ -18,7 +18,7 @@ import shlex
 from typing import Any
 
 from nemo_gym.data.tasks.harbor.prepare import HARBOR_OUTPUT_ROOT_KEY
-from nemo_gym.data.tasks.inspect.prepare import OUTPUT_ROOT_KEY as INSPECT_OUTPUT_ROOT_KEY
+from nemo_gym.data.tasks.inspect.reference import OUTPUT_ROOT_KEY as INSPECT_OUTPUT_ROOT_KEY
 from nemo_gym.data.tasks.inspect.reference import is_inspect_ref
 from nemo_gym.utils.text import hydra_literal
 

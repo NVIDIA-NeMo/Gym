@@ -36,8 +36,8 @@ from pydantic import (
 )
 
 from nemo_gym.config.secret_utils import MASKED_VALUE, mask_url_passwords
-from nemo_gym.data.tasks.inspect.prepare import OUTPUT_ROOT_KEY as INSPECT_OUTPUT_ROOT_KEY
-from nemo_gym.data.tasks.inspect.prepare import SETTINGS_KEY as INSPECT_SETTINGS_KEY
+from nemo_gym.data.tasks.inspect.reference import OUTPUT_ROOT_KEY as INSPECT_OUTPUT_ROOT_KEY
+from nemo_gym.data.tasks.inspect.reference import SETTINGS_KEY as INSPECT_SETTINGS_KEY
 from nemo_gym.data.tasks.inspect.reference import is_inspect_ref
 from nemo_gym.orchestration.executors.script_templates import bash_var
 
