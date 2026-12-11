@@ -24,7 +24,8 @@ from nemo_gym.server_runtime import (
     observe_llm_judge_grading,
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
-from nemo_gym.verification import VerifierFixture, call_matharena_points_judge, final_assistant_text
+from nemo_gym.verification import VerifierFixture
+from resources_servers.math_correctness_llm_judge.matharena import call_matharena_points_judge, final_assistant_text
 
 
 class MathCorrectnessLLMJudgeConfig(BaseResourcesServerConfig):

@@ -5,10 +5,9 @@
 
 import re
 
-from nemo_gym.client.server_client import ServerClient
-from nemo_gym.core.failure_kinds import JUDGE_UNPARSEABLE
-from nemo_gym.core.responses_api_types import NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming
-from nemo_gym.verification.judge import (
+from nemo_gym.client import ServerClient
+from nemo_gym.core import JUDGE_UNPARSEABLE, NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming
+from nemo_gym.verification import (
     JudgeError,
     call_judge,
     record_parsed_judge_verdict,

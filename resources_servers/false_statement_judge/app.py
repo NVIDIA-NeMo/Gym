@@ -60,10 +60,9 @@ from nemo_gym.verification import (
     JudgeError,
     VerifierFixture,
     call_judge,
-    call_matharena_points_judge,
-    final_assistant_text,
     record_parsed_judge_verdict,
 )
+from resources_servers.math_correctness_llm_judge.matharena import call_matharena_points_judge, final_assistant_text
 
 
 _DEFAULT_JUDGE_PROMPT_PATH = str(Path(__file__).parent / "prompts" / "judge.yaml")
