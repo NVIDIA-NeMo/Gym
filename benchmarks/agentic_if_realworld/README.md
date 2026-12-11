@@ -109,7 +109,8 @@ transport adaptation does not change the frozen prompt, criteria or validator.
 The `adaptive_first_complete_v1` schedule uses temperature 0.7 and these
 (seed, maximum-output-token) attempts:
 `(17,32768), (17,65536), (17,131072), (29,131072), (43,131072)`.
-Advance only after incomplete delivery. Keep the first complete answer regardless
+Advance after an incomplete delivery, or after a policy call the endpoint answered
+with HTTP 408 or 5xx (see [Model clients](#model-clients)). Keep the first complete answer regardless
 of its grade. Judge recovery never regenerates that answer. Two HTTP 2xx judge
 deliveries are allowed across resumes, with bounded transport retries and the
 existing timeouts. Malformed reviews consume that budget; failed connections and
@@ -148,7 +149,9 @@ Set the Resources Server's `policy_output_token_limit` to that limit: every atte
 for at most that many tokens, for example `(17,32768), (17,65536), (17,128000), (29,128000),
 (43,128000)` at 128000. The seeds and the number of attempts stay unchanged, so a limit at or
 below 65536 repeats one request in consecutive attempts. The run record keeps the limit and a
-resume across a different limit is rejected. A run at a limit differs from the unlimited
+resume across a different limit is rejected. A limit below 131072 changes the schedule, so the
+profile's name carries it, for example `adaptive_first_complete_max_effort_output_limit_128000_v1`;
+a limit at or above 131072 leaves the schedule and the name unchanged. A run at a limit differs from the unlimited
 schedule only for answers longer than the limit. Only the adaptive driver of the `config.yaml`
 profile reads the setting: the driver refuses it with `raw_receipt.yaml`, and `native.yaml`
 does not use it.
@@ -193,7 +196,10 @@ uses the full declared dataset denominator. Resume requires the identical saved
 inventory and never replaces it. Older runs without one require a new run directory.
 
 `rollouts.summary.json` reports both views, subtype overlap, expected tasks,
-pass/fail/unscored counts, the `undelivered` count among the fails and coverage. `rollouts_aggregate_metrics.json` exposes
+pass/fail/unscored counts, the `undelivered` count among the fails and coverage. It also reports
+`endpoint_error_attempts`, the attempts the policy endpoint's HTTP errors used up, and
+`endpoint_error_tasks`, the tasks they belong to; each such row carries its own
+`endpoint_error_attempts`. `rollouts_aggregate_metrics.json` exposes
 `composite/complete_accuracy`, which stays null until every declared task has a
 valid grade or is an undelivered failure. The driver calls the Resources Server's standard aggregation
 endpoint and saves Gym's task/repeat metrics, baseline statistics and environment
@@ -223,9 +229,22 @@ the endpoint answered with HTTP 408 or 5xx is a used attempt: its receipt record
 status, the task advances to its next scheduled attempt and the run continues. Nothing
 is sent again, and a task that completes no later attempt stays unscored.
 `raw_receipt.yaml`'s transport advances the same way after HTTP 429 or 5xx, once its
-three tries are spent. Any other policy dispatch
-with no observed response requires reconciliation before resume; it cannot advance
-the schedule or generate another answer automatically.
+three tries are spent. The driver logs a warning for each attempt lost this way, and the
+summary counts them (`endpoint_error_attempts`, `endpoint_error_tasks`), so a run shows
+how many of its tasks were judged on a later attempt or left unscored for the endpoint's
+errors. A gateway that answers HTTP 408 or 504 when a generation outlasts its timeout
+takes those attempts from the longest answers: set that timeout, and the policy client's,
+above the longest generation the schedule allows, and treat a run with many lost
+attempts as an endpoint problem, not as the model's result. When the endpoint's errors
+use up every attempt of one task, the driver takes the endpoint to be down: that task
+stays unscored, tasks already running settle, no further task is started and the run
+fails, so a resume once the endpoint serves again takes the remaining tasks. An outage
+therefore leaves at most twice the run's concurrency in unscored tasks in each run or
+resume that meets it: the tasks that had already used an attempt when it began, and the
+tasks running when it is detected. A task whose every attempt outlasts a gateway's
+timeout stops the run the same way: raise the timeout, then resume. Any other policy
+dispatch with no observed response requires reconciliation before resume; it cannot
+advance the schedule or generate another answer automatically.
 
 The full Responses output, including token IDs and log probabilities when enabled
 by the model server, passes unchanged through verification and saved rollouts.
@@ -273,7 +292,8 @@ gym eval run --benchmark agentic_if_realworld --model-type vllm_model --split be
 Repeat the final command with `--resume` and the same paths to resume generation
 and judging independently. Preserve saved response hashes and receipts.
 `--concurrency N` runs up to N tasks at once, each with its own journal. A returned incomplete Responses delivery advances the bounded schedule.
-So does a policy call the endpoint answered with HTTP 408 or 5xx. Any other failed
+So does a policy call the endpoint answered with HTTP 408 or 5xx; a task that loses every
+attempt this way stops the admission of further tasks until a resume. Any other failed
 agent/model call without a response has an uncertain dispatch outcome: preserve
 its receipt and reconcile it before resume. There is no automatic regeneration
 of a saved complete answer. The older SSE-specific transport and connection

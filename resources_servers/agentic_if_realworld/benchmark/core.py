@@ -351,10 +351,24 @@ def undelivered(identifier: str, criteria: dict) -> dict:
     }
 
 
+def endpoint_error(attempt: dict) -> bool:
+    """Return whether the policy endpoint's HTTP error used up an attempt, read from its journal entry or receipt.
+
+    Such an attempt carries the status as its reason and lets the schedule advance. A status that ends the task
+    (a request the endpoint refuses for good) is terminal and is not counted.
+    """
+    return (attempt.get("reason") or "").startswith("HTTP_") and not attempt.get("terminal")
+
+
 def summarize(records: list[dict], dataset: Dataset) -> dict:
     result = judge.summarize_records(records, sorted(dataset.inputs))
     # These fails were never judged: report how many, so a reader can tell them from judged violations.
     result["undelivered"] = sum(r.get("reason") == UNDELIVERED for r in records)
+    # Attempts the policy endpoint's HTTP errors used up, and the tasks they belong to: such a task was judged on
+    # a later attempt or stayed unscored. Rows from a profile that records no such count add nothing.
+    lost = [r.get("endpoint_error_attempts", 0) for r in records]
+    result["endpoint_error_attempts"] = sum(lost)
+    result["endpoint_error_tasks"] = sum(count > 0 for count in lost)
     by_id = {r["item_id"]: r for r in records}
     result["views"] = {}
     for view in sorted({r["scoring_view"] for r in dataset.criteria.values()}):
@@ -384,6 +398,8 @@ def summary_metrics(summary: dict) -> dict:
             "composite/complete_accuracy": summary["complete_accuracy"],
             "masked": summary["not_scored"] - summary["unattempted"],
             "undelivered": summary["undelivered"],
+            "endpoint_error_attempts": summary["endpoint_error_attempts"],
+            "endpoint_error_tasks": summary["endpoint_error_tasks"],
             "subtype_denominators_overlap": summary["subtype_denominators_overlap"],
         }
     )

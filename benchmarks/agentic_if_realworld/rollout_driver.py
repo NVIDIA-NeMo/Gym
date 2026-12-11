@@ -15,13 +15,15 @@ from pathlib import Path
 from nemo_gym.client import ServerClient
 from nemo_gym.config import ATTEMPT_INDEX_KEY_NAME, AggregateMetrics, AggregateMetricsRequest
 from nemo_gym.core import JUDGE_FAILED, FailureBoundary, FailureReportRow
-from nemo_gym.core.failure_kinds import PROVIDER_CREDENTIALS_REJECTED
+from nemo_gym.core.failure_kinds import MODEL_REQUEST_ERROR, PROVIDER_CREDENTIALS_REJECTED
 from nemo_gym.trajectory import NG_AGENT_OBSERVATIONS_KEY, NG_TRAJECTORY_KEY
 from nemo_gym.verification import judge_provider_stopped
 from resources_servers.agentic_if_realworld.benchmark.core import (
+    PHASES,
     REASONING_EFFORTS,
     Dataset,
     digest,
+    endpoint_error,
     indexed,
     judge,
     read,
@@ -48,6 +50,12 @@ class DeferredJudgeError(RetryableTransportError):
     """The selected answer is journaled and its judge request can be retried."""
 
     failure_kind = JUDGE_FAILED
+
+
+class PolicyEndpointOutage(RetryableTransportError):
+    """The policy endpoint failed every attempt of a task: no further task starts, and a resume takes the rest."""
+
+    failure_kind = MODEL_REQUEST_ERROR
 
 
 async def run_rollout_collection(rollout_collection_config, global_config_dict) -> None:
@@ -116,6 +124,10 @@ async def run_rollout_collection(rollout_collection_config, global_config_dict) 
         if type(output_token_limit) is not int or output_token_limit < 1:
             raise ValueError("policy_output_token_limit must be null or a positive integer")
     phases = schedule(output_token_limit)
+    profile = f"adaptive_first_complete_{reasoning_effort}_effort" if reasoning_effort else "adaptive_first_complete"
+    if phases != PHASES:
+        # A limit below a scheduled cap changes the schedule, so the profile's name carries it.
+        profile += f"_output_limit_{output_token_limit}"
     dataset = Dataset(resource["dataset_dir"], synthetic=resource["synthetic"])
     if not dataset.synthetic:
         source_preflight(resource["split_registry_path"], resource["ground_truth_path"], directory=dataset.directory)
@@ -146,9 +158,7 @@ async def run_rollout_collection(rollout_collection_config, global_config_dict) 
             ]
         },
         "policy_assets": dataset.pin["policy_assets"],
-        "profile": f"adaptive_first_complete_{reasoning_effort}_effort_v1"
-        if reasoning_effort
-        else "adaptive_first_complete_v1",
+        "profile": profile + "_v1",
         "response_source": resource.get("response_source", "raw_receipt"),
         "runtime": runtime_identity(),
         "observability": {
@@ -224,6 +234,8 @@ async def run_rollout_collection(rollout_collection_config, global_config_dict) 
         snapshot_path.chmod(output_mode)
         # failures halt admission; deferred (receipted transport) failures wait for a resume while other tasks run.
         results, failures, deferred, validated_results = [], [], [], {}
+        # Tasks that lost an attempt to the endpoint's HTTP error in this process, not in a run this one resumes.
+        lost_now = set()
         writing_failed = False
         # Each task keeps its own journal and receipts, so tasks run concurrently (sequential by default).
         slots = asyncio.Semaphore(config.num_samples_in_parallel or 1)
@@ -296,6 +308,15 @@ async def run_rollout_collection(rollout_collection_config, global_config_dict) 
                 receipt = read(path)
                 if receipt["status"] == "started":
                     raise ValueError("Ambiguous upstream dispatch")
+                if endpoint_error(receipt):
+                    lost_now.add(prepared["task_id"])
+                    LOGGER.warning(
+                        "Task %s lost attempt %d of %d to the policy endpoint's error %s",
+                        prepared["task_id"],
+                        attempt_index + 1,
+                        len(phases),
+                        receipt["reason"],
+                    )
                 try:
                     canonical = delivered(receipt["response"])
                     complete = True
@@ -398,6 +419,8 @@ async def run_rollout_collection(rollout_collection_config, global_config_dict) 
                     record = {**row, **landed, **result}
                     # The agent skips inline judging; the driver verifies each selected delivery.
                     record["verification_skipped"] = "selected" not in state
+                    lost = sum(endpoint_error(attempt) for attempt in state["attempts"])
+                    record["endpoint_error_attempts"] = lost
                     if capture_dirs:
                         rollout_id = maybe_rollout_id_from_run_body(record)
                         if rollout_id:
@@ -416,6 +439,12 @@ async def run_rollout_collection(rollout_collection_config, global_config_dict) 
                         except Exception:
                             writing_failed = True
                             raise
+                    if identifier in lost_now and lost == len(phases):
+                        # The endpoint is down, not the model: every task started now would lose its attempts too.
+                        raise PolicyEndpointOutage(
+                            f"The policy endpoint failed every attempt of {identifier} with an HTTP error;"
+                            " no further task is started. Resume this run once the endpoint serves again."
+                        )
                 except DeferredJudgeError as error:
                     LOGGER.error("Task %s deferred to a resume: %r", identifier, error)
                     deferred.append(error)
