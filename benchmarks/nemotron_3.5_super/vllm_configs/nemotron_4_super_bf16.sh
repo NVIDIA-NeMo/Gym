@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# NT4 Super: BF16 experts, DWDP4/Prims prefill, TP1 x DP8/EP8 TRTLLM decode.
+# NT4 Super: BF16 experts, TP1 x DP8/EP8 TRTLLM for both prefill and decode.
+# Match the serving settings from W&B dailtbda (exp7, Slurm 2772856).
 # Ordinary CAKE execution, without ReplaySSM history buffers.
 NUM_SPECULATIVE_TOKENS="${NUM_SPECULATIVE_TOKENS:-7}"
 
@@ -50,12 +51,12 @@ VLLM_COMMON_ARGS=(
     --kv-cache-dtype fp8
     --gpu-memory-utilization 0.92
     --prefix-cache-retention-interval 0
-    --model-loader-extra-config '{"enable_multithread_load":false}'
 )
 
-# Four independent TP1 engines share expert weights per prefill node.
+# Each two-node pool runs TP1 x DP8/EP8, with four DP ranks per node.
 # Keep MTP metadata but disable drafting for prefill batches of 1–1024 requests.
 VLLM_PREFILL_ARGS=(
+    --enable-expert-parallel
     --enable-prefill-batching-metrics
     --kv-transfer-config '{
         "kv_connector": "MultiConnector",
@@ -84,10 +85,9 @@ VLLM_PREFILL_ARGS=(
     --max-num-seqs 256
     --speculative-config "{\"method\":\"mtp\",\"num_speculative_tokens\":${NUM_SPECULATIVE_TOKENS},\"rejection_sample_method\":\"standard\",\"num_speculative_tokens_per_batch_size\":[[1,1024,0]]}"
     --compilation-config '{"mode":3,"cudagraph_mode":"NONE"}'
-    --data-parallel-size 1
-    --data-parallel-size-local 1
-    --moe-backend flashinfer_prims
-    --dwdp-config '{"world_size":4,"port":29590,"timeout_seconds":3600,"merge_free":true}'
+    --data-parallel-size 8
+    --data-parallel-size-local 4
+    --moe-backend flashinfer_trtllm
 )
 
 # Four DP ranks per node, across two nodes. Prefill owns the Mooncake lookup.

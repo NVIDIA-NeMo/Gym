@@ -14,11 +14,13 @@ flashinfer: null
 vllm_router: null
 mooncake: null
 
-# P2D2: four TP1/DP1 prefill engines with DWDP4 per node;
-# one TP1 x DP8 / EP8 decode group across two nodes.
 shared_run_warmup_env_vars:
   VLLM_CONFIG: benchmarks/nemotron_3.5_super/vllm_configs/nemotron_4_super_bf16.sh
-  VLLM_PREFILL_ENGINES_PER_NODE: 4
+  VLLM_PD_DEPLOYMENT_MODE: coupled
+  VLLM_PREFILL_ENGINES_PER_NODE: 1
+  VLLM_DECODE_ENGINES_PER_NODE: 1
+  # Each pool's API exposes all eight DP ranks to cache-aware routing.
+  ROUTER_INTRA_NODE_DATA_PARALLEL_SIZE: 8
 
 run:
   env:
