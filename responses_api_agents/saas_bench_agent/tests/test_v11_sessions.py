@@ -3,6 +3,8 @@
 """Exercise session HTTP routing, repeat activation and cancellation cleanup."""
 
 import asyncio
+import hashlib
+import json
 import sys
 from unittest.mock import AsyncMock, MagicMock
 
@@ -144,7 +146,7 @@ async def test_failed_activation_does_not_poison_session_close(session_agent):
     assert (await session_agent._close_agent_session_state(state)).cleanup_confirmed
 
 
-@pytest.mark.parametrize("failure", ["worker", "no_evidence", "missing_capture"])
+@pytest.mark.parametrize("failure", ["worker", "missing_capture"])
 def test_grpo_unavailable_actor_returns_untyped_503_and_close_succeeds(session_agent, monkeypatch, tmp_path, failure):
     from nemo_gym.core import ModelCallSampling, encode_model_sampling
 
@@ -186,3 +188,130 @@ def test_sampling_binding_rejects_changes_before_saved_episode_reuse(session_age
     session_agent._bind_sampling("rollout-1", first)
     with pytest.raises(AgentSessionConflictError, match="Sampling changed"):
         session_agent._bind_sampling("rollout-1", ModelCallSampling(temperature=1, top_p=1, max_output_tokens=8192))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["sandbox", "task_identity"])
+async def test_seed_refuses_unsupported_access_and_task_mismatch_before_preparation(session_agent, monkeypatch, fault):
+    from nemo_gym.agents import AgentSeedRejectedError
+
+    data = seed()
+    if fault == "sandbox":
+        data["sandbox_access"] = {
+            "connection": {"kind": "direct", "provider_config_ref": "sandbox", "descriptor": {"sandbox_id": "sb"}},
+            "workdir": "/app",
+        }
+    else:
+        data["task_id"]["task_id"] = "another-task"
+    prepared = MagicMock()
+    monkeypatch.setattr(SaasV11Agent, "_prepare_runtime", prepared)
+    with pytest.raises(AgentSeedRejectedError, match="isolated apps" if fault == "sandbox" else "metadata differs"):
+        await session_agent._seed_agent_session_state(AgentSeedSessionRequest.model_validate(data))
+    prepared.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "temperature,top_p,cap,message",
+    [(0.5, 1, 4096, "temperature=1"), (1, 0.9, 4096, "top_p=1"), (1, 1, 2048, "output cap is smaller")],
+)
+def test_grpo_sampling_guard_rejects_incompatible_framework_values(
+    session_agent, tmp_path, temperature, top_p, cap, message
+):
+    from fastapi import HTTPException
+
+    from nemo_gym.core import ModelCallSampling
+
+    session_agent.config.purpose = "grpo"
+    session_agent.config.training_capture_root = str(tmp_path / "capture")
+    with pytest.raises(HTTPException, match=message) as error:
+        session_agent._bind_sampling(
+            "rollout-1", ModelCallSampling(temperature=temperature, top_p=top_p, max_output_tokens=cap)
+        )
+    assert error.value.status_code == 422
+    assert not (tmp_path / "capture").exists()
+
+
+def actor_capture(tmp_path, records):
+    capture = tmp_path / "capture"
+    capture.mkdir()
+    calls = []
+    witnesses = []
+    for role, identity, text in records:
+        response = {
+            "id": identity,
+            "object": "chat.completion",
+            "created": 0,
+            "model": "policy",
+            "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": text}}],
+        }
+        calls.append(
+            {"rollout_id": "rollout-1", "wrapper_role": role, "response": response, "capture_response": response}
+        )
+        if role == "actor":
+            witnesses.append(
+                {
+                    "response_id": identity,
+                    "content_sha256": hashlib.sha256(text.encode()).hexdigest(),
+                    "tool_call_ids": [],
+                }
+            )
+    (capture / (hashlib.sha256(b"rollout-1").hexdigest() + ".jsonl")).write_text(
+        "".join(json.dumps(call) + "\n" for call in calls)
+    )
+    return capture, witnesses
+
+
+def activate_grpo(session_agent):
+    from nemo_gym.core import ModelCallSampling, encode_model_sampling
+
+    client = TestClient(session_agent.setup_webserver())
+    assert client.post("/v1/agent_sessions", json=seed()).status_code == 200
+    segment = encode_model_sampling(ModelCallSampling(temperature=1, top_p=1, max_output_tokens=4096))
+    response = client.post(
+        f"/ng-rollout/rollout-1/ng-sampling/{segment}/v1/responses",
+        json=body().responses_create_params.model_dump(mode="json"),
+    )
+    return client, response
+
+
+def test_grpo_missing_evidence_is_refused_even_when_actor_capture_is_valid(session_agent, monkeypatch, tmp_path):
+    capture, witnesses = actor_capture(tmp_path, [("actor", "served-1", "first")])
+    session_agent.config.purpose = "grpo"
+    session_agent.config.training_capture_root = str(capture)
+    monkeypatch.setattr(
+        SaasV11Agent,
+        "_execute",
+        AsyncMock(return_value={"agent_output": "done", "native_trajectory": [], "inner_model_witnesses": witnesses}),
+    )
+    _, response = activate_grpo(session_agent)
+    assert response.status_code == 503 and "no gradeable training evidence" in response.text
+
+
+def test_grpo_capture_excludes_launcher_and_close_retains_actor_call_order(session_agent, monkeypatch, tmp_path):
+    capture, witnesses = actor_capture(
+        tmp_path, [("launcher", "launcher-1", "plan"), ("actor", "served-1", "first"), ("actor", "served-2", "second")]
+    )
+    session_agent.config.purpose = "grpo"
+    session_agent.config.training_capture_root = str(capture)
+    result = {
+        "status": "completed",
+        "agent_output": "done",
+        "native_trajectory": [],
+        "training_judge_pending": True,
+        "mask_sample": True,
+        "inner_model_witnesses": witnesses,
+    }
+    monkeypatch.setattr(SaasV11Agent, "_execute", AsyncMock(return_value=result))
+    client, response = activate_grpo(session_agent)
+    assert response.status_code == 200, response.text
+    reply = response.json()
+    assert reply["id"] == "served-2"
+    texts = [part["text"] for item in reply["output"] if item["type"] == "message" for part in item["content"]]
+    assert texts == ["first", "second"]
+    assert reply["saas_bench_result"]["training_judge_pending"]
+    closed = client.post(
+        "/v1/agent_sessions/close", json={"agent_session_id": "session-1", "episode_id": {"rollout_id": "rollout-1"}}
+    )
+    assert closed.status_code == 200 and closed.json()["cleanup_confirmed"]
+    turns = closed.json()["trajectory"]["turns"]
+    assert [turn["model_calls"][0]["response_id"] for turn in turns] == ["served-1", "served-2"]

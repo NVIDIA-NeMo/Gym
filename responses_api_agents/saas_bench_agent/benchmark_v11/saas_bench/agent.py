@@ -1,8 +1,11 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# NVIDIA copyright applies to modifications.
+# SPDX-License-Identifier: Apache-2.0
+# Source: https://github.com/UniPat-AI/SaaS-Bench/blob/48c22deb18b98c0ed78f81e7f3be82bc162de2c8/saas_bench/agent.py
+# Original license: Apache-2.0; Copyright: SaaS-Bench Authors; see bundled licenses.
+# NVIDIA-qualified adaptations and byte identities are recorded in runtime-manifest.json.
 # Source: https://github.com/NVIDIA-NeMo/Gym/blob/25e48058628ac6fc2c55e7008f0fe890fe929635/responses_api_agents/saas_bench_agent/benchmark_v11/saas_bench/agent.py; license Apache-2.0.
 # Original NVIDIA extension revision: 9b8b72b0c8950a9eb5ca50a7d75f26e072c56130; source path: saas_bench/agent.py.
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: Apache-2.0
-# NVIDIA-qualified adaptations and byte identities are recorded in runtime-manifest.json.
 """browser-use agent wrapper for SaaS-Bench."""
 
 import asyncio

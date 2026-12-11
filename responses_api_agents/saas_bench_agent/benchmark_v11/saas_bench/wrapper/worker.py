@@ -130,7 +130,7 @@ def execute(config: dict) -> dict:
             else "saas_bench:verifier"
             if verdict.get("mask_sample") and gradeable_actor(actor)
             else "saas_bench:infrastructure",
-            verifier_diagnostics=verdict.get("verifier_diagnostics", {}),
+            verifier_diagnostics=verdict.get("verifier_diagnostics", {}) if gradeable_actor(actor) else {},
         )
     except Exception as exc:
         result["error"] = f"{type(exc).__name__}: {exc}"

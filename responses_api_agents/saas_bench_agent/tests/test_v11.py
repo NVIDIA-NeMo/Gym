@@ -106,9 +106,9 @@ def test_runtime_admission_rejects_wrong_images_and_missing_opencode(tmp_path, m
     monkeypatch.setattr(v11_runner, "configure_cache", lambda _: None)
     admitted = tmp_path / ("other-images" if fault == "images" else "images")
     monkeypatch.setattr(v11_runner, "check_bundle", lambda _: {"image_dir": str(admitted)})
-    monkeypatch.setattr(v11_runner.shutil, "which", lambda _: None)
+    monkeypatch.setattr(v11_runner.shutil, "which", lambda _: None if fault == "opencode" else "/opencode")
     agent = SaasV11Agent(config=configuration(tmp_path), server_client=MagicMock(spec=ServerClient))
-    with pytest.raises(ValueError, match="Configured app images|OpenCode"):
+    with pytest.raises(ValueError, match="Configured app images" if fault == "images" else "OpenCode"):
         agent._prepare_runtime()
     assert not agent._prepared
 

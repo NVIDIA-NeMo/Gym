@@ -93,7 +93,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/agent.py": {
-      "sha256": "5aa37a684f90db65b9be6d7d2f053e206a9b26322c0114c1f25fb066e9348dd5",
+      "sha256": "8a457a4fb20709c7aa43c8e151a0ecd9703a8bcc87324ae04d651342bbe6c257",
       "source": "saas_bench/agent.py",
       "origin": "saas_source_commit",
       "license": "Apache-2.0",
@@ -860,7 +860,7 @@
       "gym_adaptation": "Wrapper harness v2 model-stop grading, action accounting and captured-GRPO integration; retained ARM runtime adaptations."
     },
     "saas_bench/wrapper/native_agent.py": {
-      "sha256": "9ed5561d9d3baebdce3993b7d5f0e4289e6b6107a3c28c7750c65e18a60170ce",
+      "sha256": "14c3ea40eb72f413e80fe3a6efa14fead5b6fd2def6cd4b66ab048fdccac48b8",
       "source": "saas_bench/agent.py",
       "origin": "saas_source_commit",
       "license": "Apache-2.0",
@@ -943,7 +943,7 @@
       "gym_adaptation": "Wrapper harness v2 model-stop grading, action accounting and captured-GRPO integration; retained ARM runtime adaptations. December 8 reviewer corrections; see benchmark README for behavior and qualification scope."
     },
     "saas_bench/wrapper/worker.py": {
-      "sha256": "595c0868a75adbe41bf73f979d5c0cc67bc7fa6c896bcd93dcde31812fb00d5c",
+      "sha256": "183bdbd8c95e6e65c98a3b76d893d3689639508a63446120b16424b0db52a80e",
       "source": "saas_bench/wrapper/worker.py",
       "origin": "qualified_v11_evaluation",
       "license": "Apache-2.0",

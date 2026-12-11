@@ -7,7 +7,7 @@ import importlib
 import subprocess
 import sys
 from types import ModuleType, SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from pydantic import BaseModel
@@ -189,10 +189,11 @@ async def test_cancellation_reaps_the_detached_browser(native, tmp_path, monkeyp
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("training_profile", [None, "legacy", "experimental"])
 @pytest.mark.parametrize("runtime_fault", [False, True])
 @pytest.mark.parametrize("time_budget", [False, True])
 async def test_action_entries_not_repeated_state_bound_the_actor(
-    native, tmp_path, monkeypatch, runtime_fault, time_budget
+    native, tmp_path, monkeypatch, runtime_fault, time_budget, training_profile
 ):
     class Playwright:
         async def __aenter__(self):
@@ -205,6 +206,13 @@ async def test_action_entries_not_repeated_state_bound_the_actor(
         def __init__(self, **kwargs):
             self.history = SimpleNamespace(history=[], final_result=lambda: "")
             self.stopped = False
+            self.settings = SimpleNamespace(
+                message_compaction=SimpleNamespace(enabled=kwargs.get("message_compaction", False)),
+                max_history_items=kwargs.get("max_history_items"),
+                use_judge=kwargs.get("use_judge", False),
+                llm_timeout=kwargs.get("llm_timeout"),
+                step_timeout=kwargs.get("step_timeout"),
+            )
 
         def stop(self):
             self.stopped = True
@@ -247,13 +255,61 @@ async def test_action_entries_not_repeated_state_bound_the_actor(
     delivery = importlib.import_module("saas_bench.tool_result_delivery")
     monkeypatch.setattr(delivery, "install", lambda *a: None)
     monkeypatch.setenv("SAAS_CHECKPOINT_EVERY", "0")
+    actor_timeout = None
+    if training_profile is not None:
+        from types import MethodType
+
+        from omegaconf import OmegaConf
+
+        from nemo_gym.client import ServerClient
+        from responses_api_agents.saas_bench_agent.tests.test_v11 import configuration
+        from responses_api_agents.saas_bench_agent.v11_app import SaasV11Agent
+
+        monkeypatch.setattr(native.os, "environ", dict(native.os.environ))
+        config = configuration(
+            tmp_path,
+            purpose="grpo",
+            token_profile=training_profile,
+            training_capture_root=str(tmp_path / "capture"),
+        )
+        preset = OmegaConf.load(RELEASE.parent / "configs/saas_v11_grpo.yaml")
+        assert config.agent_timeout == preset.saas_bench_agent.responses_api_agents.saas_bench_agent.agent_timeout
+        actor_timeout = config.agent_timeout
+        worker_config = SaasV11Agent(config=config, server_client=MagicMock(spec=ServerClient))._worker_config(
+            config.model_dump()
+        )
+        llm = SimpleNamespace(
+            ainvoke=MethodType(native._CleanOutputChatOpenAI.ainvoke, object()),
+            _structured_output_context=native.ContextVar("training-test", default=None),
+            call_records=[],
+            request_ids=[],
+            telemetry_retry_records=[],
+            context_budget_events=[],
+            _last_call_failure={"origin": "model", "termination": "invalid_output"} if runtime_fault else None,
+            _last_call_exception=ValueError("previous model error") if runtime_fault else None,
+            default_headers={},
+        )
+        monkeypatch.setattr(native, "_build_llm", lambda *a: llm)
+        runtime = importlib.import_module("saas_bench.wrapper.training_runtime")
+        runtime.install(
+            {
+                "version": "wrapper-grpo-2",
+                "temperature": 1.0,
+                "top_p": 1.0,
+                "context_tokens": config.context_tokens,
+                "output_tokens": config.output_tokens,
+                "model_call_timeout_s": worker_config["model_call_timeout_ms"] / 1000,
+            },
+            tmp_path,
+        )
+        assert native.os.environ["SAAS_AGENT_STEP_TIMEOUT"] == "1920.0"
     result = await native.run_task(
         {"task_id": "fixture"},
         "policy",
         "prompt",
         str(tmp_path),
         max_steps=10,
-        actor_timeout=0 if time_budget else None,
+        actor_timeout=0 if time_budget else actor_timeout,
     )
     if runtime_fault:
         assert result["status"] == "error" and result["failure_origin"] == "evaluation"

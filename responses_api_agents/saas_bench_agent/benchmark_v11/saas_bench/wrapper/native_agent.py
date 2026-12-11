@@ -2817,7 +2817,9 @@ async def run_task(
     """Run one task with browser-use. Returns result dict."""
     task_id = task["task_id"]
     step_timeout = max(1, int(round(_positive_timeout("SAAS_AGENT_STEP_TIMEOUT", 180))))
-    actor_deadline = time.monotonic() + max(0, actor_timeout - 2 * step_timeout) if actor_timeout is not None else None
+    actor_deadline = (
+        time.monotonic() + max(0, actor_timeout - step_timeout - 120) if actor_timeout is not None else None
+    )
     if initial_url is not None:
         parsed_initial = urlparse(initial_url)
         initial_origin = f"{parsed_initial.scheme}://{parsed_initial.hostname}:{parsed_initial.port or (443 if parsed_initial.scheme == 'https' else 80)}"

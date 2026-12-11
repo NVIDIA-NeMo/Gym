@@ -227,3 +227,81 @@ def test_empty_successful_completion_is_model_output_but_missing_response_is_not
         error, None, response_state={"finish_reason": "stop", "has_completion_text": False}
     ) == {"origin": "model", "termination": "invalid_output"}
     assert outcomes.call_failure(error, None, response_state={})["origin"] == "evaluation"
+
+
+@pytest.mark.parametrize("ending", ["actor_error", "verifier_error", "task_failure"])
+def test_evaluation_worker_keeps_actor_failures_retryable(wrapper, monkeypatch, tmp_path, ending):
+    from unittest.mock import MagicMock
+
+    from nemo_gym.client import ServerClient
+    from resources_servers.saas_bench.app import SaasResources, SaasResourcesConfig
+    from resources_servers.saas_bench.tests.test_app import request
+
+    worker = importlib.import_module("saas_bench.wrapper.worker")
+    opcore = importlib.import_module("saas_bench.opencode.core")
+    slots = importlib.import_module("saas_bench.opencode.worker")
+    run = importlib.import_module("saas_bench.wrapper.native_run")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("SAAS_WRAPPER_PROFILE_PATH", raising=False)
+    monkeypatch.setenv("SAAS_WRAPPER_ACTOR_BASE_URL", "http://127.0.0.1:1/v1")
+    monkeypatch.setenv("SAAS_WRAPPER_ACTOR_API_KEY", "fixture-only")
+    monkeypatch.setenv("SAAS_NRT_ENROOT", "0")
+    task = {"task_id": "fixture", "source_sha256": "source"}
+    monkeypatch.setattr(opcore, "inventory", lambda *args: {"fixture": task})
+    monkeypatch.setattr(slots, "claim_slot", lambda *args: nullcontext(0))
+    monkeypatch.setattr(run, "_load_apps_config", lambda *args: {})
+    actor = actor_result() if ending != "actor_error" else actor_result("error", "evaluation", "runtime_error")
+    verify = (
+        {"status": "FAIL", "score": 0.25}
+        if ending == "task_failure"
+        else {
+            "status": "ERROR",
+            "score": 0.0,
+            "error": "Wrapper actor did not complete" if ending == "actor_error" else "database unavailable",
+        }
+    )
+
+    def run_episode(*args, **kwargs):
+        path = tmp_path / "episode/native/fixture_r0_verify.json"
+        path.write_text(json.dumps(verify))
+        return actor
+
+    monkeypatch.setattr(run, "_run_one", run_episode)
+    result = worker.execute(
+        {
+            "output": str(tmp_path / "episode"),
+            "source_root": str(tmp_path),
+            "task_id": "fixture",
+            "source_sha256": "source",
+            "model": "policy",
+            "max_steps": 10,
+            "agent_timeout": 3600,
+            "endpoint": "http://127.0.0.1:1/v1",
+            "slot_capacity": 1,
+        }
+    )
+    server = SaasResources(
+        config=SaasResourcesConfig(
+            host="127.0.0.1",
+            port=1234,
+            name="saas",
+            entrypoint="app.py",
+            domain="agent",
+            verified=False,
+            description="Fixture",
+            model_name="policy",
+            output_root=str(tmp_path),
+        ),
+        server_client=MagicMock(spec=ServerClient),
+    )
+    response = server._response(request(result), result)
+    if ending == "actor_error":
+        assert result["verifier_diagnostics"] == {}
+        assert response.failure_kind == "agent_run_error"
+        assert response.failure_outcome_action == "retry"
+    elif ending == "verifier_error":
+        assert response.failure_kind == "verifier_error"
+        assert response.failure_outcome_action == "fail"
+        assert response.mask_sample
+    else:
+        assert not response.mask_sample and response.reward == 0.25
