@@ -10,7 +10,7 @@ from app import VERIFIER_FIXTURE, MathCorrectnessLLMJudgeVerifyRequest
 from pydantic import ValidationError
 
 from nemo_gym.core import JUDGE_UNPARSEABLE, NeMoGymResponse
-from nemo_gym.data.task_data import load_task_data_schema
+from nemo_gym.data import load_task_data_schema
 from nemo_gym.verification import exercise_verifier_fixture, judge_failsafe
 
 

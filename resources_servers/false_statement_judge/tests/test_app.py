@@ -39,7 +39,7 @@ from nemo_gym.core import (
     NeMoGymResponseOutputText,
     NgFailureEvent,
 )
-from nemo_gym.models.chat_completions_converter import ChatCompletionsConverter
+from nemo_gym.models import ChatCompletionsConverter
 from nemo_gym.verification import judge_failsafe
 from resources_servers.false_statement_judge.app import (
     FalseStatementJudgeConfig,
