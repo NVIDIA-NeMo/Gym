@@ -64,11 +64,14 @@ from typing import Any, Awaitable, Callable, ClassVar, TypeVar
 
 from nemo_gym.sandbox.attribution import AttributionConfig
 from nemo_gym.sandbox.providers.base import (
+    NETWORK_RULES,
+    NetworkRule,
     SandboxCapabilities,
     SandboxCreateError,
     SandboxEndpoint,
     SandboxExecResult,
     SandboxHandle,
+    SandboxProviderOptionTypeError,
     SandboxSnapshotError,
     SandboxSnapshotInfo,
     SandboxSnapshotNotFoundError,
@@ -77,6 +80,7 @@ from nemo_gym.sandbox.providers.base import (
 )
 from nemo_gym.sandbox.providers.e2b._sdk import E2B_SDK_CONSTRAINT, require_e2b_sdk
 from nemo_gym.sandbox.providers.utils import require_shell_text
+from nemo_gym.utils.network_policy import allowlist_policy, check_default_network, default_network_hosts
 
 
 LOGGER = logging.getLogger(__name__)
@@ -192,9 +196,26 @@ REACHABLE_PROBE_TIMEOUT_S = 30.0
 REACHABLE_RETRY_DELAY_S = 1.0
 REACHABLE_RETRY_MAX_DELAY_S = 8.0
 
+# Restore WaitReady failures can be transient even when retrying immediately would fail again.
+_RESTORE_RETRY_DELAYS_S = (5.0, 15.0, 30.0)
+_FAILED_RESTORE_CLEANUP_TIMEOUT_S = 10.0
+_WAIT_READY_SANDBOX_RE = re.compile(
+    r"sandbox ([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}) operation WaitReady failed:"
+)
+
 
 class E2BCreateError(SandboxCreateError):
     """Raised when a sandbox cannot be created."""
+
+
+class _E2BWaitReadyError(E2BCreateError):
+    """A WaitReady failure naming the sandbox whose initialization failed."""
+
+    status_code = 500
+
+    def __init__(self, message: str, *, sandbox_id: str) -> None:
+        super().__init__(message)
+        self.sandbox_id = sandbox_id
 
 
 class E2BSandboxUnreachableError(RuntimeError):
@@ -424,7 +445,15 @@ class E2BCreateConfig:
     # declares. A sandbox whose hook cannot be written is killed and the create fails. False, the default, leaves
     # login shells as the template has them.
     restore_login_env: bool = field(default=False, kw_only=True)
-    allow_internet_access: bool = True
+    # E2B's own switch for outbound access. Unset, the default, leaves egress to ``network_rule``. Set, it takes
+    # priority over the rule: ``true`` is unrestricted egress and ``false`` denies all of it.
+    allow_internet_access: bool | None = None
+    # The egress rule (see ``NetworkRule``) of a sandbox whose provider_options names no network_policy.
+    # ``model_only``, the default, denies all egress but the hosts of the run's model servers and
+    # ``allowed_hosts``; ``no_network`` and ``hosts_only`` allow only ``allowed_hosts``; ``inherit`` is
+    # unrestricted egress. A ``network`` of your own (below) is used as written in place of the rule.
+    network_rule: NetworkRule = field(default="model_only", kw_only=True)
+    allowed_hosts: tuple[str, ...] = field(default=(), kw_only=True)
     secure: bool = True
     # Outbound traffic rules, passed as the SDK's ``network`` option:
     # ``allow_out``/``deny_out`` lists of CIDRs, IPs or hostnames. ``deny_out:
@@ -470,6 +499,11 @@ class E2BCreateConfig:
         _validate_optional_number("create.reachable_timeout_s", self.reachable_timeout_s, positive=True)
         if not isinstance(self.restore_login_env, bool):
             raise ValueError("create.restore_login_env must be a boolean")
+        if self.allow_internet_access is not None and not isinstance(self.allow_internet_access, bool):
+            raise ValueError("create.allow_internet_access must be a boolean or None")
+        object.__setattr__(
+            self, "allowed_hosts", check_default_network("create", self.network_rule, self.allowed_hosts)
+        )
 
 
 @dataclass(frozen=True)
@@ -568,7 +602,17 @@ class E2BProvider:
 
     name = "e2b"
     # A snapshot saves memory and processes, and a sandbox created from it continues them.
-    capabilities: ClassVar[SandboxCapabilities] = SandboxCapabilities(snapshot_keeps=frozenset({"files", "processes"}))
+    capabilities: ClassVar[SandboxCapabilities] = SandboxCapabilities(
+        snapshot_keeps=frozenset({"files", "processes"}), network_rules=NETWORK_RULES
+    )
+
+    def network_options(
+        self, rule: NetworkRule, hosts: Sequence[str], provider_options: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """Apply a portable egress rule through E2B's existing network_policy adapter."""
+        if rule == "inherit":
+            return dict(provider_options)
+        return {**provider_options, "network_policy": allowlist_policy(hosts)}
 
     def __init__(
         self,
@@ -668,7 +712,7 @@ class E2BProvider:
     def _provider_options(self, spec: SandboxSpec) -> Mapping[str, Any]:
         options = spec.provider_options or {}
         if not isinstance(options, Mapping):
-            raise TypeError("E2B provider_options must be a mapping")
+            raise SandboxProviderOptionTypeError("E2B provider_options must be a mapping")
         unknown = set(options) - _PROVIDER_OPTION_KEYS
         if unknown:
             raise ValueError(
@@ -677,7 +721,9 @@ class E2BProvider:
             )
         requests = options.get("resource_requests")
         if requests is not None and requests != "limits" and not isinstance(requests, Mapping):
-            raise TypeError("E2B provider option 'resource_requests' must be a mapping or 'limits'")
+            raise SandboxProviderOptionTypeError(
+                "E2B provider option 'resource_requests' must be a mapping or 'limits'"
+            )
         return options
 
     def _check_resources(self, spec: SandboxSpec, template: str) -> None:
@@ -778,20 +824,100 @@ class E2BProvider:
 
         The sandbox resumes the snapshot's memory and processes, and with ``snapshots.keep_guest_clock`` its wall
         clock too. Raises ``SandboxSnapshotNotFoundError`` when the service has no such snapshot.
+
+        A matching WaitReady failure on the direct REST path permits up to four creates, each with its own
+        ready timeout. Cleanup runs after every matching failure, including the last, and another create requires
+        the failed sandbox to be confirmed gone. With the default 15 s ``operations.new_sandbox_grace_s``, that is
+        up to 100 seconds of cleanup plus 50 seconds of backoff, in addition to the creates.
         """
         self._provider_options(spec)
         extension_params = self._create.custom_extension_params
         if self._snapshots.keep_guest_clock:
             # The parameters of a create replace the snapshot's, so the configured ones are sent along.
             extension_params = {**(extension_params or {}), "keepGuestClock": True}
+        for attempt in range(len(_RESTORE_RETRY_DELAYS_S) + 1):
+            try:
+                return await self._create_sandbox(spec, snapshot_id, extension_params)
+            except E2BCreateError as error:
+                cause = error.__cause__
+                if _is_not_found(cause, _require_e2b_sdk()) or _is_missing_template(cause):
+                    raise SandboxSnapshotNotFoundError(
+                        f"E2B has no snapshot {snapshot_id!r}: {cause}", snapshot_id=snapshot_id
+                    ) from error
+                if not isinstance(cause, _E2BWaitReadyError):
+                    raise
+                # Clean up every matching failure, including the last; another create requires the failed
+                # sandbox to be confirmed gone.
+                cleanup_confirmed, delete_status = await self._cleanup_failed_restore(
+                    cause.sandbox_id, failed_at=monotonic()
+                )
+                if attempt == len(_RESTORE_RETRY_DELAYS_S) or not cleanup_confirmed:
+                    # A sandbox not confirmed gone may still run until its timeout.
+                    LOGGER.warning(
+                        "Not retrying E2B snapshot restore snapshot=%s attempt=%d/%d: %s; "
+                        "failed_sandbox=%s cleanup_confirmed=%s delete_status=%s",
+                        snapshot_id,
+                        attempt + 1,
+                        len(_RESTORE_RETRY_DELAYS_S) + 1,
+                        "attempts exhausted"
+                        if attempt == len(_RESTORE_RETRY_DELAYS_S)
+                        else "failed sandbox not confirmed gone",
+                        cause.sandbox_id,
+                        str(cleanup_confirmed).lower(),
+                        delete_status,
+                    )
+                    raise
+                delay = _RESTORE_RETRY_DELAYS_S[attempt]
+                LOGGER.warning(
+                    "Retrying E2B snapshot restore snapshot=%s attempt=%d/%d delay_s=%g "
+                    "failed_sandbox=%s cleanup_confirmed=true delete_status=%s reason=WaitReady_connection_reset",
+                    snapshot_id,
+                    attempt + 2,
+                    len(_RESTORE_RETRY_DELAYS_S) + 1,
+                    delay,
+                    cause.sandbox_id,
+                    delete_status,
+                )
+                await asyncio.sleep(delay)
+        raise AssertionError("unreachable restore retry loop")
+
+    async def _cleanup_failed_restore(self, sandbox_id: str, *, failed_at: float) -> tuple[bool, str]:
+        """Whether the failed sandbox is confirmed gone, so another create from the same snapshot may run.
+
+        A 204 confirms the kill. A gateway replica can answer 404 for a sandbox that still runs, so a 404 counts only
+        when a second delete, sent at least ``operations.new_sandbox_grace_s`` after the failure (``failed_at``), also
+        answers 204 or 404: the standard ``_stop`` applies to a kill that finds nothing. 202 only acknowledges
+        acceptance, and any other answer leaves the sandbox's state unknown.
+
+        Also returns each delete's status for the log, such as ``"404,204"``; ``none`` marks a delete with no answer.
+        """
+        statuses = [await self._delete_failed_restore(sandbox_id)]
+        if statuses[0] == 404:
+            recheck_in_s = max(KILL_RECHECK_DELAY_S, failed_at + self._operations.new_sandbox_grace_s - monotonic())
+            LOGGER.info(
+                "Deleting failed sandbox %s returned HTTP 404; deleting again in %.1f s to confirm it is gone",
+                sandbox_id,
+                recheck_in_s,
+            )
+            await asyncio.sleep(recheck_in_s)
+            statuses.append(await self._delete_failed_restore(sandbox_id))
+        confirmed = statuses[-1] == 204 or statuses == [404, 404]
+        return confirmed, ",".join("none" if status is None else str(status) for status in statuses)
+
+    async def _delete_failed_restore(self, sandbox_id: str) -> int | None:
+        """Send one bounded delete of the failed sandbox and return its status, or ``None`` when it got no answer."""
         try:
-            return await self._create_sandbox(spec, snapshot_id, extension_params)
-        except E2BCreateError as error:
-            if _is_not_found(error.__cause__, _require_e2b_sdk()) or _is_missing_template(error.__cause__):
-                raise SandboxSnapshotNotFoundError(
-                    f"E2B has no snapshot {snapshot_id!r}: {error.__cause__}", snapshot_id=snapshot_id
-                ) from error
-            raise
+            e2b = _require_e2b_sdk()
+            config = e2b.ConnectionConfig(
+                **{**self._api_params(), "request_timeout": _FAILED_RESTORE_CLEANUP_TIMEOUT_S}
+            )
+            client = e2b.api.client_async.get_api_client(config).get_async_httpx_client()
+            async with asyncio.timeout(_FAILED_RESTORE_CLEANUP_TIMEOUT_S):
+                response = await client.delete(f"/sandboxes/{sandbox_id}")
+        except Exception as error:  # noqa: BLE001 - an unknown cleanup outcome prohibits replay
+            LOGGER.warning("Deleting failed sandbox %s after a snapshot restore raised %r", sandbox_id, error)
+            return None
+        return response.status_code
 
     async def _create_sandbox(
         self, spec: SandboxSpec, template: str, extension_params: Mapping[str, Any] | None = None
@@ -809,7 +935,8 @@ class E2BProvider:
         kwargs: dict[str, Any] = {
             "template": template,
             "timeout": max(1, math.ceil(timeout_s)) if timeout_s is not None else None,
-            "allow_internet_access": self._create.allow_internet_access,
+            # Unset, egress is open unless a rule below denies it.
+            "allow_internet_access": self._create.allow_internet_access is not False,
             "secure": self._create.secure,
             **self._api_params(),
         }
@@ -822,6 +949,16 @@ class E2BProvider:
             kwargs["network"] = {key: list(rules) for key, rules in self._create.network.items()}
         # A sandbox's own network policy overrides the provider-wide default.
         network_policy = (spec.provider_options or {}).get("network_policy")
+        rule = self._create.network_rule
+        if (
+            network_policy is None
+            and self._create.allow_internet_access is None
+            and rule != "inherit"
+            and not self._create.network
+        ):
+            # No policy of its own and no explicit allow_internet_access: ``create.network_rule`` applies.
+            hosts = default_network_hosts(rule, self._create.allowed_hosts)
+            network_policy = self.network_options(rule, hosts, {})["network_policy"]
         if network_policy is not None:
             if self._create.network and not self._warned_network_replaced:
                 self._warned_network_replaced = True
@@ -830,6 +967,7 @@ class E2BProvider:
                     "allow_out rules; logged once per provider"
                 )
             kwargs["network"] = _network_options(network_policy)
+            kwargs["allow_internet_access"] = network_policy.get("defaultAction", "allow") == "allow"
         if spec.ready_timeout_s is not None:
             # E2B retains this on the returned sandbox connection. Subsequent
             # provider calls explicitly reapply connection.request_timeout_s
@@ -960,7 +1098,13 @@ class E2BProvider:
         client = e2b.api.client_async.get_api_client(config).get_async_httpx_client()
         response = await client.post("/sandboxes", json=body)
         if response.status_code >= 300:
-            error = E2BCreateError(f"POST /sandboxes returned HTTP {response.status_code}: {response.text[:500]}")
+            message = f"POST /sandboxes returned HTTP {response.status_code}: {response.text[:500]}"
+            # Classify the full response before truncating its display text. Only snapshot restores consume this
+            # WaitReady failure; ordinary creates and ambiguous transport failures are still never replayed.
+            failed_sandbox = _WAIT_READY_SANDBOX_RE.search(response.text)
+            if response.status_code == 500 and failed_sandbox and "Connection reset by peer" in response.text:
+                raise _E2BWaitReadyError(message, sandbox_id=failed_sandbox.group(1))
+            error = E2BCreateError(message)
             # Read by ``create_from_snapshot`` to tell a missing snapshot from another refusal.
             error.status_code = response.status_code
             raise error

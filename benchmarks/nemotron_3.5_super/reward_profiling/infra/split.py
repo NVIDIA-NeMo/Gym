@@ -18,9 +18,9 @@ A sweep collapses many environments into one input file so they share a deployme
 wants the opposite: per-entry files, named for the entry, that `gym eval profile` can run over
 individually.
 
-``agent_ref`` cannot do this. Entries routinely share an agent -- the three ``ns_tools`` entries in
-the reward-profiling manifest all dispatch to ``ns_tools_simple_agent`` -- so splitting on it would
-merge them.
+``agent_ref`` cannot do this. Entries routinely share an agent -- ``comp_coding`` and
+``comp_coding_nemotronx`` in the reward-profiling manifest both dispatch to ``code_gen_simple_agent``
+-- so splitting on it would merge them.
 
 ``_ng_task_index`` against the ``task_index_range`` recorded per entry is the ground truth, and is
 what attributes almost every rollout. ``_ng_sweep_label`` is checked first only as a shortcut: it

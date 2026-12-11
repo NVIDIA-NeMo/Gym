@@ -17,7 +17,7 @@
 
 Usage: ``python sandbox_runner.py REQUEST_JSON RESULT_JSON``
 
-Grades one submission with the unchanged ``CCCEvaluator``; only the executor differs.
+Grades one submission with ``CCCEvaluator``, which runs its commands through ``ProcessSandbox``.
 ``ProcessSandbox`` runs each shell command the way the NeMo Skills sandbox's
 ``execute_shell`` does, which is what the competitive-coding baselines were scored with.
 The per-test time and memory limits come from each problem's ``run.sh``.
@@ -36,13 +36,13 @@ from pathlib import Path
 from ccc_eval import CCCEvaluator
 
 
-# NeMo Skills sandbox default RLIMIT_AS/RLIMIT_DATA (NEMO_SKILLS_SANDBOX_MEM_LIMIT, 50 GiB).
+# RLIMIT_AS/RLIMIT_DATA of 50 GiB, the NeMo Skills sandbox's default, which the baselines were scored under.
 # run.sh lowers the address-space limit to the problem's memory limit.
 _MEM_LIMIT_KB = 50 * 1024 * 1024
 
 
 class ProcessSandbox:
-    """Local-process stand-in for the NeMo Skills sandbox client used by ``ccc_eval``.
+    """Runs ``ccc_eval``'s shell commands as local processes inside the verification sandbox.
 
     Like Skills' ``execute_shell``: runs ``/bin/bash`` on a script file in a new session
     with the memory rlimits above, reports ``completed`` only for exit code 0, and cuts
@@ -122,8 +122,6 @@ def main(request_path: Path, result_path: Path) -> None:
             **request["config"],
             "test_file": request["problem_file"],
             "shared_dir": str(work_dir),
-            # The sandbox disk is already local; no staging directory is needed.
-            "local_compile_dir": None,
         },
         sandbox_factory=ProcessSandbox,
     )

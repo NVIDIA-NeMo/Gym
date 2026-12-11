@@ -7,6 +7,7 @@ import json
 import shutil
 import subprocess
 import sys
+from itertools import chain, repeat
 from time import monotonic, sleep
 from unittest.mock import AsyncMock, MagicMock
 
@@ -17,17 +18,22 @@ from nemo_gym.agents.utils.sandbox_session import (
     ExpiryUnsupportedError,
     SandboxCommand,
     SandboxSession,
+    observe_sandbox_oom,
     shell_assignments,
 )
 from nemo_gym.agents.utils.supervisor_client import is_harness_termination_failure
-from nemo_gym.core.failure_kinds import PROVIDER_OOM_KILLED
+from nemo_gym.core.failure_kinds import PROVIDER_OOM_KILLED, PROVIDER_STATUS_UNAVAILABLE
 from nemo_gym.core.failure_records import SandboxFailureDetails
+from nemo_gym.core.failure_transport import RequestFailureLog
 from nemo_gym.core.typed_exceptions import NgFailureEvent
 from nemo_gym.sandbox.api import STOP_TIMEOUT_S, AsyncSandbox
+from nemo_gym.sandbox.failures import sandbox_failure
 from nemo_gym.sandbox.providers import SupportsSandboxIndependentUploads
 from nemo_gym.sandbox.providers.base import SandboxExecResult, SandboxSpec
 from nemo_gym.sandbox.providers.local import LocalProvider
 from nemo_gym.sandbox.providers.registry import get_provider_class
+from nemo_gym.trajectory.trajectory_record import SandboxObservation
+from tests.helpers.event_loop_clock import run_on_clock_ahead_loop
 
 
 RECEIPT = {"cleanup_confirmed": True, "return_code": 0, "timed_out": False, "error": None}
@@ -386,6 +392,56 @@ async def test_confirmed_oom_during_supervised_execution_releases_dead_sandbox(s
         session.sandbox.stop.assert_not_awaited()
 
 
+@pytest.mark.parametrize("confirmed_on", ["first ask", "second ask"])
+async def test_oom_confirmed_after_the_launch_status_became_unavailable_is_recorded(
+    session, monkeypatch, confirmed_on
+):
+    """A provider can lose the status of the running launch before it knows why, and confirm the OOM kill only on a
+    later command for the same sandbox. That command is the session's check that the supervisor started, which asks
+    up to three times. The first confirmation ends the asks and is recorded, whatever a later ask would answer."""
+    monkeypatch.setattr("nemo_gym.agents.utils.setup_retry.asyncio.sleep", AsyncMock())
+    lost = sandbox_failure(
+        operation="command status",
+        failure_kind=PROVIDER_STATUS_UNAVAILABLE,
+        provider="opensandbox",
+        sandbox_id="task-5",
+    )
+    error = sandbox_oom("OpenSandbox reason='OOMKilled'; sandbox_id='task-5'")
+    refused = ConnectionError("The sandbox could not be reached")
+    # The launch, then the asks of the start check. A dead sandbox refuses every command after the listed ones.
+    asks = [error] if confirmed_on == "first ask" else [refused, error]
+    session.sandbox.exec.side_effect = chain([lost, *asks], repeat(refused))
+    collector = AsyncMock()
+
+    with pytest.raises(NgFailureEvent) as caught:
+        await execute(session, collect=collector)
+
+    assert caught.value is error
+    assert session.execution_oom is error
+    collector.assert_not_awaited()
+    await session.close(timeout=1)
+    assert session.closed
+    assert session.sandbox.exec.await_count == 1 + len(asks)
+
+
+async def test_confirmed_oom_first_seen_by_the_stop_is_the_execution_oom(session, receipt_reader):
+    # The launch returns when the sandbox dies, and the provider confirms the OOM to the stop's first exec.
+    error = sandbox_oom("OpenSandbox reason='OOMKilled'; sandbox_id='task-5'")
+    session.sandbox.exec.side_effect = [OK, error, error]
+    receipt_reader.side_effect = OSError("sandbox is gone")
+    collector = AsyncMock()
+
+    with pytest.raises(NgFailureEvent) as caught:
+        await execute(session, collect=collector)
+
+    assert caught.value is error
+    assert session.execution_oom is error
+    collector.assert_not_awaited()
+    await session.close(timeout=1)
+    assert session.closed
+    session.sandbox.disconnect.assert_awaited_once()
+
+
 @pytest.mark.parametrize("phase", ["stage", "capture"])
 async def test_oom_outside_supervised_execution_is_not_classified_as_agent_oom(session, phase):
     error = sandbox_oom("OpenSandbox reason='OOMKilled'; sandbox_id='task-5'")
@@ -401,6 +457,32 @@ async def test_oom_outside_supervised_execution_is_not_classified_as_agent_oom(s
     assert session.closed
     session.sandbox.disconnect.assert_awaited_once()
     assert any("mv /session /session.closed" in call.args[0] for call in session.sandbox.exec.await_args_list)
+
+
+@pytest.mark.parametrize(
+    ("stage", "details", "described"),
+    [
+        (
+            "seed",
+            SandboxFailureDetails(provider="opensandbox", sandbox_id="task-5"),
+            {"stage": "seed", "provider": "opensandbox", "sandbox_id": "task-5"},
+        ),
+        (None, None, {"stage": "agent", "provider": None, "sandbox_id": None}),
+    ],
+)
+def test_observe_sandbox_oom_records_the_kill_and_returns_the_sandbox_observation(stage, details, described):
+    """The kill becomes an observed failure of the request, which the request does not select, and the observation
+    names it. A failure without a stage or sandbox details gives the stage ``agent`` and no provider or sandbox ID."""
+    error = NgFailureEvent(
+        boundary="sandbox", failure_kind=PROVIDER_OOM_KILLED, failure_reason="OOMKilled", stage=stage, details=details
+    )
+
+    with RequestFailureLog.capture() as log:
+        observation = observe_sandbox_oom(error)
+
+    assert observation == SandboxObservation(role="agent", outcome="oom", failure_id=error.event_id, **described)
+    assert log.report.failure_id is None
+    assert log.report.events[error.event_id].failure_kind == PROVIDER_OOM_KILLED
 
 
 async def test_capture_failure_does_not_hide_execution_failure(session):
@@ -782,6 +864,28 @@ async def test_expire_while_running_requests_the_timeout_path_once(session, rece
     await session.close(timeout=1)
 
 
+async def test_an_expiry_for_an_ended_task_is_kept_as_completed(session, receipt_reader):
+    launched = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def exec_(command, **_):
+        if "--expire-file /session/expire.request" in command:
+            launched.set()
+            await finish.wait()
+        return OK
+
+    session.sandbox.exec.side_effect = exec_
+    async with _launched(session, launched) as activation:
+        assert await session.expire(timeout=1, reason="task_ended", completed=True) is True
+        assert (session.expire_reason, session.expire_completed) == ("task_ended", True)
+        session.sandbox.exec.side_effect = None
+        receipt_reader.return_value = json.dumps({**RECEIPT, "return_code": -15, "timed_out": True})
+        finish.set()
+        assert await asyncio.wait_for(activation, 5) == "transcript"
+    assert session.expired and session.expire_completed
+    await session.close(timeout=1)
+
+
 async def test_expire_before_launch_marks_the_launch_expired(session, receipt_reader):
     assert await session.expire(timeout=1) is True
     session.sandbox.exec.assert_not_awaited()
@@ -906,14 +1010,15 @@ async def test_failed_expire_write_keeps_the_stop_only_if_the_marker_landed(sess
     session.sandbox.upload.side_effect = upload
     async with _launched(session, launched) as activation:
         with pytest.raises(RuntimeError, match="Could not request test expiry"):
-            await session.expire(timeout=1, reason="budget")
-        assert session.expire_reason is None
+            await session.expire(timeout=1, reason="budget", completed=True)
+        assert (session.expire_reason, session.expire_completed) == (None, False)
         # The harness ends at a timeout: the stop's if its marker landed, its own deadline otherwise.
         receipt_reader.return_value = json.dumps({**RECEIPT, "return_code": -15, "timed_out": True})
         finish.set()
         assert await asyncio.wait_for(activation, 5) == "transcript"
     assert session.expired is marker_landed
     assert session.expire_reason == ("budget" if marker_landed else None)
+    assert session.expire_completed is marker_landed
     await session.close(timeout=1)
 
 
@@ -1081,8 +1186,9 @@ async def test_expire_before_launch_works_whatever_the_sandbox_uploads(session, 
         ("opensandbox", {"operations": {"background_exec": True}}, True),
         # A running foreground command holds one of the shared HTTP pool's connections.
         ("opensandbox", {"operations": {"background_exec": False}}, False),
+        # Uploads take a bound of their own, apart from the CLI slots running commands hold.
+        ("docker", None, True),
         # Uploads share the CLI slots or worker threads that running commands hold.
-        ("docker", None, False),
         ("apptainer", None, False),
         ("enroot", None, False),
         ("openshell", None, False),
@@ -1095,7 +1201,7 @@ async def test_expire_before_launch_works_whatever_the_sandbox_uploads(session, 
 def test_which_sandboxes_can_stop_a_running_harness(name, options, independent):
     provider_class = get_provider_class(name)
     if options is None:
-        assert not issubclass(provider_class, SupportsSandboxIndependentUploads)
+        assert issubclass(provider_class, SupportsSandboxIndependentUploads) is independent
         provider = MagicMock(spec=provider_class)
     else:
         provider = provider_class(**options)
@@ -1305,3 +1411,16 @@ async def test_borrowed_close_survives_a_task_that_moved_its_workdir(tmp_path, f
         activation.cancel()
         await asyncio.gather(activation, return_exceptions=True)
         await sandbox.stop()
+
+
+def test_monotonic_deadline_holds_on_an_event_loop_clock_ahead_of_monotonic(session):
+    async def main():
+        return await session.execute(
+            stage_activation=AsyncMock(return_value=SandboxCommand(argv=["worker"])),
+            collect=AsyncMock(return_value="transcript"),
+            timeout=10,
+            close_timeout=1,
+            deadline=monotonic() + 120,
+        )
+
+    assert run_on_clock_ahead_loop(main()) == "transcript"

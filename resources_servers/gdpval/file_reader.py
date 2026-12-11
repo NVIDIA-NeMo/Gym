@@ -686,23 +686,45 @@ def _av_block(mime: str, data: bytes, *, ext: str, file_type: str, openai_native
         return {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}}
 
 
+_RENDER_OMISSION_PREFIX = "[remaining rendered pages omitted: aggregate judge payload budget]"
+
+
+def is_render_omission(block: dict[str, Any]) -> bool:
+    """A note that the rasterizer left a page out for its size or for the payload budget.
+
+    Scoring reads it to try a lower DPI tier, so the text budget below keeps it.
+    """
+
+    text = str(block.get("text", "")) if block.get("type") == "text" else ""
+    first_line = text.splitlines()[0] if text else ""
+    return first_line.startswith(_RENDER_OMISSION_PREFIX) or (
+        first_line.startswith("[page ") and first_line.endswith("omitted: raster dimensions too large]")
+    )
+
+
 def _enforce_text_block_budget(blocks: list[dict[str, Any]], cap: int) -> list[dict[str, Any]]:
     """Apply one hard character ceiling to every text producer in a request.
 
     The upstream builders include text that does not flow through ``_text_block``
     (PDF extraction, Office headers, AV stubs, archive manifests, and exception
     messages). This final pass is therefore the source of truth for the cap.
-    Binary/media blocks are retained unchanged.
+    Binary/media blocks are retained unchanged, and so are render omission notes:
+    their length is set aside first, so text that fills the budget cannot hide
+    a page the rasterizer left out.
     """
 
     result: list[dict[str, Any]] = []
-    remaining = max(0, cap)
+    notes = {index for index, block in enumerate(blocks) if is_render_omission(block)}
+    reserved = sum(len(str(blocks[index]["text"])) for index in notes)
+    if reserved > cap:
+        notes, reserved = set(), 0
+    remaining = max(0, cap - reserved)
     omitted = False
     last_text_index: int | None = None
     marker = "\n[...additional text blocks omitted: aggregate text budget exhausted]"
 
-    for block in blocks:
-        if block.get("type") != "text":
+    for index, block in enumerate(blocks):
+        if block.get("type") != "text" or index in notes:
             result.append(block)
             continue
         text = str(block.get("text", ""))
