@@ -7,6 +7,8 @@ from tempfile import TemporaryDirectory
 
 from datasets import load_dataset
 
+from resources_servers.math_correctness_llm_judge.task_data import TaskData
+
 
 OUTPUT_FPATH = Path(__file__).resolve().parent / "data" / "arxivmath_1026_benchmark.jsonl"
 HF_REPO_ID = "MathArena/arxivmath-1026"
@@ -30,7 +32,8 @@ def prepare() -> Path:
         for field in ("problem", "answer"):
             if not isinstance(row[field], str) or not row[field].strip():
                 raise ValueError(f"ArXivMath problem {problem_idx} has no nonempty {field!r} text")
-        rows.append({"task_id": str(problem_idx), "question": row["problem"], "expected_answer": row["answer"]})
+        task = TaskData(task_id=str(problem_idx), question=row["problem"], expected_answer=row["answer"])
+        rows.append(task.model_dump())
 
     OUTPUT_FPATH.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=OUTPUT_FPATH.parent) as temp_dir:

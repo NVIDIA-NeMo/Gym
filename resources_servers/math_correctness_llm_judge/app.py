@@ -6,6 +6,8 @@ from pathlib import Path
 from typing import Any, ClassVar
 from unittest.mock import AsyncMock, MagicMock
 
+from pydantic import ConfigDict
+
 from nemo_gym.client import ServerClient
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import (
@@ -27,6 +29,7 @@ from nemo_gym.server_runtime import (
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from nemo_gym.verification import VerifierFixture, call_judge
 from resources_servers.math_correctness_llm_judge.points_judge import call_points_judge, final_assistant_text
+from resources_servers.math_correctness_llm_judge.task_data import TaskData
 
 
 class MathCorrectnessLLMJudgeConfig(BaseResourcesServerConfig):
@@ -37,9 +40,8 @@ class MathCorrectnessLLMJudgeConfig(BaseResourcesServerConfig):
     judge_prompt_path: str
 
 
-class MathCorrectnessLLMJudgeVerifyRequest(BaseVerifyRequest):
-    question: str
-    expected_answer: str
+class MathCorrectnessLLMJudgeVerifyRequest(TaskData, BaseVerifyRequest):
+    model_config = ConfigDict(extra="ignore")
 
 
 class MathCorrectnessLLMJudgeVerifyResponse(MathCorrectnessLLMJudgeVerifyRequest, BaseVerifyResponse):

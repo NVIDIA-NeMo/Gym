@@ -7,8 +7,10 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from app import VERIFIER_FIXTURE, MathCorrectnessLLMJudgeVerifyRequest
+from pydantic import ValidationError
 
 from nemo_gym.core import JUDGE_UNPARSEABLE, NeMoGymResponse
+from nemo_gym.data.task_data import load_task_data_schema
 from nemo_gym.verification import exercise_verifier_fixture, judge_failsafe
 
 
@@ -33,6 +35,18 @@ def _message(text: str, *, phase: str | None = None) -> dict:
 def _judge_reply(text: str, *, status: str = "completed") -> MagicMock:
     reply = _request(_message(text)).response.model_copy(update={"id": "judge-reply", "status": status})
     return MagicMock(read=AsyncMock(return_value=reply.model_dump_json().encode()))
+
+
+@pytest.mark.parametrize("field", ["question", "expected_answer"])
+def test_task_schema_and_verifier_require_grading_fields(field: str) -> None:
+    schema = load_task_data_schema(Path(__file__).resolve().parents[1])
+    assert schema is not None
+    row = _request().model_dump()
+    del row[field]
+    for validate in (schema.validate_python, MathCorrectnessLLMJudgeVerifyRequest.model_validate):
+        with pytest.raises(ValidationError) as error:
+            validate(row)
+        assert [(item["loc"], item["type"]) for item in error.value.errors()] == [((field,), "missing")]
 
 
 @pytest.mark.parametrize("phase", [None, "final_answer"])
