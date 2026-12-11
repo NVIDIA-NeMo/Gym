@@ -583,7 +583,10 @@ Replace `opencode` with `openclaw` for OpenClaw.
 - The rows, the task tools and the deliverables directory work as for Pi, and these are not AA v2 scores either.
   The agent server uploads Hermes's runtime to the task sandbox at the start of each episode, so Hermes installs
   nothing from the network there.
-- The model sees the task tools as `mcp__gdpval_resources_server__<tool>`, beside Hermes's own toolsets.
+- The model sees the task tools as `mcp__gdpval_resources_server__<tool>`, beside Hermes's shell, file, Python,
+  planning and subagent tools (`enabled_toolsets`). Hermes's own web toolset is off, so web access goes through the
+  task's `web_search` and `fetch_web_page`: Hermes allows 50 calls of its own `web_search` in a run and ends the run
+  at the next one, before any `finish`.
 - Hermes sends its own `temperature` (1.0) and `max_tokens` (32,768) and compresses the conversation at 85% of
   `context_length` (262,144). It sends no `top_p`, so set that on the model server as for Pi.
 - As for Codex, `finish` does not end the run, a later `finish` or `abandon_task_finish` replaces the recorded call,

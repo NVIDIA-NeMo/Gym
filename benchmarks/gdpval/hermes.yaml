@@ -44,8 +44,10 @@ gdpval_hermes_agent:
       # Per model call; unset, Hermes sends no limit.
       max_tokens: 32768
       terminal_backend: local
-      # Every Hermes toolset, as shipped; the task tools join them as the toolset gdpval_resources_server.
-      enabled_toolsets: null
+      # Hermes's shell, file, Python, planning and subagent tools; the task tools join them as the toolset
+      # gdpval_resources_server. Hermes's own web toolset stays off: the task's web_search and fetch_web_page are the
+      # benchmark's web access, and Hermes ends a run at the 51st call of its own web_search, with no deliverable.
+      enabled_toolsets: [terminal, file, code_execution, todo, delegation]
       # The Hermes run, inside the environment server's default_episode_timeout_seconds. A run that reaches it
       # reports wall_time, as Stirrup does.
       sandbox_runner_timeout_seconds: 10800
