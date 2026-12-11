@@ -11,6 +11,7 @@ import signal
 import subprocess
 import sys
 import traceback
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -75,13 +76,18 @@ def _read_output_of_kept_jobs() -> None:
 
     A job's output is a pipe that a thread of this worker reads. Once the worker has exited, a write to that pipe
     fails, which ends a server at the first request it logs. The reader drops what the job writes from then on and
-    ends when the job closes the pipe. A job on a pseudo-terminal has no such pipe and loses its terminal.
+    ends when the job closes the pipe. A job on a pseudo-terminal has no such pipe: its terminal closes with the
+    worker, and the hangup ends it unless it ignores that signal.
     """
     from tools.process_registry import process_registry
 
     for job in list(process_registry._running.values()):
         output = getattr(job.process, "stdout", None)
-        if output is not None:
+        if output is None:
+            continue
+        # The run has finished: a job that ended just now (Hermes closes its pipe) or a sandbox that cannot start
+        # one more process must not turn it into a failed run.
+        with suppress(OSError, ValueError):
             subprocess.Popen(
                 [sys.executable, "-I", "-S", "-c", "import os\nwhile os.read(0, 65536): pass"],
                 stdin=output,
