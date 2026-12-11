@@ -30,11 +30,14 @@ for the Codex sandbox, policy endpoint, and Luna judge.
 ```bash
 gym eval prepare --benchmark brokenarxiv_1026
 gym eval run --benchmark brokenarxiv_1026 --model-type openai_model \
-    --split benchmark --limit 5 --num-repeats 1 --output results/brokenarxiv_1026_smoke.jsonl
+    --split benchmark --limit 5 --num-repeats 1 --output results/brokenarxiv_1026_smoke.jsonl \
+    ++observability_enabled=true \
+    ++model_call_capture_dir="$PWD/results/brokenarxiv_1026_smoke_model_calls"
 ```
 
 Use `brokenarxiv_1026/config_with_system` for the system-prompt variant.
-The 12-hour policy deadline counts expiry as zero. The $100 cap and
+A clean expiry at the 12-hour policy deadline scores zero. Model-call capture
+lets Gym retry timeouts caused by infrastructure faults. The $100 cap and
 five-minute final-answer window are deferred.
 
 | Points | Model behavior | Reward |

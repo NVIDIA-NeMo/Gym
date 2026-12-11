@@ -45,12 +45,16 @@ differs from 768, match the observed value with a run-specific
 ```bash
 gym eval prepare --benchmark arxivmath_1026
 gym eval run --benchmark arxivmath_1026 --model-type openai_model \
-    --split benchmark --limit 5 --num-repeats 1 --output results/arxivmath_1026_smoke.jsonl
+    --split benchmark --limit 5 --num-repeats 1 --output results/arxivmath_1026_smoke.jsonl \
+    ++observability_enabled=true \
+    ++model_call_capture_dir="$PWD/results/arxivmath_1026_smoke_model_calls"
 ```
 
 Use `arxivmath_1026/config_with_system` for the system-prompt variant. The
 [math correctness judge](../../resources_servers/math_correctness_llm_judge)
 uses Luna with MathArena's prompt to grade the full final reply, including
 unboxed answers. One valid 0 or 1 verdict determines the reward.
-The 12-hour policy deadline starts after sandbox setup and counts expiry as
-zero. The $100 cap and five-minute final-answer window are deferred.
+The 12-hour policy deadline starts after sandbox setup. A clean expiry scores
+zero. Keep model-call capture enabled so Gym can retry timeouts caused by
+infrastructure faults. The $100 cap and five-minute final-answer window are
+deferred.
