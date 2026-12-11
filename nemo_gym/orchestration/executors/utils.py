@@ -18,6 +18,8 @@ import shlex
 from typing import Any
 
 from nemo_gym.data.tasks.harbor.prepare import HARBOR_OUTPUT_ROOT_KEY
+from nemo_gym.data.tasks.inspect.reference import OUTPUT_ROOT_KEY as INSPECT_OUTPUT_ROOT_KEY
+from nemo_gym.data.tasks.inspect.reference import is_inspect_ref
 from nemo_gym.utils.text import hydra_literal
 
 
@@ -44,6 +46,12 @@ def flatten_run_args(run: dict[str, Any], prefix: str = "") -> list[str]:
     return args
 
 
+def target_output_root(target: str | None, artifacts_dir: str) -> str:
+    """The folder under a benchmark's ``artifacts_dir`` where a task target's run keeps what it prepares: ``inspect``
+    for an Inspect target, ``harbor`` otherwise."""
+    return f"{artifacts_dir}/{'inspect' if target is not None and is_inspect_ref(target) else 'harbor'}"
+
+
 def render_target_args(target: str | None, *, agent: str | None, sandbox: str | None, output_root: str) -> list[str]:
     """The shell-quoted TARGET, ``--agent``, ``--sandbox`` and output root of a task run, which go ahead of its
     Hydra overrides.
@@ -51,7 +59,8 @@ def render_target_args(target: str | None, *, agent: str | None, sandbox: str | 
     ``output_root`` is where the run keeps the rows and run config it prepares. The driver works in a fresh checkout
     on every allocation, so the default (relative to the working directory) would name the rows by a different
     absolute path each time and a continuation would no longer match the run it resumes; the caller passes a folder
-    in the benchmark's job directory instead.
+    in the benchmark's job directory instead. It goes to ``+inspect.output_root`` for an Inspect target and to
+    ``+harbor_output_root`` for any other.
 
     Empty without a target, so a benchmark that sets none renders exactly as before.
     """
@@ -62,7 +71,8 @@ def render_target_args(target: str | None, *, agent: str | None, sandbox: str | 
         args += ["--agent", shlex.quote(agent)]
     if sandbox is not None:
         args += ["--sandbox", shlex.quote(sandbox)]
-    args.append(shlex.quote(f"+{HARBOR_OUTPUT_ROOT_KEY}={hydra_literal(output_root)}"))
+    key = INSPECT_OUTPUT_ROOT_KEY if is_inspect_ref(target) else HARBOR_OUTPUT_ROOT_KEY
+    args.append(shlex.quote(f"+{key}={hydra_literal(output_root)}"))
     return args
 
 

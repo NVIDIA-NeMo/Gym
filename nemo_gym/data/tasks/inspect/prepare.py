@@ -26,7 +26,7 @@ import yaml
 from nemo_gym import PARENT_DIR
 from nemo_gym.data.tasks.harbor.build_options import _block_from_overrides
 from nemo_gym.data.tasks.harbor.prepare import selection_reason
-from nemo_gym.data.tasks.inspect.reference import InspectTargetError, InspectTaskRef, parse_ref
+from nemo_gym.data.tasks.inspect.reference import SETTINGS_KEY, InspectTargetError, InspectTaskRef, parse_ref
 from nemo_gym.data.tasks.inspect.worker_env import (
     WorkerEnvError,
     ensure_worker_python,
@@ -37,8 +37,6 @@ from nemo_gym.data.tasks.inspect.worker_env import (
 
 LOGGER = logging.getLogger(__name__)
 
-# The block of run settings on the command line: ``+inspect.<setting>=<value>``.
-SETTINGS_KEY = "inspect"
 DEFAULT_OUTPUT_ROOT = Path("results/inspect")
 ENVIRONMENT_SERVER_INSTANCE = "inspect_environment_server"
 ENVIRONMENT_SERVER_IMPL = "inspect"

@@ -36,6 +36,9 @@ from pydantic import (
 )
 
 from nemo_gym.config.secret_utils import MASKED_VALUE, mask_url_passwords
+from nemo_gym.data.tasks.inspect.reference import OUTPUT_ROOT_KEY as INSPECT_OUTPUT_ROOT_KEY
+from nemo_gym.data.tasks.inspect.reference import SETTINGS_KEY as INSPECT_SETTINGS_KEY
+from nemo_gym.data.tasks.inspect.reference import is_inspect_ref
 from nemo_gym.orchestration.executors.script_templates import bash_var
 
 
@@ -519,11 +522,13 @@ class BenchmarkRunConfig(_StrictModel):
     # Hydra overrides forwarded to `gym eval run`. policy_model wiring is injected here at
     # validation time so all executors see it uniformly via flatten_run_args.
     run: dict[str, Any] = {}
-    # A Harbor task TARGET (a task folder, a folder of task folders, or a `harbor:<dataset>` reference) with the
-    # harness (`agent`) and sandbox provider that run it. `gym eval run` receives them as its TARGET, `--agent` and
-    # `--sandbox`, ahead of the `run` overrides, which are `+key=value` tokens and can carry neither a positional
-    # argument nor a command-line flag. The run prepares the target itself; `prepare`, when set, still runs exactly
-    # as configured before it (for example a dataset adapter that writes the task folders the target names).
+    # A task TARGET with the harness (`agent`) and sandbox provider that run it: Harbor tasks (a task folder, a folder
+    # of task folders, or a `harbor:<dataset>` reference), which need an `agent`, or an Inspect AI task
+    # (`inspect:<package>/<task>`), whose own solver runs, so it takes neither. `gym eval run` receives them as its
+    # TARGET, `--agent` and `--sandbox`, ahead of the `run` overrides, which are `+key=value` tokens and can carry
+    # neither a positional argument nor a command-line flag. The run prepares the target itself; `prepare`, when set,
+    # still runs exactly as configured before it (for example a dataset adapter that writes the task folders the
+    # target names).
     target: str | None = Field(default=None, min_length=1)
     agent: str | None = Field(default=None, min_length=1)
     sandbox: str | None = Field(default=None, min_length=1)
@@ -567,7 +572,19 @@ class BenchmarkRunConfig(_StrictModel):
             raise ValueError(
                 "A benchmark sets `agent` or `sandbox` without a `target`; they apply to a task `target`."
             )
-        if self.target is not None and self.agent is None:
+        if self.target is not None and is_inspect_ref(self.target):
+            if self.agent is not None or self.sandbox is not None:
+                raise ValueError(
+                    "A benchmark sets `agent` or `sandbox` with an Inspect `target`; the task's own solver runs, "
+                    "without a harness or sandbox. Drop them."
+                )
+            settings = self.run.get(INSPECT_SETTINGS_KEY)
+            if INSPECT_OUTPUT_ROOT_KEY in self.run or (isinstance(settings, dict) and "output_root" in settings):
+                raise ValueError(
+                    f"A benchmark with an Inspect `target` sets `{INSPECT_OUTPUT_ROOT_KEY}` under `run`; the driver "
+                    "sets it to a folder in the job directory, so a continuation finds the rows it prepared. Drop it."
+                )
+        elif self.target is not None and self.agent is None:
             raise ValueError(
                 "A benchmark sets a `target` without an `agent`; a task target needs a harness to run it."
             )

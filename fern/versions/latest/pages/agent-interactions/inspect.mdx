@@ -28,6 +28,7 @@ gym eval run inspect:inspect_evals/bbq \
 - Pass an argument of the eval as `+inspect.task_args.<name>=<value>`.
 - Run a task defined in a file with `inspect:path/to/task.py@my_task`.
 - Pick samples by id with `--only-tasks` and `--exclude-tasks`, for example `--only-tasks 'Age_0000*'`.
+- On a cluster, set `target: inspect:<package>/<task>` on a benchmark of a `gym eval submit` config, with the `+inspect.<setting>` values under `run.inspect`. See the [Configuration Reference](/main/orchestration/configuration).
 
 ## Read the results
 

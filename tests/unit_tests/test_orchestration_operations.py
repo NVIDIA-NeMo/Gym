@@ -197,6 +197,20 @@ def test_operations_know_no_executor():
     assert result.stdout.strip() == "", f"operations.py pulled in executor modules: {result.stdout.strip()}"
 
 
+def test_the_submit_config_model_loads_no_task_preparation():
+    """`api.py` is imported by every submit and job command, so the task-target checks it runs read only the
+    reference parsers: preparing Harbor or Inspect tasks loads the sandbox, telemetry and HTTP client stacks.
+    """
+    probe = (
+        "import sys;"
+        "import nemo_gym.orchestration.api;"
+        "print(','.join(sorted(m for m in sys.modules if m.endswith('.prepare') and m.startswith('nemo_gym.data.'))))"
+    )
+    result = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=True)
+
+    assert result.stdout.strip() == "", f"api.py loaded task preparation: {result.stdout.strip()}"
+
+
 # --- status ----------------------------------------------------------------------------------------------------
 
 

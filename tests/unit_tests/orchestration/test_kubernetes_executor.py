@@ -561,3 +561,32 @@ def test_a_task_target_reaches_the_kubernetes_run_with_a_run_directory_output_ro
     assert run.index("/data/tasks") < run.index("+output_jsonl_fpath=")
     assert "--agent" in run and "opencode_agent" in run and "--sandbox" in run
     assert f"+harbor_output_root={run_dir}/artifacts/harbor" in run
+
+
+def test_an_inspect_target_reaches_the_kubernetes_run_with_its_own_output_root(tmp_path):
+    from nemo_gym.orchestration.executors.kubernetes.script import build_job_manifest
+
+    config = _submit_config(tmp_path, ["bench_a"])
+    compute = next(iter(config.compute.values()))
+    run_dir = tmp_path / "run"
+    benchmark = config.driver.benchmarks["bench_a"].model_copy(
+        update={"target": "inspect:inspect_evals/bbq", "run": {"inspect": {"worker_location": "host"}}}
+    )
+
+    job = build_job_manifest(
+        config,
+        "bench_a",
+        benchmark,
+        compute,
+        run_dir,
+        name="gym-test-bench-a",
+        gym_job_id="gym-job-test",
+        resolved_config="",
+        manifest="",
+    )
+
+    script = job["spec"]["template"]["spec"]["containers"][0]["command"][-1]
+    run = script[script.index("GYM_CMD=(") :].split("\n)", 1)[0].split()
+    assert run[4:6] == ["inspect:inspect_evals/bbq", f"+inspect.output_root={run_dir}/artifacts/inspect"]
+    assert "+inspect.worker_location=host" in run
+    assert "--agent" not in script and "harbor_output_root" not in script and "gym eval prepare" not in script
