@@ -577,6 +577,22 @@ Replace `opencode` with `openclaw` for OpenClaw.
 - Change a harness setting with `++gdpval_opencode_agent.responses_api_agents.opencode_agent.<key>=<value>` or
   `++gdpval_openclaw_agent.responses_api_agents.openclaw_agent.<key>=<value>`.
 
+`benchmarks/gdpval/hermes.yaml` runs [Hermes](../../responses_api_agents/hermes_agent/README.md) the same way
+(`--benchmark gdpval/hermes`, `PERSIST_DELIVERABLES_DIR` as above):
+
+- The rows, the task tools and the deliverables directory work as for Pi, and these are not AA v2 scores either.
+  The agent server uploads Hermes's runtime to the task sandbox at the start of each episode, so Hermes installs
+  nothing from the network there.
+- The model sees the task tools as `mcp__gdpval_resources_server__<tool>`, beside Hermes's own toolsets.
+- Hermes sends its own `temperature` (1.0) and `max_tokens` (32,768) and compresses the conversation at 85% of
+  `context_length` (262,144). It sends no `top_p`, so set that on the model server as for Pi.
+- As for Codex, `finish` does not end the run, a later `finish` or `abandon_task_finish` replaces the recorded call,
+  and the files are collected when the run ends.
+- A run that reaches `max_turns` (250, Stirrup's `agent_max_turns`) reports `stop_reason: max_iterations` and one
+  that reaches `sandbox_runner_timeout_seconds` reports `stop_reason: wall_time`, so GDPVal treats both as it
+  treats a Stirrup run that stops at its turn limit or its timeout.
+- Change a harness setting with `++gdpval_hermes_agent.responses_api_agents.hermes_agent.<key>=<value>`.
+
 `benchmarks/gdpval/nooa.yaml` runs [NOOA](../../responses_api_agents/nooa_agent/README.md) in the task sandbox the
 resources server lends it. Follow the [NOOA GDPval tutorial](../../fern/versions/latest/pages/evaluation-tutorials/nooa-gdpval.mdx)
 to configure the policy model, prepare the data, and run the benchmark.
