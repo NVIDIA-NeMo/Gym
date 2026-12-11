@@ -97,11 +97,10 @@ def prepare(
                 for name in VIEWS:
                     ref = fetch(f"3DCodeBench_ModelLogs/inputs/{case}/images/{name}")
                     (views / name).write_bytes(ref)
+                view_paths = "\n".join(f"/workspace/views/{name}" for name in VIEWS)
                 prompt = (
-                    "OpenCode: use the Read tool on these four published reference images before writing code:\n"
-                    + "\n".join(f"/workspace/views/{name}" for name in VIEWS)
-                    + "\n\n"
-                    + prompt
+                    f"{prompt.rstrip()}\n\n"
+                    f"Use the Read tool on these four published reference images before writing code:\n{view_paths}\n"
                 )
             if single_turn:
                 (task / "system_prompt.txt").write_bytes(system_prompt)

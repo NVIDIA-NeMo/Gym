@@ -74,7 +74,11 @@ def test_track_preparation(tmp_path, monkeypatch, track, single_turn):
         )
         assert tomllib.loads((dataset / "dataset.toml").read_text())["gym"]["allowed_agents"] == ["simple_agent"]
     else:
-        assert "/workspace" in instruction and "/lab/" not in instruction
+        expected = "Working directory: /workspace. Hard time budget: 600s."
+        if track == "image_to_3d":
+            expected += "\n\nUse the Read tool on these four published reference images before writing code:\n"
+            expected += "\n".join(f"/workspace/views/{name}" for name in prepare.VIEWS) + "\n"
+        assert instruction == expected
     files = sorted(p.name for p in (step / "workdir").rglob("*") if p.is_file())
     assert files == (list(prepare.VIEWS) if track == "image_to_3d" else [])
     assert "hidden reference solution" not in instruction
