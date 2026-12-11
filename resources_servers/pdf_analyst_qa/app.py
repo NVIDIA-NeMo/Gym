@@ -16,10 +16,10 @@ from fastapi import FastAPI, Request
 from pydantic import ConfigDict, Field, JsonValue, PrivateAttr, field_validator
 
 from nemo_gym.agents import (
-    AGENT_OUTCOME_METADATA_KEY,
-    AgentOutcome,
+    HARNESS_STEP_LIMIT_METADATA_KEY,
     OutcomeAction,
     agent_outcome_policy,
+    reported_agent_outcome,
     restricted_network_policy,
     sandbox_server_url,
 )
@@ -125,6 +125,8 @@ class PdfAnalystQaVerifyResponse(BaseVerifyResponse):
     final_answer: str
     semantic_correct: bool | None = None
     format_compliant: bool | None = None
+    # The agent reached OpenCode's step limit (agent.build.steps). These rollouts score 0 without grading.
+    step_limit_reached: bool = False
     elapsed_s: float = 0
 
 
@@ -339,6 +341,7 @@ class PdfAnalystQaResourcesServer(SimpleResourcesServer):
         reward = 0.0
         elapsed = 0.0
         completed = False
+        step_limit = (body.response.metadata or {}).get(HARNESS_STEP_LIMIT_METADATA_KEY) == "true"
         async with self.verifying(session_id) as verification:
             if verification.is_lost:
                 failure = SESSION_LOST
@@ -357,19 +360,24 @@ class PdfAnalystQaResourcesServer(SimpleResourcesServer):
                 ):
                     failure = VERIFIER_ERROR
                 elif body.response.status == "failed" or body.response.error is not None:
-                    outcome = (body.response.metadata or {}).get(AGENT_OUTCOME_METADATA_KEY)
+                    outcome = reported_agent_outcome(body.response)
                     if (
                         body.response.status == "failed"
                         and outcome is not None
                         and agent_outcome_policy(body.response) == OutcomeAction.VERIFY
                     ):
-                        failure = AgentOutcome.model_validate_json(outcome).failure_kind
+                        failure = outcome.failure_kind
                         completed = True
                     else:
                         failure = "pdf_analyst_qa:agent_response_failed"
                 else:
                     try:
-                        if answer and body.response.status != "incomplete" and not body.response.incomplete_details:
+                        if (
+                            answer
+                            and not step_limit
+                            and body.response.status != "incomplete"
+                            and not body.response.incomplete_details
+                        ):
                             grade = grade_task_answer(evidence.task, answer)
                             semantic, compliant = grade["semantic_correct"], grade["format_compliant"]
                             reward = float(semantic and compliant)
@@ -385,6 +393,7 @@ class PdfAnalystQaResourcesServer(SimpleResourcesServer):
                 "semantic_correct": semantic,
                 "format_compliant": compliant,
                 "mask_sample": not completed,
+                "step_limit_reached": step_limit,
                 "evaluation_completed": completed,
                 "failure_kind": failure,
                 "failure_reason": failure,
@@ -405,6 +414,10 @@ class PdfAnalystQaResourcesServer(SimpleResourcesServer):
             result[f"pdf_analyst_qa/{field}"] = (
                 sum(row.get(field) is True for row in measured) / len(measured) if measured else None
             )
+        evaluated = [row for row in rows if row.get("evaluation_completed")]
+        result["pdf_analyst_qa/step_limit_reached"] = (
+            sum(row.get("step_limit_reached") is True for row in evaluated) / len(evaluated) if evaluated else None
+        )
         return result
 
     def get_key_metrics(self, agent_metrics: dict[str, JsonValue]) -> dict[str, JsonValue]:

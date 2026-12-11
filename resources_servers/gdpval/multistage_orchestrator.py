@@ -79,6 +79,9 @@ from nemo_gym.config import (
     ROLLOUT_INDEX_KEY_NAME,
     TASK_INDEX_KEY_NAME,
     TASK_SOURCE_KEY_NAME,
+    ConfigError,
+    environment_server_for_agent,
+    environment_servers_by_agent,
 )
 from nemo_gym.core import (
     AGENT_TIMEOUT,
@@ -106,6 +109,7 @@ from nemo_gym.rollouts import (
     manifest_path_for,
     merge_model_call_capture_into_record,
     model_call_capture_dirs_from_config,
+    model_call_payloads_from_config,
     observed_elapsed,
     record_resubmit_offset,
 )
@@ -113,8 +117,6 @@ from nemo_gym.rollouts import journal_path_for as rollout_attempts_path_for
 from nemo_gym.rollouts.rollout_collection import (
     _NO_RESULT_FAILURE_CLASSES,
     _RUN_FAILURE_ERRORS,
-    _environment_server_for_agent,
-    _environment_servers_by_agent,
     _record_rollout_outcome,
 )
 from nemo_gym.rollouts.rollout_records import prepare_append
@@ -916,8 +918,8 @@ def find_gdpval_reference_elos(global_config_dict: Mapping[str, Any]) -> Dict[st
 
 def environment_server_for_row(row: Mapping[str, Any], global_config_dict: Any) -> str:
     """Name the environment server a row runs through: its stamped one, or the one fronting its agent."""
-    return row.get(NG_ENVIRONMENT_SERVER_KEY) or _environment_server_for_agent(
-        row[AGENT_REF_KEY_NAME]["name"], _environment_servers_by_agent(global_config_dict)
+    return row.get(NG_ENVIRONMENT_SERVER_KEY) or environment_server_for_agent(
+        row[AGENT_REF_KEY_NAME]["name"], environment_servers_by_agent(global_config_dict)
     )
 
 
@@ -2751,6 +2753,12 @@ async def run_e2e_multistage(
     from nemo_gym.rollouts import RolloutCollectionHelper, observability_enabled_from_config
     from nemo_gym.rollouts.rollout_perf import _attach_ng_perf
 
+    if getattr(rollout_collection_config, "assess_looping", False):
+        raise ConfigError(
+            "++assess_looping=true is not supported with ++multistage.enabled=true. "
+            "Set ++assess_looping=false or ++multistage.enabled=false."
+        )
+
     multistage_config = parse_multistage_config(global_config_dict.get("multistage") or {})
     observability_enabled = observability_enabled_from_config(global_config_dict)
 
@@ -2787,6 +2795,7 @@ async def run_e2e_multistage(
     latency_tracker = DispatchLatencyTracker()
     dispatch_started_at = time.monotonic()
     capture_dirs = model_call_capture_dirs_from_config(global_config_dict)
+    model_call_payloads = model_call_payloads_from_config(global_config_dict)
     trajectory_schema_version = ModelCallCaptureConfig.model_validate(
         global_config_dict.get("model_call_capture") or {}
     ).trajectory_schema_version
@@ -2803,13 +2812,13 @@ async def run_e2e_multistage(
             result.get(NG_DISPATCH_DRAINED_KEY)
         )
         if capture_dirs and not no_result:
-            # Off the event loop: the merge waits on the claims file's lock.
-            await asyncio.to_thread(
-                merge_model_call_capture_into_record,
-                result,
-                capture_dirs,
-                include_payloads=not _has_observation_gap(result, "multimodal_history_redacted"),
-            )
+            # Off the event loop: the merge waits on the claims file's lock. The row keeps what `model_call_payloads`
+            # asks for, and of a redacted history only call metadata, as in collection.
+            if _has_observation_gap(result, "multimodal_history_redacted"):
+                kept: dict[str, Any] = {"include_payloads": False}
+            else:
+                kept = {"model_call_payloads": model_call_payloads}
+            await asyncio.to_thread(merge_model_call_capture_into_record, result, capture_dirs, **kept)
         if "ng_model_call_capture" in result or "ng_agent_observations" in result or NG_TRAJECTORY_KEY in result:
             _attach_trajectory_record(row, result, schema_version=trajectory_schema_version)
         _attach_ng_perf(result, observability_enabled=observability_enabled, rollout_latency_ms=rollout_latency_ms)

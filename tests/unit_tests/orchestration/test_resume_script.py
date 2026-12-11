@@ -1296,6 +1296,76 @@ def test_a_sentinel_leaves_a_follow_up_that_stopped_the_chain_or_claimed_its_suc
     assert _sbatch_calls(tmp_path) == []
 
 
+def _queued_by_job_100(tmp_path, follow_up: str = "200", sentinel: str = "150") -> None:
+    """Job 100 queued follow-up ``follow_up`` and its sentinel ``sentinel`` and recorded both."""
+    (tmp_path / ".gym_job_chain").write_text("100\n")
+    (tmp_path / ".gym_followup_queued.100").write_text(f"{follow_up}\n")
+    (tmp_path / ".gym_followup_sentinel.100").write_text(f"{sentinel}\n")
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not installed")
+@pytest.mark.parametrize("scancel_fails", ["", "150"], ids=["cancelled", "scancel-failed"])
+def test_a_follow_up_that_hands_the_chain_on_cancels_the_sentinel_queued_for_it(tmp_path, scancel_fails):
+    _write_inventory(tmp_path)
+    _queued_by_job_100(tmp_path)
+    result = _run_prologue(tmp_path, ResumeConfig(), "TIMEOUT", sentinel_id="998", scancel_fails=scancel_fails)
+
+    assert result.returncode == 0 and "REACHED_WORK" in result.stdout, result.stdout + result.stderr
+    assert [call.split()[0] for call in _sbatch_calls(tmp_path)] == [
+        "--dependency=afternotok:200",
+        "--dependency=afterany:999",
+    ]
+    # Only sentinel 150 of job 100: 200's own follow-up 999 and sentinel 998 now protect the chain.
+    assert _scancel_calls(tmp_path) == ["150"]
+    if scancel_fails:
+        assert "WARNING: could not cancel sentinel 150 of job 100" in result.stdout
+    else:
+        assert (
+            "Cancelled sentinel 150 of job 100: job 200 queued follow-up 999 and its sentinel 998, "
+            "so it has nothing to do." in result.stdout
+        )
+    assert (tmp_path / ".gym_job_chain").read_text() == "100\n200\n"
+    assert (tmp_path / ".gym_followup_sentinel.100").read_text() == "150\n"
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not installed")
+@pytest.mark.parametrize("case", ["other-follow-up", "no-sentinel-receipt", "sentinel-took-over", "sbatch-failed"])
+def test_a_follow_up_keeps_the_sentinel_it_cannot_prove_obsolete(tmp_path, case):
+    _write_inventory(tmp_path)
+    extra_env = None
+    if case == "other-follow-up":
+        _queued_by_job_100(tmp_path, follow_up="300")
+    elif case == "no-sentinel-receipt":
+        _queued_by_job_100(tmp_path)
+        (tmp_path / ".gym_followup_sentinel.100").unlink()
+    elif case == "sentinel-took-over":
+        # This job is the sentinel job 100 queued for follow-up 777, which died before it recorded itself.
+        _queued_by_job_100(tmp_path, follow_up="777", sentinel="200")
+        extra_env = _sentinel_of("13")
+    else:
+        _queued_by_job_100(tmp_path)
+    result = _run_prologue(
+        tmp_path, ResumeConfig(), "TIMEOUT", sbatch_fails=case == "sbatch-failed", extra_env=extra_env
+    )
+
+    assert "REACHED_WORK" in result.stdout, result.stdout + result.stderr
+    assert _scancel_calls(tmp_path) == []
+    assert "Cancelled sentinel" not in result.stdout
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not installed")
+def test_a_follow_up_that_finds_the_run_complete_cancels_the_sentinel_queued_for_it(tmp_path, monkeypatch):
+    _finished_run(tmp_path, monkeypatch)
+    _queued_by_job_100(tmp_path)
+    result = _run_prologue(tmp_path, ResumeConfig(), "TIMEOUT")
+
+    assert result.returncode == 0 and "REACHED_WORK" not in result.stdout, result.stdout + result.stderr
+    assert "job 200 ends the chain with nothing to recover" in result.stdout
+    assert "Cancelled sentinel 150 of job 100: job 200 ended the complete run" in result.stdout
+    assert _scancel_calls(tmp_path) == ["150"]
+    assert _sbatch_calls(tmp_path) == []
+
+
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash not installed")
 def test_a_finished_run_clears_the_provisional_line(tmp_path):
     (tmp_path / ".gym_job_chain").write_text("100\n")

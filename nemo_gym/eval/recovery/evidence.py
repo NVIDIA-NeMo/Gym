@@ -158,6 +158,7 @@ def model_call_facts(r):
         events = report.get("events") if isinstance(report, dict) else None
         category = meta.get("error_category")
         out.append({"status_code": count(meta.get("status_code")), "upstream_status_code": count(meta.get("upstream_status_code")),
+                    "local_status_code": count(meta.get("local_status_code")),
                     "error_category": category[:64] if isinstance(category, str) else None,
                     "failure_events": [{"failure_kind": event.get("failure_kind") if isinstance(event.get("failure_kind"), str) else None,
                                         "http_status": count(event.get("http_status")), "stage": event.get("stage")}
@@ -448,7 +449,8 @@ def session_reward(r):
 def trial_grading(value):
     if not isinstance(value, list):
         return None
-    return [({k: item.get(k) for k in ("operation_id", "kind", "outcome", "result_binding_sha256")}
+    return [({k: item.get(k) for k in ("operation_id", "kind", "outcome", "result_binding_sha256",
+                                        "rejected_dependencies")}
              | {"dependencies": trial_refs(item.get("dependencies"))}) if isinstance(item, dict) else None
             for item in value]
 def trial_items(value, key, fields):
@@ -504,7 +506,8 @@ def kept_paths():
     add("ng_trajectory verifier_invocations sandbox_observations",
         "role provider sandbox_id outcome exit_code teardown_confirmed error_type")
     add("ng_trajectory gaps", "code")
-    add("ng_trajectory model_calls", "model_call_id started_at status_code upstream_status_code error_category")
+    add("ng_trajectory model_calls",
+        "model_call_id started_at status_code upstream_status_code local_status_code error_category")
     add("ng_trajectory model_calls response output", "type role status call_id name")
     add("ng_trajectory model_calls request input", "type call_id")
     for call in ("model_calls", "model_calls response_metadata"):
@@ -865,7 +868,10 @@ def rows(name, skip=0):
                                             if isinstance(item, dict) else None for item in trajectory.get("verifier_invocations")] if isinstance(trajectory.get("verifier_invocations"), list) else None,
                     "model_calls": [{"model_call_id": item.get("model_call_id"), "started_at": finite(item.get("started_at")), "response_metadata": trial_metadata(item.get("response_metadata")), "repetition_stop": repetition_stop(item),
                                      "output_items": trial_items(item.get("response"), "output", ("type", "role", "status", "call_id", "name")),
-                                     "input_items": trial_items(item.get("request"), "input", ("type", "call_id"))}
+                                     "input_items": trial_items(item.get("request"), "input", ("type", "call_id")),
+                                     # A request the row only names (model_call_payloads reference or none) stays in
+                                     # the capture: its input items are unknown here, not missing.
+                                     "request_referenced": item.get("request") is None and isinstance(item.get("payload_ref"), dict)}
                                     if isinstance(item, dict) else None for item in trajectory.get("model_calls")] if isinstance(trajectory.get("model_calls"), list) else None,
                     "turns": [({k: item.get(k) for k in ("invocation_id", "task_id", "rollout_id", "turn_no", "step_count")} | {"model_calls": trial_refs(item.get("model_calls"))}) if isinstance(item, dict) else None for item in trajectory.get("turns")] if isinstance(trajectory.get("turns"), list) else None,
                     "tool_calls": [{k: item.get(k) for k in ("invocation_id", "tool_call_id", "tool_name", "status", "error_type")}

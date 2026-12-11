@@ -12,7 +12,12 @@ from fastapi.testclient import TestClient
 from pydantic import ValidationError
 from starlette.requests import Request
 
-from nemo_gym.agents import AgentSeedSessionRequest, AgentSessionSetupError, SandboxSession
+from nemo_gym.agents import (
+    AgentSeedSessionRequest,
+    AgentSessionSetupError,
+    SandboxSession,
+    check_agent_seed_rejected,
+)
 from nemo_gym.client import ServerClient
 from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
 from nemo_gym.sandbox import SandboxExecResult
@@ -449,6 +454,48 @@ async def test_failed_connect_releases_provider():
         with pytest.raises(RuntimeError, match="connection failed"):
             await agent()._seed_agent_session_state(seed())
     provider.aclose.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    ("env", "rejected"),
+    [
+        ({"HOME": "/task-home", "POOL_REMOTE_SINK": "http://sink.invalid"}, ["POOL_REMOTE_SINK"]),
+        ({"POOLSIDE_API_URL": "http://provider.invalid"}, ["POOLSIDE_API_URL"]),
+        # Only these two OpenAI names are reserved: OPENAI_ORG_ID is the task's to state.
+        (
+            {"OPENAI_BASE_URL": "http://model.invalid", "OPENAI_ORG_ID": "org-value"},
+            ["OPENAI_BASE_URL"],
+        ),
+        ({"NEMO_GYM_SUPERVISOR": "supervisor-value"}, ["NEMO_GYM_SUPERVISOR"]),
+        ({"HOME": "/task-home", "BAD-NAME": "task-value"}, ["BAD-NAME"]),
+        ({"TASK_TOKEN": "secret\0token"}, ["TASK_TOKEN"]),
+    ],
+    ids=["allowed_and_reserved", "poolside", "openai_exact_name", "nemo_gym", "invalid_name", "nul_value"],
+)
+def test_sandbox_access_env_that_pool_cannot_take_is_rejected_before_connecting(env, rejected):
+    sandbox = AsyncMock()
+    sandbox.sandbox_id = "task"
+    provider = MagicMock()
+    provider.name = "docker"
+    server = agent()
+    body = seed()
+    body.sandbox_access.env = env
+    # The sandbox would accept the setup, so a seed that is not refused answers HTTP 200.
+    with (
+        patch(APP + ".get_global_config_dict", return_value={}),
+        patch(APP + ".resolve_provider_config"),
+        patch(APP + ".create_provider", return_value=provider) as create,
+        patch(APP + ".AsyncSandbox.connect", return_value=sandbox) as connect,
+        patch.object(PoolSession, "install"),
+    ):
+        detail = check_agent_seed_rejected(server.setup_webserver(), body)
+    # The refusal names only the rejected entries, and no part of a value.
+    assert detail.startswith("Pool does not accept these SandboxAccess.env entries: ")
+    assert detail.endswith(f": {rejected}")
+    assert not any(part in detail for value in env.values() for part in value.split("\0"))
+    create.assert_not_called()
+    connect.assert_not_called()
+    assert not server._session_records
 
 
 @pytest.mark.asyncio

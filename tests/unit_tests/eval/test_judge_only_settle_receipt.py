@@ -6,6 +6,7 @@ run's coverage, aggregate metrics and quality summary, and ends with a receipt; 
 import hashlib
 import json
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -195,6 +196,52 @@ def test_a_job_that_cannot_judge_leaves_a_failed_receipt_and_the_run_as_it_was(
     store = RolloutStore.read(output, import_legacy=False)
     assert store.manifest.pending_rejudge == {}
     assert list(_selected(output)[0].values())[0]["response"] == ANSWER
+
+
+def test_a_server_that_refuses_to_aggregate_part_of_the_run_does_not_fail_the_job(
+    tmp_path, verifier, aggregation
+) -> None:  # noqa: F811
+    from nemo_gym.eval import rollout_reverification
+
+    output = _run(tmp_path, [verify_transport_masked(0), ungraded(1, judge_response="A")])
+    (output.parent / "rollouts_resolved_config.yaml").write_text("fixture: true\n")
+    # The judge-only job's command does not turn aggregation off.
+    config = _job_config(output, settle_source_snapshot_json=_snapshot(output), disable_aggregation=False)
+    # The judge fails again, reported as judge_failsafe reports it, so the failure goes to the failures file and the
+    # re-verified output holds one of the run's two rows.
+    verifier["grade"] = lambda json: json | {
+        "reward": 0.0,
+        "mask_sample": True,
+        "failure_kind": "judge_failed",
+        "_ng_failure_class": "judge_failed",
+    }
+    client = rollout_reverification.setup_server_client()
+    verify = client.post
+
+    async def post(*, server_name, url_path, json, **kwargs):
+        if url_path != "/aggregate_metrics":
+            return await verify(server_name=server_name, url_path=url_path, json=json, **kwargs)
+        verifier["posted"].append((server_name, url_path))
+        if len(json.verify_responses) < 2:  # a server that aggregates only a complete row set
+            raise RuntimeError(f"expected 2 rows, got {len(json.verify_responses)}")
+        return MagicMock(verified={})
+
+    client.post = post
+
+    eval_cli._reverify_with_receipt({"config_paths": ["fixture.yaml"], "health_check_workers": 1}, config)
+
+    receipt = read_settle_receipt(Path(config.settle_receipt_fpath))
+    assert receipt["state"] == "completed" and receipt["error"] is None
+    assert {key: receipt[key] for key in ("judged", "settled", "withdrawn", "due_after")} == {
+        "judged": 1,
+        "settled": 0,
+        "withdrawn": 1,
+        "due_after": 1,
+    }
+    # Only the saved answer is graded again; the source run's metrics are recomputed after the pass.
+    assert verifier["posted"] == [("rs", "/verify")]
+    assert len(aggregation) == 1 and aggregation[0].input_glob == str(output)
+    assert receipt["metrics_recomputed"] is True and len(due_judge_failures(output)) == 1
 
 
 def test_a_health_check_that_reads_the_store_selection_gets_the_settled_history_as_is(

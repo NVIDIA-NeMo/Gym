@@ -351,6 +351,10 @@ class SimpleServer(BaseServer):
     _sandboxes_closed: bool = PrivateAttr(default=False)
 
     @property
+    def _primary_sandbox_provider_field(self) -> str:
+        return "sandbox_provider"
+
+    @property
     def sandboxes(self) -> "OwnedSandboxes":
         """The sandboxes this server owns on its ``sandbox_provider``, created on first use.
 
@@ -365,7 +369,7 @@ class SimpleServer(BaseServer):
             ValueError: If the server's config sets no ``sandbox_provider``.
             RuntimeError: If the server's shutdown has begun.
         """
-        return self._sandboxes_on("sandbox_provider")
+        return self._sandboxes_on(self._primary_sandbox_provider_field)
 
     def _sandboxes_on(self, provider_field: str) -> "OwnedSandboxes":
         owned = self._owned_sandboxes.get(provider_field)
@@ -426,6 +430,7 @@ class SimpleServer(BaseServer):
         from nemo_gym.sandbox.providers.registry import get_provider_class
         from nemo_gym.server_runtime.owned_sandboxes import (
             check_provider,
+            provider_reference,
             rule_hosts,
             sandbox_blocks,
             servers_sharing_hosts,
@@ -453,18 +458,21 @@ class SimpleServer(BaseServer):
                     "network rule is applied"
                 )
         if self.lends_sandboxes:
-            blocks_by_field.setdefault("sandbox_provider", [])
+            blocks_by_field.setdefault(self._primary_sandbox_provider_field, [])
         if not blocks_by_field:
             return
         global_config = self._global_config()
         for provider_field, blocks in blocks_by_field.items():
-            reference = getattr(self.config, provider_field, None)
+            # Servers may declare lending before they configure a provider.
+            if not blocks and provider_field not in type(self.config).model_fields and "." not in provider_field:
+                continue
+            reference = provider_reference(self.config, provider_field)
             if reference is None:
                 if any(block.network in NETWORK_RULES for block in blocks):
                     raise ValueError(f"{self.config.name} sets a network rule but no {provider_field} to apply it")
                 continue
             ((provider_name, provider_config),) = resolve_provider_config(reference, global_config).items()
-            lends = self.lends_sandboxes and provider_field == "sandbox_provider"
+            lends = self.lends_sandboxes and provider_field == self._primary_sandbox_provider_field
             check_provider(
                 get_provider_class(provider_name), configs=blocks, lends=lends, provider_config=provider_config
             )
