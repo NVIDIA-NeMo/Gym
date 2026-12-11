@@ -26,12 +26,20 @@ host-side effects.
 the sandbox from Resources through direct `SandboxAccess`, so Resources owns its cleanup. When no sandbox access is
 supplied, a NOOA agent configured with `sandbox_provider` can create and stop its own sandbox. NOOA prepares its
 runtime under `/opt/nemo-gym-nooa`, keeps session files under `/tmp/nemo-gym-nooa`, and executes in the task workdir.
+When the sandbox user cannot create or write `/opt/nemo-gym-nooa`, as in a task image that runs as a non-root
+user, NOOA prepares its runtime under `/tmp/nemo-gym-nooa-runtime-<uid>` instead, a directory only that user can
+write. A runtime already present under `/opt/nemo-gym-nooa` is reused in either case.
 NOOA closes its worker and session before Resources verifies; a Resources-owned sandbox remains available.
 Verification can inspect persisted artifacts after agent cleanup. Tasks whose verifier requires a
 NOOA-started service to remain live are not supported by this lifecycle.
 
 Cold runtime setup supports Linux x86_64 or aarch64 with glibc or musl, plus `bash`, `tar`, `gzip`, `sha256sum`,
-`flock`, `tee`, `mv` with `-T` support, and writable `/opt/nemo-gym-nooa` and `/tmp`. The controller supplies Python.
+`flock`, `tee`, `mv` with `-T` support, and a writable `/tmp`. A sandbox user who cannot write `/opt/nemo-gym-nooa`
+also needs `id`, `stat`, and a `/tmp` that allows executable files (not mounted `noexec`). That `/tmp` must be a real
+directory, not a symbolic link, belong to root or to the sandbox user and, when other users can write it, have the
+sticky bit, as the usual mode `1777` does; otherwise another user could replace the runtime. A task image whose
+ownership and permissions rule out both locations is refused once, with the reason, and is not retried; a `noexec`
+`/tmp` is found only during installation and fails as an ordinary setup error. The controller supplies Python.
 For an offline musl image, supply a matching `runtime_wheelhouse_musl` bundle; runtime setup checks the image's libc
 before selecting a bundle. Without an offline bundle, cold installation requires outbound package access.
 The NOOA SWE-bench Pro recipe instead requires a controller-prepared offline wheelhouse because its task sandbox
