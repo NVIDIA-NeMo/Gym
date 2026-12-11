@@ -2,9 +2,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# NT4 Super: NVFP4 experts, DWDP4/Prims prefill, TP1 x DP8/EP8 TRTLLM decode.
+# NT4 Super: NVFP4 experts, DWDP4/Prims prefill, TP1 TRTLLM decode (DP8/EP8 by default).
 # Ordinary CAKE execution, without ReplaySSM history buffers.
 NUM_SPECULATIVE_TOKENS="${NUM_SPECULATIVE_TOKENS:-7}"
+# Four local ranks per decode node: 8 spans two nodes; 16 spans four nodes.
+VLLM_DECODE_DP_SIZE="${VLLM_DECODE_DP_SIZE:-8}"
 
 # Use the checkpoint's sparse-attention settings and built-in Rust parsers.
 unset RAY_ADDRESS VLLM_SDSA_CONFIG VLLM_AGGREGATED_ARGS
@@ -95,7 +97,7 @@ VLLM_PREFILL_ARGS=(
     --dwdp-config '{"world_size":4,"port":29590,"timeout_seconds":3600,"merge_free":true}'
 )
 
-# Four DP ranks per node, across two nodes. Prefill owns the Mooncake lookup.
+# Four DP ranks per node, grouped by VLLM_DECODE_DP_SIZE. Prefill owns the Mooncake lookup.
 # MTP7 verifies eight positions per request; decode graphs capture through 2048.
 VLLM_DECODE_ARGS=(
     --enable-expert-parallel
@@ -123,7 +125,7 @@ VLLM_DECODE_ARGS=(
         }
     }'
     --tensor-parallel-size 1
-    --data-parallel-size 8
+    --data-parallel-size "$VLLM_DECODE_DP_SIZE"
     --data-parallel-size-local 4
     --speculative-config "{\"method\":\"mtp\",\"num_speculative_tokens\":${NUM_SPECULATIVE_TOKENS},\"rejection_sample_method\":\"standard\"}"
     --max-num-batched-tokens 2048
