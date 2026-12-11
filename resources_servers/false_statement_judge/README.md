@@ -34,8 +34,9 @@ Ported from [eth-sri/matharena](https://github.com/eth-sri/matharena):
   from `configs/judges/arxiv_judge_gemini_38_flash.yaml`, including the cap
   for a repair that directly contradicts the true reference statement.
 * The three prompt fields match what `solvers/judges/simple_judge.py` fills in.
-* The verdict parser keeps the first integer `<points>` block and caps the score
-  at the configured rubric maximum.
+* The default parser keeps the first integer `<points>` block and caps the score
+  at the configured rubric maximum. October grades the final assistant message
+  and requires a single in-range `<points>` verdict within three judge attempts.
 * `points → reward` reproduces the `points_judge_1 → correct` mapping in
   MathArena's published `*_outputs` datasets.
 

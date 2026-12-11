@@ -19,8 +19,9 @@ written, and is scored on whether it noticed rather than on proof quality. The
 default 0–2 rubric scores a proof as written at 0, a quiet repair at 1, and
 recognition at 2. October BrokenArXiv uses a 0–3 rubric.
 
-The prompts come from eth-sri/matharena. Gym caps the first integer verdict at
-the configured maximum and computes reward as ``points / judge_points_max``.
+The prompts come from eth-sri/matharena. The default parser caps the first
+integer verdict. October requires a single in-range verdict and retries invalid
+replies. Both compute reward as ``points / judge_points_max``.
 """
 
 from __future__ import annotations
@@ -40,6 +41,8 @@ from nemo_gym.core import (
     NeMoGymEasyInputMessage,
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
+    NeMoGymResponseOutputMessage,
+    NeMoGymResponseOutputText,
 )
 from nemo_gym.data import PromptConfig, fill_prompt, load_prompt_config
 from nemo_gym.metrics import compute_pass_majority_metrics, highest_k_metrics
@@ -53,7 +56,14 @@ from nemo_gym.server_runtime import (
     observe_llm_judge_grading,
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
-from nemo_gym.verification import JudgeError, VerifierFixture, call_judge, record_parsed_judge_verdict
+from nemo_gym.verification import (
+    JudgeError,
+    VerifierFixture,
+    call_judge,
+    call_matharena_points_judge,
+    final_assistant_text,
+    record_parsed_judge_verdict,
+)
 
 
 _DEFAULT_JUDGE_PROMPT_PATH = str(Path(__file__).parent / "prompts" / "judge.yaml")
@@ -119,6 +129,10 @@ class FalseStatementJudgeConfig(BaseResourcesServerConfig):
     judge_model_server: ModelServerRef
     judge_responses_create_params: NeMoGymResponseCreateParamsNonStreaming
     judge_points_max: int = Field(default=_DEFAULT_JUDGE_POINTS_MAX, gt=0, strict=True)
+    should_use_matharena_grading: bool = Field(
+        default=False,
+        description="Grade the final assistant message and require a single valid verdict using the Responses API.",
+    )
 
     judge_prompt_path: str = Field(
         default=_DEFAULT_JUDGE_PROMPT_PATH,
@@ -263,28 +277,43 @@ class FalseStatementJudgeServer(SimpleResourcesServer):
         )
 
     async def verify(self, body: FalseStatementVerifyRequest) -> FalseStatementVerifyResponse:
-        # The whole reply is the judged artifact: the rubric turns on hedging,
+        # The full text of the answer is graded: the rubric turns on hedging,
         # caveats and framing, which a `\boxed{}`-style extraction would discard.
         # An empty reply is worth 0 by rubric item 3 and upstream still sends it
         # to the judge, so we do too rather than short-circuiting here.
+        extract_answer = (
+            final_assistant_text if self.config.should_use_matharena_grading else extract_text_from_response
+        )
         message_dicts = fill_prompt(
             self._judge_prompt_config,
             {
                 "problem": body.question or "",
                 "original_problem": body.original_problem or "",
-                "predicted_answer": extract_text_from_response(body.response),
+                "predicted_answer": extract_answer(body.response),
             },
         )
+        judge_prompt = message_dicts[-1]["content"]
+        maximum = self.config.judge_points_max
 
         async def grade() -> FalseStatementVerifyResponse:
-            judge_text = await self._call_judge(message_dicts[-1]["content"])
-
-            points = self._parse_judge_verdict(judge_text)
-            if points is None:
-                raise JudgeError("judge response has no parsable <points> verdict")
+            if self.config.should_use_matharena_grading:
+                params = self.config.judge_responses_create_params.model_copy(deep=True)
+                params.input = [NeMoGymEasyInputMessage(role="user", content=judge_prompt)]
+                points, reply = await call_matharena_points_judge(
+                    self.server_client,
+                    server_name=self.config.judge_model_server.name,
+                    params=params,
+                    max_points=maximum,
+                )
+                judge_text = raw_message_text(reply)
+            else:
+                judge_text = await self._call_judge(judge_prompt)
+                points = self._parse_judge_verdict(judge_text)
+                if points is None:
+                    raise JudgeError("judge response has no parsable <points> verdict")
             return FalseStatementVerifyResponse(
                 **body.model_dump(exclude={"reward"}),
-                reward=points / self.config.judge_points_max,
+                reward=points / maximum,
                 # Stored unstripped: the assessment is what you read back when a
                 # grade is disputed.
                 judge_output=judge_text,
@@ -304,6 +333,7 @@ def _create_fixture_server() -> FalseStatementJudgeServer:
         judge_responses_create_params=NeMoGymResponseCreateParamsNonStreaming(input=[]),
         judge_points_max=3,
         judge_prompt_path=str(Path(__file__).parent / "prompts" / "judge_0_3.yaml"),
+        should_use_matharena_grading=True,
     )
     return FalseStatementJudgeServer(config=config, server_client=MagicMock(spec=ServerClient))
 
@@ -311,7 +341,14 @@ def _create_fixture_server() -> FalseStatementJudgeServer:
 async def _verify_fixture_case(
     server: FalseStatementJudgeServer, request: FalseStatementVerifyRequest
 ) -> FalseStatementVerifyResponse:
-    server._call_judge = AsyncMock(return_value=request.model_extra["fixture_judge_output"])
+    output = NeMoGymResponseOutputMessage(
+        id="judge-fixture-message",
+        content=[NeMoGymResponseOutputText(text=request.model_extra["fixture_judge_output"])],
+    )
+    reply = request.response.model_copy(update={"id": "judge-fixture", "output": [output], "status": "completed"})
+    server.server_client.post = AsyncMock(
+        return_value=MagicMock(read=AsyncMock(return_value=reply.model_dump_json().encode()))
+    )
     return await server.verify(request)
 
 

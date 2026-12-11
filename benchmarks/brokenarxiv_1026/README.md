@@ -46,5 +46,6 @@ five-minute final-answer window are deferred.
 
 The [October rubric](../../resources_servers/false_statement_judge/prompts/judge_0_3.yaml)
 caps the score at 1 point when the model claims a repair that directly
-contradicts the true reference statement. Gym uses Luna medium and keeps its
-first-match, capped verdict parser.
+contradicts the true reference statement. Gym sends the final assistant message
+to Luna medium and accepts one valid 0–3 verdict, retrying invalid replies up
+to twice.

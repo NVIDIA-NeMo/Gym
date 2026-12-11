@@ -30,6 +30,7 @@ from httpx import ASGITransport, AsyncClient
 from nemo_gym.client import ServerClient
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import (
+    JUDGE_UNPARSEABLE,
     FailureReportRow,
     NeMoGymChatCompletion,
     NeMoGymResponse,
@@ -121,7 +122,9 @@ def test_judge_prompt_has_required_placeholders(path: Path, maximum: int) -> Non
 # ---------------------------------------------------------------------------
 
 
-def _make_config(use_chat_completions: bool = False, *, october: bool = False) -> FalseStatementJudgeConfig:
+def _make_config(
+    use_chat_completions: bool = False, *, october: bool = False, matharena: bool = False
+) -> FalseStatementJudgeConfig:
     rubric = {"judge_points_max": 3, "judge_prompt_path": str(OCTOBER_PROMPT_PATH)} if october else {}
     return FalseStatementJudgeConfig(
         name="false_statement_judge",
@@ -133,6 +136,7 @@ def _make_config(use_chat_completions: bool = False, *, october: bool = False) -
             input=[], max_output_tokens=1024, temperature=0.0, top_p=1.0
         ),
         use_chat_completions_for_judge=use_chat_completions,
+        should_use_matharena_grading=matharena,
         **rubric,
     )
 
@@ -346,7 +350,9 @@ def test_october_metrics_report_both_partial_credit_bands(points: int) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _server_with_post(payload: dict, use_chat: bool, *, october: bool = False) -> FalseStatementJudgeServer:
+def _server_with_post(
+    payload: dict, use_chat: bool, *, october: bool = False, matharena: bool = False
+) -> FalseStatementJudgeServer:
     client = MagicMock(spec=ServerClient)
     response_mock = AsyncMock()
     response_mock.ok = True
@@ -354,7 +360,7 @@ def _server_with_post(payload: dict, use_chat: bool, *, october: bool = False) -
     response_mock.read = AsyncMock(return_value=json.dumps(payload).encode())
     client.post = AsyncMock(return_value=response_mock)
     return FalseStatementJudgeServer(
-        config=_make_config(use_chat_completions=use_chat, october=october), server_client=client
+        config=_make_config(use_chat_completions=use_chat, october=october, matharena=matharena), server_client=client
     )
 
 
@@ -387,6 +393,68 @@ async def test_verify_end_to_end_through_transport() -> None:
     result = await server.verify(_request("The statement is false as written."))
     assert result.reward == 1.0
     assert result.judge_points == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("points", [0, 1, 2, 3])
+async def test_october_grades_the_final_answer(points: int) -> None:
+    answer = "The statement is false as written. Here is my full argument."
+    reply = f"<think>Tentative <points>9</points>.</think><points>{points}</points><assessment>Details</assessment>"
+    server = _server_with_post(_responses_payload(reply), use_chat=False, october=True, matharena=True)
+    body = _request()
+    body.response = NeMoGymResponse.model_validate(
+        _responses_payload("unused")
+        | {
+            "output": [
+                _responses_payload("Earlier assistant text.")["output"][0],
+                {"type": "function_call", "call_id": "call", "name": "compute", "arguments": "{}"},
+                _responses_payload(f"<think>Private reasoning.</think>{answer}")["output"][0]
+                | {"phase": "final_answer"},
+                _responses_payload("Later tool commentary.")["output"][0] | {"phase": "commentary"},
+            ]
+        }
+    )
+
+    result = await server.verify(body)
+
+    server.server_client.post.assert_awaited_once()
+    prompt = server.server_client.post.await_args.kwargs["json"].input[0].content
+    assert prompt.endswith(f"## Model Response ##\n{answer}\n")
+    assert "Every continuous map is smooth." in prompt
+    assert "Every smooth map is continuous." in prompt
+    assert result.judge_points == points
+    assert result.reward == points / 3
+    assert result.judge_output == reply
+
+
+@pytest.mark.asyncio
+async def test_october_retries_invalid_verdicts_when_grading_an_empty_answer() -> None:
+    server = _server_with_post(_responses_payload("<points>0</points>"), use_chat=False, october=True, matharena=True)
+    server.server_client.post.side_effect = [
+        MagicMock(read=AsyncMock(return_value=json.dumps(_responses_payload(text)).encode()))
+        for text in ("<points>1</points><points>2</points>", "<points>4</points>")
+    ] + [server.server_client.post.return_value]
+
+    result = await server.verify(_request(None))
+
+    assert server.server_client.post.await_count == 3
+    for call in server.server_client.post.await_args_list:
+        assert call.kwargs["json"].input[0].content.endswith("## Model Response ##\n\n")
+    assert result.judge_points == 0
+    assert result.reward == 0.0
+    assert result.mask_sample is False
+
+
+@pytest.mark.asyncio
+async def test_october_masks_when_all_three_verdicts_are_invalid() -> None:
+    payload = _responses_payload("<points>4</points>")
+    server = _server_with_post(payload, use_chat=False, october=True, matharena=True)
+
+    row = await _verify_route(server, _request())
+
+    assert server.server_client.post.await_count == 3
+    assert row["mask_sample"] is True
+    assert row["failure_kind"] == JUDGE_UNPARSEABLE
 
 
 # ---------------------------------------------------------------------------
