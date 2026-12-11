@@ -10,7 +10,9 @@ import sys
 from pathlib import Path
 
 import pytest
+from omegaconf import OmegaConf
 
+from nemo_gym.metrics.inference_metrics import InferenceMetricsConfig
 from nemo_gym.orchestration.api import SubmitConfig
 from nemo_gym.orchestration.executors.slurm import script as renderer
 
@@ -59,7 +61,10 @@ def test_serving_and_evaluation_share_job_and_stop_each_other(tmp_path: Path, mo
             },
             "driver": {
                 "container": "evaluation.sqsh",
-                "env": {"GYM_SERVING_BASE_URL": "runtime:GYM_SERVING_BASE_URL"},
+                "env": {
+                    "GYM_SERVING_BASE_URL": "runtime:GYM_SERVING_BASE_URL",
+                    "GYM_SERVING_INFERENCE_METRICS": "runtime:GYM_SERVING_INFERENCE_METRICS",
+                },
                 "benchmarks": {"tasks": {"run": {"policy_base_url": "http://unused"}}},
             },
             "job": {"output_path": str(tmp_path)},
@@ -92,7 +97,7 @@ from pathlib import Path
 root=Path(os.environ["TEST_ROOT"])
 is_eval="--container-image=evaluation.sqsh" in sys.argv
 role="evaluation" if is_eval else "serving"
-(root/(role+".json")).write_text(json.dumps({"args":sys.argv[1:],"job":os.environ["SLURM_JOB_ID"],"router":os.environ.get("GYM_SERVING_BASE_URL")}))
+(root/(role+".json")).write_text(json.dumps({"args":sys.argv[1:],"job":os.environ["SLURM_JOB_ID"],"router":os.environ.get("GYM_SERVING_BASE_URL"),"metrics":os.environ.get("GYM_SERVING_INFERENCE_METRICS")}))
 def stop(signum,frame):
     (root/(role+".stopped")).touch()
     sys.exit(143)
@@ -126,6 +131,10 @@ while True:
         "VLLM_CONFIG": "/unused/config.sh",
         "NUM_PREFILL_NODES": "1",
         "NUM_DECODE_NODES": "1",
+        "VLLM_PREFILL_ENGINES_PER_NODE": "4",
+        "ENABLE_MOONCAKE": "1",
+        "ENABLE_MOONCAKE_DISK_OFFLOAD": "1",
+        "MOONCAKE_SSD_PATH": "/ssd",
         "EXPERIMENT_NAME": "test",
         "GYM_PYTHON": sys.executable,
         "EVAL_JOB_SCRIPT": str(job_script),
@@ -154,6 +163,20 @@ while True:
     evaluation = json.loads((tmp_path / "evaluation.json").read_text())
     assert serving["job"] == evaluation["job"] == "12345"
     assert evaluation["router"] == "http://10.0.0.1:8000/v1"
+    monkeypatch.setenv("GYM_SERVING_INFERENCE_METRICS", evaluation["metrics"])
+    decoded = OmegaConf.create({"inference_metrics": "${oc.create:${oc.env:GYM_SERVING_INFERENCE_METRICS}}"})
+    metrics = InferenceMetricsConfig.model_validate(OmegaConf.to_container(decoded, resolve=True)["inference_metrics"])
+    assert metrics.enabled
+    assert {name: str(url) for name, url in metrics.endpoints.items()} == {
+        **{f"node{i}": f"http://inference-1:{8001 + i}/metrics" for i in range(4)},
+        "node4": "http://inference-2:8001/metrics",
+    }
+    assert str(metrics.router_endpoints["main"]) == "http://inference-1:29000/metrics"
+    assert str(metrics.mooncake_endpoint) == "http://inference-1:9003/metrics"
+    assert {name: str(url) for name, url in metrics.mooncake_client_endpoints.items()} == {
+        "ssd0": "http://inference-1:9300/metrics",
+        "ssd1": "http://inference-2:9300/metrics",
+    }
     assert "--nodelist=inference-2" in evaluation["args"]
     assert "--gpus=0" in evaluation["args"]
     assert (tmp_path / ("evaluation.stopped" if server_status else "serving.stopped")).exists()

@@ -280,6 +280,49 @@ if (( should_run_eval )); then
     printf -v eval_arguments '%q ' "$@"
 fi
 
+# Produce one compact JSON object so external evaluation drivers can decode it from
+# their runtime environment. Ordinary Gym evaluation uses the same target list.
+inference_metrics_command=$(cat <<EOF
+python3 - "$VLLM_MODE" "$VLLM_PD_DEPLOYMENT_MODE" "$VLLM_AGGREGATED_MULTINODE" \\
+    "$NUM_PREFILL_NODES" "$VLLM_PREFILL_ENGINES_PER_NODE" "$VLLM_DECODE_ENGINES_PER_NODE" \\
+    "$ENABLE_MOONCAKE" "$ENABLE_MOONCAKE_DISK_OFFLOAD" "$VLLM_CACHE_INVENTORY_INTERVAL" \\
+    "\$ROUTER_NODE" "\${nodes[@]}" <<'PY'
+import json
+import sys
+
+mode, deployment, multinode = sys.argv[1:4]
+prefill_nodes, prefill_engines, decode_engines = map(int, sys.argv[4:7])
+mooncake, disk_offload, inventory_interval = map(int, sys.argv[7:10])
+router, *nodes = sys.argv[10:]
+if not nodes:
+    raise ValueError("Inference metrics requires at least one serving node")
+endpoints = {}
+for index, node in enumerate(nodes):
+    has_api = (deployment != "coupled" or index in (0, prefill_nodes)) and (multinode == "0" or index == 0)
+    if has_api:
+        engines = prefill_engines
+        replica = index * engines
+        if mode == "pd" and index >= prefill_nodes:
+            engines = decode_engines
+            replica = prefill_nodes * prefill_engines + (index - prefill_nodes) * engines
+        for engine in range(engines):
+            endpoints[f"node{replica + engine}"] = f"http://{node}:{$WORKER_SERVER_PORT + engine}/metrics"
+metrics = {
+    "enabled": True,
+    "endpoints": endpoints,
+    "router_endpoints": {"main": f"http://{router}:$ROUTER_METRICS_PORT/metrics"},
+}
+if inventory_interval > 0:
+    metrics.update(cache_inventory=True, cache_inventory_interval_s=inventory_interval)
+if mooncake:
+    metrics["mooncake_endpoint"] = f"http://{nodes[0]}:9003/metrics"
+    if disk_offload:
+        metrics["mooncake_client_endpoints"] = {f"ssd{i}": f"http://{node}:9300/metrics" for i, node in enumerate(nodes)}
+print(json.dumps(metrics, separators=(",", ":")))
+PY
+EOF
+)
+
 eval_command=$(cat <<EOF
 set -euo pipefail
 
@@ -311,43 +354,9 @@ inference_metrics_config="results/\$experiment_name/inference-metrics.yaml"
 mkdir -p "\$(dirname "\$inference_metrics_config")"
 read -r -a nodes <<< "\$ALL_NODES"
 {
-    printf 'inference_metrics:\n  enabled: true\n  endpoints:\n'
-    for node_index in "\${!nodes[@]}"; do
-        # Coupled tiers expose one API server each; other ranks are headless.
-        if [[ "$VLLM_PD_DEPLOYMENT_MODE" == coupled ]] && \
-            (( node_index != 0 && node_index != $NUM_PREFILL_NODES )); then
-            continue
-        fi
-        # One multi-node engine: node 0 serves the API; every other rank is headless and has no endpoint to scrape.
-        if [[ "$VLLM_AGGREGATED_MULTINODE" != 0 ]] && (( node_index != 0 )); then
-            continue
-        fi
-        engines_per_node=$VLLM_PREFILL_ENGINES_PER_NODE
-        replica_index=\$((node_index * engines_per_node))
-        if [[ "$VLLM_MODE" == pd ]] && (( node_index >= $NUM_PREFILL_NODES )); then
-            engines_per_node=$VLLM_DECODE_ENGINES_PER_NODE
-            replica_index=\$(($NUM_PREFILL_NODES * $VLLM_PREFILL_ENGINES_PER_NODE + (node_index - $NUM_PREFILL_NODES) * engines_per_node))
-        fi
-        for (( engine_index = 0; engine_index < \$engines_per_node; engine_index++ )); do
-            worker_port=\$(( $WORKER_SERVER_PORT + engine_index ))
-            printf '    node%s: "http://%s:%s/metrics"\n' \
-                "\$replica_index" "\${nodes[node_index]}" "\$worker_port"
-            replica_index=\$((replica_index + 1))
-        done
-    done
-    if (( $VLLM_CACHE_INVENTORY_INTERVAL > 0 )); then
-        printf '  cache_inventory: true\n  cache_inventory_interval_s: %s\n' "$VLLM_CACHE_INVENTORY_INTERVAL"
-    fi
-    printf '  router_endpoints:\n    main: "http://%s:$ROUTER_METRICS_PORT/metrics"\n' "\$ROUTER_NODE"
-    if (( $ENABLE_MOONCAKE )); then
-        printf '  mooncake_endpoint: "http://%s:9003/metrics"\n' "\${nodes[0]}"
-        if (( $ENABLE_MOONCAKE_DISK_OFFLOAD )); then
-            printf '  mooncake_client_endpoints:\n'
-            for node_index in "\${!nodes[@]}"; do
-                printf '    ssd%s: "http://%s:9300/metrics"\n' "\$node_index" "\${nodes[node_index]}"
-            done
-        fi
-    fi
+    printf '{"inference_metrics":'
+$inference_metrics_command
+    printf '}\n'
 } > "\$inference_metrics_config"
 gym_config_args+=(--config "\$inference_metrics_config")
 
@@ -1541,6 +1550,11 @@ if (( $should_run_eval )); then
     if [[ -n "\$EVAL_JOB_SCRIPT" ]]; then
         # The rendered evaluation script owns its srun, image, prepare and export commands.
         # Its #SBATCH directives are comments here; serving owns the allocation.
+        ROUTER_NODE="\${nodes[0]}"
+        GYM_SERVING_INFERENCE_METRICS=\$(
+$inference_metrics_command
+        )
+        export GYM_SERVING_INFERENCE_METRICS
         export GYM_EVAL_NODE="\$EVAL_NODE"
         export GYM_SERVING_BASE_URL="http://\$(getent hosts "\${nodes[0]}" | awk 'NR == 1 {print \$1}'):$ROUTER_SERVER_PORT/v1"
         (
