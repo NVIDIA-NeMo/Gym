@@ -1,0 +1,48 @@
+# Apptainer sandbox provider config.
+#
+# `sandbox` is the instance name an agent references via `sandbox_provider:
+# sandbox`; the child key `apptainer` selects the provider class and its value is
+# passed to the provider constructor.
+#
+# Every shipped provider config binds the same name `sandbox`, so swapping
+# providers is swapping this config path in `+config_paths` (no agent edit).
+# `gym eval run --sandbox` only applies to Harbor targets; a resources-server
+# benchmark imports this file in its own `config_paths`.
+#
+# Apptainer runs rootless with no daemon. Set NEMO_GYM_APPTAINER_BIN to the
+# directory holding `apptainer` for a relocatable (unprivileged) install;
+# leave it unset to use `apptainer` from PATH.
+#
+# `default_metadata` (optional) is merged into every sandbox's spec metadata
+# (SandboxSpec.metadata); an agent's own sandbox_spec.metadata overrides it.
+# `ttl_s` in a sandbox spec is ignored by this provider.
+sandbox:
+  default_metadata:
+    sandbox-api: apptainer-cli
+  apptainer:
+    bin_path: ${oc.env:NEMO_GYM_APPTAINER_BIN,null}
+    create:
+      # Apptainer forwards the host environment into the container by default,
+      # and the provider launches the CLI with the host env. --cleanenv on both
+      # instance start and every exec keeps host variables (including API keys)
+      # out of the container; --containall isolates /tmp and IPC; --no-home
+      # never mounts the user's home directory.
+      extra_start_args: [--containall, --cleanenv, --no-home]
+      # Unprivileged installs usually lack cgroup delegation, so CPU/memory
+      # limits are off by default; turn them on where cgroups v2 is delegated.
+      apply_resource_limits: false
+      start_timeout_s: 600
+    exec:
+      extra_exec_args: [--cleanenv]
+      # Running as root inside the container uses --fakeroot, which needs
+      # unprivileged user namespaces. Clusters that forbid them (uploads then
+      # fail) need this off; commands run as the invoking user instead.
+      fakeroot_for_root: false
+      default_timeout_s: 1200
+      concurrency: 32
+    # Defense in depth: the apptainer CLI process itself gets only these host
+    # variables, so credentials in the host env never reach it even if a
+    # --cleanenv flag is dropped. Add a variable only if apptainer needs it,
+    # and never an APPTAINERENV_* / SINGULARITYENV_* name (those inject into
+    # the container). Remove the key to give the CLI a full host-env copy.
+    subprocess_env_allowlist: [PATH, HOME, USER, LOGNAME, LANG, TZ, TMPDIR, APPTAINER_CACHEDIR, APPTAINER_TMPDIR]

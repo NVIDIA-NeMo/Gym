@@ -99,6 +99,25 @@ apptainer:
     deadline_s: 120
 ```
 
+### Shipped config
+
+`nemo_gym/sandbox/providers/apptainer/configs/apptainer.yaml` binds the shared `sandbox:` instance name
+like every sibling provider. Add it to `config_paths` (or `+config_paths=[...]`) and point an agent's
+`sandbox_provider` at `sandbox`. `gym eval run --sandbox` only applies to Harbor targets, so a
+resources-server benchmark imports this file in its own config. Set `NEMO_GYM_APPTAINER_BIN` to the
+directory holding `apptainer` for a relocatable (unprivileged) install.
+
+The defaults are conservative: `--cleanenv` on instance start and on every exec (an exec without it
+inherits the CLI process environment), `--containall --no-home`, resource limits off (unprivileged
+installs often lack cgroup delegation), and `fakeroot_for_root: false` for clusters without unprivileged
+user namespaces. The host network is shared with the container, so isolation comes from this
+configuration, not from the network.
+
+`subprocess_env_allowlist` limits the host variables the apptainer CLI process itself receives. With it
+set, credentials in the host environment never reach the apptainer process even if a `--cleanenv` flag
+is dropped; names starting with `APPTAINERENV_` or `SINGULARITYENV_` are rejected because they inject
+into the container. Leave it unset to give the CLI a full copy of the host environment.
+
 ### `create` — `ApptainerCreateConfig`
 
 Settings for starting the instance (`apptainer instance start`).
