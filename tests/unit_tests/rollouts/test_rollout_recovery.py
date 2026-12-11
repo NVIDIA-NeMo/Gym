@@ -2704,9 +2704,11 @@ async def test_a_failed_run_caused_by_unrecorded_creates_stops_the_run_with_rout
     assert saved["_ng_unrouted_run_error"] is True
 
 
-async def test_the_unrecorded_create_stop_keeps_the_outcomes_already_completed(tmp_path, monkeypatch):
+@pytest.mark.parametrize("task_1", ["replies", "raises"])
+async def test_the_unrecorded_create_stop_keeps_the_outcomes_already_completed(tmp_path, monkeypatch, task_1):
     """Rollouts that finished while the stop's result was collected are saved, not dropped with it; only unfinished
-    ones are cancelled. A resume then runs the stopped and the cancelled tasks."""
+    ones are cancelled. One that finished by raising leaves the typed stop in place. A resume then runs the stopped,
+    raised and cancelled tasks."""
     from nemo_gym.core.typed_exceptions import failure_report_for
     from nemo_gym.rollouts.rollout_recovery import IncompleteEvaluationError
     from nemo_gym.rollouts.rollout_store import RolloutStore
@@ -2730,6 +2732,8 @@ async def test_the_unrecorded_create_stop_keeps_the_outcomes_already_completed(t
             await asyncio.Event().wait()  # still running at the stop
         if stopped["stop"]:
             await released.wait()
+            if task_1 == "raises" and task == "1":
+                raise RuntimeError("the client failed while the stop was collected")
         return FakeResponse(200, identity | {"result": {"reward": 1.0}})
 
     client = install_fake_server_client(monkeypatch, AsyncMock(side_effect=post))
@@ -2748,7 +2752,9 @@ async def test_the_unrecorded_create_stop_keeps_the_outcomes_already_completed(t
 
     assert raised.value.failure_kind == "provider_create_unrecorded"
     store = RolloutStore.read(Path(config.output_jsonl_fpath))
-    assert sorted(row["_ng_task_index"] for row in store.selected("success")) == [0, 1]
+    assert sorted(row["_ng_task_index"] for row in store.selected("success")) == (
+        [0, 1] if task_1 == "replies" else [0]
+    )
 
     stopped["stop"] = False
     config.resume_from_cache = True

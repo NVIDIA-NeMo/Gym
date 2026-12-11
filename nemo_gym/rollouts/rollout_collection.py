@@ -2100,6 +2100,17 @@ def _sandbox_creates_unrecorded_stop() -> IncompleteEvaluationError:
     )
 
 
+def _holds_outcome(future: Future) -> bool:
+    """Whether a rollout drained at a stop has an outcome to record. One that raised is logged and left out, so the run
+    still ends with its typed stop."""
+    if future.cancelled():
+        return False
+    if (error := future.exception()) is not None:
+        logger.warning("A rollout drained at the run's stop raised; it has no result", exc_info=error)
+        return False
+    return True
+
+
 def _protocol_violation_stop(server: str, answered: int) -> IncompleteEvaluationError:
     """The end of a run whose environment server has answered every request so far with a reply the collector cannot
     use: the producer is wrong, and no attempt can change that."""
@@ -5422,7 +5433,7 @@ executions → not run again (left to recovery)
                     unrecorded_stop = _sandbox_creates_unrecorded_stop()
                     # Stop admission and keep the outcomes already completed, through the same bookkeeping as the rest.
                     drained = await dispatches.aclose_and_drain() if hasattr(dispatches, "aclose_and_drain") else ()
-                    pending_results = (task for task in drained if not task.cancelled())
+                    pending_results = (task for task in drained if _holds_outcome(task))
 
                 if batch_tracker is not None and getattr(batch_tracker, "enabled", True):
                     batch_tracker.write_status(batch_completed_rows, batch_failure_rows)
