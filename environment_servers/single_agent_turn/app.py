@@ -65,6 +65,7 @@ from nemo_gym.core import (
     PROVIDER_OOM_KILLED,
     SAVED_FAILURE_REPORT_KEY,
     SESSION_LOST,
+    EnvironmentFailureDetails,
     FailureBoundary,
     FailureReport,
     FailureReportRow,
@@ -731,28 +732,29 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
         if stage == "invoke_agent":
             await self.checkpoint_boundary(request, {"next": "invoke_agent", "handles": handles.model_dump()})
             # The agent parks at its own boundaries and continues from them after a restore.
-            policy_timer = None
             try:
                 async with self.checkpoint_step(request, "replay"):
                     if (seconds := self.config.policy_deadline_seconds) is None:
                         agent_response = await self._invoke_agent(request, handles)
                     else:
                         policy_timer = asyncio.timeout(seconds)
-                        async with policy_timer:
-                            agent_response = await self._invoke_agent(
-                                request, handles, deadline_notice=self._policy_deadline_notice(seconds)
-                            )
-            except TimeoutError as error:
-                if policy_timer is None or not policy_timer.expired():
-                    raise
-                raise handled_episode_failure(
-                    failure_kind=AGENT_TIMEOUT,
-                    failure_reason="Policy deadline expired before the agent returned a final answer",
-                    stage="agent",
-                    operation="episode",
-                    terminal=True,
-                    evidence={"counts_as_zero": True},
-                ) from error
+                        try:
+                            async with policy_timer:
+                                agent_response = await self._invoke_agent(
+                                    request, handles, deadline_notice=self._policy_deadline_notice(seconds)
+                                )
+                        except TimeoutError as error:
+                            if not policy_timer.expired():
+                                raise
+                            raise handled_episode_failure(
+                                failure_kind=AGENT_TIMEOUT,
+                                failure_reason="Policy deadline expired before the agent returned a final answer",
+                                stage="agent",
+                                operation="episode",
+                                details=EnvironmentFailureDetails(policy_deadline_seconds=seconds),
+                                terminal=True,
+                                evidence={"counts_as_zero": True},
+                            ) from error
             except NgFailureEvent as failure:
                 if not is_handled_episode_failure(failure):
                     raise

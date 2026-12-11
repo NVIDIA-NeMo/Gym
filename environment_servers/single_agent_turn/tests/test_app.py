@@ -133,6 +133,16 @@ async def test_policy_deadline_only_bounds_the_solver(outcome: str) -> None:
     request.task.task_input.responses_create_params = NeMoGymResponseCreateParamsNonStreaming(input=original_input)
     if outcome == "policy_deadline":
         client.slow_path = "/ng-rollout/rollout-a2/v1/responses"
+        observations = AgentObservationBundle(source="codex")
+        trajectory = TrajectoryRecord(task_id="task", rollout_id="rollout", turns=[])
+        close_body = orjson.loads(client.responses[3].body)
+        client.responses[3] = _Response(
+            close_body
+            | {
+                "agent_observations": observations.model_dump(mode="json"),
+                "trajectory": trajectory.model_dump(mode="json"),
+            }
+        )
     elif outcome == "transport_timeout":
         client.fail_path = "/ng-rollout/rollout-a2/v1/responses"
     elif outcome == "seed_slow":
@@ -167,8 +177,15 @@ async def test_policy_deadline_only_bounds_the_solver(outcome: str) -> None:
         if outcome == "policy_deadline":
             assert reply.failure.failure_kind == "agent_timeout"
             assert reply.failure.terminal
-            assert reply.failure_report.events[reply.failure_report.failure_id].failure_kind == "agent_timeout"
+            event = reply.failure_report.events[reply.failure_report.failure_id]
+            assert event.failure_kind == "agent_timeout"
+            assert event.details.policy_deadline_seconds == environment.config.policy_deadline_seconds
             assert flat["_ng_failure_counts_as_zero"] is True
+            assert flat["_ng_failure_events"][flat["_ng_failure_id"]]["details"] == {"policy_deadline_seconds": 0.1}
+            assert reply.failure.agent_observations == observations
+            assert reply.failure.trajectory == trajectory
+            assert flat["ng_agent_observations"] == observations.model_dump(mode="json")
+            assert flat["ng_trajectory"] == trajectory.model_dump(mode="json")
         else:
             assert "counts_as_zero" not in reply.failure.model_dump()
             assert "_ng_failure_counts_as_zero" not in flat

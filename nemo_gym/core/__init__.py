@@ -84,6 +84,7 @@ if TYPE_CHECKING:
         validate_failure_kind,
     )
     from nemo_gym.core.failure_records import (
+        EnvironmentFailureDetails,
         EpisodeFailure,
         FailureBoundary,
         FailureEvent,
@@ -211,6 +212,7 @@ _PUBLIC_API = {
     "ENVIRONMENT_SERVER_FAILED": "failure_kinds",
     "EPISODE_FAILED": "failure_kinds",
     "GIT_WORKTREE_COMMIT_REJECTED": "failure_kinds",
+    "EnvironmentFailureDetails": "failure_records",
     "EpisodeFailure": "failure_records",
     "EpisodeId": "episode_types",
     "FailureBoundary": "failure_records",

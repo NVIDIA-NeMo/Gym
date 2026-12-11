@@ -17028,7 +17028,7 @@ class TestEnrichRunResult:
         }
 
     @staticmethod
-    def _store_call(capture_dir: Path, rollout_id: str, call_id: str, text: str) -> None:
+    def _store_call(capture_dir: Path, rollout_id: str, call_id: str, text: str, *, status_code: int = 200) -> None:
         from nemo_gym.models.model_call_capture import CaptureStore
 
         message = {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]}
@@ -17040,7 +17040,7 @@ class TestEnrichRunResult:
                 "model_ref": {"type": "responses_api_models", "name": "policy_model"},
                 "request": {"input": [{"role": "user", "content": "hi"}]},
                 "response": {"id": f"resp-{call_id}", "output": [message], "usage": {"input_tokens": 5}},
-                "status_code": 200,
+                "status_code": status_code,
             },
         )
 
@@ -17340,6 +17340,41 @@ class TestEnrichRunResult:
 
         assert reply["result"] == {"reward": 1.0} and reply["episode_id"]["rollout_id"] == "g1_g0_a0"
         assert [call["model_call_id"] for call in reply["ng_model_call_capture"]["calls"]] == ["c1"]
+
+    @pytest.mark.parametrize("terminal", [True, False], ids=["policy-deadline-zero", "already-nonterminal"])
+    async def test_reflects_only_reclassified_typed_policy_deadline(self, tmp_path: Path, terminal: bool) -> None:
+        from nemo_gym.core.typed_exceptions import NgFailureEvent, failure_report_for
+        from nemo_gym.rollouts.rollout_collection import _enrich_returned_result
+
+        self._store_call(tmp_path, "g1_g0_a0", "c1", "provider unavailable", status_code=503)
+        task_id = {"taskset": "ds", "task_id": "instance"}
+        row = self._row() | {"task_id": task_id, "task_input": {"responses_create_params": {"input": "solve"}}}
+        event = NgFailureEvent(
+            boundary="environment",
+            failure_kind="agent_timeout",
+            failure_reason="Policy deadline expired",
+            operation="episode",
+            stage="agent",
+        )
+        reply = {
+            "episode_id": {"rollout_id": "g1_g0_a0", "attempt": 0},
+            "task_id": task_id,
+            "failure": {
+                "failure_kind": event.failure_kind,
+                "failure_reason": event.failure_reason,
+                "stage": event.stage,
+                "terminal": terminal,
+                "counts_as_zero": True,
+            },
+            "failure_report": failure_report_for(event).model_dump(mode="json"),
+        }
+
+        record = await _enrich_returned_result(row, reply, None, capture_dirs=[tmp_path], observability_enabled=True)
+
+        assert record[NG_TERMINAL_KEY] is False
+        assert NG_FAILURE_COUNTS_AS_ZERO_KEY not in record
+        assert reply["failure"]["terminal"] is False
+        assert reply["failure"].get("counts_as_zero") is (None if terminal else True)
 
     async def test_drained_results_are_enriched_too(self, tmp_path: Path) -> None:
         from nemo_gym.rollouts.rollout_collection import _RowResultIterator

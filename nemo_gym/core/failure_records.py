@@ -101,7 +101,15 @@ class ModelFailureDetails(BaseModel):
     server_requests_running: int | None = Field(default=None, ge=0)
 
 
-FailureDetails = SandboxFailureDetails | ModelFailureDetails
+class EnvironmentFailureDetails(BaseModel):
+    """The solver time limit when the environment's policy deadline expired."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    policy_deadline_seconds: float = Field(gt=0, allow_inf_nan=False)
+
+
+FailureDetails = SandboxFailureDetails | ModelFailureDetails | EnvironmentFailureDetails
 
 
 class FailureEvent(BaseModel):
@@ -142,11 +150,12 @@ class FailureEvent(BaseModel):
         schema = {
             FailureBoundary.SANDBOX: SandboxFailureDetails,
             FailureBoundary.MODEL: ModelFailureDetails,
+            FailureBoundary.ENVIRONMENT: EnvironmentFailureDetails,
         }.get(boundary)
         if schema is None:
             raise ValueError(f"details are not supported for boundary {boundary!r}")
         # Select by boundary, including empty dictionaries; never guess a variant from its fields.
-        if isinstance(value, (SandboxFailureDetails, ModelFailureDetails)) and not isinstance(value, schema):
+        if isinstance(value, BaseModel) and not isinstance(value, schema):
             raise ValueError(f"details must be {schema.__name__} for boundary {boundary!r}")
         return schema.model_validate(value)
 

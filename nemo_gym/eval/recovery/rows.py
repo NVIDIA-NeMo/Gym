@@ -167,6 +167,7 @@ def decide_recovery(
     from nemo_gym.rollouts.rollout_recovery import (
         is_answered_agent_deadline,
         is_infrastructure_agent_timeout,
+        is_policy_deadline_zero,
         masked_infrastructure_kind,
     )
 
@@ -492,6 +493,10 @@ def decide_recovery(
                 # `reverify --judge-failed-only` refuses multi-stage rows (it would lose stage identity and the adaptive
                 # references), so a resume of the multi-stage collection dispatches that row again under the attempt cap.
                 state = IdentityState.RETRYABLE if spent < cap else IdentityState.EXHAUSTED
+        elif is_policy_deadline_zero(last) and not is_infrastructure_agent_timeout(
+            last, classification=policy.classification
+        ):
+            state = IdentityState.MODEL_FINAL
         elif is_answered_agent_deadline(last, classification=policy.classification):
             # The agent's own deadline ended it with an answer kept: the model's result, which no resume runs again.
             # Collection's metrics score it only when its producer marked it a counted zero.
