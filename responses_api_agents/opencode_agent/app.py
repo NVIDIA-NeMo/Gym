@@ -66,6 +66,7 @@ from nemo_gym.agents import (
     SimpleResponsesAPIAgent,
     abandon_launch,
     check_restored,
+    check_sandbox_access_env,
     exec_idempotent,
     is_harness_termination_failure,
     observe_sandbox_oom,
@@ -485,6 +486,9 @@ _OPENCODE_ISOLATION = {
     "OPENCODE_DISABLE_AUTOUPDATE": "true",
     "OPENCODE_DISABLE_MODELS_FETCH": "true",
 }
+# A seed's SandboxAccess.env may hold no name that begins with one of these: such a variable could redirect
+# OpenCode's configuration or model calls.
+_RESERVED_ENV_PREFIXES = ("OPENCODE_", "OPENAI_")
 
 
 def _private_directories(root: str) -> dict[str, str]:
@@ -1702,6 +1706,8 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         checkpoint held: it is taken over in place when it can be, and otherwise ended before a relaunch.
         """
         assert isinstance(state, OpenCodeSandboxSession)
+        # The session's request becomes ``body`` after this hook, so the activation forwards the entries of ``body``.
+        check_sandbox_access_env(body.sandbox_access, harness="OpenCode", reserved_prefixes=_RESERVED_ENV_PREFIXES)
         if state.session is not None:
             return state
         access = body.sandbox_access
@@ -1969,6 +1975,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 raise AgentSeedRejectedError(
                     "OpenCode network_access applies only to a sandbox it creates, not a borrowed one"
                 )
+            check_sandbox_access_env(body.sandbox_access, harness="OpenCode", reserved_prefixes=_RESERVED_ENV_PREFIXES)
             workdir = body.sandbox_access.workdir
             provider_ref = body.sandbox_access.connection.provider_config_ref
         if not isinstance(workdir, str):

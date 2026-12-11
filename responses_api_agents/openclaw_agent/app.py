@@ -812,7 +812,8 @@ class OpenClawAgentConfig(BaseResponsesAPIAgentConfig):
         ),
     )
     sandbox_install_timeout_seconds: float = Field(default=600, gt=0, allow_inf_nan=False)
-    # Per-request timeout of a sandbox session's MCP tool grants (OpenClaw's mcp.servers.<name>.timeout).
+    # Per-request timeout of a sandbox session's MCP tool grants, written as OpenClaw's
+    # mcp.servers.<name>.requestTimeoutMs (2026.6.11 and later read it; 2026.11.5 refuses the retired `timeout`).
     mcp_tool_timeout_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False)
 
     @model_validator(mode="after")
@@ -1374,7 +1375,7 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             if access.connection.headers:
                 entry["headers"] = dict(access.connection.headers)
             if self.config.mcp_tool_timeout_seconds is not None:
-                entry["timeout"] = self.config.mcp_tool_timeout_seconds
+                entry["requestTimeoutMs"] = round(self.config.mcp_tool_timeout_seconds * 1000)
             servers[access.name] = entry
             if access.required:
                 required.add(access.name)

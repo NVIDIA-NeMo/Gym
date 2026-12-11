@@ -99,7 +99,9 @@ for a required `direct_http` grant, a `SandboxAccess.user` (mini-SWE runs as the
 that a remote sandbox cannot reach, a task context that is not a JSON object or declares an MCP server without a
 name, a sandbox with glibc older than 2.28 (no attempt can change the image), and a `network_access` other than
 `inherit` for a borrowed sandbox, whose network belongs to its owner. `SandboxAccess.env` is applied to every bash
-command.
+command. The seed is also refused when an entry's name begins with `NEMO_GYM_` or is not a shell variable name, or
+when its value holds a NUL character: see
+[Check the environment variables of a borrowed sandbox](../../fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx#check-the-environment-variables-of-a-borrowed-sandbox).
 
 ### Installation
 

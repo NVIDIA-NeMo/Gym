@@ -34,7 +34,11 @@ from nemo_gym.core import (
 )
 from nemo_gym.models import BaseResponsesAPIModelConfig, Body, SimpleResponsesAPIModel
 from nemo_gym.telemetry import MeteredSemaphore
-from responses_api_models.openai_model.provider_refusals import provider_refusal, refusal_response
+from responses_api_models.openai_model.provider_refusals import (
+    provider_refusal,
+    refusal_chat_completion,
+    refusal_response,
+)
 
 
 LOG = logging.getLogger(__name__)
@@ -151,7 +155,12 @@ class SimpleModelServerConfig(BaseResponsesAPIModelConfig):
     extra_body: Dict[str, Any] = Field(default_factory=dict)
     provider_refusal_codes: frozenset[Literal["bio_policy", "content_filter", "content_policy_violation"]] = Field(
         default_factory=frozenset,
-        description="Opt-in HTTP 400 policy-refusal codes represented as refusal content, preserving error evidence and unknown usage.",
+        description=(
+            "Opt-in HTTP 400 policy-refusal codes. On the Responses and chat completions routes, a matching error "
+            "is returned as a refusal with no content, unknown usage and the error evidence in "
+            "metrics.provider_http_refusal. A chat completion has finish_reason content_filter. A judge that "
+            "calls this model server must treat such a reply as no verdict, not as a wrong answer."
+        ),
     )
     openai_default_headers: Dict[str, str] = Field(default_factory=dict)
     session_key_headers: List[str] = Field(
@@ -477,7 +486,16 @@ class SimpleModelServer(SimpleResponsesAPIModel):
         body_dict = self._upstream_body(body)
 
         async def create_and_validate() -> NeMoGymChatCompletion:
-            response_dict = await self._client.create_chat_completion(**body_dict)
+            try:
+                response_dict = await self._client.create_chat_completion(**body_dict)
+            except ClientResponseError as error:
+                raw_body = getattr(error, "response_content", None)
+                refusal = provider_refusal(error.status, raw_body, self.config.provider_refusal_codes)
+                if refusal is None:
+                    raise
+                return NeMoGymChatCompletion.model_validate(
+                    refusal_chat_completion(self.config.openai_model, refusal, raw_body)
+                )
             return NeMoGymChatCompletion.model_validate(response_dict)
 
         return await self._call_upstream(create_and_validate)

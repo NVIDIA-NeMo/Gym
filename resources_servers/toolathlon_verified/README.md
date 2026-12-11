@@ -80,7 +80,10 @@ such rollouts anyway; `account_errors` in the verify response still lists them.
 An evaluation script reads the accounts too. Several rollouts graded at once on one Google account can exceed its
 per-minute read quota, and the upstream retry (3 tries, 5 s apart) ends inside that window, so the script fails
 without having checked anything. A failed evaluation whose reason contains one of `evaluation_rate_limit_markers`
-is masked as `evaluation_rate_limited`. Lower `max_active_sandboxes`, or the number of runs on the account set,
+runs again after each wait in `evaluation_rate_limit_backoff_s` (15, 30, 60, 60, 60 and 60 s by default, which
+outlasts a per-minute quota window). The first rerun that is not rate limited gives the score; if the last one is
+rate limited too, the rollout is masked as `evaluation_rate_limited`. The task container and the account lock
+stay held during the waits. Lower `max_active_sandboxes`, or the number of runs on the account set,
 when these appear.
 
 The aggregate metrics are `toolathlon_verified/pass_rate`, `scored_rollouts`, `ran_out_of_steps` and

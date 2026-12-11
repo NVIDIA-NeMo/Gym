@@ -129,7 +129,7 @@ from the failure records before you compare MRCR scores.
 
 CritPT, SciCode, tau2 and GDP-PDF reach their agents through `legacy_agent`, whose
 `default_episode_timeout_seconds` is 21600 (six hours) unless the benchmark config sets it, and theirs do not. A hung
-policy call there ends the row after six hours as `environment_server_failed` (`Episode timed out`) instead of
+policy call there ends the row after six hours as `environment_server_timeout` (`Episode timed out`) instead of
 waiting until the Slurm segment ends. The relay cancels its call to the agent, and collection does not replay the
 row automatically, because the agent may have stopped after generating an answer. Set
 `legacy_agent.default_episode_timeout_seconds` below `compute.cluster.walltime` when the segment is shorter than

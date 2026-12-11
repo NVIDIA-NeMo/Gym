@@ -132,6 +132,7 @@ class TestSourceKey:
         tb4 = read_dataset_config(PARENT_DIR / "environments" / "harbor" / "terminal_bench_4")
         tb21 = read_dataset_config(PARENT_DIR / "environments" / "harbor" / "terminal_bench_2_1")
         assert tb4.source == COMMITTED_TB4_REF
+        assert tb4.name == "terminal_bench_4_1"
         assert tb21.source == (
             "harbor:terminal-bench/terminal-bench-2-1@sha256:"
             "7d7bdc1cbedad549fc1140404bd4dc45e5fd0ea7c4186773687d177ad3a0699a"  # pragma: allowlist secret
@@ -139,7 +140,7 @@ class TestSourceKey:
         assert tb21.model_copy(update={"source": None}).is_empty
         # The test sharding the legacy TB4 benchmark's server sets for this task, in the agent's sandbox and the
         # separate verifier's, and nothing else.
-        assert tb4.model_copy(update={"source": None, "tasks": {}}).is_empty
+        assert tb4.model_copy(update={"source": None, "name": None, "tasks": {}}).is_empty
         assert tb4.tasks == {
             "nextjs-performance": GymTaskOverride(
                 environment={"env": {"CIRCLE_NODE_TOTAL": "3"}},

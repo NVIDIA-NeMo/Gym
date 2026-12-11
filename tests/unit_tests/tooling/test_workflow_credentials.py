@@ -13,22 +13,6 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[3]
 SECRET_REFERENCE = re.compile(r"\bsecrets\s*(?:\.\s*(\w+)|\[\s*([^\]]*)\])", re.IGNORECASE)
-EXTERNAL_CREDENTIALS = {
-    (".github/workflows/cicd-main.yml", "pre-flight"): (
-        "NVIDIA-NeMo/FW-CI-templates/.github/workflows/_cicd_preflight.yml",
-        {"NVIDIA_MANAGEMENT_ORG_PAT": "NVIDIA_MANAGEMENT_ORG_PAT"},
-    ),
-    (".github/workflows/validate-codeowners-membership.yml", "validate-codeowners-membership"): (
-        "NVIDIA-NeMo/FW-CI-templates/.github/workflows/_validate_codeowners_membership.yml",
-        {
-            "ROSTER_TOKEN": "NVIDIA_MANAGEMENT_ORG_PAT",
-        },
-    ),
-    (".github/workflows/request-nvskills-ci.yml", "request"): (
-        "NVIDIA/skills/.github/workflows/team-request.yml",
-        {"NVSKILLS_CI_DISPATCH_TOKEN": "NVSKILLS_CI_DISPATCH_TOKEN"},
-    ),
-}
 
 
 def _secret_names(dot_name: str, index: str, matrix: dict | str) -> list[str]:
@@ -80,24 +64,6 @@ def _credential_violations(node: dict | list | str, matrix: dict | str = "") -> 
                             yield name
 
 
-def _workflow_violations(path: str, definition: dict) -> Iterator[str]:
-    """Exclude an explicitly approved binding only at its designated external call site."""
-    for (workflow, job_id), (callee, allowed) in EXTERNAL_CREDENTIALS.items():
-        if path != workflow:
-            continue
-        jobs = definition.get("jobs", {})
-        job = jobs.get(job_id, {})
-        bindings = job.get("secrets", {})
-        if job.get("uses", "").partition("@")[0] == callee and isinstance(bindings, dict):
-            remaining = {
-                key: value
-                for key, value in bindings.items()
-                if key not in allowed or value != "${{ secrets." + allowed[key] + " }}"
-            }
-            definition = {**definition, "jobs": {**jobs, job_id: {**job, "secrets": remaining}}}
-    yield from _credential_violations(definition)
-
-
 def test_workflow_credentials() -> None:
     """Check referenced secrets in every workflow and action manifest in the checkout."""
     paths = [*(ROOT / ".github/workflows").glob("*.y*ml"), *(ROOT / ".github/actions").rglob("action.y*ml")]
@@ -105,14 +71,12 @@ def test_workflow_credentials() -> None:
     for path in sorted(paths):
         relative_path = path.relative_to(ROOT).as_posix()
         definition = yaml.load(path.read_text(), Loader=yaml.BaseLoader)
-        violations.extend(
-            f"{relative_path}: {violation}" for violation in _workflow_violations(relative_path, definition)
-        )
+        violations.extend(f"{relative_path}: {violation}" for violation in _credential_violations(definition))
     assert not violations, "\n".join(violations)
 
 
 def test_membership_workflow_preserves_selected_ref_and_credentials() -> None:
-    """Check the membership schedule, the OIDC exchange grant and the roster credential."""
+    """Check the membership schedule, the OIDC exchange grant and that no PAT is passed."""
     path = ROOT / ".github/workflows/validate-codeowners-membership.yml"
     membership = yaml.load(path.read_text(), Loader=yaml.BaseLoader)
     assert membership["on"] == {"schedule": [{"cron": "0 13 * * *"}], "workflow_dispatch": ""}
@@ -120,22 +84,13 @@ def test_membership_workflow_preserves_selected_ref_and_credentials() -> None:
     job = membership["jobs"]["validate-codeowners-membership"]
     assert job["uses"] == (
         "NVIDIA-NeMo/FW-CI-templates/.github/workflows/_validate_codeowners_membership.yml"
-        "@03b8dbf75a54aa539e1af6c1ca8c565540a02b7b"
+        "@6c566beb85bf6597c6f8653f5136e9eae3eade3f"
     )
     assert "with" not in job and "environment" not in job
     assert job["permissions"] == {"contents": "read", "id-token": "write"}
     assert job["secrets"] == {
         "OIDC_EXCHANGE_URL": "${{ secrets.OIDC_EXCHANGE_URL }}",
-        "ROSTER_TOKEN": "${{ secrets.NVIDIA_MANAGEMENT_ORG_PAT }}",
         "SLACK_TEAM_CHANNEL_WEBHOOK": "${{ secrets.SLACK_TEAM_CHANNEL_WEBHOOK }}",
-    }
-
-
-def test_guardwords_receives_only_its_catalog_deploy_key() -> None:
-    """Keep broader App credentials out of the Guardwords scanner."""
-    workflow = yaml.safe_load((ROOT / ".github/workflows/guardwords-check.yml").read_text())
-    assert workflow["jobs"]["guardwords-check"]["secrets"] == {
-        "GUARDWORDS_DEPLOY_KEY": "${{ secrets.GUARDWORDS_DEPLOY_KEY }}",
     }
 
 
@@ -165,24 +120,3 @@ def test_matrix_secret_candidates() -> None:
         "env": {"MODEL_API_KEY": "${{ secrets[matrix.key] }}"},
     }
     assert list(_credential_violations(job)) == ["GITHUB_PAT"]
-
-
-@pytest.mark.parametrize(
-    ("path", "job_id", "parameter", "secret"),
-    [
-        (path, job_id, name, value)
-        for (path, job_id), (_, bindings) in EXTERNAL_CREDENTIALS.items()
-        for name, value in bindings.items()
-    ],
-)
-def test_external_credential_is_limited_to_its_call_site(path: str, job_id: str, parameter: str, secret: str) -> None:
-    """Other jobs, aliases, files and callees must not inherit an integration exception."""
-    callee, _ = EXTERNAL_CREDENTIALS[path, job_id]
-    reference = "${{ secrets." + secret + " }}"
-    other_parameter = secret if secret != parameter else "OTHER"
-    job = {"uses": callee + "@main", "secrets": {parameter: reference, other_parameter: reference}}
-    workflow = {"jobs": {job_id: job, "extra": {"steps": [{"env": {"TOKEN": reference}}]}}}
-    assert list(_workflow_violations(path, workflow)) == [secret] * 2
-    assert list(_workflow_violations(".github/workflows/other.yml", workflow)) == [secret] * 3
-    job["uses"] = "./.github/workflows/other.yml"
-    assert list(_workflow_violations(path, workflow)) == [secret] * 3

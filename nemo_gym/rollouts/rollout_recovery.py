@@ -47,6 +47,8 @@ from nemo_gym.core.failure_kinds import (
     AGENT_ROUTE_FAILED,
     AGENT_TIMEOUT,
     COLLECTION_RESUME_REFUSED,
+    ENVIRONMENT_SERVER_FAILED,
+    ENVIRONMENT_SERVER_TIMEOUT,
     JUDGE_FAILED,
     JUDGE_FAILURE_KINDS,
     JUDGE_UNPARSEABLE,
@@ -601,7 +603,7 @@ def has_unclassified_execution_failure(row: Mapping[str, Any]) -> bool:
             return True
         if (
             event.get("boundary") == "environment"
-            and event.get("failure_kind") == "environment_server_failed"
+            and event.get("failure_kind") in {ENVIRONMENT_SERVER_FAILED, ENVIRONMENT_SERVER_TIMEOUT}
             and event.get("operation") == "episode.deadline"
         ):
             # The relay stopped waiting; the agent may already have generated an answer.

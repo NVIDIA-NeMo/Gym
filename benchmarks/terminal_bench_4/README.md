@@ -4,6 +4,10 @@
 Terminal-Bench 4.1 keeps the 66 tasks of
 [Terminal-Bench 4.0](https://www.tbench.ai/news/terminal-bench-4-0) and replaces their verifiers.
 
+The directory and profile names retain `terminal_bench_4` for compatibility with existing commands and
+configuration paths. These profiles run TB4.1 and declare the dataset name `terminal_bench_4_1`; Harbor
+rollouts also emit `terminal_bench_4_1` as their `task_source`. The retained path does not select TB4.0.
+
 Terminal-Bench 4.1 scores and `partial_credit` are not comparable with 4.0: the new
 verifiers use harbor-rewardkit criteria, which changes the meaning of test counts.
 
@@ -222,11 +226,12 @@ traffic. Dynamic allowlists and offline Compose are not supported by this adapte
 
 ### Sandbox startup
 
-Each OpenSandbox creation or reconnect attempt has a five-minute client budget
-(`environment.sandbox_provider.opensandbox.create.timeout_s` and
-`connect_attempt_timeout_s`). The task package's overall environment build
+Each OpenSandbox creation attempt has a 1,530-second client budget
+(`environment.sandbox_provider.opensandbox.create.timeout_s`): 300 seconds for
+the creation request, 1,200 seconds for readiness, and 30 seconds for endpoint
+lookups. Reconnect attempts retain their five-minute budget
+(`connect_attempt_timeout_s`). The task package's overall environment build
 budget still bounds provisioning, including retries and Compose services.
-The 1,200-second readiness setting is an upper bound within those outer budgets.
 
 ### Infra validation
 
