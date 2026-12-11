@@ -13,7 +13,6 @@ from aiohttp import ClientResponseError
 
 from benchmarks.rsi_bench import score as score_module
 from benchmarks.rsi_bench.score import classify, read_anchors, read_rows, score
-from environment_servers.harbor.verifier import INVALID_REWARD_KIND, parse_reward_file
 from nemo_gym.rollouts import rollout_collection as collection
 from nemo_gym.rollouts.rollout_collection import (
     RolloutAggregationConfig,
@@ -131,21 +130,15 @@ def test_a_null_reward_file_with_json_booleans_is_infra(tmp_path, payload):
     logs = tmp_path / "verifier"
     logs.mkdir()
     (logs / "reward.json").write_text(json.dumps(payload))
-    rewards, problem = parse_reward_file(logs)
-    assert rewards is None and problem is not None  # Harbor's parser drops it, so score.py reads the file itself
-    stored = {
-        "_ng_task_id": {"taskset": "rsi_bench", "task_id": "t"},
-        "reward": 0.0,
-        "failure_kind": INVALID_REWARD_KIND,
-        "verifier_logs_dir": str(logs.resolve()),
-    }
+    # Harbor's parser drops such a file (its own tests check that), so score.py reads it itself.
+    stored = {"_ng_task_id": TASK_ID, "reward": 0.0, "verifier_logs_dir": str(logs.resolve())}
     # infrastructure_failure true is infra (rule 1), and invalid false with no reward is infra (rule 3).
     assert classify(stored) == ("infra", None)
 
 
-async def test_a_merged_aggregate_file_keeps_a_failed_rollouts_task_na(tmp_path, monkeypatch):
-    entry = tmp_path / "entry"
-    write_task(entry, "t", baseline=0.0, best=1.0)
+async def merged_run(tmp_path, monkeypatch, *, third_fails: bool) -> tuple[Path, Path]:
+    """One shard run merged by `gym eval aggregate`, as (shard, merged): 3 rollouts of task t, two scored 0.5 and the
+    third scored 0.5 too, or failed (an episode timeout, in the shard's failures sidecar)."""
     rows = [
         {"_ng_task_index": 0, "_ng_rollout_index": i, "_ng_task_id": TASK_ID, "agent_ref": {"name": "agent"}}
         for i in range(3)
@@ -162,21 +155,22 @@ async def test_a_merged_aggregate_file_keeps_a_failed_rollouts_task_na(tmp_path,
     with RolloutStore.start_or_resume(shard, prepare, resume=False) as store:
         pending = store.pending()
         store.record_dispatches(pending)
-        for row in pending[:2]:
+        for row in pending[: 2 if third_fails else 3]:
             store.record_outcome(row | {"reward": 0.5, "verifier_rewards": {"reward": 0.5, "invalid": 0.0}})
-        failure = _episode_record(
-            {
-                "task_id": TASK_ID,
-                "failure": {
-                    "failure_kind": "environment_episode_failed",
-                    "failure_reason": "Episode timed out",
-                    "terminal": True,
-                    "stage": "agent",
-                },
-            }
-        )
-        store.record_outcome(pending[2] | failure)
-    assert len(failures_path_for(shard).read_text().splitlines()) == 1
+        if third_fails:
+            failure = _episode_record(
+                {
+                    "task_id": TASK_ID,
+                    "failure": {
+                        "failure_kind": "environment_episode_failed",
+                        "failure_reason": "Episode timed out",
+                        "terminal": True,
+                        "stage": "agent",
+                    },
+                }
+            )
+            store.record_outcome(pending[2] | failure)
+    assert len(failures_path_for(shard).read_text().splitlines()) == int(third_fails)
 
     # `gym eval aggregate +input_glob=<shards> +output_jsonl_fpath=<merged>` (merge_shards defaults to true).
     monkeypatch.setattr(RolloutCollectionHelper, "_call_aggregate_metrics", AsyncMock(return_value=None))
@@ -187,12 +181,35 @@ async def test_a_merged_aggregate_file_keeps_a_failed_rollouts_task_na(tmp_path,
         RolloutAggregationConfig(input_glob=str(shard), output_jsonl_fpath=str(merged), disable_health_check=True)
     )
     assert merged.exists() and not failures_path_for(merged).exists()
+    return shard, merged
+
+
+async def test_a_merged_aggregate_file_keeps_a_failed_rollouts_task_na(tmp_path, monkeypatch):
+    entry = tmp_path / "entry"
+    write_task(entry, "t", baseline=0.0, best=1.0)
+    _, merged = await merged_run(tmp_path, monkeypatch, third_fails=True)
 
     out = tmp_path / "scores.json"
     monkeypatch.setattr(sys, "argv", ["score", str(merged), "--entry-dir", str(entry), "--json", str(out)])
     score_module.main()
     task = json.loads(Path(out).read_text())["tasks"]["t"]
     assert task["normalized_mean"] is None and task["na_reason"], task
+
+
+async def test_a_shard_changed_since_its_merge_stops_the_score(tmp_path, monkeypatch):
+    """A merged file is scored from its shards, so a shard rewritten after the merge (each 0.5 made 0.9, the same
+    length) would score 90 where the merged rows say 50. The sizes and hashes the merge recorded refuse it."""
+    entry = tmp_path / "entry"
+    write_task(entry, "t", baseline=0.0, best=1.0)
+    shard, merged = await merged_run(tmp_path, monkeypatch, third_fails=False)
+    out = tmp_path / "scores.json"
+    monkeypatch.setattr(sys, "argv", ["score", str(merged), "--entry-dir", str(entry), "--json", str(out)])
+    score_module.main()
+    assert json.loads(out.read_text())["tasks"]["t"]["normalized_mean"] == 50.0
+
+    shard.write_bytes(shard.read_bytes().replace(b"0.5", b"0.9"))
+    with pytest.raises(ValueError, match="changed since"):
+        score_module.main()
 
 
 @pytest.mark.parametrize("separator", [" ", " ", "\u0085"], ids=["U+2028", "U+2029", "U+0085"])

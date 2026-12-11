@@ -204,6 +204,21 @@ class TestRewardFile:
         assert parse_reward_file(tmp_path) == ({"passed": 1.0, "failed": 0.0}, None)
 
     @pytest.mark.parametrize(
+        "payload",
+        [
+            {"reward": None, "invalid": 1},
+            {"invalid": 1, "reason": "submission has no model/ folder"},
+            {"reward": None, "invalid": False, "infrastructure_failure": True},
+            {"reward": None, "invalid": False},
+        ],
+    )
+    def test_a_null_reward_or_a_string_field_drops_the_file(self, tmp_path, payload):
+        # RSI Bench graders write these; benchmarks/rsi_bench/score.py reads the file itself when the parser drops it.
+        (tmp_path / "reward.json").write_text(json.dumps(payload))
+        rewards, problem = parse_reward_file(tmp_path)
+        assert rewards is None and problem is not None
+
+    @pytest.mark.parametrize(
         ("text", "expected"),
         [
             ("137 1700000000 1700000120\n", (137, 120)),

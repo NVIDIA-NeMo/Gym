@@ -24,6 +24,10 @@ A task's score is the mean over its attempts (and the best of them), the overall
 each task weighted equally. A run's attempts are the ones Gym selects: the latest outcome of each rollout, so a masked
 attempt that a resume ran again counts once, as its rerun.
 
+A `reward.json` that Harbor's parser drops is read from the row's `verifier_logs_dir`, an absolute path. When a run's
+verifier folders have moved, `--artifacts-dir` names the folder their `session-*` folders are in now; a row whose
+folder is gone stops the score rather than count its attempt as infra.
+
     python -m benchmarks.rsi_bench.score results/.../rollouts.jsonl [--gpu-type H100] [--vm-runtime] [--json out.json]
 """
 
@@ -35,6 +39,7 @@ import tomllib
 from pathlib import Path
 
 from nemo_gym.rollouts import RolloutStore, logical_rollout_id, materialized_path_for
+from nemo_gym.rollouts.rollout_health import _aggregated_shards
 from nemo_gym.utils import failures_path_for
 
 
@@ -91,9 +96,16 @@ def verifier_record(row: dict) -> dict | None:
     if isinstance(rewards, dict):
         return rewards
     logs = row.get("verifier_logs_dir")
-    path = Path(logs) / "reward.json" if isinstance(logs, str) else None
+    if not isinstance(logs, str):
+        return None
+    if not Path(logs).is_dir():
+        raise FileNotFoundError(
+            f"verifier_logs_dir {logs} is gone, so its reward.json cannot be read; if the run's verifier folders moved, "
+            "pass --artifacts-dir with the folder their session-* folders are in now"
+        )
+    path = Path(logs) / "reward.json"
     try:
-        record = json.loads(path.read_text()) if path is not None and path.is_file() else None
+        record = json.loads(path.read_text()) if path.is_file() else None
     except (OSError, ValueError):
         return None
     if not isinstance(record, dict):
@@ -104,8 +116,10 @@ def verifier_record(row: dict) -> dict | None:
 
 def classify(row: dict) -> tuple[str, float | None]:
     """One rollout as ``("infra" | "invalid" | "valid", raw reward or None)``."""
+    if row.get("mask_sample"):
+        return "infra", None
     rewards = verifier_record(row)
-    if row.get("mask_sample") or not isinstance(rewards, dict):
+    if not isinstance(rewards, dict):
         return "infra", None
     if any(_number(rewards.get(flag)) for flag in INFRA_FLAGS):
         return "infra", None
@@ -146,18 +160,16 @@ def _infra_attempt(row: dict) -> dict:
 def read_rows(path: Path) -> list[dict]:
     """A run's attempts, one per rollout it expected: the rollout's latest success (a masked attempt that a resume ran
     again counts once, as its rerun), else an infra attempt for its task (the rollout failed, was omitted, or has no
-    outcome yet). A `gym eval aggregate` merged file is scored from the shard runs its `_sources.json` names. Any other
-    file without a run manifest is read as written, with the rows of a `_failures.jsonl` sidecar beside it as infra
-    attempts."""
+    outcome yet). A `gym eval aggregate` merged file is scored from the shard runs its `_sources.json` names, once the
+    merged file and every shard are checked to be byte for byte the ones merged. Any other file without a run manifest
+    is read as written, with the rows of a `_failures.jsonl` sidecar beside it as infra attempts."""
     store = RolloutStore.read(path)
     # The companions sit beside the file a symlink names, as the store reads it.
     path = store.output if store is not None else path.resolve()
     expected = materialized_path_for(path)
-    sources = path.with_name(f"{path.stem}_sources.json")
-    if store is None and sources.is_file():
-        return [
-            row for shard, *_ in json.loads(sources.read_text())["shards"] for row in read_rows(path.parent / shard)
-        ]
+    shards = _aggregated_shards(path.parent, rollout_name=path.name) if store is None else None
+    if shards is not None:
+        return [row for shard in shards for row in read_rows(shard)]
     if store is None or not expected.is_file():
         sidecar = failures_path_for(path)
         failed = _read_jsonl(sidecar) if sidecar.is_file() else []
@@ -222,9 +234,16 @@ def main() -> None:
         "--gpu-type", help="The GPU type of the sandboxes (H100): a task whose verifier needs another is N/A."
     )
     parser.add_argument("--vm-runtime", action="store_true", help="The sandboxes have the Modal VM runtime.")
+    parser.add_argument(
+        "--artifacts-dir", type=Path, help="Where the run's verifier session-* folders are now, if they moved."
+    )
     parser.add_argument("--json", type=Path, help="Also write the scores here.")
     args = parser.parse_args()
     rows = [row for path in args.rollouts for row in read_rows(path)]
+    if args.artifacts_dir is not None:
+        for row in rows:
+            if isinstance(row.get("verifier_logs_dir"), str):
+                row["verifier_logs_dir"] = str(args.artifacts_dir / Path(row["verifier_logs_dir"]).name)
     requirements = read_requirements(args.entry_dir)
     result = score(
         rows, read_anchors(args.entry_dir), requirements, gpu_type=args.gpu_type, vm_runtime=args.vm_runtime

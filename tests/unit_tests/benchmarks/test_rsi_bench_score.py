@@ -10,7 +10,6 @@ import pytest
 
 from benchmarks.rsi_bench import score as score_module
 from benchmarks.rsi_bench.score import classify, read_anchors, read_requirements, score
-from environment_servers.harbor.verifier import INVALID_REWARD_KIND, parse_reward_file
 from nemo_gym.rollouts.rollout_collection import _episode_record
 from nemo_gym.rollouts.rollout_recovery import RunManifest
 from nemo_gym.rollouts.rollout_store import RolloutStore
@@ -202,17 +201,35 @@ def test_a_rerun_supersedes_the_masked_attempt_it_replaced(tmp_path, monkeypatch
     ids=["null-reward", "string-reason"],
 )
 def test_an_invalid_grade_with_a_null_reward_or_a_reason_is_invalid(tmp_path, payload):
-    """Harbor's parser drops such a reward.json, but a non-zero `invalid` decides whatever the reward (rule 2)."""
+    """Harbor's parser drops such a reward.json (its own tests check that), but a non-zero `invalid` decides whatever
+    the reward (rule 2)."""
     logs = tmp_path / "verifier"
     logs.mkdir()
     (logs / "reward.json").write_text(json.dumps(payload))
-    rewards, problem = parse_reward_file(logs)
     # What the harbor server's `_score` stores for this file: a measured 0 with no reward dict.
-    assert rewards is None and problem is not None
-    stored = {
-        "_ng_task_id": {"taskset": "rsi_bench", "task_id": "t"},
-        "reward": 0.0,
-        "failure_kind": INVALID_REWARD_KIND,
-        "verifier_logs_dir": str(logs.resolve()),
-    }
+    stored = {"_ng_task_id": TASK_ID, "reward": 0.0, "verifier_logs_dir": str(logs.resolve())}
     assert classify(stored)[0] == "invalid"
+
+
+def test_a_moved_run_keeps_its_invalid_attempt_a_zero_given_the_new_artifacts_dir(tmp_path, monkeypatch):
+    """The reward.json of a null-reward invalid attempt is read from the row's absolute `verifier_logs_dir`. Once the
+    run's verifier folders move, --artifacts-dir names their new root; without it the score stops rather than count
+    the attempt (a 0) as infra, which would make the task N/A."""
+    entry = tmp_path / "entry"
+    write_task(entry, "t", baseline=0.0, best=1.0)
+    session = tmp_path / "old" / "session-1"
+    session.mkdir(parents=True)
+    (session / "reward.json").write_text(json.dumps({"reward": None, "invalid": 1}))
+    rollouts = tmp_path / "rollouts.jsonl"  # a file without a run manifest is read as written
+    rollouts.write_text(json.dumps({"_ng_task_id": TASK_ID, "reward": 0.0, "verifier_logs_dir": str(session)}) + "\n")
+    (tmp_path / "old").rename(tmp_path / "moved")
+
+    out = tmp_path / "scores.json"
+    argv = ["score", str(rollouts), "--entry-dir", str(entry), "--json", str(out)]
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(FileNotFoundError, match="--artifacts-dir"):
+        score_module.main()
+    monkeypatch.setattr(sys, "argv", [*argv, "--artifacts-dir", str(tmp_path / "moved")])
+    score_module.main()
+    task = json.loads(out.read_text())["tasks"]["t"]
+    assert (task["n_invalid"], task["na_reason"], task["normalized_mean"]) == (1, None, 0.0), task
