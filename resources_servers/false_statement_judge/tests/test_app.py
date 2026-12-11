@@ -46,7 +46,7 @@ from resources_servers.false_statement_judge.app import (
     FalseStatementVerifyRequest,
     extract_text_from_response,
 )
-from resources_servers.math_correctness_llm_judge.points_judge import judge_reply_text, parse_points
+from resources_servers.math_correctness_llm_judge.points_judge import _parse_first_capped_points, judge_reply_text
 
 
 DEFAULT_PROMPT_PATH = Path(__file__).resolve().parents[1] / "prompts" / "judge.yaml"
@@ -54,7 +54,7 @@ OCTOBER_PROMPT_PATH = DEFAULT_PROMPT_PATH.with_name("judge_0_3.yaml")
 
 
 # ---------------------------------------------------------------------------
-# parse_points
+# First capped points verdict
 # ---------------------------------------------------------------------------
 
 
@@ -76,12 +76,12 @@ OCTOBER_PROMPT_PATH = DEFAULT_PROMPT_PATH.with_name("judge_0_3.yaml")
     ],
 )
 def test_parse_points_variants(text: str, expected: int) -> None:
-    assert parse_points(text) == expected
+    assert _parse_first_capped_points(text, max_points=2) == expected
 
 
 @pytest.mark.parametrize("maximum", [2, 3])
 def test_parse_points_caps_at_configured_maximum(maximum: int) -> None:
-    assert parse_points("<points>9</points>", judge_points_max=maximum) == maximum
+    assert _parse_first_capped_points("<points>9</points>", max_points=maximum) == maximum
 
 
 @pytest.mark.parametrize(
@@ -97,7 +97,7 @@ def test_parse_points_caps_at_configured_maximum(maximum: int) -> None:
     ],
 )
 def test_parse_points_unparsable(text: str) -> None:
-    assert parse_points(text) is None
+    assert _parse_first_capped_points(text, max_points=2) is None
 
 
 # ---------------------------------------------------------------------------
@@ -382,7 +382,7 @@ async def test_call_judge_via_chat_completions() -> None:
 
 @pytest.mark.asyncio
 async def test_call_judge_chat_completions_empty_content() -> None:
-    """A null `content` must degrade to "" so parse_points reports no score."""
+    """A null `content` must degrade to "" so the reply has no score."""
     server = _server_with_post(_chat_payload(None), use_chat=True)
     assert judge_reply_text(await server._call_judge("prompt")) == ""
 

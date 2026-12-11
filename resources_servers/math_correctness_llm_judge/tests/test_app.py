@@ -36,7 +36,14 @@ def _judge_reply(text: str, *, status: str = "completed") -> MagicMock:
 
 
 @pytest.mark.parametrize("phase", [None, "final_answer"])
-@pytest.mark.parametrize("answer", [r"Let $a=5$. The answer is \boxed{a}.", "Let a be 5. The answer is a."])
+@pytest.mark.parametrize(
+    "answer",
+    [
+        r"Let $a=5$. The answer is \boxed{a}.",
+        "Let a be 5. The answer is a.",
+        "The literal tag `<thought>` is irrelevant. The answer is 5.",
+    ],
+)
 async def test_grade_sends_only_the_complete_final_reply(phase: str | None, answer: str) -> None:
     server = VERIFIER_FIXTURE.server_factory()
     server.server_client.post = AsyncMock(return_value=_judge_reply("<points>1</points>"))
@@ -47,6 +54,7 @@ async def test_grade_sends_only_the_complete_final_reply(phase: str | None, answ
     ]
     if phase is not None:
         output.append(_message("Later commentary.", phase="commentary"))
+    output.append({"type": "message", "role": "user", "content": "Replayed user message."})
 
     result = await server.verify(_request(*output))
 
@@ -67,6 +75,7 @@ async def test_grade_sends_only_the_complete_final_reply(phase: str | None, answ
         ("<points>1</points><points>1</points>", "completed"),
         ("<points>2</points>", "completed"),
         ("<points>1.0</points>", "completed"),
+        ("Reasoning: <thought><points>1</points>", "completed"),
         ("<points>1</points>", "incomplete"),
     ],
 )

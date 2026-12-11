@@ -7,7 +7,7 @@ import re
 from collections.abc import Awaitable, Callable
 from typing import Literal, TypeVar
 
-from nemo_gym.core import JUDGE_UNPARSEABLE, NeMoGymChatCompletion, NeMoGymResponse
+from nemo_gym.core import JUDGE_UNPARSEABLE, NeMoGymChatCompletion, NeMoGymResponse, NeMoGymResponseOutputMessage
 from nemo_gym.verification import (
     JudgeError,
     record_parsed_judge_verdict,
@@ -17,7 +17,7 @@ from nemo_gym.verification import (
 
 _REASONING_BLOCK = re.compile(r"<(think|thinking|thought)>.*?</\1>", re.IGNORECASE | re.DOTALL)
 _UNPAIRED_CLOSE = re.compile(r"^.*?</(?:think|thinking|thought)>", re.IGNORECASE | re.DOTALL)
-_UNPAIRED_OPEN = re.compile(r"<(?:think|thinking|thought)>.*$", re.IGNORECASE | re.DOTALL)
+_REASONING_OPEN = re.compile(r"<(?:think|thinking|thought)>", re.IGNORECASE)
 _POINTS_TAG = re.compile(r"<points>(.*?)</points>", re.IGNORECASE | re.DOTALL)
 _POINTS_VALUE = re.compile(r"\s*(?:Final\s+score:\s*)?([0-9]+)\s*", re.IGNORECASE)
 _VERDICT_ATTEMPTS = 3
@@ -29,7 +29,7 @@ _JudgeResponseT = TypeVar("_JudgeResponseT", bound=_JudgeResponse)
 
 
 # The points-tag regex from Gym's original MathArena judge port.
-_POINTS_RE = re.compile(r"<points>\s*([0-9]+)\s*</points>", flags=re.IGNORECASE | re.DOTALL)
+_FIRST_INTEGER_POINTS = re.compile(r"<points>\s*([0-9]+)\s*</points>", flags=re.IGNORECASE | re.DOTALL)
 
 # Reasoning models that aren't parsed into a separate `reasoning` output item
 # emit their trace inline. Mirrors `imo_proofbench_judge`.
@@ -49,44 +49,27 @@ def strip_thinking_traces(text: str) -> str:
 
 
 def raw_message_text(response: NeMoGymResponse | None) -> str:
-    """Assistant text from a Responses API payload, verbatim."""
+    """Return all assistant output text with newline separators."""
     if response is None:
         return ""
-    chunks: list[str] = []
-    for item in response.output or []:
-        if getattr(item, "type", None) != "message":
-            continue
-        for content in getattr(item, "content", None) or []:
-            if getattr(content, "type", None) == "output_text":
-                chunks.append(content.text or "")
+    chunks = [
+        part.text
+        for item in response.output
+        if isinstance(item, NeMoGymResponseOutputMessage)
+        for part in item.content
+        if part.type == "output_text"
+    ]
     return "\n".join(chunks).strip()
 
 
-def parse_points(judge_text: str, *, judge_points_max: int = 2) -> int | None:
-    """Return the first integer points verdict, capped at the rubric maximum.
-
-    Return ``None`` when no points block is present. The cap bounds normalized
-    rewards at 1 even when a judge exceeds the rubric's maximum.
-    """
-    if not judge_text:
-        return None
-    match = _POINTS_RE.search(judge_text)
-    if match is None:
-        return None
-    return min(int(match.group(1)), judge_points_max)
-
-
 def _strip_inline_reasoning(text: str) -> str:
-    text = _REASONING_BLOCK.sub("", text)
-    text = _UNPAIRED_CLOSE.sub("", text)
-    return _UNPAIRED_OPEN.sub("", text).strip()
+    return _UNPAIRED_CLOSE.sub("", _REASONING_BLOCK.sub("", text)).strip()
 
 
-def final_assistant_text(response: NeMoGymResponse) -> str:
-    """Read the marked final answer, or the last unmarked assistant message."""
+def _final_message_text(response: NeMoGymResponse) -> str:
     final = None
     for item in reversed(response.output):
-        if item.type != "message":
+        if not isinstance(item, NeMoGymResponseOutputMessage):
             continue
         if item.phase == "final_answer":
             final = item
@@ -95,11 +78,25 @@ def final_assistant_text(response: NeMoGymResponse) -> str:
             final = item
     if final is None:
         return ""
-    text = "".join(part.text for part in final.content if part.type == "output_text")
-    return _strip_inline_reasoning(text)
+    return "".join(part.text for part in final.content if part.type == "output_text")
 
 
-def _parse_points(text: str, max_points: int) -> int | None:
+def final_assistant_text(response: NeMoGymResponse) -> str:
+    """Read the marked final answer, or the last unmarked assistant message."""
+    text = _strip_inline_reasoning(_final_message_text(response))
+    # A leading unclosed tag is an unfinished trace. Keep literal tags in the answer.
+    return "" if _REASONING_OPEN.match(text) else text
+
+
+def _parse_first_capped_points(text: str, max_points: int) -> int | None:
+    """Prefer points after the thinking trace, with a fallback to the raw reply."""
+    match = _FIRST_INTEGER_POINTS.search(strip_thinking_traces(text)) or _FIRST_INTEGER_POINTS.search(text)
+    if match is None:
+        return None
+    return min(int(match.group(1)), max_points)
+
+
+def _parse_single_in_range_points(text: str, max_points: int) -> int | None:
     fields = _POINTS_TAG.findall(text)
     if len(fields) != 1:
         return None
@@ -134,15 +131,11 @@ def _judge_completed(reply: _JudgeResponse) -> bool:
     return reply.status in (None, "completed") and reply.incomplete_details is None and reply.error is None
 
 
-def _parse_capped_verdict(text: str, max_points: int) -> int | None:
-    points = parse_points(strip_thinking_traces(text), judge_points_max=max_points)
-    return parse_points(text, judge_points_max=max_points) if points is None else points
-
-
 def _parse_single_verdict(reply: _JudgeResponse, max_points: int) -> int | None:
-    if isinstance(reply, NeMoGymChatCompletion):
-        return _parse_points(_strip_inline_reasoning(judge_reply_text(reply)), max_points)
-    return _parse_points(final_assistant_text(reply), max_points)
+    text = judge_reply_text(reply) if isinstance(reply, NeMoGymChatCompletion) else _final_message_text(reply)
+    # Scores inside an unfinished judge trace are tentative.
+    text_before_unclosed_trace = _REASONING_OPEN.split(_strip_inline_reasoning(text), maxsplit=1)[0]
+    return _parse_single_in_range_points(text_before_unclosed_trace, max_points)
 
 
 async def call_points_judge(
@@ -160,7 +153,7 @@ async def call_points_judge(
         if require_single_verdict:
             points = _parse_single_verdict(reply, max_points) if completed else None
         else:
-            points = _parse_capped_verdict(judge_reply_text(reply), max_points)
+            points = _parse_first_capped_points(judge_reply_text(reply), max_points)
         if points is not None:
             if completed:
                 record_parsed_judge_verdict()
