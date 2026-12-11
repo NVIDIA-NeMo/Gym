@@ -62,7 +62,7 @@ from nemo_gym.verification import (
     call_judge,
     record_parsed_judge_verdict,
 )
-from resources_servers.math_correctness_llm_judge.matharena import call_matharena_points_judge, final_assistant_text
+from resources_servers.math_correctness_llm_judge.points_judge import call_points_judge, final_assistant_text
 
 
 _DEFAULT_JUDGE_PROMPT_PATH = str(Path(__file__).parent / "prompts" / "judge.yaml")
@@ -298,7 +298,7 @@ class FalseStatementJudgeServer(SimpleResourcesServer):
             if self.config.should_use_matharena_grading:
                 params = self.config.judge_responses_create_params.model_copy(deep=True)
                 params.input = [NeMoGymEasyInputMessage(role="user", content=judge_prompt)]
-                points, reply = await call_matharena_points_judge(
+                points, reply = await call_points_judge(
                     self.server_client,
                     server_name=self.config.judge_model_server.name,
                     params=params,

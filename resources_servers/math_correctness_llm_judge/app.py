@@ -25,7 +25,7 @@ from nemo_gym.server_runtime import (
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from nemo_gym.verification import VerifierFixture
-from resources_servers.math_correctness_llm_judge.matharena import call_matharena_points_judge, final_assistant_text
+from resources_servers.math_correctness_llm_judge.points_judge import call_points_judge, final_assistant_text
 
 
 class MathCorrectnessLLMJudgeConfig(BaseResourcesServerConfig):
@@ -65,7 +65,7 @@ class MathCorrectnessLLMJudgeServer(SimpleResourcesServer):
         params.input = [NeMoGymEasyInputMessage(**message) for message in messages]
 
         async def grade() -> MathCorrectnessLLMJudgeVerifyResponse:
-            points, reply = await call_matharena_points_judge(
+            points, reply = await call_points_judge(
                 self.server_client, server_name=self.config.judge_model_server.name, params=params, max_points=1
             )
             return MathCorrectnessLLMJudgeVerifyResponse(

@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Final-answer and points grading shared by the MathArena resources servers."""
+"""Shared final-answer extraction and grading with integer points verdicts."""
 
 import re
 
@@ -56,14 +56,14 @@ def _parse_points(text: str, max_points: int) -> int | None:
     return points if 0 <= points <= max_points else None
 
 
-async def call_matharena_points_judge(
+async def call_points_judge(
     server_client: ServerClient,
     *,
     server_name: str,
     params: NeMoGymResponseCreateParamsNonStreaming,
     max_points: int,
 ) -> tuple[int, NeMoGymResponse]:
-    """Return the first valid verdict, retrying invalid judge replies as MathArena does."""
+    """Return the first valid points verdict, retrying invalid judge replies."""
     for _ in range(_VERDICT_ATTEMPTS):
         reply = await call_judge(
             server_client,
@@ -79,6 +79,6 @@ async def call_matharena_points_judge(
                 return points, reply
         record_rejected_judge_reply()
     raise JudgeError(
-        f"MathArena judge did not return one valid 0–{max_points} points verdict after {_VERDICT_ATTEMPTS} attempts",
+        f"Judge did not return one valid 0–{max_points} points verdict after {_VERDICT_ATTEMPTS} attempts",
         failure_kind=JUDGE_UNPARSEABLE,
     )
