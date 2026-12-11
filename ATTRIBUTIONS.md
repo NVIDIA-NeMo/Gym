@@ -11,6 +11,14 @@ All third-party software is used without modification unless otherwise noted
 
 ---
 
+## 3DCodeBench single-turn prompt and response extraction
+
+`benchmarks/three_d_codebench/publisher_inputs.py` adapts the image instruction and
+Python code extraction from `core/inputs.py` in 3DCodeBench, revision
+`ed9b49432de0b9c0ef3cadcb242f121edfc5acb4`, under Apache-2.0.
+The license is retained in `benchmarks/three_d_codebench/publisher.LICENSE`.
+https://github.com/gaoypeng/3dcodebench/blob/ed9b49432de0b9c0ef3cadcb242f121edfc5acb4/core/inputs.py
+
 ## WildClawBench instruction prefix
 
 `responses_api_agents/wildclawbench_agent/worker.py` retains the actor instruction

@@ -1,0 +1,28 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+config_paths:
+  - nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml
+  - environment_servers/harbor/configs/harbor.yaml
+  - responses_api_agents/simple_agent/configs/simple_agent.yaml
+  - responses_api_models/vllm_model/configs/vllm_model.yaml
+simple_agent:
+  responses_api_agents:
+    simple_agent:
+      resources_server: null
+      model_server:
+        type: responses_api_models
+        name: policy_model
+      max_steps: 1
+      execute_tools: false
+      max_model_retries: 0
+harbor_environment_server:
+  environment_servers:
+    harbor:
+      entrypoint: three_d_single_turn.py
+      agent_server:
+        type: responses_api_agents
+        name: simple_agent
+      sandbox_provider_options:
+        network_policy:
+          defaultAction: deny
+          egress: []

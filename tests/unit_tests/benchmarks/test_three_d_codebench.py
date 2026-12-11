@@ -1,0 +1,187 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+import asyncio
+import hashlib
+import io
+import json
+import tomllib
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from benchmarks.three_d_codebench import prepare, score_views
+
+
+@pytest.mark.parametrize("single_turn", [True, False])
+@pytest.mark.parametrize("track", prepare.TRACKS)
+def test_track_preparation(tmp_path, monkeypatch, track, single_turn):
+    case = "Chair_seed0"
+    release_track = track.replace("3d", "3D") + "_agent"
+    prompt = f"Working directory: /lab/yipeng/infinigen/eval/results/{release_track}/gpt-5.5/{case}. Hard time budget: 600s."
+    renderer = b"renderer fixture"
+    monkeypatch.setattr(prepare, "RENDER_SHA256", hashlib.sha256(renderer).hexdigest())
+
+    def fetch(url, *, timeout):
+        if "/api/datasets/" in url:
+            names = [case] + [f"Object{i}_seed0" for i in range(211)]
+            data = json.dumps([{"path": "3DCodeBench/" + name, "type": "directory"} for name in names]).encode()
+        elif url == prepare.RENDER_URL:
+            data = renderer
+        elif url.endswith("/LICENSE"):
+            data = b"license"
+        elif url.endswith("/prompt_description.txt"):
+            data = b"Describe a chair"
+        elif url.endswith(f"/{track}_system_prompt.txt"):
+            data = b"Published system prompt"
+        elif url.endswith("/agent_prompt.txt"):
+            data = prompt.encode()
+        elif url.endswith(f"/{case}.py"):
+            data = b"hidden reference solution"
+        elif url.endswith(prepare.VIEWS):
+            data = Path(url).name.encode()
+        else:
+            pytest.fail(f"Unexpected download {url}")
+        return io.BytesIO(data)
+
+    monkeypatch.setattr(prepare, "urlopen", fetch)
+    dataset = prepare.prepare(
+        tmp_path / track, track=track, image="runtime:pin", cases=[case], single_turn=single_turn
+    )
+    task = dataset / case
+    step = task / "steps/model"
+    assert (task / "solution/reference.py").read_bytes() == b"hidden reference solution"
+    assert (task / "tests/render.py").read_bytes() == renderer
+    config = tomllib.loads((task / "task.toml").read_text())
+    assert config["artifacts"] == ["/workspace/Chair_seed0.py"]
+    assert config["verifier"]["network_mode"] == "no-network"
+    assert config["steps"][0]["agent"]["timeout_sec"] == 600
+    instruction = (step / "instruction.md").read_text()
+    if single_turn:
+        from environment_servers.harbor.three_d_single_turn import single_request
+
+        request = single_request(task, {"input": []}).model_dump(mode="json", exclude_none=True)
+        system, user = request["input"]
+        assert system == {"type": "message", "role": "system", "content": "Published system prompt"}
+        assert request["tools"] == []
+        assert user["content"][0]["text"] == (
+            prepare.IMAGE_TASK_USER_TEXT if track == "image_to_3d" else "Describe a chair"
+        )
+        assert [part["type"] for part in user["content"][1:]] == (
+            ["input_image"] * 4 if track == "image_to_3d" else []
+        )
+        assert tomllib.loads((dataset / "dataset.toml").read_text())["gym"]["allowed_agents"] == ["simple_agent"]
+    else:
+        assert "/workspace" in instruction and "/lab/" not in instruction
+    files = sorted(p.name for p in (step / "workdir").rglob("*") if p.is_file())
+    assert files == (list(prepare.VIEWS) if track == "image_to_3d" else [])
+    assert "hidden reference solution" not in instruction
+
+
+def test_single_turn_sends_views_without_exposing_the_sandbox_or_masking_the_harbor_transcript(tmp_path, monkeypatch):
+    from environment_servers.harbor.app import HarborEnvironmentServer, HarborEnvironmentServerConfig
+    from environment_servers.harbor.three_d_single_turn import SingleTurnBlender
+    from nemo_gym.data.tasks.harbor.materialize import HarborTurnInput
+
+    step = tmp_path / "steps/model"
+    step.mkdir(parents=True)
+    views = step / "workdir/views"
+    views.mkdir(parents=True)
+    for name in prepare.VIEWS:
+        (views / name).write_bytes(name.encode())
+    (tmp_path / "single_turn_track.txt").write_text("image_to_3d")
+    (tmp_path / "system_prompt.txt").write_text("Return a Blender script.")
+    (step / "instruction.md").write_text("Model a wooden chair.")
+    turn = HarborTurnInput(name="model", responses_create_params={"input": "Original Harbor instruction"})
+    request = SimpleNamespace(task=SimpleNamespace(task_input=SimpleNamespace(turns=[turn])))
+    task = SimpleNamespace(path=tmp_path)
+    send = AsyncMock()
+    monkeypatch.setattr(HarborEnvironmentServer, "_agent_turn", send)
+    config = HarborEnvironmentServerConfig(
+        name="harbor",
+        host="127.0.0.1",
+        port=8080,
+        entrypoint="three_d_single_turn.py",
+        agent_server={"type": "responses_api_agents", "name": "simple_agent"},
+        tasksets={},
+        artifacts_dir=tmp_path,
+    )
+    server = SingleTurnBlender.model_construct(config=config)
+    asyncio.run(
+        server._agent_turn(request, object(), turn.responses_create_params, None, task, None, agent_timeout_sec=900)
+    )
+
+    sent = send.await_args.args[2]
+    assert send.await_args.args[1] is None
+    assert turn.responses_create_params.input == "Original Harbor instruction"
+    assert sent.tools == []
+    messages = sent.model_dump(mode="json")["input"]
+    assert [message["role"] for message in messages] == ["system", "user"]
+    assert messages[0]["content"] == "Return a Blender script."
+    assert messages[1]["content"][0]["text"] == "Model a wooden chair."
+    assert [part["type"] for part in messages[1]["content"][1:]] == ["input_image"] * 4
+
+
+def test_view_scores_keep_failed_categories_and_refuse_masked_rows(tmp_path):
+    cases = ("Chair_seed0", "Table_seed0")
+    dataset = tmp_path / "tasks"
+    for case in cases:
+        views = dataset / case / "steps/model/workdir/views"
+        views.mkdir(parents=True)
+        (dataset / case / "task.toml").touch()
+        for name in prepare.VIEWS:
+            (views / name).write_bytes(b"reference")
+    logs = tmp_path / "logs"
+    (logs / "renders").mkdir(parents=True)
+    for name in prepare.VIEWS:
+        (logs / "renders" / name).write_bytes(b"model render")
+    (logs / "execution.json").write_text(json.dumps({"case": cases[0], "status": "OK"}))
+    partial = tmp_path / "partial"
+    (partial / "renders").mkdir(parents=True)
+    (partial / "renders" / prepare.VIEWS[0]).write_bytes(b"one completed view")
+    (partial / "execution.json").write_text(json.dumps({"case": cases[1], "status": "ERR_TIMEOUT"}))
+    rows = [
+        {"_ng_task_id": {"task_id": cases[0]}, "turns": [{"verifier_logs_dir": "logs"}], "reward": 1},
+        {"_ng_task_id": {"task_id": cases[1]}, "turns": [{"verifier_logs_dir": "partial"}], "reward": 0},
+    ]
+    path = tmp_path / "rollouts.jsonl"
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    output = tmp_path / "result"
+    references = tmp_path / "references"
+    score_views.collect_views(dataset, path, results=output, references=references)
+    assert (output / cases[0] / "renders" / prepare.VIEWS[0]).read_bytes() == b"model render"
+    assert [v.name for v in (output / cases[1] / "renders").iterdir()] == [prepare.VIEWS[0]]
+    assert len(list(references.glob("*/images/*.png"))) == 8
+    siglip = tmp_path / "siglip"
+    score_views.collect_views(
+        dataset, path, results=siglip, references=tmp_path / "siglip_references", include_failed_views=False
+    )
+    assert {p.name for p in (siglip / cases[0] / "renders").iterdir()} == set(prepare.VIEWS)
+    assert list((siglip / cases[1] / "renders").iterdir()) == []
+    rows[0]["mask_sample"] = True
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    with pytest.raises(ValueError, match="Missing executability"):
+        score_views.collect_views(dataset, path, results=tmp_path / "masked", references=tmp_path / "unused")
+
+
+def test_missing_script_is_a_measured_zero(tmp_path):
+    from benchmarks.three_d_codebench.harbor.verify import grade
+
+    logs = tmp_path / "logs"
+    grade("Chair_seed0", workspace=tmp_path, logs=logs, renderer=tmp_path / "renderer")
+    assert json.loads((logs / "execution.json").read_text())["status"] == "MISSING"
+    assert json.loads((logs / "reward.json").read_text()) == {"executability": 0, "reward": 0}
+
+
+def test_unavailable_renderer_does_not_write_a_zero(tmp_path, monkeypatch):
+    from benchmarks.three_d_codebench.harbor import verify
+
+    script = tmp_path / "Chair_seed0.py"
+    script.touch()
+    logs = tmp_path / "logs"
+    monkeypatch.setattr(verify.subprocess, "check_output", lambda *args, **kwargs: "Blender 5.2.0\n")
+    with pytest.raises(RuntimeError, match="Expected Blender 5.0.0"):
+        verify.grade("Chair_seed0", workspace=tmp_path, logs=logs, renderer=tmp_path / "renderer")
+    assert not (logs / "reward.json").exists()
