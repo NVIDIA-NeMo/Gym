@@ -57,7 +57,13 @@ def _connect_mcp_servers(required: list[str]) -> None:
         raise RuntimeError("Required MCP servers did not connect: " + ", ".join(missing))
 
 
-def _run(payload: dict[str, Any], session_dir: Path, *, output_path: Path | None = None) -> dict[str, Any]:
+def _run(
+    payload: dict[str, Any],
+    session_dir: Path,
+    *,
+    output_path: Path | None = None,
+    keep_background_jobs: bool = False,
+) -> dict[str, Any]:
     # Hermes reads .env/config and caches state paths at import time. Configure its session home before any
     # harness imports, including sibling modules that may import Hermes transitively; preserve the task's HOME.
     hermes_home = session_dir / "hermes-home"
@@ -102,6 +108,14 @@ def _run(payload: dict[str, Any], session_dir: Path, *, output_path: Path | None
 
     if payload["mcp_servers"]:
         _connect_mcp_servers(payload["required_mcp_servers"])
+
+    if keep_background_jobs:
+        # A Hermes process that is not a gateway owns the jobs terminal(background=true) starts: they end the
+        # moment it exits. The verifier runs after this worker, so a server the agent left running must still
+        # answer then. A gateway sets the same switch for its own jobs; closing the sandbox ends these.
+        from tools.process_registry import process_registry
+
+        process_registry._jobs_outlive_host = True
 
     # Hermes runs top-level delegations in the background and delivers their results between turns, which a
     # one-turn run never reaches. The joined delegate_task finishes its children inside the tool call.
@@ -193,7 +207,9 @@ def _run(payload: dict[str, Any], session_dir: Path, *, output_path: Path | None
 def _run_worker(input_path: Path, output_path: Path) -> int:
     exchange_dir = input_path.parent
     try:
-        output = _run(json.loads(input_path.read_text()), exchange_dir, output_path=output_path)
+        output = _run(
+            json.loads(input_path.read_text()), exchange_dir, output_path=output_path, keep_background_jobs=True
+        )
     except BaseException as error:
         output = {
             "error": str(error),

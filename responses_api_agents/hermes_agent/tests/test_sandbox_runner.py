@@ -12,7 +12,7 @@ import sys
 import threading
 import time
 import urllib.request
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import ModuleType
@@ -1030,3 +1030,49 @@ def test_gzip_registers_primary_and_auxiliary_model_routes(monkeypatch):
     sandbox_runner._install_request_gzip(model_url, compression_url)
 
     assert installed_urls == [model_url, compression_url]
+
+
+def _runs(pid: int) -> bool:
+    """Whether the process exists and has not ended; a zombie has ended."""
+    try:
+        state = Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0]
+    except FileNotFoundError:
+        return False
+    return state not in "ZX"
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
+@pytest.mark.parametrize("in_sandbox", [True, False])
+def test_background_job_outlives_only_the_sandboxed_worker(tmp_path: Path, in_sandbox: bool) -> None:
+    """The verifier runs after the sandboxed worker, so a server the agent left running must still be there."""
+    start = {
+        "id": "t",
+        "type": "function",
+        "function": {"name": "terminal", "arguments": json.dumps({"command": "sleep 300", "background": True})},
+    }
+    answers = [_completion({"content": None, "tool_calls": [start]}), _completion({"content": "started"})]
+    with _ModelServer(answers) as model:
+        payload = _payload(model.base_url, max_turns=3)
+        if in_sandbox:
+            _run(payload, tmp_path)
+        else:
+            subprocess.run(
+                [str(host_python()), "-E", "-s", sandbox_runner.__file__, "--host", str(tmp_path)],
+                input=json.dumps(payload),
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=120,
+                check=True,
+            )
+    started = next(message for message in model.requests[1]["messages"] if message["role"] == "tool")
+    pid = json.loads(started["content"])["pid"]
+    try:
+        # Hermes ends a job it owns the moment its owner exits; wait long enough for that to show.
+        deadline = time.monotonic() + 5
+        while _runs(pid) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        assert _runs(pid) is in_sandbox
+    finally:
+        with suppress(ProcessLookupError):
+            os.killpg(pid, signal.SIGKILL)
