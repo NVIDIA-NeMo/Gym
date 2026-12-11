@@ -38,6 +38,10 @@ Set `ARXIV_OCTOBER_SANDBOX_IMAGE` to the image digest and configure
 `OPENSANDBOX_DOMAIN`, `OPENSANDBOX_API_KEY`, the policy endpoint, and the
 [Luna judge](../judge_luna.yaml).
 
+For smoke tests on managed OpenSandbox, check the sandbox's `pids.max`. If it
+differs from 768, match the observed value with a run-specific
+`sandbox.opensandbox.setup.commands` override and record it with the results.
+
 ```bash
 gym eval prepare --benchmark arxivmath_1026
 gym eval run --benchmark arxivmath_1026 --model-type openai_model \
