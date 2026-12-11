@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import signal
+import subprocess
 import sys
 import traceback
 from pathlib import Path
@@ -58,23 +59,36 @@ def _connect_mcp_servers(required: list[str]) -> None:
 
 
 def _keep_background_jobs() -> None:
-    """Let a job the model starts with ``terminal(background=true)`` outlive this worker.
+    """Let a job the model starts with ``terminal(background=true)`` outlive this worker as a task service.
 
     The verifier runs after the worker, so a server the agent left running must still answer then. A Hermes process
-    that is not a gateway ends such a job in two ways when it exits: it kills the jobs it owns, and the pipe that
-    carries a job's output closes, so the job's next write fails. Hermes has a setting for each: a gateway keeps
-    its jobs, and a managed worker, which like this worker lives for one turn, has its jobs write to a log file.
-    Closing the sandbox ends the jobs.
+    that is not a gateway kills the jobs it owns when it exits; a gateway sets this switch to keep its jobs.
+    The sandbox owner's teardown ends them.
     """
-    import tools.process_registry as registry
-    from tools.process_registry_output_log import output_dir
+    from tools.process_registry import process_registry
 
-    def output_log(session_id: str) -> Path:
-        output_dir().mkdir(mode=0o700, parents=True, exist_ok=True)
-        return output_dir() / f"{session_id}.log"
+    process_registry._jobs_outlive_host = True
 
-    registry.process_registry._jobs_outlive_host = True
-    registry.worker_output_log = output_log
+
+def _read_output_of_kept_jobs() -> None:
+    """Start a detached reader on the output of each job that is still running when this worker ends.
+
+    A job's output is a pipe that a thread of this worker reads. Once the worker has exited, a write to that pipe
+    fails, which ends a server at the first request it logs. The reader drops what the job writes from then on and
+    ends when the job closes the pipe. A job on a pseudo-terminal has no such pipe and loses its terminal.
+    """
+    from tools.process_registry import process_registry
+
+    for job in list(process_registry._running.values()):
+        output = getattr(job.process, "stdout", None)
+        if output is not None:
+            subprocess.Popen(
+                [sys.executable, "-I", "-S", "-c", "import os\nwhile os.read(0, 65536): pass"],
+                stdin=output,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
 
 
 def _run(
@@ -212,6 +226,8 @@ def _run(
         count = getattr(agent, counter, None)
         if field not in result and type(count) is int and count >= 0:
             result[field] = count
+    if keep_background_jobs:
+        _read_output_of_kept_jobs()
     return {
         "observations": observer.finish(result, error),
         "result": observer.restore_messages(result),

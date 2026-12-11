@@ -1071,8 +1071,8 @@ def test_background_job_outlives_only_the_sandboxed_worker(tmp_path: Path, in_sa
     started = next(message for message in model.requests[1]["messages"] if message["role"] == "tool")
     pid = json.loads(started["content"])["pid"]
     try:
-        # Hermes ends a job it owns the moment its owner exits, and a job writing to a closed pipe ends at its next
-        # write; wait long enough for either to show.
+        # Hermes ends a job it owns the moment its owner exits, and a job whose output pipe has no reader ends at
+        # its next write; wait long enough for either to show.
         deadline = time.monotonic() + 3
         while _runs(pid) and time.monotonic() < deadline:
             time.sleep(0.1)
