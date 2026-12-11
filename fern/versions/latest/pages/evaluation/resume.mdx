@@ -81,7 +81,13 @@ retry can return a stale response. With failure routing disabled (the default), 
 a task whose response violates the contract. When an Environment Server's first
 `environment_protocol_violation_stop_after` results (3 by default; all of them when it serves fewer; 0 turns it off)
 are all such replies, collection stops the run with a typed `environment_protocol_violation` stop (exit 76, no chaining):
-the server or the benchmark pairing is wrong, so a retry cannot help; fix it and submit again. Environment replies establish delivery; gateway/throttling errors
+the server or the benchmark pairing is wrong, so a retry cannot help; fix it and submit again. A judge reply of HTTP
+401 or 403 is a per-call judge failure. When `judge_access_denied_stop_after` results in a row (3 by default; 0 turns it
+off) end with one, the grading provider is refusing every call (a refused key, a model the key cannot use, or a blocked
+provider account), and collection stops the run with a typed `provider_credentials_rejected` stop (exit 76, no
+chaining). Fix the key or the judge route, or wait for the provider, then continue with `gym eval resubmit --recover`,
+which grades the saved answers again and runs the tasks not yet started.
+Environment replies establish delivery; gateway/throttling errors
 (429, 502, 503, 504) leave delivery uncertain because they do not prove the Environment Server received the request.
 
 ## Attempts and completion coverage

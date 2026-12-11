@@ -66,7 +66,11 @@ from nemo_gym.config.global_config import (
     get_global_config_dict,
     rollout_run_labels,
 )
-from nemo_gym.core.failure_kinds import MODEL_REQUEST_REJECTED
+from nemo_gym.core.failure_kinds import (
+    MODEL_REQUEST_REJECTED,
+    PROVIDER_CREDENTIALS_REJECTED,
+    PROVIDER_QUOTA_EXHAUSTED,
+)
 from nemo_gym.data.tasks.harbor.build_plan import (
     BuildError,
 )
@@ -905,16 +909,23 @@ def _collect_and_rejudge(
     _rejudge_saved_judge_failures(global_config_dict, output, config)
 
 
+_PROVIDER_STOP_KINDS = (PROVIDER_CREDENTIALS_REJECTED, PROVIDER_QUOTA_EXHAUSTED)
+
+
 def _settled_rejection(output: Path, rejected: BaseException) -> BaseException:
     """The rejection of a strict run as its settled state decides it, after the saved-answer pass.
 
     Whether unfinished work remains retryable is read from the Store again, so a pass that settled rows decides the
     retry, not the state before it. The collection's own progress still counts. Unreadable evidence keeps the
-    original rejection.
+    original rejection. So does a provider stop (a spent quota or refused credentials): the pass does not overturn the
+    collection's evidence, and the stop's exit code and message say what the operator must fix before the run
+    continues with gym eval resubmit --recover.
     """
     from nemo_gym.rollouts import IncompleteEvaluationError, RolloutStore
     from nemo_gym.rollouts.rollout_recovery import unsettled_masked_note
 
+    if getattr(rejected, "exit_code", None) == 76 and getattr(rejected, "failure_kind", None) in _PROVIDER_STOP_KINDS:
+        return rejected
     try:
         store = RolloutStore.read(output, import_legacy=False)
         coverage = store.coverage() if store is not None else None

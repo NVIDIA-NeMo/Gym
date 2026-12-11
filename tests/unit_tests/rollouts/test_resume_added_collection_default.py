@@ -17,6 +17,7 @@
 ``dispatch_connect_grace_s`` and ``environment_protocol_violation_stop_after`` each came with a default, and a Gym
 recorded each in its digest before the setting left it. A run saved before the setting existed (its digest has no such
 key) and a run saved with it (its digest has the default) both resume on a Gym that leaves it out of the digest.
+``judge_access_denied_stop_after`` was never in a saved digest, so changing it never refuses a resume.
 """
 
 import json
@@ -177,3 +178,17 @@ def test_a_semantic_change_still_refuses(tmp_path: Path, setting: Setting, diges
 
     if digest_only:
         assert "saved only a digest" in str(raised.value)
+
+
+DENIED_STOP = "judge_access_denied_stop_after"
+
+
+def test_a_run_saved_before_the_judge_access_denied_stop_resumes_with_any_threshold(tmp_path: Path) -> None:
+    # Saved by a Gym without the setting: its digest has no such key.
+    saved = {key: value for key, value in collection().items() if key != DENIED_STOP}
+    path, materialized = saved_run(tmp_path, saved, digest=digest_with(saved))
+
+    for threshold in (3, 0):
+        resumed = validate_resume(path, current(tmp_path, collection(**{DENIED_STOP: threshold})), materialized)
+        assert resumed is not None and not resumed.identity_overridden
+    assert not resume_drift_path_for(path).exists()

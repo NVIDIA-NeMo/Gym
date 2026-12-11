@@ -279,3 +279,129 @@ def test_a_rejected_run_recomputes_its_aggregate_and_keeps_its_batch_status_in_l
     assert coverage["retryable"] == 0
     assert (coverage["settled"] == coverage["expected"]) is (outcome == "complete")
     assert bool(exported) is (outcome == "complete")
+
+
+@pytest.mark.parametrize(
+    ("replies", "regrade", "dispatched", "kind"),
+    [
+        pytest.param("ddddddd", "", 3, "provider_credentials_rejected", id="still-refused"),
+        pytest.param("ddddddd", "ggg", 3, "provider_credentials_rejected", id="graded-by-the-pass"),
+        pytest.param("ddddddd", "dgd", 3, "provider_credentials_rejected", id="refusals-between-grades"),
+        pytest.param("ddddddd", "qqq", 3, "provider_credentials_rejected", id="refused-then-spent"),
+        pytest.param("Qdddddd", "d", 1, "provider_quota_exhausted", id="spent-then-refused"),
+        pytest.param("Qdddddd", "g", 1, "provider_quota_exhausted", id="spent-then-graded"),
+    ],
+)
+def test_a_strict_run_keeps_the_collections_provider_stop_after_the_saved_answer_pass(
+    tmp_path, monkeypatch, capsys, replies, regrade, dispatched, kind
+) -> None:
+    """A provider stop the collection raised stands after the saved-answer pass, whatever the pass grades: exit 76,
+    its diagnosis, and its kind for the chain guard, as on a run that is not strict. A provider that answers again
+    continues with gym eval resubmit --recover, as the stop's message says.
+
+    Replies, from the collector or the pass: d = judge 403, q = spent judge quota with a reset ahead (not graded again
+    before it), Q = spent quota without a reset time (graded again by the pass). The pass acts on the saved failures
+    in order: g = graded, any other letter = failed again with that reply; failures past the string stay as they were."""
+    from datetime import datetime, timedelta, timezone
+
+    import orjson
+
+    import nemo_gym.rollouts.rollout_collection as collection
+    from nemo_gym.core.failure_transport import FailureReportRow
+    from nemo_gym.core.typed_exceptions import failure_report_for
+    from nemo_gym.eval.recovery.markers import DRIVER_FAILURE_ENV, GUARDED_DRIVER_FAILURE_KINDS, record_failure_kind
+    from nemo_gym.rollouts.rollout_collection import RolloutCollectionConfig
+    from nemo_gym.rollouts.rollout_records import logical_rollout_id
+    from nemo_gym.verification.judge import judge_provider_stopped
+    from tests.unit_tests.rollouts.test_rollout_collection import AsyncMock, FakeResponse, install_fake_server_client
+    from tests.unit_tests.rollouts.test_rollout_recovery import _judge_failed_row
+
+    reset = (datetime.now(timezone.utc) + timedelta(days=1)).strftime("%Y-%m-%d %H:%M UTC")
+
+    def spent_row(*, resets: bool = True) -> dict:
+        reason = f"grading quota exhausted, resets at {reset}" if resets else "grading quota exhausted"
+        stop = judge_provider_stopped(reason, failure_kind="provider_quota_exhausted", operation="judge.request")
+        fields = FailureReportRow.fields(failure_report_for(stop))
+        return fields | {
+            "_ng_failure_class": "judge_failed",
+            "failure_kind": "provider_quota_exhausted",
+            "failure_reason": reason,
+            "mask_sample": True,
+            "reward": 0.0,
+        }
+
+    rows = {"d": lambda: _judge_failed_row(403), "q": spent_row, "Q": lambda: spent_row(resets=False)}
+    monkeypatch.setattr(collection, "get_global_config_dict", lambda: {})
+    input_fpath = tmp_path / "input.jsonl"
+    input_fpath.write_text(
+        "".join(
+            orjson.dumps(
+                {
+                    "responses_create_params": {"input": []},
+                    "agent_ref": {"name": "my_agent"},
+                    "x": i,
+                    "task_source": "src",
+                }
+            ).decode()
+            + "\n"
+            for i in range(len(replies))
+        )
+    )
+    output = tmp_path / "rollouts.jsonl"
+    run_config = {
+        "input_jsonl_fpath": str(input_fpath),
+        "output_jsonl_fpath": str(output),
+        "route_failures_to_sidecar": True,
+        "disable_health_check": True,
+        "disable_aggregation": True,
+        "require_complete": True,
+        "num_samples_in_parallel": 1,
+    }
+    config = RolloutCollectionConfig(**run_config)
+    calls = []
+
+    async def post(**kwargs):
+        calls.append(kwargs["json"])
+        return FakeResponse(200, rows[replies[len(calls) - 1]]() | {"response": ANSWER})
+
+    install_fake_server_client(monkeypatch, AsyncMock(side_effect=post))
+
+    def failed_again(failure: dict, fields: dict) -> None:
+        """What the pass saves when a re-grade fails again: the re-judgment's own judge failure."""
+        with RolloutStore.open_for_rejudgment(output) as store:
+            pending = store.admit_rejudgment(failure)
+            # A re-grade keeps the saved answer; only its grading changes.
+            result = {k: v for k, v in failure.items() if not k.startswith("_ng_failure")}
+            result |= {k: v for k, v in fields.items() if k != "response"}
+            result |= {
+                "_ng_rejudged_failure_id": failure["_ng_failure_id"],
+                "_ng_rejudge_operation_id": pending.operation_id,
+                "_ng_rejudge_admitted_at": pending.admitted_at,
+            }
+            assert store.record_rejudgment(failure, result)
+            store.close_rejudgment(logical_rollout_id(failure), pending.operation_id)
+
+    async def saved_answer_pass(self, config):
+        for action, failure in zip(regrade, RolloutStore.read(output, import_legacy=False).failures(), strict=False):
+            if action == "g":
+                _settle(output, failure, 1.0)
+            else:
+                failed_again(failure, rows[action]())
+
+    monkeypatch.setattr(rollout_reverification.RolloutReverificationHelper, "run_from_config", saved_answer_pass)
+    marker = tmp_path / ".gym_driver_failure.1"
+    monkeypatch.setenv(DRIVER_FAILURE_ENV, str(marker))
+
+    with pytest.raises(IncompleteEvaluationError) as raised:
+        eval_cli._collect_and_rejudge(collection.RolloutCollectionHelper(), config, run_config, output)
+    record_failure_kind(raised.value)  # what the CLI's exit handler leaves for the next segment's guard
+
+    assert "were not re-judged" not in capsys.readouterr().out  # the pass saved every grade it was given
+    assert len(calls) == dispatched and RolloutStore.read(output, import_legacy=False).coverage()["retryable"] > 0
+    assert raised.value.exit_code == 76 and raised.value.failure_kind == kind
+    assert kind in GUARDED_DRIVER_FAILURE_KINDS and marker.read_text() == f"{kind}\n"
+    assert "gym eval resubmit --recover" in str(raised.value)
+    if kind == "provider_quota_exhausted":
+        assert "quota is exhausted (provider_quota_exhausted)" in str(raised.value)
+    else:
+        assert "denied access (HTTP 403)" in str(raised.value) and "Fix the key" in str(raised.value)

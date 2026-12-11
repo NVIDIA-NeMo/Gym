@@ -1016,7 +1016,7 @@ async def test_a_forwarded_permanent_failure_is_the_cause_of_only_the_call_it_en
     status: int, body: bytes, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Over real HTTP: a Gym model server's forwarded failure causes the call it ended; later tripped calls send
-    nothing and carry no cause."""
+    nothing and carry only a failure of their own that states the status."""
     import socket
 
     from aiohttp import web
@@ -1069,7 +1069,9 @@ async def test_a_forwarded_permanent_failure_is_the_cause_of_only_the_call_it_en
 
         with pytest.raises(PermanentEndpointError) as later:
             await client.create_chat_completion(**call)
-        assert hits == 1 and later.value.__cause__ is None
+        stated = later.value.__cause__
+        assert hits == 1 and isinstance(stated, NgFailureEvent) and stated.event_id != remote.event_id
+        assert (stated.http_status, stated.attempt_id, stated.__cause__) == (status, None, None)
     finally:
         await session.close()
         await runner.cleanup()
