@@ -165,12 +165,32 @@ class NOOAThinAgentConfig(BaseResponsesAPIAgentConfig):
     artifacts_dir: Path | None = None
     artifact_trace_jsonl: bool = True
     artifact_atif: bool = False
+    # Keep the agent's own session records with the artifacts, as <artifacts_dir>/<rollout_id>/sessions/.
+    # For an agent whose constructor takes `sessions_dir` (Atom's harness): without it Atom keeps its
+    # session database in a temporary folder of the sandbox and removes it when the task ends.
+    artifact_sessions: bool = False
     timeout: float = Field(default=900, gt=0)
     close_timeout: float = Field(default=30, gt=0)
     max_policy_calls: int | None = Field(default=None, gt=0)
     shell_timeout_seconds: int = Field(default=180, gt=0)
     sandbox_provider: str | None = None
     sandbox_config: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _session_records_need_somewhere_to_go(self) -> "NOOAThinAgentConfig":
+        if not self.artifact_sessions:
+            return self
+        if self.artifacts_dir is None or self.execution_mode != "sandboxed":
+            raise ValueError(
+                "artifact_sessions keeps the agent's session records with a sandboxed rollout's artifacts: "
+                "set artifacts_dir, and run in sandboxed mode"
+            )
+        if "sessions_dir" in self.agent_kwargs:
+            raise ValueError(
+                "artifact_sessions chooses the agent's sessions_dir; remove sessions_dir from agent_kwargs "
+                "or turn artifact_sessions off"
+            )
+        return self
 
     @model_validator(mode="after")
     def _sources_need_a_runtime_of_their_own(self) -> "NOOAThinAgentConfig":
@@ -654,11 +674,7 @@ class NOOAThinAgent(SimpleResponsesAPIAgent):
                 for path, file in zip(paths, state.task_media, strict=True)
             ]
             if artifacts:
-                payload.update(
-                    artifacts_dir=artifacts,
-                    trace_jsonl=self.config.artifact_trace_jsonl,
-                    atif=self.config.artifact_atif,
-                )
+                payload.update(self._artifact_settings(artifacts))
             await upload_text(state.sandbox, path=inputs, text=json.dumps(payload))
             return SandboxCommand(argv=worker_argv(python, state.import_paths, inputs, result))
 
@@ -689,6 +705,19 @@ class NOOAThinAgent(SimpleResponsesAPIAgent):
         return await session.execute(
             stage_activation=stage, collect=collect, timeout=budget, close_timeout=self.config.close_timeout
         )
+
+    def _artifact_settings(self, directory: str) -> dict[str, Any]:
+        """The payload fields that make the worker leave its own records in ``directory`` of the sandbox."""
+        settings: dict[str, Any] = {
+            "artifacts_dir": directory,
+            "trace_jsonl": self.config.artifact_trace_jsonl,
+            "atif": self.config.artifact_atif,
+        }
+        if self.config.artifact_sessions:
+            # A folder the agent is given is left as it is when the task ends, so it is still there
+            # when the artifacts are copied out.
+            settings["agent_kwargs"] = {**self.config.agent_kwargs, "sessions_dir": f"{directory}/sessions"}
+        return settings
 
     async def _collect_artifacts(self, state: NOOAThinSession, directory: str) -> None:
         """Copy NOOA's trace files out of the sandbox. A failure is recorded as a gap, never as the run's failure."""

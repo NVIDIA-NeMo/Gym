@@ -191,6 +191,13 @@ task with a stdio or SSE server is refused by the environment server.
 - **NOOA's own trace, for debugging:** with `artifacts_dir` set, a sandboxed rollout's trace files are copied to
   `<artifacts_dir>/<rollout_id>/traces/` (OTLP JSONL; ATIF with `artifact_atif: true`). A failed copy is recorded as
   the gap `trace_artifacts_unavailable` and does not fail the rollout.
+  Set it for any run you may need to examine afterwards: without it nothing of NOOA's own records leaves the
+  sandbox, and Gym destroys the sandbox when the task ends. One line in the run's config, under this agent:
+  `artifacts_dir: /path/on/this/host/artifacts`.
+- **Atom's session database:** `artifact_sessions: true` (with `artifacts_dir`, sandboxed mode) also keeps the
+  agent's session records, as `<artifacts_dir>/<rollout_id>/sessions/`. It is for an agent whose constructor takes
+  `sessions_dir`, as `nooa_atom.gym:AtomHarness` does. Without it Atom keeps the database in a temporary folder of
+  the sandbox and removes it when the task ends.
 
 ## Setup
 

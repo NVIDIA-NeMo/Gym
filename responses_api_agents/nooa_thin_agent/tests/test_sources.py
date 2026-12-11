@@ -22,6 +22,7 @@ from responses_api_agents.nooa_thin_agent import app as app_module
 from responses_api_agents.nooa_thin_agent.app import (
     AgentSource,
     NOOASource,
+    NOOAThinAgent,
     NOOAThinAgentConfig,
     checkout,
     nooa_runtime,
@@ -281,3 +282,40 @@ def test_a_result_this_server_cannot_read_says_the_versions_do_not_fit():
         read_episode(json.dumps(incomplete))
     with pytest.raises(ValueError, match="not a JSON object"):
         read_episode("[]")
+
+
+def test_session_records_are_kept_with_the_artifacts_when_asked(tmp_path):
+    kept = NOOAThinAgent.model_construct(
+        config=_config(
+            artifacts_dir=tmp_path,
+            artifact_sessions=True,
+            agent="nooa_atom.gym:AtomHarness",
+            agent_kwargs={"turn_method": "handle_batch"},
+        )
+    )
+    settings = kept._artifact_settings("/tmp/session/artifacts")
+    # The agent's own kwargs stay, and the session records go where the artifacts are copied from.
+    assert settings["agent_kwargs"] == {
+        "turn_method": "handle_batch",
+        "sessions_dir": "/tmp/session/artifacts/sessions",
+    }
+    assert settings["artifacts_dir"] == "/tmp/session/artifacts" and settings["trace_jsonl"] is True
+
+    plain = NOOAThinAgent.model_construct(config=_config(artifacts_dir=tmp_path))
+    assert "agent_kwargs" not in plain._artifact_settings("/tmp/session/artifacts")
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ({"artifact_sessions": True}, "set artifacts_dir"),
+        ({"artifact_sessions": True, "artifacts_dir": "/tmp/a", "execution_mode": "embedded"}, "sandboxed mode"),
+        (
+            {"artifact_sessions": True, "artifacts_dir": "/tmp/a", "agent_kwargs": {"sessions_dir": "/x"}},
+            "remove sessions_dir",
+        ),
+    ],
+)
+def test_session_records_without_a_place_to_go_are_refused(options, message):
+    with pytest.raises(ValidationError, match=message):
+        _config(**options)

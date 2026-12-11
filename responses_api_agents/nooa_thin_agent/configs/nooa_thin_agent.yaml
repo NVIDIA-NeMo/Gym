@@ -22,6 +22,10 @@ nooa_thin_agent:
       # embedded: NOOA runs in this server and shells into the sandbox.
       # sandboxed: NOOA runs inside the sandbox as `python -m nooa_bench.gym_worker`.
       execution_mode: sandboxed
+      # Set artifacts_dir for a run you may need to examine: NOOA's trace of each sandboxed rollout is copied
+      # to <artifacts_dir>/<rollout_id>/. Without it nothing of NOOA's own records leaves the sandbox.
+      artifacts_dir: null
+      artifact_sessions: false    # with artifacts_dir: also keep the agent's session records (Atom)
       runtime_python: null
       # Sandboxed mode: another NOOA commit, and other repositories that hold the agent (see the README).
       nooa_source: null           # {commit: <40 hex>} or {repository: <url>, commit: <40 hex>}
