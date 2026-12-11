@@ -10,6 +10,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from environment_servers.inspect.tests.conftest import (
     Live,
     expected_reward,
@@ -56,12 +58,15 @@ def _start_slow_episode(
 
 
 @requires_worker
-def test_an_episode_that_times_out_leaves_no_worker_process_or_folder(tmp_path: Path):
+@pytest.mark.parametrize("samples_per_worker", [1, 2])
+def test_an_episode_that_times_out_leaves_no_worker_process_or_folder(tmp_path: Path, samples_per_worker: int):
     rows = prepare(tmp_path, toy_ref("toy"), task_args={"count": 2})["rows"]
 
     # The timeout also covers starting a worker and loading the task, here and for the episode that follows, so
     # it leaves room for a busy machine; the model call hangs for far longer.
-    with live_server(tmp_path, max_workers=1, default_episode_timeout_seconds=60) as live:
+    with live_server(
+        tmp_path, samples_per_worker=samples_per_worker, max_workers=1, default_episode_timeout_seconds=60
+    ) as live:
         thread, reply, pids, folders = _start_slow_episode(live, rows[0], tmp_path, seconds=240)
         thread.join(120)
         cleaned = _gone(pids, folders, within=40)
@@ -78,10 +83,11 @@ def test_an_episode_that_times_out_leaves_no_worker_process_or_folder(tmp_path: 
 
 
 @requires_worker
-def test_a_worker_that_dies_mid_sample_fails_only_that_episode(tmp_path: Path):
+@pytest.mark.parametrize("samples_per_worker", [1, 2])
+def test_a_worker_that_dies_mid_sample_fails_only_that_episode(tmp_path: Path, samples_per_worker: int):
     rows = prepare(tmp_path, toy_ref("toy"), task_args={"count": 2})["rows"]
 
-    with live_server(tmp_path, max_workers=1) as live:
+    with live_server(tmp_path, samples_per_worker=samples_per_worker, max_workers=1) as live:
         thread, reply, pids, folders = _start_slow_episode(live, rows[0], tmp_path)
         os.kill(pids[0], signal.SIGKILL)
         thread.join(60)

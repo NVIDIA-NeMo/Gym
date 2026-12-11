@@ -10,8 +10,9 @@ stderr. Commands:
 - ``check``: the part of the pre-run check that needs no ``inspect_ai``: where the worker runs and whether the
   task's package is trusted. Run before anything is installed for the task.
 - ``prepare``: load the task, run the pre-run check, write one line per sample (id and hash) to a file.
-- ``serve``: load the task once, then run the samples named by ``run`` commands until ``stop``. The
-  samples run one after another, each in its own ``eval_async`` call.
+- ``serve``: load the task once, then run the samples named by ``run`` commands until ``stop``. With
+  ``samples_per_worker`` 1 the samples run one after another, each in its own ``eval_async`` call; above 1 one
+  call runs up to that many samples at once, fed from the command stream.
 - ``metrics``: recompute the task's own metrics from finished samples.
 
 The worker never decides what an episode's outcome means: it reports scores, errors and each model call, and the
@@ -34,6 +35,7 @@ from .precheck import Finding
 
 
 SELF_TEST_EPISODE = "gym-self-test"
+MAX_SAMPLES_PER_WORKER = 64
 
 
 class Protocol:
@@ -387,6 +389,7 @@ class Server:
         self.index = {sample_key(sample.id): sample for sample in samples}
         self.roots = path_roots(task)
         self.epochs = int(getattr(task, "epochs", None) or 1)
+        self.capacity = max(1, min(int(settings.get("samples_per_worker") or 1), MAX_SAMPLES_PER_WORKER))
         self.commands: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
         self.header_sent = False
         self.episodes_started = 0
@@ -581,6 +584,67 @@ class Server:
                 episode.key, sample.id, "sample_not_run", f"Inspect returned without running the sample: {detail}"
             )
 
+    async def _run_batched(self) -> None:
+        """One ``eval_async`` call fed from the command stream: up to ``capacity`` samples run at once.
+
+        Inspect asks a ``SampleSource`` for more samples only when nothing is in flight, so a sample that arrives
+        while others run is added with ``enqueue_sample``, which wakes Inspect's dispatcher at once. It must be
+        called from inside the running task, so the commands are read by a task started from ``next_samples``.
+        """
+        from inspect_ai import SampleSource, enqueue_sample, eval_async, task_with
+
+        server = self
+        stopping = asyncio.Event()
+        # Set whenever the source should return to Inspect: a sample was enqueued while it was idle, or it ends.
+        nudge = asyncio.Event()
+        pump: list[asyncio.Task[None]] = []
+
+        async def read_commands() -> None:
+            while True:
+                command = await server.commands.get()
+                if command is None or command.get("cmd") == "stop":
+                    stopping.set()
+                    nudge.set()
+                    return
+                try:
+                    begun = server._begin(command)
+                    if begun is not None:
+                        enqueue_sample(begun[0])
+                        nudge.set()
+                except Exception as error:
+                    # The sample could not be handed to Inspect. Its episode gets its one reply now, and the
+                    # commands that follow are still read.
+                    traceback.print_exc()
+                    key = command.get("episode")
+                    episode = server.open.get(key)
+                    if episode is not None:
+                        server.hooks.forget(episode)
+                    server._failed(
+                        key, command.get("sample_id"), "sample_not_started", f"{type(error).__name__}: {error}"
+                    )
+
+        class Feed(SampleSource):
+            async def next_samples(self) -> list[Any] | None:
+                if not pump:
+                    pump.append(asyncio.create_task(read_commands()))
+                # Called only when nothing is in flight or buffered: wait for the next sample or the end.
+                await nudge.wait()
+                nudge.clear()
+                # An empty list sends Inspect back to its buffer, where the enqueued sample is waiting.
+                return None if stopping.is_set() else []
+
+        fed = task_with(copy.copy(self.task), dataset=Feed())
+        try:
+            await eval_async(fed, **self.eval_arguments(concurrency=self.capacity))
+        except Exception as error:
+            traceback.print_exc()
+            for key, episode in list(self.open.items()):
+                self.hooks.forget(episode)
+                self._failed(key, episode.sample_id, "eval_failed", f"{type(error).__name__}: {error}")
+        finally:
+            for task in pump:
+                task.cancel()
+
     # -- start-up checks -----------------------------------------------------------------------------------------
 
     async def self_test(self) -> str | None:
@@ -688,10 +752,14 @@ class Server:
                 "type": "ready",
                 "versions": _versions(self.settings["task"]),
                 "epochs": self.epochs,
+                "samples_per_worker": self.capacity,
                 "pid": os.getpid(),
             }
         )
         threading.Thread(target=self._read_commands, args=(asyncio.get_running_loop(),), daemon=True).start()
+        if self.capacity > 1:
+            await self._run_batched()
+            return
         while True:
             command = await self.commands.get()
             if command is None or command.get("cmd") == "stop":
