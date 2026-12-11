@@ -4,7 +4,7 @@ experimental: true
 kind: benchmark
 integration_profile: custom-gym-agent-loop
 domain: math
-description: ArXivMath October 2026 with offline coding tools, a system prompt, and symbolic-first grading with a Luna fallback.
+description: ArXivMath October 2026 with offline coding tools, a system prompt, and direct grading by Luna.
 modality:
 - text
 licensing: CC-BY-SA-4.0
@@ -29,7 +29,7 @@ reward:
   higher_is_better: true
 determinism: stochastic
 config_path: ../config_with_system.yaml
-resources_server: math_with_judge
+resources_server: math_correctness_llm_judge
 agent_server: codex_agent
 datasets:
 - name: arxivmath_1026

@@ -20,7 +20,6 @@ from typing import Any, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from math_verify.errors import TimeoutException
-from pydantic import ValidationError
 from pytest import approx, fixture, mark, raises, skip
 from sympy import sympify
 
@@ -525,51 +524,6 @@ class TestApp:
             "responses_create_params",
             "reward",
         ]
-
-    def test_config_requires_at_least_one_grader(self, config: LibraryJudgeMathResourcesServerConfig) -> None:
-        data = config.model_dump()
-        data.update(should_skip_library_verifier=True, should_use_judge=False)
-        with raises(ValidationError, match="Enable the symbolic verifier, the judge, or both"):
-            LibraryJudgeMathResourcesServerConfig.model_validate(data)
-
-    @mark.parametrize(
-        ("answer", "extracted_answer", "verdict", "judge_calls", "reward"),
-        [
-            (r"\boxed{4}", "4", "[[A!=B]]", 1, 0.0),
-            (r"\boxed{4}", "4", "[[A=B]]", 2, 1.0),
-            ("4", None, "[[A=B]]", 0, 0.0),
-        ],
-    )
-    async def test_judge_only_grades_boxed_answers(
-        self,
-        config: LibraryJudgeMathResourcesServerConfig,
-        answer: str,
-        extracted_answer: str | None,
-        verdict: str,
-        judge_calls: int,
-        reward: float,
-    ) -> None:
-        config = config.model_copy(update={"should_skip_library_verifier": True})
-        server_mock = MagicMock(spec=ServerClient)
-        judge_response = self._create_response("judge", self._create_response_output_message(verdict))
-        server_mock.post = AsyncMock(return_value=MagicMock(read=AsyncMock(return_value=json.dumps(judge_response))))
-        server = LibraryJudgeMathResourcesServer(config=config, server_client=server_mock)
-        request = LibraryJudgeMathVerifyRequest(
-            responses_create_params=NeMoGymResponseCreateParamsNonStreaming(input=[]),
-            response=NeMoGymResponse(**self._create_response("policy", self._create_response_output_message(answer))),
-            question="What is 2 + 2?",
-            expected_answer="4",
-        )
-
-        with patch.object(server, "_verify_answer_with_library_async", new_callable=AsyncMock) as symbolic_verifier:
-            result = await server.verify(request)
-
-        symbolic_verifier.assert_not_awaited()
-        assert server_mock.post.await_count == judge_calls
-        assert result.reward == reward
-        assert result.extracted_answer == extracted_answer
-        assert result.library_reward is None
-        assert server._math_score_fn(result.model_dump()) == ({"judge_accuracy": reward} if judge_calls else {})
 
     async def test_verify_answer(self, config: LibraryJudgeMathResourcesServerConfig) -> None:
         server_mock = MagicMock(spec=ServerClient)

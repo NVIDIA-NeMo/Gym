@@ -11,7 +11,7 @@ All third-party software is used without modification unless otherwise noted
 
 ---
 
-## MathArena October solver prompts
+## MathArena October prompts
 
 The prompt templates in `benchmarks/arxivmath_1026/prompts/` and
 `benchmarks/brokenarxiv_1026/prompts/` adapt the `instruction` fields of
@@ -26,6 +26,8 @@ The deadline text in `benchmarks/arxiv_october_execution.yaml` adapts
 `resources_servers/false_statement_judge/prompts/judge_0_3.yaml` adapts
 `override.judge_prompt` from `configs/judges/arxiv_judge_gemini_38_flash.yaml`
 at the same revision by renaming the template fields.
+`resources_servers/math_correctness_llm_judge/prompts/matharena.yaml` uses
+`override.judge_prompt` from `configs/judges/answer_judge.yaml` at the same revision.
 
 > MIT License
 >

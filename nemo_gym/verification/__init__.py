@@ -41,6 +41,7 @@ if TYPE_CHECKING:
         record_rejected_judge_reply,
         reraise_judge_errors,
     )
+    from nemo_gym.verification.matharena import call_matharena_points_judge, final_assistant_text
     from nemo_gym.verification.sandbox_verification import (
         RUNNER_FILE,
         SandboxVerificationConfig,
@@ -67,7 +68,9 @@ _PUBLIC_API = {
     "SandboxVerificationError": "sandbox_verification",
     "VerifierFixture": "verifier_fixture",
     "call_judge": "judge",
+    "call_matharena_points_judge": "matharena",
     "exercise_verifier_fixture": "verifier_fixture",
+    "final_assistant_text": "matharena",
     "is_judge_failure": "judge",
     "judge_failsafe": "judge",
     "judge_provider_stopped": "judge",
