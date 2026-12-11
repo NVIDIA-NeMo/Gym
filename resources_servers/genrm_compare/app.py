@@ -149,6 +149,7 @@ class CohortEvaluationError(RuntimeError):
 
 # How _response_digest serializes a response before hashing it. A checkpoint saves each digest with its scheme, so a
 # change to that serialization needs a new name here; a restore refuses saved state under a scheme it cannot compare.
+# The name predates json_codec, which writes the same bytes orjson did.
 RESPONSE_DIGEST_SCHEME = "orjson-sorted-sha256"
 # The previous serialization. Members restored from checkpoints that saved it are still compared under it.
 PREVIOUS_RESPONSE_DIGEST_SCHEME = "json-ascii-sha256"

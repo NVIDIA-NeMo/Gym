@@ -156,7 +156,7 @@ class ModelSamplingMiddleware:
             if not message.get("more_body", False):
                 break
         try:
-            # Parse as FastAPI does: json_codec refuses lone surrogates and turns integers wider than 64 bits into floats.
+            # Parse as FastAPI does: json_codec refuses lone surrogates.
             body: Any = json.loads(chunks)
         except ValueError:
             body = None

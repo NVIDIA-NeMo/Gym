@@ -44,7 +44,6 @@ RUNTIME_REQUIREMENTS = (
     "itsdangerous",
     "openai",
     "opentelemetry-sdk",
-    "orjson",
     "pydot",
     "python-multipart",
     "requests",

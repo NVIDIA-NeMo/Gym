@@ -82,7 +82,6 @@ TOOL_HOST_REQUIREMENTS = (
     "itsdangerous",
     "openai",
     "opentelemetry-sdk",
-    "orjson",
     "packaging",
     "pydot",
     "python-multipart",

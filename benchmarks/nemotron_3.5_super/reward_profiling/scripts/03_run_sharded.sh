@@ -23,7 +23,7 @@
 #   SHARDS_DIR    where shard_NNN/ go                      (default: SWEEP_DIR/shards)
 #   POLL_S        seconds between squeue checks            (default: 60)
 #   EXPERIMENT_NAME  job-name prefix                       (default: rp)
-#   GYM_SITE_PACKAGES a venv's site-packages, if orjson/yaml/pydantic are not importable
+#   GYM_SITE_PACKAGES a venv's site-packages, if yaml/pydantic are not importable
 #   MAX_ROUNDS    attempts per shard, first submission included  (default: 100)
 #                 Production needs 7-17: a shard is ~26 h of collection at 16 shards and a vLLM
 #                 engine assertion ends a job every ~1.5 h.
@@ -96,16 +96,16 @@ MAX_ROUNDS=${MAX_ROUNDS:-100}
 
 cd "$REPO_ROOT"
 
-# `infra` needs orjson/yaml/pydantic importable; it does not import nemo_gym at all. Inside the
+# `infra` needs yaml/pydantic importable; it does not import nemo_gym at all. Inside the
 # eval container that is automatic; on a
 # login node it is not, and the failure is otherwise a bare ModuleNotFoundError from deep inside
 # the CLI. GYM_SITE_PACKAGES points PYTHONPATH at a venv's site-packages if you are not in one.
-if ! PYTHONPATH="$RP_DIR${PYTHONPATH:+:$PYTHONPATH}" python -c "import orjson, infra" >/dev/null 2>&1; then
+if ! PYTHONPATH="$RP_DIR${PYTHONPATH:+:$PYTHONPATH}" python -c "import yaml, pydantic, infra" >/dev/null 2>&1; then
     if [[ -n "${GYM_SITE_PACKAGES:-}" ]]; then
         export PYTHONPATH="$REPO_ROOT:$GYM_SITE_PACKAGES${PYTHONPATH:+:$PYTHONPATH}"
     fi
-    if ! PYTHONPATH="$RP_DIR${PYTHONPATH:+:$PYTHONPATH}" python -c "import orjson, infra" >/dev/null 2>&1; then
-        echo "ERROR: cannot import infra and its deps (orjson, yaml, pydantic)." >&2
+    if ! PYTHONPATH="$RP_DIR${PYTHONPATH:+:$PYTHONPATH}" python -c "import yaml, pydantic, infra" >/dev/null 2>&1; then
+        echo "ERROR: cannot import infra and its deps (yaml, pydantic)." >&2
         echo "       Run inside the eval container, activate the Gym venv, or set" >&2
         echo "       GYM_SITE_PACKAGES=<venv>/lib/python3.*/site-packages" >&2
         exit 2

@@ -10,7 +10,6 @@ dependencies = [
     "pymupdf",
     "datasets",
     "httpx",
-    "orjson",
 ]
 
 [tool.uv]

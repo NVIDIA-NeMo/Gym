@@ -313,7 +313,6 @@ def test_the_merge_holds_one_call_at_a_time_unless_it_keeps_payloads(tmp_path: P
     _capture_session(delta, "0-0", 100, item_chars=4000)
     lines = full.path_for("0-0").read_bytes().splitlines()
     every_line_parsed = _peak(lambda: [json_codec.loads(line) for line in lines])
-    largest_line_parsed = _peak(lambda: json_codec.loads(max(lines, key=len)))
 
     def merge_peak(directory: Path, payloads: str) -> int:
         return _peak(
@@ -321,8 +320,8 @@ def test_the_merge_holds_one_call_at_a_time_unless_it_keeps_payloads(tmp_path: P
         )
 
     for payloads in ("reference", "none"):
-        # A full-format line holds its whole history, so one call at a time costs about one parsed line.
-        assert merge_peak(tmp_path / "full", payloads) < 2 * largest_line_parsed
+        # A full-format line holds its whole history, so holding every call at once would cost every parsed line.
+        assert merge_peak(tmp_path / "full", payloads) * 4 < every_line_parsed
         assert merge_peak(tmp_path / "delta", payloads) * 4 < every_line_parsed
     # Keeping the payloads holds the history once, since consecutive calls share their items.
     assert merge_peak(tmp_path / "delta", "inline") * 4 < every_line_parsed

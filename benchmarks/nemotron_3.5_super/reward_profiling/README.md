@@ -400,8 +400,8 @@ infra/           the sweep package itself (manifest schema, materialize, shard, 
                  Never installed — run from the checkout, like the scripts and manifests beside
                  it. `nemotron_3.5_super` is not a valid Python identifier, so no part of this
                  benchmark ships in the `nemo-gym` wheel, and nothing needs it to. `infra` imports
-                 only `orjson`, `pyyaml` and `pydantic`, so `01_materialize.sh`, `02_shard.sh`,
-                 `04_merge_shards.sh` and `debug_selftest.sh` run in any venv with those three —
+                 only `pyyaml` and `pydantic`, so `01_materialize.sh`, `02_shard.sh`,
+                 `04_merge_shards.sh` and `debug_selftest.sh` run in any venv with those two —
                  no `nemo_gym`, no `gym` on PATH, no container, no GPU. Only collection
                  (`03_run_*`) and profiling (`05_profile.sh`) need the full Gym environment.
 outputs/         everything a run produces: sweeps/<nickname>/. Gitignored.
