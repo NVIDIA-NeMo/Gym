@@ -36,6 +36,7 @@ from nemo_gym.core.failure_kinds import (
     JUDGE_FAILED,
     JUDGE_FAILURE_KINDS,
     JUDGE_UNPARSEABLE,
+    PROVIDER_CREATE_UNRECORDED,
     PROVIDER_CREDENTIALS_REJECTED,
     PROVIDER_QUOTA_EXHAUSTED,
     PROVIDER_REQUEST_REJECTED,
@@ -1424,6 +1425,7 @@ _TYPED_REMEDIES: dict[str, tuple[str, tuple[str, ...]]] = {
         ("--server-spinup-timeout-seconds N --spinup-timeout-reason TEXT",),
     ),
     PROVIDER_QUOTA_EXHAUSTED: ("wait until the grading provider's quota resets, then run", ()),
+    PROVIDER_CREATE_UNRECORDED: ("fix the sandbox deployment, then run", ()),
 }
 
 
@@ -1433,6 +1435,7 @@ _RESTART_FIXES = (
     PROVIDER_REQUEST_REJECTED,
     DRIVER_INSTALL_FAILED,
     ENVIRONMENT_PREPARE_FAILED,
+    PROVIDER_CREATE_UNRECORDED,
 )
 
 

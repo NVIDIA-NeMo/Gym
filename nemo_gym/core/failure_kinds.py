@@ -178,6 +178,9 @@ JUDGE_SKIPPED = "judge_skipped"
 PROVIDER_CREATE_TIMEOUT = "provider_create_timeout"
 # An attempt-owned sandbox was observed Pending when its create deadline expired.
 PROVIDER_CREATE_PENDING = "provider_create_pending"
+# The deployment recorded no sandbox for its recent timed-out create requests, so a failed create was reported at once
+# instead of retried (OpenSandbox ``create.fail_fast_after_unrecorded_creates``).
+PROVIDER_CREATE_UNRECORDED = "provider_create_unrecorded"
 # A configured readiness probe failed, or the SDK reported the sandbox unhealthy.
 PROVIDER_NOT_READY = "provider_not_ready"
 # Sandbox setup or a required runtime check failed.
@@ -259,6 +262,7 @@ PROVIDER_FAILURE_KINDS: frozenset[str] = frozenset(
     {
         PROVIDER_CREATE_TIMEOUT,
         PROVIDER_CREATE_PENDING,
+        PROVIDER_CREATE_UNRECORDED,
         PROVIDER_NOT_READY,
         PROVIDER_SETUP_FAILED,
         PROVIDER_INTERNAL_ERROR,
