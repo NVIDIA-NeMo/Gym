@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Annotated, ClassVar
 from aiohttp import ClientResponseError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
-from nemo_gym.client.openai_client import MODEL_RESPONSE_TIMEOUT_REASON
+from nemo_gym.client.openai_client import MODEL_RESPONSE_TIMEOUT_REASON, _error_body_is_permanent_quota
 from nemo_gym.core.failure_kinds import (
     AGENT_INVALID_OUTPUT,
     AGENT_LIMIT,
@@ -196,6 +196,28 @@ def agent_outcome_credentials_rejected(response: "NeMoGymResponse") -> bool:
     if response.status != "failed" or outcome is None:
         return False
     return outcome.failure_kind == MODEL_REQUEST_ERROR and outcome.status_code in CREDENTIAL_REJECTION_STATUS_CODES
+
+
+QUOTA_EXHAUSTION_STATUS_CODES = frozenset({422, 429})
+
+
+def agent_outcome_quota_exhausted(response: "NeMoGymResponse") -> bool:
+    """Whether a failed reply's outcome is a model endpoint whose key or budget is spent.
+
+    The outcome is a plain ``model_request_error`` with a 422 or 429 status, which the default policy grades (422)
+    or retries (429). No call can succeed until the budget is raised or resets, so the environment reports
+    ``PROVIDER_QUOTA_EXHAUSTED`` for it, the kind on which the collector stops the evaluation, instead of scoring
+    every remaining task as 0. The reply's error must carry a ``budget_exceeded`` or ``insufficient_quota`` code.
+    """
+    outcome = reported_agent_outcome(response)
+    if response.status != "failed" or outcome is None:
+        return False
+    if outcome.failure_kind != MODEL_REQUEST_ERROR or outcome.status_code not in QUOTA_EXHAUSTION_STATUS_CODES:
+        return False
+    message = response.error.message if response.error else ""
+    # Agents prefix the provider's JSON error body ("Model HTTP 422: {...}"); classify the body itself.
+    start = message.find("{")
+    return start >= 0 and _error_body_is_permanent_quota(message[start:])
 
 
 def agent_outcome_policy(

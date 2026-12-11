@@ -99,6 +99,7 @@ from nemo_gym.agents import (
     OutcomeAction,
     agent_outcome_credentials_rejected,
     agent_outcome_policy,
+    agent_outcome_quota_exhausted,
     reported_agent_outcome,
 )
 from nemo_gym.client import get_response_json, raise_boundary_failure, raise_for_status
@@ -114,6 +115,7 @@ from nemo_gym.config import (
 from nemo_gym.core import (
     EPISODE_FAILED,
     MODEL_REQUEST_REJECTED,
+    PROVIDER_QUOTA_EXHAUSTED,
     BaseEpisodeRequest,
     BaseEpisodeResponse,
     FailureBoundary,
@@ -1396,22 +1398,26 @@ class HarborEnvironmentServer(
         so the run summary and the dropped-rollout line say why the episode was not graded; any other cause stays
         the environment-side failure it always was."""
         action = agent_outcome_policy(agent_response, config=self.config.agent_outcome_policy)
+        quota_exhausted = agent_outcome_quota_exhausted(agent_response)
+        if quota_exhausted:
+            action = OutcomeAction.RETRY
         if action != OutcomeAction.VERIFY:
             cause = _reported_cause(agent_response)
+            failure_kind = None
+            if quota_exhausted:
+                failure_kind = PROVIDER_QUOTA_EXHAUSTED
+            elif agent_outcome_credentials_rejected(agent_response):
+                failure_kind = failure_kinds.PROVIDER_CREDENTIALS_REJECTED
+            elif cause is not None and cause.failure_kind == MODEL_REQUEST_REJECTED:
+                failure_kind = MODEL_REQUEST_REJECTED
             raise self._failure(
                 stage="agent",
                 failure_reason=agent_response.error.message if agent_response.error else "Agent reported failure",
                 terminal=action == OutcomeAction.FAIL,
+                failure_kind=failure_kind,
                 partial_response=agent_response,
                 agent_observations=handle.observations,
                 trajectory=handle.trajectory,
-                failure_kind=(
-                    failure_kinds.PROVIDER_CREDENTIALS_REJECTED
-                    if agent_outcome_credentials_rejected(agent_response)
-                    else MODEL_REQUEST_REJECTED
-                    if cause is not None and cause.failure_kind == MODEL_REQUEST_REJECTED
-                    else None
-                ),
             )
 
     async def _require_turn_continuation(self) -> None:

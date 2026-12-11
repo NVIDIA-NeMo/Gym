@@ -52,6 +52,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from nemo_gym.client.http_client import get_response_json, raise_for_status
+from nemo_gym.client.openai_client import _error_body_is_permanent_quota
 from nemo_gym.client.server_client import ServerClient
 from nemo_gym.config.config_types import ModelServerRef
 from nemo_gym.core.episode_context import (
@@ -221,6 +222,9 @@ def _judge_error(
         # The reply's own body names the upstream cause (a rejected credential, say), bounded like the reason.
         text = content.decode(errors="replace") if isinstance(content, bytes) else str(content)
         message += f"; reply: {bounded_text(text, 500)}"
+        if _error_body_is_permanent_quota(content):
+            # A spent key (budget_exceeded, insufficient_quota, whatever the status) fails every later grading too.
+            return judge_provider_stopped(message, failure_kind=PROVIDER_QUOTA_EXHAUSTED, operation="judge.request")
     return judge_call_failed(
         message,
         operation="judge.request",
@@ -276,7 +280,11 @@ async def _reraise_judge_errors(
     try:
         return await coro
     except Exception as e:
-        failure = e if is_judge_failure(e) else _judge_error(e, operation_id=operation_id, attempt_id=attempt_id)
+        failure = (
+            e
+            if is_judge_failure(e) or is_judge_provider_stop(e)
+            else _judge_error(e, operation_id=operation_id, attempt_id=attempt_id)
+        )
         if failure is not e:
             failure.__cause__ = e  # set before recording, so the observation carries the cause chain
         # Recorded before the caller decides: a retry that then succeeds keeps it as an observation.
@@ -345,7 +353,7 @@ async def call_judge(
                 _call(), operation_id=operation_id, attempt_id=f"{operation_id}-{attempt}"
             )
         except NgFailureEvent as failure:
-            if not _is_retryable_judge_error(failure.__cause__ or failure):
+            if is_judge_provider_stop(failure) or not _is_retryable_judge_error(failure.__cause__ or failure):
                 raise
         await asyncio.sleep(_judge_retry_wait_s(attempt))
     return await _reraise_judge_errors(_call(), operation_id=operation_id, attempt_id=f"{operation_id}-{max_attempts}")
