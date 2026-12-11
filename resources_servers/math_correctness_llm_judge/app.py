@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from functools import partial
 from pathlib import Path
 from typing import Any, ClassVar
 from unittest.mock import AsyncMock, MagicMock
@@ -24,7 +25,7 @@ from nemo_gym.server_runtime import (
     observe_llm_judge_grading,
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
-from nemo_gym.verification import VerifierFixture
+from nemo_gym.verification import VerifierFixture, call_judge
 from resources_servers.math_correctness_llm_judge.points_judge import call_points_judge, final_assistant_text
 
 
@@ -66,7 +67,15 @@ class MathCorrectnessLLMJudgeServer(SimpleResourcesServer):
 
         async def grade() -> MathCorrectnessLLMJudgeVerifyResponse:
             points, reply = await call_points_judge(
-                self.server_client, server_name=self.config.judge_model_server.name, params=params, max_points=1
+                partial(
+                    call_judge,
+                    self.server_client,
+                    server_name=self.config.judge_model_server.name,
+                    url_path="/v1/responses",
+                    json=params,
+                    response_model=NeMoGymResponse,
+                ),
+                max_points=1,
             )
             return MathCorrectnessLLMJudgeVerifyResponse(
                 **body.model_dump(), reward=float(points), judge_response=reply

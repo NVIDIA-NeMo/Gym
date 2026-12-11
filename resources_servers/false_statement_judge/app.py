@@ -26,9 +26,8 @@ replies. Both compute reward as ``points / judge_points_max``.
 
 from __future__ import annotations
 
-import re
 from pathlib import Path
-from typing import ClassVar, List, Optional
+from typing import ClassVar, List, Literal, Optional
 from unittest.mock import AsyncMock, MagicMock
 
 from pydantic import ConfigDict, Field
@@ -56,70 +55,25 @@ from nemo_gym.server_runtime import (
     observe_llm_judge_grading,
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
-from nemo_gym.verification import (
-    JudgeError,
-    VerifierFixture,
-    call_judge,
-    record_parsed_judge_verdict,
+from nemo_gym.verification import VerifierFixture, call_judge
+from resources_servers.math_correctness_llm_judge.points_judge import (
+    JudgeVerdictMode,
+    call_points_judge,
+    final_assistant_text,
+    judge_reply_text,
+    raw_message_text,
+    strip_thinking_traces,
 )
-from resources_servers.math_correctness_llm_judge.points_judge import call_points_judge, final_assistant_text
 
 
 _DEFAULT_JUDGE_PROMPT_PATH = str(Path(__file__).parent / "prompts" / "judge.yaml")
 # The default prompt uses the 0–2 rubric. Set the maximum with any alternate prompt.
 _DEFAULT_JUDGE_POINTS_MAX = 2
 
-# The points-tag regex from Gym's original MathArena judge port.
-_POINTS_RE = re.compile(r"<points>\s*([0-9]+)\s*</points>", flags=re.IGNORECASE | re.DOTALL)
-
-# Reasoning models that aren't parsed into a separate `reasoning` output item
-# emit their trace inline. Mirrors `imo_proofbench_judge`.
-_THINK_TAG_RE = re.compile(r"<think(?:ing)?>.*?</think(?:ing)?>", flags=re.DOTALL | re.IGNORECASE)
-_UNPAIRED_THINK_CLOSE_RE = re.compile(r"^.*?</think(?:ing)?>", flags=re.DOTALL | re.IGNORECASE)
-
-
-def strip_thinking_traces(text: str) -> str:
-    """Drop inline ``<think>`` / ``<thinking>`` blocks, including an unpaired close.
-
-    MathArena's judge sees the post-think reply, so this matches upstream as
-    well as keeping the (billed) judge prompt down to the actual answer.
-    """
-    text = _THINK_TAG_RE.sub("", text)
-    text = _UNPAIRED_THINK_CLOSE_RE.sub("", text)
-    return text.strip()
-
-
-def raw_message_text(response: Optional[NeMoGymResponse]) -> str:
-    """Assistant text from a Responses API payload, verbatim."""
-    if response is None:
-        return ""
-    chunks: List[str] = []
-    for item in response.output or []:
-        if getattr(item, "type", None) != "message":
-            continue
-        for content in getattr(item, "content", None) or []:
-            if getattr(content, "type", None) == "output_text":
-                chunks.append(content.text or "")
-    return "\n".join(chunks).strip()
-
 
 def extract_text_from_response(response: Optional[NeMoGymResponse]) -> str:
     """Assistant text from a Responses API payload, minus any thinking trace."""
     return strip_thinking_traces(raw_message_text(response))
-
-
-def parse_points(judge_text: str, *, judge_points_max: int = _DEFAULT_JUDGE_POINTS_MAX) -> int | None:
-    """Return the first integer points verdict, capped at the rubric maximum.
-
-    Return ``None`` when no points block is present. The cap bounds normalized
-    rewards at 1 even when a judge exceeds the rubric's maximum.
-    """
-    if not judge_text:
-        return None
-    match = _POINTS_RE.search(judge_text)
-    if match is None:
-        return None
-    return min(int(match.group(1)), judge_points_max)
 
 
 class FalseStatementJudgeConfig(BaseResourcesServerConfig):
@@ -128,10 +82,8 @@ class FalseStatementJudgeConfig(BaseResourcesServerConfig):
     judge_model_server: ModelServerRef
     judge_responses_create_params: NeMoGymResponseCreateParamsNonStreaming
     judge_points_max: int = Field(default=_DEFAULT_JUDGE_POINTS_MAX, gt=0, strict=True)
-    should_use_matharena_grading: bool = Field(
-        default=False,
-        description="Grade the final assistant message and require a single valid verdict using the Responses API.",
-    )
+    judge_answer_source: Literal["all_assistant_messages", "final_assistant_message"] = "all_assistant_messages"
+    judge_verdict_mode: JudgeVerdictMode = "first_capped"
 
     judge_prompt_path: str = Field(
         default=_DEFAULT_JUDGE_PROMPT_PATH,
@@ -214,23 +166,7 @@ class FalseStatementJudgeServer(SimpleResourcesServer):
         key.update(highest_k_metrics(agent_metrics, "pass@1[avg-of-{k}]"))
         return key
 
-    def _parse_judge_verdict(self, text: str) -> int | None:
-        # Grade the post-think verdict so tentative points in the judge's trace
-        # cannot win first-match. Fall back to the raw text when stripping a
-        # truncated or unpaired trace leaves no parsable verdict.
-        maximum = self.config.judge_points_max
-        points = parse_points(strip_thinking_traces(text), judge_points_max=maximum)
-        if points is None:
-            return parse_points(text, judge_points_max=maximum)
-        return points
-
-    async def _call_judge(self, judge_prompt: str) -> str:
-        def observed_text(text: str, *, completed: bool) -> str:
-            # Preserve the scientific parser while keeping a truncated verdict unconfirmed.
-            if completed and self._parse_judge_verdict(text) is not None:
-                record_parsed_judge_verdict()
-            return text
-
+    async def _call_judge(self, judge_prompt: str) -> NeMoGymResponse | NeMoGymChatCompletion:
         judge_params = self.config.judge_responses_create_params
         if self.config.use_chat_completions_for_judge:
             chat_params = NeMoGymChatCompletionCreateParamsNonStreaming(
@@ -239,40 +175,21 @@ class FalseStatementJudgeServer(SimpleResourcesServer):
                 temperature=judge_params.temperature,
                 top_p=judge_params.top_p,
             )
-            chat_response = await call_judge(
+            return await call_judge(
                 self.server_client,
                 server_name=self.config.judge_model_server.name,
                 url_path="/v1/chat/completions",
                 json=chat_params,
                 response_model=NeMoGymChatCompletion,
             )
-            content = chat_response.choices[0].message.content if chat_response.choices else None
-            return observed_text(
-                content.strip() if content else "",
-                completed=(
-                    bool(chat_response.choices)
-                    and chat_response.choices[0].finish_reason == "stop"
-                    and getattr(chat_response.choices[0], "native_finish_reason", None) != "repetition"
-                    and getattr(chat_response.choices[0], "stop_reason", None) != "repetition_detected"
-                ),
-            )
-
         request_params = judge_params.model_copy(deep=True)
         request_params.input = [NeMoGymEasyInputMessage(role="user", content=judge_prompt)]
-        judge_response = await call_judge(
+        return await call_judge(
             self.server_client,
             server_name=self.config.judge_model_server.name,
             url_path="/v1/responses",
             json=request_params,
             response_model=NeMoGymResponse,
-        )
-        return observed_text(
-            raw_message_text(judge_response),
-            completed=(
-                judge_response.status in (None, "completed")
-                and judge_response.incomplete_details is None
-                and judge_response.error is None
-            ),
         )
 
     async def verify(self, body: FalseStatementVerifyRequest) -> FalseStatementVerifyResponse:
@@ -281,7 +198,9 @@ class FalseStatementJudgeServer(SimpleResourcesServer):
         # An empty reply is worth 0 by rubric item 3 and upstream still sends it
         # to the judge, so we do too rather than short-circuiting here.
         extract_answer = (
-            final_assistant_text if self.config.should_use_matharena_grading else extract_text_from_response
+            final_assistant_text
+            if self.config.judge_answer_source == "final_assistant_message"
+            else extract_text_from_response
         )
         message_dicts = fill_prompt(
             self._judge_prompt_config,
@@ -295,27 +214,17 @@ class FalseStatementJudgeServer(SimpleResourcesServer):
         maximum = self.config.judge_points_max
 
         async def grade() -> FalseStatementVerifyResponse:
-            if self.config.should_use_matharena_grading:
-                params = self.config.judge_responses_create_params.model_copy(deep=True)
-                params.input = [NeMoGymEasyInputMessage(role="user", content=judge_prompt)]
-                points, reply = await call_points_judge(
-                    self.server_client,
-                    server_name=self.config.judge_model_server.name,
-                    params=params,
-                    max_points=maximum,
-                )
-                judge_text = raw_message_text(reply)
-            else:
-                judge_text = await self._call_judge(judge_prompt)
-                points = self._parse_judge_verdict(judge_text)
-                if points is None:
-                    raise JudgeError("judge response has no parsable <points> verdict")
+            points, reply = await call_points_judge(
+                lambda: self._call_judge(judge_prompt),
+                max_points=maximum,
+                verdict_mode=self.config.judge_verdict_mode,
+            )
             return FalseStatementVerifyResponse(
                 **body.model_dump(exclude={"reward"}),
                 reward=points / maximum,
                 # Stored unstripped: the assessment is what you read back when a
                 # grade is disputed.
-                judge_output=judge_text,
+                judge_output=judge_reply_text(reply),
                 judge_points=points,
             )
 
@@ -332,7 +241,8 @@ def _create_fixture_server() -> FalseStatementJudgeServer:
         judge_responses_create_params=NeMoGymResponseCreateParamsNonStreaming(input=[]),
         judge_points_max=3,
         judge_prompt_path=str(Path(__file__).parent / "prompts" / "judge_0_3.yaml"),
-        should_use_matharena_grading=True,
+        judge_answer_source="final_assistant_message",
+        judge_verdict_mode="single_in_range",
     )
     return FalseStatementJudgeServer(config=config, server_client=MagicMock(spec=ServerClient))
 

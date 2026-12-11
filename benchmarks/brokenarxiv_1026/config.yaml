@@ -14,7 +14,8 @@ brokenarxiv_1026_false_statement_judge_resources_server:
   resources_servers:
     false_statement_judge:
       judge_points_max: 3
-      should_use_matharena_grading: true
+      judge_answer_source: final_assistant_message
+      judge_verdict_mode: single_in_range
       judge_prompt_path: resources_servers/false_statement_judge/prompts/judge_0_3.yaml
       judge_responses_create_params:
         # Clear the inherited Ultra request settings for Luna medium.

@@ -37,6 +37,7 @@ Ported from [eth-sri/matharena](https://github.com/eth-sri/matharena):
 * The default parser keeps the first integer `<points>` block and caps the score
   at the configured rubric maximum. October grades the final assistant message
   and requires a single in-range `<points>` verdict within three judge attempts.
+  Both modes honor `use_chat_completions_for_judge`.
 * `points → reward` reproduces the `points_judge_1 → correct` mapping in
   MathArena's published `*_outputs` datasets.
 
