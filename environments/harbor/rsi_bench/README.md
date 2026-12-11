@@ -17,4 +17,4 @@ python -m benchmarks.rsi_bench.score results/<run>/rollouts.jsonl
 prepare script writes them into this folder (the task folders and the records prepare writes are gitignored beside
 this README), and both commands resolve the entry name to it. It sets 3 rollouts per task, as the leaderboard averages
 3 attempts. [`benchmarks/rsi_bench/README.md`](../../../benchmarks/rsi_bench/README.md) covers the deployment, the
-score and the reproduction of the leaderboard.
+score, the reference-solution checks and the reproduction of the leaderboard.

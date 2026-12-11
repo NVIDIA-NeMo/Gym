@@ -45,7 +45,11 @@ python -m benchmarks.rsi_bench.score <run>/rollouts.jsonl --gpu-type H100 --json
 verifier marks it `invalid`, and an infrastructure failure makes the task N/A. A task's score is the mean of its
 attempts, the overall score the mean over scored tasks. There is one attempt per rollout the run expected: its latest
 success (a masked attempt that a resume ran again counts once, as its rerun), else an infrastructure failure (the
-rollout failed, was omitted, or never finished). A `gym eval aggregate` merged file is scored from its shard runs.
+rollout failed, was omitted, or never finished). A `gym eval aggregate` merged file is scored from its shard runs,
+once the merged file and each shard match the sizes and hashes the aggregation recorded: a shard changed since stops
+the score. A `reward.json` that Harbor's parser drops (a null reward) is read from the row's `verifier_logs_dir`, an
+absolute path. After moving a run's verifier folders, pass `--artifacts-dir` with the folder that holds their
+`session-*` folders now. A folder that is gone stops the score rather than turn an invalid attempt into infra.
 
 N/A is a fixed test, applied to every attempt, passes included:
 
@@ -60,6 +64,59 @@ N/A is a fixed test, applied to every attempt, passes included:
 
 Rules 2 and 3 matter because some of these verifiers report a missing runtime or GPU as `invalid`, which would
 otherwise score 0.
+
+## Reference solutions
+
+Every task ships `solution/`, and it is the task's baseline: a reference run should score the task's
+`[metadata.reward].baseline_test` mean (0 on the normalized scale), not 1. `gym dataset validate` passes a task only at
+reward 1, so it reports each of them failed. Read its reward against `baseline_test` instead:
+
+```sh
+gym dataset validate rsi_bench --only-tasks <task> --sandbox opensandbox --config deployment.yaml
+```
+
+Measured in December 2026 on OpenSandbox (H100s for the GPU tasks), one run per value. "Local" marks an option of the run that is not
+in this PR.
+
+| Task | Reference reward | `baseline_test` | Run with |
+| --- | --- | --- | --- |
+| `adaptive-latent-reasoning` | -1.0 (`invalid`) | 73.46 | not rerun: the task's trusted service timed out its 30 s RPC on a cold sandbox |
+| `anytime-valid-improvement-auditor` | 4113.12 | 4113.12 | local: the verifier in a user namespace (a VM task, see below) |
+| `benchmark-contamination-repair` | 0.1456 | 0.2055 ± 0.0441 | |
+| `benchmark-hardening` | 0.5 | 0.5 | local: a delegated cgroup view and `/proc` for the verifier (0.0 without) |
+| `coding-harness-evolution` | 0.6667, 0.5778, 0.5000 | 0.4889 ± 0.0484 | an LLM API: a substitute model for the first two, the task's Qwen3-Coder self-hosted for the third |
+| `compositional-self-improvement` | 0.1072 | 0.1072 | local: the verifier in a user namespace |
+| `counterfactual-model-understanding` | 0.5210 | 0.5210 | an LLM API key |
+| `fixed-state-recall-mixer` | 0.2344 | 0.2344 | local: the verifier in a user namespace |
+| `hybrid-sequence-architecture-search` | 4.3936 | 4.3967 ± 0.0043 | local: the verifier in a user namespace |
+| `improve-pdhg` | 0.1723, 0.1184 | 0.1330 ± 0.0248 | a substitute judge model |
+| `kv-cache-pruning-sglang` | 0.0 | 0.0 | an LLM API key |
+| `legal-retrieval-augmented-reasoning` | 25.09, 25.37 | 25.73 ± 0.14 | a substitute judge model |
+| `length-extrapolating-architecture` | 3.6519 | 3.6529 ± 0.0025 | local: `/proc` for its launcher |
+| `llm-hpo-harness` | 0.5504 | 0.5514 ± 0.0126 | an LLM API key |
+| `nanoswe-speedrun` | 0.2198 | 0.2214 ± 0.0039 | local: the verifier in a user namespace |
+| `oversight-protocol-design` | 0.5700 | 0.5697 ± 0.0019 | local: verifier image pre-read |
+| `projected-graph-navigation` | 0.0 | 0.0 | |
+| `prompt-injection-post-training` | 0.3684 | 0.3684 | a judge key. Local: task files without group write, `/tests` keeps its modes in the verifier sandbox (`invalid` otherwise) |
+| `speculative-decoder-discovery` | 0.7555, 0.7636 | 0.7731 ± 0.0021 | local: verifier image pre-read |
+| `swe-team-trust` | 0.6251 | 0.6133 ± 0.0140 | local: the verifier in a user namespace |
+| `synthetic-world-supervision` | 0.5454 | 0.5457 ± 0.0018 | an LLM API key |
+| `token-budget-policy` | 0.4296 | 0.4229 ± 0.0063 | local: verifier image pre-read |
+| `vision-encoder-objective` | 2.4807 | 2.4822 ± 0.0032 | local: user and mount namespaces for its training service |
+
+No reference run yet:
+
+- Left out by design: `adversarial-training-for-slms-robustness` and `nanoswe-distill` (not on the leaderboard),
+  `rebuild-training-environments-from-agent-traces` (a dockerd in the sandbox), `wanda-llm-pruning` (an A100-80GB
+  verifier), `relearning-resistant-unlearning` and `streaming-speaker-diarization` (credentials at build time). The
+  sections below give the reasons.
+- Not run yet: `agentic-rl-env-construction`, `agent-safety-monitor-training`, `beat-sota-on-eurlex57k`,
+  `biomedical-tinyclip-data-curation`, `blind-spot-resilient-multi-model-orchestration`,
+  `cross-domain-weak-to-strong-generalization`, `diffusion-transformer-interpretability`, `improve-vlm-gui-grounding`,
+  `internalizing-agent-skills-into-model-weights`, `llm-routing-cross-domain`, `long-video-token-compression`,
+  `moe-router-design`, `multilingual-tokenizer-design-fixed-budget`, `nano-gpt-curriculum-specialization`,
+  `online-feature-scheduling`, `policy-aware-trajectory-curation`, `sana-video2-hot-inference` and
+  `synthetic-reasoning-data-curation`.
 
 ## Tasks that need credentials
 
