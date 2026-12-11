@@ -291,6 +291,21 @@ def test_settings_opencode_2_cannot_use_refuse_the_seed(opencode2, setting, mess
     sandbox.exec.assert_not_awaited()
 
 
+def test_a_task_s_reasoning_effort_is_refused_in_an_opencode_2_session(opencode2):
+    """OpenCode 2 has no reasoningEffort provider option to override, as for the configured reasoning_effort."""
+    agent, sandbox = opencode2
+    body = seed()
+    request = {"input": "task", "metadata": {"chat_template_kwargs": json.dumps({"reasoning_effort": "low"})}}
+    with TestClient(agent.setup_webserver()) as client:
+        created = client.post("/v1/agent_sessions", json=body.model_dump(mode="json"))
+        assert created.status_code == 200, created.text
+        response = client.post("/ng-rollout/opencode-smoke-a2/v1/responses", json=request)
+        assert response.status_code == 422, response.text
+        assert "reasoning_effort only with OpenCode 1" in response.text
+        client.post("/v1/agent_sessions/close", json=close_body(body.agent_session_id))
+    sandbox.launch.assert_not_awaited()
+
+
 @pytest.mark.parametrize("enabled", [False, True])
 async def test_oom_score_setting_reaches_the_opencode_2_runner(opencode2, enabled):
     agent, sandbox = opencode2

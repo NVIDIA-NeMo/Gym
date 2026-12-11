@@ -1971,6 +1971,7 @@ def test_run_lock_refusal_names_owner_and_releases_after_exit(tmp_path, monkeypa
         ("long_rollout_max_fraction", 0.05, 0.1),
         ("timing_summary_interval_s", 60, 30),
         ("timed_out_max_fraction", 0.01, 0.02),
+        ("environment_protocol_violation_stop_after", 3, 0),
         ("judge_access_denied_stop_after", 3, 0),
     ],
 )

@@ -16,6 +16,12 @@ verifiers use harbor-rewardkit criteria, which changes the meaning of test count
   agent sessions. It runs the task folders of
   [`environments/harbor/terminal_bench_4`](../../environments/harbor/terminal_bench_4/README.md)
   through the Harbor environment server (`harbor_target` in `miniswe.yaml`).
+- `terminal_bench_4/openclaw`: OpenClaw in
+  [`openclaw_agent`](../../responses_api_agents/openclaw_agent/README.md) agent sessions, on the same task folders
+  and Harbor environment server, with the episode bound and setup allowance of `terminal_bench_4/miniswe` and
+  OpenClaw's run limit raised to the tasks' 8-hour agent budget. The Agent Server uploads OpenClaw's runtime to
+  each task sandbox (`sandbox_runtime_upload`). A task's own MCP servers and skills directory reach OpenClaw
+  through its configuration.
 - `terminal_bench_4/miniswe_legacy_agent` (deprecated): the same mini-SWE version in
   `miniswe_sandboxed_agent`, over the legacy `/run` relay of the TB4 resources server. It stays for comparison until that
   server is retired; "The `/run` profile" and its subsections describe this path.
@@ -216,11 +222,12 @@ traffic. Dynamic allowlists and offline Compose are not supported by this adapte
 
 ### Sandbox startup
 
-Each OpenSandbox creation or reconnect attempt has a five-minute client budget
-(`environment.sandbox_provider.opensandbox.create.timeout_s` and
-`connect_attempt_timeout_s`). The task package's overall environment build
+Each OpenSandbox creation attempt has a 1,530-second client budget
+(`environment.sandbox_provider.opensandbox.create.timeout_s`): 300 seconds for
+the creation request, 1,200 seconds for readiness, and 30 seconds for endpoint
+lookups. Reconnect attempts retain their five-minute budget
+(`connect_attempt_timeout_s`). The task package's overall environment build
 budget still bounds provisioning, including retries and Compose services.
-The 1,200-second readiness setting is an upper bound within those outer budgets.
 
 ### Infra validation
 

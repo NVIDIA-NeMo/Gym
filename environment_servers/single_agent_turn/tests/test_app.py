@@ -1980,6 +1980,60 @@ async def _assert_classified_agent_failure_policy(
         assert legacy["ng_agent_observations"] == result.failure.agent_observations.model_dump(mode="json")
         assert "reward" not in legacy
     assert [path for _, path, _ in client.calls][-1] == "/close_session"
+    return result
+
+
+@pytest.mark.parametrize(
+    "status_code, rejected",
+    [(401, True), (403, True), (404, False), (429, False), (500, False)],
+)
+async def test_a_model_endpoint_that_refuses_the_credentials_stops_the_evaluation(
+    status_code: int, rejected: bool
+) -> None:
+    from nemo_gym.core.failure_kinds import PROVIDER_CREDENTIALS_REJECTED
+    from nemo_gym.rollouts.rollout_collection import _credentials_rejected_stop
+
+    outcome = {"failure_kind": "model_request_error", "status_code": status_code}
+    result = await _assert_classified_agent_failure_policy(outcome, False, status_code in (429, 500))
+    assert (result.failure.failure_kind == PROVIDER_CREDENTIALS_REJECTED) is rejected
+    if rejected:
+        # The row the collector reads makes it stop with the recover hint, and no retry is left.
+        assert result.failure.terminal is True
+        stop = _credentials_rejected_stop([{"failure_kind": result.failure.failure_kind}])
+        assert stop is not None and "gym eval resubmit --recover" in str(stop)
+
+
+async def test_a_spent_key_stated_as_429_by_the_model_client_stays_retryable(monkeypatch) -> None:
+    """A provider's 422 spent key reaches the agent as 429, and the selected failure agrees, so it is not terminal."""
+    from nemo_gym.agents import AGENT_OUTCOME_METADATA_KEY, AgentOutcome
+    from nemo_gym.client import NeMoGymAsyncOpenAI, PermanentEndpointError
+    from nemo_gym.core import failure_report_for
+
+    body = b'{"error":{"message":"Budget has been exceeded!","type":"budget_exceeded","code":"422"}}'
+    provider = SimpleNamespace(status=422, headers={}, content=SimpleNamespace(read=AsyncMock(return_value=body)))
+    monkeypatch.setattr("nemo_gym.client.openai_client.request", AsyncMock(return_value=provider))
+    with pytest.raises(PermanentEndpointError) as tripped:
+        await NeMoGymAsyncOpenAI(api_key="k", base_url="http://model.test/v1").create_response(input="x")
+
+    environment, client = _environment_server()
+    response = _agent_response().model_dump(mode="json")
+    response.update(
+        status="failed",
+        error={"code": "server_error", "message": f"Model HTTP {tripped.value.status}: {body.decode()}"},
+        metadata={
+            AGENT_OUTCOME_METADATA_KEY: AgentOutcome(
+                failure_kind="model_request_error", status_code=tripped.value.status
+            ).model_dump_json()
+        },
+        failure_report=failure_report_for(tripped.value).model_dump(mode="json"),
+    )
+    client.responses[2] = _Response(response)
+    del client.responses[4]
+
+    result = await environment.run_request(_request())
+
+    assert result.result is None and result.failure.stage == "agent"
+    assert result.failure.terminal is False
 
     return result
 
@@ -2137,10 +2191,15 @@ async def test_invalid_outcome_is_retained_without_grading_or_retry(raw: str) ->
     [{}, {"observation": None}, {"observation": ""}, {"observation": " \nReset prompt\t"}],
     ids=["missing", "null", "empty", "text"],
 )
-async def test_seed_observation_is_appended_only_to_the_agent_request(
-    authored, prefix: list, seed_fields: dict
+@pytest.mark.parametrize("seed_observation", [None, "append_to_input", "replace_input"])
+async def test_seed_observation_reaches_only_the_agent_request(
+    authored, prefix: list, seed_fields: dict, seed_observation: str | None
 ) -> None:
     environment, client = _environment_server()
+    if seed_observation is not None:
+        environment.config = environment.config.model_validate(
+            environment.config.model_dump() | {"seed_observation": seed_observation}
+        )
     client.responses[0] = _Response({"resources_session_id": "resources-session", **seed_fields})
     request = _request()
     params = NeMoGymResponseCreateParamsNonStreaming(
@@ -2155,7 +2214,9 @@ async def test_seed_observation_is_appended_only_to_the_agent_request(
     expected = params.model_dump(mode="json", exclude_unset=True)
     observation = seed_fields.get("observation")
     if observation:
-        expected["input"] = [*prefix, {"role": "user", "content": observation}]
+        # The observation follows the row's input, or stands alone under replace_input.
+        kept = [] if seed_observation == "replace_input" else prefix
+        expected["input"] = [*kept, {"role": "user", "content": observation}]
 
     result = await environment.run_request(request)
 

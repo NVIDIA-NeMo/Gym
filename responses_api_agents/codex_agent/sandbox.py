@@ -21,6 +21,7 @@ from nemo_gym.agents import (
     CleanupReceipt,
     SandboxCommand,
     SandboxSession,
+    copy_sandbox_directory,
     shell_assignments,
 )
 from nemo_gym.core import MediaFile, NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming
@@ -31,9 +32,6 @@ from nemo_gym.trajectory import AgentObservationBundle
 LOG = logging.getLogger(__name__)
 # Uploaded beside the runner; runs Codex behind the 429 forwarder on the runtime's Node.
 LAUNCHER_FILE = "sandbox_launcher.mjs"
-# The longest the optional session-rollout copy may take, and the part of the capture budget kept free after it.
-_ARCHIVE_TIMEOUT_S = 120.0
-_ARCHIVE_RESERVE_S = 1.0
 # Session files kept for a failed activation: supervisor + harness diagnostics first.
 FAILURE_ARTIFACT_FILES = (
     "output.log",
@@ -222,29 +220,6 @@ class CodexSandboxSession(AgentSessionState):
         await self.upload_text("params.sh", shell_assignments(params))
         return SandboxCommand(argv=["bash", f"{directory}/{HARNESS_RUNNER_FILE}", f"{directory}/params.sh"])
 
-    async def copy_session_rollouts(self, deadline: float | None = None) -> None:
-        """Copy Codex's session rollouts (CODEX_HOME/sessions) to logs_dir/sessions by ``deadline``
-        (``time.monotonic()``); never fails collection."""
-        if not self.logs_dir:
-            return
-        budget = _ARCHIVE_TIMEOUT_S if deadline is None else min(_ARCHIVE_TIMEOUT_S, deadline - time.monotonic())
-        if budget <= 0:
-            LOG.warning("Codex session rollouts not copied: no capture time left")
-            return
-        sessions = f"{self.session.session_dir}/home/.codex/sessions"
-        target = f"{self.logs_dir}/sessions"
-        command = (
-            f"if [ -d {shlex.quote(sessions)} ]; then mkdir -p {shlex.quote(target)} && "
-            f"cp -R {shlex.quote(sessions)}/. {shlex.quote(target)}/; fi"
-        )
-        try:
-            async with asyncio.timeout(budget):
-                result = await self.session.sandbox.exec(command, cwd="/", timeout_s=budget)
-            if result.return_code != 0 or result.error_type:
-                LOG.warning("Codex session rollouts not copied: %s", result.stderr or result.stdout)
-        except Exception:
-            LOG.exception("Codex session rollouts not copied")
-
     async def _read_tail(self, name: str, max_bytes: int) -> str:
         """The last ``max_bytes`` of a session file, trimmed inside the sandbox before the download, so a huge log
         never reaches the Agent Server whole."""
@@ -340,11 +315,17 @@ class CodexSandboxSession(AgentSessionState):
             self.model_attempts = [json.loads(line) for line in attempts.splitlines()]
         except Exception:
             LOG.warning("Codex model attempt statuses unavailable", exc_info=True)
-        # The optional copy goes last and ends before the capture budget does, so a slow copy cannot cost the events.
-        if self.capture_budget_s is not None:
-            await self.copy_session_rollouts(deadline=started + self.capture_budget_s - _ARCHIVE_RESERVE_S)
-        else:
-            await self.copy_session_rollouts()
+        # The optional copy of Codex's session rollouts (CODEX_HOME/sessions) goes last and ends before the capture
+        # budget does, so a slow copy cannot cost the events.
+        if self.logs_dir:
+            left = None if self.capture_budget_s is None else started + self.capture_budget_s - time.monotonic()
+            await copy_sandbox_directory(
+                self.session.sandbox,
+                f"{self.session.session_dir}/home/.codex/sessions",
+                f"{self.logs_dir}/sessions",
+                time_left_s=left,
+                name="Codex session rollouts",
+            )
         return events
 
     async def _events_absent(self) -> bool:

@@ -196,9 +196,10 @@ _MATERIAL_CALL_FAILURE_KINDS = frozenset(
 def captured_model_calls(row: Mapping[str, Any]) -> list[dict[str, Any]]:
     """The row's captured model calls in capture order, each reduced to the facts a server fault is read from.
 
-    ``status_code``, ``upstream_status_code``, ``error_category``, ``failure_events`` (each failure-report event's
-    ``failure_kind`` and ``http_status``), ``started_at`` and ``duration_ms``. Read from the collector's projection
-    when the row is one, else from ``ng_model_call_capture.calls``, else from ``ng_trajectory.model_calls``.
+    ``status_code``, ``upstream_status_code``, ``local_status_code``, ``error_category``, ``failure_events`` (each
+    failure-report event's ``failure_kind`` and ``http_status``), ``started_at`` and ``duration_ms``. Read from the
+    collector's projection when the row is one, else from ``ng_model_call_capture.calls``, else from
+    ``ng_trajectory.model_calls``.
     """
     collected = row.get(COLLECTED_MODEL_CALLS_KEY)
     if isinstance(collected, list):
@@ -221,6 +222,7 @@ def captured_model_calls(row: Mapping[str, Any]) -> list[dict[str, Any]]:
             {
                 "status_code": meta.get("status_code"),
                 "upstream_status_code": meta.get("upstream_status_code"),
+                "local_status_code": meta.get("local_status_code"),
                 "error_category": meta.get("error_category"),
                 "failure_events": [
                     {
@@ -319,7 +321,7 @@ def is_server_fault_call(
     if any(
         classify_failure(failure_kind=None, http_status=call.get(key), config=classification)
         == FailureClass.EVALUATION
-        for key in ("status_code", "upstream_status_code")
+        for key in ("status_code", "upstream_status_code", "local_status_code")
     ):
         return True
     category = call.get("error_category")
@@ -659,6 +661,8 @@ _COLLECTION_OPTIONS = frozenset(
         # How long a refused /run is resent: dispatch tuning, not a task setting. It is in ``_ADDED_COLLECTION_DEFAULTS``
         # too, so a run saved with it in its digest still resumes.
         "dispatch_connect_grace_s",
+        # A run-stop threshold, not a task setting. In ``_ADDED_COLLECTION_DEFAULTS`` too, for the same reason.
+        "environment_protocol_violation_stop_after",
         # Timing/queue reports observe the run; they do not change task execution.
         "dispatch_start_report_within_s",
         "dispatch_start_report_min_fraction",
@@ -1103,7 +1107,10 @@ _LEGACY_SUBSET_LIMIT = 10
 # Collection settings added after a run could have been saved, with the default each had on release. They are left out
 # of the digest (``_COLLECTION_OPTIONS``), but a Gym that had them recorded them, so a run saved by it carries them in
 # its digest. A setting with a default must not change the resume fingerprint of a run saved before it existed.
-_ADDED_COLLECTION_DEFAULTS: dict[str, float] = {"dispatch_connect_grace_s": 60.0}
+_ADDED_COLLECTION_DEFAULTS: dict[str, int | float] = {
+    "dispatch_connect_grace_s": 60.0,
+    "environment_protocol_violation_stop_after": 3,  # an int, as recorded: 3.0 would be another digest
+}
 
 
 def _earlier_collection_forms(identity: dict, config: Mapping[str, Any]) -> Iterator[dict]:
@@ -1249,6 +1256,9 @@ _SEMANTIC_ASSET_PATH = re.compile(r"(^|_)(prompt|prompts|template|templates|rubr
 
 def _is_semantic(key: str) -> bool:
     segments = key.split(".")
+    # A collection option may change on resume; an identity saved before it left the digest can still hold it.
+    if len(segments) == 2 and segments[0] == "collection" and segments[1] in _COLLECTION_OPTIONS:
+        return False
     # A credential is redacted, so only its presence can differ; the key used does not change what is measured.
     if any(is_credential_name(segment) for segment in segments):
         return False

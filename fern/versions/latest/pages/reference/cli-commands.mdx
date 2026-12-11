@@ -415,7 +415,7 @@ a second pull of an unchanged dataset downloads nothing and says so. Refer to
 
 ```bash
 gym dataset pull terminal_bench_4                                  # the entry's source, into environments/harbor/terminal_bench_4/
-gym dataset pull harbor:terminal-bench/terminal-bench@4.0.0        # the same folder: the entry declares this reference
+gym dataset pull harbor:terminal-bench/terminal-bench@4.1.0        # the same folder: the entry declares this reference
 gym dataset pull harbor:terminal-bench/terminal-bench-2-1          # no entry declares `latest`: environments/harbor/terminal-bench-2-1/
 ```
 
@@ -1071,7 +1071,7 @@ gym eval resubmit GYM_JOB_ID BENCHMARK [options]
 | `--recover` | Decide from the run's saved evidence first: do nothing when it is complete, re-judge saved answers when only judge failures remain, and queue only within the stored retry and walltime budgets. |
 | `--inspect` | With `--recover`: report the decision and the gates without dispatching anything. |
 | `--record PATH` | With `--inspect`: read a submission record (`gym-job.json`) without the local job index. |
-| `--run-dir PATH` | Restore a lost job-index entry from the run's `gym-job.json`; see [Job Records](/orchestration/job-records#restoring-a-lost-index-entry). Writes the index, also with `--inspect`. |
+| `--run-dir PATH` | Restore a lost job-index entry from the run's `gym-job.json`; see [Job Records](/orchestration/job-records#restoring-a-lost-index-entry). Writes the index, also with `--inspect`. Refused when the index has the submission in another run directory. |
 | `--max-walltime HH:MM:SS`, `--walltime-reason TEXT` | With `--recover`: raise the run's Slurm walltime and chain cap, never below the recorded walltime; journaled in `walltime-extension-journal.jsonl`. Also queues the fresh restart of a run that ended before its task inventory was written. |
 | `--extend-retries N` | With `--recover`: add N infrastructure retries on top of the configured cap; the spent count is kept and the extension is journaled. |
 | `--extend-attempts N` | With `--recover`: add N (1 to 100) attempts per rollout on top of the saved `max_rollout_attempts`, so rollouts that used every attempt on infrastructure failures or allocation cuts run again; a rollout that ended with a model failure never does. Journaled. |
@@ -1138,6 +1138,7 @@ row's `agent_ref.name`; `--agent-version` records the version of that agent impl
 | `--output-dir DIR` | New directory for the ATIF files and manifest. |
 | `--session-id ID` | Stable identifier for the source evaluation run. |
 | `--agent-version VERSION` | Version of the agent implementation that produced the rollouts. |
+| `+model_call_capture_dir=DIR` | Where rows written with `row_media: reference` keep their images: the run's model-call capture directory. Defaults to the one in the run's saved config next to the rollouts file (or the run's, for its failures sidecar). |
 
 ```bash
 gym eval export atif \
@@ -1586,7 +1587,7 @@ The most common Hydra overrides now have dedicated flags:
 | `+create_pr=true` | `--create-pr` |
 | `+outdated=true` | `--outdated` |
 
-For standalone rollout collection, `num_samples_in_parallel` limits active requests, while `max_resident_rollout_tasks` limits how many rollout tasks the driver creates at once. When both are set, active requests cannot exceed the lower limit. Both settings are optional; leaving the task window unset preserves the previous admission behavior. Set `retain_results_in_memory=false` for artifact-oriented runs: results are appended and flushed as they complete, and `run_from_config()` returns `[]` instead of the ordered full result list. Aggregation and upload may still load the persisted results into memory. These settings are available through the collection config or Hydra overrides such as `+max_resident_rollout_tasks=64` and `+retain_results_in_memory=false`.
+For standalone rollout collection, `num_samples_in_parallel` limits active requests, while `max_resident_rollout_tasks` limits how many rollout tasks the driver creates at once. When both are set, active requests cannot exceed the lower limit. Both settings are optional; leaving the task window unset preserves the previous admission behavior. With `retain_results_in_memory=false`, the driver writes each row once and drops it, and `run_from_config()` returns `[]` instead of the ordered full result list. Aggregation reads the saved rows back one at a time and keeps only what `/aggregate_metrics` receives, so memory follows the largest in-flight rows rather than the run. `gym eval run` and `ng_collect_rollouts` discard the returned list, so set `+retain_results_in_memory=false` for long runs. Rollout upload to an exporter, the end-of-run health check's reads of failed rows, and the aggregation repeated after a re-judgment settles a judge failure still load every row they read. These settings are available through the collection config or Hydra overrides such as `+max_resident_rollout_tasks=64` and `+retain_results_in_memory=false`.
 
 ### Common workflows, before and after
 
