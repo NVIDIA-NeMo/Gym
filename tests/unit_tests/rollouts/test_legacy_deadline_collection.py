@@ -14,6 +14,7 @@ import nemo_gym.rollouts.rollout_collection as collection
 from environment_servers.legacy_agent.app import LegacyAgentEnvironmentServer, LegacyAgentEnvironmentServerConfig
 from nemo_gym.client.server_client import ServerClient
 from nemo_gym.config.config_types import BaseServerConfig
+from nemo_gym.rollouts.rollout_recovery import has_unclassified_execution_failure
 from nemo_gym.rollouts.rollout_store import RolloutStore
 from tests.unit_tests.rollouts.test_agent_environment_collection_failures import _serve
 
@@ -113,6 +114,11 @@ async def test_actual_deadline_collection_resume(tmp_path, monkeypatch, expired,
                 event = rows[0]["_ng_failure_events"][rows[0]["_ng_failure_id"]]
                 assert event["operation"] == "episode.deadline"
                 assert event["boundary"] == "environment"
+                assert event["failure_kind"] == "environment_server_timeout"
+                assert rows[0]["_ng_failure_class"] == "environment_server_timeout"
+                assert rows[0]["_ng_failure_legacy_class"] == "environment_server_failed"
+                assert rows[0]["_ng_failure_record"]["failure"]["failure_kind"] == "environment_server_timeout"
+                assert store.coverage()["failed_by_class"] == {"environment_server_timeout": 1}
                 assert "reward" not in rows[0]
                 assert rows[0]["_ng_elapsed_s"] >= 0.05
                 assert env.config.default_episode_timeout_seconds == 0.05
@@ -124,3 +130,14 @@ async def test_actual_deadline_collection_resume(tmp_path, monkeypatch, expired,
             for srv, task, _ in reversed(servers):
                 srv.should_exit = True
                 await task
+
+
+@pytest.mark.parametrize("kind", ["environment_server_failed", "environment_server_timeout"])
+def test_saved_relay_deadlines_still_block_replay(kind: str) -> None:
+    row = {
+        "_ng_failure_id": "deadline",
+        "_ng_failure_events": {
+            "deadline": {"boundary": "environment", "failure_kind": kind, "operation": "episode.deadline"}
+        },
+    }
+    assert has_unclassified_execution_failure(row)

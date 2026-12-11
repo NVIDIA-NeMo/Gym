@@ -158,6 +158,8 @@ def is_configuration_refusal(message: str) -> bool:
 
 # --- environment: one episode attempt ------------------------------------------------ #
 ENVIRONMENT_SERVER_FAILED = "environment_server_failed"
+# The environment server observed its own episode deadline expire; currently emitted by the legacy_agent relay.
+ENVIRONMENT_SERVER_TIMEOUT = "environment_server_timeout"
 ENVIRONMENT_PROTOCOL_VIOLATION = "environment_protocol_violation"
 
 # --- verifier and judge --------------------------------------------------------------- #
@@ -291,6 +293,7 @@ FAILURE_KINDS: frozenset[str] = frozenset(
         AGENT_TIMEOUT,
         AGENT_COMMAND_NOT_ALLOWED,
         ENVIRONMENT_SERVER_FAILED,
+        ENVIRONMENT_SERVER_TIMEOUT,
         ENVIRONMENT_PROTOCOL_VIOLATION,
         AGENT_LIMIT,
         AGENT_INVALID_OUTPUT,
