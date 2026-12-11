@@ -133,6 +133,49 @@ def test_the_e2e_entry_point_uses_the_same_ordering_and_the_custom_driver_branch
     assert "_collect_and_rejudge(rch, config, " in inspect.getsource(eval_cli.collect_rollouts)
 
 
+def test_the_prepared_rows_entry_point_hands_its_input_config_and_output_to_the_shared_serving_body(
+    tmp_path, monkeypatch
+) -> None:
+    from pathlib import Path
+
+    from omegaconf import OmegaConf
+
+    from nemo_gym.rollouts.rollout_collection import RolloutCollectionConfig
+
+    prepared = tmp_path / "prepared.jsonl"
+    output = tmp_path / "rollouts.jsonl"
+    global_config = OmegaConf.create(
+        {
+            "input_jsonl_fpath": str(prepared),
+            "output_jsonl_fpath": str(output),
+            "num_repeats": 3,
+            "require_complete": True,
+            "some_server": {"environment_servers": {"inspect": {"entrypoint": "app.py"}}},
+        }
+    )
+    served = []
+
+    def serve(requested_config, global_config_dict, rollout_collection_config, output_fpath, *, banner):
+        served.append((requested_config, global_config_dict, rollout_collection_config, output_fpath, banner))
+
+    monkeypatch.setattr(eval_cli, "get_global_config_dict", lambda: global_config)
+    monkeypatch.setattr(eval_cli, "_serve_and_collect", serve)
+
+    eval_cli.serve_and_collect_rollouts()
+
+    [(requested_config, served_global_config, collection_config, output_fpath, banner)] = served
+    assert served_global_config is global_config  # the servers start from the whole config, server blocks included
+    # What is written beside the output is a copy of the config as the run asked for it.
+    assert requested_config == global_config and requested_config is not global_config
+    assert type(collection_config) is RolloutCollectionConfig
+    assert collection_config.input_jsonl_fpath == str(prepared)  # collected as given: no dataset is collated
+    assert collection_config.output_jsonl_fpath == str(output)
+    assert (collection_config.num_repeats, collection_config.require_complete) == (3, True)
+    assert collection_config.rollout_collection_driver is None
+    assert output_fpath == Path(output)
+    assert str(prepared) in banner and str(output) in banner
+
+
 @pytest.mark.parametrize(
     "outcome, with_manifest",
     [

@@ -15,7 +15,7 @@ inspect_environment_server:
       judge_model_server: null
       # Model Servers for an eval's model roles, by role name, for example {grader: {type: ..., name: ...}}.
       model_roles: {}
-      # Only "host" is available: the eval's code then runs on this machine, as a debug setting.
+      # Only "host" is available: the eval's code then runs on this machine.
       worker_location: sandbox
       # Required on the host for a package or file outside the curated suite (inspect_evals).
       trust_unreviewed_packages: false

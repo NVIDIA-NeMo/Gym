@@ -190,7 +190,7 @@ class InspectEnvironmentServerConfig(BaseEnvironmentServerConfig):
     judge_model_server: ModelServerRef | None = None
     # Model Servers for the eval's model roles (for example ``grader``), by role name.
     model_roles: dict[str, ModelServerRef] = Field(default_factory=dict)
-    # Where the worker runs. Only "host" is available: the eval's code runs on this machine, as a debug setting.
+    # Where the worker runs. Only "host" is available: the eval's code runs on this machine.
     worker_location: Literal["sandbox", "host"] = "sandbox"
     # On the host, a package or file outside the curated suite runs only with this set.
     trust_unreviewed_packages: bool = False
