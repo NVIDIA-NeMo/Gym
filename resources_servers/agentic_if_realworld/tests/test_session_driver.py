@@ -269,8 +269,9 @@ async def test_configured_session_driver(tmp_path, monkeypatch, unused_tcp_port_
 
                     async def cached_request(session, method, url, **kwargs):
                         response = await request(session, method, url, **kwargs)
-                        body = kwargs.get("json")
-                        if isinstance(body, dict) and body.get("cached_judge_only"):
+                        # Gym serializes JSON to bytes before calling aiohttp.
+                        body = json.loads(kwargs["data"]) if str(url).endswith("/verify") else {}
+                        if body.get("cached_judge_only"):
                             cached_attempts.append(copy.deepcopy(body))
                             if delivery == "cached_reset_exhausted" or (
                                 delivery == "cached_reset" and len(cached_attempts) == 1
