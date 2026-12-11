@@ -22,6 +22,7 @@ from nemo_gym._public_api import lazy_exports
 
 
 if TYPE_CHECKING:
+    from nemo_gym.core.correlation import CLIENT_SESSION_HEADER
     from nemo_gym.core.episode_context import (
         current_rollout_id,
         current_rollout_skips_token_capture,
@@ -209,6 +210,7 @@ _PUBLIC_API = {
     "BaseEpisodeRequest": "episode_types",
     "BaseEpisodeResponse": "episode_types",
     "CHAT_REQUEST_PROVIDER_EXTENSION_FIELDS": "responses_api_types",
+    "CLIENT_SESSION_HEADER": "correlation",
     "ENVIRONMENT_SERVER_FAILED": "failure_kinds",
     "ENVIRONMENT_SERVER_TIMEOUT": "failure_kinds",
     "EPISODE_FAILED": "failure_kinds",
