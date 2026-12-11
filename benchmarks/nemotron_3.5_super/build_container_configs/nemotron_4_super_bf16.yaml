@@ -1,0 +1,25 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+config_paths:
+- benchmarks/nemotron_3.5_super/build_container_configs/nemotron_4_super.yaml
+
+# Reuse the built NT4 image, then warm BF16 kernels in a separate output image.
+input_container_fpath: results/vllm/vllm-openai:v0.32.0___nt4-super-sota.sqsh
+output_container_fpath: results/vllm/vllm-openai:v0.32.0___nt4-super-sota-bf16.sqsh
+
+gym: null
+vllm: null
+flashinfer: null
+vllm_router: null
+mooncake: null
+
+# P2D2: four TP1/DP1 prefill engines with DWDP4 per node;
+# one TP1 x DP8 / EP8 decode group across two nodes.
+shared_run_warmup_env_vars:
+  VLLM_CONFIG: benchmarks/nemotron_3.5_super/vllm_configs/nemotron_4_super_bf16.sh
+  VLLM_PREFILL_ENGINES_PER_NODE: 4
+
+run:
+  env:
+    EXPERIMENT_NAME: opencode_swe_verified/nt4-super-bf16-p2d2
