@@ -1,0 +1,73 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# SWE-bench Pro with OpenClaw: the same episode as hermes.yaml and nooa.yaml (Resources starts the task sandbox and
+# lends it to the harness through an agent session, then grades the exported patch in a fresh verifier sandbox),
+# with OpenClaw as the harness. The Agent Server prepares OpenClaw's runtime on its own host and uploads it, so the
+# task sandbox needs no network and no package manager.
+#
+# The uploaded runtime runs on glibc 2.28 or newer, and OpenClaw's exec tool on glibc 2.33 or newer (see the
+# openclaw_agent README, "Upload the runtime from the Agent Server host"). A task whose image is musl (Alpine) is
+# refused at seed with the failure kind agent_runtime_unsupported.
+config_paths:
+  - resources_servers/swebench_pro/configs/swebench_pro.yaml
+  - responses_api_agents/openclaw_agent/configs/openclaw_agent.yaml
+  - environment_servers/single_agent_turn_legacy/configs/single_agent_turn_legacy.yaml
+
+swebench_pro_openclaw_resources_server:
+  _inherit_from: swebench_pro_resources_server
+  resources_servers:
+    swebench_pro:
+      allowed_agents: [openclaw_agent]
+      sandbox_config:
+        # Outlive the episode (21600 below), patch extraction, and final cleanup.
+        ttl_s: 25200
+      datasets:
+        - name: swebench_pro
+          type: benchmark
+          jsonl_fpath: benchmarks/swebench/data/swebench_pro_benchmark.jsonl
+          prepare_script: benchmarks/swebench/pro/prepare.py
+          num_repeats: 3
+
+swebench_pro_openclaw_agent:
+  _inherit_from: openclaw_agent
+  responses_api_agents:
+    openclaw_agent:
+      resources_server:
+        type: resources_servers
+        name: swebench_pro_openclaw_resources_server
+      # The Agent Server host downloads Node.js and OpenClaw once per sandbox platform and uploads them at each
+      # seed (see the openclaw_agent README).
+      sandbox_runtime_upload: true
+      # Agent budget: 3 hours, the default of opencode_agent, which opencode.yaml keeps.
+      timeout: 10800
+      # Match the serving context window when overriding it. OpenClaw lowers a call's output request, compacts and
+      # caps long tool results against it, and assumes 128,000 tokens when it is unset.
+      context_window: 262144
+      # Per model call (OpenClaw's maxTokens); OpenClaw requests less when the input leaves less room. The default
+      # of 32,768 cuts a long reasoning reply short.
+      max_output_tokens: 131072
+      # One model call; a long reasoning reply can take longer than the 600 s default.
+      model_timeout_seconds: 1800
+      # One worker runs every session; an admitted episode already holds its task sandbox.
+      concurrency: 1024
+
+swebench_pro_openclaw_environment_server:
+  _inherit_from: single_agent_turn_legacy
+  environment_servers:
+    single_agent_turn_legacy:
+      resources_server:
+        type: resources_servers
+        name: swebench_pro_openclaw_resources_server
+      agent_server:
+        type: responses_api_agents
+        name: swebench_pro_openclaw_agent
+      # OpenClaw's run (10800) plus seed, the runtime upload and verification, and no longer than the task
+      # sandbox's ttl_s above.
+      default_episode_timeout_seconds: 21600
+      # Every task sandbox first receives OpenClaw's runtime (Node.js and OpenClaw) while its episode's deadline
+      # runs. An episode waits for admission before its deadline starts, so admitting 128 at once bounds how long the
+      # last of a full burst waits.
+      max_concurrent_episodes: 128
+      # Longer than a whole run takes 128 at a time, even if every episode used its full 21,600 seconds.
+      queue_timeout_seconds: 259200
