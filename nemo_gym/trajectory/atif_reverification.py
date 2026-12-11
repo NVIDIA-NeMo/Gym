@@ -42,6 +42,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from nemo_gym.config.config_types import ConfigError
 from nemo_gym.config.global_config import AGENT_REF_KEY_NAME, ROLLOUT_INDEX_KEY_NAME, TASK_INDEX_KEY_NAME
+from nemo_gym.core.mcp_tool_identities import MCP_TOOL_IDENTITIES_METADATA_KEY
 from nemo_gym.core.responses_api_types import (
     NeMoGymFunctionCallOutput,
     NeMoGymResponse,
@@ -340,6 +341,8 @@ def atif_trajectory_to_response(trajectory: AtifTrajectoryV1_7) -> NeMoGymRespon
         raise AtifProjectionError("ATIF trajectory has no agent steps to score")
     seen_call_ids: set[str] = set()
     seen_result_call_ids: set[str] = set()
+    # Emitted name to [server, tool], as an agent adapter records them on its response.
+    mcp_tool_identities: dict[str, list[str]] = {}
 
     for step in agent_steps:
         step_prefix = f"step {step.step_id}"
@@ -376,11 +379,12 @@ def atif_trajectory_to_response(trajectory: AtifTrajectoryV1_7) -> NeMoGymRespon
                 raise AtifProjectionError(f"ATIF trajectory repeats tool_call_id {call.tool_call_id!r} across steps")
             call_ids.add(call.tool_call_id)
             seen_call_ids.add(call.tool_call_id)
+            name = _emitted_tool_name(call, mcp_tool_identities, step_prefix)
             output.append(
                 NeMoGymResponseFunctionToolCall(
                     arguments=json.dumps(call.arguments, ensure_ascii=False, separators=(",", ":"), sort_keys=True),
                     call_id=call.tool_call_id,
-                    name=call.function_name,
+                    name=name,
                     id=_item_id(trajectory, "function-call", call.tool_call_id),
                     status="completed",
                 )
@@ -442,7 +446,31 @@ def atif_trajectory_to_response(trajectory: AtifTrajectoryV1_7) -> NeMoGymRespon
         tools=[],
         status="completed",
         usage=_usage(trajectory),
+        metadata=(
+            {MCP_TOOL_IDENTITIES_METADATA_KEY: json.dumps(mcp_tool_identities)} if mcp_tool_identities else None
+        ),
     )
+
+
+def _emitted_tool_name(call: Any, mcp_tool_identities: dict[str, list[str]], step_prefix: str) -> str:
+    """The name the model emitted for an ATIF tool call, recording the MCP server and tool behind it.
+
+    Gym's export names a call of an MCP tool by the tool's own name and keeps its server and the emitted name
+    under ``extra.nemo_gym``. The response gets the emitted name back with that record, so a resources server
+    credits only calls of its own tools: two servers may serve a tool of the same name. A call without both
+    fields keeps its ``function_name``, as in any ATIF document that Gym did not export.
+    """
+    extra = (call.extra or {}).get("nemo_gym") if isinstance(call.extra, Mapping) else None
+    server = extra.get("mcp_server") if isinstance(extra, Mapping) else None
+    emitted = extra.get("emitted_name") if isinstance(extra, Mapping) else None
+    if not (isinstance(server, str) and server and isinstance(emitted, str) and emitted.strip()):
+        return call.function_name
+    identity = [server, call.function_name]
+    if mcp_tool_identities.setdefault(emitted, identity) != identity:
+        raise AtifProjectionError(
+            f"{step_prefix} tool call {call.tool_call_id!r} gives emitted name {emitted!r} a second MCP server or tool"
+        )
+    return emitted
 
 
 def _validate_supported_trajectory(trajectory: AtifTrajectoryV1_7) -> None:
@@ -550,7 +578,13 @@ def _apply_materialized_request_context(
         raise AtifProjectionError("materialized input has no responses_create_params object")
 
     response_payload = response.model_dump(mode="json")
+    recorded = (response.metadata or {}).get(MCP_TOOL_IDENTITIES_METADATA_KEY)
     response_payload.update({field: params[field] for field in _RESPONSE_REQUEST_FIELDS if field in params})
+    if recorded is not None:
+        # The request's metadata replaces the response's; the calls' MCP servers and tools come from the trajectory.
+        response_payload["metadata"] = (response_payload.get("metadata") or {}) | {
+            MCP_TOOL_IDENTITIES_METADATA_KEY: recorded
+        }
     return NeMoGymResponse.model_validate(response_payload)
 
 

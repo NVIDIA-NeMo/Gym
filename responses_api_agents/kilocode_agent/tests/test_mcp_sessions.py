@@ -14,7 +14,7 @@ import pytest
 from fastapi import HTTPException
 
 from nemo_gym.agents import HARNESS_RUNNER_FAILED, SUPERVISOR_FILE, AgentSessionSetupError, SandboxSession
-from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
+from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming, recorded_mcp_tool_identities
 from nemo_gym.sandbox import SandboxExecResult
 from nemo_gym.server_runtime import DirectHTTPToolAccess, MCPStreamableHTTPConnection, MCPToolAccess
 from responses_api_agents.kilocode_agent.sandbox import KiloArtifacts, KiloSandboxSession
@@ -562,3 +562,44 @@ async def test_log_tail_redacts_credential_crossing_tail_boundary(suffix: str) -
     assert "another-sensitive-header" not in diagnostic
     assert len(diagnostic.encode()) <= 4098  # A split UTF-8 sequence may become a replacement character.
     assert diagnostic.endswith(session.redact_diagnostics(suffix)[-100:])
+
+
+async def test_mcp_grant_tool_calls_keep_their_names_and_record_their_mcp_tools() -> None:
+    """Kilo's model calls a grant's tool as <grant>_<tool>; the response keeps that and records the tool."""
+    agent = _make_model_server_agent(kilo_config={"mcp": {"notes": {"type": "remote", "url": "http://static/mcp"}}})
+    session = state()
+    session.required_mcp_servers = ("task.tools",)
+    session.request.tool_accesses = [mcp()]
+    calls = ["task_tools_email_reply_email", "notes_list", "bash"]
+    events = [
+        {
+            "type": "tool_use",
+            "sessionID": "s",
+            "part": {
+                "id": f"prt_{index}",
+                "type": "tool",
+                "tool": name,
+                "callID": f"call-{index}",
+                "state": {"status": "completed", "input": {}, "output": "ok"},
+            },
+        }
+        for index, name in enumerate(calls)
+    ]
+    session.session.execute = AsyncMock(
+        return_value=KiloArtifacts(
+            stdout="\n".join([*(json.dumps(event) for event in events), TEXT]),
+            stderr="",
+            exit_code=0,
+            task_environment_ready=True,
+            required_mcp_ready=True,
+        )
+    )
+    response = await agent._sandbox_response(
+        session, NeMoGymResponseCreateParamsNonStreaming(input="hi"), rollout_id="rollout-1-a2"
+    )
+    assert [item.name for item in response.output if item.type == "function_call"] == calls
+    # The static kilo_config server is recorded under its own name, and "bash" is Kilo's own tool.
+    assert recorded_mcp_tool_identities(response) == {
+        "task_tools_email_reply_email": ("task.tools", "email_reply_email"),
+        "notes_list": ("notes", "list"),
+    }

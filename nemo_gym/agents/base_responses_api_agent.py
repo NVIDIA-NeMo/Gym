@@ -20,7 +20,7 @@ import logging
 import re
 from abc import abstractmethod
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Iterable, Mapping
 from contextlib import asynccontextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -58,6 +58,7 @@ from nemo_gym.agents.agent_outcome import (
     report_rejected_request,
 )
 from nemo_gym.agents.agent_tools import verification_failure_fields
+from nemo_gym.agents.mcp_tool_names import MCPToolNaming, SessionMCPToolNames, record_mcp_tool_identities
 from nemo_gym.agents.utils.ordered_operations import ActivationConflictError, OrderedOperationLedger
 from nemo_gym.agents.utils.sandbox_session import ExpiryUnsupportedError, SandboxSession, observe_sandbox_oom
 from nemo_gym.client.server_client import apply_rollout_prefix, rollout_path_prefix
@@ -553,6 +554,8 @@ class _AgentSessionRecord:
     expires_at: float = float("inf")
     activations: OrderedOperationLedger[NeMoGymResponse] = field(default_factory=OrderedOperationLedger)
     close_task: asyncio.Task[AgentCloseSessionResponse] | None = None
+    # What the session's responses have recorded about its MCP tool names (record_mcp_tool_identities).
+    mcp_tool_names: SessionMCPToolNames = field(default_factory=SessionMCPToolNames)
     # A rollout stop that arrived while the session was still seeding, the caller's reason, and whether it said the
     # run's task had ended.
     stop_requested: bool = False
@@ -819,6 +822,8 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
     # The seed reply says so, and an environment server then continues an episode with tool grants after a restore
     # instead of starting it over.
     rebinds_tool_accesses: ClassVar[bool] = False
+    # How the harness names an MCP tool for its model, for record_mcp_tool_identities.
+    mcp_tool_naming: ClassVar[MCPToolNaming | None] = None
     _checkpoint_participant: Optional[AgentSessionParticipant] = PrivateAttr(default=None)
     _restart_only: Optional[RestartOnlyAgentParticipant] = PrivateAttr(default=None)
 
@@ -962,6 +967,22 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
         The default refuses, as for any other seed that conflicts with the bound one.
         """
         raise AgentSessionConflictError("agent_session_id is already bound to another seed request")
+
+    def record_mcp_tool_identities(
+        self, state: AgentSessionState, response: NeMoGymResponse, servers: Iterable[str]
+    ) -> None:
+        """Record on `response` which MCP server and tool each emitted tool name of the session stands for.
+
+        `servers` are the MCP servers the harness ran this activation with, in configuration order: the session's
+        grants without any the harness skipped, plus any the agent configures itself. The record covers the
+        session's earlier activations too, since a rollout keeps only its last response, and it holds the name
+        prefixes of `servers`, by which the rollout's trajectory resolves the tool calls that no response lists.
+        """
+        assert self.mcp_tool_naming is not None, f"{type(self).__name__} declares no mcp_tool_naming"
+        record = self._session_records.get(state.request.agent_session_id)
+        record_mcp_tool_identities(
+            response, self.mcp_tool_naming, servers, session=record.mcp_tool_names if record is not None else None
+        )
 
     def effective_tool_accesses(self, request: AgentSeedSessionRequest) -> list[ToolAccess]:
         """Overlay episode-scoped tool access onto configured declarations by name."""

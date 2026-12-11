@@ -42,6 +42,7 @@ from nemo_gym.agents import (
     AgentSessionState,
     BaseResponsesAPIAgentConfig,
     Body,
+    MCPToolNaming,
     SandboxNetworkAccess,
     SandboxSession,
     SimpleResponsesAPIAgent,
@@ -273,19 +274,10 @@ LOG = logging.getLogger(__name__)
 _INTERNAL_OBSERVATIONS_KEY = "_ng_agent_observations"
 
 
-def _gym_mcp_tool_name(name: str, server_names: list[str]) -> str:
-    """Rename Hermes' ``mcp__<server>__<tool>`` to Gym's ``mcp__<granted server>__<tool>``, which Gym strips.
-
-    Hermes replaces every character outside ``[A-Za-z0-9_]`` with "_" in both parts. The server part is matched
-    against the granted names, longest first so one name that extends another cannot capture its tools; a tool
-    name keeps Hermes' replacement. Hermes shortens a name longer than 64 characters with a hash suffix, and such a
-    name stays as Hermes wrote it.
-    """
-    for server in sorted(server_names, key=len, reverse=True):
-        prefix = "mcp__" + re.sub(r"[^A-Za-z0-9_]", "_", server) + "__"
-        if name.startswith(prefix):
-            return f"mcp__{server}__{name[len(prefix) :]}"
-    return name
+# Hermes names an MCP tool ``mcp__<server>__<tool>`` and replaces every character outside ``[A-Za-z0-9_]`` with "_" in
+# both parts (mcp_prefixed_tool_name in tools/mcp_tool_schema.py); a tool name keeps that replacement. Hermes
+# shortens a name longer than 64 characters to 64 with a hash suffix, and such a name is not resolved.
+HERMES_MCP_NAMING = MCPToolNaming(prefix="mcp__", separator="__", unsafe=r"[^A-Za-z0-9_]", max_length=64)
 
 
 # if ray close sys.stderr mid-request, write to the original fd
@@ -428,6 +420,8 @@ class HermesAgentVerifyResponse(BaseVerifyResponse):
 
 
 class HermesAgent(SimpleResponsesAPIAgent):
+    mcp_tool_naming = HERMES_MCP_NAMING
+
     def classify_outcome(self, native_result: Mapping[str, Any]) -> AgentOutcome:
         """Map the Hermes worker's result flags and errors to Gym outcome kinds."""
         error = str(native_result.get("error") or "")
@@ -875,11 +869,8 @@ class HermesAgent(SimpleResponsesAPIAgent):
         response = self.report_outcome(response, result)
         if self.classify_outcome(result).failure_kind == MODEL_CONTEXT_LIMIT:
             response = response.model_copy(update={"status": "incomplete", "error": None})
-        # Verifiers see Gym's MCP naming; the model's own names stay in the captured model calls.
-        server_names = [access.name for access in mcp_accesses]
-        for item in response.output:
-            if getattr(item, "type", None) == "function_call":
-                item.name = _gym_mcp_tool_name(item.name, server_names)
+        # The response keeps the model's names; verification reads the MCP tools they stand for from its metadata.
+        self.record_mcp_tool_identities(state, response, [access.name for access in mcp_accesses])
         response.metadata = {
             **(response.metadata or {}),
             "harness_execution": "sandbox",
