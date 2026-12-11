@@ -794,6 +794,22 @@ async def test_verify_repeats_share_one_gold_run_with_the_gold_time_limit(
 
 
 @pytest.mark.asyncio
+async def test_verify_runs_a_clock_reading_gold_query_on_every_row(server_with_mocked_dbs, tiny_db, monkeypatch):
+    runs = []
+
+    def counting_execute(db_path, sql, timeout_s=None):
+        runs.append(sql)
+        return execute_sqlite(db_path, sql, timeout_s)
+
+    monkeypatch.setattr("resources_servers.bird_sql.eval_utils.execute_sqlite", counting_execute)
+    gold = "SELECT strftime('%Y', 'now') - 2000 FROM t WHERE x = 1"
+    body = _make_verify_request(f"```sql\n{gold}\n```", gt_sql=gold)
+    for _ in range(2):
+        _assert_scored(await server_with_mocked_dbs.verify(body), 1.0, FailureCode.NONE)
+    assert runs.count(gold) == 4  # gold and prediction on both rows: the clock query is never shared
+
+
+@pytest.mark.asyncio
 async def test_verify_records_a_programmatic_grading_observation(server_with_mocked_dbs, tiny_db):
     """A scored verify is a programmatic grade of the saved answer; a verifier failure grades nothing."""
 

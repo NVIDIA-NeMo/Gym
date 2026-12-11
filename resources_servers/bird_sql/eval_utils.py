@@ -444,6 +444,7 @@ class GoldResultCache:
     """One gold run per ``(database, gold SQL)``: the repeats of a task share it, also while it runs.
 
     Only result sets are kept. A gold timeout or error is not, so the next rollout of that task runs the gold again.
+    Callers pass no cache for a gold query whose result can change (``gold_results.result_can_change``).
     """
 
     def __init__(self) -> None:
