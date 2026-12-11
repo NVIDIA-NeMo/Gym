@@ -130,6 +130,7 @@ from responses_api_agents.opencode_agent.artifacts import (
 from responses_api_agents.opencode_agent.continuation import (
     OpenCodeRunOutcome,
     classify_opencode_run,
+    empty_reply_session_id,
     opencode_error_event_error,
 )
 from responses_api_agents.opencode_agent.opencode2 import LABEL_FILE as OPENCODE2_LABEL_FILE
@@ -984,6 +985,18 @@ class OpenCodeAgentConfig(BaseResponsesAPIAgentConfig):
     # the sandbox starts it below zero), so a memory-cgroup OOM kill picks agent work rather than the
     # sandbox's exec daemon or the supervisor.
     raise_oom_score_adj: bool = False
+    # Sandbox sessions: automatically nudge OpenCode inside the same session when a run exits cleanly
+    # with an empty final assistant turn (0 visible text and 0 tool calls, e.g. reasoning hit
+    # max_output_tokens or stopped empty right after compaction). 0 disables retries.
+    empty_reply_max_retries: int = Field(default=0, ge=0)
+    empty_reply_nudge_prompt: str = Field(
+        default=(
+            "Your previous response contained no visible text or tool call (for example, reasoning hit the "
+            "output token limit or stopped after context compaction). Continue directly from the current "
+            "state with a concise plan and your next tool call, or report your final answer if the task is "
+            "already complete."
+        )
+    )
     # Sandbox sessions: return a failed run (a nonzero exit, an error on the last assistant turn, no
     # terminal assistant result) as a gradable `failed` response, as Harbor grades after any agent exit,
     # when the supervisor confirmed cleanup, the runner started OpenCode, any required Gym MCP tools
@@ -2937,6 +2950,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         usage: NeMoGymResponseUsage | None = None,
         error_message: str | None = None,
         graded_error: str | None = None,
+        empty_reply_retries: int = 0,
     ) -> NeMoGymResponse:
         runtime = state.runtime_info
         response = NeMoGymResponse(
@@ -2970,6 +2984,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 ),
                 **({"harness_hostname": runtime.hostname, "harness_pid": str(runtime.pid)} if runtime else {}),
                 AGENT_TIMEOUT_METADATA_KEY: str(timeout),
+                **({"empty_reply_retries": str(empty_reply_retries)} if empty_reply_retries > 0 else {}),
                 **({"graded_agent_error": graded_error[:500]} if graded_error is not None else {}),
             },
         )
@@ -3008,6 +3023,8 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         state.declares_image_input = state.declares_image_input or bool(media) or self.config.image_input
         previous_session_id = state.harness_session_id
         failure = None
+        empty_reply_retries = 0
+        initial_message_ids = list(state.message_ids)
         try:
             # The slot goes back on every path, including a retire or close while a checkpoint holds it parked.
             async with (
@@ -3037,6 +3054,48 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                         close_timeout=self.config.session_close_timeout_seconds,
                         deadline=deadline,
                     )
+                while empty_reply_retries < self.config.empty_reply_max_retries:
+                    retry_sid = self._empty_reply_retry_session_id(state)
+                    if retry_sid is None:
+                        break
+                    remaining_s = deadline - monotonic()
+                    if remaining_s <= 10.0:
+                        break
+                    empty_reply_retries += 1
+                    LOG.warning(
+                        "OpenCode session %s ended with an empty final assistant turn; sending continuation "
+                        "nudge (%d/%d, %.1fs remaining)",
+                        retry_sid,
+                        empty_reply_retries,
+                        self.config.empty_reply_max_retries,
+                        remaining_s,
+                    )
+                    state.harness_session_id = retry_sid
+                    # Preserve the activation's original message baseline so the combined transcript keeps
+                    # turns from before and after the nudge.
+                    state.message_ids = list(initial_message_ids)
+                    await state.prepare_empty_reply_retry(
+                        empty_reply_retries, timeout=self.config.session_close_timeout_seconds
+                    )
+                    nudge_prompt = self.config.empty_reply_nudge_prompt
+                    if state.checkpointed and activation is not None:
+                        await self._run_launches(
+                            state,
+                            activation,
+                            lambda: self._launch_payload(state, body, prompt=nudge_prompt, system=system),
+                            prompt=nudge_prompt,
+                            media=(),
+                            timeout=remaining_s,
+                            deadline=deadline,
+                        )
+                    else:
+                        await state.execute(
+                            self._launch_payload(state, body, prompt=nudge_prompt, system=system),
+                            media=(),
+                            timeout=remaining_s,
+                            close_timeout=self.config.session_close_timeout_seconds,
+                            deadline=deadline,
+                        )
         except TimeoutError as exc:
             if state.is_continuation and not state.session.launch_started:
                 raise _ActivationDeadlineExpired from None
@@ -3044,8 +3103,27 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         except BaseException as exc:
             failure = exc
         return await self._finish_session_response(
-            state, body, timeout=timeout, started=started, previous_session_id=previous_session_id, failure=failure
+            state,
+            body,
+            timeout=timeout,
+            started=started,
+            previous_session_id=previous_session_id,
+            failure=failure,
+            empty_reply_retries=empty_reply_retries,
         )
+
+    @staticmethod
+    def _empty_reply_retry_session_id(state: OpenCodeSandboxSession) -> str | None:
+        """Return the OpenCode session ID to nudge if the last launch ended on a hollow final assistant turn."""
+        if state.session is None or state.session.artifacts is None:
+            return None
+        try:
+            export = json.loads(state.session.artifacts)
+        except (ValueError, TypeError):
+            return None
+        if not isinstance(export, dict):
+            return None
+        return empty_reply_session_id(export, cleanup=state.session.cleanup)
 
     async def _activation_task(
         self,
@@ -3570,6 +3648,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         started: float,
         previous_session_id: str | None,
         failure: BaseException | None,
+        empty_reply_retries: int = 0,
     ) -> NeMoGymResponse:
         """Build the reply from the last launch's artifacts, or raise what the activation failed with."""
         error = None
@@ -3812,6 +3891,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             usage=usage,
             error_message=reported_message,
             graded_error=graded_error,
+            empty_reply_retries=empty_reply_retries,
         )
         step_limit = opencode2_reached_step_limit if self._opencode2 else reached_step_limit
         if step_limit(export, _build_step_limit(self.config.opencode_config)):

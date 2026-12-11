@@ -371,6 +371,26 @@ class OpenCodeSandboxSession(AgentSessionState):
         if result.return_code != 0 or result.error_type:
             raise RuntimeError(f"Cannot set the saved OpenCode conversation aside: {result.stderr}")
 
+    async def prepare_empty_reply_retry(self, retry_index: int, *, timeout: float) -> None:
+        """Rearm the supervisor in a fresh directory to nudge a hollow final OpenCode turn."""
+        prefix = f"activation-{self.activation_id}-" if self.activation_id is not None else ""
+        directory = f"{self.persistent_directory}/{prefix}empty-retry-{retry_index}"
+        self.runtime_info = None
+        self.stderr = ""
+        self.activation_log = ""
+        await self.session.begin_activation(session_dir=directory, timeout=timeout)
+        result = await exec_idempotent(
+            self.session.sandbox,
+            f"mkdir -p -- {quote(directory)}",
+            what="OpenCode empty-reply retry directory preparation",
+            cwd="/",
+            timeout_s=timeout,
+        )
+        if result.error_type == "timeout":
+            raise TimeoutError("OpenCode empty-reply retry directory preparation timed out")
+        if result.return_code != 0 or result.error_type:
+            raise RuntimeError(f"Cannot prepare OpenCode empty-reply retry directory: {result.stderr}")
+
     async def prepare_activation(self, activation_id: int, *, timeout: float) -> None:
         """Keep one conversation while rearming the supervised execution lifecycle."""
         assert self.is_continuation
