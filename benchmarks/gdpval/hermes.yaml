@@ -33,7 +33,8 @@ gdpval_hermes_agent:
       # Concurrent Hermes runs, as Stirrup's concurrency. Keep it at least the environment server's
       # max_concurrent_episodes: an episode beyond it waits with its sandbox started and its deadline running.
       concurrency: 32
-      # Stirrup's agent_max_turns. A run that reaches it reports max_iterations, which GDPVal counts as a loss.
+      # Stirrup's agent_max_turns. A run that reaches it reports max_iterations, which GDPVal counts as a loss when
+      # the run submitted no files.
       max_turns: 250
       # Stirrup's temperature; Hermes sends no top_p.
       temperature: 1.0

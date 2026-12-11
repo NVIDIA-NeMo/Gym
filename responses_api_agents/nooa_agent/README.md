@@ -142,7 +142,8 @@ a configured provider, seeding fails before inference. NOOA closes its worker an
 Resources owns their teardown. NOOA stops its own sandboxes, including after failed or cancelled runtime setup.
 
 `network_access` controls agent-owned sandboxes: `inherit` keeps provider defaults, `model_only` allows the model
-host, and `model_and_tools` also allows the tool hosts of direct HTTP grants. Restricted modes require an offline runtime bundle
+host, and `model_and_tools` also allows the tool hosts of direct HTTP grants and, with `nooa.mcp_grants`, of MCP
+grants. Restricted modes require an offline runtime bundle
 and a provider that enforces network policies. Required tool grants blocked by `model_only`, conflicting explicit
 network policies, unsupported providers and restricted settings on borrowed sandboxes are rejected before creation.
 

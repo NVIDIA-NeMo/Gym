@@ -103,6 +103,7 @@ async def test_owned_network_policy_is_enforced_before_creation(setup, monkeypat
     else:
         instance.config.runtime_wheelhouse_musl = Path("/prepared/nooa-musl")
     instance.config.network_access = policy
+    instance.config.nooa.mcp_grants = True
     monkeypatch.setattr(app_module, "resolve_provider_metadata", lambda *args: {})
     app_module.create_provider.return_value.name = "opensandbox"
     sandbox.start = AsyncMock()
@@ -110,7 +111,15 @@ async def test_owned_network_policy_is_enforced_before_creation(setup, monkeypat
     factory.connect = connect
     monkeypatch.setattr(app_module, "AsyncSandbox", factory)
     body = seed(
-        tool_accesses=[{"kind": "direct_http", "name": "tools", "required": False, "base_url": "http://tools:8001"}]
+        tool_accesses=[
+            {"kind": "direct_http", "name": "tools", "required": False, "base_url": "http://tools:8001"},
+            {
+                "kind": "mcp",
+                "name": "mcp-tools",
+                "required": False,
+                "connection": {"transport": "streamable_http", "url": "http://mcp-tools:8002/mcp"},
+            },
+        ]
     )
     await instance.seed_agent_session(request(), body)
     spec = sandbox.start.await_args.args[0]
@@ -118,6 +127,7 @@ async def test_owned_network_policy_is_enforced_before_creation(setup, monkeypat
     hosts = {rule["target"] for rule in spec.provider_options["network_policy"]["egress"]}
     assert "model" in hosts
     assert ("tools" in hosts) == (policy == "model_and_tools")
+    assert ("mcp-tools" in hosts) == (policy == "model_and_tools")
     await close(instance)
 
 
