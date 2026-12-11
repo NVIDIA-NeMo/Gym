@@ -157,6 +157,29 @@ def test_none_value_is_written_as_hydra_null():
     assert override.value() is None
 
 
+@pytest.mark.parametrize("quoted", [False, True])
+def test_nested_runtime_interpolation_reaches_collection_config(monkeypatch: pytest.MonkeyPatch, quoted: bool) -> None:
+    from nemo_gym.rollouts.rollout_collection import RolloutCollectionConfig
+
+    monkeypatch.setenv(
+        "GYM_SERVING_INFERENCE_METRICS", '{"enabled":true,"endpoints":{"decode":"http://d:8001/metrics"}}'
+    )
+    expression = "${oc.create:${oc.env:GYM_SERVING_INFERENCE_METRICS}}"
+    run = {
+        "input_jsonl_fpath": "in.jsonl",
+        "output_jsonl_fpath": "out.jsonl",
+        "inference_metrics": f'"{expression}"' if quoted else expression,
+    }
+    tokens = shlex.split(" ".join(_flatten_run_args(run)))
+    config = OmegaConf.create()
+    for override in OverridesParser.create().parse_overrides(tokens):
+        OmegaConf.update(config, override.key_or_group, override.value())
+
+    parsed = RolloutCollectionConfig.model_validate(OmegaConf.to_container(config, resolve=True))
+    assert parsed.inference_metrics.enabled
+    assert parsed.inference_metrics.model_dump(mode="json")["endpoints"] == {"decode": "http://d:8001/metrics"}
+
+
 # ---------------------------------------------------------------------------
 # _render_pool_directives
 # ---------------------------------------------------------------------------

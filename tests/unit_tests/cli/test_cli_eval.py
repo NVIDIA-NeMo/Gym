@@ -35,6 +35,51 @@ from nemo_gym.config.config_types import ConfigError, ResponsesAPIAgentServerIns
 from nemo_gym.config.global_config import NEMO_GYM_CONFIG_DICT_ENV_VAR_NAME
 
 
+def test_e2e_resolves_runtime_inference_metrics(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
+    from nemo_gym.config.global_config import GlobalConfigDictParser, GlobalConfigDictParserConfig
+    from nemo_gym.rollouts.rollout_collection import RolloutCollectionHelper
+
+    metrics = {
+        "enabled": True,
+        "endpoints": {"prefill": "http://prefill:8001/metrics", "decode": "http://decode:8001/metrics"},
+        "router_endpoints": {"main": "http://router:29000/metrics"},
+        "mooncake_endpoint": "http://prefill:9003/metrics",
+        "mooncake_client_endpoints": {"ssd0": "http://prefill:9300/metrics"},
+    }
+    monkeypatch.setenv("GYM_SERVING_INFERENCE_METRICS", json.dumps(metrics))
+    monkeypatch.setattr(
+        sys, "argv", ["gym", '+inference_metrics="${oc.create:${oc.env:GYM_SERVING_INFERENCE_METRICS}}"']
+    )
+    input_path = tmp_path / "input.jsonl"
+    input_path.write_text('{"task_id": "example"}\n')
+    config = GlobalConfigDictParser().parse(
+        GlobalConfigDictParserConfig(
+            skip_load_from_dotenv=True,
+            offline=True,
+            initial_global_config_dict=DictConfig(
+                {
+                    "input_jsonl_fpath": str(input_path),
+                    "output_jsonl_fpath": str(tmp_path / "out.jsonl"),
+                    "disable_aggregation": True,
+                    "require_complete": False,
+                }
+            ),
+        )
+    )
+    monkeypatch.setattr(cli_eval, "get_global_config_dict", lambda: config)
+    monkeypatch.setattr(cli_eval, "ServerSupervisor", MagicMock())
+    monkeypatch.setattr(cli_eval, "_interrupt_on_sigterm", lambda: None)
+    monkeypatch.setattr(cli_eval, "_terminated", False)
+    collector = AsyncMock()
+    monkeypatch.setattr(RolloutCollectionHelper, "run_from_config", collector)
+
+    cli_eval.e2e_rollout_collection()
+
+    collector.assert_awaited_once()
+    actual = collector.await_args.args[0].inference_metrics
+    assert actual.model_dump(mode="json", include=set(metrics)) == metrics
+
+
 @pytest.mark.parametrize("mode", ["explicit", "prepared", "cached"])
 def test_e2e_uses_explicit_input_or_prepares_split(tmp_path: Path, monkeypatch: MonkeyPatch, mode: str) -> None:
     import nemo_gym.artifacts.resolved_config as resolved_config

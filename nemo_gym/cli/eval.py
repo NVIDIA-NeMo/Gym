@@ -432,7 +432,7 @@ def e2e_rollout_collection():  # pragma: no cover
         rollout_collection_config_dict["input_jsonl_fpath"] = str(input_jsonl_fpath)
 
     rollout_collection_config = RolloutCollectionConfig.model_validate(
-        OmegaConf.to_container(rollout_collection_config_dict)
+        OmegaConf.to_container(rollout_collection_config_dict, resolve=True)
     )
 
     write_resolved_config(global_config_dict, output_fpath)

@@ -39,7 +39,10 @@ def flatten_run_args(run: dict[str, Any], prefix: str = "") -> list[str]:
             args.append(shlex.quote(f"+{full_key}=[{items}]"))
         else:
             # None is Hydra's null: str(None) is the string "None", which a typed field such as an output cap rejects.
-            rendered = hydra_literal(value) if value is None else value
+            # Nested runtime interpolations need Hydra quoting as well as shell quoting to survive its grammar.
+            rendered = (
+                hydra_literal(value) if value is None or (isinstance(value, str) and value.startswith("${")) else value
+            )
             args.append(shlex.quote(f"+{full_key}={rendered}"))
     return args
 
