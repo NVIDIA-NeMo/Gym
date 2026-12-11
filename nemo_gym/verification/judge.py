@@ -52,7 +52,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from nemo_gym.client.http_client import get_response_json, raise_for_status
-from nemo_gym.client.openai_client import _error_body_is_permanent_quota
+from nemo_gym.client.openai_client import QUOTA_EXHAUSTION_STATUS_CODES, _error_body_is_permanent_quota
 from nemo_gym.client.server_client import ServerClient
 from nemo_gym.config.config_types import ModelServerRef
 from nemo_gym.core.episode_context import (
@@ -222,8 +222,8 @@ def _judge_error(
         # The reply's own body names the upstream cause (a rejected credential, say), bounded like the reason.
         text = content.decode(errors="replace") if isinstance(content, bytes) else str(content)
         message += f"; reply: {bounded_text(text, 500)}"
-        if _error_body_is_permanent_quota(content):
-            # A spent key (budget_exceeded, insufficient_quota, whatever the status) fails every later grading too.
+        if _judge_http_status(error) in QUOTA_EXHAUSTION_STATUS_CODES and _error_body_is_permanent_quota(content):
+            # A spent key (a 422 or 429 naming budget_exceeded or insufficient_quota) fails every later grading too.
             return judge_provider_stopped(message, failure_kind=PROVIDER_QUOTA_EXHAUSTED, operation="judge.request")
     return judge_call_failed(
         message,
