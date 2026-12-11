@@ -37,7 +37,14 @@ from nemo_gym.data.tasks.harbor.dockerfile import (
 from nemo_gym.data.tasks.harbor.models import HarborEnvironment
 from nemo_gym.data.tasks.harbor.records import MAIN_SERVICE, VERIFIER_SERVICE, read_image_configs
 from nemo_gym.data.tasks.harbor.registry import PLATFORM
-from nemo_gym.data.tasks.harbor.task import DOCKERFILE, TASK_FILE, HarborTaskConfig, is_task_folder, iter_task_folders
+from nemo_gym.data.tasks.harbor.task import (
+    DOCKERFILE,
+    TASK_FILE,
+    HarborTaskConfig,
+    has_compose_file,
+    is_task_folder,
+    iter_task_folders,
+)
 from nemo_gym.data.tasks.harbor.verifier_env import verifier_build_context, verifier_build_environment
 
 
@@ -307,9 +314,9 @@ def plan_builds(
         planned: list[str] = []
         # Harbor's --force-build builds the Dockerfile whatever it holds: over a declared image, and for a task without
         # Compose in place of pull and overlay mode too. The loader runs those only while nothing was built for the task.
-        single = not (context / HARBOR_COMPOSE_FILE).is_file()
+        no_compose = not has_compose_file(child)  # every Compose file name the loader accepts
         if text is not None and (
-            (force and (config.environment.docker_image or single))
+            (force and (config.environment.docker_image or no_compose))
             or (not config.environment.docker_image and needs_build(text, image_configs))
         ):
             planned.append(MAIN_SERVICE)
@@ -347,7 +354,7 @@ def plan_builds(
             elif (
                 force
                 and MAIN_SERVICE in folder_services
-                and (config.environment.docker_image or (single and not needs_build(text, image_configs)))
+                and (config.environment.docker_image or (no_compose and not needs_build(text, image_configs)))
             ):
                 forced.setdefault(digest, []).append(child.name)
     return [

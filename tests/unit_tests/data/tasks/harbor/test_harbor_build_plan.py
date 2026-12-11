@@ -18,7 +18,7 @@ from nemo_gym.data.tasks.harbor.digest import context_digest
 from nemo_gym.data.tasks.harbor.harbor_compat import environment_content_hash
 from nemo_gym.data.tasks.harbor.image_build import build_images
 from nemo_gym.data.tasks.harbor.records import BUILT_IMAGES_FILE, IMAGE_CONFIGS_FILE
-from nemo_gym.data.tasks.harbor.task import load_task
+from nemo_gym.data.tasks.harbor.task import COMPOSE_FILE_NAMES, load_task
 from tests.unit_tests.data.tasks.harbor.harbor_build_helpers import (
     BUILD_DOCKERFILE,
     OVERLAY_DOCKERFILE,
@@ -222,6 +222,19 @@ class TestPlan:
         (folder / BUILT_IMAGES_FILE).write_text(json.dumps({context_digest(task_dir / "environment"): record}))
         task = load_task(task_dir)
         assert task.image == task.built_image == built and task.overlay == ()
+
+    @pytest.mark.parametrize("compose_name", COMPOSE_FILE_NAMES)
+    def test_force_plans_a_pull_mode_main_only_for_a_task_without_compose(self, tmp_path, compose_name):
+        """Review: `force` looked for docker-compose.yaml alone, so a task under another Compose name the loader
+        accepts was planned as one without Compose, and its forced build then refused the file. Under every name the
+        task keeps the plan it has without `force`."""
+        folder = tmp_path / "ds"
+        compose = {compose_name: "services:\n  main:\n    image: ${MAIN_IMAGE_NAME}\n"}
+        write_task(folder / "compose", dockerfile=PULL_DOCKERFILE, extra=compose)
+        write_task(folder / "plain", dockerfile=PULL_DOCKERFILE)
+        write_base_record(folder)
+        assert plan_builds(folder) == []
+        assert [(entry.service, entry.tasks) for entry in plan_builds(folder, force=True)] == [("main", ("plain",))]
 
     def test_a_recorded_build_wins_over_the_declared_image(self, tmp_path):
         folder = tmp_path / "ds"
