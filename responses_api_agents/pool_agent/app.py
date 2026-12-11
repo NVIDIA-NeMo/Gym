@@ -21,12 +21,14 @@ from nemo_gym.agents import (
     AgentCloseSessionRequest,
     AgentCloseSessionResponse,
     AgentSeedSessionRequest,
+    AgentSessionConflictError,
     AgentSessionSetupError,
     AgentSessionState,
     BaseResponsesAPIAgentConfig,
     Body,
     SandboxSession,
     SimpleResponsesAPIAgent,
+    check_sandbox_access_env,
     resolve_agent_timeout,
 )
 from nemo_gym.config import ModelServerRef, get_global_config_dict
@@ -43,6 +45,7 @@ from nemo_gym.trajectory import AgentInvocation, AgentObservationBundle, Observa
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from responses_api_agents.pool_agent.configuration import pool_config
 from responses_api_agents.pool_agent.sandbox import PoolSession
+from responses_api_agents.pool_agent.sandbox_runner import RESERVED_ENV_NAMES, RESERVED_ENV_PREFIXES
 from responses_api_agents.pool_agent.trajectory import parse_trajectory
 
 
@@ -169,6 +172,12 @@ class PoolAgent(SimpleResponsesAPIAgent):
             else:
                 if not isinstance(body.sandbox_access.connection, DirectSandboxConnection):
                     raise HTTPException(422, "Pool requires direct SandboxAccess")
+                check_sandbox_access_env(
+                    body.sandbox_access,
+                    harness="Pool",
+                    reserved_prefixes=RESERVED_ENV_PREFIXES,
+                    reserved_names=RESERVED_ENV_NAMES,
+                )
                 provider_ref = body.sandbox_access.connection.provider_config_ref
                 workdir = body.sandbox_access.workdir
             root = "/tmp/nemo-gym-pool-sessions"
@@ -403,14 +412,14 @@ class PoolAgent(SimpleResponsesAPIAgent):
         if not isinstance(state, PoolSession):
             raise TypeError("Expected PoolSession")
         if request.path_params.get("rollout_id") != state.request.episode_id.capture_key:
-            raise HTTPException(409, "Pool activation must use its seeded rollout route")
+            raise AgentSessionConflictError("Pool activation must use its seeded rollout route")
         if state.session.closing:
-            raise HTTPException(409, "Pool session is closing")
+            raise AgentSessionConflictError("Pool session is closing")
         if state.task is None:
             state.activation_request = body.model_copy(deep=True)
             state.task = asyncio.create_task(self._activate(state, state.activation_request))
         elif state.activation_request != body:
-            raise HTTPException(409, "Pool sessions support one activation; retries must use the same input")
+            raise AgentSessionConflictError("Pool sessions support one activation; retries must use the same input")
         return (await asyncio.shield(state.task)).model_copy(deep=True)
 
 

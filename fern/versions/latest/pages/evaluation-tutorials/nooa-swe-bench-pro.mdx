@@ -22,16 +22,18 @@ and network on that host; embedded mode provides no sandbox protection. Custom e
 must close their own processes and resources before returning; agent session close cannot track arbitrary
 host-side effects.
 
-`nooa.execution_mode: sandboxed` runs the complete NOOA agent in the Resources-provided sandbox. Resources must
-return direct `SandboxAccess`; NOOA never provisions or destroys the sandbox. NOOA prepares its runtime under
-`/opt/nemo-gym-nooa`, keeps session files under `/tmp/nemo-gym-nooa`, and executes in the supplied task workdir.
-NOOA closes its worker and session before Resources verifies; the Resources-owned sandbox remains available.
+`nooa.execution_mode: sandboxed` runs the complete NOOA agent in a task sandbox. This SWE-bench Pro recipe borrows
+the sandbox from Resources through direct `SandboxAccess`, so Resources owns its cleanup. When no sandbox access is
+supplied, a NOOA agent configured with `sandbox_provider` can create and stop its own sandbox. NOOA prepares its
+runtime under `/opt/nemo-gym-nooa`, keeps session files under `/tmp/nemo-gym-nooa`, and executes in the task workdir.
+NOOA closes its worker and session before Resources verifies; a Resources-owned sandbox remains available.
 Verification can inspect persisted artifacts after agent cleanup. Tasks whose verifier requires a
 NOOA-started service to remain live are not supported by this lifecycle.
 
-Cold runtime setup requires Linux x86_64 or aarch64 with glibc, `bash`, `tar`, `gzip`, `sha256sum`, `flock`,
-`tee`, `mv` with `-T` support, and writable `/opt/nemo-gym-nooa` and `/tmp`. The controller supplies Python;
-Alpine/musl images are not supported. Python packages normally require outbound access during cold installation.
+Cold runtime setup supports Linux x86_64 or aarch64 with glibc or musl, plus `bash`, `tar`, `gzip`, `sha256sum`,
+`flock`, `tee`, `mv` with `-T` support, and writable `/opt/nemo-gym-nooa` and `/tmp`. The controller supplies Python.
+For an offline musl image, supply a matching `runtime_wheelhouse_musl` bundle; runtime setup checks the image's libc
+before selecting a bundle. Without an offline bundle, cold installation requires outbound package access.
 The NOOA SWE-bench Pro recipe instead requires a controller-prepared offline wheelhouse because its task sandbox
 allows only the Gym model-server host. Model and granted Resources URLs must be reachable from the sandbox;
 configure `use_absolute_ip` / `default_host` for the deployment. No host virtual environment or provider
@@ -53,7 +55,13 @@ training records. Resources remains responsible for rewards.
 Use `resources_servers/example_session_state_mgmt/configs/example_session_state_mgmt_nooa.yaml` for an embedded
 real-model smoke of the instance-method resource bindings. Its materialized task rows are in
 `resources_servers/example_session_state_mgmt/data/example_nooa_tasks.jsonl`; other agents retain the original rows.
-The smoke requires `POLICY_BASE_URL`, `POLICY_API_KEY`, and `POLICY_MODEL_NAME`:
+The smoke requires `POLICY_BASE_URL`, `POLICY_API_KEY`, and `POLICY_MODEL_NAME`, plus all six model declarations:
+`POLICY_CONTEXT_WINDOW`, `POLICY_MAX_OUTPUT_TOKENS`, `POLICY_TEMPERATURE`, `POLICY_TOP_P`,
+`POLICY_REASONING_EFFORT`, and `POLICY_MEDIA_INPUTS`. Set them to the served model's actual capabilities and
+sampling settings. Use `none` for no reasoning setting, and a Hydra list such as `'[]'` for text-only media or
+`'[image]'` for image input. The launcher forwards these declarations to `example_session_state_mgmt_nooa_agent`.
+The materialized counter task still uses its own temperature of 0 and reply cap of 2048; per-task sampling wins
+over the declared defaults.
 
 ```bash
 bash responses_api_agents/nooa_agent/smoke/run_stateful_e2e.sh

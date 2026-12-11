@@ -197,6 +197,22 @@ not enforce network isolation, so this config explicitly permits its execution
 with cluster-default egress. That condition differs from the official sandbox
 policy and must be resolved before claiming comparable scores.
 
+Java verifiers download their dependencies from Maven Central at check time,
+and many sandboxes at once get HTTP 429 from it. The OpenSandbox environment
+therefore writes `/root/.m2/settings.xml` at sandbox start, pointing Maven at
+the read-through Google mirror of Central that the SWE servers already use
+(`responses_api_agents/swe_agents/maven_mirror/settings.xml`). An existing
+settings file from the task image or the provider is kept. Set the environment
+kwarg `maven_mirror: false` to turn this off.
+
+`fix-build-google-auto` builds with OpenJDK 7, which sends no TLS server name, so
+HTTPS to the mirror fails. Its own Maven settings name retired Travis CI mirrors,
+and Maven Central rate-limits the sandbox pool, so its verifier stalls on Maven
+retries. For this task the environment adds the mirror's plain-HTTP endpoint to
+Maven's global settings (`<maven home>/conf/settings.xml`) for every repository.
+The global settings also apply to the verifier's own settings file. The task
+image ships Maven 3.6, which still allows HTTP repositories.
+
 ### Run locally
 
 Docker and an OpenAI-compatible policy endpoint are required. Run one task first:

@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import json
+import uuid
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
@@ -36,8 +37,9 @@ from nemo_gym.config import (
     ROLLOUT_INDEX_KEY_NAME,
     TASK_INDEX_KEY_NAME,
     TASK_SOURCE_KEY_NAME,
+    ConfigError,
 )
-from nemo_gym.core import maybe_rollout_id_from_run_body
+from nemo_gym.core import AGENT_TIMEOUT, maybe_rollout_id_from_run_body
 from nemo_gym.models import CaptureStore
 from nemo_gym.rollouts import (
     ENVIRONMENT_SERVER_FAILURE_CLASS,
@@ -3816,6 +3818,16 @@ class TestCompletionContract:
 
 
 class TestIntegrationWiring:
+    async def test_looping_assessment_rejected_before_preprocessing(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        helper = MagicMock()
+        monkeypatch.setattr("nemo_gym.rollouts.RolloutCollectionHelper", helper)
+        config = SimpleNamespace(assess_looping=True)
+
+        with pytest.raises(ConfigError, match=r"\+\+assess_looping.*\+\+multistage.enabled"):
+            await run_e2e_multistage(config, {"multistage": {"enabled": True}})
+
+        helper.assert_not_called()
+
     async def test_multistage_forwards_one_budget_and_shared_tracker(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -4226,8 +4238,11 @@ class TestCachedDeliverableReuse:
         retry_inprocess: bool = True,
         resume_from_cache: bool = False,
         capture_dir: Optional[Path] = None,
+        deliverable_dir: Optional[Path] = None,
+        model_call_payloads: Optional[str] = None,
     ):
         self.inputs_at_dispatch: List[List[int]] = []
+        self.judged_deliverables: List[bytes] = []
         dispatched: List[Dict[str, Any]] = []
         verified: List[Dict[str, Any]] = []
         self.verified_calls = verified
@@ -4239,6 +4254,9 @@ class TestCachedDeliverableReuse:
                 return web.Response(status=404)
             if len(verified) <= failed_cached_verifies:
                 return web.Response(status=500, text="judge timed out")
+            if deliverable_dir is not None:
+                # The resources server judges what is on disk, not what the orchestrator sends.
+                test.judged_deliverables.append((deliverable_dir / body["task_id"] / "answer.txt").read_bytes())
             return web.json_response(test._per_reference(body))
 
         class FakeHelper(rollout_collection_module.RolloutCollectionHelper):
@@ -4259,6 +4277,11 @@ class TestCachedDeliverableReuse:
                 test.inputs_at_dispatch.append([json.loads(line)["stage_index"] for line in inputs])
 
                 async def done(row):
+                    if deliverable_dir is not None:
+                        # A policy run writes the answer the judge reads; every run writes a different one.
+                        answer = deliverable_dir / row["task_id"] / "answer.txt"
+                        answer.parent.mkdir(parents=True, exist_ok=True)
+                        answer.write_text(f"answer {uuid.uuid4().hex}")
                     result = test._per_reference(row)
                     if first_failure_stage is not None and len(dispatched) == 1:
                         result = {
@@ -4318,6 +4341,8 @@ class TestCachedDeliverableReuse:
         }
         if capture_dir is not None:
             global_config.update(observability_enabled=True, model_call_capture_dir=str(capture_dir))
+        if model_call_payloads is not None:
+            global_config["model_call_payloads"] = model_call_payloads
         verify_app = web.Application()
         verify_app.router.add_post("/verify", verify_endpoint)
         async with TestServer(verify_app) as server:
@@ -4423,6 +4448,17 @@ class TestCachedDeliverableReuse:
         # An earlier session wrote the calls of the reused stage-1 row, whose task index is offset by the stride.
         reused_key = {TASK_INDEX_KEY_NAME: 1, ROLLOUT_INDEX_KEY_NAME: 0}
         CaptureStore(capture_dir).record(maybe_rollout_id_from_run_body(reused_key), _capture_exchange("seeded"))
+        import threading
+
+        loop_thread = threading.get_ident()
+        merge = multistage_module.merge_model_call_capture_into_record
+        merged_on_loop = []
+
+        def observed_merge(*args, **kwargs):
+            merged_on_loop.append(threading.get_ident() == loop_thread)
+            return merge(*args, **kwargs)
+
+        monkeypatch.setattr(multistage_module, "merge_model_call_capture_into_record", observed_merge)
 
         _, _, persisted = await self._run_two_stages(tmp_path, monkeypatch, cached=True, capture_dir=capture_dir)
 
@@ -4431,6 +4467,68 @@ class TestCachedDeliverableReuse:
             for row in persisted
         }
         assert calls_by_stage == {0: ["dispatched"], 1: ["seeded"]}
+        # The merge waits on the claims file's lock, so it runs off the event loop.
+        assert merged_on_loop == [False, False]
+
+    @pytest.mark.parametrize("model_call_payloads", ["reference", "none"])
+    async def test_the_configured_model_call_payloads_reach_the_merge(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, model_call_payloads: str
+    ) -> None:
+        """`model_call_payloads` decides what a multistage row keeps of each request, as it does in collection."""
+        capture_dir = tmp_path / "capture"
+        reused_key = {TASK_INDEX_KEY_NAME: 1, ROLLOUT_INDEX_KEY_NAME: 0}
+        CaptureStore(capture_dir).record(maybe_rollout_id_from_run_body(reused_key), _capture_exchange("seeded"))
+        merge = multistage_module.merge_model_call_capture_into_record
+        modes = []
+
+        def observed_merge(*args, **kwargs):
+            modes.append(kwargs.get("model_call_payloads"))
+            return merge(*args, **kwargs)
+
+        monkeypatch.setattr(multistage_module, "merge_model_call_capture_into_record", observed_merge)
+
+        _, _, persisted = await self._run_two_stages(
+            tmp_path, monkeypatch, cached=True, capture_dir=capture_dir, model_call_payloads=model_call_payloads
+        )
+
+        assert modes == [model_call_payloads, model_call_payloads]
+        calls = [call for row in persisted for call in row["ng_model_call_capture"]["calls"]]
+        assert calls and all(call.get("request") is None for call in calls)
+        # `none` keeps no request either, but names each call's capture line, as `reference` does.
+        assert all(("payload_ref" in call) == (model_call_payloads in ("reference", "none")) for call in calls)
+
+    @pytest.mark.parametrize("held", [0, 1], ids=["dispatched", "reused"])
+    async def test_a_cancel_while_calls_are_joined_still_saves_the_finished_rollout(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, held: int
+    ) -> None:
+        import asyncio
+        import threading
+
+        merge = multistage_module.merge_model_call_capture_into_record
+        entered, gate = threading.Event(), threading.Event()
+        merges = []
+
+        def held_merge(*args, **kwargs):
+            merges.append(None)
+            if len(merges) == held + 1:
+                entered.set()
+                gate.wait(5)
+            return merge(*args, **kwargs)
+
+        monkeypatch.setattr(multistage_module, "merge_model_call_capture_into_record", held_merge)
+        run = asyncio.ensure_future(
+            self._run_two_stages(tmp_path, monkeypatch, cached=True, capture_dir=tmp_path / "capture")
+        )
+        assert await asyncio.to_thread(entered.wait, 5)
+        run.cancel()
+        gate.set()
+        with pytest.raises(asyncio.CancelledError):
+            await run
+
+        output = tmp_path / "rollouts.jsonl"
+        saved = [json.loads(line) for line in output.read_text().splitlines()] if output.exists() else []
+        # The rollout whose calls were being joined is saved before the cancel goes on, so a resume skips it.
+        assert sorted(row["stage_index"] for row in saved) == list(range(held + 1))
 
     async def test_a_reused_row_without_a_capture_has_no_calls(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -4470,6 +4568,64 @@ class TestCachedDeliverableReuse:
         assert dispatched == []
         assert [call["json"]["stage_index"] for call in verified] == [0, 1]
         assert sorted(row["stage_index"] for row in persisted) == [0, 1]
+
+    @pytest.mark.parametrize("sidecar_flag", [True, False])
+    async def test_a_resume_judges_a_failed_judge_again_without_dispatching(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sidecar_flag: bool
+    ) -> None:
+        # A judge's failsafe reply carries the class alone: no verification stage and no reuse marker.
+        deliverable_dir = tmp_path / "deliverables"
+        first_dispatched, _, _ = await self._run_two_stages(
+            tmp_path,
+            monkeypatch,
+            cached=True,
+            first_failure_fields={NG_FAILURE_CLASS_KEY: "judge_failed", NG_TERMINAL_KEY: False},
+            retry_inprocess=False,
+            deliverable_dir=deliverable_dir,
+        )
+        saved_answer = (deliverable_dir / "t0" / "answer.txt").read_bytes()
+        failures = failures_path_for(tmp_path / "rollouts.jsonl")
+        rows = [json.loads(line) for line in failures.read_text().splitlines()]
+        assert [row[NG_FAILURE_CLASS_KEY] for row in rows] == ["judge_failed"]
+        if not sidecar_flag:
+            # A sidecar written before the outcome was flagged: the resume must recognize the class itself.
+            failures.write_text("".join(json.dumps({**row, "reuse_cached_deliverable": None}) + "\n" for row in rows))
+
+        dispatched, verified, persisted = await self._run_two_stages(
+            tmp_path,
+            monkeypatch,
+            cached=True,
+            retry_inprocess=False,
+            resume_from_cache=True,
+            deliverable_dir=deliverable_dir,
+        )
+
+        assert [row["stage_index"] for row in first_dispatched] == [0]
+        assert dispatched == [], "the answer being judged is never regenerated"
+        assert [call["json"]["stage_index"] for call in verified] == [0, 1]
+        assert verified[0]["json"]["reuse_cached_deliverable"] is True
+        assert sorted(row["stage_index"] for row in persisted) == [0, 1]
+        # The judge reads the saved answer, untouched, under the reference assignment the first run made.
+        assert (deliverable_dir / "t0" / "answer.txt").read_bytes() == saved_answer
+        assert self.judged_deliverables == [saved_answer, saved_answer]
+        assert verified[0]["json"]["reference_ids"] == first_dispatched[0]["reference_ids"]
+
+    def test_a_terminal_or_other_failure_class_does_not_mark_a_row_for_cached_judging(self, tmp_path: Path) -> None:
+        out = tmp_path / "rollouts.jsonl"
+        out.write_bytes(b"")
+        base = {"stage_index": 0, TASK_INDEX_KEY_NAME: 0, ROLLOUT_INDEX_KEY_NAME: 0}
+        failures_path_for(out).write_text(
+            "".join(
+                json.dumps(row) + "\n"
+                for row in (
+                    {**base, TASK_INDEX_KEY_NAME: 1, NG_FAILURE_CLASS_KEY: "judge_failed", NG_TERMINAL_KEY: True},
+                    {**base, TASK_INDEX_KEY_NAME: 2, NG_FAILURE_CLASS_KEY: AGENT_TIMEOUT},
+                    {**base, TASK_INDEX_KEY_NAME: 3, NG_FAILURE_CLASS_KEY: "judge_failed"},
+                )
+            )
+        )
+
+        assert load_reuse_cached_keys(out) == {0: {(3, 0)}}
 
     @pytest.mark.parametrize("failure_class", ["reference_missing", "transport_ineligible"])
     async def test_a_resume_judges_a_repairable_terminal_failure_again_without_dispatching(

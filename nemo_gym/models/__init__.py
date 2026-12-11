@@ -36,15 +36,15 @@ if TYPE_CHECKING:
         context_overflow_error_fields,
         is_propagated_refusal,
     )
+    from nemo_gym.models.capture_format import CAPTURE_FORMAT_KEY
     from nemo_gym.models.chat_completions_converter import (
         ChatCompletionsConverter,
-        VLLMConverter,
-        VLLMConverterResponsesToChatCompletionsState,
+        ToolParameterType,
         chat_completion_usage_to_response_usage,
         message_content_to_text,
         split_responses_input_output_items,
     )
-    from nemo_gym.models.chat_streaming import synthesize_chat_completion_sse
+    from nemo_gym.models.chat_streaming import chat_stream_error_status, synthesize_chat_completion_sse
     from nemo_gym.models.model_call_capture import (
         CaptureStore,
         ModelCallCaptureConfig,
@@ -57,6 +57,7 @@ if TYPE_CHECKING:
         restore_namespace_tool_calls,
         synthesize_responses_sse,
     )
+    from nemo_gym.models.streaming import is_keepalive_chunk
     from nemo_gym.models.token_capture.external_capture import (
         DYNAMO_GYM_EXTRAS_ANNOTATION_PREFIX,
         DYNAMO_SESSION_ID_HEADER,
@@ -79,6 +80,7 @@ _PUBLIC_API = {
     "AnthropicConverter": "anthropic_converter",
     "BaseResponsesAPIModelConfig": "base_responses_api_model",
     "Body": "base_responses_api_model",
+    "CAPTURE_FORMAT_KEY": "capture_format",
     "CaptureStore": "model_call_capture",
     "ChatCompletionsConverter": "chat_completions_converter",
     "DYNAMO_GYM_EXTRAS_ANNOTATION_PREFIX": "token_capture.external_capture",
@@ -90,16 +92,17 @@ _PUBLIC_API = {
     "PROPAGATED_REFUSAL_CODE_ATTRIBUTE": "base_responses_api_model",
     "PolicyModelParticipant": "_checkpoint",
     "SimpleResponsesAPIModel": "base_responses_api_model",
-    "VLLMConverter": "chat_completions_converter",
-    "VLLMConverterResponsesToChatCompletionsState": "chat_completions_converter",
+    "ToolParameterType": "chat_completions_converter",
     "VLLMWorkerCaptureHandler": "token_capture.external_capture",
     "add_dynamo_gym_extras": "token_capture.external_capture",
     "chat_completion_usage_to_response_usage": "chat_completions_converter",
+    "chat_stream_error_status": "chat_streaming",
     "context_overflow_error_fields": "base_responses_api_model",
     "dynamo_capture_refusal_suffix": "token_capture.external_capture",
     "flatten_namespace_tools": "responses_streaming",
     "generation_cut_requester": "_checkpoint",
     "install_model_call_capture": "model_call_capture",
+    "is_keepalive_chunk": "streaming",
     "is_propagated_refusal": "base_responses_api_model",
     "is_responses_lifecycle_chunk": "responses_streaming",
     "make_external_capture_handler": "token_capture.external_capture",

@@ -13,12 +13,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextlib
 import glob
 import os
 import re
 import shlex
 import shutil
+import signal
+import socket
 import subprocess
+import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -26,23 +31,28 @@ import pytest
 import yaml
 from pydantic import ValidationError
 
-from nemo_gym.orchestration.api import SubmitConfig
+from nemo_gym.orchestration.api import LOCAL_NODE_METRICS, SubmitConfig
 from nemo_gym.orchestration.executors import otel as obs_module
-from nemo_gym.orchestration.executors import slurm as slurm_module
 from nemo_gym.orchestration.executors.connection import LocalConnection
 from nemo_gym.orchestration.executors.otel import (
-    COLLECTOR_HEALTH_PORT,
-    OTLP_GRPC_PORT,
-    OTLP_HTTP_PORT,
+    FIXED_COLLECTOR_PORTS,
+    NODE_METRICS_FILTER,
     collector_config_path,
     otel_active,
     render_collector_config,
     resolve_token,
     scrape_targets,
 )
-from nemo_gym.orchestration.executors.resume_script import render_resume_epilogue
 from nemo_gym.orchestration.executors.slurm import SlurmExecutor
-from nemo_gym.orchestration.executors.slurm_script import _collector_command, build_sbatch_script
+from nemo_gym.orchestration.executors.slurm import chain as slurm_chain
+from nemo_gym.orchestration.executors.slurm import executor as slurm_executor
+from nemo_gym.orchestration.executors.slurm import judge_job as slurm_judge_job
+from nemo_gym.orchestration.executors.slurm.resume_script import render_resume_epilogue
+from nemo_gym.orchestration.executors.slurm.script import (
+    _collector_command,
+    _collector_reserved_ports,
+    build_sbatch_script,
+)
 from nemo_gym.orchestration.jobs import RESOLVED_CONFIG_NAME
 
 
@@ -286,7 +296,9 @@ def test_collector_keeps_each_producers_own_name_as_display_identity():
 
 
 def test_collector_metrics_pipeline_also_accepts_otlp_metrics():
-    assert _rendered()["service"]["pipelines"]["metrics"]["receivers"] == ["prometheus", "otlp", "span_metrics"]
+    pipelines = _rendered()["service"]["pipelines"]
+    assert pipelines["metrics"]["receivers"] == ["prometheus", "otlp", "span_metrics"]
+    assert pipelines["metrics/local"]["receivers"] == ["prometheus", "otlp"]
 
 
 def test_collector_derives_metrics_from_spans_with_display_identity_and_sandbox_provider():
@@ -298,8 +310,107 @@ def test_collector_derives_metrics_from_spans_with_display_identity_and_sandbox_
     assert "span_metrics" not in doc["service"]["pipelines"]["traces"]["exporters"]
     traces = doc["service"]["pipelines"]["traces/local"]["processors"]
     assert traces.index("transform/identity") < traces.index("resource/local")
-    for name in ("metrics", "metrics/local"):
-        assert "span_metrics" in doc["service"]["pipelines"][name]["receivers"], name
+    # Remote only: the local traces file already holds every span the series are derived from.
+    assert "span_metrics" in doc["service"]["pipelines"]["metrics"]["receivers"]
+    assert "span_metrics" not in doc["service"]["pipelines"]["metrics/local"]["receivers"]
+
+
+def _node_filter(doc):
+    return doc["processors"].get(NODE_METRICS_FILTER)
+
+
+def _kept_by_local_filter(doc, metric_name, service_name="node"):
+    """Evaluates the rendered filter condition the way the collector does, for the two terms it is built from."""
+    (condition,) = _node_filter(doc)["metrics"]["metric"]
+    match = re.fullmatch(
+        r'resource\.attributes\["service\.name"\] == "(?P<job>[^"]+)" and not IsMatch\(metric\.name, "(?P<keep>.*)"\)',
+        condition,
+    )
+    assert match, condition
+    # Undo the collector's `$$` escape; the default patterns carry no OTTL string escapes.
+    keep = match["keep"].replace("$$", "$")
+    dropped = service_name == match["job"] and re.search(keep, metric_name) is None
+    return not dropped
+
+
+def test_local_metrics_keep_a_short_list_of_node_exporter_metrics():
+    doc = _rendered()
+    pipelines = doc["service"]["pipelines"]
+    local = pipelines["metrics/local"]["processors"]
+    # Applied while `service.name` still names the scrape job, before resource/local overwrites it.
+    assert local.index("transform/identity") < local.index(NODE_METRICS_FILTER) < local.index("resource/local")
+    for kept in (
+        "up",
+        "node_cpu_seconds_total",
+        "node_load1",
+        "node_load15",
+        "node_memory_MemAvailable_bytes",
+        "node_pressure_cpu_waiting_seconds_total",
+        "node_network_receive_bytes_total",
+        "node_infiniband_port_data_transmitted_bytes_total",
+    ):
+        assert _kept_by_local_filter(doc, kept), kept
+    for dropped in (
+        "node_systemd_unit_state",
+        "node_cpu_scaling_governor",
+        "node_load1_extra",
+        "node_infiniband_port_errors_received_total",
+        "ib_vport_rx_write_requests",
+        "node_mountstats_nfs_read_bytes_total",
+    ):
+        assert not _kept_by_local_filter(doc, dropped), dropped
+    # Other producers are never filtered, whatever the metric is called.
+    for service in ("dcgm", "gym-vllm/policy", "nemo-gym/policy_model"):
+        assert _kept_by_local_filter(doc, "node_systemd_unit_state", service), service
+
+
+def test_remote_metrics_are_not_filtered():
+    doc = _rendered()
+    assert NODE_METRICS_FILTER not in doc["service"]["pipelines"]["metrics"]["processors"]
+    assert doc["service"]["pipelines"]["metrics"]["processors"] == [
+        "transform/metric_names",
+        "transform/identity",
+        "resource/managed",
+        "batch",
+    ]
+
+
+def test_local_node_metrics_null_keeps_everything_locally():
+    doc = _rendered(_config(otel={"local_node_metrics": None}))
+    assert NODE_METRICS_FILTER not in doc["processors"]
+    assert NODE_METRICS_FILTER not in doc["service"]["pipelines"]["metrics/local"]["processors"]
+
+
+def test_local_node_metrics_extra_extends_the_default_list():
+    config = _config(otel={"local_node_metrics_extra": ["node_disk_.*", "ib_vport_rx_.*"]})
+    assert config.otel.local_node_metrics == list(LOCAL_NODE_METRICS)
+    doc = _rendered(config)
+    for kept in ("node_disk_read_bytes_total", "ib_vport_rx_write_requests", "node_cpu_seconds_total"):
+        assert _kept_by_local_filter(doc, kept), kept
+    assert not _kept_by_local_filter(doc, "node_systemd_unit_state")
+
+
+def test_local_node_metrics_can_be_replaced():
+    doc = _rendered(_config(otel={"local_node_metrics": ["node_load1"]}))
+    assert _kept_by_local_filter(doc, "node_load1")
+    assert not _kept_by_local_filter(doc, "node_cpu_seconds_total")
+
+
+def test_no_node_filter_without_a_node_scrape():
+    doc = _rendered(_config(otel={"node_metrics_port": None}))
+    assert NODE_METRICS_FILTER not in doc["processors"]
+
+
+def test_local_node_metrics_rejects_an_invalid_pattern():
+    with pytest.raises(ValidationError, match="not a valid regular expression"):
+        _config(otel={"local_node_metrics_extra": ["node_(cpu"]})
+
+
+def test_local_node_metrics_filter_escapes_the_collectors_expansion():
+    (condition,) = _rendered(_config(otel={"local_node_metrics": ['a"b\\d$']}))["processors"][NODE_METRICS_FILTER][
+        "metrics"
+    ]["metric"]
+    assert 'IsMatch(metric.name, "^(?:(?:a\\"b\\\\d$$))$$")' in condition
 
 
 def test_collector_renames_colon_metrics_to_underscores_before_export():
@@ -364,7 +475,8 @@ def test_collector_writes_a_local_copy_next_to_the_managed_export():
         managed, local = doc["service"]["pipelines"][signal], doc["service"]["pipelines"][f"{signal}/local"]
         assert managed["exporters"] == ["otlp_http/managed"]
         assert local["exporters"][0] == f"file/{signal}"
-        assert managed["receivers"] == local["receivers"]
+        # The local copy receives everything the managed export does, except the remote-only span metrics.
+        assert [r for r in managed["receivers"] if r != "span_metrics"] == local["receivers"]
 
 
 def test_local_only_collector_needs_no_destination_or_token():
@@ -373,7 +485,9 @@ def test_local_only_collector_needs_no_destination_or_token():
 
     assert set(doc["exporters"]) == {"file/metrics", "file/traces", "file/logs"}
     assert set(doc["service"]["pipelines"]) == {"metrics/local", "traces/local", "logs/local"}
-    assert "span_metrics" in doc["service"]["pipelines"]["traces/local"]["exporters"]
+    # With no remote metrics pipeline to receive them, span metrics are not derived at all.
+    assert "connectors" not in doc
+    assert "span_metrics" not in doc["service"]["pipelines"]["traces/local"]["exporters"]
     assert "service.name" not in _attrs(doc, "resource/local")
     for signal in ("metrics", "traces", "logs"):
         local = doc["service"]["pipelines"][f"{signal}/local"]
@@ -408,16 +522,33 @@ def test_collector_log_level_does_not_print_batches():
     assert _rendered()["service"]["telemetry"]["logs"]["level"] == "info"
 
 
-def test_collector_receives_otlp_for_the_job_processes():
+def test_collector_receives_otlp_on_the_ports_the_job_picked():
     protocols = _rendered()["receivers"]["otlp"]["protocols"]
-    assert protocols["grpc"]["endpoint"] == f"0.0.0.0:{OTLP_GRPC_PORT}"
-    assert protocols["http"]["endpoint"] == f"0.0.0.0:{OTLP_HTTP_PORT}"
+    assert protocols["grpc"]["endpoint"] == "0.0.0.0:${env:GYM_OTEL_GRPC_PORT}"
+    assert protocols["http"]["endpoint"] == "0.0.0.0:${env:GYM_OTEL_HTTP_PORT}"
 
 
-def test_collector_exposes_a_health_check():
+def test_collector_exposes_a_health_check_on_the_job_port_that_names_the_job():
     doc = _rendered()
-    assert doc["extensions"]["health_check"]["endpoint"] == f"0.0.0.0:{COLLECTOR_HEALTH_PORT}"
+    assert doc["extensions"]["health_check"]["endpoint"] == "0.0.0.0:${env:GYM_OTEL_HEALTH_PORT}"
+    # job.sh takes the collector on these ports for its own only when it answers with the job's id.
+    assert doc["extensions"]["health_check"]["response_body"] == {
+        "healthy": "Gym telemetry collector of Slurm job ${env:SLURM_JOB_ID}"
+    }
     assert doc["service"]["extensions"] == ["health_check"]
+
+
+def test_collector_opens_no_self_metrics_listener():
+    # otelcol's own metrics default to a fixed localhost:8888 listener, which a second job on the node cannot bind.
+    assert _rendered()["service"]["telemetry"]["metrics"] == {"level": "none"}
+
+
+def test_collector_config_for_a_job_sh_without_job_ports_keeps_the_fixed_ports():
+    doc = yaml.safe_load(render_collector_config(_config(), "scicode", BENCH_DIR, job_ports=False))
+    grpc, http, health = FIXED_COLLECTOR_PORTS
+    assert doc["receivers"]["otlp"]["protocols"]["grpc"]["endpoint"] == f"0.0.0.0:{grpc}"
+    assert doc["receivers"]["otlp"]["protocols"]["http"]["endpoint"] == f"0.0.0.0:{http}"
+    assert doc["extensions"]["health_check"] == {"endpoint": f"0.0.0.0:{health}"}
 
 
 def test_collector_config_never_contains_the_token_value(monkeypatch):
@@ -436,7 +567,9 @@ def test_script_starts_the_collector_before_the_model_service():
 
 
 def _collector_line(script):
-    return next(line for line in script.splitlines() if "--output=logs/otel_collector-$SLURM_JOB_ID.log" in line)
+    return next(
+        line.strip() for line in script.splitlines() if "--output=logs/otel_collector-$SLURM_JOB_ID.log" in line
+    )
 
 
 def test_script_pins_the_collector_to_one_node_of_a_multi_node_job():
@@ -568,7 +701,7 @@ def test_local_only_script_keeps_collection_without_forwarding_the_token():
     script = _script(_config(otel={"remote_export": False}, driver=_DRIVER_WITH_INSTALL))
     assert "--output=logs/otel_collector-$SLURM_JOB_ID.log" in script
     assert "NEMO_GYM_OTEL_ENABLED=1" in _driver_line(script)
-    assert "OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318" in _driver_line(script)
+    assert 'export OTEL_EXPORTER_OTLP_ENDPOINT="http://localhost:$GYM_OTEL_HTTP_PORT"' in script
     assert "OTEL_TOKEN" not in script
     assert "DRIVER_RC=$?" in script
 
@@ -582,11 +715,274 @@ def test_script_copies_a_binary_on_shared_storage_and_never_runs_it_there():
     assert "--container" not in line
 
 
-def test_script_health_checks_the_collector_before_the_model_service():
+def _picked_collector_ports(script: str, job_id: int, tried: str = "") -> tuple[int, int, int]:
+    """Run job.sh's choice of collector ports as it runs on the collector's node, and read the ports it exported.
+
+    `tried` lists the first ports of slots an earlier start of the job's collector could not bind. The job
+    directory's collector config is the one submit wrote, unless a test wrote another one already.
+    """
+    start = script.index("gym_otel_pick_ports() {")
+    end = script.index("\n}\n", start) + len("\n}\n")
+    block = (
+        script[start:end]
+        + f"GYM_OTEL_TRIED={shlex.quote(tried)}\ngym_otel_pick_ports\n"
+        + 'echo "$GYM_OTEL_GRPC_PORT $GYM_OTEL_HTTP_PORT $GYM_OTEL_HEALTH_PORT"'
+    )
+    with tempfile.TemporaryDirectory() as directory:
+        if str(collector_config_path(BENCH_DIR)) in block:
+            current = Path(directory) / "collector.yaml"
+            current.write_text(render_collector_config(_config(), "scicode", BENCH_DIR))
+            block = block.replace(str(collector_config_path(BENCH_DIR)), str(current))
+        picked = subprocess.run(
+            ["bash", "-c", block],
+            env={"PATH": os.environ["PATH"], "SLURM_JOB_ID": str(job_id)},
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+    grpc, http, health = (int(port) for port in picked.stdout.split()[-3:])
+    return grpc, http, health
+
+
+def test_two_jobs_on_one_node_get_different_collector_ports():
     script = _script(_config())
-    assert f"Waiting for otel_collector at http://localhost:{COLLECTOR_HEALTH_PORT}" in script
-    assert script.index("Waiting for otel_collector") < script.index("Waiting for policy")
-    assert "seq 1 60" in script  # 300s / 5s
+    first, second = _picked_collector_ports(script, 1000), _picked_collector_ports(script, 1001)
+    assert not set(first) & set(second)
+    for ports in (first, second):
+        assert ports[1:] == (ports[0] + 1, ports[0] + 2)
+        assert all(4320 <= port <= 5599 for port in ports)
+
+
+def test_the_collector_skips_ports_another_process_already_holds():
+    script = _script(_config())
+    free = _picked_collector_ports(script, 2000)
+    holder = socket.socket()
+    try:
+        holder.bind(("127.0.0.1", free[1]))
+        holder.listen()
+        taken = _picked_collector_ports(script, 2000)
+    finally:
+        holder.close()
+    assert free[1] not in taken and taken != free
+
+
+def test_the_collector_leaves_the_ports_of_the_jobs_own_services_free():
+    # Job id 372 starts at the slot 5436-5438, and port 5437 is the policy's: it starts after the collector.
+    services = {"policy": {"type": "vllm", "container": "vllm:latest", "model": "/checkpoint", "port": 5437}}
+    picked = _picked_collector_ports(_script(_config(services=services)), 372)
+    assert 5437 not in picked
+    assert picked == (5439, 5440, 5441)
+
+
+@pytest.mark.parametrize(
+    "flag",
+    [
+        "--dashboard-port=4322",
+        "--dashboard-port 4322",
+        '--dashboard-port="4322"',
+        "--dashboard-port '4322'",
+        "'--dashboard-port=4322'",
+        # Not valid shell: the quotes are dropped and the flag still counts.
+        '--dashboard-port=4322 --note "unclosed',
+    ],
+)
+def test_the_collector_leaves_a_port_a_raw_flag_sets_free(flag):
+    # Job id 426 starts at the slot 4320-4322, and the Ray head binds its dashboard on 4322 after the collector starts.
+    # The shell passes Ray the port without the quotes.
+    services = {
+        "policy": {"type": "vllm", "container": "vllm:latest", "model": "/checkpoint", "port": 8000},
+        "head": {"type": "ray", "container": "ray:latest", "extra_args": f"--include-dashboard=true {flag}"},
+    }
+    picked = _picked_collector_ports(_script(_config(services=services)), 426)
+    assert 4322 not in picked
+    assert picked == (4323, 4324, 4325)
+
+
+@pytest.mark.parametrize("flag", ["--dashboard-port=$PORT", "--dashboard-port", "--dashboard-port=", "--import 4322"])
+def test_a_raw_flag_without_a_literal_port_reserves_nothing(flag):
+    services = {"head": {"type": "ray", "container": "ray:latest", "extra_args": f"--include-dashboard=true {flag}"}}
+    driver = {"container": "gym:latest", "benchmarks": {"scicode": {}}}
+    assert 4322 not in _collector_reserved_ports(_config(services=services, driver=driver))
+
+
+@pytest.mark.skipif(not os.path.exists("/proc/net/tcp"), reason="reads the node's sockets from /proc")
+def test_the_collector_skips_ports_held_on_another_address_of_the_node():
+    # A listener on another of the node's addresses refuses connections to 127.0.0.1, yet the collector's 0.0.0.0
+    # bind fails on its port.
+    script = _script(_config())
+    free = _picked_collector_ports(script, 2100)
+    holder = socket.socket()
+    try:
+        holder.bind(("127.0.0.2", free[0]))
+        holder.listen()
+        taken = _picked_collector_ports(script, 2100)
+    finally:
+        holder.close()
+    assert free[0] not in taken and taken != free
+
+
+def test_the_collector_skips_the_ports_an_earlier_start_could_not_bind():
+    script = _script(_config())
+    first = _picked_collector_ports(script, 2200)
+    again = _picked_collector_ports(script, 2200, tried=f"{first[0] - 300} {first[0]}")
+    assert not set(again) & set(first)
+
+
+def test_a_collector_config_from_an_older_launcher_keeps_the_fixed_ports(tmp_path):
+    # A resubmit by a launcher from before the per-job ports writes a collector config on the fixed ones.
+    bench_dir = tmp_path / "gym-job-x" / "scicode"
+    (bench_dir / "otel").mkdir(parents=True)
+    config = _config()
+    (bench_dir / "otel" / "collector.yaml").write_text(
+        render_collector_config(config, "scicode", bench_dir, job_ports=False)
+    )
+    assert _picked_collector_ports(_script(config, bench_dir), 1000) == FIXED_COLLECTOR_PORTS
+
+
+def test_the_driver_sends_to_the_port_the_job_picked():
+    script = _script(_config(driver=_DRIVER_WITH_INSTALL))
+    export = 'export OTEL_EXPORTER_OTLP_ENDPOINT="http://localhost:$GYM_OTEL_HTTP_PORT"'
+    # Exported once the ports are picked and before any step starts, so the driver and its servers inherit it.
+    assert script.index("# Telemetry collector for this job") < script.index(export)
+    assert script.index(export) < script.index("logs/otel_collector-") < script.index(_driver_line(script))
+    assert "OTEL_EXPORTER_OTLP_ENDPOINT=" not in _driver_line(script)
+
+
+def test_script_waits_for_the_collector_before_starting_the_model_service():
+    script = _script(_config())
+    assert "Waiting for otel_collector at http://localhost:${GYM_OTEL_HEALTH_PORT}" in script
+    # The policy's step starts with the ports the collector ended on in its environment.
+    assert script.index('"  otel_collector ready."') < script.index("# service: policy")
+    assert "for _i in $(seq 1 300); do" in script  # 300 s, one probe a second
+
+
+_FAKE_OTELCOL = Path(__file__).parent / "fixtures" / "fake_otelcol.py"
+_NEEDS_SHELL_TOOLS = pytest.mark.skipif(
+    any(shutil.which(tool) is None for tool in ("bash", "curl", "mktemp")), reason="bash, curl and mktemp needed"
+)
+
+
+def _fake_slurm_tools(tmp_path: Path) -> Path:
+    """A bin directory with an `srun` that runs its step right here and a stand-in `otelcol-contrib`."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    srun = bin_dir / "srun"
+    srun.write_text(
+        "#!/bin/sh\n"
+        "out=/dev/null\n"
+        "while [ $# -gt 0 ]; do\n"
+        "    case $1 in --output=*) out=${1#--output=} ;; --*) ;; *) break ;; esac\n"
+        "    shift\n"
+        "done\n"
+        'exec "$@" > "$out" 2>&1\n'
+    )
+    collector = bin_dir / "otelcol-contrib"
+    collector.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(_FAKE_OTELCOL))} "$@"\n')
+    for tool in (srun, collector):
+        tool.chmod(0o755)
+    return bin_dir
+
+
+def _start_collector(bin_dir: Path, job_dir: Path, job_id: int, *, otel=None, **env: str) -> subprocess.Popen:
+    """Run job.sh's collector start for one job as its batch shell would; then print the health port and endpoint it
+    ended on, and what that health check answers."""
+    bench_dir = job_dir / "scicode"
+    (bench_dir / "otel").mkdir(parents=True)
+    (bench_dir / "logs").mkdir()
+    config = _config(otel={"binary": str(bin_dir / "otelcol-contrib"), **(otel or {})})
+    (bench_dir / "otel" / "collector.yaml").write_text(render_collector_config(config, "scicode", bench_dir))
+    script = _script(config, bench_dir)
+    start = script.index("# Telemetry collector for this job")
+    end = script.index("\nesac\n", start) + len("\nesac\n")
+    report = (
+        'echo "PICKED $GYM_OTEL_HEALTH_PORT $OTEL_EXPORTER_OTLP_ENDPOINT"\n'
+        'curl -sf "http://localhost:$GYM_OTEL_HEALTH_PORT/"\n'
+    )
+    return subprocess.Popen(
+        ["bash", "-c", script[start:end] + report],
+        cwd=bench_dir,
+        env={"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "SLURM_JOB_ID": str(job_id), **env},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        start_new_session=True,
+    )
+
+
+def _finish(jobs: dict[int, subprocess.Popen]) -> dict[int, str]:
+    """Each job's output once its collector start is over. The collectors the jobs left running are stopped."""
+    try:
+        return {job_id: job.communicate(timeout=60)[0] for job_id, job in jobs.items()}
+    finally:
+        for job_id, job in jobs.items():
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(job.pid, signal.SIGKILL)
+            for leftover in glob.glob(f"/tmp/gym-otel-{job_id}.*"):
+                shutil.rmtree(leftover, ignore_errors=True)
+
+
+@_NEEDS_SHELL_TOOLS
+def test_two_jobs_whose_ids_pick_the_same_ports_each_start_a_collector_of_their_own(tmp_path):
+    # Job ids 426 apart pick the same first slot, and both collectors start before either binds. The one that loses
+    # the bind exits, and its job starts its collector again on other ports before any of its steps sends to them.
+    bin_dir = _fake_slurm_tools(tmp_path)
+    barrier = tmp_path / "bind"
+    jobs = {
+        job_id: _start_collector(bin_dir, tmp_path / str(job_id), job_id, FAKE_OTELCOL_BARRIER=str(barrier))
+        for job_id in (852271, 852697)
+    }
+    deadline = time.monotonic() + 30
+    while not all(Path(f"{barrier}.{job_id}").exists() for job_id in jobs):
+        assert time.monotonic() < deadline, "the collectors never started"
+        time.sleep(0.05)
+    barrier.touch()
+    outputs = _finish(jobs)
+
+    health_ports = set()
+    for job_id, output in outputs.items():
+        assert jobs[job_id].returncode == 0, output
+        assert "otel_collector ready." in output
+        health, endpoint = re.search(r"PICKED (\d+) (\S+)", output).groups()
+        assert endpoint == f"http://localhost:{int(health) - 1}"
+        # The health check that let the job go on is its own collector's.
+        assert output.endswith(f"Gym telemetry collector of Slurm job {job_id}")
+        health_ports.add(health)
+    assert len(health_ports) == 2
+    assert sum("otel_collector exited on ports" in output for output in outputs.values()) == 1
+
+
+@_NEEDS_SHELL_TOOLS
+def test_a_collector_that_cannot_bind_its_ports_starts_again_on_other_ports(tmp_path):
+    # A socket bound to the first-choice port without listening: no probe sees it, but the collector's bind fails.
+    first = _picked_collector_ports(_script(_config()), 852300)
+    holder = socket.socket()
+    holder.bind(("0.0.0.0", first[0]))
+    try:
+        job = _start_collector(_fake_slurm_tools(tmp_path), tmp_path / "job", 852300)
+        output = _finish({852300: job})[852300]
+    finally:
+        holder.close()
+    assert job.returncode == 0, output
+    assert f"otel_collector exited on ports {first[0]}-{first[2]}. The end of its log:" in output
+    assert "address already in use" in output.lower()
+    assert "otel_collector ready." in output
+    assert int(re.search(r"PICKED (\d+)", output).group(1)) not in first
+
+
+@_NEEDS_SHELL_TOOLS
+def test_a_health_check_that_names_another_job_never_counts_as_this_jobs_collector(tmp_path):
+    # The step is alive and its health port answers, but not with this job's id: another job's collector holds it.
+    job = _start_collector(
+        _fake_slurm_tools(tmp_path),
+        tmp_path / "job",
+        852400,
+        otel={"health_check_timeout_seconds": 3},
+        FAKE_OTELCOL_BODY="Gym telemetry collector of Slurm job 852826",
+    )
+    output = _finish({852400: job})[852400]
+    assert job.returncode == 1
+    assert "otel_collector did not become healthy after 3 seconds." in output
+    assert "otel_collector ready." not in output
 
 
 def test_script_flushes_the_collector_after_the_driver_and_keeps_the_driver_exit_code():
@@ -655,7 +1051,8 @@ def test_script_switches_on_gym_lens_telemetry_toward_the_collector():
     assert "NEMO_GYM_OTEL_ENABLED=1" in line
     assert "NEMO_GYM_OTEL_RUN_ID=gym-job-20260921T100000Z-abc123" in line  # pragma: allowlist secret
     assert "NEMO_GYM_OTEL_SPAN_GROUPS=default,verify" in line
-    assert "OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318" in line
+    # The endpoint is the job's own collector port, which job.sh exports for every step.
+    assert "OTEL_EXPORTER_OTLP_ENDPOINT=" not in line
     assert "OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf" in line
     assert _sync_extras(script) == " --extra telemetry --extra ray"
 
@@ -715,7 +1112,6 @@ def test_script_ships_gym_logs_by_default_and_can_switch_them_off():
     # OTEL_EXPORTER_OTLP_PROTOCOL like the span and metric exporters, so logs follow the shared
     # endpoint and protocol in every environment.
     assert "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT" not in line
-    assert "OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318" in line
     assert "OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf" in line
     off = _config(driver=_DRIVER_WITH_INSTALL, otel={"gym_logs": False})
     assert "NEMO_GYM_OTEL_LOGS_ENABLED=0" in _driver_line(_script(off))
@@ -736,7 +1132,7 @@ def test_vllm_traces_are_off_by_default():
 
 def test_vllm_traces_point_the_engine_at_the_collector_over_http():
     line = _policy_line(_script(_config(otel={"vllm_traces": True})))
-    assert f"--otlp-traces-endpoint http://localhost:{OTLP_HTTP_PORT}/v1/traces" in line
+    assert "--otlp-traces-endpoint http://localhost:${GYM_OTEL_HTTP_PORT}/v1/traces" in line
     assert "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL=http/protobuf" in line
     assert "OTEL_SERVICE_NAME=gym-vllm/policy" in line
 
@@ -830,8 +1226,10 @@ class _FakeConnection(LocalConnection):
 
 
 def _install(monkeypatch, conn, tmp_path):
-    monkeypatch.setattr(slurm_module, "get_connection", lambda hostname: conn)
-    monkeypatch.setattr(slurm_module, "_validate_mounts", lambda config, connection: None)
+    monkeypatch.setattr(slurm_chain, "get_connection", lambda hostname: conn)
+    monkeypatch.setattr(slurm_judge_job, "get_connection", lambda hostname: conn)
+    monkeypatch.setattr(slurm_executor, "get_connection", lambda hostname: conn)
+    monkeypatch.setattr(slurm_executor, "_validate_mounts", lambda config, connection: None)
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
 
 

@@ -14,13 +14,15 @@
 # limitations under the License.
 import asyncio
 import logging
+import re
 from abc import abstractmethod
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from enum import Enum
-from inspect import iscoroutinefunction
+from functools import wraps
+from inspect import isawaitable, iscoroutinefunction
 from time import monotonic
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Generic, Optional, TypedDict, TypeVar, get_args
 
@@ -38,7 +40,9 @@ from pydantic import (
     ValidationError,
     field_validator,
     model_serializer,
+    model_validator,
 )
+from starlette.datastructures import Headers
 from starlette.middleware import Middleware
 
 
@@ -51,12 +55,12 @@ if TYPE_CHECKING:
 
 from nemo_gym.client.server_client import SESSION_ID_KEY
 from nemo_gym.config.config_types import AggregateMetrics, AggregateMetricsRequest
-from nemo_gym.config.global_config import MODEL_SAMPLING_KEY_NAME
+from nemo_gym.config.global_config import MODEL_SAMPLING_KEY_NAME, model_call_sampling_config
 from nemo_gym.core.episode_types import EpisodeId, TaskId
 from nemo_gym.core.failure_kinds import SESSION_LOST, SESSION_RELEASE_FAILED, FailureClass, validate_failure_kind
 from nemo_gym.core.failure_records import FailureBoundary
 from nemo_gym.core.failure_transport import observe_failure
-from nemo_gym.core.model_call_sampling import ModelCallSampling, model_call_sampling_config
+from nemo_gym.core.model_call_sampling import ModelCallSampling
 from nemo_gym.core.outcome_policy import OutcomeAction
 from nemo_gym.core.responses_api_types import (
     NeMoGymResponse,
@@ -74,10 +78,18 @@ from nemo_gym.server_runtime._checkpoint.resources import (
 )
 from nemo_gym.server_runtime._checkpoint.settings import checkpoint_settings
 from nemo_gym.server_runtime._checkpoint.steps import CHECKPOINT_CLOSE_FOLLOWS_HEADER, StepType
+from nemo_gym.server_runtime.attempt_sandbox import (
+    PREPARE_SANDBOX_PATH,
+    ResourcesPrepareSandboxRequest,
+    ResourcesPrepareSandboxResponse,
+    SandboxGroupSpec,
+    VerifierMode,
+)
 from nemo_gym.server_runtime.base_server import BaseRunServerInstanceConfig, BaseServer, SimpleServer
 from nemo_gym.server_runtime.request_handling.model_sampling import CallerSamplingMiddleware
 from nemo_gym.server_runtime.request_handling.rollout_context import RolloutContextMiddleware
-from nemo_gym.server_runtime.request_handling.session_routing import SessionKind
+from nemo_gym.server_runtime.request_handling.session_routing import SessionKind, mcp_session_token
+from nemo_gym.server_runtime.tool_access import MCP_TOOL_ACCESS_NAME_PATTERN
 from nemo_gym.server_runtime.verifier_observability import observe_verifier
 from nemo_gym.telemetry.endpoints import traced_verify_endpoint
 from nemo_gym.trajectory.trajectory_record import VerifierInvocation
@@ -138,7 +150,9 @@ def normalize_tool_name(name: str, server_name: Optional[str] = None) -> str:
 
 
 # Tool names that would collide with the resources server's own endpoints if advertised over MCP.
-RESERVED_MCP_TOOL_NAMES = frozenset({"verify", "seed_session", "close_session", "aggregate_metrics", "mcp"})
+RESERVED_MCP_TOOL_NAMES = frozenset(
+    {"verify", "seed_session", "prepare_sandbox", "close_session", "aggregate_metrics", "mcp"}
+)
 
 
 class ReverifyMode(str, Enum):
@@ -150,6 +164,25 @@ class ReverifyMode(str, Enum):
 class BaseResourcesServerConfig(BaseRunServerInstanceConfig):
     # Opt in to serve this server's tool routes over MCP; default off.
     expose_tools_over_mcp: bool = False
+    mcp_server_name: Optional[str] = Field(
+        default=None,
+        # Harnesses name its tools after it (Pi mcp__<name>__<tool>, OpenCode <name>_<tool>), so it takes the
+        # alphabet of the tools' own names.
+        pattern=r"^[A-Za-z0-9_-]+$",
+        description="The name the MCP endpoint lists itself under in /seed_session's MCP metadata, which clients "
+        "name its tools by (default: this server's name): letters, digits, '_' and '-', starting with a letter "
+        "or a digit. For an endpoint that code a model can read calls, such as a harness in a sandbox. Needs "
+        "expose_tools_over_mcp",
+    )
+    mcp_bearer_token: bool = Field(
+        default=False,
+        description="Hand out MCP session tokens as a standard 'Authorization: Bearer' header instead of "
+        f"{NEMO_GYM_MCP_SESSION_TOKEN_HEADER}, and require one for tools/list too, which then lists only the "
+        "session's tools; a tool outside the session's grant is answered as an unknown tool, and errors name no "
+        "framework. For clients that pass the seed's MCP headers as given, as the environment server's MCP grants "
+        "do. Needs expose_tools_over_mcp. The server then signs its sessions with a secret made for the run, which "
+        "every worker shares (SimpleServer.get_session_secret)",
+    )
     session_close_retry_window_seconds: float = Field(
         default=300,
         gt=0,
@@ -164,6 +197,28 @@ class BaseResourcesServerConfig(BaseRunServerInstanceConfig):
     )
     # The mode of reverification (for gym eval reverify) of this server.
     REVERIFY_MODE: ClassVar[ReverifyMode] = ReverifyMode.UNKNOWN
+
+    @field_validator("mcp_server_name")
+    @classmethod
+    def _mcp_server_name_is_a_grant_name(cls, name: Optional[str]) -> Optional[str]:
+        """Refuse a name that no MCP grant takes: an Environment Server grants agents this endpoint under it."""
+        if name is not None and re.fullmatch(MCP_TOOL_ACCESS_NAME_PATTERN, name) is None:
+            raise ValueError(
+                f"{name!r} is not a name an MCP grant takes ({MCP_TOOL_ACCESS_NAME_PATTERN}), and Environment "
+                "Servers grant agents this endpoint under it"
+            )
+        return name
+
+    @model_validator(mode="after")
+    def _mcp_options_need_the_mcp_endpoint(self) -> "BaseResourcesServerConfig":
+        """Refuse the MCP endpoint's options on a server that serves no MCP endpoint, where they would do nothing."""
+        options = [name for name in ("mcp_server_name", "mcp_bearer_token") if getattr(self, name)]
+        if options and not self.expose_tools_over_mcp:
+            raise ValueError(
+                f"{' and '.join(options)} configure this server's MCP endpoint, which it serves only with "
+                "expose_tools_over_mcp: true"
+            )
+        return self
 
 
 class BaseResourcesServer(BaseServer):
@@ -192,6 +247,14 @@ class BaseRunRequest(BaseModel):
         alias="_ng_skip_token_capture",
         exclude=True,
     )
+
+
+# The /verify body field that lends the verifier operate-scope access (SandboxAccess) to the sandbox the episode ran
+# in, when the Environment Server started it (single_agent_turn with sandbox_provider). A verifier that grades in it
+# declares it on its own verify request model, excluded from dumps, and borrows it with borrow(); its owner stops it
+# after the episode. It is not a field of BaseVerifyRequest, so no verify response or episode result type carries a
+# sandbox descriptor.
+NG_SANDBOX_ACCESS_KEY = "ng_sandbox_access"
 
 
 class BaseVerifyRequest(BaseRunRequest):
@@ -346,16 +409,35 @@ class ResourcesSeedSessionResponse(BaseModel):
     resources_session_id: str
     resources_tools: MCPServerMetadata | None = None
     sandbox_access: SandboxAccess | None = None
-    # The single_agent_turn Environment Server appends this to the agent's input as one user message.
+    # The single_agent_turn Environment Server sends this to the agent as one user message: after the row's input,
+    # or in its place with seed_observation: replace_input.
     observation: str | None = None
+    # What the attempt's sandbox group holds; the Environment Server starts it. A seed declares a group or lends a
+    # sandbox (sandbox_access), never both.
+    sandbox_group: SandboxGroupSpec | None = None
+    verifier_group: SandboxGroupSpec | None = None
+    # Where /verify runs (VerifierMode); "none", the default, keeps it in the Resources Server with no sandbox.
+    verifier_mode: VerifierMode = "none"
+
+    @model_validator(mode="after")
+    def _lend_or_declare(self) -> "ResourcesSeedSessionResponse":
+        if self.sandbox_access is not None and self.sandbox_group is not None:
+            raise ValueError("a seed reply lends a sandbox (sandbox_access) or declares one (sandbox_group), not both")
+        return self
 
     # A return annotation would replace the model's serialization schema with that container schema.
     @model_serializer(mode="wrap")
     def _serialize_observation(self, handler: SerializerFunctionWrapHandler):
-        """Preserve the seed wire shape when the server supplies no observation field."""
+        """Preserve the seed wire shape when the server sets no observation field and declares no sandbox fields."""
         result = handler(self)
         if "observation" not in self.model_fields_set:
             result.pop("observation", None)
+        if self.sandbox_group is None:
+            result.pop("sandbox_group", None)
+        if self.verifier_group is None:
+            result.pop("verifier_group", None)
+        if self.verifier_mode == "none" and "verifier_mode" not in self.model_fields_set:
+            result.pop("verifier_mode", None)
         return result
 
 
@@ -389,6 +471,35 @@ class ResourcesCloseSessionResponse(BaseModel):
     resources_session_id: str
 
 
+# A resources server whose task ends through its state, rather than through one tool's call, answers this route for
+# an episode's resources session (its session cookie) with ResourcesTaskState. single_agent_turn's step loop
+# (end_on_task_state) reads it between steps and ends the episode once the task has ended.
+#
+# An agent that runs its own loop cannot be stopped between steps, so single_agent_turn (end_on_task_state without
+# max_episode_steps) watches the session instead: a read with ``watch=true`` says the caller stops the session's run
+# once its task ends, and the server then answers the call that ends the task only after the caller releases it
+# (RESOURCES_TASK_STATE_RELEASE_PATH), so no model call can follow that call. ``wait_s`` makes a read wait up to that
+# many seconds for the task to end.
+RESOURCES_TASK_STATE_PATH = "/task_state"
+# The watching environment server posts here, with the session cookie, once the session's run has stopped or it stops
+# watching: the server answers the call that ended the task, if one waits, and holds none of the session's calls again.
+RESOURCES_TASK_STATE_RELEASE_PATH = "/task_state/release"
+
+
+class ResourcesTaskState(BaseModel):
+    """``GET /task_state``: whether the resources session's task has ended. A server may add fields of its own."""
+
+    model_config = ConfigDict(extra="allow")
+
+    task_ended: bool
+
+
+class ResourcesTaskStateRelease(BaseModel):
+    """``POST /task_state/release``: whether a call that ended the session's task was waiting to be answered."""
+
+    released: bool
+
+
 class ResourcesSeedRejectedError(HTTPException, ValueError):
     """Refuse a seed whose input no retry can fix, such as ``task_data`` that fails validation.
 
@@ -402,11 +513,12 @@ class ResourcesSeedRejectedError(HTTPException, ValueError):
 
 
 class ResourcesSessionConflictError(HTTPException, ValueError):
-    """Refuse a seed or close that conflicts with what this server recorded for the session.
+    """Refuse a session request that conflicts with what this server recorded for the session.
 
     Examples: a ``resources_session_id`` already bound to another episode or task, a close that names another
-    episode, or a seed for a session that already closed. FastAPI answers it with HTTP 409, which an Environment
-    Server treats as terminal. It is also a ``ValueError`` for direct callers.
+    episode, a seed for a session that already closed, or a verify that names another task than the seed. FastAPI
+    answers it with HTTP 409, which an environment server treats as terminal. It is also a ``ValueError`` for direct
+    callers.
     """
 
     def __init__(self, detail: str) -> None:
@@ -634,6 +746,13 @@ class SimpleResourcesServer(BaseResourcesServer, AggregateMetricsMixin, SimpleSe
     # as openai or anthropic). Its verifier then saves no grading record of its own, so its trials are observed only
     # through a recorded grading operation or a saved grading artifact.
     grading_may_use_uninstrumented_model: ClassVar[bool] = False
+    # Where this server's /verify runs, which its seed reply carries (VerifierMode). Fresh first, shared last:
+    # "none", in this server with no sandbox, only for a verifier that executes nothing (rules, a judge call);
+    # "separate", the choice for any verifier that executes something (unit tests, an evaluating parser such as
+    # SymPy's), in a fresh group with no network that gets the response, not the agent's files; "shared", the last
+    # resort, in the group the agent borrowed, only when a check must run a command in the environment the agent
+    # configured, which the agent can change before grading.
+    verifier_mode: ClassVar[VerifierMode] = "none"
     _checkpoint: Optional[ResourcesParticipant] = PrivateAttr(default=None)
     _mcp_token_serializer: Any = PrivateAttr(default=None)
     routes_sessions_to_owner = True
@@ -918,14 +1037,16 @@ class SimpleResourcesServer(BaseResourcesServer, AggregateMetricsMixin, SimpleSe
 
             app.post("/seed_session", name="seed_session")(seed_endpoint)
         else:
-            app.post("/seed_session")(self.seed_session)
+            app.post("/seed_session")(self._seed_endpoint_with_verifier_mode())
         app.post("/close_session")(self.close_resources_session)
+        if self._prepares_sandbox():
+            app.post(PREPARE_SANDBOX_PATH)(self._prepare_sandbox_endpoint)
         config = getattr(self.server_client, "global_config_dict", {})
         # Wrapped outside judge_failsafe so the span covers the failsafe's own handling too.
         app.post("/verify")(
             traced_verify_endpoint(
                 observe_verifier(
-                    judge_failsafe(self.verify),
+                    judge_failsafe(self.verify, placeholder_reward=self.judge_failure_placeholder_reward()),
                     enabled=TypeAdapter(bool).validate_python(config.get("observability_enabled", False)),
                     verifier_name=self.config.name,
                     uninstrumented_models=self.grading_may_use_uninstrumented_model,
@@ -933,6 +1054,10 @@ class SimpleResourcesServer(BaseResourcesServer, AggregateMetricsMixin, SimpleSe
                 static_attributes={"nemo.gym.server.name": self.config.name},
             )
         )
+
+    def judge_failure_placeholder_reward(self) -> float:
+        """The placeholder reward on a row judge_failsafe masks after a judge failure; 0.0 unless overridden."""
+        return 0.0
 
     def checkpoint_mode_in_effect(self) -> CheckpointMode:
         """How this instance takes part in checkpoints; the class's ``checkpoint_mode`` unless an override knows better.
@@ -1026,16 +1151,12 @@ class SimpleResourcesServer(BaseResourcesServer, AggregateMetricsMixin, SimpleSe
         ``None`` without a token or for one that does not verify; the MCP endpoint rejects a bad token.
         An attempt claim that does not decode counts as missing.
         """
-        header = NEMO_GYM_MCP_SESSION_TOKEN_HEADER.lower().encode()
-        token = next((value for key, value in scope.get("headers", ()) if key.lower() == header), None)
-        if token is None:
-            return None
-        try:
-            text = token.decode()
-        except UnicodeDecodeError:
+        header = "Authorization" if self.config.mcp_bearer_token else NEMO_GYM_MCP_SESSION_TOKEN_HEADER
+        text = mcp_session_token(Headers(scope=scope), header)
+        if text is None:
             return None
         if self._mcp_token_serializer is None:
-            self._mcp_token_serializer = mcp_session_token_serializer(self.get_session_middleware_key())
+            self._mcp_token_serializer = mcp_session_token_serializer(self.session_secret)
         payload = mcp_session_token_payload(self._mcp_token_serializer, text)
         if not isinstance(payload, dict) or not isinstance(payload.get("sid"), str):
             return None
@@ -1101,7 +1222,8 @@ class SimpleResourcesServer(BaseResourcesServer, AggregateMetricsMixin, SimpleSe
 
     def normalize_tool_name(self, name: str) -> str:
         """Strip this server's MCP namespace from a trajectory tool-call name (see module function)."""
-        return normalize_tool_name(name, self.config.name or self.__class__.__name__)
+        # MCP clients namespace tools by the name the endpoint lists itself under
+        return normalize_tool_name(name, self.config.mcp_server_name or self.config.name or self.__class__.__name__)
 
     def mcp_tools(self, harvested: list["MCPTool"], catchall: Optional[Any]) -> Optional[list["MCPTool"]]:
         """Return the MCP tools to expose (default: the auto-harvested typed POST routes).
@@ -1127,6 +1249,79 @@ class SimpleResourcesServer(BaseResourcesServer, AggregateMetricsMixin, SimpleSe
         ):
             return body.task_data
         return {**body.task_data, "responses_create_params": body.responses_create_params}
+
+    def sandbox_group(self, body: ResourcesSeedSessionRequest) -> SandboxGroupSpec | None:
+        """What this task's attempt sandbox group holds: its image, files, sidecars; ``None`` declares nothing.
+
+        The Environment Server starts the group from its own ``sandbox_config`` with these fields over it, lends it to
+        the agent and to ``/verify``, and stops it. Override it to give the group a task's image or files, or the
+        sidecars that serve its environment tools. ``prepare`` is set from the class (see ``sandbox_declaration``), so
+        an override leaves it unset. A declared group needs an Environment Server with a ``sandbox_provider``.
+        """
+        return None
+
+    def verifier_group(self, body: ResourcesSeedSessionRequest) -> SandboxGroupSpec | None:
+        """Optional distinct image, workdir and inputs for a separate verifier. Its group always has no network."""
+        return None
+
+    def sandbox_declaration(self, body: ResourcesSeedSessionRequest) -> dict[str, Any]:
+        """The seed reply's sandbox fields: ``sandbox_group``'s declaration, with ``prepare`` set when the class
+        overrides ``prepare_sandbox``, and the class's ``verifier_mode``.
+
+        The inherited ``seed_session`` puts them on its reply. A server that overrides ``seed_session`` and builds its
+        own reply passes them on: ``ResourcesSeedSessionResponse(..., **self.sandbox_declaration(body))``; one that
+        does not declares no group, though its reply still carries the class's ``verifier_mode`` (see
+        ``_seed_endpoint_with_verifier_mode``).
+        """
+        group = self.sandbox_group(body)
+        if self._prepares_sandbox():
+            group = (group or SandboxGroupSpec()).model_copy(update={"prepare": True})
+        declaration: dict[str, Any] = {"sandbox_group": group}
+        if self.verifier_mode != "none":
+            declaration["verifier_mode"] = self.verifier_mode
+        if (verifier := self.verifier_group(body)) is not None:
+            declaration["verifier_group"] = verifier
+        return declaration
+
+    def _seed_endpoint_with_verifier_mode(self) -> Callable[..., Any]:
+        """The overridden ``seed_session`` as ``/seed_session`` serves it: a typed seed's reply that sets no
+        ``verifier_mode`` carries the class's, so an override that builds its own reply fails closed instead of
+        running a sandboxed verifier with no sandbox. A reply that sets one explicitly is served as it is."""
+        seed_session = self.seed_session
+        if self.verifier_mode == "none":
+            return seed_session
+
+        @wraps(seed_session)
+        async def seed_endpoint(*args: Any, **kwargs: Any) -> Any:
+            reply = seed_session(*args, **kwargs)
+            if isawaitable(reply):
+                reply = await reply
+            if isinstance(reply, ResourcesSeedSessionResponse) and "verifier_mode" not in reply.model_fields_set:
+                return reply.model_copy(update={"verifier_mode": self.verifier_mode})
+            if isinstance(reply, dict) and "resources_session_id" in reply and "verifier_mode" not in reply:
+                return {**reply, "verifier_mode": self.verifier_mode}
+            return reply
+
+        return seed_endpoint
+
+    async def prepare_sandbox(self, body: ResourcesPrepareSandboxRequest) -> None:
+        """Prepare the task in the attempt's sandbox group, which the Environment Server started from this seed's
+        ``sandbox_group``, before the agent or the verifier borrows it.
+
+        Override it to set the task up through ``borrow(body.sandbox_access)``, such as starting a sidecar's tool
+        service; release the borrowed client before returning and never stop the group. Overriding it serves
+        ``/prepare_sandbox`` and declares ``prepare`` on the seed reply (see ``sandbox_declaration``). Files go in
+        ``SandboxGroupSpec.files`` instead, which the group starts with. Raise ``ResourcesSeedRejectedError`` for a
+        task no retry can prepare.
+        """
+        raise NotImplementedError(f"{type(self).__name__} does not prepare sandboxes")
+
+    def _prepares_sandbox(self) -> bool:
+        return type(self).prepare_sandbox is not SimpleResourcesServer.prepare_sandbox
+
+    async def _prepare_sandbox_endpoint(self, body: ResourcesPrepareSandboxRequest) -> ResourcesPrepareSandboxResponse:
+        await self.prepare_sandbox(body)
+        return ResourcesPrepareSandboxResponse(resources_session_id=body.resources_session_id)
 
     async def seed_session(
         self,
@@ -1155,7 +1350,9 @@ class SimpleResourcesServer(BaseResourcesServer, AggregateMetricsMixin, SimpleSe
         """
         if not self._manages_session_state():
             if isinstance(body, ResourcesSeedSessionRequest):
-                return ResourcesSeedSessionResponse(resources_session_id=body.resources_session_id)
+                return ResourcesSeedSessionResponse(
+                    resources_session_id=body.resources_session_id, **self.sandbox_declaration(body)
+                )
             return BaseSeedSessionResponse()
         if request is None:
             raise TypeError("Stateful seed_session requires request= to bind the session cookie")
@@ -1220,7 +1417,7 @@ class SimpleResourcesServer(BaseResourcesServer, AggregateMetricsMixin, SimpleSe
                 self._initializing_sessions.pop(session_id, None)
                 self._session_episodes[session_id] = identity
             request.session[SESSION_ID_KEY] = session_id
-        return ResourcesSeedSessionResponse(resources_session_id=session_id)
+        return ResourcesSeedSessionResponse(resources_session_id=session_id, **self.sandbox_declaration(body))
 
     async def close_resources_session(self, body: ResourcesCloseSessionRequest) -> ResourcesCloseSessionResponse:
         """Release by ID, then fence the session for the configured close retry window.

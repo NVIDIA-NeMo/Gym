@@ -5,6 +5,7 @@
 
 import asyncio
 import json
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -12,8 +13,10 @@ import pytest
 from fastapi.testclient import TestClient
 from httpx import ASGITransport, AsyncClient
 
+from nemo_gym.agents import AgentSeedSessionRequest, check_agent_seed_rejected
 from nemo_gym.client import ServerClient
-from nemo_gym.core import EpisodeId
+from nemo_gym.core import HARNESS_TERMINATION_UNCONFIRMED, EpisodeId, FailureReportRow
+from resources_servers.terminal_bench_4.tests.test_verified_response import _cleanup_failure_metadata
 from responses_api_agents.miniswe_sandboxed_agent import app as module
 from responses_api_agents.miniswe_sandboxed_agent.harness import HarnessOutcome
 
@@ -280,6 +283,43 @@ def test_infrastructure_outcomes_are_a_503_so_the_episode_is_masked(tmp_path, mo
     assert close.status_code == 200, close.text
     sandbox.disconnect.assert_awaited_once()
     provider.aclose.assert_awaited_once()
+
+
+async def test_agent_session_preserves_selected_cleanup_failure_after_deadline(tmp_path, monkeypatch):
+    agent, _, sandbox, _, _ = make_agent(tmp_path, monkeypatch)
+    offset = 0.0
+    monkeypatch.setattr(module, "monotonic", lambda: time.monotonic() + offset)
+    metadata = _cleanup_failure_metadata("process cleanup failed")
+
+    class CleanupFailedHarness(FakeHarness):
+        async def execute(self, budget):
+            nonlocal offset
+            offset += budget
+            return response_stub(), HarnessOutcome(reason="infrastructure_error"), metadata
+
+    monkeypatch.setattr(module, "MiniSWEHarness", CleanupFailedHarness)
+    params = module.NeMoGymResponseCreateParamsNonStreaming(input="Do it")
+    state = module.MiniSWESession(
+        sandbox=sandbox,
+        seed=module.SeedSessionResponse(session_id="ag-1", task_id="t", agent_timeout_sec=120),
+        original_params=params.model_copy(deep=True),
+        rollout_id="r1",
+        capture_model_calls=False,
+        episode=module.AgentSeedSessionRequest.model_validate(seed_body()),
+    )
+    agent._sessions[("owner", "r1")] = state
+    request = SimpleNamespace(session={module.SESSION_ID_KEY: "owner"}, cookies={})
+
+    for _ in range(2):
+        with pytest.raises(module.HTTPException) as refused:
+            await agent.responses(request, params)
+        assert refused.value.status_code == 503
+        cause = refused.value.__cause__
+        assert cause.failure_kind == HARNESS_TERMINATION_UNCONFIRMED
+        assert cause.event_id == metadata[FailureReportRow.FAILURE_ID]
+    assert state.result.termination.reason == "infrastructure_error"
+    assert state.result.harness_metadata == metadata
+    assert len(FakeHarness.instances) == 1
 
 
 def test_agent_outcomes_are_verified_not_masked(tmp_path, monkeypatch):
@@ -584,3 +624,66 @@ async def test_a_turn_cancelled_before_its_first_step_is_a_masked_cancellation(t
     assert refused.value.status_code == 503 and "cancelled" in refused.value.detail
     assert state.result is not None and state.result.termination.reason == "cancelled"
     assert state.result.agent_started is False
+
+
+def grant(name, *, kind, required):
+    access = {"name": name, "required": required, "kind": kind}
+    if kind == "mcp":
+        access["connection"] = {"transport": "streamable_http", "url": "http://resources/mcp"}
+    else:
+        access["base_url"] = "http://resources"
+    return access
+
+
+@pytest.mark.parametrize("required", [True, False])
+@pytest.mark.parametrize("configured", [True, False])
+@pytest.mark.parametrize("kind", ["mcp", "direct_http"])
+def test_required_grants_outside_task_json_are_refused(monkeypatch, tmp_path, required, configured, kind):
+    agent, client, sandbox, provider, connect = make_agent(tmp_path, monkeypatch)
+    body = seed_body()
+    body["tool_accesses"] = [grant("gdpval_finish", kind=kind, required=required)]
+    if configured:
+        agent.config.tool_accesses = AgentSeedSessionRequest.model_validate(body).tool_accesses
+        body["tool_accesses"] = []
+    if not required:
+        assert client.post("/v1/agent_sessions", json=body).status_code == 200
+        connect.assert_awaited_once()
+        return
+    detail = check_agent_seed_rejected(client.app, AgentSeedSessionRequest.model_validate(body))
+    assert "gdpval_finish" in detail
+    if kind == "direct_http":
+        # mini-SWE has no direct HTTP tool path, so the refusal needs no sandbox.
+        connect.assert_not_awaited()
+    else:
+        # An MCP grant is checked against task.json, and the borrowed transport is released on refusal.
+        connect.assert_awaited_once()
+        sandbox.disconnect.assert_awaited_once()
+        provider.aclose.assert_awaited_once()
+
+
+@pytest.mark.parametrize("configured", [True, False])
+def test_a_required_grant_of_a_task_json_mcp_server_is_served(monkeypatch, tmp_path, configured):
+    """Harbor's task_mcp_grants: required grants the task's MCP servers, which mini-SWE starts from task.json."""
+    agent, client, sandbox, provider, connect = make_agent(tmp_path, monkeypatch)
+    body = seed_body()
+    body["tool_accesses"] = [grant(TASK_CONTEXT["mcp_servers"][0]["name"], kind="mcp", required=True)]
+    if configured:
+        agent.config.tool_accesses = AgentSeedSessionRequest.model_validate(body).tool_accesses
+        body["tool_accesses"] = []
+    response = client.post("/v1/agent_sessions", json=body)
+    assert response.status_code == 200, response.text
+    sandbox.disconnect.assert_not_awaited()
+    provider.aclose.assert_not_awaited()
+
+
+def test_a_task_json_read_failure_at_seed_releases_the_transport(monkeypatch, tmp_path):
+    _, client, sandbox, provider, _ = make_agent(tmp_path, monkeypatch)
+    sandbox.exec.side_effect = None
+    sandbox.exec.return_value = exec_result(error_type="timeout", return_code=125)
+    body = seed_body()
+    body["tool_accesses"] = [grant("fs", kind="mcp", required=True)]
+    response = TestClient(client.app, raise_server_exceptions=False).post("/v1/agent_sessions", json=body)
+    # A sandbox failure is not the task's: the seed answers 500, which the environment server retries.
+    assert response.status_code == 500
+    sandbox.disconnect.assert_awaited_once()
+    provider.aclose.assert_awaited_once()

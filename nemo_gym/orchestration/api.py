@@ -45,6 +45,19 @@ class _StrictModel(BaseModel):
 
 
 _ENV_VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+# The node_exporter metrics the collector's local `metrics.jsonl` keeps by default: CPU time, load, memory, pressure
+# stall and network/InfiniBand byte totals, plus `up` to tell a filtered exporter from an unreachable one. The rest of
+# node_exporter's output (per-port InfiniBand error counters, systemd unit states, NFS mount statistics, hardware
+# sensors and the like) is node health rather than benchmark performance, and was about 90% of the file's bytes.
+LOCAL_NODE_METRICS = (
+    "up",
+    "node_cpu_seconds_total",
+    "node_load(1|5|15)",
+    "node_memory_(MemTotal|MemAvailable|MemFree|Cached|Buffers|Shmem|SwapTotal|SwapFree)_bytes",
+    "node_pressure_.*",
+    "node_network_(receive|transmit)_bytes_total",
+    "node_infiniband_port_data_(received|transmitted)_bytes_total",
+)
 # Canonical marker left on a resolved `env` value for `runtime:VAR` entries. Executors
 # (e.g. slurm_script.py) detect this prefix and emit an unquoted shell reference instead
 # of a literal, so the value is picked up from the job's actual environment at run time.
@@ -372,6 +385,22 @@ class BaseComputeConfig(_StrictModel):
     pass
 
 
+# Names env_file may not re-read: Bash and Slurm act on them, and a leading `_` marks the job script's own variables.
+# Bash evaluates some assignments (`RANDOM='x[$(cmd)]'` runs cmd), so a value read into one could run a command.
+_ENV_FILE_RESERVED_PREFIXES = ("_", "BASH", "SLURM_", "SBATCH_", "SRUN_")
+_SHELL_VARIABLES = frozenset(
+    """
+    CDPATH CHILD_MAX COLUMNS COMPREPLY COMP_CWORD COMP_KEY COMP_LINE COMP_POINT COMP_TYPE COMP_WORDBREAKS COMP_WORDS
+    COPROC DIRSTACK EMACS ENV EPOCHREALTIME EPOCHSECONDS EUID EXECIGNORE FCEDIT FIGNORE FUNCNAME FUNCNEST GLOBIGNORE
+    GLOBSORT GROUPS HISTCMD HISTCONTROL HISTFILE HISTFILESIZE HISTIGNORE HISTSIZE HISTTIMEFORMAT HOME HOSTFILE HOSTNAME
+    HOSTTYPE IFS IGNOREEOF INPUTRC INSIDE_EMACS LANG LC_ALL LC_COLLATE LC_CTYPE LC_MESSAGES LC_NUMERIC LC_TIME LINENO
+    LINES MACHTYPE MAIL MAILCHECK MAILPATH MAPFILE OLDPWD OPTARG OPTERR OPTIND OSTYPE PATH PIPESTATUS POSIXLY_CORRECT
+    PPID PROMPT_COMMAND PROMPT_DIRTRIM PS0 PS1 PS2 PS3 PS4 PWD RANDOM READLINE_ARGUMENT READLINE_LINE READLINE_MARK
+    READLINE_POINT REPLY SECONDS SHELL SHELLOPTS SHLVL SRANDOM TIMEFORMAT TMOUT TMPDIR UID histchars
+    """.split()
+)
+
+
 class SlurmComputeConfig(BaseComputeConfig):
     type: Literal["slurm"]
     account: str
@@ -379,6 +408,9 @@ class SlurmComputeConfig(BaseComputeConfig):
     # Submit-side variables explicitly exported before sbatch, without writing values
     # into job.sh or the resolved config. Runtime-only Slurm variables stay untouched.
     forward_env: list[str] = []
+    # A file on the cluster that every job of the run re-reads the forward_env variables from when it starts, so a
+    # value changed there after submit, such as a rotated key, reaches the next job of the chain.
+    env_file: str | None = None
 
     @field_validator("forward_env")
     @classmethod
@@ -388,6 +420,13 @@ class SlurmComputeConfig(BaseComputeConfig):
                 raise ValueError(f"Invalid forward_env variable name: {name!r}")
         return names
 
+    @field_validator("env_file")
+    @classmethod
+    def _validate_env_file(cls, path: str | None) -> str | None:
+        if path is not None and not path.startswith("/"):
+            raise ValueError(f"env_file must be an absolute path on the cluster: {path!r}")
+        return path
+
     walltime: str | None = None
     # Opt-in standalone CPU export; None preserves the existing inline exporter.
     export_partition: str | None = None
@@ -395,6 +434,36 @@ class SlurmComputeConfig(BaseComputeConfig):
     export_extra_args: dict[str, str] = Field(default_factory=dict)
     node_pools: dict[str, NodePool] = {}
     extra_args: dict[str, str] = {}  # Job-level #SBATCH directives (e.g. --comment, --mail-user).
+    # Snapshot every node's Lustre metadata request counters at each phase of a benchmark's job into
+    # `<benchmark dir>/logs/lustre-md-stats-<slurm job id>.tsv`; `gym eval lustre-stats` reads it.
+    lustre_md_stats: bool = False
+
+    @model_validator(mode="after")
+    def _env_file_reads_forwarded_names(self) -> "SlurmComputeConfig":
+        if self.env_file is None:
+            return self
+        if not self.forward_env:
+            raise ValueError("env_file is re-read only for the forward_env variables; list them in forward_env.")
+        reserved = sorted(
+            name
+            for name in set(self.forward_env)
+            if name in _SHELL_VARIABLES or name.startswith(_ENV_FILE_RESERVED_PREFIXES)
+        )
+        if reserved:
+            raise ValueError(
+                f"env_file cannot re-read {', '.join(reserved)}: Bash, Slurm or the job script itself uses these names."
+            )
+        return self
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_options(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        # Unset, the saved config is the one a launcher without these fields writes and can read back.
+        data = handler(self)
+        if not self.lustre_md_stats:
+            data.pop("lustre_md_stats", None)
+        if self.env_file is None:
+            data.pop("env_file", None)
+        return data
 
 
 class KubernetesComputeConfig(BaseComputeConfig):
@@ -451,7 +520,7 @@ class ResumeConfig(_StrictModel):
     def _validate_recovery_outcome_policy(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
         if value is not None:
             # Imported here: recovery imports the executors, which import this module.
-            from nemo_gym.orchestration.recovery import configured_outcome_policy
+            from nemo_gym.eval.recovery.policy import configured_outcome_policy
 
             configured_outcome_policy(value)
         return value
@@ -471,12 +540,42 @@ _COMMAND_AND_RUN = (
 )
 
 
+# `gym eval run` options for a task TARGET that exist only as command-line flags: a `run` key of that name is not
+# read, so a submitted target refuses it rather than run every task.
+_TARGET_FLAGS = frozenset({"only_tasks", "exclude_tasks", "skip_unloadable"})
+
+
+_REVERIFY_STEP_NAME_RE = re.compile(r"^[a-z][a-z0-9_]*$")
+
+
+class ReverifyStepConfig(_StrictModel):
+    """One `gym eval reverify` the driver runs over a benchmark's rollouts after `gym eval run` succeeds.
+
+    The step re-judges every saved rollout with another resources server (a judge that labels rollouts, for
+    instance) and writes `<bench dir>/artifacts/rollouts_<step name>.jsonl`; the run's own rollouts and rewards are
+    not changed. It runs before the exports, and its failure does not fail the job.
+    """
+
+    # Config files of the resources server and of any judge model server it calls, relative to the Gym checkout.
+    config: list[str] = Field(min_length=1)
+    # Hydra overrides for `gym eval reverify`, flattened to +key=value tokens.
+    overrides: dict[str, Any] = {}
+
+
 class BenchmarkRunConfig(_StrictModel):
     # Hydra overrides forwarded to `gym eval prepare`. Flattened to +key=value tokens.
     prepare: dict[str, Any] = {}
     # Hydra overrides forwarded to `gym eval run`. policy_model wiring is injected here at
     # validation time so all executors see it uniformly via flatten_run_args.
     run: dict[str, Any] = {}
+    # A Harbor task TARGET (a task folder, a folder of task folders, or a `harbor:<dataset>` reference) with the
+    # harness (`agent`) and sandbox provider that run it. `gym eval run` receives them as its TARGET, `--agent` and
+    # `--sandbox`, ahead of the `run` overrides, which are `+key=value` tokens and can carry neither a positional
+    # argument nor a command-line flag. The run prepares the target itself; `prepare`, when set, still runs exactly
+    # as configured before it (for example a dataset adapter that writes the task folders the target names).
+    target: str | None = Field(default=None, min_length=1)
+    agent: str | None = Field(default=None, min_length=1)
+    sandbox: str | None = Field(default=None, min_length=1)
     # Shell script the driver runs INSTEAD of `gym eval run`, for a benchmark whose
     # harness is not Gym's own runner -- one that provisions external machines and
     # drives Gym from there, for instance. `prepare` still runs first, and the
@@ -489,9 +588,21 @@ class BenchmarkRunConfig(_StrictModel):
     # Post-run exports of this benchmark's rollouts, by exporter name (see `gym eval export`). Each value is that
     # exporter's settings; they override `job.export` setting by setting, and `null` drops an inherited export.
     export: dict[str, dict[str, Any] | None] = {}
+    # Reverify steps over this benchmark's rollouts, by step name, run after `gym eval run` succeeds and before
+    # the exports (see ReverifyStepConfig).
+    reverify: dict[str, ReverifyStepConfig] = {}
 
     @model_validator(mode="after")
     def _validate_command(self, info: ValidationInfo) -> "BenchmarkRunConfig":
+        if unnamed := [name for name in self.reverify if not _REVERIFY_STEP_NAME_RE.fullmatch(name)]:
+            raise ValueError(f"Reverify step names must be lowercase snake_case: {', '.join(unnamed)}.")
+        if "materialized_inputs" in self.reverify:
+            raise ValueError("Reverify step name 'materialized_inputs' would overwrite the run's input file.")
+        if self.command is not None and self.reverify:
+            raise ValueError(
+                "A benchmark sets both `command` and `reverify`, but a reverify step reads the rollouts file "
+                "`gym eval run` writes, which `command` replaces. Drop `reverify`, or run through `gym eval run`."
+            )
         if self.command is not None and any(settings is not None for settings in self.export.values()):
             raise ValueError(
                 "A benchmark sets both `command` and `export`, but an export reads the rollouts file `gym eval run` "
@@ -501,6 +612,26 @@ class BenchmarkRunConfig(_StrictModel):
         # the command reads as NEMO_GYM_POLICY_*. SubmitConfig checks a saved command, where the policy is known.
         if self.command is not None and self.run and not (info.context and info.context.get(SAVED_CONFIG)):
             raise ValueError(f"A benchmark {_COMMAND_AND_RUN}")
+        if self.target is None and (self.agent is not None or self.sandbox is not None):
+            raise ValueError(
+                "A benchmark sets `agent` or `sandbox` without a `target`; they apply to a task `target`."
+            )
+        if self.target is not None and self.agent is None:
+            raise ValueError(
+                "A benchmark sets a `target` without an `agent`; a task target needs a harness to run it."
+            )
+        if self.target is not None and (flags := sorted(_TARGET_FLAGS & set(self.run))):
+            # `gym eval run` reads these from its command line, not its config: under `run` they would be ignored.
+            raise ValueError(
+                f"A benchmark with a `target` sets {', '.join(f'`{flag}`' for flag in flags)} under `run`, where "
+                "`gym eval run` does not read them: it takes task selection and the unloadable waiver only as "
+                "command-line flags, which a submitted target does not pass."
+            )
+        if self.target is not None and self.command is not None:
+            raise ValueError(
+                "A benchmark sets both `command` and `target`, but a target runs through `gym eval run`, "
+                "which `command` replaces. Drop one."
+            )
         if self.command is not None and self.resume_config is not None:
             raise ValueError(
                 "A benchmark sets both `command` and `resumable`, but a resumed job only passes "
@@ -508,6 +639,15 @@ class BenchmarkRunConfig(_StrictModel):
                 "Drop `resumable`, or run through `gym eval run`."
             )
         return self
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_target(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        # A benchmark without a task target saves the same config as before the fields existed.
+        data = handler(self)
+        for key in ("target", "agent", "sandbox"):
+            if data.get(key) is None:
+                data.pop(key, None)
+        return data
 
     # True enables auto-resume with ResumeConfig defaults; pass a ResumeConfig to tune
     # max_retries/max_walltime. False (default) leaves fire-and-forget submission unchanged.
@@ -590,7 +730,7 @@ class JobConfig(_StrictModel):
 
 class OtelConfig(_StrictModel):
     """An OpenTelemetry collector beside every benchmark job: scrapes each model service's
-    Prometheus `/metrics`, receives OTLP from the job's own processes on :4317/:4318, and ships
+    Prometheus `/metrics`, receives OTLP from the job's own processes on ports the job picks, and ships
     both to an OTLP/HTTP backend while keeping a copy under `<job dir>/otel/`. On by default, so
     a run is observable unless it opts out. Remote export needs `endpoint`, `service_name` and
     a token from the submitting shell; without the token, only the local copies are written."""
@@ -627,8 +767,23 @@ class OtelConfig(_StrictModel):
     # node_exporter gives CPU/memory/network/disk. A closed port only logs scrape errors.
     gpu_metrics_port: int | None = 9400
     node_metrics_port: int | None = 9100
+    # node_exporter metrics kept in the local `metrics.jsonl`, as regular expressions matched against the whole
+    # metric name; the remote export keeps all of them. null keeps every node_exporter metric locally too.
+    local_node_metrics: list[str] | None = Field(default_factory=lambda: list(LOCAL_NODE_METRICS))
+    # More patterns kept on top of `local_node_metrics`, so a run can add a family without restating the list.
+    local_node_metrics_extra: list[str] = Field(default_factory=list)
     scrape_interval_seconds: int = 15
     health_check_timeout_seconds: int = 300
+
+    @field_validator("local_node_metrics", "local_node_metrics_extra")
+    @classmethod
+    def _validate_metric_patterns(cls, v: list[str] | None) -> list[str] | None:
+        for pattern in v or ():
+            try:
+                re.compile(pattern)
+            except re.error as e:
+                raise ValueError(f"{pattern!r} is not a valid regular expression: {e}") from e
+        return v
 
     @field_validator("token_env")
     @classmethod

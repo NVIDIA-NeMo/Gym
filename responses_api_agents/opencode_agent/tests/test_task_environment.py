@@ -7,10 +7,12 @@ import json
 import os
 import shutil
 import subprocess
+import tarfile
 from pathlib import Path
 
 import pytest
 
+from responses_api_agents.opencode_agent.runtime import OPENCODE_VERSION
 from responses_api_agents.opencode_agent.tests.test_sandbox_runner import stage
 
 
@@ -104,16 +106,38 @@ def test_invalid_task_environment_cannot_acknowledge_hook_initialization(tmp_pat
     assert not (tmp_path / "task-environment.ready").exists()
 
 
-@pytest.mark.parametrize("task_environment", ["valid", "missing", "malformed", "plugin_error"])
-def test_pinned_cli_reports_whether_required_plugin_initialized(tmp_path: Path, task_environment: str) -> None:
+@pytest.fixture(scope="module")
+def pinned_cli_with_plugin_dependencies(tmp_path_factory: pytest.TempPathFactory) -> tuple[str, Path]:
     configured_binary = os.environ.get("GYM_TEST_OPENCODE_BINARY")
     binary = configured_binary or shutil.which("opencode")
     if binary is None:
-        pytest.skip("Set GYM_TEST_OPENCODE_BINARY to the pinned OpenCode 1.17.11 executable")
+        pytest.skip(f"Set GYM_TEST_OPENCODE_BINARY to the pinned OpenCode {OPENCODE_VERSION} executable")
     version = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=30)
-    if configured_binary is None and (version.returncode != 0 or version.stdout.strip() != "1.17.11"):
-        pytest.skip("PATH OpenCode is not 1.17.11; set GYM_TEST_OPENCODE_BINARY to the pinned executable")
-    assert version.returncode == 0 and version.stdout.strip() == "1.17.11"
+    if configured_binary is None and (version.returncode != 0 or version.stdout.strip() != OPENCODE_VERSION):
+        pytest.skip(f"PATH OpenCode is not {OPENCODE_VERSION}; set GYM_TEST_OPENCODE_BINARY to the pinned executable")
+    assert version.returncode == 0 and version.stdout.strip() == OPENCODE_VERSION
+    dependencies = tmp_path_factory.mktemp("opencode-plugin-deps")
+    if archive := os.environ.get("GYM_OPENCODE_PLUGIN_ARCHIVE"):
+        with tarfile.open(archive) as bundle:
+            bundle.extractall(dependencies, filter="data")
+        return binary, dependencies
+    npm = shutil.which("npm")
+    if npm is None:
+        pytest.skip("npm is required to install the OpenCode plugin dependencies")
+    # OpenCode installs this package on startup when its private config has no matching lockfile.
+    (dependencies / "package.json").write_text(json.dumps({"dependencies": {"@opencode-ai/plugin": OPENCODE_VERSION}}))
+    subprocess.run(
+        [npm, "install", "--ignore-scripts", "--no-audit", "--no-fund"], cwd=dependencies, check=True, timeout=180
+    )
+    return binary, dependencies
+
+
+@pytest.mark.parametrize("task_environment", ["valid", "missing", "malformed", "plugin_error"])
+def test_pinned_cli_reports_whether_required_plugin_initialized(
+    tmp_path: Path, task_environment: str, pinned_cli_with_plugin_dependencies: tuple[str, Path]
+) -> None:
+    binary, dependencies = pinned_cli_with_plugin_dependencies
+    shutil.copytree(dependencies, tmp_path / "config" / "opencode", symlinks=True)
     plugin = tmp_path / "task_environment.mjs"
     shutil.copyfile(PLUGIN, plugin)
     env = {

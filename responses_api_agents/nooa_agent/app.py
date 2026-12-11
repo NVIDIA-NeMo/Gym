@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import asyncio
+import shlex
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import ClassVar
@@ -25,10 +26,13 @@ from fastapi import Body, HTTPException, Request
 from nemo_gym.agents import (
     AgentCloseSessionResponse,
     AgentOutcome,
+    AgentSeedRejectedError,
     AgentSeedSessionRequest,
+    AgentSessionConflictError,
     AgentSessionSetupError,
     AgentSessionState,
     SimpleResponsesAPIAgent,
+    restrict_sandbox_network,
 )
 from nemo_gym.core import (
     MODEL_REQUEST_ERROR,
@@ -36,7 +40,14 @@ from nemo_gym.core import (
     NeMoGymResponseCreateParamsNonStreaming,
     rollout_context,
 )
-from nemo_gym.sandbox import AsyncSandbox, create_provider, resolve_provider_config
+from nemo_gym.sandbox import (
+    AsyncSandbox,
+    DirectSandboxConnection,
+    SandboxSpec,
+    create_provider,
+    resolve_provider_config,
+    resolve_provider_metadata,
+)
 from nemo_gym.server_runtime import DirectHTTPToolAccess
 from nemo_gym.trajectory import AgentInvocation
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
@@ -99,30 +110,74 @@ class NOOAAgent(SimpleResponsesAPIAgent):
             tool_access=access,
             resources_cookies=dict(access.cookies) if access else {},
         )
+        tool_urls = [str(access.base_url)] if access else []
+        required_tool_urls = [str(access.base_url)] if access and access.required else []
         if self.config.nooa.execution_mode == "embedded":
             state.runner = InProcessNOOARunner(
                 invocation=self.config.nooa,
                 server_client=self.server_client,
                 model_server_name=self.config.model_server.name,
                 max_policy_calls=self.config.max_policy_calls,
-                context_window=self.config.context_window,
+                policy=self.config.policy_settings,
+                trace_dir=self.config.artifacts_dir / "embedded",
             )
         else:
-            if body.sandbox_access is None:
-                raise HTTPException(422, "Sandboxed NOOA requires Resources-provided sandbox_access")
-            model_base_url = self.resolve_model_base_url(self.config.model_server.name).removesuffix("/v1")
-            connection = body.sandbox_access.connection
-            provider = create_provider(
-                resolve_provider_config(connection.provider_config_ref, self.server_client.global_config_dict)
-            )
+            owns_sandbox = body.sandbox_access is None
+            if owns_sandbox:
+                if self.config.sandbox_provider is None:
+                    raise AgentSeedRejectedError("NOOA requires sandbox_access or a configured sandbox_provider")
+                if (
+                    self.config.network_access != "inherit"
+                    and self.config.runtime_wheelhouse is None
+                    and self.config.runtime_wheelhouse_musl is None
+                ):
+                    raise AgentSeedRejectedError(
+                        "Restricted NOOA sandboxes require an offline runtime_wheelhouse or runtime_wheelhouse_musl"
+                    )
+                provider_ref = self.config.sandbox_provider
+                sandbox_config = {"workdir": "/app", **self.config.sandbox_config}
+                sandbox_config.setdefault("ttl_s", self.config.sandbox_runner_timeout_seconds + 2400)
+                sandbox_config["metadata"] = {
+                    **resolve_provider_metadata(provider_ref, self.server_client.global_config_dict),
+                    **sandbox_config.get("metadata", {}),
+                    "episode_id": body.episode_id.capture_key[:63],
+                }
+                spec = SandboxSpec(**sandbox_config)
+                workdir = spec.workdir
+                if not isinstance(workdir, str) or not workdir.startswith("/"):
+                    raise AgentSeedRejectedError("NOOA sandbox workdir must be absolute")
+            else:
+                connection = body.sandbox_access.connection
+                if not isinstance(connection, DirectSandboxConnection):
+                    raise AgentSeedRejectedError("NOOA requires direct sandbox_access")
+                if self.config.network_access != "inherit":
+                    raise AgentSeedRejectedError("NOOA network_access applies only to a sandbox it creates")
+                provider_ref = connection.provider_config_ref
+                workdir = body.sandbox_access.workdir
+            # The runner prefixes every call path with its rollout segment, so the base URL carries no trace segment.
+            model_base_url = self.resolve_model_base_url(
+                self.config.model_server.name, trace_context=False
+            ).removesuffix("/v1")
+            provider = create_provider(resolve_provider_config(provider_ref, self.server_client.global_config_dict))
             try:
-                sandbox = await AsyncSandbox.connect(connection.descriptor, provider=provider)
+                if owns_sandbox:
+                    spec = restrict_sandbox_network(
+                        spec,
+                        network_access=self.config.network_access,
+                        provider=provider,
+                        model_base_url=model_base_url,
+                        tool_urls=tool_urls,
+                        required_tool_urls=required_tool_urls,
+                    )
+                    sandbox = AsyncSandbox(provider)
+                else:
+                    sandbox = await AsyncSandbox.connect(connection.descriptor, provider=provider)
             except BaseException:
                 await provider.aclose()
                 raise
             runner = SandboxNOOARunner(
                 sandbox=sandbox,
-                workdir=body.sandbox_access.workdir,
+                workdir=workdir,
                 python="",
                 invocation=self.config.nooa,
                 model_base_url=model_base_url,
@@ -130,13 +185,21 @@ class NOOAAgent(SimpleResponsesAPIAgent):
                 timeout=self.config.sandbox_runner_timeout_seconds,
                 close_timeout=self.config.session_close_timeout_seconds,
                 max_policy_calls=self.config.max_policy_calls,
-                context_window=self.config.context_window,
+                policy=self.config.policy_settings,
+                artifacts_dir=self.config.artifacts_dir,
+                owns_sandbox=owns_sandbox,
             )
             state.runner = runner
             try:
+                if owns_sandbox:
+                    await sandbox.start(spec)
+                    workspace = await sandbox.exec(f"mkdir -p -- {shlex.quote(workdir)}", cwd="/", timeout_s=30)
+                    if workspace.return_code != 0 or workspace.error_type:
+                        raise RuntimeError(f"Could not create NOOA workdir: {workspace.stderr or workspace.stdout}")
                 runner.python = await prepare_nooa_runtime(
                     sandbox,
                     wheelhouse_path=self.config.runtime_wheelhouse,
+                    musl_wheelhouse_path=self.config.runtime_wheelhouse_musl,
                 )
                 await runner.prepare()
             except BaseException as error:
@@ -150,20 +213,20 @@ class NOOAAgent(SimpleResponsesAPIAgent):
     ) -> NeMoGymResponse:
         session_id = self._agent_session_id_from_request(request)
         if session_id is None:
-            raise HTTPException(409, "NOOA requires an agent session")
+            raise AgentSessionConflictError("NOOA requires an agent session")
         state = self._require_agent_session(session_id)
         assert isinstance(state, NOOASessionState)
         if request.path_params.get("rollout_id") != state.request.episode_id.capture_key:
-            raise HTTPException(409, "Agent session does not match the rollout route")
+            raise AgentSessionConflictError("Agent session does not match the rollout route")
         if body.tools and state.tool_access is None:
             raise HTTPException(422, "Resource tools require a direct HTTP grant")
         route = self.url_path_for_request("/v1/responses", request)
         async with state.lock:
             if state.closing:
-                raise HTTPException(409, "Agent session is closing")
+                raise AgentSessionConflictError("Agent session is closing")
             key = (body.model_copy(deep=True), route)
             if state.activation_key is not None and state.activation_key != key:
-                raise HTTPException(409, "Session already has another activation")
+                raise AgentSessionConflictError("Session already has another activation")
             if state.execution is None:
                 state.activation_key = key
                 state.execution = asyncio.create_task(self._execute_session(state, body, route))
@@ -173,7 +236,7 @@ class NOOAAgent(SimpleResponsesAPIAgent):
         except asyncio.CancelledError:
             request_task = asyncio.current_task()
             if state.closing and request_task is not None and not request_task.cancelling():
-                raise HTTPException(409, "Agent session is closing") from None
+                raise AgentSessionConflictError("Agent session is closing") from None
             raise
 
     async def _execute_session(

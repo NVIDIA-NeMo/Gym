@@ -13,30 +13,29 @@ Example override from NeMo RL:
 
 ```bash
 uv run python examples/nemo_gym/run_grpo_nemo_gym.py --config path/to/grpo.yaml \
-  env.nemo_gym.config_paths='[responses_api_models/vllm_model/configs/vllm_model_for_training.yaml,resources_servers/competitive_coding_challenges/configs/competitive_coding_challenges.yaml,responses_api_agents/simple_agent/configs/simple_agent.yaml]'
+  env.nemo_gym.config_paths='[responses_api_models/vllm_model/configs/vllm_model_for_training.yaml,resources_servers/competitive_coding_challenges/configs/competitive_coding_challenges.yaml,nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml,responses_api_agents/simple_agent/configs/simple_agent.yaml]'
 ```
 
 Please see the resource server yaml for settings that can be modified such as:
 ```yaml
 competitive_coding_challenges
     test_file: ${oc.env:CCC_TEST_FILE,data/test_metadata.jsonl}
-    test_batch_size: 32
+    test_batch_size: 4
     num_parallel_requests: 16
     time_scale: 2.0
-    shared_dir: ${oc.env:CCC_SHARED_TEMP_DIR,${oc.env:SHARED_TEMP_DIR,/tmp}}
-    local_compile_dir: ${oc.env:CCC_LOCAL_COMPILE_DIR,${oc.env:LOCAL_COMPILE_DIR,/tmp/nemo-gym-compile}}
+    sandbox_provider: sandbox
+    sandbox_config:
+      image: ${oc.env:CCC_SANDBOX_IMAGE,null}
 ```
 
 You must set the following at runtime:
-- `export CCC_SHARED_TEMP_DIR=` shared directory for code-execution artifacts that must be visible to all Ray nodes
 - `export CCC_TEST_FILE=` path to metadata.jsonl file which contains data test cases and necessary execution artifacts
+- `export CCC_SANDBOX_IMAGE=` the verification sandbox image, and a sandbox provider config (see "Sandbox setup" below)
 
 and optionally can set to following:
 - `export CCC_LOG_JSONL_PATH=` set path to view generations and runtime/compilation information (ex: stderr, stdout)
-- `export CCC_LOCAL_COMPILE_DIR=` override the default `/tmp/nemo-gym-compile` staging directory before completed artifacts are published to `shared_dir`
-- `local_compile_dir: null` disable local compilation staging and compile directly in `shared_dir`
-- `test_batch_size` per problem test case parallelism
-- `num_parallel_requests` number of problems to evaluate in parallel
+- `test_batch_size` per problem test case parallelism inside one sandbox; at most `sandbox_config.resources.cpu`
+- `num_parallel_requests` number of problems to evaluate in parallel, which is also the number of concurrent sandboxes
 - `time_scale` timeout limit factor, multiply's each problem's inherent time limit
 - `num_workers` uvicorn worker processes; each one loads the full metadata (about 27 GB for the full test set) at startup, so size memory for all of them
 - `grade_all_subtasks` (default `false`) grade every subtask of the row's problem, not only the row's own,
@@ -49,49 +48,14 @@ and optionally can set to following:
 
   The IOI benchmarks turn both on so their totals match Skills' numbers.
 
-The unprefixed `SHARED_TEMP_DIR` and `LOCAL_COMPILE_DIR` are still read as fallbacks when the `CCC_`-prefixed variables are unset; prefer the prefixed names.
-
 One can also override via the config, ex: `++env.nemo_gym.competitive_coding_challenges_resources_server.resources_servers.competitive_coding_challenges.test_file=`.
 
-## Sandbox prerequisite (local)
+## Sandbox setup
 
-This server compiles and runs candidate solutions inside the NeMo Skills
-sandbox over HTTP. Bring one up locally before launching the server.
-
-There is no published image — build it from the NeMo-Skills repo:
-
-```bash
-git clone --depth 1 https://github.com/NVIDIA-NeMo/Skills.git /tmp/NeMo-Skills \
-  && docker build -t nemo-skills-sandbox --build-arg GITHUB_CI=1 \
-       -f /tmp/NeMo-Skills/dockerfiles/Dockerfile.sandbox /tmp/NeMo-Skills \
-  && docker run --rm -p 6000:6000 -v /tmp:/tmp nemo-skills-sandbox
-```
-
-- `--build-arg GITHUB_CI=1` skips the image's SciCode test-data download from
-  Google Drive. CCC does not use that file, and the download fails when the
-  file's Drive quota is used up.
-- `-v /tmp:/tmp` lets the sandbox see the solutions CCC writes to `shared_dir`
-  (default `/tmp`). Without it nothing compiles: each compile stops with
-  `CCC_WORK_DIR_NOT_VISIBLE_TO_SANDBOX`, and `/verify` excludes the sample from
-  scoring (`mask_sample: true`, `failure_kind: provider_unavailable`). If you
-  set `CCC_SHARED_TEMP_DIR`, mount that directory at the same path instead.
-
-A sample is masked only when the sandbox never measured it: the work directory
-was not visible before compiling, or no test request reached the sandbox. If
-the sandbox fails after at least one test of a solution ran, the sample stays
-scored, because the solution itself may have broken the sandbox.
-
-The server defaults to `http://127.0.0.1:6000/execute`; override with
-`NEMO_SKILLS_SANDBOX_HOST` / `NEMO_SKILLS_SANDBOX_PORT` if the sandbox is
-elsewhere. Cluster/SLURM users can co-launch the sandbox via Skills'
-`nemo_gym_rollouts(with_sandbox=True)` — separate path, not covered here.
-
-## Running in a provider sandbox
-
-Instead of the NeMo Skills sandbox, each verification can run in a fresh sandbox from any
+Each verification runs in a fresh sandbox from a
 [sandbox provider](https://docs.nvidia.com/nemo/gym/main/infrastructure/sandbox). The server
-uploads `ccc_eval.py` and `sandbox/sandbox_runner.py`; inside the sandbox the unchanged evaluator
-runs each shell command the way the NeMo Skills sandbox does (`/bin/bash` in a new session,
+uploads `ccc_eval.py` and `sandbox/sandbox_runner.py`; inside the sandbox the evaluator runs each
+shell command the way the NeMo Skills sandbox that scored the baselines did (`/bin/bash` in a new session,
 50 GiB `RLIMIT_AS`/`RLIMIT_DATA`, output cut at 1000 characters). The per-test time and memory
 limits still come from each problem's `run.sh`.
 
@@ -100,7 +64,7 @@ Where each part runs:
 | Files | Where they run |
 |---|---|
 | `sandbox/sandbox_runner.py` | Only in the sandbox; uploaded with every verification. |
-| `ccc_eval.py` | The evaluator: in the Gym server with the NeMo Skills sandbox, or uploaded next to the runner when `sandbox_provider` is set. |
+| `ccc_eval.py` | The evaluator: uploaded next to the runner and run in the sandbox. The Gym server loads only its problem metadata, to score. |
 | `sandbox/Dockerfile` | Builds the sandbox image; not uploaded. |
 | `split_problem_metadata.py` | Run once by hand to write the per-problem data the sandbox reads (step 2 below). |
 | Everything else, including `app.py` and `sandbox_evaluator.py` (which does the upload) | Only in the Gym server. |
@@ -132,16 +96,15 @@ Where each part runs:
    this split whenever `test_file` changes: a stale copy grades with the old points and tests, and
    nothing reports the mismatch.
 
-3. Enable the sandbox path, with command-line overrides:
+3. Start the server with a provider config, which defines the `sandbox` block the server config
+   names:
 
    ```bash
    export CCC_SANDBOX_IMAGE=<registry>/ccc-verifier:<tag>
    gym env start \
        --model-type openai_model \
        --config resources_servers/competitive_coding_challenges/configs/competitive_coding_challenges.yaml \
-       --config nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml \
-       ++competitive_coding_challenges_resources_server.resources_servers.competitive_coding_challenges.sandbox_provider=sandbox \
-       ++competitive_coding_challenges_resources_server.resources_servers.competitive_coding_challenges.test_batch_size=4
+       --config nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml
    ```
 
    or with a config file passed after the server config. This example is for NVIDIA's OpenSandbox
@@ -156,8 +119,6 @@ Where each part runs:
    competitive_coding_challenges_resources_server:
      resources_servers:
        competitive_coding_challenges:
-         sandbox_provider: sandbox
-         test_batch_size: 4
          sandbox_config:
            image: <registry>/ccc-verifier@sha256:<digest>
            metadata:
@@ -187,7 +148,7 @@ Where each part runs:
 
    The sandbox must let `run.sh` raise the stack limit (`ulimit -s unlimited`): its hard
    `RLIMIT_STACK` must be unlimited, or the process needs `CAP_SYS_RESOURCE`. Otherwise
-   deep-recursion solutions crash and score lower than in the NeMo Skills sandbox. On NVIDIA's
+   deep-recursion solutions crash and score lower than the baselines. On NVIDIA's
    OpenSandbox cells, the `nemo.nvidia.com/sys-resource` metadata above grants the capability.
 
 A failure of the sandbox itself, not of the submission, returns `mask_sample: true` with

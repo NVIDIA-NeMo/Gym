@@ -22,13 +22,14 @@ from pydantic import ValidationError
 from nemo_gym.agents import AgentCloseSessionRequest, AgentSeedRejectedError, SandboxSession, check_agent_seed_rejected
 from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
 from nemo_gym.sandbox.providers.base import SandboxExecResult
+from responses_api_agents.opencode_agent import app
 from responses_api_agents.opencode_agent.app import (
     _CHECK_EXPORT_DIR,
     _CHECK_PLUGIN_FILES,
     OpenCodeAgentConfig,
     _sandbox_prepare_command,
 )
-from responses_api_agents.opencode_agent.runtime import OBSERVABILITY_PATCH
+from responses_api_agents.opencode_agent.runtime import OBSERVABILITY_PATCH, OPENCODE_RELEASE_SHA256, OPENCODE_VERSION
 from responses_api_agents.opencode_agent.sandbox import OpenCodeSandboxSession
 from responses_api_agents.opencode_agent.tests.test_continuation import activate, close, install_artifact_runner, start
 from responses_api_agents.opencode_agent.tests.test_sandbox_sessions import (
@@ -41,7 +42,7 @@ from responses_api_agents.opencode_agent.tests.test_sandbox_sessions import (
 
 
 PIN = "ab" * 32
-RUNTIME = "/tmp/nemo-gym-opencode-runtime-1.17.11"
+RUNTIME = f"/tmp/nemo-gym-opencode-runtime-{OPENCODE_VERSION}"
 EXPORT_DIR = "/owner/exports"
 # Distinctive text of each sandbox step, to find its command.
 PLUGIN_CHECK = 'for path in "$@"'
@@ -80,7 +81,7 @@ def record(sandbox):
         return await run(command, **kwargs)
 
     sandbox.exec.side_effect = exec_
-    sandbox.disconnect.side_effect = lambda: events.append("disconnect")
+    sandbox.disconnect.side_effect = lambda **_: events.append("disconnect")
     return events
 
 
@@ -168,7 +169,17 @@ async def test_unset_extensions_keep_setup_activation_and_capture_unchanged(setu
     response, closed = await episode(agent, sandbox)
     directory = sandbox.directory
     install = events[index(events, "install_opencode_runtime.sh")]
-    assert shlex.split(install) == ["bash", f"{directory}/install_opencode_runtime.sh", RUNTIME, "1.17.11", "", "", ""]
+    digests = " ".join(f"{arch}={digest}" for arch, digest in OPENCODE_RELEASE_SHA256[OPENCODE_VERSION].items())
+    assert shlex.split(install) == [
+        "bash",
+        f"{directory}/install_opencode_runtime.sh",
+        RUNTIME,
+        OPENCODE_VERSION,
+        "",
+        "",
+        "",
+        digests,
+    ]
     assert index(events, "install_opencode_runtime.sh") == 1
     for marker in (PLUGIN_CHECK, EXPORT_SESSION, EVENT_LOG, PINNED_COPY, IMPORT_CHECK, "NG_OPENCODE_SKIP_RIPGREP"):
         assert not any(marker in event for event in events)
@@ -580,6 +591,17 @@ async def test_pinned_ripgrep_is_staged_where_opencode_looks_and_replaces_the_pa
     assert params["env"]["XDG_CACHE_HOME"] == f"{directory}/cache"
 
 
+async def test_ripgrep_download_lets_the_installer_go_on_without_rg(setup):
+    agent, sandbox = setup
+    agent.config.sandbox_ripgrep_download = True
+    events = record(sandbox)
+    response, _ = await episode(agent, sandbox)
+    assert response.status == "completed"
+    assert events[index(events, "install_opencode_runtime.sh")].startswith(
+        "NG_OPENCODE_ALLOW_RIPGREP_DOWNLOAD=1 bash "
+    )
+
+
 async def test_pinned_plugin_dependencies_unpack_into_the_private_config_directory(setup, tmp_path):
     agent, sandbox = setup
     agent.config.sandbox_plugin_dependencies_path = "/mnt/cache/opencode-plugin-dependencies.tar.gz"
@@ -598,8 +620,80 @@ async def test_pinned_plugin_dependencies_unpack_into_the_private_config_directo
     assert positional(events[unpack]) == [f"{directory}/config/.pinned-opencode", f"{directory}/config/opencode"]
     params, _ = launch_config(sandbox)
     assert params["env"]["XDG_CONFIG_HOME"] == f"{directory}/config"
-    # Without a pinned rg the installer keeps its best-effort ripgrep install.
-    assert not any(event.startswith("NG_OPENCODE_SKIP_RIPGREP") for event in events)
+    # Without a pinned rg the installer installs ripgrep itself and fails without it.
+    assert not any(
+        event.startswith(("NG_OPENCODE_SKIP_RIPGREP", "NG_OPENCODE_ALLOW_RIPGREP_DOWNLOAD")) for event in events
+    )
+
+
+async def test_plugin_dependency_packages_unpack_beside_the_release_manifests(setup, tmp_path, monkeypatch):
+    agent, sandbox = setup
+    packages = {"node_modules/@opencode-ai/plugin": b"plugin", "node_modules/zod": b"zod"}
+    tarballs, listing = {}, ""
+    for path, data in packages.items():
+        tarball = io.BytesIO()
+        with tarfile.open(fileobj=tarball, mode="w:gz") as archive:
+            info = tarfile.TarInfo("package/index.js")
+            info.size = len(data)
+            archive.addfile(info, io.BytesIO(data))
+        digest = hashlib.sha256(tarball.getvalue()).hexdigest()
+        tarballs[path.rpartition("/")[2]], listing = tarball.getvalue(), listing + f"{digest}  {path}\n"
+    release = tmp_path / "plugin_dependencies" / agent.config.opencode_version
+    release.mkdir(parents=True)
+    (release / "packages.sha256").write_text(listing)
+    (release / "package.json").write_text('{"dependencies": {"@opencode-ai/plugin": "1.17.11"}}')
+    (release / "package-lock.json").write_text('{"packages": {}}')
+    monkeypatch.setattr(app, "PLUGIN_DEPENDENCY_PACKAGES", release.parent)
+    original = sandbox.download
+
+    async def download(source, destination):
+        name = source.rpartition("/.pinned-")[2]
+        if name in tarballs:
+            Path(destination).write_bytes(tarballs[name])
+        else:
+            await original(source, destination)
+
+    sandbox.download = download
+    agent.config.sandbox_plugin_dependency_packages_dir = "/tmp/plugin-packages"
+    events = record(sandbox)
+    response, _ = await episode(agent, sandbox)
+    assert response.status == "completed"
+    config = f"{sandbox.directory}/config/opencode"
+    copies = [positional(event) for event in events if PINNED_COPY in event]
+    unpacks = [positional(event) for event in events if UNPACK in event]
+    assert copies == [
+        [
+            f"/tmp/plugin-packages/{digest}.tgz",
+            digest,
+            f"{config}/{path.rpartition('/')[0]}/.pinned-{path.rpartition('/')[2]}",
+        ]
+        for digest, path in (line.split() for line in listing.splitlines())
+    ]
+    assert [target for _, target in unpacks] == [f"{config}/{path}" for path in packages]
+    assert all("--strip-components=1" in event for event in events if UNPACK in event)
+    # The manifests complete the folder OpenCode checks before it would install anything.
+    assert sandbox.files[f"{config}/package.json"] == (release / "package.json").read_text()
+    assert sandbox.files[f"{config}/package-lock.json"] == (release / "package-lock.json").read_text()
+
+
+@pytest.mark.parametrize(
+    ("override", "detail"),
+    [
+        (
+            {"sandbox_plugin_dependencies_path": "/mnt/deps.tar", "sandbox_plugin_dependencies_sha256": PIN},
+            "Set either sandbox_plugin_dependency_packages_dir or sandbox_plugin_dependencies_path, not both",
+        ),
+        ({"opencode_version": "0.0.1"}, "No plugin dependency packages are listed for OpenCode 0.0.1"),
+    ],
+)
+def test_plugin_dependency_packages_need_a_listed_release_and_no_archive(setup, override, detail):
+    agent, sandbox = setup
+    agent.config.sandbox_plugin_dependency_packages_dir = "/tmp/plugin-packages"
+    for key, value in override.items():
+        setattr(agent.config, key, value)
+    response = seed_status(agent)
+    assert response.status_code == 422
+    assert response.json()["detail"] == detail
 
 
 def test_a_dependency_archive_that_leaves_its_folder_refuses_the_seed(setup, tmp_path):
@@ -842,7 +936,7 @@ async def test_path_prefix_reaches_the_installer_and_every_opencode_process(setu
     events = record(sandbox)
     response, closed = await episode(agent, sandbox)
     assert response.status == "completed"
-    assert shlex.split(events[index(events, "install_opencode_runtime.sh")])[-1] == prefix
+    assert shlex.split(events[index(events, "install_opencode_runtime.sh")])[-2] == prefix
     assert f"PATH={shlex.quote(prefix)}:$PATH\n" in launch_config(sandbox)[0]["setup"]
     for marker in (IMPORT, EXPORT_SESSION):
         assert f"PATH={shlex.quote(prefix)}:$PATH\n" in events[index(events, marker)], marker

@@ -27,6 +27,7 @@ from nemo_gym.agents import (
     AgentOutcome,
     AgentSeedRejectedError,
     AgentSeedSessionRequest,
+    AgentSessionConflictError,
     AgentSessionSetupError,
     AgentSessionState,
     BaseResponsesAPIAgentConfig,
@@ -35,6 +36,7 @@ from nemo_gym.agents import (
     SandboxNetworkAccess,
     SandboxSession,
     SimpleResponsesAPIAgent,
+    check_sandbox_access_env,
     resolve_agent_timeout,
     restrict_sandbox_network,
 )
@@ -194,6 +196,8 @@ class KimiCodeAgent(SimpleResponsesAPIAgent):
                 raise AgentSeedRejectedError("Kimi Code requires direct SandboxAccess")
             if access.user is not None:
                 raise AgentSeedRejectedError("Kimi Code does not support a SandboxAccess user override")
+            # Variables with these prefixes could redirect Kimi Code's configuration or model calls.
+            check_sandbox_access_env(access, harness="Kimi Code", reserved_prefixes=("KIMI_", "OPENAI_", "MOONSHOT_"))
             provider_ref = access.connection.provider_config_ref
             workdir = access.workdir
         path = PurePosixPath(workdir) if isinstance(workdir, str) else None
@@ -359,11 +363,8 @@ class KimiCodeAgent(SimpleResponsesAPIAgent):
 
     def _env(self, state: KimiSession) -> dict[str, str]:
         access = state.request.sandbox_access
-        env = {
-            key: value
-            for key, value in (access.env if access else {}).items()
-            if not key.startswith(("KIMI_", "OPENAI_", "MOONSHOT_"))
-        }
+        # SandboxAccess.env, which the seed has checked with check_sandbox_access_env.
+        env = dict(access.env) if access else {}
         env |= {
             # Kimi's config, sessions and logs live in the session directory, so tool shells keep the task's HOME.
             "KIMI_CODE_HOME": state.home,
@@ -547,15 +548,17 @@ class KimiCodeAgent(SimpleResponsesAPIAgent):
         if not isinstance(state, KimiSession):
             raise TypeError("Expected KimiSession")
         if request.path_params.get("rollout_id") != state.request.episode_id.capture_key:
-            raise HTTPException(409, "Kimi Code activation must use its seeded rollout route")
+            raise AgentSessionConflictError("Kimi Code activation must use its seeded rollout route")
         if state.session.closing:
-            raise HTTPException(409, "Kimi Code session is closing")
+            raise AgentSessionConflictError("Kimi Code session is closing")
         self._conversation(body)
         if state.task is None:
             state.activation_request = body.model_copy(deep=True)
             state.task = asyncio.create_task(self._activate(state, state.activation_request))
         elif body != state.activation_request:
-            raise HTTPException(409, "Kimi Code sessions support one activation; retries must repeat the same request")
+            raise AgentSessionConflictError(
+                "Kimi Code sessions support one activation; retries must repeat the same request"
+            )
         return (await asyncio.shield(state.task)).model_copy(deep=True)
 
     async def run(self, body: BaseRunRequest = Body()) -> BaseVerifyResponse:

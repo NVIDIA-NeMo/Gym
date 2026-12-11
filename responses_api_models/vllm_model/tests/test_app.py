@@ -18,6 +18,9 @@ import json
 import logging
 import os
 import socket
+import subprocess
+import sys
+import textwrap
 import time
 from contextlib import nullcontext
 from copy import deepcopy
@@ -123,6 +126,9 @@ from responses_api_models.vllm_model.app import (
     _redacted_error_repr,
     _transport_images,
     _transport_log_context,
+    apply_sampling_overrides,
+    fold_nonleading_system_messages,
+    merge_chat_extra_body,
 )
 
 
@@ -153,6 +159,25 @@ def test_strip_hosted_only_tool_fields_pops_strict() -> None:
     VLLMModel._strip_hosted_only_tool_fields({})
 
 
+def test_tokenize_chat_body_omits_null_message_fields() -> None:
+    """A tool-call-only assistant turn reaches /tokenize without `content`, not with `content: None`."""
+    tool_call = {"id": "c1", "type": "function", "function": {"name": "search", "arguments": "{}"}}
+    body = VLLMModel._get_tokenize_chat_body(
+        {
+            "model": "m",
+            "temperature": 0.5,
+            "messages": [
+                {"role": "user", "content": "q"},
+                {"role": "assistant", "content": None, "tool_calls": [tool_call]},
+            ],
+        }
+    )
+    assert body == {
+        "model": "m",
+        "messages": [{"role": "user", "content": "q"}, {"role": "assistant", "tool_calls": [tool_call]}],
+    }
+
+
 def test_preprocess_chat_completion_create_params_strips_strict(monkeypatch: MonkeyPatch) -> None:
     server = TestApp()._setup_server(monkeypatch)
     body_dict = {
@@ -161,6 +186,61 @@ def test_preprocess_chat_completion_create_params_strips_strict(monkeypatch: Mon
     }
     body_dict = server._preprocess_chat_completion_create_params(MagicMock(), body_dict)
     assert "strict" not in body_dict["tools"][0]["function"]
+
+
+@mark.parametrize("route", ["/v1/chat/completions", "/v1/responses"])
+def test_tool_subvideo_and_screenshot_reach_chat_engine(monkeypatch: MonkeyPatch, route: str) -> None:
+    server = TestApp()._setup_server(monkeypatch)
+    engine = MagicMock(spec=NeMoGymAsyncOpenAI)
+    engine.create_chat_completion = AsyncMock(return_value=TestApp._served_completion("done"))
+    server._clients = [engine]
+    original = "file:///videos/original.mp4"
+    clip = "data:video/mp4;base64,Y2xpcA=="
+    frame = "data:image/jpeg;base64,ZnJhbWU="
+    tool_message = {
+        "role": "tool",
+        "tool_call_id": "cut-1",
+        "content": [
+            {"type": "video_url", "video_url": {"url": clip}},
+            {"type": "image_url", "image_url": {"url": frame, "detail": "high"}},
+        ],
+    }
+    if route == "/v1/responses":
+        body = {
+            "input": [
+                {"role": "user", "content": [{"type": "input_video", "video_url": original}]},
+                {"type": "function_call", "call_id": "cut-1", "name": "cut", "arguments": "{}"},
+                {
+                    "type": "function_call_output",
+                    "call_id": "cut-1",
+                    "output": [
+                        {"type": "input_video", "video_url": clip},
+                        {"type": "input_image", "image_url": frame, "detail": "high"},
+                    ],
+                },
+            ]
+        }
+    else:
+        body = {
+            "messages": [
+                {"role": "user", "content": [{"type": "video_url", "video_url": {"url": original}}]},
+                {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {"type": "function", "id": "cut-1", "function": {"name": "cut", "arguments": "{}"}}
+                    ],
+                },
+                tool_message,
+            ]
+        }
+    response = TestClient(server.setup_webserver()).post(route, json=body)
+    assert response.status_code == 200, response.text
+    engine.create_chat_completion.assert_awaited_once()
+    messages = engine.create_chat_completion.await_args.kwargs["messages"]
+    assert [m["role"] for m in messages] == ["user", "assistant", "tool"]
+    assert messages[0]["content"] == [{"type": "video_url", "video_url": {"url": original}}]
+    assert messages[1]["tool_calls"][0]["id"] == "cut-1"
+    assert messages[2] == tool_message
 
 
 def test_transport_io_writer_keeps_full_payload(monkeypatch: MonkeyPatch, tmp_path) -> None:
@@ -4928,6 +5008,128 @@ class TestChatCompletionsConverter:
         assert "chat_template_kwargs" not in captured_kwargs
         assert "chat_template_kwargs" not in caplog.text
 
+    @mark.parametrize(
+        "enabled,request_fields,expected_effort,expected_thinking",
+        [
+            (True, {"reasoning_effort": "none"}, None, False),
+            (True, {"chat_template_kwargs": {"reasoning_effort": "none"}}, None, False),
+            (
+                True,
+                {
+                    "reasoning_effort": "none",
+                    "metadata": {
+                        "chat_template_kwargs": json.dumps({"reasoning_effort": "high", "enable_thinking": True})
+                    },
+                },
+                None,
+                False,
+            ),
+            (True, {"reasoning_effort": "medium"}, "medium", True),
+            (True, {}, None, True),
+            (False, {"reasoning_effort": "none"}, "none", True),
+        ],
+    )
+    def test_translate_explicit_none_reasoning_effort(
+        self, enabled: bool, request_fields: dict, expected_effort: str | None, expected_thinking: bool
+    ) -> None:
+        config = {"translate_none_reasoning_effort": True} if enabled else {}
+        client, captured_kwargs = self._chat_client_capturing_upstream(
+            chat_template_kwargs={"enable_thinking": True, "baseline_only": 1},
+            forward_request_chat_template_kwargs=True,
+            **config,
+        )
+
+        response = client.post(
+            "/v1/chat/completions",
+            json={"messages": [{"role": "user", "content": "hi"}], **request_fields},
+        )
+
+        assert response.status_code == 200, response.text
+        if expected_effort is None:
+            assert "reasoning_effort" not in captured_kwargs
+        else:
+            assert captured_kwargs["reasoning_effort"] == expected_effort
+        assert captured_kwargs["chat_template_kwargs"] == {
+            "enable_thinking": expected_thinking,
+            "baseline_only": 1,
+        }
+
+    @mark.parametrize("stream", [False, True])
+    def test_translate_none_reasoning_effort_preserves_sampling_defaults(self, stream):
+        client, captured_kwargs = self._chat_client_capturing_upstream(
+            translate_none_reasoning_effort=True,
+            sampling_overrides={"chat_template_kwargs": {"reasoning_effort": "none", "enable_thinking": True}},
+        )
+        request = {"messages": [{"role": "user", "content": "hi"}], "stream": stream}
+
+        response = client.post("/v1/chat/completions", json=request)
+        assert response.status_code == 200, response.text
+        assert captured_kwargs["chat_template_kwargs"] == {"enable_thinking": False}
+
+        response = client.post("/v1/chat/completions", json={**request, "reasoning_effort": "medium"})
+        assert response.status_code == 200, response.text
+        assert captured_kwargs["reasoning_effort"] == "medium"
+        assert captured_kwargs["chat_template_kwargs"] == {"reasoning_effort": "none", "enable_thinking": True}
+
+    @mark.parametrize(
+        ("enabled", "request_fields", "expected_kwargs"),
+        [
+            # The request's effort joins the configured template arguments, over a configured effort.
+            (True, {"reasoning_effort": "max"}, {"enable_thinking": True, "reasoning_effort": "max"}),
+            # A row's metadata.chat_template_kwargs still wins over the request's effort.
+            (
+                True,
+                {
+                    "reasoning_effort": "max",
+                    "metadata": {"chat_template_kwargs": json.dumps({"reasoning_effort": "medium"})},
+                },
+                {"enable_thinking": True, "reasoning_effort": "medium"},
+            ),
+            (True, {}, {"enable_thinking": True, "reasoning_effort": "high"}),
+            (False, {"reasoning_effort": "max"}, {"enable_thinking": True, "reasoning_effort": "high"}),
+        ],
+    )
+    def test_reasoning_effort_to_chat_template_kwargs(
+        self, enabled: bool, request_fields: dict, expected_kwargs: dict
+    ) -> None:
+        client, captured_kwargs = self._chat_client_capturing_upstream(
+            chat_template_kwargs={"enable_thinking": True, "reasoning_effort": "high"},
+            reasoning_effort_to_chat_template_kwargs=enabled,
+        )
+
+        response = client.post(
+            "/v1/chat/completions",
+            json={"messages": [{"role": "user", "content": "hi"}], **request_fields},
+        )
+
+        assert response.status_code == 200, response.text
+        assert captured_kwargs["chat_template_kwargs"] == expected_kwargs
+        # The top-level field is kept for engines that read it.
+        assert captured_kwargs.get("reasoning_effort") == request_fields.get("reasoning_effort")
+
+    @mark.parametrize(
+        ("fields", "message"),
+        [
+            ({"is_responses_native": True}, "requires is_responses_native=false"),
+            ({"use_completions_api": True}, "requires use_completions_api=false"),
+        ],
+    )
+    def test_reasoning_effort_to_chat_template_kwargs_needs_the_chat_conversion(self, fields, message) -> None:
+        with raises(ValueError, match=message):
+            VLLMModelConfig(
+                host="0.0.0.0",
+                port=8081,
+                base_url="http://localhost:8000/v1",
+                api_key="dummy_key",  # pragma: allowlist secret
+                model="dummy_model",
+                entrypoint="",
+                name="",
+                return_token_id_information=False,
+                uses_reasoning_parser=False,
+                reasoning_effort_to_chat_template_kwargs=True,
+                **fields,
+            )
+
     def test_provider_reasoning_extensions_forwarded_unchanged(self):
         """``thinking`` / ``output_config`` pass ingress and reach vLLM as sent on the chat path."""
         client, captured_kwargs = self._chat_client_capturing_upstream()
@@ -5679,19 +5881,69 @@ class TestAudioPathSplice:
         assert _b64.b64decode(content[1]["audio_url"]["url"].split(",", 1)[1]) == b"BBBB"
         assert content[2] == {"type": "text", "text": "Compare these."}
 
-    def test_audio_paths_must_be_a_list(self, tmp_path) -> None:
+    def test_audio_paths_rejects_a_plain_path_string(self, tmp_path) -> None:
+        # A bare path is neither a list nor a JSON-encoded list.
         model = _make_audio_path_model()
         body = {
             "model": "dummy-model",
             "messages": [{"role": "user", "content": "x"}],
-            "metadata": {"audio_paths": str(tmp_path / "a.wav")},  # string, not list
+            "metadata": {"audio_paths": str(tmp_path / "a.wav")},
         }
-        try:
+        with raises(ValueError, match="must be a list or JSON-encoded list"):
             model._preprocess_chat_completion_create_params(MagicMock(), body)
-        except ValueError as e:
-            assert "must be a list" in str(e)
-        else:
-            raise AssertionError("expected ValueError when audio_paths is not a list")
+
+    @mark.parametrize(
+        "audio_paths",
+        [
+            "123",  # valid JSON, but not a list
+            '"a.wav"',
+            '{"a": "a.wav"}',
+            "null",
+            "[]",  # an empty list carries no audio
+            '[""]',  # empty entry
+            '["a.wav", ""]',
+            "[1]",  # non-string entry
+            '["a.wav", null]',
+            '[["a.wav"]]',  # nested list
+        ],
+    )
+    def test_audio_paths_json_must_be_a_nonempty_list_of_path_strings(self, audio_paths) -> None:
+        model = _make_audio_path_model()
+        body = {
+            "model": "dummy-model",
+            "messages": [{"role": "user", "content": "x"}],
+            "metadata": {"audio_paths": audio_paths},
+        }
+        with raises(ValueError, match="nonempty list of path strings"):
+            model._preprocess_chat_completion_create_params(MagicMock(), body)
+
+    @mark.parametrize("audio_paths", [["a.wav", ""], [1], [None]])
+    def test_audio_paths_list_entries_must_be_nonempty_strings(self, audio_paths) -> None:
+        model = _make_audio_path_model()
+        body = {
+            "model": "dummy-model",
+            "messages": [{"role": "user", "content": "x"}],
+            "metadata": {"audio_paths": audio_paths},
+        }
+        with raises(ValueError, match="nonempty list of path strings"):
+            model._preprocess_chat_completion_create_params(MagicMock(), body)
+
+    def test_audio_paths_accept_json_encoded_list(self, tmp_path) -> None:
+        a = tmp_path / "a.wav"
+        b = tmp_path / "b.wav"
+        a.write_bytes(b"AAAA")
+        b.write_bytes(b"BBBB")
+        model = _make_audio_path_model()
+        body = {
+            "model": "dummy-model",
+            "messages": [{"role": "user", "content": "Compare these."}],
+            "metadata": {"audio_paths": json.dumps([str(a), str(b)])},
+        }
+        result = model._preprocess_chat_completion_create_params(MagicMock(), body)
+        content = result["messages"][0]["content"]
+        assert [part["type"] for part in content] == ["audio_url", "audio_url", "text"]
+        assert _b64.b64decode(content[0]["audio_url"]["url"].split(",", 1)[1]) == b"AAAA"
+        assert _b64.b64decode(content[1]["audio_url"]["url"].split(",", 1)[1]) == b"BBBB"
 
     def test_audio_keys_mutually_exclusive(self, tmp_path) -> None:
         wav = tmp_path / "clip.wav"
@@ -7505,10 +7757,91 @@ class TestSamplingOverrides:
         out = server._preprocess_chat_completion_create_params(
             MagicMock(), {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 262144}
         )
-        assert out["max_completion_tokens"] is None
+        assert "max_completion_tokens" not in out
         assert "max_tokens" not in out
         # Not a Chat Completions field, and stricter endpoints reject it.
         assert "max_output_tokens" not in out
+
+    def test_a_null_override_removes_the_parameter(self) -> None:
+        """A null pin sends no value, so the engine's default replaces the request's and ``extra_body``'s."""
+        server = self._server({"temperature": None, "top_k": None, "top_p": 1.0}, extra_body={"top_k": 20})
+        out = server._preprocess_chat_completion_create_params(
+            MagicMock(), {"messages": [{"role": "user", "content": "hi"}], "temperature": 0.2, "top_p": 0.5}
+        )
+        assert "temperature" not in out
+        assert "top_k" not in out
+        assert out["top_p"] == 1.0
+
+    @mark.parametrize("api", ["chat", "completions", "responses"])
+    @mark.parametrize("pinned_name", ["max_tokens", "max_completion_tokens", "max_output_tokens"])
+    def test_a_null_limit_pin_sends_no_limit_on_any_endpoint(self, api: str, pinned_name: str) -> None:
+        """A null limit pin removes the request's limit under every name and sends none, on every endpoint."""
+        server = self._server({pinned_name: None})
+        body = {"temperature": 0.2, "max_tokens": 500, "max_completion_tokens": 500, "max_output_tokens": 500}
+        assert server._apply_sampling_overrides(body, api=api) == {"temperature": 0.2}
+
+    @mark.parametrize("is_responses_native", [False, True])
+    def test_a_null_max_tokens_pin_lifts_a_responses_request_limit(self, is_responses_native: bool) -> None:
+        """A ``/v1/responses`` request that sets ``max_output_tokens`` reaches the engine with no limit under any name,
+        whether the server forwards it to the Chat endpoint or to the Responses endpoint."""
+        server = self._server({"max_tokens": None}, is_responses_native=is_responses_native)
+        provider = MagicMock(spec=NeMoGymAsyncOpenAI)
+        provider.create_chat_completion = AsyncMock(
+            return_value={
+                "id": "chatcmpl",
+                "object": "chat.completion",
+                "created": FIXED_TIME,
+                "model": "dummy_model",
+                "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}],
+            }
+        )
+        provider.create_response = AsyncMock(
+            return_value={
+                "id": "resp_1",
+                "object": "response",
+                "created_at": FIXED_TIME,
+                "model": "dummy_model",
+                "output": [],
+                "parallel_tool_calls": True,
+                "tool_choice": "auto",
+                "tools": [],
+            }
+        )
+        server._clients = [provider]
+
+        response = TestClient(server.setup_webserver()).post(
+            "/v1/responses", json={"input": "hi", "max_output_tokens": 500}
+        )
+
+        assert response.status_code == 200
+        call = provider.create_response if is_responses_native else provider.create_chat_completion
+        assert not {"max_tokens", "max_completion_tokens", "max_output_tokens"} & call.await_args.kwargs.keys()
+
+    def test_a_non_null_limit_pin_is_sent_next_to_a_null_one(self) -> None:
+        """The first pinned name in ``_OUTPUT_BUDGET_KEYS`` order still decides the limit. Here that name carries 200,
+        so every endpoint sends 200 and the null under the other name changes nothing."""
+        server = self._server({"temperature": 1.0, "max_tokens": None, "max_completion_tokens": 200})
+        sent = [
+            server._apply_sampling_overrides({"temperature": 0.2, "max_tokens": 500}, api=api)
+            for api in ("chat", "completions", "responses")
+        ]
+        assert sent == [
+            {"temperature": 1.0, "max_completion_tokens": 200},
+            {"temperature": 1.0, "max_tokens": 200},
+            {"temperature": 1.0, "max_output_tokens": 200},
+        ]
+
+    def test_a_null_limit_pin_under_the_first_name_sends_no_limit(self, caplog) -> None:
+        """The first pinned name in ``_OUTPUT_BUDGET_KEYS`` order decides the limit also when its value is null:
+        no endpoint sends a limit, the 200 under the later name is not sent, and the start-up warning says so."""
+        with caplog.at_level(logging.WARNING, logger="nemo_gym.vllm_model"):
+            server = self._server({"max_completion_tokens": None, "max_tokens": 200})
+        sent = [
+            server._apply_sampling_overrides({"max_tokens": 500}, api=api)
+            for api in ("chat", "completions", "responses")
+        ]
+        assert sent == [{}, {}, {}]
+        assert "every endpoint sends no limit, because max_completion_tokens is null" in caplog.text
 
     def test_pinned_limit_reaches_the_responses_native_path_as_max_output_tokens(self) -> None:
         """vLLM's Responses endpoint reads only ``max_output_tokens``, so a Chat-spelled pin is sent under that name."""
@@ -7638,6 +7971,25 @@ class TestSamplingOverrides:
         with caplog.at_level(logging.WARNING, logger="nemo_gym.vllm_model"):
             self._server({"max_output_tokens": None, "max_tokens": None, "max_completion_tokens": None})
         assert "different values under different names" not in caplog.text
+
+    @mark.parametrize("api", ["chat", "completions", "responses"])
+    def test_a_null_limit_pin_removes_every_limit_name_and_keeps_the_other_pins(self, api: str) -> None:
+        """Other pins still apply, the limit is removed under every name, and the caller's pins are not mutated."""
+        pins = {"temperature": 1.0, "max_tokens": None}
+        body = {"temperature": 0.2, "max_tokens": 500, "max_completion_tokens": 500, "max_output_tokens": 500}
+        assert apply_sampling_overrides(body, sampling_overrides=pins, api=api) == {"temperature": 1.0}
+        assert pins == {"temperature": 1.0, "max_tokens": None}
+
+    def test_a_request_limit_beats_an_extra_body_limit_under_either_chat_name(self) -> None:
+        """extra_body's limit is a default: it applies only when the request sets no limit of its own."""
+        extra_body = {"max_completion_tokens": 64, "temperature": 0.5}
+        assert merge_chat_extra_body({"max_tokens": 500}, extra_body=extra_body) == {
+            "max_tokens": 500,
+            "temperature": 0.5,
+        }
+        assert merge_chat_extra_body({}, extra_body=extra_body) == extra_body
+        # A null request limit sets no limit, so the default still applies.
+        assert merge_chat_extra_body({"max_tokens": None}, extra_body=extra_body) == {**extra_body, "max_tokens": None}
 
     def test_transport_log_records_the_request_the_engine_receives(
         self, monkeypatch: MonkeyPatch, tmp_path, capsys
@@ -8258,7 +8610,14 @@ class TestPrefixSupply:
     """
 
     @staticmethod
-    def _server(monkeypatch: MonkeyPatch, *, enabled: bool) -> VLLMModel:
+    def _server(
+        monkeypatch: MonkeyPatch,
+        *,
+        enabled: bool,
+        match_chat_tool_reasoning: bool = False,
+        match_hermes_parallel_tool_ids: bool = False,
+        **config_overrides: Any,
+    ) -> VLLMModel:
         config = VLLMModelConfig(
             host="0.0.0.0",
             port=8081,
@@ -8268,8 +8627,11 @@ class TestPrefixSupply:
             entrypoint="",
             name="",
             return_token_id_information=enabled,
-            uses_reasoning_parser=False,
+            uses_reasoning_parser=match_chat_tool_reasoning,
+            match_chat_tool_reasoning=match_chat_tool_reasoning,
+            match_hermes_parallel_tool_ids=match_hermes_parallel_tool_ids,
             supply_prefix_token_ids=enabled,
+            **config_overrides,
         )
         get_global_config_dict_mock = MagicMock(return_value={})
         monkeypatch.setattr(nemo_gym.client.server_client, "get_global_config_dict", get_global_config_dict_mock)
@@ -8298,6 +8660,67 @@ class TestPrefixSupply:
                 uses_reasoning_parser=False,
                 supply_prefix_token_ids=True,
             )
+
+    @mark.parametrize(
+        ("enabled", "dialect", "extra_body", "expected"),
+        [
+            (False, "chat", None, False),
+            (True, "chat", None, True),
+            (True, "chat", "{}", True),
+            (True, "chat", '{"seed": 1}', True),
+            (True, "chat", '{"messages": []}', True),
+            (True, "responses", None, False),
+        ],
+    )
+    def test_reasoning_equivalence_capture_is_opt_in_for_chat(
+        self, monkeypatch, tmp_path, enabled, dialect, extra_body, expected
+    ) -> None:
+        server = self._server(monkeypatch, enabled=False, match_chat_tool_reasoning=enabled)
+        context = self._armed("reasoning", tmp_path)
+        if dialect == "chat":
+            body = NeMoGymChatCompletionCreateParamsNonStreaming(
+                messages=[{"role": "user", "content": "Use a tool"}],
+                metadata={"extra_body": extra_body} if extra_body is not None else None,
+            )
+        else:
+            body = NeMoGymResponseCreateParamsNonStreaming(input="Use a tool")
+        token = set_token_sink(context)
+        try:
+            server._validate_capture_request(body)
+            assert context.match_chat_tool_reasoning is expected
+        finally:
+            reset_token_sink(token)
+
+    def test_reasoning_equivalence_rejects_message_replacement_by_sampling_overrides(self, monkeypatch):
+        with raises(ValueError, match="no messages override"):
+            self._server(
+                monkeypatch,
+                enabled=False,
+                match_chat_tool_reasoning=True,
+                sampling_overrides={"messages": [{"role": "user", "content": "Replacement"}]},
+            )
+
+    @mark.parametrize(
+        ("mode", "expected"),
+        [("fingerprint", True), ("source_history", False)],
+    )
+    def test_hermes_parallel_tool_ids_require_fingerprint_parent_resolution(
+        self, monkeypatch, tmp_path, mode, expected
+    ):
+        server = self._server(
+            monkeypatch, enabled=False, match_chat_tool_reasoning=True, match_hermes_parallel_tool_ids=True
+        )
+        context = self._armed("hermes-ids", tmp_path)
+        context.parent_resolution_mode = mode
+        body = NeMoGymChatCompletionCreateParamsNonStreaming(
+            messages=[{"role": "user", "content": "Use tools"}],
+        )
+        token = set_token_sink(context)
+        try:
+            server._validate_capture_request(body)
+            assert context.match_hermes_parallel_tool_ids is expected
+        finally:
+            reset_token_sink(token)
 
     def test_rejects_completions_api_prefix_supply(self) -> None:
         with raises(ValueError, match="not supported with use_completions_api=true"):
@@ -8894,7 +9317,9 @@ class TestUnrepresentableRequestFields:
     BODY = {"input": "hi", "include": ["reasoning.encrypted_content"]}
 
     @staticmethod
-    def _client(monkeypatch: MonkeyPatch, *, drop: bool) -> tuple[TestClient, dict[str, Any]]:
+    def _client(
+        monkeypatch: MonkeyPatch, *, drop: bool, inline_tool_output_images: bool = False
+    ) -> tuple[TestClient, dict[str, Any]]:
         """A test client for a model server, plus the dict that records the converted chat params."""
         config = VLLMModelConfig(
             host="0.0.0.0",
@@ -8907,6 +9332,7 @@ class TestUnrepresentableRequestFields:
             return_token_id_information=False,
             uses_reasoning_parser=False,
             drop_unrepresentable_request_fields=drop,
+            inline_tool_output_images=inline_tool_output_images,
         )
         server = VLLMModel(config=config, server_client=MagicMock(spec=ServerClient, global_config_dict={}))
         captured: dict[str, Any] = {}
@@ -8955,6 +9381,37 @@ class TestUnrepresentableRequestFields:
         assert "event: response.completed" in response.text
         assert "include" not in captured["value"].model_dump(exclude_unset=True)
 
+    IMAGE_OUTPUT_BODY = {
+        "input": [
+            {"type": "function_call", "call_id": "c1", "name": "view_image", "arguments": '{"path":"a.png"}'},
+            {
+                "type": "function_call_output",
+                "call_id": "c1",
+                "output": [{"type": "input_image", "image_url": "data:image/png;base64,YWJj"}],
+            },
+        ]
+    }
+
+    @mark.parametrize("stream", [False, True])
+    @mark.parametrize(
+        ("drop", "inline_tool_output_images", "expected_part"),
+        [
+            (True, False, {"type": "text", "text": "[image omitted from tool output]"}),
+            (False, True, {"type": "image_url", "image_url": {"url": "data:image/png;base64,YWJj", "detail": "auto"}}),
+            (True, True, {"type": "image_url", "image_url": {"url": "data:image/png;base64,YWJj", "detail": "auto"}}),
+        ],
+        ids=["placeholder", "image", "image_wins_over_placeholder"],
+    )
+    def test_tool_output_image(
+        self, monkeypatch: MonkeyPatch, stream: bool, drop: bool, inline_tool_output_images: bool, expected_part: dict
+    ) -> None:
+        # `inline_tool_output_images` passes Codex's `view_image` output to the backend as an image part
+        # of the tool message; without it the image becomes the placeholder.
+        client, captured = self._client(monkeypatch, drop=drop, inline_tool_output_images=inline_tool_output_images)
+
+        assert client.post("/v1/responses", json={**self.IMAGE_OUTPUT_BODY, "stream": stream}).status_code == 200
+        assert captured["value"].messages[-1] == {"role": "tool", "tool_call_id": "c1", "content": [expected_part]}
+
 
 class TestPreserveEnvelopeIdFollowsCaptureContext:
     """The served envelope id is kept per request, not per server."""
@@ -8990,6 +9447,78 @@ class TestPreserveEnvelopeIdFollowsCaptureContext:
             assert model._preserve_envelope_id() is False
         finally:
             reset_token_sink(token)
+
+
+class TestFoldNonleadingSystemMessages:
+    @staticmethod
+    def _model(**overrides: Any) -> VLLMModel:
+        config = VLLMModelConfig(
+            host="0.0.0.0",
+            port=8080,
+            entrypoint="",
+            name="vllm_model",
+            base_url="http://localhost:9999/v1",
+            api_key="dummy_key",  # pragma: allowlist secret
+            model="dummy-model",
+            return_token_id_information=False,
+            uses_reasoning_parser=False,
+            **overrides,
+        )
+        return VLLMModel(config=config, server_client=MagicMock(spec=ServerClient))
+
+    @staticmethod
+    def _messages() -> list[dict[str, Any]]:
+        # The Responses conversion merges `instructions` and the leading system/developer messages into one system
+        # message; a harness adds the later ones after a tool turn.
+        return [
+            {"role": "system", "content": "You are a coding agent."},
+            {"role": "user", "content": "Fix the bug."},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "Bash", "arguments": "{}"}}],
+            },
+            {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+            {"role": "developer", "content": "Prefer small diffs."},
+            {"role": "system", "content": "Background task finished."},
+        ]
+
+    def test_leading_system_block_kept_later_system_becomes_user(self) -> None:
+        messages = fold_nonleading_system_messages(self._messages())
+
+        assert [m["role"] for m in messages] == ["system", "user", "assistant", "tool", "user", "user"]
+        assert messages[-1]["content"] == "Background task finished."  # only the role changes
+
+    def test_without_leading_system_every_system_message_is_folded(self) -> None:
+        messages = [{"role": "user", "content": "hi"}, {"role": "system", "content": "note"}]
+        assert [m["role"] for m in fold_nonleading_system_messages(messages)] == ["user", "user"]
+
+    def test_leading_system_and_developer_messages_are_kept(self) -> None:
+        # A Chat Completions request is not converted, so it can reach the fold with several leading messages.
+        messages = [
+            {"role": "system", "content": "You are a coding agent."},
+            {"role": "developer", "content": "Prefer small diffs."},
+            {"role": "user", "content": "Fix the bug."},
+        ]
+        assert [m["role"] for m in fold_nonleading_system_messages(messages)] == ["system", "developer", "user"]
+
+    def test_preprocess_applies_fold_only_when_enabled(self) -> None:
+        default = self._model()._preprocess_chat_completion_create_params(MagicMock(), {"messages": self._messages()})
+        assert [m["role"] for m in default["messages"]][-1] == "system"
+
+        folded = self._model(fold_nonleading_system_messages=True)._preprocess_chat_completion_create_params(
+            MagicMock(), {"messages": self._messages()}
+        )
+        assert [m["role"] for m in folded["messages"]] == ["system", "user", "assistant", "tool", "user", "user"]
+
+    def test_fold_runs_after_developer_to_system_replacement(self) -> None:
+        model = self._model(fold_nonleading_system_messages=True, replace_developer_role_with_system=True)
+        result = model._preprocess_chat_completion_create_params(MagicMock(), {"messages": self._messages()})
+        assert [m["role"] for m in result["messages"]] == ["system", "user", "assistant", "tool", "user", "user"]
+
+    def test_responses_native_rejects_fold(self) -> None:
+        with raises(ValueError, match="fold_nonleading_system_messages applies to the Chat Completions conversion"):
+            self._model(fold_nonleading_system_messages=True, is_responses_native=True)
 
 
 def _control_url_config(**overrides: Any) -> VLLMModelConfig:
@@ -9028,6 +9557,24 @@ def test_a_backend_without_a_control_url_fails_its_cut_instead_of_guessing_a_roo
 # ──────────────────────────────────────────────────────────────────────────────
 # Codex CLI requests on the chat-backed Responses path
 # ──────────────────────────────────────────────────────────────────────────────
+
+
+# Codex's tools for subagents, which a chat engine is offered as `collaboration__<name>`.
+COLLABORATION_TOOLS = {
+    "type": "namespace",
+    "name": "collaboration",
+    "description": "Tools for spawning and managing subagents.",
+    "tools": [
+        {
+            "type": "function",
+            "name": name,
+            "description": "Manage a subagent.",
+            "strict": False,
+            "parameters": {"type": "object", "properties": {}},
+        }
+        for name in ("spawn_agent", "wait_agent")
+    ],
+}
 
 
 class TestCodexRequests:
@@ -9465,6 +10012,50 @@ class TestCodexRequests:
         "output": [{"type": "input_image", "image_url": PNG_URL, "detail": "high"}],
     }
 
+    THINKING_BLOCKS = [{"type": "thinking", "thinking": "Read the test first.", "signature": "EqQBCkgIBhAB-sig"}]
+
+    def test_preserve_thinking_blocks_needs_the_chat_path(self) -> None:
+        with raises(ValueError, match="requires is_responses_native=false"):
+            self._server(preserve_thinking_blocks=True, is_responses_native=True)
+        with raises(ValueError, match="requires use_completions_api=false"):
+            self._server(preserve_thinking_blocks=True, use_completions_api=True)
+
+    def test_preserve_thinking_blocks_round_trips_through_the_server(self) -> None:
+        # An Anthropic model behind LiteLLM: signed thinking blocks on the answer must come back, verbatim, on the
+        # assistant message of the next turn, or the provider rejects the tool-call continuation.
+        server, client = self._server(**self.CODEX_FIELDS, preserve_thinking_blocks=True)
+        call = {
+            "id": "call_1",
+            "type": "function",
+            "function": {"name": "shell_command", "arguments": json.dumps({"command": "ls"})},
+        }
+        answer = {
+            "role": "assistant",
+            "content": None,
+            "reasoning": self.REASONING_TEXT,
+            "provider_specific_fields": {"thinking_blocks": self.THINKING_BLOCKS},
+            "tool_calls": [call],
+        }
+        client.create_chat_completion = AsyncMock(return_value=self._completion(answer))
+        app = server.setup_webserver()
+
+        first = TestClient(app).post("/v1/responses", json=self._codex_body([self.USER]))
+        assert first.status_code == 200
+        items = [event["item"] for event in self._events(first.text) if event["type"] == "response.output_item.done"]
+        reasoning = next(item for item in items if item["type"] == "reasoning")
+        assert reasoning["encrypted_content"]
+
+        client.create_chat_completion.reset_mock()
+        tool_output = {"type": "function_call_output", "call_id": "call_1", "output": "a.py"}
+        second = TestClient(app).post("/v1/responses", json=self._codex_body([self.USER, *items, tool_output]))
+        assert second.status_code == 200
+        messages = [
+            message if isinstance(message, dict) else dict(message)
+            for message in client.create_chat_completion.await_args.kwargs["messages"]
+        ]
+        assistant = next(message for message in messages if message["role"] == "assistant")
+        assert assistant["thinking_blocks"] == self.THINKING_BLOCKS
+
     def test_inline_tool_output_images_needs_the_chat_path(self) -> None:
         with raises(ValueError, match="requires is_responses_native=false"):
             self._server(inline_tool_output_images=True, is_responses_native=True)
@@ -9556,6 +10147,120 @@ class TestCodexRequests:
         assert self._events(response.text)[-1]["type"] == "response.failed"
         client.create_chat_completion.assert_not_awaited()
 
+    SPAWN_CALL = {
+        "type": "function_call",
+        "call_id": "call_spawn",
+        "namespace": "collaboration",
+        "name": "spawn_agent",
+        "arguments": json.dumps({"task_name": "check", "message": "Check the result."}),
+    }
+    SPAWN_OUTPUT = {"type": "function_call_output", "call_id": "call_spawn", "output": '{"task_name":"/root/check"}'}
+    WAIT_CALL = {
+        "type": "function_call",
+        "call_id": "call_wait",
+        "namespace": "collaboration",
+        "name": "wait_agent",
+        "arguments": "{}",
+    }
+    WAIT_OUTPUT = {
+        "type": "function_call_output",
+        "call_id": "call_wait",
+        "output": '{"message":"Wait completed.","timed_out":false}',
+    }
+    # The reasoning item of a response whose tool call Codex discarded, as Codex sends it back.
+    WAIT_REASONING = {
+        "type": "reasoning",
+        "id": "rs_wait",
+        "summary": [{"type": "summary_text", "text": "I wait for the subagent."}],
+        "content": None,
+        "encrypted_content": None,
+    }
+    TASK_TEXT = "Message Type: NEW_TASK\nTask name: /root/check\nSender: /root\nPayload:\nCheck the result."
+    # The task as Codex sends it: the payload is the `message` argument of the spawn call.
+    TASK = {
+        "type": "agent_message",
+        "author": "/root",
+        "recipient": "/root/check",
+        "content": [
+            {"type": "input_text", "text": TASK_TEXT.removesuffix("Check the result.")},
+            {"type": "encrypted_content", "encrypted_content": "Check the result."},
+        ],
+    }
+    ANSWER_TEXT = "Message Type: FINAL_ANSWER\nTask name: /root\nSender: /root/check\nPayload:\nThe result holds."
+    ANSWER = {
+        "type": "agent_message",
+        "author": "/root/check",
+        "recipient": "/root",
+        "content": [{"type": "input_text", "text": ANSWER_TEXT}],
+    }
+
+    @staticmethod
+    def _developer(text: str) -> dict[str, Any]:
+        """Return a developer message that holds ``text`` in one ``input_text`` part."""
+        return {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": text}]}
+
+    def _chat_messages(self, server: VLLMModel, client: MagicMock, input_items: list[dict[str, Any]]) -> list[dict]:
+        """Send a Codex request with the subagent tools and return the messages that reach the engine."""
+        client.create_chat_completion = AsyncMock(
+            return_value=self._completion({"role": "assistant", "content": "done"})
+        )
+        body = {**self._codex_body(input_items), "tools": [COLLABORATION_TOOLS]}
+        response = TestClient(server.setup_webserver()).post("/v1/responses", json=body)
+        assert response.status_code == 200
+        assert self._events(response.text)[-1]["type"] == "response.completed"
+        return client.create_chat_completion.await_args.kwargs["messages"]
+
+    @mark.parametrize(
+        ("settings", "role"),
+        [({}, "developer"), ({"replace_developer_role_with_system": True}, "system")],
+        ids=["default", "developer-as-system"],
+    )
+    def test_subagent_request_ends_with_its_task(self, settings: dict[str, bool], role: str) -> None:
+        """A spawned agent's first request holds its parent's conversation, which Codex passes on by default.
+
+        Codex's developer messages follow that conversation. They reach the engine with the developer role, or
+        as system messages when that role is replaced.
+        """
+        server, client = self._server(**self.CODEX_FIELDS, **settings)
+        inherited = [self.USER, self.SPAWN_CALL, {**self.SPAWN_OUTPUT, "output": "aborted"}]
+        developer_messages = [
+            self._developer("You are now a newly spawned child agent."),
+            self._developer("Report to /root."),
+        ]
+
+        messages = self._chat_messages(server, client, [*inherited, *developer_messages, self.TASK])
+
+        assert [message["role"] for message in messages] == ["system", "user", "assistant", "tool", role, role, "user"]
+        assert messages[2]["tool_calls"][0]["function"]["name"] == "collaboration__spawn_agent"
+        assert messages[-1] == {"role": "user", "content": [{"type": "text", "text": self.TASK_TEXT}]}
+
+    def _messages_since_the_spawn(self, later_items: list[dict[str, Any]]) -> list[dict]:
+        """Return the messages that a parent's later request adds to those of its request after the spawn."""
+        server, client = self._server(**self.CODEX_FIELDS)
+        thread = [self.USER, self.SPAWN_CALL, self.SPAWN_OUTPUT]
+        before = self._chat_messages(server, client, thread)
+        after = self._chat_messages(server, client, [*thread, *later_items])
+        # The later items extend the thread: the earlier messages reach the engine unchanged.
+        assert after[: len(before)] == before
+        return after[len(before) :]
+
+    def test_parent_request_carries_the_answer_after_the_wait(self) -> None:
+        added = self._messages_since_the_spawn([self.WAIT_CALL, self.WAIT_OUTPUT, self.ANSWER])
+
+        assert [message["role"] for message in added] == ["assistant", "tool", "user"]
+        assert added[-1] == {"role": "user", "content": [{"type": "text", "text": self.ANSWER_TEXT}]}
+
+    def test_parent_request_carries_the_answer_after_a_discarded_response(self) -> None:
+        """Codex discards the tool call of a parent response that it reads while the answer arrives."""
+        added = self._messages_since_the_spawn([self.WAIT_REASONING, self.ANSWER])
+
+        # The reasoning that Codex keeps is an assistant turn of its own, without text and without a call.
+        reasoning = self.WAIT_REASONING["summary"][0]["text"]
+        assert added == [
+            {"role": "assistant", "content": "", "reasoning": reasoning, "reasoning_content": reasoning},
+            {"role": "user", "content": [{"type": "text", "text": self.ANSWER_TEXT}]},
+        ]
+
 
 def _custom_tool_config(**overrides: Any) -> VLLMModelConfig:
     return VLLMModelConfig(
@@ -9580,6 +10285,82 @@ def test_get_converter_forwards_the_custom_tool_strategy() -> None:
         server_client=MagicMock(spec=ServerClient),
     )
     assert model.get_converter().custom_tool_strategy == "function_bridge"
+
+
+def test_get_converter_forwards_the_tool_parameter_types() -> None:
+    types = {"write_stdin": {"session_id": "integer"}}
+    model = VLLMModel(
+        config=_custom_tool_config(tool_parameter_types=types),
+        server_client=MagicMock(spec=ServerClient),
+    )
+    assert model.get_converter().tool_parameter_types == types
+    default = VLLMModel(config=_custom_tool_config(), server_client=MagicMock(spec=ServerClient))
+    assert default.get_converter().tool_parameter_types == {}
+
+
+def test_responses_returns_the_listed_parameters_of_an_undeclared_tool_typed(monkeypatch: MonkeyPatch) -> None:
+    # The request declares only `exec`, so the engine's tool parser has no schema for `write_stdin`
+    # and returns its parameters as strings. `/v1/responses` returns the listed ones as integers.
+    monkeypatch.setattr(nemo_gym.client.server_client, "get_global_config_dict", MagicMock(return_value={}))
+    upstream_arguments = json.dumps({"session_id": "86902", "chars": "12\n", "yield_time_ms": "1000"})
+    chat_completion = NeMoGymChatCompletion(
+        id="chtcmpl-123",
+        object="chat.completion",
+        created=FIXED_TIME,
+        model="dummy_model",
+        choices=[
+            NeMoGymChoice(
+                index=0,
+                finish_reason="tool_calls",
+                message=NeMoGymChatCompletionMessage(
+                    role="assistant",
+                    content=None,
+                    tool_calls=[
+                        NeMoGymChatCompletionMessageToolCall(
+                            id="call_1",
+                            function=NeMoGymFunction(name="write_stdin", arguments=upstream_arguments),
+                            type="function",
+                        )
+                    ],
+                ),
+            )
+        ],
+    )
+    monkeypatch.setattr(VLLMModel, "chat_completions", AsyncMock(return_value=chat_completion))
+    body = {
+        "input": "continue",
+        "tools": [
+            {
+                "type": "function",
+                "name": "exec",
+                "parameters": {"type": "object", "properties": {"code": {"type": "string"}}},
+                "strict": False,
+            }
+        ],
+    }
+
+    def served_arguments(**overrides: Any) -> str:
+        model = VLLMModel(
+            config=_custom_tool_config(**overrides),
+            server_client=MagicMock(spec=ServerClient, global_config_dict={}),
+        )
+        response = TestClient(model.setup_webserver()).post("/v1/responses", json=body)
+        assert response.status_code == 200
+        calls = [item for item in response.json()["output"] if item["type"] == "function_call"]
+        assert [call["name"] for call in calls] == ["write_stdin"]
+        return calls[0]["arguments"]
+
+    typed = served_arguments(
+        tool_parameter_types={"write_stdin": {"session_id": "integer", "yield_time_ms": "integer"}}
+    )
+    assert json.loads(typed) == {"session_id": 86902, "chars": "12\n", "yield_time_ms": 1000}
+    # Without the setting the call is returned as the engine sent it.
+    assert served_arguments() == upstream_arguments
+
+
+def test_tool_parameter_types_are_refused_on_the_native_responses_route() -> None:
+    with raises(ValueError, match="tool_parameter_types is not supported with is_responses_native=true"):
+        _custom_tool_config(tool_parameter_types={"write_stdin": {"session_id": "integer"}}, is_responses_native=True)
 
 
 def test_function_bridge_is_rejected_with_the_native_responses_route() -> None:
@@ -10385,6 +11166,19 @@ async def test_a_context_refusal_after_the_reply_started_propagates() -> None:
     assert [message["status"] for message in sent] == [200]
 
 
+def test_transport_log_uses_capture_identity_over_trace_headers():
+    from starlette.requests import Request
+
+    request = Request(
+        {
+            "type": "http",
+            "headers": [(b"x-nemo-gym-log-rollout-id", b"untrusted")],
+            "state": {"nemo_gym_model_call_identity": {"rollout_id": "0-0", "model_call_id": "unique-call"}},
+        }
+    )
+    assert _transport_log_context(request) == {"rollout_id": "0-0", "model_call_id": "unique-call"}
+
+
 def _capture_vllm_messages(tmp_path: Path, *, stream: bool, completions: bool, finish: str, stop: str | int | None):
     server = VLLMModel(
         config=VLLMModelConfig(
@@ -10511,6 +11305,10 @@ def test_messages_preserve_native_provider_causes_and_saved_response_population(
     if stream:
         events = [json.loads(line[6:]) for line in received.text.splitlines() if line.startswith("data: ")]
         served = next(event["message"] for event in events if event["type"] == "message_start")
+        assert served["stop_reason"] is None
+        assert served["usage"] == {"input_tokens": 3, "output_tokens": 0}
+        [final] = [event for event in events if event["type"] == "message_delta"]
+        served = {**served, **final["delta"], "usage": {**served["usage"], **final["usage"]}}
         assert events[-1]["type"] == "message_stop"
         assert [event["delta"]["text"] for event in events if event["type"] == "content_block_delta"] == [
             "Retained answer."
@@ -10551,3 +11349,313 @@ def test_messages_repetition_capture_does_not_invent_a_bound_response(tmp_path: 
     digest = _health_for_messages_call(tmp_path, call, bound=False)
     assert digest.responses is None
     assert "model_call_runaway_generation" in digest.unobserved
+
+
+@mark.parametrize("forwarded", [True, False])
+def test_messages_request_forwards_the_effort_of_output_config_when_configured(forwarded: bool) -> None:
+    server, client = TestCodexRequests._server(forward_anthropic_reasoning_effort=forwarded)
+    client.create_chat_completion = AsyncMock(
+        return_value=TestCodexRequests._completion({"role": "assistant", "content": "ok"})
+    )
+    body = {
+        "model": "m",
+        "max_tokens": 8,
+        "messages": [{"role": "user", "content": "hi"}],
+        "output_config": {"effort": "xhigh"},
+    }
+
+    response = TestClient(server.setup_webserver()).post("/v1/messages", json=body)
+
+    assert response.status_code == 200
+    assert client.create_chat_completion.await_args.kwargs.get("reasoning_effort") == ("xhigh" if forwarded else None)
+
+
+def test_forwarding_the_effort_of_a_messages_request_is_refused_when_completions_serve_it() -> None:
+    # /v1/completions has no reasoning_effort, so the forwarded effort would be dropped silently.
+    with raises(ValueError, match="forward_anthropic_reasoning_effort is not supported: .*/v1/completions"):
+        TestCodexRequests._server(forward_anthropic_reasoning_effort=True, use_completions_api=True)
+
+
+def test_native_responses_route_forwards_the_effort_of_a_messages_request_with_use_completions_api() -> None:
+    # is_responses_native serves a Messages request from /v1/responses, which use_completions_api does not change.
+    server, client = TestCodexRequests._server(
+        forward_anthropic_reasoning_effort=True, is_responses_native=True, use_completions_api=True
+    )
+    client.create_response = AsyncMock(
+        return_value={
+            "id": "resp_1",
+            "object": "response",
+            "created_at": FIXED_TIME,
+            "model": "served-model",
+            "output": [],
+            "parallel_tool_calls": True,
+            "tool_choice": "auto",
+            "tools": [],
+        }
+    )
+    body = {
+        "model": "m",
+        "max_tokens": 8,
+        "messages": [{"role": "user", "content": "hi"}],
+        "output_config": {"effort": "xhigh"},
+    }
+
+    response = TestClient(server.setup_webserver()).post("/v1/messages", json=body)
+
+    assert response.status_code == 200
+    assert client.create_response.await_args.kwargs["reasoning"] == {"effort": "xhigh"}
+    client.create_completion.assert_not_called()
+
+
+@mark.parametrize(
+    ("old_name", "new_name"),
+    [
+        ("VLLMConverter", "ChatCompletionsConverter"),
+        ("VLLMConverterResponsesToChatCompletionsState", "ChatCompletionsConverterState"),
+    ],
+)
+def test_converter_aliases_resolve_from_this_module_with_a_warning(old_name: str, new_name: str) -> None:
+    # In a fresh interpreter: each old path warns only on its first use in a process.
+    code = textwrap.dedent(
+        f"""
+        import warnings
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            from responses_api_models.vllm_model.app import {old_name} as old
+        from nemo_gym.models.chat_completions_converter import {new_name} as new
+        assert old is new, (old, new)
+        messages = [str(w.message) for w in caught if w.category is DeprecationWarning and "{old_name}`" in str(w.message)]
+        assert len(messages) == 1, messages
+        (message,) = messages
+        assert "chat_completions_converter.{new_name}`" in message, message
+        assert "removed in nemo_gym 0.10.0" in message, message
+        """
+    )
+    # The repository root puts responses_api_models on the path, wherever pytest was started.
+    subprocess.run([sys.executable, "-c", code], check=True, cwd=PARENT_DIR)
+
+
+class TestSeparateReasoningInChatReplies:
+    """A Chat Completions harness that replays a reasoning field gets the reasoning in one."""
+
+    REASONING = "Plan: read the file before editing."
+    TOOL_CALL = {"id": "call_1", "type": "function", "function": {"name": "read", "arguments": '{"path": "a.py"}'}}
+    CHAT_REQUEST = {"model": "served-model", "messages": [{"role": "user", "content": "Fix the bug."}]}
+
+    @classmethod
+    def _message(cls, *, content: str | None = "Reading it now.", reasoning_key: str = "reasoning_content") -> dict:
+        return {"role": "assistant", "content": content, reasoning_key: cls.REASONING, "tool_calls": [cls.TOOL_CALL]}
+
+    @staticmethod
+    def _client(*engine_messages: dict[str, Any], **overrides: Any) -> tuple[TestClient, MagicMock]:
+        settings = dict(
+            host="0.0.0.0",
+            port=8081,
+            base_url="http://vllm.test/v1",
+            api_key="dummy_key",  # pragma: allowlist secret
+            model="served-model",
+            entrypoint="",
+            name="policy",
+            return_token_id_information=False,
+            uses_reasoning_parser=True,
+            reasoning_field="both",
+        )
+        config = VLLMModelConfig(**{**settings, **overrides})
+        server = VLLMModel(config=config, server_client=MagicMock(spec=ServerClient, global_config_dict={}))
+        engine = MagicMock(spec=NeMoGymAsyncOpenAI)
+
+        def reply(**_body: Any) -> dict[str, Any]:
+            return {
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "created": FIXED_TIME,
+                "model": "served-model",
+                "choices": [
+                    {"index": index, "finish_reason": "tool_calls", "message": deepcopy(message)}
+                    for index, message in enumerate(engine_messages)
+                ],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 7, "total_tokens": 12},
+            }
+
+        engine.create_chat_completion = AsyncMock(side_effect=reply)
+        server._clients = [engine]
+        return TestClient(server.setup_webserver()), engine
+
+    def test_reasoning_stays_inline_by_default(self) -> None:
+        client, _ = self._client(self._message())
+        message = client.post("/v1/chat/completions", json=self.CHAT_REQUEST).json()["choices"][0]["message"]
+        assert message["content"] == f"<think>{self.REASONING}</think>Reading it now."
+        assert "reasoning_content" not in message
+
+    def test_reply_carries_reasoning_apart_from_the_visible_text(self) -> None:
+        client, _ = self._client(self._message(), separate_reasoning_in_chat_replies=True)
+        message = client.post("/v1/chat/completions", json=self.CHAT_REQUEST).json()["choices"][0]["message"]
+        assert message["reasoning_content"] == self.REASONING
+        assert message["content"] == "Reading it now."
+        assert message["tool_calls"][0]["function"] == self.TOOL_CALL["function"]
+
+    def test_reply_with_reasoning_and_tool_calls_only_has_no_content(self) -> None:
+        client, _ = self._client(self._message(content=None), separate_reasoning_in_chat_replies=True)
+        message = client.post("/v1/chat/completions", json=self.CHAT_REQUEST).json()["choices"][0]["message"]
+        assert message["reasoning_content"] == self.REASONING
+        assert message["content"] is None
+
+    def test_tags_inside_the_engine_fields_are_left_as_text(self) -> None:
+        # The engine's own split is kept: a closing tag in the reasoning does not end it, and an answer that
+        # shows a tag pair keeps it.
+        reasoning = "Search for </think> in the template."
+        answer = "<think>example</think> is how the template marks reasoning."
+        engine_message = {"role": "assistant", "content": answer, "reasoning_content": reasoning}
+        client, engine = self._client(engine_message, separate_reasoning_in_chat_replies=True)
+        message = client.post("/v1/chat/completions", json=self.CHAT_REQUEST).json()["choices"][0]["message"]
+        assert (message["reasoning_content"], message["content"]) == (reasoning, answer)
+
+        # Returned as served, both reach the engine as they were: the quoted pair is not taken for reasoning.
+        echoed = {key: message[key] for key in ("role", "content", "reasoning_content")}
+        history = [*self.CHAT_REQUEST["messages"], echoed, {"role": "user", "content": "Go on."}]
+        assert client.post("/v1/chat/completions", json={"model": "served-model", "messages": history}).is_success
+        replayed = engine.create_chat_completion.await_args.kwargs["messages"][1]
+        assert (replayed["reasoning_content"], replayed["reasoning"], replayed["content"]) == (
+            reasoning,
+            reasoning,
+            answer,
+        )
+
+    @mark.parametrize("no_reasoning", [{}, {"reasoning_content": None}, {"reasoning_content": ""}])
+    def test_turn_without_reasoning_keeps_a_tag_pair_in_its_visible_text(self, no_reasoning: dict[str, Any]) -> None:
+        # The engine reported no reasoning, so the reply had none and the harness returns none.
+        answer = "<think>example</think> is how the template marks reasoning."
+        client, engine = self._client(
+            {"role": "assistant", "content": answer}, separate_reasoning_in_chat_replies=True
+        )
+        message = client.post("/v1/chat/completions", json=self.CHAT_REQUEST).json()["choices"][0]["message"]
+        assert message["content"] == answer
+        assert not message.get("reasoning_content")
+
+        echoed = {"role": "assistant", "content": message["content"], **no_reasoning}
+        history = [*self.CHAT_REQUEST["messages"], echoed, {"role": "user", "content": "Go on."}]
+        assert client.post("/v1/chat/completions", json={"model": "served-model", "messages": history}).is_success
+        replayed = engine.create_chat_completion.await_args.kwargs["messages"][1]
+        assert replayed["content"] == answer
+        assert not replayed.get("reasoning_content")
+        assert not replayed.get("reasoning")
+
+    def test_every_choice_carries_its_reasoning_under_the_same_key(self) -> None:
+        # vLLM 0.16.0 and later name the field `reasoning`; the reply names it `reasoning_content` on each choice.
+        other_reasoning = "Plan: run the tests first."
+        second = {
+            **self._message(reasoning_key="reasoning"),
+            "content": "Second answer.",
+            "reasoning": other_reasoning,
+        }
+        client, _ = self._client(
+            self._message(reasoning_key="reasoning"), second, separate_reasoning_in_chat_replies=True
+        )
+        choices = client.post("/v1/chat/completions", json={**self.CHAT_REQUEST, "n": 2}).json()["choices"]
+        assert [choice["message"]["reasoning_content"] for choice in choices] == [self.REASONING, other_reasoning]
+        assert [choice["message"]["content"] for choice in choices] == ["Reading it now.", "Second answer."]
+        assert all("reasoning" not in choice["message"] for choice in choices)
+
+    PREFILL_REQUEST = {
+        "model": "served-model",
+        "messages": [*CHAT_REQUEST["messages"], {"role": "assistant", "content": "Reading"}],
+    }
+    # The three ways a request ends up continuing its final assistant message.
+    CONTINUATION_SETTINGS = {
+        "config_flag": ({"continue_final_assistant_message": True}, {}),
+        "config_extra_body": ({"extra_body": {"continue_final_message": True, "add_generation_prompt": False}}, {}),
+        "request_metadata": (
+            {},
+            {"metadata": {"extra_body": json.dumps({"continue_final_message": True, "add_generation_prompt": False})}},
+        ),
+    }
+
+    @mark.parametrize("enabled_by", list(CONTINUATION_SETTINGS))
+    @mark.parametrize("reasoning_key", ["reasoning_content", "reasoning"])
+    @mark.parametrize("stream", [False, True])
+    def test_prefill_continuation_is_served_as_visible_text(
+        self, enabled_by: str, reasoning_key: str, stream: bool
+    ) -> None:
+        # With a trailing assistant prefix the engine reports the text that continues it as reasoning, with no
+        # content. It is the answer, not reasoning.
+        overrides, request_fields = self.CONTINUATION_SETTINGS[enabled_by]
+        engine_message = {"role": "assistant", "content": None, reasoning_key: " it now."}
+        client, engine = self._client(engine_message, separate_reasoning_in_chat_replies=True, **overrides)
+        response = client.post(
+            "/v1/chat/completions", json={**self.PREFILL_REQUEST, **request_fields, "stream": stream}
+        )
+        assert response.status_code == 200
+        assert engine.create_chat_completion.await_args.kwargs["continue_final_message"] is True
+        if stream:
+            deltas = [
+                json.loads(line[len("data: ") :])["choices"][0]["delta"]
+                for line in response.text.splitlines()
+                if line.startswith("data: {")
+            ]
+            assert [delta["content"] for delta in deltas if delta.get("content")] == [" it now."]
+            assert not any(delta.get("reasoning_content") or delta.get("reasoning") for delta in deltas)
+        else:
+            message = response.json()["choices"][0]["message"]
+            assert message["content"] == " it now."
+            assert not message.get("reasoning_content")
+            assert "reasoning" not in message
+
+    def test_prefill_continuation_joins_the_engine_split_and_keeps_tool_calls(self) -> None:
+        engine_message = {**self._message(content=" now."), "reasoning_content": " it"}
+        client, _ = self._client(
+            engine_message, separate_reasoning_in_chat_replies=True, continue_final_assistant_message=True
+        )
+        message = client.post("/v1/chat/completions", json=self.PREFILL_REQUEST).json()["choices"][0]["message"]
+        assert message["content"] == " it now."
+        assert not message.get("reasoning_content")
+        assert message["tool_calls"][0]["function"] == self.TOOL_CALL["function"]
+
+    def test_new_turn_reasoning_stays_apart_when_continuation_is_configured(self) -> None:
+        # The request does not end on an assistant message, so nothing is continued.
+        client, engine = self._client(
+            self._message(), separate_reasoning_in_chat_replies=True, continue_final_assistant_message=True
+        )
+        message = client.post("/v1/chat/completions", json=self.CHAT_REQUEST).json()["choices"][0]["message"]
+        assert "continue_final_message" not in engine.create_chat_completion.await_args.kwargs
+        assert (message["reasoning_content"], message["content"]) == (self.REASONING, "Reading it now.")
+
+    def test_streamed_reply_carries_reasoning_in_its_own_delta(self) -> None:
+        client, _ = self._client(self._message(), separate_reasoning_in_chat_replies=True)
+        response = client.post("/v1/chat/completions", json={**self.CHAT_REQUEST, "stream": True})
+        assert response.status_code == 200
+        deltas = [
+            json.loads(line[len("data: ") :])["choices"][0]["delta"]
+            for line in response.text.splitlines()
+            if line.startswith("data: {")
+        ]
+        assert [delta["reasoning_content"] for delta in deltas if "reasoning_content" in delta] == [self.REASONING]
+        assert [delta["content"] for delta in deltas if delta.get("content")] == ["Reading it now."]
+
+    def test_replayed_reasoning_field_reaches_the_engine_as_reasoning(self) -> None:
+        # The second request of a harness that returns the served assistant message as it received it.
+        client, engine = self._client(self._message(content=None), separate_reasoning_in_chat_replies=True)
+        served = client.post("/v1/chat/completions", json=self.CHAT_REQUEST).json()["choices"][0]["message"]
+        echoed = {key: served[key] for key in ("role", "content", "reasoning_content", "tool_calls")}
+        history = [
+            *self.CHAT_REQUEST["messages"],
+            echoed,
+            {"role": "tool", "tool_call_id": "call_1", "content": "def f(): ..."},
+        ]
+        second = client.post("/v1/chat/completions", json={"model": "served-model", "messages": history})
+        assert second.status_code == 200
+        assistant = engine.create_chat_completion.await_args.kwargs["messages"][1]
+        assert assistant["reasoning_content"] == self.REASONING
+        assert assistant["reasoning"] == self.REASONING
+
+    def test_responses_requests_still_get_a_reasoning_item(self) -> None:
+        client, _ = self._client(self._message(), separate_reasoning_in_chat_replies=True)
+        response = client.post("/v1/responses", json={"input": "Fix the bug."})
+        assert response.status_code == 200
+        reasoning = [item for item in response.json()["output"] if item["type"] == "reasoning"]
+        assert [summary["text"] for item in reasoning for summary in item["summary"]] == [self.REASONING]
+
+    def test_needs_the_reasoning_parser_and_the_chat_path(self) -> None:
+        with raises(ValueError, match="separate_reasoning_in_chat_replies needs uses_reasoning_parser"):
+            self._client(separate_reasoning_in_chat_replies=True, uses_reasoning_parser=False)
+        with raises(ValueError, match="requires use_completions_api=false"):
+            self._client(separate_reasoning_in_chat_replies=True, use_completions_api=True)

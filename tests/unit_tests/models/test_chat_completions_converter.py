@@ -51,13 +51,11 @@ from nemo_gym.core.responses_api_types import (
 from nemo_gym.models.chat_completions_converter import (
     ChatCompletionsConverter,
     ChatCompletionsConverterState,
-    VLLMConverter,
-    VLLMConverterResponsesToChatCompletionsState,
     _usage_detail,
     chat_completion_usage_to_response_usage,
     split_responses_input_output_items,
 )
-from nemo_gym.trajectory.model_call_record import _cache_signal
+from nemo_gym.trajectory.model_call_record import _cache_signal, extract_token_stats
 
 
 FIXED_UUID = "123"
@@ -113,16 +111,6 @@ def _fixed_uuid(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr("nemo_gym.models.chat_completions_converter.uuid4", lambda: FakeUUID())
 
 
-# ===========================================================================
-# Backward-compatible aliases
-# ===========================================================================
-
-
-def test_backwards_compatible_aliases():
-    assert VLLMConverter is ChatCompletionsConverter
-    assert VLLMConverterResponsesToChatCompletionsState is ChatCompletionsConverterState
-
-
 def test_usage_detail_ignores_ambiguous_top_level_names():
     usage = {"cached_tokens": 99, "cached_input_tokens": 7, "reasoning_tokens": 88, "reasoning_output_tokens": 3}
     assert _usage_detail(usage, "prompt_tokens_details", "cached_tokens", "cached_input_tokens") == 7
@@ -150,6 +138,68 @@ def test_chat_completion_usage_to_response_usage():
         "output_tokens_details": {"reasoning_tokens": 1200},
         "total_tokens": 1701,
     }
+
+
+@pytest.mark.parametrize(
+    ("reported", "expected"),
+    [
+        ({"cache_creation_input_tokens": 60}, 60),
+        ({"cache_creation_input_tokens": 9, "prompt_tokens_details": {"cache_write_tokens": 60}}, 9),
+        ({"cache_creation_input_tokens": 0, "prompt_tokens_details": {"cache_write_tokens": 60}}, 0),
+        ({"prompt_tokens_details": {"cache_write_tokens": 60}}, 60),
+        ({"prompt_tokens_details": {"cache_creation_tokens": 7}}, 7),
+        ({"prompt_tokens_details": {"cache_creation_tokens": 0}}, 0),
+        ({"prompt_tokens_details": {"cache_write_tokens": 60, "cache_creation_tokens": 7}}, 60),
+        ({"prompt_tokens_details": {"cached_tokens": 4}}, None),
+        ({"prompt_tokens_details": {"cache_write_tokens": -1}}, None),
+        ({"prompt_tokens_details": {"cache_write_tokens": True}}, None),
+        ({"prompt_tokens_details": {"cache_write_tokens": "60"}}, None),
+        ({"prompt_tokens_details": {"cache_write_tokens": 60.0}}, None),
+        ({"prompt_tokens_details": {"cache_write_tokens": True, "cache_creation_tokens": 7}}, 7),
+        ({"cache_creation_input_tokens": "60"}, None),
+        ({"cache_creation_input_tokens": True}, None),
+        ({"prompt_tokens_details": {"cache_creation_tokens": "7"}}, None),
+        ({"prompt_tokens_details": {"cache_creation_tokens": True}}, None),
+    ],
+    ids=[
+        "anthropic",
+        "anthropic wins over openai",
+        "anthropic zero wins over openai",
+        "openai",
+        "litellm",
+        "litellm zero",
+        "openai wins over litellm",
+        "none reported",
+        "openai negative",
+        "openai boolean",
+        "openai string",
+        "openai float",
+        "openai boolean falls through to litellm",
+        "anthropic string",
+        "anthropic boolean",
+        "litellm string",
+        "litellm boolean",
+    ],
+)
+def test_converted_usage_counts_the_cache_writes_the_provider_reported(reported, expected):
+    raw_usage = {"prompt_tokens": 300, "completion_tokens": 20, "total_tokens": 320} | reported
+    completion = NeMoGymChatCompletion.model_validate(
+        {
+            "id": "c1",
+            "object": "chat.completion",
+            "created": 0,
+            "model": "m",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+            "usage": raw_usage,
+        }
+    )
+
+    converted = chat_completion_usage_to_response_usage(completion.usage)
+
+    assert converted.input_tokens_details.cache_write_tokens == expected
+    # The model-call records of the provider's call and of the converted response count the same writes.
+    assert extract_token_stats(raw_usage)["cache_creation_tokens"] == expected
+    assert extract_token_stats(converted.model_dump())["cache_creation_tokens"] == expected
 
 
 def test_usage_detail_prefers_nested_details_in_mappings():
@@ -685,6 +735,31 @@ def _tool_output_params(*parts: dict) -> NeMoGymResponseCreateParamsNonStreaming
 @pytest.fixture
 def inlining_converter() -> ChatCompletionsConverter:
     return ChatCompletionsConverter(return_token_id_information=False, inline_tool_output_images=True)
+
+
+@pytest.mark.parametrize(
+    ("inline_tool_output_images", "expected_part"),
+    [
+        (False, {"type": "text", "text": "[image omitted from tool output]"}),
+        (True, {"type": "image_url", "image_url": {"url": PNG_URL, "detail": "high"}}),
+    ],
+)
+def test_format_function_call_output_defaults_to_converter_image_policy(
+    inline_tool_output_images: bool, expected_part: dict
+) -> None:
+    converter = ChatCompletionsConverter(
+        return_token_id_information=False, inline_tool_output_images=inline_tool_output_images
+    )
+    state = ChatCompletionsConverterState(return_token_id_information=False)
+    output = [{"type": "input_image", "image_url": PNG_URL, "detail": "high"}]
+
+    converter._format_function_call_output(
+        {"type": "function_call_output", "call_id": "call_1", "output": output},
+        state,
+        drop_unrepresentable_request_fields=True,
+    )
+
+    assert state.messages == [{"role": "tool", "tool_call_id": "call_1", "content": [expected_part]}]
 
 
 def test_inline_tool_output_images_keeps_each_image_in_the_tool_message(inlining_converter: ChatCompletionsConverter):
@@ -1584,6 +1659,91 @@ def test_postprocess_tool_calls(converter: ChatCompletionsConverter):
     assert tool_calls[0].call_id == "call_1"
 
 
+def _function_call_arguments(converter: ChatCompletionsConverter, name: str, arguments: str) -> str:
+    output = converter.postprocess_assistant_message_dict(
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "call_1", "function": {"name": name, "arguments": arguments}}],
+        }
+    )
+    tool_calls = [item for item in output if isinstance(item, NeMoGymResponseFunctionToolCall)]
+    assert len(tool_calls) == 1
+    return tool_calls[0].arguments
+
+
+# Tool parameter types as a run configures them (`tool_parameter_types`): the
+# parameters of the Codex CLI's shell tools that are not strings.
+_TOOL_PARAMETER_TYPES = {
+    "exec_command": {"yield_time_ms": "integer", "max_output_tokens": "integer", "login": "boolean", "tty": "boolean"},
+    "write_stdin": {"session_id": "integer", "yield_time_ms": "integer", "max_output_tokens": "integer"},
+}
+
+
+@pytest.fixture
+def typing_converter() -> ChatCompletionsConverter:
+    return ChatCompletionsConverter(return_token_id_information=False, tool_parameter_types=_TOOL_PARAMETER_TYPES)
+
+
+def test_listed_tool_parameters_get_their_json_type_back(typing_converter: ChatCompletionsConverter):
+    """A tool parser types parameters from the declared schema, so an undeclared tool's parameters are all strings."""
+    write_stdin = _function_call_arguments(
+        typing_converter,
+        "write_stdin",
+        json.dumps({"session_id": "86902", "chars": "12\n", "yield_time_ms": " 1000 "}),
+    )
+    assert json.loads(write_stdin) == {"session_id": 86902, "chars": "12\n", "yield_time_ms": 1000}
+
+    exec_command = _function_call_arguments(
+        typing_converter,
+        "exec_command",
+        json.dumps({"cmd": "sleep 30", "yield_time_ms": '"30000"', "max_output_tokens": "-1", "tty": "False"}),
+    )
+    assert json.loads(exec_command) == {
+        "cmd": "sleep 30",
+        "yield_time_ms": 30000,
+        "max_output_tokens": -1,
+        "tty": False,
+    }
+
+
+@pytest.mark.parametrize(
+    "name, arguments",
+    [
+        # Already typed by the parser: returned byte for byte, key order and spacing included.
+        ("exec_command", '{"yield_time_ms":1000,  "cmd":"ls"}'),
+        # A string parameter that happens to spell a number is not one of the listed parameters.
+        ("exec_command", '{"cmd": "42", "workdir": "7"}'),
+        # Not a whole number or a boolean: the harness reports the value itself.
+        ("exec_command", '{"cmd": "ls", "yield_time_ms": "1.5", "login": "yes"}'),
+        ("write_stdin", '{"session_id": "abc", "yield_time_ms": "-"}'),
+        # A digit outside ASCII, and more digits than a 64-bit integer holds.
+        ("write_stdin", '{"session_id": "\u00b2", "yield_time_ms": "1234567890123456789"}'),
+        # Arguments that are not a JSON object.
+        ("write_stdin", "not json"),
+        ("write_stdin", '["86902"]'),
+        # A tool that is not listed is left alone, whatever its parameters are called.
+        ("get_weather", '{"session_id": "86902", "yield_time_ms": "1000"}'),
+    ],
+)
+def test_retyping_leaves_every_other_call_unchanged(
+    typing_converter: ChatCompletionsConverter, name: str, arguments: str
+):
+    assert _function_call_arguments(typing_converter, name, arguments) == arguments
+
+
+def test_a_converter_without_tool_parameter_types_converts_nothing(converter: ChatCompletionsConverter):
+    arguments = json.dumps({"session_id": "86902", "yield_time_ms": "1000"})
+    assert _function_call_arguments(converter, "write_stdin", arguments) == arguments
+
+
+def test_tool_parameter_types_refuses_an_unknown_type():
+    with pytest.raises(ValidationError):
+        ChatCompletionsConverter(
+            return_token_id_information=False, tool_parameter_types={"write_stdin": {"session_id": "number"}}
+        )
+
+
 def test_postprocess_chat_response_via_choice(converter: ChatCompletionsConverter):
     choice = NeMoGymChoice(
         index=0,
@@ -1704,6 +1864,75 @@ def test_chat_tool_image_parts_round_trip_through_responses_items(inlining_conve
         )
     )
     assert params.messages == [tool_message]
+
+
+@pytest.mark.parametrize("drop", [False, True])
+def test_parallel_tool_videos_round_trip_in_call_order(converter: ChatCompletionsConverter, drop: bool) -> None:
+    file_url = "file:///shared/original.mp4"
+    child_url = "data:video/mp4;base64,Y2xpcA=="
+    other_url = "file:///shared/other.mp4"
+    user = {"role": "user", "content": [{"type": "video_url", "video_url": {"url": file_url}}]}
+    calls = [
+        {"type": "function", "id": name, "function": {"name": "inspect", "arguments": "{}"}}
+        for name in ("clip", "frame", "other")
+    ]
+    assistant = {"role": "assistant", "content": None, "tool_calls": calls}
+    screenshot = {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,c2NyZWVu", "detail": "high"}}
+    clip = {
+        "role": "tool",
+        "tool_call_id": "clip",
+        "content": [
+            {"type": "text", "text": "clip"},
+            {"type": "video_url", "video_url": {"url": child_url}},
+            screenshot,
+            {"type": "text", "text": "end"},
+        ],
+    }
+    frame = {"role": "tool", "tool_call_id": "frame", "content": [screenshot]}
+    other = {
+        "role": "tool",
+        "tool_call_id": "other",
+        "content": [{"type": "video_url", "video_url": {"url": other_url}}],
+    }
+    arrival = [user, assistant, other, frame, clip]
+    expected = [user, assistant, clip, frame, other]
+    assert NeMoGymChatCompletionCreateParamsNonStreaming(messages=arrival).messages == expected
+    assert arrival[-1] == clip
+
+    # Feed arrival order through the inverse converter too, before Chat validation can order the results.
+    history = converter.chat_completions_messages_to_responses_items(arrival)
+    assert [item.call_id for item in history if isinstance(item, NeMoGymFunctionCallOutput)] == [
+        "other",
+        "frame",
+        "clip",
+    ]
+    result = converter.responses_to_chat_completion_create_params(
+        NeMoGymResponseCreateParamsNonStreaming(input=history), drop_unrepresentable_request_fields=drop
+    )
+    assert result.messages == expected
+
+
+def test_video_result_keeps_the_previous_image_only_turn_policy(converter: ChatCompletionsConverter) -> None:
+    image = {"type": "input_image", "image_url": PNG_URL}
+    history = [
+        {"type": "function_call_output", "call_id": "previous", "output": [image]},
+        {"type": "function_call", "name": "cut", "call_id": "clip", "arguments": "{}"},
+        {"call_id": "clip", "output": [image, {"type": "input_video", "video": "file:///shared/clip.mp4"}]},
+    ]
+    messages = converter.responses_to_chat_completion_create_params(
+        NeMoGymResponseCreateParamsNonStreaming(input=history), drop_unrepresentable_request_fields=True
+    ).messages
+    assert messages[0]["content"] == [{"type": "text", "text": "[image omitted from tool output]"}]
+    assert [p["type"] for p in messages[2]["content"]] == ["image_url", "video_url"]
+
+
+@pytest.mark.parametrize("ids", [("a", "a"), ("a", "unknown")])
+def test_parallel_video_results_require_unambiguous_call_ids(ids: tuple[str, str]) -> None:
+    calls = [{"type": "function", "id": c, "function": {"name": "cut", "arguments": "{}"}} for c in ("a", "b")]
+    part = {"type": "video_url", "video_url": {"url": "file:///shared/clip.mp4"}}
+    results = [{"role": "tool", "tool_call_id": c, "content": [part]} for c in ids]
+    with pytest.raises(ValidationError, match="distinct declared tool calls"):
+        NeMoGymChatCompletionCreateParamsNonStreaming(messages=[{"role": "assistant", "tool_calls": calls}, *results])
 
 
 def test_chat_messages_to_responses_items_unrecognized_role_raises(converter: ChatCompletionsConverter):
@@ -2580,3 +2809,106 @@ def test_chat_message_without_a_known_role_gets_one_error_naming_the_roles(messa
     (error,) = excinfo.value.errors()
     assert error["type"] == "chat_message_role"
     assert "role" in error["msg"] and "assistant" in error["msg"]
+
+
+# ===========================================================================
+# preserve_thinking_blocks: signed provider thinking through the Responses side
+# ===========================================================================
+
+SIGNED_BLOCKS = [{"type": "thinking", "thinking": "ls -a shows dotfiles.", "signature": "EqQBCkgIBhABGAIiQ..."}]
+
+
+def _assistant_with_thinking() -> dict:
+    # LiteLLM's Anthropic chat answer: a reasoning summary, signed blocks, a tool call.
+    return {
+        "role": "assistant",
+        "content": "<think>Use ls -a.</think>",
+        "provider_specific_fields": {"thinking_blocks": SIGNED_BLOCKS},
+        "tool_calls": [
+            {
+                "id": "toolu_1",
+                "type": "function",
+                "function": {"name": "exec_command", "arguments": '{"cmd": "ls -a"}'},
+            }
+        ],
+    }
+
+
+@pytest.mark.parametrize("content", [None, []])
+def test_preserve_thinking_blocks_round_trip(content) -> None:
+    converter = ChatCompletionsConverter(return_token_id_information=False, preserve_thinking_blocks=True)
+    output = converter.postprocess_assistant_message_dict(_assistant_with_thinking())
+    reasoning = [o for o in output if o.type == "reasoning"]
+    reasoning[0].content = content
+    assert len(reasoning) == 1
+    assert reasoning[0].summary[0].text == "Use ls -a."
+    assert ChatCompletionsConverter.decode_thinking_blocks(reasoning[0].encrypted_content) == SIGNED_BLOCKS
+
+    # The next turn as a Responses client (Codex) sends it: the output items verbatim, then the tool result.
+    items = [o.model_dump(exclude_none=True) for o in output]
+    params = converter.responses_to_chat_completion_create_params(
+        NeMoGymResponseCreateParamsNonStreaming(
+            input=[
+                {"role": "user", "content": "List /tmp."},
+                *items,
+                {"type": "function_call_output", "call_id": "toolu_1", "output": ".\n.hidden"},
+            ]
+        )
+    )
+    messages = [dict(m) for m in params.messages]
+    assistant = next(m for m in messages if m["role"] == "assistant")
+    assert assistant["thinking_blocks"] == SIGNED_BLOCKS
+    assert "<think>" not in (assistant.get("content") or "")  # the blocks carry the thinking, not the summary
+    assert assistant["tool_calls"][0]["id"] == "toolu_1"
+    assert messages[-1]["role"] == "tool"
+    # Validation keeps the field on the outbound body.
+    dumped = params.model_dump(exclude_none=True)
+    assert next(m for m in dumped["messages"] if m["role"] == "assistant")["thinking_blocks"] == SIGNED_BLOCKS
+
+
+def test_preserve_thinking_blocks_does_not_discard_separate_reasoning_content() -> None:
+    converter = ChatCompletionsConverter(return_token_id_information=False, preserve_thinking_blocks=True)
+    params = NeMoGymResponseCreateParamsNonStreaming(
+        input=[
+            {
+                "type": "reasoning",
+                "id": "rs_1",
+                "summary": [{"type": "summary_text", "text": "A readable summary"}],
+                "encrypted_content": converter.encode_thinking_blocks(SIGNED_BLOCKS),
+                "content": [{"type": "reasoning_text", "text": "Keep this separate reasoning"}],
+            }
+        ]
+    )
+    with pytest.raises(NotImplementedError, match="reasoning content/encrypted_content cannot be preserved"):
+        converter.responses_to_chat_completion_create_params(params)
+
+
+def test_thinking_blocks_ignored_unless_enabled() -> None:
+    converter = ChatCompletionsConverter(return_token_id_information=False)
+    output = converter.postprocess_assistant_message_dict(_assistant_with_thinking())
+    reasoning = [o for o in output if o.type == "reasoning"]
+    assert reasoning[0].encrypted_content is None
+    # And an encoded item from elsewhere is still refused by a converter without the flag.
+    with pytest.raises(NotImplementedError):
+        converter.responses_to_chat_completion_create_params(
+            NeMoGymResponseCreateParamsNonStreaming(
+                input=[
+                    {
+                        "type": "reasoning",
+                        "id": "rs_1",
+                        "summary": [],
+                        "encrypted_content": ChatCompletionsConverter.encode_thinking_blocks(SIGNED_BLOCKS),
+                    }
+                ]
+            )
+        )
+
+
+def test_preserve_thinking_blocks_creates_item_without_summary() -> None:
+    converter = ChatCompletionsConverter(return_token_id_information=False, preserve_thinking_blocks=True)
+    message = _assistant_with_thinking()
+    message["content"] = "Running it."
+    message["thinking_blocks"] = message.pop("provider_specific_fields")["thinking_blocks"]
+    reasoning = [o for o in converter.postprocess_assistant_message_dict(message) if o.type == "reasoning"]
+    assert reasoning and reasoning[0].summary == []
+    assert ChatCompletionsConverter.decode_thinking_blocks(reasoning[0].encrypted_content) == SIGNED_BLOCKS

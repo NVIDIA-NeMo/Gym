@@ -40,6 +40,7 @@ from nemo_gym.agents import (
     AgentOutcome,
     AgentSeedRejectedError,
     AgentSeedSessionRequest,
+    AgentSessionConflictError,
     AgentSessionSetupError,
     AgentSessionState,
     BaseResponsesAPIAgentConfig,
@@ -47,6 +48,7 @@ from nemo_gym.agents import (
     SandboxCommand,
     SandboxSession,
     SimpleResponsesAPIAgent,
+    check_sandbox_access_env,
     resolve_agent_timeout,
 )
 from nemo_gym.client import get_response_json, raise_for_status
@@ -180,7 +182,8 @@ def parse_prime_agent_events(stdout: str, *, timed_out: bool = False) -> tuple[l
         if role == "assistant":
             usage = message.get("usage") or {}
             cache_read = usage.get("cacheRead")
-            input_tokens += int(usage.get("input") or 0) + int(cache_read or 0)
+            # Prime reports uncached input, cache reads, and cache writes separately.
+            input_tokens += int(usage.get("input") or 0) + int(cache_read or 0) + int(usage.get("cacheWrite") or 0)
             output_tokens += int(usage.get("output") or 0)
             # Pi's provider layer also writes cacheRead=0 when the backend reported no cache details, so
             # only positive counts are measurements. One unmeasured call makes the sum unknown.
@@ -326,7 +329,7 @@ class PrimeAgentConfig(BaseResponsesAPIAgentConfig):
         default="inherit",
         description=(
             "Egress of a sandbox Prime Agent creates. Only `inherit` (the provider's network): setup installs "
-            "dependencies from the npm registry, the release host and PyPI."
+            "dependencies from the npm registry and PyPI."
         ),
     )
 
@@ -537,6 +540,10 @@ class PrimeAgent(SimpleResponsesAPIAgent):
                 raise AgentSeedRejectedError("Prime Agent requires direct SandboxAccess")
             if access.user is not None:
                 raise AgentSeedRejectedError("Prime Agent does not support a SandboxAccess user override")
+            # Variables with these prefixes could redirect Prime Agent's configuration or model calls.
+            check_sandbox_access_env(
+                access, harness="Prime Agent", reserved_prefixes=("PRIME_AGENT_", "PI_", "OPENAI_")
+            )
             provider_ref = access.connection.provider_config_ref
             workdir = access.workdir
         path = PurePosixPath(workdir) if isinstance(workdir, str) else None
@@ -657,11 +664,8 @@ class PrimeAgent(SimpleResponsesAPIAgent):
         command = self._build_command(user_message, system_prompt, Path(state.session.session_dir) / "daemon.sock")
         command[: len(self.config.command_parts)] = [f"{state.runtime}/bin/node", f"{state.runtime}/{CLI}"]
         access = state.request.sandbox_access
-        env = {
-            key: value
-            for key, value in (access.env if access else {}).items()
-            if not key.startswith(("PRIME_AGENT_", "PI_", "OPENAI_"))
-        }
+        # SandboxAccess.env, which the seed has checked with check_sandbox_access_env.
+        env = dict(access.env) if access else {}
         # Prime Agent's models, tools and state live in the session directory, so tool shells keep the task's HOME.
         env |= {
             "PRIME_AGENT_CODING_AGENT_DIR": state.agent_dir,
@@ -793,16 +797,16 @@ class PrimeAgent(SimpleResponsesAPIAgent):
         if not isinstance(state, PrimeSession):
             raise TypeError("Expected PrimeSession")
         if request.path_params.get("rollout_id") != state.request.episode_id.capture_key:
-            raise HTTPException(409, "Prime Agent activation must use its seeded rollout route")
+            raise AgentSessionConflictError("Prime Agent activation must use its seeded rollout route")
         if state.session.closing:
-            raise HTTPException(409, "Prime Agent session is closing")
+            raise AgentSessionConflictError("Prime Agent session is closing")
         self._session_conversation(body)
         if state.task is None:
             state.activation_request = body.model_copy(deep=True)
             state.task = asyncio.create_task(self._activate_session(state, state.activation_request))
         elif body != state.activation_request:
-            raise HTTPException(
-                409, "Prime Agent sessions support one activation; retries must repeat the same request"
+            raise AgentSessionConflictError(
+                "Prime Agent sessions support one activation; retries must repeat the same request"
             )
         return (await asyncio.shield(state.task)).model_copy(deep=True)
 

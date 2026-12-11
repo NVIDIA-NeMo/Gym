@@ -77,6 +77,26 @@ def _usage_detail_token(
     return None
 
 
+def extract_cache_write_tokens(usage: Any) -> Optional[int]:
+    """Tokens written to the prompt cache; ``None`` when the provider reported no valid count, never 0.
+
+    Anthropic-compatible top-level ``cache_creation_input_tokens`` wins, an explicit 0 included. Then OpenAI's nested
+    ``cache_write_tokens`` (Responses ``input_tokens_details``, then Chat Completions ``prompt_tokens_details``), then
+    LiteLLM's ``prompt_tokens_details.cache_creation_tokens``.
+    """
+    if not isinstance(usage, Mapping):
+        return None
+    cache_creation = _token_count(usage.get("cache_creation_input_tokens"))
+    # Nested cache writes are a subset of the prompt count, so they never change tokens_in.
+    if cache_creation is None:
+        cache_creation = _usage_detail_token(
+            usage, ("input_tokens_details", "prompt_tokens_details"), ("cache_write_tokens",)
+        )
+    if cache_creation is None:
+        cache_creation = _usage_detail_token(usage, ("prompt_tokens_details",), ("cache_creation_tokens",))
+    return cache_creation
+
+
 def extract_token_stats(usage: Any) -> dict[str, Optional[int]]:
     """Normalize token totals across Responses, Chat Completions, and Anthropic Messages usage.
 
@@ -99,12 +119,6 @@ def extract_token_stats(usage: Any) -> dict[str, Optional[int]]:
     tokens_out = _token_count(usage.get("output_tokens"))
     if tokens_out is None:
         tokens_out = _token_count(usage.get("completion_tokens"))
-    cache_creation = _token_count(usage.get("cache_creation_input_tokens"))
-    if cache_creation is None:
-        # OpenAI reports cache writes as a subset of its prompt count, so they never change tokens_in.
-        cache_creation = _usage_detail_token(
-            usage, ("input_tokens_details", "prompt_tokens_details"), ("cache_write_tokens",)
-        )
     tokens_total = _token_count(usage.get("total_tokens"))
     if tokens_total is None and tokens_in is not None and tokens_out is not None:
         tokens_total = tokens_in + tokens_out
@@ -118,7 +132,7 @@ def extract_token_stats(usage: Any) -> dict[str, Optional[int]]:
         "tokens_out": tokens_out,
         "tokens_reasoning": tokens_reasoning,
         "tokens_total": tokens_total,
-        "cache_creation_tokens": cache_creation,
+        "cache_creation_tokens": extract_cache_write_tokens(usage),
     }
 
 
@@ -238,6 +252,11 @@ class ModelCallRecord(BaseModel):
         description="Persisted client assistant-message ID; retries may share it, model_call_id remains per attempt.",
     )
 
+    # The agent instance the request URL named (``/ng-agent-instance/<name>``) and its agent kind;
+    # ``None`` for an unnamed agent, as in a single-agent episode.
+    agent_instance: Optional[str] = None
+    agent_kind: Optional[str] = None
+
     # Durable append order, not a causal or semantic order for concurrent calls.
     call_index: int
     model_ref: Optional[ModelServerRef] = None
@@ -249,6 +268,8 @@ class ModelCallRecord(BaseModel):
     upstream_attempted: Optional[bool] = None
     response_source: Optional[Literal["upstream", "local"]] = None
     upstream_status_code: Optional[int] = None
+    # The status of a failure that the model server raised itself and reported in a stream.
+    local_status_code: Optional[int] = None
     local_response_reason: Optional[str] = None
     failure_report: FailureReport | None = None
     model_operations: list[ModelOperationObservation] | None = None
@@ -330,6 +351,8 @@ def build_model_call_record(exchange: dict[str, Any], *, call_index: int) -> Mod
             if isinstance(exchange.get("client_assistant_message_id"), str)
             else None
         ),
+        agent_instance=exchange.get("agent_instance") if isinstance(exchange.get("agent_instance"), str) else None,
+        agent_kind=exchange.get("agent_kind") if isinstance(exchange.get("agent_kind"), str) else None,
         call_index=call_index,
         model_ref=exchange.get("model_ref"),
         model=model if isinstance(model, str) else None,
@@ -340,6 +363,7 @@ def build_model_call_record(exchange: dict[str, Any], *, call_index: int) -> Mod
         upstream_attempted=exchange.get("upstream_attempted"),
         response_source=exchange.get("response_source"),
         upstream_status_code=exchange.get("upstream_status_code"),
+        local_status_code=exchange.get("local_status_code"),
         local_response_reason=exchange.get("local_response_reason"),
         failure_report=exchange.get("failure_report"),
         model_operations=exchange.get("model_operations"),

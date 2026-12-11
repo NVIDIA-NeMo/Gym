@@ -16,34 +16,106 @@ K rollouts of a row (`num_repeats`) give its mean reward (pass@1) and pass@K. Th
 on either of its wires: `backticks` or `function_calling` (see `responses_api_models/base_model`). The observations it
 renders mirror the captured harness exactly, because the candidate reads them.
 
+## Environments without a sandbox: agent sessions
+
+Some environments keep their state in the resources server and serve their tools as `POST /<tool name>` on a session
+(AutomationBench). With `tool_executor: resources_server` the agent runs as a session agent behind an Environment
+Server (`single_agent_turn_legacy`; see `benchmarks/prefix_pass_k/automationbench.yaml`), not from its own `/run`:
+
+1. The Environment Server seeds the resources session from the row's task fields, then seeds this agent's session
+   with the session's `direct_http` tool grant and the row's `agent_context`. The context names the row's prefix
+   file, `agent_context.agent.artifacts.prefix_pass_k`, under the agent's `agent_context_root` (prefixes run to
+   hundreds of KB, past agent_context's inline limit). The agent reads it at seed and refuses (422) a seed without
+   exactly one `direct_http` grant, without the file, or whose row budget is not an integer.
+2. In its one activation the agent replays the prefix and samples the candidate. Every call, replayed or generated,
+   goes to the grant's `POST /<tool name>` with the grant's cookies and headers and the model's call id
+   (`X-NeMo-Gym-Tool-Call-Id`); the server's reply is the tool turn whatever its status, as `simple_agent` hands it
+   over, so an unknown tool or bad arguments are the model's to read. A name that is not a tool's (one of the server's
+   own routes, `seed_session`, `verify`, `close_session`, `aggregate_metrics`, `mcp`, `run`, or anything outside
+   `[A-Za-z0-9_-]`) is not sent, and the model reads `Tool '<name>' does not exist.`
+3. The Environment Server closes the agent session, verifies, and closes the resources session on every path, so an
+   attempt that fails partway leaves nothing behind.
+
+A call the server never answers (a dropped connection) is never resent, because the first copy may have changed the
+world; it fails the activation, and the Environment Server dispatches the episode again instead of scoring a world
+the candidate did not make. A lost session answers 404, which the candidate reads, and its `/verify` masks the
+sample. The agent's account of the turn (the diagnostics below) rides in the verified response's metadata as one
+JSON string, `response.metadata.prefix_pass_k`. This executor needs the `function_calling` wire; the git and network
+options below are sandbox-only and are refused with it, and the agent's `/run` refuses it.
+
 ## Configuration
 
 | field | default | notes |
 |---|---|---|
 | `wire` | `backticks` | must match the wire the trajectories were captured on |
-| `max_forwards` | 3 | candidate turns after the handover |
+| `tool_executor` | `sandbox` | `sandbox`: commands run in the task container, from the agent's `/run`; `resources_server`: calls go to the session's tool grant, in agent sessions (above) |
+| `agent_context_root` | none | the directory a session's prefix file is named under; relative to the Gym root; required by agent sessions |
+| `sandbox_provider` | none | required with `tool_executor: sandbox` |
+| `max_forwards` | 3 | candidate turns after the handover; `null` takes each row's `prefix_pass_k.max_forwards`, which must be an integer |
+| `on_unparsed_forward` | `resample` | a forward with no usable call: `resample` spends it and samples again from the same transcript (the SWE reference bridge); `stop` ends the candidate's turns, as a verifiers-style harness ends a rollout on a turn without tool calls |
+| `replay_assistant_text` | false | keep the captured assistant text of function-calling prefix turns next to their calls; the model server decides whether it reaches the prompt |
 | `step_timeout` | 60 | seconds per command |
 | `interpreter` | none | e.g. `[bash, -c]`: run each command in a fresh interpreter, as mini-swe-agent does, so `BASH_ENV` is sourced |
 | `exec_env` | UTF-8 locale | variables exported before every command |
 | `commit_worktree` | false | commit the working tree before grading, for verifiers that grade committed work only (DeepSWE) |
+| `outcome_policy` | commit-specific shared stage policy | only `fail` and `count_as_zero`; controls required-commit failures independently of attribution |
 | `record_git_state` | false | record whether HEAD moved and how many files are staged or untracked before grading |
 | `uncommit_worktree` | false | before grading, fold commits, staged edits and new files back into unstaged edits, for verifiers that grade `git diff` (SWE-bench Verified) |
 | `offline` | false | before the replay, make hostnames unresolvable in the sandbox, for traces captured with no network (SWE-bench Pro); grading runs in the resources server's own sandbox and stays online |
+| `relay` | false | post-trained candidates: relay the harness's own request to a chat model server, as the reference did, instead of the base-model bridge; a function-calling reply with no tool call is answered with mini's tool-call error rather than resampled |
+| `tool_definitions_json` | none | the tool schema `relay` sends on the function-calling wire (base_model renders its own) |
+| `handover` | target | `target`: hand over at the decisive turn T after replaying 1..T-1. `midpoint`: hand over halfway to T after replaying 1..floor((T-1)/2), adding the skipped turns to the budget so it still ends `max_forwards` turns past T |
+| `handover_fraction` | 0.5 | where the `midpoint` handover sits: after replaying 1..floor(fraction * (T-1)) |
+| `forward_budget` | none | a fixed number of turns after the handover for every row, replacing the per-row budget (the post-trained arms set one per benchmark) |
 | `replay_through_target` | false | gold check, below |
+
+## Required-commit outcomes
+
+When `commit_worktree` is enabled, a failed required commit never contributes a stale verifier score. Later
+Git mutations are skipped, and verification is still attempted to release the resources server's sandbox.
+
+The `outcome_policy` uses Gym's shared `StageOutcomePolicyConfig`. Preparing the commit belongs to `verification`;
+a forwarded typed failure keeps its known originating stage. Defaults count `git_worktree_commit_rejected` as
+zero/unmasked with a `model` attribution convention; provider and transport failures are ungraded/masked. The kind
+records the observed nonzero Git exit, not proof of model responsibility. Action and attribution are independently
+configurable. The result saves `failure_outcome_action`, `failure_outcome_attribution`, and the structured
+`_ng_failure_id` / `_ng_failure_events` report, including preserved provider event IDs and explicit causes.
+
+To leave a rejected commit ungraded and classify its responsibility as unknown:
+
+```yaml
+outcome_policy:
+  by_stage:
+    verification:
+      by_failure_kind:
+        git_worktree_commit_rejected: fail
+  classification:
+    by_stage:
+      verification:
+        by_failure_kind:
+          git_worktree_commit_rejected: unknown
+```
+
+Only `fail` and `count_as_zero` are supported at this boundary. Configuring `retry` or `verify` fails validation;
+commit preparation does not inherit the shared verifier retry or agent OOM counting defaults. Success keeps the
+verifier's measured reward. These settings apply to the required-commit boundary, not failures while replaying
+or generating candidate commands.
 
 ## Validating a pool
 
 Both checks take no model turns, so run them at `num_repeats` 1:
 
-- **gold check** (`replay_through_target: true`): replays turns 1..T; every row must resolve.
+- **gold check** (`replay_through_target: true`): replays turns 1..T, then the row's `prefix_pass_k.suffix` (turns
+  T+1..N) where it carries one, for pools whose decisive turn is not the last one the task needs; every row must resolve.
 - **contamination screen** (`max_forwards: 0`): replays turns 1..T-1; no row may resolve.
 
 A pass@K of 0 is more often a broken replay than a weak model.
 
 ## Per-rollout diagnostics
 
-Every rollout row also carries `forwards`, `unparsed_forwards`, `truncated_forwards` (unparsed forwards cut off at
-`max_tokens`), `context_overflow`, `exec_errors` (a command the sandbox failed to run at all; it aborts the attempt and masks the sample),
+Every rollout row of the agent's `/run` (in agent sessions, the JSON in `response.metadata.prefix_pass_k`) carries `forwards`, `unparsed_forwards`, `truncated_forwards` (unparsed forwards cut off at
+`max_tokens`), `context_overflow`, `exec_errors` (command execution failures; replay/generation failures abort and mask the sample,
+while required-commit failures follow `outcome_policy`),
 `submitted`, and `prefix_observations_compared` / `prefix_observations_identical` (replay fidelity against the captured
 observations).
 
@@ -57,8 +129,9 @@ Two fields make a rollout re-gradable without the model:
 
 ## Usage
 
-See `benchmarks/prefix_pass_k/README.md`: `verified.yaml` (SWE-bench Verified, backticks) and `deepswe.yaml`
-(DeepSWE, function calling).
+See `benchmarks/prefix_pass_k/README.md`: `verified.yaml` (SWE-bench Verified, backticks), `deepswe.yaml`
+(DeepSWE, function calling) and `pro.yaml` (SWE-bench Pro, backticks), which run from the agent's `/run`, and
+`automationbench.yaml` (AutomationBench, function calling, agent sessions).
 
 ## Tests
 

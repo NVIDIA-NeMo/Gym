@@ -24,6 +24,7 @@ from nemo_gym.agents import (
     AgentOutcome,
     AgentSeedRejectedError,
     AgentSeedSessionRequest,
+    AgentSessionConflictError,
     AgentSessionSetupError,
     AgentSessionState,
     BaseResponsesAPIAgentConfig,
@@ -32,6 +33,7 @@ from nemo_gym.agents import (
     SandboxNetworkAccess,
     SandboxSession,
     SimpleResponsesAPIAgent,
+    check_sandbox_access_env,
     resolve_agent_timeout,
     restrict_sandbox_network,
 )
@@ -191,6 +193,8 @@ class QwenCodeAgent(SimpleResponsesAPIAgent):
                 raise AgentSeedRejectedError("Qwen Code requires direct SandboxAccess")
             if access.user is not None:
                 raise AgentSeedRejectedError("Qwen Code does not support a SandboxAccess user override")
+            # Variables with these prefixes could redirect Qwen Code's configuration or model calls.
+            check_sandbox_access_env(access, harness="Qwen Code", reserved_prefixes=("QWEN_", "OPENAI_"))
             provider_ref = access.connection.provider_config_ref
             workdir = access.workdir
         path = PurePosixPath(workdir) if isinstance(workdir, str) else None
@@ -375,11 +379,8 @@ class QwenCodeAgent(SimpleResponsesAPIAgent):
 
     def _env(self, state: QwenSession) -> dict[str, str]:
         access = state.request.sandbox_access
-        env = {
-            key: value
-            for key, value in (access.env if access else {}).items()
-            if not key.startswith(("QWEN_", "OPENAI_")) and key != API_KEY_ENV
-        }
+        # SandboxAccess.env, which the seed has checked with check_sandbox_access_env.
+        env = access.env if access else {}
         # Qwen Code's settings, agents and transcripts live in the session directory, so tool shells keep the task's HOME.
         return env | {
             "QWEN_HOME": state.qwen_home,
@@ -534,15 +535,17 @@ class QwenCodeAgent(SimpleResponsesAPIAgent):
         if not isinstance(state, QwenSession):
             raise TypeError("Expected QwenSession")
         if request.path_params.get("rollout_id") != state.request.episode_id.capture_key:
-            raise HTTPException(409, "Qwen Code activation must use its seeded rollout route")
+            raise AgentSessionConflictError("Qwen Code activation must use its seeded rollout route")
         if state.session.closing:
-            raise HTTPException(409, "Qwen Code session is closing")
+            raise AgentSessionConflictError("Qwen Code session is closing")
         self._conversation(body)
         if state.task is None:
             state.activation_request = body.model_copy(deep=True)
             state.task = asyncio.create_task(self._activate(state, state.activation_request))
         elif body != state.activation_request:
-            raise HTTPException(409, "Qwen Code sessions support one activation; retries must repeat the same request")
+            raise AgentSessionConflictError(
+                "Qwen Code sessions support one activation; retries must repeat the same request"
+            )
         return (await asyncio.shield(state.task)).model_copy(deep=True)
 
     async def run(self, body: BaseRunRequest = Body()) -> BaseVerifyResponse:

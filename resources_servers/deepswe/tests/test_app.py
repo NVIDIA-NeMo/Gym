@@ -2,7 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
+import json
 import re
+import shutil
+import subprocess
+import tarfile
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, call
@@ -10,15 +14,17 @@ from unittest.mock import AsyncMock, MagicMock, call
 import pytest
 import yaml
 from fastapi.testclient import TestClient
+from omegaconf import OmegaConf
 from pytest import MonkeyPatch
 
 import resources_servers.deepswe.app as app_module
 from nemo_gym.client import SESSION_ID_KEY, ServerClient
-from nemo_gym.config import ModelServerRef
+from nemo_gym.config import GlobalConfigDictParser, GlobalConfigDictParserConfig, ModelServerRef
 from nemo_gym.core import (
     ENVIRONMENT_SERVER_FAILED,
     PROVIDER_IO_TIMEOUT,
     PROVIDER_OOM_KILLED,
+    PROVIDER_REQUEST_REJECTED,
     SESSION_LOST,
     VERIFIER_ERROR,
     EpisodeId,
@@ -29,9 +35,12 @@ from nemo_gym.core import (
     RequestFailureLog,
     SandboxFailureDetails,
     TaskId,
+    choose_stage_outcome,
     failure_kinds,
     failure_report_for,
+    is_policy_counted_zero,
 )
+from nemo_gym.rollouts.rollout_recovery import applied_failure_class
 from nemo_gym.sandbox import AsyncSandbox, SandboxResources
 from nemo_gym.server_runtime import (
     ResourcesCloseSessionRequest,
@@ -40,6 +49,7 @@ from nemo_gym.server_runtime import (
 )
 from nemo_gym.trajectory import NG_AGENT_SANDBOX_OBSERVATION_KEY, SandboxObservation
 from resources_servers.deepswe.app import (
+    TEST_DEADLINE,
     DeepSWEResourcesServer,
     DeepSWEResourcesServerConfig,
     DeepSWESeedSessionRequest,
@@ -66,9 +76,12 @@ def _config(
     *,
     golden: bool = True,
     agent_policy: dict | None = None,
+    verification_policy: dict | None = None,
     classification: dict | None = None,
+    agent_runtime_path: Path | str | None = None,
 ) -> DeepSWEResourcesServerConfig:
     return DeepSWEResourcesServerConfig(
+        **({"agent_runtime_path": agent_runtime_path} if agent_runtime_path is not None else {}),
         host="0.0.0.0",
         port=8080,
         entrypoint="",
@@ -77,7 +90,16 @@ def _config(
         expected_task_count=1,
         is_verifying_golden_patch=golden,
         outcome_policy={
-            **({"by_stage": {"agent": agent_policy}} if agent_policy else {}),
+            **(
+                {
+                    "by_stage": {
+                        **({"agent": agent_policy} if agent_policy else {}),
+                        **({"verification": verification_policy} if verification_policy else {}),
+                    }
+                }
+                if agent_policy or verification_policy
+                else {}
+            ),
             **({"classification": classification} if classification else {}),
         },
         sandbox_provider="test",
@@ -86,15 +108,16 @@ def _config(
 
 
 def test_agent_failure_policy_uses_shared_defaults_and_accepts_partial_rules(task_assets: Path) -> None:
+    shared = {PROVIDER_OOM_KILLED: OutcomeAction.COUNT_AS_ZERO, PROVIDER_REQUEST_REJECTED: OutcomeAction.FAIL}
     default = _config(task_assets).outcome_policy.by_stage["agent"]
     assert default.default_action == OutcomeAction.FAIL
-    assert default.by_failure_kind == {PROVIDER_OOM_KILLED: OutcomeAction.COUNT_AS_ZERO}
+    assert default.by_failure_kind == shared
     assert default.by_status_code == {}
     override = _config(
         task_assets, agent_policy={"by_failure_kind": {PROVIDER_OOM_KILLED: "count_as_zero"}}
     ).outcome_policy.by_stage["agent"]
     assert override.default_action == OutcomeAction.FAIL
-    assert override.by_failure_kind == {PROVIDER_OOM_KILLED: OutcomeAction.COUNT_AS_ZERO}
+    assert override.by_failure_kind == shared
 
 
 @pytest.mark.parametrize("action", ["verify", "retry"])
@@ -530,7 +553,7 @@ async def test_verifier_reward_json_must_hold_a_binary_reward(
         artifacts["reward.json"] = reward_json
 
     async def execute(command: str, **_kwargs: object) -> SimpleNamespace:
-        if command == "bash /tests/test.sh":
+        if "bash /tests/test.sh" in command:
             return SimpleNamespace(return_code=0, error_type=None, stdout="", stderr="")
         assert command.startswith("test -f /logs/verifier/")
         return SimpleNamespace(return_code=0 if command.rsplit("/", 1)[1] in artifacts else 1, error_type=None)
@@ -924,7 +947,7 @@ async def test_confirmed_agent_sandbox_oom_applies_policy_without_collecting_or_
     assert response.failure_report.failure_id == (None if counted else original_id)
     fields = response.model_dump(mode="json")
     from nemo_gym.core import FailureReportRow
-    from nemo_gym.orchestration.recovery import _scored_kind, status_fault_kind
+    from nemo_gym.eval.recovery.trials import _scored_kind, status_fault_kind
 
     # Persist the applied decision without changing canonical facts or inferring model fault.
     saved_row = fields | FailureReportRow.fields(response.failure_report)
@@ -1094,7 +1117,9 @@ async def test_verifier_status_timeout_propagates_without_scoring(
 
     assert caught.value is error
     sandbox.exec.assert_awaited_once_with(
-        "bash /tests/test.sh", cwd="/app", timeout_s=task.config.verifier.timeout_sec
+        app_module._verifier_command(task.config.verifier.timeout_sec),
+        cwd="/app",
+        timeout_s=task.config.verifier.timeout_sec + 90,
     )
 
 
@@ -1114,7 +1139,9 @@ async def test_unclassified_verifier_timeout_preserves_its_exception(
         await server._run_verifier(sandbox, task, b"valid patch\n", tmp_path)
     assert caught.value is error
     sandbox.exec.assert_awaited_once_with(
-        "bash /tests/test.sh", cwd="/app", timeout_s=task.config.verifier.timeout_sec
+        app_module._verifier_command(task.config.verifier.timeout_sec),
+        cwd="/app",
+        timeout_s=task.config.verifier.timeout_sec + 90,
     )
 
 
@@ -1140,7 +1167,7 @@ async def test_non_oom_verifier_failure_never_returns_an_unmasked_main_row(
 
         async def execute(command: str, **_kwargs: object) -> SimpleNamespace:
             return SimpleNamespace(
-                return_code=0 if command == "bash /tests/test.sh" else 1,
+                return_code=0 if "bash /tests/test.sh" in command else 1,
                 error_type=None,
                 stdout="",
                 stderr="",
@@ -1190,9 +1217,10 @@ async def test_verifier_requires_completed_command_and_valid_artifacts(
     sandbox = AsyncMock()
 
     async def execute(command: str, **_kwargs: object) -> SimpleNamespace:
-        if command == "bash /tests/test.sh":
+        if "bash /tests/test.sh" in command:
             return SimpleNamespace(return_code=return_code, error_type=error_type, stdout="", stderr="")
-        assert command.startswith("test -f /logs/verifier/")
+        if not command.startswith("test -f /logs/verifier/"):
+            return SimpleNamespace(return_code=1, error_type=None)  # the command saved no exit status
         return SimpleNamespace(return_code=0, error_type=None)
 
     async def download(remote_path: str, local_path: Path) -> None:
@@ -1212,6 +1240,293 @@ async def test_verifier_requires_completed_command_and_valid_artifacts(
     else:
         assert expected_error in (result.verifier_error or "")
     assert sandbox.download.await_count == (0 if error_type == "timeout" else 3)
+
+
+@pytest.mark.parametrize("golden", [False, True])
+async def test_a_patch_that_does_not_apply_is_a_graded_zero_unless_it_is_the_golden_patch(
+    task_assets: Path, tmp_path: Path, monkeypatch: MonkeyPatch, golden: bool
+) -> None:
+    server = DeepSWEResourcesServer(
+        config=_config(task_assets, golden=golden), server_client=MagicMock(spec=ServerClient)
+    )
+    monkeypatch.setattr(server, "_stage_verifier", AsyncMock())
+    sandbox = AsyncMock()
+    # The grader's answer when git apply refuses the patch: reward 0 with apply_failed, and no CTRF report.
+    contents = {"reward.json": '{"reward": 0, "apply_failed": 1}', "run.log": "model.patch failed to apply"}
+
+    async def execute(command: str, **_kwargs: object) -> SimpleNamespace:
+        if "bash /tests/test.sh" in command:
+            return SimpleNamespace(return_code=0, error_type=None, stdout="", stderr="")
+        present = any(command == f"test -f /logs/verifier/{name}" for name in contents)
+        return SimpleNamespace(return_code=0 if present else 1, error_type=None)
+
+    async def download(remote_path: str, local_path: Path) -> None:
+        local_path.write_text(contents[Path(remote_path).name])
+
+    sandbox.exec.side_effect = execute
+    sandbox.download.side_effect = download
+
+    result = await server._run_verifier(sandbox, server._task_store.get("example-task"), b"patch", tmp_path)
+
+    assert result.reward == 0.0
+    if golden:
+        # The reference patch must apply, so a refused golden patch means the task itself is broken.
+        assert result.evaluation_completed is False
+        assert result.verifier_error == "Verifier did not produce /logs/verifier/ctrf.json"
+    else:
+        assert result.evaluation_completed is True
+        assert result.apply_failed is True
+        assert result.verifier_error is None
+
+
+TIMEOUT_NOTICE = "timeout: sending signal TERM to command \u2018bash\u2019"
+
+
+def _test_run(return_code: int, *, error_type: str | None = None, notice: bool = True):
+    """A fake verifier sandbox exec: the test command ends as given, and no verifier artifact exists."""
+
+    async def execute(command: str, **_kwargs: object) -> SimpleNamespace:
+        if "bash /tests/test.sh" not in command:
+            return SimpleNamespace(return_code=1, error_type=None)  # no verifier artifact and no saved exit status
+        output = "tests/test_mux.py::TestFlowControl::test_sender_pauses \n"
+        return SimpleNamespace(
+            return_code=return_code,
+            error_type=error_type,
+            stdout=output + (TIMEOUT_NOTICE + "\n" if notice else ""),
+            stderr=None,
+        )
+
+    return execute
+
+
+@pytest.mark.parametrize("return_code", [124, 137], ids=["term", "term-then-kill"])
+@pytest.mark.parametrize("golden", [False, True], ids=["model-patch", "golden-patch"])
+async def test_tests_stopped_at_their_limit_score_the_model_patch_zero_and_leave_a_golden_patch_ungraded(
+    task_assets: Path, tmp_path: Path, monkeypatch: MonkeyPatch, golden: bool, return_code: int
+) -> None:
+    server = DeepSWEResourcesServer(
+        config=_config(task_assets, golden=golden), server_client=MagicMock(spec=ServerClient)
+    )
+    monkeypatch.setattr(server, "_stage_verifier", AsyncMock())
+    sandbox = AsyncMock()
+    sandbox.exec.side_effect = _test_run(return_code)
+    task = server._task_store.get("example-task")
+    limit = task.config.verifier.timeout_sec
+
+    result = await server._run_verifier(sandbox, task, b"patch", tmp_path)
+
+    command = sandbox.exec.await_args_list[0]
+    assert command.args[0] == (
+        f"mkdir -p /logs/gym-verifier && {{ if command -v timeout >/dev/null 2>&1; then timeout --verbose "
+        f"--kill-after=30 {limit:g} bash /tests/test.sh; else bash /tests/test.sh; fi; }} "
+        ">/logs/gym-verifier/output.log 2>&1; status=$?; "
+        "echo $status >/logs/gym-verifier/exit.tmp && mv -f /logs/gym-verifier/exit.tmp /logs/gym-verifier/exit; "
+        "cat /logs/gym-verifier/output.log; exit $status"
+    )
+    assert command.kwargs["timeout_s"] == limit + 90
+    assert result.reward == 0.0
+    assert result.verifier_exit_code == return_code
+    assert TIMEOUT_NOTICE in (result.test_output or "")
+    sandbox.download.assert_not_awaited()
+    if golden:
+        assert result.evaluation_completed is False
+        assert result.verifier_error == f"Tests did not finish within {limit:g}s on the golden patch"
+        assert result.verifier_timeout_s is None
+    else:
+        assert result.evaluation_completed is True
+        assert result.verifier_error is None
+        assert result.verifier_timeout_s == limit
+
+
+@pytest.mark.parametrize(
+    "return_code,error_type,notice",
+    [
+        (124, "timeout", False),  # a provider timeout, which may mean the command never ran (Daytona, OpenShell)
+        (124, "timeout", True),
+        (124, None, False),  # exit 124 without the timeout notice: not a confirmed deadline (no timeout binary)
+        (137, None, False),  # killed by something else, for example the OOM killer
+    ],
+    ids=["provider-timeout", "provider-timeout-with-notice", "exit-124-without-notice", "kill-without-notice"],
+)
+async def test_an_unconfirmed_deadline_stays_an_ungraded_masked_result(
+    task_assets: Path, monkeypatch: MonkeyPatch, return_code: int, error_type: str | None, notice: bool
+) -> None:
+    server, verifier_sandbox = _verify_server(task_assets, monkeypatch)
+    verifier_sandbox.exec.side_effect = _test_run(return_code, error_type=error_type, notice=notice)
+
+    response, _ = await _verify(server)
+
+    assert response.evaluation_completed is False and response.mask_sample is True
+    assert response.failure_kind == VERIFIER_ERROR
+    assert response.verifier_timeout_s is None
+
+
+async def test_a_lost_exec_stream_is_graded_from_the_exit_status_the_command_saved(
+    task_assets: Path, monkeypatch: MonkeyPatch
+) -> None:
+    server, verifier_sandbox = _verify_server(task_assets, monkeypatch)
+    saved = {
+        "exit": "124\n",
+        "output.log": f"tests/test_mux.py::TestFlowControl::test_sender_pauses \n{TIMEOUT_NOTICE}\n",
+    }
+
+    async def execute(command: str, **_kwargs: object) -> SimpleNamespace:
+        if "bash /tests/test.sh" in command:
+            # The provider ended the stream at its own bound, after the tests had already stopped.
+            return SimpleNamespace(return_code=125, error_type="timeout", stdout="Stream removed", stderr=None)
+        if command.startswith("test -f /logs/verifier/"):
+            return SimpleNamespace(return_code=1, error_type=None)
+        return SimpleNamespace(return_code=0, error_type=None)
+
+    async def download(remote_path: str, local_path: Path) -> None:
+        local_path.write_text(saved[Path(remote_path).name], encoding="utf-8")
+
+    verifier_sandbox.exec.side_effect = execute
+    verifier_sandbox.download.side_effect = download
+
+    response, log = await _verify(server)
+
+    assert response.evaluation_completed is True and response.mask_sample is False
+    assert response.verifier_exit_code == 124
+    _assert_deadline_observed(response, log, server)
+
+
+def _verify_server(task_assets: Path, monkeypatch: MonkeyPatch, **policy: dict) -> tuple:
+    server = DeepSWEResourcesServer(
+        config=_config(task_assets, golden=False, **policy), server_client=MagicMock(spec=ServerClient)
+    )
+    agent_sandbox = AsyncMock()
+    agent_sandbox.serialize.return_value = {"sandbox_id": "agent-sandbox", "workdir": "/app"}
+    verifier_sandbox = AsyncMock()
+    monkeypatch.setattr(server, "_create_sandbox", AsyncMock(side_effect=[agent_sandbox, *[verifier_sandbox] * 3]))
+    monkeypatch.setattr(server, "_collect_model_patch", AsyncMock(return_value=b"agent patch\n"))
+    monkeypatch.setattr(server, "_stage_verifier", AsyncMock())
+    return server, verifier_sandbox
+
+
+def _assert_deadline_observed(response: DeepSWEVerifyResponse, log, server: DeepSWEResourcesServer) -> None:
+    """The same deadline evidence is recorded whichever action the policy selects."""
+    limit = server._task_store.get("example-task").config.verifier.timeout_sec
+    assert response.reward == 0.0
+    assert response.failure_kind == TEST_DEADLINE
+    assert response.failure_reason == f"Tests did not finish within {limit:g}s on the model's patch"
+    assert response.verifier_timeout_s == limit
+    assert response.verification_attempts == 1 and response.inconclusive_attempts == []
+    assert [(event.failure_kind, event.stage) for event in log.report.events.values()] == [
+        (TEST_DEADLINE, "verification")
+    ]
+
+
+async def test_a_model_patch_that_hangs_the_tests_is_a_counted_zero_by_default(
+    task_assets: Path, monkeypatch: MonkeyPatch
+) -> None:
+    server, verifier_sandbox = _verify_server(task_assets, monkeypatch)
+    verifier_sandbox.exec.side_effect = _test_run(124)
+
+    response, log = await _verify(server)
+
+    assert response.evaluation_completed is True and response.mask_sample is False
+    assert response.failure_outcome_action == OutcomeAction.COUNT_AS_ZERO
+    assert response.failure_outcome_attribution == FailureClass.MODEL
+    _assert_deadline_observed(response, log, server)
+    verifier_sandbox.stop.assert_awaited_once()
+    # The saved row keeps the applied decision, so a reader does not infer it from the evidence. Read it back
+    # from its JSON, as the collection does: these are the facts the accounting counts as a scored zero.
+    row = json.loads(response.model_dump_json())
+    assert is_policy_counted_zero(row) and applied_failure_class(row) == FailureClass.MODEL
+    assert row["failure_kind"] == TEST_DEADLINE and row["evaluation_completed"] is True
+    assert (row["failure_outcome_action"], row["failure_outcome_attribution"]) == ("count_as_zero", "model")
+    assert row["mask_sample"] is False and row["reward"] == 0.0 and row.get("_ng_failure_class") is None
+
+
+@pytest.mark.parametrize(
+    "policy",
+    [
+        {"default_action": "fail"},  # the configuration of the review, verbatim
+        {"by_failure_class": {"model": "fail"}},
+        {"default_action": "fail", "by_failure_class": {"evaluation": "retry"}},
+    ],
+    ids=["default-action-fail", "model-class-fail", "default-action-fail-with-other-rules"],
+)
+async def test_an_explicit_fail_for_the_stage_leaves_a_test_deadline_ungraded(
+    task_assets: Path, monkeypatch: MonkeyPatch, policy: dict
+) -> None:
+    server, verifier_sandbox = _verify_server(task_assets, monkeypatch, verification_policy=policy)
+    verifier_sandbox.exec.side_effect = _test_run(124)
+
+    response, log = await _verify(server)
+
+    assert response.evaluation_completed is False and response.mask_sample is True
+    assert response.failure_outcome_action == OutcomeAction.FAIL
+    _assert_deadline_observed(response, log, server)
+    row = json.loads(response.model_dump_json())
+    assert not is_policy_counted_zero(row) and applied_failure_class(row) == FailureClass.MODEL
+    assert row["mask_sample"] is True and row["evaluation_completed"] is False
+
+
+@pytest.mark.parametrize(
+    "policy,action",
+    [
+        ({"default_action": "retry"}, "count_as_zero"),  # the shared default; a deadline is never run again
+        ({"by_failure_class": {"model": "retry"}}, "count_as_zero"),
+        ({"default_action": "fail", "by_failure_kind": {TEST_DEADLINE: "count_as_zero"}}, "count_as_zero"),
+        ({"by_failure_kind": {TEST_DEADLINE: "fail"}}, "fail"),
+        ({"default_action": "retry", "by_failure_kind": {TEST_DEADLINE: "fail"}}, "fail"),
+    ],
+    ids=["default-retry", "model-class-retry", "kind-rule-beats-fail", "kind-rule-fail", "kind-rule-beats-retry"],
+)
+async def test_the_deadlines_own_rule_and_an_explicit_fail_decide_over_the_boundary_default(
+    task_assets: Path, monkeypatch: MonkeyPatch, policy: dict, action: str
+) -> None:
+    server, verifier_sandbox = _verify_server(task_assets, monkeypatch, verification_policy=policy)
+    verifier_sandbox.exec.side_effect = _test_run(124)
+
+    response, _ = await _verify(server)
+
+    assert response.failure_outcome_action == action
+    assert response.mask_sample is (action == "fail")
+
+
+def test_the_deadline_default_is_a_counted_zero_without_any_policy_configured(task_assets: Path) -> None:
+    config = _config(task_assets).model_dump()
+    config.pop("outcome_policy")
+    built = DeepSWEResourcesServerConfig(**config)
+
+    decision = choose_stage_outcome(
+        failure_kind=TEST_DEADLINE, http_status=None, stage="verification", config=built.outcome_policy
+    )
+    assert (decision.action, decision.attribution) == (OutcomeAction.COUNT_AS_ZERO, FailureClass.MODEL)
+    # The stage's other rules keep the shared defaults for inconclusive attempts.
+    other = choose_stage_outcome(
+        failure_kind="verifier_error", http_status=None, stage="verification", config=built.outcome_policy
+    )
+    assert other.action == OutcomeAction.RETRY
+
+
+@pytest.mark.parametrize(
+    "policy,message",
+    [
+        ({"by_failure_kind": {TEST_DEADLINE: "retry"}}, "a confirmed test deadline is never run again"),
+        ({"by_failure_kind": {TEST_DEADLINE: "verify"}}, "a confirmed test deadline is never run again"),
+        ({"by_failure_kind": {"verifier_error": "count_as_zero"}}, "verification policy supports only fail, retry"),
+        ({"by_failure_class": {"model": "count_as_zero"}}, "verification policy supports only fail, retry"),
+        ({"default_action": "count_as_zero"}, "verification policy supports only fail, retry"),
+    ],
+)
+def test_a_verification_policy_cannot_retry_a_deadline_or_count_other_zeros(
+    task_assets: Path, policy: dict, message: str
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        _config(task_assets, verification_policy=policy)
+
+
+def test_the_deadline_is_classified_as_the_models_and_a_classification_override_keeps_that(task_assets: Path) -> None:
+    kinds = _config(task_assets).outcome_policy.classification.by_stage["verification"].by_failure_kind
+    assert kinds == {TEST_DEADLINE: FailureClass.MODEL}
+    other = _config(
+        task_assets, classification={"by_stage": {"verification": {"by_failure_kind": {"custom:kind": "model"}}}}
+    ).outcome_policy.classification.by_stage["verification"]
+    assert other.by_failure_kind == {TEST_DEADLINE: FailureClass.MODEL, "custom:kind": FailureClass.MODEL}
 
 
 @pytest.mark.parametrize("status", [(1, None), (124, "timeout"), (2, None)])
@@ -1600,6 +1915,330 @@ def test_a_missing_ripgrep_refuses_to_start_the_server(task_assets: Path, tmp_pa
         DeepSWEResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
 
 
+def _node_runtime(root: Path) -> Path:
+    """A runtime laid out like the harness installers': an executable, a relative link to it and a data file."""
+    (root / "node" / "bin").mkdir(parents=True)
+    (root / "node" / "bin" / "node").write_bytes(b"#!/bin/sh\necho node\n")
+    (root / "node" / "bin" / "node").chmod(0o755)
+    (root / "openclaw").mkdir()
+    (root / "openclaw" / "package.json").write_text('{"version": "2026.6.11"}')
+    (root / "openclaw" / "node").symlink_to("../node/bin/node")
+    return root
+
+
+async def _run_agent_setup(server: DeepSWEResourcesServer, sandbox: AsyncMock, monkeypatch: MonkeyPatch) -> None:
+    monkeypatch.setattr(app_module, "get_global_config_dict", lambda: {})
+    monkeypatch.setattr(app_module, "resolve_provider_config", lambda *_: MagicMock())
+    monkeypatch.setattr(app_module, "resolve_provider_metadata", lambda *_: {})
+    monkeypatch.setattr(app_module, "AsyncSandbox", MagicMock(return_value=sandbox))
+    await server._create_sandbox(server._task_store.get("example-task"), phase="agent")
+    await sandbox.start_with_setup.await_args.args[1](sandbox)
+
+
+async def test_a_runtime_directory_is_packed_once_and_unpacked_into_the_agent_sandbox(
+    task_assets: Path, tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    runtime = _node_runtime(tmp_path / "pi-runtime")
+    server = DeepSWEResourcesServer(
+        config=_config(task_assets, golden=False, agent_runtime_path=runtime),
+        server_client=MagicMock(spec=ServerClient),
+    )
+    sandbox = AsyncMock()
+    sandbox.exec.return_value = SimpleNamespace(return_code=0, error_type=None, stderr="")
+
+    await _run_agent_setup(server, sandbox, monkeypatch)
+
+    archive, remote = sandbox.upload.await_args.args
+    assert archive.name == "runtime.tar.gz" and not archive.is_relative_to(runtime)
+    assert re.fullmatch(r"/tmp/nemo-gym-deepswe/\.runtime-[0-9a-f]{32}", remote)
+    with tarfile.open(archive) as tar:
+        members = {member.name: member for member in tar.getmembers()}
+    assert members["./node/bin/node"].mode & 0o777 == 0o755
+    assert members["./openclaw/node"].issym() and members["./openclaw/node"].linkname == "../node/bin/node"
+    assert {(member.uid, member.gid, member.uname) for member in members.values()} == {(0, 0, "root")}
+    unpacked = f"{remote}.d"
+    assert sandbox.exec.await_args == call(
+        f"(mkdir -- {unpacked} && tar -xzf {remote} -C {unpacked} && chmod 0755 /tmp/nemo-gym-deepswe {unpacked}"
+        f" && mv -f -- {unpacked} /tmp/nemo-gym-deepswe/runtime); status=$?; rm -rf -- {remote} {unpacked};"
+        " exit $status",
+        timeout_s=300,
+    )
+
+    # A second agent sandbox gets the same archive: the directory is packed once per server.
+    second = AsyncMock()
+    second.exec.return_value = SimpleNamespace(return_code=0, error_type=None, stderr="")
+    await _run_agent_setup(server, second, monkeypatch)
+    assert second.upload.await_args.args[0] == archive
+
+
+async def test_a_runtime_file_is_published_as_an_executable_after_ripgrep(
+    task_assets: Path, tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    ripgrep = tmp_path / "rg"
+    ripgrep.write_bytes(b"rg")
+    opencode = tmp_path / "opencode-linux-x64"
+    opencode.write_bytes(b"opencode")
+    config = _config(task_assets, golden=False, agent_runtime_path=opencode)
+    config.agent_ripgrep_path = ripgrep
+    server = DeepSWEResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+    sandbox = AsyncMock()
+    sandbox.exec.return_value = SimpleNamespace(return_code=0, error_type=None, stderr="")
+
+    await _run_agent_setup(server, sandbox, monkeypatch)
+
+    (rg_source, rg_remote), (source, remote) = [upload.args for upload in sandbox.upload.await_args_list]
+    assert (rg_source, source) == (ripgrep, opencode)
+    assert re.fullmatch(r"/tmp/nemo-gym-deepswe/\.runtime-[0-9a-f]{32}", remote)
+    assert sandbox.exec.await_args == call(
+        f"chmod 0755 /tmp/nemo-gym-deepswe {remote} && mv -f -- {remote} /tmp/nemo-gym-deepswe/runtime",
+        timeout_s=60,
+    )
+
+
+class _LocalShellSandbox:
+    """Runs the staging commands in a local shell, with uploads as copies, to check what they leave behind."""
+
+    def __init__(self) -> None:
+        self.commands: list[str] = []
+
+    async def exec(self, command: str, timeout_s: float) -> SimpleNamespace:
+        self.commands.append(command)
+        done = subprocess.run(["sh", "-c", command], capture_output=True, text=True, timeout=timeout_s)
+        return SimpleNamespace(return_code=done.returncode, error_type=None, stderr=done.stderr)
+
+    async def upload(self, source: Path, destination: str) -> None:
+        shutil.copyfile(source, destination)
+
+
+async def test_the_unpacked_runtime_keeps_its_tree_and_the_archive_is_removed(
+    task_assets: Path, tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    runtime = _node_runtime(tmp_path / "runtime")
+    runtime_dir = tmp_path / "sandbox-runtimes"
+    monkeypatch.setattr(app_module, "AGENT_RUNTIME_DIR", str(runtime_dir))
+    server = DeepSWEResourcesServer(
+        config=_config(task_assets, golden=False, agent_runtime_path=runtime),
+        server_client=MagicMock(spec=ServerClient),
+    )
+    sandbox = _LocalShellSandbox()
+    archive, unpack = server._agent_runtime
+
+    await server._stage_agent_file(sandbox, archive, name="runtime", label="agent runtime", unpack=unpack)
+
+    staged = runtime_dir / "runtime"
+    assert (staged / "node" / "bin" / "node").read_bytes() == b"#!/bin/sh\necho node\n"
+    assert (staged / "node" / "bin" / "node").stat().st_mode & 0o777 == 0o755
+    assert (staged / "openclaw" / "node").is_symlink()
+    assert subprocess.run([staged / "openclaw" / "node"], capture_output=True, text=True).stdout == "node\n"
+    assert sorted(path.name for path in runtime_dir.iterdir()) == ["runtime"]
+
+
+async def test_a_runtime_that_does_not_unpack_fails_setup_and_leaves_nothing(
+    task_assets: Path, tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    runtime_dir = tmp_path / "sandbox-runtimes"
+    monkeypatch.setattr(app_module, "AGENT_RUNTIME_DIR", str(runtime_dir))
+    server = DeepSWEResourcesServer(
+        config=_config(task_assets, golden=False), server_client=MagicMock(spec=ServerClient)
+    )
+    corrupt = tmp_path / "pi.tar.gz"
+    corrupt.write_bytes(b"not a gzip tar")
+
+    with pytest.raises(RuntimeError, match="DeepSWE could not stage agent runtime: return_code="):
+        await server._stage_agent_file(
+            _LocalShellSandbox(), corrupt, name="runtime", label="agent runtime", unpack=True
+        )
+
+    # Neither the uploaded archive nor the partial unpacking is left, and nothing is published.
+    assert list(runtime_dir.iterdir()) == []
+
+
+async def test_the_verifier_sandbox_gets_no_agent_runtime(
+    task_assets: Path, tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    server = DeepSWEResourcesServer(
+        config=_config(task_assets, golden=False, agent_runtime_path=_node_runtime(tmp_path / "codex-runtime")),
+        server_client=MagicMock(spec=ServerClient),
+    )
+    sandbox = AsyncMock()
+    monkeypatch.setattr(app_module, "get_global_config_dict", lambda: {})
+    monkeypatch.setattr(app_module, "resolve_provider_config", lambda *_: MagicMock())
+    monkeypatch.setattr(app_module, "resolve_provider_metadata", lambda *_: {})
+    monkeypatch.setattr(app_module, "AsyncSandbox", MagicMock(return_value=sandbox))
+    await server._create_sandbox(server._task_store.get("example-task"), phase="verifier")
+    await sandbox.start_with_setup.await_args.args[1](sandbox)
+    sandbox.upload.assert_not_awaited()
+
+
+def test_a_missing_agent_runtime_refuses_to_start_the_server(task_assets: Path, tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match=re.escape(f"agent_runtime_path is missing: {tmp_path / 'absent'}")):
+        DeepSWEResourcesServer(
+            config=_config(task_assets, agent_runtime_path=tmp_path / "absent"),
+            server_client=MagicMock(spec=ServerClient),
+        )
+
+
+def test_without_an_agent_runtime_nothing_is_packed(task_assets: Path, monkeypatch: MonkeyPatch) -> None:
+    pack = MagicMock()
+    monkeypatch.setattr(app_module, "_pack_runtime_directory", pack)
+    server = DeepSWEResourcesServer(config=_config(task_assets), server_client=MagicMock(spec=ServerClient))
+    assert server._agent_runtime is None
+    pack.assert_not_called()
+
+
+@pytest.mark.parametrize("blank", ["", "  "])
+def test_a_blank_agent_runtime_path_refuses_to_start(task_assets: Path, blank: str) -> None:
+    # As a Path, "" is "." and resolves to the Gym checkout.
+    with pytest.raises(ValueError, match=re.escape("agent_runtime_path is blank")):
+        _config(task_assets, agent_runtime_path=blank)
+
+
+@pytest.mark.parametrize("variable", [None, ""])
+def test_an_unset_or_empty_runtime_variable_stops_the_preset_server(
+    task_assets: Path, monkeypatch: MonkeyPatch, variable: str | None
+) -> None:
+    if variable is None:
+        monkeypatch.delenv("DEEPSWE_PI_RUNTIME", raising=False)
+    else:
+        monkeypatch.setenv("DEEPSWE_PI_RUNTIME", variable)
+    recipe = OmegaConf.load(_DEEPSWE_BENCHMARKS / "pi.yaml")
+    initial = OmegaConf.merge(recipe, GlobalConfigDictParserConfig.NO_MODEL_GLOBAL_CONFIG_DICT)
+    composed = OmegaConf.to_container(
+        GlobalConfigDictParser().parse_no_environment(initial_global_config_dict=initial), resolve=True
+    )
+    path = composed["deepswe_pi_resources_server"]["resources_servers"]["deepswe"]["agent_runtime_path"]
+
+    assert path == ""
+    with pytest.raises(ValueError, match=re.escape("agent_runtime_path is blank")):
+        _config(task_assets, agent_runtime_path=path)
+
+
+@pytest.mark.parametrize("held", ["gym checkout", "filesystem root", "tasks", "tasks parent"])
+def test_an_agent_runtime_holding_the_checkout_or_the_tasks_refuses_to_start(
+    task_assets: Path, monkeypatch: MonkeyPatch, held: str
+) -> None:
+    # A runtime directory is copied whole into every agent sandbox, where verifier tests and reference patches must
+    # never go.
+    pack = MagicMock()
+    monkeypatch.setattr(app_module, "_pack_runtime_directory", pack)
+    runtime = {
+        "gym checkout": Path("."),
+        "filesystem root": Path("/"),
+        "tasks": task_assets,
+        "tasks parent": task_assets.parent,
+    }[held]
+    refused = r"agent_runtime_path is .*, which holds the (Gym repository|DeepSWE tasks)"
+    with pytest.raises(ValueError, match=refused):
+        DeepSWEResourcesServer(
+            config=_config(task_assets, agent_runtime_path=runtime),
+            server_client=MagicMock(spec=ServerClient),
+        )
+    pack.assert_not_called()
+
+
+@pytest.mark.parametrize("inside", ["task file", "task directory", "link into the tasks"])
+def test_an_agent_runtime_inside_the_tasks_refuses_to_start(
+    task_assets: Path, tmp_path: Path, monkeypatch: MonkeyPatch, inside: str
+) -> None:
+    # A file or directory under the tasks would put a task's verifier tests or reference patch in the agent sandbox.
+    pack = MagicMock()
+    monkeypatch.setattr(app_module, "_pack_runtime_directory", pack)
+    task = task_assets / "example-task"
+    link = tmp_path / "runtime-link"
+    link.symlink_to(task / "solution", target_is_directory=True)
+    runtime = {"task file": task / "task.toml", "task directory": task / "tests", "link into the tasks": link}[inside]
+    with pytest.raises(ValueError, match=r"agent_runtime_path is .*, which is inside the DeepSWE tasks"):
+        DeepSWEResourcesServer(
+            config=_config(task_assets, agent_runtime_path=runtime),
+            server_client=MagicMock(spec=ServerClient),
+        )
+    pack.assert_not_called()
+
+
+_DEEPSWE_BENCHMARKS = Path(__file__).resolve().parents[3] / "benchmarks" / "deepswe"
+
+
+@pytest.mark.parametrize("harness,agent_type", [("pi", "pi_agent"), ("codex", "codex_agent")])
+def test_each_harness_recipe_binds_its_own_deepswe_instances(harness: str, agent_type: str) -> None:
+    recipe = yaml.safe_load((_DEEPSWE_BENCHMARKS / f"{harness}.yaml").read_text(encoding="utf-8"))
+    opencode = yaml.safe_load((_DEEPSWE_BENCHMARKS / "opencode.yaml").read_text(encoding="utf-8"))
+    resources_name = f"deepswe_{harness}_resources_server"
+    agent_name = f"deepswe_{harness}_agent"
+    resources = recipe[resources_name]["resources_servers"]["deepswe"]
+    agent = recipe[agent_name]["responses_api_agents"][agent_type]
+    environment = recipe[f"deepswe_{harness}_environment_server"]["environment_servers"]["single_agent_turn_legacy"]
+
+    assert recipe[resources_name]["_inherit_from"] == "deepswe_resources_server"
+    assert resources["allowed_agents"] == [agent_type]
+    # The harness calls the model server from the no-network agent sandbox, so its host is allowed there.
+    assert resources["sandbox_model_server"] == {"type": "responses_api_models", "name": "policy_model"}
+    assert agent["resources_server"] == {"type": "resources_servers", "name": resources_name}
+    assert environment["resources_server"]["name"] == resources_name
+    assert environment["agent_server"]["name"] == agent_name
+    # deepswe/opencode keeps the dataset on its resources server and routes the rows by taskset. A preset on
+    # single_agent_turn_legacy binds the same dataset to its agent, which routes the rows to its Environment Server.
+    opencode_datasets = opencode["deepswe_opencode_resources_server"]["resources_servers"]["deepswe"]["datasets"]
+    assert agent["datasets"] == [
+        {key: value for key, value in dataset.items() if key != "taskset"} for dataset in opencode_datasets
+    ]
+    # One runtime, staged at the fixed path the harness runs it from.
+    assert resources["agent_runtime_path"] == f'${{oc.env:DEEPSWE_{harness.upper()}_RUNTIME,""}}'
+    assert agent["sandbox_runtime_dir"] == app_module.AGENT_RUNTIME
+
+
+def test_every_harness_preset_is_allowed_and_shares_the_one_deepswe_manifest() -> None:
+    # A config that only changes the harness is a preset of the DeepSWE taskset, not a benchmark of its own: it has no
+    # manifest, and the resources server's allowed_agents lists its harness.
+    config_path = Path(__file__).resolve().parents[1] / "configs" / "deepswe.yaml"
+    config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    allowed = config["deepswe_resources_server"]["resources_servers"]["deepswe"]["allowed_agents"]
+
+    assert {f"{path.stem}_agent" for path in _DEEPSWE_BENCHMARKS.glob("*.yaml")} <= set(allowed)
+    assert [path.parent.name for path in _DEEPSWE_BENCHMARKS.glob("*/manifest.yaml")] == ["opencode"]
+
+
+@pytest.mark.parametrize(
+    "harness,agent_type", [("opencode", "opencode_agent"), ("pi", "pi_agent"), ("codex", "codex_agent")]
+)
+def test_each_harness_recipe_admits_every_episode_at_once(harness: str, agent_type: str) -> None:
+    # A harness agent takes its concurrency slot once the episode's agent sandbox is up and its deadline is running,
+    # so an episode past a smaller inherited limit waits until it times out.
+    recipe = OmegaConf.load(_DEEPSWE_BENCHMARKS / f"{harness}.yaml")
+    initial = OmegaConf.merge(recipe, GlobalConfigDictParserConfig.NO_MODEL_GLOBAL_CONFIG_DICT)
+    config = OmegaConf.to_container(
+        GlobalConfigDictParser().parse_no_environment(initial_global_config_dict=initial), resolve=True
+    )
+
+    assert config[f"deepswe_{harness}_agent"]["responses_api_agents"][agent_type].get("concurrency") == 1024
+
+
+@pytest.mark.parametrize("harness,agent_type", [("pi", "pi_agent"), ("codex", "codex_agent")])
+def test_each_runtime_copying_preset_admits_episodes_before_their_deadline_starts(
+    harness: str, agent_type: str
+) -> None:
+    # Every agent sandbox receives the harness runtime, at most two at a time, while its episode's deadline runs. An
+    # episode waits for admission before its deadline starts, so the admission limit bounds how long the last copy of a
+    # full burst waits.
+    recipe = yaml.safe_load((_DEEPSWE_BENCHMARKS / f"{harness}.yaml").read_text(encoding="utf-8"))
+    base = yaml.safe_load(
+        (Path(__file__).resolve().parents[1] / "configs" / "deepswe.yaml").read_text(encoding="utf-8")
+    )
+    environment = recipe[f"deepswe_{harness}_environment_server"]["environment_servers"]["single_agent_turn_legacy"]
+    agent = recipe[f"deepswe_{harness}_agent"]["responses_api_agents"][agent_type]
+    admitted = environment["max_concurrent_episodes"]
+    episode = environment["default_episode_timeout_seconds"]
+
+    # At 40 s per copy (Codex's archive is about 370 MB), the last copy leaves the agent's whole budget and an hour for
+    # sandbox start, patch collection and verification.
+    assert admitted / 2 * 40 + agent["timeout"] + 3600 <= episode
+    # The queue outlasts a whole run, one full admission at a time, even if every episode used its full bound.
+    rows = (
+        base["deepswe_resources_server"]["resources_servers"]["deepswe"]["expected_task_count"]
+        * agent["datasets"][0]["num_repeats"]
+    )
+    assert environment["queue_timeout_seconds"] >= -(-rows // admitted) * episode
+
+
 @pytest.mark.parametrize("return_code,error_type", [(1, None), (0, "timeout")])
 async def test_failed_patch_capture_is_never_downloaded(
     task_assets: Path, return_code: int, error_type: str | None
@@ -1918,18 +2557,18 @@ async def test_verifier_uses_shared_class_override_for_actions_and_saved_result(
 def _environment_seed(
     session_id: str = "resources-session-1", task: str = "example-task"
 ) -> ResourcesSeedSessionRequest:
-    """The seed single_agent_turn_legacy sends for a prepared DeepSWE row."""
+    """The seed single_agent_turn sends for a prepared DeepSWE row."""
     row = _request()
     return ResourcesSeedSessionRequest(
         resources_session_id=session_id,
         episode_id=EpisodeId(rollout_id="rollout-1"),
-        task_id=TaskId(taskset="deepswe_opencode_resources_server", task_id=task),
+        task_id=TaskId(taskset="deepswe", task_id=task),
         task_data={key: row[key] for key in ("task_id", "image", "verifier_metadata")} | {"split": "test"},
     )
 
 
 def _environment_verify_body(seed: ResourcesSeedSessionRequest) -> dict:
-    """The flat verify body single_agent_turn_legacy sends with the seed's session cookie."""
+    """The verify body single_agent_turn sends with the seed's session cookie."""
     return seed.task_data | {key: _request()[key] for key in ("responses_create_params", "response")}
 
 

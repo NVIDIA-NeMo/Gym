@@ -45,6 +45,7 @@ from nemo_gym.sandbox import (
     resolve_provider_config,
     resolve_provider_metadata,
 )
+from nemo_gym.sandbox.utils import rewrite_image
 from nemo_gym.server_runtime import (
     BaseResourcesServerConfig,
     BaseSeedSessionResponse,
@@ -54,10 +55,12 @@ from nemo_gym.server_runtime import (
     ResourcesCloseSessionResponse,
     ResourcesSeedSessionRequest,
     ResourcesSeedSessionResponse,
+    ResourcesSessionConflictError,
     ReverifyMode,
     SimpleResourcesServer,
 )
 from nemo_gym.utils import bounded_text, is_nemo_gym_fastapi_entrypoint
+from nemo_gym.verification import unreachable_host_before_tests
 
 
 LOG = logging.getLogger(__name__)
@@ -249,6 +252,9 @@ EOF""",
     ],
 }
 
+# The task scripts a patch may change: shell scripts and the Python test files they run.
+_PATCHED_SCRIPT_SUFFIXES = (".sh", ".py")
+
 TEST_SH_PATCHES = {
     # Agent installs without recommends can leave curl present but its CA bundle
     # absent. Install the verifier's HTTPS dependency explicitly at grading time.
@@ -269,6 +275,12 @@ TEST_SH_PATCHES = {
     ],
     "terminal-bench/mteb-retrieve": [
         ("-w mteb==1.36.8", "-w mteb==1.36.8 --index https://download.pytorch.org/whl/cpu"),
+    ],
+    # The test moves the reference binary from /app to /tmp. os.rename fails with EXDEV where /tmp is a separate
+    # mount; shutil.move copies across mounts and renames on the same one.
+    "terminal-bench/path-tracing-reverse": [
+        ("import os\n", "import os\nimport shutil\n"),
+        ('os.rename("mystery", "/tmp/mystery")', 'shutil.move("mystery", "/tmp/mystery")'),
     ],
 }
 
@@ -322,7 +334,7 @@ class TerminalBench21ResourcesServer(SimpleResourcesServer):
             record = self._session_id_to_state.setdefault(session_id, _ResourcesSessionState())
             if close_episode_id is not None:
                 if record.episode_id is not None and record.episode_id != close_episode_id:
-                    raise HTTPException(409, "episode_id does not match the resources session")
+                    raise ResourcesSessionConflictError("episode_id does not match the resources session")
                 record.episode_id = close_episode_id
                 # Mark the session as closing before waiting: a timed-out close must not leave a late allocation running.
                 record.closing = True
@@ -362,8 +374,7 @@ class TerminalBench21ResourcesServer(SimpleResourcesServer):
     async def _stop_session_sandbox(self, session_id: str) -> None:
         sandbox = self._session_id_to_sandbox.get(session_id)
         if sandbox is not None:
-            async with asyncio.timeout(self.config.session_close_timeout_seconds):
-                await sandbox.stop()
+            await sandbox.stop(timeout_s=self.config.session_close_timeout_seconds)
             # Keep ownership when stop fails so close can retry.
             self._session_id_to_sandbox.pop(session_id, None)
 
@@ -419,7 +430,7 @@ class TerminalBench21ResourcesServer(SimpleResourcesServer):
         )
 
         eval_sandbox_spec = SandboxSpec(
-            image=verify_request.docker_image,
+            image=rewrite_image(verify_request.docker_image, self.config.sandbox_config.get("image_rewrites", [])),
             ttl_s=self.config.sandbox_config.get("ttl_s", None),
             ready_timeout_s=self.config.sandbox_config.get("ready_timeout_s", None),
             workdir=None,  # Default to container's WORKDIR
@@ -496,12 +507,12 @@ class TerminalBench21ResourcesServer(SimpleResourcesServer):
         session_id = body.resources_session_id
         async with self._locked_resources_session(session_id) as session:
             if session.closing or self._shutting_down:
-                raise HTTPException(409, "Resources session is already closed")
+                raise ResourcesSessionConflictError("Resources session is already closed")
             if session.request is not None:
                 if session.request != body:
-                    raise HTTPException(409, "resources_session_id is already bound to a different request")
+                    raise ResourcesSessionConflictError("resources_session_id is already bound to a different request")
                 if session.response is None or session.verification_request is not None:
-                    raise HTTPException(409, "Resources session is no longer available for seeding")
+                    raise ResourcesSessionConflictError("Resources session is no longer available for seeding")
                 request.session[SESSION_ID_KEY] = session_id
                 return session.response
             session.request = body.model_copy(deep=True)
@@ -509,7 +520,7 @@ class TerminalBench21ResourcesServer(SimpleResourcesServer):
             try:
                 sandbox = await self._create_sandbox(task, session_id=session_id)
                 if session.closing:
-                    raise HTTPException(409, "Resources session closed during setup")
+                    raise ResourcesSessionConflictError("Resources session closed during setup")
                 working_directory = await sandbox.exec("pwd", timeout_s=30)
                 workdir = (working_directory.stdout or "").strip()
                 if working_directory.return_code != 0 or not Path(workdir).is_absolute():
@@ -525,7 +536,7 @@ class TerminalBench21ResourcesServer(SimpleResourcesServer):
                     ),
                 )
                 if session.closing:
-                    raise HTTPException(409, "Resources session closed during setup")
+                    raise ResourcesSessionConflictError("Resources session closed during setup")
             except BaseException:
                 try:
                     await self._stop_session_sandbox(session_id)
@@ -545,7 +556,7 @@ class TerminalBench21ResourcesServer(SimpleResourcesServer):
         patches: Dict[str, List[Tuple[str, str]]],
         unmatched: set[str],
     ):
-        if task_name not in patches or local_fpath.suffix != ".sh":
+        if task_name not in patches or local_fpath.suffix not in _PATCHED_SCRIPT_SUFFIXES:
             yield local_fpath
             return
 
@@ -555,7 +566,7 @@ class TerminalBench21ResourcesServer(SimpleResourcesServer):
                 unmatched.discard(old)
                 content = content.replace(old, new)
 
-        with NamedTemporaryFile(mode="w+", suffix=".sh", delete_on_close=False) as temp_file:
+        with NamedTemporaryFile(mode="w+", suffix=local_fpath.suffix, delete_on_close=False) as temp_file:
             temp_file.write(content)
             temp_file.flush()
 
@@ -595,7 +606,7 @@ class TerminalBench21ResourcesServer(SimpleResourcesServer):
 
         if unmatched:
             print(
-                f"WARNING: {task_name}: patches matched no .sh file under {local_dirpath}; the task scripts may have "
+                f"WARNING: {task_name}: patches matched no script under {local_dirpath}; the task scripts may have "
                 f"changed, so these repairs were not applied. Unmatched: {sorted(unmatched)}",
                 file=stderr,
             )
@@ -605,14 +616,16 @@ class TerminalBench21ResourcesServer(SimpleResourcesServer):
         if session_id in self._session_id_to_state:
             async with self._locked_resources_session(session_id) as session:
                 if session.closing or session.request is None or session.response is None:
-                    raise HTTPException(409, "Resources session is not available for verification")
+                    raise ResourcesSessionConflictError("Resources session is not available for verification")
                 try:
                     task = TerminalBench21SeedSessionRequest.model_validate(session.request.task_data)
                     if task != TerminalBench21SeedSessionRequest.model_validate(body.model_dump()):
-                        raise HTTPException(409, "Verification task does not match the seeded task")
+                        raise ResourcesSessionConflictError("Verification task does not match the seeded task")
                     if session.verification_request is not None:
                         if session.verification_request != body:
-                            raise HTTPException(409, "Verification request does not match the first request")
+                            raise ResourcesSessionConflictError(
+                                "Verification request does not match the first request"
+                            )
                         if session.verification_response is None:
                             # The verifier may have mutated the task before failing.
                             raise HTTPException(503, "Previous verification did not complete; retry the episode")
@@ -631,7 +644,7 @@ class TerminalBench21ResourcesServer(SimpleResourcesServer):
                                 "Failed to stop closing Terminal-Bench session %s after verification", session_id
                             )
         if not self.config.is_verifying_golden_patch and session_id not in self._session_id_to_sandbox:
-            raise HTTPException(409, "Resources session is unknown or closed")
+            raise ResourcesSessionConflictError("Resources session is unknown or closed")
         try:
             return await self._verify(request, body)
         finally:
@@ -670,8 +683,7 @@ class TerminalBench21ResourcesServer(SimpleResourcesServer):
                 return await self._verify_sandbox(eval_sandbox, body, golden_patch_output=golden_patch_output)
             finally:
                 try:
-                    async with asyncio.timeout(self.config.session_close_timeout_seconds):
-                        await eval_sandbox.stop()
+                    await eval_sandbox.stop(timeout_s=self.config.session_close_timeout_seconds)
                 except Exception:
                     LOG.exception("Failed to stop Terminal-Bench golden-patch sandbox")
         return await self._verify_sandbox(self._session_id_to_sandbox[request.session[SESSION_ID_KEY]], body)
@@ -757,6 +769,15 @@ class TerminalBench21ResourcesServer(SimpleResourcesServer):
                     evaluation_completed = True
                     reward_from_pytest_summary = True
 
+        # No test ran because test.sh could not download what it runs the tests with. test.sh runs in the agent's
+        # own sandbox, whose network the agent could have broken, so the 0 stands and the failure is only named.
+        network_failure = False
+        if failure_cause is None and reward == 0.0 and not reward_from_pytest_summary:
+            unreachable_host = unreachable_host_before_tests(test_output)
+            if unreachable_host is not None:
+                failure_cause = _VerifierInfraError(f"test.sh could not reach {unreachable_host} and ran no tests")
+                network_failure = True
+
         failure_reason: str | None = None
         counts_as_zero = False
         outcome_action: OutcomeAction | None = None
@@ -786,6 +807,8 @@ class TerminalBench21ResourcesServer(SimpleResourcesServer):
             outcome_attribution = classify_failure(
                 failure_kind=failure.failure_kind, stage=failure.stage, http_status=failure.http_status
             )
+            if network_failure:
+                outcome_action = OutcomeAction.COUNT_AS_ZERO
             counts_as_zero = outcome_action == OutcomeAction.COUNT_AS_ZERO
 
         return TerminalBench21VerifyResponse(

@@ -30,6 +30,7 @@ from environment_servers.harbor.app import (
     HarborEnvironmentServer,
     HarborEnvironmentServerConfig,
     HarborEpisodeRequest,
+    _split_request_sampling,
 )
 from environment_servers.harbor.sandboxes import SEED_CREATE_GRACE_S, _is_image_pull_failure
 from environment_servers.harbor.tests.conftest import (
@@ -85,7 +86,14 @@ from nemo_gym.data.tasks.harbor import (
     HarborTaskError,
     load_task,
 )
-from nemo_gym.sandbox import CPU_CAP_ENV_VARS, SandboxExecResult, SandboxHandle, SandboxSpec, cpu_cap_env
+from nemo_gym.sandbox import (
+    CPU_CAP_ENV_VARS,
+    SandboxExecResult,
+    SandboxHandle,
+    SandboxSpec,
+    cpu_cap_env,
+    sandbox_failure,
+)
 from nemo_gym.server_runtime import BaseEnvironmentServerConfig
 
 
@@ -127,6 +135,22 @@ def uploaded_file(sandbox, name: str) -> list[bytes]:
 
 
 class TestRewardFile:
+    def test_non_numeric_keys_beside_a_numeric_reward_are_metrics_not_errors(self, tmp_path):
+        # Harbor keeps reward.json as written and the benchmark reads `reward`; a judge that writes a nested
+        # `details` block or a `reason` string beside the score keeps its score here too.
+        (tmp_path / "reward.json").write_text(
+            json.dumps({"reward": 1.0, "details": {"match": True, "samples": [1, 2]}, "reason": "ok", "ssim": 0.5})
+        )
+        rewards, problem = parse_reward_file(tmp_path)
+        assert problem is None and rewards == {"reward": 1.0, "ssim": 0.5}
+        assert select_reward(rewards) == 1.0
+        # Without a numeric `reward` every key is a component, so a non-numeric key is still a malformed file.
+        (tmp_path / "reward.json").write_text(json.dumps({"accuracy": 1.0, "details": {"a": 1}}))
+        rewards, problem = parse_reward_file(tmp_path)
+        assert rewards is None and "'details' is not a finite number" in problem
+        (tmp_path / "reward.json").write_text(json.dumps({"reward": True, "details": {"a": 1}}))
+        assert parse_reward_file(tmp_path)[0] is None
+
     def test_text_and_json(self, tmp_path):
         (tmp_path / "reward.txt").write_text("0.5\n")
         assert parse_reward_file(tmp_path) == ({"reward": 0.5}, None)
@@ -222,6 +246,85 @@ class TestEpisode:
             f"/ng-rollout/r1/ng-sampling/{encode_model_sampling(sampling)}/v1/responses",
             "/v1/agent_sessions/close",
         ]
+
+    @staticmethod
+    def _episode_with_request_sampling(task, **sampling):
+        request = episode(task)
+        params = request.task.task_input.responses_create_params
+        request.task.task_input.responses_create_params = type(params).model_validate(
+            {**params.model_dump(mode="json", exclude_unset=True), **sampling}
+        )
+        return request
+
+    @staticmethod
+    def _turn_bodies(server) -> list[dict]:
+        return [
+            call[2]["json"].model_dump(mode="json", exclude_unset=True)
+            for call in server.server_client.calls
+            if call[1].endswith("/v1/responses")
+        ]
+
+    async def test_request_sampling_moves_to_the_model_calls_when_the_server_is_told_to(self, tmp_path, monkeypatch):
+        """A framework that writes its values into the row: the harness gets a request without them, and its model
+        calls carry them as an episode's own values would. The result keeps the row's request."""
+        server, task, _, _ = make_server(tmp_path, monkeypatch, request_sampling_to_model_calls=True)
+        request = self._episode_with_request_sampling(task, temperature=1, top_p=0.95, max_output_tokens=8192)
+
+        response = await server.run_request(request)
+
+        assert response.failure is None, response.failure
+        sampling = ModelCallSampling(temperature=1.0, top_p=0.95, max_output_tokens=8192)
+        assert server.server_client.paths() == [
+            "/v1/agent_sessions",
+            f"/ng-rollout/r1/ng-sampling/{encode_model_sampling(sampling)}/v1/responses",
+            "/v1/agent_sessions/close",
+        ]
+        assert self._turn_bodies(server) == [{"input": [{"role": "user", "content": "Create hello.txt"}]}]
+        recorded = response.result.responses_create_params
+        assert (recorded.temperature, recorded.top_p, recorded.max_output_tokens) == (1.0, 0.95, 8192)
+
+    async def test_request_sampling_stays_in_the_request_by_default(self, tmp_path, monkeypatch):
+        server, task, _, _ = make_server(tmp_path, monkeypatch)
+
+        response = await server.run_request(self._episode_with_request_sampling(task, temperature=0.5))
+
+        assert response.failure is None, response.failure
+        assert server.server_client.paths()[1] == "/ng-rollout/r1/v1/responses"
+        assert self._turn_bodies(server)[0]["temperature"] == 0.5
+
+    async def test_an_episodes_own_sampling_values_take_precedence_over_the_requests(self, tmp_path, monkeypatch):
+        server, task, _, _ = make_server(tmp_path, monkeypatch, request_sampling_to_model_calls=True)
+        sampling = ModelCallSampling(temperature=0.6)
+        request = self._episode_with_request_sampling(task, temperature=0.5).model_copy(
+            update={"model_sampling": sampling}
+        )
+
+        response = await server.run_request(request)
+
+        assert response.failure is None, response.failure
+        assert (
+            server.server_client.paths()[1]
+            == f"/ng-rollout/r1/ng-sampling/{encode_model_sampling(sampling)}/v1/responses"
+        )
+        # The request is sent as the row wrote it.
+        assert self._turn_bodies(server)[0]["temperature"] == 0.5
+
+    async def test_a_request_without_sampling_is_sent_as_it_is(self, tmp_path, monkeypatch):
+        server, task, _, _ = make_server(tmp_path, monkeypatch, request_sampling_to_model_calls=True)
+
+        response = await run_episode(server, task)
+
+        assert response.failure is None, response.failure
+        assert server.server_client.paths()[1] == "/ng-rollout/r1/v1/responses"
+
+    def test_split_request_sampling_handles_a_mapping_and_refuses_values_a_call_cannot_carry(self):
+        row = {"input": "hi", "temperature": 1, "max_output_tokens": 16}
+        stripped, sampling = _split_request_sampling(row)
+        assert stripped == {"input": "hi"} and row["temperature"] == 1
+        assert sampling == ModelCallSampling(temperature=1.0, max_output_tokens=16)
+        assert _split_request_sampling({"input": "hi"}) == ({"input": "hi"}, None)
+        with pytest.raises(ValueError):
+            _split_request_sampling({"input": "hi", "top_p": 0})
 
     async def test_episode_seeds_runs_the_agent_verifies_and_stops_the_sandbox(self, tmp_path, monkeypatch):
         server, task, sandbox, created = make_server(tmp_path, monkeypatch)
@@ -468,6 +571,22 @@ class TestEpisode:
         assert setup.failure_kind == (
             "provider_credentials_rejected" if status in (401, 403) else "environment_episode_failed"
         )
+
+    async def test_a_sandbox_request_the_provider_refuses_is_a_terminal_seed_failure_of_its_kind(
+        self, tmp_path, monkeypatch
+    ):
+        server, task, _, _ = make_server(tmp_path, monkeypatch)
+
+        async def refused(task, workdir, *, episode_key):
+            raise sandbox_failure(
+                operation="create", failure_kind=failure_kinds.PROVIDER_REQUEST_REJECTED, reason="no egress allow list"
+            )
+
+        monkeypatch.setattr(server, "_create_sandbox", refused)
+        response = await run_episode(server, task)
+        failure = response.failure
+        assert failure.stage == "seed" and failure.terminal
+        assert failure.failure_kind == failure_kinds.PROVIDER_REQUEST_REJECTED
 
     async def test_shutdown_refuses_new_episodes(self, tmp_path, monkeypatch):
         server, task, _, created = make_server(tmp_path, monkeypatch)
@@ -1406,11 +1525,23 @@ class TestAgentStage:
         return response
 
     @pytest.mark.parametrize(
-        ("outcome", "terminal"),
-        [('{"failure_kind":"unknown"}', False), ('{"failure_kind":"model_transport_error"}', False), ("{", True)],
-        ids=["unknown-retried", "transport-retried", "malformed-failed"],
+        ("outcome", "terminal", "kind"),
+        [
+            ('{"failure_kind":"unknown"}', False, None),
+            ('{"failure_kind":"model_transport_error"}', False, None),
+            ('{"failure_kind":"model_request_rejected"}', True, "model_request_rejected"),
+            ('{"failure_kind":"model_request_error","status_code":503}', False, None),
+            ("{", True, None),
+        ],
+        ids=[
+            "unknown-retried",
+            "transport-retried",
+            "rejected-request-failed",
+            "server-error-retried",
+            "malformed-failed",
+        ],
     )
-    async def test_failed_agent_response_is_not_scored(self, tmp_path, monkeypatch, outcome, terminal):
+    async def test_failed_agent_response_is_not_scored(self, tmp_path, monkeypatch, outcome, terminal, kind):
         server, task, sandbox, _ = make_server(tmp_path, monkeypatch)
         server.server_client.turn_response = self.failed_turn(outcome)
         server.server_client.observations = {"source": "harness", "records": [], "gaps": []}
@@ -1419,11 +1550,29 @@ class TestAgentStage:
 
         assert response.result is None
         assert response.failure.stage == "agent" and response.failure.terminal is terminal
+        # Only a rejected request is named; any other cause stays the environment-side failure it always was.
+        assert response.failure.failure_kind == kind
+        selected = response.failure_report.events[response.failure_report.failure_id]
+        assert (selected.failure_kind, selected.http_status) == (kind or "environment_episode_failed", None)
         assert response.failure.failure_reason == "stream disconnected before completion"
         assert response.failure.partial_response.status == "failed"
         assert response.failure.agent_observations is not None
         assert not any("test.sh" in call["command"] for call in sandbox.execs)
         assert sandbox.stopped and not server._sandboxes
+
+    @pytest.mark.parametrize("status_code, rejected", [(401, True), (403, True), (404, False)])
+    async def test_a_model_endpoint_that_refuses_the_credentials_fails_with_the_kind_that_stops_the_evaluation(
+        self, tmp_path, monkeypatch, status_code, rejected
+    ):
+        server, task, sandbox, _ = make_server(tmp_path, monkeypatch)
+        server.server_client.turn_response = self.failed_turn(
+            f'{{"failure_kind":"model_request_error","status_code":{status_code}}}'
+        )
+
+        response = await run_episode(server, task)
+
+        assert response.failure.stage == "agent" and response.failure.terminal is True
+        assert (response.failure.failure_kind == "provider_credentials_rejected") is rejected
 
     async def test_failed_agent_response_with_a_verify_cause_is_scored(self, tmp_path, monkeypatch):
         server, task, sandbox, _ = make_server(tmp_path, monkeypatch)
@@ -1752,6 +1901,95 @@ class TestVerify:
         assert result.failure_kind == "harbor:missing_reward"
         assert "pytest exploded" in result.failure_reason
         assert result.verifier_return_code == 1
+
+    async def separately_verified(self, tmp_path, monkeypatch, verifier):
+        """An episode whose turn verifies in a fresh sandbox (``verifier``), the agent's being an ``AgentSandbox``."""
+        toml = TASK_TOML.replace("[verifier]\n", '[verifier]\nenvironment_mode = "separate"\n')
+        toml += '\n[verifier.environment]\ndocker_image = "org/verifier:1"\n'
+        server, task, _, _ = make_server(tmp_path, monkeypatch, AgentSandbox(), toml=toml)
+        monkeypatch.setattr(
+            "environment_servers.harbor.sandboxes.get_global_config_dict", lambda: {"sandbox": {"opensandbox": {}}}
+        )
+
+        async def create_verifier(task, *, episode_key=None):
+            server._sandboxes[f"{episode_key}/verifier"] = verifier
+            return verifier
+
+        monkeypatch.setattr(server, "_create_verifier_sandbox", create_verifier)
+        return await run_episode(server, task)
+
+    async def test_exit_75_without_a_reward_is_masked_only_on_the_separate_path(self, tmp_path, monkeypatch):
+        # EX_TEMPFAIL from a separately run test.sh and no valid reward: the verifier could not grade (judge
+        # service or asset download unavailable), so the rollout is masked with the stdout tail as the reason.
+        unavailable = {"test-stdout.txt": "verifier unavailable: judge route HTTP 403 (not available for this key)"}
+        exit_75 = SandboxExecResult(stdout="", stderr="", return_code=75)
+        response = await self.separately_verified(
+            tmp_path, monkeypatch, FakeSandbox(verifier_files=unavailable, test_result=exit_75)
+        )
+        result = response.result
+        assert result.reward == 0.0 and result.mask_sample is True and result.verifier_mode == "separate"
+        assert result.failure_kind == "harbor:verifier_unavailable"
+        assert result.verifier_return_code == 75
+        assert "exited 75" in result.failure_reason and "judge route HTTP 403" in result.failure_reason
+        # A malformed reward file beside the code is the verifier's own: still masked, not an invalid reward.
+        response = await self.separately_verified(
+            tmp_path,
+            monkeypatch,
+            FakeSandbox(verifier_files={**unavailable, "reward.txt": "maybe"}, test_result=exit_75),
+        )
+        assert response.result.mask_sample is True
+        assert response.result.failure_kind == "harbor:verifier_unavailable"
+        # A valid written reward wins over the exit code.
+        response = await self.separately_verified(
+            tmp_path,
+            monkeypatch,
+            FakeSandbox(verifier_files={"reward.json": json.dumps({"reward": 1})}, test_result=exit_75),
+        )
+        assert response.result.reward == 1.0 and response.result.failure_kind is None
+        # Any other nonzero exit without a reward is a measured 0 on either path: the agent can cause those.
+        response = await self.separately_verified(
+            tmp_path,
+            monkeypatch,
+            FakeSandbox(
+                verifier_files={"test-stdout.txt": "curl: (22) 429 Too Many Requests"},
+                test_result=SandboxExecResult(stdout="", stderr="", return_code=22),
+            ),
+        )
+        assert response.result.mask_sample is False and response.result.failure_kind == "harbor:missing_reward"
+        # A malformed reward with an ordinary exit is the ordinary invalid reward.
+        response = await self.separately_verified(
+            tmp_path,
+            monkeypatch,
+            FakeSandbox(verifier_files={"reward.txt": "maybe"}, test_result=SandboxExecResult("", "", 1)),
+        )
+        assert response.result.mask_sample is False and response.result.failure_kind == "harbor:invalid_reward"
+        # In the agent's sandbox (shared mode) the code is not trusted: a measured 0, as on any other exit, with
+        # the ignored code in the reason.
+        _, _, _, response = await self.verified(
+            tmp_path, monkeypatch, FakeSandbox(verifier_files=unavailable, test_result=exit_75)
+        )
+        result = response.result
+        assert result.mask_sample is False and result.reward == 0.0 and result.verifier_mode == "shared"
+        assert result.failure_kind == "harbor:missing_reward" and result.verifier_return_code == 75
+        assert "exited 75 in the agent's sandbox" in result.failure_reason
+
+    async def test_a_test_script_that_cannot_reach_a_host_is_masked_only_on_the_separate_path(
+        self, tmp_path, monkeypatch
+    ):
+        unreachable = {
+            "test-stdout.txt": "curl: (35) OpenSSL SSL_connect: SSL_ERROR_SYSCALL in connection to releases.astral.sh:443\n"
+            "/tests/test.sh: line 19: uvx: command not found\n",
+            "reward.txt": "0",
+        }
+        response = await self.separately_verified(tmp_path, monkeypatch, FakeSandbox(verifier_files=unreachable))
+        result = response.result
+        assert result.reward == 0.0 and result.mask_sample is True and result.failure_kind == "verifier_error"
+        assert "could not reach releases.astral.sh" in result.failure_reason
+        # In the agent's sandbox the agent could have broken the network itself: the 0 stands, the failure is named.
+        _, _, _, response = await self.verified(tmp_path, monkeypatch, FakeSandbox(verifier_files=unreachable))
+        result = response.result
+        assert result.reward == 0.0 and result.mask_sample is False and result.failure_kind == "verifier_error"
+        assert "could not reach releases.astral.sh" in result.failure_reason
 
     async def test_invalid_reward_scores_zero(self, tmp_path, monkeypatch):
         sandbox = FakeSandbox(verifier_files={"reward.txt": "maybe"})
@@ -3910,6 +4148,32 @@ GREETING = "hi"
         seed = server.server_client.seed_bodies()[0]
         assert "env" not in seed["sandbox_access"]
 
+    @pytest.mark.parametrize("implementation", ["harbor_oracle_agent", "hermes_agent"])
+    async def test_the_oracles_verifier_gets_the_transcript_as_every_harness_does(
+        self, tmp_path, monkeypatch, implementation
+    ):
+        """Harbor's oracle writes no /logs/agent/trajectory.json, but Gym writes the server's ATIF transcript there for
+        the oracle as for any other harness, so a task verifier that reads it also passes under the oracle. The
+        reserved path is cleared, then the transcript uploaded, before test.sh, and the same bytes are kept with the
+        verifier logs."""
+        server, task, sandbox, _ = make_server(
+            tmp_path, monkeypatch, toml=self.SOLUTION_TOML, agent_implementation=implementation, solution=True
+        )
+
+        response = await run_episode(server, task)
+
+        assert response.failure is None, response.failure
+        result = response.result
+        assert result.reward == 1.0 and result.verifier_mode == "shared"
+        commands = [c["command"] for c in sandbox.execs]
+        test_sh = next(i for i, c in enumerate(commands) if "test.sh" in c and "timeout" in c)
+        cleared = next(i for i, c in enumerate(commands) if "rm -rf -- /logs/agent/trajectory.json" in c)
+        (upload,) = [i for i, c in enumerate(commands) if "tar -xzf" in c and "-C /logs/agent;" in c]
+        assert cleared < upload < test_sh
+        host_copy = (Path(result.verifier_logs_dir) / "trajectory.json").read_bytes()
+        assert uploaded_file(sandbox, "trajectory.json") == [host_copy]
+        assert json.loads(host_copy)["steps"][0]["message"] == "Create hello.txt"
+
     async def test_a_task_without_a_solution_uploads_nothing_for_the_oracle(self, tmp_path, monkeypatch):
         """The oracle finds no /solution/solve.sh and reports the task unvalidated; the seed is not at fault."""
         server, task, sandbox, _ = make_server(tmp_path, monkeypatch, agent_implementation="harbor_oracle_agent")
@@ -4100,6 +4364,7 @@ def test_server_config_holds_only_deployment_settings():
         "separate_verifier_for_artifacts",
         "task_mcp_grants",
         "turn_sessions",
+        "request_sampling_to_model_calls",
         "compose_variables",
         "compose_overlay",
     }
@@ -4396,8 +4661,144 @@ class TestSeedGuards:
         assert result.reward == 0.0 and result.mask_sample is True
         assert result.failure_kind == "provider_unavailable"
         assert "HarborSeedTimeoutError: the sandbox was not ready within 0.05s" in result.failure_reason
-        # The agent's sandbox was stopped before the verifier's create; the verifier's entry is released too.
-        assert agent.stopped and stopped == [True] and not server._sandboxes
+        # The agent's sandbox was stopped before the verifier's create; both verifier creates are released too.
+        assert agent.stopped and stopped == [True, True] and not server._sandboxes
+
+    def separate_with_verifier_starts(self, tmp_path, monkeypatch, *starts):
+        """A separate-mode server whose real verifier create hands out ``starts`` in order, each a sandbox double
+        or ``None`` for one that never becomes ready."""
+        agent = AgentSandbox()
+        server, task, _, _ = make_server(tmp_path, monkeypatch, agent, sandbox_ready_timeout_s=0.05)
+        (task.path / "task.toml").write_text(SEPARATE_TOML)
+        task = load_task(task.path)
+        server.config.tasksets["ds"].tasks["hello"] = task.digest
+        monkeypatch.setattr("environment_servers.harbor.sandboxes.SEED_CREATE_GRACE_S", 0.0)
+        monkeypatch.setattr(
+            "environment_servers.harbor.sandboxes.get_global_config_dict", lambda: {"sandbox": {"opensandbox": {}}}
+        )
+        stopped = []
+
+        class Hanging:
+            async def start(self, spec):
+                await asyncio.get_running_loop().create_future()
+
+            async def stop(self):
+                stopped.append("hanging")
+
+        made = iter(starts)
+
+        def make(provider_config):
+            sandbox = next(made)
+            return Hanging() if sandbox is None else sandbox
+
+        monkeypatch.setattr("environment_servers.harbor.sandboxes.AsyncSandbox", make)
+        return server, task, agent, stopped
+
+    async def test_separate_verifier_create_is_retried_once_after_a_ready_timeout(self, tmp_path, monkeypatch):
+        """A verifier sandbox that never became ready is released and created again: the rollout is scored."""
+        verifier = VerifierSandbox()
+
+        async def start(spec):
+            pass
+
+        monkeypatch.setattr(verifier, "start", start, raising=False)
+        server, task, agent, stopped = self.separate_with_verifier_starts(tmp_path, monkeypatch, None, verifier)
+        response = await run_episode(server, task)
+        assert response.failure is None, response.failure
+        result = response.result
+        assert result.mask_sample is not True and result.failure_kind is None, result.failure_reason
+        assert result.verifier_mode == "separate"
+        assert any("bash /tests/test.sh" in call["command"] for call in verifier.execs)
+        assert stopped == ["hanging"] and verifier.stopped and not server._sandboxes
+
+    async def test_separate_verifier_is_not_retried_past_the_task_deadline(self, tmp_path, monkeypatch):
+        """No second create when the episode's deadline cannot hold it and test.sh: masked after one attempt."""
+        server, task, agent, stopped = self.separate_with_verifier_starts(tmp_path, monkeypatch, None, None)
+        monkeypatch.setattr(server, "_post_seed_budget_s", lambda task: 5.0)
+        response = await run_episode(server, task)
+        assert response.failure is None, response.failure
+        assert response.result.mask_sample is True and response.result.failure_kind == "provider_unavailable"
+        assert stopped == ["hanging"] and not server._sandboxes
+
+    async def test_separate_verifier_is_not_retried_when_the_timed_out_one_cannot_be_released(
+        self, tmp_path, monkeypatch
+    ):
+        server, task, agent, stopped = self.separate_with_verifier_starts(tmp_path, monkeypatch, None, None)
+
+        async def stop_fails(episode_key):
+            raise RuntimeError("provider unreachable")
+
+        monkeypatch.setattr(server, "_stop_sandbox", stop_fails)
+        response = await run_episode(server, task)
+        assert response.result.mask_sample is True and response.result.failure_kind == "provider_unavailable"
+        assert "HarborSeedTimeoutError: the sandbox was not ready within 0.05s" in response.result.failure_reason
+        # Still owned under the verifier key, for the episode cleanup and shutdown to stop.
+        assert [key for key in server._sandboxes if key.endswith("/verifier")]
+
+    async def test_separate_verifier_is_not_retried_when_the_release_used_the_time(self, tmp_path, monkeypatch):
+        """The budget is checked again after the timed-out sandbox is released: a slow release can use the
+        retry's reservation, and the row stays masked instead of ending at the task deadline."""
+        server, task, agent, stopped = self.separate_with_verifier_starts(tmp_path, monkeypatch, None, None)
+        release = server._stop_sandbox
+
+        async def slow_release(episode_key):
+            if episode_key.endswith("/verifier"):
+                for session in server._sessions.values():
+                    session.deadline = asyncio.get_running_loop().time() + 1.0
+            await release(episode_key)
+
+        monkeypatch.setattr(server, "_stop_sandbox", slow_release)
+        response = await run_episode(server, task)
+        assert response.failure is None, response.failure
+        assert response.result.mask_sample is True and response.result.failure_kind == "provider_unavailable"
+        assert stopped == ["hanging"] and not server._sandboxes
+
+    async def test_retried_verifier_start_is_capped_in_time_for_test_sh(self, tmp_path, monkeypatch):
+        """Everything a retried verifier does before test.sh ends in time for test.sh and its grace, whatever its
+        image starts: a setup step that hangs masks the row instead of running into the task deadline."""
+
+        @dataclass
+        class HangingSetup(VerifierSandbox):
+            async def start(self, spec):
+                pass
+
+            async def exec(self, command, *, cwd=None, env=None, timeout_s=None, user=None):
+                if "mkdir -p /tests " in command:
+                    await asyncio.get_running_loop().create_future()
+                return await super().exec(command, cwd=cwd, env=env, timeout_s=timeout_s, user=user)
+
+        verifier = HangingSetup()
+        server, task, agent, stopped = self.separate_with_verifier_starts(tmp_path, monkeypatch, None, verifier)
+        settings = task.config.verifier
+        # Room for the retry's create and test.sh, and about a second more: the cap ends there.
+        need = 0.05 + settings.timeout_sec + server.config.verifier_grace_s
+        monkeypatch.setattr(server, "_post_seed_budget_s", lambda task: need + 1.5)
+        started = asyncio.get_running_loop().time()
+        response = await run_episode(server, task)
+        assert asyncio.get_running_loop().time() - started < 10
+        assert response.failure is None, response.failure
+        result = response.result
+        assert result.mask_sample is True and result.failure_kind == "provider_unavailable"
+        assert "in the time left for test.sh" in result.failure_reason
+        assert not any("bash /tests/test.sh" in call["command"] for call in verifier.execs)
+        assert stopped == ["hanging"] and verifier.stopped and not server._sandboxes
+        assert server._verifier_retry_fits(SimpleNamespace(deadline=None), settings)
+
+    async def test_separate_verifier_create_failure_other_than_the_ready_timeout_is_not_retried(
+        self, tmp_path, monkeypatch
+    ):
+        server, task, agent, stopped = self.separate_with_verifier_starts(tmp_path, monkeypatch)
+        calls = []
+
+        async def refused(task, *, episode_key=None):
+            calls.append(episode_key)
+            raise RuntimeError("provider refused the create")
+
+        monkeypatch.setattr(server, "_create_verifier_sandbox", refused)
+        response = await run_episode(server, task)
+        assert response.result.mask_sample is True and response.result.failure_kind == "provider_unavailable"
+        assert "provider refused the create" in response.result.failure_reason
+        assert len(calls) == 1
 
     async def test_a_providers_own_timeout_inside_the_deadline_is_reported_as_is(self, tmp_path, monkeypatch):
         server, task, _, _ = make_server(tmp_path, monkeypatch, sandbox_ready_timeout_s=100)
@@ -5352,6 +5753,10 @@ class TestGeneralization:
         )
 
 
+# What a phase that declares public internet gets where the provider denies egress by default.
+PUBLIC_NETWORK = {"defaultAction": "allow", "egress": []}
+
+
 class TestVerifierNetwork:
     """``[verifier].network_mode`` is the separate verifier sandbox's egress policy, applied when it is created.
 
@@ -5364,6 +5769,10 @@ class TestVerifierNetwork:
     ALLOWLIST_TOML = SEPARATE_TOML.replace(
         "[verifier]\n",
         '[verifier]\nnetwork_mode = "allowlist"\nallowed_hosts = ["PyPI.org", "*.nvidia.com", "pypi.org", "10.0.0.7"]\n',
+    )
+    # Upstream's spelling: the restriction on `[verifier.environment]` only, no `[verifier]` policy, no dataset override.
+    ENVIRONMENT_NO_NETWORK_TOML = SEPARATE_TOML.replace(
+        'docker_image = "org/verifier:1"\n', 'docker_image = "org/verifier:1"\nallow_internet = false\n'
     )
 
     def prepared(self, tmp_path, monkeypatch, *, toml, provider="opensandbox", **config):
@@ -5401,8 +5810,27 @@ class TestVerifierNetwork:
         (spec,) = specs
         assert spec.image == "org/verifier:1"
         assert spec.provider_options == {"network_policy": {"defaultAction": "deny", "egress": []}}
-        # The agent's own sandbox is created as before: public, with the deployment's options only.
-        assert "network_policy" not in server._sandbox_spec(task, "/app").provider_options
+        # The agent's own sandbox is public, so it keeps the internet where the provider would deny it by default.
+        assert server._sandbox_spec(task, "/app").provider_options == {"network_policy": PUBLIC_NETWORK}
+        assert verifier.stopped and agent.stopped
+
+    async def test_a_verifier_environment_without_internet_gives_only_the_verifier_a_deny_all_policy(
+        self, tmp_path, monkeypatch
+    ):
+        """`[verifier.environment] allow_internet = false` with no `[verifier]` policy is the separate verifier's
+        network, as Harbor resolves it: its sandbox alone is created under the deny-all policy, the agent's stays
+        public, and the result reports `no-network`."""
+        toml = self.ENVIRONMENT_NO_NETWORK_TOML
+        assert "allow_internet = false" in toml and "network_mode" not in toml
+        server, task, agent, verifier, specs, _ = self.prepared(tmp_path, monkeypatch, toml=toml)
+        response = await run_episode(server, task)
+        result = response.result
+        assert result is not None, response.failure
+        assert (result.reward, result.verifier_mode, result.verifier_network) == (1.0, "separate", "no-network")
+        (spec,) = specs
+        assert spec.image == "org/verifier:1"
+        assert spec.provider_options == {"network_policy": {"defaultAction": "deny", "egress": []}}
+        assert server._sandbox_spec(task, "/app").provider_options == {"network_policy": PUBLIC_NETWORK}
         assert verifier.stopped and agent.stopped
 
     async def test_allowlist_hosts_become_allow_rules_in_order_without_repeats(self, tmp_path, monkeypatch):
@@ -5527,10 +5955,11 @@ class TestVerifierNetwork:
         # The deployment's options are not mutated.
         assert server.config.sandbox_provider_options["network_policy"] == baseline
 
+    @pytest.mark.parametrize("toml", ["NO_NETWORK_TOML", "ENVIRONMENT_NO_NETWORK_TOML"])
     @pytest.mark.parametrize("provider", ["docker", "daytona"])
-    async def test_providers_without_an_egress_policy_are_refused_at_seed(self, tmp_path, monkeypatch, provider):
+    async def test_providers_without_an_egress_policy_are_refused_at_seed(self, tmp_path, monkeypatch, provider, toml):
         server, task, _, _, specs, created = self.prepared(
-            tmp_path, monkeypatch, toml=self.NO_NETWORK_TOML, provider=provider
+            tmp_path, monkeypatch, toml=getattr(self, toml), provider=provider
         )
         response = await run_episode(server, task)
         failure = response.failure
@@ -5556,11 +5985,74 @@ class TestVerifierNetwork:
         assert response.failure.stage == "seed" and response.failure.terminal and created == []
         assert "network policy cannot be changed after it started" in response.failure.failure_reason
 
-    def test_public_verifier_phase_adds_no_policy(self, tmp_path, monkeypatch):
+    def test_a_public_verifier_phase_keeps_its_internet(self, tmp_path, monkeypatch):
         server, task, _, _, _, _ = self.prepared(tmp_path, monkeypatch, toml=SEPARATE_TOML)
         assert server._verifier_network_policy(task) is None
         spec = server._sandbox_spec(task, None, image="org/verifier:1", role="verifier", network_policy=None)
-        assert "network_policy" not in spec.provider_options
+        # No phase policy of its own: an allow policy where the provider would deny egress by default.
+        assert spec.provider_options == {"network_policy": PUBLIC_NETWORK}
+
+    @pytest.mark.parametrize(
+        "provider",
+        [
+            {"e2b": {"create": {"allow_internet_access": False}}},
+            {"e2b": {"create": {"allow_internet_access": True}}},
+            {"opensandbox": {"create": {"network_rule": "no_network"}}},
+        ],
+    )
+    def test_a_public_phase_does_not_override_the_egress_the_provider_block_chooses(
+        self, tmp_path, monkeypatch, provider
+    ):
+        server, task, _, _, _, _ = self.prepared(tmp_path, monkeypatch, toml=SEPARATE_TOML)
+        monkeypatch.setattr(
+            "environment_servers.harbor.sandboxes.get_global_config_dict", lambda: {"sandbox": provider}
+        )
+        assert "network_policy" not in server._sandbox_spec(task, "/app").provider_options
+        verifier = server._sandbox_spec(task, None, image="org/verifier:1", role="verifier", network_policy=None)
+        assert "network_policy" not in verifier.provider_options
+
+    @pytest.mark.parametrize(
+        ("provider", "policy"),
+        [
+            ({"opensandbox": {}}, PUBLIC_NETWORK),
+            ({"e2b": {}}, PUBLIC_NETWORK),
+            ({"opensandbox": {"create": {"network_rule": "no_network"}}}, None),
+            ({"e2b": {"create": {"allow_internet_access": False}}}, None),
+        ],
+    )
+    def test_a_compose_sidecar_of_a_public_task_keeps_its_internet_unless_the_deployment_restricts_it(
+        self, tmp_path, monkeypatch, provider, policy
+    ):
+        server, task, _, _, _, _ = self.prepared(tmp_path, monkeypatch, toml=SEPARATE_TOML)
+        monkeypatch.setattr(
+            "environment_servers.harbor.sandboxes.get_global_config_dict", lambda: {"sandbox": provider}
+        )
+        main = server._sandbox_spec(task, "/app")
+        sidecar = server._sidecar_spec(task, main, {"image": "org/db:1"})
+        # The sidecar's policy is its own, built for its block: it is not main's options copied over.
+        assert sidecar.provider_options.get("network_policy") == policy == main.provider_options.get("network_policy")
+
+    def test_a_null_configured_policy_is_unset_for_a_public_phase(self, tmp_path, monkeypatch):
+        server, task, _, _, _, _ = self.prepared(tmp_path, monkeypatch, toml=SEPARATE_TOML)
+        server.config.sandbox_provider_options = {"network_policy": None}
+        main = server._sandbox_spec(task, "/app")
+        assert main.provider_options["network_policy"] == PUBLIC_NETWORK
+        assert (
+            server._sidecar_spec(task, main, {"image": "org/db:1"}).provider_options["network_policy"]
+            == PUBLIC_NETWORK
+        )
+
+    def test_a_public_phase_adds_no_policy_where_the_provider_leaves_egress_open(self, tmp_path, monkeypatch):
+        server, task, _, _, _, _ = self.prepared(tmp_path, monkeypatch, toml=SEPARATE_TOML)
+        monkeypatch.setattr(
+            "environment_servers.harbor.sandboxes.get_global_config_dict",
+            lambda: {"sandbox": {"opensandbox": {"create": {"network_rule": "inherit"}}}},
+        )
+        assert "network_policy" not in server._sandbox_spec(task, "/app").provider_options
+        monkeypatch.setattr(
+            "environment_servers.harbor.sandboxes.get_global_config_dict", lambda: {"sandbox": {"docker": {}}}
+        )
+        assert "network_policy" not in server._sandbox_spec(task, "/app").provider_options
 
 
 @pytest.mark.parametrize(

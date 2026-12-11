@@ -26,6 +26,7 @@ from nemo_gym.agents import (
     AgentCloseSessionResponse,
     AgentSeedRejectedError,
     AgentSeedSessionRequest,
+    AgentSessionConflictError,
     AgentSessionState,
     BaseResponsesAPIAgentConfig,
     OrderedOperationLedger,
@@ -65,8 +66,13 @@ def aggregate_response_usage(usages: list[NeMoGymResponseUsage | None]) -> NeMoG
     """Aggregate usage from all model calls represented by one agent response."""
     if not usages or any(usage is None for usage in usages):
         return None
-    usage = _aggregate_usage_values([item.model_dump(mode="python") for item in usages])
-    return NeMoGymResponseUsage.model_validate(usage)
+    aggregated = NeMoGymResponseUsage.model_validate(
+        _aggregate_usage_values([item.model_dump(mode="python") for item in usages])
+    )
+    # A count one call did not report leaves the total unknown, rather than summing the calls that did.
+    writes = [item.input_tokens_details.cache_write_tokens for item in usages]
+    aggregated.input_tokens_details.cache_write_tokens = None if None in writes else sum(writes)
+    return aggregated
 
 
 class LangGraphAgentConfig(BaseResponsesAPIAgentConfig):
@@ -165,15 +171,15 @@ class LangGraphAgentAdapter(SimpleResponsesAPIAgent):
             raise TypeError("Expected LangGraph session state")
         rollout_id = request.path_params.get("rollout_id")
         if rollout_id != state.request.episode_id.capture_key:
-            raise HTTPException(409, "Activation requires the seeded session's rollout path")
+            raise AgentSessionConflictError("Activation requires the seeded session's rollout path")
         if state.activation_path is None:
             state.activation_path = request.url.path
         elif state.activation_path != request.url.path:
-            raise HTTPException(409, "Activation path does not match the session's first activation")
+            raise AgentSessionConflictError("Activation path does not match the session's first activation")
         try:
             return await state.operations.execute(index=1, request=body, operation=operation)
         except ActivationConflictError as error:
-            raise HTTPException(409, str(error)) from error
+            raise AgentSessionConflictError(str(error)) from error
 
     async def _close_agent_session_state(self, state: AgentSessionState) -> AgentCloseSessionResponse:
         if not isinstance(state, _LangGraphSession):

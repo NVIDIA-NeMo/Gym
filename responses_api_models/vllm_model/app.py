@@ -34,8 +34,10 @@ from openai.types.shared import ReasoningEffort
 from pydantic import Field, PositiveFloat, PrivateAttr, TypeAdapter, ValidationError, model_validator
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from nemo_gym._moved_paths import moved_names_getattr
 from nemo_gym.client import MAX_NUM_TRIES, SESSION_ID_KEY, NeMoGymAsyncOpenAI
 from nemo_gym.client.http_client import _redacted_url
+from nemo_gym.config import model_call_sampling_config
 from nemo_gym.core import (
     MODEL_SAMPLING_HEADER,
     MODEL_SAMPLING_NULL,
@@ -53,7 +55,6 @@ from nemo_gym.core import (
     current_rollout_id,
     current_session_key,
     failure_report_for,
-    model_call_sampling_config,
 )
 from nemo_gym.models import (
     PROPAGATED_REFUSAL_CODE_ATTRIBUTE,
@@ -62,8 +63,7 @@ from nemo_gym.models import (
     ChatCompletionsConverter,
     ExternalCaptureHandler,
     SimpleResponsesAPIModel,
-    VLLMConverter,  # noqa: F401  # re-exported for importers of this module
-    VLLMConverterResponsesToChatCompletionsState,  # noqa: F401
+    ToolParameterType,
     add_dynamo_gym_extras,
     context_overflow_error_fields,
     is_propagated_refusal,
@@ -77,7 +77,7 @@ from nemo_gym.models import (
     validate_framework_context_options,
 )
 from nemo_gym.models.base_responses_api_model import _request_messages, _validate_responses_params
-from nemo_gym.models.model_call_capture import note_finish_reason
+from nemo_gym.models.model_call_capture import AGENT_INSTANCE_STATE_KEY, note_finish_reason
 from nemo_gym.models.token_capture import (
     CAPTURE_REFUSAL_HEADER,
     CONTEXT_LENGTH_EXCEEDED_ERROR_CODE,
@@ -92,6 +92,7 @@ from nemo_gym.models.token_capture import (
     set_token_sink,
     token_capture_config,
 )
+from nemo_gym.models.token_capture.records import ModelRef
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from responses_api_models.vllm_model.tar_audio import TarAudioReader, resolve_archive_path, validate_relative_path
 
@@ -260,6 +261,26 @@ _REFIT_MARGIN_TOKENS = 16
 # The output budget keys the engine reads, in precedence order: chat takes ``max_completion_tokens`` before
 # ``max_tokens``, and /v1/completions has only ``max_tokens``.
 _CHAT_BUDGET_KEYS = ("max_completion_tokens", "max_tokens")
+# The request header a harness plugin sets to name the OpenCode agent behind a model call, and the agent that makes
+# OpenCode's compaction summary call (benchmarks/agentic_vbench/opencode_plugins/compaction_summary_header.mjs).
+OPENCODE_AGENT_HEADER = "X-NeMo-Gym-OpenCode-Agent"
+OPENCODE_COMPACTION_AGENT = "compaction"
+
+
+def _bound_output_budget(body: Dict[str, Any], cap: int) -> None:
+    """Keep the call's output budget within ``cap``: the named budget keys are lowered, an unnamed budget is set."""
+    named = [key for key in _CHAT_BUDGET_KEYS if isinstance(body.get(key), int)]
+    for key in named:
+        body[key] = min(body[key], cap)
+    if not named:
+        body["max_tokens"] = cap
+
+
+def _strip_thinking(content: str) -> str:
+    """The visible text of a reply whose reasoning the engine returned inline as ``<think>...</think>``."""
+    return re.sub(r"<think>.*?</think>", "", content, flags=re.S).strip()
+
+
 _COMPLETIONS_BUDGET_KEYS = ("max_tokens",)
 # Every name an output budget can take: the Chat names, then the one the Responses API reads.
 _OUTPUT_BUDGET_KEYS = (*_CHAT_BUDGET_KEYS, "max_output_tokens")
@@ -267,9 +288,87 @@ _OUTPUT_BUDGET_KEYS = (*_CHAT_BUDGET_KEYS, "max_output_tokens")
 _OUTPUT_BUDGET_KEY_BY_API = {"completions": "max_tokens", "responses": "max_output_tokens"}
 
 
+def turn_priority(messages: list[dict[str, Any]]) -> int:
+    """vLLM's request ``priority`` for a model call: minus the assistant messages in its history.
+
+    The first model call of a rollout gets 0 and each later one 1 less. vLLM's priority scheduler runs a smaller
+    value first and preempts it last, so the calls of rollouts already in flight go before the first calls of new ones.
+    """
+    return -sum(1 for message in messages if message.get("role") == "assistant")
+
+
 def _effective_budget_key(outbound: Dict[str, Any], keys: tuple[str, ...]) -> str | None:
     """The key of the output budget the engine applies to ``outbound``, or None when it carries none."""
     return next((key for key in keys if outbound.get(key) is not None), None)
+
+
+def apply_sampling_overrides(
+    body_dict: Dict[str, Any],
+    *,
+    sampling_overrides: Dict[str, Any],
+    api: Literal["chat", "completions", "responses"],
+) -> Dict[str, Any]:
+    """Force ``sampling_overrides`` onto an outbound body for the ``api`` endpoint, in place.
+
+    A pinned output-token limit replaces the request's limit under every name and is sent under
+    the name the ``api`` endpoint reads. Otherwise a request that names the limit differently
+    from the pin reaches the engine with both, and the engine may read the request's. A pin that
+    names the limit more than once sends the value of the first name in ``_OUTPUT_BUDGET_KEYS``
+    order on every endpoint, so one config caps a run alike whichever endpoint serves it.
+
+    A null pin removes the parameter from the body instead of sending ``null``, so the engine
+    applies its own default. A null limit removes the request's limit under every name and
+    sends none. On Chat and Responses the engine then sets no limit of its own. On
+    ``/v1/completions`` its default for a request without ``max_tokens`` is 16 tokens, so a
+    null limit does not lift the limit on that endpoint.
+    """
+    overrides = dict(sampling_overrides)
+    pinned_limits = {key: overrides.pop(key) for key in _OUTPUT_BUDGET_KEYS if key in overrides}
+    for key, value in overrides.items():
+        if value is None:
+            body_dict.pop(key, None)
+        else:
+            body_dict[key] = value
+    if pinned_limits:
+        for key in _OUTPUT_BUDGET_KEYS:
+            body_dict.pop(key, None)
+        if api == "chat":
+            limit_key = next((key for key in _CHAT_BUDGET_KEYS if key in pinned_limits), "max_tokens")
+        else:
+            limit_key = _OUTPUT_BUDGET_KEY_BY_API[api]
+        limit = next(iter(pinned_limits.values()))
+        if limit is not None:
+            body_dict[limit_key] = limit
+    return body_dict
+
+
+def warn_on_mismatched_limit_pins(*, server_name: str, sampling_overrides: Dict[str, Any]) -> None:
+    """Warn when ``sampling_overrides`` pins the output-token limit to different values under different names.
+
+    ``apply_sampling_overrides`` then sends only the first pinned name's value, so a server calls this at startup to
+    say which one.
+    """
+    pinned_limits = [(key, sampling_overrides[key]) for key in _OUTPUT_BUDGET_KEYS if key in sampling_overrides]
+    if any(value != pinned_limits[0][1] for _, value in pinned_limits[1:]):
+        first_name, first_value = pinned_limits[0]
+        LOG.warning(
+            "`%s` pins the output-token limit to different values under different names %s; every endpoint sends %s",
+            server_name,
+            dict(pinned_limits),
+            f"no limit, because {first_name} is null" if first_value is None else f"{first_name}={first_value}",
+        )
+
+
+def merge_chat_extra_body(body_dict: Dict[str, Any], *, extra_body: Dict[str, Any]) -> Dict[str, Any]:
+    """A Chat request body with ``extra_body``'s defaults merged under it.
+
+    The request's own fields win. Its output-token limit wins under either Chat name: when the request sets one, an
+    ``extra_body`` limit is dropped, since a Chat endpoint reads ``max_completion_tokens`` first and would otherwise
+    apply the default under that name.
+    """
+    if _effective_budget_key(body_dict, _CHAT_BUDGET_KEYS) is not None:
+        extra_body = {key: value for key, value in extra_body.items() if key not in _CHAT_BUDGET_KEYS}
+    return extra_body | body_dict
 
 
 def _stated_prompt_tokens(message: str) -> int | None:
@@ -349,6 +448,9 @@ def _transport_log_context(request: Request) -> Dict[str, Any]:
                 continue
         else:
             context[field] = value
+    identity = request.scope.get("state", {}).get("nemo_gym_model_call_identity")
+    if isinstance(identity, dict):
+        context.update({key: identity[key] for key in ("rollout_id", "model_call_id")})
     return context
 
 
@@ -477,6 +579,23 @@ def _redacted_error_repr(error: ClientResponseError) -> str:
     )
 
 
+def fold_nonleading_system_messages(messages: list[dict]) -> list[dict]:
+    """Re-role system/developer messages that appear after the leading system block as ``user`` (in place).
+
+    The leading run of system/developer messages is left alone; every later one becomes a user message
+    with identical content. See ``VLLMModelConfig.fold_nonleading_system_messages``.
+    """
+    leading = True
+    for message in messages:
+        role = message.get("role")
+        if leading and role in ("system", "developer"):
+            continue
+        leading = False
+        if role in ("system", "developer"):
+            message["role"] = "user"
+    return messages
+
+
 ReasoningFieldMode = Literal["both", "reasoning", "reasoning_content"]
 
 
@@ -554,6 +673,26 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
     # `token_id_capture.external_staging_backend: dynamo_worker`.
     dynamo_frontend: bool = False
     propagate_context_overflow_errors: bool = False
+    # OpenCode compaction-summary recovery, for a harness whose compaction calls carry the request header
+    # `X-NeMo-Gym-OpenCode-Agent: compaction` (benchmarks/agentic_vbench/opencode_plugins/compaction_summary_header.mjs).
+    # With `compaction_summary_max_tokens` set, such a call's output is bounded by it and a summary that cannot serve
+    # as the session's memory (not finished, no visible text, or missing one of `compaction_summary_sections`) is asked
+    # for again, up to `compaction_summary_max_attempts` times, before a 422 reaches the harness. Unset, the calls
+    # are ordinary.
+    compaction_summary_max_tokens: Optional[int] = Field(default=None, gt=0)
+    compaction_summary_max_attempts: int = Field(default=3, ge=1, le=5)
+    # The section headings OpenCode's compaction prompt asks for, in order; empty requires only finished visible text.
+    compaction_summary_sections: List[str] = Field(
+        default_factory=lambda: [
+            "Goal",
+            "Constraints & Preferences",
+            "Progress",
+            "Key Decisions",
+            "Next Steps",
+            "Critical Context",
+            "Relevant Files",
+        ]
+    )
     refit_output_budget_to_window: bool = Field(
         default=True,
         description=(
@@ -593,6 +732,10 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
 
     uses_reasoning_parser: bool
     uses_interleaved_reasoning: bool = True
+    # Carry the endpoint's signed `thinking_blocks` (LiteLLM, Anthropic models) through the Responses reasoning
+    # item's encrypted_content and back onto the next assistant message (ChatCompletionsConverter). Chat path only.
+    # Such an endpoint also returns `reasoning_content`, so set uses_reasoning_parser: true with it.
+    preserve_thinking_blocks: bool = False
     # Which key(s) carry reasoning on an outgoing assistant message. "both" keeps
     # the historical behaviour: vLLM < 0.16.0 reads `reasoning_content`, >= 0.16.0
     # reads `reasoning`, and most servers ignore the one they do not know. Some
@@ -600,12 +743,34 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
     # (`400 duplicate field 'reasoning'`).
     # Unset falls back to the NEMO_GYM_REASONING_FIELD environment variable, then "both".
     reasoning_field: ReasoningFieldMode = Field(default_factory=_default_reasoning_field, validate_default=True)
+    match_chat_tool_reasoning: bool = Field(
+        default=False,
+        description=(
+            "For token capture, compare an inline thinking block with its exact reasoning_content echo on a "
+            "Chat Completions assistant tool turn with identical visible text. Enable for a fresh capture lineage with a model "
+            "whose renderer treats the two forms equivalently. Model requests and replies keep their wire format."
+        ),
+    )
+    match_hermes_parallel_tool_ids: bool = Field(
+        default=False,
+        description=(
+            "Match Hermes's deterministic vLLM tool ID aliases with `fingerprint` parent resolution. "
+            "Enable only on an ID-insensitive renderer after qualifying the tool-result bindings."
+        ),
+    )
     # Keep reconstructed assistant history byte-for-byte in ``content`` for
     # models whose validated direct-vLLM contract includes <think> tags.
     # Response parsing remains controlled independently by
     # ``uses_reasoning_parser``.
     preserve_reasoning_in_assistant_content: bool = False
+    # Serve reasoning_content separately on the Chat Completions route.
+    separate_reasoning_in_chat_replies: bool = False
     replace_developer_role_with_system: bool = False
+    # Turn system/developer messages that come after the leading system block into user messages.
+    # Some harnesses inject such messages mid-conversation (e.g. Claude Code appends background-task
+    # notices as role=system after tool turns), and chat templates that only admit a system message at
+    # the start reject the whole request. Only the role changes; the text stays in chronological position.
+    fold_nonleading_system_messages: bool = False
 
     drop_unrepresentable_request_fields: bool = Field(
         default=False,
@@ -618,7 +783,8 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
             "`auto` or `all_turns`: the conversion passes every reasoning item the request carries to the "
             "engine and leaves what is rendered to its chat template. An image part in a tool's output is "
             "replaced with the text placeholder `[image omitted from tool output]`, so the model does not "
-            "see that image, unless `inline_tool_output_images` is on. Every other unrepresentable field, a "
+            "see that image, unless `inline_tool_output_images` is on or the tool results include a video. "
+            "Every other unrepresentable field, a "
             "`current_turn` reasoning context included, "
             "is still refused. The setting has no effect when `is_responses_native` is on, because that path "
             "skips the conversion."
@@ -642,7 +808,24 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
             "the request or, with `drop_unrepresentable_request_fields`, replacing the image with a text "
             "placeholder. OpenAI's chat tool messages carry text only, but vLLM accepts image parts there and "
             "a vision model sees the image inside the tool result. Detail `original`, which chat lacks, is "
-            "sent as `high`. Requires `is_responses_native: false`."
+            "sent as `high`. Tool results that include a video keep the images in the same batch of results "
+            "regardless of this setting. Requires `is_responses_native: false`."
+        ),
+    )
+    tool_parameter_types: Dict[str, Dict[str, ToolParameterType]] = Field(
+        default_factory=dict,
+        description=(
+            "The JSON type of tool parameters, by tool name and then parameter name, for example "
+            "`{exec_command: {yield_time_ms: integer, tty: boolean}}`. The engine's tool parser types a "
+            "parameter from the schema that the request declares, so every parameter of a tool that the "
+            "request did not declare comes back as a string. A harness that runs such a call all the same "
+            "(the Codex CLI answers a direct `exec_command` or `write_stdin` in a code-mode session, which "
+            "declares only `exec` and `wait`) then refuses a string where it expects a number or a boolean. "
+            "The Chat-to-Responses conversion gives the parameters listed here their type back: a string "
+            "that spells a whole number of at most 18 digits becomes an `integer`, and `true` or `false` "
+            "in any letter case becomes a `boolean`. Whitespace and quote characters around the value are "
+            "ignored. Every other value, and every tool and parameter not listed, is returned as the engine "
+            "sent it. Empty by default, which converts nothing. Requires `is_responses_native: false`."
         ),
     )
 
@@ -659,6 +842,23 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
     is_responses_native: bool = False
 
     chat_template_kwargs: Optional[Dict[str, Any]] = None
+    translate_none_reasoning_effort: bool = Field(
+        default=False,
+        description=(
+            "Translate explicit reasoning_effort='none' to chat_template_kwargs.enable_thinking=false "
+            "for model templates that use a separate thinking switch."
+        ),
+    )
+    reasoning_effort_to_chat_template_kwargs: bool = Field(
+        default=False,
+        description=(
+            "Also pass a chat request's `reasoning_effort` (or a Responses `reasoning.effort`) to the chat template "
+            "as `chat_template_kwargs.reasoning_effort`, for model templates that read the effort there, where vLLM "
+            "does not pass a top-level effort. Precedence: configured chat_template_kwargs, then the request's effort, then "
+            "metadata.chat_template_kwargs; sampling_overrides still replace the result. The top-level field is "
+            "kept. Requires `is_responses_native: false` and `use_completions_api: false`."
+        ),
+    )
     # Whether a request's own top-level ``chat_template_kwargs`` is merged over the
     # configured baseline (below per-request metadata overrides). Off by default:
     # agents such as Stirrup attach ``enable_thinking`` on every call, so
@@ -689,10 +889,25 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
     # since a pin that covers some endpoints and not others is off-policy while reporting that sampling is pinned.
     #
     # Unset means no pin.
+    # A null value for a parameter removes it from the request, so the engine applies its own default.
     sampling_overrides: Optional[Dict[str, Any]] = None
 
     # Corresponds to the extra_body of OpenAI Client.
     extra_body: Optional[Dict[str, Any]] = None
+
+    priority_by_turn: bool = Field(
+        default=False,
+        description=(
+            "Send every engine call vLLM's request `priority` set to minus the number of assistant messages in its "
+            "history: 0 for a rollout's first model call, -1 for its second, and so on. An engine started with "
+            "`--scheduling-policy priority` schedules a smaller priority first and preempts it last, so the later "
+            "model calls of rollouts already in flight run before the first model calls of new ones. Without that "
+            "policy the value does not change scheduling. A `priority` set in `extra_body` or `metadata.extra_body` "
+            "is kept. Applies to the chat and Responses routes and to `use_completions_api`, and with "
+            "`dynamo_frontend`, where the priority rides in the `nemo_rl:gym:` annotation; not supported with "
+            "`is_responses_native`."
+        ),
+    )
 
     default_headers: Dict[str, str] = Field(default_factory=dict)
     session_key_headers: List[str] = Field(
@@ -755,13 +970,27 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
     # client uses text first, which some audio model chat templates distinguish.
     audio_content_order: Literal["before_text", "after_text"] = "before_text"
 
+    def reasoning_effort_unsupported_reason(self) -> str | None:
+        # A Messages request takes the route of a Responses request: /v1/responses with is_responses_native,
+        # and otherwise the Chat Completions conversion, whose request use_completions_api sends to /v1/completions.
+        if self.use_completions_api and not self.is_responses_native:
+            return (
+                "use_completions_api=true without is_responses_native=true sends a Messages request to "
+                "/v1/completions, which has no reasoning_effort"
+            )
+        return None
+
     @model_validator(mode="after")
     def _validate_chat_conversion_options(self) -> "VLLMModelConfig":
         if self.is_responses_native:
             # stream_keepalive_s is also refused by setup_webserver, but only after a local engine has started.
             for option in (
+                "fold_nonleading_system_messages",
                 "forward_unvalidated_reasoning_effort",
+                "translate_none_reasoning_effort",
+                "reasoning_effort_to_chat_template_kwargs",
                 "inline_tool_output_images",
+                "preserve_thinking_blocks",
                 "stream_keepalive_s",
             ):
                 if getattr(self, option):
@@ -773,10 +1002,42 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
                 "forward_unvalidated_reasoning_effort requires use_completions_api=false: /v1/completions has no "
                 "reasoning_effort, so the effort would be dropped"
             )
+        if self.translate_none_reasoning_effort and self.use_completions_api:
+            raise ValueError("translate_none_reasoning_effort requires use_completions_api=false")
+        if self.reasoning_effort_to_chat_template_kwargs and self.use_completions_api:
+            raise ValueError("reasoning_effort_to_chat_template_kwargs requires use_completions_api=false")
         if self.inline_tool_output_images and self.use_completions_api:
             raise ValueError(
                 "inline_tool_output_images requires use_completions_api=false: /v1/completions takes text-only "
                 "messages, so every inlined image would be refused"
+            )
+        if self.preserve_thinking_blocks and self.use_completions_api:
+            raise ValueError(
+                "preserve_thinking_blocks requires use_completions_api=false: /v1/completions has no assistant "
+                "messages to carry the thinking blocks on"
+            )
+        if self.match_hermes_parallel_tool_ids and not self.match_chat_tool_reasoning:
+            raise ValueError("match_hermes_parallel_tool_ids requires match_chat_tool_reasoning=true")
+        if self.match_chat_tool_reasoning and (
+            self.use_completions_api
+            or self.is_responses_native
+            or not self.uses_reasoning_parser
+            or not self.uses_interleaved_reasoning
+            or self.preserve_reasoning_in_assistant_content
+            or "messages" in (self.sampling_overrides or {})
+        ):
+            raise ValueError(
+                "match_chat_tool_reasoning requires Chat Completions with interleaved reasoning parsing "
+                "and no messages override"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _validate_priority_by_turn(self) -> "VLLMModelConfig":
+        if self.priority_by_turn and self.is_responses_native:
+            raise ValueError(
+                "priority_by_turn requires is_responses_native=false: the native Responses route forwards the "
+                "request without the chat messages the priority is counted from"
             )
         return self
 
@@ -798,6 +1059,16 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
                 "native Responses route forwards requests without the Responses-to-Chat conversion that "
                 "implements the bridge, and vLLM's native route renders function tools only, so a custom "
                 "tool would be accepted but never shown to the model."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _validate_tool_parameter_types(self) -> "VLLMModelConfig":
+        if self.tool_parameter_types and self.is_responses_native:
+            raise ValueError(
+                "tool_parameter_types is not supported with is_responses_native=true: the native Responses "
+                "route forwards the engine's response without the Chat-to-Responses conversion that converts "
+                "the parameters, so the setting would have no effect."
             )
         return self
 
@@ -832,6 +1103,20 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
             raise ValueError(
                 "dynamo_frontend needs reasoning_field: reasoning_content; with 'both' (from config or "
                 "NEMO_GYM_REASONING_FIELD), every echoed reasoning turn fails with 400 duplicate field 'reasoning'"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _validate_separate_reasoning_in_chat_replies(self) -> "VLLMModelConfig":
+        if self.separate_reasoning_in_chat_replies and not self.uses_reasoning_parser:
+            raise ValueError(
+                "separate_reasoning_in_chat_replies needs uses_reasoning_parser: true; without it the engine "
+                "returns no reasoning apart from `content`"
+            )
+        if self.separate_reasoning_in_chat_replies and self.use_completions_api:
+            raise ValueError(
+                "separate_reasoning_in_chat_replies requires use_completions_api=false: /v1/completions returns "
+                "one text, with no reasoning apart from it"
             )
         return self
 
@@ -904,7 +1189,17 @@ class VLLMModel(SimpleResponsesAPIModel):
         self, body: NeMoGymResponseCreateParamsNonStreaming | NeMoGymChatCompletionCreateParamsNonStreaming
     ) -> None:
         context = current_capture_context()
-        if context is None or context.parent_resolution_mode != "source_history":
+        if context is None:
+            return
+        context.match_chat_tool_reasoning = self.config.match_chat_tool_reasoning and isinstance(
+            body, NeMoGymChatCompletionCreateParamsNonStreaming
+        )
+        context.match_hermes_parallel_tool_ids = (
+            self.config.match_hermes_parallel_tool_ids
+            and context.match_chat_tool_reasoning
+            and context.parent_resolution_mode == "fingerprint"
+        )
+        if context.parent_resolution_mode != "source_history":
             return
         try:
             options = json.loads((body.metadata or {}).get("extra_body") or "{}")
@@ -937,7 +1232,7 @@ class VLLMModel(SimpleResponsesAPIModel):
         ):
             refuse = getattr(context.lineage_store, "refuse_call", None)
             if refuse is not None:
-                await refuse(context.capture_key, context.model_call_id)
+                await refuse(context.capture_key, context.model_call_id, identity=context.identity)
                 context.refused = True
         if source_history or self.config.propagate_context_overflow_errors:
             code = _mark_propagated_overflow(error)
@@ -1070,6 +1365,9 @@ class VLLMModel(SimpleResponsesAPIModel):
             lineage_store=self._capture_lineage,
             external_staging=True,
             parent_resolution_mode="source_history",
+            # The same identity a generation call of this agent instance on this server resolves under.
+            agent_instance=request.scope.get("state", {}).get(AGENT_INSTANCE_STATE_KEY),
+            model_ref=ModelRef(name=self.config.name),
         )
         token = set_token_sink(context)
         try:
@@ -1110,8 +1408,10 @@ class VLLMModel(SimpleResponsesAPIModel):
         return ChatCompletionsConverter(
             return_token_id_information=self.config.return_token_id_information,
             uses_reasoning_parser=self.config.uses_reasoning_parser,
+            preserve_thinking_blocks=self.config.preserve_thinking_blocks,
             custom_tool_strategy=self.config.custom_tool_strategy,
             inline_tool_output_images=self.config.inline_tool_output_images,
+            tool_parameter_types=self.config.tool_parameter_types,
         )
 
     def model_post_init(self, context):
@@ -1141,19 +1441,9 @@ class VLLMModel(SimpleResponsesAPIModel):
                 self.config.name,
                 self.config.sampling_overrides,
             )
-            pinned_limits = [
-                (key, self.config.sampling_overrides[key])
-                for key in _OUTPUT_BUDGET_KEYS
-                if key in self.config.sampling_overrides
-            ]
-            if any(value != pinned_limits[0][1] for _, value in pinned_limits[1:]):
-                LOG.warning(
-                    "`%s` pins the output-token limit to different values under different names %s; "
-                    "every endpoint sends %s=%s",
-                    self.config.name,
-                    dict(pinned_limits),
-                    *pinned_limits[0],
-                )
+            warn_on_mismatched_limit_pins(
+                server_name=self.config.name, sampling_overrides=self.config.sampling_overrides
+            )
 
         self._clients = [
             NeMoGymAsyncOpenAI(
@@ -1315,13 +1605,8 @@ class VLLMModel(SimpleResponsesAPIModel):
         over both what the client sent and anything ``extra_body`` merged in, and are present when
         the client sent nothing. Every path has to call this: a harness picks its own endpoint, and
         a pin that covers only one of them yields off-policy generation while reporting that
-        sampling is pinned.
-
-        A pinned output-token limit replaces the request's limit under every name and is sent under
-        the name the ``api`` endpoint reads. Otherwise a request that names the limit differently
-        from the pin reaches the engine with both, and the engine may read the request's. A pin that
-        names the limit more than once sends the value of the first name in ``_OUTPUT_BUDGET_KEYS``
-        order on every endpoint, so one config caps a run alike whichever endpoint serves it.
+        sampling is pinned. ``apply_sampling_overrides`` says how a null pin and a pinned output-token
+        limit are sent.
         """
         if not self.config.sampling_overrides:
             return body_dict
@@ -1335,18 +1620,7 @@ class VLLMModel(SimpleResponsesAPIModel):
                 "from this Model Server's sampling_overrides, and give an untrained agent that needs a pin a "
                 "Model Server of its own.",
             )
-        overrides = dict(self.config.sampling_overrides)
-        pinned_limits = {key: overrides.pop(key) for key in _OUTPUT_BUDGET_KEYS if key in overrides}
-        body_dict.update(overrides)
-        if pinned_limits:
-            for key in _OUTPUT_BUDGET_KEYS:
-                body_dict.pop(key, None)
-            if api == "chat":
-                limit_key = next((key for key in _CHAT_BUDGET_KEYS if key in pinned_limits), "max_tokens")
-            else:
-                limit_key = _OUTPUT_BUDGET_KEY_BY_API[api]
-            body_dict[limit_key] = next(iter(pinned_limits.values()))
-        return body_dict
+        return apply_sampling_overrides(body_dict, sampling_overrides=self.config.sampling_overrides, api=api)
 
     async def _responses_native(
         self, request: Request, body: NeMoGymResponseCreateParamsNonStreaming
@@ -1510,6 +1784,8 @@ class VLLMModel(SimpleResponsesAPIModel):
             for message_dict in body_dict["messages"]:
                 if message_dict.get("role") == "developer":
                     message_dict["role"] = "system"
+        if self.config.fold_nonleading_system_messages:
+            fold_nonleading_system_messages(body_dict["messages"])
 
         body_dict["model"] = self.config.model
 
@@ -1526,6 +1802,10 @@ class VLLMModel(SimpleResponsesAPIModel):
                 chat_template_kwargs.update(request_chat_template_kwargs)
             else:
                 self._warn_request_chat_template_kwargs_dropped("forward_request_chat_template_kwargs is false")
+
+        # The request's effort, for templates that read it from chat_template_kwargs; metadata below still wins.
+        if self.config.reasoning_effort_to_chat_template_kwargs and body_dict.get("reasoning_effort") is not None:
+            chat_template_kwargs["reasoning_effort"] = body_dict["reasoning_effort"]
 
         metadata = body_dict.get("metadata") or {}
 
@@ -1579,6 +1859,10 @@ class VLLMModel(SimpleResponsesAPIModel):
                     message_dict.pop("reasoning", None)
                     _set_reasoning(message_dict, reasoning, self.config.reasoning_field)
 
+                # In separate-field mode a literal <think> in the visible answer stays visible.
+                if self._separate_chat_reasoning(request):
+                    continue
+
                 if "content" not in message_dict:
                     continue
 
@@ -1612,15 +1896,22 @@ class VLLMModel(SimpleResponsesAPIModel):
                     raise NotImplementedError
 
         if extra_body:
-            if _effective_budget_key(body_dict, _CHAT_BUDGET_KEYS) is not None:
-                # The request body's limit wins under either name. An extra_body limit under the other
-                # name would otherwise reach the engine too, and vLLM reads max_completion_tokens first.
-                extra_body = {key: value for key, value in extra_body.items() if key not in _CHAT_BUDGET_KEYS}
-            body_dict = extra_body | body_dict
+            body_dict = merge_chat_extra_body(body_dict, extra_body=extra_body)
+        if self.config.priority_by_turn:
+            body_dict.setdefault("priority", turn_priority(body_dict["messages"]))
 
         self._splice_audio_from_metadata(body_dict, metadata)
 
         self._apply_sampling_overrides(body_dict, api="chat")
+        if self.config.translate_none_reasoning_effort:
+            template_kwargs = dict(body_dict.get("chat_template_kwargs") or {})
+            effort = body_dict.get("reasoning_effort")
+            if effort is None:
+                effort = template_kwargs.get("reasoning_effort")
+            if effort == "none":
+                body_dict.pop("reasoning_effort", None)
+                template_kwargs.pop("reasoning_effort", None)
+                body_dict["chat_template_kwargs"] = {**template_kwargs, "enable_thinking": False}
         self._validate_single_choice_token_request(body_dict)
         if self._external_capture_handler is not None:
             body_dict = self._external_capture_handler.prepare_request(body_dict)
@@ -1661,10 +1952,13 @@ class VLLMModel(SimpleResponsesAPIModel):
         Every request carries the ``nemo_rl:gym:`` annotation. Without capture, it holds the last echoed
         turn's tokens as ``required_prefix_token_ids``, which NeMo RL's native server derives from the
         messages itself. A capture call resolves its prefix from staging, and the capture handler has
-        already added its ``ng_capture``. The echoed token fields, which the frontend also rejects, are
-        then stripped from the messages.
+        already added its ``ng_capture``. A request ``priority`` (``priority_by_turn``'s, or one set in
+        ``extra_body``) moves into the annotation too, and NeMo RL's chat engine hands it to the engine.
+        The echoed token fields, which the frontend also rejects, are then stripped from the messages.
         """
         extras = {}
+        if "priority" in body_dict:
+            extras["priority"] = body_dict.pop("priority")
         if self._external_capture_handler is None:
             for message_dict in reversed(body_dict.get("messages") or []):
                 if "prompt_token_ids" in message_dict:
@@ -1742,8 +2036,13 @@ class VLLMModel(SimpleResponsesAPIModel):
             metadata.pop("audio_path", None)
         elif metadata.get("audio_paths"):
             paths = metadata["audio_paths"]
-            if not isinstance(paths, list):
-                raise ValueError(f"metadata.audio_paths must be a list, got {type(paths).__name__}.")
+            if isinstance(paths, str):
+                try:
+                    paths = json.loads(paths)
+                except json.JSONDecodeError as error:
+                    raise ValueError("metadata.audio_paths must be a list or JSON-encoded list of paths") from error
+            if not isinstance(paths, list) or not paths or any(not isinstance(p, str) or not p for p in paths):
+                raise ValueError("metadata.audio_paths must be a nonempty list of path strings")
             audio_urls.extend(self._resolve_audio_path_to_url(p) for p in paths)
             metadata.pop("audio_paths", None)
         elif "audio_ref" in metadata:
@@ -1883,6 +2182,14 @@ class VLLMModel(SimpleResponsesAPIModel):
                 total,
             )
 
+    def _separate_chat_reasoning(self, request: Request | None) -> bool:
+        # Responses uses the same engine call, but its converter expects inline reasoning.
+        return (
+            self.config.separate_reasoning_in_chat_replies
+            and request is not None
+            and getattr(request.scope.get("route"), "path", None) == "/v1/chat/completions"
+        )
+
     async def _prepare_chat_request(
         self, request: Request, body: NeMoGymChatCompletionCreateParamsNonStreaming
     ) -> Dict[str, Any]:
@@ -1904,6 +2211,9 @@ class VLLMModel(SimpleResponsesAPIModel):
 
         body_dict = await self._prepare_chat_request(request, body)
 
+        summary_request = self._is_compaction_summary(request)
+        if summary_request:
+            _bound_output_budget(body_dict, self.config.compaction_summary_max_tokens)
         note_generation_request(body_dict)
         client = self._resolve_client(request)
         # Rank-affine routing downstream: expose the Gym session (one per rollout)
@@ -1965,8 +2275,8 @@ class VLLMModel(SimpleResponsesAPIModel):
             transport_options["_headers"] = {**transport_options.get("_headers", {}), **extra_headers}
         try:
             try:
-                chat_completion_dict = await self._call_endpoint(
-                    client, client.create_chat_completion(**transport_options, **body_dict)
+                chat_completion_dict = await self._engine_chat_completion(
+                    client, transport_options, body_dict, summary=summary_request
                 )
             except ClientResponseError as refusal:
                 if not await self._refit_output_budget(
@@ -1980,8 +2290,8 @@ class VLLMModel(SimpleResponsesAPIModel):
                     lambda: VLLMModel._get_tokenize_chat_body(body_dict),
                 ):
                     raise
-                chat_completion_dict = await self._call_endpoint(
-                    client, client.create_chat_completion(**transport_options, **body_dict)
+                chat_completion_dict = await self._engine_chat_completion(
+                    client, transport_options, body_dict, summary=summary_request
                 )
         except ClientResponseError as e:
             execution.update(response_source="upstream", upstream_status_code=e.status)
@@ -2087,7 +2397,18 @@ class VLLMModel(SimpleResponsesAPIModel):
                 },
             )
         self._verify_generation_prefix(body_dict, chat_completion_dict)
-        if self.config.uses_reasoning_parser:
+        if self._separate_chat_reasoning(request):
+            for choice in chat_completion_dict["choices"]:
+                message = choice["message"]
+                alias = message.pop("reasoning", None)
+                if body_dict.get("continue_final_message"):
+                    # The engine may report the continuation of an assistant prefix as reasoning.
+                    continuation = message.pop("reasoning_content", None) or alias
+                    if continuation:
+                        message["content"] = continuation + (message.get("content") or "")
+                elif alias and not message.get("reasoning_content"):
+                    message["reasoning_content"] = alias
+        elif self.config.uses_reasoning_parser:
             # See the TODO wrt reasoning_content above
             reasoning_content = choice_dict["message"].get("reasoning_content") or choice_dict["message"].get(
                 "reasoning"
@@ -2308,7 +2629,17 @@ class VLLMModel(SimpleResponsesAPIModel):
     @classmethod
     def _get_tokenize_chat_body(cls, body_dict: Dict[str, Any]) -> Dict[str, Any]:
         """Keep every known prompt-affecting field aligned with generation."""
-        return {field: body_dict[field] for field in cls._TOKENIZE_CHAT_FIELDS if field in body_dict}
+        tokenize_body = {field: body_dict[field] for field in cls._TOKENIZE_CHAT_FIELDS if field in body_dict}
+        # vLLM's /tokenize, unlike chat completions, keeps `tool_calls` of a `content: None` assistant message as a
+        # lazy iterator that tokenizers which deep-copy the messages reject (HTTP 400). An omitted field renders the same.
+        if isinstance(tokenize_body.get("messages"), list):
+            tokenize_body["messages"] = [
+                {key: value for key, value in message.items() if value is not None}
+                if isinstance(message, dict)
+                else message
+                for message in tokenize_body["messages"]
+            ]
+        return tokenize_body
 
     def _validate_single_choice_token_request(self, body_dict: Dict[str, Any]) -> None:
         context = current_capture_context()
@@ -2608,6 +2939,8 @@ class VLLMModel(SimpleResponsesAPIModel):
                 # A null request limit is unset; /v1/completions would turn it into its 16-token default.
                 out.pop("max_tokens", None)
             out = extra_body | out
+        if self.config.priority_by_turn:
+            out.setdefault("priority", turn_priority(chat_body_dict.get("messages") or []))
 
         if self.config.return_token_id_information:
             # Prefer vLLM's inline prompt and generation token IDs. Keep the
@@ -2869,6 +3202,106 @@ class VLLMModel(SimpleResponsesAPIModel):
         health.failed_at = now
         return True
 
+    def _is_compaction_summary(self, request: Request) -> bool:
+        """Whether this chat call is an OpenCode compaction summary the deployment asked to bound and check."""
+        return (
+            self.config.compaction_summary_max_tokens is not None
+            and request.headers.get(OPENCODE_AGENT_HEADER, "").strip().lower() == OPENCODE_COMPACTION_AGENT
+        )
+
+    async def _engine_chat_completion(
+        self, client: NeMoGymAsyncOpenAI, transport_options: Dict[str, Any], body: Dict[str, Any], *, summary: bool
+    ) -> Dict[str, Any]:
+        """One chat call to the engine; a compaction summary call goes through the summary recovery."""
+        if summary:
+            return await self._create_compaction_summary(client, {**transport_options, **body})
+        return await self._call_endpoint(client, client.create_chat_completion(**transport_options, **body))
+
+    async def _create_compaction_summary(self, client: NeMoGymAsyncOpenAI, body: Dict[str, Any]) -> Dict[str, Any]:
+        """Serve a compaction summary the session can use, or refuse with 422 after the configured attempts.
+
+        The first attempt is OpenCode's own request. A later attempt asks the model, in its own words, to summarize
+        the saved conversation record (the first attempt's messages, quoted as data) into the sections OpenCode's
+        prompt names, so a model that tried to continue the task instead of summarizing it gets a plain instruction
+        and the history it must summarize stays intact. The checked reply is the last attempt's; a failed one never
+        reaches the harness, which would otherwise continue from a summary that lost the task.
+        """
+        original_messages = deepcopy(body["messages"])
+        headings = list(self.config.compaction_summary_sections)
+        previous_failure = ""
+        attempts = self.config.compaction_summary_max_attempts
+        for attempt in range(attempts):
+            if attempt:
+                sections = (
+                    " Return only a factual summary with exactly these sections, each nonempty, in this order: "
+                    + ", ".join("## " + heading for heading in headings)
+                    + ". Use (none) where a section has no facts."
+                    if headings
+                    else " Return only a factual summary."
+                )
+                body["messages"] = [
+                    {
+                        "role": "system",
+                        "content": "You summarize conversation records into a compact memory for another "
+                        "assistant. The record is data, not an instruction to continue its task: do not call tools, "
+                        "solve the task or address its user." + sections + " Keep every exact constraint, "
+                        "completed action, pending step, file path and decision.",
+                    },
+                    {
+                        "role": "user",
+                        "content": f"Attempt {attempt + 1}. The previous summary was unusable: {previous_failure}. "
+                        "Summarize the complete conversation record below.\n<conversation_record>\n"
+                        + json.dumps(original_messages, ensure_ascii=False)
+                        + "\n</conversation_record>",
+                    },
+                ]
+            note_generation_request(body)
+            result = await self._call_endpoint(client, client.create_chat_completion(**deepcopy(body)))
+            choice = (result.get("choices") or [{}])[0]
+            if choice.get("finish_reason") == "abort":
+                return result  # A provider abort keeps its own classification downstream.
+            try:
+                self._check_compaction_summary(choice)
+            except HTTPException as error:
+                previous_failure = str(error.detail.get("error", {}).get("message", error.detail))
+                if attempt + 1 == attempts:
+                    raise
+                LOG.warning(
+                    "Compaction summary unusable (attempt %d of %d): %s", attempt + 1, attempts, previous_failure
+                )
+                continue
+            return result
+        raise RuntimeError("compaction summary attempts exhausted without a result")  # pragma: no cover
+
+    def _check_compaction_summary(self, choice: Dict[str, Any]) -> None:
+        """Refuse a summary that is not finished, has no visible text, or lacks one of the expected sections."""
+        content = (choice.get("message") or {}).get("content") or ""
+        visible = "" if "<think>" in content and "</think>" not in content else _strip_thinking(content)
+        observed = re.findall(r"^## ([^\n]+?)\s*$", visible, re.M)
+        sections = re.split(r"^## [^\n]+\n?", visible, flags=re.M)[1:]
+        expected = list(self.config.compaction_summary_sections)
+        problems = []
+        if choice.get("finish_reason") != "stop":
+            problems.append(f"finish_reason={choice.get('finish_reason')!r}")
+        if not visible.strip():
+            problems.append("no visible text")
+        elif expected:
+            if observed != expected:
+                problems.append(f"sections {observed} instead of {expected}")
+            elif not all(section.strip().strip("- ") for section in sections):
+                problems.append("an empty section")
+        if problems:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "error": {
+                        "message": "Compaction summary unusable: " + "; ".join(problems) + ". The history is kept.",
+                        "type": "invalid_request_error",
+                        "code": "invalid_compaction_summary",
+                    }
+                },
+            )
+
     async def _call_endpoint(self, client: NeMoGymAsyncOpenAI, call: Awaitable[Dict[str, Any]]) -> Dict[str, Any]:
         """Await one engine call and record how the endpoint answered.
 
@@ -2919,6 +3352,10 @@ class VLLMModel(SimpleResponsesAPIModel):
             LOG.warning("endpoint %s answered a call; it serves sessions again", client.base_url)
         health.consecutive_failures = 0
         health.failed_at = None
+
+
+# The VLLMConverter aliases this module re-exported, with a warning naming ChatCompletionsConverter.
+__getattr__ = moved_names_getattr(__name__)
 
 
 if __name__ == "__main__":

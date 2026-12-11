@@ -58,6 +58,16 @@ receipts and analysis all remain private. Keep capture/output directories outsid
 Git; they contain the input traces. Leave `upload_rollouts` disabled. Published
 code or review evidence may contain synthetic cases and aggregate statistics only.
 
+The adaptive driver writes its result files (`rollouts.jsonl`, its summary, run
+record, aggregate metrics, `resolved-config.yaml` and
+`rollouts_materialized_inputs.jsonl`) readable by their owner only. When other
+accounts must read a run, for example to validate it, set the Resources Server's
+`output_permissions: umask`: the process umask then decides who else can read
+those files; only the owner can write them. A new output directory follows the
+umask as well, and an existing one keeps its permissions. Receipts and the judge cache
+stay private. Choose a umask and a parent directory that admit only people
+cleared for the input traces.
+
 ## Measurement contract
 
 The policy receives the exact frozen single-user-message wrapper containing the
@@ -72,8 +82,19 @@ synthetic prompt is separately identified and is only for plumbing checks;
 it does not replace the benchmark's prompt or establish judge quality. Original
 source hashes remain distinct from public packaging hashes.
 All checks passing yields reward 1; an established violation yields reward 0.
-Exhausted delivery attempts or unresolved delivered reviews are unscored with
-`mask_sample: true`, a failure kind and a reason. The numeric placeholder is
+In the adaptive profile, a task whose every scheduled attempt the model answered
+without completing one (a length stop, repetition, an empty or reasoning-only
+answer, or a tool call, which the request never offers) also yields reward 0:
+it is a scored failure of all its checks with
+reason `no_complete_model_delivery`, it is never judged, and the summary counts
+such tasks as `undelivered`. A task with an attempt the model did not end itself
+(a provider or transport error, a generation the provider cancelled or filtered,
+a request refused before generation, such as one beyond the context window, or,
+with `raw_receipt.yaml`, a reply that ends in a finish reason other than `stop`,
+`length`, `repetition`, `tool_calls` or `function_call`) and an unresolved
+delivered review are unscored with `mask_sample: true`, a failure kind and a
+reason. The native profile makes one attempt and leaves an incomplete answer
+unscored. The numeric placeholder is
 excluded from quality metrics. Set an approved judge model and endpoint through
 `AGENTIC_IF_JUDGE_MODEL` and `AGENTIC_IF_JUDGE_ENDPOINT`; credentials come from
 `AGENTIC_IF_JUDGE_API_KEY`. The reasoning setting is medium. A model or settings
@@ -85,26 +106,29 @@ enum remains in the local bounded schema and is enforced before accepting any
 grade. Both schemas and the request are bound to the private judge cache; this
 transport adaptation does not change the frozen prompt, criteria or validator.
 
-The default `adaptive_first_complete_v1` protocol uses temperature 0.7, streaming,
-and these (seed, maximum-output-token) attempts:
+The `adaptive_first_complete_v1` schedule uses temperature 0.7 and these
+(seed, maximum-output-token) attempts:
 `(17,32768), (17,65536), (17,131072), (29,131072), (43,131072)`.
 Advance only after incomplete delivery. Keep the first complete answer regardless
 of its grade. Judge recovery never regenerates that answer. Two HTTP 2xx judge
 deliveries are allowed across resumes, with bounded transport retries and the
 existing timeouts. Malformed reviews consume that budget; failed connections and
-non-2xx judge responses do not. Those infrastructure failures stop the run so the
-operator can fix the service or credentials and explicitly resume the saved
-answer. Received non-2xx headers allow this recovery even if the error body is
+non-2xx judge responses do not. HTTP 401 or 403 stops admission until an operator fixes the judge credentials.
+Other retryable judge transport failures defer only the affected
+task: `/verify` answers 503 with the judge's HTTP status, the other tasks keep
+running, their rows are published, and the run then fails so a resume judges the
+saved answer again. An auto-resume job chain does that resume itself, one infra
+retry per follow-up job. Received non-2xx headers allow this recovery even if the error body is
 truncated. Interrupted 2xx bodies and requests without a known delivery outcome
 still require reconciliation. After two delivered reviews, unresolved scoring
 stays unscored. Judge endpoint, model and credential presence are checked before
 policy generation.
 
 For a vLLM-backed model requiring maximum reasoning effort, set
-`policy_model.responses_api_models.agentic_if_text.reasoning_effort=max` in the
-run configuration. The adapter sends `chat_template_kwargs.reasoning_effort: max`,
+`policy_model.responses_api_models.vllm_model.chat_template_kwargs.reasoning_effort=max` in the
+run configuration. The stock model server sends `chat_template_kwargs.reasoning_effort: max`,
 using the same wire field as Gym's vLLM adapter. This selects the distinct
-`adaptive_first_complete_max_effort_v1` profile. The default `null` omits that
+`adaptive_first_complete_max_effort_v1` profile. Leaving the setting unset omits that
 field and retains the original request. Temperature 0.7, the delivery schedule,
 wrapper, criteria and judge settings stay unchanged. Use a new run directory;
 resuming across these effort settings is rejected. This parameter requires an
@@ -112,8 +136,8 @@ endpoint that honors vLLM chat-template kwargs; an endpoint accepting the JSON
 alone does not establish that it applied maximum effort.
 
 Every run fingerprints model settings, source bytes and dependencies. Resume
-requires matching settings and rejects ambiguous in-flight receipts. A rejected
-resume preserves the saved output and reports. Use a new run directory for changed
+requires matching settings and rejects ambiguous in-flight receipts. A resume that
+stops before reaching every task preserves the saved output and reports. Use a new run directory for changed
 settings. Historical grades and recovery waves
 remain historical; this adaptive protocol does not reproduce them.
 The runtime identity records the running Gym revision and hashes its agent/core
@@ -138,26 +162,65 @@ It cannot generate a missing cached judgement. Both execution
 profiles reject judge receipt directories inside Git.
 
 The adaptive driver saves the actual resolved configuration beside the output
-as `resolved-config.yaml`, with secrets masked and private permissions. Resume
+as `resolved-config.yaml`, with secrets masked and the result files' permissions. Resume
 preserves that original snapshot, including when changed settings are rejected.
 Keep it with `.run.json`: Gym's generic redactor also masks token-named budget
 fields, whose fixed schedule remains in the run fingerprint and this contract.
 
 Before dispatch, the driver atomically saves the selected logical task inventory
-as `rollouts_materialized_inputs.jsonl` beside the output, with private
-permissions. Adaptive delivery attempts do not add inventory rows. Health reports
+as `rollouts_materialized_inputs.jsonl` beside the output, with the result
+files' permissions. Adaptive delivery attempts do not add inventory rows. Health reports
 use this inventory for expected and missing counts; the benchmark summary still
 uses the full declared dataset denominator. Resume requires the identical saved
 inventory and never replaces it. Older runs without one require a new run directory.
 
 `rollouts.summary.json` reports both views, subtype overlap, expected tasks,
-pass/fail/unscored counts and coverage. `rollouts_aggregate_metrics.json` exposes
+pass/fail/unscored counts, the `undelivered` count among the fails and coverage. `rollouts_aggregate_metrics.json` exposes
 `composite/complete_accuracy`, which stays null until every declared task has a
-valid grade. The driver calls the Resources Server's standard aggregation
+valid grade or is an undelivered failure. The driver calls the Resources Server's standard aggregation
 endpoint and saves Gym's task/repeat metrics, baseline statistics and environment
 identity alongside the benchmark metrics. Native collection and reverification
 use that same endpoint, including masked and unattempted tasks. Never substitute
 resolved-only mean reward for complete accuracy.
+
+## Model clients
+
+`config.yaml` uses Gym's standard `vllm_model` for the frozen seeded adaptive
+schedule. Select it with `--model-type vllm_model`, just like other benchmarks.
+The driver supplies each seed through the client's existing `metadata.extra_body`
+interface. Configure maximum reasoning through `chat_template_kwargs`; reasoning
+stays in Responses reasoning items, separate from the final answer.
+
+The `single_agent_turn_legacy` Environment Server accepts the existing flat rows
+and runs the typed Resources and agent-session lifecycle. It grants no tools,
+keeps `execute_tools: false`, skips inline verification, and closes both sessions
+after each attempt. The adaptive driver selects the first complete answer and
+judges it separately.
+
+This profile pins the policy client to one upstream attempt, disables the agent's
+model retries and both output-budget refitting options, and rejects sampling
+overrides. The collector does not replay a disconnected `/run`. A policy dispatch
+with no observed response requires reconciliation before resume; it cannot advance
+the schedule or generate another answer automatically.
+
+The full Responses output, including token IDs and log probabilities when enabled
+by the model server, passes unchanged through verification and saved rollouts.
+Only a separate copy is projected for judging. These are explicitly marked Gym
+Responses receipts, not raw upstream HTTP receipts. Model-call and token capture
+remain owned by the standard client. This changes delivery transport and its
+proof format; it is not a claim of historical score reproduction. Transport failures with no Responses delivery
+remain uncertain and require reconciliation; the driver does not resend them.
+
+`native.yaml` uses ordinary single-turn Gym collection and any compatible standard
+model client, including `openai_model`. It does not implement the seeded adaptive
+schedule: a native Responses provider without seed support cannot reproduce that
+protocol. Select the model client and its normal settings in the usual Gym way.
+Client interoperability does not authorize training on this evaluation-only data.
+
+`raw_receipt.yaml` retains the former `agentic_if_text` configuration for the raw
+streaming transport. Existing EFB pins and historical run directories retain their
+original runtime, configuration and receipt format. Start a new run directory for
+this refactor; do not migrate journals between profiles or runtime revisions.
 
 ## Run
 
@@ -165,7 +228,7 @@ Replace these placeholders with approved values supplied through private channel
 
 ```bash
 export MLFLOW_TRACKING_URI=https://your-approved-registry.example/api/v4/projects/PROJECT_ID/ml/mlflow
-export AGENTIC_IF_POLICY_ENDPOINT=https://your-approved-provider/v1/chat/completions
+export AGENTIC_IF_POLICY_BASE_URL=https://your-approved-provider/v1
 export AGENTIC_IF_POLICY_MODEL=your-policy-model
 export AGENTIC_IF_JUDGE_ENDPOINT=https://your-approved-judge.example/v1/chat/completions
 export AGENTIC_IF_JUDGE_MODEL=your-approved-judge-model
@@ -175,43 +238,35 @@ export AGENTIC_IF_RECEIPT_DIR=/private/agentic-if/run-01/receipts
 gym eval prepare --benchmark agentic_if_realworld
 gym env validate agentic_if_realworld
 gym env test agentic_if_realworld
-gym eval run --benchmark agentic_if_realworld --split benchmark --num-repeats 1 \
+gym eval run --benchmark agentic_if_realworld --model-type vllm_model --split benchmark --num-repeats 1 \
+  ++policy_base_url=$AGENTIC_IF_POLICY_BASE_URL ++policy_model_name=$AGENTIC_IF_POLICY_MODEL \
+  ++policy_api_key='${oc.env:AGENTIC_IF_POLICY_API_KEY}' \
   --concurrency 1 --output /private/agentic-if/run-01/rollouts.jsonl \
   ++observability_enabled=true ++model_call_capture_dir=/private/agentic-if/run-01/captures
 ```
 
 Repeat the final command with `--resume` and the same paths to resume generation
 and judging independently. Preserve saved response hashes and receipts.
-`--concurrency N` runs up to N tasks at once, each with its own journal. A policy
-transport error (429, 5xx, timeout) moves a task to its next attempt, as an
-incomplete delivery does, only when a response establishes the delivery outcome.
-A successful policy SSE response interrupted by a read timeout, disconnect or
-payload truncation is an incomplete delivery and advances within the same bounded
-schedule. Partial bytes and their receipt remain saved; an answer already saved
-through its terminal event and `[DONE]` remains selected.
-A connection refusal or connect timeout stops the run; explicit resume retries
-the same seed and token cap while retaining the failed receipt. A complete saved
-SSE answer remains selected even if the connection fails after its final event.
-Uncertain dispatch or a run stopped mid-generation requires
-[receipt reconciliation](reconciliation.md) before resume. The runbook identifies
-safe resume cases and how to preserve a run that cannot be recovered automatically.
-Keep N within the policy server's capacity.
+`--concurrency N` runs up to N tasks at once, each with its own journal. A returned incomplete Responses delivery advances the bounded schedule. A failed
+agent/model call without a response has an uncertain dispatch outcome: preserve
+its receipt and reconcile it before resume. There is no automatic regeneration
+of a saved complete answer. The older SSE-specific transport and connection
+recovery behavior applies only to `raw_receipt.yaml`.
 
 ### Private YAML configuration
 
-Model endpoints, model names and the receipt directory are ordinary Gym/Hydra
-configuration fields. Environment variables above are optional defaults for those
-fields. The adaptive profile reads `AGENTIC_IF_POLICY_ENDPOINT` and
-`AGENTIC_IF_POLICY_MODEL` directly; unrelated quickstart `policy_base_url` and
-`policy_model_name` values do not override them. To keep a reusable run configuration, save this YAML outside Git, for
-example as `/private/agentic-if/run-01/config.yaml`:
+Use the same model settings as other Gym benchmarks. Save credentials and a run
+configuration outside Git, for example `/private/agentic-if/run-01/config.yaml`:
 
 ```yaml
+policy_base_url: https://your-approved-provider/v1
+policy_model_name: your-policy-model
+policy_api_key: ${oc.env:AGENTIC_IF_POLICY_API_KEY}
 policy_model:
   responses_api_models:
-    agentic_if_text:
-      endpoint: https://your-approved-provider/v1/chat/completions
-      model: your-policy-model
+    vllm_model:
+      # Enable only when the serving engine supplies validated token information.
+      return_token_id_information: true
 agentic_if_realworld_resources:
   resources_servers:
     agentic_if_realworld:
@@ -223,7 +278,7 @@ agentic_if_realworld_resources:
 Compose it after the benchmark configuration:
 
 ```bash
-gym eval run --config benchmarks/agentic_if_realworld/config.yaml \
+gym eval run --config benchmarks/agentic_if_realworld/config.yaml --model-type vllm_model \
   --config /private/agentic-if/run-01/config.yaml --split benchmark \
   --num-repeats 1 --concurrency 1 --output /private/agentic-if/run-01/rollouts.jsonl \
   ++observability_enabled=true ++model_call_capture_dir=/private/agentic-if/run-01/captures
@@ -278,10 +333,9 @@ The [Gym benchmark guide](https://docs.nvidia.com/nemo/gym/latest/contribute/env
 supports external rollout drivers. The documented `gym eval run` command already
 uses this supported hook and the standard SimpleAgent for generation. The hook
 handles adaptive delivery selection, independent judging and saved-run accounting;
-it does not replace the CLI entrypoint. This contribution needs an explicit
-Gym maintainer decision on its recorded streaming model adapter and thin adaptive
-driver: stock repeat/resume does not preserve the frozen first-complete schedule
-and delivery receipts. The stock native profile is a separate protocol.
+it does not replace the CLI entrypoint. The adaptive driver now consumes standard Responses deliveries; it has no dependency
+on the recorded streaming model adapter. Stock repeat/resume alone does not
+preserve the frozen first-complete schedule and independent judge recovery. The stock native profile is a separate protocol.
 `app.py` delegates scoring to the verifier module. Verifier semantic metadata is
 checked against the frozen dataset; extra Gym trajectory/row fields pass through
 the transport model. Maintainers should confirm that metadata contract and the
@@ -308,8 +362,8 @@ export AGENTIC_IF_RECEIPT_DIR=/private/agentic-if/smoke/receipts
 export AGENTIC_IF_SYNTHETIC=1
 export AGENTIC_IF_POLICY_MODEL=synthetic-policy
 export AGENTIC_IF_JUDGE_MODEL=synthetic-judge
-export AGENTIC_IF_POLICY_ENDPOINT=http://127.0.0.1:19291/v1/chat/completions
-export AGENTIC_IF_JUDGE_ENDPOINT=$AGENTIC_IF_POLICY_ENDPOINT
+export AGENTIC_IF_POLICY_BASE_URL=http://127.0.0.1:19291/v1
+export AGENTIC_IF_JUDGE_ENDPOINT=$AGENTIC_IF_POLICY_BASE_URL/chat/completions
 export AGENTIC_IF_POLICY_API_KEY=synthetic
 export AGENTIC_IF_JUDGE_API_KEY=synthetic
 python -c 'import os; from pathlib import Path; from resources_servers.agentic_if_realworld.benchmark.synthetic import create; create(Path(os.environ["AGENTIC_IF_DATA_DIR"]))'
@@ -320,7 +374,9 @@ trap 'kill "$MOCK_PID"' EXIT
 gym eval prepare --benchmark agentic_if_realworld
 gym env validate agentic_if_realworld
 gym env test agentic_if_realworld
-gym eval run --benchmark agentic_if_realworld --split benchmark --limit 1 \
+gym eval run --benchmark agentic_if_realworld --model-type vllm_model --split benchmark --limit 1 \
+  ++policy_base_url=$AGENTIC_IF_POLICY_BASE_URL ++policy_model_name=$AGENTIC_IF_POLICY_MODEL \
+  ++policy_api_key='${oc.env:AGENTIC_IF_POLICY_API_KEY}' \
   --num-repeats 1 --concurrency 1 --output /private/agentic-if/smoke/rollouts.jsonl \
   ++observability_enabled=true ++model_call_capture_dir=/private/agentic-if/smoke/captures \
   ++overwrite_metrics_conflicts=true
