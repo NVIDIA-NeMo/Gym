@@ -11,7 +11,7 @@ and the [add-benchmark exit checks](../../../../../.agents/skills/add-benchmark/
   environment server that orchestrates the episode. Identify which agent actually receives the
   task, who creates the sandbox, and who grades and closes it. Compare the resolved config with
   the one used for the submitted smoke. Trace shared changes to other presets and reverification.
-- Apply the [pairing policy](../../../../../.agents/skills/add-benchmark/SKILL.md#determine-integration-type).
+- Apply the [pairing policy](../../../../../.agents/skills/add-benchmark/SKILL.md#pairing-policy).
   A flat dataset can use agent sessions through `single_agent_turn_legacy`. For a relay, check
   whether the benchmark documents why it needs a single external harness or claims to support
   swapping harnesses. Existing relay configs outside the change are not migration findings.
@@ -35,7 +35,7 @@ and the [add-benchmark exit checks](../../../../../.agents/skills/add-benchmark/
   the [masking rules](../../../../../AGENTS.md#sandbox), a reward of one and an infrastructure zero with only
   `evaluation_completed: false` average to 0.5. Masking the infrastructure row leaves a mean of
   one. A genuine wrong answer remains in the denominator. Check a typed ungraded failure separately.
-- Match each scored response and reward to its grader using the [grading evidence paths](../../../../../.agents/skills/add-benchmark/SKILL.md#step-7b-failure-handling-conformance).
+- Match each scored response and reward to its grader using the [grading evidence paths](../../../../../.agents/skills/add-benchmark/references/failure-handling.md#declare-the-grading-path).
   A captured grading operation, shared verifier record, bound artifact or agent grading record
   can provide that evidence. Try a stale record from a different response.
 - Use the [outcome and retry contract](../../../../../fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx#keep-execution-health-separate-from-reward)

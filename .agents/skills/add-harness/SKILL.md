@@ -172,7 +172,7 @@ follow the [run-and-babysit-eval](../run-and-babysit-eval/SKILL.md) skill.
 
 The [conformance results](../../../fern/versions/latest/pages/observability/harness-conformance.mdx#results) are published by CI from registered harnesses. A local `python -m scripts.harness_conformance.table` run is a preview only; do not commit its output.
 
-An agent that grades its own rollouts (no resources server) also follows [add-benchmark](../add-benchmark/SKILL.md), Step 7b, "Failure-handling conformance": its grading path, typed failures, time contract and the three fault fixtures.
+An agent that grades its own rollouts (no resources server) also follows add-benchmark's [failure-handling conformance](../add-benchmark/references/failure-handling.md): its grading path, typed failures, time contract and the three fault fixtures.
 
 ## Step 8: Pre-commit and PR
 
