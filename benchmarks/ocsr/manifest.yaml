@@ -9,6 +9,18 @@ modality: multimodal
 licensing: Apache-2.0
 authors:
 - Eva Xue
+maintainers:
+- evasnow1992
+capabilities:
+- multimodal_input_understanding
+- multimodal_input_understanding/structured_visual_artifact_understanding
+- knowledge/expert_knowledge
+domains:
+- chemistry
+primary_metric: mean/reward
+requirements:
+  gpu: false
+  network: no-network
 reward:
   range:
   - 0.0
