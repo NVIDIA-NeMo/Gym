@@ -13,12 +13,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import importlib.metadata
+import json
 import os
 import select
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
+import zipfile
 from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import MagicMock, call, patch
@@ -30,6 +33,7 @@ import nemo_gym.cli._venv_setup
 import nemo_gym.cli.setup_command
 from nemo_gym.cli._venv_setup import SETUP_COMPLETE_MARKER, setup_environment
 from nemo_gym.cli.setup_command import (
+    _get_nemo_gym_git_spec,
     _get_nemo_gym_install_flags,
     _get_nemo_gym_version_spec,
     get_venv_path,
@@ -41,6 +45,10 @@ from tests.unit_tests.test_global_config import TestGlobalConfig as _TestGlobalC
 
 
 class TestCLISetupCommandSetupEnvCommand:
+    @pytest.fixture(autouse=True)
+    def _index_parent(self, monkeypatch: MonkeyPatch) -> None:
+        monkeypatch.setattr(nemo_gym.cli.setup_command, "_get_nemo_gym_git_spec", lambda: None)
+
     def _installation_command(self, command: str) -> str:
         # Keep the dependency-command assertions independent of the shell quoting
         # used to pass that command as one argument to the setup runner.
@@ -692,3 +700,190 @@ class TestCLISetupCommandRunCommandTeeLog(TestCLISetupCommandRunCommand):
         )
         actual_args = Popen_mock.call_args
         assert expected_args == actual_args
+
+
+def _wheel(directory: Path, name: str, version: str, requires: tuple[str, ...] = ()) -> Path:
+    stem = name.replace("-", "_")
+    info = f"{stem}-{version}.dist-info"
+    path = directory / f"{stem}-{version}-py3-none-any.whl"
+    metadata = f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n"
+    metadata += "".join(f"Requires-Dist: {value}\n" for value in requires)
+    with zipfile.ZipFile(path, "w") as wheel:
+        wheel.writestr(f"{stem}.py", f"VERSION = {version!r}\n")
+        wheel.writestr(f"{info}/METADATA", metadata)
+        wheel.writestr(f"{info}/WHEEL", "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n")
+        wheel.writestr(f"{info}/RECORD", "")
+    return path
+
+
+class TestGitInstalledParent:
+    @staticmethod
+    def _install_command(server_dir: Path, tmp_path: Path) -> str:
+        config = _TestGlobalConfig._default_global_config_dict_values.fget(None) | {
+            "head_server_deps": [],
+            UV_VENV_DIR_KEY_NAME: str(tmp_path),
+        }
+        command = shlex.split(setup_env_command(server_dir, config, "sample"))
+        return command[command.index("--command") + 1]
+
+    @staticmethod
+    def _piped_requirements(command: str, server_dir: Path) -> list[str]:
+        requirements_command = command.rsplit(" | uv pip install", 1)[0].rsplit(" && (", 1)[1]
+        return subprocess.check_output(
+            ["bash", "-c", "set -o pipefail; (" + requirements_command], cwd=server_dir, text=True
+        ).splitlines()
+
+    @pytest.mark.parametrize("manifest", ["requirements.txt", "pyproject.toml"])
+    def test_an_external_server_uses_the_parents_git_commit(
+        self, tmp_path: Path, monkeypatch: MonkeyPatch, manifest: str
+    ) -> None:
+        server_dir = tmp_path / "resources_servers" / "sample"
+        server_dir.mkdir(parents=True)
+        if manifest == "requirements.txt":
+            (server_dir / manifest).write_text("nemo-gym[sandbox]==0.7.0\n-e ../..\n")
+            (server_dir / "overrides.txt").write_text("pytest==9.0.0\n")
+        else:
+            (server_dir / manifest).write_text(
+                '[project]\nname = "sample"\nversion = "1"\ndependencies = ["nemo-gym[sandbox]==0.7.0"]\n'
+            )
+        (tmp_path / "pyproject.toml").write_text('[project]\nname = "external-project"\nversion = "1"\n')
+        url = "ssh://git@github.com/example/Gym.git"
+        commit = "1" * 40
+        source = {
+            "url": url,
+            "vcs_info": {"vcs": "git", "requested_revision": "main", "commit_id": commit},
+            "subdirectory": "gym+subdir",
+        }
+        with (
+            patch("importlib.metadata.distribution") as distribution,
+            patch("importlib.metadata.version", return_value="0.7.0rc0"),
+        ):
+            distribution.return_value.read_text.return_value = json.dumps(source)
+            command = self._install_command(server_dir, tmp_path)
+        requirement = f"nemo-gym[sandbox] @ git+{url}@{commit}#subdirectory=gym+subdir"
+        if manifest == "requirements.txt":
+            assert self._piped_requirements(command, server_dir) == [requirement, "-e ../.."]
+            assert "--override overrides.txt" in command
+        else:
+            quoted = shlex.quote(requirement)
+            constraint = shlex.quote(requirement.replace("[sandbox]", "", 1))
+            assert f"{quoted} && uv pip install" in command
+            assert (
+                "--no-sources-package nemo-gym --overrides <(printf '%s\\n' 'nemo-gym[sandbox]==0.7.0rc0')" in command
+            )
+            assert f"--constraint <(printf '%s\\n' {constraint}) '-e .'" in command
+
+    @pytest.mark.skipif(not shutil.which("uv") or not shutil.which("git"), reason="needs uv and git")
+    @pytest.mark.parametrize("constrained", [False, True])
+    def test_git_parent_respects_server_url_override_and_user_constraints(
+        self, tmp_path: Path, monkeypatch: MonkeyPatch, constrained: bool
+    ) -> None:
+        server_dir = tmp_path / "resources_servers" / "sample"
+        server_dir.mkdir(parents=True)
+        helper = _wheel(tmp_path, "helper", "1")
+        override = _wheel(tmp_path, "nemo-gym", "0.7.0rc0")
+        git_source = tmp_path / "gym"
+        git_source.mkdir()
+        gym_wheel = _wheel(git_source, "nemo-gym", "0.7.0rc0")
+        (git_source / "pyproject.toml").write_text(
+            '[project]\nname = "nemo-gym"\nversion = "0.7.0rc0"\n'
+            '[build-system]\nrequires = []\nbackend-path = ["."]\nbuild-backend = "backend"\n'
+        )
+        (git_source / "backend.py").write_text(
+            "from pathlib import Path\nfrom shutil import copyfile\n"
+            "def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):\n"
+            f"    filename = {gym_wheel.name!r}\n"
+            "    copyfile(Path(__file__).with_name(filename), Path(wheel_directory) / filename)\n"
+            "    return filename\n"
+        )
+        subprocess.run(["git", "init", "-q", str(git_source)], check=True)
+        subprocess.run(["git", "add", "."], cwd=git_source, check=True)
+        subprocess.run(
+            [
+                "git",
+                "-c",
+                "user.name=Gym Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "Gym source",
+            ],
+            cwd=git_source,
+            check=True,
+        )
+        commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=git_source, text=True).strip()
+        (server_dir / "pyproject.toml").write_text(
+            '[project]\nname = "sample"\nversion = "1"\n'
+            f'dependencies = ["nemo-gym==0.7.0", "helper @ {helper.as_uri()}"]\n'
+            f'[tool.uv]\npackage = false\noverride-dependencies = ["nemo-gym @ {override.as_uri()}"]\n'
+        )
+        constraints = tmp_path / "constraints.txt"
+        constraints.write_text("helper==2\n" if constrained else "")
+        monkeypatch.setenv("UV_CONSTRAINT", str(constraints))
+        monkeypatch.setenv("UV_NO_INDEX", "1")
+        source = {
+            "url": git_source.as_uri(),
+            "vcs_info": {"vcs": "git", "commit_id": commit},
+        }
+        config = _TestGlobalConfig._default_global_config_dict_values.fget(None) | {
+            "head_server_deps": [],
+            UV_VENV_DIR_KEY_NAME: str(tmp_path),
+        }
+        with (
+            patch("importlib.metadata.distribution") as distribution,
+            patch("importlib.metadata.version", return_value="0.7.0rc0"),
+        ):
+            distribution.return_value.read_text.return_value = json.dumps(source)
+            command = shlex.split(setup_env_command(server_dir, config, "sample"))
+        install = command[command.index("--command") + 1].rsplit(" && uv pip install ", 1)[1]
+        venv = tmp_path / "venv"
+        subprocess.run(["uv", "venv", "--python", sys.executable, str(venv)], cwd=server_dir, check=True)
+        result = subprocess.run(
+            ["bash", "-c", f"uv pip install --python {shlex.quote(str(venv / 'bin/python'))} {install}"],
+            cwd=server_dir,
+            capture_output=True,
+            text=True,
+        )
+        if constrained:
+            assert result.returncode != 0
+            assert "helper==2" in result.stderr
+        else:
+            assert result.returncode == 0, result.stderr
+            [provenance] = venv.glob("lib/python*/site-packages/nemo_gym-*.dist-info/direct_url.json")
+            assert json.loads(provenance.read_text())["url"] == override.as_uri()
+
+
+class TestGetNemoGymGitSpec:
+    def test_recorded_commit_without_subdirectory(self) -> None:
+        source = {
+            "url": "https://github.com/example/Gym.git",
+            "vcs_info": {"vcs": "git", "commit_id": "1" * 40},
+        }
+        with patch("importlib.metadata.distribution") as distribution:
+            distribution.return_value.read_text.return_value = json.dumps(source)
+            assert _get_nemo_gym_git_spec() == f" @ git+{source['url']}@{'1' * 40}"
+
+    @pytest.mark.parametrize(
+        "source",
+        [
+            None,
+            "invalid JSON",
+            "[]",
+            "null",
+            json.dumps({"url": "file:///checkout", "dir_info": {"editable": True}}),
+            json.dumps({"url": "https://example.com/Gym.git", "vcs_info": {"vcs": "hg", "commit_id": "abc"}}),
+            json.dumps({"url": "https://example.com/Gym.git", "vcs_info": {"vcs": "git"}}),
+        ],
+    )
+    def test_missing_or_non_git_metadata_falls_back(self, source: str | None) -> None:
+        with patch("importlib.metadata.distribution") as distribution:
+            distribution.return_value.read_text.return_value = source
+            assert _get_nemo_gym_git_spec() is None
+
+    @pytest.mark.parametrize("error", [importlib.metadata.PackageNotFoundError, OSError])
+    def test_unavailable_metadata_falls_back(self, error: type[Exception]) -> None:
+        with patch("importlib.metadata.distribution", side_effect=error):
+            assert _get_nemo_gym_git_spec() is None
