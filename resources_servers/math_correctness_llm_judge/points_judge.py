@@ -128,7 +128,14 @@ def _judge_completed(reply: _JudgeResponse) -> bool:
             and getattr(choice, "native_finish_reason", None) != "repetition"
             and getattr(choice, "stop_reason", None) != "repetition_detected"
         )
-    return reply.status in (None, "completed") and reply.incomplete_details is None and reply.error is None
+    # Chat-to-Responses conversion can preserve repetition alongside a completed status.
+    return (
+        reply.status in (None, "completed")
+        and reply.incomplete_details is None
+        and reply.error is None
+        and getattr(reply, "native_finish_reason", None) != "repetition"
+        and getattr(reply, "native_stop_reason", None) != "repetition_detected"
+    )
 
 
 def _parse_single_verdict(reply: _JudgeResponse, max_points: int) -> int | None:

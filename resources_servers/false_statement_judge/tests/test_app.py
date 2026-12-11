@@ -39,6 +39,7 @@ from nemo_gym.core import (
     NeMoGymResponseOutputText,
     NgFailureEvent,
 )
+from nemo_gym.models.chat_completions_converter import ChatCompletionsConverter
 from nemo_gym.verification import judge_failsafe
 from resources_servers.false_statement_judge.app import (
     FalseStatementJudgeConfig,
@@ -641,3 +642,40 @@ async def test_chat_judge_completion_observes_only_known_repetition_causes(
     assert operation["result_binding_sha256"]
     [dependency] = operation["dependencies"]
     assert dependency["response_id"] == payload["id"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stop",
+    [{"finish_reason": "repetition"}, {"stop_reason": "repetition_detected"}],
+    ids=["finish-reason", "stop-reason"],
+)
+@pytest.mark.parametrize(
+    ("strict", "points", "reward", "attempts", "outcome"),
+    [(False, 2, 1.0, 1, "unknown"), (True, 0, 0.0, 2, "completed")],
+    ids=["june", "october"],
+)
+async def test_repetition_stop_on_converted_responses(
+    stop: dict[str, str], strict: bool, points: int, reward: float, attempts: int, outcome: str
+) -> None:
+    payload = _chat_payload("<points>2</points>")
+    payload["choices"][0].update(stop)
+    request = NeMoGymResponseCreateParamsNonStreaming(input=[], model="judge")
+    reply = ChatCompletionsConverter(return_token_id_information=False).chat_completion_to_response(
+        request, NeMoGymChatCompletion.model_validate(payload)
+    )
+    assert reply.status == "completed"
+    server = _server_with_post(_responses_payload("<points>0</points>"), use_chat=False, october=strict, strict=strict)
+    server.server_client.post.side_effect = [
+        MagicMock(read=AsyncMock(return_value=reply.model_dump_json().encode())),
+        server.server_client.post.return_value,
+    ]
+
+    row = await _verify_route(server, _request())
+
+    assert server.server_client.post.await_count == attempts
+    assert row["judge_points"] == points
+    assert row["reward"] == reward
+    [invocation] = row["ng_verifier_invocations"]
+    [operation] = invocation["grading_operations"]
+    assert operation["outcome"] == outcome
