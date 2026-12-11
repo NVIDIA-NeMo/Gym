@@ -1187,3 +1187,133 @@ async def test_alog_api_cost_writes_in_a_worker_thread_only_when_enabled(tmp_pat
     await alog_api_cost("/responses", {"model": "m"}, {}, {"usage": {}})
     assert len(threads) == 1 and threads[0] is not threading.main_thread()
     assert json.loads((tmp_path / "cost.jsonl").read_text())["model"] == "m"
+
+
+@pytest.mark.parametrize("invalid_name", ["", "   ", "\t\n"])
+def test_server_name_rejects_empty_or_whitespace(invalid_name: str) -> None:
+    with pytest.raises(ValidationError, match="server_name must not be empty or whitespace"):
+        NeMoGymAsyncOpenAI(
+            base_url="http://127.0.0.1:8000/v1",
+            api_key="k",
+            server_name=invalid_name,
+        )
+
+
+def test_server_name_strips_surrounding_whitespace() -> None:
+    client = NeMoGymAsyncOpenAI(
+        base_url="http://127.0.0.1:8000/v1",
+        api_key="k",
+        server_name="  policy_model  ",
+    )
+    assert client.server_name == "policy_model"
+
+
+async def test_server_name_labels_engine_calls_and_metrics_scrape_while_default_stays_external(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Named OpenAI clients label model calls and `/metrics` probes; unlabeled clients stay `external`."""
+    import asyncio
+    import socket
+
+    pytest.importorskip("opentelemetry.sdk.metrics")
+    from aiohttp import ClientSession, web
+    from opentelemetry.sdk.metrics import MeterProvider
+    from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+
+    import nemo_gym.client.http_client
+    from nemo_gym.telemetry import connection_pool, gym_metrics
+    from nemo_gym.telemetry import setup as telemetry_setup
+
+    reader = InMemoryMetricReader()
+    provider = MeterProvider(metric_readers=[reader])
+
+    class _Handle:
+        is_exporting = True
+        meter = provider.get_meter("openai-client-pool-test")
+
+    monkeypatch.setattr(telemetry_setup, "_TELEMETRY_HANDLE", _Handle())
+    monkeypatch.setattr(connection_pool, "is_metrics_exporter_active", lambda: True)
+    monkeypatch.setattr("nemo_gym.client.http_client._GLOBAL_AIOHTTP_CLIENT_QUEUE_TELEMETRY", True)
+    monkeypatch.setattr(connection_pool, "_CONNECT_COUNTS", {})
+    gym_metrics._reset_for_testing()
+
+    completion = {
+        "id": "chatcmpl-1",
+        "object": "chat.completion",
+        "created": 0,
+        "model": "m",
+        "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "hi"}}],
+        "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3},
+    }
+    slow_mode = False
+
+    async def chat_handler(request: web.Request) -> web.Response:
+        await request.read()
+        if slow_mode:
+            await asyncio.sleep(0.25)
+        return web.json_response(completion)
+
+    async def metrics_handler(_request: web.Request) -> web.Response:
+        return web.Response(
+            text="vllm:num_requests_waiting 3\nvllm:num_requests_running 8\n",
+            content_type="text/plain",
+        )
+
+    app = web.Application()
+    app.router.add_post("/v1/chat/completions", chat_handler)
+    app.router.add_get("/metrics", metrics_handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    await web.TCPSite(runner, "127.0.0.1", port).start()
+    session = ClientSession(connector=connection_pool.QueueTimedTCPConnector(limit=4, limit_per_host=4))
+    monkeypatch.setattr(nemo_gym.client.http_client, "get_global_aiohttp_client", lambda: session)
+    call_kwargs = dict(model="m", messages=[{"role": "user", "content": "hi"}])
+    try:
+        named = NeMoGymAsyncOpenAI(
+            base_url=f"http://127.0.0.1:{port}/v1",
+            api_key="k",
+            server_name="policy_model",
+            max_rate_limit_wait_seconds=0,
+        )
+        unnamed = NeMoGymAsyncOpenAI(
+            base_url=f"http://127.0.0.1:{port}/v1",
+            api_key="k",
+            max_rate_limit_wait_seconds=0,
+        )
+        await named.create_chat_completion(**call_kwargs)
+        await unnamed.create_chat_completion(**call_kwargs)
+
+        slow_mode = True
+        timed = NeMoGymAsyncOpenAI(
+            base_url=f"http://127.0.0.1:{port}/v1",
+            api_key="k",
+            server_name="policy_model",
+            request_timeout_seconds=0.05,
+            record_server_queue=True,
+            max_num_tries=1,
+            max_rate_limit_wait_seconds=0,
+        )
+        with pytest.raises(asyncio.TimeoutError):
+            await timed.create_chat_completion(**call_kwargs)
+
+        data = reader.get_metrics_data()
+        connect_points = [
+            pt
+            for rm in (data.resource_metrics if data else ())
+            for sm in rm.scope_metrics
+            for m in sm.metrics
+            if m.name == gym_metrics.HTTP_CONNECTION_POOL_CONNECT_INSTRUMENT
+            for pt in m.data.data_points
+        ]
+        dest_attr = gym_metrics.HTTP_DESTINATION_SERVER_NAME_ATTRIBUTE
+        counts = {pt.attributes[dest_attr]: pt.value for pt in connect_points}
+        # 2 model attempts + 1 `/metrics` probe from `named`/`timed` -> "policy_model"; 1 `unnamed` -> "external".
+        assert counts == {"policy_model": 3, "external": 1}
+    finally:
+        await session.close()
+        await runner.cleanup()
+        provider.shutdown()
+        gym_metrics._reset_for_testing()

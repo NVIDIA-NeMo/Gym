@@ -19,8 +19,10 @@ import json
 import logging
 import os
 import re
+from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass
+from pathlib import Path
 from threading import Lock
 from time import monotonic, time, time_ns
 from typing import Any, Awaitable, Callable, ClassVar, Dict, List, Literal, Optional, Union, get_args
@@ -29,15 +31,16 @@ from aiohttp.client_exceptions import ClientConnectionError, ClientResponseError
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from multidict import CIMultiDict
+from omegaconf import DictConfig
 from openai.types.completion_usage import CompletionTokensDetails, CompletionUsage, PromptTokensDetails
 from openai.types.shared import ReasoningEffort
 from pydantic import Field, PositiveFloat, PrivateAttr, TypeAdapter, ValidationError, model_validator
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from nemo_gym._moved_paths import moved_names_getattr
-from nemo_gym.client import MAX_NUM_TRIES, SESSION_ID_KEY, NeMoGymAsyncOpenAI
+from nemo_gym.client import MAX_NUM_TRIES, SESSION_ID_KEY, GlobalAIOHTTPAsyncClientConfig, NeMoGymAsyncOpenAI
 from nemo_gym.client.http_client import _redacted_url
-from nemo_gym.config import model_call_sampling_config
+from nemo_gym.config import maybe_get_global_config_dict, model_call_sampling_config
 from nemo_gym.core import (
     MODEL_SAMPLING_HEADER,
     MODEL_SAMPLING_NULL,
@@ -93,7 +96,18 @@ from nemo_gym.models.token_capture import (
     token_capture_config,
 )
 from nemo_gym.models.token_capture.records import ModelRef
-from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
+from nemo_gym.telemetry import (
+    ConnectionPoolCapacity,
+    connection_pool_capacity,
+    destination_count,
+    report_model_server_pool_capacity,
+)
+from nemo_gym.utils import (
+    get_nemo_gym_fastapi_num_workers,
+    get_nemo_gym_server_run_state_dir,
+    is_nemo_gym_fastapi_entrypoint,
+    is_nemo_gym_fastapi_worker,
+)
 from responses_api_models.vllm_model.tar_audio import TarAudioReader, resolve_archive_path, validate_relative_path
 
 
@@ -1344,6 +1358,84 @@ class VLLMModel(SimpleResponsesAPIModel):
             app.post("/context/measure")(self.measure_context)
         return app
 
+    def report_connection_pool_capacity(
+        self,
+        connection_pool_config: GlobalAIOHTTPAsyncClientConfig,
+        pool_capacity: ConnectionPoolCapacity,
+        *,
+        visible: bool = False,
+    ) -> None:
+        """Report this model server's multi-destination aiohttp connection-pool capacity."""
+        destinations = destination_count(self.config.base_url)
+        if destinations == 0:
+            super().report_connection_pool_capacity(connection_pool_config, pool_capacity, visible=visible)
+            return
+        report_model_server_pool_capacity(
+            self._pool_server_name() or "vllm_model",
+            connection_pool_config,
+            pool_capacity,
+            destinations,
+            visible=visible,
+            reason="startup",
+        )
+
+    def _pool_server_name(self) -> str | None:
+        return self.config.name.strip() or None
+
+    def _should_emit_rebind_report(self, destinations: int) -> bool:
+        """Let only the first worker that observes an ``endpoint_file`` transition emit the rebind report."""
+        if (
+            not self.config.endpoint_file
+            or not is_nemo_gym_fastapi_worker()
+            or get_nemo_gym_fastapi_num_workers() <= 1
+        ):
+            return True
+        state_dir = get_nemo_gym_server_run_state_dir()
+        if not state_dir:
+            return True
+        server_label = self._pool_server_name() or "vllm_model"
+        endpoint_key = (
+            f"{server_label}:{self.config.endpoint_file}:"
+            f"{self._endpoint_file_mtime}:{destinations}:{tuple(self.config.base_url)!r}"
+        )
+        digest = hashlib.sha256(endpoint_key.encode("utf-8")).hexdigest()[:16]
+        marker = Path(state_dir) / f"rebind_report_{digest}"
+        try:
+            fd = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            return False
+        except OSError:
+            return True
+        os.close(fd)
+        return True
+
+    def _report_model_server_pool_capacity(
+        self,
+        *,
+        visible: bool = False,
+        reason: str = "startup",
+        deduplicate: bool = True,
+    ) -> None:
+        global_config = getattr(self.server_client, "global_config_dict", None)
+        if not isinstance(global_config, (Mapping, DictConfig)):
+            global_config = maybe_get_global_config_dict() or {}
+        connection_pool_config = GlobalAIOHTTPAsyncClientConfig.model_validate(global_config)
+        workers = (
+            get_nemo_gym_fastapi_num_workers() if is_nemo_gym_fastapi_worker() else (self.config.num_workers or 1)
+        )
+        pool_capacity = connection_pool_capacity(connection_pool_config, workers)
+        line_prefix = f"({self.config.name}) " if visible and is_nemo_gym_fastapi_worker() and self.config.name else ""
+        report_model_server_pool_capacity(
+            self._pool_server_name() or "vllm_model",
+            connection_pool_config,
+            pool_capacity,
+            destination_count(self.config.base_url),
+            visible=visible,
+            reason=reason,
+            deduplicate=deduplicate,
+            line_prefix=line_prefix,
+        )
+
     async def measure_context(self, request: Request, body: dict = Body()) -> dict[str, int]:
         """Render through the generation admission path without writing capture state."""
         # Validated as /v1/responses does, so an effort generation forwards is measured, not refused.
@@ -1451,6 +1543,7 @@ class VLLMModel(SimpleResponsesAPIModel):
                 api_key=self.config.api_key,
                 # The inference engine is not a NeMo Gym server, so its retries stay bounded.
                 internal=False,
+                server_name=self._pool_server_name(),
                 default_headers=self.config.default_headers,
                 session_key_headers=self.config.session_key_headers,
                 max_connection_retries=(
@@ -3100,6 +3193,7 @@ class VLLMModel(SimpleResponsesAPIModel):
                 api_key=self.config.api_key,
                 # The inference engine is not a NeMo Gym server, so its retries stay bounded.
                 internal=False,
+                server_name=self._pool_server_name(),
                 default_headers=self.config.default_headers,
                 session_key_headers=self.config.session_key_headers,
                 max_connection_retries=self.config.endpoint_connection_retries,
@@ -3113,6 +3207,12 @@ class VLLMModel(SimpleResponsesAPIModel):
         ]
         # Every session re-resolves onto the new host.
         self._session_id_to_client.clear()
+        try:
+            destinations = destination_count(self.config.base_url)
+            if destinations > 0 and self._should_emit_rebind_report(destinations):
+                self._report_model_server_pool_capacity(visible=True, reason="rebind", deduplicate=False)
+        except Exception:
+            LOG.debug("Failed to report model server connection-pool capacity after rebind", exc_info=True)
 
     def _note_endpoint_unpublished(self) -> None:
         now = monotonic()

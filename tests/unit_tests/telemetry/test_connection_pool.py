@@ -3,6 +3,7 @@
 
 import asyncio
 import inspect
+import logging
 from contextlib import asynccontextmanager
 from urllib.parse import urlsplit
 
@@ -11,6 +12,8 @@ from aiohttp import ClientSession, ClientTimeout, TCPConnector, web
 from omegaconf import DictConfig, OmegaConf
 
 import nemo_gym.client.http_client
+from nemo_gym.client.http_client import GlobalAIOHTTPAsyncClientConfig
+from nemo_gym.client.openai_client import NeMoGymAsyncOpenAI
 from nemo_gym.client.server_client import ServerClient
 from nemo_gym.config import global_config
 from nemo_gym.config.config_types import BaseServerConfig
@@ -666,3 +669,355 @@ def test_connector_introspection_failure_is_unknown():
     connector._limit = 1
     connector._acquired = _BrokenAcquired()
     assert connection_pool._connector_queue_constraint(connector) == "unknown"
+
+
+def test_destination_count_deduplicates_origins_and_handles_edge_inputs():
+    assert connection_pool.destination_count([]) == 0
+    assert (
+        connection_pool.destination_count(
+            [
+                "",
+                "   ",
+                "not-a-url",
+                "http:///v1",
+                "http://[::1/v1",
+                "http://engine:abc/v1",
+                "http://engine:99999/v1",
+                "ftp://engine/v1",
+                "ftp://engine:21/v1",
+                "unix:///tmp/vllm.sock",
+            ]
+        )
+        == 0
+    )
+    assert connection_pool.destination_count("http://127.0.0.1:8000/v1") == 1
+    urls = [
+        "http://Engine-0:80/v1",
+        "http://engine-0/v1/chat/completions",
+        "https://engine-0/v1",
+        "https://engine-0:443/other",
+        "ws://engine-0/v1",
+        "ws://engine-0:80/ws",
+        "wss://engine-0/v1",
+        "wss://engine-0:443/ws",
+        "http://[::1]:8000/v1",
+        "http://[::1]:8001/v1",
+    ]
+    # aiohttp ConnectionKey groups per-host pools by (host, port, is_ssl), so http/ws and https/wss share origins.
+    assert connection_pool.destination_count(urls) == 4
+
+
+@pytest.mark.parametrize(
+    ("aggregate_total", "aggregate_per_host", "workers", "destinations", "expected"),
+    [
+        (4096, 1024, 16, 0, connection_pool.ModelServerPoolCapacity(0, 0, 64, "none")),
+        (4096, 1024, 16, 1, connection_pool.ModelServerPoolCapacity(1, 64, 64, "per_host")),
+        (4096, 1024, 16, 4, connection_pool.ModelServerPoolCapacity(4, 256, 64, "both")),
+        (4096, 1024, 16, 16, connection_pool.ModelServerPoolCapacity(16, 256, 64, "total")),
+        (8192, 2048, 16, 16, connection_pool.ModelServerPoolCapacity(16, 512, 128, "total")),
+        (16, 64, 1, 1, connection_pool.ModelServerPoolCapacity(1, 16, 16, "total")),
+        (0, 0, 4, 8, connection_pool.ModelServerPoolCapacity(8, 0, 0, "unlimited")),
+        (256, 0, 4, 8, connection_pool.ModelServerPoolCapacity(8, 64, 64, "total")),
+        (0, 64, 4, 8, connection_pool.ModelServerPoolCapacity(8, 128, 16, "per_host")),
+        # Integer-division edge cases with non-divisible worker counts (100 // 3 = 33, 50 // 3 = 16).
+        (100, 50, 3, 2, connection_pool.ModelServerPoolCapacity(2, 32, 16, "per_host")),
+        (100, 50, 3, 3, connection_pool.ModelServerPoolCapacity(3, 33, 16, "total")),
+        (99, 33, 3, 3, connection_pool.ModelServerPoolCapacity(3, 33, 11, "both")),
+    ],
+)
+def test_model_server_pool_capacity_across_topologies(
+    aggregate_total: int,
+    aggregate_per_host: int,
+    workers: int,
+    destinations: int,
+    expected: connection_pool.ModelServerPoolCapacity,
+):
+    cfg = GlobalAIOHTTPAsyncClientConfig(
+        global_aiohttp_connector_limit=aggregate_total,
+        global_aiohttp_connector_limit_per_host=aggregate_per_host,
+    )
+    capacity = connection_pool.connection_pool_capacity(cfg, workers)
+    assert connection_pool.model_server_pool_capacity(capacity, destinations) == expected
+
+
+def test_model_server_pool_capacity_rejects_negative_destinations(monkeypatch: pytest.MonkeyPatch):
+    capacity = connection_pool.connection_pool_capacity(GlobalAIOHTTPAsyncClientConfig(), 1)
+    with pytest.raises(ValueError, match="cannot be negative"):
+        connection_pool.model_server_pool_capacity(capacity, -1)
+    with pytest.raises(ValueError, match="cannot be negative"):
+        connection_pool.report_model_server_pool_capacity(
+            "policy_model",
+            GlobalAIOHTTPAsyncClientConfig(),
+            capacity,
+            -1,
+        )
+    with pytest.raises(ValueError, match="Connector limits cannot be negative"):
+        connection_pool.model_server_pool_capacity(
+            connection_pool.ConnectionPoolCapacity(1, -1, 64, None, None),
+            1,
+        )
+    with pytest.raises(ValueError, match="Connector limits cannot be negative"):
+        connection_pool.model_server_pool_capacity(
+            connection_pool.ConnectionPoolCapacity(1, 64, -1, None, None),
+            1,
+        )
+    monkeypatch.setattr(connection_pool, "_REPORTED_CAPACITIES", set())
+    monkeypatch.setattr(connection_pool, "_REPORTED_MODEL_SERVER_STATES", {})
+    with pytest.raises(ValueError, match="Connector limits cannot be negative"):
+        connection_pool.report_model_server_pool_capacity(
+            "policy_model",
+            GlobalAIOHTTPAsyncClientConfig(),
+            connection_pool.ConnectionPoolCapacity(1, -1, 64, None, None),
+            1,
+        )
+    assert connection_pool._REPORTED_MODEL_SERVER_STATES == {}
+    assert connection_pool._REPORTED_CAPACITIES == set()
+
+
+def test_report_model_server_pool_capacity_warns_on_total_and_single_engine_oversubscription(
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+):
+    cfg = GlobalAIOHTTPAsyncClientConfig(
+        global_aiohttp_connector_limit=4096,
+        global_aiohttp_connector_limit_per_host=1024,
+        global_aiohttp_intended_concurrency=8192,
+        global_aiohttp_intended_concurrency_per_host=2048,
+    )
+    capacity = connection_pool.connection_pool_capacity(cfg, workers=16)
+    monkeypatch.setattr(connection_pool, "_REPORTED_CAPACITIES", set())
+    monkeypatch.setattr(connection_pool, "_REPORTED_MODEL_SERVER_STATES", {})
+    # 900 > intended_per_worker (512), but < 2 * 512 (1024 bidirectional proxy sockets).
+    monkeypatch.setattr(connection_pool.resource, "getrlimit", lambda _res: (900, 65535))
+    monkeypatch.setattr(connection_pool, "_ephemeral_port_capacity", lambda: 1000)
+
+    with caplog.at_level(logging.INFO, logger="nemo_gym.telemetry.connection_pool"):
+        connection_pool.report_model_server_pool_capacity(
+            "policy_model", cfg, capacity, destinations=16, visible=True, reason="startup"
+        )
+        # Duplicate call with identical parameters is suppressed.
+        connection_pool.report_model_server_pool_capacity(
+            "policy_model", cfg, capacity, destinations=16, visible=True, reason="startup"
+        )
+        # Startup also suppresses a duplicate generic report for the same process group.
+        connection_pool.report_connection_pool_capacity(cfg, capacity, visible=True)
+
+    out = capsys.readouterr().out
+    assert out.count("model server aiohttp pool capacity for 'policy_model' (startup):") == 1
+    assert "aiohttp connection pool capacity for this server/CLI process group" not in out
+    assert "workers=16 destinations=16" in out
+    assert "uniform_fanout_capacity=256 binding_limit=total" in out
+    assert "intended per-worker concurrency 512 exceeds uniform model server fan-out capacity 256" in caplog.text
+    assert "bound by total: effective_total=256, effective_per_host=64" in caplog.text
+    assert "intended per-host concurrency 128 exceeds effective per-destination limit 64" in caplog.text
+    assert "aiohttp file-descriptor capacity may be exhausted:" in caplog.text
+    assert (
+        "intended per-worker concurrency 512 (~1024 inbound + outbound HTTP sockets) "
+        "can exhaust the file-descriptor soft limit 900"
+    ) in caplog.text
+    assert "aggregate per-destination concurrency 2048 exceeds the approximate per-destination" in caplog.text
+
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="nemo_gym.telemetry.connection_pool"):
+        connection_pool.report_model_server_pool_capacity(
+            "policy_model", cfg, capacity, destinations=1, visible=False, reason="rebind"
+        )
+    assert "model server aiohttp pool capacity for 'policy_model' (rebind):" in caplog.text
+    assert "uniform_fanout_capacity=64 binding_limit=per_host" in caplog.text
+    assert "bound by per_host: effective_total=256, effective_per_host=64" in caplog.text
+
+    # Calling with deduplicate=False re-emits even when the capacity state is unchanged.
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="nemo_gym.telemetry.connection_pool"):
+        connection_pool.report_model_server_pool_capacity(
+            "policy_model", cfg, capacity, destinations=1, visible=False, reason="rebind", deduplicate=False
+        )
+    assert "model server aiohttp pool capacity for 'policy_model' (rebind):" in caplog.text
+
+    # State transitions 1 -> 4 -> 1 re-emit diagnostics when collapsing back to 1.
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="nemo_gym.telemetry.connection_pool"):
+        connection_pool.report_model_server_pool_capacity(
+            "policy_model", cfg, capacity, destinations=4, visible=False, reason="rebind"
+        )
+    assert "destinations=4" in caplog.text
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="nemo_gym.telemetry.connection_pool"):
+        connection_pool.report_model_server_pool_capacity(
+            "policy_model", cfg, capacity, destinations=1, visible=False, reason="rebind"
+        )
+    assert "destinations=1" in caplog.text
+    assert "bound by per_host: effective_total=256, effective_per_host=64" in caplog.text
+
+
+def test_report_model_server_pool_capacity_skips_zero_destinations_and_stays_quiet_when_right_sized(
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    cfg = GlobalAIOHTTPAsyncClientConfig(
+        global_aiohttp_connector_limit=8192,
+        global_aiohttp_connector_limit_per_host=2048,
+        global_aiohttp_intended_concurrency=8192,
+    )
+    capacity = connection_pool.connection_pool_capacity(cfg, workers=16)
+    monkeypatch.setattr(connection_pool, "_REPORTED_CAPACITIES", set())
+    monkeypatch.setattr(connection_pool, "_REPORTED_MODEL_SERVER_STATES", {})
+    monkeypatch.setattr(connection_pool.resource, "getrlimit", lambda _res: (65535, 65535))
+    monkeypatch.setattr(connection_pool, "_ephemeral_port_capacity", lambda: 28232)
+
+    with caplog.at_level(logging.INFO, logger="nemo_gym.telemetry.connection_pool"):
+        connection_pool.report_model_server_pool_capacity("policy_model", cfg, capacity, destinations=0)
+        assert caplog.records == []
+        connection_pool.report_model_server_pool_capacity("policy_model", cfg, capacity, destinations=16)
+
+    assert "uniform_fanout_capacity=512 binding_limit=total" in caplog.text
+    assert not any(record.levelno >= logging.WARNING for record in caplog.records)
+
+
+def test_report_model_server_pool_capacity_integer_division_and_ephemeral_port_boundaries(
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+):
+    # Aggregate intended (100) equals aggregate total (100), but floor(100/3)=33, floor(50/3)=16,
+    # fanout=32, and ceil(100/3)=34 > 32, so per-worker capacity must still warn.
+    cfg = GlobalAIOHTTPAsyncClientConfig(
+        global_aiohttp_connector_limit=100,
+        global_aiohttp_connector_limit_per_host=50,
+        global_aiohttp_intended_concurrency=100,
+    )
+    capacity = connection_pool.connection_pool_capacity(cfg, workers=3)
+    monkeypatch.setattr(connection_pool, "_REPORTED_CAPACITIES", set())
+    monkeypatch.setattr(connection_pool, "_REPORTED_MODEL_SERVER_STATES", {})
+    monkeypatch.setattr(connection_pool.resource, "getrlimit", lambda _res: (68, 65535))
+    monkeypatch.setattr(connection_pool, "_ephemeral_port_capacity", lambda: 100)
+
+    with caplog.at_level(logging.INFO, logger="nemo_gym.telemetry.connection_pool"):
+        connection_pool.report_model_server_pool_capacity(
+            "policy_model",
+            cfg,
+            capacity,
+            destinations=2,
+            visible=True,
+            reason="rebind",
+            line_prefix="(policy_model) ",
+        )
+
+    out = capsys.readouterr().out
+    assert out.startswith("(policy_model) model server aiohttp pool capacity for 'policy_model' (rebind):")
+    assert "uniform_fanout_capacity=32 binding_limit=per_host" in out
+    assert "(policy_model) model server 'policy_model' aiohttp connection pool may queue" in caplog.text
+    assert "intended per-worker concurrency 34 exceeds uniform model server fan-out capacity 32" in caplog.text
+    assert "global_aiohttp_intended_concurrency / global_aiohttp_intended_concurrency_per_host" in caplog.text
+    assert "(policy_model) aiohttp file-descriptor capacity may be exhausted:" in caplog.text
+    assert "intended per-worker concurrency 34 (~68 inbound + outbound HTTP sockets)" in caplog.text
+
+    # Non-divisible destinations boundary for ephemeral_ports: ceil(300 / 3) == 100 (ok), ceil(301 / 3) == 101 (warn).
+    exact_cfg = GlobalAIOHTTPAsyncClientConfig(
+        global_aiohttp_connector_limit=900,
+        global_aiohttp_connector_limit_per_host=900,
+        global_aiohttp_intended_concurrency=300,
+    )
+    exact_cap = connection_pool.connection_pool_capacity(exact_cfg, workers=3)
+    monkeypatch.setattr(connection_pool.resource, "getrlimit", lambda _res: (65535, 65535))
+    monkeypatch.setattr(connection_pool, "_REPORTED_MODEL_SERVER_STATES", {})
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="nemo_gym.telemetry.connection_pool"):
+        connection_pool.report_model_server_pool_capacity("policy_model", exact_cfg, exact_cap, destinations=3)
+    assert not any(record.levelno >= logging.WARNING for record in caplog.records)
+
+    over_cfg = GlobalAIOHTTPAsyncClientConfig(
+        global_aiohttp_connector_limit=900,
+        global_aiohttp_connector_limit_per_host=900,
+        global_aiohttp_intended_concurrency=301,
+    )
+    over_cap = connection_pool.connection_pool_capacity(over_cfg, workers=3)
+    monkeypatch.setattr(connection_pool, "_REPORTED_MODEL_SERVER_STATES", {})
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="nemo_gym.telemetry.connection_pool"):
+        connection_pool.report_model_server_pool_capacity("policy_model", over_cfg, over_cap, destinations=3)
+    assert "aggregate per-destination concurrency 101 exceeds the approximate per-destination" in caplog.text
+
+
+async def test_model_server_openai_clients_attribute_uniform_total_and_skewed_per_host_waits(
+    collected_metrics, monkeypatch: pytest.MonkeyPatch
+):
+    release = asyncio.Event()
+    entered = asyncio.Queue()
+    constraints = asyncio.Queue()
+    original = connection_pool._connector_queue_constraint
+
+    def recording(connector):
+        constraint = original(connector)
+        constraints.put_nowait(constraint)
+        return constraint
+
+    monkeypatch.setattr(connection_pool, "_connector_queue_constraint", recording)
+
+    completion = {
+        "id": "chatcmpl-proxy",
+        "object": "chat.completion",
+        "created": 0,
+        "model": "qwen",
+        "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}],
+        "usage": {"prompt_tokens": 4, "completion_tokens": 2, "total_tokens": 6},
+    }
+
+    @asynccontextmanager
+    async def serve_engine(host: str):
+        async def chat_handler(request: web.Request) -> web.Response:
+            await request.read()
+            entered.put_nowait(host)
+            await release.wait()
+            return web.json_response(completion)
+
+        app = web.Application()
+        app.router.add_post("/v1/chat/completions", chat_handler)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, host, 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        try:
+            yield f"http://{host}:{port}/v1"
+        finally:
+            await runner.cleanup()
+
+    async with (
+        serve_engine("127.0.0.1") as url_0,
+        serve_engine("127.0.0.2") as url_1,
+        serve_engine("127.0.0.3") as url_2,
+        _client(monkeypatch, limit=2, limit_per_host=1),
+    ):
+        clients = [
+            NeMoGymAsyncOpenAI(base_url=url, api_key="k", server_name="policy_model", max_rate_limit_wait_seconds=0)
+            for url in (url_0, url_1, url_2)
+        ]
+        call = dict(model="qwen", messages=[{"role": "user", "content": "hi"}])
+        tasks = []
+        try:
+            # Skewed affinity onto engine 0 binds on per_host (1) while total (2) still has headroom.
+            tasks.append(asyncio.create_task(clients[0].create_chat_completion(**call)))
+            await asyncio.wait_for(entered.get(), timeout=2)
+            tasks.append(asyncio.create_task(clients[0].create_chat_completion(**call)))
+            assert await asyncio.wait_for(constraints.get(), timeout=2) == "per_host"
+
+            # Spreading across engines 1 and 2 fills total (2) and binds engine 2 on total before its per_host limit.
+            tasks.append(asyncio.create_task(clients[1].create_chat_completion(**call)))
+            await asyncio.wait_for(entered.get(), timeout=2)
+            tasks.append(asyncio.create_task(clients[2].create_chat_completion(**call)))
+            assert await asyncio.wait_for(constraints.get(), timeout=2) == "total"
+
+            release.set()
+            await asyncio.wait_for(asyncio.gather(*tasks), timeout=5)
+        finally:
+            release.set()
+            await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=5)
+
+    points = _points(collected_metrics)
+    assert _expanded_attribute(points, CONSTRAINT) == ["per_host", "total"]
+    assert _expanded_attribute(points, SERVER) == ["policy_model", "policy_model"]
+    (connect_point,) = collected_metrics()[CONNECT_TOTAL]
+    assert connect_point.value == 4
+    assert connect_point.attributes == {SERVER: "policy_model"}
