@@ -108,7 +108,7 @@ from nemo_gym.server_runtime import (
     reject_partial_typed_seed,
 )
 from nemo_gym.utils import bounded_text, is_nemo_gym_fastapi_entrypoint, reachable_host
-from nemo_gym.verification import JudgeError, call_judge
+from nemo_gym.verification import JudgeError, call_judge, is_judge_provider_stop
 
 # The grader the apptainer comparators were scored with. NOT the longer
 # swe_agents/judge_prompt.py on the legacy branch: those runs set
@@ -996,6 +996,9 @@ class SearchResourcesServer(SimpleResourcesServer):
             except JudgeError as e:
                 last_error = str(e)
             except Exception as e:  # noqa: BLE001 - any transport failure is a judge failure
+                if is_judge_provider_stop(e):
+                    # A spent judge key fails every retry too; judge_failsafe masks the row and stops the run.
+                    raise
                 last_error = f"{type(e).__name__}: {e}"
 
             print(

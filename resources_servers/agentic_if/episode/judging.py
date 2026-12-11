@@ -24,7 +24,7 @@ from typing import Any
 from aiohttp import ClientError, ClientResponseError
 from pydantic import BaseModel, ConfigDict
 
-from nemo_gym.core import NeMoGymResponse
+from nemo_gym.core import NeMoGymResponse, NgFailureEvent
 from resources_servers.agentic_if.if_grading.contracts import IFResult
 
 
@@ -118,6 +118,8 @@ class JudgeLedger:
         self._calls: list[JudgeCall] = []
         self._sent: set[str] = set()
         self._answered: set[str] = set()
+        # The provider stop (a spent judge key) a call raised; the grade raises it once grading returns.
+        self.stop: NgFailureEvent | None = None
 
     def replied(self, prompt: str, reply: NeMoGymResponse) -> None:
         """Record a call for ``prompt`` that got ``reply``."""

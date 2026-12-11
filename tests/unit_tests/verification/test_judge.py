@@ -95,8 +95,10 @@ class TestCallJudge:
             ),
             (429, b'{"error": {"code": "insufficient_quota"}}', "provider_quota_exhausted"),
             (422, b'{"error": {"code": "unprocessable_entity", "message": "bad field"}}', "judge_failed"),
+            # A 400 budget_exceeded is a short budget window, not a spent key: it stays a judge failure.
+            (400, b'{"error": {"type": "budget_exceeded"}}', "judge_failed"),
         ],
-        ids=["422-budget-exceeded", "429-insufficient-quota", "422-validation"],
+        ids=["422-budget-exceeded", "429-insufficient-quota", "422-validation", "400-budget-window"],
     )
     async def test_a_spent_key_reply_stops_the_judge_without_a_retry(self, status, body, kind) -> None:
         client = _client(status=status, body=body)

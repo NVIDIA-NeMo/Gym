@@ -315,6 +315,28 @@ class TestTextToSqlResourcesServerVerify:
         assert response.failure_reason == FailureCode.JUDGE_EVALUATION_FAILED
 
     @pytest.mark.asyncio
+    async def test_verify_keeps_a_spent_judge_key_a_provider_stop(self, resources_server: TextToSqlResourcesServer):
+        """A spent judge key is raised to judge_failsafe, which stops the run, not scored as an unknown error 0."""
+        from aiohttp import ClientResponseError
+
+        from nemo_gym.core import NgFailureEvent
+
+        request = self._create_verify_request(model_output="```sql\nSELECT 1;\n```", sql="SELECT 1;")
+        body = b'{"error":{"message":"Budget has been exceeded!","type":"budget_exceeded","code":"422"}}'
+        reply = MagicMock(ok=False, status=422)
+        reply.read = AsyncMock(return_value=body)
+        reply.content.read = AsyncMock(return_value=body)
+        reply.raise_for_status = MagicMock(
+            side_effect=ClientResponseError(request_info=MagicMock(), history=(), status=422)
+        )
+        resources_server.server_client.post = AsyncMock(return_value=reply)
+
+        with pytest.raises(NgFailureEvent) as raised:
+            await resources_server.verify(request)
+
+        assert raised.value.failure_kind == "provider_quota_exhausted"
+
+    @pytest.mark.asyncio
     async def test_verify_with_swap_check(self, resources_server: TextToSqlResourcesServer):
         """Test verify with swap check enabled."""
         resources_server.config.check_twice_swap = True

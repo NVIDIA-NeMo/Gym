@@ -5545,7 +5545,14 @@ executions → not run again (left to recovery)
                 if health_metrics_enabled or health_span_context is not None:
                     await asyncio.to_thread(record_tool_telemetry, result, health_span_context)
 
+            # Completion files are written before the run-wide aggregate, which they must not race. An agent that
+            # settled before a provider stop keeps its file.
+            if agent_complete_tasks:
+                await asyncio.gather(*agent_complete_tasks)
+
             if provider_stop is not None:
+                # An aggregate an earlier segment left describes a different set of rows: remove it with the score.
+                await asyncio.to_thread(aggregate_metrics_path_for(output_fpath).unlink, missing_ok=True)
                 # A quota stop is counted over every saved failure; an access stop names the calls in a row.
                 quota_stop = (
                     _quota_exhausted_stop(store.iter_failures())
@@ -5553,10 +5560,6 @@ executions → not run again (left to recovery)
                     else None
                 )
                 raise quota_stop or provider_stop
-
-            # Completion files are written before the run-wide aggregate, which they must not race.
-            if agent_complete_tasks:
-                await asyncio.gather(*agent_complete_tasks)
 
             collection_succeeded = True
 

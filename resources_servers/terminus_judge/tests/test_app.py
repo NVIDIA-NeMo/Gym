@@ -549,6 +549,33 @@ class TestTerminusJudgeResourcesServerVerify:
         assert len(response.judge_evaluations) == 1
 
     @pytest.mark.asyncio
+    async def test_verify_keeps_a_spent_judge_key_a_provider_stop(
+        self, resources_server: TerminusJudgeResourcesServer
+    ):
+        """A spent judge key is raised to judge_failsafe, which stops the run, not recorded as an unknown error."""
+        from aiohttp import ClientResponseError
+
+        from nemo_gym.core import NgFailureEvent
+
+        body = b'{"error":{"message":"Budget has been exceeded!","type":"budget_exceeded","code":"422"}}'
+        reply = MagicMock(ok=False, status=422)
+        reply.read = AsyncMock(return_value=body)
+        reply.content.read = AsyncMock(return_value=body)
+        reply.raise_for_status = MagicMock(
+            side_effect=ClientResponseError(request_info=MagicMock(), history=(), status=422)
+        )
+        expected_answer = create_terminus_1_response([{"keystrokes": "ls -la"}])
+        request = self._create_verify_request(
+            json.dumps(create_terminus_1_response([{"keystrokes": "pwd"}])), expected_answer, "terminus_1"
+        )
+        resources_server.server_client.post = AsyncMock(return_value=reply)
+
+        with pytest.raises(NgFailureEvent) as raised:
+            await resources_server.verify(request)
+
+        assert raised.value.failure_kind == "provider_quota_exhausted"
+
+    @pytest.mark.asyncio
     async def test_verify_judge_passes_without_swap(self, resources_server: TerminusJudgeResourcesServer):
         """Test verify succeeds when judge passes without swap check."""
         expected_answer = create_terminus_1_response([{"keystrokes": "ls -la"}])

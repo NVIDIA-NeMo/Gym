@@ -75,6 +75,9 @@ RETRY_ERROR_CODES = RATE_LIMIT_ERROR_CODES + [404, 408, 500]
 # 429 is usually a transient rate limit. Match only these spent-key codes/types;
 # generic "quota exceeded" wording is used by per-minute limits that recover.
 PERMANENT_QUOTA_CODES = ("budget_exceeded", "insufficient_quota")
+# Statuses of a spent-key reply: a 422 or 429 whose error code or type is one of PERMANENT_QUOTA_CODES. A 400 with
+# the same code is a short budget window that a retry can pass.
+QUOTA_EXHAUSTION_STATUS_CODES = frozenset({422, 429})
 PERMANENT_AUTH_CODES = ("invalid_api_key", "invalid_api_token", "authentication_error")
 # A provider that says it is busy is waited out on a time budget, not a count of tries.
 WAIT_OUT_ERROR_CODES = (429, 503)
