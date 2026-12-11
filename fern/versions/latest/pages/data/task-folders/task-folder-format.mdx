@@ -73,8 +73,10 @@ Dockerfile's final `USER`, else the image's.
 `network_mode` and `allowed_hosts` (`public`, none) are the agent phase's network: `no-network`, or `allowlist` with
 `allowed_hosts`. Unset, `[environment]`'s apply. Gym creates the agent's sandbox under that policy, so it holds from
 the seed on, an overlay Dockerfile's `RUN` lines included (`builds.force` builds them into the image instead). It
-needs OpenSandbox, a single-step task without Compose and a verifier in separate mode; an allowlist fails at seed if
-the deployment's `network_policy` denies by default.
+needs OpenSandbox, a single-step task without Compose and a verifier in separate mode. It fails at seed on a
+deployment that does not enforce network policy (`networking.enforces_network_policy: false`), and an allowlist also
+fails under the deployment's own restriction: a `network_policy` that denies by default, or a `no_network` or
+`hosts_only` `create.network_rule`.
 
 A numeric user is looked up by name in the image first. A bare numeric `USER` with no passwd entry runs as that
 integer user ID on Docker and on OpenSandbox's plain exec; other providers, and OpenSandbox's PTY and bash sessions,

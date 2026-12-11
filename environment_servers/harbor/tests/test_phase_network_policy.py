@@ -23,23 +23,38 @@ AGENT_NO_NETWORK_TOML = SEPARATE_TOML.replace("[agent]\n", '[agent]\nnetwork_mod
 ENVIRONMENT_ALLOWLIST_TOML = SEPARATE_TOML.replace(
     "[environment]\n", '[environment]\nnetwork_mode = "allowlist"\nallowed_hosts = ["pypi.org"]\n'
 )
+# An OpenSandbox deployment that does not enforce egress policy applies only `inherit`.
+UNENFORCED = {"opensandbox": {"networking": {"enforces_network_policy": False}}}
+NO_NETWORK_RULE = {"opensandbox": {"create": {"network_rule": "no_network"}}}
+HOSTS_ONLY_RULE = {"opensandbox": {"create": {"network_rule": "hosts_only", "allowed_hosts": ["files.example"]}}}
 
 
 @pytest.mark.parametrize(
-    ("toml", "provider", "config", "reason"),
+    ("toml", "block", "config", "reason"),
     [
-        (AGENT_NO_NETWORK_TOML, "docker", {}, "requires the OpenSandbox network-policy provider"),
+        (AGENT_NO_NETWORK_TOML, {"docker": {}}, {}, "requires the OpenSandbox network-policy provider"),
         (
             ENVIRONMENT_ALLOWLIST_TOML,
-            "opensandbox",
+            {"opensandbox": {}},
             {"sandbox_provider_options": {"network_policy": {"defaultAction": "deny", "egress": []}}},
-            "would widen this deployment's deny-by-default",
+            "would widen this deployment's deny-by-default sandbox_provider_options.network_policy",
         ),
+        (ENVIRONMENT_ALLOWLIST_TOML, NO_NETWORK_RULE, {}, "deny-by-default create.network_rule no_network"),
+        (ENVIRONMENT_ALLOWLIST_TOML, HOSTS_ONLY_RULE, {}, "deny-by-default create.network_rule hosts_only"),
+        (AGENT_NO_NETWORK_TOML, UNENFORCED, {}, "does not enforce network 'no_network'"),
+        (ENVIRONMENT_ALLOWLIST_TOML, UNENFORCED, {}, "does not enforce network 'hosts_only'"),
     ],
-    ids=["docker-provider", "deny-by-default-deployment"],
+    ids=[
+        "docker-provider",
+        "deny-by-default-options",
+        "no-network-rule",
+        "hosts-only-rule",
+        "unenforced-no-network",
+        "unenforced-allowlist",
+    ],
 )
 async def test_an_agent_policy_the_deployment_cannot_apply_is_a_terminal_seed_refusal(
-    tmp_path, monkeypatch, toml, provider, config, reason
+    tmp_path, monkeypatch, toml, block, config, reason
 ):
     """Refused at the seed precheck (422, terminal), as a `[verifier]` policy is, never a retried sandbox setup."""
     agent = AgentSandbox()
@@ -47,9 +62,7 @@ async def test_an_agent_policy_the_deployment_cannot_apply_is_a_terminal_seed_re
     (task.path / "task.toml").write_text(toml)
     task = load_task(task.path)  # the loader admits the agent phase policy for this single-turn separate task
     server.config.tasksets["ds"].tasks["hello"] = task.digest
-    monkeypatch.setattr(
-        "environment_servers.harbor.sandboxes.get_global_config_dict", lambda: {"sandbox": {provider: {}}}
-    )
+    monkeypatch.setattr("environment_servers.harbor.sandboxes.get_global_config_dict", lambda: {"sandbox": block})
     # The real agent-sandbox create (it builds the spec), with the provider start faked.
     monkeypatch.setattr(server, "_create_sandbox", HarborSandboxMixin._create_sandbox.__get__(server))
     starts = []
@@ -69,6 +82,52 @@ async def test_an_agent_policy_the_deployment_cannot_apply_is_a_terminal_seed_re
     assert starts == []
     assert failure.stage == "seed"
     assert failure.terminal, (failure.failure_kind, failure.failure_reason)
+
+
+VERIFIER_OWN_ALLOWLIST_TOML = SEPARATE_TOML.replace(
+    "[verifier]\n", '[verifier]\nnetwork_mode = "allowlist"\nallowed_hosts = ["pypi.org"]\n'
+)
+
+
+@pytest.mark.parametrize(
+    ("block", "reason"),
+    [
+        (NO_NETWORK_RULE, "deny-by-default create.network_rule no_network for the verifier"),
+        (HOSTS_ONLY_RULE, "deny-by-default create.network_rule hosts_only for the verifier"),
+        (UNENFORCED, "does not enforce network 'hosts_only' for the verifier"),
+    ],
+    ids=["no-network", "hosts-only", "unenforced"],
+)
+async def test_a_verifier_allowlist_the_deployment_would_not_honor_is_a_terminal_seed_refusal(
+    tmp_path, monkeypatch, block, reason
+):
+    """The separate verifier's policy gets the agent's checks: refused at the seed precheck, before any sandbox."""
+    agent = AgentSandbox()
+    server, task, _, _ = make_server(tmp_path, monkeypatch, agent)
+    (task.path / "task.toml").write_text(VERIFIER_OWN_ALLOWLIST_TOML)
+    task = load_task(task.path)
+    server.config.tasksets["ds"].tasks["hello"] = task.digest
+    monkeypatch.setattr("environment_servers.harbor.sandboxes.get_global_config_dict", lambda: {"sandbox": block})
+
+    response = await run_episode(server, task)
+
+    assert response.result is None and response.failure is not None
+    assert response.failure.stage == "seed" and response.failure.terminal
+    assert "[verifier] network policy" in response.failure.failure_reason, response.failure.failure_reason
+    assert reason in response.failure.failure_reason, response.failure.failure_reason
+    assert agent.execs == []
+
+
+async def test_a_no_network_phase_passes_under_a_restricted_deployment(tmp_path, monkeypatch):
+    """Deny-all only narrows the deployment's own restriction, so it is applied, not refused."""
+    server, task, _, _ = make_server(tmp_path, monkeypatch, AgentSandbox())
+    (task.path / "task.toml").write_text(AGENT_NO_NETWORK_TOML)
+    task = load_task(task.path)
+    for block in (NO_NETWORK_RULE, HOSTS_ONLY_RULE):
+        monkeypatch.setattr(
+            "environment_servers.harbor.sandboxes.get_global_config_dict", lambda block=block: {"sandbox": block}
+        )
+        assert server._agent_network_policy(task) == {"defaultAction": "deny", "egress": []}
 
 
 IN_TASK_IMAGE_TOML = """
