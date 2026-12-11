@@ -155,7 +155,9 @@ class FailureEvent(BaseModel):
         if schema is None:
             raise ValueError(f"details are not supported for boundary {boundary!r}")
         # Select by boundary, including empty dictionaries; never guess a variant from its fields.
-        if isinstance(value, BaseModel) and not isinstance(value, schema):
+        if isinstance(
+            value, (SandboxFailureDetails, ModelFailureDetails, EnvironmentFailureDetails)
+        ) and not isinstance(value, schema):
             raise ValueError(f"details must be {schema.__name__} for boundary {boundary!r}")
         return schema.model_validate(value)
 
