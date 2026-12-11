@@ -21,7 +21,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any, Literal
 
 from nooa import Agent
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
 
@@ -41,6 +41,14 @@ class NOOAInvocationConfig(BaseModel):
     invocation_adapter: str
     execution_mode: Literal["embedded", "sandboxed"] = "embedded"
     init_kwargs: dict[str, Any] = Field(default_factory=dict)
+    mcp_grants: bool = Field(
+        default=False,
+        description=(
+            "Pass the session's MCP tool grants to the agent class as `mcp_servers`, for a class that connects MCP "
+            "servers itself, such as Atom. Sandboxed mode only: the class's MCP client then runs in its own "
+            "rollout's sandbox process, not in the agent server."
+        ),
+    )
 
     @field_validator("agent_class")
     @classmethod
@@ -78,6 +86,12 @@ class NOOAInvocationConfig(BaseModel):
                 "init_kwargs.benchmark_policy_path is reserved; Gym writes a fresh receipt file for every rollout"
             )
         return init_kwargs
+
+    @model_validator(mode="after")
+    def validate_mcp_grants_mode(self) -> NOOAInvocationConfig:
+        if self.mcp_grants and self.execution_mode != "sandboxed":
+            raise ValueError("mcp_grants requires execution_mode: sandboxed")
+        return self
 
 
 def load_agent_class(path: str) -> type[Agent]:
@@ -130,5 +144,7 @@ def validate_invocation(config: NOOAInvocationConfig) -> tuple[type[Agent], NOOA
         inspect.signature(agent_class).bind(llm=object(), **config.init_kwargs)
     except TypeError as error:
         raise ValueError(f"init_kwargs do not match {config.agent_class}: {error}") from error
+    if config.mcp_grants and "mcp_servers" not in inspect.signature(agent_class).parameters:
+        raise ValueError(f"mcp_grants is set, but {config.agent_class} has no mcp_servers parameter")
 
     return agent_class, load_invocation_adapter(config.invocation_adapter)

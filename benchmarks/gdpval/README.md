@@ -605,6 +605,12 @@ the resources server's HTTP routes.
 - As for the other harnesses, the prompt and the harness differ from the certified Stirrup setup, so these are not
   AA v2 scores.
 
+`benchmarks/gdpval/atom.yaml` is `nooa.yaml` with Atom (`nooa_atom.gym:AtomHarness`) as the agent class. The model's
+Python cell runs on Atom's session agent, which the HTTP tool methods above do not reach, so Atom takes the task tools
+over MCP (`nooa.mcp_grants: true`) and the model calls them as `await self.gdpval_resources_server.<tool>(...)`.
+The rows are the harness-neutral ones with `prompts/atom.yaml`, which names that `finish` call and says to make it
+before `return_result`.
+
 `benchmarks/gdpval/openhands.yaml` runs [OpenHands](../../responses_api_agents/openhands_agent/README.md) (the
 OpenHands Software Agent SDK) the same way:
 

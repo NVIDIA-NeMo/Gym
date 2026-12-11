@@ -166,3 +166,62 @@ def test_nooa_prompt_adds_only_the_finish_sentence_to_the_harness_neutral_prompt
     assert "await self.finish(reason=..., paths=[...])" in added
     assert "`return_result` does not submit any files" in added
     assert nooa.replace(added + "\n", "", 1) == neutral
+
+
+def _merged(recipe: Path) -> dict:
+    parser = GlobalConfigDictParser()
+    _, configs = parser.load_extra_config_paths([str(recipe)])
+    config = OmegaConf.merge(*configs)
+    parser._recursively_swap_keys(config)
+    return OmegaConf.to_container(config)
+
+
+def test_atom_recipe_is_the_nooa_recipe_with_atom_and_the_task_tools_over_mcp(monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("nooa")
+    from responses_api_agents.nooa_agent.config import NOOAInvocationConfig
+
+    monkeypatch.setenv("TAVILY_API_KEY", "unused")
+    monkeypatch.setenv("GDPVAL_SANDBOX_IMAGE", "fixture:1")
+    recipe = ROOT / "benchmarks/gdpval/atom.yaml"
+    assert _benchmark_config_name(recipe.relative_to(ROOT / "benchmarks")) == "gdpval/atom"
+    benchmark = BenchmarkConfig.from_config_path(recipe, strict=False)
+    assert benchmark is not None
+    assert benchmark.agent_name == "gdpval_nooa_agent"
+    # The rows without the tool list: a NOOA session with tools in its request needs a direct HTTP grant.
+    assert benchmark.dataset.jsonl_fpath == Path("benchmarks/gdpval/data/gdpval_benchmark_harness_neutral.jsonl")
+    assert benchmark.dataset.prepare_script == Path("benchmarks/gdpval/prepare_harness_neutral.py")
+    assert benchmark.dataset.prompt_config == Path("benchmarks/gdpval/prompts/atom.yaml")
+
+    atom = _merged(recipe)
+    nooa = _merged(recipe.parent / "nooa.yaml")
+    resources = atom["gdpval_resources_server"]["resources_servers"]["gdpval"]
+    environment = atom["gdpval_environment_server"]["environment_servers"]["single_agent_turn_legacy"]
+    agent = atom["gdpval_nooa_agent"]["responses_api_agents"]["nooa_agent"]
+    assert resources.pop("expose_tools_over_mcp") is True
+    assert environment.pop("resources_tool_transports") == ["mcp"]
+    invocation = NOOAInvocationConfig.model_validate(agent.pop("nooa"))
+    assert invocation.agent_class == "nooa_atom.gym:AtomHarness"
+    assert invocation.invocation_adapter == "responses_api_agents.nooa_agent.atom_adapter:invoke_atom"
+    assert invocation.execution_mode == "sandboxed"
+    assert invocation.mcp_grants is True
+
+    # Everything else is nooa.yaml's: the resources server, its judges and sandbox, and the agent's other settings.
+    nooa_resources = nooa["gdpval_resources_server"]["resources_servers"]["gdpval"]
+    nooa_environment = nooa["gdpval_environment_server"]["environment_servers"]["single_agent_turn_legacy"]
+    nooa_agent = nooa["gdpval_nooa_agent"]["responses_api_agents"]["nooa_agent"]
+    assert len(resources.pop("datasets")) == len(nooa_resources.pop("datasets")) == 1
+    assert resources == nooa_resources
+    assert nooa_environment.pop("resources_tool_transports") == ["direct_http"]
+    assert environment == nooa_environment
+    nooa_agent.pop("nooa")
+    assert agent == nooa_agent
+
+
+def test_atom_prompt_adds_only_the_mcp_finish_sentence_to_the_harness_neutral_prompt() -> None:
+    prompts = ROOT / "benchmarks/gdpval/prompts"
+    neutral = OmegaConf.load(prompts / "harness-neutral.yaml").user
+    atom = OmegaConf.load(prompts / "atom.yaml").user
+    (added,) = [line for line in atom.splitlines() if line not in neutral.splitlines()]
+    assert "await self.gdpval_resources_server.finish(reason=..., paths=[...])" in added
+    assert "`return_result` does not submit any files" in added
+    assert atom.replace(added + "\n", "", 1) == neutral

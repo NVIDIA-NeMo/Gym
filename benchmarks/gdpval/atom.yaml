@@ -1,0 +1,44 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# GDPVal with Atom (nooa_atom.gym:AtomHarness) through the sandboxed NOOA adapter: nooa.yaml with the agent class
+# swapped, in the task sandbox the resources server lends it.
+# The model's Python cell runs on Atom's session agent, which the direct HTTP tool methods nooa.yaml uses do not
+# reach (they are bound on the harness class). So Atom takes the task tools over MCP (nooa.mcp_grants) and calls
+# them as `await self.gdpval_resources_server.<tool>(...)`.
+config_paths:
+  - benchmarks/gdpval/nooa.yaml
+
+gdpval_resources_server:
+  resources_servers:
+    gdpval:
+      expose_tools_over_mcp: true
+      datasets:
+        - name: gdpval
+          type: benchmark
+          # The rows without the tool list: Atom gets the tools from its MCP grant.
+          jsonl_fpath: benchmarks/gdpval/data/gdpval_benchmark_harness_neutral.jsonl
+          # harness-neutral.yaml plus one sentence: Atom's own task instruction ends with return_result, which
+          # submits no files, so the prompt says to call the MCP finish tool first.
+          prompt_config: benchmarks/gdpval/prompts/atom.yaml
+          prepare_script: benchmarks/gdpval/prepare_harness_neutral.py
+          num_repeats: 1
+
+gdpval_nooa_agent:
+  responses_api_agents:
+    nooa_agent:
+      nooa:
+        agent_class: nooa_atom.gym:AtomHarness
+        invocation_adapter: responses_api_agents.nooa_agent.atom_adapter:invoke_atom
+        # Atom connects the session's MCP servers itself, in the sandbox process of its rollout.
+        mcp_grants: true
+        init_kwargs:
+          turn_method: handle_batch
+          # NOOA's benchmark policy: no done-reflection, no session titles or renames; a per-rollout receipt.
+          benchmark_policy: no_reflection_no_titles_v1
+          experimental_done_reflection: false
+          benchmark_allow_session_titles: false
+
+gdpval_environment_server:
+  environment_servers:
+    single_agent_turn_legacy:
+      resources_tool_transports: [mcp]

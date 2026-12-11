@@ -14,6 +14,7 @@ from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
 from nemo_gym.sandbox import SandboxExecResult
 from responses_api_agents.nooa_agent import app as app_module
 from responses_api_agents.nooa_agent.app import NOOAAgent
+from responses_api_agents.nooa_agent.sandbox_entrypoint import SandboxInput
 from responses_api_agents.nooa_agent.termination import NOOATerminationReason
 from responses_api_agents.nooa_agent.tests.test_app import request, seed
 from responses_api_agents.nooa_agent.tests.test_config import agent_config, invocation_config
@@ -238,6 +239,29 @@ async def test_close_returns_sandbox_evidence_cookies_and_replays_the_saved_repl
     sandbox.disconnect.assert_awaited_once()
     sandbox.stop.assert_not_awaited()
     instance.server_client.post.assert_not_called()
+
+
+async def test_mcp_grants_reach_the_run_only_when_the_invocation_takes_them(setup) -> None:
+    instance, sandbox, _, _ = setup
+    grant = {
+        "kind": "mcp",
+        "name": "tools",
+        "required": True,
+        "connection": {"transport": "streamable_http", "url": "http://resources:8000/mcp"},
+    }
+    with pytest.raises(HTTPException, match="direct HTTP tool grants only"):
+        await instance.seed_agent_session(request(), seed(sandbox_access=access(), tool_accesses=[grant]))
+
+    instance.config.nooa.mcp_grants = True
+    await instance.seed_agent_session(request(), seed(sandbox_access=access(), tool_accesses=[grant]))
+    state = instance._require_agent_session("session")
+    assert [access.name for access in state.mcp_accesses] == ["tools"]
+    assert state.tool_access is None
+    complete_files(state.runner, sandbox)
+    await instance.responses(request(session_id="session"), NeMoGymResponseCreateParamsNonStreaming(input="task"))
+    staged = SandboxInput.model_validate_json(sandbox.files[f"{state.runner.directory}/input.json"])
+    assert staged.request.mcp_accesses == state.mcp_accesses
+    await close(instance)
 
 
 async def test_missing_cleanup_receipt_requires_retry_before_disconnect(setup) -> None:
