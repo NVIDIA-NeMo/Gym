@@ -18,7 +18,6 @@ from resources_servers.cuagym.episode_code import (
     app_session,
     app_url,
     placeholder_values,
-    run_code,
     substitute,
 )
 from resources_servers.cuagym.hub_apps import SESSION_MODE_NONE, SESSION_MODE_SID, endpoint_overrides
@@ -216,8 +215,8 @@ print(f"REWARD: {(0.4 if worked else 0.0) + (0.6 if answered else 0.0)}")
         (["http://m/", "http://m/directions?engine=bike&route=1,2;3,4"], "4.6 km", "REWARD: 1.0"),
     ],
 )
-def test_reward_program_sees_the_exported_environment(urls, answer, expected):
-    result = run_code(
+def test_reward_program_sees_the_exported_environment(urls, answer, expected, run_program):
+    result = run_program(
         REWARD_PROGRAM,
         timeout_seconds=30,
         extra_env=reward_env(status="success", answer=answer, final_urls=urls),
@@ -226,9 +225,9 @@ def test_reward_program_sees_the_exported_environment(urls, answer, expected):
     assert result.stdout.strip().splitlines()[-1] == expected
 
 
-def test_run_code_environment_is_allowlisted_plus_reward_env(monkeypatch):
+def test_run_code_environment_is_allowlisted_plus_reward_env(monkeypatch, run_program):
     monkeypatch.setenv("NEMO_GYM_CONFIG_DICT", "secret")
-    result: subprocess.CompletedProcess[str] = run_code(
+    result: subprocess.CompletedProcess[str] = run_program(
         "import json, os; print(json.dumps(sorted(k for k in os.environ if k.startswith(('CUA_GYM_', 'NEMO_')))))",
         timeout_seconds=30,
         extra_env=reward_env(status="failure", answer="", final_urls=["http://m/"]),
