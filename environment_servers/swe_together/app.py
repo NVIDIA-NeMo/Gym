@@ -45,6 +45,7 @@ from nemo_gym.agents import (
     AgentContinuationRequirements,
     AgentSeedSessionRequest,
     AgentSeedSessionResponse,
+    reported_agent_outcome,
 )
 from nemo_gym.client import get_response_json, raise_for_status
 from nemo_gym.config import (
@@ -58,10 +59,14 @@ from nemo_gym.config import (
 )
 from nemo_gym.core import (
     JUDGE_FAILED,
+    PROVIDER_OOM_KILLED,
     FailureBoundary,
+    FailureClass,
+    FailureReport,
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
     NgFailureEvent,
+    OutcomeAction,
     verifier_invocation_context,
 )
 from nemo_gym.metrics import compute_aggregate_metrics
@@ -79,6 +84,7 @@ from nemo_gym.server_runtime import (
     CleanupContext,
     handled_episode_failure,
 )
+from nemo_gym.trajectory import NG_AGENT_SANDBOX_OBSERVATION_KEY, SandboxObservation
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint, monotonic_timeout
 
 
@@ -124,6 +130,28 @@ def memory_mib(value: str) -> int:
     if result <= 0:
         raise ValueError("Task memory must be positive")
     return result
+
+
+def candidate_memory_limit(response: NeMoGymResponse) -> bool:
+    """Only the provider-confirmed OOM of the executing candidate sandbox supplies the benchmark's zero."""
+    outcome = reported_agent_outcome(response)
+    if response.status != "failed" or outcome is None or outcome.failure_kind != PROVIDER_OOM_KILLED:
+        return False
+    observation = SandboxObservation.model_validate_json(
+        (response.metadata or {}).get(NG_AGENT_SANDBOX_OBSERVATION_KEY, "")
+    )
+    report = FailureReport.model_validate((response.model_extra or {}).get("failure_report"))
+    event = report.events.get(observation.failure_id)
+    return (
+        observation.role == "agent"
+        and observation.stage == "agent"
+        and observation.outcome == "oom"
+        and event is not None
+        and event.boundary == FailureBoundary.SANDBOX
+        and event.failure_kind == PROVIDER_OOM_KILLED
+        and not report.omitted
+        and report.failure_id is None
+    )
 
 
 @dataclass
@@ -202,6 +230,7 @@ class SWETEnvironmentServer(BaseEnvironmentServer[SWETRequest, SWETResponse]):
         steps = []
         stage = "seed"
         activation_attempted = False
+        candidate_oom = False
 
         async def release_runtime() -> None:
             if state.runtime:
@@ -348,6 +377,9 @@ class SWETEnvironmentServer(BaseEnvironmentServer[SWETRequest, SWETResponse]):
                 if activation.activation_id != activation_id:
                     raise ValueError("Candidate returned an unexpected activation ID")
                 activations.append(activation)
+                if candidate_memory_limit(activation.response):
+                    candidate_oom = True
+                    break
                 if activation.response.status == "failed" or activation.response.error:
                     raise RuntimeError("Candidate execution failed: " + activation.response.model_dump_json())
                 stage = "agent"
@@ -359,9 +391,12 @@ class SWETEnvironmentServer(BaseEnvironmentServer[SWETRequest, SWETResponse]):
             stage = "cleanup"
             await agent_cleanup.close()
             stage = "verification"
-            # Interaction scoring is part of grading, so its captured calls belong to this verifier invocation.
-            with verifier_invocation_context(f"verify-{uuid4().hex}"):
-                verification = await self._verify(state, initial, activations)
+            if candidate_oom:
+                verification = self._candidate_oom_result(state, initial, activations)
+            else:
+                # Interaction scoring belongs to the verifier invocation.
+                with verifier_invocation_context(f"verify-{uuid4().hex}"):
+                    verification = await self._verify(state, initial, activations)
             trajectory = agent_close.trajectory
             if verification.get("judge_capture_episode"):
                 trajectory = await collect_judge_evidence(
@@ -743,6 +778,26 @@ class SWETEnvironmentServer(BaseEnvironmentServer[SWETRequest, SWETResponse]):
             stop_reason="session_budget_exhausted",
             metadata={"simulator_turn_discarded": True},
         )
+
+    def _candidate_oom_result(
+        self, state: Episode, initial: NeMoGymResponseCreateParamsNonStreaming, activations: list[CandidateTurn]
+    ) -> dict:
+        result = {
+            "responses_create_params": initial,
+            "response": episode_response(activations),
+            "task_id": state.task.task_id,
+            "reward": 0.0,
+            "mask_sample": False,
+            "evaluation_completed": True,
+            "judge_score": None,
+            "scoring_profile": self.config.scoring_profile,
+            "protocol_profile": self.config.protocol_profile,
+            "failure_kind": PROVIDER_OOM_KILLED,
+            "failure_outcome_action": OutcomeAction.COUNT_AS_ZERO,
+            "failure_outcome_attribution": FailureClass.MODEL,
+        }
+        (state.directory / "verification.json").write_text(SWETResult.model_validate(result).model_dump_json(indent=2))
+        return result
 
     async def _verify(
         self,
