@@ -1856,7 +1856,8 @@ class VLLMModel(SimpleResponsesAPIModel):
                 reasoning = message_dict.get("reasoning_content") or message_dict.get("reasoning")
                 if not self.config.uses_interleaved_reasoning:
                     # Without interleaved reasoning no earlier turn carries its reasoning: drop the separate
-                    # fields here, as the <think> block in content is dropped below.
+                    # fields here, as the <think> block in content is dropped below (except in separate-field
+                    # mode, where a literal <think> in content stays).
                     message_dict.pop("reasoning_content", None)
                     message_dict.pop("reasoning", None)
                 elif reasoning:
