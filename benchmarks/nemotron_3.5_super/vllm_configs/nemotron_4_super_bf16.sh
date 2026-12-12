@@ -2,16 +2,23 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# NT4 Super: BF16 experts, TP1 x DP8/EP8 TRTLLM for both prefill and decode.
-# Match the serving settings from W&B dailtbda (exp7, Slurm 2772856).
+# NT4 Super: BF16 experts, TP1 x DP8/EP8 TRTLLM prefill; configurable TP1 TRTLLM decode.
+# BF16 expert placement follows W&B dailtbda (exp7, Slurm 2772856).
 # Ordinary CAKE execution, without ReplaySSM history buffers.
 NUM_SPECULATIVE_TOKENS="${NUM_SPECULATIVE_TOKENS:-7}"
+# Four local ranks per decode node: 8 spans two nodes; 16 spans four nodes.
+# The coupled launcher overrides this with the full decode pool's DP size.
+VLLM_DECODE_DP_SIZE="${VLLM_DECODE_DP_SIZE:-8}"
 
 # Use the checkpoint's sparse-attention settings and built-in Rust parsers.
 unset RAY_ADDRESS VLLM_SDSA_CONFIG VLLM_AGGREGATED_ARGS
 export VLLM_USE_RUST_FRONTEND=1
 export VLLM_ALLOW_LONG_MAX_MODEL_LEN=1
 export VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES=4294967296
+# GDP.pdf includes documents above 32 MiB of base64 and up to 192 pages.
+# This bounds the HTTP body separately from decoded media and model context.
+export VLLM_HTTP_MAX_REQUEST_BODY_BYTES="${VLLM_HTTP_MAX_REQUEST_BODY_BYTES:-268435456}"
+VLLM_MAX_IMAGES_PER_PROMPT="${VLLM_MAX_IMAGES_PER_PROMPT:-256}"
 export VLLM_WORKER_MULTIPROC_METHOD=spawn
 export VLLM_USE_FASTOKENS=1
 export TOKENIZERS_PARALLELISM=false
@@ -40,7 +47,7 @@ VLLM_COMMON_ARGS=(
     --enable-auto-tool-choice
     --tool-call-parser nemotron4_tool
     --reasoning-parser nemotron4
-    --limit-mm-per-prompt '{"image":64}'
+    --limit-mm-per-prompt "{\"image\":${VLLM_MAX_IMAGES_PER_PROMPT}}"
     --no-disable-hybrid-kv-cache-manager
     --mamba-cache-mode align
     --mamba-ssm-cache-dtype float32
@@ -51,6 +58,7 @@ VLLM_COMMON_ARGS=(
     --kv-cache-dtype fp8
     --gpu-memory-utilization 0.92
     --prefix-cache-retention-interval 0
+    --model-loader-extra-config '{"enable_multithread_load":false}'
 )
 
 # Each two-node pool runs TP1 x DP8/EP8, with four DP ranks per node.
@@ -90,7 +98,7 @@ VLLM_PREFILL_ARGS=(
     --moe-backend flashinfer_trtllm
 )
 
-# Four DP ranks per node, across two nodes. Prefill owns the Mooncake lookup.
+# Four DP ranks per node, grouped by VLLM_DECODE_DP_SIZE. Prefill owns the Mooncake lookup.
 # MTP7 verifies eight positions per request; decode graphs capture through 2048.
 VLLM_DECODE_ARGS=(
     --enable-expert-parallel
@@ -118,7 +126,7 @@ VLLM_DECODE_ARGS=(
         }
     }'
     --tensor-parallel-size 1
-    --data-parallel-size 8
+    --data-parallel-size "$VLLM_DECODE_DP_SIZE"
     --data-parallel-size-local 4
     --speculative-config "{\"method\":\"mtp\",\"num_speculative_tokens\":${NUM_SPECULATIVE_TOKENS},\"rejection_sample_method\":\"standard\"}"
     --max-num-batched-tokens 2048
