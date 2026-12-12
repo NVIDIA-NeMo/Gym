@@ -181,7 +181,7 @@ as `vllm_model`, has it graded. OpenCode 2 (`opencode_version` 2 or later) can r
 generic message such as `Bad request`; such a refusal also stays graded, as before.
 
 **Fix.** Pass `--max-output-tokens <n>` with `n` at or below the model's cap, such as `--max-output-tokens 32768`
-for gpt-4.1. Your provider's model documentation gives the cap. The OpenCode commands in `environments/hello_*` use
+for gpt-4.1. Your provider's model documentation gives the cap. The OpenCode commands in `cookbook/tasks/*` use
 gpt-6.1-sol, which accepts the default; add the flag when you run them with another model.
 
 ## A harness cannot install its runtime in the sandbox
