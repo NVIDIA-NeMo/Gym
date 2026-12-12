@@ -21,6 +21,13 @@ def test_iteration_summary_retains_invocation_on_all_attempts(tmp_path, delegate
     responses.append(_completion({"content": "Partial findings."}))
     for i, response in enumerate(responses):
         response["id"] = f"summary-{i}"
+        response["usage"] = {
+            "prompt_tokens": 100 + i,
+            "completion_tokens": 7,
+            "total_tokens": 107 + i,
+            "prompt_tokens_details": {"cached_tokens": 40},
+            "completion_tokens_details": {"reasoning_tokens": 3},
+        }
     probe = """
 import json, pathlib, sys
 sys.path.insert(0, sys.argv[1])
@@ -45,7 +52,10 @@ messages = [
 agent._cached_system_prompt = 'Inspect the work.'
 summary = agent._handle_max_iterations(messages, 1)
 rows = observer.finish({'messages': [], 'completed': True}, None)['invocations']
-pathlib.Path(sys.argv[4]).write_text(json.dumps([summary, rows, messages[0]]))
+fields = {'prompt_tokens': 'session_prompt_tokens', 'completion_tokens': 'session_completion_tokens',
+    'cache_read_tokens': 'session_cache_read_tokens', 'reasoning_tokens': 'session_reasoning_tokens'}
+usage = observer.add_delegated_usage({field: getattr(parent, counter) for field, counter in fields.items()})
+pathlib.Path(sys.argv[4]).write_text(json.dumps([summary, rows, messages[0], usage]))
 """
     output = tmp_path / "result.json"
     with _ModelServer(responses) as model:
@@ -67,9 +77,16 @@ pathlib.Path(sys.argv[4]).write_text(json.dumps([summary, rows, messages[0]]))
             timeout=60,
         )
     assert completed.returncode == 0, completed.stderr
-    summary, rows, original = json.loads(output.read_text())
+    summary, rows, original, usage = json.loads(output.read_text())
     assert summary == "Partial findings."
     assert original["tool_calls"][0]["response_item_id"] == "fc_1"
+    # Every summary attempt is a model call, so the run's usage holds each one, for the root and for a child.
+    assert usage == {
+        "prompt_tokens": sum(response["usage"]["prompt_tokens"] for response in responses),
+        "completion_tokens": 7 * len(responses),
+        "cache_read_tokens": 40 * len(responses),
+        "reasoning_tokens": 3 * len(responses),
+    }
     assert len(model.requests) == len(responses)
     for body in model.requests:
         NeMoGymChatCompletionCreateParamsNonStreaming.model_validate(body)

@@ -7,6 +7,28 @@ import json
 from typing import Any
 
 
+# Where a Chat Completions usage holds each count (details object or None, field), and the session counter Hermes
+# keeps it in. The counters are the ones sandbox_runner.py exports as the run's usage.
+_USAGE_SESSION_COUNTERS = (
+    (None, "prompt_tokens", "session_prompt_tokens"),
+    (None, "completion_tokens", "session_completion_tokens"),
+    ("prompt_tokens_details", "cached_tokens", "session_cache_read_tokens"),
+    ("completion_tokens_details", "reasoning_tokens", "session_reasoning_tokens"),
+)
+
+
+def _session_counts(agent: Any) -> list[Any]:
+    return [getattr(agent, counter, None) for _, _, counter in _USAGE_SESSION_COUNTERS]
+
+
+def _count_usage(agent: Any, usage: Any) -> None:
+    for details, field, counter in _USAGE_SESSION_COUNTERS:
+        value = getattr(getattr(usage, details, None) if details else usage, field, None)
+        current = getattr(agent, counter, None)
+        if type(value) is int and type(current) is int:
+            setattr(agent, counter, current + value)
+
+
 class _SummaryCompatChildren(list):
     """Install Gym's summary adapter before a delegated child starts running."""
 
@@ -110,6 +132,7 @@ def configure_model_calls(agent: Any, *, preserve_reasoning_history: bool) -> No
         return kwargs
 
     summary_responses: list[dict[str, Any]] | None = None
+    summary_usages: list[Any] = []
 
     def capture_token_data(original_normalize: Any) -> Any:
         def normalize(response: Any, **kwargs: Any) -> Any:
@@ -127,6 +150,7 @@ def configure_model_calls(agent: Any, *, preserve_reasoning_history: bool) -> No
             normalized.provider_data = {**(normalized.provider_data or {}), "gym_training": bundle}
         if summary_responses is not None:
             summary_responses.append(bundle)
+            summary_usages.append(getattr(response, "usage", None))
         return normalized
 
     original_get_transport = agent._get_transport
@@ -163,7 +187,9 @@ def configure_model_calls(agent: Any, *, preserve_reasoning_history: bool) -> No
         # Only the successful final attempt owns the newly appended assistant turn.
         nonlocal summary_responses
         summary_responses = []
+        summary_usages.clear()
         original_length = len(messages)
+        counts_before = _session_counts(agent)
         try:
             summary = original_handle_max_iterations(messages, api_call_count)
             if summary_responses and len(messages) > original_length and messages[-1].get("role") == "assistant":
@@ -171,6 +197,11 @@ def configure_model_calls(agent: Any, *, preserve_reasoning_history: bool) -> No
             return summary
         finally:
             summary_responses = None
+            # Hermes adds a reply's usage to the agent's session counters in its turn loop, and requests the
+            # summary outside it. Count every attempt here, unless Hermes counted them.
+            if _session_counts(agent) == counts_before:
+                for usage in summary_usages:
+                    _count_usage(agent, usage)
 
     agent._build_api_kwargs = build_kwargs
     agent._build_assistant_message = build_message
