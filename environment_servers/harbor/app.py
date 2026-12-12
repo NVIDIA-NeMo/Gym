@@ -1901,15 +1901,13 @@ class HarborEnvironmentServer(
         # The separate verifier's user is as static as its image: a `name:group` the provider cannot run as fails
         # here, before the rollout it would otherwise follow (`_sandbox_spec` refuses the agent's own the same way).
         self._refuse_verifier_group(task)
-        # So is its network: `[verifier].network_mode` becomes the separate verifier sandbox's egress policy at its
-        # creation, which only OpenSandbox enforces; a provider that cannot, or an entry the policy cannot express,
-        # fails here rather than after the rollout. The loader admits the phase policy for separate-mode tasks only.
+        # Validate the verifier's create-time network options before starting the episode.
         try:
-            verifier_network_policy = self._verifier_network_policy(task)
+            verifier_network_options = self._verifier_network_options(task, self.config.sandbox_provider_options)
         except ValueError as exc:
             raise HTTPException(422, f"Task {task.task_id!r} [verifier] network policy: {exc}") from exc
         shared_turns = [turn.name for turn in task.turns if not self._turn_separate(task, turn)]
-        if verifier_network_policy is not None and (not separate or shared_turns):
+        if verifier_network_options is not None and (not separate or shared_turns):
             raise HTTPException(
                 422,
                 f"Task {task.task_id!r} restricts the verifier's network but verifies in the agent's sandbox"

@@ -22,6 +22,11 @@ class TestPhaseNetworkPolicy:
         with pytest.raises(ValueError, match="only valid when network_mode='allowlist'"):
             phase_network_policy("opensandbox", "no-network", ["example.org"])
 
+    def test_docker_no_network_does_not_use_an_egress_policy(self):
+        assert phase_network_policy("docker", "no-network") is None
+        with pytest.raises(ValueError, match="only valid when network_mode='allowlist'"):
+            phase_network_policy("docker", "no-network", ["example.org"])
+
     def test_allowlist_hosts_become_ordered_allow_rules(self):
         policy = phase_network_policy(
             "opensandbox", "allowlist", ["PyPI.org", "*.nvidia.com", "pypi.org.", "10.0.0.7", "2001:DB8:0::1"]
@@ -62,8 +67,9 @@ class TestPhaseNetworkPolicy:
 
     @pytest.mark.parametrize("provider", ["docker", "daytona", None])
     def test_other_providers_fail_closed(self, provider):
-        with pytest.raises(ValueError, match="requires the OpenSandbox network-policy provider"):
-            phase_network_policy(provider, "no-network")
+        if provider != "docker":
+            with pytest.raises(ValueError, match="requires the OpenSandbox network-policy provider"):
+                phase_network_policy(provider, "no-network")
         with pytest.raises(ValueError, match="requires the OpenSandbox"):
             phase_network_policy(provider, "allowlist", ["example.org"])
 
