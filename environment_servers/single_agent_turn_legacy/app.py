@@ -7,7 +7,7 @@ from typing import Any
 
 from fastapi import FastAPI, HTTPException
 from fastapi.exceptions import RequestValidationError
-from pydantic import ConfigDict, PositiveFloat, ValidationError
+from pydantic import ConfigDict, Field, PositiveFloat, ValidationError
 
 from environment_servers.single_agent_turn.app import (
     SingleAgentTurnEnvironmentServer,
@@ -24,6 +24,7 @@ from nemo_gym.core import (
     ENVIRONMENT_SERVER_FAILED,
     EpisodeId,
     FailureReportRow,
+    NeMoGymResponse,
     maybe_rollout_id_from_run_body,
     model_sampling_from_run_body,
     skips_token_capture,
@@ -45,6 +46,13 @@ class SingleAgentTurnLegacyEnvironmentServerConfig(SingleAgentTurnEnvironmentSer
 
     default_episode_timeout_seconds: PositiveFloat | None = 21600
     cleanup_timeout_seconds: PositiveFloat = 180
+    # Some flat-row verifiers compare siblings in a training group. Only they need the caller's coordinates.
+    forward_verifier_group: bool = False
+
+
+class _FlatRequest(SingleAgentTurnRequest):
+    # Runtime coordinates belong to this execution, outside the task used for identity, seeding and capture.
+    verifier_group: tuple[str, int] | None = Field(default=None, exclude=True)
 
 
 class SingleAgentTurnLegacyEnvironmentServer(SingleAgentTurnEnvironmentServer):
@@ -107,12 +115,27 @@ class SingleAgentTurnLegacyEnvironmentServer(SingleAgentTurnEnvironmentServer):
         capture_key = maybe_rollout_id_from_run_body(row) or (
             f"{row[TASK_INDEX_KEY_NAME]}-{row[ROLLOUT_INDEX_KEY_NAME]}"
         )
-        return SingleAgentTurnRequest(
+        group = row.get("_ng_group_id")
+        group_attempt = row.get("_ng_group_attempt", 0)
+        return _FlatRequest(
+            verifier_group=(group, group_attempt)
+            if isinstance(group, str) and group and type(group_attempt) is int and group_attempt >= 0
+            else None,
             episode_id=EpisodeId.from_capture_key(capture_key),
             task=materialize_task(row, taskset=task_source),
             model_sampling=model_sampling_from_run_body(row),
             skip_token_capture=skips_token_capture(row),
         )
+
+    def _verify_body(self, request: SingleAgentTurnRequest, agent_response: NeMoGymResponse) -> dict[str, Any]:
+        body = super()._verify_body(request, agent_response)
+        if self.config.forward_verifier_group:
+            # A nested task_data field of the same name is task-authored. Only the flat /run caller groups rollouts.
+            body.pop("_ng_group_id", None)
+            body.pop("_ng_group_attempt", None)
+            if isinstance(request, _FlatRequest) and request.verifier_group is not None:
+                body["_ng_group_id"], body["_ng_group_attempt"] = request.verifier_group
+        return body
 
     def _legacy_result(self, response: SingleAgentTurnResponse) -> dict[str, Any]:
         agent_ref = {"name": self.config.agent_server.name}

@@ -42,7 +42,10 @@ from nemo_gym.core import (
     NeMoGymResponseOutputText,
     NeMoGymResponseReasoningItem,
     NeMoGymSummary,
+    RequestFailureLog,
+    model_sampling_context,
     rollout_context,
+    verifier_invocation_context,
 )
 from nemo_gym.data import load_task_data_schema, validate_jsonl_rows
 from nemo_gym.server_runtime import ReverifyMode, verifier_observability
@@ -226,6 +229,7 @@ class TestAnswerOptions:
         result = await server.verify(_request(_split(r"\boxed{2}")))
         prompt = _judge_prompt(server)
         assert ("any subject" in prompt) == (scope == "cross_domain")
+        assert ("Never solve the original problem" in prompt) == (scope == "cross_domain")
         assert ("Judgement: 'unresolved'" in prompt) == (mode == "yes_no_unresolved")
         assert ("Your final judgement must be in the following format:" in prompt) == (mode == "binary")
         assert result.reward == 1.0
@@ -438,6 +442,40 @@ class TestAnswerOptions:
     def test_math_precision_requires_nonnegative_decimal_places(self, precision):
         with raises(ValidationError, match="precision"):
             MathVerifyConfig(precision=precision)
+
+    @mark.parametrize("tokens,truncated,can_grade", [(16, False, True), (17, False, False), (12, True, False)])
+    @mark.parametrize("request_limit,response_limit", [(16, None), (None, 16), (16, 32), (32, 16)])
+    async def test_three_way_judge_checks_completion_evidence(
+        self, config, tokens, truncated, can_grade, request_limit, response_limit
+    ):
+        config.verdict_mode = "yes_no_unresolved"
+        config.judge_responses_create_params.max_output_tokens = request_limit
+        data = _response(_msg("Judgement: yes"), truncated=truncated).model_dump()
+        data.update(
+            status="completed",
+            max_output_tokens=response_limit,
+            usage={
+                "input_tokens": 3,
+                "output_tokens": tokens,
+                "total_tokens": 3 + tokens,
+                "input_tokens_details": {"cached_tokens": 0},
+                "output_tokens_details": {"reasoning_tokens": 0},
+            },
+        )
+        server = _server(config, NeMoGymResponse.model_validate(data))
+        result = await server.verify(_request(_split(r"\boxed{2}")))
+        assert result.evaluation_completed is can_grade
+        assert result.mask_sample is (not can_grade)
+        assert result.reward == float(can_grade)
+
+    async def test_three_way_unparsed_rubric_masks_training(self, config):
+        config.verdict_mode = "yes_no_unresolved"
+        result = await _server(config, "inconclusive").verify(
+            _request(_split("proof"), answer_format="free", rubric=RUBRIC)
+        )
+        assert result.grading_status == "judge_unparsed" and result.correctness is None
+        assert result.evaluation_completed is False
+        assert result.mask_sample and result.instance_config["mask_sample"]
 
     async def test_partial_judge_text_is_logged_without_grading_it(self, config, tmp_path):
         config.verdict_mode = "yes_no_unresolved"
@@ -697,6 +735,192 @@ class TestAnswerOptions:
         ]
 
 
+@fixture
+def question_bank_config(config):
+    preset = yaml.safe_load((SERVER_DIR / "configs/question_bank.yaml").read_text())
+    return StemJudgeConfig.model_validate(
+        config.model_dump() | preset["stem_judge"]["resources_servers"]["stem_judge"]
+    )
+
+
+class TestQuestionBankJudging:
+    @mark.parametrize("wording", ["the problem", "the following problem"])
+    async def test_strip_only_policy_suffix(self, question_bank_config, wording):
+        suffix = f"Solve {wording} step by step. " + r"Put your final answer, and only your final answer, in \boxed{}."
+        question = "Show your work. Round the result to two decimal places."
+        judgment = '{"verdict":"correct","reason_code":"match","evidence":"same value"}'
+        for policy, original, expected in [
+            (question + "\n\n" + suffix, None, question),
+            (question + "\n\n" + suffix, {"legacy": question}, question),
+            (question + "\r\n\r\n" + suffix, question, question),
+            (question + "\n\n" + suffix, question + "\n\n" + suffix, question + "\n\n" + suffix),
+            (question + "\n\n" + suffix, question + "\n\n" + suffix + "\n", question + "\n\n" + suffix),
+            (question + "\n\n" + suffix + " Include units.", None, question + "\n\n" + suffix + " Include units."),
+            (
+                "Question: " + question + "\n\n" + suffix,
+                question + "\r\n\r\n" + suffix,
+                "Question: " + question + "\n\n" + suffix,
+            ),
+            (
+                "Question: " + question + "\n\n" + suffix + "\n\n" + suffix,
+                question + "\n\n" + suffix,
+                "Question: " + question + "\n\n" + suffix,
+            ),
+        ]:
+            row = _request(_split(r"\boxed{2}"), question=original)
+            row.responses_create_params.input = policy
+            server = _server(question_bank_config, judgment)
+            result = await server.verify(row)
+            assert (
+                _judge_prompt(server).split("**Question**:\n")[-1].split("\n\n**Reference Answer(s)**:")[0] == expected
+            )
+            assert result.responses_create_params.input == policy
+
+    @mark.parametrize("legacy_metadata", [False, True])
+    @mark.parametrize("custom_regex", [None, r"Task: (.*)"])
+    async def test_suffix_authorship_survives_question_extraction(
+        self, question_bank_config, custom_regex, legacy_metadata
+    ):
+        question_bank_config.extract_problem_from_prompt = True
+        question_bank_config.question_extract_regex = custom_regex
+        prefix = "Task: " if custom_regex else "Answer: {your final answer}\n"
+        suffix = (
+            "\n\nSolve the problem step by step. " + r"Put your final answer, and only your final answer, in \boxed{}."
+        )
+        authored = "Prove the claim." + suffix
+        server = _server(question_bank_config)
+        for appended in ("", suffix):
+            fields = {"question": prefix + authored}
+            row = _request(_split(r"\boxed{2}"), **({"verifier_metadata": fields} if legacy_metadata else fields))
+            row.responses_create_params.input = prefix + authored + appended
+            assert server._judge_question(row) == authored
+
+    async def test_custom_extraction_retains_authored_suffix_in_original_coordinates(self, question_bank_config):
+        suffix = (
+            "\n\nSolve the problem step by step. " + r"Put your final answer, and only your final answer, in \boxed{}."
+        )
+        raw = "[Geometry] Prove the claim." + suffix
+        row = _request(_split(r"\boxed{2}"), question=raw)
+        for pattern, appended in [
+            (r"^Question: \[[^\]]+\] (.*)", ""),
+            (r"^Question: \[[^\]]+\] (.*)", suffix),
+            (r"^Question: \[[^\]]+\] (.*)(?=\n\nSolve the problem)", suffix),
+            (r"^Question: \[[^\]]+\] (.*)(?=\nEND)", "\nEND"),
+        ]:
+            question_bank_config.question_extract_regex = pattern
+            row.responses_create_params.input = "Question: " + raw + appended
+            assert _server(question_bank_config)._judge_question(row) == "Prove the claim." + suffix
+
+    async def test_overlapping_siblings_keep_individual_rows_and_fresh_retries(self, question_bank_config):
+        judgment = '{"verdict":"correct","reason_code":"match","evidence":"same box"}'
+        server = _server(question_bank_config, judgment, judgment)
+        rows = [_request(_split(prefix + r"\boxed{2}"), id=i, _ng_group_id="g") for i, prefix in enumerate(["A", "B"])]
+        first, second = await asyncio.gather(*(server.verify(row) for row in rows))
+        server.server_client.post.assert_awaited_once()
+        for i, result in enumerate((first, second)):
+            assert result.id == i and result.response == rows[i].response
+            assert result.verdict == "yes" and result.reward == 1 and not result.mask_sample
+        await server.verify(rows[0])
+        assert server.server_client.post.await_count == 2
+
+    @mark.parametrize(
+        "change", ["group", "attempt", "candidate", "reference", "sampling", "ungrouped", "observed", "checkpoint"]
+    )
+    async def test_independent_judge_calls(self, question_bank_config, change):
+        judgment = '{"verdict":"incorrect","reason_code":"different","evidence":"different value"}'
+        server = _server(question_bank_config, judgment, judgment)
+        server.server_client.checkpoint_enabled.return_value = change == "checkpoint"
+
+        async def grade(i):
+            extra = {} if change == "ungrouped" else {"_ng_group_id": str(i) if change == "group" else "g"}
+            row = _request(
+                _split(r"\boxed{3}" if change == "candidate" and i else r"\boxed{2}"),
+                expected="3" if change == "reference" and i else "2",
+                _ng_group_attempt=i if change == "attempt" else 0,
+                **extra,
+            )
+            with rollout_context(f"row-{i}"), model_sampling_context("null" if change == "sampling" and i else None):
+                if change == "observed":
+                    with verifier_invocation_context(f"verify-{i}"):
+                        return await server.verify(row)
+                return await server.verify(row)
+
+        results = await asyncio.gather(grade(0), grade(1))
+        assert [r.verdict for r in results] == ["no", "no"]
+        assert server.server_client.post.await_count == 2
+
+    @mark.parametrize("cancel_both", [True, False])
+    async def test_cancel_waiters(self, question_bank_config, cancel_both):
+        server = _server(question_bank_config, '{"verdict":"correct","reason_code":"match","evidence":"same box"}')
+        started, release, stopped = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        post = server.server_client.post
+
+        async def hold(**kwargs):
+            started.set()
+            try:
+                await release.wait()
+                return post.return_value
+            finally:
+                stopped.set()
+
+        post.side_effect = hold
+        row = _request(_split(r"\boxed{2}"), _ng_group_id="g")
+        first = asyncio.create_task(server.verify(row))
+        await asyncio.wait_for(started.wait(), 1)
+        second = asyncio.create_task(server.verify(row))
+        await asyncio.sleep(0)
+        first.cancel()
+        with raises(asyncio.CancelledError):
+            await first
+        assert not stopped.is_set()
+        if cancel_both:
+            second.cancel()
+            with raises(asyncio.CancelledError):
+                await second
+        else:
+            release.set()
+            assert (await second).verdict == "yes"
+        assert stopped.is_set() and not server._pending_judge_calls
+        post.assert_awaited_once()
+
+    @mark.parametrize("recover", [True, False])
+    async def test_shared_retries_keep_attempt_ids_for_each_request(self, question_bank_config, monkeypatch, recover):
+        monkeypatch.setattr("nemo_gym.verification.judge._judge_retry_wait_s", lambda attempt: 0)
+        judgment = '{"verdict":"correct","reason_code":"match","evidence":"same box"}'
+        server = _server(question_bank_config, judgment)
+        post = server.server_client.post
+        post.side_effect = (
+            [ConnectionError("lost"), post.return_value] if recover else [ConnectionError("lost") for _ in range(3)]
+        )
+
+        async def grade(i):
+            with RequestFailureLog.capture() as log:
+                row = _request(_split(r"\boxed{2}"), id=i, _ng_group_id="g")
+                result = await judge_failsafe(server.verify)(row)
+                if recover:
+                    assert result.reward == 1
+                else:
+                    assert json.loads(result.body)["mask_sample"]
+                return set(log.report.events)
+
+        first, second = await asyncio.gather(grade(0), grade(1))
+        assert first and first == second
+        assert post.await_count == (2 if recover else 3)
+
+    async def test_shared_failure_masks_each_sibling_and_can_retry(self, question_bank_config):
+        server = _server(question_bank_config, '{"verdict":"correct","reason_code":"match","evidence":"same box"}')
+        post = server.server_client.post
+        post.side_effect = [RuntimeError("judge unavailable"), post.return_value]
+        rows = [_request(_split(r"\boxed{2}"), id=i, _ng_group_id="g") for i in range(2)]
+        failures = await asyncio.gather(*(judge_failsafe(server.verify)(row) for row in rows))
+        for i, response in enumerate(failures):
+            failed = json.loads(response.body)
+            assert failed["id"] == i and failed["mask_sample"] and failed["_ng_failure_class"] == "judge_failed"
+        post.assert_awaited_once()
+        assert (await server.verify(rows[0])).verdict == "yes"
+        assert post.await_count == 2
+
+
 class TestShippedConfig:
     def test_defaults(self, config: StemJudgeConfig) -> None:
         assert config.name == "stem_judge"
@@ -935,6 +1159,46 @@ class TestVerify:
         assert result.mask_sample is masked and result.instance_config.get("mask_sample", False) is masked
         assert result.instance_config["source"] == "archive"
 
+    @mark.parametrize(
+        "task_settings",
+        [
+            {},
+            {"mask_sample": False},
+            {"mask_sample": True},
+            {"mask_sample": None},
+            {"mask_sample": 0},
+            {"mask_sample": 1},
+        ],
+    )
+    async def test_rubric_reverification_restores_input_mask(self, question_bank_config, task_settings):
+        instance = {"source": "archive", **task_settings}
+        server = _server(question_bank_config, "unparseable", "unparseable", '{"r1":true,"r2":true,"r3":false}')
+        row = _request(_split("two"), answer_format="free", rubric=RUBRIC, instance_config=instance)
+        for _ in range(2):
+            unknown = await server.verify(row)
+            assert unknown.mask_sample and unknown.instance_config["mask_sample"]
+            row = StemJudgeVerifyRequest.model_validate_json(unknown.model_dump_json())
+        graded = await server.verify(row)
+        assert graded.reward == 1 and not graded.mask_sample
+        assert graded.instance_config == instance
+        if "mask_sample" in instance:
+            assert type(graded.instance_config["mask_sample"]) is type(instance["mask_sample"])
+        assert "prior_instance_mask" not in graded.model_dump()
+
+    @mark.parametrize("marker,expected", [("absent", {}), ("false", {"mask_sample": False})])
+    async def test_saved_legacy_mask_marker_is_restored(self, question_bank_config, marker, expected):
+        server = _server(question_bank_config, '{"r1":true,"r2":true,"r3":false}')
+        row = _request(
+            _split("two"),
+            rubric=RUBRIC,
+            answer_format="free",
+            instance_config={"mask_sample": True},
+            prior_instance_mask=marker,
+        )
+        result = await server.verify(row)
+        assert result.reward == 1 and not result.mask_sample
+        assert result.instance_config == expected
+
     async def test_rubric_does_not_score_an_earlier_block(self, config):
         reply = _msg('{"r1":true,"r2":true,"r3":false}')
         reply.content.extend(_msg("I cannot grade this rubric.").content)
@@ -1085,10 +1349,13 @@ class TestVerify:
         res = await server.verify(_request(_split("\\boxed{3}")))
         assert (res.reward, res.grading_status) == (approx(0.0), "judge_unparsed")
 
-    async def test_row_fields_are_kept_and_cannot_override_the_grade(self, config: StemJudgeConfig) -> None:
+    @mark.parametrize("question", [{}, {"question": None}])
+    async def test_row_fields_are_kept_and_cannot_override_the_grade(self, config: StemJudgeConfig, question) -> None:
         server = _server(config, "Judgement: 'no'")
         row = {"id": "row-7", "subject": "physics", "reward": 1.0, "grading_status": "judged", "mask_sample": True}
-        res = await server.verify(_request(_split("\\boxed{3}"), **row))
+        res = await server.verify(_request(_split("\\boxed{3}"), **row, **question))
+        saved = json.loads(res.model_dump_json())
+        assert {k: saved[k] for k in ("question",) if k in saved} == question
         assert (res.reward, res.grading_status, res.mask_sample) == (approx(0.0), "judged", False)
         assert (res.id, res.subject) == ("row-7", "physics")
 
@@ -1319,6 +1586,7 @@ class TestTaskDataSchema:
 
     def test_example_rows_validate_against_the_schema(self) -> None:
         adapter = load_task_data_schema(SERVER_DIR)
+        assert adapter.json_schema()["properties"]["question"]["consumed_by"] == ["verify"]
         rows = (SERVER_DIR / "data" / "example.jsonl").read_text().splitlines()
         report = validate_jsonl_rows("stem_judge", adapter, "example.jsonl", rows)
         assert (report.rows, report.clean) == (5, True), report.summary()
