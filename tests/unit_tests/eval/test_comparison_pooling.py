@@ -127,16 +127,26 @@ def test_sources_paths_counts_and_pooling_semantics_survive_reports(tmp_path):
         {"agent": 2},
     ]
     markdown = render_markdown(result)
+    assert "### Checkpoint selection" not in markdown
     assert "### Baseline pooled sources" in markdown
     assert "### Candidate pooled sources" in markdown
     assert "| Repeats | 5 | 7 |" in markdown
     assert "recomputed from all concatenated repeat observations" in markdown
-    recap = "\n".join(summary_lines(result, []))
+    assert summary_lines(result, []) == (
+        *(f"Baseline:  {aggregate_metrics_path_for(Path(path))}" for path in config.baseline_rollouts_jsonl_fpaths),
+        *(
+            f"Candidate: {aggregate_metrics_path_for(Path(path))}"
+            for path in config.pooled_candidate_rollouts_jsonl_fpaths
+        ),
+        "Agents compared: agent",
+        "Per-task changes: 1 of 1 common tasks moved",
+    )
     for run_path in [*config.baseline_rollouts_jsonl_fpaths, *config.pooled_candidate_rollouts_jsonl_fpaths]:
         assert f"`{run_path}`" in markdown
-        assert str(aggregate_metrics_path_for(Path(run_path))) in recap
     written = write_reports(result, tmp_path / "reports", "both")
     payload = orjson.loads(next(path for path in written if path.suffix == ".json").read_bytes())
+    assert "selection" not in payload
+    assert "expected_selection_bias" not in payload["comparisons"][0]["metrics"][0]["candidates"][0]
     assert len(payload["baseline"]["sources"]) == 2
     assert len(payload["candidates"]) == 1
     assert len(payload["candidates"][0]["sources"]) == 3
@@ -379,7 +389,7 @@ def test_grouped_input_contracts_are_validated(payload, message):
 
 
 def test_existing_candidates_argument_still_means_separate_candidates():
-    with pytest.raises(ValueError, match="comparing more than 1 candidate is not supported yet"):
+    with pytest.raises(ValueError, match="2 candidates were given.*--all-candidates"):
         ComparisonConfig(baseline_rollouts_jsonl_fpath="base", candidate_rollouts_jsonl_fpaths=["c1", "c2"])
 
 

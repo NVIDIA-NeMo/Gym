@@ -94,6 +94,7 @@ def _value_flag(
     *,
     aliases: tuple[str, ...] = (),
     choices: tuple[str, ...] | None = None,
+    metavar: str | None = None,
     quote: bool = False,
 ) -> Flag:
     """A `--name VALUE` flag that maps to the Hydra override `+<hydra_key>=VALUE` (omitted when unset).
@@ -102,7 +103,9 @@ def _value_flag(
     """
     dest = name.replace("-", "_")
     return Flag(
-        register=lambda p: p.add_argument(f"--{name}", *aliases, dest=dest, choices=choices, help=flag_help),
+        register=lambda p: p.add_argument(
+            f"--{name}", *aliases, dest=dest, choices=choices, metavar=metavar, help=flag_help
+        ),
         translate_to_hydra=lambda args: (
             [f"+{hydra_key}={_hydra_quote(getattr(args, dest)) if quote else getattr(args, dest)}"]
             if getattr(args, dest) is not None
@@ -174,6 +177,31 @@ def _comma_list_flag(name: str, hydra_key: str, flag_help: str, *, metavar: str)
         register=lambda p: p.add_argument(f"--{name}", dest=dest, metavar=metavar, help=flag_help),
         translate_to_hydra=to_hydra,
     )
+
+
+def _compare_candidates_flag() -> Flag:
+    flat = _comma_list_flag(
+        "candidates",
+        "candidate_rollouts_jsonl_fpaths",
+        "Candidate rollout paths in checkpoint order. With --all-candidates, --maximize or --minimize, "
+        "use 'a,b' for two checkpoints or '[a,[b1,b2]]' to pool two runs of the second checkpoint.",
+        metavar="PATHS",
+    )
+
+    def to_hydra(args: argparse.Namespace) -> list[str]:
+        paths = (args.candidates or "").strip()
+        if paths and (
+            args.maximize is not None
+            or args.minimize is not None
+            or (args.all_candidates and ("," in paths or paths.startswith("[")))
+        ):
+            if paths.startswith("[") and paths.endswith("]"):
+                return [f"+candidate_rollouts_jsonl_fpaths={_hydra_quote(paths)}"]
+            items = [_hydra_quote(path.strip()) for path in paths.split(",") if path.strip()]
+            return [f"+candidate_rollouts_jsonl_fpaths=[{','.join(items)}]"]
+        return flat.translate_to_hydra(args)
+
+    return Flag(register=flat.register, translate_to_hydra=to_hydra)
 
 
 # Shared flag: load Gym config files. Reused by every command that reads server/benchmark configs.
@@ -2252,19 +2280,46 @@ COMMANDS = {
     ),
     "eval compare": Command(
         target="nemo_gym.cli.eval:compare",
-        summary="Compare baseline and candidate runs, optionally pooling independent repeats.",
+        summary="Compare runs against a baseline, optionally selecting the best checkpoint on one metric.",
         flags=(
             _value_flag(
                 "baseline",
                 "baseline_rollouts_jsonl_fpath",
-                "Baseline run's rollouts JSONL (its *_aggregate_metrics.json sibling is what gets read today).",
+                "Baseline rollout path, or a quoted list such as '[b1.jsonl,b2.jsonl]' to pool independent runs.",
                 quote=True,
             ),
-            _comma_list_flag(
-                "candidates",
-                "candidate_rollouts_jsonl_fpaths",
-                "Candidate run's rollouts JSONL. Comma-separated list; one candidate is supported today.",
-                metavar="PATH[,PATH...]",
+            _compare_candidates_flag(),
+            _bool_flag(
+                "all-candidates",
+                "all_candidates",
+                "Report each checkpoint against the baseline in input order. "
+                "Optionally select the best checkpoint with --maximize or --minimize.",
+            ),
+            _value_flag(
+                "maximize",
+                "maximize",
+                "Select the checkpoint with the highest score on this metric.",
+                metavar="METRIC",
+                quote=True,
+            ),
+            _value_flag(
+                "minimize",
+                "minimize",
+                "Select the checkpoint with the lowest score on this metric.",
+                metavar="METRIC",
+                quote=True,
+            ),
+            _value_flag(
+                "selection-simulation-seed",
+                "selection_simulation_seed",
+                "Selection simulation seed (default: 7398).",
+                metavar="SEED",
+            ),
+            _value_flag(
+                "selection-simulation-trials",
+                "selection_simulation_trials",
+                "Number of simulation trials used to estimate selection bias (default: 100000).",
+                metavar="N",
             ),
             _comma_list_flag(
                 "baseline-runs",
@@ -2287,16 +2342,21 @@ COMMANDS = {
             _comma_list_flag(
                 "baseline-runs-agg-metrics",
                 "baseline_aggregate_metrics_fpaths",
-                "Aggregate-metrics overrides, one per --baseline-runs source in the same order.",
+                "Aggregate-metrics overrides, one per pooled baseline source in the same order.",
                 metavar="PATH[,PATH...]",
             ),
             _comma_list_flag(
                 "candidates-agg-metrics",
                 "candidate_aggregate_metrics_fpaths",
-                "Candidate aggregate-metrics overrides, in --candidates or --candidate-runs order.",
+                "Aggregate-metrics overrides, one per candidate rollout path in input order.",
                 metavar="PATH[,PATH...]",
             ),
-            _value_flag("agent", "agent_name", "Agent to compare on both sides (default: all shared agents)."),
+            _value_flag(
+                "agent",
+                "agent_name",
+                "Agent to compare on both sides. When comparing several checkpoints or selecting the best, "
+                "you can also use the environment server name.",
+            ),
             _value_flag(
                 "confidence-level",
                 "confidence_level",
@@ -2307,13 +2367,15 @@ COMMANDS = {
             _comma_list_flag(
                 "baseline-agents",
                 "baseline_agent_names",
-                "Agent to read from each pooled baseline source, in --baseline-runs order.",
+                "Agent names in pooled baseline source order. When comparing several checkpoints or selecting the "
+                "best, you can name just the ambiguous files.",
                 metavar="NAME[,NAME...]",
             ),
             _comma_list_flag(
                 "candidate-agents",
                 "candidate_agent_names",
-                "Agent to read from each candidate source, in --candidates or --candidate-runs order.",
+                "Agent names in candidate source order. When comparing several checkpoints or selecting the "
+                "best, you can name just the ambiguous files.",
                 metavar="NAME[,NAME...]",
             ),
             _value_flag(

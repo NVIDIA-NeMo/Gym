@@ -1,0 +1,233 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Select a checkpoint by one metric and estimate the error introduced by that choice."""
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Literal
+
+import numpy as np
+
+from nemo_gym.config.config_types import ConfigError
+from nemo_gym.config.global_config import ENVIRONMENT_SERVER_STAMP_KEY_NAME
+from nemo_gym.eval.comparison.diff import selection_score_and_standard_error
+from nemo_gym.eval.comparison.loading import (
+    LoadedRun,
+    SourceAgentSelection,
+    build_loaded_run,
+    validate_independent_sources,
+)
+from nemo_gym.eval.comparison.pooling import pool_loaded_runs
+from nemo_gym.eval.comparison.schema import CheckpointSelection, ComparisonConfig, RunFile, SelectionCandidate
+
+
+def _checkpoint_agent(file: RunFile, selector: str | None, *, flags: str) -> str:
+    """Resolve a compare selector by agent name first, then by environment server name."""
+    entries = file.entries_by_agent
+    if selector is not None and selector in entries:
+        return selector
+    matches = [
+        name
+        for name, entry in entries.items()
+        if selector is None or entry.get(ENVIRONMENT_SERVER_STAMP_KEY_NAME) == selector
+    ]
+    if len(matches) == 1:
+        return matches[0]
+
+    path = file.aggregate_metrics_fpath
+    if selector is None:
+        problem = f"'{path}' contains multiple aggregate entries"
+    elif not matches:
+        problem = f"No aggregate entry in '{path}' matches environment_server={selector!r}"
+    else:
+        problem = f"'{path}' matches multiple aggregate entries for environment_server={selector!r}"
+    available = "; ".join(
+        f"agent={name!r}, environment_server={entry.get(ENVIRONMENT_SERVER_STAMP_KEY_NAME)!r}"
+        for name, entry in sorted(entries.items())
+    )
+    raise ConfigError(
+        f"{problem}; use --agent or {flags} to select one entry by name. Available entries: {available}."
+    )
+
+
+def _source_agents(files: Sequence[RunFile], *, names: Sequence[str] | None, shared: str | None) -> tuple[str, ...]:
+    """Apply per-file selectors to every file, or just those with multiple entries."""
+    ambiguous = [index for index, file in enumerate(files) if len(file.entries_by_agent) > 1]
+    explicit = {}
+    if names is not None:
+        if len(names) == len(files):
+            explicit = dict(enumerate(names))
+        elif len(names) == len(ambiguous):
+            explicit = dict(zip(ambiguous, names, strict=True))
+        else:
+            raise ConfigError(
+                f"--{files[0].role}-agents expects one selection for each of the {len(ambiguous)} ambiguous files "
+                f"or one for each of the {len(files)} source files, in input order."
+            )
+    flags = "--candidate-agents"
+    if files[0].role == "baseline":
+        flags = "--baseline-agent or --baseline-agents" if len(files) > 1 else "--baseline-agent"
+    agents = []
+    for index, file in enumerate(files):
+        selector = explicit.get(index)
+        if selector is None and len(file.entries_by_agent) > 1:
+            selector = shared
+        agents.append(_checkpoint_agent(file, selector, flags=flags))
+    return tuple(agents)
+
+
+def expected_selection_bias(
+    standard_errors: Sequence[float], *, direction: Literal["maximize", "minimize"], seed: int, trials: int
+) -> float:
+    """Estimate E[max_i s_i Z_i] (or E[min_i s_i Z_i]) in the selection metric's units.
+
+    Each s_i is a checkpoint mean's estimated standard error, treated as fixed. In each trial
+    the Z_i are independent standard normal draws, representing a screen with equal true means.
+    The returned average is signed and subject to Monte Carlo error.
+    """
+    if len(standard_errors) == 1:
+        return 0.0
+    rng = np.random.default_rng(seed)
+    extreme = np.max if direction == "maximize" else np.min
+    # Keep temporary storage bounded even for large trial counts.
+    batch_size = max(1, 100_000 // len(standard_errors))
+    total = 0.0
+    for start in range(0, trials, batch_size):
+        count = min(batch_size, trials - start)
+        errors = rng.standard_normal((count, len(standard_errors)))
+        errors *= standard_errors
+        total += float(extreme(errors, axis=1).sum())
+    return total / trials
+
+
+@dataclass(frozen=True)
+class LoadedCheckpoint:
+    """One checkpoint and the individual source runs used to compare and rank it."""
+
+    run: LoadedRun
+    files: list[RunFile]
+    parts: list[LoadedRun]
+
+    def selection_candidate(self, metric: str) -> SelectionCandidate:
+        """Record the score, uncertainty and provenance for this selection metric."""
+        aggregate_paths = [source.aggregate_metrics_fpath for source in self.files]
+        score, standard_error = selection_score_and_standard_error(self.run, metric)
+        exclusion_reason = None
+        if score is None and self.run.pooled:
+            missing_repeats = [
+                str(path)
+                for path, part in zip(aggregate_paths, self.parts, strict=True)
+                if not part.repeat_level_metrics
+            ]
+            exclusion_reason = (
+                f"The group has no pooled score for {metric!r}. Pooling requires repeat observations or "
+                "additive counts. A whole-run score alone cannot be pooled."
+            )
+            if missing_repeats:
+                exclusion_reason = f"No repeat observations in {', '.join(missing_repeats)}. {exclusion_reason}"
+        return SelectionCandidate(
+            run_paths=[source.rollouts_jsonl_fpath for source in self.files],
+            aggregate_metrics_paths=aggregate_paths,
+            agents=[part.agent_name for part in self.parts],
+            score=score,
+            standard_error=standard_error,
+            exclusion_reason=exclusion_reason,
+        )
+
+
+def load_checkpoints(
+    config: ComparisonConfig,
+    *,
+    groups: list[str | list[str]],
+    baseline_files: list[RunFile],
+    candidate_files: list[RunFile],
+) -> tuple[tuple[str, ...], list[LoadedCheckpoint]]:
+    """Resolve each source entry and pool runs belonging to the same checkpoint."""
+    baseline_agents = _source_agents(
+        baseline_files, names=config.baseline_agent_names, shared=config.baseline_agent_name or config.agent_name
+    )
+    agents = _source_agents(candidate_files, names=config.candidate_agent_names, shared=config.agent_name)
+    selecting = config.maximize is not None or config.minimize is not None
+    if selecting:
+        # The selection simulation treats every checkpoint's error as independent.
+        validate_independent_sources(
+            baseline_files=baseline_files,
+            candidate_files=candidate_files,
+            selection=SourceAgentSelection(baseline_agents, agents),
+        )
+    checkpoints = []
+    start = 0
+    for group in groups:
+        pooled = isinstance(group, list)
+        end = start + (len(group) if pooled else 1)
+        sources, labels = candidate_files[start:end], agents[start:end]
+        if not selecting and (pooled or config.baseline_rollouts_jsonl_fpaths is not None):
+            # An ordinary pooled comparison requires independent runs within this pair.
+            validate_independent_sources(
+                baseline_files=baseline_files,
+                candidate_files=sources,
+                selection=SourceAgentSelection(baseline_agents, labels),
+            )
+        parts = [build_loaded_run(source, label) for source, label in zip(sources, labels, strict=True)]
+        run = (
+            pool_loaded_runs(
+                parts,
+                source_labels=[str(source.aggregate_metrics_fpath) for source in sources],
+                omit_unavailable=selecting,
+            )
+            if pooled
+            else parts[0]
+        )
+        checkpoints.append(LoadedCheckpoint(run, sources, parts))
+        start = end
+    return baseline_agents, checkpoints
+
+
+def select_checkpoint(
+    checkpoints: list[LoadedCheckpoint], *, metric: str, config: ComparisonConfig
+) -> tuple[CheckpointSelection, float | None]:
+    """Rank the loaded checkpoints by one metric and estimate the signed bias of the selection."""
+    direction: Literal["maximize", "minimize"] = "maximize" if config.maximize is not None else "minimize"
+    records = [checkpoint.selection_candidate(metric) for checkpoint in checkpoints]
+    competed = [record for record in records if record.score is not None]
+    if not competed:
+        listed = "; ".join(
+            ", ".join(map(str, record.run_paths))
+            + (f" ({record.exclusion_reason})" if record.exclusion_reason else "")
+            for record in records
+        )
+        raise ConfigError(f"No checkpoint has a finite score for {metric!r}. 0 competed. Excluded: {listed}.")
+    extreme = max if direction == "maximize" else min
+    best = extreme(record.score for record in competed)
+    tied = [index for index, record in enumerate(records) if record.score == best]
+    winner = tied[0]
+    selection = CheckpointSelection(
+        metric=metric,
+        direction=direction,
+        candidates=records,
+        winner_index=winner,
+        tied_indices=tied if len(tied) > 1 else [],
+        simulation_seed=config.selection_simulation_seed,
+        simulation_trials=config.selection_simulation_trials,
+    )
+    bias = None
+    if not selection.missing_standard_error_indices:
+        bias = expected_selection_bias(
+            [record.standard_error for record in competed if record.standard_error is not None],
+            direction=direction,
+            seed=selection.simulation_seed,
+            trials=selection.simulation_trials,
+        )
+    return selection, bias

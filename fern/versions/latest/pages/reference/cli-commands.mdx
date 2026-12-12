@@ -1327,7 +1327,7 @@ See [Repeat-Level Metrics](/evaluation/aggregate-metrics#repeat-level-metrics) f
 
 ### `gym eval compare`
 
-Compare a baseline eval run against a candidate run and write a report.
+Compare a candidate checkpoint against a baseline and write a report. To choose the candidate from several checkpoints, pass all of them to `--candidates` and name the metric with `--maximize` or `--minimize`.
 
 The report contains a table of point-estimate metrics (the change, plus each side's value and confidence interval), split into key metrics and all other metrics, and a per-task sample-flips table. Existing statistics such as percentile and confidence interval fields do not get separate rows. Each side's separate intervals stay at 95%: recorded intervals for a single run, recomputed intervals for pooled repeats. For eligible metrics with at least two finite repeat-level values on each side and cross-repeat means, the command also computes a two-sided unpaired Welch confidence interval for candidate minus baseline, at 95% by default. Use `--confidence-level` to change the delta confidence level; the JSON report records it in the top-level `confidence_level` field. The command does not issue a pass/fail verdict.
 
@@ -1335,19 +1335,23 @@ See [Compare Results](/main/evaluation/compare-results) for the evaluation workf
 
 | Option | Description |
 | --- | --- |
-| `--baseline PATH` | Baseline run's rollouts JSONL. Its `*_aggregate_metrics.json` sibling is what gets read. |
-| `--candidates PATH[,PATH...]` | Candidate run's rollouts JSONL. Comma-separated; one candidate is supported today. |
+| `--baseline PATH` | Baseline rollout path, or a quoted list such as `'[b1.jsonl,b2.jsonl]'` to pool independent baseline runs. Paths identify the associated aggregate metrics. An existing literal baseline with a bracketed name takes precedence. |
+| `--candidates PATH[,PATH...]` | One candidate for an ordinary comparison. Supply multiple checkpoints with `--all-candidates`, `--maximize` or `--minimize`. Use a quoted list such as `'[a.jsonl,[b1.jsonl,b2.jsonl]]'` to group two runs of B. |
+| `--all-candidates` | Show each checkpoint’s comparison with the same baseline in input order. Add `--maximize` or `--minimize` to also select the best checkpoint and estimate bias for its selection metric. |
+| `--maximize METRIC`, `--minimize METRIC` | Select the best checkpoint by one metric, e.g. `--maximize mean/reward` for highest reward or `--minimize mean/output_tokens` for fewest output tokens on average. The report gives the selected checkpoint’s delta and estimated bias on that metric. See [Find a selection metric](#find-a-selection-metric). |
+| `--selection-simulation-seed N` | Seed for simulating selection bias. Defaults to `7398`. |
+| `--selection-simulation-trials N` | Number of simulation trials used to estimate selection bias. Defaults to 100,000. |
 | `--baseline-runs PATH[,PATH...]` | Pool independent baseline runs into one repeat sample. Use instead of `--baseline`. |
 | `--candidate-runs PATH[,PATH...]` | Pool independent candidate runs into one repeat sample. Use instead of `--candidates`. |
 | `--baseline-agg-metrics PATH` | Baseline's aggregate-metrics JSON, when it is not the sibling of `--baseline`. |
-| `--baseline-runs-agg-metrics PATH[,PATH...]` | Aggregate overrides in `--baseline-runs` order, one per source. |
-| `--candidates-agg-metrics PATH[,PATH...]` | Candidate aggregate overrides in `--candidates` or `--candidate-runs` order, one per source. |
-| `--agent NAME` | Agent to compare in every source on both sides. Defaults to every agent present in all sources. |
-| `--baseline-agent NAME` | Agent to read from every baseline source. Takes precedence over `--agent`; use `--baseline-agents` for different names per source. |
-| `--baseline-agents NAME[,NAME...]` | Agent to read from each pooled baseline source, in `--baseline-runs` order. |
-| `--candidate-agents NAME[,NAME...]` | Agent to read from each candidate source, in `--candidates` or `--candidate-runs` order. Takes precedence over `--agent`. |
+| `--baseline-runs-agg-metrics PATH[,PATH...]` | Aggregate overrides for a pooled baseline, one per source in input order. |
+| `--candidates-agg-metrics PATH[,PATH...]` | Candidate aggregate overrides, one per source in input order across all groups. |
+| `--agent NAME` | Agent to compare across sources. Ordinary comparisons default to shared agents. When comparing several checkpoints or selecting the best, supply an agent or environment server name for files with multiple entries. Gym automatically uses a file’s sole entry. |
+| `--baseline-agent NAME` | Agent for the baseline. When comparing several checkpoints or selecting the best, this agent or environment server name applies to ambiguous baseline sources. Overrides `--agent`. Use `--baseline-agents` for different names per source. |
+| `--baseline-agents NAME[,NAME...]` | One entry per pooled baseline source, in input order. When comparing several checkpoints or selecting the best, you may supply names only for the ambiguous files. |
+| `--candidate-agents NAME[,NAME...]` | One entry per candidate source, in input order across groups. When comparing several checkpoints or selecting the best, you may supply names only for the ambiguous files. Takes precedence over `--agent`. |
 | `--confidence-level FLOAT` | Confidence level for delta intervals as a fraction strictly between `0` and `1` (default: `0.95`). For example, `0.90` requests 90%. |
-| `--output-dir DIR`, `-o` | Where to write the report. Defaults to the directory containing the last candidate source, so `--candidate-runs` order affects the default. Use a dedicated directory for pooled reports. |
+| `--output-dir DIR`, `-o` | Where to write the report. Defaults to the directory containing the last candidate source supplied on the command line. Use a dedicated directory for pooled reports. |
 | `--report-format` | `md`, `json`, or `both` (default). |
 
 ```bash
@@ -1368,6 +1372,20 @@ To pool runs, use `--baseline-runs b1/rollouts.jsonl,b2/rollouts.jsonl --candida
 For pooled JSON sides, the ordered `sources` list contains the complete provenance. Top-level rollout and aggregate paths identify the first source for compatibility. Reports in an existing output directory are replaced.
 
 If a run was collected with `--disable-aggregation` it has no `*_aggregate_metrics.json`; run [`gym eval aggregate`](#gym-eval-aggregate) first, or supply aggregate files with `--baseline-agg-metrics` for `--baseline`, `--baseline-runs-agg-metrics` for `--baseline-runs`, and `--candidates-agg-metrics` for either candidate option.
+
+#### Find a selection metric
+
+Open the candidate run’s `<stem>_aggregate_metrics.json` beside its rollout file. For `rollouts.jsonl`, that is `rollouts_aggregate_metrics.json`. Find the entry with the desired `agent_ref.name`. Its `key_metrics` contains headline scores, and `agent_metrics` contains scores and their companion statistics. For example, list the common `mean/` names for each agent with:
+
+```bash
+jq -r '.[] | .agent_ref.name as $agent | (.key_metrics + .agent_metrics)
+       | keys[] | select(startswith("mean/")) | [$agent, .] | @tsv' runs/candidate/rollouts_aggregate_metrics.json
+```
+
+In an ordinary two-checkpoint comparison, `compare_report.json` already contains Gym’s filtered point metrics. To list the names for its single candidate, run `jq -r '.comparisons[].metrics[] | select(.candidates[0] != null) | .metric' compare_report.json`.
+
+- **To rank checkpoints**, pass the exact name of a finite numeric point estimate. This includes benchmark-defined scores such as BirdBench’s `mean/execution_match` and scores outside the `mean/` list. For `se_across_repeats/mean/reward` or `mean_across_repeats/mean/reward`, use `mean/reward`. Companion statistics such as minima, maxima, percentiles, standard errors and interval endpoints are ineligible, as is metadata such as `num_repeats`. A pooled checkpoint needs a score Gym can compute from its combined runs. For example, a whole-run pass@k score can rank an individual run but cannot be pooled across runs.
+- **To estimate bias**, every checkpoint that competes needs a usable standard error on that same metric. Gym reads `se_across_repeats/<metric>` or derives it from at least two finite values of `<metric>` in `repeat_level_metrics`. A zero recorded for a single observation does not establish a standard error. A checkpoint with a score but no usable standard error still competes. The report names it and marks the bias unavailable. See [Repeat-Level Metrics](/main/evaluation/aggregate-metrics#repeat-level-metrics).
 
 ### `gym eval compare-suite`
 

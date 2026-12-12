@@ -46,7 +46,7 @@ gym eval compare \
     --report-format both
 ```
 
-Despite the plural option name, `--candidates` currently accepts one candidate run. Omit `--agent` to compare every agent name shared by the two runs. When the names differ, select each side with `--baseline-agent` and `--candidate-agents` instead.
+For an ordinary comparison, supply one candidate. Omit `--agent` to compare every agent name shared by the two runs. When the names differ, select each side with `--baseline-agent` and `--candidate-agents` instead. To choose the best checkpoint from several candidates, see [Select the best checkpoint](#select-the-best-checkpoint).
 
 Delta confidence intervals default to 95%. To request 90%, add `--confidence-level 0.90`. Supply a fraction strictly between `0` and `1`. This option changes the delta intervals; each run's separate confidence intervals remain the recorded 95% intervals.
 
@@ -61,6 +61,21 @@ The JSON report records the selected delta confidence level in the top-level `co
 
 Without `--output-dir`, reports are written beside the candidate's rollout file. Repeating the command in the same output directory replaces the report files. See the [CLI Reference](/main/reference/cli-commands#gym-eval-compare) for aggregate-file overrides and all options.
 
+### Compare every candidate with the baseline
+
+Use `--all-candidates` to see a separate comparison for each checkpoint, in the order you supply them.
+
+```bash
+gym eval compare \
+    --baseline base/rollouts.jsonl \
+    --candidates a/rollouts.jsonl,b/rollouts.jsonl \
+    --all-candidates
+```
+
+**Candidate 1 (a) vs baseline** is the first checkpoint supplied. Its **Key metrics** table gives Δ as A minus baseline. Under **Candidate 2 (b) vs baseline**, Δ is B minus the same baseline. Add `--maximize mean/reward` to mark the checkpoint with the highest mean reward as **(selected)** and estimate bias for that checkpoint’s mean reward. With one candidate, the flag produces the usual single comparison.
+
+With `--all-candidates` and two or more checkpoints, each JSON entry in `comparisons` contains one checkpoint’s metric values and task flips. Its `candidate_index` is the zero-based index in the top-level `candidates` list. The metric rows’ `present_in` labels and the task-flip summary’s `candidate_index` use the same numbering. For example, B is `candidate[1]`, and its value is the sole candidate value in each of B’s metric rows.
+
 ### Pool independent runs
 
 Use `--baseline-runs` and `--candidate-runs` to combine independent collections of the same benchmark into one comparison:
@@ -71,6 +86,14 @@ gym eval compare \
     --candidate-runs results/candidate-1/rollouts.jsonl,results/candidate-2/rollouts.jsonl,results/candidate-3/rollouts.jsonl \
     --output-dir results/pooled-comparison
 ```
+
+You can also write the pooled baseline as a bracketed list. These forms all compare two checkpoints:
+
+| Runs per side | Baseline | Candidate |
+|---|---|---|
+| One each | `--baseline b.jsonl` | `--candidates c.jsonl` |
+| Two each | `--baseline-runs b1.jsonl,b2.jsonl` | `--candidate-runs c1.jsonl,c2.jsonl` |
+| Same two runs per side | `--baseline '[b1.jsonl,b2.jsonl]'` | `--candidate-runs c1.jsonl,c2.jsonl` |
 
 Two baseline runs of eight repeats contribute **16 baseline observations**; three candidate runs of eight repeats contribute **24 candidate observations**. NeMo Gym concatenates the repeat estimates and calculates one Welch interval for candidate minus baseline. Each repeat has equal weight, so a run with more repeats contributes more observations. NeMo Gym does not average run means or combine existing interval endpoints. Local repeat indices may restart at zero in each source.
 
@@ -89,6 +112,29 @@ In `compare_report.json`, a pooled baseline or candidate's top-level `rollouts_j
 <Note>
 Pool independent collections with the same dataset, task ordering, limit, scoring settings, and configuration within each side. A copy, symlink, resumed history, or re-aggregation of the same observations does not provide additional independent repeats. Gym rejects reused source identities where artifact paths reveal the duplication; it cannot establish independence or identical experimental settings from aggregate files alone.
 </Note>
+
+### Select the best checkpoint
+
+**Which checkpoint should you keep?** Compare all candidates on the metric you care about. Choose the highest measured reward if you want to maximize reward, or the lowest measured latency if you want to minimize latency. Gym compares that checkpoint with a separate baseline and estimates how much the selection can bias the reported difference.
+
+Suppose you want the highest score. Of five checkpoints, C scores **72.1**, the highest, so you keep C. The baseline scores **69.2**. C’s observed gain is **72.1 − 69.2 = 2.9 points**.
+
+**How much of that gain should you expect on fresh repeats?** Suppose all five checkpoints and the baseline actually have the same true score of **70**. A lucky high score helps C get picked. The same **72.1** then enters the subtraction that gives C its gain. Selecting the highest score therefore makes the gain look larger on average. Selecting the lowest latency makes the chosen checkpoint look faster on average. This is the **winner’s curse**. With C fixed, a fresh evaluation of C and the baseline has an expected gain of **zero**, though any one rerun can differ.
+
+Supply every candidate to `--candidates`. Here five checkpoints compete on mean reward. The nested list pools C’s two runs as one checkpoint. The baseline list pools two runs as one reference.
+
+```bash
+gym eval compare \
+    --baseline '[base1/rollouts.jsonl,base2/rollouts.jsonl]' \
+    --candidates '[a/rollouts.jsonl,b/rollouts.jsonl,[c1/rollouts.jsonl,c2/rollouts.jsonl],d/rollouts.jsonl,e/rollouts.jsonl]' \
+    --maximize mean/reward
+```
+
+To select the lowest mean output-token count, use `--minimize mean/output_tokens`. Gym ranks unrounded scores, picks the first checkpoint in an exact tie and lists all ties. It excludes and names candidates without a finite score. A candidate with a score but no standard error still competes. The report names it and marks the bias unavailable. A file with one aggregate entry uses it automatically, even if names differ across files. For other files, see the [agent selection options](/main/reference/cli-commands#gym-eval-compare).
+
+**Read the two numbers together.** The **screening delta** is the selected checkpoint’s measured score minus the baseline’s. The **estimated selection bias** is the average error from choosing the best if the candidates have equal true scores. For five independent checkpoints with standard errors of 1 point, selecting the highest adds about **+1.16 points** on average. C’s actual error in this example was **72.1 − 70 = +2.1 points**. The report keeps the observed gain and the bias estimate separate. To measure C’s gain, compare C and the baseline on fresh repeats. The ordinary Welch interval treats C as fixed and can miss the true difference more often after selection.
+
+Gym simulates independent normal errors using each checkpoint’s own standard error, read from the aggregate or calculated as the repeat-score standard deviation divided by the square root of the repeat count. Pooled checkpoints use the combined repeats. Gym averages the largest error when maximizing or the smallest when minimizing over 100,000 trials by default, with seed `7398`. With few repeats, the estimated standard errors and the bias estimate can be imprecise.
 
 ## Read the Report
 

@@ -32,6 +32,9 @@ from nemo_gym.eval.comparison.loading import LoadedRun, is_token_accounting_only
 from nemo_gym.metrics.metrics_config import COMPLETION_TOKEN_METRIC_NAMES, Stat, is_primary_metric
 
 
+_MAX_OMITTED_METRIC_NAMES = 5
+
+
 def _finite_number(value: object) -> TypeGuard[int | float]:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and isfinite(value)
 
@@ -65,7 +68,9 @@ def _validated_rows(run: LoadedRun, label: str) -> List[Dict[str, Any]]:
     return rows
 
 
-def _quality_rows(run: LoadedRun, rows: List[Dict[str, Any]], label: str) -> List[Dict[str, Any]]:
+def _quality_rows(
+    run: LoadedRun, rows: List[Dict[str, Any]], label: str, *, omit_unavailable: bool
+) -> List[Dict[str, Any]]:
     """Keep scored metric estimates while recognizing accounting-only producer rows."""
     scored_indices = set()
     for group in run.group_level_metrics:
@@ -78,6 +83,8 @@ def _quality_rows(run: LoadedRun, rows: List[Dict[str, Any]], label: str) -> Lis
                 scored_indices.add(index)
     token_rows = [row for row in rows if is_token_accounting_only(row)]
     if any(row[ROLLOUT_INDEX_KEY_NAME] in scored_indices for row in token_rows):
+        if omit_unavailable:
+            return []
         raise ConfigError(
             f"Cannot pool '{label}': scored repeats have no stored quality repeat-level estimates. "
             "Single-repeat aggregates do not store those estimates. "
@@ -88,7 +95,7 @@ def _quality_rows(run: LoadedRun, rows: List[Dict[str, Any]], label: str) -> Lis
 
 
 def _pooled_metric_samples(
-    name: str, rows_by_source: Sequence[List[Dict[str, Any]]], source_labels: Sequence[str]
+    name: str, rows_by_source: Sequence[List[Dict[str, Any]]], source_labels: Sequence[str], *, omit_unavailable: bool
 ) -> Tuple[List[float], List[str]]:
     """Require complete quality samples and retain explicitly available token accounting."""
     values = []
@@ -102,6 +109,10 @@ def _pooled_metric_samples(
                 continue
             value = row.get(name)
             if not _finite_number(value):
+                if omit_unavailable:
+                    return [], [
+                        f"Metric '{name}' is unavailable in source '{label}', repeat {row[ROLLOUT_INDEX_KEY_NAME]}."
+                    ]
                 raise ConfigError(
                     f"Cannot pool metric '{name}': source '{label}', repeat "
                     f"{row[ROLLOUT_INDEX_KEY_NAME]} has a missing or nonfinite numeric value. "
@@ -174,7 +185,9 @@ def _pooled_groups(runs: Sequence[LoadedRun]) -> Tuple[List[Dict[str, Any]], Opt
     return groups, None
 
 
-def pool_loaded_runs(runs: Sequence[LoadedRun], *, source_labels: Sequence[str]) -> LoadedRun:
+def pool_loaded_runs(
+    runs: Sequence[LoadedRun], *, source_labels: Sequence[str], omit_unavailable: bool = False
+) -> LoadedRun:
     """Pool repeat estimates and looping counts across independent sources.
 
     Repeat metrics give each repeat equal weight and recompute means and 95% intervals.
@@ -185,13 +198,20 @@ def pool_loaded_runs(runs: Sequence[LoadedRun], *, source_labels: Sequence[str])
     other than token accounting must be finite in every scored row of every source.
     Token metrics use the observations that record them, including accounting-only rows
     from unscored repeats, without inventing a zero quality or token estimate.
+    With omit_unavailable, incomplete quality metrics are left out so a checkpoint can
+    still compete on metrics it measured throughout.
     """
     if not runs or len(runs) != len(source_labels):
         raise ValueError("Pooling requires one source label per nonempty run collection.")
-    rows_by_source = [_validated_rows(run, label) for run, label in zip(runs, source_labels, strict=True)]
+    # Automatic selection can exclude a checkpoint missing its metric, while ordinary pooling remains strict.
+    rows_by_source = [
+        [] if omit_unavailable and not run.repeat_level_metrics else _validated_rows(run, label)
+        for run, label in zip(runs, source_labels, strict=True)
+    ]
     token_names = set(COMPLETION_TOKEN_METRIC_NAMES)
     quality_rows = [
-        _quality_rows(run, rows, label) for run, rows, label in zip(runs, rows_by_source, source_labels, strict=True)
+        _quality_rows(run, rows, label, omit_unavailable=omit_unavailable)
+        for run, rows, label in zip(runs, rows_by_source, source_labels, strict=True)
     ]
     repeat_metric_names = sorted(
         {
@@ -202,20 +222,24 @@ def pool_loaded_runs(runs: Sequence[LoadedRun], *, source_labels: Sequence[str])
             if name != AGENT_REF_KEY_NAME and is_primary_metric(name) and not name.startswith("looping/")
         }
     )
-    if not repeat_metric_names:
+    if not repeat_metric_names and not omit_unavailable:
         raise ConfigError("Cannot pool runs: their repeat rows contain no primary metrics.")
     quality_names = set(repeat_metric_names) - token_names
-    if not quality_names and any(
-        is_primary_metric(name) and name not in token_names
-        for run in runs
-        for name in (*run.agent_metrics, *run.key_metrics)
+    if (
+        not omit_unavailable
+        and not quality_names
+        and any(
+            is_primary_metric(name) and name not in token_names
+            for run in runs
+            for name in (*run.agent_metrics, *run.key_metrics)
+        )
     ):
         raise ConfigError(
             "Cannot pool runs: no stored quality repeat-level estimates are available; "
             "token accounting cannot replace them. Collect at least two scored repeats per source "
             "and regenerate aggregate metrics."
         )
-    if quality_names:
+    if quality_names and not omit_unavailable:
         for label, rows in zip(source_labels, quality_rows, strict=True):
             if not rows:
                 raise ConfigError(
@@ -234,8 +258,14 @@ def pool_loaded_runs(runs: Sequence[LoadedRun], *, source_labels: Sequence[str])
     accounting_notes = []
     for name in repeat_metric_names:
         observations = rows_by_source if name in token_names else quality_rows
-        values, missing_notes = _pooled_metric_samples(name, observations, source_labels)
+        if omit_unavailable and not all(observations):
+            continue
+        values, missing_notes = _pooled_metric_samples(
+            name, observations, source_labels, omit_unavailable=omit_unavailable
+        )
         accounting_notes.extend(missing_notes)
+        if not values:
+            continue
         mean = fmean(values)
         metrics[name] = metrics[f"{Stat.MEAN.across_repeats_prefix}{name}"] = mean
         if len(values) > 1:
@@ -299,10 +329,11 @@ def pool_loaded_runs(runs: Sequence[LoadedRun], *, source_labels: Sequence[str])
                     "token accounting and are excluded from quality estimates."
                 )
     if omitted:
+        names = ", ".join(f"`{name}`" for name in omitted[:_MAX_OMITTED_METRIC_NAMES])
+        ending = ", ..." if len(omitted) > _MAX_OMITTED_METRIC_NAMES else "."
         notes.append(
             "Metrics without complete observations or required counts were omitted from the pooled side: "
-            + ", ".join(f"`{name}`" for name in omitted)
-            + "."
+            f"{names}{ending}"
         )
     if any(tasks != known_task_sets[0] for tasks in known_task_sets[1:]):
         notes.append(
