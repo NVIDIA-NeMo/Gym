@@ -40,7 +40,7 @@ agent_server: simple_agent
 datasets:
 - name: arxivmath_0426
   type: benchmark
-  jsonl_fpath: benchmarks/arxivmath_0426/data/arxivmath_0426_withsys.jsonl
+  jsonl_fpath: benchmarks/arxivmath_0426/data/arxivmath_0426_benchmark.jsonl
   prepare_script: benchmarks/arxivmath_0426/prepare.py
   prompt_config: benchmarks/arxivmath_0426/prompts/with_system.yaml
   num_repeats: 1
