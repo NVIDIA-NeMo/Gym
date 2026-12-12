@@ -175,6 +175,29 @@ def execute_spark(session: Any, sql: str, job_group: str) -> Optional[ResultSet]
         statements = sqlglot.parse(sql, read="spark")
         if len(statements) != 1 or not isinstance(statements[0], exp.Query):
             return None
+        query = statements[0]
+        # TRANSFORM ... USING runs a shell command, even though SQLGlot classifies it as a query.
+        if query.find(exp.QueryTransform) is not None:
+            return None
+        for function in query.find_all(exp.Func):
+            name = function.name if isinstance(function, exp.Anonymous) else function.sql_name()
+            if name.lower() in {"reflect", "java_method"}:
+                return None
+        # Only registered table identifiers are allowed, never file sources or table-valued readers.
+        for table in query.find_all(exp.Table):
+            if not isinstance(table.this, exp.Identifier) or any(
+                "/" in part.name or "\\" in part.name or ":" in part.name for part in table.parts
+            ):
+                return None
+            if len(table.parts) > 1:
+                # Spark also accepts relative file sources such as text.`marker.txt`. Only a catalog
+                # relation may be qualified; unqualified names still resolve registered tables and CTEs.
+                namespace = ".".join(part.sql(dialect="spark") for part in table.parts[:-1])
+                if not any(
+                    not registered.isTemporary and registered.name.casefold() == table.name.casefold()
+                    for registered in session.catalog.listTables(namespace)
+                ):
+                    return None
         session.sparkContext.setJobGroup(job_group, sql[:200], interruptOnCancel=True)
         return normalize_rows([tuple(row) for row in session.sql(sql.strip().rstrip(";")).collect()])
     except Exception as e:
@@ -385,6 +408,23 @@ def _run_mysql(dsn: str, db_id: str, sql: str, timeout_s: float) -> Optional[Res
     ``TimeoutError``; any other error caused by the query returns ``None``. Connection and server failures raise, so
     they are not scored as the model's mistake. ``read_timeout`` ends the worker thread if the server stops answering.
     """
+    # A read-only transaction still permits SIGNAL with an arbitrary MYSQL_ERRNO.
+    # Reject non-query statements before connecting so model-controlled errors cannot mask a row.
+    import sqlglot
+    from sqlglot import exp
+
+    try:
+        statements = [
+            statement
+            for statement in sqlglot.parse(sql, read="mysql")
+            if statement is not None and not isinstance(statement, exp.Semicolon)
+        ]
+    except Exception:
+        # Parser failures are caused by submitted SQL; database failures below still propagate.
+        return None
+    if len(statements) != 1 or not isinstance(statements[0], exp.Query):
+        return None
+
     import pymysql
 
     from resources_servers.bird_sql.setup_bird_mysql import connect

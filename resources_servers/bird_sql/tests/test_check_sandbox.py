@@ -9,7 +9,9 @@ from pathlib import Path
 
 import pytest
 
-from resources_servers.bird_sql.check_sandbox import _load_rows, main
+from nemo_gym.verification import SandboxVerificationConfig
+from resources_servers.bird_sql import sandbox_execution
+from resources_servers.bird_sql.check_sandbox import _load_rows, main, run_check
 
 
 @pytest.fixture
@@ -139,3 +141,41 @@ def test_a_stored_gold_result_is_used_and_a_host_gold_timeout_is_listed_apart(tm
     assert summary["graded_from_a_stored_gold_result_where_the_host_gold_timed_out"] == [
         {"id": 1, "db_id": "TestDB", "sandbox": [True, None], "host": [False, "gold_sql_timeout"]}
     ]
+
+
+def test_non_root_local_spark_is_rejected_before_loading_rows(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(sandbox_execution.os, "geteuid", lambda: 65532)
+    with pytest.raises(SystemExit) as error:
+        main(
+            [
+                "--rows",
+                str(tmp_path / "not-loaded.jsonl"),
+                "--provider",
+                "local",
+                "--dialect",
+                "spark",
+                "--predictions",
+                "stored",
+            ]
+        )
+    assert error.value.code == 2
+    captured = capsys.readouterr()
+    assert "local provider needs a root grader" in captured.err
+    assert captured.out == ""
+
+
+@pytest.mark.asyncio
+async def test_run_check_rejects_non_root_local_spark_before_evaluation(monkeypatch):
+    monkeypatch.setattr(sandbox_execution.os, "geteuid", lambda: 65532)
+    with pytest.raises(ValueError, match="local provider needs a root grader"):
+        await run_check(
+            [{"must_not_be_evaluated": True}],
+            provider={"local": {}},
+            metadata={},
+            config=SandboxVerificationConfig(),
+            sandbox_databases_dir="/data/db",
+            host_databases_dir=None,
+            timeout_s=30,
+            concurrency=1,
+            dialect="spark",
+        )

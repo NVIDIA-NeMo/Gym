@@ -1071,6 +1071,14 @@ class TestSparkOutage:
         with pytest.raises(SparkUnavailableError):
             execute_spark(self._session(alive=False), "SELECT x FROM t", "job")
 
+    def test_catalog_failure_on_a_dead_session_is_an_outage(self):
+        pytest.importorskip("sqlglot")
+        session = self._session(alive=False)
+        session.catalog.listTables.side_effect = RuntimeError("JVM is unavailable")
+        with pytest.raises(SparkUnavailableError):
+            execute_spark(session, "SELECT x FROM TestDB.t", "job")
+        session.sparkContext.setJobGroup.assert_not_called()
+
     @pytest.mark.asyncio
     async def test_verify_reports_an_outage_as_a_masked_verifier_failure_not_a_scored_zero(
         self, tmp_path, monkeypatch, tiny_db
@@ -1162,6 +1170,48 @@ class TestExecuteAndCompareSpark:
         assert sorted(gold) == sorted(pred) == [(1,), (2,), (3,)]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "prediction",
+        [
+            "SELECT x FROM t",
+            "SELECT x FROM TestDB.t",
+            "SELECT x FROM spark_catalog.TestDB.t",
+            "WITH values_to_grade AS (SELECT x FROM TestDB.t) SELECT x FROM values_to_grade",
+        ],
+    )
+    async def test_registered_relations_and_ctes_stay_available(self, spark_sessions, prediction):
+        match, gold, pred, err = await self._compare(spark_sessions, "SELECT x FROM t", prediction)
+        assert (match, err) == (True, None)
+        assert sorted(gold) == sorted(pred) == [(1,), (2,), (3,)]
+
+    @pytest.mark.asyncio
+    async def test_relative_file_source_is_an_unmasked_prediction_error(self, spark_sessions, tmp_path, monkeypatch):
+        session = spark_sessions["TestDB"]
+        # A relative Spark file source is relative to the JVM's working directory, not Python's cwd.
+        cwd = Path(session.sparkContext._jvm.java.lang.System.getProperty("user.dir"))
+        marker = cwd / f"{tmp_path.name}-marker.txt"
+        marker.write_text("REVIEW_FILE_READ_MARKER\n", encoding="utf-8")
+        sql = f"SELECT * FROM text.`{marker.name}`"
+        try:
+            assert [tuple(row) for row in session.sql(sql).collect()] == [("REVIEW_FILE_READ_MARKER",)]
+            monkeypatch.setattr("resources_servers.bird_sql.app.ensure_bird_sql", lambda _path: spark_sessions.dev_dir)
+            monkeypatch.setattr(
+                "resources_servers.bird_sql.setup_bird_spark.ensure_bird_spark", lambda *_args: spark_sessions
+            )
+            server = BirdSqlResourcesServer(
+                config=BirdSqlResourcesServerConfig(host="127.0.0.1", port=20099, entrypoint="", dialect="spark"),
+                server_client=MagicMock(spec=ServerClient),
+            )
+            response = await server.verify(_make_verify_request(f"```sql\n{sql}\n```"))
+            assert (response.reward, response.mask_sample, response.failure_reason) == (
+                0.0,
+                False,
+                FailureCode.EXECUTION_ERROR,
+            )
+        finally:
+            marker.unlink()
+
+    @pytest.mark.asyncio
     async def test_gold_stays_sqlite_and_pred_is_spark(self, spark_sessions):
         # IIF() is SQLite-only and Spark has no such function; the gold is not transpiled, so each side
         # runs its own dialect and only the result sets are compared.
@@ -1249,3 +1299,71 @@ def test_split_train_verifies_against_train_databases_dir(tmp_path, monkeypatch)
 def test_split_defaults_to_dev(server_with_mocked_dbs, tmp_path):
     assert server_with_mocked_dbs.config.split == "dev"
     assert server_with_mocked_dbs._db_path("db1") == tmp_path / "db1" / "db1.sqlite"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("db_id", ["../outside", "/tmp/outside", "a\\b", "..", "bad\x00name"])
+async def test_host_rejects_non_plain_database_names(server_with_mocked_dbs, monkeypatch, db_id):
+    server = server_with_mocked_dbs
+    monkeypatch.setattr(type(server), "_db_path", lambda self, _: pytest.fail("unsafe database path was resolved"))
+    response = await server.verify(_make_verify_request("```sql\nSELECT 1\n```", db_id=db_id))
+    assert response.failure_reason == FailureCode.DATABASE_MISSING
+    assert response.mask_sample
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT reflect('java.lang.System', 'getenv', 'HOME')",
+        "SELECT java_method('java.lang.System', 'getenv', 'HOME')",
+        "SELECT * FROM json.`/data/bird_sql/gold_results/answer.json`",
+        "SELECT * FROM read_files('/data/bird_sql/gold_results')",
+    ],
+)
+def test_spark_rejects_reflection_and_file_readers_without_execution(sql):
+    session = MagicMock()
+    assert execute_spark(session, sql, "test") is None
+    session.sql.assert_not_called()
+    session.sparkContext.setJobGroup.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_host_spark_shell_transform_is_an_unmasked_wrong_answer(tmp_path, monkeypatch, tiny_db):
+    session = MagicMock()
+    monkeypatch.setattr("resources_servers.bird_sql.app.ensure_bird_sql", lambda _path: tmp_path)
+    monkeypatch.setattr(
+        "resources_servers.bird_sql.setup_bird_spark.ensure_bird_spark", lambda *_args: {"TestDB": session}
+    )
+    server = BirdSqlResourcesServer(
+        config=BirdSqlResourcesServerConfig(
+            host="127.0.0.1", port=20099, entrypoint="", bird_sql_dir=str(tmp_path), dialect="spark"
+        ),
+        server_client=MagicMock(spec=ServerClient),
+    )
+    sql = "SELECT TRANSFORM(1) USING 'cat' AS value"
+    response = await server.verify(_make_verify_request(f"```sql\n{sql}\n```"))
+    assert (response.reward, response.mask_sample, response.failure_reason) == (
+        0.0,
+        False,
+        FailureCode.EXECUTION_ERROR,
+    )
+    session.sql.assert_not_called()
+    session.sparkContext.setJobGroup.assert_not_called()
+
+
+@pytest.mark.parametrize("sql", ["SELECT * FROM text.`marker.txt`", "SELECT * FROM parquet.`marker.parquet`"])
+def test_spark_rejects_unregistered_relative_file_sources_before_execution(sql):
+    session = MagicMock()
+    session.catalog.listTables.return_value = []
+    assert execute_spark(session, sql, "test") is None
+    session.catalog.listTables.assert_called_once()
+    session.sql.assert_not_called()
+    session.sparkContext.setJobGroup.assert_not_called()
+
+
+def test_spark_does_not_treat_a_temp_view_as_a_qualified_catalog_table():
+    session = MagicMock()
+    session.catalog.listTables.return_value = [MagicMock(name="marker", isTemporary=True)]
+    assert execute_spark(session, "SELECT * FROM text.marker", "test") is None
+    session.sql.assert_not_called()
+    session.sparkContext.setJobGroup.assert_not_called()

@@ -16,7 +16,7 @@ import pytest
 
 from nemo_gym.client import ServerClient
 from nemo_gym.core import PROVIDER_UNAVAILABLE, VERIFIER_ERROR
-from nemo_gym.sandbox import SandboxExecResult, SandboxHandle
+from nemo_gym.sandbox import LocalProvider, SandboxExecResult, SandboxHandle
 from nemo_gym.verification import RUNNER_FILE, SandboxVerificationConfig, SandboxVerificationError
 from resources_servers.bird_sql import sandbox_execution
 from resources_servers.bird_sql.app import BirdSqlResourcesServer, BirdSqlResourcesServerConfig, FailureCode
@@ -26,6 +26,7 @@ from resources_servers.bird_sql.sandbox_execution import (
     exec_timeout_s,
     execute_and_compare_in_sandbox,
     sandbox_db_path,
+    validate_sandbox_provider,
 )
 from resources_servers.bird_sql.tests.test_app import _make_verify_request
 
@@ -463,6 +464,8 @@ class TestSandboxedServer:
     ) -> None:
         # _sandbox_server fails the test if the server downloads databases; a Spark session or a PostgreSQL pool
         # on the host would need pyspark, a JVM or a reachable server, none of which this test has.
+        # A local Spark grader needs root to create the separate prediction worker; execution is mocked here.
+        monkeypatch.setattr(sandbox_execution.os, "geteuid", lambda: 0)
         server = _sandbox_server(tmp_path, monkeypatch, databases_dir, dialect=dialect)
         calls = _failing_sandbox(monkeypatch, failures=0)
         resp = await server.verify(_make_verify_request(_sql_block(_GOLD), gt_sql=_GOLD))
@@ -611,3 +614,52 @@ class TestOtherDialectRequests:
         with pytest.raises(ValueError, match=f"needs: {missing}"):
             await _grade(provider, dialect=dialect, **settings)
         assert provider.specs == []
+
+
+def test_sandbox_provider_is_validated_at_startup(tmp_path, monkeypatch, databases_dir):
+    monkeypatch.setattr("resources_servers.bird_sql.app.get_global_config_dict", lambda: {})
+    with pytest.raises(ValueError):
+        _sandbox_server(tmp_path, monkeypatch, databases_dir, sandbox_provider="missing-provider")
+
+
+@pytest.mark.asyncio
+async def test_provider_value_error_is_not_reported_as_a_missing_database(tmp_path, monkeypatch, databases_dir):
+    server = _sandbox_server(tmp_path, monkeypatch, databases_dir)
+
+    async def invalid_provider(*args):
+        raise ValueError("provider configuration changed")
+
+    monkeypatch.setattr(type(server), "_execute_and_compare_in_sandbox", invalid_provider)
+    with pytest.raises(ValueError, match="provider configuration changed"):
+        await server.verify(_make_verify_request(_sql_block(_GOLD)))
+
+
+class TestLocalSparkStartup:
+    @pytest.mark.parametrize("concrete", [False, True])
+    def test_non_root_local_provider_is_rejected(self, monkeypatch, concrete):
+        monkeypatch.setattr(sandbox_execution.os, "geteuid", lambda: 65532)
+        provider = LocalProvider() if concrete else {"local": {}}
+        with pytest.raises(ValueError, match="local provider needs a root grader"):
+            validate_sandbox_provider(provider, "spark")
+
+    def test_root_local_and_non_local_providers_are_supported(self, monkeypatch):
+        monkeypatch.setattr(sandbox_execution.os, "geteuid", lambda: 0)
+        validate_sandbox_provider({"local": {}}, "spark")
+        validate_sandbox_provider(LocalProvider(), "spark")
+        monkeypatch.setattr(sandbox_execution.os, "geteuid", lambda: 65532)
+        validate_sandbox_provider(_FakeProvider(), "spark")
+        validate_sandbox_provider({"docker": {}}, "spark")
+        validate_sandbox_provider({"local": {}}, "sqlite")
+
+    def test_server_rejects_non_root_local_spark_at_startup(self, tmp_path, monkeypatch, databases_dir):
+        monkeypatch.setattr(sandbox_execution.os, "geteuid", lambda: 65532)
+        with pytest.raises(ValueError, match="local provider needs a root grader"):
+            _sandbox_server(tmp_path, monkeypatch, databases_dir, dialect="spark")
+
+    async def test_direct_api_rejects_before_creating_a_sandbox(self, monkeypatch):
+        monkeypatch.setattr(sandbox_execution.os, "geteuid", lambda: 65532)
+        monkeypatch.setattr(
+            sandbox_execution, "run_verification_sandbox", lambda **_kwargs: pytest.fail("sandbox was started")
+        )
+        with pytest.raises(ValueError, match="local provider needs a root grader"):
+            await _grade({"local": {}}, dialect="spark", db_id="TestDB", spark_warehouse_dir="/data/warehouse")

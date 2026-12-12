@@ -72,7 +72,11 @@ from resources_servers.bird_sql.eval_utils import (
     execute_and_compare_spark,
 )
 from resources_servers.bird_sql.gold_results import gold_result_path
-from resources_servers.bird_sql.sandbox_execution import execute_and_compare_in_sandbox, sandbox_db_path
+from resources_servers.bird_sql.sandbox_execution import (
+    execute_and_compare_in_sandbox,
+    sandbox_db_path,
+    validate_sandbox_provider,
+)
 from resources_servers.bird_sql.setup_bird_sql import ensure_bird_sql, ensure_bird_train
 
 
@@ -280,6 +284,7 @@ class BirdSqlResourcesServer(SimpleResourcesServer):
         if self.config.sandbox_provider is not None:
             # The databases live in the sandbox image: nothing to download, load or connect to on this host.
             self._databases_dir: Optional[Path] = None
+            self._resolve_sandbox_target()
             return
         base_dir = self._resolve_dir(self.config.bird_sql_dir)
         if gold_on_server:
@@ -333,6 +338,7 @@ class BirdSqlResourcesServer(SimpleResourcesServer):
             sandbox_provider = self.config.sandbox_provider
             named_configs = get_global_config_dict() if isinstance(sandbox_provider, str) else None
             provider = resolve_provider_config(sandbox_provider, named_configs)
+            validate_sandbox_provider(provider, self.config.dialect)
             metadata = {
                 **resolve_provider_metadata(sandbox_provider, named_configs),
                 "nemo_gym_server": self.config.name,
@@ -446,6 +452,11 @@ class BirdSqlResourcesServer(SimpleResourcesServer):
                 had_codeblock=True,
             )
 
+        try:
+            sandbox_db_path(self.config.sandbox_databases_dir, body.db_id)
+        except ValueError as e:
+            return _verifier_failure(FailureCode.DATABASE_MISSING, str(e), cause=e)
+
         if self.config.sandbox_provider is not None:
             return await self._verify_in_sandbox(body, extracted_sql, _response, _verifier_failure)
 
@@ -527,9 +538,6 @@ class BirdSqlResourcesServer(SimpleResourcesServer):
                 cause=e,
                 failure_kind=e.failure_kind,
             )
-        except ValueError as e:
-            logger.error("BIRD verify on id=%s: %s", body.id, e)
-            return _verifier_failure(FailureCode.DATABASE_MISSING, str(e), cause=e)
         if err == "database_missing":
             logger.error("BIRD verify on id=%s: the sandbox has no database for db_id=%s", body.id, body.db_id)
             return _verifier_failure(
