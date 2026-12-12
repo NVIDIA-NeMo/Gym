@@ -541,9 +541,9 @@ def get_hf_token() -> Optional[str]:  # pragma: no cover
     return get_global_config_dict().get(HF_TOKEN_KEY_NAME)
 
 
-# OmegaConf new resolvers
-OmegaConf.register_new_resolver("inherit_from", lambda a: f"${{inherit_from:{a}}}")
-OmegaConf.register_new_resolver("copy", lambda a: f"${{copy:{a}}}")
+# OmegaConf resolvers
+OmegaConf.register_resolver("inherit_from", lambda a: f"${{inherit_from:{a}}}")
+OmegaConf.register_resolver("copy", lambda a: f"${{copy:{a}}}")
 
 
 def url_host(url: str | None) -> str:
@@ -793,7 +793,7 @@ class GlobalConfigDictParser(BaseModel):
         # Need a closure. We simply use an outer ref of a list
         config_list = []
 
-        @hydra.main(config_path=None, version_base=None)
+        @hydra.main(config_path=None)
         def inner_hydra_wrapper(cfg: DictConfig) -> DictConfig:
             config_list.append(cfg)
 

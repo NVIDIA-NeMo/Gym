@@ -512,7 +512,7 @@ def _eval_submit(args: argparse.Namespace, overrides: list[str]) -> None:
             "Check the path is spelled correctly and is relative to your working directory."
         )
     GlobalHydra.instance().clear()
-    with initialize_config_dir(config_dir=str(config_path.parent), version_base=None):
+    with initialize_config_dir(config_dir=str(config_path.parent)):
         composed = compose(config_name=config_path.stem, overrides=overrides)
     # Resolve interpolations (e.g. `${_scratch.value}`) before dropping scratch namespaces (root keys
     # prefixed with `_`) — any other unrecognized root key is a real typo and must reach SubmitConfig's

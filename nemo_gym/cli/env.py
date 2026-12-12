@@ -971,7 +971,7 @@ def _validate_server_types(command_dict: DictConfig) -> int:
             print(" ".join(f"{key}={value}" for key, value in finding.items()), flush=True)
 
     if allow_job_time_values:
-        OmegaConf.register_new_resolver("oc.env", _env_or_job_time_value, replace=True, use_cache=False)
+        OmegaConf.register_resolver("oc.env", _env_or_job_time_value, replace=True, use_cache=False)
     try:
         supplied: List[str] = []
         # A block that fails Gym's generic server check is reported field by field below, not as a failed composition.
@@ -1006,7 +1006,7 @@ def _validate_server_types(command_dict: DictConfig) -> int:
         return 3
     finally:
         if allow_job_time_values:
-            OmegaConf.register_new_resolver("oc.env", _oc_env, replace=True, use_cache=False)
+            OmegaConf.register_resolver("oc.env", _oc_env, replace=True, use_cache=False)
 
 
 @exit_cleanly_on_config_error
