@@ -181,9 +181,12 @@ or refuse:
   lines as written, so it refuses to start with `delta`.
 - External readers of `*.capture.jsonl` lines need to handle `capture_format` lines before a run turns `delta` on:
   read through `CaptureStore`, or have `CaptureStore.copy_full()` write a full-format copy to read instead.
-- Deleting a rollout's capture after its merge (`delete_model_call_capture`) also deletes its blob directory. The
-  collector's cleanup before dispatching a rollout again keeps it: blobs are written once under their digest, the new
-  capture reuses them, and rows of an earlier run may name their media there.
+- Deleting a rollout's capture after its merge (`delete_model_call_capture`) also deletes its blob directory, once
+  no reader still reads any capture of the rollout; a reader still reading after the wait keeps every file.
+  `CaptureStore.delete()` deletes the blob directory too unless a reader holds it, without waiting. The collector's
+  cleanup before dispatching a rollout again keeps it: blobs are written once under their digest, the new capture
+  reuses them, and rows of an earlier run may name their media there. `CaptureStore.copy_full()` writes beside its
+  destination and replaces it only once complete, and refuses to write over the capture itself.
 - `payload_ref` is a new optional field of `TrajectoryModelCall` and `TrajectoryTurn`, written only in `reference`
   mode. Older readers that forbid unknown fields reject such rows.
 - A row that references its capture (`model_call_payloads: reference`, or `row_media: reference` with a capture dir)
