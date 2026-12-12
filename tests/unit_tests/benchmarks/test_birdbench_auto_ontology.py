@@ -109,3 +109,48 @@ def test_bird_descriptions_join_the_column_and_value_descriptions(tmp_path):
         {"table_name": "frpm", "column_name": "Charter School (Y/N)", "description": "Charter school, 0: no 1: yes"},
         {"table_name": "schools", "column_name": "City", "description": "Ciudad — city"},
     ]
+
+
+def test_the_pairing_s_rows_are_bird_sql_s_so_its_task_data_checks_them():
+    """bird_sql's instance declares the dataset: collation then checks each row against bird_sql's TaskData."""
+    import yaml
+
+    config = yaml.safe_load((AUTO_ONTOLOGY_DIR.parent / "auto_ontology_agent.yaml").read_text())
+    [dataset] = config["birdbench_bird_sql_resources_server"]["resources_servers"]["bird_sql"]["datasets"]
+    assert dataset["taskset"] == "birdbench"
+    assert dataset["jsonl_fpath"].endswith("birdbench_sqlite_dev_auto_ontology_agent.jsonl")
+    assert "auto_ontology_agent" not in config
+    agent = config["birdbench_bird_sql_environment_server"]["environment_servers"]["single_agent_turn"]["agent_server"]
+    assert agent["name"] == "auto_ontology_agent"
+
+
+def test_the_pairing_bounds_its_live_sandboxes():
+    """Each episode holds a sandbox from seed to close: the run starts no more than the agent runs at once."""
+    import yaml
+
+    config = yaml.safe_load((AUTO_ONTOLOGY_DIR.parent / "auto_ontology_agent.yaml").read_text())
+    agent_config = AUTO_ONTOLOGY_DIR.parents[2] / "responses_api_agents" / "auto_ontology_agent" / "app.py"
+    episodes = re.search(r"max_concurrent_episodes: int = Field\(default=(\d+)", agent_config.read_text())
+    assert config["num_samples_in_parallel"] == int(episodes.group(1))
+
+
+@pytest.mark.parametrize("include_evidence", [True, False])
+@pytest.mark.parametrize("evidence", ["school = row", "", None])
+def test_the_prepared_agent_context_is_the_agent_s_task(include_evidence, evidence):
+    """prepare.py writes the agent context that the agent reads: each prepared task must parse as AutoOntologyTask."""
+    from benchmarks.birdbench.prepare import agent_task
+    from responses_api_agents.auto_ontology_agent.app import AutoOntologyTask
+
+    entry = {"question_id": 7, "question": "How many schools?", "evidence": evidence, "db_id": "california_schools"}
+    task = agent_task(entry, include_evidence=include_evidence)
+    assert AutoOntologyTask.model_validate(task).model_dump() == task
+
+
+@pytest.mark.parametrize("question", ["", "  ", None])
+def test_a_task_with_no_question_of_its_own_is_not_prepared_for_the_agent(question):
+    """The grading question would be the evidence alone, but the agent's task needs a question: refuse it early."""
+    from benchmarks.birdbench.prepare import agent_task
+
+    entry = {"question_id": 7, "question": question, "evidence": "school = row", "db_id": "california_schools"}
+    with pytest.raises(ValueError, match="question 7 has no question"):
+        agent_task(entry, include_evidence=True)
