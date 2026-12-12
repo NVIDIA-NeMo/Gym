@@ -36,6 +36,7 @@ stock resources server can seed and grade them.
 
 import json
 import os
+from collections import Counter
 from pathlib import Path
 from typing import Any, Optional
 
@@ -45,6 +46,7 @@ from benchmarks.prefix_pass_k.prepare import (
     load_turns,
     prompt_messages,
     trailing_observation,
+    write_rows,
 )
 
 
@@ -270,16 +272,7 @@ def build(
         }
         rows.append(row)
 
-    output_fpath.parent.mkdir(parents=True, exist_ok=True)
-    with output_fpath.open("w") as handle:
-        for row in rows:
-            handle.write(json.dumps(row) + "\n")
-
-    print(f"wrote {len(rows)} rows -> {output_fpath}")
-    if skipped:
-        print("skipped:")
-        for reason, count in sorted(skipped.items(), key=lambda pair: -pair[1]):
-            print(f"  {reason}: {count}")
+    write_rows(rows, Counter(skipped), output_fpath)
     # The trace's schema is a reconstruction and is NOT what the prompt shows
     # (the model server renders mini's live one from config); one schema across
     # trials just confirms the pool was captured uniformly.

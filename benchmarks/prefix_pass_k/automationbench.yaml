@@ -77,8 +77,6 @@ prefix_pass_k_agent_automationbench:
       value: Measure per-state capability and diversity (mean reward vs true pass@K) on enterprise workflow automation.
       wire: function_calling
       tool_executor: resources_server
-      # No sandbox: the base config's provider would otherwise be resolved at startup.
-      sandbox_provider: null
       # Where the rows' prefix files are (prepare_automationbench.py); relative to the Gym root.
       agent_context_root: benchmarks/prefix_pass_k/data/automationbench_prefixes
       # Sessions take tool access from the Environment Server's grant; dataset tooling finds the task schema here.
