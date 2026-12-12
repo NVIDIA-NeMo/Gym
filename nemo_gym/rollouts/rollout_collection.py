@@ -63,6 +63,7 @@ from nemo_gym.artifacts.rollout_rows import (
     NG_TERMINAL_KEY,
     _rollout_for_export,
     _without_inline_media,
+    dumps_row,
 )
 from nemo_gym.artifacts.run_files import AGGREGATION_ERROR_KEY
 from nemo_gym.config.config_types import (
@@ -1599,11 +1600,11 @@ class _RunRecordWriter:
                     self.flush_status()
                 return None
             omitted = _without_inline_media(omitted_rollout_record(result))
-            kind, fpath, line = "omitted", self.failures_fpath, orjson.dumps(omitted)
+            kind, fpath, line = "omitted", self.failures_fpath, dumps_row(omitted)
         elif result.get(NG_FAILURE_CLASS_KEY) is not None:
             # The cap this attempt ran under travels with it, as collection stamps it from the run manifest.
             kind, fpath = "failure", self.failures_fpath
-            line = orjson.dumps(
+            line = dumps_row(
                 _without_inline_media(
                     result
                     if NG_FAILURE_MAX_ATTEMPTS_KEY in result
@@ -1611,7 +1612,7 @@ class _RunRecordWriter:
                 )
             )
         else:
-            kind, fpath, line = "rollout", self.rollouts_fpath, orjson.dumps(result)
+            kind, fpath, line = "rollout", self.rollouts_fpath, dumps_row(result)
         staged = self._staging is not None
         # A staging folder is this writer's alone; a later writer of the same shard is noticed when it publishes.
         with nullcontext() if staged else self._locked() as lock:
@@ -5282,7 +5283,7 @@ executions → not run again (left to recovery)
                     rows.append(row)
                     results.append(result)
                 if upload_spool is not None:
-                    upload_spool.write(orjson.dumps(_rollout_for_export(result)) + b"\n")
+                    upload_spool.write(dumps_row(_rollout_for_export(result)) + b"\n")
 
                 dispatch_name = self._dispatch_name(row)
                 if completed.run_error is not None:

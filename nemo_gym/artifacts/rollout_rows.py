@@ -15,9 +15,13 @@
 """The rollout rows a run writes: the private keys that mark a row, and the row as it is exported."""
 
 import hashlib
+import logging
 from collections.abc import Mapping
 from typing import Any
 
+import orjson
+
+from nemo_gym.config.global_config import ROLLOUT_INDEX_KEY_NAME, TASK_INDEX_KEY_NAME
 from nemo_gym.trajectory.row_media import prune_row_media
 from nemo_gym.trajectory.trajectory_record import (
     NG_TRAJECTORY_KEY,
@@ -25,6 +29,8 @@ from nemo_gym.trajectory.trajectory_record import (
     TrajectoryRecord,
 )
 
+
+LOGGER = logging.getLogger(__name__)
 
 NG_FAILURE_CLASS_KEY = "_ng_failure_class"
 NG_TERMINAL_KEY = "_ng_failure_terminal"
@@ -104,6 +110,50 @@ def _without_inline_media(row: dict[str, Any]) -> dict[str, Any]:
         return value
 
     return omit(row)
+
+
+# orjson writes an integer from -(2**63) to 2**64 - 1 and raises TypeError on any other.
+_ORJSON_MIN_INTEGER, _ORJSON_MAX_INTEGER = -(2**63), 2**64 - 1
+
+
+def _replace_wide_integers(value: dict[str, Any] | list[Any]) -> None:
+    """Replace, in place, every integer orjson cannot write by the float nearest to it.
+
+    An integer too large for a float becomes ``None``. Only an exact ``int`` is replaced: orjson writes a subclass
+    such as an ``IntEnum`` member itself. A tuple on the way becomes a list, which is how orjson writes it.
+    """
+    for key, item in value.items() if isinstance(value, dict) else enumerate(value):
+        if isinstance(item, tuple):
+            value[key] = item = list(item)
+        if isinstance(item, dict | list):
+            _replace_wide_integers(item)
+        elif type(item) is int and not _ORJSON_MIN_INTEGER <= item <= _ORJSON_MAX_INTEGER:
+            try:
+                value[key] = float(item)
+            except OverflowError:
+                value[key] = None
+
+
+def dumps_row(row: dict[str, Any]) -> bytes:
+    """Return ``row`` as JSON, as ``orjson.dumps`` does.
+
+    A model can write an integer of any size into a tool call, and orjson refuses to write one outside 64 bits. Such
+    an integer is replaced in ``row`` itself (``_replace_wide_integers``), so the caller's row is the row that was
+    written and a later write of it succeeds. A row orjson refuses for another reason still raises; when orjson met
+    a wide integer first, the integers are already replaced by then.
+    """
+    try:
+        return orjson.dumps(row)
+    except TypeError as error:
+        if "64-bit" not in str(error):
+            raise
+    LOGGER.warning(
+        "Rollout row (task %s, rollout %s) holds an integer outside 64 bits; replacing it by a float, or by null.",
+        row.get(TASK_INDEX_KEY_NAME),
+        row.get(ROLLOUT_INDEX_KEY_NAME),
+    )
+    _replace_wide_integers(row)
+    return orjson.dumps(row)
 
 
 def _rollout_for_export(result: dict[str, Any]) -> dict[str, Any]:

@@ -35,7 +35,7 @@ import orjson
 from omegaconf import OmegaConf
 from pydantic import TypeAdapter, ValidationError
 
-from nemo_gym.artifacts.rollout_rows import _without_inline_media
+from nemo_gym.artifacts.rollout_rows import _without_inline_media, dumps_row
 from nemo_gym.config.config_types import ConfigError
 from nemo_gym.config.global_config import ATTEMPT_INDEX_KEY_NAME
 from nemo_gym.core.failure_kinds import ROLLOUT_ALLOCATION_ENDED
@@ -657,9 +657,10 @@ class RolloutStore:
         self._require_open()
         if result.get("_ng_failure_class") is not None:
             result = _without_inline_media(result)
+        # Before the checks, which read and hash the row: `dumps_row` can replace an integer in it.
+        raw = dumps_row(result) + b"\n"
         self._state.check_outcome(result)
         file = self._failures_file if result.get("_ng_failure_class") is not None else self._results_file
-        raw = orjson.dumps(result) + b"\n"
         stat = os.fstat(file.fileno())
         record = RolloutRecord(Path(file.name), file.tell(), len(raw), file_identity=(stat.st_dev, stat.st_ino))
         write_started = perf_counter()
@@ -697,7 +698,7 @@ class RolloutStore:
         It is not an outcome: the history skips it on load, and resume still runs the rollout.
         """
         self._require_open()
-        raw = orjson.dumps(_without_inline_media(row)) + b"\n"
+        raw = dumps_row(_without_inline_media(row)) + b"\n"
         write_started = perf_counter()
         self._failures_file.write(raw)
         self._failures_file.flush()
