@@ -530,7 +530,7 @@ def _preflight() -> str:
         "lxml",
         "defusedxml",
         "diff_match_patch",
-        "docxtpl",
+        "docform",
         "xlcalculator",
     ]
     for module in imports:
