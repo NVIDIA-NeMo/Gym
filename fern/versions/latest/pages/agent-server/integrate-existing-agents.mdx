@@ -37,7 +37,7 @@ These adapters run a harness inside a sandbox. The `single_agent_turn` Environme
 | Prime Agent ([`prime_agent`](https://github.com/NVIDIA-NeMo/Gym/tree/main/responses_api_agents/prime_agent)) | Chat Completions | None | Off by default; the session path is evaluation only | Not declared | Not declared | Only when the task runs as root: a task user is refused |
 | CrewAI (`crewai_agent`) | Chat Completions | MCP only | Token capture untested; training not qualified | Not declared | Not declared (development only) | Not validated |
 | Kimi Code (`kimi_code_agent`) | Chat Completions | None | Not validated; evaluation only | Not declared | Not declared | Not validated |
-| Auto Ontology ([`auto_ontology_agent`](https://github.com/NVIDIA-NeMo/Gym/tree/main/responses_api_agents/auto_ontology_agent)) | Chat Completions | Direct HTTP, BIRD-Interact's `ask_user` and `submit_sql` only; its own catalog tools, in an agent-owned sandbox from its catalog image | Not wired up; evaluation only | Not declared | Not declared | No; BIRD dev and BIRD-Interact c-Interact only |
+| Auto Ontology ([`auto_ontology_agent`](https://github.com/NVIDIA-NeMo/Gym/tree/main/responses_api_agents/auto_ontology_agent)) | Chat Completions | Direct HTTP, BIRD-Interact's tools only; its own catalog tools, in an agent-owned sandbox from its catalog image | Not wired up; evaluation only | Not declared | Not declared | No; BIRD dev, and BIRD-Interact c-Interact and a-Interact (a-Interact with `pipeline: interactive`) only |
 | Terminus 2 (`terminus_2_agent`) | Chat Completions | None | Off by default (`collect_rollout_details`); returned in a result file that the model can also write; evaluation only | Not declared | Not declared | Not validated |
 
 The [visual benchmark catalog](https://github.com/NVIDIA-NeMo/Gym/tree/main/benchmarks/opencode_multimodal_benchmarks)
@@ -134,6 +134,48 @@ before the profile's `"*": allow`, which then overrides them (see the
 
 Record prompt replacement and tool selection as evaluation treatments: they can
 change results relative to the harness's default coding behavior.
+
+### Auto Ontology's interactive pipeline
+
+`auto_ontology_agent` runs Auto Ontology's ReAct agent by default (`pipeline: react`), on BIRD dev and in
+BIRD-Interact's c-Interact. With `pipeline: interactive` it runs Auto Ontology's interactive pipeline instead: the
+pipeline that auto-ontology-eval runs on BIRD-Interact, in c-Interact and a-Interact. A run that keeps `react` is
+unchanged.
+
+The interactive pipeline needs:
+
+- **A catalog image.** The agent starts each episode's sandbox from `sandbox_config.image`, which holds Auto Ontology
+  at the commit that `benchmarks/birdbench/auto_ontology/build_image.sh` pins, and the BIRD-Interact release's
+  databases with their catalog.
+- **The Environment Server's tools over direct HTTP.** The `bird_interact` Environment Server grants its question,
+  query and submit tools with `tool_transports: [direct_http]`, its default. The sandbox calls them itself, so their
+  URLs must be reachable from the sandbox, as the Model Server's must.
+- **An embedding key.** Auto Ontology's catalog search calls its embedding endpoint with `DEFAULT_MODELS_API_KEY`,
+  which goes in the agent's `environment`.
+- **Optionally, a Model Server for the non-reasoning role.** With `non_reasoning_model_server` set, Auto Ontology's
+  non-reasoning role runs on that Model Server; without it, the role runs on the policy. Gym captures the calls of
+  both.
+
+For example, add this override when the Auto Ontology agent, its sandbox and the `bird_interact` Environment Server are
+already configured:
+
+```yaml
+auto_ontology_agent:
+  responses_api_agents:
+    auto_ontology_agent:
+      pipeline: interactive
+      environment:
+        INTERACTIVE: "true"
+        DEFAULT_MODELS_API_KEY: ${auto_ontology_api_key}
+      # Optional: a Model Server instance of your configuration.
+      non_reasoning_model_server:
+        type: responses_api_models
+        name: non_reasoning_model
+```
+
+For the pipeline's other settings, such as `knowledge_dir`, and what the agent does around the pipeline in each mode,
+see [The interactive pipeline](https://github.com/NVIDIA-NeMo/Gym/blob/main/responses_api_agents/auto_ontology_agent/README.md#the-interactive-pipeline)
+in the agent's README.
 
 ## Run an integrated agent on a benchmark
 
