@@ -14,6 +14,7 @@
 # limitations under the License.
 """End-to-end execution of `gym eval compare`."""
 
+import secrets
 import shlex
 import sys
 from datetime import datetime, timezone
@@ -28,12 +29,15 @@ from nemo_gym.eval.comparison.loading import (
     build_loaded_run,
     combine_run_files,
     load_agg_metrics_file,
+    load_other_candidate_agent,
+    load_other_candidate_files,
     resolve_source_agent_selections,
     validate_independent_sources,
 )
 from nemo_gym.eval.comparison.pooling import pool_loaded_runs
 from nemo_gym.eval.comparison.report import write_reports
-from nemo_gym.eval.comparison.schema import ComparisonConfig, ComparisonResult
+from nemo_gym.eval.comparison.schema import ComparisonConfig, ComparisonResult, ScreeningSelection
+from nemo_gym.eval.comparison.statistics.selection_bias import DEFAULT_SELECTION_SIMULATION_TRIALS
 from nemo_gym.package_info import __version__
 
 
@@ -78,6 +82,15 @@ def build_comparison_result(config: ComparisonConfig, command: str) -> Compariso
         candidate_agent_names=config.candidate_agent_names,
     )
 
+    other_candidates = load_other_candidate_files(
+        config.other_candidate_runs or [], comparison_files=[*baseline_files, *candidate_files]
+    )
+    candidate_count = 1 + (config.num_other_candidates or len(other_candidates))
+    simulation_trials = config.selection_simulation_trials or DEFAULT_SELECTION_SIMULATION_TRIALS
+    simulation_seed = config.selection_simulation_seed
+    if other_candidates and simulation_seed is None:
+        # Share the same draws across metrics, so equal SEs give equal estimates within this report.
+        simulation_seed = secrets.randbits(64)
     comparisons = []
     for selection in selections:
         if baseline_pooled or candidate_pooled:
@@ -103,7 +116,24 @@ def build_comparison_result(config: ComparisonConfig, command: str) -> Compariso
                     candidate_runs, source_labels=[str(source.aggregate_metrics_fpath) for source in candidate_files]
                 )
             ]
-        comparisons.append(compare_runs(baseline_run, candidate_runs, confidence_level=config.confidence_level))
+        other_candidate_runs = [
+            [
+                load_other_candidate_agent(source, selection.candidate_agents, single_comparison=len(selections) == 1)
+                for source in group
+            ]
+            for group in other_candidates
+        ]
+        comparisons.append(
+            compare_runs(
+                baseline_run,
+                candidate_runs,
+                confidence_level=config.confidence_level,
+                candidate_count=candidate_count,
+                other_candidate_runs=other_candidate_runs or None,
+                selection_simulation_seed=simulation_seed,
+                selection_simulation_trials=simulation_trials,
+            )
+        )
 
     baseline_summary = (
         combine_run_files(
@@ -135,6 +165,16 @@ def build_comparison_result(config: ComparisonConfig, command: str) -> Compariso
         confidence_level=config.confidence_level,
         baseline=baseline_summary,
         candidates=candidate_summaries,
+        selection=ScreeningSelection(
+            k=candidate_count,
+            method="other_candidate_runs" if other_candidates else "count",
+            run_count=len(candidate_files) + sum(map(len, other_candidates)) if other_candidates else None,
+            simulation_seed=config.selection_simulation_seed,
+            simulation_trials=simulation_trials if other_candidates else None,
+            other_candidate_runs=[[source.rollouts_jsonl_fpath for source in group] for group in other_candidates],
+        )
+        if candidate_count > 1
+        else None,
         comparisons=comparisons,
         skipped_agents=skipped,
         # Run-level warnings only. Per-comparison observations stay on their `AgentComparison.notes`

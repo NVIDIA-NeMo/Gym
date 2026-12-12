@@ -369,6 +369,55 @@ def build_loaded_run(run_file: RunFile, agent_name: str) -> LoadedRun:
     )
 
 
+def load_other_candidate_files(
+    groups: list[str | list[str]], *, comparison_files: list[RunFile]
+) -> list[list[RunFile]]:
+    """Read each other candidate's runs once and reject overlaps with the comparison or another group."""
+    used_paths = {
+        path.resolve()
+        for source in comparison_files
+        for path in (source.rollouts_jsonl_fpath, source.aggregate_metrics_fpath)
+    }
+    candidate_groups = []
+    for group in groups:
+        files = []
+        for path in [group] if isinstance(group, str) else group:
+            try:
+                source = load_agg_metrics_file(path, role="candidate")
+            except ConfigPathNotFoundError as exc:
+                raise ConfigPathNotFoundError(
+                    f"--other-candidate-runs could not find '{resolve_aggregate_metrics_fpath(path, None)}' "
+                    f"for rollout path '{path}'. "
+                    "Run `gym eval aggregate` for that run first."
+                ) from exc
+            source_paths = {source.rollouts_jsonl_fpath.resolve(), source.aggregate_metrics_fpath.resolve()}
+            overlap = source_paths & used_paths
+            if overlap:
+                raise ConfigError(
+                    f"--other-candidate-runs reuses '{min(overlap)}': supply each run once and omit the baseline and winner. "
+                    "If several candidates share a run file, use --num-other-candidates."
+                )
+            used_paths.update(source_paths)
+            files.append(source)
+        candidate_groups.append(files)
+    return candidate_groups
+
+
+def load_other_candidate_agent(
+    source: RunFile, winner_agents: tuple[str, ...], *, single_comparison: bool
+) -> LoadedRun:
+    """Match the winner's agent, allowing distinct single-agent harnesses in a single comparison."""
+    matching = set(winner_agents).intersection(source.entries_by_agent)
+    if len(matching) == 1:
+        return build_loaded_run(source, matching.pop())
+    if single_comparison and len(source.entries_by_agent) == 1:
+        return build_loaded_run(source, _sole_agent(source))
+    raise ConfigError(
+        f"--other-candidate-runs cannot identify one agent in '{source.aggregate_metrics_fpath}' "
+        f"for the selected candidate ({', '.join(winner_agents)}). Available agents: {', '.join(source.agent_names)}."
+    )
+
+
 def validate_independent_sources(
     *, baseline_files: Sequence[RunFile], candidate_files: Sequence[RunFile], selection: SourceAgentSelection
 ) -> None:

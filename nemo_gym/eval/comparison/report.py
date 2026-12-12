@@ -18,17 +18,20 @@ The renderers are pure functions of the result object, so what the statistics la
 adds to the schema is the only thing that changes what they print.
 """
 
+from collections.abc import Sequence
 from decimal import Decimal
 from pathlib import Path
-from typing import TYPE_CHECKING, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, List, Optional, Tuple
 
 import orjson
 
 from nemo_gym.config.config_types import ConfigError
 from nemo_gym.eval.comparison.diff import _comparison_value
+from nemo_gym.eval.comparison.loading import resolve_aggregate_metrics_fpath
 from nemo_gym.eval.comparison.schema import (
     MAX_FLIPS_SHOWN,
     AgentComparison,
+    CandidateMetricValue,
     ComparisonResult,
     FlipSummary,
     MetricRow,
@@ -101,6 +104,10 @@ def _fmt_delta_ci(candidate) -> str:
     if candidate is None or candidate.delta_ci_low is None or candidate.delta_ci_high is None:
         return MISSING
     return f"[{_fmt_signed(candidate.delta_ci_low)}, {_fmt_signed(candidate.delta_ci_high)}]"
+
+
+def _fmt_expected_bias(candidate: CandidateMetricValue | None) -> str:
+    return _fmt(candidate.expected_selection_bias) if candidate is not None else MISSING
 
 
 def _fmt_rewards(rewards: Optional[Sequence[float]]) -> str:
@@ -187,15 +194,22 @@ def _pooled_source_tables(result: ComparisonResult) -> List[str]:
 
 
 DELTA_HEADER = "Δ (cand − base)"
+_SCREENING_DELTA_HEADER = f"Screening {DELTA_HEADER}"
+_BIAS_HEADER = "Est. bias"
 
 
 def _delta_ci_header(confidence_level: float) -> str:
     return f"{_confidence_percent(confidence_level)} CI for {DELTA_HEADER}"
 
 
-def _metric_table(rows: Sequence[MetricRow], candidate_labels: Sequence[str], *, confidence_level: float) -> List[str]:
-    header = ["Metric", DELTA_HEADER, _delta_ci_header(confidence_level)]
+def _metric_table(
+    rows: Sequence[MetricRow], candidate_labels: Sequence[str], *, confidence_level: float, screening: bool = False
+) -> list[str]:
+    header = ["Metric", _SCREENING_DELTA_HEADER if screening else DELTA_HEADER, _delta_ci_header(confidence_level)]
     alignments = ["---", "---:", "---"]
+    if screening:
+        header.append(_BIAS_HEADER)
+        alignments.append("---:")
     header += ["Baseline", "Baseline 95% CI"]
     alignments += ["---:", "---"]
     for label in candidate_labels:
@@ -209,6 +223,8 @@ def _metric_table(rows: Sequence[MetricRow], candidate_labels: Sequence[str], *,
             " / ".join(_fmt_delta_cell(candidate) for candidate in row.candidates),
             " / ".join(_fmt_delta_ci(candidate) for candidate in row.candidates),
         ]
+        if screening:
+            cells.append(" / ".join(_fmt_expected_bias(candidate) for candidate in row.candidates))
         cells += [_fmt_point(row.baseline), _fmt_ci(row.baseline)]
         for candidate in row.candidates:
             cells += [_fmt_point(candidate), _fmt_ci(candidate)]
@@ -289,6 +305,7 @@ def _select_shown_flips(summary: FlipSummary) -> List:
 def render_markdown(result: ComparisonResult) -> str:
     candidate_labels = _candidate_labels(result)
     lines: List[str] = ["# gym eval compare", ""]
+    screening = result.selection is not None
     lines += _pooled_source_tables(result)
     if result.baseline.sources or any(run.sources for run in result.candidates):
         lines.append("")
@@ -310,13 +327,17 @@ def render_markdown(result: ComparisonResult) -> str:
 
         lines += ["### Key metrics", ""]
         if key_rows:
-            lines += _metric_table(key_rows, candidate_labels, confidence_level=result.confidence_level)
+            lines += _metric_table(
+                key_rows, candidate_labels, confidence_level=result.confidence_level, screening=screening
+            )
         else:
             lines += [
                 "No key metrics could be pooled for this agent; see Notes."
                 if result.baseline.sources or any(run.sources for run in result.candidates)
                 else "No key metrics were recorded for this agent."
             ]
+        if result.selection is not None:
+            lines += ["", result.selection.interpretation]
         lines += ["", _ci_footnote(result.confidence_level), ""]
 
         if other_rows:
@@ -324,7 +345,9 @@ def render_markdown(result: ComparisonResult) -> str:
                 "<details>",
                 f"<summary>All other metrics ({len(other_rows)} rows)</summary>",
                 "",
-                *_metric_table(other_rows, candidate_labels, confidence_level=result.confidence_level),
+                *_metric_table(
+                    other_rows, candidate_labels, confidence_level=result.confidence_level, screening=screening
+                ),
                 "",
                 "</details>",
                 "",
@@ -379,6 +402,10 @@ def write_reports(result: ComparisonResult, output_dir: Path, report_format: str
         for source in (run.sources or [run])
         for path in (source.rollouts_jsonl_fpath, source.aggregate_metrics_fpath)
     }
+    if result.selection is not None:
+        for group in result.selection.other_candidate_runs:
+            for rollout in group:
+                inputs.update((rollout.resolve(), resolve_aggregate_metrics_fpath(str(rollout), None).resolve()))
     destinations = []
     if report_format in ("md", "both"):
         destinations.append(output_dir / MARKDOWN_REPORT_NAME)
@@ -414,8 +441,10 @@ def render_key_metrics_tables(result: ComparisonResult) -> List["Table"]:
     for comparison in result.comparisons:
         table = Table(title=f"Key metrics — {comparison.baseline_agent}")
         table.add_column("Metric")
-        table.add_column(DELTA_HEADER, justify="right")
+        table.add_column(_SCREENING_DELTA_HEADER if result.selection else DELTA_HEADER, justify="right")
         table.add_column(_delta_ci_header(result.confidence_level))
+        if result.selection:
+            table.add_column(_BIAS_HEADER, justify="right")
         table.add_column("Baseline", justify="right")
         table.add_column("Baseline 95% CI")
         table.add_column("Candidate", justify="right")
@@ -429,6 +458,7 @@ def render_key_metrics_tables(result: ComparisonResult) -> List["Table"]:
                 escape(row.metric),
                 _fmt_delta_cell(candidate),
                 _fmt_delta_ci(candidate),
+                *([_fmt_expected_bias(candidate)] if result.selection else []),
                 _fmt_point(row.baseline),
                 _fmt_ci(row.baseline),
                 _fmt_point(candidate),
@@ -449,6 +479,8 @@ def summary_lines(result: ComparisonResult, written: Sequence[Path]) -> Tuple[st
         ),
         f"Agents compared: {', '.join(sorted({c.baseline_agent for c in result.comparisons}))}",
     ]
+    if result.selection is not None:
+        lines.append(result.selection.interpretation)
     for comparison in result.comparisons:
         for summary in comparison.flips:
             if summary.mode == "binary":

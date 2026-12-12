@@ -106,6 +106,37 @@ The sample-flips table helps locate changed tasks. For binary rewards, a task pa
 Check that both runs completed the intended tasks before interpreting the intervals. Comparison warns about incomplete or unequal task coverage across repeats but can still display a CI. Missing tasks can mix a change in task difficulty with a change in model quality. The command does not verify that the two runs used the same dataset or verifier configuration. Use [Rollout Health Checks](/main/evaluation/rollout-health) and the collection completion summary to inspect the evidence.
 </Warning>
 
+### Picking the best of several candidates
+
+Suppose you compared seven checkpoints against one shared baseline and kept the one with the highest mean reward. Its observed gain is a **screening delta**. A checkpoint that scored unusually high was more likely to win. To estimate how much choosing the highest score inflates the reported gain on average, supply the winning run as the candidate and count the six other checkpoints.
+
+```bash
+gym eval compare \
+    --baseline results/baseline/rollouts.jsonl \
+    --candidates results/winner/rollouts.jsonl \
+    --num-other-candidates 6
+```
+
+**Estimated selection bias** gives the size of the average selection error across repeated screens, in the metric’s own units. Each row assumes candidates were ranked on that metric, with equal true means and independent normal errors. With unequal standard errors, the expected error for a particular winner can differ from the average across screens.
+
+Gym estimates the expected maximum error. Because the errors are symmetric around zero, the expected minimum has the same magnitude and the opposite sign. Read the estimate as an upward bias if you chose the highest reward, or a downward bias if you chose the lowest latency. The displayed delta is always candidate minus baseline. The shared baseline cancels out of the ranking.
+
+**With a count**, Gym uses the winner’s standard error (SE) for every candidate. For seven candidates, the expected maximum of seven independent standard normal draws is about 1.352. A winner SE of 0.0065 gives an estimated bias of `0.0065 × 1.352 ≈ 0.0088`, or 0.88 percentage points on a 0–1 scale. This estimate can be too high or too low when SEs differ.
+
+**With run paths**, Gym reads each run’s aggregate. In each simulated screen, it draws one independent normal error per candidate, scaled by that candidate’s SE. The average of the largest errors gives the estimated bias. By default, Gym simulates 100,000 screens with fresh randomness for each report. Rows with the same candidate SEs use the same draws within that report. For a reproducible estimate, pass a seed such as `--selection-simulation-seed 42`. Use `--selection-simulation-trials N` to change the number of screens. More trials reduce Monte Carlo noise for the same estimated SEs.
+
+Supply each other candidate’s own run files. If several candidates share a single file, use the count form. A flat list such as `--other-candidate-runs A/rollouts.jsonl,B/rollouts.jsonl` adds two candidates. To pool two independent runs of A and keep B as a separate candidate, pass the grouped list as one shell argument.
+
+```bash
+--other-candidate-runs '[[A/1/rollouts.jsonl,A/2/rollouts.jsonl],B/rollouts.jsonl]'
+```
+
+With a single-run winner, this screen has three candidates from four run files. A winner supplied through `--candidate-runs` also counts once. If a candidate lacks a usable SE for one metric, that row keeps its Welch interval and displays an em dash for the bias. Identical repeat scores can yield a zero estimated SE even when future repeats could vary.
+
+The JSON report records the total candidate count (`selection.k`), method, and interpretation. In path mode it also records the groups (`selection.other_candidate_runs`), total candidate run files (`selection.run_count`), number of simulations (`selection.simulation_trials`), and any seed you supplied (`selection.simulation_seed`). Count mode leaves the path list empty. A numeric `expected_selection_bias` on the candidate metric includes an estimated zero. Unavailable estimates omit that field. An ordinary comparison omits `selection`.
+
+The screening interval uses the same data that picked the winner. To confirm the gain, fix the chosen checkpoint and compare it with the baseline on fresh independent repeats of the same tasks.
+
 ## Interpretation of the Confidence Interval
 
 The example below uses the default 95% confidence level.

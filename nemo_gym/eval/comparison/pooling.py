@@ -14,9 +14,10 @@
 # limitations under the License.
 """Pool independent repeat observations without averaging run-level estimates."""
 
+from collections.abc import Sequence
 from math import isfinite, sqrt
 from statistics import fmean, stdev
-from typing import Any, Dict, List, Optional, Sequence, Tuple, TypeGuard
+from typing import Any, Dict, List, Optional, Tuple, TypeGuard
 
 from scipy.stats import t
 
@@ -115,6 +116,41 @@ def _pooled_metric_samples(
                 "Its pooled estimate uses available observations only."
             )
     return values, notes
+
+
+def pooled_metric_standard_errors(runs: Sequence[LoadedRun], metric_names: Sequence[str]) -> dict[str, float]:
+    """Return each available mean's SE for a candidate pooled from independent sources.
+
+    Apply the same observation rules as the primary comparison. A complete quality
+    metric uses all scored repeats in every source. Token accounting uses available
+    measurements. Return sample SD / sqrt(n), with n the pooled observation count.
+    A missing metric in an auxiliary candidate leaves other metrics usable.
+    """
+    labels = [run.agent_name for run in runs]
+    try:
+        rows_by_source = [_validated_rows(run, label) for run, label in zip(runs, labels, strict=True)]
+    except ConfigError:
+        return {}
+    try:
+        scored_rows = [
+            _quality_rows(run, rows, label) for run, rows, label in zip(runs, rows_by_source, labels, strict=True)
+        ]
+    except ConfigError:
+        # A source can still contain usable token accounting when its scored repeats are unavailable.
+        scored_rows = []
+
+    standard_errors = {}
+    for name in metric_names:
+        observations = rows_by_source if name in COMPLETION_TOKEN_METRIC_NAMES else scored_rows
+        if not observations or not all(observations) or name.startswith("looping/"):
+            continue
+        try:
+            values, _ = _pooled_metric_samples(name, observations, labels)
+        except ConfigError:
+            continue
+        if len(values) >= 2:
+            standard_errors[name] = stdev(values) / sqrt(len(values))
+    return standard_errors
 
 
 def _pooled_groups(runs: Sequence[LoadedRun]) -> Tuple[List[Dict[str, Any]], Optional[str]]:

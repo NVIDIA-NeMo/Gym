@@ -20,7 +20,7 @@ Pooled candidate sources produce one result side; candidate-varying result field
 """
 
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Optional
+from typing import Annotated, Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, computed_field, model_validator
 
@@ -28,6 +28,10 @@ from nemo_gym.config.config_types import BaseNeMoGymCLIConfig
 
 
 ReportFormat = Literal["md", "json", "both"]
+_RunPath = Annotated[str, Field(pattern=r"\S")]
+_PooledRunPaths = Annotated[list[_RunPath], Field(min_length=1)]
+# orjson writes unsigned integers up to 64 bits to the comparison report.
+_SimulationSeed = Annotated[int, Field(ge=0, le=2**64 - 1, strict=True)]
 
 # v0 compares a single candidate. The plumbing is list-shaped throughout so raising this is a
 # one-line change plus renderer work, not a schema migration.
@@ -99,6 +103,25 @@ class ComparisonConfig(BaseNeMoGymCLIConfig):
         "same length and order as --candidates or --candidate-runs.",
     )
 
+    num_other_candidates: int | None = Field(
+        default=None,
+        ge=0,
+        strict=True,
+        description="Number of other candidates screened alongside the selected candidate.",
+    )
+    other_candidate_runs: list[_RunPath | _PooledRunPaths] | None = Field(
+        default=None,
+        min_length=1,
+        description="Rollouts JSONL paths of the other screened candidates. Each entry is one candidate: "
+        "a single run path or a list of independent runs to pool.",
+    )
+    selection_simulation_seed: _SimulationSeed | None = Field(
+        default=None, description="Optional unsigned 64-bit seed to reproduce the selection bias simulation."
+    )
+    selection_simulation_trials: int | None = Field(
+        default=None, gt=0, strict=True, description="Number of trials in the selection bias simulation."
+    )
+
     agent_name: Optional[str] = Field(
         default=None,
         description="Agent to compare on every side. When unset, compares every agent name present in all "
@@ -138,6 +161,14 @@ class ComparisonConfig(BaseNeMoGymCLIConfig):
 
     @model_validator(mode="after")
     def _check_candidate_parallel_lists(self) -> "ComparisonConfig":
+        if self.num_other_candidates is not None and self.other_candidate_runs is not None:
+            raise ValueError("Give only one of --num-other-candidates or --other-candidate-runs.")
+        if self.other_candidate_runs is None and (
+            self.selection_simulation_seed is not None or self.selection_simulation_trials is not None
+        ):
+            raise ValueError(
+                "--selection-simulation-seed and --selection-simulation-trials require --other-candidate-runs."
+            )
         if (self.baseline_rollouts_jsonl_fpath is not None) == (self.baseline_rollouts_jsonl_fpaths is not None):
             raise ValueError("Give exactly one of --baseline or --baseline-runs.")
         if bool(self.candidate_rollouts_jsonl_fpaths) == (self.pooled_candidate_rollouts_jsonl_fpaths is not None):
@@ -196,6 +227,11 @@ class CandidateMetricValue(MetricValue):
     # repeat-level values. Only available when both runs have `mean_across_repeats/<metric>`.
     delta_ci_low: Optional[float] = None
     delta_ci_high: Optional[float] = None
+    expected_selection_bias: float | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="Estimated magnitude of selection bias in this metric's units, if it picked the winner.",
+    )
 
 
 class MetricRow(BaseModel):
@@ -296,6 +332,52 @@ class RunSource(BaseModel):
     task_counts_by_agent: Dict[str, int] = Field(default_factory=dict)
 
 
+class ScreeningSelection(BaseModel):
+    """Best-of-K screen used to select the candidate compared with the baseline."""
+
+    k: int = Field(ge=2)
+    stage: Literal["screening"] = "screening"
+    method: Literal["count", "other_candidate_runs"]
+    run_count: int | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="Total number of winner and other candidate run files in path mode.",
+    )
+    simulation_seed: _SimulationSeed | None = Field(
+        default=None, exclude_if=lambda value: value is None, description="Explicit seed, when supplied."
+    )
+    simulation_trials: int | None = Field(
+        default=None, gt=0, exclude_if=lambda value: value is None, description="Simulated screens per metric."
+    )
+    other_candidate_runs: list[list[Path]] = Field(
+        default_factory=list,
+        description="Rollout paths grouped by other candidate. The selected candidate is separate.",
+    )
+
+    @computed_field
+    @property
+    def interpretation(self) -> str:
+        """Explain the metric-wise screening estimate and how to confirm the winner."""
+        inputs = f" ({self.run_count} run files)" if self.run_count is not None else ""
+        precision = (
+            "The estimate uses the winner’s standard error (SE) for all candidates. "
+            "If candidate SEs differ, this estimate can be too high or too low. "
+            "Provide --other-candidate-runs to use each candidate’s own estimated SE."
+            if self.method == "count"
+            else "The estimate uses each candidate’s standard error."
+        )
+        return (
+            f"Screening result from {self.k} candidates{inputs}. "
+            "Est. bias averages the selection error of whichever candidate wins across repeated screens on that row’s "
+            "metric, in its original units. The expected error for this particular winner can differ when SEs differ. "
+            "The model assumes equal true means and independent normal errors in the candidate means. "
+            f"{precision} If all input SEs are zero, the model gives zero bias even though future repeats could vary. "
+            "Selecting the highest value favors an upward error and selecting the lowest favors a downward "
+            "error. The Welch interval assumes a prespecified comparison. Confirm the selected candidate against the "
+            "baseline on fresh, independent repeats of both."
+        )
+
+
 class ComparisonResult(BaseModel):
     """The machine-readable artifact written as `compare_report.json`."""
 
@@ -312,6 +394,7 @@ class ComparisonResult(BaseModel):
     )
     baseline: RunFile
     candidates: List[RunFile]
+    selection: ScreeningSelection | None = Field(default=None, exclude_if=lambda value: value is None)
     comparisons: List[AgentComparison] = Field(default_factory=list)
     skipped_agents: Dict[str, List[str]] = Field(default_factory=dict)
     warnings: List[str] = Field(default_factory=list)
