@@ -398,6 +398,8 @@ class HarborEnvironmentServerConfig(BaseEnvironmentServerConfig):
     # Verify tasks that declare `artifacts` in a fresh sandbox even when `task.toml` keeps Harbor's shared
     # mode: the agent cannot tamper with the grader. Tasks without artifacts keep their declared mode.
     separate_verifier_for_artifacts: bool = False
+    # Use the task's staged tests when the image was built with a different verifier entry point.
+    use_task_tests_for_separate_verifier: bool = False
     # Grant the task's `[[environment.mcp_servers]]` URL entries to the agent as MCP tool accesses. "off" keeps
     # them in /tmp/.nemo-gym/task.json only; "required" makes an agent that cannot connect fail its seed or its
     # first turn, so a harness without supports_task_tool_context can take a task whose MCP servers are all granted.

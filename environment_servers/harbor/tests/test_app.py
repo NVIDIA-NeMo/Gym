@@ -4362,6 +4362,7 @@ def test_server_config_holds_only_deployment_settings():
         "step_setup_timeout_s",
         "image_pull_retries",
         "separate_verifier_for_artifacts",
+        "use_task_tests_for_separate_verifier",
         "task_mcp_grants",
         "turn_sessions",
         "request_sampling_to_model_calls",
@@ -4900,6 +4901,33 @@ class TestBuiltVerifierImage:
         run = next(c for c in verifier.execs if "test.sh" in c["command"] and "timeout" in c["command"])
         assert "bash /tests/test.sh" in run["command"]
         assert agent.stopped and verifier.stopped
+
+    @pytest.mark.parametrize("attested", [True, False])
+    async def test_task_verifier_scripts_replace_image_tests_before_credentials(self, tmp_path, monkeypatch, attested):
+        toml = SEPARATE_IN_TASK_IMAGE_TOML + '\n[verifier.env]\nJUDGE_KEY = "${JUDGE_KEY}"\n'
+        server, task, agent, verifier = self.built(tmp_path, monkeypatch, toml=toml)
+        server.config.use_task_tests_for_separate_verifier = True
+        server.config.secrets = {"JUDGE_KEY": "synthetic-verifier-key"}
+        original_exec = verifier.exec
+
+        async def check_stage(command, **kwargs):
+            if "sha256sum -c -" in command and not attested:
+                return SandboxExecResult(stdout="", stderr="", return_code=1)
+            return await original_exec(command, **kwargs)
+
+        monkeypatch.setattr(verifier, "exec", check_stage)
+        result = (await run_episode(server, task)).result
+        assert uploaded_file(verifier, "test.sh") == [(task.path / "tests" / "test.sh").read_bytes()]
+        assert all("JUDGE_KEY" not in (call["env"] or {}) for call in agent.execs)
+        if attested:
+            assert result.reward == 1.0 and not result.mask_sample
+            checksum = next(i for i, call in enumerate(verifier.execs) if "sha256sum -c -" in call["command"])
+            (judge,) = [i for i, call in enumerate(verifier.execs) if (call["env"] or {}).get("JUDGE_KEY")]
+            assert checksum < judge
+            assert verifier.execs[judge]["env"]["JUDGE_KEY"] == "synthetic-verifier-key"
+        else:
+            assert result.mask_sample and "could not be verified" in result.failure_reason
+            assert all("JUDGE_KEY" not in (call["env"] or {}) for call in verifier.execs)
 
     async def test_a_built_image_without_test_sh_gets_the_upload_and_one_warning(self, tmp_path, monkeypatch, caplog):
         server, task, _, verifier = self.built(tmp_path, monkeypatch, verifier=VerifierSandbox(owns_tests=False))
