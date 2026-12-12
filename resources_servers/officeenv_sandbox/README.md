@@ -389,7 +389,13 @@ Gym:
   paths in its session folder), OpenClaw's to its documentation, and OpenCode's to its
   instructions file, and it gives the model's ID as `nemo_gym/dummy_model` (the provider and
   model names OpenCode's adapter configures). Terminus 2's names none. Changing those is adapter
-  work as well.
+  work as well;
+- the machine's clock, not the time a row's prompt states (`It is now <time>;`): `date` and file
+  times in the sandbox read it. OpenCode and Codex would also state its date with every model call,
+  OpenCode in its system prompt (`Today's date: <date>`) and Codex in its environment context
+  (`<current_date>`); the OpenCode and Codex configs here set `pin_task_date`, with which they state
+  the date of the row's time instead, the same on every call (see each agent's README). A prompt
+  that states no time, as `sandbox/prepare_rows.py` writes them, gets the date the run started.
 
 The caller check is not a network boundary: a gateway that exposes only MCP and the file API to
 sandboxes would be one.
