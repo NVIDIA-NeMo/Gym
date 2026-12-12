@@ -1004,7 +1004,26 @@ class BuildContainerHelper(BaseModel):
             slurm = slurm | self.config.slurm_run
         return {env_var: str(slurm[key]) for key, env_var in mapping.items() if key in slurm}
 
+    def _missing_launcher_settings(self, *, for_run: bool) -> set[str]:
+        """Settings the warmup and run launcher requires that neither the config nor the environment provides."""
+        env = environ | self._slurm_launcher_env(for_run=for_run)
+        if for_run and self.config.run is not None:
+            env |= {key: str(value) for key, value in self.config.run.env.items()}
+        return {name for name in ("SBATCH_ACCOUNT", "SBATCH_PARTITION") if not env.get(name)}
+
     async def run(self) -> None:
+        # The launcher would only reject these after every build stage has finished.
+        missing = set()
+        if self.config.warmup is not None:
+            missing |= self._missing_launcher_settings(for_run=False)
+        if self.config.run_after_build:
+            missing |= self._missing_launcher_settings(for_run=True)
+        if missing:
+            raise ValueError(
+                f"The warmup and run launcher needs {' and '.join(sorted(missing))}: set slurm.account and "
+                "slurm.partition (for example ++slurm.account=<account>) or export them before building"
+            )
+
         builders: list[BaseBuilder] = []
         if self.config.vllm is not None:
             builders.append(VLLMBuilder(config=self.config.vllm, log_file=self.config.log_file))

@@ -285,6 +285,52 @@ def test_slurm_values_are_validated_before_building(tmp_path):
         )
 
 
+@pytest.mark.parametrize(
+    "stage, source",
+    [
+        ("warmup", None),
+        ("warmup", "slurm"),
+        ("warmup", "environment"),
+        ("warmup", "no partition"),
+        ("run", None),
+        ("run", "slurm_run"),
+        ("run", "run.env"),
+    ],
+)
+async def test_build_checks_launcher_slurm_settings_before_copying(container_config, monkeypatch, stage, source):
+    monkeypatch.delenv("SBATCH_ACCOUNT", raising=False)
+    monkeypatch.delenv("SBATCH_PARTITION", raising=False)
+    container_config.input_container_fpath.write_bytes(b"base image")
+    container_config.slurm = {"partition": "batch"} if source != "no partition" else {"account": "build-account"}
+    run_env = {"MODEL": "/models/test"}
+    if source == "slurm":
+        container_config.slurm["account"] = "build-account"
+    elif source == "environment":
+        monkeypatch.setenv("SBATCH_ACCOUNT", "shell-account")
+    elif source == "slurm_run":
+        container_config.slurm_run = {"account": "run-account"}
+    elif source == "run.env":
+        run_env["SBATCH_ACCOUNT"] = "run-account"
+    if stage == "warmup":
+        container_config.warmup = WarmupConfig(env={"MODEL": "/models/test"})
+    else:
+        container_config.run_after_build = True
+        container_config.run = RunConfig(env=run_env)
+    build = AsyncMock()
+    monkeypatch.setattr(BuildContainerHelper, "_run", build)
+    monkeypatch.setattr(BuildContainerHelper, "_warmup_container", AsyncMock())
+
+    if source in {None, "no partition"}:
+        missing = "SBATCH_ACCOUNT" if source is None else "SBATCH_PARTITION"
+        with pytest.raises(ValueError, match=f"launcher needs {missing}"):
+            await BuildContainerHelper(config=container_config).run()
+        build.assert_not_awaited()
+        assert not container_config.output_container_fpath.exists()
+    else:
+        await BuildContainerHelper(config=container_config).run()
+        build.assert_awaited_once()
+
+
 @pytest.fixture
 def container_config(tmp_path):
     return BuildContainerConfig(
@@ -1034,7 +1080,10 @@ elif tool == "python3":
 def test_cli_preserves_existing_output_unless_overwrite_requested(tmp_path, monkeypatch, mode, overwrite_existing):
     monkeypatch.chdir(tmp_path)
     config = tmp_path / "build.yaml"
-    config.write_text("input_container_fpath: base.sqsh\noutput_container_fpath: output.sqsh\nrun:\n  env: {}\n")
+    config.write_text(
+        "input_container_fpath: base.sqsh\noutput_container_fpath: output.sqsh\n"
+        "slurm:\n  account: build-account\n  partition: batch\nrun:\n  env: {}\n"
+    )
     source = tmp_path / "base.sqsh"
     output = tmp_path / "output.sqsh"
     log = tmp_path / "output.log"
@@ -1195,6 +1244,7 @@ async def test_container_stage_order_and_cleanup(container_config, tmp_path, mon
     container_config.vllm_router = VLLMRouterConfig(repo="router", branch="dev", cpus_per_task=16)
     container_config.mooncake = MooncakeConfig(repo="mooncake", branch="dev", cpus_per_task=32, build_parallel_level=8)
     container_config.warmup = WarmupConfig(env={"MODEL": "/models/nemotron"})
+    container_config.slurm = {"account": "build-account", "partition": "batch"}
     monkeypatch.setattr(build_containers.BaseBuilder, "_preflight_check_git_repo", AsyncMock(return_value="a" * 40))
     stages = []
 
