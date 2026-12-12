@@ -998,6 +998,52 @@ async def test_overwrite_rejects_invalid_destination_without_cleanup(container_c
 
 
 @pytest.mark.parametrize(
+    "log_file, mode",
+    [
+        ("base.sqsh", None),
+        ("output.sqsh", "--overwrite-existing"),
+        ("output.sqsh", "--run-only"),
+        ("base-link.sqsh", None),
+        ("output-link.sqsh", "--overwrite-existing"),
+    ],
+)
+def test_cli_rejects_log_file_that_is_an_image(tmp_path, monkeypatch, capsys, log_file, mode):
+    monkeypatch.chdir(tmp_path)
+    config = tmp_path / "build.yaml"
+    config.write_text(
+        "input_container_fpath: base.sqsh\noutput_container_fpath: output.sqsh\n"
+        f"log_file: {log_file}\nrun:\n  env: {{}}\n"
+    )
+    source = tmp_path / "base.sqsh"
+    output = tmp_path / "output.sqsh"
+    source.write_bytes(b"base image")
+    (tmp_path / "base-link.sqsh").hardlink_to(source)
+    # Without a flag, the build reserves a new output, so only those cases start without one.
+    if mode:
+        output.write_bytes(b"existing image")
+        (tmp_path / "output-link.sqsh").hardlink_to(output)
+    launcher = tmp_path / BENCHMARK / "sbatch_external_vllm.sh"
+    launcher.parent.mkdir(parents=True)
+    launcher.touch()
+    monkeypatch.setattr(
+        build_containers,
+        "get_global_config_dict",
+        lambda: GlobalConfigDictParser().parse(GlobalConfigDictParserConfig(skip_load_from_dotenv=True)),
+    )
+    run_command = AsyncMock(return_value=CommandOutput(returncode=0, output_lines=[]))
+    monkeypatch.setattr(build_containers, "_run_command", run_command)
+    monkeypatch.setattr(sys, "argv", ["gym", "build-containers", "--config", str(config), *([mode] if mode else [])])
+
+    with pytest.raises(SystemExit) as exit_info:
+        cli_main()
+    assert exit_info.value.code == 2
+    assert "log_file must not be a container image" in capsys.readouterr().err
+    assert source.read_bytes() == b"base image"
+    assert (output.read_bytes() == b"existing image") if mode else not output.exists()
+    run_command.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
     "failed_stage", [None, "build-vllm", "build-flashinfer", "build-vllm-router", "build-mooncake", "warmup"]
 )
 async def test_container_stage_order_and_cleanup(container_config, tmp_path, monkeypatch, capsys, failed_stage):

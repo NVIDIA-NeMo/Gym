@@ -174,6 +174,10 @@ class BuildContainerConfig(BaseNeMoGymCLIConfig):
         if not self.log_file:
             self.log_file = self.output_container_fpath.with_suffix(".log")
         self.log_file = self.log_file.resolve()
+        # Builds delete the log before starting and every stage appends to it.
+        for image in (self.input_container_fpath, self.output_container_fpath):
+            if self.log_file == image or (self.log_file.exists() and image.exists() and self.log_file.samefile(image)):
+                raise ValueError(f"log_file must not be a container image: {self.log_file}")
 
 
 class CommandOutput(BaseModel):
