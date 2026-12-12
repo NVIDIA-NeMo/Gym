@@ -162,6 +162,16 @@ class TestEvidence:
 
         assert result["by_limit"] == {"response.metadata.terminus2_outcome=timeout": 1}
 
+    def test_a_scored_harbor_verifier_deadline_is_counted_as_a_timeout(self) -> None:
+        deadline = {"failure_kind": "harbor:verifier_timeout", "reward": 0.0, "mask_sample": False}
+        missing = {"failure_kind": "harbor:missing_reward", "reward": 0.0, "mask_sample": False}
+
+        result = section(deadline, missing)
+
+        assert result["timed_out"] == 1
+        assert result["by_evidence"] == {"typed": 0, "legacy": 1}
+        assert result["by_limit"] == {"failure_kind=harbor:verifier_timeout": 1}
+
     def test_a_completed_terminus_rollout_is_not_timed_out(self) -> None:
         row = {"response": {"metadata": {"terminus2_outcome": "completed"}}, "reward": 1.0}
 
