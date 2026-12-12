@@ -14,9 +14,11 @@
 # limitations under the License.
 
 import json
+import os
 import shlex
 import shutil
 import socket
+import sys
 from pathlib import Path
 from typing import Any, Callable
 from unittest.mock import AsyncMock
@@ -1197,3 +1199,55 @@ async def test_a_cancelled_apptainer_command_is_killed(fake_binary: str, tmp_pat
     assert not is_running(cli.last_pid())
     cli.hang.unlink()
     assert (await provider._run([str(cli.path)], timeout_s=10, daemonize=daemonize))[0] == 0
+
+
+def _env_reporting_apptainer(tmp_path: Path, canary: str) -> tuple[Path, Path]:
+    """A stand-in apptainer that records its env variable names, PATH, and whether the canary value is present."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    report = tmp_path / "report.json"
+    script = bin_dir / "apptainer"
+    script.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os\n"
+        f"json.dump({{'names': sorted(os.environ), 'path': os.environ.get('PATH', ''), "
+        f"'canary_present': {canary!r} in os.environ.values()}}, open({str(report)!r}, 'w'))\n"
+    )
+    script.chmod(0o755)
+    return bin_dir, report
+
+
+@pytest.mark.asyncio
+async def test_cli_env_allowlist_keeps_host_secrets_out_of_the_apptainer_process(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    canary = f"canary-{os.urandom(8).hex()}"
+    monkeypatch.setenv("APPTAINER_TEST_SECRET", canary)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    bin_dir, report = _env_reporting_apptainer(tmp_path, canary)
+    provider = apptainer_provider.ApptainerProvider(bin_path=str(bin_dir), subprocess_env_allowlist=["PATH", "HOME"])
+    # Called through _run: create() needs instance start + probe output a one-line stub cannot fake.
+    rc, _, _ = await provider._run([str(bin_dir / "apptainer")], timeout_s=30)
+    assert rc == 0
+    seen = json.loads(report.read_text())
+    assert set(seen["names"]) <= {"PATH", "HOME"} | _interpreter_added_env()
+    assert "APPTAINER_TEST_SECRET" not in seen["names"]
+    assert seen["path"].startswith(f"{bin_dir}:")
+    assert seen["canary_present"] is False
+
+
+def _interpreter_added_env() -> set[str]:
+    # The python stand-in itself may add these on some platforms; none comes from the host env.
+    return {"__CF_USER_TEXT_ENCODING", "LC_CTYPE", "PWD", "SHLVL", "_"}
+
+
+def test_without_an_allowlist_the_cli_env_is_the_full_host_copy(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("APPTAINER_TEST_VISIBLE", "1")
+    env = apptainer_provider._apptainer_subprocess_env(None, None)
+    assert env == dict(os.environ)
+
+
+@pytest.mark.parametrize("name", ["APPTAINERENV_FOO", "SINGULARITYENV_FOO"])
+def test_allowlist_rejects_container_injection_names(fake_binary: str, name: str) -> None:
+    with pytest.raises(ValueError, match=name):
+        apptainer_provider.ApptainerProvider(subprocess_env_allowlist=["PATH", name])
