@@ -12,6 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import errno
 import json
 import os
 import shlex
@@ -68,6 +69,7 @@ from nemo_gym.environment.scaffold import ScaffoldError
 from nemo_gym.server_runtime.supervisor.server_supervisor import (
     _FORCE_KILL_REAP_TIMEOUT_SEC,
     _GRACEFUL_SHUTDOWN_TIMEOUT_SEC,
+    ServerStartFailedError,
     ServerSupervisor,
     _resolve_server_dir,
 )
@@ -765,6 +767,27 @@ class TestServerSupervisorH2PingSidecar:
         supervisor.wait_for_dry_run_spinup = MagicMock()
         supervisor.start(MagicMock())
         start.assert_not_called()
+
+
+class TestServerSupervisorFreshPortRetry:
+    def test_default_start_moves_to_a_fresh_port_after_a_port_clash(self) -> None:
+        supervisor = ServerSupervisor()
+        starts: list[int] = []
+
+        def start(_config) -> None:
+            starts.append(1)
+            if len(starts) == 1:
+                supervisor._head_server = MagicMock()
+                supervisor._head_server_thread = MagicMock()
+                raise ServerStartFailedError("in use", server_name="head_server", errno=errno.EADDRINUSE)
+
+        supervisor._start = start
+        supervisor._move_to_a_fresh_port = MagicMock(return_value=True)
+
+        supervisor.start(MagicMock())
+
+        assert len(starts) == 2
+        supervisor._move_to_a_fresh_port.assert_called_once()
 
 
 class TestServerSupervisorRayStartup:

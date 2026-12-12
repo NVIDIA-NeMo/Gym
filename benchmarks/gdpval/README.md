@@ -80,7 +80,8 @@ The task sandbox runs on OpenSandbox:
   do not share one by accident
 
 The agent runs inside the sandbox and calls the model and resources servers from there, so pass
-`++use_absolute_ip=true` when the servers' default addresses are not reachable from the sandbox.
+`++use_absolute_ip=true` when the servers' default addresses are not reachable from the sandbox. With a model sidecar
+(see `resources_servers/gdpval/README.md`) it calls only the resources server.
 
 By default deliverables are graded by a **panel** of judges (GPT-5.5, Gemini 3.1
 Pro Preview, Claude Opus 4.8), one sampled per call. See

@@ -17,14 +17,18 @@ from starlette.requests import Request
 
 from nemo_gym.agents import (
     AgentCloseSessionRequest,
+    AgentSeedRejectedError,
     AgentSeedSessionRequest,
     AgentSessionSetupError,
+    ModelSidecarConfig,
     RolloutStopRequest,
     SandboxPythonRuntime,
     SandboxSession,
     check_agent_seed_rejected,
 )
 from nemo_gym.agents.base_responses_api_agent import _AgentSessionRecord
+from nemo_gym.agents.utils import model_sidecar
+from nemo_gym.agents.utils.model_sidecar import ModelSidecar
 from nemo_gym.client import ServerClient
 from nemo_gym.config import ModelServerRef, ResourcesServerRef
 from nemo_gym.core import EpisodeId, NeMoGymResponseCreateParamsNonStreaming, TaskId
@@ -353,6 +357,133 @@ class TestSeed:
 
         providers.connect.assert_not_awaited()
         providers.sandbox.exec.assert_not_awaited()
+
+
+class TestModelSidecar:
+    """On a sandbox with no route to the Model Server the runner calls a sidecar on the sandbox's loopback."""
+
+    @staticmethod
+    def _sidecar(monkeypatch: pytest.MonkeyPatch, events: list[str]) -> AsyncMock:
+        sidecar = ModelSidecar(
+            "http://gym-model:19001", 19000, "rollout", AsyncMock(side_effect=lambda: events.append("shutdown"))
+        )
+        start = AsyncMock(return_value=sidecar)
+        monkeypatch.setattr(f"{APP}.start_model_sidecar", start)
+        return start
+
+    async def test_seed_starts_the_sidecar_after_the_install_and_skips_the_loopback_check(
+        self, providers: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        events: list[str] = []
+        providers.install.side_effect = lambda *args, **kwargs: events.append("install")
+        start = self._sidecar(monkeypatch, events)
+        start.side_effect = lambda *args, **kwargs: events.append("start") or start.return_value
+        monkeypatch.setattr(
+            Terminus2Agent, "resolve_model_base_url", lambda self, name, rollout_id: "http://127.0.0.1:8000/v1"
+        )
+        providers.resolve.return_value = {"opensandbox": {}}
+        agent = _agent(
+            model_sidecar=ModelSidecarConfig(
+                image="test/gym:sidecar", upstream_base_url="https://inference.invalid/v1"
+            )
+        )
+
+        state = await agent._seed_agent_session_state(_seed())
+
+        assert events == ["install", "start"]
+        assert start.await_args.args[0] is providers.sandbox
+        assert start.await_args.kwargs["rollout_id"] == "rollout"
+        assert state.session.model_sidecar is start.return_value
+
+    async def test_a_failed_start_leaves_its_lost_stop_for_the_close_to_report(
+        self, providers: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class UnreadySidecar:
+            """A model sidecar whose server never reports ready and whose stop request is lost."""
+
+            def url(self, port: int) -> str:
+                return f"http://gym-model:{port}"
+
+            async def upload(self, local_path, remote_path) -> None:
+                pass
+
+            async def exec(self, *argv: str, timeout_s: float, on_stdout=None) -> SandboxExecResult:
+                if on_stdout is not None:
+                    await asyncio.Event().wait()
+                if argv[2] == model_sidecar._STOP:
+                    return SandboxExecResult(
+                        stdout="", stderr="stop request lost", return_code=-1, error_type="sandbox"
+                    )
+                return _ok()
+
+        providers.sandbox.sidecar = lambda name: UnreadySidecar()
+        providers.sandbox.started = False
+        # The release after the failed start fails once, so the seed keeps the session for a later close.
+        providers.sandbox.disconnect.side_effect = [ConnectionError("synthetic release failure"), None]
+        model = {"responses_api_models": {"vllm_model": {"model": "served-model"}}}
+        monkeypatch.setattr(f"{APP}.get_global_config_dict", lambda: {"runtime": {}, "policy_model": model})
+        agent = _agent(
+            model_sidecar=ModelSidecarConfig(
+                image="test/gym:sidecar", upstream_base_url="https://inference.invalid/v1", start_timeout_s=0.5
+            )
+        )
+
+        with pytest.raises(AgentSessionSetupError) as caught:
+            await agent._seed_agent_session_state(_seed())
+        closed = await agent._close_agent_session_state(caught.value.state)
+
+        assert isinstance(caught.value.error, TimeoutError)
+        gaps = [(gap.code, gap.detail) for gap in closed.agent_observations.gaps]
+        assert (
+            "model_sidecar_shutdown_failed",
+            "ModelSidecarError: Model sidecar stop request failed (sandbox)",
+        ) in gaps
+        assert providers.sandbox.disconnect.await_count == 2
+
+    async def test_the_runner_calls_the_sidecar_with_the_activation_segments(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        activation = _Activation(
+            monkeypatch,
+            model_sidecar=ModelSidecarConfig(
+                image="test/gym:sidecar", upstream_base_url="https://inference.invalid/v1"
+            ),
+        )
+        activation.state.session.model_sidecar = ModelSidecar("http://gym-model:19001", 19000, "rollout", AsyncMock())
+
+        await activation.respond()
+
+        [payload] = activation.payloads
+        rollout = activation.seed.episode_id.capture_key
+        assert payload["model_base_url"] == f"http://gym-model:19001/ng-rollout/{rollout}/v1"
+
+    async def test_a_borrowed_sandbox_is_required(self, providers: SimpleNamespace, monkeypatch: pytest.MonkeyPatch):
+        self._sidecar(monkeypatch, [])
+        agent = _agent(
+            sandbox_provider="sandbox",
+            sandbox_config={"image": "i", "workdir": "/work"},
+            model_sidecar=ModelSidecarConfig(
+                image="test/gym:sidecar", upstream_base_url="https://inference.invalid/v1"
+            ),
+        )
+
+        with pytest.raises(AgentSeedRejectedError, match="requires a borrowed task sandbox"):
+            await agent._seed_agent_session_state(_seed(borrowed=False))
+
+        providers.connect.assert_not_awaited()
+
+    def test_the_lifetime_must_cover_the_run_and_the_close(self) -> None:
+        with pytest.raises(ValueError, match="must cover the run"):
+            _config(
+                model_sidecar=ModelSidecarConfig(
+                    image="test/gym:sidecar", upstream_base_url="https://inference.invalid/v1", max_lifetime_s=10800
+                )
+            )
+        _config(
+            model_sidecar=ModelSidecarConfig(
+                image="test/gym:sidecar", upstream_base_url="https://inference.invalid/v1"
+            )
+        )
 
 
 def _output(**kwargs) -> dict:

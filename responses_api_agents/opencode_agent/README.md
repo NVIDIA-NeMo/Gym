@@ -828,3 +828,14 @@ activation: `"1"` means no checkpoint or crash caused a relaunch. The session's 
 per launch: `launch`, `reprompted`, `interrupted_tool_calls`, `outcome` (`finished` or `stopped`), `return_code` and
 `paused_s`, the time the activation has spent parked so far. The record of a launch that a restore brought back and the
 activation took over where it was also has `resumed_in_place: true`.
+
+
+### Task-local policy model sidecar
+
+For a borrowed task sandbox, `model_sidecar` serves the policy model from a sidecar of that sandbox, as for
+mini-SWE. OpenCode 1 and OpenCode 2 use the sidecar URL, including the episode's rollout prefix. Local execution is
+rejected. [Sandboxes](../../fern/versions/latest/pages/infrastructure/sandbox/index.mdx#model-server-sidecar) has the
+requirements and an owner and agent example.
+At checkpoints, these sessions use the existing episode restart path instead of restoring the harness in place:
+the sidecar supervisor and its attempt-specific model configuration are not part of OpenCode's exported state.
+MCP grants keep their configured routes and authorization independently of this model route.
