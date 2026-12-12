@@ -4314,6 +4314,51 @@ async def test_failed_native_snapshot_preserves_collected_cli_events(setup):
         await state.close(1)
 
 
+@pytest.mark.parametrize(
+    ("capture", "served", "expected"),
+    [(True, True, "resp_turn_2"), (False, True, None), (True, False, None)],
+    ids=["capture", "capture-off", "no-served-response"],
+)
+async def test_capture_names_the_response_by_the_root_threads_last_served_call(setup, capture, served, expected):
+    agent, sandbox = setup
+    state = await agent._seed_agent_session_state(seed())
+    root = seed().episode_id.capture_key
+
+    def attempt(response_id, *, invocation=root, kind="turn"):
+        record = {"status": 200, "invocation_id": invocation, "request_kind": kind}
+        if served:
+            record["served_response"] = {"response_id": response_id, "status": "completed"}
+        return record
+
+    # A turn call, the compaction summary, the turn call after the summary, then a child thread's call.
+    attempts = [
+        attempt("resp_turn_1"),
+        attempt("resp_summary", kind="compaction"),
+        attempt("resp_turn_2"),
+        attempt("resp_child", invocation=f"{root}.child-thread"),
+    ]
+    original_publish = sandbox.publish
+
+    def publish():
+        original_publish()
+        sandbox.files[f"{sandbox.directory}/model_attempts.jsonl"] = "".join(json.dumps(a) + "\n" for a in attempts)
+
+    sandbox.publish = publish
+    try:
+        with patch.object(agent, "_token_id_capture_enabled", return_value=capture):
+            response = await agent._sandbox_response(
+                state, NeMoGymResponseCreateParamsNonStreaming(input="task"), prompt="task", system=""
+            )
+    finally:
+        await state.close(1)
+    assert response.output[-1].content[0].text == "Fixed"
+    if expected is not None:
+        assert response.id == expected
+    else:
+        assert response.id.startswith("resp_")
+        assert response.id not in {"resp_turn_1", "resp_summary", "resp_turn_2", "resp_child"}
+
+
 @pytest.mark.parametrize("transport_error", ["timed out", "IncompleteRead(0 bytes read, 20 more expected)", None])
 def test_post_header_failure_reaches_outcome_policy(setup, transport_error):
     from nemo_gym.agents import OutcomeAction, agent_outcome_policy
