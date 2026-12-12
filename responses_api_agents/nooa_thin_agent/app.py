@@ -990,13 +990,18 @@ class NOOAThinAgent(SimpleResponsesAPIAgent):
             )
             for c in getattr(episode, "compactions", [])
         ]
-        # A helper call whose summary was never applied still is not a policy turn.
+        # A helper call whose summary was never applied still is not a policy turn. It is "aborted" when the
+        # run ended before the summary could be applied (no policy call started after it), and "failed" when
+        # the agent went on without it.
         applied = {c.helper_response_id for c in getattr(episode, "compactions", [])}
+        last_policy_start = max(
+            (c.started_at for c in episode.model_calls if getattr(c, "purpose", "policy") == "policy"), default=0.0
+        )
         compactions += [
             ContextCompactionObservation(
                 invocation_id=c.invocation_id,
                 trigger="automatic",
-                outcome="failed",
+                outcome="failed" if last_policy_start > (c.completed_at or 0.0) else "aborted",
                 observed_at=c.completed_at,
                 model_calls=helper(str(c.response["id"])),
             )

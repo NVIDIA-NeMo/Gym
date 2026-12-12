@@ -176,6 +176,34 @@ def test_evidence_has_one_invocation_per_id_and_no_model_call_refs():
     assert bundle.gaps == []
 
 
+def test_a_summary_that_was_not_applied_is_failed_or_aborted_by_what_came_after():
+    """A summary the agent went on without is failed; one the end of the run overtook is aborted."""
+    state = NOOAThinSession(
+        request=AgentSeedSessionRequest.model_validate(
+            {
+                "agent_session_id": "s",
+                "episode_id": {"rollout_id": "r-0"},
+                "task_id": {"task_id": "t", "taskset": "probe"},
+            }
+        )
+    )
+
+    def summary(response_id: str, started: float, completed: float) -> ModelCallRecord:
+        answer = {"id": response_id, "output": [MESSAGE], "usage": USAGE}
+        return ModelCallRecord("inv", {"input": []}, answer, 200, started, completed, purpose="compaction")
+
+    episode = _episode()  # two policy calls, each started at 1.0
+    episode.model_calls[1].started_at, episode.model_calls[1].completed_at = 5.0, 6.0
+    episode.model_calls += [summary("early", 2.0, 4.0), summary("late", 6.5, 9.0)]
+    state.episode = episode
+    outcomes = {
+        r.model_calls[0].response_id: r.outcome
+        for r in _agent()._evidence(state).records
+        if r.kind == "context_compaction"
+    }
+    assert outcomes == {"early": "failed", "late": "aborted"}
+
+
 def test_evidence_without_an_episode_records_a_gap():
     state = NOOAThinSession(
         request=AgentSeedSessionRequest.model_validate(
