@@ -27,7 +27,7 @@ from nooa import Agent, strategy
 from nooa.errors import GenerationError, LoopDetectedError
 
 from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming, NeMoGymResponseFunctionToolCall
-from nemo_gym.server_runtime import DirectHTTPToolAccess
+from nemo_gym.server_runtime import DirectHTTPToolAccess, MCPToolAccess
 from nemo_gym.trajectory import AgentInvocation, ToolCallObservation
 from responses_api_agents.nooa_agent import resource_tools
 from responses_api_agents.nooa_agent.config import NOOAInvocationConfig
@@ -268,6 +268,44 @@ async def test_constructs_a_fresh_agent_for_every_rollout() -> None:
     assert FakeAgent.instances == 2
     assert first.episode is not second.episode
     assert first.resource_cookies is not second.resource_cookies
+
+
+@pytest.mark.asyncio
+async def test_mcp_grants_reach_the_agent_class_as_mcp_servers() -> None:
+    runner, _ = make_runner()
+    received: dict[str, Any] = {}
+
+    class MCPServersAgent(FakeAgent):
+        def __init__(self, *, llm: Any, label: str, mcp_servers: dict[str, Any]) -> None:
+            super().__init__(llm=llm, label=label)
+            received.update(mcp_servers)
+
+    async def no_tools(agent: Any, request: NeMoGymResponseCreateParamsNonStreaming) -> object:
+        return "done"
+
+    runner._agent_class = MCPServersAgent
+    runner._invocation_adapter = no_tools
+    grant = MCPToolAccess(
+        name="tools",
+        required=True,
+        connection={"url": "http://resources:8000/mcp", "headers": {"Authorization": "Bearer session-token"}},
+    )
+    result = await runner.run(
+        NOOARunRequest(
+            mcp_accesses=[grant],
+            responses_create_params=NeMoGymResponseCreateParamsNonStreaming(input="task"),
+            model_url_path="/v1/responses",
+        )
+    )
+    assert result.return_value == "done"
+    assert received == {
+        "tools": {
+            "url": "http://resources:8000/mcp",
+            "headers": {"Authorization": "Bearer session-token"},
+            "transport": "streamable-http",
+            "required": True,
+        }
+    }
 
 
 def test_runner_can_execute_inside_sandbox_process() -> None:

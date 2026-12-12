@@ -31,7 +31,7 @@ from aiohttp import ClientResponseError
 from nooa.runtime.hooks import hooks_scope
 
 from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
-from nemo_gym.server_runtime import DirectHTTPToolAccess
+from nemo_gym.server_runtime import DirectHTTPToolAccess, MCPToolAccess
 from nemo_gym.trajectory import AgentEpisode, TrajectoryRecord
 from responses_api_agents.nooa_agent.gym_llm import (
     GymModelClient,
@@ -58,6 +58,8 @@ class NOOARunRequest:
     responses_create_params: NeMoGymResponseCreateParamsNonStreaming
     model_url_path: str
     tool_access: DirectHTTPToolAccess | None = None
+    # MCP tool grants for an agent class that connects MCP servers itself (the invocation's mcp_grants).
+    mcp_accesses: list[MCPToolAccess] = field(default_factory=list)
     model_cookies: dict[str, str] = field(default_factory=dict)
     resource_cookies: dict[str, str] = field(default_factory=dict)
     task_id: str = "unknown"
@@ -268,6 +270,16 @@ class InProcessNOOARunner:
                 raise ValueError(BENCHMARK_POLICY_PATH_OWNED)
             policy_path = self._benchmark_policy_path(request.rollout_id)
             init_kwargs[BENCHMARK_POLICY_PATH] = str(policy_path)
+        if request.mcp_accesses:
+            init_kwargs["mcp_servers"] = {
+                access.name: {
+                    "url": str(access.connection.url),
+                    "headers": dict(access.connection.headers),
+                    "transport": "streamable-http",
+                    "required": access.required,
+                }
+                for access in request.mcp_accesses
+            }
         agent_class = create_agent_class_with_resource_methods(
             self._agent_class,
             dispatcher=dispatcher,

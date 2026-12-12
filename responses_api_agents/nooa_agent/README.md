@@ -64,7 +64,10 @@ gym eval run --config benchmarks/terminal_bench_2_1/nooa.yaml \
 
 Atom's session wraps a strategy failure in `TurnFailedError`; the adapter re-raises the wrapped error so the runner's
 termination policy sees the same CodeAct stops and model rejections it sees from any other NOOA agent. Gym resource
-tools are bound on the harness class, not on Atom's session agent.
+tools are bound on the harness class, not on Atom's session agent, so the model's Python cell cannot call them. A
+recipe whose tasks need tools sets `nooa.mcp_grants: true` (sandboxed mode only): the session's MCP tool grants then go
+to Atom as `mcp_servers`, Atom connects each server before the first prompt, and the model calls a tool as
+`await self.<server>.<tool>(...)`. `benchmarks/gdpval/atom.yaml` runs this way.
 
 The response ID names the last served model response from the root agent. A later child or summary call does not
 replace it. Responses contain the captured model actions only. Atom's structured Python return is retained
@@ -139,14 +142,17 @@ a configured provider, seeding fails before inference. NOOA closes its worker an
 Resources owns their teardown. NOOA stops its own sandboxes, including after failed or cancelled runtime setup.
 
 `network_access` controls agent-owned sandboxes: `inherit` keeps provider defaults, `model_only` allows the model
-host, and `model_and_tools` also allows the tool hosts of direct HTTP grants. Restricted modes require an offline runtime bundle
+host, and `model_and_tools` also allows the tool hosts of direct HTTP grants and, with `nooa.mcp_grants`, of MCP
+grants. Restricted modes require an offline runtime bundle
 and a provider that enforces network policies. Required tool grants blocked by `model_only`, conflicting explicit
 network policies, unsupported providers and restricted settings on borrowed sandboxes are rejected before creation.
 
-NOOA accepts at most one direct HTTP tool grant. Required MCP grants are rejected; optional MCP grants are
-ignored, so an optional direct HTTP alternative still works. Atom pairings that require MCP tools are unsupported.
-MCP support is deferred until both the generic NOOA and Atom paths can use NeMo Gym's shared aiohttp transport.
-No HTTPX transport exception is introduced. Existing MCP support in other NeMo Gym harnesses is unchanged.
+NOOA accepts at most one direct HTTP tool grant. Without `nooa.mcp_grants`, required MCP grants are rejected and
+optional MCP grants are ignored, so an optional direct HTTP alternative still works. With `nooa.mcp_grants: true`,
+which needs `execution_mode: sandboxed` and an agent class with an `mcp_servers` parameter (Atom), the session's MCP
+grants go to the agent class, whose own MCP client connects them from the sandbox process of that rollout. The agent
+server itself opens no MCP connection, so NeMo Gym's shared aiohttp transport stays the only one in the server.
+MCP for the generic NOOA path and for embedded mode is deferred until both can use that shared transport.
 
 When `runtime_wheelhouse` is supplied, its wheels, Python archive, source identity and platform define the worker
 runtime. The controller uses the bundle directly and needs neither Git nor a checkout. It validates the bundle's

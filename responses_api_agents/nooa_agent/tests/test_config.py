@@ -52,6 +52,11 @@ async def invoke(agent: Agent, request: NeMoGymResponseCreateParamsNonStreaming)
     return agent, request
 
 
+class MCPServersAgent(Agent):
+    def __init__(self, *, llm: Any, mcp_servers: dict[str, Any] | None = None) -> None:
+        super().__init__(llm=llm)
+
+
 def synchronous_adapter(agent: Agent, request: NeMoGymResponseCreateParamsNonStreaming) -> object:
     return agent, request
 
@@ -312,3 +317,14 @@ def test_runtime_wheelhouse_expands_user_and_resolves_absolute_path(
         ).runtime_wheelhouse_musl
         == tmp_path / "musl-runtime"
     )
+
+
+def test_mcp_grants_need_sandboxed_mode_and_an_agent_class_that_takes_mcp_servers() -> None:
+    with pytest.raises(ValidationError, match="mcp_grants requires execution_mode: sandboxed"):
+        invocation_config(mcp_grants=True)
+    with pytest.raises(ValueError, match="has no mcp_servers parameter"):
+        validate_invocation(invocation_config(mcp_grants=True, execution_mode="sandboxed"))
+    agent_class, _ = validate_invocation(
+        invocation_config(agent_class=f"{__name__}:MCPServersAgent", mcp_grants=True, execution_mode="sandboxed")
+    )
+    assert agent_class is MCPServersAgent
