@@ -1,0 +1,37 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+nooa_thin_agent:
+  responses_api_agents:
+    nooa_thin_agent:
+      entrypoint: app.py
+      num_workers: 1
+      model_server:
+        type: responses_api_models
+        name: policy_model
+      # NOOA agent to run: module:Class with (llm, run_command) constructor args.
+      agent: nooa_bench.gym:ShellAgent
+      agent_kwargs: {}            # e.g. {turn_method: handle_orchestrate} for nooa_atom.gym:AtomHarness
+      # The policy model, required for every run: set them in the run's config or as
+      # ++<instance>.responses_api_agents.nooa_thin_agent.<key>=<value> overrides.
+      context_window: ???         # served context window in tokens; NOOA's context planner budget
+      max_output_tokens: ???      # reply cap, sent on every model call
+      temperature: ???            # sent on every model call
+      top_p: ???                  # sent on every model call
+      reasoning_effort: ???       # none, minimal, low, medium, high or max; none sends no reasoning setting
+      media_inputs: ???           # what the policy accepts: image, pdf; [] is text only
+      # embedded: NOOA runs in this server and shells into the sandbox.
+      # sandboxed: NOOA runs inside the sandbox as `python -m nooa_bench.gym_worker`.
+      execution_mode: sandboxed
+      # Set artifacts_dir for a run you may need to examine: NOOA's trace of each sandboxed rollout is copied
+      # to <artifacts_dir>/<rollout_id>/. Without it nothing of NOOA's own records leaves the sandbox.
+      artifacts_dir: null
+      artifact_sessions: false    # with artifacts_dir: also keep the agent's session records (Atom)
+      runtime_python: null
+      # Sandboxed mode: another NOOA commit, and other repositories that hold the agent (see the README).
+      nooa_source: null           # {commit: <40 hex>} or {repository: <url>, commit: <40 hex>}
+      agent_sources: []           # [{repository: <url>, commit: <40 hex>, packages: [...], import_paths: [...]}]
+      runtime_constraints: null   # requirement lines that pin the sandbox environment of such a run
+      timeout: 900
+      close_timeout: 30
+      max_policy_calls: null
+      shell_timeout_seconds: 180

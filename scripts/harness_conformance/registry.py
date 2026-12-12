@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import math
 import os
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -132,6 +133,79 @@ def _prepare_crewai() -> None:
     from .ci import _build_crewai_sandbox_runtime
 
     _build_crewai_sandbox_runtime()
+
+
+_NOOA_THIN_ATOM = {
+    "probe": ".nooa_thin:AtomProbe",
+    "harness_overrides": {
+        "execution_mode": "embedded",
+        "agent": "nooa_atom.gym:AtomHarness",
+        "agent_kwargs": {
+            "turn_method": "handle_batch",
+            "benchmark_policy": "no_reflection_no_titles_v1",
+            "experimental_done_reflection": False,
+            "benchmark_allow_session_titles": False,
+        },
+    },
+}
+
+# Atom with no shell of its own in the task: every command goes through the environment's HTTP tool.
+_NOOA_THIN_ATOM_TOOLS = {
+    **_NOOA_THIN_ATOM,
+    "probe": ".nooa_thin:AtomToolProbe",
+    "session": {"tool_transports": ["direct_http"]},
+    "task_overrides": {
+        "responses_create_params": {
+            "tools": [
+                {
+                    "type": "function",
+                    "name": "bash",
+                    "strict": False,
+                    "description": "Run a shell command.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"command": {"type": "string"}},
+                        "required": ["command"],
+                    },
+                }
+            ]
+        }
+    },
+}
+
+
+def _nooa_thin_settings(timeout: float) -> dict:
+    """Base settings for the thin NOOA agent; two environment variables choose the agent and the mode."""
+    from omegaconf import OmegaConf
+
+    agent = {"atom": _NOOA_THIN_ATOM, "atom_tools": _NOOA_THIN_ATOM_TOOLS}.get(
+        os.environ.get("NOOA_THIN_CONFORMANCE_AGENT", ""), {}
+    )
+    # NOOA_THIN_CONFORMANCE_MODE=sandboxed runs NOOA's worker in the task sandbox, under Gym's supervisor.
+    mode = os.environ.get("NOOA_THIN_CONFORMANCE_MODE", "embedded")
+    # The agent requires the policy model to be declared; the scripted model server accepts any values.
+    overrides = {
+        "context_window": 131072,
+        "max_output_tokens": 8192,
+        "temperature": 1.0,
+        "top_p": 1.0,
+        "reasoning_effort": "none",
+        "media_inputs": [],
+        "timeout": timeout,
+        "execution_mode": mode,
+        # The suite's sandbox is this host, so an agent with a shell of its own (Atom) acts where the
+        # task may act. A deployment leaves this false, which refuses such an agent in embedded mode.
+        "embedded_local_shell": True,
+    }
+    # The suite's sandbox is this host, so the worker can use this interpreter. With
+    # NOOA_THIN_CONFORMANCE_RUNTIME=staged the agent builds and installs NOOA's private runtime instead.
+    if os.environ.get("NOOA_THIN_CONFORMANCE_RUNTIME") != "staged":
+        overrides["runtime_python"] = sys.executable
+    # NOOA_THIN_CONFORMANCE_ARTIFACTS=<dir> also collects NOOA's own trace of each sandboxed rollout there.
+    if os.environ.get("NOOA_THIN_CONFORMANCE_ARTIFACTS"):
+        overrides["artifacts_dir"] = os.environ["NOOA_THIN_CONFORMANCE_ARTIFACTS"]
+    merged = OmegaConf.merge(agent, {"harness_overrides": overrides})
+    return OmegaConf.to_container(merged)
 
 
 HARNESSES = {
@@ -418,6 +492,29 @@ HARNESSES = {
             },
             "pop_fields": ["model", "concurrency"],
             "session": {"harness_overrides": None, "sandbox_backend": "conformance_local"},
+        },
+    ),
+    "nooa_thin": HarnessDefinition(
+        agent="NOOAThinAgent",
+        runtime_metadata={"execution_mode": "embedded"},
+        # NOOA_THIN_CONFORMANCE_AGENT=atom (or atom_tools) runs Atom instead of the shell agent, with the same adapter.
+        base_settings=lambda directory, timeout: _nooa_thin_settings(timeout),
+        scenario_settings={
+            # NOOA's TokenBudgetSummarizer compacts once a request's reported input passes the budget.
+            "context_compaction": lambda scenario: {
+                "harness_overrides": {"context_window": 32768, "agent_kwargs": {"summarize_above": 26000}},
+                "probe_overrides": {
+                    "responses": [
+                        *[
+                            {"kind": "tool", "input_tokens": 500, "output_tokens": 8}
+                            for _ in range(scenario.tool_steps - 1)
+                        ],
+                        {"kind": "tool", "input_tokens": 27000, "output_tokens": 8},
+                        {"kind": "summary", "input_tokens": 500, "output_tokens": 11},
+                        {"kind": "final", "input_tokens": 100, "output_tokens": 8},
+                    ]
+                },
+            }
         },
     ),
     "miniswe_sandboxed": HarnessDefinition(

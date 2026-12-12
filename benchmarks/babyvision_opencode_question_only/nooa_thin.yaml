@@ -1,0 +1,67 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# BabyVision (388 visual puzzles, the bare question) with a NOOA agent through the thin integration
+# (nooa_thin_agent). Experimental: it exists to run a real benchmark whose task carries an image.
+#
+# The environment is the visual-coding resources server: it lends each task a sandbox and a judge model
+# grades the final answer. The task's image arrives in the user message; the thin agent hands it to
+# NOOA's worker, and the agent sees it with the question. NOOA's runtime is built on the agent server and
+# uploaded, so the sandbox needs no network beyond the model server.
+#
+# Not comparable to the OpenCode pairing of this benchmark: the sandbox image is whatever
+# VISUAL_CODING_NOOA_SANDBOX_IMAGE names (default: a plain Python image, without the picture toolkit of
+# resources_servers/visual_coding_opencode/sandbox_image), and the judge is the run's own choice.
+#
+# The policy model must be declared: set the settings marked ??? in the run's config or as
+# ++babyvision_nooa_thin_agent.responses_api_agents.nooa_thin_agent.<key>=<value> overrides.
+config_paths:
+  - resources_servers/visual_coding_opencode/configs/visual_coding_opencode.yaml
+  - responses_api_agents/nooa_thin_agent/configs/nooa_thin_agent.yaml
+
+visual_coding_opencode_agent: null
+
+visual_coding_opencode:
+  resources_servers:
+    visual_coding_opencode:
+      sandbox_config:
+        image: ${oc.env:VISUAL_CODING_NOOA_SANDBOX_IMAGE,python:3.12-slim-bookworm}
+
+babyvision_nooa_thin_agent:
+  _inherit_from: nooa_thin_agent
+  responses_api_agents:
+    nooa_thin_agent:
+      host: 127.0.0.1
+      # Atom under its benchmark policy, as in benchmarks/terminal_bench_2_1/nooa_thin.yaml.
+      agent: nooa_atom.gym:AtomHarness
+      agent_kwargs:
+        turn_method: handle_batch
+        benchmark_policy: no_reflection_no_titles_v1
+        experimental_done_reflection: false
+        benchmark_allow_session_titles: false
+      execution_mode: sandboxed
+      context_window: ???
+      max_output_tokens: ???
+      temperature: ???
+      top_p: ???
+      reasoning_effort: ???
+      # The task is a picture: a run that cannot take images is refused.
+      media_inputs: [image]
+      # The benchmark's budget for one task, as for OpenCode.
+      timeout: 1800
+      close_timeout: 30
+      max_policy_calls: null
+      datasets:
+      - name: babyvision_opencode_question_only
+        type: benchmark
+        jsonl_fpath: benchmarks/babyvision_opencode_question_only/data/babyvision_opencode_question_only_benchmark.jsonl
+        prepare_script: benchmarks/babyvision_opencode_question_only/prepare.py
+        prepare_dependencies: [pillow]
+        num_repeats: 1
+
+visual_coding_opencode_environment_server:
+  environment_servers:
+    single_agent_turn_legacy:
+      agent_server:
+        type: responses_api_agents
+        name: babyvision_nooa_thin_agent

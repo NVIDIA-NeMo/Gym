@@ -1,0 +1,80 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# SWE-bench Pro on the thin NOOA agent running Atom inside the task sandbox.
+# Same shape as hermes.yaml: resources server + agent + single_agent_turn_legacy environment.
+# Supply the policy model (vllm_model with sampling_overrides) and `model_call_capture_dir`
+# from the run's own config. The agent server builds NOOA's runtime for each task image's
+# platform (glibc or musl) and installs it at seed; the sandbox needs no network.
+
+config_paths:
+  - resources_servers/swebench_pro/configs/swebench_pro.yaml
+  - responses_api_agents/nooa_thin_agent/configs/nooa_thin_agent.yaml
+  - environment_servers/single_agent_turn_legacy/configs/single_agent_turn_legacy.yaml
+
+swebench_pro_nooa_thin_resources_server:
+  _inherit_from: swebench_pro_resources_server
+  resources_servers:
+    swebench_pro:
+      allowed_agents: [nooa_thin_agent]
+      # Same verification budget as the PR480 nooa_agent runs (swebench_pro_nooa_resources_server),
+      # so thin-vs-thick comparisons differ only in the integration layer.
+      verification_attempt_timeout: 4500
+      verification_total_timeout: 9600
+      datasets:
+        - name: swebench_pro
+          type: benchmark
+          jsonl_fpath: benchmarks/swebench/data/swebench_pro_benchmark.jsonl
+          prepare_script: benchmarks/swebench/pro/prepare.py
+          num_repeats: 1
+      sandbox_config:
+        # Outlives the episode deadline below (34,200 s) with half an hour to spare.
+        ttl_s: 36000
+        ready_timeout_s: 1200
+        resources:
+          cpu: 4
+          memory_mib: 61440
+          disk_gib: 30
+        provider_options:
+          resource_requests:
+            cpu: 4
+            memory_mib: 61440
+            disk_gib: 30
+        metadata:
+          benchmark: swebench-pro
+
+swebench_pro_nooa_thin_agent:
+  _inherit_from: nooa_thin_agent
+  responses_api_agents:
+    nooa_thin_agent:
+      resources_server:
+        type: resources_servers
+        name: swebench_pro_nooa_thin_resources_server
+      agent: nooa_atom.gym:AtomHarness
+      agent_kwargs:
+        # Same settings as the thick nooa_agent comparison arm (benchmarks/*/atom.yaml). Atom runs
+        # under its benchmark policy, which AtomHarness requires in a Gym run.
+        turn_method: handle_batch
+        benchmark_policy: no_reflection_no_titles_v1
+        experimental_done_reflection: false
+        benchmark_allow_session_titles: false
+      execution_mode: sandboxed
+      # Worker ceiling, the same as the PR480 nooa_agent runs. The episode deadline below is sized around it.
+      timeout: 21420
+      close_timeout: 30
+      max_policy_calls: null
+
+swebench_pro_nooa_thin:
+  _inherit_from: single_agent_turn_legacy
+  environment_servers:
+    single_agent_turn_legacy:
+      # One deadline bounds seed + agent + verify + close. Budget: sandbox ready 1,200 + runtime staging
+      # ~600 + agent 21,420 + verification 9,600 (above) + close and slack ~1,380 = 34,200 s (9.5 h).
+      # The default 21,600 s would cut off verification of any task that used its full agent budget.
+      default_episode_timeout_seconds: 34200
+      resources_server:
+        type: resources_servers
+        name: swebench_pro_nooa_thin_resources_server
+      agent_server:
+        type: responses_api_agents
+        name: swebench_pro_nooa_thin_agent
