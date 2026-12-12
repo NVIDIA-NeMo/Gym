@@ -14,6 +14,7 @@ from nemo_gym.trajectory import (
     ContextCompactionObservation,
     ToolCallObservation,
 )
+from responses_api_agents.openclaw_agent.app import parse_openclaw_session_items
 from responses_api_agents.openclaw_agent.observability import (
     build_openclaw_observation_tree,
     build_openclaw_observations,
@@ -242,6 +243,48 @@ def test_duplicate_tool_ids_are_ambiguous_and_do_not_imply_success() -> None:
 
     assert _records(bundle, ToolCallObservation) == []
     assert "tool_call_identity_ambiguous" in {gap.code for gap in bundle.gaps}
+
+
+def test_a_call_to_a_tool_openclaw_does_not_offer_is_recorded_as_a_failed_tool_call() -> None:
+    events = [
+        {
+            "type": "message",
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "toolCall", "id": "call-1", "name": "read", "arguments": {"path": "in"}}],
+            },
+        },
+        {
+            "type": "message",
+            "message": {
+                "role": "toolResult",
+                "toolCallId": "call-1",
+                "toolName": "read",
+                "content": [{"type": "text", "text": "42"}],
+                "isError": False,
+            },
+        },
+        # OpenClaw keeps the result of the call it could not serve, and not the call.
+        {
+            "type": "message",
+            "message": {
+                "role": "toolResult",
+                "toolCallId": "call-2",
+                "toolName": "glob",
+                "content": [{"type": "text", "text": "Tool glob not found"}],
+                "isError": True,
+            },
+        },
+    ]
+    conversation = parse_openclaw_session_items(events, include_input=True)
+
+    bundle = build_openclaw_observations("session-1", conversation, events, transcript_available=True)
+
+    assert [(tool.tool_call_id, tool.tool_name, tool.status) for tool in _records(bundle, ToolCallObservation)] == [
+        ("call-1", "read", "completed"),
+        ("call-2", "glob", "failed"),
+    ]
+    assert "tool_result_unowned" not in {gap.code for gap in bundle.gaps}
 
 
 def test_extracts_parallel_tool_intervals_and_compaction() -> None:

@@ -38,7 +38,7 @@ from nemo_gym.core import (
     NeMoGymResponseFunctionToolCall,
     NeMoGymResponseOutputMessage,
 )
-from nemo_gym.trajectory import AgentInvocation, ObservationGap
+from nemo_gym.trajectory import AgentInvocation, ObservationGap, transcript_to_atif
 from responses_api_agents.openclaw_agent.app import (
     OpenClawAgent,
     OpenClawAgentConfig,
@@ -284,6 +284,82 @@ class TestParseOpenclawSession:
         assert isinstance(items[2], NeMoGymResponseOutputMessage)
         assert items[2].content[0].text == "The answer is 6."
 
+    def _session_with_a_result_for_a_call_openclaw_left_out(self) -> str:
+        """One model call asks for ``read`` and ``glob``; OpenClaw offers no ``glob`` and keeps only its result."""
+        return "\n".join(
+            [
+                self._msg("user", [{"type": "text", "text": "find the tests"}]),
+                self._msg(
+                    "assistant", [{"type": "toolCall", "id": "c1", "name": "read", "arguments": {"path": "README"}}]
+                ),
+                self._msg("toolResult", [{"type": "text", "text": "readme"}], toolCallId="c1", toolName="read"),
+                self._msg(
+                    "toolResult", [{"type": "text", "text": "Tool glob not found"}], toolCallId="c2", toolName="glob"
+                ),
+                self._msg("assistant", [{"type": "text", "text": "No tests."}]),
+            ]
+        )
+
+    def test_a_result_whose_call_openclaw_left_out_gets_its_call_back(self) -> None:
+        items = parse_openclaw_session(self._session_with_a_result_for_a_call_openclaw_left_out())
+
+        assert [(type(item), getattr(item, "call_id", None)) for item in items] == [
+            (NeMoGymResponseFunctionToolCall, "c1"),
+            (NeMoGymResponseFunctionToolCall, "c2"),
+            (NeMoGymFunctionCallOutput, "c1"),
+            (NeMoGymFunctionCallOutput, "c2"),
+            (NeMoGymResponseOutputMessage, None),
+        ]
+        restored = items[1]
+        assert (restored.name, restored.arguments, restored.status) == ("glob", "", "incomplete")
+        assert items[3].output == "Tool glob not found"
+
+    def test_a_transcript_with_a_restored_call_exports_as_a_partial_trajectory(self) -> None:
+        events = parse_openclaw_session_events(self._session_with_a_result_for_a_call_openclaw_left_out())
+        conversation = parse_openclaw_session_items(events, include_input=True)
+
+        trajectory = transcript_to_atif(
+            conversation[:1], conversation[1:], session_id="s", agent_name="openclaw", agent_version="1"
+        )
+
+        step = next(step for step in trajectory.steps if step.tool_calls)
+        assert [(call.tool_call_id, call.function_name, call.arguments) for call in step.tool_calls] == [
+            ("c1", "read", {"path": "README"}),
+            ("c2", "glob", {}),
+        ]
+        assert [(result.source_call_id, result.content) for result in step.observation.results] == [
+            ("c1", "readme"),
+            ("c2", "Tool glob not found"),
+        ]
+        conversion = trajectory.extra["nemo_gym"]["conversion"]
+        assert (conversion["status"], conversion["reasons"], conversion["open_tool_calls"]) == (
+            "partial",
+            ["unparsable_arguments"],
+            [],
+        )
+
+    def test_a_restored_call_of_a_result_before_any_assistant_message_follows_the_input(self) -> None:
+        events = parse_openclaw_session_events(
+            "\n".join(
+                [
+                    self._msg("user", [{"type": "text", "text": "find the tests"}]),
+                    self._msg("toolResult", [{"type": "text", "text": "x"}], toolCallId="c1", toolName="glob"),
+                ]
+            )
+        )
+
+        user, call, result = parse_openclaw_session_items(events, include_input=True)
+
+        assert isinstance(user, NeMoGymEasyInputMessage)
+        assert (call.call_id, call.name, result.call_id) == ("c1", "glob", "c1")
+
+    def test_a_result_that_names_no_tool_and_has_no_call_stays_as_it_is(self) -> None:
+        line = self._msg("toolResult", [{"type": "text", "text": "42"}], toolCallId="c9")
+
+        (result,) = parse_openclaw_session(line)
+
+        assert isinstance(result, NeMoGymFunctionCallOutput)
+
     @pytest.mark.parametrize("separator", ["\u0085", "\u2028", "\u2029"])
     def test_unicode_separators_survive_in_tool_results_and_final_answers(self, separator: str) -> None:
         text = f"first{separator}second"
@@ -300,7 +376,7 @@ class TestParseOpenclawSession:
         transcript = "".join(json.dumps(event, ensure_ascii=False) + "\r\n" for event in events)
 
         assert parse_openclaw_session_events(transcript) == events
-        result, answer = parse_openclaw_session(transcript)
+        _restored_call, result, answer = parse_openclaw_session(transcript)
         assert result.output == text
         assert answer.content[0].text == text
 
