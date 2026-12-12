@@ -841,6 +841,12 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
                 )
             stage = "return"
 
+        if agent_response is not None:
+            # Verification may extract an answer for scoring; the agent owns the training evidence.
+            verification = verification.model_copy(
+                update={"response": agent_response, "terminal_response_id": agent_response.terminal_response_id}
+            )
+
         # Every path ends here, at the return stage.
         # Record the result so a restore never runs a state-changing verification twice,
         # and park before the final cleanup, so a replacement restored here does not end before resume.
