@@ -94,6 +94,7 @@ from nemo_gym.orchestration.executors.slurm.resume_script import (
 from nemo_gym.orchestration.executors.utils import flatten_export_args, flatten_run_args, render_target_args
 from nemo_gym.orchestration.exports import effective_exports, export_install_extras, export_run_settings
 from nemo_gym.orchestration.jobs import EVAL_SUCCEEDED_FILENAME, LOGS_DIRNAME, ROLLOUTS_FILENAME, LogSource
+from nemo_gym.orchestration.service_refs import service_host_env_var
 
 
 _SCRIPT_TEMPLATE = """\
@@ -1493,6 +1494,14 @@ def build_sbatch_script(
     policy_type = config.driver.policy_model_type
     extra_flags = [f"--model-type {shlex.quote(policy_type)}"] if config.driver.policy_model and policy_type else []
     driver_env = dict(config.driver.env)
+    for name in config.deferred_host_services:
+        # The host is the node answering the service's API, which only the running job knows.
+        service = config.services[name]
+        if service.node_pool is not None:
+            first_node = offsets[service.node_pool][0]
+        else:
+            first_node = _vllm_api_node(service, compute, driver_node, total_nodes) or 0
+        driver_env[service_host_env_var(name)] = f"{RUNTIME_ENV_PREFIX}gym_nodes[{first_node}]"
     if instrumented:
         driver_env = {
             **driver_telemetry_env(

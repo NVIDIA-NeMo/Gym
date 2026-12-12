@@ -32,7 +32,13 @@ import pytest
 from hydra.core.override_parser.overrides_parser import OverridesParser
 from omegaconf import OmegaConf
 
-from nemo_gym.orchestration.api import NodePool, RayServiceConfig, SubmitConfig, VllmPDTierConfig
+from nemo_gym.orchestration.api import (
+    DeclarativeServiceConfig,
+    NodePool,
+    RayServiceConfig,
+    SubmitConfig,
+    VllmPDTierConfig,
+)
 from nemo_gym.orchestration.executors.otel import COLLECTOR_SERVICE_NAME
 from nemo_gym.orchestration.executors.script_templates import (
     RAY_SYMMETRIC_RUN_CLUSTER_WAIT_TIMEOUT_S,
@@ -1741,6 +1747,14 @@ def test_validate_mounts_local_passes_when_src_exists(tmp_path):
     _validate_mounts(config, LocalConnection())
 
 
+def test_validate_mounts_skips_a_declarative_service(tmp_path):
+    config = _make_submit_config_with_mounts(driver_mounts=[f"{tmp_path}:/data"])
+    config.services["hosted"] = DeclarativeServiceConfig(
+        type="openai_compatible", base_url="https://grader.example.com/v1", model="g"
+    )
+    _validate_mounts(config, LocalConnection())
+
+
 def test_validate_mounts_local_raises_for_missing_src(tmp_path):
     src = str(tmp_path / "nonexistent")
     config = _make_submit_config_with_mounts(driver_mounts=[f"{src}:/data"])
@@ -2858,6 +2872,32 @@ def test_the_driver_goes_to_the_policys_node_when_services_are_pinned(tmp_path):
     assert '--nodelist="${gym_nodes[1]}" --nodes=1 --ntasks=1' in driver
 
 
+def test_a_reference_to_an_unpinned_multi_node_service_reaches_its_api_node_not_the_drivers(tmp_path):
+    # The policy is pinned to the second pool, so the driver runs on node 1. The unpinned judge spans both nodes and
+    # answers on node 0, so `localhost` would be a node where no judge listens.
+    judge = {**_vllm(9000, None, tensor_parallel_size=4), "number_of_instances": 2}
+    judge.pop("node_pool")
+    config = SubmitConfig.model_validate(
+        {
+            "services": {"policy": _vllm(8000, "aux", tensor_parallel_size=4), "judge": judge},
+            "compute": {"hsg": {"type": "slurm", "account": "acct", "node_pools": _TWO_POOLS}},
+            "driver": {
+                "container": "gym:latest",
+                "policy_model": "policy",
+                "benchmarks": {"b": {"run": {"judge_url": "service:judge.url", "judge_host": "service:judge.host"}}},
+            },
+            "job": {"output_path": str(tmp_path / "jobs")},
+        }
+    )
+    script = build_sbatch_script(config, "b", config.driver.benchmarks["b"], config.compute["hsg"], tmp_path / "b")
+    driver = next(line for line in script.splitlines() if "--output=logs/driver-$SLURM_JOB_ID.log" in line)
+    assert '--nodelist="${gym_nodes[1]}" --nodes=1 --ntasks=1' in driver
+    assert "GYM_SERVICE_JUDGE_HOST=${gym_nodes[0]} " in script
+    assert "'+judge_url=http://${oc.env:GYM_SERVICE_JUDGE_HOST}:9000/v1'" in script
+    assert "'+judge_host=${oc.env:GYM_SERVICE_JUDGE_HOST}'" in script
+    assert "GYM_SERVICE_POLICY_HOST" not in script
+
+
 def _per_node_services():
     services = _pd_services(server_per_node=True)
     for tier in ("prefill", "decode"):
@@ -3810,3 +3850,23 @@ def test_a_benchmark_without_a_target_saves_the_config_it_always_did(tmp_path):
         .target
         == "/data/bmb"
     )
+
+
+def test_a_referenced_pinned_service_host_reaches_the_driver_and_the_hydra_override(tmp_path):
+    config = SubmitConfig.model_validate(
+        {
+            "services": {
+                "policy": _vllm(8000, "gpu", tensor_parallel_size=4),
+                "scorer": _vllm(8001, "aux", tensor_parallel_size=4),
+            },
+            "compute": {"hsg": {"type": "slurm", "account": "acct", "node_pools": _TWO_POOLS}},
+            "driver": {"container": "gym:latest", "benchmarks": {"b": {"run": {"judge_url": "service:scorer.url"}}}},
+            "job": {"output_path": str(tmp_path / "jobs")},
+        }
+    )
+    script = build_sbatch_script(
+        config, "b", config.driver.benchmarks["b"], config.compute["hsg"], tmp_path / "jobs" / "b"
+    )
+    assert "GYM_SERVICE_SCORER_HOST=${gym_nodes[1]} " in script
+    assert "'+judge_url=http://${oc.env:GYM_SERVICE_SCORER_HOST}:8001/v1'" in script
+    assert "GYM_SERVICE_POLICY_HOST" not in script
