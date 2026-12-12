@@ -102,6 +102,56 @@ def classify_opencode_run(
     return OpenCodeRunOutcome(status="completed")
 
 
+def empty_reply_session_id(export: dict[str, Any], *, cleanup: CleanupReceipt | None) -> str | None:
+    """Return the resumable session ID when OpenCode exited cleanly on a hollow final assistant turn.
+
+    A hollow turn has no non-whitespace visible text and no tool calls while finishing with ``length``
+    (for example, reasoning exhausted ``max_output_tokens``) or ``stop`` (for example, an empty reply right
+    after context compaction), and no assistant message carries a provider error.
+    """
+    if (
+        cleanup is None
+        or cleanup.get("return_code") != 0
+        or cleanup.get("timed_out")
+        or not cleanup.get("cleanup_confirmed")
+    ):
+        return None
+    session_id = export.get("session_id")
+    if not isinstance(session_id, str) or not session_id.strip():
+        return None
+    messages = export.get("messages")
+    if not isinstance(messages, list):
+        return None
+    assistants = [
+        message
+        for message in messages
+        if isinstance(message, dict)
+        and isinstance(message.get("info"), dict)
+        and message["info"].get("role") == "assistant"
+    ]
+    if not assistants:
+        return None
+    for message in assistants:
+        if message["info"].get("error"):
+            return None
+    last = assistants[-1]
+    finish = last["info"].get("finish")
+    if finish not in {"length", "stop"}:
+        return None
+    parts = last.get("parts") or []
+    if any(isinstance(part, dict) and part.get("type") == "tool" for part in parts):
+        return None
+    if any(
+        isinstance(part, dict)
+        and part.get("type") == "text"
+        and isinstance(part.get("text"), str)
+        and part["text"].strip()
+        for part in parts
+    ):
+        return None
+    return session_id
+
+
 def opencode_error_event(stdout: str) -> str | None:
     """Return the first explicit OpenCode error event, which an interrupted checkpoint must not hide."""
     error = opencode_error_event_error(stdout)
