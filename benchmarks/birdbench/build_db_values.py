@@ -80,14 +80,35 @@ def _all_foreign_keys(
     """["table.from_col = ref_table.to_col", ...] across every table in this database.
 
     ``column_ref(table, column)`` renders one side of each pair (plain ``table.column`` by default).
+
+    A key declared without referenced columns (``REFERENCES parent``) refers to the parent's primary key, and
+    ``foreign_key_list`` reports its ``to`` column as None; each column of such a key is paired with the parent's
+    primary-key column at the same position. A key that can't be resolved that way (a parent without a primary key, or
+    one with a different number of columns) is left out rather than shown with a ``None`` column.
     """
     foreign_keys: List[str] = []
     for table_name in table_names:
         cur.execute(f"PRAGMA foreign_key_list('{table_name}')")
-        for row in cur.fetchall():
-            ref_table, from_col, to_col = row[2], row[3], row[4]
+        rows = cur.fetchall()
+        key_sizes: dict[int, int] = {}
+        for row in rows:
+            key_sizes[row[0]] = key_sizes.get(row[0], 0) + 1
+        for row in rows:
+            key_id, seq, ref_table, from_col, to_col = row[0], row[1], row[2], row[3], row[4]
+            if to_col is None:
+                parent_key = _primary_key_in_order(cur, ref_table)
+                if len(parent_key) != key_sizes[key_id]:
+                    continue
+                to_col = parent_key[seq]
             foreign_keys.append(f"{column_ref(table_name, from_col)} = {column_ref(ref_table, to_col)}")
     return foreign_keys
+
+
+def _primary_key_in_order(cur: Cursor, table_name: str) -> list[str]:
+    """The table's primary-key columns in key order (``table_info``'s ``pk`` field is each column's position)."""
+    # A bound parameter: a parent named only in a REFERENCES clause may hold any character, quotes included.
+    cur.execute("SELECT name, pk FROM pragma_table_info(?)", (table_name,))
+    return [name for name, pk in sorted((row for row in cur.fetchall() if row[1]), key=lambda row: row[1])]
 
 
 # --------------------------------------------------------------------------------------
@@ -493,8 +514,8 @@ class DbHandle:
 
             sqlite_path = Path(cur.execute("PRAGMA database_list").fetchall()[0][2])
             self.column_types_by_table = postgres_column_types(sqlite_path)
-            # foreign_key_list gives no column (None) for a key on the parent's primary key; it stays as the other
-            # dialects render it.
+            # _all_foreign_keys resolves a key on the parent's primary key to its columns, so a None column no longer
+            # reaches here; it would pass through unchanged.
             self._column_name = lambda column: column if column is None else postgres_column_name(column)
         dscp_fields = parse_dscp_fields(dscp)
         self.descriptions_by_table = {
