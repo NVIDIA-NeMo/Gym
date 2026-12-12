@@ -467,7 +467,11 @@ async def test_effort_output_cap_and_client_env_reach_the_sandbox_launch(monkeyp
         anthropic_base_url="https://model.example",
         reasoning_effort="max",
         max_output_tokens=128000,
-        extra_env={"API_TIMEOUT_MS": 3600000, "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "1000000"},
+        extra_env={
+            "API_TIMEOUT_MS": 3600000,
+            "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "1000000",
+            "ENABLE_TOOL_SEARCH": False,
+        },
     )
     payload, _ = await launch(monkeypatch, instance)
     command = payload["command"]
@@ -476,6 +480,8 @@ async def test_effort_output_cap_and_client_env_reach_the_sandbox_launch(monkeyp
     assert env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] == "128000"
     # YAML integers become strings, as the CLI's environment needs.
     assert (env["API_TIMEOUT_MS"], env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"]) == ("3600000", "1000000")
+    # A Hydra override such as ENABLE_TOOL_SEARCH=false arrives as a bool; the CLI reads the lower-case word.
+    assert env["ENABLE_TOOL_SEARCH"] == "false"
     assert env["ANTHROPIC_BASE_URL"] == "https://model.example"
 
 

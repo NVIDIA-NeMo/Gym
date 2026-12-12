@@ -267,11 +267,11 @@ class ClaudeCodeAgentConfig(BaseResponsesAPIAgentConfig):
 
     @field_validator("extra_env", mode="before")
     @classmethod
-    def _stringify_numbers(cls, value: Any) -> Any:
-        # YAML and Hydra overrides turn API_TIMEOUT_MS=3600000 into an int.
+    def _stringify_scalars(cls, value: Any) -> Any:
+        # YAML and Hydra overrides turn API_TIMEOUT_MS=3600000 into an int and ENABLE_TOOL_SEARCH=false into a bool.
         if isinstance(value, Mapping):
             return {
-                key: str(item) if isinstance(item, int) and not isinstance(item, bool) else item
+                key: str(item).lower() if isinstance(item, bool) else str(item) if isinstance(item, int) else item
                 for key, item in value.items()
             }
         return value

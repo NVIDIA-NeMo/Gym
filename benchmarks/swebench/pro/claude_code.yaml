@@ -58,6 +58,9 @@ swebench_pro_claude_code_agent:
       # Anthropic's services.
       disallowed_tools: WebSearch,WebFetch
       extra_env:
+        # Every tool is in each request. Claude Code otherwise defers some of its tools behind ToolSearch, whose
+        # result is a block only Anthropic's API expands, so the model server refuses the next request.
+        ENABLE_TOOL_SEARCH: "false"
         # Match the serving context window when overriding it. Claude Code compacts below this window.
         CLAUDE_CODE_AUTO_COMPACT_WINDOW: "262144"
         # Wait for one model call's first bytes; after the 600 s default Claude Code drops a long reasoning call
