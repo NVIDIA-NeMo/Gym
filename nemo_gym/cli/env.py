@@ -91,6 +91,7 @@ from nemo_gym.server_runtime.supervisor.server_supervisor import (
     _resolve_server_dir,
 )
 from nemo_gym.server_runtime.supervisor.server_venv import get_venv_path, run_command, setup_env_command
+from nemo_gym.utils.child_processes import reap_cli_children
 
 
 class RunConfig(BaseNeMoGymCLIConfig):
@@ -218,6 +219,7 @@ def prefetch(
 
 
 @exit_cleanly_on_config_error
+@reap_cli_children()
 def run(
     global_config_dict_parser_config: Optional[GlobalConfigDictParserConfig] = None,
 ):  # pragma: no cover
