@@ -30,7 +30,7 @@ from pathlib import Path
 import yaml
 
 from nemo_gym import __version__
-from nemo_gym.orchestration.api import KubernetesComputeConfig, SubmitConfig
+from nemo_gym.orchestration.api import HOST_ENV_REFS, KubernetesComputeConfig, SubmitConfig
 from nemo_gym.orchestration.executors.base import BaseExecutor
 from nemo_gym.orchestration.executors.kubernetes.script import build_job_manifest, job_name
 from nemo_gym.orchestration.executors.otel import otel_active
@@ -152,7 +152,10 @@ class KubernetesExecutor(BaseExecutor):
         base_run_dir: Path,
         benchmark_names: list[str],
     ) -> list[tuple[str, dict]]:
-        resolved_config_yaml = yaml.safe_dump(config.model_dump(mode="json"), sort_keys=False)
+        # Record host: values as references; resolved values appear only in the pod env.
+        resolved_config_yaml = yaml.safe_dump(
+            config.model_dump(mode="json", context={HOST_ENV_REFS: True}), sort_keys=False
+        )
         manifests = []
         for name in benchmark_names:
             benchmark = config.driver.benchmarks[name]
