@@ -23,12 +23,15 @@ from responses_api_agents.miniswe_sandboxed_agent import harness as module
 
 
 class ProcessSandbox:
+    uploads_independent_of_execs = True
+
     def __init__(self, directory):
         self.directory = directory
         self.commands = []
         self.runners = []
 
     async def upload(self, local, remote):
+        Path(remote).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(local, remote)
 
     async def download(self, remote, local):

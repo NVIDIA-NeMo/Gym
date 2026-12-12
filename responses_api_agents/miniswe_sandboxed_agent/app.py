@@ -27,6 +27,7 @@ from nemo_gym.agents import (
     AgentSessionConflictError,
     AgentSessionState,
     BaseResponsesAPIAgentConfig,
+    SandboxSession,
     SimpleResponsesAPIAgent,
     assert_model_url_reachable_from_sandbox,
 )
@@ -129,6 +130,7 @@ class MiniSWEEpisodeSession(AgentSessionState):
 
     key: tuple[str, str]
     state: MiniSWESession
+    session: SandboxSession
 
 
 class MiniSWESandboxedConfig(BaseResponsesAPIAgentConfig):
@@ -385,14 +387,28 @@ class MiniSWESandboxedAgent(SimpleResponsesAPIAgent):
             episode=body,
         )
         self._sessions[key] = state
-        return MiniSWEEpisodeSession(request=body, key=key, state=state)
+        return MiniSWEEpisodeSession(
+            request=body,
+            key=key,
+            state=state,
+            session=SandboxSession(
+                sandbox=sandbox,
+                session_dir=f"/tmp/nemo-gym-miniswe-stop-{uuid4().hex}",
+                workdir=state.workdir,
+                harness="mini-SWE",
+            ),
+        )
+
+    def _rollout_sandbox_session(self, state: AgentSessionState) -> SandboxSession | None:
+        """Episode stops expire the harness, not Resources' sandbox; flat /run has no episode record."""
+        if not isinstance(state, MiniSWEEpisodeSession):
+            raise TypeError("Expected a mini-SWE episode session state")
+        return state.session
 
     async def _close_agent_session_state(self, state: AgentSessionState) -> AgentCloseSessionResponse:
         if not isinstance(state, MiniSWEEpisodeSession):
             raise TypeError("Expected a mini-SWE episode session state")
         session = state.state
-        if self._sessions.get(state.key) is session:
-            self._sessions.pop(state.key, None)
         # The environment server is giving up on the turn (its deadline fired, or its request failed). A
         # first turn still binding finishes behind the lock and must not start afterwards; a started turn
         # is stopped while the sandbox is still connected, so the harness ends its process groups and
@@ -415,12 +431,13 @@ class MiniSWESandboxedAgent(SimpleResponsesAPIAgent):
             if worker.done() and not worker.cancelled() and worker.exception() is None:
                 session.result = worker.result()
                 self._record_observations(session, session.result)
-        try:
-            await session.sandbox.disconnect()
-        finally:
-            if session.provider is not None:
-                # Resources retains sandbox/Compose ownership; release only our transport.
-                await session.provider.aclose()
+        await state.session.close(timeout=self.config.shutdown_timeout_sec)
+        if session.provider is not None:
+            # Retain the provider on failed close, so release can be retried.
+            # Resources retains sandbox/Compose ownership; release only our transport.
+            await session.provider.aclose()
+        if self._sessions.get(state.key) is session:
+            self._sessions.pop(state.key, None)
         return AgentCloseSessionResponse(
             agent_session_id=state.request.agent_session_id, agent_observations=session.observations
         )
@@ -533,6 +550,7 @@ class MiniSWESandboxedAgent(SimpleResponsesAPIAgent):
                                 + "/v1",
                                 model_name=self.config.model_server.name,
                                 directory=state.artifact_directory or self.config.artifacts_dir / seed.session_id,
+                                session=record.session if agent_session_id is not None else None,
                             )
                             await harness.setup()
                         timings["agent_setup"]["finished_at"] = now()
@@ -603,7 +621,12 @@ class MiniSWESandboxedAgent(SimpleResponsesAPIAgent):
         else:
             state.result = state.worker.result()
         if state.episode is not None:
-            return self._episode_turn_response(state, state.result)
+            response = self._episode_turn_response(state, state.result)
+            if agent_session_id is not None:
+                response = self.report_rollout_stop(response, record.session)
+                if record.session.expired and record.session.expire_completed and response.status == "completed":
+                    response.metadata = {**(response.metadata or {}), "miniswe_termination": "completed"}
+            return response
         return state.result.response
 
     @staticmethod

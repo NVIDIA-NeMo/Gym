@@ -956,8 +956,15 @@ class OpenSandboxCreateConfig:
     # ``no_network`` and ``hosts_only`` allow only ``allowed_hosts``; ``inherit`` sends no policy.
     network_rule: NetworkRule = field(default="model_only", kw_only=True)
     allowed_hosts: tuple[str, ...] = field(default=(), kw_only=True)
+    renew_recovery_s: float = 0
 
     def __post_init__(self) -> None:
+        if not math.isfinite(self.renew_recovery_s) or self.renew_recovery_s < 0:
+            raise ValueError("create.renew_recovery_s must be finite and >= 0")
+        if self.renew_recovery_s and self.renew_interval_s is None:
+            raise ValueError("create.renew_recovery_s requires renew_interval_s")
+        if self.renew_recovery_s and self.renew_ttl_s is not None:
+            raise ValueError("create.renew_recovery_s cannot be combined with renew_ttl_s")
         if not isinstance(self.outcome_policy, OpenSandboxCreateOutcomePolicy):
             object.__setattr__(
                 self, "outcome_policy", OpenSandboxCreateOutcomePolicy.model_validate(self.outcome_policy)
@@ -2746,6 +2753,42 @@ class OpenSandboxProvider:
         spent_s = loop.time() - created_at
 
         async def renew() -> None:
+            if self._create.renew_recovery_s:
+                from nemo_gym.sandbox.providers.opensandbox.renewal import renew_until_cancelled
+
+                async def expiration() -> float:
+                    info = await self._await_sdk_operation(
+                        handle.raw.get_info,
+                        operation="get_info",
+                        sandbox_id=handle.sandbox_id,
+                        timeout_s=timeout_s,
+                        retries=0,
+                        replay_safe=True,
+                    )
+                    return info.expires_at.timestamp()
+
+                async def refresh() -> None:
+                    await self._await_sdk_operation(
+                        lambda: handle.raw.renew(timedelta(seconds=ttl_s)),
+                        operation="renew",
+                        sandbox_id=handle.sandbox_id,
+                        timeout_s=timeout_s,
+                        retries=0,
+                    )
+
+                await renew_until_cancelled(
+                    renew=refresh,
+                    expiration=expiration,
+                    retryable=lambda exc: isinstance(exc, (TimeoutError, ConnectionError))
+                    or (
+                        isinstance(exc, NgFailureEvent)
+                        and exc.failure_kind in {PROVIDER_IO_TIMEOUT, PROVIDER_UNAVAILABLE, PROVIDER_INTERNAL_ERROR}
+                    ),
+                    interval_s=self._create.renew_interval_s,
+                    recovery_s=self._create.renew_recovery_s,
+                    elapsed_s=loop.time() - created_at,
+                )
+                return
             # Only the first wait is shortened by what the create spent since its request was sent.
             already_waited_s = spent_s
             # When the TTL the service last accepted runs out; a failed renewal is retried before then.

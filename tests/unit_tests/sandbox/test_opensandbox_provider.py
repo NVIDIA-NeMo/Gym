@@ -630,6 +630,60 @@ async def test_a_failed_lease_renewal_is_logged_and_the_next_one_tries_again(
     await provider.aclose()
 
 
+async def test_recovering_renewal_reads_sdk_expiration_and_stops_on_close(fake_opensandbox_sdk, monkeypatch):
+    from opensandbox.exceptions import SandboxApiException
+
+    from nemo_gym.sandbox.providers.opensandbox import renewal
+
+    original = renewal.renew_until_cancelled
+    now = 0.0
+    expiry = 28800.0
+    recovered = asyncio.Event()
+    block = asyncio.Event()
+    attempts = []
+
+    async def sleep(seconds):
+        nonlocal now
+        if recovered.is_set():
+            await block.wait()
+        now += seconds
+
+    async def accelerated(**kwargs):
+        await original(**kwargs, clock=lambda: now, wall_clock=lambda: now, sleep=sleep)
+
+    monkeypatch.setattr(renewal, "renew_until_cancelled", accelerated)
+    provider = opensandbox_provider.OpenSandboxProvider(
+        create={"renew_interval_s": 1800, "renew_recovery_s": 21600}, probe={"command": None}
+    )
+    handle = await provider.create(SandboxSpec(image="example", ttl_s=28800))
+
+    async def refresh(duration):
+        nonlocal expiry
+        assert duration == timedelta(seconds=28800)
+        attempts.append(now)
+        if now < 21600:
+            raise SandboxApiException("injected outage", status_code=503)
+        expiry = now + 28800
+
+    async def info():
+        if expiry > 28800:
+            recovered.set()
+        return SimpleNamespace(expires_at=datetime.fromtimestamp(expiry, tz=timezone.utc))
+
+    handle.raw.get_info = AsyncMock(side_effect=info)
+    handle.raw.renew = AsyncMock(side_effect=refresh)
+    handle.raw.kill = AsyncMock()
+    handle.raw.close = AsyncMock()
+    task = provider._renewals[handle.sandbox_id]
+    await asyncio.wait_for(recovered.wait(), timeout=5)
+    assert len(attempts) > 300 and attempts[-1] >= 21600
+    assert not task.done()
+    await provider.close(handle)
+    assert task.cancelled()
+    handle.raw.kill.assert_awaited_once()
+    await provider.aclose()
+
+
 def _skip_sleeps(monkeypatch: pytest.MonkeyPatch) -> Any:
     """Make every sleep move the event loop's clock forward instead of waiting; returns the real sleep."""
     loop = asyncio.get_running_loop()
