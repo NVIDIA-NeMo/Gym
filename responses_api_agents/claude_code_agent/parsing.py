@@ -315,6 +315,16 @@ def parse_stream_json(
                     )
                 )
 
+        elif etype == "system" and event.get("subtype") == "init":
+            # Each MCP server's status once Claude Code has waited for the servers of ``--mcp-config`` to connect.
+            # An entry that it skipped when it validated the file has no status, so it reads as not connected.
+            servers = event.get("mcp_servers")
+            result_metadata["mcp_servers"] = {
+                server["name"]: server.get("status")
+                for server in (servers if isinstance(servers, list) else [])
+                if isinstance(server, dict) and isinstance(server.get("name"), str)
+            }
+
         elif etype == "system" and event.get("subtype") == "status":
             session_id = event.get("session_id")
             if not isinstance(session_id, str) or not session_id:

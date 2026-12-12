@@ -109,6 +109,13 @@ from responses_api_agents.claude_code_agent.sandbox import (
 )
 from responses_api_agents.claude_code_agent.setup_claude_code import ensure_claude_code
 from responses_api_agents.claude_code_agent.system_dependencies import system_dependencies_command
+from responses_api_agents.claude_code_agent.task_context import (
+    copy_task_skills,
+    read_task_context,
+    task_mcp_servers,
+    task_skills_dir,
+    unconnected_mcp_servers,
+)
 
 
 LOG = logging.getLogger(__name__)
@@ -292,6 +299,11 @@ class ClaudeCodeAgentVerifyResponse(BaseVerifyResponse):
 
 
 class ClaudeCodeAgent(SimpleResponsesAPIAgent):
+    def supports_task_tool_context(self) -> bool:
+        """Claude Code gets the task's own MCP servers through ``--mcp-config`` and its skills directory as a copy
+        in the session's Claude Code config."""
+        return True
+
     def classify_outcome(self, native_result: Mapping[str, Any]) -> AgentOutcome:
         """Read what ended the turn from Claude Code 2.1.312's ``result`` event.
 
@@ -895,6 +907,14 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
                     timeout_s=self.config.sandbox_install_timeout_seconds,
                 )
                 self._check_sandbox_setup(result)
+                if not owns_sandbox:
+                    # A borrowed sandbox is a task's: read what the task itself declares for its agent, before the
+                    # install, so a declaration Claude Code cannot be given is refused without it.
+                    task_context = await read_task_context(sandbox)
+                    state.task_mcp_servers = task_mcp_servers(task_context)
+                    if (skills_dir := task_skills_dir(task_context)) is not None:
+                        await copy_task_skills(sandbox, skills_dir, f"{directory}/config/skills")
+                        state.task_skills = True
                 await sandbox.upload(HARNESS_RUNNER_SCRIPT, f"{directory}/{HARNESS_RUNNER_FILE}")
                 installer = "install_claude_runtime.sh"
                 await sandbox.upload(Path(__file__).with_name(installer), f"{directory}/{installer}")
@@ -1019,11 +1039,23 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
         try:
             # Close can fence the staging phase just as it fences the execution phase.
             async with self.sem:
-                mcp_config = directory + "/mcp.json" if self.config.mcp_config else None
+                mcp_servers = None
+                if self.config.mcp_config or state.task_mcp_servers:
+                    # The task's own servers join the configured ones; a configured server keeps its name.
+                    configured = self._get_static_mcp_config()
+                    mcp_servers = {
+                        **configured,
+                        "mcpServers": {**state.task_mcp_servers, **configured["mcpServers"]},
+                    }
+                mcp_config = directory + "/mcp.json" if mcp_servers is not None else None
                 skills_path = self._configured_skills_path()
                 stdin = self.config.instruction_on_stdin
                 command = self._build_command(
-                    model, None if stdin else prompt, system, mcp_config=mcp_config, skills_active=bool(skills_path)
+                    model,
+                    None if stdin else prompt,
+                    system,
+                    mcp_config=mcp_config,
+                    skills_active=bool(skills_path) or state.task_skills,
                 )
                 command[0] = state.runtime + "/claude"
                 artifacts = await state.execute(
@@ -1032,7 +1064,7 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
                         "cwd": state.session.workdir,
                         "env": env,
                         "settings": self._build_settings(),
-                        "mcp_config": self._get_static_mcp_config() if mcp_config else None,
+                        "mcp_config": mcp_servers,
                         "skills_path": skills_path,
                         **({"prompt": prompt} if stdin else {}),
                     },
@@ -1058,12 +1090,17 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
         timed_out = bool(cleanup and cleanup["timed_out"] and not state.session.expired)
         native_result = {**run_metadata, "timed_out": timed_out}
         outcome = self.classify_outcome(native_result)
+        # Claude Code runs on without an MCP server that did not connect. Without the task's own tools the run is
+        # no attempt at the task, so it fails instead of being graded.
+        lost_servers = unconnected_mcp_servers(run_metadata, set(state.task_mcp_servers))
         if cleanup and cleanup["timed_out"]:
             status, reason = "incomplete", "timeout"
         elif isinstance(failure, asyncio.CancelledError):
             status, reason = "incomplete", "cancelled"
         elif failure is not None:
             status, reason = "failed", "sandbox_error"
+        elif lost_servers:
+            status, reason = "failed", "mcp_server_unavailable"
         else:
             status, reason = _invocation_outcome(run_metadata, cleanup["return_code"] if cleanup else None)
             if status == "failed" and outcome.failure_kind == MODEL_CONTEXT_LIMIT:
@@ -1143,6 +1180,10 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
             )
         if failure is not None:
             raise failure
+        if lost_servers:
+            raise HTTPException(
+                502, "The task's MCP servers did not connect in the Claude Code run: " + ", ".join(lost_servers)
+            )
         return response
 
     async def responses(

@@ -1,7 +1,10 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
+import http from "node:http";
+import https from "node:https";
 import { Writable } from "node:stream";
 
 // Errors this adapter raises itself. Their messages never carry response bodies, header values or full URLs.
@@ -36,8 +39,269 @@ function originOf(url) {
   }
 }
 
-// Gym's MCP server uses stateless Streamable HTTP with JSON responses. This
-// adapter deliberately does not implement arbitrary MCP transports or SSE.
+// Where a server is, for an error message: its origin, or the command that starts it.
+function whereIs(server) {
+  return server.transport === "stdio" ? `the command ${quoted(server.command)}` : originOf(server.url);
+}
+
+// Resolves or rejects as `promise` does, or rejects with the signal's reason once it aborts.
+function until(promise, signal) {
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    if (signal.aborted) return abort();
+    signal.addEventListener("abort", abort, { once: true });
+    promise.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+  });
+}
+
+// Takes the chunks of an event stream and calls `onEvent(event, data)` for each complete event that has data.
+function eventStreamParser(onEvent) {
+  const decoder = new TextDecoder();
+  let buffer = "";
+  return (chunk) => {
+    buffer += typeof chunk === "string" ? chunk : decoder.decode(chunk, { stream: true });
+    // Lines end in LF, CRLF or CR. A CR that ends a chunk may be half of a CRLF, so it waits for the next chunk.
+    const held = buffer.endsWith("\r") ? "\r" : "";
+    const blocks = buffer.slice(0, buffer.length - held.length).replace(/\r\n?/g, "\n").split("\n\n");
+    buffer = blocks.pop() + held;
+    for (const block of blocks) {
+      let event = "message";
+      const data = [];
+      for (const line of block.split("\n")) {
+        if (line.startsWith("event:")) event = line.slice(6).trim();
+        else if (line.startsWith("data:")) data.push(line.slice(5).replace(/^ /, ""));
+      }
+      if (data.length) onEvent(event, data.join("\n"));
+    }
+  };
+}
+
+// Streamable HTTP. Gym's own MCP server is stateless and answers in JSON, and a grant is held to that. A task's
+// own server (`transport: "streamable-http"`) may also keep a session and answer a request on an event stream.
+function httpTransport(server) {
+  const ownServer = server.transport === "streamable-http";
+  let sessionId;
+  const transport = {
+    protocolVersion: "2025-03-26",
+    async request(body, signal) {
+      const response = await fetch(server.url, {
+        method: "POST",
+        redirect: "error",
+        headers: {
+          ...server.headers,
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+          "MCP-Protocol-Version": transport.protocolVersion,
+          ...(sessionId ? { "Mcp-Session-Id": sessionId } : {}),
+        },
+        body: JSON.stringify(body),
+        signal,
+      });
+      if (!response.ok) {
+        await response.body?.cancel();
+        throw new GymMcpError(`Gym MCP ${body.method}: HTTP ${response.status}`);
+      }
+      if (body.id === undefined) {
+        await response.body?.cancel();
+        return;
+      }
+      if (ownServer) sessionId = response.headers.get("mcp-session-id") ?? sessionId;
+      const contentType = response.headers.get("content-type") ?? "";
+      if (ownServer && contentType.includes("text/event-stream")) {
+        // The reply is one event of the stream, which the server may leave open after it.
+        let reply;
+        const feed = eventStreamParser((event, data) => {
+          let message;
+          try {
+            message = JSON.parse(data);
+          } catch {
+            return;
+          }
+          if (event === "message" && message?.id === body.id && message.method === undefined) reply = message;
+        });
+        for await (const chunk of response.body) {
+          feed(chunk);
+          if (reply) break;
+        }
+        if (!reply) throw new GymMcpError(`Gym MCP ${body.method}: no reply on the event stream`);
+        return reply;
+      }
+      if (!contentType.includes("application/json")) {
+        await response.body?.cancel();
+        throw new GymMcpError("Gym MCP requires stateless JSON responses");
+      }
+      try {
+        return await response.json();
+      } catch (error) {
+        // The deadline or a cancellation can also end the body read; report that, not the JSON.
+        if (signal.aborted) throw error;
+        throw new GymMcpError(`Gym MCP ${body.method}: unreadable JSON response`);
+      }
+    },
+  };
+  return transport;
+}
+
+// A session whose replies arrive apart from its requests (stdio, SSE). `post` sends one message. Each reply is
+// matched to its request by id. The server's own pings are answered, because a server may end a session whose
+// client does not answer them; its other requests are refused, and its notifications are ignored.
+function duplexSession(post) {
+  const pending = new Map();
+  let failure;
+  return {
+    receive(text) {
+      let message;
+      try {
+        message = JSON.parse(text);
+      } catch {
+        return;
+      }
+      if (typeof message?.method === "string") {
+        if (message.id === undefined || message.id === null) return;
+        const answer =
+          message.method === "ping" ? { result: {} } : { error: { code: -32601, message: "Method not found" } };
+        Promise.resolve()
+          .then(() => post({ jsonrpc: "2.0", id: message.id, ...answer }, AbortSignal.timeout(30000)))
+          .catch(() => {});
+        return;
+      }
+      pending.get(message?.id)?.resolve(message);
+    },
+    // Ends the session: its pending and later requests fail with the first `error`.
+    fail(error) {
+      failure ??= error;
+      for (const { reject } of pending.values()) reject(failure);
+      pending.clear();
+    },
+    async request(body, signal) {
+      if (failure) throw failure;
+      if (body.id === undefined) return void (await post(body, signal));
+      const reply = new Promise((resolve, reject) => pending.set(body.id, { resolve, reject }));
+      // A session that ends while the request is still being sent rejects a reply nobody awaits yet.
+      reply.catch(() => {});
+      try {
+        await post(body, signal);
+        return await until(reply, signal);
+      } finally {
+        pending.delete(body.id);
+      }
+    },
+  };
+}
+
+// HTTP with SSE, the transport of older MCP servers: the server sends its replies as events of one stream, whose
+// first event names the endpoint that takes the client's messages.
+function sseTransport(server) {
+  let endpoint;
+  const session = duplexSession(async (body, signal) => {
+    const response = await fetch(endpoint, {
+      method: "POST",
+      redirect: "error",
+      headers: { ...server.headers, "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal,
+    });
+    await response.body?.cancel();
+    if (!response.ok) throw new GymMcpError(`Gym MCP ${body.method ?? "reply"}: HTTP ${response.status}`);
+  });
+  const opened = new Promise((resolve, reject) => {
+    const end = (error) => {
+      reject(error);
+      session.fail(error);
+    };
+    let url;
+    try {
+      url = new URL(server.url);
+    } catch {
+      return end(new GymMcpError("Gym MCP event stream: invalid URL"));
+    }
+    // Not fetch, which ends a response whose body is silent for five minutes: this stream is silent between calls.
+    const stream = (url.protocol === "https:" ? https : http).get(
+      url,
+      { headers: { ...server.headers, Accept: "text/event-stream" } },
+      (response) => {
+        if (response.statusCode !== 200) {
+          response.destroy();
+          return end(new GymMcpError(`Gym MCP event stream: HTTP ${response.statusCode}`));
+        }
+        // The stream stays open for the whole session and must not keep Pi from exiting.
+        response.socket.unref();
+        response.on(
+          "data",
+          eventStreamParser((event, data) => {
+            if (event === "message") return session.receive(data);
+            if (event !== "endpoint") return;
+            let target;
+            try {
+              target = new URL(data, url);
+            } catch {
+              return end(new GymMcpError("Gym MCP event stream names an invalid endpoint"));
+            }
+            // The messages carry the server's headers, which are for its own origin only.
+            if (target.origin !== url.origin) {
+              return end(new GymMcpError("Gym MCP event stream names an endpoint at another origin"));
+            }
+            endpoint = target;
+            resolve();
+          }),
+        );
+        response.on("close", () => end(new GymMcpError("Gym MCP event stream closed")));
+      },
+    );
+    stream.on("error", (error) => end(new GymMcpError(`Gym MCP event stream: ${error.code ?? error.name}`)));
+  });
+  opened.catch(() => {});
+  return {
+    async request(body, signal) {
+      await until(opened, signal);
+      return session.request(body, signal);
+    },
+  };
+}
+
+// A server this process starts and talks to on its stdin and stdout, one JSON message per line.
+function stdioTransport(server) {
+  const child = spawn(server.command, server.args ?? [], { stdio: ["pipe", "pipe", "inherit"] });
+  const failed = (error) => new GymMcpError(`Gym MCP server process: ${error.code ?? error.name}`);
+  // A command that cannot start reports why in its error event, after a write to it has already failed.
+  const started = new Promise((resolve, reject) => {
+    child.once("spawn", resolve);
+    child.once("error", (error) => reject(failed(error)));
+  });
+  started.catch(() => {});
+  const session = duplexSession(async (body) => {
+    await started;
+    await new Promise((resolve, reject) => {
+      child.stdin.write(JSON.stringify(body) + "\n", (error) => (error ? reject(failed(error)) : resolve()));
+    });
+  });
+  child.on("error", (error) => session.fail(failed(error)));
+  child.on("exit", (code, signal) => session.fail(new GymMcpError(`Gym MCP server process exited (${signal ?? code})`)));
+  // A write to a server that is gone fails the request; the stream's own error event must not end Pi.
+  child.stdin.on("error", () => {});
+  let buffer = "";
+  child.stdout.setEncoding("utf8");
+  child.stdout.on("data", (chunk) => {
+    const lines = (buffer + chunk).split("\n");
+    buffer = lines.pop();
+    for (const line of lines) if (line.trim()) session.receive(line);
+  });
+  // The server runs for the whole session, must not keep Pi from exiting, and ends with Pi.
+  child.unref();
+  child.stdin.unref?.();
+  child.stdout.unref?.();
+  process.once("exit", () => child.kill());
+  return { request: session.request };
+}
+
+function connect(server) {
+  if (server.transport === "stdio") return stdioTransport(server);
+  if (server.transport === "sse") return sseTransport(server);
+  return httpTransport(server);
+}
+
+// Gym's MCP server uses stateless Streamable HTTP with JSON responses, the only transport of a grant. A task's
+// own MCP server names its transport: `stdio`, `sse` or `streamable-http`.
 // A server marked `required: false` is skipped when its discovery fails; any other
 // failure registers no tools. A tool listed in any server's `terminal_tools` is a finish
 // tool: Pi ends the run after a turn whose calls were all successful finish calls. Each
@@ -64,7 +328,7 @@ export async function registerGymTools(pi, servers, { emit = emitEvent, replyCut
     try {
       ({ tools, toolNames } = await discoverTools(serverName, server, names, terminal, replyCutOff));
     } catch (error) {
-      const cause = `${describe(error)} at ${originOf(server.url)}`;
+      const cause = `${describe(error)} at ${whereIs(server)}`;
       if (server.required !== false) throw new GymMcpError(`${serverName}: ${cause}`);
       skip(serverName, cause);
       continue;
@@ -105,44 +369,24 @@ async function discoverTools(serverName, server, registered, terminal, replyCutO
   const names = new Set(registered);
   const pending = [];
   const toolNames = [];
+  const transport = connect(server);
   let requestId = 0;
-  let protocolVersion = "2025-03-26";
   async function rpc(method, params, signal, notification = false) {
     const id = ++requestId;
     const timeout = method === "tools/call" ? server.timeout : Math.min(server.timeout, 30000);
     const deadline = AbortSignal.timeout(timeout);
-    const response = await fetch(server.url, {
-      method: "POST",
-      redirect: "error",
-      headers: {
-        ...server.headers,
-        "Content-Type": "application/json",
-        Accept: "application/json, text/event-stream",
-        "MCP-Protocol-Version": protocolVersion,
-      },
-      body: JSON.stringify({ jsonrpc: "2.0", ...(notification ? {} : { id }), method, params }),
-      signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
-    });
-    if (!response.ok) {
-      await response.body?.cancel();
-      throw new GymMcpError(`Gym MCP ${method}: HTTP ${response.status}`);
-    }
-    if (notification) {
-      await response.body?.cancel();
-      return;
-    }
-    if (!response.headers.get("content-type")?.includes("application/json")) {
-      await response.body?.cancel();
-      throw new GymMcpError("Gym MCP requires stateless JSON responses");
-    }
+    // Neither the deadline nor an open stdio or SSE session keeps Pi's process alive, so a pending request does.
+    const hold = setInterval(() => {}, 2 ** 30);
     let message;
     try {
-      message = await response.json();
-    } catch (error) {
-      // The deadline or a cancellation can also end the body read; report that, not the JSON.
-      if (deadline.aborted || signal?.aborted) throw error;
-      throw new GymMcpError(`Gym MCP ${method}: unreadable JSON response`);
+      message = await transport.request(
+        { jsonrpc: "2.0", ...(notification ? {} : { id }), method, params },
+        signal ? AbortSignal.any([signal, deadline]) : deadline,
+      );
+    } finally {
+      clearInterval(hold);
     }
+    if (notification) return;
     if (message.jsonrpc !== "2.0" || message.id !== id || message.error || !message.result) {
       // Do not include response bodies or authentication headers in diagnostics.
       throw new GymMcpError(`Gym MCP ${method}: invalid or unsuccessful response`);
@@ -150,12 +394,12 @@ async function discoverTools(serverName, server, registered, terminal, replyCutO
     return message.result;
   }
   const initialized = await rpc("initialize", {
-    protocolVersion,
+    protocolVersion: "2025-03-26",
     capabilities: {},
     clientInfo: { name: "nemo-gym-pi", version: "1" },
   });
   if (typeof initialized.protocolVersion !== "string") throw new GymMcpError("Missing MCP protocol version");
-  protocolVersion = initialized.protocolVersion;
+  transport.protocolVersion = initialized.protocolVersion;
   await rpc("notifications/initialized", {}, undefined, true);
   let cursor;
   const cursors = new Set();

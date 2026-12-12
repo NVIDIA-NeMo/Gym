@@ -458,6 +458,27 @@ HLE, HLE Diamond, GPQA and APEX Shortlist need no Environment Server setting: th
 Environment Servers grant the agent none. This agent rejects a required `direct_http` grant with a 422, so a
 benchmark whose Resources server serves its tools over direct HTTP does not pair with it.
 
+### A task's own tools
+
+In a sandbox lent by a Harbor environment server, Claude Code gets the tools the task itself declares:
+
+- The task's MCP servers (`[[environment.mcp_servers]]`) are added to the session's `--mcp-config` file, each
+  with its transport (`stdio`, SSE or streamable HTTP) and with `alwaysLoad`, so that their tools are in every
+  request rather than behind Claude Code's tool search. A server of `mcp_config` keeps its name over a task's
+  server of the same name. Claude Code runs on without a server that did not connect and exits 0; the agent
+  reads each server's status from the run's `system/init` event and fails such a run with HTTP 502, instead of
+  letting it be graded without the task's tools.
+- The task's skills directory (`skills_dir`) is copied into the session's `CLAUDE_CONFIG_DIR/skills/`, where
+  Claude Code discovers skills. As for configured skills, `--bare` is then left out.
+
+Seeding refuses a declaration Claude Code cannot be given, such as a server without a URL or a `skills_dir` that
+is not a directory the sandbox user can list.
+
+Claude Code's tool search defers some of its tools behind a `ToolSearch` tool, whose result holds a
+`tool_reference` block that only Anthropic's API expands. A Gym model server refuses the request that follows
+such a call. With a model server, set `ENABLE_TOOL_SEARCH: "false"` in `extra_env`, as the Terminal-Bench and
+DeepSWE profiles do: every tool is then in each request.
+
 ### Task-container settings
 
 These settings are off by default. They run Claude Code the way a harness started in the task

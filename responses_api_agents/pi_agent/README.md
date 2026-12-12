@@ -141,8 +141,8 @@ Sandbox sessions bound each bash command and advise the agent to search reposito
 dependency directories rather than shared mounts. This returns control after a stalled tool;
 the separate `timeout` still bounds the whole agent episode. Installer errors include both
 stdout and stderr so provider status messages do not hide the actual failure.
-Project extensions, skills, prompt templates, and themes are disabled; repository context
-files may still be read by Pi.
+Project extensions, skills, prompt templates, and themes are disabled, apart from a task's own skills
+directory (below); repository context files may still be read by Pi.
 
 Pi provides its own sandbox tools. It can also use the Resources server's tools through MCP tool grants:
 
@@ -176,6 +176,20 @@ Pi provides its own sandbox tools. It can also use the Resources server's tools 
   grant's prefix. Observations and model calls keep the names the model saw.
 - The grant's headers are readable inside the sandbox, including by the model's tools. For a Resources
   server grant that is the episode's session token, which gives access only to that episode's tools.
+
+In a sandbox lent by a Harbor environment server, Pi also gets the tools the task itself declares:
+
+- The task's MCP servers (`[[environment.mcp_servers]]`) reach Pi through `gym_mcp.mjs`, named as a grant's
+  tools are. A `stdio` server is started in the sandbox, as Pi's child. A server with a URL is reached over
+  SSE, the transport of a Harbor declaration that names none, or over streamable HTTP when the task says so;
+  such a server may keep a session and answer on an event stream. Each of these servers is required: when one
+  does not connect, Pi stops before the first model call and the episode fails with the cause, instead of being
+  graded without the task's tools. Seeding refuses a server whose name is not 1 to 62 letters, digits, `-` or
+  `_`, or whose tools could not be told apart from another server's or a grant's.
+- The task's skills directory (`skills_dir`) is passed to Pi with `--skill`. Pi lists its skills by name and
+  description in the system prompt, and the model reads a skill's file when it needs it. Skills that Pi would
+  discover on its own stay disabled. Seeding refuses a `skills_dir` that is not a directory the sandbox user
+  can list.
 
 Required Resources HTTP tools (`direct_http`) are rejected. Sandbox sessions also reject host command,
 extra-argument, and environment overrides; those remain available on the local path.

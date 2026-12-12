@@ -99,6 +99,12 @@ from nemo_gym.trajectory import (
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from responses_api_agents.pi_agent.sandbox import PiSandboxSession
 from responses_api_agents.pi_agent.setup_pi import ensure_pi
+from responses_api_agents.pi_agent.task_context import (
+    check_task_skills_dir,
+    read_task_context,
+    task_mcp_servers,
+    task_skills_dir,
+)
 
 
 LOG = logging.getLogger(__name__)
@@ -911,6 +917,10 @@ class PiAgent(SimpleResponsesAPIAgent):
                 f"error_type={unpacked.error_type}): {details[-16000:]}"
             )
 
+    def supports_task_tool_context(self) -> bool:
+        """Pi gets the task's own MCP servers through gym_mcp.mjs and its skills directory through ``--skill``."""
+        return True
+
     def classify_outcome(self, native_result: Mapping[str, Any]) -> AgentOutcome:
         """Read the pinned Pi's terminal assistant error, such as `400: {...}`, `HTTP 503: ...` or `Connection error.`.
 
@@ -1098,6 +1108,17 @@ class PiAgent(SimpleResponsesAPIAgent):
                         f"error_type={installed.error_type}): {details[-16000:]}"
                     )
             await sandbox.upload(HARNESS_RUNNER_SCRIPT, f"{directory}/{HARNESS_RUNNER_FILE}")
+            if not owns_sandbox:
+                # A borrowed sandbox is a task's: read what the task itself declares for its agent.
+                task_context = await read_task_context(sandbox)
+                state.task_mcp_servers = task_mcp_servers(
+                    task_context,
+                    timeout_ms=round(self.config.sandbox_mcp_timeout_seconds * 1000),
+                    grant_names=[access.name for access in tool_accesses if isinstance(access, MCPToolAccess)],
+                )
+                state.task_skills_dir = task_skills_dir(task_context)
+                if state.task_skills_dir is not None:
+                    await check_task_skills_dir(sandbox, state.task_skills_dir)
         except BaseException as error:
             try:
                 await state.close(self.config.session_close_timeout_seconds)
@@ -1239,6 +1260,9 @@ class PiAgent(SimpleResponsesAPIAgent):
         for extension in extensions:
             command += ["--extension", f"{directory}/{extension}"]
         command += ["--no-skills", "--no-prompt-templates", "--no-themes"]
+        if state.task_skills_dir is not None:
+            # Pi discovers no skills; the task's own directory is the one it is told to load.
+            command += ["--skill", state.task_skills_dir]
         if not self.config.enable_tools:
             command.append("--no-builtin-tools")
         if self.config.thinking:
@@ -1353,6 +1377,8 @@ class PiAgent(SimpleResponsesAPIAgent):
             ),
         }
         mcp_servers, unusable_grant_gaps = self._session_mcp_servers(state.request)
+        # The task's own servers join the grants; the seed refused a name gym_mcp.mjs cannot tell from a grant's.
+        mcp_servers = {**mcp_servers, **state.task_mcp_servers}
         if mcp_servers:
             # The headers carry this episode's tool session token.
             files["mcp-servers.json"] = json.dumps(mcp_servers)

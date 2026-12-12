@@ -6,8 +6,9 @@ import asyncio
 import json
 import logging
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
@@ -59,6 +60,10 @@ class PiSandboxSession(AgentSessionState):
     runtime_info: HarnessProcessInfo | None = None
     observations: AgentObservationBundle | None = None
     activation_request: NeMoGymResponseCreateParamsNonStreaming | None = None
+    # The task's own MCP servers, as gym_mcp.mjs entries by name.
+    task_mcp_servers: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # The task's own skills directory in the sandbox.
+    task_skills_dir: str | None = None
 
     async def read_text(self, name: str) -> str:
         """Read adapter output using file transfer."""

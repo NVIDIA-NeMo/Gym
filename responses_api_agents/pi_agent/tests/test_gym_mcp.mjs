@@ -330,3 +330,130 @@ test("setup errors never quote response bodies, header values or URL paths", asy
   await assert.rejects(registerGymTools(agent(), { tavily: header }), (error) =>
     /^tavily: TypeError/.test(error.message) && !error.message.includes("secret-token"));
 });
+
+// A task's own MCP server: the JSON-RPC replies of a server that offers one tool, `lookup`.
+function ownServerReply(body) {
+  switch (body.method) {
+    case "initialize": return { protocolVersion: "2024-11-05", capabilities: {} };
+    case "tools/list": return { tools: [{ name: "lookup", description: "Look up", inputSchema: { type: "object" } }] };
+    case "tools/call": return { content: [{ type: "text", text: "found " + body.params.arguments.key }] };
+  }
+}
+
+// A stdio MCP server, as a Node script: it answers on stdout, one message per line, and exits on `key: "exit"`.
+const STDIO_SERVER = `
+  const reply = ${ownServerReply};
+  let buffer = "";
+  process.stdin.setEncoding("utf8");
+  process.stdin.on("data", (chunk) => {
+    const lines = (buffer + chunk).split("\\n");
+    buffer = lines.pop();
+    for (const line of lines) {
+      const body = JSON.parse(line);
+      if (body.params?.arguments?.key === "exit") process.exit(3);
+      if (body.id !== undefined) process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: reply(body) }) + "\\n");
+    }
+  });
+`;
+
+test("a task's stdio server is started and its tools are called over its stdin and stdout", async (t) => {
+  const server = { transport: "stdio", command: process.execPath, args: ["-e", STDIO_SERVER], timeout: SERVER_TIMEOUT };
+  const a = agent();
+  await registerGymTools(a, { vault: server });
+  assert.deepEqual(a.tools.map((tool) => tool.name), ["vault_lookup"]);
+  assert.equal((await a.tools[0].execute("a", { key: "one" })).content[0].text, "found one");
+  // A server that exits fails the call in flight and every later one, instead of leaving them to their deadline.
+  await assert.rejects(a.tools[0].execute("b", { key: "exit" }), /server process exited \(3\)/);
+  await assert.rejects(a.tools[0].execute("c", { key: "two" }), /server process exited \(3\)/);
+});
+
+test("a task's stdio server that cannot start names its command", async () => {
+  const server = { transport: "stdio", command: "/nonexistent/mcp-server", args: [], timeout: SERVER_TIMEOUT };
+  await assert.rejects(
+    registerGymTools(agent(), { vault: server }),
+    (error) => error.message === 'vault: Gym MCP server process: ENOENT at the command "/nonexistent/mcp-server"',
+  );
+});
+
+// An MCP server on HTTP with SSE: replies go out on the stream of GET /sse, which first names the endpoint for the
+// client's messages. `pings` collects the client's answers to the ping the server sends after each tools/list.
+async function sseFixture(t, { endpoint = "/messages?session=one", status = 200 } = {}) {
+  const posts = [];
+  const pings = [];
+  let stream;
+  const server = createServer(async (req, res) => {
+    if (req.method === "GET") {
+      if (status !== 200) return void res.writeHead(status).end("private-token");
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      // The endpoint event arrives split across two chunks, with CRLF line ends.
+      res.write("event: endpoint\r\ndata: " + endpoint.slice(0, 4));
+      setTimeout(() => res.write(endpoint.slice(4) + "\r\n\r\n"), 20);
+      stream = res;
+      return;
+    }
+    let raw = "";
+    for await (const chunk of req) raw += chunk;
+    const body = JSON.parse(raw);
+    posts.push({ body, url: req.url, headers: req.headers });
+    res.writeHead(202).end("Accepted");
+    if (body.method === undefined) return void pings.push(body);
+    if (body.id === undefined) return;
+    stream.write(`event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id: body.id, result: ownServerReply(body) })}\n\n`);
+    if (body.method === "tools/list") stream.write(`data: ${JSON.stringify({ jsonrpc: "2.0", id: "p1", method: "ping" })}\n\n`);
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const url = `http://127.0.0.1:${server.address().port}/sse`;
+  return { posts, pings, close: () => stream.destroy(), config: { transport: "sse", url, headers: { "X-Session": "one" }, timeout: SERVER_TIMEOUT } };
+}
+
+test("a task's SSE server takes messages at its endpoint and answers on the stream", async (t) => {
+  const f = await sseFixture(t);
+  const a = agent();
+  await registerGymTools(a, { browser: f.config });
+  assert.deepEqual(a.tools.map((tool) => tool.name), ["browser_lookup"]);
+  assert.equal((await a.tools[0].execute("a", { key: "one" })).content[0].text, "found one");
+  assert.ok(f.posts.every((post) => post.url === "/messages?session=one" && post.headers["x-session"] === "one"));
+  // The server's ping was answered, as a server may end a session whose client does not answer.
+  assert.deepEqual(f.pings, [{ jsonrpc: "2.0", id: "p1", result: {} }]);
+  // A stream that closes fails later calls instead of leaving them to their deadline.
+  f.close();
+  await assert.rejects(a.tools[0].execute("b", { key: "two" }), /event stream closed/);
+});
+
+test("an SSE server that refuses the stream or names another origin registers no tools", async (t) => {
+  const refused = await sseFixture(t, { status: 401 });
+  await assert.rejects(
+    registerGymTools(agent(), { browser: refused.config }),
+    (error) => /event stream: HTTP 401/.test(error.message) && !error.message.includes("private-token"),
+  );
+  const elsewhere = await sseFixture(t, { endpoint: "http://127.0.0.1:1/messages" });
+  await assert.rejects(registerGymTools(agent(), { browser: elsewhere.config }), /endpoint at another origin/);
+  assert.deepEqual(elsewhere.posts, []);
+  const port = await closedPort();
+  const down = { transport: "sse", url: `http://127.0.0.1:${port}/sse?key=secret`, timeout: SERVER_TIMEOUT };
+  await assert.rejects(
+    registerGymTools(agent(), { browser: down }),
+    (error) => error.message === `browser: Gym MCP event stream: ECONNREFUSED at http://127.0.0.1:${port}`,
+  );
+});
+
+test("a task's streamable HTTP server may keep a session and answer on an event stream", async (t) => {
+  const f = await fixture(t, (body, req, res) => {
+    if (body.method !== "initialize" && req.headers["mcp-session-id"] !== "session-7") {
+      res.writeHead(400).end();
+      return true;
+    }
+    if (body.id === undefined) return false;
+    res.writeHead(200, { "content-type": "text/event-stream", "mcp-session-id": "session-7" });
+    // A notification of the server's precedes the reply, and the stream stays open after it.
+    res.write(`data: ${JSON.stringify({ jsonrpc: "2.0", method: "notifications/message", params: {} })}\n\n`);
+    res.write(`event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id: body.id, result: ownServerReply(body) })}\n\n`);
+    return true;
+  });
+  const a = agent();
+  await registerGymTools(a, { search: { ...f.config, transport: "streamable-http" } });
+  assert.equal((await a.tools[0].execute("a", { key: "one" })).content[0].text, "found one");
+  // The same replies from a grant's server are refused: Gym's own MCP server is stateless and answers in JSON.
+  await assert.rejects(registerGymTools(agent(), { search: f.config }), /requires stateless JSON responses/);
+});

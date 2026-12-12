@@ -9,7 +9,7 @@ import logging
 import tarfile
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from shlex import quote
 from typing import Any
@@ -149,6 +149,10 @@ class ClaudeCodeSandboxSession(AgentSessionState):
     # The time SandboxSession allows artifact capture (its close timeout), so the optional copy fits inside it.
     capture_budget_s: float | None = None
     runtime_info: HarnessProcessInfo | None = None
+    # The task's own MCP servers, as Claude Code ``mcpServers`` entries by name.
+    task_mcp_servers: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # Whether the task's own skills directory was copied into the session's Claude Code config.
+    task_skills: bool = False
     observations: AgentObservationBundle | None = None
     stderr: str = ""
 
