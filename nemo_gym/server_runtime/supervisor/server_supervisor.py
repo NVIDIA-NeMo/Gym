@@ -718,7 +718,8 @@ class ServerSupervisor:  # pragma: no cover
 
         Each server learns every other server's port from that config when it starts, so the caller starts them all
         again. Only a bind that failed with EADDRINUSE qualifies. The head server moves the same way: every server and
-        the collection client read its port from that config.
+        the collection client read its port from that config. When no port in the range is free, nothing moves and the
+        caller gives up with `error`.
         """
         if not _port_was_taken(error):
             return False
@@ -731,11 +732,18 @@ class ServerSupervisor:  # pragma: no cover
             return False
         taken = [config.get("port") for config in getattr(self, "_server_configs", {}).values()]
         taken.append(global_config_dict.get(HEAD_SERVER_KEY_NAME, {}).get("port"))
-        port = _find_open_port_using_range(
-            disallowed_ports=[port for port in taken if isinstance(port, int)],
-            port_range_low=global_config_dict[PORT_RANGE_LOW_KEY_NAME],
-            port_range_high=global_config_dict[PORT_RANGE_HIGH_KEY_NAME],
-        )
+        try:
+            port = _find_open_port_using_range(
+                disallowed_ports=[port for port in taken if isinstance(port, int)],
+                port_range_low=global_config_dict[PORT_RANGE_LOW_KEY_NAME],
+                port_range_high=global_config_dict[PORT_RANGE_HIGH_KEY_NAME],
+            )
+        except RuntimeError as search_error:
+            print(
+                f"`{error.server_name}` could not bind port {server_config.get('port')}: address already in use. "
+                f"No fresh port to start it on: {search_error}"
+            )
+            return False
         print(
             f"`{error.server_name}` could not bind port {server_config.get('port')}: address already in use. "
             f"Starting every server again once, with `{error.server_name}` on port {port}."
