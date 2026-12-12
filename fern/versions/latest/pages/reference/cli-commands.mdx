@@ -207,6 +207,8 @@ When a command needs overrides for keys that have no dedicated flag, you can kee
 ```bash
 gym eval run \
     --benchmark aime24 \
+    --split benchmark \
+    --output results/aime24.jsonl \
     --model-type openai_model \
     ++responses_create_params.reasoning.effort=low \
     +wandb_project=gym-dev

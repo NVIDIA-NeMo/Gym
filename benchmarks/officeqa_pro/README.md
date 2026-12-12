@@ -50,7 +50,8 @@ and must remain on the driver.
 With OpenSandbox credentials (`OPENSANDBOX_DOMAIN` and `OPENSANDBOX_API_KEY`) set:
 
 ```bash
-gym eval run --benchmark officeqa_pro \
+gym eval run --benchmark officeqa_pro --split benchmark \
+  --output results/officeqa-pro.jsonl \
   --model-url http://MODEL_HOST:8000/v1 --model MODEL --model-api-key KEY \
   +officeqa_document_image=REGISTRY/IMAGE@sha256:DIGEST \
   +officeqa_opencode_binary_sha256=BINARY_SHA256 \

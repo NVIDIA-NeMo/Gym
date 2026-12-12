@@ -299,8 +299,9 @@ gym env test --resources-server finance_agent_v2
 gym eval prepare --benchmark finance_agent_v2
 
 # End-to-end (prepare + start servers + collect rollouts) on the benchmark set
-gym eval run --benchmark finance_agent_v2 \
-  --config responses_api_models/openai_model/configs/openai_model.yaml
+gym eval run --benchmark finance_agent_v2 --split benchmark \
+  --config responses_api_models/openai_model/configs/openai_model.yaml \
+  --output results/finance_agent_v2_27q.jsonl
 ```
 
 Add `--limit 3 --concurrency 3` for a smoke run. `gym eval run` writes the scored

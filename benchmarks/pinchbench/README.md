@@ -49,7 +49,8 @@ loudly if the manifest is not 147 tasks or if the regenerated rows do not byte-m
 Build the per-task image first (`setup_scripts/build_image.sh --apptainer`), then:
 
 ```
-gym eval run --benchmark pinchbench --model-type vllm_model \
+gym eval run --benchmark pinchbench --model-type vllm_model --split benchmark \
+    --output results/pinchbench.jsonl \
     +sandbox_image=<pinchbench.sif | docker://pinchbench-openclaw:latest> \
     +model_base_url=<endpoint/v1> +model_api_key=<key> +model_name=<model> \
     +judge_model=<judge> +judge_base_url=<endpoint/v1> +judge_api_key=<key> \
