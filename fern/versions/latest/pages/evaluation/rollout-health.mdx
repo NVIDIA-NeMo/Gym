@@ -397,6 +397,7 @@ A rollout counts as timed out on one of two kinds of evidence:
    | `_ng_failure_message=Episode timed out` | an environment server's episode deadline |
    | `agent_timed_out` | the Codex agent |
    | `agent_timeout_error` | the Harbor agent |
+   | `failure_kind=harbor:verifier_timeout` | the Harbor environment server’s verifier deadline |
    | `eval_timed_out` | SWE-bench Pro's verification |
    | `timed_out` | BrowseComp's per-rollout limit (`rollout_timeout_s`) |
    | `termination.reason=timeout` | Terminal-Bench's agent termination record |
