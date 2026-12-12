@@ -55,6 +55,11 @@ the model reasons (and which vLLM reasoning parser its family uses), its tool-ca
 vLLM tool-call parser), whether its chat template has a reasoning switch and what it is called, and
 whether its repository ships a `generation_config.json`.
 
+Take sampling or reasoning settings from a card sentence only when it ties them to evaluation or named
+benchmarks (a "recommended sampling" table, "for evaluation use ..."). A quickstart or usage snippet is one
+example call: do not read sampling, a token limit or the reasoning switch from it. Say in your notes where
+each value came from.
+
 Without a model card, read the checkpoint itself: `chat_template.jinja` (or `chat_template` in
 `tokenizer_config.json`) for the reasoning switch and the tool-call format, `generation_config.json`
 for sampling, and `config.json` or `tokenizer_config.json` for the context length. The parser names
@@ -70,7 +75,9 @@ sees no tool call, and every rollout ends in a format error and scores 0.0.
 ## 2. Write the policy service
 
 Write everything site-specific (images, paths, account, partition, hosts) as `${oc.env:VAR}` and
-export the variables before you submit. Fill the angle-bracket values first: a placeholder does not
+export the variables before you submit. The serving image must match the GPU nodes: an ARM64 cluster (Grace, GB200,
+GB300) or a newer compute capability needs an image built for it. Check a node (`uname -m`,
+`nvidia-smi --query-gpu=compute_cap --format=csv`) and do not copy an image tag from a recipe for other hardware. Fill the angle-bracket values first: a placeholder does not
 validate. This is the smallest config that resolves and runs:
 
 ```yaml
