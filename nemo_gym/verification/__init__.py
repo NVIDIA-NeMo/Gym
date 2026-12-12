@@ -28,6 +28,7 @@ from nemo_gym._public_api import lazy_exports
 
 
 if TYPE_CHECKING:
+    from nemo_gym.verification.behavior_judgments import combine_behavior_flags, parse_behavior_judgments
     from nemo_gym.verification.judge import (
         JUDGE_FAILURES,
         JudgeError,
@@ -67,6 +68,8 @@ _PUBLIC_API = {
     "SandboxVerificationError": "sandbox_verification",
     "VerifierFixture": "verifier_fixture",
     "call_judge": "judge",
+    "combine_behavior_flags": "behavior_judgments",
+    "parse_behavior_judgments": "behavior_judgments",
     "exercise_verifier_fixture": "verifier_fixture",
     "is_judge_failure": "judge",
     "judge_failsafe": "judge",
