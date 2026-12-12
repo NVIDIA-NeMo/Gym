@@ -160,6 +160,7 @@ The saved `is_looping` field is `true` when severe repetition is detected and `f
 | --- | --- |
 | **Evaluation** | Run an agent on tasks, score results, and measure performance. See [Evaluation](/about/concepts/evaluation) and the [Evaluate](/evaluation) workflow. |
 | **Benchmark** | Repeatable, versioned evaluation built on an environment: canonical dataset split, prompt configuration, metrics, and comparison protocol. Not every environment is used as a benchmark. See [Benchmarks](/evaluation/benchmarks). |
+| **Benchmark data** | A prepared dataset a run uses in place of the file the benchmark's prepare step writes (`benchmark_data.jsonl`, `--benchmark-data`), with an optional archive of the media its rows reference (`benchmark_data.media`), each given by path, http(s) URL or `ngc://` reference and pinned by sha256. Not "dataset override" or "hosted subset". |
 | **pass@k** | Fraction of tasks with at least one success among *k* rollouts. See [Aggregate Metrics](/evaluation/aggregate-metrics). |
 
 ### Training

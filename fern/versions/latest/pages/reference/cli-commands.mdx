@@ -883,11 +883,16 @@ Each task's id comes from its row's `task_id`, `problem_id` or `instance_id`, an
 | `--search-dir DIR` | Extra root directory to search for named components. Repeatable. |
 | `--out PATH` | Plan file to write. Required unless `--schema` is given. |
 | `--task-ids ID[,ID...]` | Only plan these task ids. |
+| `--task-ids-file PATH` | Only plan the task ids in this file, as `gym eval run --task-ids-file` reads it (a path, http(s) URL or `ngc://` reference). |
+| `--sample N`, `--sample-seed S`, `--shard I/N` | Plan the tasks `gym eval run` with the same options runs. |
+| `--benchmark-data PATH` | Plan this prepared JSONL (a path, http(s) URL or `ngc://` reference) instead of preparing the benchmark. |
+| `--rows-out PATH` | Also write the planned tasks' prepared rows, each with the task index a run of every task gives it (`_ng_task_index`): a prepared subset to host and run with `gym eval run --benchmark-data`, whose plan lists the same tasks and digests. |
 | `--schema` | Print the plan file's JSON Schema and exit. |
 
 ```bash
 gym eval plan --benchmark swebench/verified/opencode --out plan.json
 gym eval plan --benchmark swebench/verified/opencode --task-ids astropy__astropy-12907 --out plan.json
+gym eval plan --benchmark swebench/verified/opencode --task-ids-file ids.txt --sample 100 --out plan.json --rows-out subset.jsonl
 gym eval plan --schema
 ```
 
@@ -919,7 +924,11 @@ In place of `--benchmark`, a positional `TARGET` runs a dataset in the Harbor ta
 | `--output`, `-o` | Output rollouts JSONL file. |
 | `--limit` | Maximum number of tasks to run. |
 | `--task-ids ID[,ID...]` | Run only these tasks of the input, selected by the id each row stores (`task_id`, `problem_id` or `instance_id`), with every copy of each. A subset run: when the run starts, the selection is written to `rollouts_task_selection.json` beside the output; resume keeps it; `gym eval resubmit --recover --inspect`, the MLflow run (tag `gym_task_selection=subset` with `gym_task_ids_sha256`) and `gym eval compare` label the score a subset score. Ids Hydra reads as numbers lose a leading zero or an exponent: quote them or use `--task-ids-file`. Not with `--limit`. |
-| `--task-ids-file PATH` | As `--task-ids`, from a file with one task id per line; blank lines and lines starting with `#` are skipped. Use it for a named, versioned subset. |
+| `--task-ids-file PATH` | As `--task-ids`, from a file with one task id per line; blank lines and lines starting with `#` are skipped. Use it for a named, versioned subset. `PATH` can also be an http(s) URL or an `ngc://<org>[/<team>]/<name>:<version>/<file>` reference (an NGC API key in `NGC_API_KEY` or `NGC_CLI_API_KEY`), downloaded into `remote_inputs_dir` (default: `remote_inputs` beside the output); pin it with `+task_ids_fpath_sha256=<sha256>`. |
+| `--sample N`, `--sample-seed S` | Run a seeded sample of `N` tasks (of `--task-ids` or `--task-ids-file`, if given), ranked by a hash of the seed (default 0) and each task id: the same seed gives the same tasks whatever the row order, and a larger sample contains a smaller one. Each task keeps every copy, and the task index a run of every task gives it. Recorded in `rollouts_task_selection.json` (with `sample`) and labeled a subset score like `--task-ids`. Not with `--limit`. |
+| `--shard I/N` | Run part `I` (from 1) of `N` contiguous parts of the tasks (of the subset or sample, if any). The shards of one input are disjoint and cover every task, and each task keeps the task index a run of every task gives it, so shard runs merge with `gym eval aggregate`. Recorded and labeled like `--sample`. Not with `--limit`. |
+| `--benchmark-data PATH` | Run the benchmark on this prepared JSONL (the full set or a prepared subset) instead of the file its prepare step writes: a path, an http(s) URL or an `ngc://` reference. Pin it with `+benchmark_data.jsonl_sha256=<sha256>`; the resolved config records the sha256 of the file used. |
+| `--benchmark-media PATH` | A tar archive of the files the benchmark's rows reference by relative path, extracted beside the download and used as the `vllm_model` `image_root` (an image part whose URL is a file path is read from under `image_root` and sent inline). A path, URL or `ngc://` reference; pin it with `+benchmark_data.media_sha256=<sha256>`. |
 | `--num-repeats` | Rollouts per task (for mean@k metrics). Pass an int to apply to every task, or a dict keyed by `agent_ref.name` for per-agent counts (e.g. `'{simple_agent: 32, swe_agent: 1}'`) when one input file mixes agents. In dict form, the special key `_default` is the fallback for agents not explicitly listed; without it, any unlisted row's agent raises a single consolidated error. |
 | `--interleave-repeats` | Start repeats round by round (every task's first rollout, then every task's second) rather than each task's back to back. Use it when a task is heavy on the machine running it, for example when its sandbox loads large data, to spread its repeats over the run. This is best effort: repeats still overlap when the concurrency is high or rollouts are long. GDPVal's multistage orchestrator rebuilds its stage rows per task and does not keep this order. Maps to legacy `+interleave_repeats=true`. |
 | `--prompt-config` | Prompt template YAML to apply. |

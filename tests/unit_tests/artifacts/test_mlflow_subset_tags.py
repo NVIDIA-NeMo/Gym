@@ -100,3 +100,15 @@ def test_a_run_of_every_task_gets_no_subset_tag(monkeypatch: MonkeyPatch) -> Non
     exporter._log_config(DictConfig({"seed": 7}))
 
     assert tags(client) == {}
+
+
+def test_a_live_sample_run_is_a_subset_whose_ids_its_record_will_give(monkeypatch: MonkeyPatch) -> None:
+    exporter, client = _open_mlflow_exporter(monkeypatch, MLFLOW)
+
+    exporter._log_config(DictConfig({"task_sample": 50, "task_sample_seed": 7}))
+
+    assert tags(client) == {
+        "gym_task_selection": "subset",
+        "gym_task_selection_source": "every task",
+        "gym_task_ids_sha256": "unknown",
+    }

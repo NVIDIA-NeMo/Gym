@@ -18,6 +18,7 @@ import site
 import subprocess
 import sys
 import sysconfig
+from collections.abc import Mapping
 from multiprocessing import Pool
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -494,12 +495,8 @@ def gym_relative_path(path: str) -> str:
         return str(path)
 
 
-def plan_for_config(
-    global_config_dict: DictConfig,
-    prepare_config: PrepareBenchmarkConfig,
-    task_ids: Sequence[str] | None = None,
-) -> EvalPlan:
-    """Prepare the one benchmark a resolved config declares and build its plan (shared by `gym eval plan`)."""
+def planned_benchmark(global_config_dict: DictConfig, what: str = "A plan") -> BenchmarkConfig:
+    """The one benchmark a resolved config declares; ``what`` names the command's output in the error."""
     # Other datasets with a prepare script are not benchmarks, so they are not part of the plan.
     benchmarks = [
         dataset
@@ -508,13 +505,19 @@ def plan_for_config(
     ]
     if len(benchmarks) != 1:
         raise ConfigError(
-            f"A plan covers exactly one benchmark, but the config declares {len(benchmarks)}: "
+            f"{what} covers exactly one benchmark, but the config declares {len(benchmarks)}: "
             f"{[benchmark.name for benchmark in benchmarks]}."
         )
-    benchmark = benchmarks[0]
+    return benchmarks[0]
 
-    prepare_datasets([benchmark], prepare_config)
-    rows = read_jsonl_rows(benchmark.dataset.jsonl_fpath)
+
+def plan_for_rows(
+    global_config_dict: DictConfig,
+    benchmark: BenchmarkConfig,
+    rows: Sequence[Mapping[str, Any]],
+    task_ids: Sequence[str] | None = None,
+) -> EvalPlan:
+    """The plan of a benchmark's prepared ``rows``, of ``task_ids`` only when given."""
     return build_eval_plan(
         rows,
         benchmark=PlanBenchmark(
@@ -525,3 +528,14 @@ def plan_for_config(
         gym=PlanGym(version=__version__, commit=installed_gym_commit()),
         selected_task_ids=task_ids,
     )
+
+
+def plan_for_config(
+    global_config_dict: DictConfig,
+    prepare_config: PrepareBenchmarkConfig,
+    task_ids: Sequence[str] | None = None,
+) -> EvalPlan:
+    """Prepare the one benchmark a resolved config declares and build its plan (shared by `gym eval plan`)."""
+    benchmark = planned_benchmark(global_config_dict)
+    prepare_datasets([benchmark], prepare_config)
+    return plan_for_rows(global_config_dict, benchmark, read_jsonl_rows(benchmark.dataset.jsonl_fpath), task_ids)
