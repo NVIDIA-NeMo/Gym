@@ -73,28 +73,46 @@ function messageText(content) {
         .join("");
 }
 
-/** Whether a Responses request body is Codex's compaction helper, by its native turn metadata. */
-export function compactionRequest(body) {
-    let payload;
+function readCompactionRequest(body) {
     try {
-        payload = parseJson(body);
-    } catch {
-        return false;
-    }
-    // Tested compaction formats and upstream sources are documented in observability.py.
-    const clientMetadata = isObject(payload) ? payload.client_metadata : undefined;
-    const metadata = isObject(clientMetadata) ? clientMetadata["x-codex-turn-metadata"] : undefined;
-    if (typeof metadata !== "string") return false;
-    try {
+        const request = parseJson(body);
+        const metadata = request?.client_metadata?.["x-codex-turn-metadata"];
+        if (typeof metadata !== "string") return null;
         const turn = JSON.parse(metadata);
-        return isObject(turn) && turn.request_kind === "compaction";
+        return turn?.request_kind === "compaction" ? { request, turn } : null;
     } catch {
-        return false;
+        return null;
     }
 }
 
+/** Whether Codex's turn metadata marks the Responses request as compaction. */
+export function compactionRequest(body) {
+    return readCompactionRequest(body) !== null;
+}
+
+function compactionSummaryFromHistory(requestBody, invocationId, response) {
+    if (!requestBody || !invocationId || response.output.length !== 1 || response.output[0]?.type !== "reasoning") {
+        return null;
+    }
+    // In Codex 0.166.0 mid-turn compaction, a response containing only reasoning can leave the
+    // last assistant message from the request as the summary. The session record must confirm it.
+    const compaction = readCompactionRequest(requestBody);
+    if (compaction?.turn.compaction?.phase !== "mid_turn" || !Array.isArray(compaction.request.input)) return null;
+    const metadata = compaction.request.client_metadata;
+    if (typeof metadata.session_id !== "string" || !metadata.session_id ||
+        typeof metadata.thread_id !== "string" || !metadata.thread_id) return null;
+    const source = compaction.request.input.findLast((item) => item?.role === "assistant");
+    if (source?.type !== "message" || typeof source.id !== "string" || !source.id ||
+        !Array.isArray(source.content) || source.content.length !== 1 ||
+        source.content[0]?.type !== "output_text" || typeof source.content[0].text !== "string" ||
+        !source.content[0].text.trim() ||
+        Buffer.byteLength(source.content[0].text, "utf8") > MAX_COMPACTION_RESPONSE_BYTES) return null;
+    return { response_id: response.id, summary: source.content[0].text,
+        summary_source_message_id: source.id, invocation_id: invocationId };
+}
+
 /** Read one completed helper's identity and text without changing the forwarded SSE. */
-export function compactionResponse(body) {
+export function compactionResponse(body, requestBody, invocationId) {
     const responses = [];
     // latin1 keeps one character per byte, so frames split exactly as the bytes do; each data field decodes alone.
     const frames = body.toString("latin1").replaceAll("\r\n", "\n").split("\n\n");
@@ -113,14 +131,19 @@ export function compactionResponse(body) {
         }
         if (!isObject(event) || event.type !== "response.completed") continue;
         const response = event.response;
-        if (!isObject(response) || response.status !== "completed") return null;
+        if (!isObject(response) || response.status !== "completed" || response.error || response.incomplete_details) {
+            return null;
+        }
         if (typeof response.id !== "string" || !response.id || !Array.isArray(response.output)) return null;
         const summary = response.output
             .filter((item) => isObject(item) && item.type === "message" && item.role === "assistant")
             .map((item) => messageText(item.content))
             .join("");
-        if (!summary) return null;
-        responses.push({ response_id: response.id, summary });
+        const helper = summary
+            ? { response_id: response.id, summary }
+            : compactionSummaryFromHistory(requestBody, invocationId, response);
+        if (!helper) return null;
+        responses.push(helper);
     }
     return responses.length === 1 ? responses[0] : null;
 }
@@ -241,7 +264,9 @@ async function forward(incoming, outgoing, url, invocationId, record, timeoutMs,
             }
         });
         if (error) attemptRecord.transport_error = error;
-        const helper = evidence && !error ? compactionResponse(Buffer.concat(evidence)) : null;
+        const helper = evidence && !error
+            ? compactionResponse(Buffer.concat(evidence), body, headers["x-session-id"])
+            : null;
         if (helper) attemptRecord.compaction_response = helper;
         record(attemptRecord);
         outgoing.end();

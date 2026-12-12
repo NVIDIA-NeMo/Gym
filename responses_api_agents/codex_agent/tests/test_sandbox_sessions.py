@@ -4314,6 +4314,46 @@ async def test_failed_native_snapshot_preserves_collected_cli_events(setup):
         await state.close(1)
 
 
+def test_collects_compaction_attempts_with_unicode_line_separators(setup):
+    from responses_api_agents.codex_agent.observability import _COMPACTION_PREFIX
+
+    agent, sandbox = setup
+    summary = "one\u2028two\u2029three\u0085four"
+    original_publish = sandbox.publish
+
+    def publish():
+        original_publish()
+        transcript = {
+            "type": "compacted",
+            "timestamp": "2026-11-29T10:00:00Z",
+            "payload": {"message": _COMPACTION_PREFIX + summary, "compaction_response_id": "helper"},
+        }
+        sandbox.files[f"{sandbox.directory}/native_session.jsonl"] = json.dumps(transcript, ensure_ascii=False) + "\n"
+        attempt = {
+            "status": 200,
+            "compaction_response": {
+                "response_id": "helper",
+                "summary": summary,
+                "summary_source_message_id": "earlier-message",
+                "invocation_id": "codex-smoke-a2",
+            },
+        }
+        sandbox.files[f"{sandbox.directory}/model_attempts.jsonl"] = (
+            '{"status":429}\r\n' + json.dumps(attempt, ensure_ascii=False) + "\n"
+        )
+
+    sandbox.publish = publish
+    with TestClient(agent.setup_webserver()) as client:
+        session_id = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json")).json()["agent_session_id"]
+        client.post("/ng-rollout/codex-smoke-a2/v1/responses", json={"input": "task"}).raise_for_status()
+        closed = client.post("/v1/agent_sessions/close", json=close_body(session_id)).json()
+    records = closed["agent_observations"]["records"]
+    (compaction,) = [record for record in records if record["kind"] == "context_compaction"]
+    assert compaction["summary"] == summary
+    assert compaction["summary_source_message_id"] == "earlier-message"
+    assert [ref["response_id"] for ref in compaction["model_calls"]] == ["helper"]
+
+
 @pytest.mark.parametrize("transport_error", ["timed out", "IncompleteRead(0 bytes read, 20 more expected)", None])
 def test_post_header_failure_reaches_outcome_policy(setup, transport_error):
     from nemo_gym.agents import OutcomeAction, agent_outcome_policy

@@ -27,6 +27,7 @@ _TOOL_V2_FIELDS = {
     "source_model_ref",
 }
 _TOOL_FLAT_FIELDS = {"started_at", "completed_at", "duration_ms", "timing_source"}
+_COMPACTION_V2_FIELDS = {"compaction_response_id", "summary_source_message_id"}
 
 # These diagnose only metadata that v1 cannot represent. Coverage, conflicts and unknown
 # diagnostics remain visible to legacy consumers, including strict exporters.
@@ -112,6 +113,9 @@ def project_observation_v1(record: dict[str, Any]) -> dict[str, Any]:
             record.pop(key, None)
     else:
         record.pop("agent_instance", None)
+        if record.get("kind") == "context_compaction":
+            for key in _COMPACTION_V2_FIELDS:
+                record.pop(key, None)
     return record
 
 
@@ -421,5 +425,7 @@ def reject_v2_fields(records: object) -> None:
         if record.get("kind") == "sandbox":
             # Sandbox outcomes already carried failure references in schema v1.
             fields = fields - {"failure_id"}
+        if record.get("kind") == "context_compaction":
+            fields = fields | _COMPACTION_V2_FIELDS
         if any(record.get(key) not in (None, [], {}) for key in fields):
             raise ValueError("v2 observation fields require schema_version 2.0")

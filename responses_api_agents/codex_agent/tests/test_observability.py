@@ -335,6 +335,9 @@ def test_a_record_it_could_not_read_leaves_tool_time_unknown(transcript: str, ex
         "failed",
         "transport",
         "missing_id",
+        "reused_message",
+        "other_invocation",
+        "invalid_source",
     ],
 )
 def test_compaction_requires_native_event_and_unique_session_helper(damage):
@@ -347,11 +350,14 @@ def test_compaction_requires_native_event_and_unique_session_helper(damage):
         associate_codex_compaction_calls,
     )
 
+    payload = {"message": _COMPACTION_PREFIX + "Keep the changes."}
+    if damage in {"reused_message", "other_invocation", "invalid_source"}:
+        payload["compaction_response_id"] = "response-helper"
     transcript = json.dumps(
         {
             "type": "compacted",
             "timestamp": "2026-10-29T10:00:00Z",
-            "payload": {"message": _COMPACTION_PREFIX + "Keep the changes."},
+            "payload": payload,
         }
     )
     bundle = parse_codex_observations(transcript, "root", returncode=0, timed_out=False)
@@ -377,20 +383,51 @@ def test_compaction_requires_native_event_and_unique_session_helper(damage):
         attempt["transport_error"] = "stream closed"
     elif damage == "missing_id":
         del attempt["compaction_response"]["response_id"]
+    elif damage in {"reused_message", "other_invocation", "invalid_source"}:
+        attempt["compaction_response"].update(
+            summary_source_message_id="" if damage == "invalid_source" else "earlier-assistant-message",
+            invocation_id="root.child" if damage == "other_invocation" else "root",
+        )
     joined = associate_codex_compaction_calls(bundle, attempts, model_ref=model_ref)
     event = next(r for r in joined.records if isinstance(r, ContextCompactionObservation))
     assert event.summary == "Keep the changes."
     assert event.outcome == "completed"
-    assert [ref.response_id for ref in event.model_calls] == ([] if damage else ["response-helper"])
+    matches = damage in {None, "reused_message"}
+    assert [ref.response_id for ref in event.model_calls] == (["response-helper"] if matches else [])
+    assert event.summary_source_message_id == ("earlier-assistant-message" if damage == "reused_message" else None)
+    assert event.source_message_ids == []
     assert joined.records[0].model_calls == event.model_calls
-    assert bool(joined.gaps) == bool(damage)
+    assert bool(joined.gaps) != matches
     assert bundle.records[-1].model_calls == []
-    if damage is None:
+    if damage == "reused_message":
+        from nemo_gym.trajectory import ModelCallRecord, ModelCallRef, join_assistant_message_calls
+
+        earlier = ModelCallRef(model_ref=model_ref, model_call_id="earlier-call", response_id="earlier-response")
+        observed = joined.model_copy(deep=True)
+        observed.records[0].model_calls.append(earlier)
+        attributed, _ = join_assistant_message_calls(
+            observed,
+            None,
+            [
+                ModelCallRecord(
+                    call_index=0,
+                    model_call_id=earlier.model_call_id,
+                    response_id=earlier.response_id,
+                    client_session_id="root",
+                    client_assistant_message_id="earlier-assistant-message",
+                    model_ref=model_ref,
+                )
+            ],
+        )
+        assert earlier in attributed.records[0].model_calls
+        assert attributed.records[-1].model_calls == event.model_calls
+    if matches:
         repeated = associate_codex_compaction_calls(joined, attempts, model_ref=model_ref)
         assert repeated == joined
         repeated = associate_codex_compaction_calls(joined, attempts * 2, model_ref=model_ref)
         event = next(r for r in repeated.records if isinstance(r, ContextCompactionObservation))
         assert not event.model_calls and repeated.gaps
+        assert event.summary_source_message_id is None
         assert not repeated.records[0].model_calls
 
 
@@ -440,6 +477,46 @@ def test_codex_child_contexts_and_status_are_not_flattened_into_parent():
     assert len(owners["episode"].conversation) == 3
     assert owners["episode.child"].conversation[0].content[0]["text"] == "Child-only\n α\u2028β"
     assert not any(g.code == "subagent_hierarchy_unavailable" for g in bundle.gaps)
+
+
+@pytest.mark.parametrize(
+    ("reported_id", "attempt_ids", "expected_ids"),
+    [
+        ("helper-right", ["helper-wrong", "helper-right"], ["helper-right"]),
+        ("absent-helper", ["helper-wrong"], []),
+        (None, ["helper-right"], []),
+        (None, ["helper-wrong", "helper-right"], []),
+    ],
+)
+def test_compaction_response_id_resolves_identical_summaries(reported_id, attempt_ids, expected_ids):
+    from nemo_gym.config import ModelServerRef
+    from nemo_gym.trajectory import ContextCompactionObservation
+    from responses_api_agents.codex_agent.observability import _COMPACTION_PREFIX, associate_codex_compaction_calls
+
+    payload = {"message": _COMPACTION_PREFIX + "Retained summary"}
+    if reported_id is not None:
+        payload["compaction_response_id"] = reported_id
+    transcript = json.dumps({"type": "compacted", "timestamp": "2026-11-29T10:00:00Z", "payload": payload})
+    observations = parse_codex_observations(transcript, "root", returncode=0, timed_out=False)
+    attempts = [
+        {
+            "status": 200,
+            "compaction_response": {
+                "response_id": response_id,
+                "summary": "Retained summary",
+                "summary_source_message_id": f"{response_id}-source",
+                "invocation_id": "root",
+            },
+        }
+        for response_id in attempt_ids
+    ]
+    joined = associate_codex_compaction_calls(
+        observations, attempts, model_ref=ModelServerRef(type="responses_api_models", name="policy")
+    )
+    event = next(record for record in joined.records if isinstance(record, ContextCompactionObservation))
+    assert event.compaction_response_id == reported_id
+    assert [ref.response_id for ref in event.model_calls] == expected_ids
+    assert event.summary_source_message_id == ("helper-right-source" if expected_ids else None)
 
 
 @pytest.mark.parametrize("parent", ["root", "missing", "child"])
