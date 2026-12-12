@@ -19,15 +19,20 @@ gold query's result set. The gold SQL is never transpiled.
 ``setup_bird_mysql.py``), also read-only with a server-side timeout. For now it needs ``mysql_gold``: the gold is
 itself MySQL and the data is loaded beforehand. BIRD itself is not loaded into MySQL at startup.
 
+``dialect: snowflake`` runs the model's Snowflake SQL, by default on a local, read-only stand-in (fakesnow, which runs
+Snowflake SQL on DuckDB; see ``setup_bird_snowflake.py``) after a static check for what Snowflake would refuse but
+DuckDB accepts, such as identifiers in the wrong case. ``snowflake_engine: snowflake`` points it at a real account.
+
 Only the model's query is scored. When the verifier itself cannot measure it (the
 database is missing or corrupt, the gold query cannot run, the executor crashes)
 the row keeps the model's answer, is masked and names ``failure_kind``
 ``verifier_error`` instead of entering the score as a wrong answer.
 
 With ``sandbox_provider`` set, the two queries run in a fresh provider sandbox per verification instead of on this
-server's host (``sandbox_execution.py``), in any of the dialects: the server then needs no databases, Spark or
-PostgreSQL server of its own, only an image that holds them. A sandbox that cannot start or a runner that fails
-masks the row in the same way, after ``sandbox_retries`` further attempts.
+server's host (``sandbox_execution.py``), in any dialect but ``snowflake``: the server then needs no databases,
+Spark or PostgreSQL server of its own, only an image that holds them. A sandbox that cannot start or a runner that
+fails masks the row in the same way, after ``sandbox_retries`` further attempts. ``dialect: snowflake`` refuses
+``sandbox_provider`` at startup: its queries run on fakesnow on this host or on a Snowflake account.
 """
 
 import asyncio
@@ -69,6 +74,7 @@ from resources_servers.bird_sql.eval_utils import (
     execute_and_compare,
     execute_and_compare_mysql,
     execute_and_compare_postgres,
+    execute_and_compare_snowflake,
     execute_and_compare_spark,
 )
 from resources_servers.bird_sql.gold_results import gold_result_path
@@ -163,9 +169,9 @@ class BirdSqlResourcesServerConfig(BaseResourcesServerConfig):
     REVERIFY_MODE: ClassVar[ReverifyMode] = ReverifyMode.STATELESS
     name: str = "bird_sql"
     bird_sql_dir: str = "resources_servers/bird_sql/.bird_sql"
-    dialect: Literal["sqlite", "spark", "postgres", "mysql"] = "sqlite"
+    dialect: Literal["sqlite", "spark", "postgres", "mysql", "snowflake"] = "sqlite"
     # Which BIRD split's databases to verify against. ``train`` uses a different db_id set than dev, so pair it with
-    # its own ``spark_warehouse_dir`` when ``dialect`` is ``spark``.
+    # its own ``spark_warehouse_dir`` when ``dialect`` is ``spark`` (``snowflake_db_dir`` for ``snowflake``).
     split: Literal["dev", "train"] = "dev"
     spark_warehouse_dir: str = "resources_servers/bird_sql/.bird_sql/spark_warehouse"
     # ``dialect: postgres``: the grader connects with ``postgres_dsn`` (a read-only role). With ``postgres_admin_dsn``
@@ -183,13 +189,20 @@ class BirdSqlResourcesServerConfig(BaseResourcesServerConfig):
     # and runs on the same database as the model's SQL; the data is loaded beforehand (``setup_bird_mysql``).
     mysql_dsn: str = "mysql://bird_reader@127.0.0.1:3306"
     mysql_gold: bool = False
+    # ``dialect: snowflake``: ``fakesnow`` is a local stand-in, built in ``snowflake_db_dir`` on first start (no
+    # account). ``snowflake`` is a real account, already loaded, reached through ``snowflake_connection_name`` in the
+    # connector's ``connections.toml`` (``None``: its default connection); see the README for its calibration.
+    snowflake_engine: Literal["fakesnow", "snowflake"] = "fakesnow"
+    snowflake_db_dir: str = "resources_servers/bird_sql/.bird_sql/snowflake"
+    snowflake_connection_name: str | None = None
     max_concurrency: int = 32
     sql_execution_timeout_s: float = 30.0
     # Run the gold and the model's SQL in a fresh provider sandbox per verification instead of on this host. Names a
     # top-level sandbox block, such as `sandbox` from nemo_gym/sandbox/providers/<provider>/configs/<provider>.yaml,
     # or is an inline provider mapping. The server then downloads and opens no database itself and starts no Spark
     # session or PostgreSQL pool: ``bird_sql_dir``, ``split``, ``spark_warehouse_dir`` and the ``postgres_*`` DSNs are
-    # not used, and ``max_concurrency`` caps the sandboxes running at once.
+    # not used, and ``max_concurrency`` caps the sandboxes running at once. Not with ``dialect: snowflake`` (refused
+    # at startup).
     sandbox_provider: Optional[Union[str, Dict[str, Any]]] = None
     sandbox_config: SandboxVerificationConfig = Field(default_factory=SandboxVerificationConfig)
     # Where the sandbox (its image, or a volume mounted into it) holds the databases:
@@ -265,6 +278,11 @@ class BirdSqlResourcesServer(SimpleResourcesServer):
 
     def model_post_init(self, context: Any) -> None:
         super().model_post_init(context)
+        if self.config.dialect == "snowflake" and self.config.sandbox_provider is not None:
+            raise ValueError(
+                "dialect: snowflake cannot use sandbox_provider (its queries run on fakesnow on this host or on a "
+                "Snowflake account, not in a sandbox); unset sandbox_provider"
+            )
         if self.config.dialect == "mysql" and not self.config.mysql_gold:
             raise ValueError("dialect: mysql needs mysql_gold: true (BIRD is not loaded into MySQL)")
         if self.config.postgres_gold and self.config.dialect != "postgres":
@@ -316,6 +334,18 @@ class BirdSqlResourcesServer(SimpleResourcesServer):
             else:
                 check_bird_postgres(self._databases_dir, self.config.postgres_dsn)
             self._postgres = PostgresPool(self.config.postgres_dsn, self.config.max_concurrency)
+        elif self.config.dialect == "snowflake":
+            # Imported here so the default SQLite path needs neither fakesnow nor pandas.
+            from resources_servers.bird_sql import setup_bird_snowflake
+
+            if self.config.snowflake_engine == "snowflake":
+                self._snowflake = setup_bird_snowflake.check_bird_snowflake_account(
+                    self._databases_dir, self.config.snowflake_connection_name, self.config.sql_execution_timeout_s
+                )
+            else:
+                self._snowflake = setup_bird_snowflake.ensure_bird_snowflake(
+                    self._databases_dir, self._resolve_dir(self.config.snowflake_db_dir)
+                )
 
     @staticmethod
     def _resolve_dir(path: str) -> Path:
@@ -493,6 +523,16 @@ class BirdSqlResourcesServer(SimpleResourcesServer):
                     semaphore=self._semaphore,
                     timeout_s=self.config.sql_execution_timeout_s,
                     gold_on_mysql=self.config.mysql_gold,
+                )
+            elif self.config.dialect == "snowflake":
+                match, _gold, _pred, err = await execute_and_compare_snowflake(
+                    db_path=db_path,
+                    snowflake=self._snowflake,
+                    db_id=body.db_id,
+                    gold_sql=body.gt_sql,
+                    pred_sql=extracted_sql,
+                    semaphore=self._semaphore,
+                    timeout_s=self.config.sql_execution_timeout_s,
                 )
             else:
                 match, _gold, _pred, err = await execute_and_compare(
