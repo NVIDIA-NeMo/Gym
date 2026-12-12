@@ -612,7 +612,7 @@ builds:
 | `repository` | `$NEMO_GYM_BUILD_REPOSITORY` | Registry path that built images are pushed under: `<repository>/hb__<hash>` for a task's image, `hb__<hash>-<service>` for a Compose sidecar and `hb__<hash>-verifier` for a separate verifier built from `tests/`. Unset, images stay in the local Docker daemon, which only the Docker sandbox provider can start. OpenSandbox needs pushed images. |
 | `platform` | `linux/amd64` | Platform asked of the tool, and the one prepare records base and Compose images for, even when nothing is built. Set it to your sandboxes' platform: the server refuses a Compose task whose images were recorded for another. An image that comes out for another platform is refused, and so is an amd64 level above the baseline, such as `linux/amd64/v3`. |
 | `enabled` | `true` | `false` never builds: a task that needs a build runs only on an image an earlier prepare recorded that fits this run. Others are listed in `skipped.json`, and `gym eval run` then stops unless you pass `--skip-unloadable`. |
-| `force` | `false` | Also build the Dockerfile of a task that declares `docker_image`, and run the built image, as Harbor's `--force-build` does. |
+| `force` | `false` | Also build the Dockerfile of a task that declares `docker_image`, or of a task without Compose whose Dockerfile pull or overlay mode could run, and run the built image, as Harbor's `--force-build` does. A task whose overlay `RUN` lines need network that its agent phase's `network_mode` denies needs it. |
 
 The hash is Harbor's hash of the task's `environment/` folder (of `tests/` for a separate verifier), so identical
 folders share one image. The tool pulls base images and pushes built ones with its own login

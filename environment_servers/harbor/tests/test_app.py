@@ -204,6 +204,21 @@ class TestRewardFile:
         assert parse_reward_file(tmp_path) == ({"passed": 1.0, "failed": 0.0}, None)
 
     @pytest.mark.parametrize(
+        "payload",
+        [
+            {"reward": None, "invalid": 1},
+            {"invalid": 1, "reason": "submission has no model/ folder"},
+            {"reward": None, "invalid": False, "infrastructure_failure": True},
+            {"reward": None, "invalid": False},
+        ],
+    )
+    def test_a_null_reward_or_a_string_field_drops_the_file(self, tmp_path, payload):
+        # RSI Bench graders write these; benchmarks/rsi_bench/score.py reads the file itself when the parser drops it.
+        (tmp_path / "reward.json").write_text(json.dumps(payload))
+        rewards, problem = parse_reward_file(tmp_path)
+        assert rewards is None and problem is not None
+
+    @pytest.mark.parametrize(
         ("text", "expected"),
         [
             ("137 1700000000 1700000120\n", (137, 120)),
@@ -5755,6 +5770,59 @@ class TestGeneralization:
 
 # What a phase that declares public internet gets where the provider denies egress by default.
 PUBLIC_NETWORK = {"defaultAction": "allow", "egress": []}
+
+
+class TestAgentNetwork:
+    """The agent phase's network policy ([agent]'s, else [environment]'s) is the agent's sandbox's, set at creation.
+
+    The loader admits it for a single-turn task with a separate verifier, whose own sandbox carries the verify phase's
+    policy, so the agent's sandbox never needs its policy switched; any provider but OpenSandbox is refused."""
+
+    AGENT_NO_NETWORK_TOML = SEPARATE_TOML.replace("[agent]\n", '[agent]\nnetwork_mode = "no-network"\n')
+    ENVIRONMENT_ALLOWLIST_TOML = SEPARATE_TOML.replace(
+        "[environment]\n", '[environment]\nnetwork_mode = "allowlist"\nallowed_hosts = ["pypi.org"]\n'
+    )
+
+    def prepared(self, tmp_path, monkeypatch, *, toml, provider="opensandbox", **config):
+        server, task, _, _ = make_server(tmp_path, monkeypatch, AgentSandbox(), **config)
+        (task.path / "task.toml").write_text(toml)
+        task = load_task(task.path)
+        monkeypatch.setattr(
+            "environment_servers.harbor.sandboxes.get_global_config_dict", lambda: {"sandbox": {provider: {}}}
+        )
+        return server, task
+
+    def test_the_agent_phase_policy_wins_over_the_environments(self, tmp_path, monkeypatch):
+        toml = self.AGENT_NO_NETWORK_TOML.replace("[environment]\n", '[environment]\nnetwork_mode = "public"\n')
+        server, task = self.prepared(tmp_path, monkeypatch, toml=toml)
+        spec = server._sandbox_spec(task, "/app")
+        assert spec.provider_options["network_policy"] == {"defaultAction": "deny", "egress": []}
+
+    def test_without_an_agent_policy_the_environments_allowlist_applies(self, tmp_path, monkeypatch):
+        server, task = self.prepared(tmp_path, monkeypatch, toml=self.ENVIRONMENT_ALLOWLIST_TOML)
+        spec = server._sandbox_spec(task, "/app")
+        assert spec.provider_options["network_policy"] == {
+            "defaultAction": "deny",
+            "egress": [{"action": "allow", "target": "pypi.org"}],
+        }
+
+    def test_a_public_task_keeps_its_internet(self, tmp_path, monkeypatch):
+        server, task = self.prepared(tmp_path, monkeypatch, toml=SEPARATE_TOML)
+        assert server._sandbox_spec(task, "/app").provider_options["network_policy"] == PUBLIC_NETWORK
+
+    def test_another_provider_and_a_widening_allowlist_are_refused(self, tmp_path, monkeypatch):
+        server, task = self.prepared(tmp_path, monkeypatch, toml=self.AGENT_NO_NETWORK_TOML, provider="docker")
+        with pytest.raises(ValueError, match="requires the OpenSandbox network-policy provider"):
+            server._sandbox_spec(task, "/app")
+        deny = {"defaultAction": "deny", "egress": []}
+        server, task = self.prepared(
+            tmp_path / "w",
+            monkeypatch,
+            toml=self.ENVIRONMENT_ALLOWLIST_TOML,
+            sandbox_provider_options={"network_policy": deny},
+        )
+        with pytest.raises(ValueError, match="would widen this deployment's deny-by-default"):
+            server._sandbox_spec(task, "/app")
 
 
 class TestVerifierNetwork:

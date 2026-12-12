@@ -30,7 +30,7 @@ import yaml
 from fastapi import HTTPException
 
 from environment_servers.harbor.entrypoint import is_keepalive_entrypoint
-from environment_servers.harbor.network_policy import phase_network_policy
+from environment_servers.harbor.network_policy import phase_network_policy, verifier_phase_network
 from environment_servers.harbor.overlay import HarborOverlayError
 from environment_servers.harbor.session import HarborSession, _task_sandbox_env, resolve_env_templates
 from environment_servers.harbor.users import _creation_user, _is_root
@@ -72,7 +72,9 @@ from nemo_gym.sandbox import (
     cpu_cap_env,
     deployment_platform,
     document_volume_sources,
+    get_provider_class,
     opensandbox_shm_labels,
+    provider_capabilities,
     resolve_compose,
     resolve_provider_config,
     resolve_provider_metadata,
@@ -210,15 +212,21 @@ class HarborSandboxMixin:
         """The agent's sandbox by default; pass the verifier's environment for a separate verifier.
 
         ``network_policy`` is the provider's egress policy for this sandbox (the separate verifier's
-        ``[verifier].network_mode``, see :meth:`_verifier_network_policy`); it replaces the deployment's
-        ``sandbox_provider_options.network_policy`` for that sandbox (never widening a deny-by-default one, which
-        :meth:`_verifier_network_policy` refuses), as Harbor's explicit phase policy replaces
-        the environment baseline.
+        ``[verifier].network_mode``, see :meth:`_verifier_network_policy`; for the agent's sandbox, the agent phase's
+        policy, see :meth:`_agent_network_policy`); it replaces the deployment's
+        ``sandbox_provider_options.network_policy`` for that sandbox (never one the deployment would not enforce or
+        that widens its restriction, which :meth:`_check_phase_policy` refuses), as Harbor's explicit phase policy
+        replaces the environment baseline.
         """
         global_config_dict = get_global_config_dict()
         if environment is None:
-            # The agent's sandbox: Dockerfile ENV recorded by the loader, under the host-resolved `[environment.env]`.
+            # The task's own environment (the agent's sandbox, or a separate verifier that grades in the task image):
+            # Dockerfile ENV recorded by the loader, under the host-resolved `[environment.env]`. The agent's sandbox
+            # gets the agent phase's network policy, which it keeps for its whole life. A verifier keeps its own
+            # (`network_policy`, None when public), never the agent phase's.
             environment, task_env = task.config.environment, _task_sandbox_env(task)
+            if network_policy is None and role == "agent":
+                network_policy = self._agent_network_policy(task)
         else:
             # A separate verifier in its own image: only its `[verifier.environment].env`, host-resolved.
             task_env = resolve_env_templates(environment.env)
@@ -260,8 +268,9 @@ class HarborSandboxMixin:
         provider_options = self._provider_options_within(resources, task, role)
         if network_policy is not None:
             provider_options["network_policy"] = dict(network_policy)
-        elif role == "verifier" or task.config.environment.network_mode == "public":
-            # A phase that declares public internet (a verifier with no policy of its own is public) keeps it.
+        else:
+            # A phase that declares public internet keeps it: no policy here means the agent phase is public (else
+            # `_agent_network_policy` set one) or the verifier is (a verifier with no policy of its own is public).
             provider_options = self._public_options(self._provider_ref(task), provider_options, global_config_dict)
         return SandboxSpec(
             image=image or task.image,
@@ -288,8 +297,66 @@ class HarborSandboxMixin:
             return public_network_options(provider_config, provider_options)
         return provider_options
 
+    def _agent_network_policy(self, task: HarborTask) -> dict[str, Any] | None:
+        """The agent's egress policy; ``None`` when public.
+
+        Harbor runs the agent under ``[agent].network_mode`` and ``allowed_hosts`` when the task declares them, else
+        under ``[environment]``'s (which otherwise covers setup only). OpenSandbox fixes a sandbox's ``defaultAction``
+        at creation, so the agent phase's policy is applied when the agent's sandbox is created and holds for its
+        whole life: the seed, the agent's turn and a shared verifier. The loader admits it for single-turn tasks
+        without Compose only. As for the separate verifier, :meth:`_check_phase_policy` refuses a policy the deployment
+        would not enforce or that would open hosts it closed. Raises ``ValueError``.
+        """
+        agent, environment = task.config.agent, task.config.environment
+        phase = agent if agent.network_mode is not None or agent.allowed_hosts else environment
+        if phase.network_mode in (None, "public") and not phase.allowed_hosts:
+            return None
+        policy = phase_network_policy(self._task_provider_name(task), phase.network_mode, phase.allowed_hosts)
+        self._check_phase_policy(task, policy, "the agent")
+        return policy
+
+    def _check_phase_policy(self, task: HarborTask, policy: Mapping[str, Any], phase: str) -> None:
+        """Refuse a restricted phase policy the task's deployment would not enforce, or one that opens hosts it closed.
+
+        The provider must apply the rule: an OpenSandbox block with ``networking.enforces_network_policy: false``
+        applies only ``inherit``. An allowlist is refused under the deployment's own restriction, which the provider
+        reads in this order: a deny-by-default ``sandbox_provider_options.network_policy``, else a ``no_network`` or
+        ``hosts_only`` ``create.network_rule`` (its default ``model_only`` is no operator choice, as
+        :func:`public_network_options` reads it). Refused rather than intersected: no host matching to get wrong.
+        """
+        provider_config = resolve_provider_config(self._provider_ref(task), get_global_config_dict())
+        (name,) = provider_config
+        settings = provider_config[name] if isinstance(provider_config[name], Mapping) else {}
+        rule = "hosts_only" if policy["egress"] else "no_network"
+        applies = provider_capabilities(get_provider_class(name), config=settings).network_rules
+        if rule not in applies:
+            raise ValueError(
+                f"the {name} deployment does not enforce network {rule!r} for {phase}: it applies {sorted(applies)} "
+                "(networking.enforces_network_policy); run the task on a deployment that enforces it"
+            )
+        deployment = self.config.sandbox_provider_options.get("network_policy")
+        if deployment is not None and not isinstance(deployment, Mapping):
+            raise ValueError(
+                f"sandbox_provider_options.network_policy must be a mapping, got {type(deployment).__name__}"
+            )
+        if deployment is not None:
+            # OpenSandbox reads a policy without `defaultAction` as deny, so `{}` is a deny-all policy.
+            closed = deployment.get("defaultAction", "deny") == "deny"
+            source = "sandbox_provider_options.network_policy"
+        else:
+            network_rule = (settings.get("create") or {}).get("network_rule")
+            closed = network_rule in ("no_network", "hosts_only")
+            source = f"create.network_rule {network_rule}"
+        if closed and policy["egress"]:
+            hosts = ", ".join(egress["target"] for egress in policy["egress"])
+            raise ValueError(
+                f"allowed_hosts {hosts} would widen this deployment's deny-by-default {source} for {phase}; run the "
+                "task on an allow-by-default deployment"
+            )
+
     def _verifier_network_policy(self, task: HarborTask) -> dict[str, Any] | None:
-        """The separate verifier's egress policy from ``[verifier].network_mode`` and ``allowed_hosts``; ``None`` when public.
+        """The separate verifier's egress policy from :func:`verifier_phase_network` (``[verifier]``'s, or the
+        ``[environment]`` restriction its sandbox starts under), ``None`` when public.
 
         Harbor switches the environment's policy for the verify phase and back (``_phase_network_policy``);
         OpenSandbox cannot change a running sandbox's ``defaultAction`` (its egress API only patches rules
@@ -298,30 +365,13 @@ class HarborSandboxMixin:
         separate-mode tasks only; here the provider is checked (:func:`phase_network_policy` fails closed for
         every provider but OpenSandbox) and the entries are turned into egress rules. Raises ``ValueError``.
         """
-        verifier = task.config.verifier
-        if verifier.network_mode in (None, "public") and not verifier.allowed_hosts:
+        network_mode, allowed_hosts = verifier_phase_network(task)
+        if network_mode in (None, "public") and not allowed_hosts:
             return None  # the common case: no provider lookup for a public verifier
-        policy = phase_network_policy(self._task_provider_name(task), verifier.network_mode, verifier.allowed_hosts)
-        # The task's policy replaces the deployment's for the verifier's sandbox, so under a deny-by-default
-        # deployment an allowlist would open hosts the operator closed. Refused rather than intersected (no host
-        # matching to get subtly wrong), whatever the deployment's own rules allow: such a task needs an
-        # allow-by-default deployment; `no-network` (and an empty allowlist, the same policy) only narrows and
-        # passes. OpenSandbox reads a policy that names no `defaultAction` as deny (its NetworkPolicy default),
-        # so an empty mapping `{}` is a present deny-all policy (the 0.1.15 SDK), not an absent one; only no
-        # policy at all is allow-all.
-        deployment = self.config.sandbox_provider_options.get("network_policy")
-        if deployment is not None and not isinstance(deployment, Mapping):
-            raise ValueError(
-                f"sandbox_provider_options.network_policy must be a mapping, got {type(deployment).__name__}"
-            )
-        denies = deployment is not None and deployment.get("defaultAction", "deny") == "deny"
-        if denies and policy is not None and policy["egress"]:
-            hosts = ", ".join(rule["target"] for rule in policy["egress"])
-            raise ValueError(
-                f"allowed_hosts {hosts} would widen this deployment's deny-by-default "
-                "sandbox_provider_options.network_policy for the verifier; run the task on an allow-by-default "
-                "deployment (its deny rules still apply to the agent's sandbox)"
-            )
+        policy = phase_network_policy(self._task_provider_name(task), network_mode, allowed_hosts)
+        # The task's policy replaces the deployment's for the verifier's sandbox; `no-network` (and an empty
+        # allowlist, the same policy) only narrows it.
+        self._check_phase_policy(task, policy, "the verifier")
         return policy
 
     def _provider_options_within(self, resources: Mapping[str, Any], task: HarborTask, role: str) -> dict[str, Any]:
