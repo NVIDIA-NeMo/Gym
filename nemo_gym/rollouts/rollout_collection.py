@@ -111,6 +111,7 @@ from nemo_gym.core.episode_context import (
     skips_token_capture,
 )
 from nemo_gym.core.episode_types import EpisodeId, TaskId, is_materialized_task_row
+from nemo_gym.core.evaluation_exclusion import accepted_evaluation_exclusion
 from nemo_gym.core.failure_kinds import (
     AGENT_ROUTE_FAILED,
     CANCELLED,
@@ -795,6 +796,7 @@ def _episode_record(response: Dict[str, Any]) -> Dict[str, Any]:
         raise ValueError(
             f"environment server result for task {task_id!r} uses keys reserved for rollout collection: {reserved}"
         )
+    accepted_evaluation_exclusion(result)
     record = dict(result)
     record[NG_TASK_ID_KEY] = task_id
     reply_report = _reply_failure_report(response)

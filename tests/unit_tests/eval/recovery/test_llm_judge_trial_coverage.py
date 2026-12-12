@@ -880,3 +880,34 @@ def test_a_retry_after_every_same_model_dependency_stays_unknown_even_if_another
     grade["dependencies"][0] = _dep(later)
 
     assert _covered(collected)[0] is False
+
+
+def test_accepted_refusal_does_not_block_trial_health_or_enter_the_denominator():
+    from tests.helpers.recovery_health import _gate, _run
+    from tests.unit_tests.core.test_evaluation_exclusion import REFUSED
+
+    collected = _run(2)
+    collected.score = 1.0
+    collected.quality["verdicts"]["healthy"] = 2
+    collected.results[1].update(REFUSED)
+    collected.results[1]["ng_trial_observations"]["verifier_invocations"] = []
+    decision, (passed, reason, report), gate = _gate(collected)
+    assert decision.complete and not decision.unverified
+    assert passed is True, reason
+    assert report["status"] == "PASS" and report["exact"] is True
+    assert gate["status"] == "SUCCESS", gate
+    assert gate["excluded_samples"] == 1 and gate["scored_samples"] == 1
+
+
+def test_all_refused_subset_completes_without_claiming_an_accuracy_score():
+    from tests.helpers.recovery_health import _gate, _run
+    from tests.unit_tests.core.test_evaluation_exclusion import REFUSED
+
+    collected = _run(1)
+    collected.results[0].update(REFUSED)
+    collected.results[0]["ng_trial_observations"]["verifier_invocations"] = []
+    decision, (passed, reason, report), gate = _gate(collected)
+    assert decision.complete and passed is True, reason
+    assert report["trials"] == 0
+    assert gate["status"] == "SUCCESS" and gate["score"] is None, gate
+    assert gate["excluded_samples"] == 1 and gate["scored_samples"] == 0
