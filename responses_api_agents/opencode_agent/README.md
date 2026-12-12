@@ -393,6 +393,22 @@ sessions refuse `reasoning_effort`, `interleaved_reasoning_field`, `output_token
   cause (`ng_agent_outcome`) for the Environment Server's outcome policy. Anything else stays an execution
   error and the episode is retried.
 
+## Prompt date
+
+OpenCode 1 writes `Today's date: <date>` into the `<env>` block of its system prompt on every model call. When a
+session runs past midnight, that line changes near the start of the prompt, so the model endpoint can no longer
+reuse its cached prompt prefix (the attention state it computed for the tokens before the change) and recomputes
+the whole conversation. Every session that crosses midnight does so at the same moment.
+
+`cache_prompt_date: true` (sandbox sessions; off by default) stages `cached_date.mjs`, which rewrites that line to
+the first date the session rendered, for every model call of the session, subagents included. Nothing else in the
+system prompt changes, and the date keeps OpenCode's format and the sandbox's time zone, so after midnight the model
+sees that first date. Each activation runs its own OpenCode process, so the plugin saves the date beside itself in
+the session root (`cached-date.txt`), where later activations of a multi-turn session and a relaunch after a
+checkpoint restore read it. A new session, including one that imports an exported session, renders its own date. If
+the date cannot be saved, the process still keeps it for its own calls. OpenCode 2 has no hook that rewrites its
+system prompt, so OpenCode 2 sessions refuse the setting. Local calls ignore it.
+
 ## Configuration compatibility
 
 The shipped YAML now uses `model: ${policy_model_name}`, `thinking: true` (the class
