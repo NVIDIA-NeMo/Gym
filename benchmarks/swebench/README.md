@@ -36,6 +36,10 @@ the agent closes. Rows reach it through the recipe's taskset (`swebench:verified
 `swebench:pro`, `swebench:multimodal` or `swebench:multimodal_test`).
 All three harnesses receive the Multimodal issue images as prompt images.
 
+Pro also has `codex.yaml` and `claude_code.yaml` recipes. They run `codex_agent` and `claude_code_agent` through
+`single_agent_turn` the same way, borrowing the Resources-owned task sandbox. Both agents refuse sampling and output
+limits in the request: set them on the model server, or Claude Code's output cap with its `max_output_tokens`.
+
 The `opencode_legacy_agent.yaml` recipes of Verified, Multilingual, Pro and Multimodal are deprecated. They run
 `opencode_sandboxed_agent` through the `legacy_agent` relay, and that agent
 [will be removed](../../fern/versions/latest/pages/agent-server/integrate-existing-agents.mdx) after the Environment
