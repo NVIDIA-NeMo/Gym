@@ -972,7 +972,8 @@ def _rejudge_saved_judge_failures(
     ``complete_only`` recomputes metrics when the settled run completes, or when the run opts into an incomplete
     aggregate and nothing remains retryable. Only a complete run exports its score. Completeness is returned
     (always False without ``complete_only``). Recomputed metrics also refresh the per-agent completion files written
-    during collection; when they cannot be refreshed, the files are removed rather than left with the old scores.
+    during collection; when they cannot be refreshed, the files are removed rather than left with the old scores. The
+    pass recounts the run status collection wrote before it, while it still owns the run.
     """
     from nemo_gym.eval.rollout_reverification import rejudge_saved_judge_failures
     from nemo_gym.rollouts.rollout_collection import (
@@ -1219,6 +1220,7 @@ def _reverify_with_receipt(global_config_dict: DictConfig | Mapping[str, Any], c
     happened. A pass that fails (the source changed while the job was queued, a verifier that cannot be reached)
     leaves a failed receipt naming the error and counting what it settled and withdrew before it failed: a grade it
     settled stays and counts as progress, the other saved answers stay as they were, and the error is raised as before.
+    Either way, a job that owned the run recounts the run status collection wrote before it; a refused job does not.
     """
     from nemo_gym.eval.rollout_reverification import RolloutReverificationHelper, write_settle_receipt
 
