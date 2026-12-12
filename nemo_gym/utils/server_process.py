@@ -35,6 +35,7 @@ def _has_injected_global_config_env() -> bool:
 IS_NEMO_GYM_FASTAPI_WORKER_KEY_NAME = "IS_NEMO_GYM_FASTAPI_WORKER"
 IS_NEMO_GYM_FASTAPI_ENTRYPOINT_KEY_NAME = "IS_NEMO_GYM_FASTAPI_ENTRYPOINT"
 NEMO_GYM_FASTAPI_NUM_WORKERS = "NEMO_GYM_FASTAPI_NUM_WORKERS"
+NEMO_GYM_SERVER_RUN_STATE_DIR_ENV_VAR_NAME = "NEMO_GYM_SERVER_RUN_STATE_DIR"
 
 
 def is_nemo_gym_fastapi_worker() -> bool:  # pragma: no cover
@@ -72,3 +73,14 @@ def get_nemo_gym_fastapi_num_workers() -> int:  # pragma: no cover
 
 def set_nemo_gym_fastapi_num_workers(num_workers: int) -> None:  # pragma: no cover
     environ[NEMO_GYM_FASTAPI_NUM_WORKERS] = str(num_workers)
+
+
+def get_nemo_gym_server_run_state_dir() -> str | None:
+    return getenv(NEMO_GYM_SERVER_RUN_STATE_DIR_ENV_VAR_NAME)
+
+
+def set_nemo_gym_server_run_state_dir(path: str | None) -> None:
+    if path is None:
+        environ.pop(NEMO_GYM_SERVER_RUN_STATE_DIR_ENV_VAR_NAME, None)
+    else:
+        environ[NEMO_GYM_SERVER_RUN_STATE_DIR_ENV_VAR_NAME] = path

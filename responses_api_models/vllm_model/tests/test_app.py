@@ -39,7 +39,14 @@ from yarl import URL
 
 import nemo_gym.server_runtime.base_server
 from nemo_gym import PARENT_DIR
-from nemo_gym.client import SESSION_ID_KEY, NeMoGymAsyncOpenAI, PermanentEndpointError, ServerClient, raise_for_status
+from nemo_gym.client import (
+    SESSION_ID_KEY,
+    GlobalAIOHTTPAsyncClientConfig,
+    NeMoGymAsyncOpenAI,
+    PermanentEndpointError,
+    ServerClient,
+    raise_for_status,
+)
 from nemo_gym.config import GlobalConfigDictParser, GlobalConfigDictParserConfig
 from nemo_gym.core import (
     CHAT_REQUEST_PROVIDER_EXTENSION_FIELDS,
@@ -109,6 +116,7 @@ from nemo_gym.server_runtime import (
     GenerationCutPrefixAck,
     GenerationCutReceipt,
 )
+from nemo_gym.telemetry import connection_pool_capacity
 from nemo_gym.trajectory import ModelCallRecord
 from responses_api_agents.simple_agent.app import (
     ModelServerRef,
@@ -8362,6 +8370,7 @@ def test_a_null_call_on_the_completions_path_carries_no_header(tmp_path):
 
 class TestEndpointFile:
     def _make_server(self, tmp_path, **overrides) -> VLLMModel:
+        server_client = overrides.pop("server_client", None) or MagicMock(spec=ServerClient)
         params = dict(
             host="0.0.0.0",
             port=8081,
@@ -8375,7 +8384,7 @@ class TestEndpointFile:
             endpoint_file=str(tmp_path / "endpoint.txt"),
         )
         params.update(overrides)
-        return VLLMModel(config=VLLMModelConfig(**params), server_client=MagicMock(spec=ServerClient))
+        return VLLMModel(config=VLLMModelConfig(**params), server_client=server_client)
 
     def test_rebound_clients_keep_session_key_headers(self, tmp_path) -> None:
         (tmp_path / "endpoint.txt").write_text("http://new-host:8712/v1\n")
@@ -8467,6 +8476,194 @@ class TestEndpointFile:
             with raises(ClientConnectorError):
                 await server._clients[0].create_chat_completion(model="dummy_model", messages=[])
             assert time.monotonic() - started < 1.8
+
+    def test_startup_and_rebind_report_model_server_capacity_and_keep_server_name(
+        self, tmp_path, caplog, capsys, monkeypatch: MonkeyPatch
+    ) -> None:
+        static_urls = [f"http://engine-{idx}:8712/v1" for idx in range(4)]
+        pool_cfg_dict = {
+            "global_aiohttp_connector_limit": 4096,
+            "global_aiohttp_connector_limit_per_host": 1024,
+            "global_aiohttp_intended_concurrency": 4096,
+        }
+        server_client = MagicMock(spec=ServerClient)
+        server_client.global_config_dict = DictConfig(pool_cfg_dict)
+        server = self._make_server(
+            tmp_path,
+            name="policy_model",
+            base_url=static_urls,
+            num_workers=16,
+            endpoint_check_interval_s=3600.0,
+            server_client=server_client,
+        )
+        assert [client.server_name for client in server._clients] == ["policy_model"] * 4
+
+        monkeypatch.setattr("nemo_gym.telemetry.connection_pool._REPORTED_CAPACITIES", set())
+        monkeypatch.setattr("nemo_gym.telemetry.connection_pool._REPORTED_MODEL_SERVER_STATES", {})
+        monkeypatch.setattr("nemo_gym.telemetry.connection_pool.resource.getrlimit", lambda _res: (65535, 65535))
+        monkeypatch.setattr("nemo_gym.telemetry.connection_pool._ephemeral_port_capacity", lambda: 28232)
+
+        pool_cfg = GlobalAIOHTTPAsyncClientConfig.model_validate(pool_cfg_dict)
+        pool_cap = connection_pool_capacity(pool_cfg, 16)
+        with caplog.at_level(logging.INFO, logger="nemo_gym.telemetry.connection_pool"):
+            server.report_connection_pool_capacity(pool_cfg, pool_cap, visible=True)
+
+        startup_out = capsys.readouterr().out
+        assert "aiohttp connection pool capacity for this server/CLI process group" not in startup_out
+        assert (
+            "model server aiohttp pool capacity for 'policy_model' (startup): workers=16 destinations=4" in startup_out
+        )
+        assert "uniform_fanout_capacity=256 binding_limit=both" in startup_out
+        # At D=4 with intended_concurrency=4096 across 16 workers (256/worker), uniform fan-out=256 meets demand.
+        assert not any(record.levelno >= logging.WARNING for record in caplog.records)
+
+        # Dynamic endpoint_file rebinding collapses D=4 -> D=1, dropping fan-out from 256 to 64 < 256 intended.
+        (tmp_path / "endpoint.txt").write_text("http://rebound-engine:8712/v1\n")
+        os.utime(tmp_path / "endpoint.txt", (1000, 1000))
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="nemo_gym.telemetry.connection_pool"):
+            server._maybe_rebind_endpoint()
+
+        rebind_out = capsys.readouterr().out
+        assert [client.server_name for client in server._clients] == ["policy_model"]
+        assert (
+            "model server aiohttp pool capacity for 'policy_model' (rebind): workers=16 destinations=1" in rebind_out
+        )
+        assert "uniform_fanout_capacity=64 binding_limit=per_host" in rebind_out
+        warning_text = (
+            "intended per-worker concurrency 256 exceeds uniform model server fan-out "
+            "capacity 64 across 1 destination(s)"
+        )
+        assert warning_text in caplog.text
+
+        # Also exercise the fallback when server_client.global_config_dict is absent or mocked.
+        server.server_client.global_config_dict = MagicMock()
+        monkeypatch.setattr(
+            "responses_api_models.vllm_model.app.maybe_get_global_config_dict",
+            lambda: pool_cfg_dict,
+        )
+        monkeypatch.setattr("nemo_gym.telemetry.connection_pool._REPORTED_MODEL_SERVER_STATES", {})
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger="nemo_gym.telemetry.connection_pool"):
+            server._report_model_server_pool_capacity(reason="rebind")
+        assert (
+            "model server aiohttp pool capacity for 'policy_model' (rebind): workers=16 destinations=1" in caplog.text
+        )
+        assert warning_text in caplog.text
+
+        # Unnamed in-process VLLMModel instances leave client.server_name as None (falling back to 'external').
+        server_client.global_config_dict = DictConfig(pool_cfg_dict)
+        unnamed = self._make_server(tmp_path, name="   ", base_url=static_urls, server_client=server_client)
+        assert [client.server_name for client in unnamed._clients] == [None] * 4
+
+        # When base_url has no parseable origin (destinations=0), startup falls back to the generic capacity report.
+        monkeypatch.setattr("nemo_gym.telemetry.connection_pool._REPORTED_CAPACITIES", set())
+        monkeypatch.setattr("nemo_gym.telemetry.connection_pool._REPORTED_MODEL_SERVER_STATES", {})
+        unparseable = self._make_server(
+            tmp_path, name="policy_model", base_url="not-a-url", server_client=server_client
+        )
+        unparseable.report_connection_pool_capacity(pool_cfg, pool_cap, visible=True)
+        assert "aiohttp connection pool capacity for this server/CLI process group" in capsys.readouterr().out
+
+    def test_multiworker_rebind_deduplicates_across_workers_and_isolates_report_errors(
+        self, tmp_path, caplog, capsys, monkeypatch: MonkeyPatch
+    ) -> None:
+        pool_cfg_dict = {
+            "global_aiohttp_connector_limit": 4096,
+            "global_aiohttp_connector_limit_per_host": 1024,
+            "global_aiohttp_intended_concurrency": 4096,
+        }
+        monkeypatch.setattr("nemo_gym.telemetry.connection_pool._REPORTED_CAPACITIES", set())
+        monkeypatch.setattr("nemo_gym.telemetry.connection_pool._REPORTED_MODEL_SERVER_STATES", {})
+        monkeypatch.setattr("nemo_gym.telemetry.connection_pool.resource.getrlimit", lambda _res: (65535, 65535))
+        monkeypatch.setattr("nemo_gym.telemetry.connection_pool._ephemeral_port_capacity", lambda: 28232)
+        monkeypatch.setattr("responses_api_models.vllm_model.app.is_nemo_gym_fastapi_worker", lambda: True)
+        monkeypatch.setattr("responses_api_models.vllm_model.app.get_nemo_gym_fastapi_num_workers", lambda: 16)
+        state_dir = tmp_path / "run_state"
+        state_dir.mkdir()
+        monkeypatch.setenv("NEMO_GYM_SERVER_RUN_STATE_DIR", str(state_dir))
+
+        def make_worker() -> VLLMModel:
+            sc = MagicMock(spec=ServerClient)
+            sc.global_config_dict = DictConfig(pool_cfg_dict)
+            return self._make_server(
+                tmp_path,
+                name="org/policy model",
+                base_url=[f"http://engine-{i}:8712/v1" for i in range(4)],
+                num_workers=1,
+                endpoint_check_interval_s=3600.0,
+                server_client=sc,
+            )
+
+        worker_a = make_worker()
+        worker_b = make_worker()
+        ep = tmp_path / "endpoint.txt"
+        ep.write_text("http://rebound-a:8712/v1\n")
+        os.utime(ep, (2000, 2000))
+
+        with caplog.at_level(logging.WARNING, logger="nemo_gym.telemetry.connection_pool"):
+            worker_a._maybe_rebind_endpoint()
+            worker_b._maybe_rebind_endpoint()
+
+        out_rot1 = capsys.readouterr().out
+        capacity_lines_rot1 = [line for line in out_rot1.splitlines() if "model server aiohttp pool capacity" in line]
+        assert len(capacity_lines_rot1) == 1
+        assert capacity_lines_rot1[0].startswith(
+            "(org/policy model) model server aiohttp pool capacity for 'org/policy model' (rebind):"
+        )
+        assert (
+            caplog.text.count("(org/policy model) model server 'org/policy model' aiohttp connection pool may queue")
+            == 1
+        )
+        assert [c.base_url for c in worker_b._clients] == ["http://rebound-a:8712/v1"]
+
+        # A subsequent transition (new URL and mtime) emits once again even when the same worker wins.
+        ep.write_text("http://rebound-b:8712/v1\n")
+        os.utime(ep, (2010, 2010))
+        caplog.clear()
+        worker_a._endpoint_last_check_at = None
+        worker_b._endpoint_last_check_at = None
+        with caplog.at_level(logging.WARNING, logger="nemo_gym.telemetry.connection_pool"):
+            worker_a._maybe_rebind_endpoint()
+            worker_b._maybe_rebind_endpoint()
+        out_rot2 = capsys.readouterr().out
+        capacity_lines_rot2 = [line for line in out_rot2.splitlines() if "model server aiohttp pool capacity" in line]
+        assert len(capacity_lines_rot2) == 1
+        assert capacity_lines_rot2[0].startswith(
+            "(org/policy model) model server aiohttp pool capacity for 'org/policy model' (rebind):"
+        )
+        assert caplog.text.count("model server 'org/policy model' aiohttp connection pool may queue") == 1
+        assert [c.base_url for c in worker_a._clients] == ["http://rebound-b:8712/v1"]
+
+        # Rebinding to an unparseable URL (destinations=0) neither creates a marker nor emits a report.
+        markers_before = set(state_dir.glob("rebind_report_*"))
+        ep.write_text("not-a-url\n")
+        os.utime(ep, (2015, 2015))
+        caplog.clear()
+        worker_a._endpoint_last_check_at = None
+        worker_a._maybe_rebind_endpoint()
+        assert set(state_dir.glob("rebind_report_*")) == markers_before
+        assert "model server aiohttp pool capacity" not in capsys.readouterr().out
+        assert caplog.records == []
+
+        # Missing or unwritable run-state dir degrades safely to emitting the report.
+        monkeypatch.delenv("NEMO_GYM_SERVER_RUN_STATE_DIR", raising=False)
+        assert worker_a._should_emit_rebind_report(1) is True
+        monkeypatch.setenv("NEMO_GYM_SERVER_RUN_STATE_DIR", str(tmp_path / "missing_dir"))
+        assert worker_a._should_emit_rebind_report(1) is True
+        monkeypatch.setenv("NEMO_GYM_SERVER_RUN_STATE_DIR", str(state_dir))
+
+        # Any unexpected exception inside capacity reporting is isolated from the live request path.
+        monkeypatch.setattr(
+            worker_a,
+            "_report_model_server_pool_capacity",
+            MagicMock(side_effect=RuntimeError("diagnostic failure")),
+        )
+        ep.write_text("http://rebound-c:8712/v1\n")
+        os.utime(ep, (2020, 2020))
+        worker_a._endpoint_last_check_at = None
+        worker_a._maybe_rebind_endpoint()
+        assert [c.base_url for c in worker_a._clients] == ["http://rebound-c:8712/v1"]
 
     def test_unpublished_endpoint_grace_lifecycle(self, tmp_path, monkeypatch: MonkeyPatch) -> None:
         endpoint_file = tmp_path / "endpoint.txt"

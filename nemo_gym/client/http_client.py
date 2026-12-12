@@ -446,9 +446,10 @@ async def request(
     through here. `CLAUDE.md` bans httpx precisely to keep it that way.
 
     ``_server_name`` is the bounded logical destination label for pool metrics: a configured
-    ``ServerClient`` server name, ``remote_agent_service`` for the remote agent's external
-    service, or ``None`` for the fallback label ``external``. It is retained across retries
-    and redirects and is not forwarded to aiohttp.
+    ``ServerClient`` server name, a ``NeMoGymAsyncOpenAI.server_name`` label (such as a
+    ``vllm_model`` server's configured name), ``remote_agent_service`` for the remote agent's
+    external service, or ``None`` for the fallback label ``external``. It is retained across
+    retries and redirects and is not forwarded to aiohttp.
 
     ``_max_num_tries`` caps this call's total attempts on every exception path. It replaces the
     default generic-error limit (``MAX_NUM_TRIES`` attempts for external calls, the internal retry budget for

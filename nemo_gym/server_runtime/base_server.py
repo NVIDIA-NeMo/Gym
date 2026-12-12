@@ -19,9 +19,11 @@ import json
 import logging
 import resource
 import secrets
+import shutil
 import signal
 import socket
 import sys
+import tempfile
 from abc import abstractmethod
 from asyncio.exceptions import CancelledError
 from collections.abc import AsyncIterator, Mapping
@@ -107,6 +109,7 @@ from nemo_gym.server_runtime.request_handling.trace_context import install_trace
 from nemo_gym.server_runtime.uvicorn_reuse_port import reuse_port_supported, run_with_reuse_port
 from nemo_gym.telemetry._fallbacks import is_span_group_enabled
 from nemo_gym.telemetry.connection_pool import (
+    ConnectionPoolCapacity,
     connection_pool_capacity,
     report_connection_pool_capacity,
 )
@@ -123,6 +126,7 @@ from nemo_gym.utils.server_process import (
     set_is_nemo_gym_fastapi_entrypoint,
     set_is_nemo_gym_fastapi_worker,
     set_nemo_gym_fastapi_num_workers,
+    set_nemo_gym_server_run_state_dir,
 )
 
 
@@ -646,6 +650,16 @@ class SimpleServer(BaseServer):
     def setup_exception_middleware(self, app: FastAPI) -> None:
         app.add_middleware(ExceptionHandlingMiddleware, failure_reply=partial(SimpleServer._failure_reply, self))
 
+    def report_connection_pool_capacity(
+        self,
+        connection_pool_config: GlobalAIOHTTPAsyncClientConfig,
+        pool_capacity: ConnectionPoolCapacity,
+        *,
+        visible: bool = False,
+    ) -> None:
+        """Report this server's effective aiohttp connection-pool capacity at startup."""
+        report_connection_pool_capacity(connection_pool_config, pool_capacity, visible=visible)
+
     def _failure_reply(self, e: BaseException) -> JSONResponse:  # pragma: no cover
         """The reply for an exception the route did not handle."""
         if isinstance(e, NgFailureEvent) and e.http_error is not None:
@@ -844,7 +858,7 @@ repr(e): {repr(e)}"""
             server.config.num_workers or 1,
         )
         if is_main_fastapi_proc:
-            report_connection_pool_capacity(connection_pool_config, pool_capacity, visible=True)
+            server.report_connection_pool_capacity(connection_pool_config, pool_capacity, visible=True)
         server.setup_exception_middleware(app)
         backlog = UvicornBacklogConfig.model_validate(global_config_dict).uvicorn_backlog
         # A worker of a multi-worker server serves a private socket in this directory and records session owners in it.
@@ -949,12 +963,19 @@ repr(e): {repr(e)}"""
 
         if is_main_fastapi_proc:
             startup.announce_serve()
+            run_state_dir: str | None = None
             try:
+                if uvicorn_kwargs.get("workers"):
+                    run_state_dir = tempfile.mkdtemp(prefix="nemo_gym_server_state_")
+                    set_nemo_gym_server_run_state_dir(run_state_dir)
                 if uvicorn_kwargs.get("workers") and reuse_port:
                     run_with_reuse_port(**uvicorn_kwargs)
                 else:
                     uvicorn.run(**uvicorn_kwargs)
             finally:
+                if run_state_dir is not None:
+                    set_nemo_gym_server_run_state_dir(None)
+                    shutil.rmtree(run_state_dir, ignore_errors=True)
                 # BatchSpanProcessor only exports on a timer, so without an explicit flush
                 # the last seconds of a run — including the spans of whatever was in
                 # flight at shutdown — are silently dropped.

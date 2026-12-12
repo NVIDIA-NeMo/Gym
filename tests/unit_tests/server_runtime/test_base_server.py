@@ -21,6 +21,7 @@ import pickle
 import secrets
 import signal
 import socket
+import stat
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -76,7 +77,11 @@ from nemo_gym.server_runtime.request_handling.errors import (
     _validation_body_shape,
     _validation_exception_handler,
 )
-from nemo_gym.utils.server_process import IS_NEMO_GYM_FASTAPI_WORKER_KEY_NAME
+from nemo_gym.utils.server_process import (
+    IS_NEMO_GYM_FASTAPI_WORKER_KEY_NAME,
+    NEMO_GYM_SERVER_RUN_STATE_DIR_ENV_VAR_NAME,
+    get_nemo_gym_server_run_state_dir,
+)
 
 
 # macOS exposes the idle option as TCP_KEEPALIVE rather than TCP_KEEPIDLE.
@@ -1491,6 +1496,12 @@ class TestRunWebserverProxyKwargs:
         def run(**kwargs) -> None:
             captured.update(kwargs)
             self.session_secret_at_run = os.environ.get(_run_secret_variable("my_server"))
+            self.run_state_dir_at_run = get_nemo_gym_server_run_state_dir()
+            self.run_state_dir_mode_at_run = (
+                stat.S_IMODE(os.stat(self.run_state_dir_at_run).st_mode)
+                if self.run_state_dir_at_run and os.path.isdir(self.run_state_dir_at_run)
+                else None
+            )
             self.blocked_signals_at_run = signal.pthread_sigmask(signal.SIG_BLOCK, ())  # reads the mask, adds nothing
 
         monkeypatch.setattr(nemo_gym.server_runtime.base_server.uvicorn, "run", run)
@@ -1826,6 +1837,37 @@ class TestRunWebserverProxyKwargs:
             report.assert_called_once()
             assert report.call_args.args[1].workers == (num_workers or 1)
             assert report.call_args.kwargs == {"visible": True}
+
+    def test_run_webserver_dispatches_to_subclass_connection_pool_report_hook(self, monkeypatch: MonkeyPatch) -> None:
+        hook_calls: list[tuple[object, object, bool]] = []
+        monkeypatch.setattr(
+            SimpleServer,
+            "report_connection_pool_capacity",
+            lambda self, cfg, cap, *, visible=False: hook_calls.append((cfg, cap, visible)),
+        )
+
+        self._capture_uvicorn_kwargs(monkeypatch, {}, num_workers=4, is_worker=False)
+        self._capture_uvicorn_kwargs(monkeypatch, {}, num_workers=4, is_worker=True)
+
+        assert len(hook_calls) == 1
+        assert hook_calls[0][1].workers == 4
+        assert hook_calls[0][2] is True
+
+    def test_run_webserver_manages_private_run_state_dir_for_multiworker_main(self, monkeypatch: MonkeyPatch) -> None:
+        monkeypatch.delenv(NEMO_GYM_SERVER_RUN_STATE_DIR_ENV_VAR_NAME, raising=False)
+
+        self._capture_uvicorn_kwargs(monkeypatch, {}, num_workers=1, is_worker=False)
+        assert self.run_state_dir_at_run is None
+        assert get_nemo_gym_server_run_state_dir() is None
+
+        self._capture_uvicorn_kwargs(monkeypatch, {}, num_workers=4, is_worker=True)
+        assert get_nemo_gym_server_run_state_dir() is None
+
+        self._capture_uvicorn_kwargs(monkeypatch, {}, num_workers=4, is_worker=False)
+        assert self.run_state_dir_at_run is not None
+        assert self.run_state_dir_mode_at_run == 0o700
+        assert not os.path.exists(self.run_state_dir_at_run)
+        assert get_nemo_gym_server_run_state_dir() is None
 
     @mark.parametrize("is_worker", [False, True])
     def test_positive_limit_that_divides_to_zero_fails_before_uvicorn_starts(
