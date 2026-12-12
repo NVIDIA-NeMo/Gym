@@ -20,6 +20,7 @@ from pydantic import ConfigDict, ValidationError
 from nemo_gym.core.model_call_sampling import (
     MODEL_SAMPLING_NULL,
     ModelCallSampling,
+    current_model_call_reasoning_effort,
     current_model_sampling_segment,
     decode_model_sampling,
     encode_model_sampling,
@@ -32,6 +33,15 @@ from nemo_gym.server_runtime.base_resources_server import BaseRunRequest
 
 def _encoded(raw: bytes) -> str:
     return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+def test_reasoning_effort_scopes_to_the_trained_agents_calls() -> None:
+    with model_sampling_context(encode_model_sampling(ModelCallSampling(reasoning_effort="max"))):
+        assert current_model_call_reasoning_effort() == "max"
+        with model_sampling_context(MODEL_SAMPLING_NULL):
+            assert current_model_call_reasoning_effort() is None
+        assert current_model_call_reasoning_effort() == "max"
+    assert current_model_call_reasoning_effort() is None
 
 
 def test_values_survive_the_url_and_null_stays_distinct_from_values() -> None:
@@ -58,6 +68,7 @@ def test_values_survive_the_url_and_null_stays_distinct_from_values() -> None:
         {"top_p": float("inf")},
         {"top_p": 0.0},
         {"top_p": 1.1},
+        {"reasoning_effort": "unknown"},
         {"max_output_tokens": True},
         {"max_output_tokens": 1.5},
         {"max_output_tokens": "128"},

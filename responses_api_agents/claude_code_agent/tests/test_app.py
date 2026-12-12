@@ -32,11 +32,14 @@ from nemo_gym.agents import AgentSeedSessionRequest
 from nemo_gym.client import ServerClient
 from nemo_gym.config import SKILLS_REF_KEY_NAME
 from nemo_gym.core import (
+    ModelCallSampling,
     NeMoGymEasyInputMessage,
     NeMoGymFunctionCallOutput,
     NeMoGymResponseCreateParamsNonStreaming,
     NeMoGymResponseFunctionToolCall,
     NeMoGymResponseOutputMessage,
+    encode_model_sampling,
+    model_sampling_context,
     skip_token_capture_context,
 )
 from nemo_gym.models import AnthropicConverter
@@ -1787,3 +1790,13 @@ async def test_unseeded_responses_do_not_pick_up_configured_skills(monkeypatch):
     assert "--bare" in agent._build_command(
         "model", "Question", skills_active=bool(run.await_args.kwargs["skills_path"])
     )
+
+
+def test_row_effort_overrides_the_configured_solver_effort():
+    agent = _make_agent(reasoning_effort="high")
+    sampling = encode_model_sampling(ModelCallSampling(reasoning_effort="max"))
+    with model_sampling_context(sampling):
+        command = agent._build_command("model", "solve the problem")
+    assert command[command.index("--effort") + 1] == "max"
+    command = agent._build_command("model", "solve the problem")
+    assert command[command.index("--effort") + 1] == "high"

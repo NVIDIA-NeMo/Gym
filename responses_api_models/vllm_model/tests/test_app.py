@@ -76,6 +76,7 @@ from nemo_gym.core import (
     NeMoGymSummary,
     NgFailureEvent,
     encode_model_sampling,
+    model_sampling_context,
     rollout_context,
 )
 from nemo_gym.models import (
@@ -8043,7 +8044,7 @@ class TestSamplingOverrides:
 
 
 def _sampling_model_server(
-    tmp_path, *, sampling_overrides=None, required: bool = True, policy_checkpoint: bool = False
+    tmp_path, *, sampling_overrides=None, required: bool = True, policy_checkpoint: bool = False, **config
 ) -> VLLMModel:
     global_config = {
         "observability_enabled": True,
@@ -8066,6 +8067,7 @@ def _sampling_model_server(
             uses_reasoning_parser=False,
             sampling_overrides=sampling_overrides,
             checkpoint={"policy": policy_checkpoint},
+            **config,
         ),
         server_client=MagicMock(spec=ServerClient, global_config_dict=global_config),
     )
@@ -8095,6 +8097,165 @@ _SAMPLING_BODIES = {
     # Claude Code's endpoint: Gym serves Anthropic Messages through its own Responses path.
     "messages": ({"messages": [{"role": "user", "content": "task"}], "max_tokens": 1024}, "max_tokens"),
 }
+
+
+@mark.parametrize(
+    ("dialect", "mode", "expected_status"),
+    [
+        ("chat/completions", {"is_responses_native": True}, 200),
+        ("responses", {"is_responses_native": True}, 422),
+        ("messages", {"is_responses_native": True}, 422),
+        ("chat/completions", {"use_completions_api": True, "render_chat_template": False}, 422),
+    ],
+)
+def test_effort_support_follows_the_serving_route(tmp_path, dialect, mode, expected_status):
+    server = _sampling_model_server(tmp_path, **mode)
+    provider = _sampling_provider()
+    server._clients = [provider]
+    client = TestClient(server.setup_webserver())
+    segment = encode_model_sampling(ModelCallSampling(reasoning_effort="max"))
+    response = client.post(f"/ng-sampling/{segment}/v1/{dialect}", json=_SAMPLING_BODIES[dialect][0])
+    assert response.status_code == expected_status, response.text
+    if expected_status == 200:
+        assert provider.create_chat_completion.await_args.kwargs["chat_template_kwargs"]["reasoning_effort"] == "max"
+    else:
+        assert f"/v1/{dialect}" in response.json()["detail"]
+        assert not provider.mock_calls
+
+
+@mark.parametrize("helper_effort", [None, "medium"])
+def test_row_preserves_extra_body_template_settings(tmp_path, helper_effort):
+    defaults = {"truncate_history_thinking": True, "reasoning_effort": "high"}
+    server = _sampling_model_server(tmp_path, extra_body={"chat_template_kwargs": defaults})
+    provider = _sampling_provider()
+    server._clients = [provider]
+    client = TestClient(server.setup_webserver())
+    segment = encode_model_sampling(ModelCallSampling(reasoning_effort="max"))
+    call_kwargs = {"keep_tool_details": True}
+    if helper_effort:
+        call_kwargs["reasoning_effort"] = helper_effort
+    body = _SAMPLING_BODIES["chat/completions"][0] | {
+        "metadata": {"extra_body": json.dumps({"chat_template_kwargs": call_kwargs})}
+    }
+    response = client.post(f"/ng-sampling/{segment}/v1/chat/completions", json=body)
+    assert response.status_code == 200, response.text
+    assert provider.create_chat_completion.await_args.kwargs["chat_template_kwargs"] == {
+        "truncate_history_thinking": True,
+        "reasoning_effort": helper_effort or "max",
+        "keep_tool_details": True,
+    }
+    assert server.config.extra_body["chat_template_kwargs"] == {
+        "truncate_history_thinking": True,
+        "reasoning_effort": "high",
+    }
+
+
+def test_row_preserves_defaults_when_the_tokenizer_renders_locally():
+    model, tokenizer = _make_chat_template_model(chat_template_kwargs={"tool_use_mode": "tool_calls"})
+    model.config.extra_body = {"chat_template_kwargs": {"truncate_history_thinking": True}, "seed": 42}
+    body = {
+        "messages": [{"role": "user", "content": "task"}],
+        "metadata": {"extra_body": json.dumps({"chat_template_kwargs": {"reasoning_effort": "medium"}})},
+    }
+    with model_sampling_context(encode_model_sampling(ModelCallSampling(reasoning_effort="max"))):
+        prompt = model._render_messages_via_chat_template(body)
+        completion = model._build_completion_body_from_chat_body(body, prompt)
+    assert tokenizer.last_call["truncate_history_thinking"] is True
+    assert tokenizer.last_call["tool_use_mode"] == "tool_calls"
+    assert tokenizer.last_call["reasoning_effort"] == "medium"
+    assert "chat_template_kwargs" not in completion
+    assert completion["seed"] == 42
+
+
+@mark.parametrize(
+    ("dialect", "caller", "expected"),
+    [
+        ("chat/completions", {}, "max"),
+        ("responses", {}, "max"),
+        ("messages", {}, "max"),
+        ("responses", {"reasoning": {"effort": "medium"}}, "medium"),
+        ("responses", {"reasoning": {"effort": "max"}}, "max"),
+        ("chat/completions", {"reasoning_effort": "max"}, "max"),
+        ("messages", {"output_config": {"effort": "medium"}}, "medium"),
+        ("messages", {"output_config": {"effort": "max"}}, "max"),
+        ("chat/completions", {"metadata": {"chat_template_kwargs": '{"reasoning_effort":"medium"}'}}, "medium"),
+    ],
+)
+def test_trained_calls_render_the_row_effort_and_keep_a_helpers_explicit_effort(tmp_path, dialect, caller, expected):
+    server = _sampling_model_server(tmp_path)
+    server.config.chat_template_kwargs = {"reasoning_effort": "high", "keep": True}
+    provider = _sampling_provider()
+    server._clients = [provider]
+    session = TestClient(server.setup_webserver())
+    row_effort = "medium" if caller and expected == "max" else "max"
+    segment = encode_model_sampling(ModelCallSampling(reasoning_effort=row_effort, max_output_tokens=73))
+    path = f"/ng-rollout/solver/ng-sampling/{segment}/v1/{dialect}"
+    body, cap_name = _SAMPLING_BODIES[dialect]
+
+    for limit in (100, 11):
+        response = session.post(path, json={**body, **caller, cap_name: limit})
+        assert response.status_code == 200, response.text
+        sent = provider.create_chat_completion.await_args.kwargs
+        assert sent["chat_template_kwargs"] == {"reasoning_effort": expected, "keep": True}
+        assert sent.get("max_completion_tokens", sent.get("max_tokens")) == min(limit, 73)
+
+
+def test_tool_result_gets_another_turn_with_the_same_effort_and_cap(tmp_path):
+    server = _sampling_model_server(tmp_path)
+    provider = _sampling_provider()
+    server._clients = [provider]
+    session = TestClient(server.setup_webserver())
+    segment = encode_model_sampling(ModelCallSampling(reasoning_effort="medium", max_output_tokens=128))
+    path = f"/ng-rollout/solver/ng-sampling/{segment}/v1/chat/completions"
+    messages = [{"role": "user", "content": "Calculate 6 * 7 with the tool."}]
+    tool_call = {"id": "c1", "type": "function", "function": {"name": "calc", "arguments": '{"a":6,"b":7}'}}
+    response = deepcopy(provider.create_chat_completion.return_value)
+    response["choices"][0].update(
+        finish_reason="tool_calls", message={"role": "assistant", "content": None, "tool_calls": [tool_call]}
+    )
+    provider.create_chat_completion.side_effect = [response, provider.create_chat_completion.return_value]
+    first = session.post(path, json={"messages": messages, "max_tokens": 256})
+    assert first.status_code == 200, first.text
+    messages += [first.json()["choices"][0]["message"], {"role": "tool", "tool_call_id": "c1", "content": "42"}]
+    second = session.post(path, json={"messages": messages, "max_tokens": 256})
+    assert second.status_code == 200, second.text
+    for call in provider.create_chat_completion.await_args_list:
+        assert call.kwargs["chat_template_kwargs"]["reasoning_effort"] == "medium"
+        assert call.kwargs["max_completion_tokens"] == 128
+    assert provider.create_chat_completion.await_count == 2
+
+
+@mark.parametrize("sampling", [ModelCallSampling(reasoning_effort="max"), ModelCallSampling(), None])
+def test_anthropic_helper_can_disable_thinking_on_a_trained_solver_url(tmp_path, sampling):
+    server = _sampling_model_server(tmp_path)
+    server.config.chat_template_kwargs = {"reasoning_effort": "high", "other": 1}
+    provider = _sampling_provider()
+    server._clients = [provider]
+    response = TestClient(server.setup_webserver()).post(
+        f"/ng-rollout/summary/ng-sampling/{encode_model_sampling(sampling)}/v1/messages",
+        json={**_SAMPLING_BODIES["messages"][0], "thinking": {"type": "disabled"}},
+    )
+    assert response.status_code == 200, response.text
+    sent = provider.create_chat_completion.await_args.kwargs
+    expected = {"enable_thinking": False} if sampling and sampling.reasoning_effort else {"reasoning_effort": "high"}
+    assert sent["chat_template_kwargs"] == {"other": 1, **expected}
+    assert "reasoning_effort" not in sent
+
+
+def test_trained_solver_can_request_no_reasoning_on_a_recovery(tmp_path):
+    server = _sampling_model_server(tmp_path)
+    server.config.translate_none_reasoning_effort = True
+    provider = _sampling_provider()
+    server._clients = [provider]
+    segment = encode_model_sampling(ModelCallSampling(reasoning_effort="max"))
+    response = TestClient(server.setup_webserver()).post(
+        f"/ng-rollout/rescue/ng-sampling/{segment}/v1/chat/completions",
+        json={**_SAMPLING_BODIES["chat/completions"][0], "reasoning_effort": "none"},
+    )
+    assert response.status_code == 200, response.text
+    sent = provider.create_chat_completion.await_args.kwargs
+    assert sent["chat_template_kwargs"] == {"enable_thinking": False}
+    assert "reasoning_effort" not in sent
 
 
 @mark.parametrize("dialect", list(_SAMPLING_BODIES))

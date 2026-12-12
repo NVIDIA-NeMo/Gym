@@ -104,9 +104,12 @@ class ModelSamplingMiddleware:
     not, pass through unchanged.
     """
 
-    def __init__(self, app: ASGIApp, *, required: bool = False) -> None:
+    def __init__(
+        self, app: ASGIApp, *, required: bool = False, template_effort_routes: frozenset[str] = frozenset()
+    ) -> None:
         self.app = app
         self.required = required
+        self.template_effort_routes = template_effort_routes
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -137,6 +140,14 @@ class ModelSamplingMiddleware:
             if parsed.sampling is None or limit_fields is None:
                 await self.app(scope, receive, send)
                 return
+            if parsed.sampling.reasoning_effort is not None and parsed.api_path not in self.template_effort_routes:
+                await _reject(
+                    scope,
+                    receive,
+                    send,
+                    f"This model server does not apply the rollout's chat-template reasoning effort on {parsed.api_path}",
+                )
+                return
             await self._apply(scope, receive, send, parsed.sampling, limit_fields)
 
     async def _apply(
@@ -164,7 +175,9 @@ class ModelSamplingMiddleware:
             await _reject(scope, receive, send, "A model request with sampling values must be a JSON object")
             return
 
-        values = sampling.model_dump(exclude_none=True)
+        # The model server applies the effort to the chat template after converting the caller's API.
+        # It is not a request-body field shared by Responses, Anthropic Messages and Chat Completions.
+        values = sampling.model_dump(exclude_none=True, exclude={"reasoning_effort"})
         cap = values.pop("max_output_tokens", None)
         body.update(values)
         if cap is not None:

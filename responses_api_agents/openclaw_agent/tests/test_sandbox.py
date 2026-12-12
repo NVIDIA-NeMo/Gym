@@ -35,11 +35,13 @@ from nemo_gym.client import ServerClient
 from nemo_gym.core import (
     EpisodeId,
     FailureHeader,
+    ModelCallSampling,
     NeMoGymResponseCreateParamsNonStreaming,
     NeMoGymResponseOutputMessage,
     NgFailureEvent,
     RequestFailureLog,
     TaskId,
+    encode_model_sampling,
     rebuild_failure,
 )
 from nemo_gym.data.tasks.harbor import load_task, materialize_task
@@ -464,6 +466,26 @@ def test_several_workers_seed_sessions(setup):
         created = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json"))
         assert created.status_code == 200, created.text
         assert created.json()["agent_session_id"] in agent._session_records
+
+
+@pytest.mark.parametrize("effort", ["medium", "max"])
+def test_row_effort_sets_solver_thinking(setup, effort):
+    agent, sandbox = setup
+    agent.config.thinking = "high"
+    sampling = encode_model_sampling(ModelCallSampling(reasoning_effort=effort))
+    with TestClient(agent.setup_webserver()) as client:
+        created = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json"))
+        assert created.status_code == 200, created.text
+        result = client.post(
+            f"/ng-rollout/openclaw-smoke-a2/ng-sampling/{sampling}/v1/responses", json={"input": "task"}
+        )
+        assert result.status_code == 200, result.text
+    command = staged(sandbox)["command"]
+    assert command[command.index("--thinking") + 1] == effort
+    config = json.loads(sandbox.files[f"{sandbox.directory}/home/.openclaw/openclaw.json"])
+    model = config["models"]["providers"]["nemo"]["models"][0]
+    assert model.get("thinkingLevelMap") == ({"max": "max"} if effort == "max" else None)
+    assert agent.config.thinking == "high"
 
 
 @pytest.mark.parametrize(("context_window", "max_output_tokens"), [(None, 32768), (32768, 32768)])

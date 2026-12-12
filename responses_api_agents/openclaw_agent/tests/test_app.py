@@ -32,11 +32,14 @@ import yaml
 from nemo_gym.client import ServerClient
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import (
+    ModelCallSampling,
     NeMoGymEasyInputMessage,
     NeMoGymFunctionCallOutput,
     NeMoGymResponseCreateParamsNonStreaming,
     NeMoGymResponseFunctionToolCall,
     NeMoGymResponseOutputMessage,
+    encode_model_sampling,
+    model_sampling_context,
 )
 from nemo_gym.trajectory import AgentInvocation, ObservationGap
 from responses_api_agents.openclaw_agent.app import (
@@ -375,6 +378,21 @@ class TestBuildOpenclawConfig:
         agent = _make_agent()
         cfg = agent._build_openclaw_config({})
         assert "message" in cfg["tools"]["deny"]
+
+    def test_a_forced_solver_max_preserves_the_native_summary_effort(self):
+        agent = _make_agent(
+            model_server=ModelServerRef(type="responses_api_models", name="policy"),
+            openclaw_config={"agents": {"defaults": {"compaction": {"thinkingLevel": "medium"}}}},
+        )
+        sampling = encode_model_sampling(ModelCallSampling(reasoning_effort="max"))
+        with (
+            model_sampling_context(sampling),
+            patch.object(agent, "_resolve_model_base_url", return_value="http://model/v1"),
+        ):
+            config = agent._build_openclaw_config({})
+        model = config["models"]["providers"]["nemo"]["models"][0]
+        assert model["thinkingLevelMap"]["max"] == "max"
+        assert config["agents"]["defaults"]["compaction"]["thinkingLevel"] == "medium"
 
     def test_preserves_setup_config(self) -> None:
         agent = _make_agent()
@@ -1304,6 +1322,21 @@ def test_failed_sqlite_export_keeps_the_envelope_answer(tmp_path: Path, export_r
     assert response.usage.input_tokens == 3 and response.usage.output_tokens == 2
     assert "OpenClaw transcript export failed" in caplog.text
     assert not run.work_dir.exists()
+
+
+@pytest.mark.parametrize("effort", ["max", None])
+@pytest.mark.parametrize("flag", [["--thinking", "medium"], ["--thinking=medium"]])
+def test_host_solver_effort_respects_positional_separator(tmp_path, effort, flag):
+    extra_args = [*flag, "--", "--thinking", "low"]
+    run = _SQLiteHostRun(tmp_path, thinking="high", extra_args=extra_args)
+    sampling = encode_model_sampling(ModelCallSampling(reasoning_effort=effort)) if effort else None
+    with model_sampling_context(sampling), run.stub(agent_result=(0, '{"payloads":[{"text":"42"}]}', "")):
+        run.run()
+    options = run.agent_cmd[: run.agent_cmd.index("--")]
+    expected = ["--thinking", "max"] if effort else flag
+    assert options[-len(expected) :] == expected
+    assert run.agent_cmd[run.agent_cmd.index("--") :] == ["--", "--thinking", "low"]
+    assert run.agent.config.extra_args == extra_args
 
 
 @pytest.mark.parametrize(

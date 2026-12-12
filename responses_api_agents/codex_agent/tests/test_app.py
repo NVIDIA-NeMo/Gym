@@ -28,11 +28,14 @@ from pydantic import ValidationError
 from nemo_gym.client import ServerClient
 from nemo_gym.config import SKILLS_REF_KEY_NAME
 from nemo_gym.core import (
+    ModelCallSampling,
     NeMoGymEasyInputMessage,
     NeMoGymFunctionCallOutput,
     NeMoGymResponseCreateParamsNonStreaming,
     NeMoGymResponseFunctionToolCall,
     NeMoGymResponseOutputMessage,
+    encode_model_sampling,
+    model_sampling_context,
 )
 from nemo_gym.trajectory import AgentObservationBundle
 from responses_api_agents.codex_agent.app import (
@@ -220,6 +223,13 @@ class TestBuildCommand:
 
 
 class TestBuildConfig:
+    def test_rollout_effort_overrides_only_this_sessions_default(self) -> None:
+        agent = _make_agent(reasoning_effort="high", extra_config={"model_reasoning_effort": "medium"})
+        segment = encode_model_sampling(ModelCallSampling(reasoning_effort="max"))
+        with model_sampling_context(segment):
+            assert agent._build_config("http://x/v1")["model_reasoning_effort"] == "max"
+        assert agent._build_config("http://x/v1")["model_reasoning_effort"] == "medium"
+
     def test_base_config_isolated_and_pinned_to_gym_provider(self) -> None:
         agent = _make_agent(timeout=30)
         config = agent._build_config("http://model:9000/v1")

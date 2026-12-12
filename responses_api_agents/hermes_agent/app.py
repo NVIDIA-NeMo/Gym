@@ -71,6 +71,7 @@ from nemo_gym.core import (
     NeMoGymResponseUsage,
     NeMoGymSummary,
     UnsupportedContentError,
+    current_model_call_reasoning_effort,
 )
 from nemo_gym.models import ChatCompletionsConverter
 from nemo_gym.sandbox import (
@@ -972,6 +973,7 @@ class HermesAgent(SimpleResponsesAPIAgent):
                 part for part in (self.config.system_prompt, body.instructions, input_system) if part
             )
             or None,
+            "reasoning_effort": current_model_call_reasoning_effort(),
             "temperature": body.temperature if body.temperature is not None else self.config.temperature,
             "max_tokens": self.config.max_tokens,
         }

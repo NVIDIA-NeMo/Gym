@@ -66,9 +66,11 @@ from nemo_gym.core import (
     FailureBoundary,
     FailureReport,
     FailureReportRow,
+    ModelCallSampling,
     ModelFailureDetails,
     NeMoGymEasyInputMessage,
     NeMoGymResponse,
+    NeMoGymResponseCreateParamsNonStreaming,
     NgFailureEvent,
     RequestFailureLog,
     accumulate_response_usage,
@@ -261,6 +263,14 @@ class SingleAgentTurnEnvironmentServerConfig(AttemptSandboxEnvironmentServerConf
             "observation alone, as one user message, for a resources server that builds the episode's whole prompt at "
             "the seed while its rows carry an input of their own. The resources seed and /verify receive the row's "
             "input either way, and so does the agent when the seed returns no observation."
+        ),
+    )
+    use_task_model_call_sampling: bool = Field(
+        default=False,
+        description=(
+            "When the episode carries model sampling, apply the task's max_output_tokens to each trained model call "
+            "and read its template effort from metadata.chat_template_kwargs.reasoning_effort. The activation "
+            "keeps its other controls. The original task is still used for verification."
         ),
     )
     max_episode_steps: PositiveInt | None = Field(
@@ -1208,8 +1218,41 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
                 "it started for this session's harness. This check accepts only Gym's built-in non-local providers."
             )
 
+    @staticmethod
+    def _task_model_call_sampling(
+        params: NeMoGymResponseCreateParamsNonStreaming, sampling: ModelCallSampling
+    ) -> tuple[NeMoGymResponseCreateParamsNonStreaming, ModelCallSampling]:
+        """Move the task's per-call controls out of the activation copy passed to the harness."""
+        values = sampling.model_dump(exclude_none=True)
+        activation = {}
+        if params.max_output_tokens is not None:
+            cap = params.max_output_tokens
+            values["max_output_tokens"] = min(cap, values.get("max_output_tokens", cap))
+            activation["max_output_tokens"] = None
+        metadata = dict(params.metadata or {})
+        if "chat_template_kwargs" in metadata:
+            kwargs = json.loads(metadata["chat_template_kwargs"])
+            if not isinstance(kwargs, dict):
+                raise ValueError("metadata.chat_template_kwargs must encode a JSON object")
+            if "reasoning_effort" in kwargs:
+                values["reasoning_effort"] = kwargs.pop("reasoning_effort")
+                if kwargs:
+                    metadata["chat_template_kwargs"] = json.dumps(kwargs)
+                else:
+                    del metadata["chat_template_kwargs"]
+                activation["metadata"] = metadata or None
+        return params.model_copy(update=activation), ModelCallSampling.model_validate(values)
+
     async def _invoke_agent(self, request: SingleAgentTurnRequest, handles: "SessionHandles") -> NeMoGymResponse:
         params = request.task.task_input.responses_create_params
+        if self.config.use_task_model_call_sampling and request.model_sampling is not None:
+            try:
+                params, sampling = self._task_model_call_sampling(params, request.model_sampling)
+            except (TypeError, ValueError) as error:
+                raise self._failure(
+                    stage="agent", failure_reason=f"Invalid per-call task sampling: {error}", terminal=True
+                ) from error
+            request = request.model_copy(update={"model_sampling": sampling})
         if handles.observation:
             input_items = [] if self.config.seed_observation == "replace_input" else params.input
             if isinstance(input_items, str):

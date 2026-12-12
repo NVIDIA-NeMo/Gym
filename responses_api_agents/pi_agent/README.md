@@ -289,7 +289,7 @@ detail, not a separate endpoint or a setup step users must run.
 - `session_close_timeout_seconds`: sandbox process cleanup timeout (default 60)
 - `thinking_level_map`: the generated model's Pi `thinkingLevelMap`, e.g. `{max: max}` so that
   `thinking: max` sends `reasoning_effort: "max"` (with `provider_compat.supportsReasoningEffort: true`).
-  `thinking: max` needs `pi_version` 0.80.6 or later (the default pin is 1.5.2)
+  `thinking: max` needs `pi_version` 0.80.6 or later (the default pin is 1.5.2). A training row requesting max is refused before Pi runs on an older version. For a local launcher with no exact pin, Gym checks its reported version on the first max request.
 - `provider_compat`: Pi compat flags merged over the generated provider's
   (`supportsDeveloperRole` and `supportsReasoningEffort` off)
 - `settings`: extra `settings.json` entries merged over Gym's, e.g. `{retry: {maxRetries: 10}}`
