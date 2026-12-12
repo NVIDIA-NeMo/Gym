@@ -5,7 +5,7 @@
 // budget from the context left (output_token_policy: remaining_context).
 export const RemainingContext = async () => ({
   "chat.params": async (input, output) => {
-    if (input.model.providerID === "nemo_gym") {
+    if (input.model.providerID === (process.env.NEMO_GYM_OPENCODE_PROVIDER_ID || "nemo_gym")) {
       delete output.maxOutputTokens;
     }
   },

@@ -409,7 +409,7 @@ stricter, single-activation contract described above. The intentional difference
 | Setting | Local CLI | Sandbox session |
 | --- | --- | --- |
 | System text | Prepended to the user prompt; request `instructions` is not applied | Config/system/developer text and request `instructions` form an instructions file |
-| Provider name | `nemo` | `nemo_gym` (internal alias for the same Gym model server) |
+| Provider name | `nemo` | `opencode_provider_id`, default `nemo_gym` (internal alias for the same Gym model server) |
 | `env`, `extra_args`, custom `command` | Applied | Rejected at seed, not silently ignored |
 | Request controls | Existing local compatibility behavior | `temperature` and `top_p` applied with OpenCode 1.17.11 and 1.19.6; `max_output_tokens` (a per-call limit) accepted when at least the configured limit; other controls rejected explicitly |
 
@@ -485,6 +485,11 @@ exist; the sandbox owner supplies mounts or image contents.
 `dummy_model` compatibility alias. Benchmarks can set the native ID to retain
 family-specific prompts, tools and defaults behind a Gym model route; the route
 still controls the actual provider/model. Native ID changes can affect scores.
+
+`opencode_provider_id` names OpenCode's provider for that model (default `nemo_gym`).
+OpenCode's system prompt names the model as `<opencode_provider_id>/<sandbox_model_id>`,
+so set both to the line a checkpoint saw in training. OpenCode 2 sessions refuse any
+other provider.
 
 ## Owner extensions
 
