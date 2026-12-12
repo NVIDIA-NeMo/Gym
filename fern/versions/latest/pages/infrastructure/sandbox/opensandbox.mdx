@@ -195,6 +195,20 @@ is unreachable for longer than about `renew_ttl_s - renew_interval_s - renew_tim
 `renew_interval_s` alone refreshes the spec's whole `ttl_s` at every interval, and a renewal that fails fails
 the sandbox's later operations.
 
+For full-TTL renewal without `renew_ttl_s`, opt into **sandbox renewal recovery** with
+`create.renew_recovery_s` (seconds; default `0`, disabled). For example, an eight-hour `ttl_s` with
+`renew_interval_s: 1800` and `renew_recovery_s: 21600` allows transient renewal failures to recover while
+the last confirmed expiration remains more than 60 seconds away. The recovery deadline starts at the
+first failed renewal; it does not extend the sandbox's lifetime by itself. Retries back off from 5 to
+60 seconds, jittered earlier to avoid synchronized retries.
+
+The initial expiration lookup must succeed. Every renewal is read back, including a write whose answer
+was lost; only a confirmed later expiration resets recovery. Permanent errors, a shortened expiration,
+or exhaustion of either the recovery deadline or the confirmed expiration minus 60 seconds fail closed.
+`renew_timeout_s` bounds each API call. Task and command timeouts are unchanged. Do not combine
+`renew_recovery_s` with `renew_ttl_s`: the lease policy above is separate. Sidecars keep their existing
+fixed-lifetime renewal policy, and borrowed handles are not renewed.
+
 The snapshots of partial-rollout checkpoints are deleted only when the controller releases a checkpoint it no
 longer restores. The OpenSandbox service does not expire snapshots, and deleting the source sandbox leaves
 them. So what a job leaves behind depends on its controller:

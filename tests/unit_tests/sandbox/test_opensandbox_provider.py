@@ -594,6 +594,22 @@ async def test_a_lease_is_never_renewed_past_the_spec_lifetime(fake_opensandbox_
     await provider.aclose()
 
 
+async def test_recovery_preserves_fixed_lifetime_sidecar_renewal():
+    provider = opensandbox_provider.OpenSandboxProvider(
+        create={"renew_interval_s": 0.01, "renew_recovery_s": 21600}, probe={"command": None}
+    )
+    raw = SimpleNamespace(renew=AsyncMock(), get_info=AsyncMock())
+    handle = SimpleNamespace(raw=raw, sandbox_id="fixed-lifetime-sidecar")
+    provider._start_renewal(handle, 0.1, lifetime_s=0.05, created_at=asyncio.get_running_loop().time())
+    try:
+        await asyncio.wait_for(asyncio.shield(provider._renewals[handle.sandbox_id]), timeout=1)
+        assert raw.renew.await_count > 0
+        assert all(0 < call.args[0].total_seconds() <= 0.05 for call in raw.renew.await_args_list)
+        raw.get_info.assert_not_awaited()
+    finally:
+        await provider.aclose()
+
+
 async def test_a_failed_lease_renewal_is_logged_and_the_next_one_tries_again(
     fake_opensandbox_sdk: None, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -930,6 +946,60 @@ async def test_the_renewal_interval_is_jittered_by_up_to_ten_percent_earlier_and
     # The longest wait the jitter allows is the interval itself; the first is shorter by what the create took.
     assert sleeps.count(interval_s) >= 2
     assert max(sleeps) == interval_s
+
+
+async def test_recovering_renewal_reads_sdk_expiration_and_stops_on_close(fake_opensandbox_sdk, monkeypatch):
+    from opensandbox.exceptions import SandboxApiException
+
+    from nemo_gym.utils import sandbox_renewal as renewal
+
+    original = renewal.renew_until_cancelled
+    now = 0.0
+    expiry = 28800.0
+    recovered = asyncio.Event()
+    block = asyncio.Event()
+    attempts = []
+
+    async def sleep(seconds):
+        nonlocal now
+        if recovered.is_set():
+            await block.wait()
+        now += seconds
+
+    async def accelerated(**kwargs):
+        await original(**kwargs, clock=lambda: now, wall_clock=lambda: now, sleep=sleep)
+
+    monkeypatch.setattr(renewal, "renew_until_cancelled", accelerated)
+    provider = opensandbox_provider.OpenSandboxProvider(
+        create={"renew_interval_s": 1800, "renew_recovery_s": 21600}, probe={"command": None}
+    )
+    handle = await provider.create(SandboxSpec(image="example", ttl_s=28800))
+
+    async def refresh(duration):
+        nonlocal expiry
+        assert duration == timedelta(seconds=28800)
+        attempts.append(now)
+        if now < 21600:
+            raise SandboxApiException("injected outage", status_code=503)
+        expiry = now + 28800
+
+    async def info():
+        if expiry > 28800:
+            recovered.set()
+        return SimpleNamespace(expires_at=datetime.fromtimestamp(expiry, tz=timezone.utc))
+
+    handle.raw.get_info = AsyncMock(side_effect=info)
+    handle.raw.renew = AsyncMock(side_effect=refresh)
+    handle.raw.kill = AsyncMock()
+    handle.raw.close = AsyncMock()
+    task = provider._renewals[handle.sandbox_id]
+    await asyncio.wait_for(recovered.wait(), timeout=5)
+    assert len(attempts) > 300 and attempts[-1] >= 21600
+    assert not task.done()
+    await provider.close(handle)
+    assert task.cancelled()
+    handle.raw.kill.assert_awaited_once()
+    await provider.aclose()
 
 
 @dataclass(frozen=True)
