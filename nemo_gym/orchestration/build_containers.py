@@ -142,7 +142,10 @@ class BuildContainerConfig(BaseNeMoGymCLIConfig):
             raise ValueError("python_executable must be an absolute path inside the container")
         return value
 
-    slurm: Dict[str, Any] = Field(default_factory=dict)
+    slurm: dict[str, str | int | float | bool] = Field(
+        default_factory=dict,
+        description="srun options for every build stage. `true` passes a flag and `false` omits it.",
+    )
     slurm_run: dict[str, str | int] = Field(
         default_factory=dict,
         description=(
@@ -1189,12 +1192,12 @@ class BuildContainerHelper(BaseModel):
         env_vars_str = " \\\n".join(f"{k}={quote(v)}" for k, v in env_vars.items())
         srun_slurm_vars_strs = []
         for k, v in srun_slurm_vars.items():
-            if isinstance(v, str):
-                srun_slurm_vars_strs.append(f"--{k}={quote(v)}")
-            elif isinstance(v, bool) and v:
-                srun_slurm_vars_strs.append(f"--{k}")
+            # YAML reads unquoted numbers such as `mem: 0` as numbers.
+            if isinstance(v, bool):
+                if v:
+                    srun_slurm_vars_strs.append(f"--{k}")
             else:
-                raise NotImplementedError(f"Unknown srun slurm variable type: {k=} {v=} {type(v)=}")
+                srun_slurm_vars_strs.append(f"--{k}={quote(str(v))}")
         srun_slurm_vars_str = " \\\n    ".join(srun_slurm_vars_strs)
 
         srun_command_str = f"""{env_vars_str} \\

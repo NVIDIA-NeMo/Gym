@@ -242,6 +242,49 @@ async def test_run_slurm_overrides_do_not_change_build_resources(container_confi
     assert container_config.slurm == {"account": "build", "partition": "batch", "qos": "short", "gpus-per-node": "4"}
 
 
+def test_cli_passes_quoted_and_unquoted_slurm_values_alike(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(build_containers.BaseBuilder, "_preflight_check_git_repo", AsyncMock(return_value="a" * 40))
+    monkeypatch.setattr(
+        build_containers,
+        "get_global_config_dict",
+        lambda: GlobalConfigDictParser().parse(GlobalConfigDictParserConfig(skip_load_from_dotenv=True)),
+    )
+    (tmp_path / "base.sqsh").write_bytes(b"base image")
+    output = tmp_path / "output.sqsh"
+    srun_args = {}
+    for style, (mem, gpus) in {"quoted": ('"0"', '"4"'), "unquoted": ("0", "4")}.items():
+        config = tmp_path / f"{style}.yaml"
+        config.write_text(
+            "input_container_fpath: base.sqsh\noutput_container_fpath: output.sqsh\n"
+            f"slurm:\n  mem: {mem}\n  gpus-per-node: {gpus}\n  exclusive: true\n  overcommit: false\n"
+            "flashinfer:\n  repo: https://example.invalid/flashinfer.git\n  branch: main\n"
+            "  invalidate_modules: []\n  cpus_per_task: 16\n"
+        )
+        output.unlink(missing_ok=True)
+        run_command = AsyncMock(return_value=CommandOutput(returncode=0, output_lines=[]))
+        monkeypatch.setattr(build_containers, "_run_command", run_command)
+        monkeypatch.setattr(sys, "argv", ["gym", "build-containers", "--config", str(config)])
+        cli_main()
+        # Join continued lines as the shell does.
+        argv = shlex.split(run_command.call_args.args[0].replace("\\\n", " "))
+        srun = argv[argv.index("srun") + 1 : argv.index("bash")]
+        srun_args[style] = [arg for arg in srun if not arg.startswith("--job-name=")]
+        assert output.read_bytes() == b"base image"
+    assert srun_args["unquoted"] == srun_args["quoted"]
+    assert {"--mem=0", "--gpus-per-node=4", "--exclusive"} <= set(srun_args["unquoted"])
+    assert not any(arg.startswith("--overcommit") for arg in srun_args["unquoted"])
+
+
+def test_slurm_values_are_validated_before_building(tmp_path):
+    with pytest.raises(ValidationError, match="slurm.mem"):
+        BuildContainerConfig(
+            input_container_fpath=tmp_path / "base.sqsh",
+            output_container_fpath=tmp_path / "output.sqsh",
+            slurm={"mem": ["0"]},
+        )
+
+
 @pytest.fixture
 def container_config(tmp_path):
     return BuildContainerConfig(
