@@ -17,6 +17,7 @@ from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import pytest
+import requests
 from pytest import MonkeyPatch
 
 from nemo_gym.config.config_types import ConfigError, DownloadJsonlDatasetGitlabConfig, MLFlowConfig
@@ -43,7 +44,11 @@ class TestGitlabUtils:
         with pytest.raises(ConfigError, match=r"pip install nemo-gym\[mlflow\]"):
             create_mlflow_client()
 
-    def test_download_creates_the_output_directory(self, monkeypatch: MonkeyPatch, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("status_code", [200, 401, 403, 404, 500])
+    @pytest.mark.parametrize("existing_file", [False, True])
+    def test_download_creates_output_or_preserves_existing_file_on_http_error(
+        self, monkeypatch: MonkeyPatch, tmp_path: Path, status_code: int, existing_file: bool
+    ) -> None:
         # README commands download to a relative `data/...` path, which exists only in the Gym root.
         # Fake the registry lookup and the HTTP fetch; mlflow itself is an optional extra.
         client = SimpleNamespace(
@@ -63,58 +68,34 @@ class TestGitlabUtils:
         )
         requested = []
 
-        def fake_get(url: str, headers: dict) -> SimpleNamespace:
-            requested.append(url)
-            return SimpleNamespace(content=b'{"question": "q"}\n', raise_for_status=lambda: None)
+        def fake_get(url: str, headers: dict, timeout: tuple[int, int]) -> requests.Response:
+            requested.append((url, timeout))
+            response = requests.Response()
+            response.status_code = status_code
+            response._content = b'{"question": "q"}\n' if status_code == 200 else b'{"message": "error"}'
+            return response
 
         monkeypatch.setattr("nemo_gym.data.gitlab_utils.requests.get", fake_get)
         output = tmp_path / "data" / "nested" / "rows.jsonl"
 
-        download_jsonl_dataset(
-            DownloadJsonlDatasetGitlabConfig(
-                dataset_name="dataset", version="0.0.1", artifact_fpath="rows.jsonl", output_fpath=str(output)
-            )
+        config = DownloadJsonlDatasetGitlabConfig(
+            dataset_name="dataset",
+            version="0.0.1",
+            artifact_fpath="references/rows.jsonl",
+            output_fpath=str(output),
         )
+        if existing_file:
+            output.parent.mkdir(parents=True)
+            output.write_text("previous valid data")
+        if status_code == 200:
+            download_jsonl_dataset(config)
+            assert output.read_text() == '{"question": "q"}\n'
+        else:
+            with pytest.raises(requests.HTTPError):
+                download_jsonl_dataset(config)
+            if existing_file:
+                assert output.read_text() == "previous valid data"
+            else:
+                assert not output.exists()
 
-        assert requested == ["https://gitlab.invalid/artifacts/rows.jsonl"]
-        assert output.read_text() == '{"question": "q"}\n'
-
-    @pytest.mark.parametrize("status", [401, 403, 404, 500])
-    def test_an_error_response_fails_the_download_and_writes_no_output(
-        self, monkeypatch: MonkeyPatch, tmp_path: Path, status: int
-    ) -> None:
-        import requests
-
-        client = SimpleNamespace(
-            tracking_uri="https://gitlab.invalid/api/v4/projects/1/ml/mlflow",
-            get_model_version=lambda name, version: SimpleNamespace(run_id="run"),
-        )
-        repository = SimpleNamespace(repo=SimpleNamespace(artifact_uri="https://gitlab.invalid/artifacts/"))
-        monkeypatch.setattr("nemo_gym.data.gitlab_utils.create_mlflow_client", lambda: client)
-        monkeypatch.setitem(sys.modules, "mlflow", ModuleType("mlflow"))
-        monkeypatch.setitem(
-            sys.modules, "mlflow.artifacts", SimpleNamespace(get_artifact_repository=lambda **_: repository)
-        )
-        monkeypatch.setitem(
-            sys.modules,
-            "mlflow.environment_variables",
-            SimpleNamespace(MLFLOW_TRACKING_TOKEN=SimpleNamespace(get=lambda: "token")),
-        )
-
-        def rejected() -> None:
-            raise requests.HTTPError(f"{status} Client Error")
-
-        monkeypatch.setattr(
-            "nemo_gym.data.gitlab_utils.requests.get",
-            lambda url, headers: SimpleNamespace(content=b"<html>error page</html>", raise_for_status=rejected),
-        )
-        output = tmp_path / "rows.jsonl"
-
-        with pytest.raises(requests.HTTPError, match=str(status)):
-            download_jsonl_dataset(
-                DownloadJsonlDatasetGitlabConfig(
-                    dataset_name="dataset", version="0.0.1", artifact_fpath="rows.jsonl", output_fpath=str(output)
-                )
-            )
-
-        assert not output.exists()  # the error page is not saved as the dataset
+        assert requested == [("https://gitlab.invalid/artifacts/references/rows.jsonl", (10, 120))]
