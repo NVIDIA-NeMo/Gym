@@ -1911,7 +1911,7 @@ async def test_run_real_launcher_uses_yaml_and_preserves_image(
     assert not (tmp_path / "INJECTED").exists()
 
 
-@pytest.mark.parametrize("outcome", ["success", "failure", "missing", "empty", "cancel"])
+@pytest.mark.parametrize("outcome", ["success", "failure", "missing", "empty", "cancel", "cancel_before_id"])
 @pytest.mark.parametrize(
     "gpu_key,gpu_value,gpu_env",
     [("gpus-per-node", "4", "SBATCH_GPUS_PER_NODE"), ("gres", "gpu:4", "SBATCH_GRES")],
@@ -1935,12 +1935,14 @@ assert not any(arg.startswith("--dependency") for arg in sys.argv)
 (root / "submitted.tmp").write_text(json.dumps({
     "env": dict(os.environ), "args": sys.argv[1:],
 }))
-print("12345;test-cluster", flush=True)
+outcome = os.environ["TEST_OUTCOME"]
+# cancel_before_id: Slurm accepted the job, but sbatch has not printed its ID yet.
+if outcome != "cancel_before_id":
+    print("12345;test-cluster", flush=True)
 (root / "submitted.tmp").replace(root / "submitted.json")
 # Simulate --wait: only finish after the test allows the remote job to complete.
 while not (root / "release").exists():
     time.sleep(0.01)
-outcome = os.environ["TEST_OUTCOME"]
 if outcome != "missing":
     Path(os.environ["SAVE_WARMED_CONTAINER"]).write_bytes(b"" if outcome == "empty" else b"warmed")
 sys.exit(7 if outcome == "failure" else 0)
@@ -2025,6 +2027,14 @@ sys.exit(7 if outcome == "failure" else 0)
                 with pytest.raises(asyncio.CancelledError):
                     await task
                 assert (tmp_path / "cancelled").read_text().splitlines() == ["--clusters", "test-cluster", "12345"]
+                assert config.output_container_fpath.read_bytes() == b"base"
+            elif outcome == "cancel_before_id":
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+                job_name = next(arg.split("=", 1)[1] for arg in submitted["args"] if arg.startswith("--job-name="))
+                assert re.fullmatch(r"gym-warmup-[0-9a-f]{32}-warmup-test", job_name)
+                assert (tmp_path / "cancelled").read_text().splitlines() == ["--name", job_name]
                 assert config.output_container_fpath.read_bytes() == b"base"
             elif outcome == "success":
                 (tmp_path / "release").touch()

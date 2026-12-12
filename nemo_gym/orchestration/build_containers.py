@@ -1088,6 +1088,10 @@ class BuildContainerHelper(BaseModel):
                 for key, value in self.config.warmup.env.items()
             }
             env.update(self._slurm_launcher_env())
+            # The launcher names the job gym-$EXPERIMENT_NAME-$USER. A unique name
+            # identifies the job even before sbatch prints its ID.
+            env["EXPERIMENT_NAME"] = f"{env.get('EXPERIMENT_NAME', 'warmup')}-{uuid4().hex}"
+            job_name = f"gym-{env['EXPERIMENT_NAME']}-{env.get('USER', environ.get('USER', ''))}"
             env.update(
                 CONTAINER=str(output),
                 SAVE_WARMED_CONTAINER=str(warmed),
@@ -1113,9 +1117,12 @@ class BuildContainerHelper(BaseModel):
                     if match[2]:
                         cancel.extend(["--clusters", match[2]])
                     cancel.append(match[1])
-                    cancelled = await _run_command(join(cancel), self.config.log_file)
-                    if cancelled.returncode:
-                        print(f"Could not cancel warmup job {job}; see {self.config.log_file}")
+                else:
+                    # Slurm can accept the job before sbatch prints its ID.
+                    cancel = ["scancel", "--name", job_name]
+                cancelled = await _run_command(join(cancel), self.config.log_file)
+                if cancelled.returncode:
+                    print(f"Could not cancel warmup job {job or job_name}; see {self.config.log_file}")
                 raise
             if result.returncode != 0:
                 raise RuntimeError(f"Warmup failed with returncode {result.returncode}. See {self.config.log_file}")
