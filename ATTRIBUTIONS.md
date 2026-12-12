@@ -130,6 +130,31 @@ Korotovskii. The catalog header retains the exact source revision and full
 [MIT notice](https://github.com/korotovsky/slack-mcp-server/blob/21eaf72a3be33e7f3fd44c61a07645bedc376ff4/LICENSE);
 these static schemas do not establish authenticated runtime access.
 
+## MedXpertQA zero-shot CoT protocol
+
+The MedXpertQA integration adapts material from
+[TsinghuaC3I/MedXpertQA](https://github.com/TsinghuaC3I/MedXpertQA/tree/5f1db162d0d2b03d62da2d4fe086076a36105e18),
+revision `5f1db162d0d2b03d62da2d4fe086076a36105e18`:
+
+| Upstream file | Gym file | Adapted material |
+|---|---|---|
+| `eval/config/prompt_templates.py` | `benchmarks/prompts/eval/medxpertqa/zero_shot_cot.yaml` | System role and zero-shot CoT prompt, unchanged. |
+| `eval/config/prompt_templates.py`, `eval/model/api_agent.py` | `benchmarks/prompts/eval/medxpertqa/zero_shot_cot_no_system.yaml` | Zero-shot CoT prompt, unchanged, without the system message that `api_agent.py` drops for o1, o3 and DeepSeek-R1. |
+| `eval/main.py`, `eval/config/prompt_templates.py` | `resources_servers/medxpertqa/app.py` | Second-round answer trigger, its option range, and its DeepSeek-R1 `\boxed{}` prefix. |
+| `eval/utils.py` | `resources_servers/medxpertqa/app.py` | The zero-shot path of `answer_cleansing` for multiple-choice rows. |
+| `eval/eval.ipynb` | `resources_servers/medxpertqa/app.py` | DeepSeek-R1 extraction of the first boxed letter. |
+
+The upstream material is MIT licensed, Copyright (c) 2025 TsinghuaC3I. The full upstream permission and warranty
+notice is retained in all three affected files. NVIDIA modifications are licensed under Apache-2.0: the NeMo Gym
+prompt configs, the Gymnasium episode (sessions, retried steps and failure masks), the `answer_format` option and
+the metrics.
+
+The benchmark data and the example rows under `resources_servers/medxpertqa/data/` originate from the Hugging Face
+dataset [TsinghuaC3I/MedXpertQA](https://huggingface.co/datasets/TsinghuaC3I/MedXpertQA/tree/7e7c465a68eb2b866926bfa59c8c9d17a8daba65),
+revision `7e7c465a68eb2b866926bfa59c8c9d17a8daba65`, under MIT per its dataset card. This data license is separate
+from the code license above. `benchmarks/medxpertqa_text/prepare.py` downloads the test split at preparation time
+and is not adapted from upstream code.
+
 ## VisGym external source dependency
 
 `resources_servers/visgym/` installs the
