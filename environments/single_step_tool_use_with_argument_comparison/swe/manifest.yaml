@@ -1,0 +1,56 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+name: single_step_tool_use_with_argument_comparison/swe
+version: 0.1.0
+experimental: true
+kind: environment
+integration_profile: custom-gym-verifier
+domain: agent
+description: Coding-agent behaviour cloning. Given an OpenHands trajectory so far,
+  the model's next call earns 1 when it names the expert's tool with the same argument
+  keys and matching one-word arguments such as paths; longer text arguments such as
+  commands and edits are not compared. Trains on Nemotron-RL-Agentic-SWE-Pivot-v1.
+modality:
+- text
+licensing: unknown
+authors:
+- NVIDIA NeMo Gym contributors
+maintainers:
+- bxyu-nvidia
+capabilities:
+- coding
+- coding/repository_coding
+- coding/debugging_and_testing
+- tool_and_computer_use
+- tool_and_computer_use/tool_calling
+- tool_and_computer_use/multi_step_tool_use
+- tool_and_computer_use/env_feedback_interpretation
+domains:
+- computer_science
+requirements:
+  gpu: false
+  network: no-network
+reward:
+  range:
+  - 0.0
+  - 1.0
+  higher_is_better: true
+determinism: unknown
+prompt_source: prepared
+resources_server: single_step_tool_use_with_argument_comparison
+agent_server: simple_agent
+datasets:
+- name: train
+  type: train
+  jsonl_fpath: resources_servers/single_step_tool_use_with_argument_comparison/data/Nemotron-RL-Agentic-SWE-Pivot-v1_train.jsonl
+  num_repeats: 1
+- name: validation
+  type: validation
+  jsonl_fpath: resources_servers/single_step_tool_use_with_argument_comparison/data/validation.jsonl
+  num_repeats: 1
+- name: example
+  type: example
+  jsonl_fpath: resources_servers/single_step_tool_use_with_argument_comparison/data/example.jsonl
+  num_repeats: 1
+model_server: policy_model
+lifecycle: active

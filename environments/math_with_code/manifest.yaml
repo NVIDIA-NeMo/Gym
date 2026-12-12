@@ -1,0 +1,54 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+name: math_with_code
+version: 0.1.0
+experimental: true
+kind: environment
+integration_profile: custom-gym-verifier
+domain: math
+description: Competition math with a Python tool. The model may run Python in a per-rollout
+  worker and earns 1 when its final boxed answer matches the reference after normalization;
+  trains on OpenMathReasoning problems.
+modality:
+- text
+licensing: Apache-2.0
+authors:
+- NVIDIA NeMo Gym contributors
+maintainers:
+- bxyu-nvidia
+capabilities:
+- reasoning
+- reasoning/quantitative_reasoning
+- reasoning/deductive_reasoning
+- tool_and_computer_use
+- tool_and_computer_use/tool_calling
+- tool_and_computer_use/multi_step_tool_use
+- coding
+- coding/scientific_coding
+- planning_and_autonomy
+- planning_and_autonomy/strategy_and_search
+domains:
+- mathematics
+requirements:
+  gpu: false
+  network: no-network
+reward:
+  range:
+  - 0.0
+  - 1.0
+  higher_is_better: true
+determinism: unknown
+prompt_source: prepared
+resources_server: math_with_code
+agent_server: simple_agent
+datasets:
+- name: train
+  type: train
+  jsonl_fpath: resources_servers/math_with_code/data/train.jsonl
+  num_repeats: 1
+- name: example
+  type: example
+  jsonl_fpath: resources_servers/math_with_code/data/example.jsonl
+  num_repeats: 1
+model_server: policy_model
+lifecycle: active

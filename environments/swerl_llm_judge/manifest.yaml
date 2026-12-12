@@ -1,0 +1,55 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+name: swerl_llm_judge
+version: 0.1.0
+experimental: true
+kind: environment
+integration_profile: custom-gym-verifier
+domain: coding
+description: SWE patch selection. Given an issue, code context and two or three candidate
+  diffs, the model picks the one that fixes the issue and earns 1 for the gold letter.
+modality:
+- text
+licensing: MIT
+authors:
+- NVIDIA NeMo Gym contributors
+maintainers:
+- atefehsz
+capabilities:
+- coding
+- coding/code_review
+- coding/code_understanding
+- coding/debugging_and_testing
+- evaluation_and_judging
+- evaluation_and_judging/preference_judging
+- instruction_and_format_following
+- instruction_and_format_following/structured_output
+domains:
+- computer_science
+requirements:
+  gpu: false
+  network: no-network
+reward:
+  range:
+  - 0.0
+  - 1.0
+  higher_is_better: true
+determinism: unknown
+prompt_source: prepared
+resources_server: swerl_llm_judge
+agent_server: simple_agent
+datasets:
+- name: train
+  type: train
+  jsonl_fpath: resources_servers/swerl_llm_judge/data/train.jsonl
+  num_repeats: 1
+- name: validation
+  type: validation
+  jsonl_fpath: resources_servers/swerl_llm_judge/data/validation.jsonl
+  num_repeats: 1
+- name: example
+  type: example
+  jsonl_fpath: resources_servers/swerl_llm_judge/data/example.jsonl
+  num_repeats: 1
+model_server: policy_model
+lifecycle: active
