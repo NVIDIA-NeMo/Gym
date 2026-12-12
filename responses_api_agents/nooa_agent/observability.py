@@ -268,20 +268,28 @@ class GymTraceHooks:
             # then verify the result against the actual messages. Neither repr
             # parsing nor stdout that resembles another event can establish a join.
             try:
-                rendered = render_context(
-                    [
-                        ResolvedBlock(
-                            key=f"event_{tag}",
-                            content="",
-                            role=event.event_role,
-                            metadata=BlockMetadata(expr=f'self.events["{tag}"]', tag=tag),
-                            event=event,
-                        )
-                    ],
-                    block_formatter=agent.render_config.block_formatter,
-                    provider_formatter=agent.render_config.provider_formatter,
-                    event_format_resolver=agent.runtime._event_format_for_event,
-                ).output
+                formatters = {
+                    "block_formatter": agent.render_config.block_formatter,
+                    "provider_formatter": agent.render_config.provider_formatter,
+                    "event_format_resolver": agent.runtime._event_format_for_event,
+                }
+                try:
+                    rendered = render_context(
+                        [
+                            ResolvedBlock(
+                                key=f"event_{tag}",
+                                content="",
+                                role=event.event_role,
+                                metadata=BlockMetadata(expr=f'self.events["{tag}"]', tag=tag),
+                                event=event,
+                            )
+                        ],
+                        **formatters,
+                    ).output
+                except TypeError:
+                    # NOOA with context views renders an event itself and refuses a ResolvedBlock.
+                    # Without this, every cell's output is missing from the trajectory.
+                    rendered = render_context([event], **formatters).output
                 outputs = [
                     item["content"]
                     for item in rendered
