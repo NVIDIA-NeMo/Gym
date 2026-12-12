@@ -37,8 +37,7 @@ from uuid import uuid4
 import ray
 import yaml
 from fastapi import HTTPException, Request
-from minisweagent.config import builtin_config_dir, get_config_path
-from minisweagent.run.extra.swegym_runner import _main as run_swegym
+from packaging.version import Version
 from pydantic import ConfigDict, Field, JsonValue
 
 from nemo_gym.agents import (
@@ -141,6 +140,7 @@ RUNNER_MCP_UNAVAILABLE_EXIT = 3
 
 
 class MiniSWEAgentConfig(BaseResponsesAPIAgentConfig):
+    mini_swe_version: str | None = None
     model_server: ModelServerRef
     concurrency: int
     # Seconds a bash command may run, and the most model calls in one run (0: no limit); both paths.
@@ -784,6 +784,19 @@ class MiniSWEAgent(SimpleResponsesAPIAgent):
         if self.config.env is None:
             raise HTTPException(422, "mini-SWE /run requires env (docker or singularity); agent sessions do not")
         self._validate_output_budget(body.responses_create_params)
+        # The SWE-Gym runner is supplied by the fork used by /run. Agent sessions use the selected
+        # mini-SWE distribution in the task sandbox and do not import this runner.
+        try:
+            from minisweagent.run.extra.swegym_runner import _main as run_swegym
+        except ModuleNotFoundError as error:
+            if error.name != "minisweagent.run.extra.swegym_runner":
+                raise
+            raise HTTPException(
+                422, "mini-SWE /run requires the SWE-Gym fork; use agent sessions with PyPI releases"
+            ) from error
+
+        from minisweagent.config import builtin_config_dir, get_config_path
+
         async with self.sem:
             model_server_name = self.config.model_server.name
             global_config_dict = self.server_client.global_config_dict
@@ -827,6 +840,8 @@ class MiniSWEAgent(SimpleResponsesAPIAgent):
             top_p = body.responses_create_params.top_p or default_model_kwargs["top_p"]
 
             output_file_dir = f"{Path.cwd()}/results/{subset}/{policy_model_name}"
+            if self.config.mini_swe_version is not None:
+                output_file_dir += f"/mini-swe-agent-{Version(self.config.mini_swe_version)}"
 
             if self.config.skip_if_exists:
                 if Path(f"{output_file_dir}/{instance_id}/{instance_id}.json").exists():

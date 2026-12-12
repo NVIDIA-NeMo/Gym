@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import json
+import shutil
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -8,8 +10,9 @@ import pytest
 import requests
 from omegaconf import OmegaConf
 
+from nemo_gym.config import harness_version as runtime_versions
 from nemo_gym.config.global_config import GlobalConfigDictParser, GlobalConfigDictParserConfig
-from nemo_gym.config.harness_version import agent_bundle_pin
+from nemo_gym.config.harness_version import activate_wrapped_version, agent_bundle_pin, wrapped_version_field
 from nemo_gym.server_runtime.supervisor import harness_version as versions
 from nemo_gym.utils import release_metadata
 
@@ -250,6 +253,158 @@ def test_native_override_on_a_shipped_preset(preset, pin_path, key, override_pin
     pins = OmegaConf.select(config, pin_path)
     assert pins[key] == override_pin
     assert "harness_version" not in pins
+
+
+@pytest.mark.parametrize(
+    ("agent", "version", "expected"),
+    [
+        ("pool_agent", "v1.0.16", "v1.0.16"),
+        ("copilot_agent", "1.2.3", "1.2.3"),
+        ("goose_agent", "v1.54.0", "1.54.0"),
+    ],
+)
+def test_published_versions_reach_the_native_installer(agent, version, expected, monkeypatch):
+    lookups = []
+
+    def lookup(url, key):
+        lookups.append(url)
+        return version
+
+    monkeypatch.setattr(versions, "_lookup", lookup)
+    field = {"pool_agent": "pool_version", "copilot_agent": "copilot_version", "goose_agent": "goose_version"}[agent]
+    config = OmegaConf.create({field: "latest", "npm_registry": "https://mirror.example"})
+    versions.resolve_harness_version(agent, config)
+    assert config[field] == expected
+    if agent == "copilot_agent":
+        assert lookups == ["https://mirror.example/@github%2fcopilot/latest"]
+
+
+def test_python_release_overrides_both_openhands_packages_in_a_private_environment(tmp_path):
+    config = OmegaConf.create({"openhands_version": "1.59.1"})
+    versions.resolve_harness_version("openhands_agent", config)
+    base = OmegaConf.create({"uv_venv_dir": str(tmp_path), "head_server_deps": ["parent==1"]})
+    setup = versions.python_harness_setup("openhands_agent", config, base)
+    assert setup.uv_venv_dir != base.uv_venv_dir
+    assert setup.head_server_deps == ["parent==1", "openhands-sdk==1.59.1", "openhands-tools==1.59.1"]
+    assert setup.head_server_constraints == ["openhands-sdk==1.59.1", "openhands-tools==1.59.1"]
+    assert base.head_server_deps == ["parent==1"]
+
+
+def test_prefetch_builds_each_selected_environment_once(tmp_path, monkeypatch):
+    from nemo_gym.cli import env
+
+    def server(version):
+        settings = {"entrypoint": "reflection_agent.py", "langgraph_version": version}
+        return {"responses_api_agents": {"langgraph_agent": settings}}
+
+    config = OmegaConf.create(
+        {
+            "uv_venv_dir": str(tmp_path),
+            "head_server_deps": [],
+            "skip_venv_if_present": False,
+            "python_version": "3.13",
+            "first": server("1.2.17"),
+            "latest": server("latest"),
+            "same": server("1.2.18"),
+        }
+    )
+    monkeypatch.setattr(env, "get_global_config_dict", lambda **kwargs: config)
+    monkeypatch.setattr(versions, "_lookup", lambda *_: "1.2.18")
+    run = Mock(return_value=Mock(wait=Mock(return_value=0)))
+    monkeypatch.setattr(env, "run_command", run)
+    env.prefetch()
+    calls = run.call_args_list
+    assert [call.kwargs["server_name"] for call in calls] == ["first", "latest"]
+    for call, version in zip(calls, ("1.2.17", "1.2.18"), strict=True):
+        server_config = config[call.kwargs["server_name"]].responses_api_agents.langgraph_agent
+        setup = versions.python_harness_setup("langgraph_agent", server_config, config)
+        assert server_config.langgraph_version == version
+        assert str(env.get_venv_path(call.args[1], setup)) in call.args[0]
+        assert f"--requirement langgraph=={version}" in call.args[0]
+        assert "--index-package langgraph" in call.args[0]
+
+
+def test_nooa_fork_and_sandbox_archive_use_the_same_commit(tmp_path):
+    sha = "a" * 40
+    repo = "https://github.com/example/labs-OO-Agents"
+    cfg = OmegaConf.create({"nooa_version": sha, "harness_repo": repo})
+    versions.resolve_harness_version("nooa_agent", cfg)
+    base = OmegaConf.create({"uv_venv_dir": str(tmp_path)})
+    setup = versions.python_harness_setup("nooa_agent", cfg, base)
+    assert not setup.harness_index_packages
+    assert list(setup.head_server_deps) == [
+        f"nooa @ git+{repo}.git@{sha}",
+        f"nooa-cli @ git+{repo}.git@{sha}#subdirectory=packages/nooa-cli",
+        f"nooa-bench @ git+{repo}.git@{sha}#subdirectory=packages/nooa-bench",
+    ]
+    assert versions.harness_environment("nooa_agent", cfg, hermes_source=None) == {
+        "NEMO_GYM_NOOA_SOURCE": f"{repo}/archive/{sha}.tar.gz"
+    }
+
+
+@pytest.mark.parametrize(
+    ("name", "field", "installer_env", "spec"),
+    [
+        ("claude_code", "claude_code_version", "CLAUDE_SPEC", "@anthropic-ai/claude-code@1.2.3"),
+        ("cline", "cline_version", "CLINE_VERSION", "1.2.3"),
+        ("terminus_2", "harbor_version", "HARBOR_SPEC", "harbor==1.2.3"),
+        ("nemo_fabric", "nemo_fabric_version", "NEMO_FABRIC_SPEC", "nemo-fabric[mini-swe-agent,relay]==1.2.3"),
+    ],
+)
+def test_portable_bundle_resolves_and_caches_each_added_harness_pin(monkeypatch, name, field, installer_env, spec):
+    lookup = Mock(return_value="1.2.3")
+    monkeypatch.setattr(versions, "_lookup", lookup)
+    module = f"responses_api_agents.{name}_agent.app"
+    config = OmegaConf.create({"agent_server_module": module, "agent_kwargs": {field: "latest"}})
+    versions.resolve_harness_version("anyterminal_agent", config)
+    assert config.agent_kwargs[field] == "1.2.3"
+    assert wrapped_version_field(module, config.agent_kwargs) == field
+    suffix, env = agent_bundle_pin(name, config.agent_kwargs)
+    assert env == {installer_env: spec}
+    assert suffix and suffix != agent_bundle_pin(name, {field: "1.2.2"})[0]
+    lookup.assert_called_once()
+
+
+def test_wrapped_cli_precedes_an_unrelated_binary_without_replacing_task_python(tmp_path, monkeypatch):
+    task = tmp_path / "task"
+    bundle = tmp_path / "bundle"
+    dist = bundle / "lib/node_modules/@anthropic-ai/claude-code"
+    dist.mkdir(parents=True)
+    (dist / "package.json").write_text(json.dumps({"version": "2.0.1"}))
+    for bindir in (task, bundle / "bin"):
+        bindir.mkdir(parents=True)
+        for exe in ("claude", "python"):
+            (bindir / exe).touch(mode=0o755)
+    monkeypatch.setenv("PATH", str(task))
+    module = "responses_api_agents.claude_code_agent.app"
+    settings = {"claude_code_version": "2.0.1"}
+    activate_wrapped_version(module, settings, settings.keys(), runtime_dir=str(bundle))
+    assert Path(shutil.which("claude")).resolve() == bundle / "bin/claude"
+    assert Path(shutil.which("python")) == task / "python"
+
+
+def test_fabric_alias_checks_the_distribution_in_the_wrapper_interpreter(monkeypatch):
+    lookup = Mock(return_value="0.7.0")
+    monkeypatch.setattr(versions, "_lookup", lookup)
+    dist = Mock(version="0.6.1")
+    monkeypatch.setattr(runtime_versions.metadata, "distribution", Mock(return_value=dist))
+    config = OmegaConf.create({"agent": "mini_swe", "agent_kwargs": {"nemo_fabric_version": "latest"}})
+    versions.resolve_harness_version("harness_agent", config)
+    assert config.agent_kwargs.nemo_fabric_version == "0.7.0"
+    lookup.assert_called_once_with("https://pypi.org/pypi/nemo-fabric/json", "info.version")
+    with pytest.raises(ValueError, match="Expected nemo-fabric 0.7.0"):
+        activate_wrapped_version(
+            "responses_api_agents.nemo_fabric_agent.app", config.agent_kwargs, config.agent_kwargs
+        )
+    dist.version = "0.7.0"
+    activate_wrapped_version("responses_api_agents.nemo_fabric_agent.app", config.agent_kwargs, config.agent_kwargs)
+
+
+def test_wrapped_hermes_source_reaches_the_supervisor_environment():
+    source = "git+https://github.com/example/hermes.git@" + "a" * 40
+    assert versions.harness_environment("harness_agent", OmegaConf.create({}), hermes_source=source) == {
+        "HERMES_SPEC": source
+    }
 
 
 @pytest.mark.parametrize("agent", ["opencode", "hermes"])

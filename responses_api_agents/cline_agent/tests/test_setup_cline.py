@@ -108,6 +108,21 @@ def test_version_probe_disables_auto_update(monkeypatch: pytest.MonkeyPatch) -> 
     assert os.environ["CLINE_NO_AUTO_UPDATE"] == "0"
 
 
+def test_selected_pin_reuses_preinstalled_cline_on_offline_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("NEMO_GYM_SELECTED_NPM_CLI", "cline")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PATH", str(tmp_path))
+    cline = tmp_path / "cline"
+    cline.write_text('#!/bin/sh\n[ "$CLINE_NO_AUTO_UPDATE" = 1 ] && echo "Cline CLI 3.0.55"\n')
+    cline.chmod(0o755)
+    monkeypatch.setattr(setup_cline, "_install_node_locally", lambda: pytest.fail("unexpected Node download"))
+
+    ensure_cline("3.0.55")
+    assert os.environ["PATH"] == str(tmp_path)
+
+
 def test_exact_existing_version_is_reused() -> None:
     with (
         patch("responses_api_agents.cline_agent.setup_cline.shutil.which", return_value="/usr/bin/cline"),

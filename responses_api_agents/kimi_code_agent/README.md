@@ -53,7 +53,7 @@ gym eval run --no-serve \
 
 | Setting | Default | Purpose |
 |---|---:|---|
-| `kimi_version` | `2.1.1` | Release whose binary checksums are pinned in the adapter. Other values are refused. |
+| `kimi_version` | `2.1.1` | Exact Kimi Code release, or `"latest"` to resolve the npm package's latest tag at startup. |
 | `model` | `${policy_model_name}` | Model name Kimi sends for the root. |
 | `subagent_model_server`, `subagent_model` | `null` | A second Model Server (and model name) for `Agent`/`AgentSwarm` children, Kimi's `[secondary_model]` default. `subagent_model_force: true` pins every child to it. `subagent_model` and `subagent_model_force` require `subagent_model_server`. |
 | `subagents` | `true` | `false` disables `Agent` and `AgentSwarm`, for a solo control. |
@@ -71,9 +71,10 @@ gym eval run --no-serve \
 ## Runtime and sandbox setup
 
 Kimi Code ships one self-contained glibc binary per platform (about 190 MB). Session setup installs the binary for
-the sandbox's architecture under `/tmp/nemo-gym-kimi-runtime-2.1.1`. The agent server downloads it from
-`code.kimi.com` once into its asset cache, checks the SHA-256 pinned in `sandbox.py` from the release manifest, and
-uploads it; the sandbox checks the checksum again, checks the version Kimi reports, and reuses a runtime whose
+the sandbox's architecture under `/tmp/nemo-gym-kimi-runtime-<version>`. The agent server downloads it from
+`code.kimi.com` into its asset cache, verifies its SHA-256 and uploads it. The default release uses bundled
+checksums. Other releases require a checksum for the platform binary in Kimi's release manifest.
+The sandbox checks the checksum again, checks the version Kimi reports, and reuses a runtime whose
 checksum and version match. The sandbox needs a glibc image, bash, `sha256sum` and `timeout`, and no internet access. Alpine/musl
 images and other architectures are refused at seed. Kimi's `Grep` and `Glob` use `rg` from `PATH`. Without it, Kimi
 downloads ripgrep from `code.kimi.com` on each run, which fails in an offline or `model_only` sandbox, so the image

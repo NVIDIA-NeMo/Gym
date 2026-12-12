@@ -41,7 +41,9 @@ def _source_matches(requirement_url: str, direct_url: dict) -> bool:
     return unquote(parsed_url._replace(fragment="").geturl()) == unquote(direct_url.get("url", ""))
 
 
-def check_parent_requirements(requirements: list[str], constraints: list[str]) -> None:
+def check_parent_requirements(
+    requirements: list[str], constraints: list[str], *, index_packages: tuple[str, ...] = ()
+) -> None:
     """Reject parent/server skew instead of modifying a locked environment."""
     pending = [(value, True) for value in requirements] + [(value, False) for value in constraints]
     checked: set[tuple[str, bool]] = set()
@@ -64,6 +66,8 @@ def check_parent_requirements(requirements: list[str], constraints: list[str]) -
             raise RuntimeError(
                 f"Parent requires {value}, but the component installed {requirement.name}=={distribution.version}."
             )
+        if requirement.name in index_packages and distribution.read_text("direct_url.json"):
+            raise RuntimeError(f"Expected {value} from a package index, found a direct URL installation.")
         if requirement.url:
             direct_url = json.loads(distribution.read_text("direct_url.json") or "{}")
             if not _source_matches(requirement.url, direct_url):
@@ -172,6 +176,8 @@ def _install_parent_compatible(
     extras: tuple[str, ...],
     env: dict[str, str],
     verbose: bool,
+    *,
+    index_packages: tuple[str, ...] = (),
 ) -> None:
     """Resolve the original project with inherited requirements, never mutate its lock.
 
@@ -192,13 +198,28 @@ def _install_parent_compatible(
         selected = f".[{','.join(extras)}]" if extras else "."
         command.extend(["--editable", selected])
     command.extend(requirements)
+    for package in index_packages:
+        # uv otherwise keeps an installed direct-URL distribution when its version matches the index pin.
+        command.extend(["--reinstall-package", package])
     if verbose:
         command.append("--verbose")
     with TemporaryDirectory(prefix="gym-parent-constraints-") as directory:
         if constraints:
             path = Path(directory) / "constraints.txt"
             path.write_text("\n".join(constraints) + "\n")
-            command.extend(["--constraint", str(path), "--overrides", str(path)])
+            # A uv override replaces the entire component requirement. Carry its requested extras
+            # into the override so a selected harness release installs its matching adapters.
+            component_extras: dict[str, set[str]] = {}
+            for dependency in map(Requirement, metadata.get("project", {}).get("dependencies", [])):
+                if dependency.extras and (dependency.marker is None or dependency.marker.evaluate()):
+                    component_extras.setdefault(canonicalize_name(dependency.name), set()).update(dependency.extras)
+            overrides = []
+            for constraint in map(Requirement, constraints):
+                constraint.extras.update(component_extras.get(canonicalize_name(constraint.name), ()))
+                overrides.append(str(constraint))
+            override_path = Path(directory) / "overrides.txt"
+            override_path.write_text("\n".join(overrides) + "\n")
+            command.extend(["--constraint", str(path), "--overrides", str(override_path)])
         subprocess.run(command, cwd=project, env=env, check=True)
 
 
@@ -248,9 +269,18 @@ def _sync_from_mirror(command: list[str], project: Path, venv: Path, env: dict[s
             subprocess.run(install, env=lock_env if index else env, cwd=project, check=True)
 
 
-def _compatibility_identity(project: Path, requirements: list[str], constraints: list[str], extras: tuple) -> str:
+def _compatibility_identity(
+    project: Path,
+    requirements: list[str],
+    constraints: list[str],
+    extras: tuple,
+    *,
+    index_packages: tuple[str, ...] = (),
+) -> str:
     """Fingerprint the lock and inherited contract used for compatibility setup."""
     values = [requirements, constraints, extras, str(project)]
+    if index_packages:
+        values.append(index_packages)
     digest = hashlib.sha256(json.dumps(values).encode())
     for name in ("pyproject.toml", "uv.lock", "uv.toml"):
         path = project / name
@@ -273,6 +303,7 @@ def sync_environment(
     constraints: list[str],
     *,
     extras: tuple[str, ...] = (),
+    index_packages: tuple[str, ...] = (),
     verbose: bool = False,
 ) -> None:
     """Sync the lock; resolve compatibility only for inherited parent mismatches."""
@@ -300,12 +331,16 @@ def sync_environment(
     if verbose:
         command.append("--verbose")
     check = [str(venv / "bin/python"), "-I", str(Path(__file__).resolve()), "--check"]
+    for package in index_packages:
+        check.extend(["--index-package", package])
     for value in requirements:
         check.extend(["--requirement", value])
     for value in constraints:
         check.extend(["--constraint", value])
     marker = venv / ".nemo-gym-parent.json"
-    identity = _compatibility_identity(project, requirements, constraints, selected_extras)
+    identity = _compatibility_identity(
+        project, requirements, constraints, selected_extras, index_packages=index_packages
+    )
     if marker.is_file() and marker.read_text() == identity:
         readiness = subprocess.run(check, check=False)
         if readiness.returncode == 0:
@@ -325,7 +360,9 @@ def sync_environment(
         if error.returncode != 2:
             raise
         print("Resolving component dependencies with inherited parent requirements.", file=sys.stderr)
-        _install_parent_compatible(project, venv, requirements, constraints, selected_extras, env, verbose)
+        _install_parent_compatible(
+            project, venv, requirements, constraints, selected_extras, env, verbose, index_packages=index_packages
+        )
         subprocess.run(check, check=True)
         marker.write_text(identity)
 
@@ -339,12 +376,13 @@ def main() -> None:
     parser.add_argument("--requirement", action="append", default=[])
     parser.add_argument("--constraint", action="append", default=[])
     parser.add_argument("--extra", action="append", default=[])
+    parser.add_argument("--index-package", action="append", default=[])
     parser.add_argument("--verbose", action="store_true")
     parser.add_argument("--check", action="store_true")
     args = parser.parse_args()
     try:
         if args.check:
-            check_parent_requirements(args.requirement, args.constraint)
+            check_parent_requirements(args.requirement, args.constraint, index_packages=tuple(args.index_package))
         else:
             if args.project is None or args.venv is None or args.python is None:
                 parser.error("sync requires --project, --venv and --python")
@@ -355,6 +393,7 @@ def main() -> None:
                 args.requirement,
                 args.constraint,
                 extras=tuple(args.extra),
+                index_packages=tuple(args.index_package),
                 verbose=args.verbose,
             )
     except subprocess.CalledProcessError as error:

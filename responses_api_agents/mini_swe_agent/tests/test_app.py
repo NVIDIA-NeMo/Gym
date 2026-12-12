@@ -219,12 +219,20 @@ def assert_run_swegym_called(
 
 
 class TestApp:
+    @pytest.mark.asyncio
+    async def test_run_without_swegym_fork(self) -> None:
+        server = MiniSWEAgent(config=create_test_config(), server_client=MagicMock(spec=ServerClient))
+        with patch.dict("sys.modules", {"minisweagent.run.extra.swegym_runner": None}):
+            with pytest.raises(HTTPException, match="SWE-Gym fork") as refused:
+                await server.run(create_run_request())
+        assert refused.value.status_code == 422
+
     def test_sanity(self) -> None:
         config = create_test_config(model_name="", cache_dir_template="/")
         MiniSWEAgent(config=config, server_client=MagicMock(spec=ServerClient))
 
     @patch("responses_api_agents.mini_swe_agent.app.get_first_server_config_dict")
-    @patch("responses_api_agents.mini_swe_agent.app.get_config_path")
+    @patch("minisweagent.config.get_config_path")
     @patch("responses_api_agents.mini_swe_agent.app.runner_ray_remote")
     @patch("asyncio.to_thread")
     async def test_run_successful_execution(
@@ -263,7 +271,7 @@ class TestApp:
 
     @pytest.mark.parametrize("sampled", [False, True])
     @patch("responses_api_agents.mini_swe_agent.app.get_first_server_config_dict")
-    @patch("responses_api_agents.mini_swe_agent.app.get_config_path")
+    @patch("minisweagent.config.get_config_path")
     @patch("responses_api_agents.mini_swe_agent.app.runner_ray_remote")
     @patch("asyncio.to_thread")
     async def test_run_puts_the_rollouts_sampling_values_in_the_model_url(
@@ -316,7 +324,7 @@ class TestApp:
         assert output[1]["routed_experts"] == routed_experts
 
     @patch("responses_api_agents.mini_swe_agent.app.get_first_server_config_dict")
-    @patch("responses_api_agents.mini_swe_agent.app.get_config_path")
+    @patch("minisweagent.config.get_config_path")
     @patch("responses_api_agents.mini_swe_agent.app.runner_ray_remote")
     @patch("asyncio.to_thread")
     async def test_run_failed_execution(
@@ -367,7 +375,7 @@ class TestApp:
         assert_run_swegym_called(mock_to_thread, instance_id="test_instance_456")
 
     @patch("responses_api_agents.mini_swe_agent.app.get_first_server_config_dict")
-    @patch("responses_api_agents.mini_swe_agent.app.get_config_path")
+    @patch("minisweagent.config.get_config_path")
     @patch("responses_api_agents.mini_swe_agent.app.runner_ray_remote")
     @patch("asyncio.to_thread")
     async def test_a_cached_crash_is_recorded_again(
@@ -404,7 +412,7 @@ class TestApp:
         assert replay.report.failure_id is None
 
     @patch("responses_api_agents.mini_swe_agent.app.get_first_server_config_dict")
-    @patch("responses_api_agents.mini_swe_agent.app.get_config_path")
+    @patch("minisweagent.config.get_config_path")
     @patch("responses_api_agents.mini_swe_agent.app.runner_ray_remote")
     @patch("asyncio.to_thread")
     async def test_run_swegym_not_found(

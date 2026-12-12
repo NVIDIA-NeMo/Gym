@@ -85,12 +85,11 @@ managers must already contain the prerequisites. The standalone runner requires
 Python 3.8 or later. Pool is installed inside the sandbox, not on the agent-server
 host.
 
-Setup downloads the release archive directly from `downloads.poolside.ai` and
-verifies it against a SHA-256 committed in the adapter before extracting or running
-the binary. Verification uses Python and cannot be skipped. The binary’s reported
-version is also checked. Task sandboxes require Linux on x86_64 or ARM64. Changing
-`pool_version` requires adding reviewed archive checksums. Network access to the
-download host is required.
+Setup downloads the release archive from `downloads.poolside.ai` and verifies its SHA-256
+before extracting or running the binary. The default release uses bundled checksums. Other
+releases require an entry for the platform archive in the publisher's `checksums.txt`.
+Setup also checks the binary's reported version. Task sandboxes require Linux on x86_64
+or ARM64 and network access to the download host.
 
 Resources can supply a direct `SandboxAccess` and an absolute task workdir. Without
 that access, configure `sandbox_provider` and `sandbox_config`, including an image,
@@ -118,7 +117,7 @@ message content, tool schemas, and upstream HTTP errors.
 
 | Setting | Default | Purpose |
 |---|---:|---|
-| `pool_version` | `v1.0.16` | CLI release with archive checksums pinned in the adapter. |
+| `pool_version` | `v1.0.16` | Exact Pool release, or `"latest"` to select the publisher's current release at startup. |
 | `accept_pool_eula` | `false` | Explicit acceptance of [Poolside’s EULA](https://poolside.ai/eula), required before session setup. |
 | `context_window` | `32768` | Model context size used to configure Pool's compaction thresholds. |
 | `setup_timeout` | `900` | Timeout in seconds for individual setup operations. |

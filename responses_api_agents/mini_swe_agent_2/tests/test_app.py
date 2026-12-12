@@ -1229,7 +1229,7 @@ class TestApp:
     @patch("responses_api_agents.mini_swe_agent_2.app.get_first_server_config_dict")
     @patch("responses_api_agents.mini_swe_agent_2.app.get_config_path")
     @patch("responses_api_agents.mini_swe_agent_2.app.runner_ray_remote")
-    async def test_a_cached_crash_is_recorded_again(
+    async def test_a_cached_crash_is_replayed_only_for_the_same_harness_version(
         self,
         mock_runner_ray_remote,
         mock_get_config_path,
@@ -1238,16 +1238,17 @@ class TestApp:
         monkeypatch,
     ) -> None:
         monkeypatch.chdir(tmp_path)
-        config = create_test_config().model_copy(update={"skip_if_exists": True})
+        config = create_test_config().model_copy(update={"skip_if_exists": True, "mini_swe_version": "2.4.5"})
         mock_server_client = MagicMock(spec=ServerClient)
         server = MiniSWEAgent(config=config, server_client=mock_server_client)
         setup_server_client_mocks(mock_server_client, mock_get_first_server_config_dict)
         setup_config_path_mock(mock_get_config_path)
         mock_runner_ray_remote.remote.return_value = FakeObjectRef(error=Exception("run_mini_swe failed"))
-        run_request = create_run_request(instance_id="cached_instance")
+        run_request = create_run_request()
 
         with RequestFailureLog.capture() as first:
             await server.run(run_request)
+        first_config_path = Path(mock_runner_ray_remote.remote.call_args.args[1]["config"])
         mock_runner_ray_remote.remote.reset_mock()
         with RequestFailureLog.capture() as replay:
             replayed = await server.run(run_request)
@@ -1260,6 +1261,14 @@ class TestApp:
         cached = [e for e in replay.report.events.items() if e[1].operation == "scored_despite_failure"]
         assert len(cached) == 1 and cached == original
         assert replay.report.failure_id is None
+
+        next_config = config.model_copy(update={"mini_swe_version": "2.4.6"})
+        next_server = MiniSWEAgent(config=next_config, server_client=mock_server_client)
+        setup_run_mini_swe_mock(mock_runner_ray_remote)
+        assert (await next_server.run(run_request)).reward == 1.0
+        next_config_path = Path(mock_runner_ray_remote.remote.call_args.args[1]["config"])
+        assert first_config_path != next_config_path
+        assert first_config_path.is_file() and next_config_path.is_file()
 
     @patch("responses_api_agents.mini_swe_agent_2.app.get_first_server_config_dict")
     @patch("responses_api_agents.mini_swe_agent_2.app.get_config_path")

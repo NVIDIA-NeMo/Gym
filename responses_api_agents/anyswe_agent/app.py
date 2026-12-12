@@ -36,7 +36,7 @@ from nemo_gym import PARENT_DIR
 from nemo_gym.agents import BaseResponsesAPIAgentConfig, Body, SimpleResponsesAPIAgent
 from nemo_gym.client import apply_rollout_prefix
 from nemo_gym.config import ModelServerRef, get_first_server_config_dict
-from nemo_gym.config.harness_version import agent_bundle_pin, agent_launch_settings
+from nemo_gym.config.harness_version import agent_bundle_pin, agent_launch_settings, wrapped_version_field
 from nemo_gym.core import (
     AGENT_LIMIT,
     AGENT_TIMEOUT,
@@ -678,7 +678,7 @@ class AnySweAgent(SimpleResponsesAPIAgent):
             runtime_dir=runtime_dir,
             runtime_source=params.agent_runtime_source,
         )
-        return {
+        env = {
             **launch_env,
             "NGSWE_AGENT_DEPS_DIR": runtime_dir,
             "NGSWE_MODEL_NAME": model_name,
@@ -689,6 +689,9 @@ class AnySweAgent(SimpleResponsesAPIAgent):
             "NGSWE_AGENT_KWARGS_B64": base64.b64encode(json.dumps(kwargs).encode()).decode(),
             "NGSWE_SAMPLING_B64": base64.b64encode(json.dumps(sampling).encode()).decode(),
         }
+        if field := wrapped_version_field(params.agent_server_module, kwargs):
+            env["NGSWE_VERSION_FIELD"] = field
+        return env
 
     @staticmethod
     def _instance_dict(params: AnySweInstanceConfig) -> Dict[str, Any]:

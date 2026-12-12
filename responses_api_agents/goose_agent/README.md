@@ -58,7 +58,7 @@ gym eval run --no-serve \
 
 | Setting | Default | Purpose |
 |---|---:|---|
-| `goose_version` | `1.54.0` | Release whose archive checksums are pinned in the adapter. Other values are refused. |
+| `goose_version` | `1.54.0` | Exact Goose release, or `"latest"` to select the latest GitHub release at startup. |
 | `model` | `${policy_model_name}` | `GOOSE_MODEL`, the model name Goose sends. |
 | `timeout` | `3600` | Seconds per activation, enforced by the sandbox's process supervisor. Task `agent_timeout_sec` metadata can shorten it. |
 | `max_turns` | `1000` | `goose run --max-turns` for the root. Delegates use Goose's own limit. |
@@ -72,9 +72,10 @@ gym eval run --no-serve \
 
 ## Runtime and sandbox setup
 
-Session setup installs the pinned static (musl) release for the sandbox's architecture (`uname -m`: `x86_64` or
-`aarch64`) under `/tmp/nemo-gym-goose-runtime-1.54.0`. The agent server downloads the GitHub release archive once into
-its asset cache, checks the SHA-256 pinned in `sandbox.py`, and uploads it. On every seed the sandbox checks the
+Session setup installs the selected static (musl) release for the sandbox's architecture (`x86_64` or
+`aarch64`) under `/tmp/nemo-gym-goose-runtime-<version>`. The agent server caches the GitHub release archive,
+checks its SHA-256 and uploads it. The default release uses bundled checksums. Other releases require a published
+SHA-256 for the platform archive in the GitHub release metadata. On every seed the sandbox checks the
 checksum again, extracts it, checks the version Goose reports and publishes it, so a binary already at the runtime path
 is never trusted. The sandbox needs only bash, `sha256sum`, `tar`, `gzip` and `timeout`, and no internet access. The
 agent server needs access to GitHub releases.

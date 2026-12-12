@@ -36,17 +36,23 @@ PYTHON_SHA256 = {
 async def cached_download(url: str, *, sha256: str | None = None, timeout: float = 120) -> Path:
     """Download once per cache, serializing concurrent first-task requests."""
     async with _DOWNLOAD_LOCK:
-        CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        path = CACHE_DIR / url.rsplit("/", 1)[1]
+        basename = url.rsplit("/", 1)[1]
+        legacy = CACHE_DIR / basename
+        # Releases can publish different bytes under the same filename. An upload must retain its verified file.
+        path = CACHE_DIR / hashlib.sha256(url.encode()).hexdigest() / basename if sha256 else legacy
         if path.is_file() and (sha256 is None or hashlib.sha256(path.read_bytes()).hexdigest() == sha256):
             return path
-        temporary = path.with_name(path.name + "." + uuid4().hex)
-        try:
+        # Reuse already provisioned, verified assets on hosts without download access.
+        data = legacy.read_bytes() if sha256 and legacy.is_file() else None
+        if data is None or hashlib.sha256(data).hexdigest() != sha256:
             async with await request("GET", url, timeout=ClientTimeout(total=timeout)) as response:
                 response.raise_for_status()
                 data = await response.read()
             if sha256 and hashlib.sha256(data).hexdigest() != sha256:
                 raise RuntimeError(f"Bootstrap checksum mismatch: {url}")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_name(path.name + "." + uuid4().hex)
+        try:
             temporary.write_bytes(data)
             temporary.replace(path)
         finally:

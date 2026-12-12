@@ -55,6 +55,31 @@ def _agent(**kwargs) -> NeMoFabricAgent:
     return NeMoFabricAgent(config=_config(**kwargs), server_client=MagicMock(spec=ServerClient))
 
 
+@pytest.mark.parametrize("version", [None, "0.6.0", "0.6.1"])
+def test_hermes_adapter_project_uses_selected_fabric_release(tmp_path, monkeypatch, version):
+    project = tmp_path / "hermes_env"
+    project.mkdir()
+    monkeypatch.setattr("responses_api_agents.nemo_fabric_agent.app.__file__", str(tmp_path / "app.py"))
+    with patch("responses_api_agents.nemo_fabric_agent.app.subprocess.run") as run:
+        agent = _agent(adapter_project="hermes_env", nemo_fabric_version=version)
+
+    venv = (project / ".harness-versions" / version if version else project) / ".venv"
+    assert agent._adapter_python == str(venv / "bin" / "python")
+    create, install = run.call_args_list
+    assert create.args[0] == ["uv", "venv", "--allow-existing", str(venv)]
+    selection = [f"nemo-fabric-adapters-hermes=={version}"] if version else ["--extra", "default"]
+    assert install.args[0] == [
+        "uv",
+        "pip",
+        "install",
+        "--python",
+        agent._adapter_python,
+        "-r",
+        "pyproject.toml",
+        *selection,
+    ]
+
+
 class _FakeHttpResponse:
     ok = True
 

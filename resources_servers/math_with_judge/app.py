@@ -35,6 +35,7 @@ from nemo_gym.core import (
     NeMoGymEasyInputMessage,
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
+    NeMoGymResponseOutputMessage,
 )
 from nemo_gym.metrics import compute_pass_majority_metrics, highest_k_metrics
 from nemo_gym.server_runtime import (
@@ -480,7 +481,7 @@ Example output: "My final verdict is different [[A!=B]]"."""
     async def verify(self, body: LibraryJudgeMathVerifyRequest) -> LibraryJudgeMathVerifyResponse:
         assistant_responses = []
         for output_item in body.response.output:
-            if output_item.type != "message":
+            if not isinstance(output_item, NeMoGymResponseOutputMessage):
                 continue
 
             for content_item in output_item.content:

@@ -65,7 +65,11 @@ from nemo_gym.core.failure_kinds import SERVER_SPINUP_TIMEOUT, SERVER_START_FAIL
 from nemo_gym.server_runtime.ray_support import entrypoint_ray_enabled, initialize_ray, ray_is_installed
 from nemo_gym.server_runtime.registry_server import HeadServer, ServerInstanceDisplayConfig
 from nemo_gym.server_runtime.supervisor.h2_ping_sidecar.launcher import H2PingSidecarManager, start_h2_ping_sidecar
-from nemo_gym.server_runtime.supervisor.harness_version import resolve_harness_version
+from nemo_gym.server_runtime.supervisor.harness_version import (
+    harness_environment,
+    python_harness_setup,
+    resolve_harness_version,
+)
 from nemo_gym.server_runtime.supervisor.server_venv import (
     _is_complete_venv,
     get_venv_path,
@@ -385,6 +389,11 @@ class _ConfiguredServer(NamedTuple):
     config: DictConfig
     entrypoint_fpath: Path
     dir_path: Path
+
+    def setup_config(self, global_config: DictConfig) -> DictConfig:
+        if self.server_type == "responses_api_agents":
+            return python_harness_setup(self.name, self.config, global_config)
+        return global_config
 
 
 def _configured_servers(global_config_dict: DictConfig) -> Iterator[_ConfiguredServer]:
@@ -808,22 +817,19 @@ class ServerSupervisor:  # pragma: no cover
 
         start_time = time()
 
-        for (
-            top_level_path,
-            first_key,
-            second_key,
-            server_config_dict,
-            entrypoint_fpath,
-            dir_path,
-        ) in configured_servers:
+        for server in configured_servers:
+            top_level_path, first_key, second_key, server_config_dict, entrypoint_fpath, dir_path = server
             self._server_configs[top_level_path] = server_config_dict
             # Name the venv in the logs: the server runs that venv's interpreter (see _server_launch_command).
-            print(f"Starting `{top_level_path}` from venv {get_venv_path(dir_path, global_config_dict)}")
-            command = _server_launch_command(dir_path, global_config_dict, top_level_path, entrypoint_fpath)
+            setup_config = server.setup_config(global_config_dict)
+            print(f"Starting `{top_level_path}` from venv {get_venv_path(dir_path, setup_config)}")
+            command = _server_launch_command(dir_path, setup_config, top_level_path, entrypoint_fpath)
 
             extra_env = config_dict_env | {NEMO_GYM_CONFIG_PATH_ENV_VAR_NAME: top_level_path}
-            if hermes_source := harness_sources.get(top_level_path):
-                extra_env["HERMES_SPEC"] = hermes_source
+            if first_key == "responses_api_agents":
+                extra_env.update(
+                    harness_environment(second_key, server_config_dict, hermes_source=harness_sources[top_level_path])
+                )
             if top_level_path not in ray_server_names:
                 # A server that uses Ray without declaring it then fails on its first Ray call, rather than
                 # starting a private cluster in each of its processes.
@@ -910,7 +916,7 @@ class ServerSupervisor:  # pragma: no cover
         variable_only = [
             server.top_level_path
             for server in configured_servers
-            if not _reads_config_dict_file(server, global_config_dict)
+            if not _reads_config_dict_file(server, server.setup_config(global_config_dict))
         ]
         if variable_only:
             if _process_starts_with(in_variable):

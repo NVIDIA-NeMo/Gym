@@ -108,6 +108,7 @@ def _warn_deprecated_once() -> None:
 class Terminus2AgentConfig(BaseResponsesAPIAgentConfig):
     # Only the legacy `/run` route seeds and verifies through a resources server. Episode sessions get their
     # sandbox from the environment server that drives them and need none.
+    harbor_version: str | None = None
     resources_server: ResourcesServerRef | None = None
     model_server: ModelServerRef
     max_turns: int | None
@@ -512,11 +513,14 @@ class NeMoGymTerminus2(Terminus2):
         return self._nemo_gym_llm
 
     def _get_parser(self) -> TerminusJSONParser | TerminusXMLParser:
-        if self._parser_name == "json":
+        # Harbor 0.22 stores constructor options directly; newer releases group them under options.
+        options = getattr(self, "options", None)
+        parser_name = options.parser_name if options is not None else self._parser_name
+        if parser_name == "json":
             return TerminusJSONParser()
-        if self._parser_name == "xml":
+        if parser_name == "xml":
             return TerminusXMLParser()
-        raise ValueError(f"Unknown parser_name: {self._parser_name}. Use 'json' or 'xml'.")
+        raise ValueError(f"Unknown parser_name: {parser_name}. Use 'json' or 'xml'.")
 
     async def setup(self, environment: NeMoGymSandboxEnvironment) -> None:
         if self._terminal_mount_bootstrap is not None:
@@ -525,18 +529,16 @@ class NeMoGymTerminus2(Terminus2):
             result = await environment.exec(self._terminal_mount_bootstrap, user="root", timeout_sec=25)
             if result.return_code != 0:
                 raise RuntimeError(f"Private terminal mount bootstrap failed: {result.stdout}\n{result.stderr}")
+        options = getattr(self, "options", None)
+        record = options.record_terminal_session if options is not None else self._record_terminal_session
         self._session = TerminusTmuxSession(
             session_name=self.name(),
             environment=environment,
             logging_path=EnvironmentPaths.agent_dir / "terminus_2.pane",
-            local_asciinema_recording_path=(
-                environment.trial_paths.agent_dir / "recording.cast" if self._record_terminal_session else None
-            ),
-            remote_asciinema_recording_path=(
-                EnvironmentPaths.agent_dir / "recording.cast" if self._record_terminal_session else None
-            ),
-            pane_width=self._tmux_pane_width,
-            pane_height=self._tmux_pane_height,
+            local_asciinema_recording_path=(environment.trial_paths.agent_dir / "recording.cast" if record else None),
+            remote_asciinema_recording_path=(EnvironmentPaths.agent_dir / "recording.cast" if record else None),
+            pane_width=options.tmux_pane_width if options is not None else self._tmux_pane_width,
+            pane_height=options.tmux_pane_height if options is not None else self._tmux_pane_height,
             extra_env=self._extra_env,
             user=environment.default_user,
         )
