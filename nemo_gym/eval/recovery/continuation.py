@@ -40,6 +40,7 @@ from nemo_gym.eval.recovery.markers import (
     DRIVER_FAILURE_NAME,
     PROVISIONAL_MARKER_PREFIX,
     REQUEUE_RECONCILE_STATE,
+    REQUEUE_RESUMABLE_DRIVERS,
     REQUEUE_UNKNOWN_REASON,
 )
 from nemo_gym.eval.recovery.planner import (
@@ -72,7 +73,7 @@ def continuation_admission(
 
     job = Path(job_dir)
     if previous_state == REQUEUE_RECONCILE_STATE:
-        return _requeue_continuation(job, max_retries, max_walltime_s)
+        return _requeue_continuation(job, max_retries, max_walltime_s, outcome_policy)
     if exit_code == "76:0":
         print(
             f"{CONTINUATION_REASON_PREFIX}the previous driver exited 76: none of its saved failures is eligible for "
@@ -193,12 +194,16 @@ def _rollout_collection_driver(job: Path) -> str | None:
     return driver if isinstance(driver, str) and driver and "${" not in driver else None
 
 
-def _requeue_continuation(job: Path, max_retries: int, max_walltime_s: float | None) -> str:
+def _requeue_continuation(
+    job: Path, max_retries: int, max_walltime_s: float | None, outcome_policy: str | None = None
+) -> str:
     """In a sentinel: reconcile a requeued chain from the terminal records in ``CHAIN_ACCOUNTING_ENV`` and decide.
 
-    The same reconcile and decision as ``gym eval resubmit --recover``: nothing else of the chain runs or waits (the
-    sentinel checks the queue), and every allocation ended. Prints the reconciled walltime when the run continues.
+    The same reconcile and decision as ``gym eval resubmit --recover``, with the run's ``outcome_policy``: nothing else
+    of the chain runs or waits (the sentinel checks the queue), and every allocation ended. Prints the reconciled
+    walltime when the run continues.
     """
+    import json
     import subprocess
     import sys
 
@@ -214,25 +219,33 @@ def _requeue_continuation(job: Path, max_retries: int, max_walltime_s: float | N
         if not rows:
             print(f"{CONTINUATION_REASON_PREFIX}the requeued chain's scheduler records are malformed")
             return "stop"
-        if not collected.managed_store:
+        if collected.managed_store:
+            collected = select_managed_evidence(collected, job)
+            if collected.managed_selection is None:
+                print(
+                    f"{CONTINUATION_REASON_PREFIX}the Store could not verify the saved artifacts: "
+                    f"{collected.managed_reader_error or 'no authoritative selection'}"
+                )
+                return "stop"
+        elif not (
+            _rollout_collection_driver(job) in REQUEUE_RESUMABLE_DRIVERS
+            and (job / "artifacts" / "rollouts_materialized_inputs.jsonl").is_file()
+        ):
             print(f"{CONTINUATION_REASON_PREFIX}the saved artifacts have no rollout store manifest to continue from")
             return "stop"
-        collected = select_managed_evidence(collected, job)
-        if collected.managed_selection is None:
-            print(
-                f"{CONTINUATION_REASON_PREFIX}the Store could not verify the saved artifacts: "
-                f"{collected.managed_reader_error or 'no authoritative selection'}"
-            )
-            return "stop"
+        # A journal driver's saved rows get the decision `gym eval resubmit --recover` makes for them.
         collected = reconcile_requeued_chain(collected, rows)
         if not collected.accounting_reconciled or collected.accounted_walltime_s is None:
             print(f"{CONTINUATION_REASON_PREFIX}the terminal scheduler records do not account for the requeued chain")
             return "stop"
+        policy, source = effective_outcome_policy(None, json.loads(outcome_policy) if outcome_policy else None)
         decision = decide_from_collected(
             collected,
             max_infra_retries=max_retries,
             max_walltime_s=max_walltime_s,
             live_job=False,
+            outcome_policy=policy,
+            outcome_policy_source=source,
             allocation_cut=store_writer_cut_from_accounting(rows, collected),
         )
         requeued = requeue_note(collected.job_chain, rows)

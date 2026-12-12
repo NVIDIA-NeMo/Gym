@@ -18,11 +18,13 @@ Real Store, real collector, the real rendered prologue and the real installed-ru
 sbatch are simulated.
 """
 
+import json
 import shutil
 from pathlib import Path
 
 import pytest
 
+from nemo_gym.eval.recovery.markers import REQUEUE_RESUMABLE_DRIVERS
 from nemo_gym.orchestration.api import ResumeConfig
 from nemo_gym.orchestration.executors.slurm.resume_script import (
     ACCOUNTING_UNKNOWN_PREFIX,
@@ -279,6 +281,68 @@ def test_a_requeue_before_the_task_inventory_stays_a_stop(tmp_path):
 
     assert result.returncode == 0
     _assert_stopped_as_before(tmp_path, before)
+
+
+def _journal_driver_run(job: Path, driver: str) -> None:
+    """A driver's own journal and rows with no Store manifest: 3 of 5 rows scored when the requeue cut it."""
+    artifacts = job / "artifacts"
+    artifacts.mkdir(parents=True)
+    rows = [{"_ng_task_index": index, "_ng_rollout_index": 0} for index in range(5)]
+    (artifacts / "rollouts_materialized_inputs.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+    (artifacts / "rollouts.jsonl").write_text("".join(json.dumps(row | {"reward": 1.0}) + "\n" for row in rows[:3]))
+    (artifacts / "rollouts_multistage_state.jsonl").write_text('{"type": "plan", "stage": 0}\n')
+    (artifacts / "rollouts_resolved_config.yaml").write_text(f"rollout_collection_driver: {driver}\n")
+
+
+def test_a_requeued_journal_driver_run_continues_from_its_journal(tmp_path):
+    _requeued_chain(tmp_path, _TERMINAL, inventory=False)
+    _journal_driver_run(tmp_path, REQUEUE_RESUMABLE_DRIVERS[0])
+    rows = (tmp_path / "artifacts" / "rollouts.jsonl").read_bytes()
+
+    result = _sentinel(tmp_path)
+
+    assert result.returncode == 0 and "REACHED_WORK" not in result.stdout, result.stdout + result.stderr
+    assert len(_sbatch_calls(tmp_path)) == 1 and _queued_env(tmp_path) == ["1|1"]
+    assert (tmp_path / ".gym_accumulated_walltime").read_text() == "15030\n"
+    assert (tmp_path / INCOMPLETE_MARKER_NAME).read_text() == REQUEUE_RECONCILED_NOTE + "\n"
+    assert "2 identity(ies) need the policy again" in result.stdout
+    assert (tmp_path / "artifacts" / "rollouts.jsonl").read_bytes() == rows
+
+
+@pytest.mark.parametrize("driver", ["benchmarks.other.driver:run", None])
+def test_a_requeued_run_of_another_driver_without_a_store_stays_a_stop(tmp_path, driver):
+    _requeued_chain(tmp_path, _TERMINAL, inventory=False)
+    _journal_driver_run(tmp_path, driver or "null")
+    before = _budget_files(tmp_path)
+
+    result = _sentinel(tmp_path)
+
+    assert result.returncode == 0
+    _assert_stopped_as_before(tmp_path, before)
+    assert "no rollout store manifest to continue from" in result.stdout
+
+
+@pytest.mark.parametrize(
+    "policy,expected", [(None, "retry"), ('{"by_failure_kind": {"provider_unavailable": "fail"}}', "stop")]
+)
+def test_a_requeued_run_is_decided_with_its_own_outcome_policy(tmp_path, monkeypatch, policy, expected):
+    from nemo_gym.eval.recovery.continuation import continuation_admission
+    from nemo_gym.eval.recovery.markers import CHAIN_ACCOUNTING_ENV, REQUEUE_RECONCILE_STATE
+
+    _requeued_chain(tmp_path, _TERMINAL, inventory=False)
+    _journal_driver_run(tmp_path, REQUEUE_RESUMABLE_DRIVERS[0])
+    failure = {
+        "_ng_task_index": 4,
+        "_ng_rollout_index": 0,
+        "failure_kind": "provider_unavailable",
+        "_ng_failure_class": "evaluation",
+        "_ng_failure_terminal": False,
+        "_ng_failure_max_attempts": 3,
+    }
+    (tmp_path / "artifacts" / "rollouts_failures.jsonl").write_text(json.dumps(failure) + "\n")
+    monkeypatch.setenv(CHAIN_ACCOUNTING_ENV, _TERMINAL)
+
+    assert continuation_admission(str(tmp_path), 3, 57600, "0:0", "100", REQUEUE_RECONCILE_STATE, policy) == expected
 
 
 def test_the_rendered_job_script_carries_the_sentinel_reconcile():
