@@ -163,6 +163,15 @@ class _SandboxDeathNotice:
 # Pool allocations and aggregate multi-pod failures need a separate identity contract.
 _USER_CONTAINER = "sandbox"
 _LIFECYCLE_SINGLE_POD_SUFFIX = "-0"
+# A router in front of several cells addresses a sandbox as c<cell number>-<the id the cell gave it>, and the cell
+# names the pod after its own id.
+_ROUTED_SANDBOX_ID = re.compile(r"c\d+-(?P<cell_id>.+)")
+
+
+def _lifecycle_ids(sandbox_id: str) -> tuple[str, ...]:
+    """The ids a lifecycle report may use for this sandbox: its own, and the cell's id behind a router's prefix."""
+    routed = _ROUTED_SANDBOX_ID.fullmatch(sandbox_id)
+    return (sandbox_id, routed["cell_id"]) if routed else (sandbox_id,)
 
 
 def _lifecycle_oom_evidence(info: Any, *, sandbox_id: str) -> _SandboxDeathNotice | None:
@@ -173,8 +182,9 @@ def _lifecycle_oom_evidence(info: Any, *, sandbox_id: str) -> _SandboxDeathNotic
     Unknown layouts, mismatched identities and ambiguous container reports fail closed.
     """
     status = getattr(info, "status", None)
+    ids = _lifecycle_ids(sandbox_id)
     if (
-        getattr(info, "id", None) != sandbox_id
+        getattr(info, "id", None) not in ids
         or getattr(status, "state", None) != "Failed"
         or getattr(status, "reason", None) != "FAILED"
     ):
@@ -182,13 +192,15 @@ def _lifecycle_oom_evidence(info: Any, *, sandbox_id: str) -> _SandboxDeathNotic
     report = getattr(status, "message", None)
     if not isinstance(report, str) or len(report) > 65536:
         return None
-    pod = re.escape(f"{sandbox_id}{_LIFECYCLE_SINGLE_POD_SUFFIX}")
     container = re.escape(_USER_CONTAINER)
-    match = re.fullmatch(
-        rf"1/1 observed pods failed; primary reason=ContainerFailed; sample pod={pod}; "
-        rf"sample detail=Pod {pod} container {container} exited with code (?P<exit>\d{{1,3}}) \(OOMKilled\)",
-        report,
-    )
+    match = None
+    for own_id in ids:
+        pod = re.escape(f"{own_id}{_LIFECYCLE_SINGLE_POD_SUFFIX}")
+        match = match or re.fullmatch(
+            rf"1/1 observed pods failed; primary reason=ContainerFailed; sample pod={pod}; "
+            rf"sample detail=Pod {pod} container {container} exited with code (?P<exit>\d{{1,3}}) \(OOMKilled\)",
+            report,
+        )
     if match is None or not 1 <= int(match["exit"]) <= 255:
         return None
     return _SandboxDeathNotice(

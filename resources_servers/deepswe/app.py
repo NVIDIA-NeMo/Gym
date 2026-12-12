@@ -133,15 +133,31 @@ _NO_VERDICT_FILE = "Verifier did not produce /logs/verifier/reward.json"
 # The failure kind of a model patch whose tests the in-sandbox timeout stopped at the task's limit (see
 # ``_verifier_command``).
 TEST_DEADLINE = "deepswe:test_deadline"
+# The provider confirmed that the verifier sandbox was OOM-killed after it had started, on every attempt of the bound
+# (``inconclusive_verification_retries``). By default that stays an ungraded evaluation fault, as any sandbox loss
+# during verification. A deployment that reads it as the tests exhausting the sandbox's memory on the model's patch
+# writes a ``count_as_zero`` rule for this kind.
+TEST_MEMORY_LIMIT = "deepswe:test_memory_limit"
+# The verification outcomes this server confirms itself: their own rule may count a zero and never runs them again.
+_COUNTED_ZERO_KINDS = (TEST_DEADLINE, TEST_MEMORY_LIMIT)
+_NEVER_RUN_AGAIN = {
+    TEST_DEADLINE: "a confirmed test deadline is never run again",
+    TEST_MEMORY_LIMIT: "a test memory limit is confirmed only once its attempts are spent",
+}
 
 
-declare_action_kind(TEST_DEADLINE)
+for _kind in _COUNTED_ZERO_KINDS:
+    declare_action_kind(_kind)
 
 
 def _default_outcome_policy() -> StageOutcomePolicyConfig:
-    """The shared defaults, plus a confirmed test deadline classified as the model's."""
+    """The shared defaults, plus a confirmed test deadline and a counted test memory limit classified as the model's."""
     return StageOutcomePolicyConfig(
-        classification={"by_stage": {"verification": {"by_failure_kind": {TEST_DEADLINE: FailureClass.MODEL}}}}
+        classification={
+            "by_stage": {
+                "verification": {"by_failure_kind": {kind: FailureClass.MODEL for kind in _COUNTED_ZERO_KINDS}}
+            }
+        }
     )
 
 
@@ -178,7 +194,7 @@ def _with_deadline_default(override: object) -> object:
 
 
 def _overlay_on_defaults(override: object) -> object:
-    """An override on this server's own defaults: the shared ones, the deadline's classification and its zero."""
+    """An override on this server's own defaults: the shared ones, the confirmed kinds' class and the deadline's zero."""
     return StageOutcomePolicyConfig.overlay(_default_outcome_policy(), _with_deadline_default(override))
 
 
@@ -248,14 +264,15 @@ class DeepSWEResourcesServerConfig(BaseResourcesServerConfig):
             rules = policy.by_stage.get(stage, policy.default_policy)
             kind_rules = dict(rules.by_failure_kind)
             if stage == "verification":
-                # The deadline's rule: its zero is counted, never retried. The other rules also decide
+                # The two confirmed kinds' rules: their zero is counted, never retried. The other rules also decide
                 # inconclusive attempts, so they cannot count a zero.
-                deadline = kind_rules.pop(TEST_DEADLINE, None)
-                if deadline not in (None, OutcomeAction.COUNT_AS_ZERO, OutcomeAction.FAIL):
-                    raise ValueError(
-                        f"DeepSWE verification by_failure_kind.{TEST_DEADLINE} supports only count_as_zero, fail: "
-                        "a confirmed test deadline is never run again"
-                    )
+                for kind in _COUNTED_ZERO_KINDS:
+                    confirmed = kind_rules.pop(kind, None)
+                    if confirmed not in (None, OutcomeAction.COUNT_AS_ZERO, OutcomeAction.FAIL):
+                        raise ValueError(
+                            f"DeepSWE verification by_failure_kind.{kind} supports only count_as_zero, fail: "
+                            f"{_NEVER_RUN_AGAIN[kind]}"
+                        )
             actions = {
                 rules.default_action,
                 *kind_rules.values(),
@@ -402,6 +419,14 @@ def _verifier_command(limit_s: float) -> str:
 def _tests_hit_their_limit(return_code: int | None, output: str) -> bool:
     """Whether the in-sandbox timeout stopped the tests at the task's limit (see ``_verifier_command``)."""
     return return_code in _TEST_DEADLINE_EXIT_CODES and _TEST_DEADLINE_NOTICE in output
+
+
+def _verifier_sandbox_oom_killed(error: Exception | None, sandbox: object | None) -> bool:
+    """Whether the provider confirmed that a started verifier sandbox was OOM-killed.
+
+    A sandbox that was never assigned failed at allocation: that says nothing about the tests.
+    """
+    return sandbox is not None and isinstance(error, NgFailureEvent) and error.failure_kind == PROVIDER_OOM_KILLED
 
 
 def _inconclusive_reason(result: VerifierResult, error: Exception | None) -> str | None:
@@ -1214,6 +1239,8 @@ class DeepSWEResourcesServer(SandboxSessionResourcesServer):
         verification_time_s = 0.0
         verification_attempts = 0
         verification_failure_action = None
+        # Attempts whose verifier sandbox the provider confirmed OOM-killed after it had started.
+        memory_kills = 0
         inconclusive_attempts: list[str] = []
         result = VerifierResult(evaluation_completed=False, reward=0.0, verifier_error=patch_error)
         # One verification operation, however many attempts it takes; outside a verifier invocation it gets its own id.
@@ -1246,6 +1273,8 @@ class DeepSWEResourcesServer(SandboxSessionResourcesServer):
                     if sandbox is not None:
                         await self._stop_sandbox(sandbox, task_id=current_task_id, phase="verifier")
                 reason = _inconclusive_reason(result, attempt_error)
+                if _verifier_sandbox_oom_killed(attempt_error, sandbox):
+                    memory_kills += 1
                 decision = None
                 if reason is not None:
                     # Policy decides whether an admitted inconclusive attempt can be retried; the existing
@@ -1316,11 +1345,45 @@ class DeepSWEResourcesServer(SandboxSessionResourcesServer):
                 }
             )
 
+        # Every attempt of the bound ended with the provider confirming that the verifier sandbox was OOM-killed
+        # after it had started. That stays the ungraded evaluation fault decided above unless the deployment wrote a
+        # ``count_as_zero`` rule for ``TEST_MEMORY_LIMIT``: it then reads the kills as the tests exhausting the
+        # sandbox's memory on the model's patch, and the patch scores 0. A golden patch is never counted.
+        test_memory_limit = (
+            not test_deadline
+            and verification_failure_action == OutcomeAction.FAIL
+            and memory_kills == verification_attempts == 1 + self.config.inconclusive_verification_retries
+            and not self.config.is_verifying_golden_patch
+            and self.config.outcome_policy.by_stage.get(
+                "verification", self.config.outcome_policy.default_policy
+            ).by_failure_kind.get(TEST_MEMORY_LIMIT)
+            == OutcomeAction.COUNT_AS_ZERO
+        )
+        if test_memory_limit:
+            decision = choose_stage_outcome(
+                failure_kind=TEST_MEMORY_LIMIT,
+                http_status=None,
+                stage="verification",
+                config=self.config.outcome_policy,
+            )
+            verification_failure_action = decision.action
+            failure_outcome_attribution = decision.attribution
+            failure_kind = TEST_MEMORY_LIMIT
+            result = result.model_copy(
+                update={
+                    "evaluation_completed": True,
+                    "verifier_error": (
+                        "Tests exhausted the verifier sandbox's memory on the model's patch in all "
+                        f"{verification_attempts} attempt(s)"
+                    ),
+                }
+            )
+
         if self.config.clear_verifier_logs:
             rmtree(str(log_dir), ignore_errors=True)
             log_dir = ""
 
-        reports_failure = test_deadline or not result.evaluation_completed
+        reports_failure = test_deadline or test_memory_limit or not result.evaluation_completed
         if reports_failure and agent_oom_observation is None:
             # A lost session or failed patch collection happens before verification. Keep that
             # boundary and its cause distinct from an inconclusive verifier result.
