@@ -26,7 +26,7 @@ import subprocess
 import sys
 import time
 from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Coroutine, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
@@ -465,15 +465,17 @@ def e2e_rollout_collection():  # pragma: no cover
     interrupted = False
     try:
         record_deployed_harness_versions(requested_config, global_config_dict, output_fpath)
+        # A server that exits ends the collection with the supervisor's error for it.
+        guard = supervisor.run_until_a_server_exits
         if driver_path:
             module_name, _, fn_name = driver_path.partition(":")
             if not module_name or not fn_name:
                 raise ConfigError(f"rollout_collection_driver must be 'module.path:function' (got {driver_path!r}).")
             driver_fn = getattr(importlib.import_module(module_name), fn_name)
             resolved_config = OmegaConf.to_container(global_config_dict, resolve=True)
-            asyncio.run(driver_fn(rollout_collection_config, resolved_config))
+            asyncio.run(guard(driver_fn(rollout_collection_config, resolved_config)))
         else:
-            _collect_and_rejudge(rch, rollout_collection_config, global_config_dict, output_fpath)
+            _collect_and_rejudge(rch, rollout_collection_config, global_config_dict, output_fpath, guard=guard)
         collection_completed = True
     except KeyboardInterrupt:
         interrupted = True
@@ -876,7 +878,12 @@ def _check_saved_completion(output: Path) -> None:
 
 
 def _collect_and_rejudge(
-    rch: Any, config: Any, global_config_dict: DictConfig | Mapping[str, Any], output: Path
+    rch: Any,
+    config: Any,
+    global_config_dict: DictConfig | Mapping[str, Any],
+    output: Path,
+    *,
+    guard: Callable[[Coroutine[Any, Any, Any]], Coroutine[Any, Any, Any]] | None = None,
 ) -> None:
     """Run the built-in collection, then the saved-answer re-judge pass, before a strict run is rejected.
 
@@ -889,13 +896,17 @@ def _collect_and_rejudge(
     A resumed run grades its saved answers again first, while its servers are up, and only then runs its policy
     work: a recovery that resumes a run with both re-verifies the saved answers before the missing and retryable
     rollouts run.
+
+    ``guard`` wraps the collection's coroutine: the command that started the servers passes the supervisor's
+    ``run_until_a_server_exits``, so a server that exits ends the collection.
     """
     from nemo_gym.rollouts import IncompleteEvaluationError, manifest_path_for
 
     if getattr(config, "resume_from_cache", False) and manifest_path_for(output).exists():
         _rejudge_saved_judge_failures(global_config_dict, output, config, aggregate=False)
+    collection = rch.run_from_config(config)
     try:
-        asyncio.run(rch.run_from_config(config))
+        asyncio.run(collection if guard is None else guard(collection))
     except IncompleteEvaluationError as rejected:
         if not config.require_complete or _terminated:
             raise
