@@ -1215,6 +1215,144 @@ async def test_a_run_stopped_once_its_task_has_ended_answers_as_completed(setup)
     ]
 
 
+def max_turns_events(turns: int, *, last_failed: bool = False) -> str:
+    """A run max-turns.mjs ended: `turns` model calls each ran bash, then the extension aborted the next call.
+
+    With `last_failed`, the last call failed instead (a 503 Pi would retry), and the refused call was that retry.
+    """
+    recorded, messages = [], []
+    for turn in range(turns):
+        call = {"type": "toolCall", "id": f"tool-{turn}", "name": "bash", "arguments": {"command": "ls"}}
+        reply = {
+            "role": "assistant",
+            "responseId": f"call-{turn}",
+            "content": [call],
+            "usage": {"input": 10, "output": 3, "cacheRead": 2},
+            "stopReason": "toolUse",
+        }
+        result = {"role": "toolResult", "toolCallId": f"tool-{turn}", "toolName": "bash", "content": []}
+        recorded += [{"type": "message_end", "message": reply}, {"type": "message_end", "message": result}]
+        messages += [reply, result]
+    if last_failed:
+        failed = {
+            "role": "assistant",
+            "responseId": "call-failed",
+            "content": [],
+            "usage": {"input": 0, "output": 0, "cacheRead": 0},
+            "stopReason": "error",
+            "errorMessage": "503 Service unavailable",
+        }
+        recorded += [
+            {"type": "message_end", "message": failed},
+            {"type": "agent_end", "messages": [*messages, failed], "willRetry": True},
+        ]
+        messages.append(failed)
+    aborted = {"role": "assistant", "content": [], "stopReason": "aborted", "errorMessage": "Request was aborted"}
+    recorded += [
+        {"type": "ng_pi_max_turns", "max_turns": turns + last_failed},
+        {"type": "message_end", "message": aborted},
+        {"type": "agent_end", "messages": [*messages, aborted]},
+    ]
+    return "\n".join(json.dumps([float(i), event]) for i, event in enumerate(recorded))
+
+
+async def test_without_max_turns_no_cap_is_staged(setup):
+    agent, sandbox = setup
+    request, session_id, task = await activate(agent, sandbox)
+    assert (await task).status == "completed"
+    assert not any("max-turns" in path for path in [*staged(sandbox)["command"], *sandbox.files])
+    await agent.close_agent_session(request, AgentCloseSessionRequest(**close_body(session_id)))
+
+
+@pytest.mark.parametrize("last_failed", [False, True])
+async def test_a_run_max_turns_ended_is_incomplete_with_the_turns_it_made(setup, last_failed):
+    agent, sandbox = setup
+    agent.config.max_turns = 3
+    sandbox.events = max_turns_events(3 - last_failed, last_failed=last_failed)
+    request, session_id, task = await activate(agent, sandbox)
+    response = await task
+    command = staged(sandbox)["command"]
+    extension = f"{sandbox.directory}/max-turns.mjs"
+    # Loaded first, before any extension that changes or logs the request.
+    assert command[command.index("--no-extensions") + 1 : command.index(extension) + 1] == ["--extension", extension]
+    assert sandbox.files[extension] == Path(__file__).parents[1].joinpath("max-turns.mjs").read_text()
+    assert json.loads(sandbox.files[f"{sandbox.directory}/max-turns.json"]) == {"max_turns": 3}
+    # The capped run is graded on the turns it made, as Stirrup's at its turn cap; the refused call is not a turn, and
+    # a failure Pi would have retried does not decide the run.
+    assert (response.status, response.error, response.metadata["stop_reason"]) == ("incomplete", None, "max_turns")
+    assert [item.type for item in response.output] == ["function_call", "function_call_output"] * (3 - last_failed)
+    assert response.usage.output_tokens == 3 * (3 - last_failed)
+    assert ROLLOUT_STOP_METADATA_KEY not in response.metadata
+    close = await agent.close_agent_session(request, AgentCloseSessionRequest(**close_body(session_id)))
+    [invocation] = [record for record in close.agent_observations.records if record.kind == "agent_invocation"]
+    assert invocation.status == "incomplete"
+    expected_calls = [f"call-{turn}" for turn in range(3 - last_failed)] + (["call-failed"] if last_failed else [])
+    assert [call.response_id for call in invocation.model_calls] == expected_calls
+
+
+def test_max_turns_is_refused_without_an_agent_session(setup):
+    agent, sandbox = setup
+    agent.config.max_turns = 3
+    detail = "Pi requires an agent session for max_turns. Unset max_turns to run locally."
+    with TestClient(agent.setup_webserver()) as client:
+        response = client.post("/v1/responses", json={"input": "task"})
+        assert (response.status_code, response.json()["detail"]) == (422, detail)
+        run = client.post("/run", json={"responses_create_params": {"input": "task"}})
+        assert (run.status_code, run.json()["detail"]) == (422, detail)
+    agent.server_client.post.assert_not_called()
+    sandbox.exec.assert_not_awaited()
+
+
+@pytest.mark.parametrize("value", [0, -1])
+def test_max_turns_must_be_positive(value):
+    with pytest.raises(ValidationError):
+        PiAgentConfig(name="pi", host="localhost", port=1, entrypoint="app.py", max_turns=value)
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node is required to execute Pi extensions")
+def test_max_turns_extension_aborts_the_call_past_its_cap(tmp_path) -> None:
+    extension = tmp_path / "max-turns.mjs"
+    shutil.copyfile(Path(__file__).parents[1] / "max-turns.mjs", extension)
+    (tmp_path / "max-turns.json").write_text(json.dumps({"max_turns": 2}))
+    script = """
+import assert from 'node:assert/strict';
+const { default: install } = await import(process.argv[1]);
+const handlers = {};
+install({ on: (name, handler) => { handlers[name] = handler; } });
+assert.deepEqual(Object.keys(handlers), ['before_provider_request']);
+let aborts = 0;
+const ctx = { signal: { aborted: false }, abort: () => { aborts += 1; } };
+assert.equal(handlers.before_provider_request({ payload: {} }, ctx), undefined);
+handlers.before_provider_request({ payload: {} }, ctx);
+assert.equal(aborts, 0);
+// A request already aborted is not counted.
+handlers.before_provider_request({ payload: {} }, { ...ctx, signal: { aborted: true } });
+assert.equal(aborts, 0);
+handlers.before_provider_request({ payload: {} }, ctx);
+assert.equal(aborts, 1);
+// Once the run has ended, a later request is left alone.
+handlers.before_provider_request({ payload: {} }, ctx);
+assert.equal(aborts, 1);
+"""
+
+    def run(script):
+        return subprocess.run(
+            [shutil.which("node"), "--input-type=module", "-e", script, extension.as_uri()],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=15,
+        )
+
+    result = run(script)
+    assert result.returncode == 0, result.stderr
+    assert [json.loads(line) for line in result.stdout.splitlines()] == [{"type": "ng_pi_max_turns", "max_turns": 2}]
+    for cap in (0, 2.5, None, "2"):
+        (tmp_path / "max-turns.json").write_text(json.dumps({"max_turns": cap}))
+        refused = run("const { default: install } = await import(process.argv[1]); install({ on() {} });")
+        assert refused.returncode != 0 and "must hold a positive max_turns" in refused.stderr
+
+
 @pytest.mark.parametrize("deadline,captured", [(True, True), (False, True), (True, False)])
 async def test_supervisor_overrun_after_the_deadline_is_still_a_timeout(setup, deadline, captured):
     agent, sandbox = setup
@@ -2624,6 +2762,46 @@ async def test_pinned_pi_reports_a_failed_recovery_of_a_cut_off_reply(
         assert re.match(r"Context overflow recovery failed: .*\b503\b", response.error.message)
         assert json.loads(response.metadata["ng_agent_outcome"]) == {"failure_kind": "unknown"}
         assert texts == ["The answer is"]
+
+
+def _looping_model(requests):
+    """A streaming chat model that runs `ls` with bash on every reply."""
+
+    def handle(body):
+        requests.append(body)
+        call = {"index": 0, "id": f"call-{len(requests)}", "type": "function"}
+        call["function"] = {"name": "bash", "arguments": json.dumps({"command": "ls"})}
+        chunk = {"id": f"chat-{len(requests)}", "object": "chat.completion.chunk", "created": 0}
+        chunk |= {"model": body.get("model")}
+        chunk["choices"] = [
+            {"index": 0, "delta": {"role": "assistant", "tool_calls": [call]}, "finish_reason": "tool_calls"}
+        ]
+        return 200, "text/event-stream", f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode()
+
+    return handle
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux sandbox contract")
+async def test_pinned_pi_stops_at_max_turns(setup, tmp_path, monkeypatch):
+    setup[0].config.max_turns = 3
+    setup[0].config.log_requests = True
+    setup[0].config.sandbox_logs_dir = str(tmp_path / "logs")
+    # The seed, which would make it in a sandbox, runs no command here.
+    (tmp_path / "logs").mkdir()
+    async with _pinned_pi_activation(
+        setup, tmp_path, monkeypatch, grants=lambda up, down: [], model=_looping_model
+    ) as run:
+        response = await run.activation
+    # The model server got exactly max_turns calls; the next was refused before Pi sent it.
+    assert len(run.requests) == 3
+    assert (response.status, response.error, response.metadata["stop_reason"]) == ("incomplete", None, "max_turns")
+    assert [item.type for item in response.output] == ["function_call", "function_call_output"] * 3
+    records = run.close.agent_observations.records
+    [invocation] = [record for record in records if record.kind == "agent_invocation"]
+    assert invocation.status == "incomplete"
+    assert len(invocation.model_calls) == 3
+    # The request log records the calls sent, not the one refused.
+    assert len((tmp_path / "logs/pi-requests.jsonl").read_text().splitlines()) == 3
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux sandbox contract")
