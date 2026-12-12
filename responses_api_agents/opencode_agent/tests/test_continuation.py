@@ -32,8 +32,11 @@ from nemo_gym.trajectory import NG_AGENT_SANDBOX_OBSERVATION_KEY, SandboxObserva
 from responses_api_agents.opencode_agent.continuation import classify_opencode_run
 from responses_api_agents.opencode_agent.snapshot import snapshot
 from responses_api_agents.opencode_agent.tests.test_sandbox_sessions import (  # noqa: F401
+    DATE_UNCONFIRMED,
     PNG,
     PNG_URI,
+    STABLE_DATE,
+    configure_token_capture,
     count_media_decodes,
     seed,
     setup,
@@ -445,6 +448,39 @@ def test_plain_http_delta_replay_and_cumulative_close(setup, tmp_path):
     assert sandbox.disconnect.await_count == 1 and sandbox.stop.await_count == 0
 
 
+def test_activations_share_the_stable_date_store_and_each_checks_its_own_receipt(setup, tmp_path):
+    agent, sandbox = setup
+    configure_token_capture(agent)
+    payloads = install_artifact_runner(sandbox, tmp_path)
+    launch = sandbox.launch.side_effect
+    # What the plugin leaves in each activation's directory: a date it applied, only its load receipt, nothing.
+    receipts = [{"opencode-session": STABLE_DATE}, {}, None]
+
+    async def write_receipt(**kwargs):
+        result = await launch(**kwargs)
+        if receipts[len(payloads) - 1] is not None:
+            sandbox.files[f"{sandbox.directory}/stable-date-receipt.json"] = json.dumps(receipts[len(payloads) - 1])
+        return result
+
+    sandbox.launch.side_effect = write_receipt
+    with TestClient(agent.setup_webserver()) as client:
+        request = start(client)
+        state = agent._require_agent_session(request.agent_session_id)
+        for index in (1, 2):
+            response = activate(client, index, f"Turn {index}")
+            assert response.status_code == 200, response.text
+        # The earlier activations' receipts do not confirm this activation's model call.
+        third = activate(client, 3, "Turn 3")
+        assert third.status_code == 502
+        assert third.json()["detail"].startswith(DATE_UNCONFIRMED)
+    assert [payload["env"]["NEMO_GYM_OPENCODE_STABLE_DATES"] for payload in payloads] == [
+        f"{state.persistent_directory}/stable-dates.json"
+    ] * 3
+    paths = [payload["env"]["NEMO_GYM_OPENCODE_STABLE_DATE_RECEIPT"] for payload in payloads]
+    assert paths == [f"{payload['directory']}/stable-date-receipt.json" for payload in payloads]
+    assert len(set(paths)) == 3
+
+
 @pytest.mark.parametrize("mode", ["append", "replace"])
 def test_invalid_delta_and_instructions_leave_activation_available(setup, tmp_path, mode):
     agent, sandbox = setup
@@ -596,6 +632,73 @@ def test_timeout_opencode_error_overrides_partial_assistant(previous, assistant,
         assert outcome.status == "failed" and outcome.error_type == "server_error" and outcome.error
     else:
         assert outcome.status == "incomplete" and outcome.error_type == "timeout"
+
+
+def _compacted_after_overflow(*, last_finish="stop", summary=True, message_error=None):
+    """OpenCode 1's export after a refused overflow call, its compaction summary, and the next reply."""
+    done = {"completed": 1}
+    return {
+        "messages": [
+            {"info": {"role": "user"}, "parts": []},
+            {
+                "info": {"role": "assistant", "time": done, **({"error": message_error} if message_error else {})},
+                "parts": [],
+            },
+            {"info": {"role": "user"}, "parts": [{"type": "compaction"}]},
+            {"info": {"role": "assistant", "summary": summary, "finish": "stop", "time": done}, "parts": []},
+            {"info": {"role": "user"}, "parts": []},
+            {"info": {"role": "assistant", "finish": last_finish, "time": done}, "parts": []},
+        ]
+    }
+
+
+_OVERFLOW_EVENT = json.dumps({"type": "error", "error": {"name": "ContextOverflowError", "data": {}}})
+
+
+@pytest.mark.parametrize("continuation", [False, True])
+def test_context_overflow_recovered_by_compaction_completes(continuation):
+    # OpenCode exits 1 once it emitted an error event, even after its compaction recovered the session.
+    outcome = classify_opencode_run(
+        _compacted_after_overflow(),
+        cleanup={"return_code": 1, "error": None, "timed_out": False, "cleanup_confirmed": True},
+        previous_session_id=None,
+        session_id="opencode-session",
+        stdout=_OVERFLOW_EVENT,
+        continuation=continuation,
+    )
+    assert outcome.status == "completed"
+
+
+@pytest.mark.parametrize(
+    "export,stdout,return_code",
+    [
+        # No compaction summary, or the summary is the last message: nothing recovered.
+        (_compacted_after_overflow(summary=None), _OVERFLOW_EVENT, 1),
+        ({"messages": _compacted_after_overflow()["messages"][:4]}, _OVERFLOW_EVENT, 1),
+        # The reply after the summary did not finish.
+        (_compacted_after_overflow(last_finish="length"), _OVERFLOW_EVENT, 1),
+        # Another error event, an error on a message, or no error event at all.
+        (
+            _compacted_after_overflow(),
+            _OVERFLOW_EVENT + "\n" + json.dumps({"type": "error", "error": {"name": "APIError"}}),
+            1,
+        ),
+        (_compacted_after_overflow(message_error={"name": "APIError"}), _OVERFLOW_EVENT, 1),
+        (_compacted_after_overflow(), "", 1),
+        # Another exit code.
+        (_compacted_after_overflow(), _OVERFLOW_EVENT, 2),
+    ],
+)
+def test_exit_code_still_fails_runs_compaction_did_not_recover(export, stdout, return_code):
+    outcome = classify_opencode_run(
+        export,
+        cleanup={"return_code": return_code, "error": None, "timed_out": False, "cleanup_confirmed": True},
+        previous_session_id=None,
+        session_id="opencode-session",
+        stdout=stdout,
+        continuation=False,
+    )
+    assert outcome.status != "completed"
 
 
 def test_single_turn_timeout_keeps_existing_opencode_error_classification():

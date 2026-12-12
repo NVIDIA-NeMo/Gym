@@ -1522,6 +1522,19 @@ def test_child_invocation_fallback_preserves_tool_outcome(
     ]
 
 
+@pytest.mark.parametrize("override,expected", [({}, None), ({"interleaved": True}, True)])
+def test_gym_provider_without_interleaved_field_keeps_only_an_override(override: dict, expected: bool | None) -> None:
+    agent = _make_agent(
+        model="policy",
+        model_server=ModelServerRef(type="responses_api_models", name="policy"),
+        opencode_config={"provider": {"nemo": {"models": {"policy": override}}}},
+        interleaved_reasoning_field=None,
+    )
+    with patch.object(agent, "_resolve_model_base_url", return_value="http://model/v1"):
+        config = agent._build_opencode_config("1-2")
+    assert config["provider"]["nemo"]["models"]["policy"].get("interleaved") == expected
+
+
 @pytest.mark.parametrize("override,expected", [({}, {"field": "reasoning_content"}), ({"interleaved": True}, True)])
 def test_gym_provider_preserves_interleaved_override(override: dict, expected: dict | bool) -> None:
     agent = _make_agent(

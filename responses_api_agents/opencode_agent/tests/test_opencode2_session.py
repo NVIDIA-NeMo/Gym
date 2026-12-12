@@ -291,6 +291,13 @@ def test_settings_opencode_2_cannot_use_refuse_the_seed(opencode2, setting, mess
     sandbox.exec.assert_not_awaited()
 
 
+def test_null_interleaved_reasoning_field_is_accepted_by_opencode_2(opencode2):
+    # OpenCode 2 sets no replay field, so the setting that sets none for OpenCode 1 is not refused.
+    agent, _ = opencode2
+    agent.config.interleaved_reasoning_field = None
+    assert seed_status(agent).status_code == 200
+
+
 def test_a_task_s_reasoning_effort_is_refused_in_an_opencode_2_session(opencode2):
     """OpenCode 2 has no reasoningEffort provider option to override, as for the configured reasoning_effort."""
     agent, sandbox = opencode2

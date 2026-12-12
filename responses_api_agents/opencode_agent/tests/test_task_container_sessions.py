@@ -28,6 +28,7 @@ from responses_api_agents.opencode_agent.tests.test_sandbox_runner import stage
 from responses_api_agents.opencode_agent.tests.test_sandbox_sessions import (  # noqa: F401
     capture_observations,
     close_body,
+    configure_token_capture,
     read_params,
     seed,
     setup,
@@ -158,6 +159,15 @@ def test_default_request_settings_keep_the_declared_limits(setup):
     }
     assert not any(REMAINING_CONTEXT_PLUGIN in plugin for plugin in config["plugin"])
     assert not any(path.endswith(REMAINING_CONTEXT_PLUGIN) for path in sandbox.files)
+
+
+def test_null_interleaved_reasoning_field_sets_no_replay_field(setup):
+    agent, sandbox = setup
+    configure_task_container(agent, interleaved_reasoning_field=None)
+    response, payload, _ = run_session(agent, sandbox)
+    assert response.status_code == 200, response.text
+    config = json.loads(payload["env"]["OPENCODE_CONFIG_CONTENT"])
+    assert "interleaved" not in config["provider"]["nemo_gym"]["models"]["deepseek-flash"]
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node is required to execute the OpenCode plugin")
@@ -401,6 +411,9 @@ def test_failed_run_is_graded_only_while_its_sandbox_runs(setup, tmp_path, case,
         ("mcp_unconfirmed", "Required Gym MCP tools were not confirmed before the model call: task_tools"),
         # Never confirmed, and OpenCode then exited nonzero after a model step: still a setup failure.
         ("mcp_unconfirmed_exit_1", "OpenCode exited with code 1"),
+        # Under token capture, stable_date.mjs left no receipt, so the prompt date was never kept stable.
+        ("date_unconfirmed", "OpenCode did not confirm the stable system prompt date"),
+        ("date_unconfirmed_exit_1", "OpenCode exited with code 1"),
         # OpenCode exited nonzero before any model step ran (for example on an invalid model setting).
         ("no_model_step", "OpenCode exited with code 1"),
     ],
@@ -425,6 +438,10 @@ def test_setup_failure_is_not_graded(setup, case, detail):
 
         sandbox.wait_exit = record_status_then_exit
         if case == "mcp_unconfirmed_exit_1":
+            sandbox.result["return_code"] = 1
+    elif case.startswith("date_"):
+        configure_token_capture(agent)
+        if case == "date_unconfirmed_exit_1":
             sandbox.result["return_code"] = 1
     elif case == "no_model_step":
         export = json.loads(sandbox.events)
