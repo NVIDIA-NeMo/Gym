@@ -5,7 +5,8 @@
 
 import functools
 import inspect
-from collections.abc import Awaitable, Callable, Sequence
+import re
+from collections.abc import Awaitable, Callable, Collection, Sequence
 from typing import Any, Protocol, get_type_hints
 
 from openai.types.responses import FunctionToolParam
@@ -14,6 +15,8 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, f
 
 # The names a tool grant accepts (``nemo_gym.server_runtime.tool_access``); no slash, so a name is one path segment.
 TOOL_NAME_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._-]*$"
+# MCP clients reject tool names outside this alphabet, such as a name with a dot.
+_MCP_TOOL_NAME = re.compile(r"[A-Za-z0-9_-]+")
 _EPISODE_TOOL_ATTRIBUTE = "__nemo_gym_episode_tool__"
 
 
@@ -47,6 +50,27 @@ class ToolSpec(BaseModel):
             parameters=self.parameters,
             strict=False,
         )
+
+
+def check_episode_tool_names(
+    names: Sequence[str], *, route_names: Collection[str], tool_transports: Collection[str]
+) -> None:
+    """Refuse episode tool names that a server with ``route_names`` cannot grant over ``tool_transports``.
+
+    ``BaseEnvironmentServerWithTools.serve_tools`` runs this for each episode; a script that checks a dataset's rows
+    before a run can run the same check. The names must be unique and must not take the first path segment of one of
+    the server's routes. Over MCP they may use only letters, digits, ``_`` and ``-``. Raises ``ValueError`` naming
+    the tools.
+    """
+    if len(set(names)) != len(names):
+        raise ValueError("Episode tool names must be unique")
+    reserved = sorted(set(names) & set(route_names))
+    if reserved:
+        raise ValueError(f"Episode tools cannot take the names of the server's routes: {', '.join(reserved)}")
+    if "mcp" in tool_transports:
+        unnamable = sorted(name for name in names if not _MCP_TOOL_NAME.fullmatch(name))
+        if unnamable:
+            raise ValueError(f"MCP tool names may use only letters, digits, _ and -: {', '.join(unnamable)}")
 
 
 class ToolResult(BaseModel):

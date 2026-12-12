@@ -2982,7 +2982,6 @@ class TestModelServerPairing:
 # --agent-type swap must relay them through legacy_agent. Remove an entry, and list the agent in
 # AGENT_SESSION_AGENT_TYPES, once its session path does what its /run does.
 INHERITED_SESSIONS_NOT_SERVED = {
-    "agentic_turn_simulation_agent": "refuses an agent session: every episode needs the seed its /run opens",
     "gdp_pdf_agent": "delivers the task's document only in its run()",
     "labbench2_vlm_agent": "embeds the task's media only in its run()",
     "pi_sandboxed_agent": "deprecated; routes the model only through its own seeded /run",

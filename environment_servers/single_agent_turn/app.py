@@ -42,11 +42,7 @@ from nemo_gym.client import get_response_json, raise_boundary_failure, rollout_p
 from nemo_gym.config import (
     AGENT_SESSION_AGENT_TYPES,
     ROLLOUT_STOP_AGENT_TYPES,
-    SKIP_VERIFICATION_KEY_NAME,
-    SKIP_VERIFICATION_REWARD_KEY_NAME,
     STEP_DRIVEN_AGENT_TYPES,
-    TOKEN_CAPTURE_BLOCK,
-    TOKEN_CAPTURE_PATH_SEGMENT,
     AgentServerRef,
     AggregateMetrics,
     AggregateMetricsRequest,
@@ -72,7 +68,6 @@ from nemo_gym.core import (
     NgFailureEvent,
     RequestFailureLog,
     accumulate_response_usage,
-    model_sampling_path_segment,
     observe_scored_despite_failure,
     rebuild_failure,
     restore_saved_failure_report,
@@ -1464,7 +1459,7 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
         try:
             agent_http_response = await self.server_client.post(
                 server_name=self.config.agent_server.name,
-                url_path=self._agent_responses_path(request),
+                url_path=self.agent_responses_path(request, self.config.agent_server.name),
                 json=params,
                 cookies=handles.agent_cookies,
                 headers={AGENT_ACTIVATION_HEADER: str(activation), **(headers or {})},
@@ -1725,41 +1720,12 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
         return OutcomeAction((agent.get("outcome_policy") or {}).get("default_action", OutcomeAction.RETRY))
 
     def _skipped_verification_reward(self) -> float | None:
-        """The fixed reward that replaces /verify, or None to verify.
-
-        This server's own setting wins; otherwise the bound agent's applies.
-        The agent's raw values are parsed as the agent's own config parses them, so a string "false" stays false.
-        """
-        agent_config = get_first_server_config_dict(
-            self.server_client.global_config_dict,
+        """The fixed reward that replaces /verify, or None to verify (``skipped_verification_reward``)."""
+        return self.skipped_verification_reward(
             self.config.agent_server.name,
+            skip_verification=self.config.skip_verification,
+            skip_verification_reward=self.config.skip_verification_reward,
         )
-        skip = self.config.skip_verification
-        if skip is None:
-            skip = TypeAdapter(bool).validate_python(agent_config.get(SKIP_VERIFICATION_KEY_NAME, False))
-        if not skip:
-            return None
-        reward = self.config.skip_verification_reward
-        if reward is None:
-            reward = TypeAdapter(float).validate_python(agent_config.get(SKIP_VERIFICATION_REWARD_KEY_NAME, 0.0))
-        return reward
-
-    def _agent_responses_path(self, request: SingleAgentTurnRequest) -> str:
-        block = self.server_client.global_config_dict.get(TOKEN_CAPTURE_BLOCK) or {}
-        agent_config = get_first_server_config_dict(
-            self.server_client.global_config_dict,
-            self.config.agent_server.name,
-        )
-        # A request whose rollout skips capture (a validation rollout) activates the agent without the tag.
-        token_capture = (
-            not request.skip_token_capture
-            and bool(block.get("enabled", False))
-            and (bool(block.get("all_agents", False)) or bool(agent_config.get("token_id_capture", False)))
-        )
-        capture_segment = f"/{TOKEN_CAPTURE_PATH_SEGMENT}" if token_capture else ""
-        # The agent is the one the training framework trains, so its model calls carry the episode's values.
-        sampling_segment = model_sampling_path_segment(self.model_sampling_segment(request, trained=True))
-        return f"/ng-rollout/{request.episode_id.capture_key}{capture_segment}{sampling_segment}/v1/responses"
 
     @staticmethod
     def _failure(
