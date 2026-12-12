@@ -1854,7 +1854,12 @@ class VLLMModel(SimpleResponsesAPIModel):
                 # External harnesses can supply reasoning separately from content.
                 # Normalize that history too: newer vLLM ignores reasoning_content.
                 reasoning = message_dict.get("reasoning_content") or message_dict.get("reasoning")
-                if reasoning and self.config.uses_interleaved_reasoning:
+                if not self.config.uses_interleaved_reasoning:
+                    # Without interleaved reasoning no earlier turn carries its reasoning: drop the separate
+                    # fields here, as the <think> block in content is dropped below.
+                    message_dict.pop("reasoning_content", None)
+                    message_dict.pop("reasoning", None)
+                elif reasoning:
                     message_dict.pop("reasoning_content", None)
                     message_dict.pop("reasoning", None)
                     _set_reasoning(message_dict, reasoning, self.config.reasoning_field)

@@ -5424,8 +5424,7 @@ def _make_reasoning_history_config(**overrides: Any) -> VLLMModelConfig:
         model="dummy-model",
         return_token_id_information=False,
         uses_reasoning_parser=True,
-        uses_interleaved_reasoning=True,
-        **overrides,
+        **{"uses_interleaved_reasoning": True, **overrides},
     )
 
 
@@ -5472,6 +5471,34 @@ class TestAssistantReasoningHistoryPreprocess:
 
         assistant = result["messages"][1]
         assert assistant == {"role": "assistant", "content": original}
+
+    @mark.parametrize("input_field", ["reasoning_content", "reasoning"])
+    @mark.parametrize(
+        "content,expected_content",
+        [
+            (None, None),
+            ("act", "act"),
+            ("<think>reason</think>act", "act"),
+            ([{"type": "text", "text": "<think>reason</think>act"}], [{"type": "text", "text": "act"}]),
+        ],
+        ids=["tool-call-only", "string", "string-with-think", "list-with-think"],
+    )
+    def test_without_interleaved_reasoning_history_carries_no_reasoning(
+        self, input_field: str, content: Any, expected_content: Any
+    ) -> None:
+        # A harness may replay a turn's reasoning in its own field, inside <think> tags in content, or both.
+        model = _make_reasoning_history_model(preserve_content=False, uses_interleaved_reasoning=False)
+        body = NeMoGymChatCompletionCreateParamsNonStreaming.model_validate(
+            {
+                "model": "caller-model",
+                "messages": [{"role": "assistant", "content": deepcopy(content), input_field: "prior reasoning"}],
+            }
+        )
+        assistant = model._preprocess_chat_completion_create_params(MagicMock(), body.model_dump(exclude_unset=True))[
+            "messages"
+        ][0]
+
+        assert assistant == {"role": "assistant", "content": expected_content}
 
 
 class TestReasoningFieldConfig:
