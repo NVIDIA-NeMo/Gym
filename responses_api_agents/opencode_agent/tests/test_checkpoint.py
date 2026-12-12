@@ -1594,8 +1594,9 @@ def _turns(trajectory: TrajectoryRecord) -> list[tuple[Any, ...]]:
 
 @pytest.mark.parametrize("returned", [True, False], ids=["trajectory_returned", "trajectory_not_returned"])
 @pytest.mark.parametrize("rebound", [True, False], ids=["closed_after_the_re_bind", "closed_before_the_re_bind"])
+@pytest.mark.parametrize("redact", [False, True])
 async def test_a_session_that_finished_before_its_checkpoint_closes_with_its_trajectory_after_a_restore(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rebound: bool, returned: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rebound: bool, returned: bool, redact: bool
 ) -> None:
     fixture = OpenCodeFixture(tmp_path, monkeypatch)
     launched = _launch_nothing(monkeypatch)
@@ -1610,6 +1611,7 @@ async def test_a_session_that_finished_before_its_checkpoint_closes_with_its_tra
     saved = await _checkpoint(agent)
     restored_agent = _agent(fixture)
     restored_agent.config.return_session_trajectory = returned
+    restored_agent.config.redact_multimodal_history = redact
     restored = await _restore(restored_agent, saved, attempt=2)
 
     # Only the rollout ID is the replacement attempt's; the turns are the ones the harness reported.
@@ -1638,6 +1640,7 @@ async def test_a_session_that_finished_before_its_checkpoint_closes_with_its_tra
     assert launched == ["fix the bug"]
     assert sandbox.exec.await_count == (1 if rebound else 0)
     assert release.await_count == (1 if rebound else 0)
+    assert [g.code for g in closed.agent_observations.gaps].count("multimodal_history_redacted") == int(redact)
     [compaction] = closed.agent_observations.records
     assert (compaction.kind, compaction.invocation_id, compaction.source_message_ids) == (
         "context_compaction",
@@ -1647,6 +1650,7 @@ async def test_a_session_that_finished_before_its_checkpoint_closes_with_its_tra
     if not returned:
         assert closed.trajectory is None
         return
+    assert [g.code for g in closed.trajectory.gaps].count("multimodal_history_redacted") == int(redact)
     assert closed.trajectory.rollout_id == "r-a2"
     assert [turn.rollout_id for turn in closed.trajectory.turns] == ["r-a2", "r-a2"]
     assert _turns(closed.trajectory) == turns
