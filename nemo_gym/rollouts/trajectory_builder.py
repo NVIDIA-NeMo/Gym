@@ -179,6 +179,10 @@ def _turns_from_model_calls(
         if call.response is None or (metadata.status_code is not None and metadata.status_code >= 400):
             # HTTP error payloads are retained attempts, not model decisions.
             continue
+        if metadata.error_category == "cancelled":
+            # The caller closed the stream before the response was complete, as a harness does when it stops a
+            # sub-agent that is waiting on its model call: the agent never acted on it.
+            continue
         invocation_id = invocation_by_call_id.get(call.model_call_id or "") or invocation_by_response_id.get(
             metadata.response_id or ""
         )

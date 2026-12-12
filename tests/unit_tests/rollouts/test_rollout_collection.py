@@ -13383,6 +13383,19 @@ class TestTurnsFromModelCalls:
         assert [ref.model_call_id for ref in invocation.model_calls] == ["failed", "answered"]
         assert failed.response == {"error": {"message": "try again"}}
 
+    def test_a_call_the_caller_cancelled_is_retained_without_becoming_a_turn(self) -> None:
+        # What the capture keeps of a stream the caller closed before its first chunk: keep-alive comments only.
+        cancelled = self._call("cancelled", ": keep-alive\n\n", started_at=1.0)
+        cancelled.response_metadata.status_code = 200
+        cancelled.response_metadata.error_category = "cancelled"
+        answered = self._call("answered", {"output": []}, started_at=2.0)
+        invocation = self._invocation("root", ["cancelled", "answered"])
+        turns = nemo_gym.rollouts.trajectory_builder._turns_from_model_calls(
+            "task", "rollout", [invocation], [cancelled, answered], None
+        )
+        assert [(turn.model_calls[0].model_call_id, turn.turn_no) for turn in turns] == [("answered", 1)]
+        assert [ref.model_call_id for ref in invocation.model_calls] == ["cancelled", "answered"]
+
     @pytest.mark.parametrize("invocation_count", [1, 2])
     def test_a_call_no_invocation_references_is_skipped(self, invocation_count: int) -> None:
         calls = [
