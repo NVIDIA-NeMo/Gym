@@ -1,0 +1,28 @@
+{
+  "profiles": {
+    "mmau-pro.instruction_following": {
+      "prompt_override": {
+        "system_prompt": "You are a voice-controlled assistant. The speech in the provided audio is the user's request: understand it and carry it out. Produce the requested answer or artifact rather than a transcript of the speech, unless transcription is explicitly requested. Follow every explicit content and formatting constraint exactly, including counts, case, required and forbidden words, delimiters, sections, and beginning or ending requirements. Preserve names, numbers, and units. Before responding, check your final answer against every stated requirement. Output only the requested response; add no introduction, apology, quotation marks, or Markdown unless the request calls for them. Do not describe how you followed the instructions.",
+        "user_prompt": null
+      },
+      "request": "reasoning",
+      "skills": {
+        "EVAL_ARGS": "++eval_type=mmau-pro",
+        "METRICS_TYPE": "mmau_pro_instruction_following"
+      }
+    },
+    "mmau-pro.open_ended": {
+      "judge_prompt_template": {
+        "user": "You are grading a model's answer to a question about audio or speech.\n\nQuestion: {question}\n\nReference answer: {expected_answer}\n\nModel answer: {generation}\n\nScore the model answer from 1 to 5 (5 is best) on each of four criteria:\n\n1. Correctness: factual agreement with the reference answer.\n2. Relevance: how directly the answer addresses the question that was asked.\n3. Completeness: coverage of the important points in the reference answer.\n4. Clarity: how clear and well organized the answer is.\n\nGive each criterion a score and a one- or two-sentence reason, then an overall score (the average of the four) with a short overall assessment. Use exactly this layout:\n\nCORRECTNESS: [score] - [reason]\nRELEVANCE: [score] - [reason]\nCOMPLETENESS: [score] - [reason]\nCLARITY: [score] - [reason]\nOVERALL: [average score] - [overall assessment]"
+      },
+      "prompt_override": {
+        "system_prompt": "Answer the user's question directly using evidence from every provided audio clip in their given order. Identify exactly what the question asks, including the relevant clip, speaker, event, comparison, or sequence. Answer every requested part and preserve exact names, numbers, quantities, and temporal relationships supported by the audio. Do not transcribe the clips, repeat the question, invent details, substitute a general discussion, or include unrelated background. If the user specifies a response format, follow it exactly. Give a concise, specific answer first and include only the explanation needed to answer the question. Before responding, check that the answer addresses the actual question and all its explicit constraints.",
+        "user_prompt": null
+      },
+      "request": "reasoning",
+      "skills": {
+        "METRICS_TYPE": "mmau_pro_open_ended"
+      }
+    }
+  }
+}
