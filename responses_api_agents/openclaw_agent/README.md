@@ -14,8 +14,26 @@ or run-level `token_id_capture.all_agents: true` route those calls through captu
 store and a model backend that returns token IDs (see
 [Training on External Agent Harnesses](https://docs.nvidia.com/nemo/gym/main/tutorials/training-tutorials/external-agent-harnesses)).
 Token IDs and generation log probabilities reach the Gym capture store when the backend returns them. This was
-checked for one single-turn call without tools; multi-turn tool episodes and compaction calls are not yet validated.
+checked for one single-turn call without tools. Multi-turn tool episodes can change sampled output before replay:
+OpenClaw drops whitespace-only text and rewrites `bash` to `exec`. Capturing the original sample does not prove
+that the returned transcript can select it for training. Exact returned-history selection can fail, and changed
+model-visible history must not reuse the original token prefix.
+
+Evaluation can use a bound model with `return_token_id_information: true` while Gym token capture is off.
+OpenClaw returns the final answer and tool history, but its transcript does not export the inline generation
+token IDs and log probabilities that NeMo-RL needs for training. Enable Gym token capture for training.
+
+With fingerprint capture, an unmatched rewrite can mask the whole rollout for training. To train across such
+rewrites with NeMo-RL, enable `token_capture.enabled` and `token_capture.forest.enabled`. RL configures Gym
+to use `source_history`. The default `token_capture.forest.selection_policy: returned_history` can reject
+rewritten output. In a local probe with `all_captured`, all four sampled calls became separate roots. That
+policy can include usable discarded attempts. The probe used synthetic tokens and log probabilities.
 Configs that call their own provider instead of `model_server`, such as `environments/openclaw_math`, do not capture.
+
+For a completed reply, the adapter preserves the provider response ID of the retained final model message. The sandbox verifies the returned text and reasoning; the local CLI adapter verifies its text projection after a successful exit with an identified session transcript. A CLI-only mirror, changed fallback,
+failed message, conflicting response ID, later user turn, or ambiguous transcript branch cannot declare that identity.
+This lets capture distinguish separate roots that produce identical final text without changing OpenClaw's replay.
+The provider runtime and actual tool execution remain unchanged.
 
 ## Quick start
 
@@ -353,6 +371,13 @@ the session's granted MCP catalog. For example, `bash_command` and the original
 `browsecomp_advanced_harness_re__bash_command` call the same tool. OpenClaw can replay the exact
 name the model emitted. A name shared by multiple tools or already used by a native tool remains
 available through its qualified MCP names.
+
+OpenClaw 2026.11.5 drops whitespace-only assistant text before tool calls and executes and replays
+the model's `bash` call as `exec`. The adapter preserves this behavior in subsequent model requests.
+The model server's captured response retains the original sample; the harness transcript and later
+captured requests describe what OpenClaw retained and replayed. These are separate evidence and must
+not be treated as an unchanged token prefix or made equal by altering model requests. The pinned-CLI
+regression checks the replayed tool calls, their command results, and the final provider response ID.
 
 Sandbox request support is deliberately explicit:
 
