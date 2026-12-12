@@ -1,0 +1,75 @@
+# Terminal-Bench-Science v0.1 with Pi 0.80.10 in each task sandbox, run through the Harbor environment server on the
+# pinned task folders of environments/harbor/terminal_bench_science (`gym dataset pull terminal_bench_science` fetches
+# them), as terminal_bench_science/miniswe runs mini-SWE. Pi starts the way a plain launch in the task container
+# starts it, with the client settings of README.md, "Pi in the task sandbox". Its model calls go through the Gym model
+# server: run it with `--model-type openai_model`, which passes chat requests through; vllm_model's chat route
+# returns the reasoning inside the message text. The run refuses while preparation skips a task, so exclude the
+# three unsupported Compose tasks (README.md, "Run").
+harbor_target: terminal_bench_science
+config_paths:
+- responses_api_agents/pi_agent/configs/pi_agent.yaml
+
+pi_agent:
+  responses_api_agents:
+    pi_agent:
+      pi_version: ${oc.select:tbsci_pi_version,0.80.10}
+      # DeepSeek's max effort: `--thinking max` with the model's thinkingLevelMap {max: max} sends chat
+      # reasoning_effort "max" (Pi accepts `--thinking max` from 0.80.6).
+      thinking: ${oc.select:tbsci_pi_thinking,max}
+      thinking_level_map: ${oc.select:tbsci_pi_thinking_level_map,{max:max}}
+      # A plain OpenAI-compatible chat server: no store, developer role, strict mode or long cache retention, and
+      # max_tokens as the output field.
+      provider_compat:
+        supportsStore: false
+        supportsDeveloperRole: false
+        supportsReasoningEffort: true
+        maxTokensField: max_tokens
+        supportsStrictMode: false
+        supportsLongCacheRetention: false
+      # The served context and output cap of DeepSeek V4.1 Flash; Pi compacts near the context window.
+      context_window: ${oc.select:tbsci_pi_context_window,1048576}
+      max_output_tokens: ${oc.select:tbsci_pi_max_output_tokens,393216}
+      # The longest agent run. A smaller value caps smoke runs; each task's own 8-hour budget can only shorten it.
+      timeout: ${oc.select:tbsci_agent_max_timeout_sec,28800}
+      concurrency: ${oc.select:tbsci_agent_concurrency,1024}
+      # Pi's own tools and system prompt, with no Gym runtime guards (no per-call bash cap).
+      sandbox_runtime_guards: false
+      sandbox_env:
+        PI_OFFLINE: "1"
+        GIT_PAGER: cat
+        PAGER: cat
+        SYSTEMD_PAGER: cat
+        GIT_TERMINAL_PROMPT: "0"
+      # Pi's default is 3 retries within about 14 s; 10 rides out a gateway or replica restart.
+      settings:
+        retry:
+          maxRetries: ${oc.select:tbsci_pi_max_retries,10}
+      # One prompt_cache_key per trial, so a gateway that routes on it keeps the trial on one replica.
+      session_prompt_cache_key: true
+      sandbox_logs_dir: /logs/agent
+      log_requests: true
+      # As for Codex: a run that dies while its sandbox still runs is graded; Pi and its tools are the OOM victims.
+      verify_after_agent_error: ${oc.select:tbsci_verify_after_agent_error,true}
+      raise_oom_score_adj: ${oc.select:tbsci_raise_oom_score_adj,true}
+      sandbox_install_timeout_seconds: 1200
+      # Collecting an 8-hour run at close can take longer than the default 60 s, as for Codex.
+      session_close_timeout_seconds: 300
+
+harbor_environment_server:
+  environment_servers:
+    harbor:
+      # miniswe.yaml's bound with the 1200 s harness setup below in place of mini-SWE's 900 s: the sandbox-ready
+      # wait (1200 s), harness setup, the 8-hour agent budget, the separate verifier's start and the slowest
+      # verifier (12000 s) with its grace, 44430 s in all and 47055 s with every image-pull retry.
+      default_episode_timeout_seconds: ${oc.select:tbsci_episode_timeout_sec,47100}
+      # Pi's install (Node 22 and the pinned Pi) may take up to its sandbox_install_timeout_seconds.
+      harness_setup_allowance_s: 1200
+      sandbox_ready_timeout_s: 1200
+      sandbox_metadata:
+        nemo.nvidia.com/resources: custom
+        nemo.nvidia.com/oom-kill: process
+        nemo.nvidia.com/s3-hostpath: 'false'
+      sandbox_resources_override:
+        disk_gib: ${oc.select:tbsci_min_disk_gib,100}
+      sandbox_provider_options:
+        resource_requests: limits
