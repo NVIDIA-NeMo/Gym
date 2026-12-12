@@ -89,6 +89,7 @@ def mask_url_passwords(text: str) -> str:
 
 
 def looks_like_secret_key(key: object) -> bool:
+    """Return whether a config key name indicates a value that should be masked."""
     # OmegaConf allows non-string keys (ints, bools, enums), so match on their string form.
     lowered_key = str(key).lower()
     return any(substring in lowered_key for substring in _SECRET_KEY_SUBSTRINGS)

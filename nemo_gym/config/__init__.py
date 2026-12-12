@@ -79,6 +79,7 @@ if TYPE_CHECKING:
         resolve_server_dir,
         taskset_environment_server_name,
     )
+    from nemo_gym.config.secret_utils import MASKED_VALUE, looks_like_secret_key
     from nemo_gym.config.server_metadata import ServerMetadata, visit_agent_server, visit_resources_server
 
 
@@ -104,6 +105,7 @@ _PUBLIC_API = {
     "GlobalConfigDictParserConfig": "global_config",
     "FORWARD_CONFIGURATION_REFUSALS_KEY_NAME": "global_config",
     "HF_TOKEN_KEY_NAME": "global_config",
+    "MASKED_VALUE": "secret_utils",
     "MODEL_CALL_SAMPLING_BLOCK": "global_config",
     "MODEL_SAMPLING_KEY_NAME": "global_config",
     "ModelCallSamplingConfig": "global_config",
@@ -135,6 +137,7 @@ _PUBLIC_API = {
     "get_global_config_dict": "global_config",
     "get_hf_token": "global_config",
     "is_almost_server": "config_types",
+    "looks_like_secret_key": "secret_utils",
     "maybe_get_global_config_dict": "global_config",
     "maybe_get_server_instance_config": "config_types",
     "model_call_sampling_config": "global_config",
