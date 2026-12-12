@@ -9,6 +9,7 @@ its digest keeps the earlier digest-and-alias rule.
 """
 
 import json
+import re
 import warnings
 from pathlib import Path
 
@@ -389,3 +390,59 @@ def test_a_null_that_is_the_setting_default_is_still_the_same_as_absent(tmp_path
 
     assert current.config_digest == json.loads(path.read_text())["config_digest"]
     assert validate_resume(path, current, materialized) is not None
+
+
+def harbor_run(install: str, digest: str = "sha256:aaaa") -> dict:
+    """A taskset the ``harbor`` environment server reads from the task folders a Gym install ships."""
+    taskset = {"folder": f"{install}/gym/environments/harbor/demo", "tasks": {"task-a": digest}}
+    return {
+        "policy_model": BASE["policy_model"],
+        "demo_environment": {"environment_servers": {"harbor": {"tasksets": {"demo": taskset}}}},
+    }
+
+
+TASKSET = "servers.demo_environment.environment_servers.harbor.tasksets.demo"
+
+
+def test_a_taskset_folder_that_moved_with_the_install_resumes_in_every_later_job(tmp_path: Path) -> None:
+    # Each job of a chain installs Gym, and the task folders it ships, under its own temporary directory.
+    path, materialized = saved_run(tmp_path, harbor_run("/tmp/gym-install-aaaaaa"))
+
+    for install in ("/tmp/gym-install-bbbbbb", "/tmp/gym-install-cccccc"):
+        current = current_manifest(tmp_path, harbor_run(install))
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            resumed = validate_resume(path, current, materialized)
+
+        # Verified, not overridden: the next job and the recovery planner read this run as they read any other.
+        assert resumed is not None and not resumed.identity_overridden
+        assert any(f"{TASKSET}.folder" in str(w.message) for w in caught)
+
+    entries = [json.loads(line) for line in resume_drift_path_for(path).read_text().splitlines()]
+    assert [entry["operational_keys"] for entry in entries] == [[f"{TASKSET}.folder"]] * 2
+
+
+def test_a_task_folder_with_other_content_still_refuses_the_resume(tmp_path: Path) -> None:
+    path, materialized = saved_run(tmp_path, harbor_run("/tmp/gym-install-aaaaaa"))
+    current = current_manifest(tmp_path, harbor_run("/tmp/gym-install-bbbbbb", digest="sha256:bbbb"))
+
+    with pytest.raises(ConfigError, match=rf"semantic settings differ: {re.escape(TASKSET)}\.tasks\.task-a\)"):
+        validate_resume(path, current, materialized)
+    assert not resume_drift_path_for(path).exists()
+
+
+@pytest.mark.parametrize(
+    ("key", "semantic"),
+    [
+        (f"{TASKSET}.folder", False),
+        (f"{TASKSET}.tasks.task-a", True),
+        (f"{TASKSET}.paths.task-a", True),
+        (f"{TASKSET}.dataset_digest", True),
+        (f"{TASKSET}.dataset_toml_digest", True),
+        # Only the taskset's own location: a setting of that name anywhere else in task data stays semantic.
+        ("collection.task_parameters.folder", True),
+        ("servers.demo_environment.environment_servers.harbor.tasksets.demo.tasks.folder", True),
+    ],
+)
+def test_a_taskset_location_is_operational_and_what_names_its_tasks_is_semantic(key: str, semantic: bool) -> None:
+    assert _is_semantic(key) is semantic
