@@ -1,0 +1,53 @@
+# Terminal-Bench 4.1 with Claude Code, run through the Harbor environment server on the pinned task folders of
+# environments/harbor/terminal_bench_4, as terminal_bench_4/miniswe. The server owns
+# each task sandbox, its Compose group and the separate verifier, and lends the sandbox to claude_code_agent's agent
+# session. Claude Code calls the policy model through the model server's Anthropic Messages route, so the run needs
+# no Anthropic credential. See README.md, "Run".
+harbor_target: terminal_bench_4
+config_paths:
+- responses_api_agents/claude_code_agent/configs/claude_code_agent.yaml
+
+claude_code_agent:
+  responses_api_agents:
+    claude_code_agent:
+      model_server:
+        type: responses_api_models
+        name: policy_model
+      # The served model with a "[1m]" suffix: Claude Code assumes a 200,000-token window for a model name it does
+      # not know, and CLAUDE_CODE_AUTO_COMPACT_WINDOW below can only lower the window. The model server sends the
+      # engine its own model name, so the suffix stays in Claude Code.
+      model: ${policy_model_name}[1m]
+      # The model server takes no Anthropic credential; Claude Code gets a placeholder.
+      anthropic_api_key: ""
+      # Sandbox sessions need an exact version; the Agent Server host downloads that release once and uploads it at
+      # each seed, so a task image needs neither curl nor the release host.
+      claude_code_version: "2.1.312"
+      # The longest agent run, as terminal_bench_4/miniswe: the shipped 300 s would
+      # end a run long before the tasks' 8-hour agent budget does. A smaller value caps smoke runs.
+      timeout: ${oc.select:tb4_agent_max_timeout_sec,28800}
+      # Claude Code ships 30 turns, which ends a Terminal-Bench task long before its budget; mini-SWE's step limit on
+      # this benchmark is the same knob.
+      max_turns: ${oc.select:tb4_max_steps,500}
+      # Per model call. Claude Code requests 32,000 tokens from a model name it does not know and allows at most
+      # 128,000.
+      max_output_tokens: 128000
+      # The task's own tools only: no search or fetch through Anthropic's services.
+      disallowed_tools: WebSearch,WebFetch
+      extra_env:
+        # Match the serving context window when overriding it. Claude Code compacts below this window.
+        CLAUDE_CODE_AUTO_COMPACT_WINDOW: "262144"
+        # Wait for one model call's first bytes; after the 600 s default Claude Code drops a long reasoning call
+        # and sends it again.
+        API_TIMEOUT_MS: "1800000"
+      # One worker runs every session; an admitted episode already holds its task sandbox.
+      concurrency: 1024
+
+harbor_environment_server:
+  environment_servers:
+    harbor:
+      # As terminal_bench_4/miniswe: an episode runs under its task's budget (harness setup, the 8-hour agent budget,
+      # the verifier's timeout and grace), capped here; the server's default cap (21600 s) would cut a long run short.
+      default_episode_timeout_seconds: ${oc.select:tb4_episode_timeout_sec,54000}
+      # Claude Code's runtime upload and install may take up to its sandbox_install_timeout_seconds (600 s); the
+      # server's default allowance (300 s) would end a slow install as a task deadline.
+      harness_setup_allowance_s: 900

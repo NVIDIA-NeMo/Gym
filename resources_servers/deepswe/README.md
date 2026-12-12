@@ -216,3 +216,23 @@ sandbox defaults to deny-all egress, and the OpenCode benchmark adds only the re
 policy. The trusted fresh verifier keeps the canonical container network stack because the current egress sidecar
 disables IPv6 loopback required by upstream test suites; verifier assets and the submitted patch are supplied only
 by the resources server.
+
+## Run Claude Code rollouts
+
+`benchmarks/deepswe/claude_code.yaml` runs `claude_code_agent` on the same episode: the same agent sandbox, three-hour
+budget, episode bound and verifier as the OpenCode recipe. Claude Code calls the policy model through the model
+server's Anthropic Messages route, so the run needs no Anthropic credential. The agent sandbox has no network: the
+Agent Server host downloads the pinned Claude Code release once and uploads it at each seed. The host needs HTTPS
+access to the Claude Code release host until that cache is warm; nothing has to be mounted or built beforehand.
+
+```bash
+gym env start \
+  --config benchmarks/deepswe/claude_code.yaml \
+  --config nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml \
+  --config responses_api_models/vllm_model/configs/vllm_model.yaml
+```
+
+The recipe names the model with a `[1m]` suffix and sets `CLAUDE_CODE_AUTO_COMPACT_WINDOW` to 262144: Claude Code
+assumes a 200,000-token window for a model name it does not know, and that variable can only lower the window.
+Match it to the serving window when you change it. The recipe asks for at most 128,000 output tokens per model call
+(`max_output_tokens`), raises Claude Code's turn limit (`max_turns`), and turns its web search and fetch tools off.

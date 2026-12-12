@@ -49,6 +49,20 @@ verifiers use harbor-rewardkit criteria, which changes the meaning of test count
   OpenClaw's run limit raised to the tasks' 8-hour agent budget. The Agent Server uploads OpenClaw's runtime to
   each task sandbox (`sandbox_runtime_upload`). A task's own MCP servers and skills directory reach OpenClaw
   through its configuration.
+- `terminal_bench_4/pi`: Pi in [`pi_agent`](../../responses_api_agents/pi_agent/README.md) agent sessions, on the
+  same task folders and Harbor environment server, with the episode bound and setup allowance of
+  `terminal_bench_4/miniswe` and Pi's run limit raised to the tasks' 8-hour agent budget. Pi installs Node.js and
+  its CLI in the task sandbox from the network. Pi has no step limit. It does not take a task's own MCP servers or
+  skills directory, so the Harbor environment server refuses the two tasks that declare them
+  (`medical-claims-processing`, `cumulative-layout-shift`): leave them out with `--exclude-tasks`.
+- `terminal_bench_4/claude_code`: Claude Code in
+  [`claude_code_agent`](../../responses_api_agents/claude_code_agent/README.md) agent sessions, on the same task
+  folders and Harbor environment server, with the episode bound and setup allowance of `terminal_bench_4/miniswe`,
+  Claude Code's run limit raised to the tasks' 8-hour agent budget and its turn limit set by `tb4_max_steps` (500 by
+  default, as mini-SWE's step limit). Claude Code calls the policy model through the model server's Anthropic
+  Messages route, so the run needs no Anthropic credential. The Agent Server uploads Claude Code's binary to each
+  task sandbox. The two tasks that declare their own MCP servers or skills directory are refused, as for
+  `terminal_bench_4/pi`.
 - `terminal_bench_4/miniswe_legacy_agent` (deprecated): the same mini-SWE version in
   `miniswe_sandboxed_agent`, over the legacy `/run` relay of the TB4 resources server. It stays for comparison until that
   server is retired; "The `/run` profile" and its subsections describe this path.

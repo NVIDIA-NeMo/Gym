@@ -1,0 +1,84 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# SWE-bench Pro with Claude Code: the same episode as hermes.yaml and openclaw.yaml (Resources starts the task
+# sandbox and lends it to the harness through an agent session, then grades the exported patch in a fresh verifier
+# sandbox), with Claude Code as the harness. Claude Code calls the policy model through the model server's
+# Anthropic Messages route, so the run needs no Anthropic credential. The Agent Server host downloads the Claude
+# Code release once and uploads it at each seed, so the task sandbox needs no network and no package manager.
+config_paths:
+  - resources_servers/swebench_pro/configs/swebench_pro.yaml
+  - responses_api_agents/claude_code_agent/configs/claude_code_agent.yaml
+  - environment_servers/single_agent_turn_legacy/configs/single_agent_turn_legacy.yaml
+
+swebench_pro_claude_code_resources_server:
+  _inherit_from: swebench_pro_resources_server
+  resources_servers:
+    swebench_pro:
+      allowed_agents: [claude_code_agent]
+      sandbox_config:
+        # Outlive the episode (21600 below), patch extraction, and final cleanup.
+        ttl_s: 25200
+      datasets:
+        - name: swebench_pro
+          type: benchmark
+          jsonl_fpath: benchmarks/swebench/data/swebench_pro_benchmark.jsonl
+          prepare_script: benchmarks/swebench/pro/prepare.py
+          num_repeats: 3
+
+swebench_pro_claude_code_agent:
+  _inherit_from: claude_code_agent
+  responses_api_agents:
+    claude_code_agent:
+      resources_server:
+        type: resources_servers
+        name: swebench_pro_claude_code_resources_server
+      model_server:
+        type: responses_api_models
+        name: policy_model
+      # The served model with a "[1m]" suffix: Claude Code assumes a 200,000-token window for a model name it does
+      # not know, and CLAUDE_CODE_AUTO_COMPACT_WINDOW below can only lower the window. The model server sends the
+      # engine its own model name, so the suffix stays in Claude Code.
+      model: ${policy_model_name}[1m]
+      # The model server takes no Anthropic credential; Claude Code gets a placeholder.
+      anthropic_api_key: ""
+      # Sandbox sessions need an exact version.
+      claude_code_version: "2.1.312"
+      # Agent budget: 3 hours, the default of opencode_agent, which opencode.yaml keeps.
+      timeout: 10800
+      # Claude Code ships 30 turns, which ends a task long before its budget.
+      max_turns: 10000
+      # Per model call. Claude Code requests 32,000 tokens from a model name it does not know and allows at most
+      # 128,000.
+      max_output_tokens: 128000
+      # The task sandbox has network access: keep Claude Code to the repository, without search or fetch through
+      # Anthropic's services.
+      disallowed_tools: WebSearch,WebFetch
+      extra_env:
+        # Match the serving context window when overriding it. Claude Code compacts below this window.
+        CLAUDE_CODE_AUTO_COMPACT_WINDOW: "262144"
+        # Wait for one model call's first bytes; after the 600 s default Claude Code drops a long reasoning call
+        # and sends it again.
+        API_TIMEOUT_MS: "1800000"
+      # One worker runs every session; an admitted episode already holds its task sandbox.
+      concurrency: 1024
+
+swebench_pro_claude_code_environment_server:
+  _inherit_from: single_agent_turn_legacy
+  environment_servers:
+    single_agent_turn_legacy:
+      resources_server:
+        type: resources_servers
+        name: swebench_pro_claude_code_resources_server
+      agent_server:
+        type: responses_api_agents
+        name: swebench_pro_claude_code_agent
+      # Claude Code's run (10800) plus seed, the runtime upload and verification, and no longer than the task
+      # sandbox's ttl_s above.
+      default_episode_timeout_seconds: 21600
+      # Every task sandbox first receives Claude Code's runtime while its episode's deadline runs. An episode waits
+      # for admission before its deadline starts, so admitting 128 at once bounds how long the last of a full burst
+      # waits.
+      max_concurrent_episodes: 128
+      # Longer than a whole run takes 128 at a time, even if every episode used its full 21,600 seconds.
+      queue_timeout_seconds: 259200

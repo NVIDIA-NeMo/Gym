@@ -33,9 +33,10 @@ through the recipe's taskset (`swebench:verified`, `swebench:multilingual`, `swe
 `swebench:multimodal_test`).
 Both harnesses receive the Multimodal issue images as prompt images.
 
-Pro's `hermes.yaml`, `nooa.yaml` and `openclaw.yaml` run the same tasks with those harnesses. NOOA's runtime and the
-one OpenClaw uploads are glibc builds and cannot start in the 43 tasks whose image is built on Alpine; compare
-harnesses on the other 688 with `++task_ids_fpath=benchmarks/swebench/pro/glibc_image_tasks.txt`.
+Pro's `hermes.yaml`, `nooa.yaml`, `openclaw.yaml`, `pi.yaml` and `claude_code.yaml` run the same tasks with those
+harnesses. NOOA's runtime and the one OpenClaw uploads are glibc builds and cannot start in the 43 tasks whose image
+is built on Alpine; compare harnesses on the other 688 with
+`++task_ids_fpath=benchmarks/swebench/pro/glibc_image_tasks.txt`.
 
 The `opencode_legacy_agent.yaml` recipes of Verified, Multilingual, Pro and Multimodal are deprecated. They run
 `opencode_sandboxed_agent` through the `legacy_agent` relay, and that agent
