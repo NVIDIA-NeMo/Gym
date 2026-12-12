@@ -63,6 +63,7 @@ from nemo_gym.agents import (
 from nemo_gym.agents.agent_outcome import POLICY_TIMEOUT_OPERATION, policy_timeout_failure
 from nemo_gym.client import GlobalAIOHTTPAsyncClientConfig, get_response_json, raise_for_status, rollout_path_prefix
 from nemo_gym.client import request as http_request
+from nemo_gym.client.openai_client import ERROR_BODY_PREFIX_BYTES
 from nemo_gym.config import (
     ROLLOUT_PATH_PREFIX,
     AggregateMetrics,
@@ -275,6 +276,10 @@ class SimpleAgentOutcomePolicyConfig(OutcomePolicyConfig):
 class SimpleAgentConfig(BaseResponsesAPIAgentConfig):
     resources_server: ResourcesServerRef | None = None
     model_server: ModelServerRef
+    expose_provider_error_metadata: bool = Field(
+        default=False,
+        description="Opt in to bounded structured HTTP 400 provider code and context-limit message in agent outcome metadata.",
+    )
     max_steps: int = None
     max_model_retries: int = Field(
         default=2,
@@ -331,6 +336,31 @@ class SimpleAgentConfig(BaseResponsesAPIAgentConfig):
         policy["by_failure_kind"] = rules | {MODEL_POLICY_RESPONSE_TIMEOUT: action}
         value["outcome_policy"] = policy
         return value
+
+
+def _structured_provider_error_details(content: bytes | str) -> dict[str, str]:
+    """Read only bounded typed fields from the selected model server's HTTP error body."""
+    if not isinstance(content, (bytes, str)) or len(content) > ERROR_BODY_PREFIX_BYTES:
+        return {}
+    try:
+        payload = json.loads(content)
+    except (ValueError, UnicodeDecodeError):
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+    if "error" not in payload and isinstance(payload.get("detail"), dict):
+        payload = payload["detail"]
+    error = payload.get("error")
+    if not isinstance(error, dict):
+        return {}
+    code = error.get("code")
+    if not isinstance(code, str) or len(code) > 128 or re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]*", code) is None:
+        return {}
+    details = {"provider_error_code": code}
+    message = error.get("message")
+    if code == "context_length_exceeded" and isinstance(message, str) and 0 < len(message) <= ERROR_BODY_PREFIX_BYTES:
+        details["provider_error_message"] = message
+    return details
 
 
 def _selected_model_body_failure(error: ClientResponseError) -> bool:
@@ -975,6 +1005,13 @@ class SimpleAgent(SimpleResponsesAPIAgent):
                     detail = content.decode(errors="replace") if isinstance(content, bytes) else str(content)
                     invocation_status = "failed"
                     invocation_error_type = reported_kind
+                    provider_details = (
+                        _structured_provider_error_details(content)
+                        if self.config.expose_provider_error_metadata
+                        and reported_kind == MODEL_REQUEST_ERROR
+                        and error.status == 400
+                        else {}
+                    )
                     model_response = NeMoGymResponse(
                         id=f"resp_{uuid4().hex}",
                         created_at=time(),
@@ -995,6 +1032,7 @@ class SimpleAgent(SimpleResponsesAPIAgent):
                             AGENT_OUTCOME_METADATA_KEY: AgentOutcome(
                                 failure_kind=reported_kind,
                                 status_code=error.status if reported_kind == MODEL_REQUEST_ERROR else None,
+                                **provider_details,
                             ).model_dump_json(),
                         },
                     )

@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Annotated, ClassVar
 from aiohttp import ClientResponseError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
-from nemo_gym.client.openai_client import MODEL_RESPONSE_TIMEOUT_REASON
+from nemo_gym.client.openai_client import ERROR_BODY_PREFIX_BYTES, MODEL_RESPONSE_TIMEOUT_REASON
 from nemo_gym.core.failure_kinds import (
     AGENT_INVALID_OUTPUT,
     AGENT_LIMIT,
@@ -67,6 +67,20 @@ class AgentOutcome(BaseModel):
 
     failure_kind: str
     status_code: int | None = Field(default=None, ge=400, le=599, strict=True)
+    provider_error_code: str | None = Field(
+        default=None,
+        strict=True,
+        max_length=128,
+        pattern=r"^[A-Za-z][A-Za-z0-9_.-]*$",
+        exclude_if=lambda value: value is None,
+    )
+    provider_error_message: str | None = Field(
+        default=None,
+        strict=True,
+        min_length=1,
+        max_length=ERROR_BODY_PREFIX_BYTES,
+        exclude_if=lambda value: value is None,
+    )
 
     @field_validator("failure_kind")
     @classmethod
@@ -80,6 +94,12 @@ class AgentOutcome(BaseModel):
     def require_request_status(self) -> "AgentOutcome":
         if (self.failure_kind == MODEL_REQUEST_ERROR) != (self.status_code is not None):
             raise ValueError("Only model_request_error requires an upstream HTTP status")
+        if (self.provider_error_code is not None or self.provider_error_message is not None) and (
+            self.failure_kind != MODEL_REQUEST_ERROR or self.status_code != 400
+        ):
+            raise ValueError("Provider error details require a model_request_error with HTTP 400")
+        if self.provider_error_message is not None and self.provider_error_code is None:
+            raise ValueError("Provider error message requires a structured provider error code")
         return self
 
 
