@@ -111,6 +111,7 @@ from responses_api_agents.opencode_agent.observability import (
     append_opencode_turns,
     opencode_tool_outcome,
     scope_opencode_trajectory,
+    split_reply_metadata,
 )
 from responses_api_agents.opencode_agent.runtime import (
     OBSERVABILITY_PATCH,
@@ -1546,10 +1547,14 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
 
         return usages
 
-    def _opencode_export_to_output_items(self, opencode_export: Dict[str, Any]) -> List[NeMoGymResponseOutputItem]:
+    def _opencode_export_to_output_items(
+        self, opencode_export: dict[str, Any], *, terminal_metadata: dict[str, str] | None = None
+    ) -> list[NeMoGymResponseOutputItem]:
         messages = []
+        answer_source = None
         for message in opencode_export["messages"]:
             if message["info"]["role"] == "user":
+                answer_source = None
                 message_parts = []
                 for part in message["parts"]:
                     if part["type"] != "text":
@@ -1571,7 +1576,8 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
                     continue
 
                 converter = ChatCompletionsConverter(return_token_id_information=True)
-                for part in message["parts"]:
+                parts = message["parts"]
+                for index, part in enumerate(parts):
                     if part["type"] == "text":
                         output_items = converter.postprocess_assistant_message_dict(
                             message_dict={
@@ -1580,6 +1586,8 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
                             }
                         )
                         messages.extend(output_items)
+                        if isinstance(output_items[-1], NeMoGymResponseOutputMessage):
+                            answer_source = parts, index, output_items[-1].content[0].text
                     elif part["type"] == "reasoning":
                         output_items = converter.postprocess_assistant_message_dict(
                             message_dict={
@@ -1589,6 +1597,7 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
                         )
                         messages.extend(output_items)
                     elif part["type"] == "tool":
+                        answer_source = None
                         messages.append(
                             NeMoGymResponseFunctionToolCall(
                                 arguments=json.dumps(part["state"]["input"]),
@@ -1603,7 +1612,7 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
                                 output=part["state"].get("output", ""),
                             )
                         )
-                    elif part["type"] in ("step-finish", "step-start", "patch"):
+                    elif part["type"] in ("step-start", "step-finish", "patch"):
                         pass
                     else:
                         # @bxyu-nvidia: Defensive raise in case we're missing something.
@@ -1612,6 +1621,8 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
                 # @bxyu-nvidia: Defensive raise in case we're missing something.
                 raise NotImplementedError(message)
 
+        if terminal_metadata is not None and answer_source is not None:
+            terminal_metadata.update(split_reply_metadata(*answer_source))
         return messages
 
     async def _upload_plugin_verified(self, sandbox: Any, local: Path, remote: str, attempts: int = 3) -> None:
@@ -2223,11 +2234,14 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
         output = []
         usage = None
         opencode_export_found = False
+        terminal_metadata = {}
         length_limited = False
         if opencode_export:
             opencode_export_found = True
             # Assume only one input message. May change with a system/developer message later on.
-            output = self._opencode_export_to_output_items(opencode_export)[1:]
+            output = self._opencode_export_to_output_items(
+                opencode_export, terminal_metadata=terminal_metadata if self._token_id_capture_enabled() else None
+            )[1:]
             usage = NeMoGymResponseUsage.sum_from_list(
                 [*self._opencode_export_to_usages(opencode_export), *child_usages]
             )
@@ -2362,6 +2376,7 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
             object="response",
             output=output,
             tool_choice=body.tool_choice,
+            **terminal_metadata,
             tools=body.tools,
             parallel_tool_calls=body.parallel_tool_calls,
             usage=usage,
