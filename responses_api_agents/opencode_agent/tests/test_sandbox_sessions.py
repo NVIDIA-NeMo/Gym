@@ -2283,7 +2283,8 @@ async def test_caller_assigned_seed_is_serialized_and_binds_all_inputs(setup):
         agent.seed_agent_session(first_request, body), agent.seed_agent_session(retry_request, body)
     )
     assert first.agent_session_id == retry.agent_session_id == body.agent_session_id
-    assert sandbox.exec.await_count == 2
+    # One seed ran: the bootstrap, the rg probe and the runtime installer.
+    assert sandbox.exec.await_count == 3
     changed = body.model_copy(deep=True)
     changed.sandbox_access.workdir = "/different"
     with pytest.raises(HTTPException, match="another seed request"):

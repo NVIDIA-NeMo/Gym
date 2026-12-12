@@ -16,6 +16,7 @@
 import hashlib
 import re
 import sys
+from collections.abc import Mapping
 from glob import glob
 from pathlib import Path
 from shlex import quote
@@ -65,7 +66,7 @@ from nemo_gym.server_runtime import (
     lost_session_verification,
 )
 from nemo_gym.trajectory import SandboxObservation
-from nemo_gym.utils import bounded_text, is_nemo_gym_fastapi_entrypoint
+from nemo_gym.utils import bounded_text, is_nemo_gym_fastapi_entrypoint, public_network_options
 from resources_servers.swebench.row_evaluation import RowTestSpec, insert_test_asset_restore, make_row_test_spec
 from resources_servers.swebench.sandbox_session_checkpoints import (
     CheckpointedSandboxSessionResourcesServer,
@@ -124,6 +125,14 @@ class SwebenchResourcesServerConfig(SandboxCheckpointFields, BaseResourcesServer
     # (resources_servers/swebench/row_evaluation.py). The SWE-bench Multimodal test split needs `row`: the pinned
     # harness has no specs for its repositories.
     evaluation_spec_source: Literal["swebench_harness", "row"] = "swebench_harness"
+    # Network access of the verification sandbox, the fresh sandbox that applies the captured patch and runs the
+    # evaluation script after the agent's task sandbox is closed. `default`: the provider's own rule (deny-all by
+    # default on OpenSandbox and E2B). `public`: the benchmark declares that its tests need the internet, as a
+    # Terminal-Bench 4 task does with `network_mode: public`; the verification sandbox gets an allow-by-default
+    # policy wherever the provider would apply its default rule. The agent's task sandbox always keeps the provider's
+    # rule. SWE-bench Multimodal declares `public`: some of its test suites download files while they run, as the
+    # upstream harness allows.
+    verification_network_mode: Literal["default", "public"] = "default"
 
     # Sandbox config
     sandbox_provider: str
@@ -440,6 +449,15 @@ class SwebenchResourcesServer(CheckpointedSandboxSessionResourcesServer):
 
         patch_swebench_verified_env_vars(test_spec.repo, env)
 
+        provider_options = dict(self.config.sandbox_config.get("provider_options", {}))
+        if (
+            task_session_id is None
+            and self.config.verification_network_mode == "public"
+            and isinstance(resolved_sandbox_provider, Mapping)
+            and len(resolved_sandbox_provider) == 1
+        ):
+            provider_options = public_network_options(resolved_sandbox_provider, provider_options)
+
         eval_sandbox_spec = SandboxSpec(
             # sandbox_config.image_rewrites: ordered {from, to} prefix rules, e.g. an instance image pinned by digest.
             image=rewrite_image(test_spec.instance_image_key, self.config.sandbox_config.get("image_rewrites", [])),
@@ -456,7 +474,7 @@ class SwebenchResourcesServer(CheckpointedSandboxSessionResourcesServer):
             },
             resources=sandbox_resources,
             entrypoint=None,
-            provider_options=self.config.sandbox_config.get("provider_options", {}),
+            provider_options=provider_options,
         )
         if task_session_id is not None:
             # On the provider every task sandbox shares, and registered for the session and its checkpoints.

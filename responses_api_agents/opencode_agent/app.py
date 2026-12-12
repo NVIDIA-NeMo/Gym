@@ -148,6 +148,7 @@ from responses_api_agents.opencode_agent.pinned import (
     check_package,
 )
 from responses_api_agents.opencode_agent.reprompt import RepromptDecision, reprompt_decision
+from responses_api_agents.opencode_agent.ripgrep import UnsupportedRipgrepPlatform, host_ripgrep
 from responses_api_agents.opencode_agent.runtime import (
     ASSISTANT_MESSAGE_PLUGIN_FILE,
     ASSISTANT_MESSAGE_PLUGIN_SOURCE,
@@ -450,6 +451,12 @@ def _is_sandbox_path(path: object) -> bool:
 # Exit status of the plugin check and the pinned-file steps when an owner-supplied input is unusable (a missing plugin
 # file, pinned bytes failing their SHA-256 or health check): a retry cannot succeed.
 _INPUT_REJECTED = REJECTED
+# Exit status of _PROBE_RIPGREP when the task PATH has no rg that answers --version; it then prints `uname -m`.
+_RIPGREP_MISSING = 10
+_PROBE_RIPGREP = f"""if command -v rg >/dev/null 2>&1 && rg --version >/dev/null 2>&1 </dev/null; then exit 0; fi
+uname -m
+exit {_RIPGREP_MISSING}
+"""
 # Prints each owner-staged plugin path ("$@") that is not a regular file and exits _INPUT_REJECTED if any.
 _CHECK_PLUGIN_FILES = f"""missing=
 for path in "$@"; do
@@ -921,6 +928,11 @@ class OpenCodeAgentConfig(BaseResponsesAPIAgentConfig):
     # Sandbox sessions only. Without a pinned rg or one on the task PATH, setup fails; true lets OpenCode download
     # ripgrep on demand instead, which works only where the sandbox can reach GitHub.
     sandbox_ripgrep_download: bool = False
+    # Sandbox sessions only. Without a pinned rg, setup first runs `rg --version` on the task PATH and keeps a working
+    # rg. Otherwise the agent server downloads ripgrep 15.1.0 on its own host, checks it against the release's pinned
+    # SHA-256, and uploads it into the session's private cache, so a sandbox without network still gets one. False
+    # leaves a missing rg to the installer's package install (or to sandbox_ripgrep_download, which also turns this off).
+    sandbox_ripgrep_upload: bool = True
     sandbox_plugin_dependencies_path: str | None = None
     sandbox_plugin_dependencies_sha256: str | None = Field(default=None, pattern=r"^[a-fA-F0-9]{64}$")
     # Sandbox sessions only. Instead of that archive, an absolute sandbox folder holding the npm tarballs of the
@@ -2260,6 +2272,30 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         )
         return _PluginPackages(packages=packages, sandbox_dir=folder, manifests=manifests)
 
+    async def _upload_host_ripgrep(self, sandbox: AsyncSandbox, directory: str) -> _PinnedFile | None:
+        """Keep a working ``rg`` on the task PATH (None); otherwise upload the agent server's pinned ripgrep.
+
+        The upload lands in the session directory and is staged like a pinned rg, so the sandbox checks its SHA-256
+        and ``--version`` before OpenCode uses it.
+        """
+        prefix = ":".join(self.config.sandbox_path_prefix)
+        command = (f'PATH={quote(prefix)}:"$PATH"\n' if prefix else "") + _PROBE_RIPGREP
+        result = await sandbox.exec(command, cwd="/", timeout_s=60)
+        if result.return_code != _RIPGREP_MISSING or result.error_type is not None:
+            self._check_sandbox_setup(command, result)
+            return None
+        machine = (result.stdout or "").strip()
+        try:
+            local, digest = await host_ripgrep(machine)
+        except UnsupportedRipgrepPlatform as error:
+            raise AgentSeedRejectedError(
+                f"{error}; preinstall rg in the task image or pin one with sandbox_ripgrep_path and "
+                "sandbox_ripgrep_sha256"
+            ) from error
+        upload = f"{directory}/ripgrep-upload/rg"
+        await sandbox.upload(local, upload)
+        return _PinnedFile(digest=digest, sandbox_path=upload)
+
     async def _stage_executable(self, sandbox: AsyncSandbox, pin: _PinnedFile, *, target: str, what: str) -> None:
         """Install a pinned executable at ``target`` once a private copy matches its SHA-256 and answers ``--version``."""
         command = (
@@ -2463,6 +2499,8 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             self._check_sandbox_setup(command, result)
         installer = f"{directory}/{RUNTIME_INSTALLER_FILE}"
         await sandbox.upload(RUNTIME_INSTALLER_SOURCE, installer)
+        if ripgrep is None and self.config.sandbox_ripgrep_upload and not self.config.sandbox_ripgrep_download:
+            ripgrep = await self._upload_host_ripgrep(sandbox, directory)
         # A pinned rg (below) replaces the installer's package install of ripgrep.
         if ripgrep is not None:
             command = "NG_OPENCODE_SKIP_RIPGREP=1 "
