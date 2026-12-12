@@ -144,6 +144,44 @@ def _write_fixture(root: Path, rows: list[tuple[dict, list[dict]]]) -> Path:
     return rollout_path
 
 
+def _with_subagent_turn(record: dict, *, answer: str | None) -> dict:
+    """Give the record a sub-agent invocation ``child`` of ``root`` with one turn of its own."""
+    trajectory = record["ng_trajectory"]
+    trajectory["invocations"] = [
+        {"kind": "agent_invocation", "invocation_id": "root"},
+        {"kind": "agent_invocation", "invocation_id": "child", "parent_invocation_id": "root"},
+    ]
+    trajectory["turns"].append(
+        dict(trajectory["turns"][0], invocation_id="child", answer=answer, model_calls=[{"model_call_id": "c2"}])
+    )
+    return record
+
+
+_SUBAGENT_CALLS = [_call(), _call(model_call_id="c2", call_index=1)]
+
+
+@pytest.mark.parametrize("answer,hollow", [(None, [{"turn": 1}]), ("done", [])])
+def test_an_empty_turn_of_a_subagent_is_its_own_finding(tmp_path: Path, answer: str | None, hollow: list) -> None:
+    """A sub-agent's empty turn is `subagent_turn_hollow`, never `agent_turn_hollow`, and makes the rollout
+    unhealthy as the root's empty turn does."""
+    record = _with_subagent_turn(_record(0, 0), answer=answer)
+    [digest] = run_health_checks(_write_fixture(tmp_path, [(record, _SUBAGENT_CALLS)]), workers=1).rollouts
+
+    found = {finding.check: finding.locator for finding in digest.findings}
+    assert "agent_turn_hollow" not in found
+    assert [found[check] for check in found if check == "subagent_turn_hollow"] == hollow
+    assert (digest.verdict == "unhealthy") is bool(hollow)
+
+
+def test_an_empty_turn_of_the_root_is_not_a_subagent_finding(tmp_path: Path) -> None:
+    record = _with_subagent_turn(_record(0, 0, answer=None), answer="done")
+    result = run_health_checks(_write_fixture(tmp_path, [(record, _SUBAGENT_CALLS)]), workers=1)
+
+    assert {finding.check for finding in result.rollouts[0].findings} >= {"agent_turn_hollow"}
+    assert result.summary["run"]["issues"]["agent_turn_hollow"] == 1
+    assert result.summary["run"]["issues"]["subagent_turn_hollow"] == 0
+
+
 def test_check_ids_encode_subject_without_replacing_evaluation_scope() -> None:
     assert all(spec.id.startswith(f"{spec.subject.value}_") for spec in CHECK_REGISTRY)
     by_id = {spec.id: spec for spec in CHECK_REGISTRY}
@@ -189,6 +227,7 @@ def test_invocation_owned_calls_are_observed_without_turns(tmp_path: Path) -> No
     assert set(digest.unobserved) == {
         "rollout_missing_agent_turns",
         "agent_turn_hollow",
+        "subagent_turn_hollow",
         "rollout_token_count_mismatch",
     }
     assert digest.verdict == "unobserved"
@@ -324,6 +363,7 @@ def test_all_registered_semantic_checks_fire_on_synthetic_artifacts(tmp_path: Pa
     rows.append((scored_despite_failure, [_call()]))
     verifier_error = _record(11, 0) | {"failure_kind": VERIFIER_ERROR, "mask_sample": True}
     rows.append((verifier_error, [_call()]))
+    rows.append((_with_subagent_turn(_record(12, 0), answer=None), _SUBAGENT_CALLS))
     rows.append(deepcopy(rows[0]))
     rollout_path = _write_fixture(tmp_path, rows)
 
@@ -1545,6 +1585,7 @@ def test_malformed_records_and_check_failures_become_findings(tmp_path: Path, mo
         "rollout_missing_agent_turns",
         "rollout_ended_on_failed_model_call",
         "agent_turn_hollow",
+        "subagent_turn_hollow",
         "model_call_zero_completion_tokens",
         "model_call_missing_token_counts",
         "trajectory_capture_mismatch",

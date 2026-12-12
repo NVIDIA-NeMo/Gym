@@ -90,6 +90,7 @@ class CheckSubject(str, Enum):
     RECORD = "record"
     ROLLOUT = "rollout"
     AGENT_TURN = "agent_turn"
+    SUBAGENT_TURN = "subagent_turn"
     MODEL_CALL = "model_call"
     TRAJECTORY_CAPTURE = "trajectory_capture"
     TASK = "task"

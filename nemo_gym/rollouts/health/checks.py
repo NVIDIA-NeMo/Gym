@@ -65,6 +65,12 @@ CHECK_REGISTRY: tuple[CheckSpec, ...] = (
         reads=frozenset({CheckInput.RECORD, CheckInput.TRAJECTORY, CheckInput.AGENT_TURNS}),
     ),
     CheckSpec(
+        id="subagent_turn_hollow",
+        evaluation_scope=CheckScope.ROLLOUT,
+        subject=CheckSubject.SUBAGENT_TURN,
+        reads=frozenset({CheckInput.RECORD, CheckInput.TRAJECTORY, CheckInput.AGENT_TURNS}),
+    ),
+    CheckSpec(
         id="model_call_zero_completion_tokens",
         evaluation_scope=CheckScope.ROLLOUT,
         subject=CheckSubject.MODEL_CALL,
@@ -656,8 +662,17 @@ def _rollout_missing_agent_turns(
 
 
 def _agent_turn_hollow(
-    trajectory: dict[str, Any], bindings: _CallBindings, subject: dict[str, int | str]
+    trajectory: dict[str, Any], bindings: _CallBindings, subject: dict[str, int | str], *, subagent: bool = False
 ) -> list[Finding]:
+    # One empty turn is one finding: `subagent_turn_hollow` when the turn's invocation has a parent invocation,
+    # `agent_turn_hollow` otherwise. Either finding makes the rollout unhealthy, as every finding does
+    # (the verdict in `rollout_health._evaluate_record`).
+    check = "subagent_turn_hollow" if subagent else "agent_turn_hollow"
+    subagents = {
+        invocation.get("invocation_id")
+        for invocation in trajectory.get("invocations") or []
+        if isinstance(invocation, dict) and invocation.get("parent_invocation_id")
+    }
     # An empty turn that ended on its own model call being rejected for a full context is the model filling its
     # context, when another check accounts for that overflow (`_turn_ended_on_context_overflow`). The exemption is not
     # applied when an incomplete capture leaves those checks unobserved. The calls are optional evidence here: without
@@ -667,7 +682,7 @@ def _agent_turn_hollow(
     findings = []
     unavailable: PayloadUnavailable | None = None
     for step, turn in zip(_agent_steps(trajectory), trajectory.get("turns") or [], strict=True):
-        if step.has_message or step.has_tool_calls:
+        if step.has_message or step.has_tool_calls or (turn.get("invocation_id") in subagents) is not subagent:
             continue
         if not incomplete:
             try:
@@ -679,7 +694,7 @@ def _agent_turn_hollow(
                 continue
         findings.append(
             Finding(
-                check="agent_turn_hollow",
+                check=check,
                 subject=subject,
                 locator=step.locator,
                 detail={"reason": "agent turn has no message or tool calls"},
@@ -1144,6 +1159,9 @@ _ROLLOUT_CHECKS: dict[
     ),
     "agent_turn_hollow": lambda record, trajectory, bindings, subject: _agent_turn_hollow(
         trajectory, bindings, subject
+    ),
+    "subagent_turn_hollow": lambda record, trajectory, bindings, subject: _agent_turn_hollow(
+        trajectory, bindings, subject, subagent=True
     ),
     "model_call_zero_completion_tokens": lambda record, trajectory, bindings, subject: (
         _model_call_zero_completion_tokens(bindings, subject)
