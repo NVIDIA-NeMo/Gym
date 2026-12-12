@@ -331,7 +331,12 @@ the adapter copies back (`events_exclude`). Pi's raw stdout in the session direc
 ## Results and limits
 
 Responses retain thinking text, tool calls/results, and Pi-reported usage, including cached
-input tokens. Model limits and timeouts preserve gradable partial work after successful agent close.
+input tokens and the summary call of each compaction, which Pi reports when the compaction ends. Model limits and
+timeouts preserve gradable partial work after successful agent close. Such a run is returned `incomplete` with the
+limit as its cause in `metadata.ng_agent_outcome`: `agent_timeout` when `timeout` stopped a run that was still
+working, `model_context_limit` when the context window ended it (a model request above the window, or a last reply
+cut below `max_output_tokens`, since Pi asks for fewer output tokens when the window leaves less room), and
+`model_output_limit` when the last reply stopped at `max_output_tokens`.
 Reported provider errors retain partial output and a classified cause for the Environment Server to decide grading and episode retries; independent runtime failures remain execution errors;
 they must not be reported as incorrect solutions. When Pi's overflow recovery, including its recovery of a `length`
 reply cut below the output cap, fails on its compaction call, the run is reported as a provider error with an
