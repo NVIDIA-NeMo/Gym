@@ -145,6 +145,8 @@ def _benchmark_config_name(rel_config_path: Path) -> str:
 def _is_benchmark_config(config_path: Path) -> bool:
     """True if the config declares exactly one `type: benchmark` dataset in its own structure.
 
+    Benchmark manifests are catalog metadata even when their filename is customized.
+
     A raw single-file parse (no `config_paths`/interpolation resolution), so it's format-agnostic and can't
     fail on includes. Declaring several makes it an eval suite rather than a benchmark: there is no single
     name, agent, or repeat count to catalog it under, so it is not a valid `--benchmark` argument. An
@@ -161,7 +163,11 @@ def _is_benchmark_config(config_path: Path) -> bool:
         return 0
 
     try:
-        return count(yaml.safe_load(config_path.read_text(errors="ignore"))) == 1
+        config = yaml.safe_load(config_path.read_text(errors="ignore"))
+        # Alternate manifest filenames are metadata, even when they describe one benchmark dataset.
+        if isinstance(config, dict) and config.get("kind") == "benchmark" and "config_path" in config:
+            return False
+        return count(config) == 1
     except yaml.YAMLError:
         return True
 
