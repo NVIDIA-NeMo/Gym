@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 
 import pytest
 from fastapi import HTTPException
-from nooa_bench.gym import GymEpisode, ModelCallRecord, ToolCallRecord
+from nooa_bench.gym import CompactionRecord, GymEpisode, ModelCallRecord, ToolCallRecord
 
 from nemo_gym.base_responses_api_agent import AgentSeedSessionRequest, AgentSessionSetupError
 from nemo_gym.config_types import ModelServerRef
@@ -202,6 +202,30 @@ def test_a_summary_that_was_not_applied_is_failed_or_aborted_by_what_came_after(
         if r.kind == "context_compaction"
     }
     assert outcomes == {"early": "failed", "late": "aborted"}
+
+
+def test_a_retried_summary_is_one_event_that_lists_both_helper_calls():
+    """The answer a summarizer could not use and its retry are one applied summary, not a failed one too."""
+    state = NOOAThinSession(
+        request=AgentSeedSessionRequest.model_validate(
+            {
+                "agent_session_id": "s",
+                "episode_id": {"rollout_id": "r-0"},
+                "task_id": {"task_id": "t", "taskset": "probe"},
+            }
+        )
+    )
+    episode = _episode()
+    episode.model_calls[1].started_at, episode.model_calls[1].completed_at = 8.0, 9.0
+    for response_id, started in (("first", 2.0), ("retry", 4.0)):
+        answer = {"id": response_id, "output": [MESSAGE], "usage": USAGE}
+        episode.model_calls.append(
+            ModelCallRecord("inv", {"input": []}, answer, 200, started, started + 1.5, purpose="compaction")
+        )
+    episode.compactions = [CompactionRecord("inv", "automatic", "the summary", [], 6.0, helper_response_id="retry")]
+    state.episode = episode
+    events = [r for r in _agent()._evidence(state).records if r.kind == "context_compaction"]
+    assert [(e.outcome, [m.response_id for m in e.model_calls]) for e in events] == [("completed", ["first", "retry"])]
 
 
 def test_evidence_without_an_episode_records_a_gap():

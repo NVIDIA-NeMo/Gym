@@ -979,6 +979,36 @@ class NOOAThinAgent(SimpleResponsesAPIAgent):
         def helper(response_id: str) -> list[ModelCallRef]:
             return [ModelCallRef(model_ref=self.config.model_server, response_id=response_id)]
 
+        # A summary may take more than one helper call: an answer the summarizer could not use, then a
+        # retry. An unused helper call belongs to the summary of the next helper call when no policy call
+        # started between them; it is listed with that summary's model calls, not as a summary of its own.
+        applied = {c.helper_response_id for c in getattr(episode, "compactions", [])}
+        policy_starts = sorted(
+            c.started_at for c in episode.model_calls if getattr(c, "purpose", "policy") == "policy"
+        )
+        helpers = sorted(
+            (
+                c
+                for c in episode.model_calls
+                if getattr(c, "purpose", "policy") == "compaction" and c.response and c.response.get("id")
+            ),
+            key=lambda c: c.started_at,
+        )
+        earlier_attempts: dict[str, list[str]] = {}
+        unused = []
+        pending: list[str] = []
+        for call, following in zip(helpers, [*helpers[1:], None]):
+            response_id = str(call.response["id"])
+            if response_id in applied:
+                earlier_attempts[response_id], pending = pending, []
+            elif following is not None and not any(
+                call.started_at < start < following.started_at for start in policy_starts
+            ):
+                pending.append(response_id)
+            else:
+                unused.append((call, [*pending, response_id]))
+                pending = []
+
         compactions = [
             ContextCompactionObservation(
                 invocation_id=c.invocation_id,
@@ -986,30 +1016,28 @@ class NOOAThinAgent(SimpleResponsesAPIAgent):
                 outcome="completed",
                 observed_at=c.at,
                 summary=c.summary,
-                model_calls=helper(c.helper_response_id) if c.helper_response_id else [],
+                model_calls=[
+                    ref
+                    for response_id in [*earlier_attempts.get(c.helper_response_id, []), c.helper_response_id]
+                    for ref in helper(response_id)
+                ]
+                if c.helper_response_id
+                else [],
             )
             for c in getattr(episode, "compactions", [])
         ]
-        # A helper call whose summary was never applied still is not a policy turn. It is "aborted" when the
-        # run ended before the summary could be applied (no policy call started after it), and "failed" when
-        # the agent went on without it.
-        applied = {c.helper_response_id for c in getattr(episode, "compactions", [])}
-        last_policy_start = max(
-            (c.started_at for c in episode.model_calls if getattr(c, "purpose", "policy") == "policy"), default=0.0
-        )
+        # A summary that was never applied still is not a policy turn. It is "aborted" when the run ended
+        # before it could be applied (no policy call started after it), and "failed" when the agent went on
+        # without it.
         compactions += [
             ContextCompactionObservation(
-                invocation_id=c.invocation_id,
+                invocation_id=call.invocation_id,
                 trigger="automatic",
-                outcome="failed" if last_policy_start > (c.completed_at or 0.0) else "aborted",
-                observed_at=c.completed_at,
-                model_calls=helper(str(c.response["id"])),
+                outcome="failed" if policy_starts and policy_starts[-1] > (call.completed_at or 0.0) else "aborted",
+                observed_at=call.completed_at,
+                model_calls=[ref for response_id in response_ids for ref in helper(response_id)],
             )
-            for c in episode.model_calls
-            if getattr(c, "purpose", "policy") == "compaction"
-            and c.response
-            and c.response.get("id")
-            and str(c.response["id"]) not in applied
+            for call, response_ids in unused
         ]
         return AgentObservationBundle(
             schema_version="2.0", source="nooa", records=[*invocations.values(), *tools, *compactions], gaps=gaps
