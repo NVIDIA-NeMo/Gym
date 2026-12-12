@@ -15,7 +15,7 @@ from nemo_gym.sandbox import SandboxExecResult
 from responses_api_agents.nooa_agent import app as app_module
 from responses_api_agents.nooa_agent.app import NOOAAgent
 from responses_api_agents.nooa_agent.termination import NOOATerminationReason
-from responses_api_agents.nooa_agent.tests.test_app import request, seed
+from responses_api_agents.nooa_agent.tests.test_app import request, result, seed
 from responses_api_agents.nooa_agent.tests.test_config import agent_config, invocation_config
 from responses_api_agents.nooa_agent.tests.test_sandbox_runner import MemorySandbox, complete_files
 
@@ -406,6 +406,30 @@ async def test_seed_wires_resolved_endpoint_runtime_and_limits_into_one_runner(s
     await instance.seed_agent_session(request(), body)
     assert instance._require_agent_session("session").runner is runner
     connect.assert_awaited_once()
+    await close(instance)
+
+
+_SPAN = "/ng-trace/00-" + "a" * 32 + "-" + "b" * 16 + "-01"
+
+
+async def test_traced_activation_names_its_span_after_the_rollout_prefix(setup, monkeypatch) -> None:
+    # While traces export, a span in the session's base URL put /ng-trace/ before the route's /ng-rollout/, and the
+    # model server refused every call from the sandbox with 404 "ng-rollout segment out of order or repeated".
+    monkeypatch.setattr("nemo_gym.client.server_client.trace_context_path_segment", lambda: _SPAN)
+    spans = iter([_SPAN, _SPAN.replace("b" * 16, "c" * 16)])
+    monkeypatch.setattr(app_module, "trace_context_path_segment", lambda: next(spans))
+    instance, _, _, _ = setup
+    await instance.seed_agent_session(request(), seed(sandbox_access=access()))
+    state = instance._require_agent_session("session")
+    assert state.runner.model_base_url == "http://model:8000"
+    run = AsyncMock(return_value=result())
+    state.runner.run = run
+    body = NeMoGymResponseCreateParamsNonStreaming(input="task")
+    first = await instance.responses(request(session_id="session"), body)
+    # A retry under another span joins the running activation instead of conflicting with it.
+    assert await instance.responses(request(session_id="session"), body) == first
+    run.assert_awaited_once()
+    assert run.await_args.args[0].model_url_path == f"/ng-rollout/rollout-a2{_SPAN}/v1/responses"
     await close(instance)
 
 
