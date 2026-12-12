@@ -225,10 +225,24 @@ async def test_adapter_failure_keeps_saved_answer_and_resume_never_regenerates(t
                     ),
                     server_client=client(),
                 )
+                judge_text = "<points>0</points>" if case == "broken_zero" else "unusable verdict"
+                judge_reply = NeMoGymResponse.model_validate(
+                    MODEL_REPLY
+                    | {
+                        "id": "scripted-judge-response",
+                        "output": [
+                            {
+                                "type": "message",
+                                "id": "verdict",
+                                "content": [{"type": "output_text", "text": judge_text}],
+                            }
+                        ],
+                    }
+                )
                 monkeypatch.setattr(
                     resource,
                     "_call_judge",
-                    AsyncMock(return_value="<points>0</points>" if case == "broken_zero" else "unusable verdict"),
+                    AsyncMock(return_value=judge_reply),
                 )
                 row.update(problem="False claim", original_problem="Original claim")
             elif case == "gdp":

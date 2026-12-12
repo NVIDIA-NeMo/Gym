@@ -122,6 +122,7 @@ from nemo_gym.core.failure_kinds import (
     PROVIDER_CREDENTIALS_REJECTED,
     PROVIDER_QUOTA_EXHAUSTED,
     TRANSPORT_PEER_DROP,
+    FailureClassificationConfig,
     is_namespaced,
     is_registered,
     quota_reset_text,
@@ -179,6 +180,8 @@ from nemo_gym.rollouts.rollout_recovery import (
     config_identity_path_for,
     has_only_intentional_gaps,
     is_answered_agent_deadline,
+    is_infrastructure_agent_timeout,
+    is_policy_deadline_zero,
     is_terminal_failure,
     load_resubmit_offset,
     manifest_path_for,
@@ -186,6 +189,7 @@ from nemo_gym.rollouts.rollout_recovery import (
     observed_elapsed,
     resume_drift_path_for,
     run_lock,
+    saved_failure_classification,
     unsettled_masked_note,
 )
 from nemo_gym.rollouts.rollout_recovery import (
@@ -732,6 +736,8 @@ def _episode_record(response: Dict[str, Any]) -> Dict[str, Any]:
             NG_TERMINAL_KEY: bool(failure.get("terminal", False)),
             "_ng_failure_message": failure.get("failure_reason"),
         }
+        if record[NG_TERMINAL_KEY] and failure.get("counts_as_zero") is True:
+            record[NG_FAILURE_COUNTS_AS_ZERO_KEY] = True
         if failure_kind:
             # Every Environment Server failure was routed as this class before its kind became the class.
             # Keep it as the legacy class, so existing selectors such as count_failure_classes_as_zero still match.
@@ -982,6 +988,7 @@ async def enrich_run_result(
     rollout_latency_ms: Optional[float] = None,
     delete_capture: bool = False,
     trajectory_schema_version: Literal["1.0", "2.0"] = "1.0",
+    failure_classification: FailureClassificationConfig | None = None,
 ) -> dict[str, Any]:
     """Attach a finished rollout's collected evidence to its ``/run`` result, in place.
 
@@ -1011,6 +1018,7 @@ async def enrich_run_result(
         rollout_latency_ms=rollout_latency_ms,
         delete_capture=delete_capture,
         trajectory_schema_version=trajectory_schema_version,
+        failure_classification=failure_classification,
     )
     _start_capture_deletion(snapshot)
     return result
@@ -1033,6 +1041,7 @@ async def _enrich_run_result(
     rollout_latency_ms: Optional[float] = None,
     delete_capture: bool = False,
     trajectory_schema_version: Literal["1.0", "2.0"] = "1.0",
+    failure_classification: FailureClassificationConfig | None = None,
 ) -> Optional[CaptureSnapshot]:
     """``enrich_run_result`` without the deletion: the snapshot of the capture to delete once the result is safe."""
     if not isinstance(result, dict):
@@ -1132,6 +1141,16 @@ async def _enrich_run_result(
 
     # Assembles ng_perf from ng_trajectory when observability is enabled.
     _attach_ng_perf(result, observability_enabled=observability_enabled, rollout_latency_ms=rollout_latency_ms)
+
+    # Only collection has the captured model-call evidence needed to settle a policy deadline zero.
+    if is_policy_deadline_zero(result) and is_infrastructure_agent_timeout(
+        result, classification=failure_classification
+    ):
+        del result[NG_FAILURE_COUNTS_AS_ZERO_KEY]
+        result[NG_TERMINAL_KEY] = False
+        failure_record = result.get("_ng_failure_record")
+        if isinstance(failure_record, dict) and isinstance(failure_record.get("failure"), dict):
+            failure_record["failure"]["terminal"] = False
 
     return snapshot if delete_capture and safe_to_delete else None
 
@@ -1360,10 +1379,21 @@ def _shard_record(
     return record
 
 
-def _reflect_enrichment(result: Any, record: Dict[str, Any]) -> None:
+def _reflect_enrichment(result: Any, record: dict[str, Any]) -> None:
     """Add a stored record's enrichment and identity keys to the reply ``run_examples`` returns in its own shape."""
     if record is result or not isinstance(result, dict):
         return
+    if record.get(NG_TERMINAL_KEY) is False:
+        if result.get(NG_TERMINAL_KEY) is True and result.get(NG_FAILURE_COUNTS_AS_ZERO_KEY) is True:
+            del result[NG_FAILURE_COUNTS_AS_ZERO_KEY]
+            result[NG_TERMINAL_KEY] = False
+        elif (
+            isinstance(failure := result.get("failure"), dict)
+            and failure.get("terminal") is True
+            and failure.get("counts_as_zero") is True
+        ):
+            del failure["counts_as_zero"]
+            failure["terminal"] = False
     # Enrichment already made one projection decision over the collected evidence.
     # Reflect that decision into existing nested producer slots instead of running
     # ID restoration again without the collector's complete join/collision evidence.
@@ -4579,7 +4609,6 @@ class RolloutCollectionHelper(BaseModel):
             has_recorded_grade,
             has_saved_generation,
             has_unclassified_execution_failure,
-            is_infrastructure_agent_timeout,
             keeps_partial_response,
         )
 
@@ -4856,6 +4885,7 @@ executions → not run again (left to recovery)
             model_server_config=lambda: identity_client.global_config_dict,
         )
         capture_dirs = model_call_capture_dirs_from_config(global_config)
+        failure_classification = saved_failure_classification(output_fpath)
         # The post-run health check times failed rollouts from the same captures.
         self._health_capture_dirs = capture_dirs
         observability_enabled = observability_enabled_from_config(global_config)
@@ -5226,6 +5256,7 @@ executions → not run again (left to recovery)
                     trajectory_schema_version=ModelCallCaptureConfig.model_validate(
                         global_config.get("model_call_capture") or {}
                     ).trajectory_schema_version,
+                    failure_classification=failure_classification,
                 )
                 if row_media == "reference":
                     # Before anything reads or keeps the record, so the row, the retained result and the upload

@@ -11,6 +11,46 @@ All third-party software is used without modification unless otherwise noted
 
 ---
 
+## MathArena October prompts
+
+The prompt templates in `benchmarks/arxivmath_1026/prompts/` and
+`benchmarks/brokenarxiv_1026/prompts/` adapt the `instruction` fields of
+`configs/competitions/arxiv/september.yaml` and
+`configs/competitions/arxiv_false/september.yaml` in
+[eth-sri/matharena](https://github.com/eth-sri/matharena/tree/d98156fa67822629b7554faabeeea5682f4ad0ca),
+revision `d98156fa67822629b7554faabeeea5682f4ad0ca`, under MIT. The October
+output datasets record the additional sandbox resource limits. The Gym
+templates substitute the task text and support Gym's optional system prompt.
+The deadline text in `benchmarks/arxiv_october_execution.yaml` adapts
+`harness_config.time_limit_prompt` from the same BrokenArXiv source config.
+`resources_servers/false_statement_judge/prompts/judge_0_3.yaml` adapts
+`override.judge_prompt` from `configs/judges/arxiv_judge_gemini_38_flash.yaml`
+at the same revision by renaming the template fields.
+`resources_servers/math_correctness_llm_judge/prompts/matharena.yaml` uses
+`override.judge_prompt` from `configs/judges/answer_judge.yaml` at the same revision.
+
+> MIT License
+>
+> Copyright (c) 2024 SRI Lab, ETH Zurich
+>
+> Permission is hereby granted, free of charge, to any person obtaining a copy
+> of this software and associated documentation files (the "Software"), to deal
+> in the Software without restriction, including without limitation the rights
+> to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+> copies of the Software, and to permit persons to whom the Software is
+> furnished to do so, subject to the following conditions:
+>
+> The above copyright notice and this permission notice shall be included in all
+> copies or substantial portions of the Software.
+>
+> THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+> IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+> FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+> AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+> LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+> OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+> SOFTWARE.
+
 ## WildClawBench instruction prefix
 
 `responses_api_agents/wildclawbench_agent/worker.py` retains the actor instruction

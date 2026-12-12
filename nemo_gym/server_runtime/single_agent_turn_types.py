@@ -107,6 +107,7 @@ class SingleAgentTurnFailure(EpisodeFailure):
     """Extend the shared failure with any usable agent response and agent evidence for diagnostics."""
 
     partial_response: NeMoGymResponse | None = None
+    counts_as_zero: bool = Field(default=False, exclude_if=lambda value: not value)
     agent_observations: AgentObservationBundle | None = None
     # The harness's own turns from its session close, when the run failed after taking some: rollout collection
     # keeps them on the failure row as it does on a result, instead of rebuilding turns from the captured calls.

@@ -13,6 +13,7 @@ from pydantic import ValidationError
 
 from nemo_gym.client.http_client import raise_boundary_failure
 from nemo_gym.core.failure_records import (
+    EnvironmentFailureDetails,
     FailureEvent,
     ModelFailureDetails,
     SandboxFailureDetails,
@@ -23,11 +24,13 @@ from nemo_gym.rollouts.rollout_collection import _episode_record
 
 
 @pytest.mark.parametrize(
-    "boundary,details",
+    "boundary,kind,operation,details",
     [
-        ("sandbox", SandboxFailureDetails()),  # Creation failed before a sandbox ID existed.
+        ("sandbox", "provider_unavailable", "create", SandboxFailureDetails()),
         (
             "sandbox",
+            "provider_unavailable",
+            "exec",
             SandboxFailureDetails(
                 sandbox_id="sb-1",
                 execution_id="exec-1",
@@ -36,16 +39,22 @@ from nemo_gym.rollouts.rollout_collection import _episode_record
                 exit_code=137,
             ),
         ),
-        ("model", ModelFailureDetails(provider_request_id="request-1", request_upload_complete=True)),
-        ("model", None),
+        (
+            "model",
+            "model_request_error",
+            "model_request",
+            ModelFailureDetails(provider_request_id="request-1", request_upload_complete=True),
+        ),
+        ("model", "model_request_error", "model_request", None),
+        ("environment", "agent_timeout", "episode", EnvironmentFailureDetails(policy_deadline_seconds=600)),
     ],
 )
-async def test_details_survive_exception_chain_http_and_collection(boundary, details, tmp_path):
+async def test_details_survive_exception_chain_http_and_collection(boundary, kind, operation, details, tmp_path):
     inner = NgFailureEvent(
         boundary=boundary,
-        failure_kind="provider_unavailable" if boundary == "sandbox" else "model_request_error",
+        failure_kind=kind,
         failure_reason="Observed failure",
-        operation="exec" if boundary == "sandbox" else "model_request",
+        operation=operation,
         details=details,
     )
     try:

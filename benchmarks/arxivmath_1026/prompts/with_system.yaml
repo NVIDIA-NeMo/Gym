@@ -1,0 +1,38 @@
+# SPDX-FileCopyrightText: Copyright (c) 2024 SRI Lab, ETH Zurich
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0 AND MIT
+
+# Adapted from the MIT-licensed `instruction` at
+# https://github.com/eth-sri/matharena/blob/d98156fa67822629b7554faabeeea5682f4ad0ca/configs/competitions/arxiv/september.yaml
+# and checked against the October rollout prompts. See ATTRIBUTIONS.md.
+
+system: |-
+  Your response should be in the following format:
+  Explanation: {{your explanation for your final answer}}
+  Exact Answer: {{your succinct, final answer}}
+  Confidence: {{your confidence score between 0% and 100% for your answer}}
+
+user: |-
+  You are given the task of solving an open problem.
+  You are to really attempt a solution to this problem, regardless of the fact it is open.
+  Don't worry about claiming a solution to an open problem, I will verify everything you do.
+  Put the final answer you find within \boxed{{}}.
+
+  ## Execution environment
+  Your Docker container has a CPU quota equivalent to 4 CPUs, 12 GiB of RAM,
+  and a combined limit of 768 processes and threads.
+  You have shell commands, Python 3 (`python` and `python3`), Node.js (`node`), and
+  SageMath 9.5 (`sage`). Python includes NumPy, SciPy, SymPy, NetworkX, pandas,
+  scikit-learn, gmpy2, and Z3. Use `sage -c '...'` for Sage expressions, or
+  `sage -python script.py` with `from sage.all import *` for Sage-enabled Python.
+
+  There is no public internet access or web search. Do not try to access websites,
+  remote APIs, or install packages. `/work` is your writable working directory and starts empty. Installed libraries can be read elsewhere.
+  The main challenge is mathematical reasoning. Therefore, the tools might not even be necessary.
+  Use them only if you think they will help you solve the problem.
+
+  You are scored on whether or not you get the final answer correct.
+  If you cannot find a solution, make a best guess and explain your reasoning. If your guess is correct, you will get full credit.
+
+
+  {question}

@@ -1,0 +1,52 @@
+# SPDX-FileCopyrightText: Copyright (c) 2024 SRI Lab, ETH Zurich
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0 AND MIT
+
+# The time-limit wording comes from the MIT-licensed `harness_config.time_limit_prompt` at
+# https://github.com/eth-sri/matharena/blob/d98156fa67822629b7554faabeeea5682f4ad0ca/configs/competitions/arxiv_false/september.yaml
+# and matches the October release traces. See ATTRIBUTIONS.md.
+config_paths:
+  - responses_api_agents/codex_agent/configs/profiles/benchmark.yaml
+
+sandbox:
+  opensandbox:
+    setup:
+      commands:
+        - >-
+          test "$(cat /sys/fs/cgroup/pids.max)" = 768 ||
+          { echo "October ArXiv benchmarks require cgroup v2 pids.max=768" >&2; exit 1; }
+
+codex_agent:
+  responses_api_agents:
+    codex_agent:
+      timeout: 43200
+      sandbox_runtime_dir: /opt/codex-runtime
+      sandbox_config:
+        image: ${oc.env:ARXIV_OCTOBER_SANDBOX_IMAGE}
+        ttl_s: 46800
+        workdir: /work
+        resources:
+          cpu: 4
+          memory_mib: 12288
+        entrypoint: [sleep, infinity]
+
+arxiv_october_environment_server:
+  environment_servers:
+    single_agent_turn_legacy:
+      entrypoint: app.py
+      resources_server:
+        type: resources_servers
+        name: ???
+      agent_server:
+        type: responses_api_agents
+        name: ???
+      # Each preset caps admission at Codex's capacity. Queue before sandbox setup and the solver deadline.
+      queue_timeout_seconds: 86400
+      default_episode_timeout_seconds: null
+      policy_deadline_seconds: 43200
+      policy_deadline_prompt: |-
+        ## Time limit
+        You have at the very most 12 hours to finish this question, including tool use and any continuations.
+        This attempt started at {run_started_at}. Your deadline is {run_deadline_at}.
+        These timestamps are in UTC. You can check the current time with `date -u`; submit your final answer before the deadline.
+        Exceeding the time limit counts as incorrect.
