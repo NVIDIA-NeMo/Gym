@@ -23,7 +23,9 @@ The default `instruction_backend: english` preserves the original evaluator.
 
 The dataset can be found at https://huggingface.co/datasets/nvidia/Nemotron-RL-instruction_following 
 
-The instruction checkers come from [verifiable-instructions](https://github.com/abukharin-nv/verifiable-instructions), except `count:counting_composition` and `count:count_unique`, which are scored by the local checkers in `counting_composition.py` and `count_unique.py`. The upstream checkers count punctuation tokens as words: `count:counting_composition` counted the period that ends each sentence toward the words per sentence (and split paragraphs on `***` although the instruction asks for `* * *`), and `count:count_unique` treated the second sentence-ending period or comma as a repeated word. Both rejected responses that followed the instruction.
+The instruction checkers come from [verifiable-instructions](https://github.com/abukharin-nv/verifiable-instructions) with local overrides. The local checkers in `counting_composition.py` and `count_unique.py` score `count:counting_composition` and `count:count_unique`. The upstream checkers count punctuation tokens as words: `count:counting_composition` counted the period that ends each sentence toward the words per sentence (and split paragraphs on `***` although the instruction asks for `* * *`), and `count:count_unique` treated the second sentence-ending period or comma as a repeated word. Both rejected responses that followed the instruction.
+
+The local `copy:repeat_phrase` checker in `repeat_phrase.py` requires a one-word replacement in every occurrence. The dependency only required a replacement in the last occurrence, so it accepted an unchanged phrase before a valid replacement.
 
 ### Example dataset row (dataset format)
 ```json

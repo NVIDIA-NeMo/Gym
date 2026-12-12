@@ -40,16 +40,18 @@ from resources_servers.instruction_following.indicifeval import (
     aggregate_scores,
     score_response,
 )
+from resources_servers.instruction_following.repeat_phrase import RepeatPhraseChecker
 
 
 # The upstream count:counting_composition and count:count_unique checkers count punctuation tokens as
 # words, so responses that follow their instruction fail (https://github.com/NVIDIA-NeMo/Gym/issues/4613,
-# https://github.com/NVIDIA-NeMo/Gym/issues/5067). Both are replaced by local fixes. Every other
-# instruction uses the upstream checker unchanged.
+# https://github.com/NVIDIA-NeMo/Gym/issues/5067). The upstream copy:repeat_phrase checker only
+# requires a replacement in the final occurrence. All three use local fixes.
 INSTRUCTION_DICT = {
     **instructions_registry.INSTRUCTION_DICT,
     "count:counting_composition": CountingCompositionChecker,
     "count:count_unique": CountUniqueChecker,
+    "copy:repeat_phrase": RepeatPhraseChecker,
 }
 
 
