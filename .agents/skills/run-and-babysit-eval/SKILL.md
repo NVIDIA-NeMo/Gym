@@ -15,4 +15,8 @@ description: >
 
 # Run a Gym Evaluation to Its Result
 
+For failure-handling changes, consult [failure-contracts](../failure-contracts/SKILL.md). It describes
+the strongly recommended shared path and its consumer benefits; alternatives can still merge, and
+deviation alone is not a blocker.
+
 Follow the [original evaluation workflow](../../../skills/nemo-gym-run-and-babysit-eval/SKILL.md).
