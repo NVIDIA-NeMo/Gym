@@ -8466,15 +8466,20 @@ class TestRolloutCollection:
 
         store = CaptureStore(capture_dir)
         store.record("0-0", {"model_call_id": "stale", "dialect": "responses", "request": {}, "response": {}})
+        dispatched_keys = []
 
         class Helper(RolloutCollectionHelper):
             def _run_examples_with_metadata(self, examples, *args, **kwargs):
+                if not examples:
+                    return []
                 [example] = examples
                 assert example[TASK_INDEX_KEY_NAME] == 0 and example[ROLLOUT_INDEX_KEY_NAME] == 0
-                assert store.read("0-0") == []
+                key = maybe_rollout_id_from_run_body(example)
+                assert key is not None and store.read(key) == []
+                dispatched_keys.append(key)
                 request = {"input": [{"type": "input_image", "image_url": "data:image/png;base64,secret"}]}
                 store.record(
-                    "0-0",
+                    key,
                     {"model_call_id": "fresh", "dialect": "responses", "request": request, "response": {}},
                 )
                 future = Future()
@@ -8483,7 +8488,7 @@ class TestRolloutCollection:
                     result["ng_trajectory"] = {
                         "schema_version": "1.0",
                         "task_id": "0",
-                        "rollout_id": "0-0",
+                        "rollout_id": key,
                         "gaps": [{"code": "multimodal_history_redacted"}],
                     }
                 future.set_result(_CompletedRollout(row=example, result=result, rollout_latency_ms=None))
@@ -8491,7 +8496,13 @@ class TestRolloutCollection:
 
         results = await Helper().run_from_config(config)
 
-        assert [exchange["model_call_id"] for exchange in store.read("0-0")] == ["fresh"]
+        [key] = dispatched_keys
+        if resume_from_cache:
+            assert key == "0-0"
+        else:
+            assert key != "0-0"
+            assert [call["model_call_id"] for call in store.read("0-0")] == ["stale"]
+        assert [exchange["model_call_id"] for exchange in store.read(key)] == ["fresh"]
         assert [call["model_call_id"] for call in results[0]["ng_model_call_capture"]["calls"]] == ["fresh"]
         trajectory_request = results[0]["ng_trajectory"]["model_calls"][0]["request"]
         trajectory_response = results[0]["ng_trajectory"]["model_calls"][0]["response"]
@@ -8500,9 +8511,65 @@ class TestRolloutCollection:
         else:
             assert trajectory_request["input"][0]["type"] == "input_image" and trajectory_response == {}
         assert "request" not in results[0]["ng_model_call_capture"]["calls"][0]
-        assert store.read("0-0")[0]["request"]["input"][0]["type"] == "input_image"
+        assert store.read(key)[0]["request"]["input"][0]["type"] == "input_image"
         if redact_payloads:
             assert "data:image/png;base64,secret" not in orjson.dumps(results[0]).decode()
+
+        if not resume_from_cache:
+            # Strict recovery of the first evaluation must still recognize its completed row.
+            resumed = config.model_copy(update={"resume_from_cache": True, "allow_unsafe_resume": False})
+            await Helper().run_from_config(resumed)
+            assert dispatched_keys == [key]
+
+    @pytest.mark.usefixtures("empty_global_config")
+    async def test_concurrent_collections_keep_their_own_model_calls(self, tmp_path, monkeypatch):
+        from nemo_gym.models.model_call_capture import CaptureStore
+
+        store = CaptureStore(tmp_path / "captures")
+        monkeypatch.setattr(
+            nemo_gym.rollouts.rollout_collection,
+            "get_global_config_dict",
+            lambda: {"observability_enabled": True, "model_call_capture_dir": str(tmp_path / "captures")},
+        )
+        source = tmp_path / "input.jsonl"
+        source_row = {"responses_create_params": {"input": []}, AGENT_REF_KEY_NAME: {"name": "agent"}}
+        source.write_bytes(orjson.dumps(source_row) + b"\n")
+        first_call = asyncio.Event()
+        second_call = asyncio.Event()
+
+        async def collect(name):
+            class Helper(RolloutCollectionHelper):
+                def _run_examples_with_metadata(self, examples, *args, **kwargs):
+                    [row] = examples
+
+                    async def dispatch():
+                        key = maybe_rollout_id_from_run_body(row)
+                        store.record(
+                            key, {"model_call_id": name, "dialect": "responses", "request": {}, "response": {}}
+                        )
+                        if name == "first":
+                            first_call.set()
+                            await second_call.wait()
+                        else:
+                            second_call.set()
+                        return _CompletedRollout(row=row, result={"response": {"usage": {}}}, rollout_latency_ms=None)
+
+                    return [dispatch()]
+
+            if name == "second":
+                await first_call.wait()
+            config = RolloutCollectionConfig(
+                input_jsonl_fpath=str(source),
+                output_jsonl_fpath=str(tmp_path / f"{name}.jsonl"),
+                disable_aggregation=True,
+            )
+            [result] = await Helper().run_from_config(config)
+            return [call["model_call_id"] for call in result["ng_model_call_capture"]["calls"]]
+
+        assert await asyncio.wait_for(asyncio.gather(collect("first"), collect("second")), 10) == [
+            ["first"],
+            ["second"],
+        ]
 
     @pytest.mark.parametrize("keep_copies", [False, True])
     @pytest.mark.usefixtures("empty_global_config")

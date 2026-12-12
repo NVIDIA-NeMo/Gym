@@ -1421,6 +1421,9 @@ class RunManifest(BaseModel):
         _CONFIG_IDENTITIES[config_digest] = _without_null_defaults(identity)
         return manifest
 
+    def with_materialized_rows(self, rows: list[dict]) -> "RunManifest":
+        return self.model_copy(update={"materialized_digest": _digest(rows)})
+
     def matches_config(self, saved_digest: str) -> bool:
         """Whether a saved configuration digest names this configuration, in this or an earlier recorded form."""
         return saved_digest == self.config_digest or saved_digest in _LEGACY_CONFIG_DIGESTS.get(self.config_digest, {})
