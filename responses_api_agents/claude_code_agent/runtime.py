@@ -114,8 +114,12 @@ async def cached_binary(version: str, target: str, *, expected: str | None = Non
             return path, checksum
         temporary = path.with_name(".claude-" + uuid4().hex)
         try:
+            # The binary is about 300 MB: bound a stalled connection, not the whole download, which a fixed total
+            # ends on a slow link, for every session that waits on this lock. The caller's seed bounds the wait.
             async with await request(
-                "GET", base + "/" + target + "/claude", timeout=ClientTimeout(total=180)
+                "GET",
+                base + "/" + target + "/claude",
+                timeout=ClientTimeout(total=None, sock_connect=30, sock_read=60),
             ) as response:
                 response.raise_for_status()
                 with temporary.open("wb") as output:
