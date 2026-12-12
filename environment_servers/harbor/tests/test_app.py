@@ -77,6 +77,7 @@ from nemo_gym.agents import AGENT_OUTCOME_METADATA_KEY, AgentOutcomePolicyConfig
 from nemo_gym.client import ServerClient
 from nemo_gym.config import AggregateMetricsRequest
 from nemo_gym.core import ModelCallSampling, NgFailureEvent, RequestFailureLog, encode_model_sampling, failure_kinds
+from nemo_gym.core.failure_transport import SCORED_DESPITE_FAILURE_OPERATION
 from nemo_gym.data.tasks.harbor import (
     BUILT_IMAGES_FILE,
     DIGEST_KEY,
@@ -2033,11 +2034,16 @@ class TestVerify:
             test_result=SandboxExecResult(stdout="", stderr="", return_code=137),
             test_elapsed=120,
         )
-        _, _, _, response = await self.verified(tmp_path, monkeypatch, sandbox)
+        with RequestFailureLog.capture() as log:
+            _, _, _, response = await self.verified(tmp_path, monkeypatch, sandbox)
         result = response.result
         assert result.reward == 0.0 and result.mask_sample is False
         assert result.failure_kind == "harbor:verifier_timeout"
         assert "still running" in result.failure_reason
+        [event] = log.report.events.values()
+        assert event.operation == SCORED_DESPITE_FAILURE_OPERATION
+        assert event.failure_kind == result.failure_kind
+        assert event.failure_reason == result.failure_reason
 
     async def test_reward_written_before_the_kill_still_counts(self, tmp_path, monkeypatch):
         sandbox = FakeSandbox(
