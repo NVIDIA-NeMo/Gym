@@ -47,7 +47,7 @@ or caller recovery must start a new attempt. Cancellation still propagates.
 ```
 resources_servers/gym_v/
   __init__.py
-  app.py                  # GymVResourcesServer + DEFAULT_SYSTEM_PROMPT
+  app.py                  # GymVResourcesServer
   schemas.py              # Pydantic wire shapes
   _metadata.py            # JSON-safe Observation.metadata walker
   _observation.py         # observation_to_user_message + image_to_data_url
