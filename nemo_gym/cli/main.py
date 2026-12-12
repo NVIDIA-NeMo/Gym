@@ -487,6 +487,47 @@ def _reject_scratch_namespace_additions(overrides: list[str]) -> None:
             )
 
 
+def _check_host_resolved_values(raw: object, select: str | None, config_path: Path) -> None:
+    """Refuse a secret that submit would read from this machine's environment and write into the run's shareable
+    record, and a value whose use of that environment it cannot follow; note any other value read that way."""
+    from nemo_gym.config.config_types import ConfigError
+    from nemo_gym.orchestration.submit import host_resolved_values
+
+    selected = {name.strip() for name in select.split(",")} if select is not None else None
+    found = host_resolved_values(raw, selected=selected)
+
+    def describe(values: list) -> str:
+        return ", ".join(f"{'.'.join(value.path)} (${{oc.env:{value.variable}}})" for value in values)
+
+    secrets = [value for value in found if value.secret]
+    unfollowed = [value for value in found if not value.secret and not value.followed]
+    if secrets or unfollowed:
+        problems = [f"reads secrets from this machine's environment: {describe(secrets)}"] if secrets else []
+        if unfollowed:
+            problems.append(
+                "uses this machine's environment where submit cannot tell what it writes, such as in a reference "
+                f"path or through a resolver like `oc.decode`: {describe(unfollowed)}"
+            )
+        raise ConfigError(
+            f"Submit config '{config_path}' {'; it also '.join(problems)}. "
+            "Submit would write their values into the run's shareable record. Pass each one by reference instead. "
+            "In an `env` mapping, write `host:VAR`. In a benchmark's `run`, `prepare` or reverify `overrides`, add "
+            "`VAR: host:VAR` to `driver.env` and write `\\${oc.env:VAR}`, which the job resolves. Anywhere else, such "
+            "as a service's arguments or an export setting, add `VAR: host:VAR` to the `env` of the service or the "
+            "driver that uses it, so its process reads `VAR` from its environment, and leave the value out of the "
+            "field. A value submit cannot follow has no such reference: write the value itself, such as the number "
+            "or the reference it would choose. A run's record or `--resolve-only` output keeps the job's references "
+            "with their escape removed: escape them again, or queue the saved submission with "
+            "`gym job resubmit <id> <benchmark>`."
+        )
+    if others := [value for value in found if not value.secret and value.followed]:
+        print(
+            "Note: these values are read from this machine's environment and written into the run's shareable record: "
+            f"{describe(others)}. If one is a secret, pass it as `host:VAR` in an `env` mapping instead.",
+            file=sys.stderr,
+        )
+
+
 @exit_cleanly_on_config_error
 def _eval_submit(args: argparse.Namespace, overrides: list[str]) -> None:
     import rich
@@ -514,6 +555,8 @@ def _eval_submit(args: argparse.Namespace, overrides: list[str]) -> None:
     GlobalHydra.instance().clear()
     with initialize_config_dir(config_dir=str(config_path.parent), version_base=None):
         composed = compose(config_name=config_path.stem, overrides=overrides)
+    # Before resolving, while an escaped `\${...}` still tells a job-time reference from one resolved here.
+    _check_host_resolved_values(OmegaConf.to_container(composed, resolve=False), args.select, config_path)
     # Resolve interpolations (e.g. `${_scratch.value}`) before dropping scratch namespaces (root keys
     # prefixed with `_`) — any other unrecognized root key is a real typo and must reach SubmitConfig's
     # strict validation so it fails loudly instead of being silently dropped.

@@ -258,6 +258,28 @@ def test_render_service_command_log_file():
     assert "--output=logs/my_service-$SLURM_JOB_ID.log" in out
 
 
+def test_a_service_reads_a_secret_from_its_env_not_from_its_arguments(tmp_path):
+    """What submit's refusal advises for a service: its `env` reaches the process, so no argument has to carry it."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "srun").write_text('#!/bin/bash\nwhile [[ "$1" == --* ]]; do shift; done\nexec "$@"\n')
+    (bin_dir / "vllm").write_text(f'#!/bin/bash\nprintf %s "$GYM_TEST_KEY" > {tmp_path / "seen"}\n')
+    for stub in bin_dir.iterdir():
+        stub.chmod(0o755)
+    # A `host:` value is resolved at validation, so the service's env holds the value itself.
+    block = _render_service_command("vllm_model", None, "vllm serve model", env={"GYM_TEST_KEY": "sk-from-host"})
+
+    subprocess.run(
+        ["bash", "-c", f"{block}\nwait"],
+        env={"PATH": f"{bin_dir}:{os.environ['PATH']}", "SLURM_JOB_ID": "1"},
+        cwd=tmp_path,
+        check=True,
+    )
+
+    assert (tmp_path / "seen").read_text() == "sk-from-host"
+    assert "sk-from-host" not in block.split("srun", 1)[1]
+
+
 # ---------------------------------------------------------------------------
 # _build_vllm_command
 # ---------------------------------------------------------------------------
