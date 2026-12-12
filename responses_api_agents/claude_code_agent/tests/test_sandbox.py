@@ -370,6 +370,7 @@ async def test_native_events_outcome_and_shared_command_options(monkeypatch, tim
             workdir="/app",
             cleanup={"timed_out": timed_out, "return_code": code, "cleanup_confirmed": True},
             artifacts=None,
+            expired=False,
         ),
     )
     execute = AsyncMock(return_value=adapter.ClaudeCodeArtifacts(raw))
@@ -395,6 +396,8 @@ async def test_native_events_outcome_and_shared_command_options(monkeypatch, tim
         "harness_execution": "sandbox",
         "claude_code_version": "2.1.108",
         "agent_timeout_sec": str(float(instance.config.timeout)),
+        # Only the run its deadline stopped names a limit.
+        **({AGENT_OUTCOME_METADATA_KEY: '{"failure_kind":"agent_timeout"}'} if timed_out else {}),
     }
     assert "model_call_ownership_unavailable" in [gap.code for gap in state.observations.gaps]
 
@@ -684,6 +687,7 @@ async def test_cancelled_activation_reports_sandbox_outcome(monkeypatch, timed_o
             workdir="/app",
             artifacts=adapter.ClaudeCodeArtifacts(""),
             cleanup={"timed_out": timed_out, "return_code": 143},
+            expired=False,
         ),
     )
     monkeypatch.setattr(adapter.ClaudeCodeSandboxSession, "execute", AsyncMock(side_effect=asyncio.CancelledError()))

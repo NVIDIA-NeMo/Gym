@@ -190,11 +190,12 @@ async def test_turn_that_ended_at_the_output_cap_is_incomplete(monkeypatch):
     _, response = await launch(monkeypatch, instance, result=OUTPUT_LIMIT_RESULT, state=state, transcripts=transcripts)
     assert response.status == "incomplete"
     assert response.incomplete_details.reason == "max_output_tokens"
-    assert response.error is None and AGENT_OUTCOME_METADATA_KEY not in response.metadata
+    # The limit is named, and every request of that turn got a response, so the turn is no transport error.
+    assert response.error is None
+    assert json.loads(response.metadata[AGENT_OUTCOME_METADATA_KEY]) == {"failure_kind": "model_output_limit"}
     assert agent_outcome_policy(response) == OutcomeAction.VERIFY
-    # Every request of that turn got a response, so the turn is no transport error.
     _, metadata = app.parse_stream_json(OUTPUT_LIMIT_RESULT)
-    assert instance.classify_outcome(metadata).failure_kind == "unknown"
+    assert instance.classify_outcome(metadata).failure_kind == "model_output_limit"
     # The invocation that the observation extraction builds from the transcript states the same ending.
     invocation = next(record for record in state.observations.records if isinstance(record, AgentInvocation))
     assert (invocation.status, invocation.error_type) == ("incomplete", "max_output_tokens")
@@ -357,13 +358,16 @@ async def test_output_budget_above_the_context_window_stays_a_failed_model_reque
     [{"api_error_status": 503}, {"api_error_status": 400, "result": f"API Error: 400 {PROMPT_ABOVE_WINDOW}"}],
     ids=["503", "a request above the context window"],
 )
-async def test_turn_that_did_not_fail_states_no_error_of_a_model_request(monkeypatch, fields):
+async def test_turn_that_ended_at_the_turn_cap_names_the_limit(monkeypatch, fields):
     """A result that ends a turn at the limit on turns can still state the status of a failed model request."""
     result = failed_result(subtype="error_max_turns", terminal_reason="max_turns", **fields)
     instance = agent(anthropic_base_url="https://model.example")
     _, response = await launch(monkeypatch, instance, result=result)
     assert response.status == "incomplete"
-    assert response.error is None and AGENT_OUTCOME_METADATA_KEY not in (response.metadata or {})
+    # The turn cap ended the turn, not that model request.
+    assert response.error is None
+    assert json.loads(response.metadata[AGENT_OUTCOME_METADATA_KEY]) == {"failure_kind": "agent_limit"}
+    assert agent_outcome_policy(response) == OutcomeAction.VERIFY
 
 
 @pytest.mark.asyncio

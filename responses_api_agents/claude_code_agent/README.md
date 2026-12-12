@@ -406,7 +406,12 @@ A turn that Claude Code ended because the model's replies stopped at the per-cal
 request. Its `result` event states `api_error: "max_output_tokens"` and no status, although every request got a
 response. Claude Code 2.1.312 wrote that event after four replies with the stop reason `max_tokens`: the first
 reply and three that answered its request to resume. The activation is returned `incomplete` with
-`incomplete_details.reason` `max_output_tokens`. It states no cause, and the Environment Server verifies it.
+`incomplete_details.reason` `max_output_tokens` and the cause `model_output_limit` in `metadata.ng_agent_outcome`,
+and the Environment Server verifies it.
+
+An activation that ended on a limit of the agent's is returned `incomplete` with that limit as its cause, and the
+Environment Server verifies it: `agent_timeout` when `timeout` stopped Claude Code, and `agent_limit` when Claude
+Code ended the turn at `max_turns`. A run that `POST /rollouts/{rollout_id}/stop` ended states no cause.
 
 A turn that ended on a request above the model's context window is returned `incomplete`, without an error, with the
 cause `model_context_limit` in `metadata.ng_agent_outcome`. `SimpleResponsesAPIAgent.report_context_limit` writes that
