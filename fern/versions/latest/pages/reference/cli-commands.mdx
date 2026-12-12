@@ -67,6 +67,9 @@ gym eval reverify             # recompute rewards from existing rollouts without
 gym eval compare              # compare a baseline eval run against a candidate run
 gym eval compare-suite        # compare normalized scores across benchmarks and models
 
+# Serving images
+gym build-containers          # build a vLLM serving image on Slurm, then optionally warm it up or submit a run
+
 # Contributor helpers
 gym dev test                  # run NeMo Gym's unit tests
 gym dev compare OLD NEW       # per-task parity report between two rollout files (migration aid)
@@ -1496,6 +1499,24 @@ gym eval reverify \
 See [Reverify Rollouts](/tutorials/evaluation-tutorials/reverify-rollouts) for a full walkthrough.
 
 ---
+
+## Serving Images
+
+### `gym build-containers`
+
+Build a `.sqsh` serving image on Slurm from a YAML config: copy the input image, build each configured component (vLLM, FlashInfer, vllm-router, Mooncake) inside it, then optionally warm it up. See [Build Serving Images](/orchestration/how-to/build-containers).
+
+| Option | Description |
+| --- | --- |
+| `--config PATH`, `-c PATH` | Build config YAML file. Repeat to merge several. |
+| `--run` | Build the image, then submit the config's `run`. |
+| `--run-only` | Submit the config's `run` with the existing output image, without building. |
+| `--overwrite-existing` | Replace an existing output image. |
+
+```bash
+gym build-containers --config benchmarks/nemotron_3.5_super/build_container_configs/current_sota.yaml ++slurm.account=my-account
+gym build-containers --config my_build.yaml --run-only
+```
 
 ## Contributor Helpers
 

@@ -1,0 +1,91 @@
+---
+title: "Build Serving Images"
+description: "Build a vLLM serving image with custom vLLM, FlashInfer, vllm-router, and Mooncake builds on Slurm, then warm it up or submit a run."
+position: 7
+---
+
+`gym build-containers` builds a `.sqsh` container image from one YAML file. It copies an input image, then builds each configured component from a git branch inside the copy, one Slurm step per component:
+
+1. vLLM
+2. FlashInfer
+3. vllm-router
+4. Mooncake, last, so that no earlier dependency resolution replaces it
+
+Each step runs on one node, opens the output image, installs its component, and saves the image back. Optionally, a warmup then starts the model once so that the kernels compiled at startup are saved into the image, and `--run` submits an evaluation with the new image.
+
+## Requirements
+
+- A Slurm cluster with [Pyxis](https://github.com/NVIDIA/pyxis) and [Enroot](https://github.com/NVIDIA/enroot), so that `srun` accepts `--container-image` and `--container-save`.
+- Build nodes that can reach each component's git repository and the package indexes the builds download from, such as PyPI.
+- For warmup and runs: a NeMo Gym checkout as the working directory. Both submit through `benchmarks/nemotron_3.5_super/sbatch_external_vllm.sh`, found relative to the directory you run the command from. Builds alone do not need the checkout on the build nodes.
+
+## Example
+
+```yaml
+input_container_fpath: results/vllm/vllm-openai:v0.32.0___with_gym.sqsh
+output_container_fpath: results/vllm/vllm-openai:v0.32.0___custom.sqsh
+
+slurm:
+  account: my-account
+  partition: batch
+  gpus-per-node: 4
+  mem: 0
+
+vllm:
+  repo: https://github.com/my-org/vllm.git
+  branch: my-branch
+  version: "0.32.0"
+  precompiled_wheel_commit: v0.32.0
+```
+
+```bash
+gym build-containers --config my_build.yaml
+gym build-containers --config my_build.yaml ++slurm.account=other-account --overwrite-existing
+```
+
+The command resolves each branch to a commit before it submits anything, so a branch that moves while a step waits in the queue does not change what gets installed. It prints each stage's status and duration, and writes every command and its output to the log file. Press Ctrl-C to cancel the running step's Slurm job and remove the incomplete output image.
+
+The Super 3.5 recipes keep complete configs in [`build_container_configs/`](https://github.com/NVIDIA-NeMo/Gym/tree/main/benchmarks/nemotron_3.5_super/build_container_configs). `current_sota.yaml` builds all four components, warms up, and defines a run; `nemo_rl.yaml` reuses it through `config_paths` and overrides the branches for NeMo RL.
+
+## Components
+
+| Key | Builds | Notes |
+| --- | --- | --- |
+| `vllm` | vLLM's Python and Rust code from `branch` | The CUDA and C++ code comes from the precompiled vLLM wheel of `precompiled_wheel_commit`, so the build stops if the branch changes native build inputs relative to that commit: CMake files, `setup.py`, or anything under `csrc/` or `cmake/`. `version` sets the version the installed package reports. `dependency_overrides` replaces vLLM's pins of other packages. |
+| `flashinfer` | `flashinfer-python` from `branch` | Keeps the image's prebuilt FlashInfer kernels and removes the cached modules whose names match `invalidate_modules`, so they compile again at startup. The branch must be the same release as the installed FlashInfer. |
+| `vllm_router` | The router wheel from `branch` | Builds inside the image it installs into, so the router matches the Python that runs it. Stops if the branch lacks the worker load-accounting fix of [vllm-project/router#216](https://github.com/vllm-project/router/pull/216). |
+| `mooncake` | Mooncake's Transfer Engine and Store from `branch` | Needs a CUDA 13 toolkit in the image. `extra_apt_packages` reinstalls system packages that an earlier image stage removed. |
+
+`python_executable` selects the interpreter inside the image that the builds install into, such as a virtual environment's `bin/python`. It must be an absolute path. Without it, the builds install into the system Python.
+
+Each component downloads into a cache in its own temporary directory and removes it when the step ends. The image's own package caches are left alone, because installed packages can link into them.
+
+## Warmup and Runs
+
+`warmup.env` holds the launcher's settings, such as `MODEL`, `VLLM_CONFIG`, and `MOUNTS`. After every build step succeeds, the warmup submits the launcher in startup-only mode and waits for the job. It saves the warmed image next to the output and replaces the output only when the job succeeds, so a failed warmup leaves the built image in place. `SBATCH_TIMELIMIT` in `warmup.env` sets the job's time limit; the launcher's default is `04:00:00`. The warmup's own log goes to the launcher's `slurm-logs/` file, not to the command's output. Interrupting the command cancels the warmup job.
+
+`run.env` and `run.args` describe an evaluation to submit with the image:
+
+- `--run` builds the image, then submits the run.
+- `--run-only` submits the run with the existing output image and builds nothing.
+
+`run.args` are the evaluation's `gym` arguments; without them, the run starts only the vLLM servers. A run with arguments needs `EXPERIMENT_NAME` in `run.env`.
+
+## Slurm Settings
+
+Different steps read Slurm settings from different keys. Later sources win:
+
+| Step | Settings, lowest precedence first |
+| --- | --- |
+| Builds | The working directory `/tmp`, then `slurm`, then each component's own job name, node count, time limit, CPUs, GPUs, and image options. |
+| Warmup | `warmup.env`, then `account`, `partition`, `qos`, `gpus-per-node`, and `gres` from `slurm`, passed as the launcher's `SBATCH_*` variables. `warmup.env` cannot set those, `CONTAINER`, `SAVE_WARMED_CONTAINER`, or `SBATCH_WAIT`. |
+| Runs | `slurm`, then `slurm_run`, then `run.env`. |
+
+`slurm` values are `srun` options. Numbers become `--key=value`, `true` passes a bare flag, and `false` leaves the flag out. The launcher needs an account and a partition. When warmup or `--run` is configured, the command checks for both before it copies anything; set them in `slurm` (or `slurm_run` and `run.env` for runs), or export `SBATCH_ACCOUNT` and `SBATCH_PARTITION`.
+
+## Paths and Overwrites
+
+- The output image must not exist. `--overwrite-existing` replaces it, but never when it is the input image or a hard link to it.
+- A build that fails or is interrupted removes the incomplete output image. The input image is never modified.
+- `log_file` defaults to the output path with a `.log` suffix. It is deleted at the start of each build, so it cannot be either image.
+- With warmup or a run configured, the output path may contain only letters, digits, and `@%+=:,./-_`. The launcher writes the path unquoted into the job script it generates, where any other character would split or change it.

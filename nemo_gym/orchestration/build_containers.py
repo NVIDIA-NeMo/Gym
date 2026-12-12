@@ -68,7 +68,8 @@ class WarmupConfig(BaseNeMoGymCLIConfig):
 
     Environment values are literal (no shell expansion). CONTAINER,
     SAVE_WARMED_CONTAINER, and SBATCH_WAIT are managed by the builder.
-    Account, partition, QoS, and GPU resources come from slurm; the time limit is 30 minutes.
+    Account, partition, QoS, and GPU resources come from slurm. SBATCH_TIMELIMIT sets the
+    time limit; the launcher's default is 04:00:00.
     Run from the Gym checkout, as when invoking the launcher directly.
     """
 
