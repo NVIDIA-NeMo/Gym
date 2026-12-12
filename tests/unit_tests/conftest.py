@@ -4,12 +4,18 @@
 """Session hygiene for the core unit tests."""
 
 import logging
+import os
 
 import pytest
 
 import nemo_gym.artifacts.exporters as exporters_module
 from nemo_gym.config.global_config import reset_global_config_dict
 from tests.unit_tests.data.tasks.harbor.harbor_registry_fakes import FakeRegistryClient
+
+
+# No unit test sends usage telemetry to NVIDIA or writes an install ID to the developer's home, even when telemetry is
+# turned on in their shell or by default. The usage telemetry tests clear this themselves.
+os.environ["DO_NOT_TRACK"] = "1"
 
 
 def _use_fake_registry(monkeypatch: pytest.MonkeyPatch) -> type[FakeRegistryClient]:
