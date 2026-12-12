@@ -27,3 +27,25 @@ Use an LLM trained on human preferences to score outputs for alignment, such as 
 </Card>
 
 </Cards>
+
+## When verification fails
+
+A reward of 0 means the model did not solve the task. When something other than the model failed, scoring 0 puts a
+wrong signal into the score and, in training, into the loss, and nothing in the saved row says so. Sort every failure you
+catch in `verify()` before you return a reward:
+
+| What happened | Whose failure | What to do |
+|---|---|---|
+| A wrong, missing or malformed answer, or the model ran out of its own output budget | The model's | Score it. 0 is right. |
+| A sandbox, provider or judge outage, a dropped connection, anything a retry may fix | Not the model's | Raise a typed failure (an `NgFailureEvent` with a registered `failure_kind`; `call_judge` does this for a judge call). Gym records a failure row and can retry it. |
+| Broken task data, judging turned off, a lost session, anything a retry cannot fix | Not the model's | Mask the sample: return `mask_sample=True` with a `failure_kind` and a `failure_reason`. On the `legacy_agent` relay prefer this to raising, since a raised failure ends the run unless `route_failures_to_sidecar` is set. |
+| You must still return a result, for example a benchmark whose official score counts the failure as 0 | The failure, scored anyway | Keep the reward and call `observe_scored_despite_failure(...)` from `nemo_gym.core`. The row is saved with the event and the `rollout_scored_despite_failure` health check counts it. |
+
+An exception alone does not say whose failure it is. A crash on the model's own output, such as tool-call arguments that
+are not an object, is the model's and stays a zero. A crash on the task's own data is not. Score the task's expected
+answer against itself first: if that fails, the data is the problem. Do not wrap the whole of `verify()` in a catch-all, and
+let a bug in your own scoring code raise.
+
+Test three cases for each failure you handle: the failure itself, a real wrong answer that stays an unmasked 0, and a
+pass. See [Failure observations](/observability/rollout-failures) for how events are recorded and saved, and
+[LLM-as-Judge](/build-verifiers/verification-patterns/llm-as-judge) for the judge-specific rows.
