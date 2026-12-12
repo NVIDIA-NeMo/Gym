@@ -6,6 +6,7 @@ import os
 import shlex
 import shutil
 import sys
+import tarfile
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -94,7 +95,10 @@ async def test_efs_snapshot_matches_host_restore_and_survives_agent_deletion(tmp
     os.mkfifo(box.path("/logs/artifacts/pipe"))
     box.path("/logs/artifacts/tool").write_text("#!/bin/sh\n")
     box.path("/logs/artifacts/tool").chmod(0o6755)
+    box.path("/logs/artifacts").chmod(0o755)
     box.path("/logs/artifacts/empty").mkdir()
+    box.path("/logs/artifacts/empty").chmod(0o2775)
+    box.path("/logs/artifacts/private").mkdir(mode=0o700)
     box.path("/logs/artifacts/omit.secret").write_text("excluded")
     box.path("/app/source.txt").write_text("normal artifact")
     artifacts = tmp_path / "artifacts"
@@ -108,13 +112,17 @@ async def test_efs_snapshot_matches_host_restore_and_survives_agent_deletion(tmp
     shutil.rmtree(box.root)
     await logs.prepare_verifier()
     assert logs.restored_archive
+    with tarfile.open(target.path(logs.restored_archive), "r:gz") as archive:
+        assert archive.getmember(".").mode == 0o755
     target.upload = AsyncMock(wraps=target.upload)
     await restore(verifier, artifacts)
     assert target.path("/logs/artifacts/report.txt").read_bytes() == b"original\x00bytes"
     assert target.path("/logs/artifacts/report.txt").stat().st_mode & 0o777 == 0o751
     assert target.path("/logs/artifacts/link").is_symlink()
     assert target.path("/logs/artifacts/link").read_bytes() == b"original\x00bytes"
-    assert target.path("/logs/artifacts/empty").is_dir()
+    assert target.path("/logs/artifacts").stat().st_mode & 0o005 == 0o005
+    assert target.path("/logs/artifacts/empty").stat().st_mode & 0o7777 == 0o755
+    assert target.path("/logs/artifacts/private").stat().st_mode & 0o7777 == 0o700
     for name in ("escape", "escape-hardlink", "pipe"):
         assert not target.path(f"/logs/artifacts/{name}").is_symlink()
         assert not target.path(f"/logs/artifacts/{name}").exists()

@@ -13,6 +13,7 @@ from pathlib import PurePosixPath
 from uuid import uuid4
 
 from nemo_gym.sandbox import AsyncSandbox, SandboxResources, SandboxSpec, resolve_provider_config
+from resources_servers.terminal_bench_4.transfers import ARTIFACT_DIRECTORY_ACCESS
 
 
 class SharedLogs:
@@ -169,7 +170,10 @@ class SharedLogs:
             " info.uid, info.gid, info.uname, info.gname = uid, gid, uname, gname\n"
             " return info\n"
             "def safe(member, path):\n"
-            " try: return tarfile.data_filter(member, path)\n"
+            " try:\n"
+            "  filtered = tarfile.data_filter(member, path)\n"
+            f"  if member.isdir(): filtered = filtered.replace(mode=0o700 | (member.mode & {ARTIFACT_DIRECTORY_ACCESS}))\n"
+            "  return filtered\n"
             " except tarfile.FilterError: return None\n"
             "with tempfile.TemporaryDirectory(dir=root) as tmp:\n"
             " with tarfile.open(source, 'r:gz') as tar: tar.extractall(tmp, filter=safe)\n"
