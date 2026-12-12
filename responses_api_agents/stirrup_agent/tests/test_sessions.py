@@ -652,7 +652,7 @@ async def test_a_missing_runtime_is_installed_with_the_seed_timeout(monkeypatch)
     install.assert_awaited_once_with(fake_sandbox, timeout_s=60)
     assert sandbox.RUNTIME.requirements == (sandbox.STIRRUP_REQUIREMENT,)
     # The runtime resolves with the overrides this server's own environment is installed with.
-    assert sandbox.RUNTIME.overrides == ("pillow==12.3.0",)
+    assert sandbox.RUNTIME.overrides == ("pillow==13.0.0",)
     assert sandbox.SANDBOX_PYTHON == f"{sandbox.RUNTIME_DIR}/python/bin/python3"
     # Seeding never runs in, or writes to, the task's working directory.
     assert [call.kwargs["cwd"] for call in fake_sandbox.exec.await_args_list] == ["/"]
