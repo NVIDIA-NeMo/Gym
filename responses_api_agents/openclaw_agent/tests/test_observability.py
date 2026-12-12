@@ -504,11 +504,10 @@ def test_captured_calls_of_a_session_tree_are_owned_by_the_session_that_made_the
     model = ModelServerRef(type="responses_api_models", name="model")
     bundle = build_openclaw_observation_tree(_subagent_tree(), model_ref=model, capture_correlated=True)
 
-    def captured(call_id: str, response_id: str | None, tokens: int) -> ModelCallRecord:
-        # Every call of the tree carries the root session's ID: sub-agents use the root's model provider.
+    def captured(call_id: str, response_id: str | None, tokens: int, session: str = "root") -> ModelCallRecord:
         return ModelCallRecord(
             model_call_id=call_id,
-            client_session_id="root",
+            client_session_id=session,
             call_index=0,
             response_id=response_id,
             model_ref=model,
@@ -518,22 +517,37 @@ def test_captured_calls_of_a_session_tree_are_owned_by_the_session_that_made_the
             tokens_total=tokens + 1,
         )
 
+    # A sub-agent's calls carry the sub-agents' session ID: sub-agents use a model provider entry of their own.
     calls = [
         captured("root-call", "root-response", 10),
-        captured("child-call", "child-response", 20),
+        captured("child-call", "child-response", 20, "root-subagents"),
         captured("unnamed-call", None, 40),
     ]
 
     result, usage = reconcile_openclaw_calls(bundle, calls)
 
     root, child = _records(result, AgentInvocation)
-    # A call no transcript names stays with the root session.
+    # A call of the root session that no transcript names stays with the root session.
     assert [call.model_call_id for call in root.model_calls] == ["root-call", "unnamed-call"]
     assert [call.model_call_id for call in child.model_calls] == ["child-call"]
     assert not {gap.code for gap in result.gaps} & {"model_call_reference_conflict", "model_call_reference_unmatched"}
     # Usage counts the sub-agent's call.
     assert (usage.input_tokens, usage.output_tokens, usage.total_tokens) == (70, 3, 73)
-    assert calls[1].client_session_id == "root"
+
+    # A sub-agent's call that no transcript names, as when OpenClaw closed its stream to stop the sub-agent, is
+    # a sub-agent's and not the root's.
+    calls.append(captured("stopped-call", None, 80, "root-subagents"))
+    result, usage = reconcile_openclaw_calls(bundle, calls)
+
+    root, child, unnamed = _records(result, AgentInvocation)
+    assert [call.model_call_id for call in root.model_calls] == ["root-call", "unnamed-call"]
+    assert [call.model_call_id for call in child.model_calls] == ["child-call"]
+    assert (unnamed.invocation_id, unnamed.parent_invocation_id) == ("root-subagents", "root")
+    assert [call.model_call_id for call in unnamed.model_calls] == ["stopped-call"]
+    assert (usage.input_tokens, usage.output_tokens, usage.total_tokens) == (150, 4, 154)
+    # Reconciling the stored result again changes nothing.
+    again, _ = reconcile_openclaw_calls(result, calls)
+    assert again.records == result.records
 
 
 def test_a_forked_sub_agent_keeps_inherited_messages_but_not_the_model_calls_they_name() -> None:

@@ -512,20 +512,28 @@ is pending, the turn ends and the command stops with the Gateway, as it stops wi
 The wait ends with a failed turn, exit status 1 and the reason on stderr, when 10 requests in a row fail; a `busy`
 answer starts that count again. Such a turn is a failed run, not one that reached its deadline.
 
-A sub-agent runs on the configured model only. `sessions_spawn` takes a `model` argument, so the session's
-`agents.defaults.modelPolicy.allow` lists that one model and OpenClaw refuses a spawn that names another.
+A sub-agent runs on the configured model only, through a provider entry of its own (`nemo-subagents`, set as
+`agents.defaults.subagents.model`). `sessions_spawn` takes a `model` argument, so the session's
+`agents.defaults.modelPolicy.allow` lists that model under both provider entries and OpenClaw refuses a spawn that
+names another.
 
 What the adapter reports:
 
 - **Output:** the root session's transcript, so the final message is the reply the root session wrote after its
   sub-agents' results arrived.
-- **Usage:** the model calls of the root session and of every sub-agent. Sub-agents call the model through the same
-  provider entry, so their calls carry the root session's `x-session-id` and model call capture counts them.
+- **Usage:** the model calls of the root session and of every sub-agent. The sub-agents' provider entry sends
+  `x-session-id` as the root session's ID followed by `-subagents`, so model call capture counts their calls and
+  tells them from the root session's.
 - **Observations:** one invocation per session. A sub-agent's invocation names its parent and the `sessions_spawn`
   call that started it, when its parent's transcript holds that call's accepted result, and owns the model calls
   its transcript names. Its status is what the stop reason of its last model call says: `completed` for `stop`,
-  `incomplete` for `length`, `failed` for `error`, and `unknown` otherwise. A call no transcript names, such as a
-  rejected attempt, stays with the root invocation. A sub-agent spawned with `context="fork"` starts its
+  `incomplete` for `length`, `failed` for `error`, and `unknown` otherwise. A call of the root session that no
+  transcript names, such as a rejected attempt, stays with the root invocation. A sub-agent's call that no
+  transcript names belongs to one more invocation, whose ID is the sub-agents' `x-session-id` and whose parent is
+  the root: OpenClaw closes a sub-agent's model call when it stops the sub-agent (a `runTimeoutSeconds` that
+  elapsed, or `subagents` with `action: "cancel"`), and removes the session of a sub-agent spawned with
+  `cleanup: "delete"`. A `sessions_spawn` whose `model` names the root's provider entry sends that sub-agent's
+  calls with the root session's ID. A sub-agent spawned with `context="fork"` starts its
   transcript with a copy of its parent's entries, which the transcript header's `inheritedThrough` field
   identifies. It keeps them in its conversation; the model calls, tool executions and context compactions they
   name stay with the session that made them, and their usage is counted once.

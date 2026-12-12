@@ -218,11 +218,14 @@ def test_subagents_offer_the_tools_and_run_the_turn_through_a_gateway(setup):
         "subagents",
     ]
     # `sessions_spawn` takes a `model` argument; OpenClaw refuses a model outside this list.
-    assert config["agents"]["defaults"]["modelPolicy"] == {"allow": ["nemo/test-model"]}
+    assert config["agents"]["defaults"]["modelPolicy"] == {"allow": ["nemo/test-model", "nemo-subagents/test-model"]}
+    assert config["agents"]["defaults"]["subagents"] == {"model": "nemo-subagents/test-model"}
     assert config["agents"]["defaults"]["model"] == {"primary": "nemo/test-model"}
     assert config["gateway"] == {"mode": "local", "bind": "loopback", "auth": {"mode": "token"}}
-    # Sub-agents call the model through the same provider, so their calls carry the root session's ID.
-    assert config["models"]["providers"]["nemo"]["headers"] == {"x-session-id": session_id}
+    # Sub-agents call the same model through a provider entry of their own, whose calls carry their session ID.
+    providers = config["models"]["providers"]
+    assert providers["nemo"]["headers"] == {"x-session-id": session_id}
+    assert providers["nemo-subagents"] == {**providers["nemo"], "headers": {"x-session-id": f"{session_id}-subagents"}}
     assert config["plugins"] == {"enabled": False}
 
 

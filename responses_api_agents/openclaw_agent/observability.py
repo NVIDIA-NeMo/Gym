@@ -27,6 +27,13 @@ from nemo_gym.trajectory import (
 
 OpenClawSessionTree = list[tuple[str, str | None, list[dict[str, Any]]]]
 OPENCLAW_OBSERVATION_SOURCE = "openclaw"
+
+
+def openclaw_subagent_session_id(root_session_id: str) -> str:
+    """The client session ID that the model calls of a root session's sub-agents carry."""
+    return f"{root_session_id}-subagents"
+
+
 _MILLISECOND_EPOCH_THRESHOLD = 100_000_000_000
 
 
@@ -565,9 +572,32 @@ def build_openclaw_observations(
 def reconcile_openclaw_calls(
     bundle: AgentObservationBundle, calls: list[ModelCallRecord]
 ) -> tuple[AgentObservationBundle, NeMoGymResponseUsage | None]:
-    """Resolve native summaries and measured usage using session-owned captured exchanges."""
+    """Resolve native summaries and measured usage using session-owned captured exchanges.
+
+    A sub-agent's calls carry the session ID of the root's sub-agents (``openclaw_subagent_session_id``). Those
+    that no sub-agent's transcript names, because OpenClaw closed the call's stream when it stopped the sub-agent
+    or removed the sub-agent's session, belong to one sub-agent invocation of that ID, not to the root session.
+    """
+    invocations = [record for record in bundle.records if isinstance(record, AgentInvocation)]
+    root = next((record for record in invocations if record.parent_invocation_id is None), None)
+    subagents_id = openclaw_subagent_session_id(root.invocation_id) if root is not None else None
+    if (
+        subagents_id is not None
+        and all(record.invocation_id != subagents_id for record in invocations)
+        and any(call.client_session_id == subagents_id for call in calls)
+    ):
+        unnamed = AgentInvocation(invocation_id=subagents_id, parent_invocation_id=root.invocation_id)
+        bundle = bundle.model_copy(update={"records": [*bundle.records, unnamed]})
     bundle = join_agent_model_calls(bundle, calls)
+    # The invocation stays only when it holds a call; every sub-agent's call counts in the usage.
+    bundle.records = [
+        record
+        for record in bundle.records
+        if not isinstance(record, AgentInvocation) or record.invocation_id != subagents_id or record.model_calls
+    ]
     owners = {record.invocation_id for record in bundle.records if isinstance(record, AgentInvocation)}
+    if subagents_id is not None:
+        owners.add(subagents_id)
     calls = [call for call in calls if call.client_session_id in owners and call.model_call_id]
     if not calls or len({call.model_call_id for call in calls}) != len(calls):
         return bundle, None
