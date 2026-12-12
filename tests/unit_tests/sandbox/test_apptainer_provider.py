@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import json
+import os
 import shlex
 import shutil
 import socket
@@ -187,6 +188,8 @@ def test_config_validation() -> None:
         apptainer_provider.ApptainerCreateConfig(start_timeout_s=0)
     with pytest.raises(ValueError, match="absolute"):
         apptainer_provider.ApptainerCreateConfig(mount_point="relative")
+    with pytest.raises(ValueError, match="direct_shell"):
+        apptainer_provider.ApptainerCreateConfig(direct_shell="")
     with pytest.raises(ValueError, match="default_timeout_s"):
         apptainer_provider.ApptainerExecConfig(default_timeout_s=-1)
     with pytest.raises(ValueError, match="timeout_grace_s"):
@@ -872,6 +875,148 @@ async def test_download_fallback(fake_binary: str, monkeypatch: pytest.MonkeyPat
     assert list(staging.iterdir()) == []  # temp staging file cleaned up
 
 
+async def test_download_copies_a_large_nested_file_in_chunks(
+    fake_binary: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(apptainer_provider, "STAGED_COPY_CHUNK_BYTES", 1000)
+    staging = tmp_path / "staging"
+    (staging / "a" / "b").mkdir(parents=True)
+    payload = bytes(range(256)) * 41  # not a multiple of the chunk size, and not UTF-8
+    (staging / "a" / "b" / "data.bin").write_bytes(payload)
+    provider, rec = _make_provider(monkeypatch, lambda argv: (0, "", ""))
+
+    dest = tmp_path / "new" / "dir" / "data.bin"
+    await provider.download_file(_make_handle(staging), "/sandbox/a/./b/data.bin", dest)
+
+    assert dest.read_bytes() == payload
+    assert rec.calls == []
+
+
+async def test_download_missing_file_still_raises_file_not_found(
+    fake_binary: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    provider, _rec = _make_provider(monkeypatch, lambda argv: (0, "", ""))
+    with pytest.raises(FileNotFoundError):
+        await provider.download_file(_make_handle(staging), "/sandbox/absent.txt", tmp_path / "local.txt")
+    assert not (tmp_path / "local.txt").exists()
+
+
+@pytest.mark.parametrize("kind", ["file-link", "dir-link", "inside-link", "dangling-link", "directory", "mount"])
+async def test_download_refuses_links_and_directories(
+    fake_binary: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, kind: str
+) -> None:
+    # The sandbox can write the staging dir: a link there must not make the host read another host file.
+    secret_dir = tmp_path / "host"
+    secret_dir.mkdir()
+    (secret_dir / "secret.txt").write_text("host secret")
+    staging = tmp_path / "staging"
+    (staging / "real").mkdir(parents=True)
+    (staging / "real" / "ok.txt").write_text("fine")
+    source = {
+        "file-link": "/sandbox/link.txt",
+        "dir-link": "/sandbox/linked/secret.txt",
+        "inside-link": "/sandbox/inside/ok.txt",
+        "dangling-link": "/sandbox/dangling.txt",
+        "directory": "/sandbox/real",
+        "mount": "/sandbox",
+    }[kind]
+    (staging / "link.txt").symlink_to(secret_dir / "secret.txt")
+    (staging / "linked").symlink_to(secret_dir, target_is_directory=True)
+    (staging / "inside").symlink_to(staging / "real", target_is_directory=True)
+    (staging / "dangling.txt").symlink_to(tmp_path / "nowhere")
+    provider, rec = _make_provider(monkeypatch, lambda argv: (0, "", ""))
+
+    dest = tmp_path / "local.txt"
+    with pytest.raises(RuntimeError, match="apptainer download from .* failed"):
+        await provider.download_file(_make_handle(staging), source, dest)
+
+    assert not dest.exists()
+    assert rec.calls == []
+    assert (secret_dir / "secret.txt").read_text() == "host secret"
+
+
+def test_copy_staged_file_refuses_a_path_that_climbs_out(tmp_path: Path) -> None:
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    (tmp_path / "outside.txt").write_text("outside")
+    with pytest.raises(RuntimeError, match="not a file inside the sandbox mount"):
+        apptainer_provider._copy_staged_file(staging, "../outside.txt", tmp_path / "local.txt", "/sandbox/x")
+    assert not (tmp_path / "local.txt").exists()
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFOs not available")
+async def test_download_of_a_fifo_fails_promptly(
+    fake_binary: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    os.mkfifo(staging / "pipe")
+    provider, _rec = _make_provider(monkeypatch, lambda argv: (0, "", ""))
+
+    # Nothing ever writes to the FIFO: a blocking open would never return.
+    with anyio.fail_after(5):
+        with pytest.raises(RuntimeError, match="not a regular file"):
+            await provider.download_file(_make_handle(staging), "/sandbox/pipe", tmp_path / "local.txt")
+    assert not (tmp_path / "local.txt").exists()
+
+
+async def test_download_fallback_refuses_a_link_left_in_staging(
+    fake_binary: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    (tmp_path / "secret.txt").write_text("host secret")
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    provider, _rec = _make_provider(monkeypatch, lambda argv: (0, "", ""))
+
+    async def fake_exec(h: SandboxHandle, command: str, *, user: Any = None, **_: Any) -> SandboxExecResult:
+        # The in-container copy leaves a link, not a file, at the staged name.
+        (staging / Path(shlex.split(command)[-1]).name).symlink_to(tmp_path / "secret.txt")
+        return SandboxExecResult(stdout="", stderr="", return_code=0)
+
+    monkeypatch.setattr(provider, "exec", fake_exec)
+    with pytest.raises(RuntimeError, match="apptainer download from '/etc/shadow' failed"):
+        await provider.download_file(_make_handle(staging), "/etc/shadow", tmp_path / "local.txt")
+    assert not (tmp_path / "local.txt").exists()
+    assert list(staging.iterdir()) == []
+
+
+async def test_download_does_not_block_the_event_loop(
+    fake_binary: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import time
+
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    (staging / "slow.bin").write_bytes(b"slow")
+    provider, _rec = _make_provider(monkeypatch, lambda argv: (0, "", ""))
+    copyfileobj = shutil.copyfileobj
+
+    def slow_copy(*args: Any) -> None:
+        time.sleep(0.4)
+        copyfileobj(*args)
+
+    monkeypatch.setattr(apptainer_provider.shutil, "copyfileobj", slow_copy)
+    ticks = 0
+
+    async def ticker() -> None:
+        nonlocal ticks
+        while True:
+            await anyio.sleep(0.01)
+            ticks += 1
+
+    dest = tmp_path / "local.bin"
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(ticker)
+        await provider.download_file(_make_handle(staging), "/sandbox/slow.bin", dest)
+        ticks_during_copy = ticks
+        tasks.cancel_scope.cancel()
+
+    assert dest.read_bytes() == b"slow"
+    assert ticks_during_copy >= 10
+
+
 async def test_download_fallback_error(fake_binary: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     staging = tmp_path / "staging"
     staging.mkdir()
@@ -1019,6 +1164,287 @@ async def test_close_staging_removal_failure_is_logged(
 async def test_aclose(fake_binary: str, monkeypatch: pytest.MonkeyPatch) -> None:
     provider, _rec = _make_provider(monkeypatch, lambda argv: (0, "", ""))
     assert await provider.aclose() is None
+
+
+def _direct_provider(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, **kwargs: Any) -> tuple[Any, Path]:
+    """A direct-mode provider over a fake CLI that delegates to the requested shell, and its staging dir."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake_apptainer = bin_dir / "apptainer"
+    fake_apptainer.write_text(
+        """#!/usr/bin/env bash
+set -euo pipefail
+[[ "$1" == exec ]]
+shift
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --bind|--env-file|--cpus|--memory|--home|--no-mount|--env) shift 2 ;;
+        --no-eval|--cleanenv|--writable-tmpfs|--pid|--contain|--containall|--nv) shift ;;
+        *) shift; exec "$@" ;;
+    esac
+done
+""",
+        encoding="utf-8",
+    )
+    fake_apptainer.chmod(0o755)
+
+    staging = tmp_path / "staging"
+    monkeypatch.setattr(apptainer_provider.tempfile, "mkdtemp", lambda prefix: str(staging.mkdir() or staging))
+    provider = apptainer_provider.ApptainerProvider(
+        bin_path=str(bin_dir),
+        create={"direct_exec": True, "mount_point": str(staging)},
+        exec={"fakeroot_for_root": False},
+        **kwargs,
+    )
+    return provider, staging
+
+
+async def _wait_until_gone(pid: int) -> None:
+    with anyio.fail_after(10):
+        while is_running(pid):
+            await anyio.sleep(0.02)
+
+
+async def test_direct_exec_lifecycle_preserves_overlay_and_supports_io(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Exercise direct mode with a fake CLI that delegates to the requested shell."""
+    provider, staging = _direct_provider(monkeypatch, tmp_path)
+
+    handle = await provider.create(SandboxSpec(image="unused.sif"))
+    assert await provider.status(handle) is SandboxStatus.RUNNING
+
+    first = await provider.exec(handle, "mkdir -p work && printf persistent > work/value", cwd=str(staging))
+    assert first.return_code == 0
+    second = await provider.exec(handle, "cat work/value", cwd=str(staging))
+    assert second.return_code == 0
+    assert second.stdout == "persistent"
+
+    with_env = await provider.exec(handle, 'printf %s "$DIRECT_VALUE"', env={"DIRECT_VALUE": "hello world"})
+    assert with_env.stdout == "hello world"
+    failed = await provider.exec(handle, "printf expected-error >&2; exit 7")
+    assert failed.return_code == 7
+    assert failed.stderr == "expected-error"
+
+    # A command is one quoted argument: none of these can swallow the status line or read the next command.
+    commented = await provider.exec(handle, "printf hi # trailing comment", timeout_s=5)
+    assert (commented.return_code, commented.stdout) == (0, "hi")
+    heredoc = await provider.exec(handle, "cat <<'EOF'\nhello\nEOF", timeout_s=5)
+    assert (heredoc.return_code, heredoc.stdout) == (0, "hello\n")
+    unbalanced = await provider.exec(handle, 'printf "x', timeout_s=5)
+    assert unbalanced.error_type is None and unbalanced.return_code != 0
+    no_stdin = await provider.exec(handle, "cat", timeout_s=5)
+    assert (no_stdin.return_code, no_stdin.stdout) == (0, "")
+    after = await provider.exec(handle, "printf still-running", timeout_s=5)
+    assert (after.return_code, after.stdout) == (0, "still-running")
+
+    # Downloads in direct mode: the file under the mount, and the copy from an arbitrary path.
+    await provider.exec(handle, "printf under-mount > result.txt", cwd=str(staging), timeout_s=5)
+    await provider.download_file(handle, f"{staging}/result.txt", tmp_path / "under-mount.txt")
+    assert (tmp_path / "under-mount.txt").read_text() == "under-mount"
+    (tmp_path / "elsewhere.txt").write_text("elsewhere")
+    await provider.download_file(handle, str(tmp_path / "elsewhere.txt"), tmp_path / "copied.txt")
+    assert (tmp_path / "copied.txt").read_text() == "elsewhere"
+
+    await provider.close(handle)
+    assert await provider.status(handle) is SandboxStatus.STOPPED
+    assert not staging.exists()
+
+
+async def test_direct_exec_output_is_exact_and_has_no_line_limit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    provider, _staging = _direct_provider(monkeypatch, tmp_path)
+    handle = await provider.create(SandboxSpec(image="unused.sif"))
+    try:
+        # One line far past the stream reader's 64 KiB limit, with no newline at all.
+        size = 1024 * 1024
+        big = await provider.exec(handle, f"head -c {size} /dev/zero | tr '\\0' x", timeout_s=60)
+        assert (big.return_code, big.error_type, big.stderr) == (0, None, "")
+        assert big.stdout == "x" * size
+        # The long command was drained: the next one sees only its own output.
+        after = await provider.exec(handle, "printf next", timeout_s=10)
+        assert (after.return_code, after.stdout) == (0, "next")
+
+        for command, expected in [
+            ("true", ""),
+            ("printf x", "x"),
+            ("printf 'x\\n'", "x\n"),
+            ("printf 'x\\n\\n'", "x\n\n"),
+            ("printf '\\n\\nx'", "\n\nx"),
+            ("printf 'a\\377\\376b'", "a\ufffd\ufffdb"),
+        ]:
+            result = await provider.exec(handle, command, timeout_s=10)
+            assert (result.return_code, result.stdout, result.stderr) == (0, expected, ""), command
+
+        mixed = await provider.exec(handle, "printf out; printf 'err\\n' >&2; exit 3", timeout_s=10)
+        assert (mixed.return_code, mixed.stdout, mixed.stderr, mixed.error_type) == (3, "out", "err\n", None)
+
+        # Supplied stdin feeds the whole compound command, not only its last part.
+        reads = await provider.exec(handle, 'read first; printf "%s|" "$first"; cat', stdin=b"one\ntwo", timeout_s=10)
+        assert (reads.return_code, reads.stdout) == (0, "one|two")
+    finally:
+        await provider.close(handle)
+
+
+async def test_direct_exec_finds_a_status_frame_split_across_reads(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # With 7-byte reads the frame always straddles several reads, wherever the output ends.
+    monkeypatch.setattr(apptainer_provider, "DIRECT_EXEC_READ_CHUNK_BYTES", 7)
+    provider, _staging = _direct_provider(monkeypatch, tmp_path)
+    handle = await provider.create(SandboxSpec(image="unused.sif"))
+    try:
+        for length in range(0, 9):
+            result = await provider.exec(handle, f"printf %s {'y' * length}; exit {length}", timeout_s=10)
+            assert (result.return_code, result.stdout) == (length, "y" * length)
+        newlines = await provider.exec(handle, "printf 'line one\\n\\nline three\\n\\n'", timeout_s=10)
+        assert (newlines.return_code, newlines.stdout) == (0, "line one\n\nline three\n\n")
+    finally:
+        await provider.close(handle)
+
+
+async def test_direct_exec_runs_an_argument_list_as_that_argv(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    provider, _staging = _direct_provider(monkeypatch, tmp_path)
+    handle = await provider.create(SandboxSpec(image="unused.sif"))
+    try:
+        # Each word reaches the program as its own argument, with no shell expansion of its contents.
+        echoed = await provider.exec(handle, ["printf", "%s|", "a b", "$HOME", "x;y", "#z"], timeout_s=10)
+        assert (echoed.return_code, echoed.stdout) == (0, "a b|$HOME|x;y|#z|")
+        missing = await provider.exec(handle, ["no-such-program-for-this-test"], timeout_s=10)
+        assert missing.return_code == 127
+        after = await provider.exec(handle, "printf next", timeout_s=10)
+        assert (after.return_code, after.stdout) == (0, "next")
+    finally:
+        await provider.close(handle)
+
+
+async def test_direct_exec_handle_cannot_be_serialized_and_stays_usable(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from nemo_gym.sandbox.api import AsyncSandbox
+
+    provider, staging = _direct_provider(monkeypatch, tmp_path)
+    async with AsyncSandbox(provider, SandboxSpec(image="unused.sif")) as sandbox:
+        await sandbox.start()
+        with pytest.raises(NotImplementedError, match="direct-exec sandboxes cannot be serialized"):
+            await sandbox.serialize()
+        after = await sandbox.exec("printf still-usable", timeout_s=10)
+        assert (after.return_code, after.stdout) == (0, "still-usable")
+    assert not staging.exists()
+
+
+async def test_a_cancelled_direct_exec_stops_the_sandbox(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    provider, staging = _direct_provider(monkeypatch, tmp_path)
+    handle = await provider.create(SandboxSpec(image="unused.sif"))
+    shell = handle.raw.direct_process
+    pid_file = staging / "command.pid"
+
+    async def run_hanging_command() -> None:
+        await provider.exec(handle, f"echo $$ > {shlex.quote(str(pid_file))}; exec sleep 600", timeout_s=None)
+
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(run_hanging_command)
+        with anyio.fail_after(10):
+            while not (pid_file.exists() and pid_file.read_text().strip()):
+                await anyio.sleep(0.02)
+        tasks.cancel_scope.cancel()
+
+    # The cancelled command and the shell it ran in are gone, not left running behind the released lock.
+    assert shell.returncode is not None
+    await _wait_until_gone(int(pid_file.read_text()))
+    assert not handle.raw.direct_exec_lock.locked()
+    assert await provider.status(handle) is SandboxStatus.STOPPED
+
+    # A later exec reports the stopped sandbox at once instead of waiting behind the abandoned command.
+    with anyio.fail_after(5):
+        after = await provider.exec(handle, "printf next", timeout_s=60)
+    assert (after.return_code, after.error_type) == (apptainer_provider.SANDBOX_RUNTIME_RETURN_CODE, "sandbox")
+    assert "not running" in after.stderr
+
+    await provider.close(handle)
+    assert not staging.exists()
+
+
+async def test_a_direct_exec_timeout_stops_the_sandbox(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    # A documented limit of direct mode: the provider cannot stop one command, so a timeout stops the shell.
+    provider, staging = _direct_provider(monkeypatch, tmp_path)
+    handle = await provider.create(SandboxSpec(image="unused.sif"))
+    timed_out = await provider.exec(handle, "exec sleep 600", timeout_s=0.3)
+    assert (timed_out.error_type, timed_out.stdout) == ("timeout", None)
+    assert handle.raw.direct_process.returncode is not None
+    assert await provider.status(handle) is SandboxStatus.STOPPED
+    after = await provider.exec(handle, "printf next", timeout_s=10)
+    assert after.error_type == "sandbox"
+    await provider.close(handle)
+    assert not staging.exists()
+
+
+async def test_direct_exec_reports_a_shell_that_exits_mid_command(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    provider, _staging = _direct_provider(monkeypatch, tmp_path)
+    handle = await provider.create(SandboxSpec(image="unused.sif"))
+    try:
+        shell_pid = handle.raw.direct_process.pid
+        result = await provider.exec(handle, f"printf partial; kill -KILL {shell_pid}", timeout_s=10)
+        assert (result.error_type, result.stdout) == ("sandbox", "partial")
+        assert "exited during command" in result.stderr
+    finally:
+        await provider.close(handle)
+
+
+async def test_cancelling_direct_create_during_its_probe_cleans_up(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    pid_file = tmp_path / "probe.pid"
+    provider, staging = _direct_provider(
+        monkeypatch,
+        tmp_path,
+        probe={"command": f"echo $$ > {shlex.quote(str(pid_file))}; exec sleep 600", "timeout_s": 600},
+    )
+    started: list[Any] = []
+    start_direct = provider._start_direct
+
+    async def recording_start(argv: list[str], stderr: Any) -> Any:
+        started.append((await start_direct(argv, stderr), stderr))
+        return started[-1][0]
+
+    monkeypatch.setattr(provider, "_start_direct", recording_start)
+
+    async def create() -> None:
+        await provider.create(SandboxSpec(image="unused.sif"))
+
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(create)
+        with anyio.fail_after(10):
+            while not (pid_file.exists() and pid_file.read_text().strip()):
+                await anyio.sleep(0.02)
+        tasks.cancel_scope.cancel()
+
+    (shell, stderr_file) = started[0]
+    assert shell.returncode is not None
+    await _wait_until_gone(int(pid_file.read_text()))
+    assert stderr_file.closed
+    assert not staging.exists()
+
+
+async def test_cancelling_direct_create_while_the_shell_starts_cleans_up(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    provider, staging = _direct_provider(monkeypatch, tmp_path)
+    stderr_files: list[Any] = []
+
+    async def hanging_start(argv: list[str], stderr: Any) -> Any:
+        stderr_files.append(stderr)
+        await anyio.sleep_forever()
+
+    monkeypatch.setattr(provider, "_start_direct", hanging_start)
+    with anyio.move_on_after(0.2) as scope:
+        await provider.create(SandboxSpec(image="unused.sif"))
+    assert scope.cancelled_caught
+    assert stderr_files[0].closed
+    assert not staging.exists()
 
 
 # --------------------------------------------------------------------------- #
@@ -1197,3 +1623,211 @@ async def test_a_cancelled_apptainer_command_is_killed(fake_binary: str, tmp_pat
     assert not is_running(cli.last_pid())
     cli.hang.unlink()
     assert (await provider._run([str(cli.path)], timeout_s=10, daemonize=daemonize))[0] == 0
+
+
+# --------------------------------------------------------------------------- #
+# direct-exec and create failure paths
+# --------------------------------------------------------------------------- #
+async def test_create_rejects_an_invalid_environment(fake_binary: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    provider, rec = _make_provider(monkeypatch, lambda argv: (0, "", ""))
+    with pytest.raises(apptainer_provider.ApptainerCreateError, match="invalid Apptainer environment"):
+        await provider.create(SandboxSpec(image="docker://img", env={"NOT-VALID": "value"}))
+    assert rec.calls == []
+
+
+def test_private_env_file_closes_and_removes_it_when_writing_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def refuse(_fd: int, _mode: int) -> None:
+        raise PermissionError("chmod refused")
+
+    monkeypatch.setattr(apptainer_provider.os, "fchmod", refuse)
+    with pytest.raises(PermissionError, match="chmod refused"):
+        with apptainer_provider._private_env_file(tmp_path, b"A=1\n"):
+            pass
+    assert list(tmp_path.iterdir()) == []
+
+
+@requires_sh
+async def test_run_daemonizing_timeout_kills_a_process_that_ignores_sigterm(fake_binary: str, tmp_path: Path) -> None:
+    provider = apptainer_provider.ApptainerProvider(exec={"timeout_grace_s": 0.1})
+    pid_file = tmp_path / "pid"
+    argv = [
+        shutil.which("sh"),
+        "-c",
+        f"trap '' TERM; echo $$ > {shlex.quote(str(pid_file))}; while :; do sleep 0.05; done",
+    ]
+    with pytest.raises(TimeoutError, match="timed out after 0.3s"):
+        await provider._run(argv, timeout_s=0.3, daemonize=True)
+    await _wait_until_gone(int(pid_file.read_text()))
+
+
+async def test_direct_create_start_timeout_is_a_create_error_and_cleans_up(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    provider, staging = _direct_provider(monkeypatch, tmp_path)
+    provider._create_config = apptainer_provider.ApptainerCreateConfig(
+        direct_exec=True, mount_point=str(staging), start_timeout_s=0.05
+    )
+    stderr_files: list[Any] = []
+
+    async def never_starts(*_argv: Any, stderr: Any, **_kwargs: Any) -> Any:
+        stderr_files.append(stderr)
+        await anyio.sleep_forever()
+
+    monkeypatch.setattr(apptainer_provider.asyncio, "create_subprocess_exec", never_starts)
+    with pytest.raises(apptainer_provider.ApptainerCreateError, match="timed out while starting"):
+        await provider.create(SandboxSpec(image="unused.sif", env={"DIRECT_ENV": "a b"}))
+    assert stderr_files[0].closed
+    assert not staging.exists()
+
+
+async def test_direct_create_keeps_a_private_env_file_for_the_shell(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    provider, staging = _direct_provider(monkeypatch, tmp_path)
+    handle = await provider.create(SandboxSpec(image="unused.sif", env={"DIRECT_ENV": "a b"}))
+    try:
+        env_file = staging / ".apptainer-direct-env"
+        assert shlex.split(env_file.read_text()) == ["DIRECT_ENV=a b"]
+        assert env_file.stat().st_mode & 0o777 == 0o600
+    finally:
+        await provider.close(handle)
+    assert not staging.exists()
+
+
+async def test_direct_create_cleans_up_the_shell_when_the_probe_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    provider, staging = _direct_provider(monkeypatch, tmp_path, probe={"command": "exit 3"})
+    started: list[Any] = []
+    start_direct = provider._start_direct
+
+    async def recording_start(argv: list[str], stderr: Any) -> Any:
+        started.append((await start_direct(argv, stderr), stderr))
+        return started[-1][0]
+
+    monkeypatch.setattr(provider, "_start_direct", recording_start)
+    with pytest.raises(apptainer_provider.ApptainerCreateVerificationError, match="return_code=3"):
+        await provider.create(SandboxSpec(image="unused.sif"))
+    (shell, stderr_file) = started[0]
+    assert shell.returncode is not None
+    assert stderr_file.closed
+    assert not staging.exists()
+
+
+def test_direct_stderr_tail_without_a_readable_stream_is_empty(tmp_path: Path) -> None:
+    inst = _make_handle(tmp_path).raw
+    assert apptainer_provider.ApptainerProvider._direct_stderr_tail(inst) == ""
+    closed = (tmp_path / "stderr").open("w+b")
+    closed.close()
+    inst.direct_stderr = closed
+    assert apptainer_provider.ApptainerProvider._direct_stderr_tail(inst) == ""
+
+
+async def test_terminate_direct_process_kills_a_shell_that_outlives_sigterm(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    class StubbornShell:
+        pid = 4242
+        returncode: int | None = None
+        waits = 0
+
+        async def wait(self) -> int:
+            self.waits += 1
+            if self.waits == 1:
+                raise TimeoutError
+            self.returncode = -9
+            return -9
+
+    signals: list[int] = []
+    monkeypatch.setattr(apptainer_provider.os, "getpgid", lambda pid: pid)
+    monkeypatch.setattr(apptainer_provider.os, "killpg", lambda _pgid, sig: signals.append(sig))
+    inst = _make_handle(tmp_path).raw
+    inst.direct_process = StubbornShell()
+    await apptainer_provider.ApptainerProvider._terminate_direct_process(inst)
+    assert signals == [apptainer_provider.signal.SIGTERM, apptainer_provider.signal.SIGKILL]
+    assert inst.direct_process.returncode == -9
+
+
+async def test_connect_rejects_an_unusable_descriptor(
+    fake_binary: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    provider = apptainer_provider.ApptainerProvider()
+    descriptor = await provider.serialize_handle(_make_handle(tmp_path))
+    with pytest.raises(ValueError, match="staging directory is unavailable"):
+        await provider.connect(descriptor | {"staging_dir": str(tmp_path / "missing")})
+    with pytest.raises(ValueError, match="Invalid Apptainer mount point"):
+        await provider.connect(descriptor | {"mount_point": "relative"})
+    monkeypatch.setattr(provider, "status", AsyncMock(return_value=SandboxStatus.STOPPED))
+    with pytest.raises(RuntimeError, match="is not running"):
+        await provider.connect(descriptor)
+
+
+async def test_direct_exec_rejects_an_invalid_environment_and_stays_usable(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    provider, _staging = _direct_provider(monkeypatch, tmp_path)
+    handle = await provider.create(SandboxSpec(image="unused.sif"))
+    try:
+        rejected = await provider.exec(handle, "printf never", env={"NOT-VALID": "value"})
+        assert (rejected.return_code, rejected.error_type) == (
+            apptainer_provider.SANDBOX_RUNTIME_RETURN_CODE,
+            "sandbox",
+        )
+        assert "invalid Apptainer environment" in rejected.stderr
+        after = await provider.exec(handle, "printf ok", timeout_s=5)
+        assert (after.return_code, after.stdout) == (0, "ok")
+    finally:
+        await provider.close(handle)
+
+
+async def test_direct_exec_switches_to_a_non_root_user_through_su(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    provider, _staging = _direct_provider(monkeypatch, tmp_path)
+    # The fake CLI's directory is first on the shell's PATH; a stand-in su prints the arguments it received.
+    fake_su = tmp_path / "bin" / "su"
+    fake_su.write_text("#!/bin/sh\nprintf '%s|' \"$@\"\n", encoding="utf-8")
+    fake_su.chmod(0o755)
+    handle = await provider.create(SandboxSpec(image="unused.sif"))
+    try:
+        result = await provider.exec(handle, "printf 'hi there'", user="alice", timeout_s=5)
+        assert result.return_code == 0
+        assert result.stdout == "-s|/bin/sh|-c|printf 'hi there'|alice|"
+    finally:
+        await provider.close(handle)
+
+
+async def test_direct_exec_reports_a_broken_shell_pipe(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    provider, _staging = _direct_provider(monkeypatch, tmp_path)
+    handle = await provider.create(SandboxSpec(image="unused.sif"))
+    try:
+
+        def broken(_data: bytes) -> None:
+            raise BrokenPipeError("pipe closed")
+
+        monkeypatch.setattr(handle.raw.direct_process.stdin, "write", broken)
+        result = await provider.exec(handle, "printf never", timeout_s=5)
+        assert (result.return_code, result.error_type) == (apptainer_provider.SANDBOX_RUNTIME_RETURN_CODE, "sandbox")
+        assert "shell pipe failed: pipe closed" in result.stderr
+    finally:
+        monkeypatch.undo()
+        await provider.close(handle)
+
+
+async def test_direct_close_logs_a_staging_dir_it_cannot_remove(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    provider, staging = _direct_provider(monkeypatch, tmp_path)
+    handle = await provider.create(SandboxSpec(image="unused.sif"))
+    shell = handle.raw.direct_process
+
+    def locked(path: Any, ignore_errors: bool = False) -> None:
+        raise OSError("locked")
+
+    monkeypatch.setattr(apptainer_provider.shutil, "rmtree", locked)
+    await provider.close(handle)
+    assert shell.returncode is not None
+    assert handle.raw.direct_stderr.closed
+    assert f"failed to remove staging dir {staging}: locked" in caplog.text
