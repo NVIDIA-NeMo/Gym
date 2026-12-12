@@ -1128,6 +1128,47 @@ def test_cli_rejects_log_file_that_is_an_image(tmp_path, monkeypatch, capsys, lo
     run_command.assert_not_awaited()
 
 
+@pytest.mark.parametrize("stage", ["warmup", "run"])
+def test_cli_rejects_image_path_the_launcher_would_split(tmp_path, monkeypatch, capsys, stage):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "base.sqsh").write_bytes(b"base image")
+    config = tmp_path / "build.yaml"
+    config.write_text(
+        "input_container_fpath: base.sqsh\noutput_container_fpath: built image.sqsh\n"
+        f"{stage}:\n  env:\n    MODEL: /models/test\n"
+    )
+    monkeypatch.setattr(
+        build_containers,
+        "get_global_config_dict",
+        lambda: GlobalConfigDictParser().parse(GlobalConfigDictParserConfig(skip_load_from_dotenv=True)),
+    )
+    run_command = AsyncMock(return_value=CommandOutput(returncode=0, output_lines=[]))
+    monkeypatch.setattr(build_containers, "_run_command", run_command)
+    run_flag = ["--run"] if stage == "run" else []
+    monkeypatch.setattr(sys, "argv", ["gym", "build-containers", "--config", str(config), *run_flag])
+
+    with pytest.raises(SystemExit) as exit_info:
+        cli_main()
+    assert exit_info.value.code == 2
+    assert "may contain only letters, digits" in capsys.readouterr().err
+    assert not (tmp_path / "built image.sqsh").exists()
+    run_command.assert_not_awaited()
+    # Build stages quote every srun argument, so a build alone still accepts the path.
+    BuildContainerConfig(
+        input_container_fpath=tmp_path / "base.sqsh", output_container_fpath=tmp_path / "built image.sqsh"
+    )
+
+
+def container_image_args(batch_command: str) -> list[str]:
+    """CONTAINER's --container-image arguments in the generated job script, split as the job's shell splits them."""
+    args = []
+    for line in batch_command.splitlines():
+        if "--container-image=" in line and not line.lstrip().startswith("#"):
+            # The launcher joins each srun onto one line; its `bash -c '` script continues on later lines.
+            args += shlex.split(line.split(" bash -c ", 1)[0])
+    return [arg for arg in args if arg.startswith("--container-image=") and "$cache_export_dir" not in arg]
+
+
 @pytest.mark.parametrize(
     "failed_stage", [None, "build-vllm", "build-flashinfer", "build-vllm-router", "build-mooncake", "warmup"]
 )
@@ -1859,7 +1900,7 @@ async def test_run_real_launcher_uses_yaml_and_preserves_image(
     evaluation = args_mode == "evaluation"
     config = BuildContainerConfig(
         input_container_fpath="missing.sqsh",
-        output_container_fpath="built image.sqsh",
+        output_container_fpath="built_image.sqsh",
         slurm={"account": "build-account", "partition": "batch", "qos": "interactive", "gres": "gpu:4"},
         slurm_run={"account": "run-account", "qos": "normal", "gres": "gpu:8"} if separate_slurm else {},
         run=RunConfig(
@@ -1896,6 +1937,9 @@ async def test_run_real_launcher_uses_yaml_and_preserves_image(
     assert job["env"]["SBATCH_GRES"] == ("gpu:8" if separate_slurm else "gpu:4")
     assert job["env"]["ENABLE_MOONCAKE"] == "1"
     assert job["env"]["CONTAINER"] == str(config.output_container_fpath)
+    assert (
+        container_image_args(job["env"]["batch_command"]) == [f"--container-image={config.output_container_fpath}"] * 2
+    )
     assert "SBATCH_WAIT" not in job["env"]
     assert "SAVE_WARMED_CONTAINER" not in job["env"]
     if evaluation:
@@ -2002,6 +2046,10 @@ sys.exit(7 if outcome == "failure" else 0)
             env = submitted["env"]
             saved_path = Path(env["SAVE_WARMED_CONTAINER"])
             assert env["CONTAINER"] == str(config.output_container_fpath)
+            assert (
+                container_image_args(env["batch_command"])
+                == [f"--container-image={config.output_container_fpath}"] * 2
+            )
             assert saved_path.parent.parent == tmp_path
             # The cache-export directory is passed to Pyxis as source:target.
             assert ":" not in str(saved_path.parent)

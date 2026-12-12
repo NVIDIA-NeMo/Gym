@@ -173,6 +173,13 @@ class BuildContainerConfig(BaseNeMoGymCLIConfig):
 
         self.input_container_fpath = self.input_container_fpath.resolve()
         self.output_container_fpath = self.output_container_fpath.resolve()
+        # The warmup and run launcher writes CONTAINER unquoted into the job script it generates.
+        output = str(self.output_container_fpath)
+        if (self.warmup is not None or self.run is not None) and quote(output) != output:
+            raise ValueError(
+                "With warmup or run configured, output_container_fpath may contain only letters, digits and "
+                f"@%+=:,./-_ characters: {output}"
+            )
 
         if not self.log_file:
             self.log_file = self.output_container_fpath.with_suffix(".log")
