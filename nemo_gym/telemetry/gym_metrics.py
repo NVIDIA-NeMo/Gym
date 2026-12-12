@@ -676,6 +676,8 @@ def _reset_for_testing() -> None:
     """Drop cached instruments. Test-only."""
     with _INSTRUMENT_LOCK:
         _INSTRUMENTS.clear()
+    with _SANDBOX_RESOURCE_LOCK:
+        _SANDBOX_RESOURCE_SAMPLES.clear()
 
 
 ROLLOUT_HEALTH_VERDICT_INSTRUMENT = "gym.rollout.health_verdict_total"
@@ -774,8 +776,42 @@ def record_rollout_health(verdict: str, *, outcome: str, flagged_checks: Iterabl
         )
 
 
+_SANDBOX_RESOURCE_FIELDS: tuple[tuple[str, str], ...] = (
+    ("cpu_count", "{cpu}"),
+    ("cpu_used_percentage", "%"),
+    ("memory_total_mib", "MiBy"),
+    ("memory_used_mib", "MiBy"),
+)
+_SANDBOX_RESOURCE_LOCK = threading.Lock()
+_SANDBOX_RESOURCE_SAMPLES: dict[tuple[tuple[str, Any], ...], tuple[dict[str, Any], dict[str, Any]]] = {}
+
+
+def _sandbox_resource_key(attributes: Mapping[str, Any]) -> tuple[tuple[str, Any], ...]:
+    def _freeze(val: Any) -> Any:
+        try:
+            hash(val)
+            return val
+        except TypeError:
+            return repr(val)
+
+    return tuple(sorted((str(k), _freeze(v)) for k, v in attributes.items()))
+
+
+def _observe_sandbox_resource_field(field: str) -> list[Any]:
+    from opentelemetry.metrics import Observation
+
+    with _SANDBOX_RESOURCE_LOCK:
+        entries = list(_SANDBOX_RESOURCE_SAMPLES.values())
+    observations = []
+    for sample_values, sample_attrs in entries:
+        value = sample_values.get(field)
+        if value is not None:
+            observations.append(Observation(value, sample_attrs))
+    return observations
+
+
 def record_sandbox_resource_sample(values: dict[str, Any], attributes: dict[str, Any]) -> None:
-    """Export execd snapshots as gauges; timestamped raw observations remain on resource spans."""
+    """Export execd snapshots as observable gauges; timestamped raw observations remain on resource spans."""
     from nemo_gym.telemetry.setup import is_metrics_exporter_active
 
     if not is_metrics_exporter_active():
@@ -783,18 +819,30 @@ def record_sandbox_resource_sample(values: dict[str, Any], attributes: dict[str,
     meter = _meter()
     if meter is None:
         return
-    for field, unit in (
-        ("cpu_count", "{cpu}"),
-        ("cpu_used_percentage", "%"),
-        ("memory_total_mib", "MiBy"),
-        ("memory_used_mib", "MiBy"),
-    ):
+    sample: dict[str, Any] = {}
+    for field, unit in _SANDBOX_RESOURCE_FIELDS:
         value = values.get("nemo.gym.sandbox.sample." + field)
         if value is None:
             continue
+        sample[field] = value
         name = "gym.sandbox." + field
         try:
-            gauge = _get_or_create(meter, name, lambda name=name, unit=unit: meter.create_gauge(name, unit=unit))
-            gauge.set(value, attributes=attributes)
+            _get_or_create(
+                meter,
+                name,
+                lambda name=name, unit=unit, field=field: meter.create_observable_gauge(
+                    name,
+                    callbacks=[lambda _options, field=field: _observe_sandbox_resource_field(field)],
+                    unit=unit,
+                ),
+            )
         except Exception:
             logger.debug("Could not export sandbox resource gauge", exc_info=True)
+    with _SANDBOX_RESOURCE_LOCK:
+        _SANDBOX_RESOURCE_SAMPLES[_sandbox_resource_key(attributes)] = (sample, dict(attributes))
+
+
+def clear_sandbox_resource_samples(attributes: Mapping[str, Any]) -> None:
+    """Remove a sandbox's latest resource gauge sample once sampling stops."""
+    with _SANDBOX_RESOURCE_LOCK:
+        _SANDBOX_RESOURCE_SAMPLES.pop(_sandbox_resource_key(attributes), None)

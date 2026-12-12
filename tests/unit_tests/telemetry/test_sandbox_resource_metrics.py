@@ -24,6 +24,44 @@ def test_samples_export_gauges_with_owner_but_not_timestamp_labels(collected_met
     assert "gym.sandbox.cpu_count" not in points
 
 
+def test_ended_sandbox_is_omitted_from_subsequent_exports(collected_metrics, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(setup, "is_metrics_exporter_active", lambda: True)
+    box_a = {"nemo.gym.rollout.id": "rollout-a", "nemo.gym.sandbox.id": "box-a"}
+    box_b = {"nemo.gym.rollout.id": "rollout-b", "nemo.gym.sandbox.id": "box-b"}
+
+    gym_metrics.record_sandbox_resource_sample({"nemo.gym.sandbox.sample.cpu_count": 4}, box_a)
+    assert [p.attributes["nemo.gym.sandbox.id"] for p in collected_metrics()["gym.sandbox.cpu_count"]] == ["box-a"]
+
+    gym_metrics.clear_sandbox_resource_samples(box_a)
+    gym_metrics.record_sandbox_resource_sample({"nemo.gym.sandbox.sample.cpu_count": 2}, box_b)
+    points = collected_metrics()
+    assert [(p.attributes["nemo.gym.sandbox.id"], p.value) for p in points["gym.sandbox.cpu_count"]] == [("box-b", 2)]
+
+    gym_metrics.clear_sandbox_resource_samples(box_b)
+    assert collected_metrics() == {}
+
+
+async def test_resource_sampler_stop_clears_sandbox_gauges(collected_metrics, monkeypatch):  # noqa: F811
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from nemo_gym.sandbox import resource_telemetry
+    from nemo_gym.sandbox.providers.base import SandboxHandle
+
+    monkeypatch.setattr(setup, "is_metrics_exporter_active", lambda: True)
+    attrs = {"nemo.gym.rollout.id": "rollout-1", "nemo.gym.sandbox.id": "box-1"}
+    provider = SimpleNamespace(
+        resource_allocation=AsyncMock(return_value=resource_telemetry.ResourceAllocation(source="test")),
+        resource_sample=AsyncMock(return_value={"nemo.gym.sandbox.sample.cpu_count": 8}),
+    )
+    sampler = resource_telemetry.ResourceSampler(provider, SandboxHandle("box-1", "test", None), attrs, 100)
+    await sampler.record("sample")
+    assert len(collected_metrics()["gym.sandbox.cpu_count"]) == 1
+
+    await sampler.stop()
+    assert collected_metrics() == {}
+
+
 def test_disabled_metrics_export_nothing(collected_metrics, monkeypatch):  # noqa: F811
     monkeypatch.setattr(setup, "is_metrics_exporter_active", lambda: False)
     gym_metrics.record_sandbox_resource_sample({"nemo.gym.sandbox.sample.cpu_count": 2}, {})
