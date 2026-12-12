@@ -51,3 +51,8 @@ class TaskData(MathWithJudgeTaskData):
         ),
         json_schema_extra={"consumed_by": ["verify"]},
     )
+    question_type: Optional[str] = Field(
+        default=None,
+        description="Vals AI question category used for per-category accuracy and mean/balanced_accuracy.",
+        json_schema_extra={"consumed_by": ["verify"]},
+    )
