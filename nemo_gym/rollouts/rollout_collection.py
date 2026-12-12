@@ -3630,6 +3630,20 @@ def refresh_agent_complete_files(output_fpath: Path, global_config_dict: DictCon
             _atomic_write_json(fpath, refreshed | {"completed_at": datetime.now(timezone.utc).isoformat()})
 
 
+def remove_agent_complete_files(output_fpath: Path, environment_servers: set[str]) -> None:
+    """Remove the completion files of ``environment_servers``, matched by the environment server each file names.
+
+    A strict run that the saved-answer re-judge pass leaves incomplete gets no recomputed metrics, so the files of
+    the environment servers whose outcomes the pass saved cannot be brought up to date. Every other file stands.
+    """
+    complete_dir = agent_complete_dir_for(output_fpath)
+    if not environment_servers or not complete_dir.is_dir():
+        return
+    for fpath in complete_dir.glob("*.json"):
+        if orjson.loads(fpath.read_bytes()).get(NG_ENVIRONMENT_SERVER_KEY) in environment_servers:
+            fpath.unlink()
+
+
 def _failure_export_metrics(
     failures_fpaths: List[Path],
     identity: Callable[[Mapping[str, Any]], Any],
