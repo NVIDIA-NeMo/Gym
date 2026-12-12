@@ -1779,10 +1779,29 @@ def test_sota_warmup_uses_shared_slurm_config(monkeypatch):
         "--config",
         "responses_api_models/vllm_model/configs/vllm_model.yaml",
         "--config",
-        "benchmarks/swebench/verified/opencode.yaml",
+        "benchmarks/swebench/verified/opencode_legacy_agent.yaml",
         "++swebench_verified_opencode_sandboxed_agent.responses_api_agents.opencode_sandboxed_agent.sandbox_timeout=2700",
         "++num_samples_in_parallel=null",
     ]
+
+
+def test_sota_run_overrides_an_agent_its_configs_define(monkeypatch):
+    monkeypatch.setenv("PWD", str(ROOT))
+    monkeypatch.chdir(ROOT)
+    sota = ROOT / BENCHMARK / "build_container_configs/current_sota.yaml"
+    monkeypatch.setattr(sys, "argv", ["test", f"+config_paths=[{sota}]"])
+    config = GlobalConfigDictParser().parse(GlobalConfigDictParserConfig(skip_load_from_dotenv=True))
+    run = BuildContainerConfig.model_validate(config).run
+    # Resolve the evaluation config the run submits, as `gym` would from these arguments.
+    config_paths = [path for flag, path in zip(run.args, run.args[1:]) if flag == "--config"]
+    overrides = [arg for arg in run.args if arg.startswith("++")]
+    policy = ["++policy_base_url=http://localhost:8000/v1", "++policy_api_key=EMPTY", "++policy_model_name=model"]
+    monkeypatch.setattr(sys, "argv", ["test", f"+config_paths=[{','.join(config_paths)}]", *overrides, *policy])
+    resolved = GlobalConfigDictParser().parse(GlobalConfigDictParserConfig(skip_load_from_dotenv=True))
+    agent = resolved["swebench_verified_opencode_sandboxed_agent"]["responses_api_agents"]["opencode_sandboxed_agent"]
+    # An override of an agent no config defines creates an entry with nothing but the overridden key.
+    assert agent["entrypoint"] == "app.py"
+    assert agent["sandbox_timeout"] == 2700
 
 
 @pytest.mark.parametrize("mode", [None, "--run", "--run-only"])
