@@ -61,6 +61,8 @@ from nemo_gym.agents import (
     LaunchStopped,
     NotResumable,
     RestoredLaunch,
+    RolloutStopRequest,
+    RolloutStopResponse,
     SandboxNetworkAccess,
     SandboxSession,
     SimpleResponsesAPIAgent,
@@ -167,6 +169,7 @@ from responses_api_agents.opencode_agent.runtime import (
     published_release_digests,
 )
 from responses_api_agents.opencode_agent.sandbox import (
+    EMPTY_EXPORT,
     MODEL_RELAY_SCRIPT,
     RELAY_STATUS_FILE,
     OpenCodeSandboxSession,
@@ -539,7 +542,10 @@ PLUGIN_DEPENDENCY_PACKAGES = Path(__file__).with_name("plugin_dependencies")
 
 @dataclass(frozen=True)
 class _StoppedLaunch:
-    """What a launch a checkpoint stopped left on its session, for the reply when it cannot be relaunched in time."""
+    """What a launch a checkpoint stopped left on its session, for the reply when it is not relaunched.
+
+    It is not when a rollout stop arrives, or the budget runs out, before its relaunch has started its harness.
+    """
 
     receipt: CleanupReceipt
     artifacts: str | None
@@ -571,6 +577,27 @@ class _StoppedLaunch:
             when,
             state.launch_count,
         )
+        self._put_back(state)
+
+    async def report_stop(
+        self, state: "OpenCodeSandboxSession", stop: RolloutStopRequest, when: str, *, timeout: float
+    ) -> None:
+        """Put the stopped launch's output back as the reply to the rollout stop ``stop``, as at its time limit.
+
+        The sandbox session holds the stop for the reply and the close (``OpenCodeSandboxSession.keep_rollout_stop``).
+        """
+        LOG.warning(
+            "OpenCode session %s was stopped (POST /rollouts/{rollout_id}/stop) %s, after launch %d was stopped; "
+            "reporting that launch's output as at its time limit",
+            state.request.agent_session_id,
+            when,
+            state.launch_count,
+        )
+        await state.keep_rollout_stop(stop, timeout=timeout)
+        self._put_back(state)
+
+    def _put_back(self, state: "OpenCodeSandboxSession") -> None:
+        """Put the stopped launch's output back, under a receipt that says the harness ran out of time."""
         state.session.cleanup = {**self.receipt, "timed_out": True}
         state.session.artifacts = self.artifacts
         for name, value in self.state.items():
@@ -2627,6 +2654,34 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             raise HTTPException(422, "metadata.chat_template_kwargs reasoning_effort must be a non-empty string")
         return effort
 
+    def _rollout_sandbox_session(self, state: AgentSessionState) -> SandboxSession | None:
+        # A session restored from a checkpoint has none until its replacement attempt re-binds it.
+        return state.session if isinstance(state, OpenCodeSandboxSession) else None
+
+    async def stop_rollout(self, rollout_id: str, body: RolloutStopRequest | None = None) -> RolloutStopResponse:
+        """End the rollout's OpenCode run as at its time limit (``SimpleResponsesAPIAgent.stop_rollout``).
+
+        With partial-rollout checkpoints the activation also keeps the first stop until it ends, so that no launch
+        starts after it: the sandbox session refuses a stop once a checkpoint has stopped its launch, and forgets one
+        when a relaunch rearms it. A stop that arrives while a launch a checkpoint stopped waits for its relaunch is
+        answered as stopped, and the run ends with that launch (``_run_launches``).
+        """
+        reply = await super().stop_rollout(rollout_id, body)
+        record = self._open_rollout_record(rollout_id)
+        state = None if record is None else record.state
+        if not isinstance(state, OpenCodeSandboxSession) or not state.checkpointed or state.rollout_stop is not None:
+            return reply
+        if not reply.stopped and not state.holds_stopped_launch:
+            return reply
+        state.rollout_stop = body or RolloutStopRequest()
+        if not reply.stopped:
+            LOG.info(
+                "Rollout %s stop kept for its activation: a checkpoint stopped launch %d, which is not relaunched",
+                rollout_id,
+                state.launch_count,
+            )
+        return RolloutStopResponse(rollout_id=rollout_id, stopped=True)
+
     def _session_input(self, body: NeMoGymResponseCreateParamsNonStreaming) -> tuple[str, str, list[MediaFile]]:
         """Return the user prompt, the system instructions and the prompt's media files."""
         # Sampling is applied to every OpenCode agent (see _session_response); other controls are rejected.
@@ -3020,15 +3075,19 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                     # and OpenCode runs for what remains.
                     deadline = monotonic() + timeout
                 if state.checkpointed and activation is not None:
-                    await self._run_launches(
-                        state,
-                        activation,
-                        lambda: self._launch_payload(state, body, prompt=prompt, system=system),
-                        prompt=prompt,
-                        media=media,
-                        timeout=timeout,
-                        deadline=deadline,
-                    )
+                    state.launching = True
+                    try:
+                        await self._run_launches(
+                            state,
+                            activation,
+                            lambda: self._launch_payload(state, body, prompt=prompt, system=system),
+                            prompt=prompt,
+                            media=media,
+                            timeout=timeout,
+                            deadline=deadline,
+                        )
+                    finally:
+                        state.launching = False
                 else:
                     await state.execute(
                         self._launch_payload(state, body, prompt=prompt, system=system),
@@ -3096,8 +3155,9 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         attaches no media: the saved user message already holds the prompt's files. When a launch was stopped and the
         budget runs out before its relaunch has started its harness (before, while or after the relaunch is
         prepared, or while it stages its files), the reply is built from the stopped launch, as for a harness at its
-        deadline. A restored session whose launch survived the restore (``adoption``) takes that launch over first,
-        and relaunches only if the take-over fails.
+        deadline. So it is when a rollout stop (``stop_rollout``) reaches the activation then, which a relaunch would
+        forget; the reply then carries the stop. A restored session whose launch survived the restore (``adoption``)
+        takes that launch over first, and relaunches only if the take-over fails.
         """
         close_timeout = self.config.session_close_timeout_seconds
         clock = _PauseClock(activation)
@@ -3160,19 +3220,32 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                     )
             else:
                 # What the stopped launch produced, kept until its relaunch has started its harness: preparing the
-                # relaunch clears it, and the reply is built from it if the budget runs out before then.
+                # relaunch clears it, and the reply is built from it if a rollout stop arrives or the budget runs out
+                # before then.
                 kept: _StoppedLaunch | None = None
                 if state.launch_count > 0:
                     stopped = state.session.cleanup
-                    if stopped is not None and deadline is not None:
+                    if stopped is not None:
                         kept = _StoppedLaunch.of(state, stopped)
-                        if budget_left() < _MIN_RELAUNCH_BUDGET_S:
-                            kept.report_timeout(state, "before its relaunch was prepared")
-                            return
+                    stop = await self._rollout_stop(state, timeout=close_timeout)
+                    if stop is not None:
+                        # A relaunch would forget the stop: the run ends with the stopped launch, as at its deadline.
+                        if kept is None:
+                            raise RuntimeError(
+                                "OpenCode was stopped (POST /rollouts/{rollout_id}/stop) while a checkpoint stopped "
+                                "its launch before the harness started; it is not relaunched past the stop"
+                            )
+                        await kept.report_stop(state, stop, "before its relaunch was prepared", timeout=close_timeout)
+                        return
+                    if kept is not None and deadline is not None and budget_left() < _MIN_RELAUNCH_BUDGET_S:
+                        kept.report_timeout(state, "before its relaunch was prepared")
+                        return
                     try:
                         # Preparing and reading the saved conversation run commands in the sandbox: they spend the
                         # activation's budget too.
-                        async with asyncio.timeout(None if kept is None else max(budget_left(), 0.0)) as budget:
+                        async with asyncio.timeout(
+                            None if kept is None or deadline is None else max(budget_left(), 0.0)
+                        ) as budget:
                             await state.prepare_launch(state.launch_count + 1, timeout=close_timeout)
                             launch_payload, interrupted = await self._relaunch_payload(state, payload, prompt=prompt)
                     except TimeoutError:
@@ -3182,7 +3255,12 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                             raise
                         kept.report_timeout(state, "while its relaunch was prepared")
                         return
-                    if kept is not None and budget_left() < _MIN_RELAUNCH_BUDGET_S:
+                    if kept is not None and state.rollout_stop is not None:
+                        await kept.report_stop(
+                            state, state.rollout_stop, "while its relaunch was prepared", timeout=close_timeout
+                        )
+                        return
+                    if kept is not None and deadline is not None and budget_left() < _MIN_RELAUNCH_BUDGET_S:
                         kept.report_timeout(state, "once its relaunch was prepared")
                         return
                 else:
@@ -3213,6 +3291,19 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                     state.launch_count -= 1
                     kept.report_timeout(state, "before its relaunch started")
                     return
+                except Exception:
+                    if kept is None or not state.session.expired_before_launch:
+                        raise
+                    # A rollout stop that arrived while the relaunch staged its files kept its harness from starting,
+                    # so the relaunch left nothing to capture.
+                    state.launch_count -= 1
+                    await kept.report_stop(
+                        state,
+                        state.rollout_stop or RolloutStopRequest(),
+                        "while its relaunch staged its files",
+                        timeout=close_timeout,
+                    )
+                    return
             receipt = state.session.cleanup or {}
             state.launch_records.append(
                 {
@@ -3236,6 +3327,24 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 state.request.agent_session_id,
                 outcome.error or "pause not confirmed",
             )
+
+    @staticmethod
+    async def _rollout_stop(state: OpenCodeSandboxSession, *, timeout: float) -> RolloutStopRequest | None:
+        """The rollout stop (POST /rollouts/{rollout_id}/stop) that ends the activation, once a launch was stopped.
+
+        The activation keeps every stop it answered (``stop_rollout``). One that only the sandbox session holds, such
+        as a stop that arrived while the session was seeded, is read from it: its reason and ``completed`` until a
+        relaunch rearms the session, and a stop without either from its marker in the stopped launch's directory.
+        """
+        if state.rollout_stop is not None:
+            return state.rollout_stop
+        session = state.require_session()
+        if session.expire_completed or session.expire_reason is not None:
+            return RolloutStopRequest(reason=session.expire_reason, completed=session.expire_completed)
+        if session.cleanup is not None and await state.rollout_stop_requested(timeout=timeout):
+            return state.rollout_stop or RolloutStopRequest()
+        # A stop answered while the marker was looked for.
+        return state.rollout_stop
 
     async def _adopt_restored_launch(
         self,
@@ -3576,6 +3685,9 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         export = {}
         # A run whose output could not be read is a harness failure, never graded.
         output_captured = True
+        # A rollout stop (POST /rollouts/{rollout_id}/stop) ended the run before OpenCode saved a conversation, or
+        # before its launch: an empty run, as at its deadline, with nothing else to capture.
+        stopped_empty = failure is None and state.session.expired and state.session.artifacts == EMPTY_EXPORT
         observations = state.activation_observations if state.is_continuation else state.observations
         if observations is None:
             confirmed_oom = isinstance(failure, NgFailureEvent) and state.session.execution_oom is failure
@@ -3593,10 +3705,10 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                             harness_session_id=state.harness_session_id if state.is_continuation else None,
                         )
                     ]
-                    if confirmed_oom
+                    if confirmed_oom or stopped_empty
                     else []
                 ),
-                gaps=[ObservationGap(code="observation_capture_failed")],
+                gaps=[] if stopped_empty else [ObservationGap(code="observation_capture_failed")],
             )
         if state.is_continuation:
             state.activation_observations = observations
@@ -3605,7 +3717,8 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         observations.gaps.extend(state.take_export_gaps())
         mcp_unconfirmed = None
         mcp_servers, mcp_grants = self._granted_mcp_servers(state.request)
-        if mcp_servers and not isinstance(failure, asyncio.CancelledError):
+        # A run that never reached OpenCode's MCP connections has none to check.
+        if mcp_servers and not isinstance(failure, asyncio.CancelledError) and not stopped_empty:
             error, mcp_unconfirmed = await self._check_mcp_grants(state, mcp_grants, observations)
         # Required Gym MCP tools that did not connect, or (below) were never confirmed: a setup failure.
         mcp_failed = error is not None
@@ -3663,9 +3776,9 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         )
         context_limit = reported_error and (native_result.get("error") or {}).get("name") == _CONTEXT_OVERFLOW_ERROR
         runtime = state.runtime_info
-        if runtime is None:
+        if runtime is None and not stopped_empty:
             observations.gaps.append(ObservationGap(code="runtime_info_unavailable"))
-        if result is not None and result["return_code"] is None:
+        if result is not None and result["return_code"] is None and not stopped_empty:
             observations.gaps.append(ObservationGap(code="worker_exit_code_unavailable"))
         outcome = classify_opencode_run(
             export,
@@ -3674,6 +3787,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             session_id=state.harness_session_id,
             stdout=state.activation_log,
             continuation=state.is_continuation,
+            rollout_stopped=state.session.expired,
         )
         error = error or outcome.error
         # Without a recorded status, work the model did cannot count: the required tools were never confirmed.
@@ -3819,6 +3933,8 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             response = response.model_copy(
                 update={"metadata": {**(response.metadata or {}), HARNESS_STEP_LIMIT_METADATA_KEY: "true"}}
             )
+        # A run a rollout stop ended for its task's end answers as completed.
+        response = self.report_rollout_stop(response, state.session)
         if graded_error is not None:
             # A graded run is the agent's result, not a provider report for the outcome policy.
             return response

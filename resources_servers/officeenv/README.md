@@ -183,8 +183,8 @@ separator; a seed whose tools differ from what the endpoint serves fails with 40
 
 ## Sandboxed harnesses
 
-`resources_servers/officeenv_sandbox` runs these episodes for coding-agent harnesses (Pi, Codex CLI, mini-SWE,
-OpenCode, OpenClaw, Terminus 2): its server subclasses this one and lends each episode session a sandbox, with
+`resources_servers/officeenv_sandbox` runs these episodes for coding-agent harnesses (Pi, Codex CLI, OpenCode,
+OpenClaw, Stirrup, Terminus 2): its server subclasses this one and lends each episode session a sandbox, with
 OfficeEnv's file content moved through the sandbox's workspace instead of the conversation. Its README covers the
 images, configs and options.
 

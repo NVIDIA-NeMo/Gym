@@ -25,12 +25,14 @@ from nemo_gym.agents import (
     AgentSessionState,
     NothingCapturedError,
     RestoredLaunch,
+    RolloutStopRequest,
     SandboxCommand,
     SandboxSession,
     exec_idempotent,
     prefer_oom_kill_setup,
     shell_assignments,
 )
+from nemo_gym.agents.utils.supervisor_client import EXPIRE_REQUEST_FILE
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import MediaFile, NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming
 from nemo_gym.sandbox import SandboxExecResult, read_text, stage_media, upload_text
@@ -61,6 +63,9 @@ MODEL_RELAY_SCRIPT = HARNESS_RUNNER_SCRIPT.with_name("model_relay.mjs")
 RELAY_RUNTIME_ENV = {"BUN_BE_BUN": "1"}
 RELAY_ENDPOINT_FILE = "relay-endpoint.json"
 RELAY_STATUS_FILE = "relay-status.json"
+
+# What a launch a rollout stop ended before OpenCode saved a conversation leaves to report: a run with no messages.
+EMPTY_EXPORT = json.dumps({"messages": []})
 
 
 class UnparsableConversationError(Exception):
@@ -256,6 +261,13 @@ class OpenCodeSandboxSession(AgentSessionState):
     # Launches of the harness so far, and what each ended with, for the checkpoint and the reply's evidence.
     launch_count: int = 0
     launch_records: list[dict[str, JsonValue]] = field(default_factory=list)
+    # Whether the activation runs its launches (``OpenCodeAgent._run_launches``), which relaunch one a checkpoint
+    # stopped.
+    launching: bool = False
+    # The first rollout stop (POST /rollouts/{rollout_id}/stop) the activation answered, kept until it ends: the
+    # sandbox session refuses a stop once a checkpoint has stopped its launch, and forgets one when a relaunch
+    # rearms it.
+    rollout_stop: RolloutStopRequest | None = None
     # The activation this session completed, its reply, and the SHA-256 of the request that produced it. The reply
     # is given again to a caller that sends the same request again; a different one is a conflict.
     completed_activation: int = 0
@@ -294,6 +306,46 @@ class OpenCodeSandboxSession(AgentSessionState):
                 "OpenCode session was restored from a checkpoint and has not been re-bound to a sandbox"
             )
         return self.session
+
+    async def rollout_stop_requested(self, *, timeout: float) -> bool:
+        """Whether the marker of a rollout stop (POST /rollouts/{rollout_id}/stop) is in the current launch's directory.
+
+        The supervisor never deletes the expire file, so it shows a stop that named neither a reason nor
+        ``completed`` until a relaunch moves to a new directory. A check that cannot answer says no.
+        """
+        marker = quote(f"{self.session.session_dir}/{EXPIRE_REQUEST_FILE}")
+        try:
+            async with asyncio.timeout(timeout):
+                result = await self.session.sandbox.exec(
+                    f"if [ -e {marker} ]; then echo present; else echo absent; fi", cwd="/", timeout_s=timeout
+                )
+        except Exception:
+            LOG.warning("Could not check the stopped OpenCode launch for a rollout stop", exc_info=True)
+            return False
+        return result.return_code == 0 and not result.error_type and (result.stdout or "").strip() == "present"
+
+    @property
+    def holds_stopped_launch(self) -> bool:
+        """Whether the running activation's launch was ended by a checkpoint's stop and waits for its relaunch."""
+        receipt = self.session.cleanup if self.launching and self.session is not None else None
+        return receipt is not None and bool(receipt.get("stopped") or receipt.get("receipt_missing"))
+
+    async def keep_rollout_stop(self, stop: RolloutStopRequest, *, timeout: float) -> None:
+        """Have the sandbox session hold ``stop``, a rollout stop that ends the activation with a launch that ended.
+
+        The reply and the close read the stop from the session (``SimpleResponsesAPIAgent.report_rollout_stop``). A
+        session whose launch has ended refuses a stop, and rearming it for a relaunch forgets one: unless the stop
+        itself ended the launch, the session is rearmed for a launch that never starts, and the stop is requested
+        before that launch.
+        """
+        session = self.require_session()
+        if session.expired:
+            return
+        if session.cleanup is not None:
+            await session.begin_activation(
+                session_dir=f"{self.persistent_directory}/launch-{self.launch_count + 1}", timeout=timeout
+            )
+        await session.expire(timeout=timeout, reason=stop.reason, completed=stop.completed)
 
     async def prepare_launch(self, launch: int, *, timeout: float) -> None:
         """Rearm the supervisor in ``launch-K`` under the session root, keeping the conversation in the root."""
@@ -812,6 +864,9 @@ class OpenCodeSandboxSession(AgentSessionState):
         try:
             await self.snapshot(directory, timeout)
         except NoRootSessionError as error:
+            if self.session.expired:
+                # A rollout stop ended OpenCode before it saved a conversation: an empty run, as at its deadline.
+                return EMPTY_EXPORT
             if self._launch_failed():
                 raise await self._nothing_captured(str(error)) from None
             error = RuntimeError(f"OpenCode transcript capture failed: {error}")
@@ -823,6 +878,9 @@ class OpenCodeSandboxSession(AgentSessionState):
                 raise RuntimeError(format_error_message(str(error), stderr=self.stderr)) from error
             raise
         if self._launch_failed() and not (directory / "export.json").exists():
+            if self.session.expired:
+                # A rollout stop ended OpenCode, or kept it from starting, before it saved anything.
+                return EMPTY_EXPORT
             raise await self._nothing_captured("OpenCode sandbox runner returned no valid result: no session database")
         # Messages that predate this activation (earlier activations, an imported prefix) are history, not output.
         scoped = self.is_continuation or bool(self.message_ids)
@@ -1065,7 +1123,11 @@ class OpenCodeSandboxSession(AgentSessionState):
         )
 
     async def _download_database(self, directory: Path, timeout: float) -> bool:
-        """Copy OpenCode's database, with its write-ahead log, into ``directory``; ``False`` when there is none."""
+        """Copy OpenCode's database, with its write-ahead log, into ``directory``; ``False`` when there is none.
+
+        Only a listing of the store that names no database means there is none. A listing or a copy that fails
+        raises: the database it could not read may hold the conversation.
+        """
         deadline = asyncio.get_running_loop().time() + timeout
         try:
             async with asyncio.timeout_at(deadline):
@@ -1077,7 +1139,8 @@ class OpenCodeSandboxSession(AgentSessionState):
         try:
             async with asyncio.timeout_at(deadline):
                 await self.download_store(names, directory)
-        except Exception:
-            LOG.warning("OpenCode session database unavailable", exc_info=True)
-            return False
+        except Exception as error:
+            raise RuntimeError(
+                f"OpenCode transcript capture failed: could not copy {', '.join(names)}: {error!r}"
+            ) from error
         return True
