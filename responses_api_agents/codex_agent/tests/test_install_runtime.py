@@ -117,7 +117,8 @@ def test_package_failure_stops_before_download(sandbox: tuple[Path, dict[str, st
     assert not (root / "runtime/ready").exists()
 
 
-def test_cached_runtime_needs_no_package_installation(sandbox: tuple[Path, dict[str, str]]) -> None:
+@pytest.fixture
+def cached_runtime(sandbox: tuple[Path, dict[str, str]]) -> tuple[Path, dict[str, str]]:
     root, env = sandbox
     (root / "runtime").mkdir()
     (root / "runtime/ready").touch()
@@ -126,10 +127,34 @@ def test_cached_runtime_needs_no_package_installation(sandbox: tuple[Path, dict[
     node.write_text('#!/bin/bash\necho "codex-cli 0.144.4"\n')
     node.chmod(0o755)
     shutil.copy(root / "curl", root / "bin/curl")
+    return root, env
+
+
+def test_cached_runtime_needs_no_package_installation(cached_runtime: tuple[Path, dict[str, str]]) -> None:
+    root, env = cached_runtime
     result = run_installer(root, env)
     assert result.returncode == 0, result.stderr
     assert not (root / "packages.log").exists()
     assert not (root / "download.log").exists()
+
+
+def test_cached_runtime_provides_shell_apply_patch(cached_runtime: tuple[Path, dict[str, str]]) -> None:
+    root, env = cached_runtime
+    machine = os.uname().machine
+    arch = {"x86_64": "x64", "aarch64": "arm64"}[machine]
+    package = root / f"runtime/codex/node_modules/@openai/codex-linux-{arch}"
+    vendor = package / "vendor" / f"{machine}-unknown-linux-musl"
+    binary = vendor / "bin/codex"
+    binary.parent.mkdir(parents=True)
+    binary.touch(mode=0o755)
+    helper = vendor / "codex-path/apply_patch"
+    helper.parent.mkdir()
+
+    for _ in range(2):
+        result = run_installer(root, env)
+        assert result.returncode == 0, result.stderr
+        assert helper.readlink() == Path("../bin/codex")
+        assert helper.samefile(binary)
 
 
 def test_installer_diagnostics_preserve_command_exit_and_stderr(sandbox):
