@@ -7,7 +7,8 @@
 # the `nemo_skills` imports are replaced by this package's own base class and a module logger. Added: per-subset
 # corpus totals for WER, CER and BLEU inputs, cpWER accumulators (overall and per subset), the WER-C/WER-PC and
 # punctuation error totals, structured-WER streams, and the corresponding keys in `get_metrics`; the judge-rating
-# parsing is unchanged apart from comments.
+# parsing scores a valid reply as before, but a grade outside the 0 to 5 rubric (or none) is rejected
+# (`InvalidJudgeRating`, `check_judgement`) instead of being clamped or defaulted.
 
 """Audio metrics: Metrics aggregation for audio evaluation tasks.
 
@@ -30,12 +31,73 @@ audio-specific metrics as the field evolves.
 """
 
 import logging
+import re
 from typing import Any
 
 from resources_servers.audio_eval._scoring.evaluation.metrics.base import BaseMetrics
 
 
 LOG = logging.getLogger(__name__)
+
+
+RATING_MIN = 0.0
+RATING_MAX = 5.0
+CORRECT_RATING = 3.0
+
+
+class InvalidJudgeRating(ValueError):
+    """The judge reply has no grade, or one that the 0 to 5 rubric does not allow."""
+
+
+# A rating is a signed number, optionally written as ``score/scale`` (``4/5``); the scale is checked, not ignored.
+_RATING_LABEL = re.compile(r"Rating:", re.IGNORECASE)
+_RATING = re.compile(r"Rating:\s*([-+]?\d+(?:\.\d+)?)(?:\s*/\s*(\d+(?:\.\d+)?))?", re.IGNORECASE)
+_JUDGEMENT = re.compile(r"Judgement:\s*(Yes|No)", re.IGNORECASE)
+
+
+def parse_judge_result(judgement_text: str) -> tuple[bool, float]:
+    """Read a judge reply as ``(is_correct, rating)`` on the 0 to 5 rubric, or raise ``InvalidJudgeRating``.
+
+    A ``Rating:`` grade is a number from 0 to 5 (fractions allowed), optionally written ``/5``. A grade outside that
+    range (``Rating: 6``, ``Rating: -1``) or written on another scale (``Rating: 8/10``) is rejected: clamping it
+    would turn ``8/10`` into the best score, and rescaling it would invent a grade the judge did not give. A
+    ``Rating:`` label without a number is rejected as well, so that a stray "yes" in the explanation cannot stand in
+    for it. Only a reply with no ``Rating:`` label falls back to ``Judgement: Yes/No`` and then to the first plain
+    yes or no (mapped to 5 or 0); a reply with none of them is rejected rather than scored as a wrong answer.
+    """
+    if _RATING_LABEL.search(judgement_text):
+        match = _RATING.search(judgement_text)
+        if match is None:
+            raise InvalidJudgeRating("the judge wrote 'Rating:' without a number")
+        rating = float(match.group(1))
+        scale = match.group(2)
+        if scale is not None and float(scale) != RATING_MAX:
+            raise InvalidJudgeRating(f"rating {match.group(0)!r} is not on the 0 to 5 scale")
+        if not RATING_MIN <= rating <= RATING_MAX:
+            raise InvalidJudgeRating(f"rating {match.group(0)!r} is outside 0 to 5")
+        return rating >= CORRECT_RATING, rating
+
+    judgement_match = _JUDGEMENT.search(judgement_text)
+    if judgement_match:
+        is_yes = judgement_match.group(1).lower() == "yes"
+        return is_yes, RATING_MAX if is_yes else RATING_MIN
+
+    # Last-resort: accept plain 'yes'/'no' anywhere in text
+    if re.search(r"\byes\b", judgement_text, re.IGNORECASE):
+        return True, RATING_MAX
+    if re.search(r"\bno\b", judgement_text, re.IGNORECASE):
+        return False, RATING_MIN
+
+    raise InvalidJudgeRating("the judge reply has no rating, judgement or yes/no")
+
+
+def check_judgement(judgement_text: str) -> None:
+    """Raise ``InvalidJudgeRating`` when the judge reply cannot be graded on the rubric.
+
+    The ``audio_eval`` server calls this on every template-judge reply, so that such a row is masked as a judge error
+    instead of being scored.
+    """
+    parse_judge_result(judgement_text)
 
 
 def compute_corpus_bleu(
@@ -187,29 +249,12 @@ class AudioMetrics(BaseMetrics):
             Tuple of (is_correct, rating_score)
             - is_correct: True if rating >= 3 (or Yes for the binary format)
             - rating_score: 0-5 rating (or 0/5 for the binary format)
+
+        Raises:
+            InvalidJudgeRating: the reply has no grade, or a grade the rubric does not allow (see
+                :func:`parse_judge_result`).
         """
-        import re
-
-        # Try the rating format first: 'Rating: X'
-        rating_match = re.search(r"Rating:\s*([0-9]+(?:\.[0-9]+)?)", judgement_text, re.IGNORECASE)
-        if rating_match:
-            rating = float(rating_match.group(1))
-            rating = max(0.0, min(5.0, rating))
-            return rating >= 3.0, rating
-
-        # Try explicit Judgement: Yes/No format
-        judgement_match = re.search(r"Judgement:\s*(Yes|No)", judgement_text, re.IGNORECASE)
-        if judgement_match:
-            is_yes = judgement_match.group(1).lower() == "yes"
-            return is_yes, 5.0 if is_yes else 0.0
-
-        # Last-resort: accept plain 'yes'/'no' anywhere in text
-        if re.search(r"\byes\b", judgement_text, re.IGNORECASE):
-            return True, 5.0
-        if re.search(r"\bno\b", judgement_text, re.IGNORECASE):
-            return False, 0.0
-
-        return False, 0.0
+        return parse_judge_result(judgement_text)
 
     def _get_score_dict(self, prediction: dict) -> dict[str, bool | int | float]:
         """Extract correctness scores from prediction.

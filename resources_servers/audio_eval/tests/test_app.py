@@ -457,6 +457,32 @@ def test_unusable_judge_reply_masks_the_row(tmp_path, reply):
     assert failed["mask_sample"] and failed["failure_kind"] == "judge_failed"
 
 
+@pytest.mark.parametrize("rating, score", [("0", 0.0), ("2.5", 50.0), ("3", 60.0), ("3/5", 60.0), ("5", 100.0)])
+def test_a_rating_on_the_rubric_is_scored(tmp_path, rating, score):
+    server = make_server(tmp_path, OPEN_ENDED, judge_model_server=JUDGE_SERVER)
+    server.server_client.post.return_value = chat_completion(f"Rating: {rating}")
+    result = verify(server, request("open", OPEN_SOURCE, generated="a dog"))
+    assert not result["mask_sample"]
+    assert server.compute_metrics([[result]])["audio/open/pass@1/judge_score"] == pytest.approx(score)
+
+
+@pytest.mark.parametrize("rating", ["8/10", "4/10", "8", "6", "-1", "9 out of 10 yes", "good, yes"])
+def test_a_rating_outside_the_rubric_masks_the_row_instead_of_clamping_it(tmp_path, rating):
+    server = make_server(tmp_path, OPEN_ENDED, judge_model_server=JUDGE_SERVER)
+    server.server_client.post.return_value = chat_completion(f"Rating: {rating}")
+    failed = json.loads(asyncio.run(judge_failsafe(server.verify)(body=request("open", OPEN_SOURCE))).body)
+    assert failed["mask_sample"] and failed["failure_kind"] == "judge_unparseable"
+    # The masked row is skipped, not scored as the best (clamped) or worst grade.
+    assert server.compute_metrics([[failed]]) == {}
+
+
+def test_a_reply_without_any_grade_masks_the_row(tmp_path):
+    server = make_server(tmp_path, OPEN_ENDED, judge_model_server=JUDGE_SERVER)
+    server.server_client.post.return_value = chat_completion("I cannot tell.")
+    failed = json.loads(asyncio.run(judge_failsafe(server.verify)(body=request("open", OPEN_SOURCE))).body)
+    assert failed["mask_sample"] and failed["failure_kind"] == "judge_unparseable"
+
+
 def test_judge_transport_failure_masks_the_row_and_is_excluded_from_metrics(tmp_path):
     server = make_server(tmp_path, OPEN_ENDED, judge_model_server=JUDGE_SERVER)
     server.server_client.post.side_effect = ConnectionError("judge unavailable")
