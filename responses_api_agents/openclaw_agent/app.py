@@ -123,6 +123,7 @@ from responses_api_agents.openclaw_agent.observability import (
     discover_openclaw_session_tree,
     openclaw_model_call_messages,
     openclaw_own_events,
+    openclaw_subagent_session_id,
     parse_openclaw_session_events,
     reconcile_openclaw_calls,
 )
@@ -759,6 +760,8 @@ def _export_launch(command_parts: list[str], *, cwd: Path, path: Optional[str]) 
 _MEMORY_SEARCH_MOVED_IN = (2026, 8, 1)
 # The first release whose Gateway was checked to run sub-agents for a sandbox session (see run_gateway_turn.mjs).
 _SUBAGENTS_SINCE = (2026, 11, 5)
+# The provider entry a sub-agent runs the configured model through: a copy of the root's with its own session ID.
+_SUBAGENT_PROVIDER = "nemo-subagents"
 
 
 class OpenClawAgentConfig(BaseResponsesAPIAgentConfig):
@@ -1258,8 +1261,18 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         launch = [launcher, "agent", "--local", "--json"]
         if self.config.subagents:
             session_config["tools"]["allow"].extend(["sessions_spawn", "sessions_yield", "subagents"])
-            # `sessions_spawn` takes a `model` argument: only the configured model may run a sub-agent.
-            session_config["agents"]["defaults"]["modelPolicy"] = {"allow": [self._effective_model()]}
+            # A sub-agent runs the configured model through a provider entry of its own, whose calls carry the
+            # sub-agents' session ID: a call no sub-agent's transcript names is then not taken for the root's.
+            providers = session_config["models"]["providers"]
+            providers[_SUBAGENT_PROVIDER] = {
+                **copy.deepcopy(providers["nemo"]),
+                "headers": {"x-session-id": openclaw_subagent_session_id(session_id)},
+            }
+            subagent_model = f"{_SUBAGENT_PROVIDER}/{self.config.model}"
+            session_config["agents"]["defaults"]["subagents"] = {"model": subagent_model}
+            # `sessions_spawn` takes a `model` argument: only the configured model may run a sub-agent. One that
+            # names the root's provider entry sends its calls with the root's session ID.
+            session_config["agents"]["defaults"]["modelPolicy"] = {"allow": [self._effective_model(), subagent_model]}
             # run_gateway_turn.mjs chooses the port and the token and passes both through the environment.
             session_config["gateway"] = {"mode": "local", "bind": "loopback", "auth": {"mode": "token"}}
             # `agent --local` cannot run sub-agents; the script sends the same turn through a Gateway of its own.
