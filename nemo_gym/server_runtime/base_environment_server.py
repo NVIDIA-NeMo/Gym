@@ -425,6 +425,8 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
         aggregate_metrics_endpoint.__annotations__["body"] = AggregateMetricsRequest
         aggregate_metrics_endpoint.__annotations__["return"] = AggregateMetrics
         app.post("/aggregate_metrics", response_model=AggregateMetrics)(aggregate_metrics_endpoint)
+        if type(self).verify is not BaseEnvironmentServer.verify:
+            app.post("/verify")(self.verify)
         return app
 
     async def episode_timeout_seconds(self, request: EpisodeRequestT) -> float | None:
@@ -618,6 +620,32 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
                 await self.finish_running_cleanups()
 
         app.router.lifespan_context = lifespan
+
+    @asynccontextmanager
+    async def saved_episode_cleanup(self, episode_id: EpisodeId) -> AsyncIterator[CleanupContext]:
+        """Cleanups for work on a saved episode outside its ``/run``, such as a re-judge in ``verify``.
+
+        The work holds one of the server's episode slots (``max_concurrent_episodes``) until its cleanups end, and
+        raises ``TimeoutError`` when none frees within ``queue_timeout_seconds``. The cleanups run when the block exits,
+        as an episode's do. One that fails stays tracked for the shutdown sweep.
+        """
+        if self._admission is not None:
+            await self._admission.acquire()
+        try:
+            cleanup = CleanupContext(
+                episode_id=episode_id, cleanup_timeout_seconds=float(self.config.cleanup_timeout_seconds)
+            )
+            self._running_cleanups[id(cleanup)] = cleanup
+            try:
+                yield cleanup
+            finally:
+                with CancelScope(shield=True):
+                    await cleanup.aclose()
+                    if not any(entry.active for entry in cleanup._cleanups):
+                        self._running_cleanups.pop(id(cleanup), None)
+        finally:
+            if self._admission is not None:
+                self._admission.release()
 
     async def finish_running_cleanups(self) -> None:
         """Finish the cleanups of every episode still running; the server runs this when it shuts down.
@@ -1121,6 +1149,16 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
     @abstractmethod
     async def aggregate_metrics(self, body: AggregateMetricsRequest = Body()) -> AggregateMetrics:
         """Aggregate per-rollout scores into task-level metrics."""
+
+    async def verify(self, body: dict[str, Any] = Body()) -> dict[str, Any]:
+        """Judge one saved episode again and return its verification result (``gym eval reverify``).
+
+        Only a protocol that binds no resources server and judges its own episodes implements it, and ``/verify`` is
+        served only then. ``body`` is what reverification sends a resources server: the saved row's task input, its
+        ``response``, and the saved evidence it forwards, such as ``artifact_directory``. The result echoes
+        ``response`` and carries the new ``reward``, or a typed judge failure.
+        """
+        raise NotImplementedError
 
 
 # An episode's tool calls name it only by the episode token header; no cookie, seed or close names it.

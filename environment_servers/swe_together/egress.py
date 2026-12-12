@@ -54,11 +54,15 @@ class DependencyAccess:
             "task_allow": task_allow_from_toml(task_dir),
             "ttl_seconds": ttl,
         }
+        await self.lease(token, policy)
+        (artifact_dir / "dependency-policy.json").write_text(json.dumps(policy, indent=2) + "\n")
+
+    async def lease(self, token: str, policy: dict) -> None:
+        """Grant ``token`` a frozen policy; a re-judge grants its episode's saved one again."""
         async with await http_request(
             "PUT", self.url + "/leases/" + token, headers=self._headers(), json=policy
         ) as response:
             await raise_for_status(response)
-        (artifact_dir / "dependency-policy.json").write_text(json.dumps(policy, indent=2) + "\n")
 
     async def revoke(self, token: str):
         async with await http_request("DELETE", self.url + "/leases/" + token, headers=self._headers()) as response:

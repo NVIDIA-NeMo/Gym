@@ -124,6 +124,20 @@ def test_an_environment_servers_checkpoint_status_reports_its_declared_mode(mode
     assert (status.json()["kind"], status.json()["mode"]) == ("environment", mode)
 
 
+def test_only_a_protocol_that_judges_saved_episodes_again_serves_verify() -> None:
+    assert TestClient(_environment_server().setup_webserver()).post("/verify", json={}).status_code == 404
+
+    class _SelfJudging(_EnvironmentServer):
+        async def verify(self, body: dict = Body()) -> dict:
+            return {"response": body["response"], "reward": 1.0}
+
+    server = _SelfJudging(config=_environment_server().config, server_client=MagicMock(spec=ServerClient))
+    reply = TestClient(server.setup_webserver()).post("/verify", json={"response": {"id": "saved"}})
+
+    assert reply.status_code == 200
+    assert reply.json() == {"response": {"id": "saved"}, "reward": 1.0}
+
+
 def test_environment_server_binds_concrete_schema_and_rejects_invalid_input() -> None:
     app = _environment_server().setup_webserver()
     schema = app.openapi()["paths"]["/run"]["post"]["requestBody"]["content"]["application/json"]["schema"]
@@ -936,6 +950,48 @@ async def test_shutdown_retries_a_cleanup_that_failed_when_its_episode_ended() -
     await server.finish_running_cleanups()
 
     assert sandbox.stopped and sandbox.stops_started == 1
+
+
+async def test_a_saved_episodes_cleanups_run_at_exit_and_one_that_failed_waits_for_shutdown() -> None:
+    """Work on a saved episode outside /run, such as a re-judge, releases what it took as an episode does."""
+    server = _environment_server(cleanup_timeout_seconds=1)
+    released, sandbox = _Sandbox(), _Sandbox()
+    failures = [RuntimeError("provider returned 503")]
+
+    async def stop() -> None:
+        if failures:
+            raise failures.pop()
+        await sandbox.stop()
+
+    async with server.saved_episode_cleanup(_request().episode_id) as cleanup:
+        cleanup.register_cleanup("sandbox", released.stop)
+    assert released.stopped and server._running_cleanups == {}
+
+    async with server.saved_episode_cleanup(_request().episode_id) as cleanup:
+        cleanup.register_cleanup("sandbox", stop)
+    assert not sandbox.stopped and len(server._running_cleanups) == 1
+
+    await server.finish_running_cleanups()
+
+    assert sandbox.stopped and sandbox.stops_started == 1
+
+
+async def test_a_saved_episode_holds_an_episode_slot_until_its_cleanups_end() -> None:
+    server = _environment_server(max_concurrent_episodes=1, queue_timeout_seconds=0.05)
+    slots_held_at_stop = []
+
+    async def stop() -> None:
+        slots_held_at_stop.append(server._admission.active)
+
+    async with server.saved_episode_cleanup(_request().episode_id) as cleanup:
+        cleanup.register_cleanup("sandbox", stop)
+        with pytest.raises(TimeoutError):
+            async with server.saved_episode_cleanup(_request().episode_id):
+                pass
+        response = await server.run_request(_request())
+
+    assert response.failure.failure_reason == "Episode admission timed out"
+    assert slots_held_at_stop == [1] and (server._admission.active, server._admission.queued) == (0, 0)
 
 
 async def test_shutdown_during_an_interrupted_stop_waits_for_it_in_uvicorns_order() -> None:

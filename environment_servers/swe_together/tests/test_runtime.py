@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import os
+import random
 import shutil
 import sys
 import tarfile
@@ -86,11 +87,37 @@ def provisioner(tmp_path, monkeypatch):
             self.uploads += 1
             shutil.copyfile(source, target)
 
+        async def download(self, source, target):
+            shutil.copyfile(source, target)
+
         async def stop(self):
             self.stopped = True
 
     monkeypatch.setattr(runtime, "AsyncSandbox", Helper)
     return runtime.RuntimeProvisioner(provider_config={}, manifest_path=manifest(tmp_path), helper_image="helper")
+
+
+@pytest.mark.asyncio
+async def test_a_kept_archive_is_sealed_again_into_a_later_sessions_judge_mount(provisioner, tmp_path):
+    root = Path(runtime.STORAGE_ROOT)
+    first = await provisioner.prepare("episode")
+    archive = random.Random(0).randbytes(9 * 1024 * 1024)  # three distinct upload chunks
+    (root / first / "submission-candidate/state.tar.gz").write_bytes(archive)
+    sealed = {"roots": ["/workspace"], "archive_sha256": hashlib.sha256(archive).hexdigest(), "bytes": len(archive)}
+    await provisioner.seal_submission("episode", sealed)
+    kept = tmp_path / "run" / "state.tar.gz"
+    kept.parent.mkdir()
+
+    await provisioner.keep_submission("episode", kept)
+    await provisioner.release("episode")
+    assert kept.read_bytes() == archive and not (root / first).exists()
+
+    second = await provisioner.prepare("rejudge")
+    await provisioner.restore_submission("rejudge", kept, sealed)
+    judge_mount = root / second / "submission-judge"
+    assert (judge_mount / "state.tar.gz").read_bytes() == archive
+    assert (judge_mount / "state.tar.gz").stat().st_mode & 0o777 == 0o444
+    assert json.loads((judge_mount / "manifest.json").read_text()) == sealed
 
 
 def max_cache_links(root: Path) -> int:
