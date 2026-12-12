@@ -206,6 +206,7 @@ class TestStartStop:
 
         assert len(provider.exec_calls) == 1
         assert provider.exec_calls[0]["command"] == "mkdir -p /logs/agent /logs/verifier"
+        assert provider.exec_calls[0]["cwd"] == "/"
 
     @pytest.mark.parametrize("provider", ["opensandbox", "e2b"])
     def test_a_task_that_allows_internet_keeps_it_and_one_that_does_not_gets_the_provider_default(
