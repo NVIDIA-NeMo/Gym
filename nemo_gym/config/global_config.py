@@ -257,6 +257,10 @@ NEMO_GYM_RESERVED_TOP_LEVEL_KEYS = [
     ENVIRONMENT_ROUTING_MODE_KEY_NAME,
 ]
 
+# The keys of a sandbox block that are settings, not providers: every other key names a provider, as the sandbox
+# layer reads the block (`nemo_gym.sandbox.config.SANDBOX_BLOCK_RESERVED_KEYS`; a test keeps the two equal).
+SANDBOX_BLOCK_SETTINGS_KEYS = frozenset({"default_metadata", "volume_sources", "owner_concurrency"})
+
 AGENT_SERVER_TYPE_KEY_NAME = "responses_api_agents"
 # The field an environment server names its agent in.
 AGENT_SERVER_REF_KEY_NAME = "agent_server"
@@ -1470,6 +1474,150 @@ the check."""
         return held
 
     @staticmethod
+    def _sandbox_blocks_derived_from(config: DictConfig, block_names: set[str]) -> dict[str, list[str]]:
+        """Per block name, the top-level blocks written as a copy of it (`_copy`, `_inherit_from`), directly or
+        through another copy. Read without resolving, before the directives are applied."""
+        raw = OmegaConf.to_container(config, resolve=False)
+        sources: dict[str, str] = {}
+        for name, value in raw.items():
+            if isinstance(value, dict):
+                source = value.get(COPY_KEY_NAME) or value.get(INHERIT_FROM_KEY_NAME)
+            elif isinstance(value, str) and value.startswith(("${inherit_from:", "${copy:")):
+                source = value.partition(":")[2].removesuffix("}")
+            else:
+                source = None
+            if isinstance(source, str):
+                sources[str(name)] = source
+        derived: dict[str, list[str]] = {name: [] for name in block_names}
+        for name in sources:
+            seen, source = {name}, sources[name]
+            while source in sources and source not in seen:
+                seen.add(source)
+                source = sources[source]
+            if source in derived and name not in derived:
+                derived[source].append(name)
+        return derived
+
+    def _config_files_view(self, config_files: list[DictConfig]) -> DictConfig:
+        """The config files merged with their directives applied, without env.yaml and the command line. Left
+        as merged where a directive needs a value only those give."""
+        merged = OmegaConf.merge(*config_files) if config_files else DictConfig({})
+        try:
+            applied = deepcopy(merged)
+            self._recursively_swap_keys(applied)
+        except Exception:  # noqa: BLE001 - any directive failure means the files alone do not define the blocks
+            return merged
+        return applied
+
+    @staticmethod
+    def _shipped_sandbox_labels(provider_config_path: Path) -> dict[str, dict[str, Any]]:
+        """Per provider that ships a config, beside `provider_config_path`'s provider or in a search root, the
+        `default_metadata` labels that config sets in its blocks."""
+        labels: dict[str, dict[str, Any]] = {}
+        # Beside the selected provider's config and in every search root: the replaced provider may ship elsewhere.
+        folders = [provider_config_path.parents[2]]
+        folders += [root / "nemo_gym" / "sandbox" / "providers" for root in component_search_roots()]
+        for path in (path for folder in folders for path in sorted(folder.glob("*/configs/*.yaml"))):
+            if path.stem != path.parents[1].name or path.stem in labels:
+                continue
+            for block in OmegaConf.to_container(_load_config_yaml(path), resolve=False).values():
+                if isinstance(block, dict) and isinstance(block.get("default_metadata"), dict):
+                    labels.setdefault(path.stem, {}).update(block["default_metadata"])
+        return labels
+
+    @staticmethod
+    def _hold_sandbox_blocks_to_selected_provider(
+        global_config_dict: DictConfig,
+        selected: DictConfig,
+        derived: Mapping[str, list[str]],
+        *,
+        config_files: DictConfig,
+        existed: set[str],
+        shipped_labels: Mapping[str, Mapping[str, Any]],
+    ) -> None:
+        """Leave the selected provider as the only provider of each sandbox block `--sandbox` chose, and of the
+        blocks written as a copy of one.
+
+        Runs on the merged config after its directives are applied, so a block is read as the run would read
+        it: with what it inherits, and through an alias to another block. A sandbox block holds exactly one
+        provider, and resolving one with two fails when the first sandbox is created, after the servers are up.
+
+        - A block the config files already give the selected provider, and nothing else, is left as it is.
+        - Otherwise the block's settings stay, the settings given for the selected provider win over the
+          provider's own config, and settings for another provider go, with a warning.
+        - A copy that no longer carries a provider of the block it copies is another block of the workload.
+
+        `config_files` is the config files' view of the blocks, `existed` the blocks the merged config held
+        before its directives were applied, and `shipped_labels` each provider's own `default_metadata`.
+        """
+        for block_name, shipped in selected.items():
+            shipped = OmegaConf.to_container(shipped, resolve=False)
+            selected_providers = [key for key in shipped if key not in SANDBOX_BLOCK_SETTINGS_KEYS]
+            source_providers: set[str] = set(selected_providers)
+            source_moved = False
+            for target in (block_name, *derived.get(block_name, ())):
+                # Selected, not read from the raw config: an alias to another block resolves in the whole config.
+                block = OmegaConf.select(global_config_dict, target)
+                if block is None and target in existed:
+                    # A directive moved the block to another name; the block under that name is held below.
+                    source_moved = True
+                    continue
+                if block is not None and not isinstance(block, DictConfig):
+                    logger.warning(
+                        f"--sandbox is ignored for the `{target}` block: it is not a mapping of sandbox settings."
+                    )
+                    continue
+                # No config, env.yaml or command line value gives the block: the provider's config is the block.
+                settings = OmegaConf.to_container(block, resolve=False) if block is not None else {}
+                present = {str(key) for key in settings if key not in SANDBOX_BLOCK_SETTINGS_KEYS}
+                if target == block_name:
+                    source_providers |= present
+                elif not source_moved and not present & source_providers:
+                    continue
+                dropped = sorted(present - set(selected_providers))
+                in_files = OmegaConf.select(config_files, target, default=None, throw_on_resolution_failure=False)
+                if (
+                    not dropped
+                    and isinstance(in_files, DictConfig)
+                    and all(key in in_files and key in settings for key in selected_providers)
+                ):
+                    continue
+                held = {key: value for key, value in settings.items() if key in SANDBOX_BLOCK_SETTINGS_KEYS}
+                for key in selected_providers:
+                    given = settings.get(key)
+                    if isinstance(given, dict):
+                        # The settings given for the selected provider win over the provider's defaults.
+                        given = OmegaConf.to_container(
+                            OmegaConf.merge(OmegaConf.create(shipped[key]), OmegaConf.create(given)), resolve=False
+                        )
+                    held[key] = shipped[key] if given is None else given
+                labels, given_labels = shipped.get("default_metadata"), settings.get("default_metadata")
+                if isinstance(labels, dict) and isinstance(given_labels, (dict, type(None))):
+                    # The selected provider's labels are defaults under the labels given, apart from the ones a
+                    # replaced provider's own config set for itself.
+                    replaced = {
+                        label: value
+                        for provider in dropped
+                        for label, value in shipped_labels.get(provider, {}).items()
+                    }
+                    held["default_metadata"] = {
+                        **labels,
+                        **{
+                            label: value
+                            for label, value in (given_labels or {}).items()
+                            if not (label in replaced and replaced[label] == value)
+                        },
+                    }
+                with open_dict(global_config_dict):
+                    global_config_dict[target] = OmegaConf.create(held)
+                if dropped:
+                    logger.warning(
+                        f"--sandbox selected the {', '.join(selected_providers)} provider for the `{target}` block, "
+                        "so the settings given for another provider no longer apply: "
+                        f"{', '.join(f'{target}.{key}' for key in dropped)}"
+                    )
+
+    @staticmethod
     def _apply_held_agent_override(
         held_agent_overrides: Optional[DictConfig], name: str, agent_type: str, composed: DictConfig
     ) -> None:
@@ -1966,6 +2114,9 @@ For example, on the command line:
                     )
                 selected_agent = selected_instances[0].name
 
+        # The provider config `--sandbox` loaded for a run that composes its servers from configs.
+        selected_sandbox_config_path = cli_global_config_dict.pop("_selected_sandbox_config", None)
+
         # Command line overrides function input.
         initial_global_config_dict = OmegaConf.create(parse_config.initial_global_config_dict or dict())
         global_config_dict: DictConfig = OmegaConf.merge(initial_global_config_dict, cli_global_config_dict)
@@ -1997,7 +2148,30 @@ Pass each config with --config (it builds the list for you), e.g.:
         # overrides them; siblings in listed order, so a later one overrides earlier.
         config_paths, extra_configs = self.load_extra_config_paths(config_paths)
 
+        if selected_sandbox_config_path:
+            # The selected provider becomes the only provider of the blocks of the same name that the agent
+            # selection loads, such as a harness's benchmark profile. Nothing is merged here: the merged block
+            # is held to the selected provider once the configs' directives are applied, with the provider's
+            # config as the defaults under what the configs give (`_hold_sandbox_blocks_to_selected_provider`).
+            selected_sandbox_config = _load_config_yaml(selected_sandbox_config_path)
+            # Only the sandbox blocks that the agent selection itself loads are the selected agent's to
+            # create sandboxes with. Any other block belongs to the workload, which runs as its configs wrote it.
+            # A workload server that names the same block shares it, so it gets the selected provider too.
+            agent_blocks = (
+                OmegaConf.merge(*self.load_extra_config_paths([selected_config_path])[1])
+                if selected_config_path
+                else DictConfig({})
+            )
+            for block_name in [name for name in selected_sandbox_config if name not in agent_blocks]:
+                selected_sandbox_config.pop(block_name)
+                logger.warning(
+                    f"--sandbox is ignored: without a task TARGET it chooses the provider of the `{block_name}` "
+                    "block that an --agent-type selection loads, and this run loads none."
+                )
+            selected_sandbox_blocks = OmegaConf.create(OmegaConf.to_container(selected_sandbox_config, resolve=False))
+
         # Dot env overrides previous configs
+        extra_configs_from_files = list(extra_configs)
         extra_configs.append(dotenv_extra_config)
 
         # Merge config dicts
@@ -2019,7 +2193,23 @@ Pass each config with --config (it builds the list for you), e.g.:
             with open_dict(global_config_dict):
                 global_config_dict[CONFIG_PATHS_KEY_NAME] = config_paths
 
+        if selected_sandbox_config_path:
+            # Read before the directives are applied: which blocks are copies of a selected block, and which
+            # blocks exist at all (a directive may move one to another name).
+            derived_sandbox_blocks = self._sandbox_blocks_derived_from(
+                global_config_dict, {str(name) for name in selected_sandbox_blocks}
+            )
+            existing_blocks = {str(name) for name in global_config_dict}
         self._recursively_swap_keys(global_config_dict)
+        if selected_sandbox_config_path:
+            self._hold_sandbox_blocks_to_selected_provider(
+                global_config_dict,
+                selected_sandbox_blocks,
+                derived_sandbox_blocks,
+                config_files=self._config_files_view(extra_configs_from_files),
+                existed=existing_blocks,
+                shipped_labels=self._shipped_sandbox_labels(Path(selected_sandbox_config_path)),
+            )
 
         # Must run after the swap above (inherited bindings must exist to carry over) and before the
         # missing-value check below (it removes the unbound agent instance that still carries '???').

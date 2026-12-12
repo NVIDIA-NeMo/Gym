@@ -681,6 +681,7 @@ By default, values a run needs but the config leaves undefined (such as `policy_
 | `--model-type NAME` | Also load a named model config (otherwise a dummy `policy_model` is used). |
 | `--search-dir DIR` | Extra root directory to search for named components. Repeatable. |
 | `--agent-type NAME[/FLAVOR]` | Compose the environment with the named agent harness. Refer to [Swapping the agent](#swapping-the-agent). |
+| `--sandbox PROVIDER` | Sandbox provider (for example `opensandbox`, `docker`) for the sandboxes the selected agent creates. It replaces the provider in the `sandbox:` block that an `--agent-type` selection loads, as on [`gym eval run`](#gym-eval-run); a selection that loads no such block ignores the flag with a warning. Not accepted when validating a catalog entry by name, which takes no config overrides. |
 | `--allow-unsupported-pairing` | Run even if the environment's resources server does not declare support for the selected agent or model type. |
 | `--model` / `--model-url` / `--model-api-key` | Override model name, base URL, and API key. |
 
@@ -771,6 +772,7 @@ Start the NeMo Gym servers (agents, models, resources, and environment servers) 
 | `--model-type NAME` | Load the named model-type config. |
 | `--search-dir DIR` | Extra root directory to search for named components. Repeatable. |
 | `--agent-type NAME[/FLAVOR]` | Compose the environment with the named agent harness. Refer to [Swapping the agent](#swapping-the-agent). |
+| `--sandbox PROVIDER` | Sandbox provider (for example `opensandbox`, `docker`) for the sandboxes the selected agent creates. It replaces the provider in the `sandbox:` block that an `--agent-type` selection loads, as on [`gym eval run`](#gym-eval-run); a selection that loads no such block ignores the flag with a warning. |
 | `--allow-unsupported-pairing` | Run even if the environment's resources server does not declare support for the selected agent or model type. |
 | `--model`, `-m` | Served model identifier. See [Selecting the model server](#selecting-the-model-server). |
 | `--model-url` | Model server base URL. |
@@ -827,6 +829,7 @@ Pre-warm per-server venvs without starting any servers. Accepts the same config 
 | `--resources-server NAME` | Load the named resources server config. Repeatable. |
 | `--model-type NAME` | Load the named model-type config. |
 | `--agent-type NAME[/FLAVOR]` | Compose with the named agent harness. |
+| `--sandbox PROVIDER` | Sandbox provider (for example `opensandbox`, `docker`) for the sandboxes the selected agent creates. It replaces the provider in the `sandbox:` block that an `--agent-type` selection loads, as on [`gym eval run`](#gym-eval-run); a selection that loads no such block ignores the flag with a warning. |
 | `--allow-unsupported-pairing` | Run even if the environment's resources server does not declare support for the selected agent or model type. |
 | `--search-dir DIR` | Extra root directory to search for named components. Repeatable. |
 
@@ -900,7 +903,7 @@ In place of `--benchmark`, a positional `TARGET` runs a dataset in the Harbor ta
 | Option | Description |
 | --- | --- |
 | `TARGET` | A task folder, folder of task folders, `harbor:` reference or committed entry name, as above. |
-| `--sandbox PROVIDER` | Sandbox provider for the task containers (for example `opensandbox`, `docker`). Task targets only. Without it, `env.yaml` or a `--config` file must supply the `sandbox:` block, or every episode fails at seed. |
+| `--sandbox PROVIDER` | Sandbox provider (for example `opensandbox`, `docker`). With a task target, the provider for the task containers; without it, `env.yaml` or a `--config` file must supply the `sandbox:` block, or every episode fails at seed. Without a task target, it chooses the provider of the `sandbox:` block that an `--agent-type` selection loads, such as `--agent-type claude_code_agent/profiles/benchmark`: the provider is replaced, the block's other settings and a config file's settings for the selected provider stay, and naming the provider the config files already give the block changes nothing. The provider must ship a config (`nemo_gym/sandbox/providers/PROVIDER/configs/PROVIDER.yaml`); any other name is an error. A resources server of the benchmark that names the same block shares it and gets the selected provider too. Settings given for the selected provider, in a config file, `env.yaml` or on the command line, still apply; settings for another provider no longer apply, with a warning that lists them. The block is read with what it inherits (`_copy`, `_inherit_from`) and through an alias to another block, and a block written as a copy of it gets the selected provider too, unless the copy names a provider of its own. A run whose `--agent-type` selection loads no such block, and a `--no-serve` run, ignore the flag with a warning. |
 | `--only-tasks PATTERNS`, `--exclude-tasks PATTERNS` | Comma-separated task names or globs to run or to leave out. Task targets only. |
 | `--skip-unloadable` | Run the tasks that load and record the rest in `skipped.json`. Without it, a task that does not load stops the run before any server starts. |
 | `+harbor_output_root=DIR` | Write the rows, run config, `skipped.json`, `images.json` and `verifier/` under `DIR/<taskset>/` instead of `results/harbor/<taskset>/` (a parameterized dataset also renders there). Task targets only. A run submitted with a `target` sets it to a folder in its job directory. |
