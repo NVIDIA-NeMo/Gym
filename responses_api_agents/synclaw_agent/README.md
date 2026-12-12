@@ -12,8 +12,8 @@ for each concurrent evaluation shard.
 
 The saved traces include model turns, tool calls, execution timings and verification
 results. Inspect them with
-`python scripts/inspect_harness_conformance.py --bundle <rollouts.jsonl>` alongside
-the rollout coverage, scoring and quality reports.
+`python scripts/inspect_harness_conformance.py --bundle <rollouts.jsonl> --output <report-dir>`
+alongside the rollout coverage, scoring and quality reports.
 
 # Licensing information
 Code: Apache 2.0
