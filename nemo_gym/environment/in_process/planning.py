@@ -159,7 +159,11 @@ def _collated_rows(global_config_dict: DictConfig, output_dir: Path) -> list[dic
     from nemo_gym.data.dataset_preparation import TrainDataProcessor
 
     TrainDataProcessor().run(
-        OmegaConf.merge(global_config_dict, {"mode": "train_preparation", "output_dirpath": str(output_dir)})
+        OmegaConf.merge(
+            global_config_dict,
+            # Only the benchmark split is read back, so the config's train and validation data are not prepared.
+            {"mode": "train_preparation", "split": "benchmark", "output_dirpath": str(output_dir)},
+        )
     )
     collated = output_dir / "benchmark.jsonl"
     if not collated.exists():
