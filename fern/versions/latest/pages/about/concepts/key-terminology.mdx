@@ -175,3 +175,12 @@ The saved `is_looping` field is `true` when severe repetition is detected and `f
 | **Preference pairs** | DPO data: same task, high-reward vs low-reward rollouts (preferred vs dispreferred). |
 
 Responses API and Chat Completions are listed in the mapping table above; see [Architecture](/about/architecture) and [Model Server](/model-server).
+
+## Vision2Code catalog name
+
+`vision2code_recreation` is the image-recreation environment backed by the `vision2code`
+resources server. The previous environment selector `vision2code` and config path
+`environments/vision2code/config.yaml` remain accepted with a deprecation warning when
+no explicit entry or file uses that name. Use `--environment vision2code_recreation`
+or `environments/vision2code_recreation/config.yaml` in new commands. The resources
+server name, tasks and reward contract do not change.

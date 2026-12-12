@@ -7,6 +7,7 @@ import logging
 from pathlib import Path
 
 from nemo_gym import component_search_roots
+from nemo_gym.config.catalog_aliases import catalog_alias, warn_catalog_alias
 from nemo_gym.utils.text import did_you_mean
 
 
@@ -107,6 +108,15 @@ def asset_config_path(flag: str, value: str) -> str:
         )
     if matches:
         return str(matches[0])
+
+    # Preserve a renamed selector without keeping a conflicting top-level folder.
+    if flag in _CATALOG_FLAGS:
+        name, separator, flavor = value.partition("/")
+        if (replacement := catalog_alias(flag, name)) is not None:
+            replacement_value = replacement + (separator + flavor if separator else "")
+            replacement_path = asset_config_path(flag, replacement_value)
+            warn_catalog_alias(flag, value, replacement_value)
+            return replacement_path
 
     # No match: build a "did you mean?" hint and the roots searched
     if flag == "benchmark":
