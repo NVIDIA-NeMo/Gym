@@ -10,7 +10,6 @@ and writes reports.
 
 from __future__ import annotations
 
-import hashlib
 import logging
 import math
 import os
@@ -82,6 +81,7 @@ from nemo_gym.rollouts.health.types import (
 from nemo_gym.rollouts.rollout_records import RUN_ID_KEY, resolve_rollout_path
 from nemo_gym.rollouts.rollout_recovery import is_answered_agent_deadline, manifest_path_for
 from nemo_gym.rollouts.rollout_store import RolloutStore, logical_rollout_id
+from nemo_gym.utils.file_digest import sha256_hexdigest
 from nemo_gym.utils.path_utils import (
     aggregation_sources_path_for,
     failures_path_for,
@@ -1530,7 +1530,7 @@ class _AggregationSources(BaseModel):
 
 def _sha256(fpath: Path) -> str:
     with fpath.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+        return sha256_hexdigest(stream)
 
 
 def write_aggregation_sources(

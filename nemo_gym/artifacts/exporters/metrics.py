@@ -19,6 +19,8 @@ import os
 import re
 from typing import Any, Iterable
 
+from nemo_gym.utils.file_digest import sha256_hexdigest
+
 
 _PRIMITIVE_TYPES = (bool, int, float, str, type(None))
 _LOOPING_COUNT_METRICS = frozenset({"looping/completed_total", "looping/assessed_total", "looping/flagged_total"})
@@ -77,7 +79,7 @@ def health_source_artifacts(artifacts, version: dict[str, Any]) -> dict[str, Any
         try:
             with path.open("rb") as stream:
                 before = os.fstat(stream.fileno())
-                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                digest = sha256_hexdigest(stream)
                 after = os.fstat(stream.fileno())
             current = path.stat()
             identity = lambda value: (value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns, value.st_ctime_ns)
