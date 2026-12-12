@@ -19,6 +19,7 @@ from resources_servers.deepcad.dataset.augment_inputs import (
     view_prompt,
 )
 from resources_servers.deepcad.dataset.prepare_gym import sample_view_mode
+from resources_servers.deepcad.task_data import TaskData
 
 
 def example(mode: str) -> dict:
@@ -85,18 +86,33 @@ def test_prompts_use_correct_cameras_and_units() -> None:
     assert "Front:" not in diagonal and "Top-left:" not in axis
 
 
-@pytest.mark.parametrize("color", FOREGROUND_COLORS)
-def test_white_background_and_shading_survive_color_augmentation(color: str) -> None:
+@pytest.mark.parametrize(
+    ("color", "foreground"),
+    [*FOREGROUND_COLORS.items(), ("#96B4D4", (150, 180, 212)), ("#8cc3c6", (140, 195, 198))],
+)
+def test_white_background_and_shading_survive_color_augmentation(color: str, foreground: tuple[int, int, int]) -> None:
     gray = np.arange(256, dtype=np.uint8)[None, :]
     image = Image.fromarray(np.repeat(gray[:, :, None], 3, axis=2))
     tinted = np.asarray(colorize_image(image, color=color))
     assert np.array_equal(tinted[0, 0], [0, 0, 0])
     assert np.array_equal(tinted[0, -1], [255, 255, 255])
-    assert np.array_equal(tinted[0, 128], FOREGROUND_COLORS[color])
+    assert np.array_equal(tinted[0, 128], foreground)
     assert np.all(np.diff(tinted.astype(int), axis=1) >= 0)
     assert len(np.unique(tinted.reshape(-1, 3), axis=0)) > 200
     transparent = Image.new("RGBA", (4, 4), (0, 0, 0, 0))
     assert colorize_image(transparent, color=color).getpixel((0, 0)) == (255, 255, 255)
+
+
+@pytest.mark.parametrize("color", [None, *FOREGROUND_COLORS, "#96B4D4", "#8cc3c6"])
+def test_task_accepts_named_and_hex_foreground_colors(color: str | None) -> None:
+    task = TaskData(task_id="part", reference_step="private.step", foreground_color=color)
+    assert task.foreground_color == color
+
+
+@pytest.mark.parametrize("color", ["#abc", "#GGGGGG", "#12345678", "red", "96B4D4"])
+def test_task_rejects_invalid_foreground_colors(color: str) -> None:
+    with pytest.raises(ValueError):
+        TaskData(task_id="part", reference_step="private.step", foreground_color=color)
 
 
 def test_colors_independent_of_views_and_task_order() -> None:

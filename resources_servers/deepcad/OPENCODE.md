@@ -16,11 +16,12 @@ with its own image capabilities. Preview cameras and color match the targets;
 axis views retain front/side/top order. Reference STEP files and reference
 programs never enter the workspace. Operation hints remain task instructions.
 
-On close, the resource collects the final regular UTF-8 `model.py`, retains it
+At verification, the resources server collects the final regular UTF-8 `model.py`, retains it
 for verification retries, stops the workspace, and calls the existing isolated
 verifier. Prose, code fences, preview geometry, and caller-provided `final_code`
-are not graded. Missing/invalid files, failed runs, and ordinary incomplete runs
-score zero. Workspace collection failures are masked. Cleanup failure retains ownership for retry.
+are not graded. The saved file is graded even when the agent response is incomplete
+or failed, including a stop at the output-token budget. Missing or invalid final
+files score zero. Workspace collection failures are masked. Cleanup failure retains ownership for retry.
 The stateful Resources Server requires one worker.
 
 ## Prepare and route inputs
@@ -46,6 +47,12 @@ paths as user text. The resource decodes targets to RGB PNG files in input order
 (`/workspace/target-0.png`, etc.). This is file-based image access, not a claim of
 byte-identical inline delivery to every native model client. Without the flag,
 activation retains inline images; not every native adapter accepts that format.
+
+When an episode seed includes materialized user images in `responses_create_params`,
+those images take precedence over saved `target_images` paths. File-input activations
+without inline images continue to use explicit `target_images`. Foreground colors
+accept the six named palette entries or an RGB hex value in `#RRGGBB` form; preview
+colorization preserves black edges, white backgrounds, and shading for both forms.
 
 `--harness` selects the task-scoped `deepcad_<harness>_agent` and
 `deepcad_<harness>_environment_server` routing fields.
