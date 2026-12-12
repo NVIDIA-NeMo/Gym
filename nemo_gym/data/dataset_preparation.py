@@ -38,6 +38,7 @@ from nemo_gym.config.config_types import (
     DatasetType,
     DownloadJsonlDatasetGitlabConfig,
     DownloadJsonlDatasetHuggingFaceConfig,
+    EnvironmentServerInstanceConfig,
     ServerInstanceConfig,
 )
 from nemo_gym.config.global_config import (
@@ -65,7 +66,12 @@ from nemo_gym.data.gitlab_utils import download_jsonl_dataset
 from nemo_gym.data.hf_utils import (
     download_hf_dataset_as_jsonl,
 )
-from nemo_gym.data.prompt import apply_prompt_to_row, load_prompt_config, validate_prompt_compatibility
+from nemo_gym.data.prompt import (
+    apply_prompt_to_row,
+    environment_implementations_by_taskset,
+    load_prompt_config,
+    validate_prompt_compatibility,
+)
 from nemo_gym.data.task_data import (
     SERVER_DIR_MARKERS,
     TaskDataSchemaError,
@@ -1310,6 +1316,7 @@ This could be due to a change in how metrics are calculated, leading to outdated
         *,
         output_dir: Path,
         routed_tasksets: Collection[str] = (),
+        taskset_implementations: Mapping[str, str] | None = None,
     ) -> List[Path]:
         paths_to_collate = []
         used_prepare_paths: set[Path] = set()
@@ -1365,8 +1372,10 @@ This could be due to a change in how metrics are calculated, leading to outdated
                         row = json.loads(line)
 
                         if prompt_cfg:
-                            validate_prompt_compatibility([row], prompt_cfg)
-                            row = apply_prompt_to_row(row, prompt_cfg)
+                            validate_prompt_compatibility(
+                                [row], prompt_cfg, taskset_implementations=taskset_implementations
+                            )
+                            row = apply_prompt_to_row(row, prompt_cfg, taskset_implementations=taskset_implementations)
 
                         if row.pop(AGENT_REF_KEY, None) is not None:
                             legacy_agent_ref_rows += 1
@@ -1435,6 +1444,14 @@ This could be due to a change in how metrics are calculated, leading to outdated
     ) -> None:
         final_fpaths: Dict[DatasetType, Path] = dict()
         conflicting_fpaths: List[str] = []
+        implementations = {
+            c.name: next(iter(c.environment_servers))
+            for c in self._schema_lookup_configs(server_instance_configs)
+            if isinstance(c, EnvironmentServerInstanceConfig)
+        }
+        taskset_implementations = environment_implementations_by_taskset(
+            config.environment_server_routes, implementations
+        )
         for type in config.in_scope_dataset_types:
             if type not in dataset_type_to_aggregate_metrics:
                 continue
@@ -1480,6 +1497,7 @@ This could be due to a change in how metrics are calculated, leading to outdated
                 num_repeats=config.num_repeats,
                 output_dir=parent / "prepared" / type,
                 routed_tasksets=config.environment_server_routes.keys(),
+                taskset_implementations=taskset_implementations,
             )
             collated_fpath = parent / f"{type}.jsonl"
             with open(collated_fpath, "wb") as outfile:

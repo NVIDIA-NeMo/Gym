@@ -20,6 +20,7 @@ sweeps without re-preparing data.
 """
 
 import json
+from collections.abc import Mapping
 from functools import lru_cache
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -29,6 +30,8 @@ from pydantic import BaseModel, Field, ValidationError
 
 from nemo_gym import _resolve_under_cwd_or_install
 from nemo_gym.config.config_types import BaseNeMoGymCLIConfig, ConfigPathNotFoundError, PromptConfigMalformedError
+from nemo_gym.core.episode_types import is_materialized_task_row
+from nemo_gym.data.tasks.harbor.digest import DIGEST_KEY
 
 
 class PromptConfig(BaseModel):
@@ -94,12 +97,45 @@ def fill_prompt(prompt_config: PromptConfig, row: dict) -> List[Dict[str, str]]:
         ) from None
 
 
-def validate_prompt_compatibility(rows: List[dict], prompt_config: PromptConfig) -> None:
+def environment_implementations_by_taskset(
+    routes: Mapping[str, str], implementations: Mapping[str, str]
+) -> dict[str, str]:
+    """Resolve taskset routes to the implementation names known to the deployment."""
+    return {taskset: implementations[instance] for taskset, instance in routes.items() if instance in implementations}
+
+
+def _prompt_target(row: dict, taskset_implementations: Mapping[str, str] | None) -> dict:
+    if not is_materialized_task_row(row):
+        return row
+    taskset = row["task_id"].get("taskset")
+    implementation = None
+    if taskset_implementations is not None and isinstance(taskset, str):
+        implementation = taskset_implementations.get(taskset)
+    if implementation is not None and implementation not in {"single_agent_turn", "single_agent_turn_legacy"}:
+        return row
+    task_input = row["task_input"]
+    if not isinstance(task_input, dict):
+        raise ValueError("task_input must be an object in a materialized task row")
+    if implementation is None:
+        # Without deployment metadata, the folder digest identifies native Harbor rows.
+        task_data = task_input.get("task_data")
+        if DIGEST_KEY in task_input or (isinstance(task_data, dict) and DIGEST_KEY in task_data):
+            return row
+    return task_input
+
+
+def validate_prompt_compatibility(
+    rows: List[dict], prompt_config: PromptConfig, *, taskset_implementations: Mapping[str, str] | None = None
+) -> None:
     """Validate that no rows have pre-populated responses_create_params.input when a prompt_config is provided.
 
     Collects all violating row indices and reports them in a single error.
     """
-    conflicting_indices = [i for i, row in enumerate(rows) if row.get("responses_create_params", {}).get("input")]
+    conflicting_indices = [
+        i
+        for i, row in enumerate(rows)
+        if _prompt_target(row, taskset_implementations).get("responses_create_params", {}).get("input")
+    ]
     if conflicting_indices:
         raise ValueError(
             "Some rows have responses_create_params.input but prompt_config is also specified. "
@@ -107,22 +143,31 @@ def validate_prompt_compatibility(rows: List[dict], prompt_config: PromptConfig)
         )
 
 
-def apply_prompt_to_row(row: dict, prompt_config: PromptConfig) -> dict:
-    """Apply prompt_config to a row, building responses_create_params.input.
+def apply_prompt_to_row(
+    row: dict, prompt_config: PromptConfig, *, taskset_implementations: Mapping[str, str] | None = None
+) -> dict:
+    """Build responses_create_params.input on a flat row or inside a materialized task.
 
-    Other fields in responses_create_params (tools, metadata, temperature,
-    max_output_tokens) are preserved. Returns a new dict (does not mutate the original).
+    Other response parameters are preserved, and the original row is not modified.
     """
-    messages = fill_prompt(prompt_config, row)
-    row = row.copy()
-    rcp = row.get("responses_create_params", {})
+    target = _prompt_target(row, taskset_implementations)
+    template_fields = row
+    if target is not row:
+        # Use task fields first when they share names with routing metadata such as task_id.
+        template_fields = row.copy()
+        if isinstance(task_data := target.get("task_data"), dict):
+            template_fields.update(task_data)
+        template_fields.update(target)
+    messages = fill_prompt(prompt_config, template_fields)
+
+    rcp = target.get("responses_create_params", {})
     if isinstance(rcp, dict):
         rcp = rcp.copy()
     else:
         rcp = {}
     rcp["input"] = messages
-    row["responses_create_params"] = rcp
-    return row
+    rendered = {**target, "responses_create_params": rcp}
+    return rendered if target is row else {**row, "task_input": rendered}
 
 
 def materialize_prompts(input_jsonl: str, prompt_config: str, output_jsonl: str) -> None:
