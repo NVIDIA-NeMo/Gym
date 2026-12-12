@@ -35,6 +35,16 @@ calendar, a Slack message's channel, a sheet row's spreadsheet and tab. A write 
 on the records its params name, such as a Jira comment's issue or a Drive move's file and folders. Apps that keep only
 an action log and no records (Trello, Notion, Asana, ...) cannot be graded with these two assertions.
 
+A Mailchimp member is also named by its subscriber hash, the MD5 of its lowercase email, as the Mailchimp API names it.
+That includes the email a dated event gives it. The hash of an email the row holds also names a member the agent adds
+for that email, because the simulator keys a new member by that hash.
+
+A record that does not exist yet can be named by the call that creates it: the last fixed segment of a write endpoint of
+a seeded app (`chat.postMessage`, `CampaignMember`), together with `body_contains`. Such a check grades the first write
+that the simulator routed to that endpoint, that created a record and whose body holds the text. A failed write creates
+nothing and does not count, and a write to another endpoint does not count even if its URL holds the name. Without
+`body_contains`, or for a name that is no write call of a seeded app, the row is refused.
+
 ## Refused and masked rows
 
 Load checks every row and leaves out the ones that cannot be graded, logging the count (it fails only when no row is
