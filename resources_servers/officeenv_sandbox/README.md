@@ -343,6 +343,9 @@ in `env.yaml` under `sandbox.opensandbox.connection`. Until `sandbox/Dockerfile`
 published to a registry the cell pulls from, the config uses a stock `python:3.12-bookworm` image
 (pinned by digest) and installs pandas and openpyxl in the provider's setup commands.
 
+The OpenSandbox config sets the provider's `create.network_rule: inherit`: tasks work with the internet
+on, and each sandbox calls this server, both of which the provider's default rule (`model_only`) refuses.
+
 `sandbox_config.block_internet: true` takes the internet away from each sandbox: the server sets
 OpenSandbox's egress policy (`provider_options.network_policy`, built with Gym's
 `restricted_network_policy`) to refuse every outbound connection except to this server (the MCP

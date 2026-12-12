@@ -260,7 +260,7 @@ class HarborSandboxMixin:
         provider_options = self._provider_options_within(resources, task, role)
         if network_policy is not None:
             provider_options["network_policy"] = dict(network_policy)
-        elif role == "verifier" or task.config.environment.network_mode == "public":
+        elif role == "verifier" or self._keeps_internet(task):
             # A phase that declares public internet (a verifier with no policy of its own is public) keeps it.
             provider_options = self._public_options(self._provider_ref(task), provider_options, global_config_dict)
         return SandboxSpec(
@@ -274,6 +274,11 @@ class HarborSandboxMixin:
             provider_options=provider_options,
             user=user,
         )
+
+    def _keeps_internet(self, task: HarborTask) -> bool:
+        """Whether the agent's sandbox and its Compose services keep public internet: the task declares it and the
+        deployment has not turned ``keep_task_internet`` off."""
+        return self.config.keep_task_internet and task.config.environment.network_mode == "public"
 
     def _public_options(
         self, provider_ref: str, provider_options: dict[str, Any], global_config_dict: Mapping[str, Any]
@@ -1014,7 +1019,7 @@ class HarborSandboxMixin:
                 | {key: metadata[key] for key in ("nemo_gym_environment_server", "harbor_task", "harbor_role")}
             )
         provider_options = dict(self.config.sandbox_provider_options)
-        if task.config.environment.network_mode == "public":
+        if self._keeps_internet(task):
             # Every service of a public task keeps its internet, not only main: services reach each other. The
             # sidecar's own block decides, which is the GPU block for a GPU sidecar.
             provider_options = self._public_options(

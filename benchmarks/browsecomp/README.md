@@ -278,6 +278,11 @@ gym eval run --no-serve <the same --config and ++ arguments> \
 - With the search cache on (`NEMO_GYM_EXA_CACHE_ROOT`), the sandbox searches through the Resources Server's `/mcp`
   proxy: add `++absolute_ip_server_types=[responses_api_models,resources_servers]`. On loopback the server refuses to
   start.
+- The lent sandbox reaches only the policy model and the search endpoint (`sandbox_network_access: model_and_tools`):
+  the Resources Server's `/mcp` proxy with the search cache on, else `mcp.exa.ai`. The model's shell has no internet,
+  so the web is reached only through `websearch` and `webfetch`, which the search guard filters. A run that sets
+  `OPENCODE_WEBSEARCH_TYPE` adds `api.exa.ai` to `sandbox_allowed_hosts`. This needs a provider that enforces network
+  policies (OpenSandbox); on another, set `sandbox_network_access: inherit`, which leaves the shell's egress open.
 - The preset requires only plugin lines that every arm prints. `NEMO_GYM_DISABLE_BASH=1` removes bash in both presets;
   set `NEMO_GYM_FIX_GREP_DESCRIPTION=1` with it, as the relay preset advises, so that grep's description no longer
   sends the model to bash and the task tool. For that arm, also require the lines its plugins print, in an overlay that
