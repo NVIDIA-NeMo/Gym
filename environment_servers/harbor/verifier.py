@@ -72,7 +72,7 @@ from nemo_gym.sandbox import (
     upload_dir,
     upload_path,
 )
-from nemo_gym.trajectory import encode_atif_trajectory, transcript_to_atif
+from nemo_gym.trajectory import AtifImageFiles, encode_atif_trajectory, transcript_to_atif
 from nemo_gym.verification import unreachable_host_before_tests
 
 
@@ -414,14 +414,28 @@ def _separate_mode(task: HarborTask, separate: bool | None) -> bool:
 # The oracle's runs get it too, unlike under Harbor, whose oracle writes none: a task verifier that reads it keeps
 # working when ``harbor_oracle_agent`` validates the task.
 TRAJECTORY_FILE_NAME = "trajectory.json"
+# The image files the transcript's image parts name (prompt images, images in tool results), beside it under
+# AGENT_LOGS_DIR, each named by the sha256 of its bytes. The folder is the server's, like trajectory.json: not ATIF's
+# usual images/, which Harbor's own installed agents write under /logs/agent themselves.
+TRAJECTORY_IMAGES_DIR_NAME = "trajectory-images"
+
+
+@dataclass(frozen=True)
+class ExportedTrajectory:
+    """The transcript for ``trajectory.json`` and the image files its image parts name, by path relative to it."""
+
+    json: bytes
+    images: Mapping[str, bytes] = field(default_factory=dict)
+
 
 # Top-level names in a verification's host logs folder that this server writes itself, beside what it downloads from
-# /logs/verifier: the host copy of the transcript, the artifacts staging tree with its manifest, and the entrypoint
-# records. The optional download of /logs/verifier (a folder the agent could write in shared mode) leaves these names
+# /logs/verifier: the host copy of the transcript and its images, the artifacts staging tree with its manifest, and the
+# entrypoint records. The optional download of /logs/verifier (a folder the agent could write in shared mode) leaves these names
 # out (`download_dir(protect=...)`), so an agent-planted trajectory.json or artifacts/manifest.json cannot replace
 # Gym's record of the turn.
 SERVER_OWNED_LOG_NAMES = (
     TRAJECTORY_FILE_NAME,
+    TRAJECTORY_IMAGES_DIR_NAME,
     "artifacts",
     ENTRYPOINT_LOG_NAME,
     ENTRYPOINT_EXIT_NAME,
@@ -471,12 +485,12 @@ class HarborVerificationMixin:
     """
 
     async def _run_verifier(
-        self, session: HarborSession, trajectory: bytes, *, response: NeMoGymResponse | None = None
+        self, session: HarborSession, trajectory: ExportedTrajectory, *, response: NeMoGymResponse | None = None
     ) -> dict[str, Any]:
         """Run ``tests/test.sh`` and read the reward it wrote, in the agent's sandbox or a separate one.
 
-        ``trajectory`` is the exported ATIF transcript, written to ``/logs/agent/trajectory.json`` in the
-        sandbox that runs ``test.sh`` before it starts. ``response`` is the agent's final response, handed to a
+        ``trajectory`` is the exported ATIF transcript, written to ``/logs/agent/trajectory.json`` (its images under
+        ``/logs/agent/trajectory-images/``) in the sandbox that runs ``test.sh`` before it starts. ``response`` is the agent's final response, handed to a
         Python verifier that declares it (:meth:`_verifier_shim`).
         """
         if self._separate_verifier(session.task):
@@ -624,7 +638,7 @@ class HarborVerificationMixin:
         return exit_record, rewards, problem
 
     async def _run_separate_verifier(
-        self, session: HarborSession, trajectory: bytes, *, response: NeMoGymResponse | None = None
+        self, session: HarborSession, trajectory: ExportedTrajectory, *, response: NeMoGymResponse | None = None
     ) -> dict[str, Any]:
         """Harbor's separate mode: collect the agent's artifacts, stop its sandbox, verify in a fresh one.
 
@@ -691,7 +705,7 @@ class HarborVerificationMixin:
         session: HarborSession,
         task: HarborTask,
         settings: Any,
-        trajectory: bytes,
+        trajectory: ExportedTrajectory,
         logs_dir: Path,
         restored: list[tuple[Path, str, str]],
         *,
@@ -884,8 +898,8 @@ class HarborVerificationMixin:
         )
 
     async def _reset_shared_verifier_dirs(self, sandbox: AsyncSandbox, *, keep: Sequence[str] = ()) -> None:
-        """Empty ``/tests`` and ``/logs/verifier`` and remove the server's ``/logs/agent/trajectory.json`` in the
-        agent's own sandbox, as root. Raises :class:`RuntimeError` when the sandbox could not.
+        """Empty ``/tests`` and ``/logs/verifier`` and remove the server's ``/logs/agent/trajectory.json`` and
+        ``/logs/agent/trajectory-images`` in the agent's own sandbox, as root. Raises :class:`RuntimeError` when the sandbox could not.
 
         The shared verifier does this before it uploads its tests, and a multi-step episode before every turn after
         the first, as Harbor main's ``_prepare_step`` does (0.22.0 does not, so its next step's agent sees the
@@ -902,8 +916,8 @@ class HarborVerificationMixin:
         under a kept name goes with everything else. They survive every reset of the episode, a deliberate
         difference from 0.22.0's ``_reset_shared_step_verifier_dirs``, which empties the folder before each step's
         verifier. Agent-planted directory links at the roots go first: find does not follow its starting symlink,
-        while tar does. /logs is unlinked without touching its former target. The reserved trajectory.json
-        destination goes too (`rm -rf` removes a link itself, or a planted directory), so the agent cannot plant an
+        while tar does. /logs is unlinked without touching its former target. The reserved trajectory.json and
+        trajectory-images destinations go too (`rm -rf` removes a link itself, or a planted directory), so the agent cannot plant an
         entry the upload would follow or fail on; the rest of /logs/agent is the agent's and is kept.
         """
         roots = (str(Path(VERIFIER_LOGS_DIR).parent), TESTS_DIR, VERIFIER_LOGS_DIR, AGENT_LOGS_DIR)
@@ -922,7 +936,7 @@ class HarborVerificationMixin:
                 unlink_roots
                 + [
                     f"mkdir -p {TESTS_DIR} {VERIFIER_LOGS_DIR} {AGENT_LOGS_DIR}",
-                    f"rm -rf -- {AGENT_LOGS_DIR}/{TRAJECTORY_FILE_NAME}",
+                    f"rm -rf -- {AGENT_LOGS_DIR}/{TRAJECTORY_FILE_NAME} {AGENT_LOGS_DIR}/{TRAJECTORY_IMAGES_DIR_NAME}",
                     *clear,
                     f"chmod 777 {TESTS_DIR} {VERIFIER_LOGS_DIR} {AGENT_LOGS_DIR}",
                 ]
@@ -1099,7 +1113,7 @@ class HarborVerificationMixin:
     async def _run_shared_verifier(
         self,
         session: HarborSession,
-        trajectory: bytes,
+        trajectory: ExportedTrajectory,
         *,
         settings: VerifierSettings | None = None,
         test_dirs: tuple[Path, ...] | None = None,
@@ -1111,8 +1125,8 @@ class HarborVerificationMixin:
 
         ``[[verifier.collect]]`` hooks run first, as in Harbor: what they produce under ``/logs/artifacts``
         is there for ``test.sh``, and for the run's logs. ``/logs/agent`` is left as the agent wrote it,
-        except for ``trajectory.json``: whatever the agent left at that reserved path (a link, a directory)
-        is removed and the server writes the transcript there, so verifiers that read it find it.
+        except for ``trajectory.json`` and ``trajectory-images``: whatever the agent left at those reserved paths (a
+        link, a directory) is removed and the server writes the transcript there, so verifiers that read it find it.
 
         ``test_dirs`` are uploaded to ``/tests`` in order, each over the last (a step's ``tests/`` over the
         task's); missing folders are skipped. By default the task's ``tests/`` and ``[verifier]`` apply.
@@ -1407,43 +1421,59 @@ class HarborVerificationMixin:
         return resolve_env_templates(settings.env, self.config.secrets)
 
     async def _upload_trajectory(
-        self, sandbox: AsyncSandbox, trajectory: bytes, logs_dir: Path, *, restored: Sequence[str] = ()
+        self,
+        sandbox: AsyncSandbox,
+        trajectory: ExportedTrajectory,
+        logs_dir: Path,
+        *,
+        restored: Sequence[str] = (),
     ) -> None:
-        """Keep a host copy of the transcript beside the verifier logs and place it where the verifier reads it.
+        """Keep a host copy of the transcript (and its images) beside the verifier logs and place it where the
+        verifier reads it.
 
         ``restored`` names the artifact sources re-materialized in ``sandbox`` before this upload (the separate
-        verifier restores every collected artifact at its own path). When one covers the reserved destination,
+        verifier restores every collected artifact at its own path). When one covers a reserved destination,
         the agent's tree came back with it, so whatever the agent planted there (a link the upload would follow,
         a directory it would fail on) is removed first, as the shared-mode prepare does. Otherwise the sandbox is
-        fresh at that path, or it was already cleared, and the upload needs no extra round trip.
+        fresh at those paths, or they were already cleared, and the upload needs no extra round trip. The images go
+        up as one folder, only when the transcript has any.
         """
         host = logs_dir / TRAJECTORY_FILE_NAME
-        host.write_bytes(trajectory)
+        host.write_bytes(trajectory.json)
         target = f"{AGENT_LOGS_DIR}/{TRAJECTORY_FILE_NAME}"
-        if any(_restores_under(source, target) for source in restored):
+        images_target = f"{AGENT_LOGS_DIR}/{TRAJECTORY_IMAGES_DIR_NAME}"
+        if any(_restores_under(source, path) for source in restored for path in (target, images_target)):
             clear = await exec_as_root(
                 sandbox,
                 f"if test -L {AGENT_LOGS_DIR}; then rm -- {AGENT_LOGS_DIR}; fi "
-                f"&& mkdir -p {AGENT_LOGS_DIR} && rm -rf -- {target}",
+                f"&& mkdir -p {AGENT_LOGS_DIR} && rm -rf -- {target} {images_target}",
                 timeout_s=60,
             )
             if clear.return_code != 0:
                 raise RuntimeError(f"Could not clear the restored {target}: {clear.stderr or clear.stdout}")
         await upload_path(sandbox, host, target)
+        readable = f"chmod a+r {target}"
+        if trajectory.images:
+            (logs_dir / TRAJECTORY_IMAGES_DIR_NAME).mkdir(exist_ok=True)
+            for path, data in trajectory.images.items():
+                (logs_dir / path).write_bytes(data)
+            await upload_path(sandbox, logs_dir / TRAJECTORY_IMAGES_DIR_NAME, images_target)
+            readable += f" && chmod -R a+rX {images_target}"
         # The host copy is created under the server's umask and the archive carries that mode, which root `tar`
         # keeps: under umask 077 the transcript would land root-owned 0600, unreadable by a non-root `[verifier].user`
-        # (Harbor's agents write the file as themselves, so it is theirs to read). The reserved file alone is opened;
-        # the rest of /logs/agent is the agent's, with the modes it left.
-        readable = await exec_as_root(sandbox, f"chmod a+r {target}", timeout_s=60)
-        if readable.return_code != 0:
-            raise RuntimeError(f"Could not make {target} readable: {readable.stderr or readable.stdout}")
+        # (Harbor's agents write the file as themselves, so it is theirs to read). The reserved paths alone are
+        # opened; the rest of /logs/agent is the agent's, with the modes it left.
+        result = await exec_as_root(sandbox, readable, timeout_s=60)
+        if result.return_code != 0:
+            raise RuntimeError(f"Could not make {target} readable: {result.stderr or result.stdout}")
 
     def _export_trajectory(
         self, request: BaseEpisodeRequest[Any], agent_response: NeMoGymResponse, responses_create_params: Any = None
-    ) -> bytes:
-        """The agent's transcript as ATIF v1.7 JSON, for ``/logs/agent/trajectory.json``.
+    ) -> ExportedTrajectory:
+        """The agent's transcript as ATIF v1.7 JSON, for ``/logs/agent/trajectory.json``, with its images.
 
-        Exported from the Gym transcript (the task's input and the harness's output); raises
+        Exported from the Gym transcript (the task's input and the harness's output); an inline image (the prompt's,
+        a tool result's) becomes a file under ``trajectory-images/`` that its image part names. Raises
         :class:`AtifExportError` for anything the converter cannot represent, which masks the turn.
         ``responses_create_params`` is the request the turn was sent when it is not the row's own (a
         multi-step task's turn); by default the row's ``responses_create_params`` is the input.
@@ -1453,6 +1483,7 @@ class HarborVerificationMixin:
             params = responses_create_params
         input_items = params.get("input") if isinstance(params, Mapping) else getattr(params, "input", None)
         usage = agent_response.usage.model_dump(mode="json") if agent_response.usage is not None else None
+        images = AtifImageFiles(TRAJECTORY_IMAGES_DIR_NAME)
         trajectory = transcript_to_atif(
             input_items,
             [item.model_dump(mode="json") for item in agent_response.output],
@@ -1461,8 +1492,9 @@ class HarborVerificationMixin:
             agent_version=__version__,
             model_name=agent_response.model,
             usage=usage,
+            images=images,
         )
-        return encode_atif_trajectory(trajectory)
+        return ExportedTrajectory(encode_atif_trajectory(trajectory), images.files)
 
     @staticmethod
     def _turn_verifier_settings(task: HarborTask, turn: HarborTurn) -> VerifierSettings:

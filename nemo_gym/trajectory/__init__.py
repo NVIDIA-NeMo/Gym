@@ -21,7 +21,12 @@ from nemo_gym._public_api import lazy_exports
 
 
 if TYPE_CHECKING:
-    from nemo_gym.trajectory.atif_export import AtifExportError, encode_atif_trajectory, transcript_to_atif
+    from nemo_gym.trajectory.atif_export import (
+        AtifExportError,
+        AtifImageFiles,
+        encode_atif_trajectory,
+        transcript_to_atif,
+    )
     from nemo_gym.trajectory.model_call_record import (
         ModelCallRecord,
         build_model_call_record,
@@ -78,6 +83,7 @@ _PUBLIC_API = {
     "AgentInvocation": "trajectory_record",
     "AgentObservationBundle": "trajectory_record",
     "AtifExportError": "atif_export",
+    "AtifImageFiles": "atif_export",
     "ContextCompactionObservation": "trajectory_record",
     "ModelCallPayloadRef": "trajectory_record",
     "ModelCallRecord": "model_call_record",
