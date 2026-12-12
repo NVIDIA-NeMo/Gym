@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # NT4 Super: NVFP4 experts, DWDP4/Prims prefill, TP1 TRTLLM decode (DP8/EP8 by default).
-# Ordinary CAKE execution, without ReplaySSM history buffers.
+# Hidden-state-only ReplaySSM uses a 16-token buffer on both pools.
 NUM_SPECULATIVE_TOKENS="${NUM_SPECULATIVE_TOKENS:-7}"
 # Four local ranks per decode node: 8 spans two nodes; 16 spans four nodes.
 VLLM_DECODE_DP_SIZE="${VLLM_DECODE_DP_SIZE:-8}"
@@ -47,6 +47,9 @@ VLLM_COMMON_ARGS=(
     --reasoning-parser nemotron4
     --limit-mm-per-prompt "{\"image\":${VLLM_MAX_IMAGES_PER_PROMPT}}"
     --no-disable-hybrid-kv-cache-manager
+    --mamba-backend flashinfer
+    --use-replayssm
+    --replayssm-buffer-len 16
     --mamba-cache-mode align
     --mamba-ssm-cache-dtype float32
     --enable-mamba-shared-prefix-checkpoint
