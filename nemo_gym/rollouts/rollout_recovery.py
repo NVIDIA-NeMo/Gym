@@ -1251,10 +1251,17 @@ _SEMANTIC_PARTS = (
 # A path to a prompt, template or rubric names what the model or verifier reads, not where something is kept: two
 # shipped grading templates are different rubrics. The generic path rule does not make such a path operational.
 _SEMANTIC_ASSET_PATH = re.compile(r"(^|_)(prompt|prompts|template|templates|rubric|rubrics)_(.+_)?(dir|path|fpath)$")
+# Where an environment server finds a taskset's task folders. The mapping beside it names every task by its digest
+# (``tasks``) and the dataset by its digest, and those stay semantic, so the location alone does not change what is
+# measured: a job that installs Gym from a repository puts it, and the task folders it ships, under a directory of
+# its own, so each job of a chain names another folder.
+_TASKSET_LOCATION = re.compile(r"^servers\.[^.]+\.environment_servers\.[^.]+\.tasksets\.[^.]+\.folder$")
 
 
 def _is_semantic(key: str) -> bool:
     segments = key.split(".")
+    if _TASKSET_LOCATION.match(key):
+        return False
     # A collection option may change on resume; an identity saved before it left the digest can still hold it.
     if len(segments) == 2 and segments[0] == "collection" and segments[1] in _COLLECTION_OPTIONS:
         return False
