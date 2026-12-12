@@ -1924,7 +1924,7 @@ def test_task_repository_project_config_follows_the_session_setting(setup, proje
     assert "OPENCODE_CONFIG_CONTENT" in payload["env"]
 
 
-@pytest.mark.parametrize("kind", ["error", "timeout", "length", "timeout_after_length"])
+@pytest.mark.parametrize("kind", ["error", "timeout", "length", "timeout_after_length", "timeout_pause_expired"])
 def test_partial_output_survives_model_failure_and_timeout(setup, kind, tmp_path):
     agent, sandbox = setup
     export = json.loads(sandbox.events)
@@ -1935,6 +1935,8 @@ def test_partial_output_survives_model_failure_and_timeout(setup, kind, tmp_path
         sandbox.result["return_code"] = -9
         if kind == "timeout_after_length":
             export["messages"][-1]["info"]["finish"] = "length"
+        if kind == "timeout_pause_expired":
+            sandbox.result["pause_expired"] = True
     else:
         export["messages"][-1]["info"]["finish"] = "length"
     sandbox.events = json.dumps(export)
@@ -1963,6 +1965,8 @@ def test_partial_output_survives_model_failure_and_timeout(setup, kind, tmp_path
         )
         assert invocation["status"] == ("failed" if kind == "error" else "incomplete")
         assert invocation.get("error_type") == {"error": "server_error", "length": None}.get(kind, "timeout")
+        # A checkpoint pause that outlived --max-pause ended the run as at its time limit; the root says why.
+        assert invocation.get("stop_reason") == ("pause_expired" if kind == "timeout_pause_expired" else None)
         assert invocation["conversation"][-1]["content"][0]["text"] == "Fixed"
         retry = client.post("/v1/agent_sessions/close", json=close_body(session_id))
         assert retry.json() == closed.json()

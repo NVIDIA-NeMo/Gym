@@ -43,6 +43,7 @@ from nemo_gym.rollouts.health.checks import (
     _bind_policy_call_views,
     _canonical_trajectory,
     _ended_on_failed_call,
+    _ended_on_model_outcome,
     _is_failed,
     _is_failed_attempt,
     _is_length_refusal,
@@ -57,6 +58,7 @@ from nemo_gym.rollouts.health.checks import (
     _trajectory_has_gap,
     _trajectory_reference_contradictions,
     _transcript_tokens,
+    _verifier_calls,
     normalize_ignored_checks,
 )
 from nemo_gym.rollouts.health.timeouts import read_rollout_timing, summarize_timeouts
@@ -353,7 +355,11 @@ def _evaluate_record(
     transcript_prompt, transcript_completion, _ = _transcript_tokens(record)
     # Counted only where `rollout_ended_on_failed_model_call` could judge: a model whose conversations cannot be
     # compared leaves that check unobserved, and the count leaves it out (`_ended_on_failed_call`).
-    ended_on_error = model_calls_observed and _ended_on_failed_call(calls)
+    verifier_calls = _verifier_calls(trajectory if trajectory_observed else {}, calls)
+    ended_on_error = model_calls_observed and _ended_on_failed_call(calls, record, owned_bindings, verifier_calls)
+    ended_on_model_outcome = model_calls_observed and _ended_on_model_outcome(
+        calls, record, owned_bindings, verifier_calls
+    )
 
     return RolloutDigest(
         task_index=task_index,
@@ -383,6 +389,7 @@ def _evaluate_record(
         ),
         errors_by_status=dict(errors_by_status),
         ended_on_error=ended_on_error,
+        ended_on_model_outcome=ended_on_model_outcome,
         context_window_exceeded=_context_window_exceeded(record),
         verification_skipped=(
             record.get("verification_skipped") if isinstance(record.get("verification_skipped"), bool) else None
@@ -702,6 +709,7 @@ def _reduce(digests: list[RolloutDigest], ignored_checks: frozenset[str]) -> dic
                     "by_status": dict(sorted(error_statuses.items())),
                     "rollouts_affected": sum(bool(digest.model_call_errors) for digest in digests),
                     "ended_on_error": sum(digest.ended_on_error for digest in digests),
+                    "ended_on_model_outcome": sum(digest.ended_on_model_outcome for digest in digests),
                     # Rows by their own step_usage: a sub-step recorded context_window_exceeded, none, or no step_usage.
                     "context_window_exceeded": {
                         "true": sum(digest.context_window_exceeded is True for digest in digests),

@@ -766,7 +766,8 @@ opencode_agent:
   call. A stop of `opencode run` therefore waits out the grace period and ends in KILL.
 - **Pause limits.** `checkpoint_pause_allowance_seconds` extends the provider's deadline for a launch's command; a
   launch paused for longer than that fails the execution. One pause that lasts longer than the allowance makes the
-  supervisor end OpenCode as at its time limit (`--max-pause`; the receipt records `timed_out` and `pause_expired`),
+  supervisor end OpenCode as at its time limit (`--max-pause`; the receipt records `timed_out` and `pause_expired`,
+  and the root invocation `stop_reason: pause_expired`, so the run is not taken for one that spent its time budget),
   so OpenCode is not left paused if the agent server dies during a checkpoint. That limit counts the supervisor's
   polls, so time the sandbox itself does not run during a snapshot is not counted.
 - **Clocks.** A pause stops OpenCode's processes, not their clocks. A tool that runs across a pause sees the paused
