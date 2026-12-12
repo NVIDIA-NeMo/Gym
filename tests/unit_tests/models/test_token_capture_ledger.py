@@ -355,8 +355,9 @@ async def test_has_rows_is_false_for_untouched_rollout(store):
     assert RolloutManifest.model_validate(await store.manifest("r-none")).records == []
 
 
-async def _admit(store, request_items, rollout_id="r1", model_call_id="c2", identity=None):
+async def _admit(store, request_items, rollout_id="r1", model_call_id="c2", identity=None, fragment_root_reason=None):
     context = CaptureContext(
+        fragment_root_reason=fragment_root_reason,
         capture_key=rollout_id,
         model_call_id=model_call_id,
         token_sink=None,
@@ -451,6 +452,28 @@ async def test_admission_unresolved_poisons_instead_of_new_root(store, caplog):
     assert manifest.failures[0].model_call_id == "c2"
     # The warning says why the parent was not found, so a poisoned call can be diagnosed from the log.
     assert "Unresolved parent for model call c2 of rollout r1 (reason=no_match, 3 request items)" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_fragment_root_header_admits_unmatched_history_as_text_root(store):
+    await _record_call_1(store)
+    # Same unmatched history as above, but the harness declared a history break.
+    context = await _admit(store, [USER_1, ASSISTANT_SEEDED, USER_2], fragment_root_reason="history_rewritten")
+    admission = context.capture_admission
+    assert admission is not None and admission.mode == "text"
+    assert admission.parent_call_id is None
+    assert context.parent_staging_chain == []
+    assert RolloutManifest.model_validate(await store.manifest("r1")).failures == []
+
+
+@pytest.mark.asyncio
+async def test_fragment_root_header_never_splices_a_matching_parent(store):
+    await _record_call_1(store)
+    context = await _admit(store, [USER_1, ASSISTANT_1, USER_2], fragment_root_reason="history_rewritten")
+    admission = context.capture_admission
+    assert admission is not None and admission.mode == "text"
+    assert admission.parent_call_id is None
+    assert context.parent_chain_hash == ""
 
 
 class _UnsizedHistory:
