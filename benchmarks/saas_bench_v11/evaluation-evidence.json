@@ -1,0 +1,122 @@
+{
+  "schema_version": 1,
+  "source_commit": "a7387be3f65e0a8d18a8e81f809a3f56d407ffa0",
+  "scope": "Real-model evaluation before the subsequent grading-readiness correction; does not qualify later runtime changes or training.",
+  "architecture": "aarch64",
+  "model_identity": {
+    "config_sha256": "be121eafe4c174c8bc7204da2cd063baa0392c0adfd41dd82fc9e0bba5b0f9a0",
+    "weight_index_sha256": "ce355e06784fc7e06d47e9c55d9a28125171fa18d1d1a9027ae50a5ea39dba2b",
+    "chat_template_sha256": "1369e90b19976f99ce2070eb21ade8fcb4af640f008e14e82af5c5e89a9cc816"
+  },
+  "max_browser_actions": 10,
+  "rows": 10,
+  "mean_reward": 0.0178,
+  "full_reward_rows": 0,
+  "partial_reward_rows": 3,
+  "masked_rows": 0,
+  "exit_code": 0,
+  "wall_seconds": 1797.24,
+  "model_startup_seconds": 258.13,
+  "results": [
+    {
+      "task_id": "agriculture_031",
+      "reward": 0.0,
+      "mask_sample": false,
+      "failure_kind": null,
+      "verify_status": "FAIL",
+      "browser_steps": 7,
+      "live_verdict_matches_row": true,
+      "remaining_app_journals": 0
+    },
+    {
+      "task_id": "media_020",
+      "reward": 0.045,
+      "mask_sample": false,
+      "failure_kind": null,
+      "verify_status": "FAIL",
+      "browser_steps": 7,
+      "live_verdict_matches_row": true,
+      "remaining_app_journals": 0
+    },
+    {
+      "task_id": "media_065",
+      "reward": 0.083,
+      "mask_sample": false,
+      "failure_kind": null,
+      "verify_status": "FAIL",
+      "browser_steps": 8,
+      "live_verdict_matches_row": true,
+      "remaining_app_journals": 0
+    },
+    {
+      "task_id": "business_032",
+      "reward": 0.0,
+      "mask_sample": false,
+      "failure_kind": null,
+      "verify_status": "FAIL",
+      "browser_steps": 10,
+      "live_verdict_matches_row": true,
+      "remaining_app_journals": 0
+    },
+    {
+      "task_id": "business_155",
+      "reward": 0.0,
+      "mask_sample": false,
+      "failure_kind": null,
+      "verify_status": "FAIL",
+      "browser_steps": 10,
+      "live_verdict_matches_row": true,
+      "remaining_app_journals": 0
+    },
+    {
+      "task_id": "healthcare_048",
+      "reward": 0.0,
+      "mask_sample": false,
+      "failure_kind": null,
+      "verify_status": "FAIL",
+      "browser_steps": 5,
+      "live_verdict_matches_row": true,
+      "remaining_app_journals": 0
+    },
+    {
+      "task_id": "software_038",
+      "reward": 0.0,
+      "mask_sample": false,
+      "failure_kind": null,
+      "verify_status": "FAIL",
+      "browser_steps": 8,
+      "live_verdict_matches_row": true,
+      "remaining_app_journals": 0
+    },
+    {
+      "task_id": "teamwork_074",
+      "reward": 0.0,
+      "mask_sample": false,
+      "failure_kind": null,
+      "verify_status": "FAIL",
+      "browser_steps": 10,
+      "live_verdict_matches_row": true,
+      "remaining_app_journals": 0
+    },
+    {
+      "task_id": "teamwork_082",
+      "reward": 0.0,
+      "mask_sample": false,
+      "failure_kind": null,
+      "verify_status": "FAIL",
+      "browser_steps": 9,
+      "live_verdict_matches_row": true,
+      "remaining_app_journals": 0
+    },
+    {
+      "task_id": "teamwork_083",
+      "reward": 0.05,
+      "mask_sample": false,
+      "failure_kind": null,
+      "verify_status": "FAIL",
+      "browser_steps": 8,
+      "live_verdict_matches_row": true,
+      "remaining_app_journals": 0
+    }
+  ]
+}

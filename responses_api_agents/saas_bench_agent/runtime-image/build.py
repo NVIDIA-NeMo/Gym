@@ -25,6 +25,9 @@ def sha256(path: Path) -> str:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--base-image", required=True, type=Path)
+    parser.add_argument(
+        "--worker-requirements", type=Path, default=Path(__file__).with_name("requirements-worker.txt")
+    )
     parser.add_argument("--python-distribution", required=True, type=Path)
     parser.add_argument("--opencode", required=True, type=Path)
     parser.add_argument("--uv", required=True, type=Path)
@@ -111,14 +114,14 @@ def main() -> None:
     shutil.copytree(args.python_distribution, root / "opt/saas-python", symlinks=True, dirs_exist_ok=True)
     copy_file(args.uv, "/usr/local/bin/uv")
     copy_file(args.opencode, "/opt/saas/bin/opencode")
-    requirement = Path(__file__).with_name("requirements-worker.txt")
+    requirement = args.worker_requirements.resolve(strict=True)
     copy_file(requirement, "/opt/saas/requirements-worker.txt")
     install = """set -euo pipefail
 export PATH=/usr/local/bin:/usr/bin:/bin
 uv venv --allow-existing --python /opt/saas-python/bin/python3.13 /opt/saas-worker
 uv pip install --python /opt/saas-worker/bin/python --requirement /opt/saas/requirements-worker.txt
 /opt/saas/bin/opencode --version
-/opt/saas-worker/bin/python -c 'import browser_use,playwright,fitz,mcp; print("SAAS_WORKER_IMPORTS_PASSED")'
+/opt/saas-worker/bin/python -c 'import browser_use,playwright,fitz,mcp,yaml; print("SAAS_WORKER_IMPORTS_PASSED")'
 """
     copy_file_path = root / "opt/saas/install.sh"
     copy_file_path.write_text(install)
