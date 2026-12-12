@@ -16,6 +16,8 @@ webarena_environment:
       terminate_on_action_error: true
       # Match the agent-side limit through execution-side revalidation too.
       max_tool_calls: null
+      max_scroll_amount: null
+      reuse_browser_process: true
 
 webarena_benchmark_agent:
   _inherit_from: web_agent
@@ -32,6 +34,7 @@ webarena_benchmark_agent:
       # cap. Per-computer-action validation and execution timeouts still apply.
       nano_omni_max_tool_calls: null
       nano_omni_max_computer_actions: 20
+      nano_omni_max_scroll_amount: null
       # Invalid arguments are an action failure in the reference. Stop and
       # evaluate; only missing tool calls use the bounded parse-retry budget.
       nano_omni_retry_invalid_tool_calls: false
