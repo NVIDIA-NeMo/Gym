@@ -15,7 +15,7 @@ from signal import SIGKILL, SIGTERM
 from tempfile import TemporaryDirectory
 from textwrap import dedent
 from time import perf_counter
-from typing import Any, Dict, List, Optional
+from typing import Any
 from uuid import uuid4
 
 from pydantic import BaseModel, Field, PrivateAttr, field_validator
@@ -27,7 +27,7 @@ from nemo_gym.config.global_config import get_global_config_dict
 class FlashInferConfig(BaseNeMoGymCLIConfig):
     repo: str
     branch: str
-    invalidate_modules: List[str]
+    invalidate_modules: list[str]
 
     cpus_per_task: int
 
@@ -39,7 +39,7 @@ class VLLMConfig(BaseNeMoGymCLIConfig):
     branch: str
     version: str
     precompiled_wheel_commit: str
-    dependency_overrides: List[str] = Field(
+    dependency_overrides: list[str] = Field(
         default_factory=list,
         description="Requirements installed alongside vLLM and overriding its transitive dependency pins.",
     )
@@ -52,7 +52,7 @@ class MooncakeConfig(BaseNeMoGymCLIConfig):
     branch: str
     cpus_per_task: int = Field(gt=0)
     build_parallel_level: int = Field(gt=0)
-    extra_apt_packages: Optional[List[str]] = None
+    extra_apt_packages: list[str] | None = None
 
 
 class VLLMRouterConfig(BaseNeMoGymCLIConfig):
@@ -128,15 +128,15 @@ class RunConfig(BaseNeMoGymCLIConfig):
 class BuildContainerConfig(BaseNeMoGymCLIConfig):
     input_container_fpath: Path
     output_container_fpath: Path
-    log_file: Optional[Path] = None
-    python_executable: Optional[str] = Field(
+    log_file: Path | None = None
+    python_executable: str | None = Field(
         default=None,
         description="Absolute Python path inside the container for package build/install stages; omit for system Python.",
     )
 
     @field_validator("python_executable")
     @classmethod
-    def validate_python_executable(cls, value: Optional[str]) -> Optional[str]:
+    def validate_python_executable(cls, value: str | None) -> str | None:
         """Validate container paths without resolving them on the submission host."""
         if value is not None and (not value.startswith("/") or "\0" in value):
             raise ValueError("python_executable must be an absolute path inside the container")
@@ -153,12 +153,12 @@ class BuildContainerConfig(BaseNeMoGymCLIConfig):
             "Applies to --run and --run-only; run.env takes precedence. Builds and warmup use slurm."
         ),
     )
-    vllm: Optional[VLLMConfig] = None
-    flashinfer: Optional[FlashInferConfig] = None
-    mooncake: Optional[MooncakeConfig] = None
-    vllm_router: Optional[VLLMRouterConfig] = None
-    warmup: Optional[WarmupConfig] = None
-    run: Optional[RunConfig] = None
+    vllm: VLLMConfig | None = None
+    flashinfer: FlashInferConfig | None = None
+    mooncake: MooncakeConfig | None = None
+    vllm_router: VLLMRouterConfig | None = None
+    warmup: WarmupConfig | None = None
+    run: RunConfig | None = None
     run_after_build: bool = False
     run_only: bool = False
     overwrite_existing: bool = False
@@ -192,7 +192,7 @@ class BuildContainerConfig(BaseNeMoGymCLIConfig):
 
 class CommandOutput(BaseModel):
     returncode: int
-    output_lines: List[str]
+    output_lines: list[str]
 
 
 async def _run_command(command: str, log_fpath: Path) -> CommandOutput:
@@ -275,10 +275,10 @@ class BaseBuilder(BaseModel):
     def get_srun_command_str(self) -> str:
         raise NotImplementedError
 
-    def get_srun_env_vars(self, container_config: BuildContainerConfig) -> Dict[str, Any]:
+    def get_srun_env_vars(self, container_config: BuildContainerConfig) -> dict[str, Any]:
         raise NotImplementedError
 
-    def get_srun_slurm_vars(self, container_config: BuildContainerConfig) -> Dict[str, Any]:
+    def get_srun_slurm_vars(self, container_config: BuildContainerConfig) -> dict[str, Any]:
         raise NotImplementedError
 
     async def _preflight_check_git_repo(self, repo: str, branch: str) -> str:
@@ -305,7 +305,7 @@ class BaseBuilder(BaseModel):
 class FlashInferBuilder(BaseBuilder):
     config: FlashInferConfig
 
-    _head_sha: Optional[str] = PrivateAttr(default=None)
+    _head_sha: str | None = PrivateAttr(default=None)
 
     async def perform_preflight_checks(self) -> None:
         """Resolve the branch once so a queued build installs the checked commit."""
@@ -504,7 +504,7 @@ class FlashInferBuilder(BaseBuilder):
 
         return self._build_command(script, "flashinfer-build")
 
-    def get_srun_env_vars(self, container_config: BuildContainerConfig) -> Dict[str, Any]:
+    def get_srun_env_vars(self, container_config: BuildContainerConfig) -> dict[str, Any]:
         return {
             **self._python_env_vars(container_config),
             "FLASHINFER_REPO": self.config.repo,
@@ -514,7 +514,7 @@ class FlashInferBuilder(BaseBuilder):
             "MAX_JOBS": "64",
         }
 
-    def get_srun_slurm_vars(self, container_config: BuildContainerConfig) -> Dict[str, Any]:
+    def get_srun_slurm_vars(self, container_config: BuildContainerConfig) -> dict[str, Any]:
         return {
             "job-name": "build-flashinfer",
             "nodes": "1",
@@ -532,7 +532,7 @@ class VLLMBuilder(BaseBuilder):
     """Build a thin vLLM installation with Rust artifacts from the pinned source."""
 
     config: VLLMConfig
-    _head_sha: Optional[str] = PrivateAttr(default=None)
+    _head_sha: str | None = PrivateAttr(default=None)
 
     async def perform_preflight_checks(self) -> None:
         """Resolve the branch once so a queued build installs the checked commit."""
@@ -684,7 +684,7 @@ class VLLMBuilder(BaseBuilder):
         ).lstrip()
         return self._build_command(script, "vllm-build", *self.config.dependency_overrides)
 
-    def get_srun_env_vars(self, container_config: BuildContainerConfig) -> Dict[str, Any]:
+    def get_srun_env_vars(self, container_config: BuildContainerConfig) -> dict[str, Any]:
         """Pass build configuration as literal environment values."""
         if self._head_sha is None:
             raise RuntimeError("Run vLLM preflight checks before generating the build environment")
@@ -698,7 +698,7 @@ class VLLMBuilder(BaseBuilder):
             "VLLM_PRECOMPILED_WHEEL_COMMIT": self.config.precompiled_wheel_commit,
         }
 
-    def get_srun_slurm_vars(self, container_config: BuildContainerConfig) -> Dict[str, Any]:
+    def get_srun_slurm_vars(self, container_config: BuildContainerConfig) -> dict[str, Any]:
         """Build into the working image used by all container stages."""
         return {
             "job-name": "build-vllm",
@@ -718,7 +718,7 @@ class VLLMRouterBuilder(BaseBuilder):
     """Install a source-built router wheel into the working container."""
 
     config: VLLMRouterConfig
-    _head_sha: Optional[str] = PrivateAttr(default=None)
+    _head_sha: str | None = PrivateAttr(default=None)
 
     async def perform_preflight_checks(self) -> None:
         """Resolve the branch once so queued builds use the checked commit."""
@@ -813,7 +813,7 @@ class VLLMRouterBuilder(BaseBuilder):
         ).lstrip()
         return self._build_command(script, "vllm-router-build")
 
-    def get_srun_env_vars(self, container_config: BuildContainerConfig) -> Dict[str, Any]:
+    def get_srun_env_vars(self, container_config: BuildContainerConfig) -> dict[str, Any]:
         """Pass pinned source and compilation concurrency literally."""
         if self._head_sha is None:
             raise RuntimeError("Run router preflight checks before generating the build environment")
@@ -824,7 +824,7 @@ class VLLMRouterBuilder(BaseBuilder):
             "CARGO_BUILD_JOBS": str(self.config.cpus_per_task),
         }
 
-    def get_srun_slurm_vars(self, container_config: BuildContainerConfig) -> Dict[str, Any]:
+    def get_srun_slurm_vars(self, container_config: BuildContainerConfig) -> dict[str, Any]:
         """Save the installed wheel in the image used by subsequent stages."""
         return {
             "job-name": "build-vllm-router",
@@ -844,7 +844,7 @@ class MooncakeBuilder(BaseBuilder):
     """Build CUDA 13 Mooncake and smoke-test the installed Store over TCP."""
 
     config: MooncakeConfig
-    _head_sha: Optional[str] = PrivateAttr(default=None)
+    _head_sha: str | None = PrivateAttr(default=None)
 
     async def perform_preflight_checks(self) -> None:
         """Pin the configured branch before submitting the build."""
@@ -932,7 +932,7 @@ class MooncakeBuilder(BaseBuilder):
         ).lstrip()
         return self._build_command(script, "mooncake-build", *(self.config.extra_apt_packages or []))
 
-    def get_srun_env_vars(self, container_config: BuildContainerConfig) -> Dict[str, Any]:
+    def get_srun_env_vars(self, container_config: BuildContainerConfig) -> dict[str, Any]:
         """Pass source and build settings as literal environment values."""
         if self._head_sha is None:
             raise RuntimeError("Run Mooncake preflight checks before generating the build environment")
@@ -945,7 +945,7 @@ class MooncakeBuilder(BaseBuilder):
             "CMAKE_BUILD_PARALLEL_LEVEL": str(self.config.build_parallel_level),
         }
 
-    def get_srun_slurm_vars(self, container_config: BuildContainerConfig) -> Dict[str, Any]:
+    def get_srun_slurm_vars(self, container_config: BuildContainerConfig) -> dict[str, Any]:
         """Build into the working image shared by all stages."""
         return {
             "job-name": "build-mooncake",
@@ -1190,8 +1190,8 @@ class BuildContainerHelper(BaseModel):
     async def _run_single_srun(
         self,
         builder_command_str: str,
-        builder_env_vars: Dict[str, Any],
-        builder_srun_slurm_vars: Dict[str, Any],
+        builder_env_vars: dict[str, Any],
+        builder_srun_slurm_vars: dict[str, Any],
     ) -> CommandOutput:
         env_vars = builder_env_vars.copy()
         # Builds use absolute image/interpreter paths and create their sources in
@@ -1251,13 +1251,3 @@ def main() -> None:
             await bch._run_container()
 
     asyncio.run(execute())
-
-
-if __name__ == "__main__":
-    import sys
-
-    from nemo_gym.cli.main import main as cli_main
-
-    # Share --config translation and override handling with `gym build-containers`.
-    sys.argv.insert(1, "build-containers")
-    cli_main()

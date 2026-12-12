@@ -629,9 +629,8 @@ def test_flashinfer_jit_repair_failure_stops_before_import(flashinfer_version_ch
     assert check.imports == []
 
 
-@pytest.mark.parametrize("entrypoint", ["gym", "module"])
 @pytest.mark.parametrize("overwrite_existing", [False, True])
-def test_cli_loads_configs_and_overrides(entrypoint, overwrite_existing, tmp_path, monkeypatch):
+def test_cli_loads_configs_and_overrides(overwrite_existing, tmp_path, monkeypatch):
     config = tmp_path / "build.yaml"
     config.write_text(
         "input_container_fpath: base.sqsh\n"
@@ -686,12 +685,8 @@ def test_cli_loads_configs_and_overrides(entrypoint, overwrite_existing, tmp_pat
     ]
     if overwrite_existing:
         args.append("--overwrite-existing")
-    if entrypoint == "gym":
-        monkeypatch.setattr(sys, "argv", ["gym", "build-containers", *args])
-        cli_main()
-    else:
-        monkeypatch.setattr(sys, "argv", [build_containers.__file__, *args])
-        runpy.run_path(build_containers.__file__, run_name="__main__")
+    monkeypatch.setattr(sys, "argv", ["gym", "build-containers", *args])
+    cli_main()
     assert len(captured) == 1
     resolved = captured[0]
     assert resolved.input_container_fpath == (tmp_path / "base.sqsh").resolve()
@@ -1790,9 +1785,8 @@ def test_sota_warmup_uses_shared_slurm_config(monkeypatch):
     ]
 
 
-@pytest.mark.parametrize("entrypoint", ["gym", "module"])
 @pytest.mark.parametrize("mode", [None, "--run", "--run-only"])
-def test_run_cli_uses_yaml(entrypoint, mode, tmp_path, monkeypatch):
+def test_run_cli_uses_yaml(mode, tmp_path, monkeypatch):
     config = tmp_path / "build.yaml"
     config.write_text(
         "input_container_fpath: missing.sqsh\noutput_container_fpath: output.sqsh\n"
@@ -1821,12 +1815,8 @@ def test_run_cli_uses_yaml(entrypoint, mode, tmp_path, monkeypatch):
     args = ["--config", str(config), "++run.env.SBATCH_TIMELIMIT=02:00:00"]
     if mode:
         args.insert(0, mode)
-    if entrypoint == "gym":
-        monkeypatch.setattr(sys, "argv", ["gym", "build-containers", *args])
-        cli_main()
-    else:
-        monkeypatch.setattr(sys, "argv", [build_containers.__file__, *args])
-        runpy.run_path(build_containers.__file__, run_name="__main__")
+    monkeypatch.setattr(sys, "argv", ["gym", "build-containers", *args])
+    cli_main()
     assert stages == {None: ["build"], "--run": ["build", "run"], "--run-only": ["run"]}[mode]
     if mode is None:
         assert not captured
