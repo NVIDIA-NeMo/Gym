@@ -22,9 +22,11 @@ import importlib.metadata
 import ipaddress
 import logging
 import math
+import os
 import random
 import re
 import shlex
+import tempfile
 import uuid
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
@@ -77,6 +79,7 @@ from nemo_gym.sandbox.providers.base import (
     PLACEMENT_GROUP_KEY,
     NetworkRule,
     SandboxCapabilities,
+    SandboxDownloadLimitError,
     SandboxEndpoint,
     SandboxExecArgvUnsupportedError,
     SandboxExecResult,
@@ -4448,6 +4451,78 @@ class OpenSandboxProvider:
                 raise opensandbox_failure(
                     operation="provider I/O", sandbox_id=handle.sandbox_id, cause=error
                 ) from error
+
+    @property
+    def supports_bounded_downloads(self) -> bool:
+        # Only this route installs the guarded filesystem HTTP transport.
+        return (
+            self._connection.transport_backend == "aiohttp"
+            or self._connection.keepalive_expiry_s is not None
+            or self._connection.disable_connection_pooling
+            or not self._connection.tls_verify
+        )
+
+    async def download_file_bounded(
+        self, handle: SandboxHandle, source_path: str, target_path: Path, *, max_bytes: int
+    ) -> int:
+        """Count streamed bytes before writing; keep the old destination on failure or cancellation."""
+        from nemo_gym.sandbox.providers.opensandbox._http_transport import bounded_file_download
+
+        if not self.supports_bounded_downloads:
+            raise NotImplementedError("Bounded downloads require the guarded HTTP transport")
+        if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 0:
+            raise ValueError("max_bytes must be a non-negative integer")
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+
+        async def stream() -> int:
+            out = tempfile.NamedTemporaryFile(dir=target_path.parent, prefix=".gym-download-", delete=False)
+            partial = Path(out.name)
+            chunks = None
+            size = 0
+            try:
+                try:
+                    with bounded_file_download(source_path, max_bytes):
+                        chunks = await handle.raw.files.read_bytes_stream(source_path)
+                        async for chunk in chunks:
+                            if len(chunk) > max_bytes - size:
+                                raise SandboxDownloadLimitError(source_path, max_bytes)
+                            # The SDK yields bounded HTTP chunks. Synchronous writes keep cancellation from
+                            # unlinking a partial file while a detached write thread still owns it.
+                            out.write(chunk)
+                            size += len(chunk)
+                except BaseException as error:
+                    # A cleanup error must not replace a limit violation or cancellation.
+                    if chunks is not None:
+                        with suppress(Exception):
+                            await chunks.aclose()
+                        chunks = None
+                    for cause in explicit_causes(error):
+                        if isinstance(cause, SandboxDownloadLimitError):
+                            raise cause from None
+                    raise
+                finally:
+                    out.close()
+                if chunks is not None:
+                    await chunks.aclose()
+                os.replace(partial, target_path)
+                return size
+            finally:
+                partial.unlink(missing_ok=True)
+
+        try:
+            return await self._await_sdk_operation(
+                stream,
+                operation="download_file",
+                sandbox_id=handle.sandbox_id,
+                replay_safe=True,
+                retries=0,
+                timeout_s=None,
+            )
+        except NgFailureEvent as error:
+            for cause in explicit_causes(error):
+                if isinstance(cause, SandboxDownloadLimitError):
+                    raise cause from None
+            raise
 
     async def download_file(self, handle: SandboxHandle, source_path: str, target_path: Path) -> None:
         """Download one file from an OpenSandbox sandbox, streamed to disk in chunks."""

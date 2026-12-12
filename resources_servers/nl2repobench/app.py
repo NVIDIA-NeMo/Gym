@@ -27,7 +27,14 @@ from nemo_gym.config_types import ModelServerRef
 from nemo_gym.core import SESSION_LOST, VERIFIER_ERROR, NgFailureEvent
 from nemo_gym.core.failure_kinds import JUDGE_SKIPPED
 from nemo_gym.global_config import get_global_config_dict
-from nemo_gym.sandbox import AsyncSandbox, DirectSandboxConnection, SandboxAccess, SandboxResources, SandboxSpec
+from nemo_gym.sandbox import (
+    AsyncSandbox,
+    DirectSandboxConnection,
+    SandboxAccess,
+    SandboxDownloadLimitError,
+    SandboxResources,
+    SandboxSpec,
+)
 from nemo_gym.sandbox.config import resolve_provider_config, resolve_provider_metadata
 from nemo_gym.server_runtime import (
     BaseResourcesServerConfig,
@@ -523,6 +530,23 @@ def _resolve_repo_path(path: Path) -> Path:
     return (NEMO_GYM_ROOT / expanded).resolve()
 
 
+def _artifact_path(base_dir: Path, *components: str) -> Path:
+    """Keep untrusted task/session identifiers and existing symlinks inside the configured artifact root."""
+    for component in components:
+        if not component or component in {".", ".."} or any(c in component for c in ("/", "\\", "\x00")):
+            raise ValueError("Artifact identifiers must be single path components")
+    base = _resolve_repo_path(base_dir)
+    path = base
+    for component in components:
+        path = path / component
+        if path.is_symlink():
+            raise ValueError("Artifact path escapes its configured root through a symlink")
+    path = path.resolve()
+    if not path.is_relative_to(base) or path == base:
+        raise ValueError("Artifact path escapes its configured root")
+    return path
+
+
 class NL2RepoBenchResourcesServerConfig(BaseResourcesServerConfig):
     REVERIFY_MODE: ClassVar[ReverifyMode] = ReverifyMode.UNSUPPORTED
 
@@ -580,7 +604,7 @@ class NL2RepoBenchResourcesServerConfig(BaseResourcesServerConfig):
     logs_dir: Path = Path("resources_servers/nl2repobench/logs")
     clear_verifier_logs: bool = True
     include_workspace_in_response: bool = False
-    workspace_tar_max_bytes: int = 209_715_200
+    workspace_tar_max_bytes: int = Field(default=209_715_200, gt=0)
     # None (default): the collected workspace tar is never written to disk - it only exists
     # in-memory for the duration of a single verify() call, between _collect_workspace and
     # _run_verifier, and is discarded once that call returns (confirmed the hard way: every v2
@@ -1239,6 +1263,8 @@ class NL2RepoBenchResourcesServer(SimpleResourcesServer):
                 f"agent_network_mode={self.config.agent_network_mode!r} is not supported on agent sessions yet: use "
                 "agent_network_mode=official, or the relay preset (opencode_sandboxed_agent.yaml)"
             )
+        if isinstance(body, ResourcesSeedSessionRequest):
+            _artifact_path(self.config.logs_dir, body.resources_session_id)
         # The base binds the session, releases a previous run and calls initialize_session_state.
         response = await super().seed_session(body, request=request)
         session = self._agent_sessions.get(str(request.session[SESSION_ID_KEY]))
@@ -1298,7 +1324,15 @@ class NL2RepoBenchResourcesServer(SimpleResourcesServer):
 
         with tempfile.TemporaryDirectory(prefix="nemo-gym-nl2repobench-collect-") as temporary_dir:
             local_tar_path = Path(temporary_dir) / "workspace.tar.gz"
-            await sandbox.download("/tmp/workspace.tar.gz", local_tar_path)
+            try:
+                await sandbox.download_bounded(
+                    "/tmp/workspace.tar.gz", local_tar_path, max_bytes=self.config.workspace_tar_max_bytes
+                )
+            except SandboxDownloadLimitError as error:
+                # A post-stat change or an encoded response is inconclusive, like the existing size mismatch.
+                raise WorkspaceCollectionInfrastructureError(
+                    "Workspace transfer exceeds workspace_tar_max_bytes after collection"
+                ) from error
             tar_bytes = local_tar_path.read_bytes()
         if len(tar_bytes) != size:
             raise WorkspaceCollectionInfrastructureError(
@@ -1433,6 +1467,12 @@ class NL2RepoBenchResourcesServer(SimpleResourcesServer):
         """
         task = _resolve_task(body, self._task_store, registry_template=self.config.task_image_registry_template)
         current_task_id = task_id(task)
+        log_dir = _artifact_path(self.config.logs_dir, current_task_id, session_id)
+        workspace_save_path = (
+            _artifact_path(self.config.save_workspace_dir, current_task_id, f"{session_id}.tar.gz")
+            if self.config.save_workspace_dir is not None
+            else None
+        )
         current_task_image = task_image(task, registry_template=self.config.task_image_registry_template)
         sandbox_handle = body.sandbox_handle
 
@@ -1508,13 +1548,9 @@ class NL2RepoBenchResourcesServer(SimpleResourcesServer):
 
         workspace_sha256 = hashlib.sha256(workspace_tar).hexdigest()
         workspace_bytes = len(workspace_tar)
-        log_dir = _resolve_repo_path(self.config.logs_dir) / current_task_id / session_id
 
         saved_workspace_path: str | None = None
-        if self.config.save_workspace_dir is not None and workspace_error is None and workspace_tar:
-            workspace_save_path = (
-                _resolve_repo_path(self.config.save_workspace_dir) / current_task_id / f"{session_id}.tar.gz"
-            )
+        if workspace_save_path is not None and workspace_error is None and workspace_tar:
             workspace_save_path.parent.mkdir(parents=True, exist_ok=True)
             workspace_save_path.write_bytes(workspace_tar)
             saved_workspace_path = str(workspace_save_path)

@@ -47,6 +47,7 @@ from nemo_gym.sandbox.providers import (
     SandboxSpec,
     SandboxStatus,
     SupportsSandboxBackgroundServices,
+    SupportsSandboxBoundedDownload,
     SupportsSandboxCheckpointPolling,
     SupportsSandboxEndpoint,
     SupportsSandboxExecArgv,
@@ -931,6 +932,25 @@ class AsyncSandbox:
             provider=self._telemetry_provider_name(),
             span_attributes={"nemo.gym.sandbox.id": _sandbox_id(self._handle), **self._resource_attributes},
         )
+
+    async def download_bounded(self, remote_path: str, local_path: Path | str, *, max_bytes: int) -> int:
+        """Download with an enforced byte bound, or refuse when the provider cannot enforce it."""
+        if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 0:
+            raise ValueError("max_bytes must be a non-negative integer")
+        provider = self._provider
+        if not isinstance(provider, SupportsSandboxBoundedDownload) or not provider.supports_bounded_downloads:
+            raise NotImplementedError("Sandbox provider does not support bounded downloads")
+        destination = Path(local_path)
+        received = 0
+
+        async def transfer() -> None:
+            nonlocal received
+            received = await provider.download_file_bounded(
+                self._require_handle(), remote_path, destination, max_bytes=max_bytes
+            )
+
+        await self._transfer("download", transfer, destination)
+        return received
 
     def sidecar(self, name: str) -> "AsyncSandboxSidecar":
         """Return a sidecar container declared in ``SandboxSpec.sidecars``, to run commands in and read files from."""

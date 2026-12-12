@@ -367,6 +367,29 @@ class SandboxCreateVerificationError(SandboxCreateError):
     """Raised when a newly-created sandbox fails provider readiness checks."""
 
 
+class SandboxDownloadLimitError(RuntimeError):
+    """A bounded transfer exceeded its byte limit; its destination is unchanged."""
+
+    def __init__(self, source_path: str, max_bytes: int) -> None:
+        super().__init__(f"{source_path} is larger than the {max_bytes}-byte download limit")
+        self.source_path, self.max_bytes = source_path, max_bytes
+
+
+@runtime_checkable
+class SupportsSandboxBoundedDownload(Protocol):
+    """Optional provider capability that limits actual transfer bytes before writing them to disk.
+
+    Unsupported providers refuse instead of falling back to an unbounded transfer.
+    """
+
+    @property
+    def supports_bounded_downloads(self) -> bool: ...
+
+    async def download_file_bounded(
+        self, handle: SandboxHandle, source_path: str, target_path: Path, *, max_bytes: int
+    ) -> int: ...
+
+
 class SandboxSnapshotError(RuntimeError):
     """Raised when a provider cannot complete an operation on a snapshot; ``snapshot_id`` names it when known.
 
