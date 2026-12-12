@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Strict consumer boundary controls; fixture metadata is not a new runtime acceptance claim."""
 
+import hashlib
 import json
 
 import pytest
@@ -9,6 +10,7 @@ import pytest
 from nemo_gym.eval.recovery.evidence import (
     CollectedEvidence,
     ManagedRecoveryFact,
+    _managed_trial_metadata,
 )
 from nemo_gym.eval.recovery.gate import (
     trial_health,
@@ -140,3 +142,30 @@ def test_reader_checkpoint_fact_comes_from_bound_saved_config(tmp_path, config, 
     selected = select_managed_evidence(collect_isolated(tmp_path), tmp_path)
     assert selected.managed_reader_error is None
     assert selected.checkpoint_enabled is expected
+
+
+@pytest.mark.parametrize(
+    "task_input,expected_id",
+    [({"question": "example"}, "original-task"), ([], None)],
+)
+def test_reader_uses_the_store_input_for_native_session_identity(tmp_path, task_input, expected_id):
+    config = b"{}"
+    config_name = "rollouts_resolved_config.yaml"
+    (tmp_path / config_name).write_bytes(config)
+    config_digests = {config_name: hashlib.sha256(config).hexdigest()}
+
+    class Store:
+        def inputs_for(self, results):
+            assert results == [row]
+            yield {
+                "task_id": {"taskset": "example", "task_id": "original-task"},
+                "task_input": task_input,
+            }
+
+    row = {"_ng_result_type": "single_agent_turn", "ng_trial_observations": {"task_id": "observed-task"}}
+    result, checkpoint_enabled = _managed_trial_metadata(tmp_path, config_digests, None, [row], Store())
+
+    assert row == {"_ng_result_type": "single_agent_turn", "ng_trial_observations": {"task_id": "observed-task"}}
+    assert result[0]["ng_trial_observations"] == row["ng_trial_observations"]
+    assert result[0].get("materialized_task_id") == expected_id
+    assert checkpoint_enabled is (False if expected_id else None)
