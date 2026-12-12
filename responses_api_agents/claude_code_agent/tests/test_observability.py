@@ -736,6 +736,23 @@ def test_compaction_matches_summary_record_of_claude_code_2_1_312(tools: str) ->
     assert [ref.model_call_id for ref in compaction.model_calls] == ([] if "\n" in tools else ["call-compact"])
 
 
+def test_compaction_matches_summary_request_followed_by_a_system_note() -> None:
+    """Claude Code can follow its instruction with a note of its own, such as one on a file that changed on disk,
+    as a system message. The request is still the request for the summary."""
+    summary_call = _captured_call("call-compact", "msg-compact", compact=True)
+    summary_call["request"]["messages"].append({"role": "system", "content": "Note: a.py changed on disk."})
+    calls = [
+        ModelCallRecord.model_validate(call | {"call_index": index})
+        for index, call in enumerate(
+            [_captured_call("call-before", "msg-before"), summary_call, _captured_call("call-after", "msg-after")]
+        )
+    ]
+    associated = associate_claude_code_compaction_calls(_compaction_bundle(), calls)
+    [compaction] = _records(associated, ContextCompactionObservation)
+    assert [ref.model_call_id for ref in compaction.model_calls] == ["call-compact"]
+    assert not associated.gaps
+
+
 def _kept_messages_transcript(tmp_path: Path, turns: int, session: str = "session") -> None:
     """Write the transcript of a conversation that Claude Code 2.1.312 compacted before its last model call.
 

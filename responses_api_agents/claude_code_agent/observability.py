@@ -107,9 +107,18 @@ def _is_compaction_request(request: Any) -> bool:
     if not isinstance(request, dict):
         return False
     messages = request.get("messages")
-    if not isinstance(messages, list) or not messages:
+    if not isinstance(messages, list):
         return False
-    final_message = messages[-1]
+    # Claude Code can follow its instruction with notes of its own, as system messages (a file that changed on
+    # disk, for one). The instruction is in the last message that is not such a note.
+    final_message = next(
+        (
+            message
+            for message in reversed(messages)
+            if not (isinstance(message, dict) and message.get("role") == "system")
+        ),
+        None,
+    )
     if not isinstance(final_message, dict) or final_message.get("role") != "user":
         return False
     # Claude Code appends its instruction to the last user message as a text block. A tool result of that message
