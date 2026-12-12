@@ -134,37 +134,78 @@ getent() { printf '10.0.0.1 node0\n'; }
                     self.assertEqual(status, 0, stderr)
                     args = stderr.rstrip("\0").split("\0")
                     self.assertIn("--container-image=/test/image.sqsh", args)
+                    mounts = next(
+                        arg.removeprefix("--container-mounts=")
+                        for arg in args
+                        if arg.startswith("--container-mounts=")
+                    )
+                    self.assertEqual(mounts, "/test:/test")
                     name = next(arg for arg in args if arg.startswith("--container-name="))
                     self.assertEqual(name, f"--container-name=vllm-{'warm-' if warmup else ''}{job}-{restart}")
                     names.append(name)
             self.assertEqual(len(set(names)), 3)
 
-    def test_warmup_archives_use_shared_files(self) -> None:
+    def test_warmup_collects_from_stopped_containers_using_shared_files(self) -> None:
+        stubs = r"""
+set -euo pipefail
+nodes=(node0 node1 node2 node3 node4 node5 node6 node7)
+worker_container=test
+cache_export_dir=$(mktemp -d "$PWD/.vllm-warm.XXXXXX")
+"$TEST_SLEEP" 30 >/dev/null 2>&1 &
+server_step=$!
+serving_pid=$server_step
+server_reaped=0
+trap 'kill "$serving_pid" 2>/dev/null || true; builtin wait "$serving_pid" 2>/dev/null || true' EXIT
+wait() {
+    local status=0
+    builtin wait "$@" || status=$?
+    server_reaped=1
+    return "$status"
+}
+srun() {
+    if (( ! server_reaped )) || kill -0 "$serving_pid" 2>/dev/null || [[ -n "$server_step" ]]; then
+        echo "Cache collection started before serving stopped and was reaped" >&2
+        return 99
+    fi
+    printf '%s\0' "$@" >&2
+    printf '\0' >&2
+    printf 'launcher diagnostic\n'
+    for arg in "$@"; do
+        if [[ "$arg" == "--nodelist=$FAIL_NODE" ]]; then
+            return 23
+        fi
+    done
+}
+"""
         for mode in ("independent", "coupled"):
-            with self.subTest(mode=mode):
-                _, _, batch, _ = self.capture_submission(
-                    env={"SAVE_WARMED_CONTAINER": f"{self.workdir}/new.sqsh", "VLLM_PD_DEPLOYMENT_MODE": mode}
-                )
-                start = "    cache_export_dir=$(mktemp -d "
-                transfer = start + batch.split(start, 1)[1].split('    test -s "$cache_export_dir/warmed.sqsh"', 1)[0]
-                status, stdout, stderr = self.run_shell(
-                    "set -euo pipefail\nnodes=(node0 node1 node2 node3 node4 node5 node6 node7)\n"
-                    "worker_container=test\nserver_step=123\n"
-                    "kill() { :; }\nwait() { :; }\n"
-                    "srun() { printf '%s\\0' \"$@\" >&2; printf '\\0' >&2; printf 'launcher diagnostic\\n'; }\n"
-                    + transfer,
-                    env={"warm_cache_helper": "helper code"},
-                )
-                self.assertEqual(status, 0, stderr)
-                calls = [call.split("\0") for call in stderr.removesuffix("\0\0").split("\0\0")]
-                self.assertEqual(len(calls), 9)
-                self.assertEqual(stdout.count("launcher diagnostic"), 9)
-                for node, args in enumerate(calls):
-                    option = "--output" if node < 8 else "--input"
-                    path = args[args.index(option) + 1]
-                    self.assertIn(f"--container-mounts={Path(path).parent}:{Path(path).parent}", args)
-                    self.assertEqual(Path(path).name, "caches.tar")
-                    self.assertEqual("--allow-empty" in args, mode == "coupled" and node in (1, 2, 3, 5, 6, 7))
+            for fail_node in ("", "node3"):
+                with self.subTest(mode=mode, fail_node=fail_node):
+                    _, _, batch, _ = self.capture_submission(
+                        env={"SAVE_WARMED_CONTAINER": f"{self.workdir}/new.sqsh", "VLLM_PD_DEPLOYMENT_MODE": mode}
+                    )
+                    start = "    # Stop and reap the serving step before collecting caches."
+                    transfer = (
+                        start + batch.split(start, 1)[1].split('    test -s "$cache_export_dir/warmed.sqsh"', 1)[0]
+                    )
+                    status, stdout, stderr = self.run_shell(
+                        stubs + transfer,
+                        env={"warm_cache_helper": "helper code", "FAIL_NODE": fail_node},
+                    )
+                    self.assertEqual(status, 23 if fail_node else 0, stderr)
+                    calls = [call.split("\0") for call in stderr.removesuffix("\0\0").split("\0\0")]
+                    self.assertEqual(len(calls), 4 if fail_node else 9)
+                    self.assertEqual(stdout.count("launcher diagnostic"), len(calls))
+                    for node, args in enumerate(calls):
+                        operation, option = ("dump", "--output") if node < 8 else ("install", "--input")
+                        path = args[args.index(option) + 1]
+                        self.assertIn(f"--nodelist=node{node if node < 8 else 0}", args)
+                        self.assertIn("--container-name=test:no_exec", args)
+                        self.assertFalse(any(arg.startswith("--container-image=") for arg in args))
+                        self.assertIn(f"--container-mounts={Path(path).parent}:{Path(path).parent}", args)
+                        self.assertTrue(Path(path).parent.is_dir())
+                        self.assertEqual(Path(path).name, "caches.tar")
+                        self.assertIn(operation, args)
+                        self.assertEqual("--allow-empty" in args, mode == "coupled" and node in (1, 2, 3, 5, 6, 7))
 
     def test_export_is_verified_in_fresh_container_before_publication(self) -> None:
         destination = Path(self.workdir) / "published.sqsh"
@@ -209,6 +250,16 @@ getent() { printf '10.0.0.1 node0\n'; }
     def settings(self, args, key):
         return [arg for arg in args if arg.lstrip("+").startswith(key + "=")]
 
+    def test_explicit_input_reaches_both_gym_stages(self) -> None:
+        for override in (
+            ("++input_jsonl_fpath=/shared/mixed tasks.jsonl",),
+            ("--input", "/shared/mixed tasks.jsonl"),
+        ):
+            for stage in ("prepare", "run"):
+                with self.subTest(override=override, stage=stage):
+                    args = self.eval_arguments(*override, stage=stage)
+                    self.assertEqual(args[4 : 4 + len(override)], list(override))
+
     def test_mooncake_metrics_endpoint_uses_only_master_node(self) -> None:
         for mode in ("independent", "coupled"):
             for enabled in ("0", "1"):
@@ -229,6 +280,28 @@ getent() { printf '10.0.0.1 node0\n'; }
                         self.assertEqual(metrics["mooncake_endpoint"], "http://node0:9003/metrics")
                     else:
                         self.assertNotIn("mooncake_endpoint", metrics)
+
+    def test_mooncake_disk_metrics_include_headless_nodes(self) -> None:
+        for mode in ("independent", "coupled"):
+            with self.subTest(mode=mode), TemporaryDirectory() as directory:
+                command, _ = self.generate_commands(
+                    env={
+                        "VLLM_PD_DEPLOYMENT_MODE": mode,
+                        "ENABLE_MOONCAKE": "1",
+                        "ENABLE_MOONCAKE_DISK_OFFLOAD": "1",
+                        "MOONCAKE_SSD_PATH": "/ssd",
+                    }
+                )
+                start = 'read -r -a nodes <<< "$ALL_NODES"'
+                setup = start + command.split(start, 1)[1].split("gym_config_args+=(--config", 1)[0]
+                path = Path(directory) / "metrics.yaml"
+                status, _, stderr = self.run_shell(setup, env={"inference_metrics_config": str(path)})
+                self.assertEqual(status, 0, stderr)
+                metrics = yaml.safe_load(path.read_text())["inference_metrics"]
+                self.assertEqual(
+                    metrics["mooncake_client_endpoints"],
+                    {f"ssd{i}": f"http://node{i}:9300/metrics" for i in range(8)},
+                )
 
     MULTINODE_ENV = {
         "VLLM_MODE": "aggregated",
@@ -272,12 +345,13 @@ getent() { printf '10.0.0.1 node0\n'; }
         self.assertEqual(len(stdout.split()), 1)
         self.assertTrue(stdout.startswith("http://node0:"), stdout)
 
-        dump_start = "    cache_export_dir=$(mktemp -d "
+        dump_start = '    echo "Stopping vLLM before collecting warmed caches"'
         transfer = (
             dump_start + batch.split(dump_start, 1)[1].split('    test -s "$cache_export_dir/warmed.sqsh"', 1)[0]
         )
         status, _, stderr = self.run_shell(
             "set -euo pipefail\nnodes=(node0 node1 node2 node3)\nworker_container=test\nserver_step=123\n"
+            f"cache_export_dir={shlex.quote(self.workdir)}\n"
             "kill() { :; }\nwait() { :; }\n"
             "srun() { printf '%s\\0' \"$@\" >&2; printf '\\0' >&2; }\n" + transfer,
             env={"warm_cache_helper": "helper code"},
@@ -303,6 +377,9 @@ getent() { printf '10.0.0.1 node0\n'; }
         cases = (
             ({}, False, False, 180000),
             ({"ENABLE_MOONCAKE": "1"}, True, False, 180000),
+            ({"ENABLE_MOONCAKE": "1", "MOONCAKE_EVICTION_HIGH_WATERMARK": "0.85"}, True, False, 180000),
+            ({"ENABLE_MOONCAKE": "1", "MOONCAKE_EVICTION_HIGH_WATERMARK": "0"}, True, False, 180000),
+            ({"ENABLE_MOONCAKE": "1", "MOONCAKE_EVICTION_HIGH_WATERMARK": "1.0"}, True, False, 180000),
             ({"ENABLE_MOONCAKE": "1", "MOONCAKE_CACHE_TRACE": "1"}, True, False, 180000),
             (
                 {"ENABLE_MOONCAKE": "1", "ENABLE_MOONCAKE_DISK_OFFLOAD": "0", "MOONCAKE_SSD_PATH": "invalid path"},
@@ -318,6 +395,8 @@ getent() { printf '10.0.0.1 node0\n'; }
                     "MOONCAKE_DEFAULT_KV_LEASE_TTL": "180000",
                     "MOONCAKE_CPU_CACHE_GIB": "100",
                     "MOONCAKE_DISK_QUOTA_GIB": "200",
+                    "MOONCAKE_EVICTION_HIGH_WATERMARK": "0.85",
+                    "MOONCAKE_OFFLOAD_WRITE_WORKERS": "2",
                 },
                 True,
                 True,
@@ -341,6 +420,7 @@ mooncake_master() {
 mooncake_client() {
     printf '%s\n' "$@" > "$TEST_STATE_DIR/owner-args"
     printf '%s\n' "$MOONCAKE_OFFLOAD_FILE_STORAGE_PATH" > "$TEST_STATE_DIR/disk-dir"
+    printenv MOONCAKE_OFFLOAD_WRITE_WORKERS > "$TEST_STATE_DIR/write-workers"
     printf '%s\n' "$MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE" > "$TEST_STATE_DIR/disk-quota"
     exec "$TEST_SLEEP" 30
 }
@@ -387,8 +467,9 @@ python3() {
                 self.assertEqual("--mem=0" in calls[0], enabled)
                 self.assertEqual((Path(directory) / "disk-checked").exists(), disk)
                 self.assertEqual((Path(directory) / "owner-args").exists(), disk)
-                mounts = "/test:/test" + (",/ssd:/mooncake-ssd" if disk else "")
-                self.assertIn(f"--container-mounts={mounts} ", batch)
+                # Disk offload uses the configured path inside the container;
+                # the launcher does not add a host SSD bind mount.
+                self.assertIn('--container-mounts="/test:/test" ', batch)
                 if not enabled:
                     self.assertFalse((Path(directory) / "master-args").exists())
                     continue
@@ -401,7 +482,8 @@ python3() {
                     (Path(directory) / "master-trace").read_text().strip(), env.get("MOONCAKE_CACHE_TRACE", "0")
                 )
                 self.assertIn(f"-default_kv_lease_ttl={ttl}", master)
-                self.assertIn(f"-eviction_high_watermark_ratio={'0.7' if disk else '0.9'}", master)
+                watermark = env.get("MOONCAKE_EVICTION_HIGH_WATERMARK", "0.7" if disk else "0.9")
+                self.assertIn(f"-eviction_high_watermark_ratio={watermark}", master)
                 self.assertIn(f"-enable_offload={str(disk).lower()}", master)
                 log_level = 0 if disk or env.get("MOONCAKE_CACHE_TRACE") == "1" else 1
                 self.assertIn(f"-minloglevel={log_level}", master)
@@ -410,6 +492,12 @@ python3() {
                     cpu_bytes = int(env.get("MOONCAKE_CPU_CACHE_GIB", "600")) * 1024**3
                     self.assertIn(f"--global_segment_size={cpu_bytes}", owner)
                     self.assertIn("--host=127.0.0.1:50053", owner)
+                    self.assertIn("--enable_http_server=true", owner)
+                    self.assertIn("--http_port=9300", owner)
+                    self.assertEqual(
+                        (Path(directory) / "write-workers").read_text().strip(),
+                        env.get("MOONCAKE_OFFLOAD_WRITE_WORKERS", "1"),
+                    )
                     quota = int((Path(directory) / "disk-quota").read_text())
                     self.assertEqual(quota, int(env.get("MOONCAKE_DISK_QUOTA_GIB", "512")) * 1024**3)
                     self.assertFalse(Path((Path(directory) / "disk-dir").read_text().strip()).exists())
@@ -423,6 +511,16 @@ python3() {
             {"MOONCAKE_SSD_PATH": "/ssd,other:/mount"},
             {"MOONCAKE_CPU_CACHE_GIB": "0"},
             {"MOONCAKE_DISK_QUOTA_GIB": "1.5"},
+            {"MOONCAKE_EVICTION_HIGH_WATERMARK": "-0.1"},
+            {"MOONCAKE_EVICTION_HIGH_WATERMARK": "1.01"},
+            {"MOONCAKE_EVICTION_HIGH_WATERMARK": "nan"},
+            {"MOONCAKE_EVICTION_HIGH_WATERMARK": "0.7; false"},
+            {"MOONCAKE_OFFLOAD_WRITE_WORKERS": "0"},
+            {"MOONCAKE_OFFLOAD_WRITE_WORKERS": "-1"},
+            {"MOONCAKE_OFFLOAD_WRITE_WORKERS": "1.5"},
+            {"MOONCAKE_OFFLOAD_WRITE_WORKERS": "2; false"},
+            {"MOONCAKE_OFFLOAD_WRITE_WORKERS": "2147483648"},
+            {"MOONCAKE_OFFLOAD_WRITE_WORKERS": "99999999999999999999999"},
             {"VLLM_MODE": "aggregated"},
         )
         for overrides in cases:
@@ -673,9 +771,15 @@ hostname() { printf 'node%s\n' "$SLURM_PROCID"; }
         shutdown_signal: str = "",
         profile: bool = False,
         shutdown_before_registration: bool = False,
+        config_path: Path | None = None,
+        env_overrides: dict[str, str] | None = None,
     ) -> tuple[int, str, str, dict[str, list[str]]]:
         """Execute generated commands with mock services, recording argv and GPU assignments."""
-        gpu_groups = ("GPU-d,GPU-b", "GPU-a,GPU-c") if engines_per_node == 2 else ("GPU-d", "GPU-b", "GPU-a", "GPU-c")
+        gpu_groups = {
+            1: (visible_gpus,),
+            2: ("GPU-d,GPU-b", "GPU-a,GPU-c"),
+            4: ("GPU-d", "GPU-b", "GPU-a", "GPU-c"),
+        }[engines_per_node]
         with TemporaryDirectory(prefix="gym-engines-") as directory:
             root = Path(directory)
             config = root / "model.sh"
@@ -694,10 +798,10 @@ hostname() { printf 'node%s\n' "$SLURM_PROCID"; }
                 "NUM_DECODE_NODES": "1",
                 "ALL_NODES": "node0" if mode == "aggregated" else "node0 node1",
                 "SLURM_PROCID": str(rank),
-                "VLLM_CONFIG": str(config),
+                "VLLM_CONFIG": str(config_path or config),
                 "CUDA_VISIBLE_DEVICES": visible_gpus,
                 "TEST_STATE_DIR": directory,
-                "TEST_EXIT_ROLE": exit_role or f"engine-{gpu_groups[1]}",
+                "TEST_EXIT_ROLE": exit_role or f"engine-{gpu_groups[min(1, len(gpu_groups) - 1)]}",
                 "TEST_GPU_GROUPS": " ".join(gpu_groups),
                 "TEST_EXIT_STATUS": str(exit_status),
                 "TEST_SHUTDOWN_SIGNAL": shutdown_signal,
@@ -705,6 +809,7 @@ hostname() { printf 'node%s\n' "$SLURM_PROCID"; }
                 "PREFILL_PROFILE_DELAY_SECONDS": "0",
                 "PREFILL_PROFILE_DIR": str(root / "profiles"),
             }
+            env.update(env_overrides or {})
             _, command, _, submissions = self.capture_submission(env=env)
             self.assertIn(f"--nodes={env['NUM_NODES']}", submissions[0])
             if shutdown_before_registration:
@@ -737,6 +842,14 @@ run_service() {
 vllm() {
     printf '%s\0' "$CUDA_VISIBLE_DEVICES" "$VLLM_NIXL_SIDE_CHANNEL_HOST" \
         "$VLLM_NIXL_SIDE_CHANNEL_PORT" "$@" > "$TEST_STATE_DIR/engine-$CUDA_VISIBLE_DEVICES.args"
+    if [[ -n "${VLLM_RPC_BASE_PATH:-}" ]]; then
+        # A child must inherit a writable directory, with no other engine's lookup endpoint.
+        bash -c '
+            set -eu
+            mkdir "$VLLM_RPC_BASE_PATH/lookup-test"
+            printf "%s" "$VLLM_RPC_BASE_PATH"
+        ' > "$TEST_STATE_DIR/engine-$CUDA_VISIBLE_DEVICES.rpc"
+    fi
     run_service "engine-$CUDA_VISIBLE_DEVICES"
 }
 vllm-router() {
@@ -758,9 +871,16 @@ sleep() { "$TEST_SLEEP" 0.01; }
 """
             status, stdout, stderr = self.run_shell(stubs + command, env=env)
             recorded = {p.stem: p.read_text().rstrip("\0").split("\0") for p in root.glob("*.args")}
+            rpc_paths = {p.stem: Path(p.read_text()) for p in root.glob("*.rpc")}
+            if engines_per_node > 1:
+                self.assertEqual(set(rpc_paths), {name for name in recorded if name.startswith("engine-")})
+                self.assertEqual(len(set(rpc_paths.values())), len(rpc_paths))
+            for path in rpc_paths.values():
+                self.assertFalse(path.exists(), f"Leaked engine RPC directory: {path}")
+                self.assertFalse(path.parent.exists(), f"Leaked launcher RPC directory: {path.parent}")
             return status, stdout, stderr, recorded
 
-    def test_independent_engines_have_distinct_gpus_ports_and_router_endpoints(self) -> None:
+    def test_independent_engines_have_distinct_gpus_ports_rpc_paths_and_router_endpoints(self) -> None:
         for engines_per_node in (2, 4):
             gpu_groups = (
                 ("GPU-d,GPU-b", "GPU-a,GPU-c") if engines_per_node == 2 else ("GPU-d", "GPU-b", "GPU-a", "GPU-c")
@@ -820,6 +940,175 @@ sleep() { "$TEST_SLEEP" 0.01; }
                         else:
                             self.assertNotIn("router", recorded)
 
+    def test_independent_prefill_with_multinode_dp_decode(self) -> None:
+        config = Path(self.workdir) / "multinode-decode.sh"
+        env = {
+            "NUM_NODES": "4",
+            "NUM_PREFILL_NODES": "2",
+            "NUM_DECODE_NODES": "2",
+            "ALL_NODES": "node0 node1 node2 node3",
+            "VLLM_PREFILL_ENGINES_PER_NODE": "4",
+            "VLLM_DECODE_ENGINES_PER_NODE": "1",
+        }
+        for dp_args in (
+            "--data-parallel-size 8 --data-parallel-size-local 4",
+            "--data-parallel-size=8 --data-parallel-size-local=4",
+            "-dp 8 -dpl 4",
+        ):
+            config.write_text(
+                "VLLM_COMMON_ARGS=(--tensor-parallel-size 1 --pipeline-parallel-size 1 "
+                "--data-parallel-size 4 --data-parallel-size-local 4)\n"
+                "VLLM_PREFILL_ARGS=(--data-parallel-size 1 --data-parallel-size-local 1 "
+                "--dwdp-config '{\"world_size\":4}')\n"
+                f"VLLM_DECODE_ARGS=({dp_args} --enable-expert-parallel --api-server-count 1)\n"
+            )
+            for rank in (0, 2, 3):
+                with self.subTest(dp_args=dp_args, rank=rank):
+                    status, _, stderr, recorded = self.run_independent_services(
+                        mode="pd",
+                        rank=rank,
+                        engines_per_node=4 if rank == 0 else 1,
+                        config_path=config,
+                        env_overrides=env,
+                    )
+                    self.assertEqual(status, 7, stderr)
+                    engines = {key: args for key, args in recorded.items() if key.startswith("engine-")}
+                    self.assertEqual(len(engines), 4 if rank == 0 else 1)
+                    for args in engines.values():
+                        self.assertNotIn("--headless", args)
+                        if rank == 0:
+                            self.assertNotIn("--data-parallel-start-rank", args)
+                            self.assertEqual(args[args.index("--data-parallel-size") + 1], "1")
+                        else:
+                            self.assertEqual(args[0], "GPU-d,GPU-b,GPU-a,GPU-c")
+                            self.assertEqual(args[args.index("--data-parallel-start-rank") + 1], str((rank - 2) * 4))
+                            self.assertEqual(args[args.index("--data-parallel-address") + 1], "node2")
+                            self.assertEqual(args[args.index("--data-parallel-rpc-port") + 1], "13346")
+                            self.assertEqual(args[args.index("--port") + 1], "8001")
+                            self.assertIn("--enable-expert-parallel", args)
+                            for arg in shlex.split(dp_args):
+                                self.assertIn(arg, args)
+                    if rank == 0:
+                        self.assert_router_arguments(
+                            recorded["router"],
+                            [f"http://node{node}:{8001 + engine}" for node in (0, 1) for engine in range(4)],
+                            ["http://node2:8001", "http://node3:8001"],
+                        )
+
+    def test_multinode_decode_rejects_wrong_node_count_or_router_rank_expansion(self) -> None:
+        config = Path(self.workdir) / "invalid-multinode-decode.sh"
+        config.write_text(
+            "VLLM_COMMON_ARGS=()\n"
+            "VLLM_PREFILL_ARGS=()\n"
+            "VLLM_DECODE_ARGS=(--data-parallel-size 8 --data-parallel-size-local 4)\n"
+        )
+        for overrides, error in (
+            ({"NUM_DECODE_NODES": "3"}, "must equal NUM_DECODE_NODES"),
+            ({"ROUTER_INTRA_NODE_DATA_PARALLEL_SIZE": "4"}, "vLLM balances local ranks"),
+        ):
+            with self.subTest(overrides=overrides):
+                env = {"VLLM_CONFIG": str(config), "NUM_DECODE_NODES": "2"} | overrides
+                _, command = self.generate_commands(env=env)
+                status, _, stderr = self.run_shell(command, env=env)
+                self.assertEqual(status, 1, stderr)
+                self.assertIn(error, stderr)
+
+    def test_dwdp_prefill_and_dp_decode_launch(self) -> None:
+        config = SCRIPT.parent / "vllm_configs/nemotron_3.5_super.sh"
+        for rank in (0, 1):
+            with self.subTest(rank=rank):
+                status, _, stderr, recorded = self.run_independent_services(
+                    mode="pd",
+                    rank=rank,
+                    engines_per_node=4 if rank == 0 else 1,
+                    config_path=config,
+                    env_overrides={
+                        "VLLM_PREFILL_ENGINES_PER_NODE": "4",
+                        "VLLM_DECODE_ENGINES_PER_NODE": "1",
+                        "ROUTER_INTRA_NODE_DATA_PARALLEL_SIZE": "1",
+                    },
+                )
+                self.assertEqual(status, 7, stderr)
+                engines = {key: args for key, args in recorded.items() if key.startswith("engine-")}
+                self.assertEqual(len(engines), 4 if rank == 0 else 1)
+                for index, gpu in enumerate(
+                    ("GPU-d", "GPU-b", "GPU-a", "GPU-c") if rank == 0 else ("GPU-d,GPU-b,GPU-a,GPU-c",)
+                ):
+                    device, _, nixl_port, *args = engines[f"engine-{gpu}"]
+                    self.assertEqual(device, gpu)
+                    self.assertEqual(nixl_port, str((5600 if rank == 0 else 5700) + index))
+                    self.assertEqual(args[args.index("--port") + 1], str(8001 + index))
+                    self.assertEqual(args[args.index("--tensor-parallel-size") + 1], "1")
+                    self.assertEqual(args[args.index("--data-parallel-size") + 1], "1" if rank == 0 else "4")
+                    speculative = json.loads(args[args.index("--speculative-config") + 1])
+                    expected_speculative = {"method": "mtp", "num_speculative_tokens": 5}
+                    if rank == 0:
+                        expected_speculative["num_speculative_tokens_per_batch_size"] = [[1, 1024, 0]]
+                    self.assertEqual(speculative, expected_speculative)
+                    self.assertIn("--use-replayssm", args)
+                    self.assertEqual(args[args.index("--replayssm-buffer-len") + 1], "16")
+                    self.assertEqual(args[args.index("--quantization") + 1], "nvfp4_per_token")
+                    self.assertEqual(args[args.index("--kv-cache-dtype") + 1], "fp8")
+                    self.assertNotIn("--enforce-eager", args)
+                    compilation = json.loads(args[args.index("--compilation-config") + 1])
+                    if rank == 0:
+                        self.assertNotIn("--enable-expert-parallel", args)
+                        self.assertEqual(compilation, {"mode": 3, "cudagraph_mode": "NONE"})
+                        self.assertEqual(args[args.index("--moe-backend") + 1], "flashinfer_prims")
+                        self.assertEqual(
+                            json.loads(args[args.index("--dwdp-config") + 1]),
+                            {
+                                "rank": index,
+                                "world_size": 4,
+                                "port": 29590,
+                                "timeout_seconds": 3600,
+                                "merge_free": True,
+                            },
+                        )
+                    else:
+                        self.assertNotIn("--dwdp-config", args)
+                        self.assertEqual(compilation["cudagraph_mode"], "FULL_DECODE_ONLY")
+                        self.assertEqual(args[args.index("--max-cudagraph-capture-size") + 1], "1536")
+                        self.assertIn("--enable-expert-parallel", args)
+                        self.assertEqual(args[args.index("--moe-backend") + 1], "flashinfer_trtllm")
+                if rank == 0:
+                    self.assert_router_arguments(
+                        recorded["router"],
+                        [f"http://node0:{port}" for port in range(8001, 8005)],
+                        ["http://node1:8001"],
+                    )
+                    router = recorded["router"]
+                    self.assertEqual(router[router.index("--intra-node-data-parallel-size") + 1], "1")
+
+    def test_asymmetric_pool_metrics_and_warmup_endpoints(self) -> None:
+        env = {
+            "VLLM_PREFILL_ENGINES_PER_NODE": "4",
+            "VLLM_DECODE_ENGINES_PER_NODE": "1",
+            "NUM_PREFILL_NODES": "2",
+            "NUM_DECODE_NODES": "2",
+            "ALL_NODES": "node0 node1 node2 node3",
+            "SAVE_WARMED_CONTAINER": f"{self.workdir}/new.sqsh",
+        }
+        command, _, batch, _ = self.capture_submission(env=env)
+        expected = [
+            f"http://node{node}:{8001 + engine}" for node in range(4) for engine in range(4 if node < 2 else 1)
+        ]
+        start = 'read -r -a nodes <<< "$ALL_NODES"'
+        setup = start + command.split(start, 1)[1].split("gym_config_args+=(--config", 1)[0]
+        path = Path(self.workdir) / "metrics.yaml"
+        status, _, stderr = self.run_shell(setup, env=env | {"inference_metrics_config": str(path)})
+        self.assertEqual(status, 0, stderr)
+        self.assertEqual(
+            yaml.safe_load(path.read_text())["inference_metrics"]["endpoints"],
+            {f"node{i}": f"{url}/metrics" for i, url in enumerate(expected)},
+        )
+        setup = "cache_urls=()" + batch.split("cache_urls=()", 1)[1].split("    python3 -c", 1)[0]
+        status, stdout, stderr = self.run_shell(
+            "nodes=(node0 node1 node2 node3)\n" + setup + '\nprintf "%s\\n" "${cache_urls[@]}"', env=env
+        )
+        self.assertEqual(status, 0, stderr)
+        self.assertEqual(stdout.splitlines(), expected)
+
     def test_independent_engine_and_router_exits_stop_all_peers(self) -> None:
         for engines_per_node in (2, 4):
             for role, exit_status in (
@@ -875,7 +1164,10 @@ sleep() { "$TEST_SLEEP" 0.01; }
                             port = 8001 + index
                             self.assertEqual(
                                 recorded[f"trigger-{gpu}"],
-                                [f"http://node0:{port}/health", f"http://node0:{port}/start_profile"],
+                                [
+                                    "http://node0:8000/health",
+                                    f"http://node0:{port}/start_profile",
+                                ],
                             )
                             args = recorded[f"profile-{gpu}"]
                             output = args[args.index("--output") + 1]
@@ -993,7 +1285,7 @@ sleep() { "$TEST_SLEEP" 0.01; }
                     env={"SAVE_WARMED_CONTAINER": f"{root}/warmed.sqsh"} if mode == "warmup" else {}
                 )
                 setup = "baked_cache=" + serving.split("baked_cache=", 1)[1].split("# Custom images", 1)[0]
-                setup = setup.replace("/opt/super-vl-evals", str(root))
+                setup = setup.replace("/opt", str(root))
                 inspect = r"""
 printf '%s\n' "${VLLM_CACHE_ROOT-unset}" "${VLLM_ENABLE_STARTUP_PLAN-unset}" "${FLASHINFER_WORKSPACE_BASE-unset}"
 """
@@ -1060,6 +1352,9 @@ nsys() {
                 _, command = self.generate_commands(env=env)
                 for rank in (0, 1, 4, 5):
                     with self.subTest(mode=mode, enabled=enabled, rank=rank):
+                        if mode == "aggregated":
+                            # Empty-array expansion under nounset needs a newer Bash than macOS 3.2.
+                            self.require_batch_bash()
                         capture.unlink(missing_ok=True)
                         _, _, args, _ = self.serving_arguments(
                             profiler_stub + command,
@@ -1092,15 +1387,15 @@ nsys() {
                             config = json.loads(args[args.index("--profiler-config") + 1])
                             self.assertEqual(config, {"profiler": "cuda", "max_iterations": 7})
 
-    def test_prefill_profile_automatically_waits_for_health_and_warmup(self) -> None:
+    def test_prefill_profile_automatically_waits_for_router_and_warmup(self) -> None:
         _, command = self.generate_commands()
         setup = command.split('\nmooncake_pid=""', 1)[0]
         stubs = r"""
 hostname() { echo node1; }
 curl() {
-    if [[ "${*: -1}" == http://node1:8001/health ]]; then
-        echo health
-        if [[ ! -f ready ]]; then touch ready; return 22; fi
+    if [[ "${*: -1}" == http://node0:8000/health ]]; then
+        echo router-health
+        if [[ ! -f router-ready ]]; then touch router-ready; return 22; fi
     else
         [[ "${*: -3}" == '-X POST http://node1:8001/start_profile' ]] || return 99
         echo post
@@ -1111,7 +1406,7 @@ sleep() { echo sleep >> events; SECONDS=$((SECONDS + 1)); }
 """
         for post_status in ("0", "22"):
             with self.subTest(post_status=post_status):
-                for name in ("ready", "events"):
+                for name in ("router-ready", "events"):
                     (Path(self.workdir) / name).unlink(missing_ok=True)
                 status, _, stderr = self.run_shell(
                     stubs + setup + "\nprofile_delay=2\nprofile_port=8001\nsteps=20\ntrigger_prefill_profile\n",
@@ -1120,9 +1415,32 @@ sleep() { echo sleep >> events; SECONDS=$((SECONDS + 1)); }
                 self.assertEqual(status, 0 if post_status == "0" else 1, stderr)
                 self.assertEqual(
                     (Path(self.workdir) / "events").read_text().splitlines(),
-                    ["health", "sleep", "health", "sleep", "sleep", "post"],
+                    ["router-health", "sleep", "router-health", "sleep", "sleep", "post"],
                 )
                 self.assertIn("capture started" if post_status == "0" else "Could not start", stderr)
+
+    def test_prefill_profile_readiness_timeout_does_not_start_capture(self) -> None:
+        _, command = self.generate_commands(env={"ROUTER_WORKER_STARTUP_TIMEOUT_SECONDS": "2"})
+        setup = command.split('\nmooncake_pid=""', 1)[0]
+        stubs = r"""
+hostname() { echo node1; }
+curl() {
+    local url="${*: -1}"
+    echo "$url" >> urls
+    return 22
+}
+sleep() { SECONDS=$((SECONDS + 1)); }
+"""
+        status, _, stderr = self.run_shell(
+            stubs + setup + "\nprofile_delay=0\nprofile_port=8001\nsteps=20\ntrigger_prefill_profile\n",
+        )
+        self.assertEqual(status, 1, stderr)
+        self.assertIn("Timed out waiting for http://node0:8000/health", stderr)
+        self.assertNotIn("capturing in", stderr)
+        self.assertEqual(
+            (Path(self.workdir) / "urls").read_text().splitlines(),
+            ["http://node0:8000/health"] * 3,
+        )
 
     def test_prefill_profile_autotrigger_only_runs_on_api_workers(self) -> None:
         _, command = self.generate_commands()
@@ -1151,7 +1469,8 @@ curl() {
                 self.assertEqual(urls.exists(), delay == "0" and not headless)
                 if urls.exists():
                     self.assertEqual(
-                        [url.rsplit("/", 1)[1] for url in urls.read_text().splitlines()], ["health", "start_profile"]
+                        [url.rsplit("/", 1)[1] for url in urls.read_text().splitlines()],
+                        ["health", "start_profile"],
                     )
 
     def test_prefill_profile_rejects_invalid_steps_or_missing_nsys(self) -> None:
