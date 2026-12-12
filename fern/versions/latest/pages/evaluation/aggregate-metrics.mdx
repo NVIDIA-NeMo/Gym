@@ -118,6 +118,13 @@ The output file is a JSON array with one entry per agent:
 
 ## Repeat-Level Metrics
 
+When an agent has repeated attempts and all its measured rewards are 0 or 1, its
+`agent_metrics` also includes `pass@1/accuracy` through `pass@k/accuracy`.
+Each value is the estimated percentage of tasks solved at least once in that many
+attempts, with equal weight for each task that has enough measured attempts.
+Masked attempts do not count. The same metrics are available in the agent-level
+output from `gym eval profile`.
+
 A single run is a point estimate. Collecting repeats (`--num-repeats`) lets you separate a real score difference from sampling noise, and NeMo Gym reports that variability at three levels.
 
 ### Within a repeat, across tasks

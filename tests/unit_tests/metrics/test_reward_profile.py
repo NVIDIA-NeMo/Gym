@@ -51,6 +51,32 @@ def _result(task_idx: int, rollout_idx: int, reward: float = 1.0, total_tokens: 
 
 
 class TestRewardProfile:
+    def test_pass_at_k_averages_eligible_tasks(self) -> None:
+        # The fourth task has only one measured rollout, so it contributes only to pass@1.
+        rewards = [[1, 1, 1], [0, 1, 0], [0, 0, 0], [1]]
+        results = [
+            _result(task_idx, repeat, reward)
+            for task_idx, task in enumerate(rewards)
+            for repeat, reward in enumerate(task)
+        ]
+        results.append(_result(3, 1, 0) | {"mask_sample": True})
+
+        metrics = compute_aggregate_metrics(results).agent_metrics
+
+        assert metrics["mean/reward"] == pytest.approx(0.5)
+        assert metrics["pass@1/accuracy"] == pytest.approx(100 * (1 + 1 / 3 + 0 + 1) / 4)
+        assert metrics["pass@2/accuracy"] == pytest.approx(100 * (1 + 2 / 3 + 0) / 3)
+        assert metrics["pass@3/accuracy"] == pytest.approx(100 * 2 / 3)
+        assert "pass@4/accuracy" not in metrics
+
+    @pytest.mark.parametrize("last", [None, {"reward": 0.5}, {}])
+    def test_default_pass_at_k_requires_repeated_binary_rewards(self, last: dict | None) -> None:
+        results = [_result(0, 0)]
+        if last is not None:
+            results.append({TASK_INDEX_KEY_NAME: 0, ROLLOUT_INDEX_KEY_NAME: 1, **last})
+        metrics = compute_aggregate_metrics(results).agent_metrics
+        assert not any(key.startswith("pass@") for key in metrics)
+
     @pytest.mark.parametrize("values", [[-1.0e308, 1.0e308], [0.0, 1.0, float("inf")]])
     def test_histogram_skips_nonfinite_ranges(self, values: list[float], caplog) -> None:
         pytest.importorskip("wandb")
@@ -772,6 +798,8 @@ class TestRewardProfile:
         by_agent = {m["agent_ref"]["name"]: m for m in agent_level_metrics}
         assert by_agent["agent_a"]["mean/reward"] == 1.0
         assert by_agent["agent_b"]["mean/reward"] == 0.0
+        assert by_agent["agent_a"]["pass@2/accuracy"] == 100.0
+        assert by_agent["agent_b"]["pass@2/accuracy"] == 0.0
 
     def test_profile_from_data_single_agent_rows_carry_no_agent_ref(self) -> None:
         """Without fan-out, output must stay byte-identical to before: plain per-task rows,

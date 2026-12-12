@@ -70,6 +70,33 @@ def _rollout_key(row: Dict[str, Any]) -> Tuple[int, int]:
     return row[TASK_INDEX_KEY_NAME], row[ROLLOUT_INDEX_KEY_NAME]
 
 
+def _binary_pass_at_k(n: int, failures: int, k: int) -> float:
+    return 1.0 if failures < k else 1.0 - math.comb(failures, k) / math.comb(n, k)
+
+
+def _repeated_binary_reward_metrics(tasks: list[list[dict[str, Any]]]) -> dict[str, float]:
+    """Average each task's probability of a pass in k draws without replacement."""
+    max_k = max(map(len, tasks), default=0)
+    if max_k < 2:
+        return {}
+
+    # Tasks with the same number of measured attempts and failures have the same estimate.
+    counts = Counter()
+    for task in tasks:
+        rewards = [result.get("reward") for result in task]
+        if not all(reward in (0, 1) for reward in rewards):
+            return {}
+        counts[len(task), rewards.count(0)] += 1
+
+    totals = [0.0] * (max_k + 1)
+    num_tasks = [0] * (max_k + 1)
+    for (n, failures), count in counts.items():
+        for k in range(1, n + 1):
+            totals[k] += count * _binary_pass_at_k(n, failures, k)
+            num_tasks[k] += count
+    return {f"pass@{k}/accuracy": 100.0 * totals[k] / num_tasks[k] for k in range(1, max_k + 1)}
+
+
 class RewardProfiler:
     def _index_by_rollout_key(self, rows: List[Dict[str, Any]], name: str) -> Dict[Tuple[int, int], Dict[str, Any]]:
         indexed: Dict[Tuple[int, int], Dict[str, Any]] = {}
@@ -492,6 +519,7 @@ class RewardProfiler:
         else:
             group_level_df = df.drop(columns=[ROLLOUT_INDEX_KEY_NAME, "agent_name"]).groupby(TASK_INDEX_KEY_NAME)
         group_level_metrics = self.calculate_metrics_single_df(group_level_df)
+        tasks_by_agent = defaultdict(list)
         for group_metrics in group_level_metrics:
             if per_agent:
                 group_metrics[AGENT_REF_KEY_NAME] = {"name": group_metrics.pop("agent_name")}
@@ -499,6 +527,7 @@ class RewardProfiler:
             else:
                 group_key = group_metrics[TASK_INDEX_KEY_NAME]
             row = task_idx_to_row[group_key]
+            tasks_by_agent[_agent_name(row)].append(task_idx_to_rollout_infos[group_key])
 
             row = row.copy()
             row.pop(TASK_INDEX_KEY_NAME)
@@ -542,7 +571,9 @@ class RewardProfiler:
         agent_level_df = df.drop(columns=[ROLLOUT_INDEX_KEY_NAME, TASK_INDEX_KEY_NAME]).groupby("agent_name")
         agent_level_metrics = self.calculate_metrics_single_df(agent_level_df)
         for agent_metrics in agent_level_metrics:
-            agent_metrics[AGENT_REF_KEY_NAME] = {"name": agent_metrics.pop("agent_name")}
+            agent_name = agent_metrics.pop("agent_name")
+            agent_metrics[AGENT_REF_KEY_NAME] = {"name": agent_name}
+            agent_metrics.update(_repeated_binary_reward_metrics(tasks_by_agent[agent_name]))
 
         repeat_level_metrics = self._compute_repeat_level_metrics(df)
         self._append_repeat_level_aggregates_to_agent_level_metrics(agent_level_metrics, repeat_level_metrics)
@@ -663,10 +694,7 @@ def compute_pass_majority_metrics(
                 if is_binary:
                     n_total = len(vals)
                     n_incorrect = sum(1 for v in vals if not v)
-                    if n_incorrect < k:
-                        pass_values.append(1.0)
-                    else:
-                        pass_values.append(1.0 - math.comb(n_incorrect, k) / math.comb(n_total, k))
+                    pass_values.append(_binary_pass_at_k(n_total, n_incorrect, k))
                 else:
                     pass_values.append(max(vals[:k]))
 
