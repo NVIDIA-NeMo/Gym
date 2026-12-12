@@ -91,7 +91,7 @@ def main() -> None:
     if model_url:
         if hasattr(agent, "_resolve_model_base_url"):
             v1 = model_url if model_url.endswith("/v1") else model_url + "/v1"
-            agent._resolve_model_base_url = lambda: v1
+            agent._resolve_model_base_url = lambda *args, **kwargs: v1
         if hasattr(agent, "resolve_model_base_url"):
             v1 = model_url if model_url.endswith("/v1") else model_url + "/v1"
             # Hermes resolves its compression URL with ``trained=False``. A parent that predates

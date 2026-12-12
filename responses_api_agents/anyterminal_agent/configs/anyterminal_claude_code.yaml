@@ -11,16 +11,19 @@ anyterminal_claude_code:
       agent_config_class: ClaudeCodeAgentConfig
       agent_kwargs:
         model: ${policy_model_name}
-        anthropic_api_key: ${policy_api_key}
-        anthropic_base_url: ${policy_base_url}
         timeout: 12500 # Max task timeout in Terminal Bench is 12000 seconds
         max_turns: null # Unlimited turns
 
       container_formatter: "docker://{docker_image}"
 
+      sandbox_model_base_url: ${oc.env:NEMO_GYM_SANDBOX_MODEL_BASE_URL,null}
       concurrency: 6
 
-      # Claude Code calls anthropic_base_url directly (no Gym model server).
+      # Claude Code reaches the model through the Gym model server (POST /v1/messages), so the sandbox never
+      # holds the policy key.
+      model_server:
+        name: policy_model
+        type: responses_api_models
 
       datasets:
         - name: example
