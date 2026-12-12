@@ -76,9 +76,26 @@ class LocalShell(CodeExecToolProvider):
 
     async def run_command(self, cmd: str, *, timeout: int | None = None) -> CommandResult:
         timeout = timeout or self._shell_timeout
-        script = f"cd {shlex.quote(self._workdir)} && ( timeout -k 10 {timeout} bash -c {shlex.quote(cmd)} )"
-        # Files, not pipes: a background process keeps a pipe open after the command returns.
-        with tempfile.TemporaryFile(dir=self._scratch) as out, tempfile.TemporaryFile(dir=self._scratch) as err:
+        # The command reaches bash through a file: as an argument, one over 128 KiB fails with E2BIG before bash
+        # starts. bash -c evaluates it, so $0 and runtime errors read as with bash -c, and fd 3 closes before it runs.
+        # The trailing x keeps the command's final newlines, which a command substitution would strip. A failed read
+        # exits 126 instead of evaluating an empty command as a success.
+        with (
+            tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=self._scratch, suffix=".sh") as command,
+            # Files, not pipes: a background process keeps a pipe open after the command returns.
+            tempfile.TemporaryFile(dir=self._scratch) as out,
+            tempfile.TemporaryFile(dir=self._scratch) as err,
+        ):
+            command.write(cmd)
+            command.flush()
+            evaluate = shlex.quote(
+                '__gym_command=$(cat <&3 && printf x) || { echo "bash: could not read the command" >&2; exit 126; }; '
+                'exec 3<&-; eval "${__gym_command%x}"'
+            )
+            script = (
+                f"cd {shlex.quote(self._workdir)} && "
+                f"( timeout -k 10 {timeout} bash -c {evaluate} 3< {shlex.quote(command.name)} )"
+            )
             process = await asyncio.create_subprocess_exec(
                 "bash",
                 "-c",
