@@ -701,6 +701,10 @@ class PiMCPServerConfig(BaseModel):
     timeout: int = Field(default=60000, gt=0)
 
 
+# Runtime archives being uploaded at once: each is tens of megabytes, and every seed of a run starts together.
+_RUNTIME_UPLOAD_SLOTS = Semaphore(8)
+
+
 class PiAgentConfig(BaseResponsesAPIAgentConfig):
     gzip_requests_enabled: bool = False
     # Only the direct /run compatibility path calls Resources. Sandbox sessions
@@ -751,6 +755,15 @@ class PiAgentConfig(BaseResponsesAPIAgentConfig):
             "Directory inside the sandbox that already holds `node/` and `pi/` as `install_pi_runtime.sh` lays them "
             "out, for sandboxes that cannot download the runtime. Setup checks that it runs `pi_version` instead of "
             "installing one."
+        ),
+    )
+    sandbox_runtime_archive: str | None = Field(
+        default=None,
+        description=(
+            "Path on the Agent Server host of a gzip-compressed tar archive that unpacks to `node/` and `pi/` as "
+            "`install_pi_runtime.sh` lays them out, built for the sandbox's platform. Setup uploads and unpacks it "
+            "instead of installing a runtime, for sandboxes that cannot download one, then checks that it runs "
+            "`pi_version`."
         ),
     )
     sandbox_install_timeout_seconds: float = Field(default=600, gt=0, allow_inf_nan=False)
@@ -838,6 +851,15 @@ class PiAgentConfig(BaseResponsesAPIAgentConfig):
         return str(path)
 
     @model_validator(mode="after")
+    def _one_runtime_source(self) -> "PiAgentConfig":
+        if self.sandbox_runtime_dir and self.sandbox_runtime_archive:
+            raise ValueError(
+                "sandbox_runtime_archive uploads a runtime and sandbox_runtime_dir names one already in the sandbox; "
+                "set one of them"
+            )
+        return self
+
+    @model_validator(mode="after")
     def _request_log_needs_logs_dir(self) -> "PiAgentConfig":
         if self.log_requests and self.sandbox_logs_dir is None:
             raise ValueError("log_requests requires sandbox_logs_dir")
@@ -863,6 +885,31 @@ class PiAgentVerifyResponse(BaseVerifyResponse):
 
 class PiAgent(SimpleResponsesAPIAgent):
     """Runs the pi CLI (pi --print --mode json --no-session)"""
+
+    async def _upload_runtime_archive(self, sandbox: AsyncSandbox, directory: str, runtime: str) -> None:
+        """Upload ``sandbox_runtime_archive`` and unpack it as the runtime, unless the sandbox already holds one."""
+        archive = Path(self.config.sandbox_runtime_archive)
+        if not archive.is_file():
+            # A missing archive fails the same way on every attempt: refuse the seed.
+            raise AgentSeedRejectedError(
+                f"Pi sandbox_runtime_archive {archive} is not a file on the Agent Server host"
+            )
+        uploaded = f"{directory}/pi-runtime.tar.gz"
+        async with _RUNTIME_UPLOAD_SLOTS:
+            await sandbox.upload(archive, uploaded)
+        unpacked = await sandbox.exec(
+            f"if [ ! -f {shlex.quote(runtime + '/ready')} ]; then mkdir -p {shlex.quote(runtime)} && "
+            f"tar --no-same-owner -xzf {shlex.quote(uploaded)} -C {shlex.quote(runtime)} && "
+            f"touch {shlex.quote(runtime + '/ready')}; fi && rm -f {shlex.quote(uploaded)}",
+            cwd="/",
+            timeout_s=self.config.sandbox_install_timeout_seconds,
+        )
+        if unpacked.return_code != 0 or unpacked.error_type:
+            details = "\n".join(part for part in (unpacked.stderr, unpacked.stdout) if part)
+            raise RuntimeError(
+                f"Cannot unpack the Pi runtime archive (exit {unpacked.return_code}, "
+                f"error_type={unpacked.error_type}): {details[-16000:]}"
+            )
 
     def classify_outcome(self, native_result: Mapping[str, Any]) -> AgentOutcome:
         """Read the pinned Pi's terminal assistant error, such as `400: {...}`, `HTTP 503: ...` or `Connection error.`.
@@ -1007,7 +1054,9 @@ class PiAgent(SimpleResponsesAPIAgent):
                     f"Cannot prepare Pi session (exit {prepared.return_code}, "
                     f"error_type={prepared.error_type}): {details[-16000:]}"
                 )
-            if self.config.sandbox_runtime_dir:
+            if self.config.sandbox_runtime_archive:
+                await self._upload_runtime_archive(sandbox, directory, runtime)
+            if self.config.sandbox_runtime_dir or self.config.sandbox_runtime_archive:
                 # Pi's entry script enables Node's compile cache, which would leave files in the task's /tmp.
                 checked = await sandbox.exec(
                     f"NODE_DISABLE_COMPILE_CACHE=1 {shlex.quote(runtime + '/node/bin/node')} "

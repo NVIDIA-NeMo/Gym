@@ -121,6 +121,19 @@ installing one. Copy it with its symbolic links: Gym runs `pi/node_modules/.bin/
 script, which fails when copied as a plain file. A runtime that is missing or runs another version refuses the seed
 with HTTP 422.
 
+When the image cannot carry the runtime either, as a benchmark's task images cannot, have the Agent Server upload it:
+set `sandbox_runtime_archive` to a gzip-compressed tar archive on the Agent Server host. Build it once on a machine
+of the sandbox's platform (CPU architecture and C library), with the `pi_version` the run pins:
+
+```bash
+bash install_pi_runtime.sh /tmp/pi-runtime 1.5.2
+tar -czf pi-runtime.tar.gz -C /tmp/pi-runtime node pi
+```
+
+Setup uploads the archive to each sandbox, unpacks it with the sandbox's `tar` and `gzip`, and checks it as a
+preinstalled runtime. An archive that is missing on the host refuses the seed with HTTP 422. Set either
+`sandbox_runtime_archive` or `sandbox_runtime_dir`, not both.
+
 The Node runtime, Pi package, and private `PI_CODING_AGENT_DIR` are outside the task repository.
 Task HOME and XDG directories are preserved for tools and verification. Pi's
 Node is addressed by absolute path; it does not replace the task's Python or Node on PATH.
@@ -278,6 +291,7 @@ detail, not a separate endpoint or a setup step users must run.
 - `resources_server`: required only for the agent's existing `/run` endpoint, not for sandbox sessions or direct `/v1/responses`
 - `sandbox_install_timeout_seconds`: sandbox runtime installation timeout (default 600)
 - `sandbox_runtime_dir`: absolute sandbox path of a preinstalled runtime to use instead of installing one
+- `sandbox_runtime_archive`: Agent Server host path of a runtime archive to upload and unpack instead of installing one
   (default none)
 - `network_access`: egress of a sandbox the agent creates: `inherit` (default, the provider's network),
   `model_only`, or `model_and_tools`; OpenSandbox only

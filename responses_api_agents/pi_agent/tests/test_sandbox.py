@@ -3178,6 +3178,76 @@ async def test_tool_egress_ignores_optional_grants_that_are_not_mcp(setup):
     }
 
 
+async def test_runtime_archive_is_uploaded_and_unpacked_instead_of_installed(setup, tmp_path):
+    agent, sandbox = setup
+    archive = tmp_path / "pi-runtime.tar.gz"
+    archive.write_bytes(b"\x1f\x8b runtime")
+    agent.config.sandbox_runtime_archive = str(archive)
+    execute = sandbox.exec.side_effect
+
+    async def report_version(command, **kwargs):
+        if command.endswith("/.bin/pi --version"):
+            return SimpleNamespace(return_code=0, error_type=None, stdout="0.80.2\n", stderr="")
+        return await execute(command, **kwargs)
+
+    sandbox.exec.side_effect = report_version
+    await agent.seed_agent_session(Request({"type": "http", "session": {}}), seed())
+    state = agent._session_records["pi-session"].state
+    runtime = "/tmp/nemo-gym-pi-node-22.19.0-0.80.2"
+    assert state.runtime == runtime
+    assert not any(path.endswith("/install_pi_runtime.sh") for path in sandbox.files)
+    commands = [call.args[0] for call in sandbox.exec.await_args_list]
+    unpack = next(command for command in commands if "tar --no-same-owner -xzf" in command)
+    uploaded = next(path for path in sandbox.files if path.endswith("/pi-runtime.tar.gz"))
+    # The archive is unpacked only where no runtime is ready, marked ready, and removed from the session directory.
+    assert unpack == (
+        f"if [ ! -f {runtime}/ready ]; then mkdir -p {runtime} && tar --no-same-owner -xzf {uploaded} -C {runtime} "
+        f"&& touch {runtime}/ready; fi && rm -f {uploaded}"
+    )
+    # The unpacked runtime is checked as a preinstalled one is.
+    check = f"NODE_DISABLE_COMPILE_CACHE=1 {runtime}/node/bin/node {runtime}/pi/node_modules/.bin/pi --version"
+    assert commands.index(unpack) < commands.index(check)
+
+
+async def test_missing_runtime_archive_is_a_terminal_seed_refusal(setup, tmp_path):
+    agent, sandbox = setup
+    agent.config.sandbox_runtime_archive = str(tmp_path / "absent.tar.gz")
+    with pytest.raises(AgentSeedRejectedError, match="is not a file on the Agent Server host") as refused:
+        await agent.seed_agent_session(Request({"type": "http", "session": {}}), seed())
+    assert refused.value.status_code == 422
+    assert not any(path.endswith("/pi-runtime.tar.gz") for path in sandbox.files)
+
+
+async def test_runtime_archive_that_does_not_unpack_stays_retryable(setup, tmp_path):
+    agent, sandbox = setup
+    archive = tmp_path / "pi-runtime.tar.gz"
+    archive.write_bytes(b"not an archive")
+    agent.config.sandbox_runtime_archive = str(archive)
+    execute = sandbox.exec.side_effect
+
+    async def fail_unpack(command, **kwargs):
+        if "tar --no-same-owner -xzf" in command:
+            return SimpleNamespace(return_code=2, error_type=None, stdout="", stderr="tar: short read")
+        return await execute(command, **kwargs)
+
+    sandbox.exec.side_effect = fail_unpack
+    with pytest.raises(RuntimeError, match="Cannot unpack the Pi runtime archive .*tar: short read") as failed:
+        await agent.seed_agent_session(Request({"type": "http", "session": {}}), seed())
+    assert not isinstance(failed.value, AgentSeedRejectedError)
+
+
+def test_runtime_archive_and_runtime_dir_are_exclusive():
+    with pytest.raises(ValidationError, match="set one of them"):
+        PiAgentConfig(
+            name="pi",
+            host="localhost",
+            port=8001,
+            entrypoint="app.py",
+            sandbox_runtime_dir="/opt",
+            sandbox_runtime_archive="/runtime/pi.tar.gz",
+        )
+
+
 def test_runtime_dir_must_be_absolute():
     with pytest.raises(ValidationError):
         PiAgentConfig(name="pi", host="localhost", port=8001, entrypoint="app.py", sandbox_runtime_dir="opt")

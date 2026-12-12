@@ -236,3 +236,24 @@ The recipe names the model with a `[1m]` suffix and sets `CLAUDE_CODE_AUTO_COMPA
 assumes a 200,000-token window for a model name it does not know, and that variable can only lower the window.
 Match it to the serving window when you change it. The recipe asks for at most 128,000 output tokens per model call
 (`max_output_tokens`), raises Claude Code's turn limit (`max_turns`), and turns its web search and fetch tools off.
+
+## Run Pi rollouts
+
+`benchmarks/deepswe/pi.yaml` runs `pi_agent` on the same episode: the same agent sandbox, three-hour budget, episode
+bound and verifier as the OpenCode recipe. The agent sandbox has no network, so Pi cannot install its runtime
+(Node.js and the Pi package) there. Build the runtime archive once, on a Linux x86_64 glibc machine or container
+with network access, and point the recipe at it; the Agent Server uploads it at each seed
+(see `responses_api_agents/pi_agent/README.md`):
+
+```bash
+bash responses_api_agents/pi_agent/install_pi_runtime.sh /tmp/pi-runtime 1.5.2
+tar -czf /absolute/path/to/pi-runtime.tar.gz -C /tmp/pi-runtime node pi
+export PI_RUNTIME_ARCHIVE=/absolute/path/to/pi-runtime.tar.gz
+gym env start \
+  --config benchmarks/deepswe/pi.yaml \
+  --config nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml \
+  --config responses_api_models/vllm_model/configs/vllm_model.yaml
+```
+
+The recipe declares the 262144-token context window Pi compacts against (`context_window`). Match it to the serving
+window when you change it.
