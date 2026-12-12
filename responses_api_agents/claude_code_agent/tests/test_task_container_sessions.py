@@ -643,6 +643,60 @@ async def test_transcripts_are_copied_to_the_logs_dir_after_the_artifacts(tmp_pa
     assert ["tar -czf" in command for command in commands] == [True, False]
 
 
+@requires_timeout
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dangling", [False, True])
+async def test_transcript_capture_refuses_a_linked_destination(tmp_path, monkeypatch, dangling):
+    logs = tmp_path / "logs"
+    state, _ = collecting_session(tmp_path, monkeypatch, logs_dir=str(logs))
+    outside = tmp_path / "outside"
+    if not dangling:
+        outside.mkdir()
+        (outside / "sentinel").write_text("trusted")
+    target = logs / "sessions" / "projects"
+    target.parent.mkdir(parents=True)
+    target.symlink_to(outside, target_is_directory=True)
+
+    artifacts = await state.collect_artifacts()
+
+    assert artifacts.events == RESULT + "\n" and artifacts.transcripts
+    assert target.is_symlink()
+    assert not (outside / "-app").exists()
+    if dangling:
+        assert not outside.exists()
+    else:
+        assert (outside / "sentinel").read_text() == "trusted"
+
+
+@requires_timeout
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dangling", [False, True])
+async def test_transcript_capture_replaces_linked_files_and_preserves_source_links(tmp_path, monkeypatch, dangling):
+    logs = tmp_path / "logs"
+    state, _ = collecting_session(tmp_path, monkeypatch, logs_dir=str(logs))
+    outside = tmp_path / "outside.jsonl"
+    if not dangling:
+        outside.write_text("trusted")
+    source = Path(state.session.session_dir) / "config" / "projects" / "-app"
+    (source / "link.jsonl").symlink_to(outside)
+    target = logs / "sessions" / "projects" / "-app"
+    target.mkdir(parents=True)
+    transcript = target / "session-1.jsonl"
+    transcript.symlink_to(outside)
+
+    artifacts = await state.collect_artifacts()
+
+    assert artifacts.events == RESULT + "\n" and artifacts.transcripts
+    assert transcript.read_text() == '{"type":"user"}\n'
+    assert not transcript.is_symlink()
+    assert (target / "link.jsonl").is_symlink()
+    assert (target / "link.jsonl").readlink() == outside
+    if dangling:
+        assert not outside.exists()
+    else:
+        assert outside.read_text() == "trusted"
+
+
 @pytest.mark.asyncio
 async def test_failed_copy_keeps_the_artifacts(tmp_path, monkeypatch):
     logs = tmp_path / "logs"
