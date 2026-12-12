@@ -13,6 +13,10 @@ the rollout's prefix. Run-level `token_id_capture.enabled: true` and either the 
 or run-level `token_id_capture.all_agents: true` route those calls through capture. Capture also needs a capture
 store and a model backend that returns token IDs (see
 [Training on External Agent Harnesses](https://docs.nvidia.com/nemo/gym/main/tutorials/training-tutorials/external-agent-harnesses)).
+Under capture, the response's `id` is the served response ID (`responseId`) of Pi's last answered model call, so
+terminal attribution can match the scored response to that call. Pi's compaction call emits no assistant message,
+so after a compaction the call after the summary is named; a failed or aborted attempt is skipped. When that call
+names no response ID, the `id` stays a fresh `resp_` ID, as it is without capture.
 No training capture run has validated this agent.
 
 ## Configure and run

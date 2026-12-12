@@ -418,6 +418,26 @@ async def _read_pi_stdout(stream: asyncio.StreamReader) -> tuple[str, list[tuple
     return "".join(lines), events
 
 
+def _served_terminal_response_id(events: Sequence[tuple[float, Mapping[str, Any]]]) -> str | None:
+    """The served response ID of Pi's last answered model call, or ``None`` when its assistant message names none.
+
+    Pi reports each model call's ``responseId`` on the assistant message's ``message_end`` event. A failed or aborted
+    attempt is skipped: no completion of it was delivered. Pi's compaction summary call emits no assistant message, so
+    after a compaction the last call after the summary is named.
+    """
+    for _, event in reversed(events):
+        message = event.get("message")
+        if (
+            event.get("type") == "message_end"
+            and isinstance(message, Mapping)
+            and message.get("role") == "assistant"
+            and message.get("stopReason") not in ("error", "aborted")
+        ):
+            response_id = message.get("responseId")
+            return response_id if isinstance(response_id, str) and response_id else None
+    return None
+
+
 def _build_pi_observations(
     events: list[tuple[float, dict[str, Any]]],
     invocation_id: str,
@@ -1448,8 +1468,10 @@ class PiAgent(SimpleResponsesAPIAgent):
             status = "incomplete" if cleanup["timed_out"] else "failed"
         else:
             status = "failed" if error else "incomplete" if incomplete else "completed"
+        # Under capture, name the response by Pi's last served call, so terminal attribution can match it.
+        terminal_response_id = _served_terminal_response_id(events) if self._token_id_capture_enabled() else None
         response = NeMoGymResponse(
-            id=f"resp_{uuid4().hex}",
+            id=terminal_response_id or f"resp_{uuid4().hex}",
             created_at=int(time()),
             model=self.config.model,
             object="response",
@@ -1744,9 +1766,15 @@ class PiAgent(SimpleResponsesAPIAgent):
 
         input_tokens = usage.get("input_tokens", 0)
         output_tokens = usage.get("output_tokens", 0)
+        # Under capture, name the response by Pi's last served call, so terminal attribution can match it.
+        terminal_response_id = (
+            _served_terminal_response_id(events)
+            if rollout_id is not None and self._token_id_capture_enabled()
+            else None
+        )
 
         response = NeMoGymResponse(
-            id=f"resp_{uuid4().hex}",
+            id=terminal_response_id or f"resp_{uuid4().hex}",
             created_at=int(time()),
             model=model_name,
             object="response",

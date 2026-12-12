@@ -785,6 +785,30 @@ def test_cookie_identity_and_single_activation(setup):
     sandbox.launch.assert_awaited_once()
 
 
+@pytest.mark.parametrize(
+    ("capture", "stop_reason", "expected"),
+    [(True, "stop", "call-2"), (True, "aborted", "call-1"), (False, "stop", None)],
+    ids=["capture", "capture-aborted-last-call", "capture-off"],
+)
+def test_capture_names_the_response_by_pis_last_served_call(setup, capture, stop_reason, expected):
+    agent, sandbox = setup
+    sandbox.events = events(stop_reason=stop_reason)
+    with (
+        patch.object(agent, "_token_id_capture_enabled", return_value=capture),
+        TestClient(agent.setup_webserver()) as client,
+    ):
+        session_id = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json")).json()["agent_session_id"]
+        result = client.post("/ng-rollout/pi-smoke-a2/v1/responses", json={"input": "task"})
+        assert result.status_code == 200, result.text
+        body = result.json()
+        assert body["output"][-1]["content"][0]["text"] == "Fixed"
+        if expected is not None:
+            assert body["id"] == expected
+        else:
+            assert body["id"].startswith("resp_") and body["id"] not in {"call-1", "call-2"}
+        assert client.post("/v1/agent_sessions/close", json=close_body(session_id)).status_code == 200
+
+
 @pytest.mark.parametrize("reason,expected", [("aborted", "incomplete"), ("length", "incomplete")])
 def test_failed_or_partial_pi_output_is_preserved(setup, reason, expected):
     agent, sandbox = setup
@@ -2624,6 +2648,27 @@ async def test_pinned_pi_reports_a_failed_recovery_of_a_cut_off_reply(
         assert re.match(r"Context overflow recovery failed: .*\b503\b", response.error.message)
         assert json.loads(response.metadata["ng_agent_outcome"]) == {"failure_kind": "unknown"}
         assert texts == ["The answer is"]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux sandbox contract")
+async def test_pinned_pi_names_the_response_by_the_call_after_its_compaction(setup, tmp_path, monkeypatch):
+    # Under capture, the response takes the served ID of Pi's last answered call. Pi's compaction call (the request
+    # without tools) emits no assistant message, so the call after the summary is named, not the summary.
+    agent = setup[0]
+    settings = agent._build_settings_config()
+    settings["retry"] = {**settings["retry"], "maxRetries": 3, "baseDelayMs": 1}
+    with (
+        patch.object(agent, "_build_settings_config", return_value=settings),
+        patch.object(agent, "_token_id_capture_enabled", return_value=True),
+    ):
+        async with _pinned_pi_activation(
+            setup, tmp_path, monkeypatch, grants=lambda up, down: [], model=_tool_turns_then_cut_off
+        ) as run:
+            response = await run.activation
+    assert ["tools" in request for request in run.requests] == [True] * 4 + [False, True]
+    assert (response.status, response.error) == ("completed", None)
+    # The fake model serves request N as chat-N: chat-5 is the summary, chat-6 the answer after it.
+    assert response.id == "chat-6"
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux sandbox contract")
