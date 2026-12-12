@@ -44,6 +44,9 @@ swebench_pro_claude_code_agent:
       anthropic_api_key: ""
       # Sandbox sessions need an exact version.
       claude_code_version: "2.1.312"
+      # Claude Code as shipped: its full tool set, sub-agents included, and its own system prompt. The agent's
+      # default (bare: true) offers three tools and a two-line system prompt.
+      bare: false
       # Agent budget: 3 hours, the default of opencode_agent, which opencode.yaml keeps.
       timeout: 10800
       # Claude Code ships 30 turns, which ends a task long before its budget.

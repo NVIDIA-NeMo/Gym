@@ -22,6 +22,9 @@ claude_code_agent:
       # Sandbox sessions need an exact version; the Agent Server host downloads that release once and uploads it at
       # each seed, so a task image needs neither curl nor the release host.
       claude_code_version: "2.1.312"
+      # Claude Code as shipped: its full tool set, sub-agents included, and its own system prompt. The agent's
+      # default (bare: true) offers three tools and a two-line system prompt.
+      bare: false
       # The longest agent run, as terminal_bench_4/miniswe: the shipped 300 s would
       # end a run long before the tasks' 8-hour agent budget does. A smaller value caps smoke runs.
       timeout: ${oc.select:tb4_agent_max_timeout_sec,28800}
