@@ -1074,6 +1074,21 @@ def _last_assistant_text(response) -> str:
     return text
 
 
+def _final_assistant_message_text(response) -> str:
+    """Text of the FINAL assistant message item in response.output, empty when that message has no text.
+
+    The judge's verdict is its final message. Unlike _last_assistant_text, this does not skip an empty final message
+    to reach an earlier one, so an empty final message cannot pass off an earlier message's verdict."""
+    for item in reversed(response.output):
+        if getattr(item, "type", None) == "message" and getattr(item, "role", None) == "assistant":
+            return "".join(
+                getattr(p, "text", "")
+                for p in (getattr(item, "content", None) or [])
+                if getattr(p, "type", None) == "output_text"
+            )
+    return ""
+
+
 class TavilySearchResourcesServer(SimpleResourcesServer):
     config: TavilySearchResourcesServerConfig
 
@@ -2208,7 +2223,12 @@ class TavilySearchResourcesServer(SimpleResourcesServer):
         )
         if not judge_response.output:
             raise JudgeError("empty judge response")
-        return judge_response, judge_response.output[-1].content[-1].text
+        text = _final_assistant_message_text(judge_response)
+        if not text:
+            # A reply with no message (only reasoning), or whose final message is empty, has no verdict to parse: a
+            # judge failure like an empty reply, so the loop retries it and an exhausted judge masks the row.
+            raise JudgeError("judge reply has no message text")
+        return judge_response, text
 
     async def _verify_answer_with_judge(
         self, question: str, ground_truth: str, response: str
@@ -2222,8 +2242,8 @@ class TavilySearchResourcesServer(SimpleResourcesServer):
         judge_create_params = self.config.judge_responses_create_params.model_copy(deep=True)
         # Budget covers reasoning + final message combined (the reasoning parser splits
         # post-hoc). 2048 made reasoning judges burn the whole budget
-        # thinking on ~2.7% of calls — no final message emitted, so output[-1] is the
-        # reasoning item and parsing fails until a retry samples a shorter think.
+        # thinking on ~2.7% of calls — no final message emitted, so the reply has no
+        # message text and _call_judge fails it until a retry samples a shorter think.
         judge_create_params.max_output_tokens = 10240
         judge_create_params.input = [
             NeMoGymEasyInputMessage(role="user", content=judge_prompt),
