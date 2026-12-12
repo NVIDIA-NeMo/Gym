@@ -19,6 +19,7 @@ import json
 import logging
 import os
 import re
+from collections import Counter
 from copy import deepcopy
 from dataclasses import dataclass
 from threading import Lock
@@ -959,6 +960,18 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
     endpoint_failure_threshold: int = Field(default=3, ge=1)
     endpoint_retry_after_s: float = Field(default=60.0, gt=0)
 
+    # How a new session picks its engine endpoint when `base_url` lists several. Either way the
+    # session keeps that endpoint for all its calls: the engine's prefix cache holds its history.
+    # "hash" picks by a hash of the session key. That evens out how many sessions each endpoint
+    # is given over a run, not how many it serves at once: sessions last for different times, so
+    # one endpoint can serve several times the sessions of another for hours.
+    # "fewest_calls_in_flight" gives a new session to the endpoint with the fewest engine calls
+    # in flight at that moment; the hash picks among endpoints that tie. The counts are this
+    # process's, so it needs num_workers=1. With route_around_failing_endpoints, a failed endpoint
+    # takes a new session only as its trial call, and a session moved off a failed endpoint
+    # returns to the endpoint it was first given.
+    session_assignment: Literal["hash", "fewest_calls_in_flight"] = "hash"
+
     # Optional prefix for resolving relative ``metadata.audio_path`` (or
     # entries in ``metadata.audio_paths``), and ``metadata.audio_ref.archive``.
     # audio_path/audio_paths permit absolute paths; audio_ref archives must
@@ -1332,6 +1345,15 @@ class VLLMModel(SimpleResponsesAPIModel):
         tokens = result.get("tokens")
         return len(tokens) if isinstance(tokens, list) else None
 
+    def multiple_workers_unsupported_reason(self) -> Optional[str]:
+        if self.config.session_assignment == "fewest_calls_in_flight":
+            return (
+                "session_assignment=fewest_calls_in_flight keeps each session's endpoint and the calls in flight "
+                "in one process's memory, so another worker would send a session's later calls to a different "
+                "endpoint"
+            )
+        return super().multiple_workers_unsupported_reason()
+
     def setup_exception_middleware(self, app) -> None:
         # Registered before Gym's exception middleware, so it runs inside it and sees the error first.
         app.add_middleware(_ContextErrorMiddleware)
@@ -1473,6 +1495,10 @@ class VLLMModel(SimpleResponsesAPIModel):
         self._session_id_to_client: Dict[str, NeMoGymAsyncOpenAI] = dict()
         # Keyed by base_url so the record outlives a client rebind to the same address.
         self._endpoint_health: Dict[str, _EndpointHealth] = dict()
+        # Kept for session_assignment=fewest_calls_in_flight: engine calls awaiting an answer, by
+        # base_url, and the endpoint each session was first given, which the hash cannot recompute.
+        self._calls_in_flight: Counter[str] = Counter()
+        self._session_id_to_first_client: Dict[str, NeMoGymAsyncOpenAI] = dict()
         self._generation_cut_control_urls = dict(
             zip(self.config.base_url, self.config.generation_cut_control_url or ())
         )
@@ -3113,6 +3139,7 @@ class VLLMModel(SimpleResponsesAPIModel):
         ]
         # Every session re-resolves onto the new host.
         self._session_id_to_client.clear()
+        self._session_id_to_first_client.clear()
 
     def _note_endpoint_unpublished(self) -> None:
         now = monotonic()
@@ -3145,14 +3172,14 @@ class VLLMModel(SimpleResponsesAPIModel):
         session_id = current_session_key() or request.session[SESSION_ID_KEY]
         client = self._session_id_to_client.get(session_id)
         if self.config.route_around_failing_endpoints:
-            hashed = self._hashed_client(session_id)
-            if client is not hashed and self._endpoint_serves(hashed):
+            own = self._own_client(session_id)
+            if own is not None and client is not own and self._endpoint_serves(own):
                 # The session's own endpoint serves again, or is due for its trial
                 # call: this call goes back to it. Sessions moved off a failed
                 # endpoint are the only callers left once a wave has started, so
                 # they are what probes it, and a recovered endpoint gets its
                 # sessions back.
-                client = hashed
+                client = own
             elif client is not None and not self._endpoint_serves(client):
                 client = None
         if client is None:
@@ -3172,7 +3199,17 @@ class VLLMModel(SimpleResponsesAPIModel):
         digest = hashlib.sha256(session_id.encode("utf-8")).digest()
         return int.from_bytes(digest[:8], byteorder="big") % n
 
+    def _own_client(self, session_id: str) -> Optional[NeMoGymAsyncOpenAI]:
+        """The endpoint a session returns to once it serves again; None for a session not yet given one."""
+        if self.config.session_assignment == "fewest_calls_in_flight":
+            return self._session_id_to_first_client.get(session_id)
+        return self._hashed_client(session_id)
+
     def _assign_client(self, session_id: str) -> NeMoGymAsyncOpenAI:
+        if self.config.session_assignment == "fewest_calls_in_flight":
+            client = self._least_busy_client(session_id)
+            self._session_id_to_first_client.setdefault(session_id, client)
+            return client
         client = self._hashed_client(session_id)
         if not self.config.route_around_failing_endpoints or self._endpoint_serves(client):
             return client
@@ -3182,6 +3219,28 @@ class VLLMModel(SimpleResponsesAPIModel):
         if not serving:
             return client
         return serving[self._hashed_index(session_id, len(serving))]
+
+    def _least_busy_client(self, session_id: str) -> NeMoGymAsyncOpenAI:
+        """The endpoint with the fewest engine calls in flight; the session's hash picks among those that tie.
+
+        The generation routes send the engine call without yielding after this choice, so a new session's
+        first call is counted before the next session chooses. The line printed here is the only record of
+        which endpoint serves a session: unlike the hash, the choice cannot be recomputed from the session key.
+        """
+        candidates = self._clients
+        if self.config.route_around_failing_endpoints:
+            # A failed endpoint is a candidate only for its trial call, which _endpoint_serves claims.
+            candidates = [client for client in self._clients if self._endpoint_serves(client)] or self._clients
+        in_flight = {client.base_url: self._calls_in_flight[client.base_url] for client in candidates}
+        fewest = min(in_flight.values())
+        least_busy = [client for client in candidates if in_flight[client.base_url] == fewest]
+        client = least_busy[self._hashed_index(session_id, len(least_busy))]
+        print(
+            f"vllm_model '{self.config.name}': session {session_id} assigned to {client.base_url}; "
+            f"engine calls in flight: {in_flight}",
+            flush=True,
+        )
+        return client
 
     def _endpoint_failed(self, client: NeMoGymAsyncOpenAI) -> bool:
         health = self._endpoint_health.get(client.base_url)
@@ -3306,8 +3365,13 @@ class VLLMModel(SimpleResponsesAPIModel):
         """Await one engine call and record how the endpoint answered.
 
         A 5xx or a connection error counts against the endpoint. Any other answer, a 4xx
-        included, shows the engine alive and resets its count.
+        included, shows the engine alive and resets its count. When sessions are assigned by
+        calls in flight, the call counts on its endpoint from here until it returns, raises or
+        is cancelled.
         """
+        counted = self.config.session_assignment == "fewest_calls_in_flight"
+        if counted:
+            self._calls_in_flight[client.base_url] += 1
         try:
             result = await call
         except ClientResponseError as error:
@@ -3319,6 +3383,9 @@ class VLLMModel(SimpleResponsesAPIModel):
         except ClientConnectionError:
             self._note_endpoint_failure(client)
             raise
+        finally:
+            if counted:
+                self._calls_in_flight[client.base_url] -= 1
         self._note_endpoint_success(client)
         return result
 
