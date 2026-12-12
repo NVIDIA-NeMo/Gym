@@ -43,6 +43,7 @@ from nemo_gym.rollouts.health.checks import (
     _bind_policy_call_views,
     _canonical_trajectory,
     _ended_on_failed_call,
+    _is_budget_exhausted,
     _is_failed,
     _is_failed_attempt,
     _is_length_refusal,
@@ -599,9 +600,9 @@ def _response_population(scope_complete: bool, bindings: Any) -> dict[str, list[
 
     Selected means bound to an agent turn of a complete call scope. A bound call that failed is a trial matter and
     is left out. Every other bound call must carry an explicit 2xx/3xx status, a raw response and a call id, or the
-    population is unknown. A fault is judged from the raw output itself: a length-limited finish that is not a
-    length refusal (truncated), an explicit provider repetition stop, or an output with nothing usable
-    (`_response_has_usable_output`: empty, reasoning only or malformed). Token counts alone are never a fault.
+    population is unknown. Explicit provider repetition is a fault even with retained output. Otherwise empty,
+    reasoning-only or malformed output is a fault unless the successful response exhausted its generation budget.
+    Budget exhaustion alone is a model outcome; token counts alone are never a fault.
     """
     if not scope_complete or not bindings.complete:
         return None
@@ -609,24 +610,15 @@ def _response_population(scope_complete: bool, bindings: Any) -> dict[str, list[
     faulted: list[str] = []
     for call in bindings.matched_calls:
         status = call.get("status_code")
-        # The SSE capture marks a stream that stopped on its output budget as failed; the model still answered.
-        length_incomplete = (
-            type(status) is int
-            and 200 <= status < 400
-            and isinstance(call.get("response"), dict)
-            and call.get("response_status") == "incomplete"
-            and call.get("error_category") == "incomplete"
-            and call.get("finish_reason") in _LENGTH_LIMIT_FINISH_REASONS
-            and not _is_length_refusal(call)
-        )
-        if _is_failed(call) and not length_incomplete:
+        if _is_failed(call):
             continue
         identity = str(call.get("model_call_id") or call.get("response_id") or "")
         if type(status) is not int or not 200 <= status < 400 or call.get("response") is None or not identity:
             return None
         selected.append(identity)
-        truncated = call.get("finish_reason") in _LENGTH_LIMIT_FINISH_REASONS and not _is_length_refusal(call)
-        if truncated or _is_repetition_stop(call) or not _response_has_usable_output(call["response"]):
+        if _is_repetition_stop(call) or (
+            not _is_budget_exhausted(call) and not _response_has_usable_output(call["response"])
+        ):
             faulted.append(identity)
     return {"selected": sorted(selected), "faulted": sorted(faulted)}
 
