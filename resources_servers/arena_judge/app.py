@@ -627,8 +627,7 @@ class ArenaJudgeServer(SimpleResourcesServer):
         tie_idx[len(tie_idx) // 2 :] = False
         Y[tie_idx] = 1.0
 
-        # Infinite C keeps the Elo fit unregularized without the removed penalty argument.
-        lr = LogisticRegression(fit_intercept=False, C=np.inf, tol=1e-8)
+        lr = LogisticRegression(fit_intercept=False, penalty=None, tol=1e-8)
         lr.fit(X, Y)
 
         elo_scores = SCALE * lr.coef_[0] + INIT_RATING
