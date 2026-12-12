@@ -286,8 +286,16 @@ def _reasoning_tokens(usage_messages: list[dict[str, Any]]) -> int | None:
 
 
 def parse_openclaw_session_items(events: list[dict[str, Any]], *, include_input: bool = False) -> list[Any]:
-    """Convert OpenClaw session events into Gym conversation items."""
+    """Convert OpenClaw session events into Gym conversation items.
+
+    A tool result that names its tool follows its call. OpenClaw answers a call to a tool it does not offer
+    with a result ("Tool <name> not found") and keeps that result, but not the call, in its transcript; the
+    call is restored from the result, with empty arguments and status ``incomplete``.
+    """
     output_items: list[Any] = []
+    call_ids: set[str] = set()
+    # Where a restored call goes: after the items of the assistant message its result answers.
+    assistant_end: int | None = None
     for event in events:
         event_id = event.get("id")
         if event.get("type") != "message":
@@ -392,6 +400,7 @@ def parse_openclaw_session_items(events: list[dict[str, Any]], *, include_input:
                     args = block.get("partialArgs")
                 arguments = json.dumps(args) if isinstance(args, (dict, list)) else str(args or "")
                 call_id = block.get("id") or f"call-{uuid4().hex[:8]}"
+                call_ids.add(call_id)
                 output_items.append(
                     NeMoGymResponseFunctionToolCall(
                         arguments=arguments,
@@ -402,9 +411,28 @@ def parse_openclaw_session_items(events: list[dict[str, Any]], *, include_input:
                         status="completed",
                     )
                 )
+            assistant_end = len(output_items)
 
         elif role == "toolResult":
             call_id = message.get("toolCallId") or (message.get("tool_call_id") if include_input else "") or ""
+            tool_name = message.get("toolName")
+            if call_id and call_id not in call_ids and isinstance(tool_name, str) and tool_name.strip():
+                call_ids.add(call_id)
+                # A result no assistant message precedes keeps its place: its call goes right before it.
+                position = len(output_items) if assistant_end is None else assistant_end
+                output_items.insert(
+                    position,
+                    NeMoGymResponseFunctionToolCall(
+                        arguments="",
+                        call_id=call_id,
+                        name=tool_name,
+                        type="function_call",
+                        id=call_id,
+                        status="incomplete",
+                    ),
+                )
+                if assistant_end is not None:
+                    assistant_end += 1
             result_text = content if include_input and isinstance(content, str) else ""
             if isinstance(content, list):
                 result_text = "".join(
