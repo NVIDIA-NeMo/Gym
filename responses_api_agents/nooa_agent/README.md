@@ -158,7 +158,8 @@ and full core dependency set. Tracked package source and assets are copied with 
 files, Git metadata and caches are excluded. Each agent server process packages the checkout once, at its first
 sandboxed session, and its later sessions stage that package: restart the agent server to stage later source edits.
 This source-building path still requires Git and a checkout. Both paths install into NOOA's private Python, leaving
-the task's Python environment unchanged.
+the task's Python environment unchanged. The private Python is installed under `/opt/nemo-gym-nooa`, or under
+`/tmp/nemo-gym-nooa-runtime` in a task image whose user cannot write `/opt`.
 Agent and resource sessions use Gym's existing `single_agent_turn` environment. Agent close returns the evidence and final
 Resources cookies before verification; Resources closes its sandbox afterward.
 

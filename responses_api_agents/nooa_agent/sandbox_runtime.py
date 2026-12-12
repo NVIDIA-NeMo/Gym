@@ -85,6 +85,8 @@ def _stage_runtime_artifacts(
 
 
 _RUNTIME_ROOT = "/opt/nemo-gym-nooa"
+# Where the runtime goes when the sandbox user cannot write the root above (a task image that does not run as root).
+_UNPRIVILEGED_RUNTIME_ROOT = "/tmp/nemo-gym-nooa-runtime"
 _PYTHON_VERSION = "3.13.14"
 _PYTHON_RELEASE = "20260805"
 _INSTALLER_PATH = "responses_api_agents/nooa_agent/install_nooa_runtime.sh"
@@ -245,8 +247,9 @@ async def prepare_nooa_runtime(
     """Stage verified artifacts and return the target's healthy private Python.
 
     Cold setup requires Linux x86_64/aarch64 with glibc or musl, bash, tar, gzip,
-    sha256sum, flock, tee, mv with -T support, and writable /opt/nemo-gym-nooa
-    and /tmp. No root or system
+    sha256sum, flock, tee, mv with -T support, and writable /tmp. The runtime is
+    installed under /opt/nemo-gym-nooa, or under /tmp/nemo-gym-nooa-runtime when the
+    sandbox user cannot write there. No root or system
     package manager is invoked. The controller supplies Python; the sandbox still
     needs outbound package/build dependency access unless a wheelhouse selects
     a source-bound bundle prepared outside the task: ``wheelhouse_path`` for glibc
@@ -304,13 +307,23 @@ async def prepare_nooa_runtime(
                 # a runtime installed from different wheel bytes.
                 fingerprint = hashlib.sha256(f"{fingerprint}:{wheelhouse['wheels_sha256']}".encode()).hexdigest()
             assert fingerprint is not None
-            runtime = f"{_RUNTIME_ROOT}/{fingerprint}-{arch}-{libc}"
-            python = f"{runtime}/python/bin/python3"
-            check = shlex.join(["bash", script, "check", runtime, fingerprint, _IMPORT_CHECK])
-            cached = await sandbox.exec(check, cwd="/", timeout_s=60)
-            if cached.return_code == 0:
-                completed = True
-                return python
+            for root in (_RUNTIME_ROOT, _UNPRIVILEGED_RUNTIME_ROOT):
+                runtime = f"{root}/{fingerprint}-{arch}-{libc}"
+                python = f"{runtime}/python/bin/python3"
+                check = shlex.join(["bash", script, "check", runtime, fingerprint, _IMPORT_CHECK])
+                cached = await sandbox.exec(check, cwd="/", timeout_s=60)
+                if cached.return_code == 0:
+                    completed = True
+                    return python
+                # Install under the first root this user can create and write. The installer's umask is 077 too.
+                writable = await sandbox.exec(f"umask 077; mkdir -p {root} && test -w {root}", cwd="/", timeout_s=30)
+                if writable.return_code == 0:
+                    break
+            else:
+                raise RuntimeError(
+                    f"NOOA runtime needs a writable {_RUNTIME_ROOT} or {_UNPRIVILEGED_RUNTIME_ROOT} in the sandbox; "
+                    f"stderr={(writable.stderr or '')[-2000:]}"
+                )
 
             expected = _PYTHON_SHA256[target]
             python_archive = local / "python.tar.gz"

@@ -292,6 +292,7 @@ async def test_unhealthy_runtime_stages_verified_archives_and_installs(
     sandbox.exec.side_effect = [
         SandboxExecResult("x86_64/gnu", "", 0),
         SandboxExecResult("", "bad import", 1),
+        SandboxExecResult("", "", 0),  # the runtime root is writable
         SandboxExecResult("ready", "", 0),
         SandboxExecResult("", "", 0),
     ]
@@ -307,7 +308,7 @@ async def test_unhealthy_runtime_stages_verified_archives_and_installs(
     assert set(sandbox.uploaded) == {script, f"{scratch}/source.tar.gz", f"{scratch}/python.tar.gz"}
     assert sandbox.uploaded[f"{scratch}/source.tar.gz"] == source
     assert hashlib.sha256(sandbox.uploaded[f"{scratch}/python.tar.gz"]).hexdigest() == expected
-    install = sandbox.exec.await_args_list[2]
+    install = sandbox.exec.await_args_list[3]
     assert shlex.split(install.args[0]) == [
         "bash",
         script,
@@ -319,6 +320,64 @@ async def test_unhealthy_runtime_stages_verified_archives_and_installs(
         sandbox_runtime._IMPORT_CHECK,
     ]
     assert install.kwargs == {"cwd": "/", "timeout_s": 1800}
+
+
+@pytest.mark.asyncio
+async def test_sandbox_user_without_write_access_to_opt_installs_under_tmp(
+    sandbox: AsyncMock, runtime_package: tuple[bytes, str], portable_download: AsyncMock
+) -> None:
+    fingerprint = runtime_package[1]
+    sandbox.exec.side_effect = [
+        SandboxExecResult("x86_64/gnu", "", 0),
+        SandboxExecResult("", "", 1),
+        SandboxExecResult("", "mkdir: cannot create directory '/opt/nemo-gym-nooa': Permission denied", 1),
+        SandboxExecResult("", "", 1),
+        SandboxExecResult("", "", 0),  # the root under /tmp is writable
+        SandboxExecResult("ready", "", 0),
+        SandboxExecResult("", "", 0),
+    ]
+    python = await sandbox_runtime.prepare_nooa_runtime(sandbox)
+    runtime = f"/tmp/nemo-gym-nooa-runtime/{fingerprint}-x86_64-gnu"
+    assert python == f"{runtime}/python/bin/python3"
+    commands = [call.args[0] for call in sandbox.exec.await_args_list]
+    assert commands[2] == "umask 077; mkdir -p /opt/nemo-gym-nooa && test -w /opt/nemo-gym-nooa"
+    assert shlex.split(commands[3])[2:4] == ["check", runtime]
+    assert commands[4] == "umask 077; mkdir -p /tmp/nemo-gym-nooa-runtime && test -w /tmp/nemo-gym-nooa-runtime"
+    assert shlex.split(commands[5])[2:4] == ["install", runtime]
+
+
+@pytest.mark.asyncio
+async def test_runtime_already_installed_under_tmp_is_reused(
+    sandbox: AsyncMock, runtime_package: tuple[bytes, str], portable_download: AsyncMock
+) -> None:
+    sandbox.exec.side_effect = [
+        SandboxExecResult("x86_64/gnu", "", 0),
+        SandboxExecResult("", "", 1),
+        SandboxExecResult("", "Permission denied", 1),
+        SandboxExecResult("", "", 0),
+        SandboxExecResult("", "", 0),
+    ]
+    python = await sandbox_runtime.prepare_nooa_runtime(sandbox)
+    assert python == f"/tmp/nemo-gym-nooa-runtime/{runtime_package[1]}-x86_64-gnu/python/bin/python3"
+    sandbox.upload.assert_awaited_once()
+    portable_download.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_no_writable_runtime_root_fails_before_payload_uploads(
+    sandbox: AsyncMock, runtime_package: tuple[bytes, str], portable_download: AsyncMock
+) -> None:
+    sandbox.exec.side_effect = [
+        SandboxExecResult("x86_64/gnu", "", 0),
+        SandboxExecResult("", "", 1),
+        SandboxExecResult("", "Permission denied", 1),
+        SandboxExecResult("", "", 1),
+        SandboxExecResult("", "Read-only file system", 1),
+    ]
+    with pytest.raises(RuntimeError, match="needs a writable /opt/nemo-gym-nooa or /tmp/nemo-gym-nooa-runtime"):
+        await sandbox_runtime.prepare_nooa_runtime(sandbox)
+    sandbox.upload.assert_awaited_once()
+    portable_download.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -351,11 +410,15 @@ async def test_changed_cached_archive_is_rejected_before_payload_uploads(
     sandbox: AsyncMock, runtime_package: tuple[bytes, str], portable_download: AsyncMock
 ) -> None:
     portable_download.return_value.write_bytes(b"cache replaced after initial verification")
-    sandbox.exec.side_effect = [SandboxExecResult("x86_64/gnu", "", 0), SandboxExecResult("", "", 1)]
+    sandbox.exec.side_effect = [
+        SandboxExecResult("x86_64/gnu", "", 0),
+        SandboxExecResult("", "", 1),
+        SandboxExecResult("", "", 0),  # the runtime root is writable
+    ]
     with pytest.raises(RuntimeError, match="NOOA Python artifact checksum mismatch before sandbox upload"):
         await sandbox_runtime.prepare_nooa_runtime(sandbox)
     sandbox.upload.assert_awaited_once()
-    assert sandbox.exec.await_count == 2
+    assert sandbox.exec.await_count == 3
 
 
 @pytest.mark.asyncio
@@ -366,7 +429,7 @@ async def test_concurrent_preparations_use_distinct_upload_paths(
 
     async def execute(command: str, **kwargs: object) -> SandboxExecResult:
         arguments = shlex.split(command)
-        if arguments[:1] == ["rm"]:
+        if arguments[:1] in (["rm"], ["umask"]):
             return SandboxExecResult("", "", 0)
         if arguments[2] == "probe":
             return SandboxExecResult("aarch64/gnu", "", 0)
@@ -401,9 +464,11 @@ async def test_failed_install_preserves_diagnostics_and_retry_uses_fresh_paths(
     sandbox.exec.side_effect = [
         SandboxExecResult("x86_64/gnu", "", 0),
         SandboxExecResult("", "", 1),
+        SandboxExecResult("", "", 0),  # the runtime root is writable
         SandboxExecResult("No matching distribution found", "exit status 17", 17),
         SandboxExecResult("x86_64/gnu", "", 0),
         SandboxExecResult("", "", 1),
+        SandboxExecResult("", "", 0),  # the runtime root is writable
         SandboxExecResult("ready", "", 0),
         SandboxExecResult("", "", 0),
     ]
@@ -415,7 +480,7 @@ async def test_failed_install_preserves_diagnostics_and_retry_uses_fresh_paths(
     assert "No matching distribution found" in failure
     assert "exit status 17" in failure
     assert f"diagnostics={first_script.removesuffix('.sh')}" in failure
-    assert sandbox.exec.await_count == 3
+    assert sandbox.exec.await_count == 4
     await sandbox_runtime.prepare_nooa_runtime(sandbox)
     second_script = sandbox.upload.await_args_list[3].args[1]
     assert second_script != first_script
@@ -431,11 +496,12 @@ async def test_cancelled_install_retains_remote_diagnostics(
     sandbox.exec.side_effect = [
         SandboxExecResult("x86_64/gnu", "", 0),
         SandboxExecResult("", "", 1),
+        SandboxExecResult("", "", 0),  # the runtime root is writable
         asyncio.CancelledError(),
     ]
     with pytest.raises(asyncio.CancelledError):
         await sandbox_runtime.prepare_nooa_runtime(sandbox)
-    assert sandbox.exec.await_count == 3
+    assert sandbox.exec.await_count == 4
     assert len(sandbox.uploaded) == 3
 
 
@@ -510,6 +576,7 @@ async def test_offline_runtime_stages_only_verified_local_artifacts(
         SandboxExecResult("x86_64/gnu", "", 0),
         SandboxExecResult("glibc 2.31", "", 0),
         SandboxExecResult("", "", 1),
+        SandboxExecResult("", "", 0),  # the runtime root is writable
         SandboxExecResult("ready", "", 0),
         SandboxExecResult("", "", 0),
     ]
@@ -519,7 +586,7 @@ async def test_offline_runtime_stages_only_verified_local_artifacts(
     scratch = script.removesuffix(".sh")
     assert sandbox.uploaded[f"{scratch}/wheels.tar.gz"] == (wheelhouse / "wheels.tar.gz").read_bytes()
     assert sandbox.uploaded[f"{scratch}/python.tar.gz"] == (wheelhouse / "python.tar.gz").read_bytes()
-    command = shlex.split(sandbox.exec.await_args_list[3].args[0])
+    command = shlex.split(sandbox.exec.await_args_list[4].args[0])
     wheels_sha = json.loads((wheelhouse / "manifest.json").read_text())["wheels_sha256"]
     expected_fingerprint = hashlib.sha256(f"{runtime_package[1]}:{wheels_sha}".encode()).hexdigest()
     assert command[2] == "install"
@@ -594,6 +661,7 @@ async def test_offline_runtime_selects_the_musl_bundle_for_a_musl_image(
         SandboxExecResult("x86_64/musl", "", 0),
         SandboxExecResult("", f"musl libc (x86_64)\nVersion {version}\nDynamic Program Loader\n", 1),
         SandboxExecResult("", "", 1),
+        SandboxExecResult("", "", 0),  # the runtime root is writable
         SandboxExecResult("ready", "", 0),
         SandboxExecResult("", "", 0),
     ]
@@ -683,6 +751,7 @@ async def test_offline_runtime_revalidates_private_wheel_snapshot(
         SandboxExecResult("x86_64/gnu", "", 0),
         SandboxExecResult("glibc 2.28", "", 0),
         SandboxExecResult("", "", 1),
+        SandboxExecResult("", "", 0),  # the runtime root is writable
     ]
     with pytest.raises(RuntimeError, match="wheelhouse changed before sandbox upload"):
         await sandbox_runtime.prepare_nooa_runtime(sandbox, wheelhouse_path=wheelhouse)
@@ -823,6 +892,7 @@ async def test_bundle_work_keeps_loop_responsive_and_joins_cancelled_workers(
         SandboxExecResult("x86_64/gnu", "", 0),
         SandboxExecResult("glibc 2.28", "", 0),
         SandboxExecResult("", "", 1),
+        SandboxExecResult("", "", 0),  # the runtime root is writable
     ]
     preparation = asyncio.create_task(sandbox_runtime.prepare_nooa_runtime(sandbox, wheelhouse_path=wheelhouse))
     try:
