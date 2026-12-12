@@ -8,8 +8,10 @@ from __future__ import annotations
 import json
 import os
 import signal
+import subprocess
 import sys
 import traceback
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -57,7 +59,51 @@ def _connect_mcp_servers(required: list[str]) -> None:
         raise RuntimeError("Required MCP servers did not connect: " + ", ".join(missing))
 
 
-def _run(payload: dict[str, Any], session_dir: Path, *, output_path: Path | None = None) -> dict[str, Any]:
+def _keep_background_jobs() -> None:
+    """Let a job the model starts with ``terminal(background=true)`` outlive this worker as a task service.
+
+    The verifier runs after the worker, so a server the agent left running must still answer then. A Hermes process
+    that is not a gateway kills the jobs it owns when it exits; a gateway sets this switch to keep its jobs.
+    The sandbox owner's teardown ends them.
+    """
+    from tools.process_registry import process_registry
+
+    process_registry._jobs_outlive_host = True
+
+
+def _read_output_of_kept_jobs() -> None:
+    """Start a detached reader on the output of each job that is still running when this worker ends.
+
+    A job's output is a pipe that a thread of this worker reads. Once the worker has exited, a write to that pipe
+    fails, which ends a server at the first request it logs. The reader drops what the job writes from then on and
+    ends when the job closes the pipe. A job on a pseudo-terminal has no such pipe: its terminal closes with the
+    worker, and the hangup ends it unless it ignores that signal.
+    """
+    from tools.process_registry import process_registry
+
+    for job in list(process_registry._running.values()):
+        output = getattr(job.process, "stdout", None)
+        if output is None:
+            continue
+        # The run has finished: a job that ended just now (Hermes closes its pipe) or a sandbox that cannot start
+        # one more process must not turn it into a failed run.
+        with suppress(OSError, ValueError):
+            subprocess.Popen(
+                [sys.executable, "-I", "-S", "-c", "import os\nwhile os.read(0, 65536): pass"],
+                stdin=output,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+
+
+def _run(
+    payload: dict[str, Any],
+    session_dir: Path,
+    *,
+    output_path: Path | None = None,
+    keep_background_jobs: bool = False,
+) -> dict[str, Any]:
     # Hermes reads .env/config and caches state paths at import time. Configure its session home before any
     # harness imports, including sibling modules that may import Hermes transitively; preserve the task's HOME.
     hermes_home = session_dir / "hermes-home"
@@ -102,6 +148,9 @@ def _run(payload: dict[str, Any], session_dir: Path, *, output_path: Path | None
 
     if payload["mcp_servers"]:
         _connect_mcp_servers(payload["required_mcp_servers"])
+
+    if keep_background_jobs:
+        _keep_background_jobs()
 
     # Hermes runs top-level delegations in the background and delivers their results between turns, which a
     # one-turn run never reaches. The joined delegate_task finishes its children inside the tool call.
@@ -192,6 +241,8 @@ def _run(payload: dict[str, Any], session_dir: Path, *, output_path: Path | None
         count = getattr(agent, counter, None)
         if field not in result and type(count) is int and count >= 0:
             result[field] = count
+    if keep_background_jobs:
+        _read_output_of_kept_jobs()
     return {
         "observations": observer.finish(result, error),
         "result": observer.restore_messages(result),
@@ -202,7 +253,9 @@ def _run(payload: dict[str, Any], session_dir: Path, *, output_path: Path | None
 def _run_worker(input_path: Path, output_path: Path) -> int:
     exchange_dir = input_path.parent
     try:
-        output = _run(json.loads(input_path.read_text()), exchange_dir, output_path=output_path)
+        output = _run(
+            json.loads(input_path.read_text()), exchange_dir, output_path=output_path, keep_background_jobs=True
+        )
     except BaseException as error:
         output = {
             "error": str(error),
