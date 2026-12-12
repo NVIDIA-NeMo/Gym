@@ -36,6 +36,7 @@ from nemo_gym.core.failure_kinds import (
     JUDGE_FAILED,
     JUDGE_FAILURE_KINDS,
     JUDGE_UNPARSEABLE,
+    MODEL_CONTEXT_LIMIT,
     PROVIDER_CREDENTIALS_REJECTED,
     PROVIDER_QUOTA_EXHAUSTED,
     PROVIDER_REQUEST_REJECTED,
@@ -761,18 +762,32 @@ _TRIAL_FAILURE_STATES = (
     IdentityState.UNKNOWN,
 )
 RESPONSE_FAILURE_CAUSES = ("truncated", "empty", "malformed")
-TRIAL_FAILURE_CAUSES = ("request", "judge", "sandbox", "harness", "timeout", "allocation", "other")
+TRIAL_FAILURE_CAUSES = (
+    "request",
+    "context_limit",
+    "judge",
+    "sandbox",
+    "harness",
+    "timeout",
+    "allocation",
+    "other",
+)
 
 
 def trial_failure_cause(kind: Any) -> str:
-    """A trial failure's cause from its failure kind: request, judge, sandbox, harness, timeout, allocation, or other.
+    """A trial failure's cause from its failure kind: request, context_limit, judge, sandbox, harness, timeout,
+    allocation, or other.
 
+    ``context_limit``: the policy's prompt outgrew its context window (``MODEL_CONTEXT_LIMIT``), the model's own final
+    result; ``request`` keeps the other failed model and transport requests.
     ``allocation``: the rollout was in flight at repeated ends of its allocation (``ROLLOUT_ALLOCATION_ENDED``).
     """
     if not isinstance(kind, str):
         return "other"
     if kind == ROLLOUT_ALLOCATION_ENDED:
         return "allocation"
+    if kind == MODEL_CONTEXT_LIMIT:
+        return "context_limit"
     if "timeout" in kind:
         return "timeout"
     if kind in (JUDGE_FAILED, JUDGE_UNPARSEABLE, VERIFIER_ERROR, GRADING_WITHOUT_VERDICT):
