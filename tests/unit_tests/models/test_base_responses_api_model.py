@@ -715,6 +715,43 @@ def test_invalid_request_body_does_not_drop_capture(tmp_path, request_bytes):
     assert record.request_raw == request_bytes.decode()
 
 
+def test_capture_drops_token_metadata_that_history_resends(tmp_path):
+    """litellm-based harnesses re-send each answer's token metadata in ``provider_specific_fields``.
+    The capture keeps it once, in the answer's own response."""
+    token_metadata = {"prompt_token_ids": [1, 2], "generation_token_ids": [3], "generation_log_probs": [-0.5]}
+    answer = {"role": "assistant", "content": "done", **token_metadata}
+    received = []
+    app = FastAPI()
+
+    @app.post("/v1/chat/completions")
+    async def _chat(body: dict = Body()) -> dict:
+        received.append(body)
+        return {"id": "chat-1", "object": "chat.completion", "choices": [{"index": 0, "message": answer}]}
+
+    _install_capture(app, tmp_path)
+    resent = {
+        "role": "assistant",
+        "content": "ls",
+        "provider_specific_fields": {**token_metadata, "routed_experts": None, "refusal": None},
+    }
+    # The training message form carries token metadata the model server reads, so it stays.
+    training = {"role": "assistant", "content": "pwd", **token_metadata}
+    request = {"model": "m", "messages": [{"role": "user", "content": "go"}, resent, training]}
+    assert TestClient(app).post("/ng-rollout/resent/v1/chat/completions", json=request).status_code == 200
+
+    assert received == [request]
+    [exchange] = CaptureStore(tmp_path).read("resent")
+    assert exchange["request"] == {
+        "model": "m",
+        "messages": [
+            {"role": "user", "content": "go"},
+            {"role": "assistant", "content": "ls", "provider_specific_fields": {"refusal": None}},
+            training,
+        ],
+    }
+    assert exchange["response"]["choices"][0]["message"] == answer
+
+
 def test_per_rollout_url_prefix_correlates_and_is_openai_compatible(tmp_path):
     """A caller attributes calls through the model base URL. The prefix is stripped before routing,
     while an ordinary unprefixed request remains unobserved."""
