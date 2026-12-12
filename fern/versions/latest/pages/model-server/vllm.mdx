@@ -355,9 +355,10 @@ base_url:
 ```
 
 **How it works**:
-1. **Initial assignment**: New sessions are assigned to endpoints using round-robin (session 1 → endpoint 1, session 2 → endpoint 2, etc.)
-2. **Session affinity**: Once assigned, a session always uses the same endpoint (tracked via HTTP session cookies)
+1. **Assignment**: A session goes to the endpoint its session key hashes to, so every worker of the model server picks the same endpoint for it.
+2. **Session affinity**: A session always uses the same endpoint. With `route_around_failing_endpoints`, a session moves off an endpoint that keeps failing and returns when the endpoint serves again.
 3. **Why affinity?** Multi-turn conversations and agentic workflows that call the model multiple times in one trajectory need to hit the same model endpoint in order to hit the prefix cache, which significantly speeds up the prefill phase of model inference.
+4. **Endpoint key**: A training framework can send an `endpoint_key` with a rollout's [`_ng_model_sampling`](/tutorials/training-tutorials/external-agent-harnesses#send-sampling-values-with-each-rollout) values. Model calls that carry the same key go to the same endpoint, whatever their sessions, so rollouts that share a prompt can share an endpoint. A call without one is keyed by its session.
 
 ## Use VLLMModel through a Dynamo frontend
 
