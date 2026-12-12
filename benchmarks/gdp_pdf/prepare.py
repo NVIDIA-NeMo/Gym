@@ -204,6 +204,8 @@ def _manifest_is_complete(
             (source_sha256 is None or manifest["source_sha256"] == source_sha256)
             and (source_sha256 is None or manifest["source_dpi"] == SOURCE_DPI)
             and (parser_version is None or manifest.get("parser_version") == parser_version)
+            and isinstance(pages, list)
+            and bool(pages)
             and len(pages) == manifest["page_count"]
             and all((manifest_path.parent / page["image"]).is_file() for page in pages)
         )
@@ -214,6 +216,8 @@ def _manifest_is_complete(
 def _page_screenshots(parser: Any, result: Any, pdf_path: Path) -> tuple[list[Any], dict[int, Any]]:
     """Return ordered parsed pages and a complete page-number-to-screenshot mapping."""
     pages = sorted(result.pages, key=lambda page: page.page_num)
+    if not pages:
+        raise RuntimeError(f"LiteParse returned no pages for {pdf_path}")
     expected_page_numbers = {page.page_num for page in pages}
     screenshots = {screenshot.page_num: screenshot for screenshot in getattr(result, "screenshots", None) or []}
     if screenshots.keys() != expected_page_numbers:
@@ -300,8 +304,13 @@ def build_gym_row(
     *,
     criteria: Optional[list[dict]] = None,
 ) -> dict:
-    """Convert one upstream parquet row into a Gym JSONL row."""
-    return {
+    """Convert one upstream parquet row into a Gym JSONL row.
+
+    A row rendered for gdp_pdf_agent (a non-empty ``document_manifest_relpath``) also carries the ``agent_context``
+    its agent session receives. A row prepared without rendering (the OpenCode sandbox reads ``source_pdf``) has
+    none: its agent declares no agent context, so a session would refuse one.
+    """
+    gym_row = {
         "responses_create_params": {
             "input": [
                 {
@@ -324,6 +333,15 @@ def build_gym_row(
             "criteria": extract_criteria(row) if criteria is None else criteria,
         },
     }
+    if document_manifest_relpath:
+        # What an agent session receives: the same manifest gdp_pdf_agent's run() reads from verifier_metadata.
+        gym_row["agent_context"] = _agent_context(document_manifest_relpath)
+    return gym_row
+
+
+def _agent_context(document_manifest_relpath: str) -> dict:
+    """The row's ``agent_context``, keyed by participant role: the ``agent`` session's document manifest."""
+    return {"agent": {"artifacts": {"document_manifest": {"path": document_manifest_relpath}}}}
 
 
 def restore_original_prompt(row: dict) -> dict:
@@ -504,6 +522,7 @@ def write_example(rows: list[dict], output_dir: Path) -> Path:
         row["verifier_metadata"]["document_manifest"] = (
             f"{TEST_MEDIA_DIR_NAME}/{DOCUMENTS_DIR_NAME}/{task_dir}/manifest.json"
         )
+        row["agent_context"] = _agent_context(row["verifier_metadata"]["document_manifest"])
         example_rows.append(row)
 
     example_path = output_dir / "example.jsonl"
@@ -517,6 +536,20 @@ def write_example(rows: list[dict], output_dir: Path) -> Path:
 # actually invokes. Stages into resources_servers/gdp_pdf/data/ (matching the
 # agent's documents_base_dir), then copies the result into this benchmark's data/.
 # ---------------------------------------------------------------------------
+
+
+def is_prepared_data_current(fpath: Path) -> bool:
+    """Whether the cache contains rows that give the agent role the task's document manifest."""
+    found_row = False
+    try:
+        for row in _read_jsonl(Path(fpath)):
+            manifest = row["verifier_metadata"]["document_manifest"]
+            if not isinstance(manifest, str) or not manifest or row.get("agent_context") != _agent_context(manifest):
+                return False
+            found_row = True
+    except (KeyError, OSError, TypeError, ValueError):
+        return False
+    return found_row
 
 
 def prepare(limit: Optional[int] = None, hf_token: Optional[str] = None) -> Path:

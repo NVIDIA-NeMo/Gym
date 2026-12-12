@@ -277,6 +277,7 @@ AGENT_SESSION_AGENT_TYPES = frozenset(
         "crewai_agent",
         "direct_vision_agent",
         "droid_agent",
+        "gdp_pdf_agent",
         "goose_agent",
         "harbor_oracle_agent",
         "hermes_agent",
