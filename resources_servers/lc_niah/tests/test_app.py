@@ -26,6 +26,7 @@ from nemo_gym.core import (
     NeMoGymResponseOutputText,
     NeMoGymResponseReasoningItem,
     NeMoGymSummary,
+    RequestFailureLog,
 )
 from resources_servers.lc_niah.app import (
     LCNIAHResourcesServer,
@@ -245,6 +246,31 @@ class TestVerify:
         assert result.answer_score == approx(1.0)
         assert result.reasoning_overlap == approx(1.0)  # still reported for inspection
         assert result.reward == approx(1.0)  # base rule ignores the overlap
+
+    @pytest.mark.parametrize("expected_answer", ["not-json", "null", "42", "[[1]]", '[{"a": 1}]'])
+    async def test_unreadable_expected_answer_is_still_graded_as_an_empty_set_and_is_recorded(
+        self, expected_answer: str
+    ) -> None:
+        # Unchanged: an empty prediction against an unreadable gold is two empty sets, reward 1.0. It is recorded.
+        server = _make_server()
+        request = _make_request(expected_answer=expected_answer, answer="Final Answer: []", input_text="graph prompt")
+        with RequestFailureLog.capture() as log:
+            result = await server.verify(request)
+        assert result.reward == approx(1.0) and result.mask_sample is False
+        (event,) = [e for e in log.report.events.values() if e.operation == "scored_despite_failure"]
+        assert (event.boundary.value, event.failure_kind, event.stage) == (
+            "resources_server",
+            "verifier_error",
+            "verification",
+        )
+
+    @pytest.mark.parametrize("expected_answer", ['["a", "b"]', "[]", '{"a": 1}'])
+    async def test_readable_expected_answer_records_nothing(self, expected_answer: str) -> None:
+        server = _make_server()
+        request = _make_request(expected_answer=expected_answer, answer="Final Answer: [c]", input_text="graph prompt")
+        with RequestFailureLog.capture() as log:
+            await server.verify(request)
+        assert [e for e in log.report.events.values() if e.operation == "scored_despite_failure"] == []
 
     async def test_wrong_answer_gives_zero_reward(self) -> None:
         # Default grading (multiply): a wrong answer scores 0 regardless of overlap.
