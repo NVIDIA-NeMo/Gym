@@ -297,6 +297,23 @@ def failure_stage(row: Mapping[str, Any]) -> FailureStage | None:
     return cast(FailureStage, stage) if stage in get_args(FailureStage) else None
 
 
+def failure_evidence(row: Mapping[str, Any]) -> tuple[str | None, int | None]:
+    """The failure kind and HTTP status a row's selected failure records.
+
+    The event that ``_ng_failure_id`` selects in ``_ng_failure_events`` comes first, then the row's own
+    ``failure_kind`` and ``_ng_failure_http_status``. Unselected events are not causes.
+    """
+    events, selected_id = row.get("_ng_failure_events"), row.get("_ng_failure_id")
+    selected = events.get(selected_id) if isinstance(events, Mapping) and isinstance(selected_id, str) else None
+    selected = selected if isinstance(selected, Mapping) else {}
+    kind = selected.get("failure_kind") if isinstance(selected.get("failure_kind"), str) else row.get("failure_kind")
+    status = next(
+        (value for value in (selected.get("http_status"), row.get("_ng_failure_http_status")) if type(value) is int),
+        None,
+    )
+    return (kind if isinstance(kind, str) else None), status
+
+
 def _evaluation_event(event: Mapping[str, Any], *, classification: FailureClassificationConfig | None = None) -> bool:
     stage = event.get("stage")
     return (
