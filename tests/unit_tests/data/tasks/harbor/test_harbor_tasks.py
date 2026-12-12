@@ -4175,6 +4175,34 @@ def test_taskset_mapping_records_the_relative_path_of_nested_tasks(tmp_path):
     }
 
 
+def test_run_config_pins_the_images_the_run_starts(tmp_path):
+    from nemo_gym.data.tasks.harbor.materialize import run_config
+
+    folder = tmp_path / "ds"
+    write_task(folder / "a")
+    tasks = discover_tasks(folder)
+
+    def digest(image_pins):
+        config = run_config(
+            taskset="ds",
+            folder=folder,
+            tasks=tasks,
+            rows_path=tmp_path / "out" / "tasks.jsonl",
+            agent_instance_name="hermes_agent",
+            agent_impl="hermes_agent",
+            image_pins=image_pins,
+        )
+        return config["harbor_ds_environment"]["environment_servers"]["harbor"]["tasksets"]["ds"].get("images_digest")
+
+    pins = {"a": {"task": "t@sha256:1", "services.db": "x@sha256:1", "services.cache": "y@sha256:1"}}
+    assert digest(None) is None
+    assert digest(pins) == digest({"a": dict(reversed(pins["a"].items()))})
+    assert digest(pins) != digest({"a": {**pins["a"], "services.db": "x@sha256:2"}})
+    # The same set of images, with two services swapped, is a different sandbox.
+    swapped = {"a": {**pins["a"], "services.db": "y@sha256:1", "services.cache": "x@sha256:1"}}
+    assert digest(pins) != digest(swapped)
+
+
 def test_validation_summary_reports_verify_time_and_network_per_task(tmp_path):
     from nemo_gym.data.tasks.harbor.validation_report import summarize_validation
 
