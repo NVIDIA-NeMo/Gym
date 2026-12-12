@@ -10,6 +10,7 @@ from omegaconf import OmegaConf
 from nemo_gym.config import GlobalConfigDictParser, GlobalConfigDictParserConfig
 from nemo_gym.environment import BenchmarkConfig
 from responses_api_agents.codex_agent.app import CodexAgentConfig
+from responses_api_agents.hermes_agent.app import HermesAgentConfig
 from responses_api_agents.openclaw_agent.app import OpenClawAgentConfig
 from responses_api_agents.opencode_agent.app import OpenCodeAgentConfig
 from responses_api_agents.pi_agent.app import PiAgentConfig
@@ -22,7 +23,10 @@ _HARNESS_CONFIGS = {
     "codex": CodexAgentConfig,
     "opencode": OpenCodeAgentConfig,
     "openclaw": OpenClawAgentConfig,
+    "hermes": HermesAgentConfig,
 }
+# The agent key that bounds one run, where it is not `timeout`.
+_RUN_TIMEOUT_KEYS = {"hermes": "sandbox_runner_timeout_seconds"}
 
 
 @pytest.fixture(autouse=True)
@@ -53,7 +57,7 @@ def test_harness_replaces_stirrup_and_reaches_the_task_tools_over_mcp(harness):
     assert agents == [benchmark.agent_name]
     # gym env start and gym env prefetch read the first key of every top-level mapping.
     assert all(value for value in config.values() if isinstance(value, dict))
-    assert agent["timeout"] < environment["default_episode_timeout_seconds"]
+    assert agent[_RUN_TIMEOUT_KEYS.get(harness, "timeout")] < environment["default_episode_timeout_seconds"]
     # Every session is rejected when one model call may use more tokens than the window holds.
     if "max_output_tokens" in agent and "context_window" in agent:
         assert agent["max_output_tokens"] <= agent["context_window"]
