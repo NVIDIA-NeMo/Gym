@@ -539,17 +539,16 @@ def test_the_incomplete_run_message_names_the_exhausted_masked_results():
 
 
 def test_the_strict_saved_completion_gate_never_covers_an_unsettled_masked_result_with_an_omission(tmp_path):
-    import orjson
-
     from nemo_gym.cli.eval import _check_saved_completion
     from nemo_gym.rollouts.rollout_records import coverage_path_for
     from nemo_gym.rollouts.rollout_recovery import IncompleteEvaluationError
+    from nemo_gym.utils import json_codec
 
     omitted = [{"_ng_failure_class": "skipped", "_ng_failure_terminal": True}]
     output, _ = _run(tmp_path, [omitted, [_masked("session_lost")] * 3])
     coverage = RolloutStore.read(output, import_legacy=False).coverage()
     assert (coverage["intentionally_omitted"], coverage["successful"], coverage["complete"]) == (1, 2, False)
-    coverage_path_for(output).write_bytes(orjson.dumps(coverage))
+    coverage_path_for(output).write_bytes(json_codec.dumps(coverage))
     with pytest.raises(IncompleteEvaluationError, match="masked_exhausted"):
         _check_saved_completion(output)
 

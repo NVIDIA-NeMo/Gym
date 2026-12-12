@@ -9,8 +9,6 @@ from dataclasses import replace
 from inspect import isawaitable
 from typing import Any
 
-import orjson
-
 from nemo_gym.agents.context_management.config import ContextHistoryConfig, HistoryPolicyConfig
 from nemo_gym.agents.context_management.controller import (
     HistoryController,
@@ -33,6 +31,7 @@ from nemo_gym.core.responses_api_types import (
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
 )
+from nemo_gym.utils import json_codec
 
 
 class ContextGuardRejected(RuntimeError):
@@ -67,7 +66,7 @@ class ContextManagedResponsesClient:
             raise ValueError("A nonempty capture attempt ID is required")
         if initial_request.stream:
             raise ValueError("Context management supports sequential non-streaming Responses only")
-        extra = orjson.loads((initial_request.metadata or {}).get("extra_body") or "{}")
+        extra = json_codec.loads((initial_request.metadata or {}).get("extra_body") or "{}")
         if not isinstance(extra, dict) or extra.get("truncate_prompt_tokens") is not None:
             raise ValueError("CC requires policy-controlled compaction, not engine prompt truncation")
         if initial_request.truncation == "auto" or initial_request.context_management:

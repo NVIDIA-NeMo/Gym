@@ -281,13 +281,14 @@ async def test_transport_counter_does_not_invent_a_kind(
 async def test_native_failure_kind_cannot_become_free_text_counter_class(
     runner_config, collected_metrics, monkeypatch, kind
 ):  # noqa: F811
-    import orjson
     from omegaconf import OmegaConf
+
+    from nemo_gym.utils import json_codec
 
     _metrics_exporting(monkeypatch)
     Path(runner_config.input_jsonl_fpath).write_bytes(
         b"".join(
-            orjson.dumps({"task_id": {"taskset": "native", "task_id": str(i)}, "task_input": {}}) + b"\n"
+            json_codec.dumps({"task_id": {"taskset": "native", "task_id": str(i)}, "task_input": {}}) + b"\n"
             for i in range(2)
         )
     )

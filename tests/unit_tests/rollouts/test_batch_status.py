@@ -16,7 +16,6 @@ import json
 from copy import deepcopy
 from pathlib import Path
 
-import orjson
 import pytest
 
 from nemo_gym.artifacts.run_files import AGGREGATION_ERROR_KEY
@@ -37,6 +36,7 @@ from nemo_gym.rollouts.batch_status import (
     observe_materialized_rows,
     validate_batch_manifest,
 )
+from nemo_gym.utils import json_codec
 
 
 def materialized_row(
@@ -81,7 +81,7 @@ def manifest_payload(rows: list[dict], metric_keys: dict[str, list[str]] | None 
 
 
 def write_manifest(path: Path, rows: list[dict], metric_keys: dict[str, list[str]] | None = None) -> Path:
-    path.write_bytes(orjson.dumps(manifest_payload(rows, metric_keys), option=orjson.OPT_INDENT_2))
+    path.write_bytes(json_codec.dumps(manifest_payload(rows, metric_keys), option=json_codec.OPT_INDENT_2))
     return path
 
 
@@ -131,7 +131,7 @@ def test_aggregation_status_uses_saved_route_instead_of_a_coincidental_agent_lab
     if aggregate_case == "duplicate_route":
         entries.append(entry | {AGENT_REF_KEY_NAME: {"name": "other_candidate"}})
     metrics = tmp_path / "rollouts_aggregate_metrics.json"
-    metrics.write_bytes(orjson.dumps(entries))
+    metrics.write_bytes(json_codec.dumps(entries))
 
     tracker.write_status(rows, [], aggregate_metrics_fpath=metrics, force=True)
 
@@ -150,7 +150,7 @@ def test_aggregation_status_uses_saved_route_instead_of_a_coincidental_agent_lab
             "type": "MissingExpectedMetricKeys",
             "missing_metric_keys": ["mean/reward"],
         }
-    assert orjson.loads(metrics.read_bytes()) == entries
+    assert json_codec.loads(metrics.read_bytes()) == entries
     assert "private" not in tracker.status_fpath.read_text()
 
 
@@ -172,16 +172,16 @@ def test_agent_status_keeps_exact_metric_label_with_mixed_routes(
     if route == "candidate":
         entries[0][ENVIRONMENT_SERVER_STAMP_KEY_NAME] = "candidate"
     metrics = tmp_path / "aggregate_metrics.json"
-    metrics.write_bytes(orjson.dumps(entries))
+    metrics.write_bytes(json_codec.dumps(entries))
 
     tracker.write_status(rows, [], aggregate_metrics_fpath=metrics, force=True)
 
-    member = orjson.loads(tracker.status_fpath.read_bytes())["members"]["candidate"]
+    member = json_codec.loads(tracker.status_fpath.read_bytes())["members"]["candidate"]
     assert member["aggregation_status"] == "complete"
     assert member["expected_rollout_count"] == member["completed_rollout_count"] == 2
     if with_manifest:
         assert member["observed_metric_keys"] == ["mean/reward"]
-    assert orjson.loads(metrics.read_bytes()) == entries
+    assert json_codec.loads(metrics.read_bytes()) == entries
 
 
 class TestObserveMaterializedRows:
@@ -284,7 +284,7 @@ class TestBatchManifest:
         payload = manifest_payload(rows)
         payload["api_key"] = "must-not-be-accepted"
         manifest_fpath = tmp_path / "batch_manifest.json"
-        manifest_fpath.write_bytes(orjson.dumps(payload))
+        manifest_fpath.write_bytes(json_codec.dumps(payload))
 
         with pytest.raises(ConfigError, match="Extra inputs are not permitted") as exc_info:
             BatchStatusTracker(manifest_fpath, rows)
@@ -295,7 +295,7 @@ class TestBatchManifest:
         payload = manifest_payload(rows)
         payload["members"]["second-benchmark"] = deepcopy(payload["members"]["alpha-benchmark"])
         manifest_fpath = tmp_path / "batch_manifest.json"
-        manifest_fpath.write_bytes(orjson.dumps(payload))
+        manifest_fpath.write_bytes(json_codec.dumps(payload))
 
         with pytest.raises(ConfigError, match="unique agent names"):
             BatchStatusTracker(manifest_fpath, rows)
@@ -305,7 +305,7 @@ class TestBatchManifest:
         payload = manifest_payload(rows)
         payload["members"]["alpha-benchmark"]["dataset_sha256"] = "0" * 64
         manifest_fpath = tmp_path / "batch_manifest.json"
-        manifest_fpath.write_bytes(orjson.dumps(payload))
+        manifest_fpath.write_bytes(json_codec.dumps(payload))
 
         with pytest.raises(ConfigError, match="dataset_sha256 mismatch"):
             BatchStatusTracker(manifest_fpath, rows)
@@ -325,7 +325,7 @@ class TestBatchManifest:
         payload = manifest_payload(rows)
         payload["members"]["alpha-benchmark"][field] = value
         manifest_fpath = tmp_path / f"{field}.json"
-        manifest_fpath.write_bytes(orjson.dumps(payload))
+        manifest_fpath.write_bytes(json_codec.dumps(payload))
 
         with pytest.raises(ConfigError, match=message):
             BatchStatusTracker(manifest_fpath, rows)
@@ -335,7 +335,7 @@ class TestBatchManifest:
         payload = manifest_payload(rows)
         payload["members"][" "] = payload["members"].pop("alpha-benchmark")
         manifest_fpath = tmp_path / "batch_manifest.json"
-        manifest_fpath.write_bytes(orjson.dumps(payload))
+        manifest_fpath.write_bytes(json_codec.dumps(payload))
 
         with pytest.raises(ConfigError, match="benchmark slugs must not be blank"):
             BatchStatusTracker(manifest_fpath, rows)
@@ -463,7 +463,7 @@ class TestBatchStatusTracker:
         failures = [{**rows[1], "_ng_failure_class": "agent_request_failed"}]
         metrics_fpath = tmp_path / "rollouts_aggregate_metrics.json"
         metrics_fpath.write_bytes(
-            orjson.dumps(
+            json_codec.dumps(
                 [
                     {
                         AGENT_REF_KEY_NAME: {"name": "alpha"},
@@ -513,7 +513,7 @@ class TestBatchStatusTracker:
         tracker = BatchStatusTracker(manifest_fpath, rows)
         metrics_fpath = tmp_path / "metrics.json"
         metrics_fpath.write_bytes(
-            orjson.dumps(
+            json_codec.dumps(
                 [
                     {
                         AGENT_REF_KEY_NAME: {"name": "alpha"},
@@ -551,10 +551,10 @@ class TestBatchStatusTracker:
         "payload",
         [
             b"{",
-            orjson.dumps({}),
-            orjson.dumps(["not-an-entry"]),
-            orjson.dumps([{}]),
-            orjson.dumps(
+            json_codec.dumps({}),
+            json_codec.dumps(["not-an-entry"]),
+            json_codec.dumps([{}]),
+            json_codec.dumps(
                 [
                     {AGENT_REF_KEY_NAME: {"name": "alpha"}},
                     {AGENT_REF_KEY_NAME: {"name": "alpha"}},
@@ -577,13 +577,13 @@ class TestBatchStatusTracker:
         rows = [materialized_row("alpha", "source", 0, 0)]
         tracker = BatchStatusTracker(write_manifest(tmp_path / "batch_manifest.json", rows), rows)
         metrics_fpath = tmp_path / "metrics.json"
-        metrics_fpath.write_bytes(orjson.dumps([{AGENT_REF_KEY_NAME: {"name": "beta"}}]))
+        metrics_fpath.write_bytes(json_codec.dumps([{AGENT_REF_KEY_NAME: {"name": "beta"}}]))
 
         missing = tracker.build_status(rows, [], aggregate_metrics_fpath=metrics_fpath)
         assert missing["members"]["alpha"][AGGREGATION_ERROR_KEY] == {"type": "MissingAggregateMetricsEntry"}
 
         metrics_fpath.write_bytes(
-            orjson.dumps(
+            json_codec.dumps(
                 [
                     {
                         AGENT_REF_KEY_NAME: {"name": "alpha"},
@@ -616,7 +616,7 @@ def test_run_status_needs_no_manifest_or_uniform_repeat_policy(tmp_path: Path) -
     assert tracker.write_status([], [], force=True)
     assert tracker.write_status([rows[0]], failures)
     assert not tracker.write_status([rows[0]], failures)
-    status = orjson.loads(tracker.status_fpath.read_bytes())
+    status = json_codec.loads(tracker.status_fpath.read_bytes())
     assert status["members"]["a"] == {
         "expected_rollout_count": 2,
         "completed_rollout_count": 1,
@@ -628,7 +628,7 @@ def test_run_status_needs_no_manifest_or_uniform_repeat_policy(tmp_path: Path) -
     }
     assert status["members"]["b"]["remaining_rollout_count"] == 1
     tracker.write_status(rows, failures, aggregation_deferred=True, force=True)
-    status = orjson.loads(tracker.status_fpath.read_bytes())
+    status = json_codec.loads(tracker.status_fpath.read_bytes())
     assert status["members"]["a"]["failures_by_class"] == {}
     assert status["members"]["a"]["remaining_rollout_count"] == 0
     assert status["members"]["a"]["aggregation_status"] == "deferred"
@@ -669,7 +669,7 @@ def test_disabled_run_status_replaces_previous_counts_once(tmp_path, monkeypatch
     rows = [materialized_row("server", "", 0, 0)]
     tracker = batch_status.RunStatusTracker(tmp_path / "status.json", rows)
     assert tracker.write_status([], [], force=True)
-    old = orjson.loads(tracker.status_fpath.read_bytes())
+    old = json_codec.loads(tracker.status_fpath.read_bytes())
     writes = []
     original = batch_status._atomic_write_json
 
@@ -679,7 +679,7 @@ def test_disabled_run_status_replaces_previous_counts_once(tmp_path, monkeypatch
 
     monkeypatch.setattr(batch_status, "_atomic_write_json", write)
     assert not tracker.write_status([materialized_row("real_agent", "", 0, 0)], [], force=True)
-    status = orjson.loads(tracker.status_fpath.read_bytes())
+    status = json_codec.loads(tracker.status_fpath.read_bytes())
     assert status["tracking"] == "disabled"
     assert status["reason"] == "ConfigError"
     assert status["updated_at"] >= old["updated_at"]
@@ -732,7 +732,7 @@ def test_run_status_follows_the_latest_execution_like_the_health_check(
 
     tracker.write_status([], failures, force=True)
 
-    assert orjson.loads(tracker.status_fpath.read_bytes())["members"]["a"]["failures_by_class"] == failures_left
+    assert json_codec.loads(tracker.status_fpath.read_bytes())["members"]["a"]["failures_by_class"] == failures_left
 
 
 @pytest.mark.parametrize(

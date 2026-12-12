@@ -8,7 +8,6 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import httpx
-import orjson
 import pytest
 from fastapi.testclient import TestClient
 from omegaconf import OmegaConf
@@ -36,6 +35,7 @@ from nemo_gym.server_runtime import (
     SingleAgentTurnRequest,
     SingleAgentTurnTaskInput,
 )
+from nemo_gym.utils import json_codec
 
 
 class _Cookie:
@@ -60,7 +60,7 @@ class _Response:
     cookies = {"session": _Cookie()}
 
     def __init__(self, body: dict, headers: dict | None = None) -> None:
-        self.body = orjson.dumps(body)
+        self.body = json_codec.dumps(body)
         self.headers = headers or {}
 
     async def read(self) -> bytes:
@@ -89,7 +89,7 @@ class _Client(ServerClient):
     async def post(self, server_name: str, url_path: str, **kwargs) -> _Response:
         self.calls.append((server_name, url_path, kwargs))
         response = self.responses.pop(0)
-        payload = orjson.loads(response.body)
+        payload = json_codec.loads(response.body)
         body = kwargs.get("json")
         if url_path == "/seed_session" and "resources_session_id" in body:
             payload["resources_session_id"] = body["resources_session_id"]
@@ -322,7 +322,7 @@ def test_a_rows_sampling_values_reach_the_agents_activation_url() -> None:
     segment = encode_model_sampling(ModelCallSampling(**sampling))
     assert client.calls[2][1] == f"/ng-rollout/trained/ng-sampling/{segment}/v1/responses"
     # The task the agent and the Resources Server see is unchanged.
-    assert "_ng_model_sampling" not in orjson.dumps(client.calls[0][2]["json"]).decode()
+    assert "_ng_model_sampling" not in json_codec.dumps(client.calls[0][2]["json"]).decode()
 
 
 @pytest.mark.parametrize("task_id_field", ["task_id", "problem_id", "instance_id"])
@@ -640,7 +640,7 @@ async def test_protocol_failure_metadata_survives_collection(
                 "task_input": {"responses_create_params": {"input": "task"}, "task_data": {}},
             }
         )
-        source.write_bytes(orjson.dumps(row) + b"\n")
+        source.write_bytes(json_codec.dumps(row) + b"\n")
         output = tmp_path / "rollouts.jsonl"
         with pytest.raises(RuntimeError, match="has no score to report"):
             await collection.RolloutCollectionHelper().run_from_config(

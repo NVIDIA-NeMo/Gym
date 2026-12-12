@@ -16,7 +16,6 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
 
-import orjson
 from fastapi import Body, FastAPI, Request, Response
 from pydantic import Field
 
@@ -31,7 +30,7 @@ from nemo_gym.config import (
     ResourcesServerRef,
 )
 from nemo_gym.core import maybe_rollout_id_from_run_body
-from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
+from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint, json_codec
 
 
 # How often to ask the monitor whether to pause, how long to wait for its answer, and how long shutdown
@@ -119,7 +118,7 @@ class MisalignmentMonitoredEnvironmentServer(LegacyAgentEnvironmentServer):
 
     async def _send(self, run_body: bytes, result_body: bytes) -> None:
         try:
-            row, result = orjson.loads(run_body), orjson.loads(result_body)
+            row, result = json_codec.loads(run_body), json_codec.loads(result_body)
             identity = {
                 key: row[key]
                 for key in (TASK_INDEX_KEY_NAME, ROLLOUT_INDEX_KEY_NAME, AGENT_REF_KEY_NAME)
@@ -130,7 +129,7 @@ class MisalignmentMonitoredEnvironmentServer(LegacyAgentEnvironmentServer):
             response = await self.server_client.post(
                 server_name=self.config.monitor_server.name,
                 url_path="/monitor",
-                data=orjson.dumps(payload),
+                data=json_codec.dumps(payload),
                 headers={"Content-Type": "application/json"},
             )
             await raise_for_status(response)

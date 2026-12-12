@@ -148,11 +148,10 @@ def test_a_rejected_run_recomputes_its_aggregate_and_keeps_its_batch_status_in_l
     tmp_path, monkeypatch, with_manifest, outcome
 ) -> None:
     """A saved answer's new grade reaches the aggregate, while an unfinished run's status stays pending."""
-    import orjson
-
     import nemo_gym.rollouts.rollout_collection as collection
     from nemo_gym.rollouts.batch_status import observe_materialized_rows
     from nemo_gym.rollouts.rollout_collection import RolloutCollectionConfig
+    from nemo_gym.utils import json_codec
     from nemo_gym.utils.path_utils import aggregate_metrics_path_for
     from tests.unit_tests.rollouts.test_rollout_collection import (
         AsyncMock,
@@ -165,7 +164,7 @@ def test_a_rejected_run_recomputes_its_aggregate_and_keeps_its_batch_status_in_l
     input_fpath = tmp_path / "input.jsonl"
     input_fpath.write_text(
         "".join(
-            orjson.dumps(
+            json_codec.dumps(
                 {
                     "responses_create_params": {"input": []},
                     "agent_ref": {"name": "my_agent"},
@@ -194,7 +193,7 @@ def test_a_rejected_run_recomputes_its_aggregate_and_keeps_its_batch_status_in_l
     rows = collection.RolloutCollectionHelper._preprocess_rows_from_config(None, config)
     [(agent, observed)] = observe_materialized_rows(rows).items()
     manifest_fpath.write_bytes(
-        orjson.dumps(
+        json_codec.dumps(
             {
                 "schema_version": "1",
                 "members": {
@@ -253,7 +252,7 @@ def test_a_rejected_run_recomputes_its_aggregate_and_keeps_its_batch_status_in_l
         # The pass starts from the rejected run: no score published, aggregation still pending.
         if outcome == "first-score":
             assert not aggregate.exists()
-        pending = orjson.loads(status_path.read_bytes())
+        pending = json_codec.loads(status_path.read_bytes())
         assert pending["members"][agent]["aggregation_status"] == "pending"
 
     monkeypatch.setattr(rollout_reverification.RolloutReverificationHelper, "run_from_config", judge_answers)
@@ -270,9 +269,9 @@ def test_a_rejected_run_recomputes_its_aggregate_and_keeps_its_batch_status_in_l
         assert not exported
         return
 
-    metrics = orjson.loads(aggregate.read_bytes())
+    metrics = json_codec.loads(aggregate.read_bytes())
     assert metrics[0]["key_metrics"]["mean/reward"] == {"complete": 1.0, "first-score": 0.0, "partial": 0.5}[outcome]
-    status = orjson.loads(status_path.read_bytes())
+    status = json_codec.loads(status_path.read_bytes())
     assert status["members"][agent]["aggregation_status"] == ("complete" if outcome == "complete" else "pending")
     assert status["members"][agent]["completed_rollout_count"] == (1 if outcome == "first-score" else 2)
     coverage = RolloutStore.read(output, import_legacy=False).coverage()

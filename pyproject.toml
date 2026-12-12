@@ -224,10 +224,6 @@ dependencies = [
     # License: Apache 2.0 https://github.com/huggingface/datasets/blob/main/LICENSE
     "datasets",
 
-    # orjson: JSON library for faster serialization/deserialization
-    # Updated: Tue Sep 29, 2026 with orjson>=3.11.6 (CVE mitigation: unbounded recursion on deeply nested JSON)
-    # License: Apache 2.0 https://github.com/ijl/orjson/blob/fb3eb1f729c7e7b019f780af5695722c99c7c695/LICENSE-APACHE
-    "orjson>=3.11.6",
 
     # urllib3: HTTP client library (transitive dependency, pinned for security)
     # Updated: Tue Sep 30, 2026 with urllib3>=2.8.0 (CVE mitigation)

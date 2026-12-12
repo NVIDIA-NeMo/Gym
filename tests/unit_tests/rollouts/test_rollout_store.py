@@ -21,7 +21,6 @@ import tracemalloc
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
-import orjson
 import pytest
 
 from nemo_gym.config.config_types import ConfigError
@@ -38,6 +37,7 @@ from nemo_gym.rollouts.rollout_recovery import (
     manifest_path_for,
 )
 from nemo_gym.rollouts.rollout_store import RolloutStore, incomplete_run_export_error
+from nemo_gym.utils import json_codec
 from nemo_gym.utils.path_utils import failures_path_for, rerun_masked_journal_path_for
 from tests.unit_tests.artifacts.test_rollout_rows import DATA_URL, REFERENCE, request_with
 
@@ -46,7 +46,7 @@ from tests.unit_tests.artifacts.test_rollout_rows import DATA_URL, REFERENCE, re
 def prepared_run(tmp_path):
     rows = [{"_ng_task_index": i, "_ng_rollout_index": 0, "agent_ref": {"name": "agent"}} for i in range(2)]
     source = tmp_path / "source.jsonl"
-    source.write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in rows))
+    source.write_bytes(b"".join(json_codec.dumps(row) + b"\n" for row in rows))
     prepare = Mock(
         side_effect=lambda: (
             rows,
@@ -112,7 +112,7 @@ def test_a_failed_rollout_runs_again_with_its_full_input(tmp_path):
     # A retry takes its request from the run's materialized inputs, never from the shortened failure row.
     rows = [{"_ng_task_index": 0, "_ng_rollout_index": 0, "responses_create_params": request_with(DATA_URL)}]
     source = tmp_path / "source.jsonl"
-    source.write_bytes(orjson.dumps(rows[0]) + b"\n")
+    source.write_bytes(json_codec.dumps(rows[0]) + b"\n")
     output = tmp_path / "rollouts.jsonl"
 
     def prepare():
@@ -136,7 +136,7 @@ def test_an_unstarted_row_is_saved_without_inline_media(prepared_run):
         store.record_unstarted(row | {"_ng_omitted_rollout": True, "responses_create_params": request_with(DATA_URL)})
 
     [line] = failures_path_for(output).read_bytes().splitlines()
-    assert orjson.loads(line)["responses_create_params"] == request_with(REFERENCE)
+    assert json_codec.loads(line)["responses_create_params"] == request_with(REFERENCE)
 
 
 def test_a_fresh_run_does_not_inherit_an_earlier_runs_rerun_approvals(prepared_run):
@@ -147,7 +147,7 @@ def test_a_fresh_run_does_not_inherit_an_earlier_runs_rerun_approvals(prepared_r
         pass
     # An earlier run at this path approved running its masked attempt 0 of rollout (0, 0) again.
     rerun_masked_journal_path_for(output).write_text(
-        orjson.dumps({"reason": "r", "identities": [{"identity": [0, 0], "attempt": 0, "attempts": 1}]}).decode()
+        json_codec.dumps({"reason": "r", "identities": [{"identity": [0, 0], "attempt": 0, "attempts": 1}]}).decode()
         + "\n"
     )
     assert load_rerun_masked_approvals(output) == frozenset({(0, 0, 0)})
@@ -292,11 +292,11 @@ def test_large_history_retains_offsets_instead_of_trajectories(prepared_run, reo
 def test_indexed_legacy_attempts_preserve_migration_without_rewriting(prepared_run):
     output, prepare = prepared_run
     rows, _ = prepare()
-    materialized_path_for(output).write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in rows))
+    materialized_path_for(output).write_bytes(b"".join(json_codec.dumps(row) + b"\n" for row in rows))
     first = rows[0] | {"response": {"output_text": "snow: 雪"}, "reward": 0.0, "_ng_attempt_index": 0}
     second = first | {"reward": 1.0}
-    raw_first = orjson.dumps(first) + b"\n"
-    raw_second = orjson.dumps(second)  # Complete JSON without a final newline remains readable.
+    raw_first = json_codec.dumps(first) + b"\n"
+    raw_second = json_codec.dumps(second)  # Complete JSON without a final newline remains readable.
     original = b"\n" + raw_first + b"  \n" + raw_second
     output.write_bytes(original)
 
@@ -316,9 +316,9 @@ def test_indexed_legacy_attempts_preserve_migration_without_rewriting(prepared_r
 def test_legacy_import_preserves_artifacts_and_does_not_require_original_source(prepared_run):
     output, prepare = prepared_run
     rows, _ = prepare()
-    materialized_path_for(output).write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in rows))
+    materialized_path_for(output).write_bytes(b"".join(json_codec.dumps(row) + b"\n" for row in rows))
     old_result = rows[0] | {"reward": 0.0, "response": {}}
-    output.write_bytes(orjson.dumps(old_result) + b"\n")
+    output.write_bytes(json_codec.dumps(old_result) + b"\n")
     prepare.reset_mock()
     prepare.side_effect = AssertionError("Original dataset no longer exists")
     original = output.read_bytes()
@@ -416,7 +416,7 @@ def test_unsafe_import_rejects_foreign_run_mixtures(prepared_run, remove_manifes
             store.record_outcome(row | {"reward": 0.0, "response": {}})
     records = list(read_records(output))
     records[1]["_ng_run_id"] = "foreign"
-    output.write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in records))
+    output.write_bytes(b"".join(json_codec.dumps(row) + b"\n" for row in records))
     journal_path_for(output).unlink(missing_ok=True)
     if remove_manifest:
         manifest_path_for(output).unlink()
@@ -429,10 +429,10 @@ def test_unsafe_import_rejects_foreign_run_mixtures(prepared_run, remove_manifes
 def test_legacy_conflicting_attempts_and_failure_in_main_remain_readable(prepared_run):
     output, prepare = prepared_run
     rows, _ = prepare()
-    materialized_path_for(output).write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in rows))
+    materialized_path_for(output).write_bytes(b"".join(json_codec.dumps(row) + b"\n" for row in rows))
     failure = rows[0] | {"_ng_attempt_index": 0, "_ng_failure_class": "judge_failed"}
     result = rows[0] | {"_ng_attempt_index": 0, "reward": 1.0, "response": {}}
-    output.write_bytes(orjson.dumps(failure) + b"\n" + orjson.dumps(result) + b"\n")
+    output.write_bytes(json_codec.dumps(failure) + b"\n" + json_codec.dumps(result) + b"\n")
     before = snapshot(output)
     store = RolloutStore.read(output)
     assert store.selected("success") == [result | {"_ng_attempt_index": 1}]
@@ -448,7 +448,7 @@ def test_legacy_omitted_rollout_rows_keep_the_latest_execution(prepared_run):
     """
     output, prepare = prepared_run
     rows, _ = prepare()
-    materialized_path_for(output).write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in rows))
+    materialized_path_for(output).write_bytes(b"".join(json_codec.dumps(row) + b"\n" for row in rows))
     output.write_bytes(b"")
     omitted = {"_ng_no_persist": True, "_ng_omitted_rollout": True}
     sidecar = [
@@ -457,7 +457,7 @@ def test_legacy_omitted_rollout_rows_keep_the_latest_execution(prepared_run):
         rows[1] | {"_ng_failure_class": "judge_failed"},
         rows[1] | omitted | {"_ng_failure_class": "cancelled", "_ng_dispatch_drained": True},
     ]
-    failures_path_for(output).write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in sidecar))
+    failures_path_for(output).write_bytes(b"".join(json_codec.dumps(row) + b"\n" for row in sidecar))
 
     store = RolloutStore.read(output)
 
@@ -479,7 +479,7 @@ def test_atomic_metadata_preserves_sharing_permissions(tmp_path):
     output.chmod(0o640)
     atomic_write_json(output, {"generation": 2})
     assert output.stat().st_mode & 0o777 == 0o640
-    assert orjson.loads(output.read_bytes()) == {"generation": 2}
+    assert json_codec.loads(output.read_bytes()) == {"generation": 2}
 
 
 def test_failed_atomic_publication_keeps_prior_metadata(tmp_path, monkeypatch):
@@ -558,7 +558,7 @@ def test_unsafe_rebuild_does_not_hide_other_corruption(prepared_run, corruption)
         records[1]["_ng_run_id"] = "other-run"
     elif corruption == "conflict":
         records.append(records[0] | {"reward": 0.0})
-    output.write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in records))
+    output.write_bytes(b"".join(json_codec.dumps(row) + b"\n" for row in records))
     before = snapshot(output)
     with pytest.raises(ConfigError):
         RolloutStore.start_or_resume(output, prepare, resume=True, allow_unsafe=True)
@@ -594,7 +594,7 @@ def test_exhaustion_counts_failures_but_not_interruptions_terminal_or_completed(
     assert (report["failed"], report["missing"], report["not_started"], report["attempts"]) == (2, 1, 1, 5)
     from nemo_gym.rollouts.rollout_records import coverage_path_for
 
-    assert orjson.loads(coverage_path_for(output).read_bytes())["failure_budget_exhausted"] == expected_exhausted
+    assert json_codec.loads(coverage_path_for(output).read_bytes())["failure_budget_exhausted"] == expected_exhausted
 
 
 @pytest.mark.parametrize("alias", [False, True])
@@ -678,7 +678,7 @@ def test_nested_failure_must_agree_with_saved_envelope(prepared_run, mismatch):
         with pytest.raises(ConfigError, match="inconsistent"):
             store.record_outcome(result)
         assert snapshot(output) == before
-    failures_path_for(output).write_bytes(orjson.dumps(result) + b"\n")
+    failures_path_for(output).write_bytes(json_codec.dumps(result) + b"\n")
     before = snapshot(output)
     with pytest.raises(ConfigError, match="inconsistent"):
         RolloutStore.read(output)
@@ -718,7 +718,7 @@ async def test_source_alias_uses_the_same_selected_history(prepared_run, monkeyp
         )
     )
     assert aggregate.call_args.args[0] == []
-    report = orjson.loads(coverage_path_for(destination).read_bytes())
+    report = json_codec.loads(coverage_path_for(destination).read_bytes())
     assert report["successful"] == 0 and report["not_started"] == report["missing"] == 1 and len(report["shards"]) == 1
     assert all((output.parent / name).read_bytes() == data for name, data in before.items())
 
@@ -781,7 +781,7 @@ async def test_missing_zero_uses_latest_attempt_without_changing_recovery(prepar
     zeros = [row for row in supplied if "reward" in row]
     assert [(row["_ng_task_index"], row["reward"]) for row in zeros] == [(0, 0.0)]
     assert len(supplied) == (2 if other == "unscored" else 1)
-    report = orjson.loads(coverage_path_for(merged).read_bytes())
+    report = json_codec.loads(coverage_path_for(merged).read_bytes())
     assert (report["expected"], report["missing"], report["imputed"], report["scored"]) == (2, 1, 1, 1)
     assert report["failures_counted_as_zero"] == 0
     assert not report["complete"]
@@ -819,7 +819,7 @@ async def test_missing_zero_keeps_separate_journal_run_identities(prepared_run, 
     supplied = metrics.await_args.args[0]
     assert len(supplied) == 4
     assert sum(row["reward"] for row in supplied) == 1.0
-    report = orjson.loads(coverage_path_for(merged).read_bytes())
+    report = json_codec.loads(coverage_path_for(merged).read_bytes())
     assert (report["expected"], report["successful"], report["imputed"], report["not_started"]) == (4, 1, 3, 3)
     assert not report["complete"]
 
@@ -864,7 +864,7 @@ def test_live_snapshot_does_not_relax_reservation_validation(prepared_run):
     with RolloutStore.start_or_resume(output, prepare, resume=False) as writer:
         row = writer.pending(3)[0]
         with output.open("ab") as file:
-            file.write(orjson.dumps(row | {"reward": 1.0}) + b"\n")
+            file.write(json_codec.dumps(row | {"reward": 1.0}) + b"\n")
         with pytest.raises(ConfigError, match="no reserved attempt"):
             RolloutStore.read(output)
 
@@ -1050,11 +1050,11 @@ def test_resubmit_legacy_main_file_failures_match_offline_budget(prepared_run, m
     monkeypatch.setenv("NEMO_GYM_MAX_ROLLOUT_ATTEMPTS", "1")
     output, prepare = prepared_run
     rows, _ = prepare()
-    materialized_path_for(output).write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in rows))
+    materialized_path_for(output).write_bytes(b"".join(json_codec.dumps(row) + b"\n" for row in rows))
     output.write_bytes(
-        orjson.dumps(rows[0] | {"_ng_failure_class": "agent_run_error"})
+        json_codec.dumps(rows[0] | {"_ng_failure_class": "agent_run_error"})
         + b"\n"
-        + orjson.dumps(rows[1] | {"reward": 1.0})
+        + json_codec.dumps(rows[1] | {"reward": 1.0})
         + b"\n"
     )
     with RolloutStore.start_or_resume(output, prepare, resume=True, allow_unsafe=True, resubmit=True) as store:
@@ -1101,7 +1101,7 @@ def test_saved_retry_cap_drives_resume_exporters_and_health(prepared_run, monkey
     output, prepare = prepared_run
     rows, _ = prepare()
     rows.extend({"_ng_task_index": i, "_ng_rollout_index": 0, "agent_ref": {"name": "agent"}} for i in range(2, 5))
-    (output.parent / "source.jsonl").write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in rows))
+    (output.parent / "source.jsonl").write_bytes(b"".join(json_codec.dumps(row) + b"\n" for row in rows))
     monkeypatch.setenv("NEMO_GYM_MAX_ROLLOUT_ATTEMPTS", "1")
     with RolloutStore.start_or_resume(output, prepare, resume=False) as store:
         success, failure, omitted, interrupted, _ = store.pending()
@@ -1131,7 +1131,7 @@ def test_saved_retry_cap_drives_resume_exporters_and_health(prepared_run, monkey
     assert "final failures" not in " ".join(full["unhealthy_reasons"])
     monkeypatch.setattr(RolloutStore, "read", lambda *a, **kw: pytest.fail("SIGTERM must not reload trajectories"))
     summary = write_provisional_summary(output, {(0, 0)}, limits=limits, run_coverage=coverage)
-    provisional = orjson.loads(summary.read_bytes())["run"]["artifacts"]
+    provisional = json_codec.loads(summary.read_bytes())["run"]["artifacts"]
     for key in ("expected", "failed", "missing", "not_started", "omitted", "unhealthy_reasons"):
         assert provisional[key] == full[key]
 
@@ -1183,7 +1183,7 @@ def test_newer_unknown_attempt_supersedes_failure_in_health(prepared_run):
 def test_older_manifest_records_retry_cap_on_first_validated_resume(prepared_run, monkeypatch):
     output, prepare = prepared_run
     RolloutStore.start_or_resume(output, prepare, resume=False)
-    saved = orjson.loads(manifest_path_for(output).read_bytes())
+    saved = json_codec.loads(manifest_path_for(output).read_bytes())
     saved.pop("max_rollout_attempts")
     atomic_write_json(manifest_path_for(output), saved)
     monkeypatch.setenv("NEMO_GYM_MAX_ROLLOUT_ATTEMPTS", "5")
@@ -1223,16 +1223,16 @@ def test_older_manifest_defaults_to_no_timeout_override_until_resumed(prepared_r
         store.record_dispatch(row)
         store.record_outcome(row | {"_ng_failure_class": "timeout_exceeded", "_ng_failure_terminal": True})
     path = manifest_path_for(output)
-    legacy = orjson.loads(path.read_bytes())
+    legacy = json_codec.loads(path.read_bytes())
     legacy.pop("retry_terminal_timeouts")
-    path.write_bytes(orjson.dumps(legacy))
+    path.write_bytes(json_codec.dumps(legacy))
     before = snapshot(output)
     assert RolloutStore.read(output).coverage()["failed_final"] == 1
     assert snapshot(output) == before
     with RolloutStore.start_or_resume(output, prepare, resume=True) as store:
         assert len(store.pending(retry_terminal_timeouts=True)) == 2
     assert RolloutStore.read(output).coverage()["failed_not_final"] == 1
-    assert orjson.loads(path.read_bytes())["retry_terminal_timeouts"] is True
+    assert json_codec.loads(path.read_bytes())["retry_terminal_timeouts"] is True
 
 
 @pytest.mark.parametrize("retry_timeouts", [False, True])
@@ -1245,7 +1245,7 @@ def test_a_producer_final_zero_settles_its_rollout_through_save_and_reload(tmp_p
     output.parent.mkdir()
     inputs = [rollout(task, "agent_a") for task in range(4)]
     source = output.parent / "source.jsonl"
-    source.write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in inputs))
+    source.write_bytes(b"".join(json_codec.dumps(row) + b"\n" for row in inputs))
     manifest = RunManifest.create(source, inputs, {}, {"agent_a": {"responses_api_agents": {"impl": {}}}})
     marker = {"_ng_failure_class": "timeout_exceeded", "_ng_failure_counts_as_zero": True}
     with RolloutStore.start_or_resume(output, lambda: (inputs, manifest), resume=False) as store:
@@ -1281,7 +1281,7 @@ def test_an_interruption_with_no_recorded_cause_stops_automatic_recovery_and_kee
     output.parent.mkdir()
     inputs = [rollout(0, "agent_a"), rollout(1, "agent_a")]
     source = output.parent / "source.jsonl"
-    source.write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in inputs))
+    source.write_bytes(b"".join(json_codec.dumps(row) + b"\n" for row in inputs))
     manifest = RunManifest.create(source, inputs, {}, {"agent_a": {"responses_api_agents": {"impl": {}}}})
     with RolloutStore.start_or_resume(output, lambda: (inputs, manifest), resume=False) as store:
         for row in store.pending():
@@ -1496,7 +1496,7 @@ async def test_offline_dropped_summary_excludes_producer_and_selected_zeros(
     output = tmp_path / "rollouts.jsonl"
     inputs = [{"_ng_task_index": i, "_ng_rollout_index": 0, "agent_ref": {"name": "agent"}} for i in range(3)]
     source = tmp_path / "source.jsonl"
-    source.write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in inputs))
+    source.write_bytes(b"".join(json_codec.dumps(row) + b"\n" for row in inputs))
     manifest = RunManifest.create(source, inputs, {}, {"agent": {"responses_api_agents": {"impl": {}}}})
     with RolloutStore.start_or_resume(output, lambda: (inputs, manifest), resume=False) as store:
         for row in store.pending():
@@ -1527,7 +1527,7 @@ async def test_offline_dropped_summary_excludes_producer_and_selected_zeros(
         )
     )
     assert [row["reward"] for row in metrics.await_args.args[0]] == [1.0, 0.0]
-    report = orjson.loads(coverage_path_for(merged).read_bytes())
+    report = json_codec.loads(coverage_path_for(merged).read_bytes())
     assert report["failures_counted_as_zero"] == 1
     printed = capsys.readouterr().out
     assert "1 judge_failed" in printed
@@ -1550,7 +1550,7 @@ def test_rejudgment_settles_the_saved_judge_failure_without_a_model_attempt(
         store.record_outcome(failure)
     reference = (
         failure.get("_ng_failure_id")
-        or "failure-sha256:" + hashlib.sha256(orjson.dumps(failure, option=orjson.OPT_SORT_KEYS)).hexdigest()
+        or "failure-sha256:" + hashlib.sha256(json_codec.dumps(failure, option=json_codec.OPT_SORT_KEYS)).hexdigest()
     )
     failures_before = failures_path_for(output).read_bytes()
     # A re-judged result carries no failure fields of its own; the failure stays in the observations it retains.
@@ -1774,7 +1774,8 @@ async def test_idless_failed_rejudgments_keep_cold_history_and_spend_once(
             assert ("_ng_failure_id" in selected) == ("_ng_failure_id" in failure_id_fields)
             assert (
                 rejudge_predecessor_id(selected)
-                == "failure-sha256:" + hashlib.sha256(orjson.dumps(selected, option=orjson.OPT_SORT_KEYS)).hexdigest()
+                == "failure-sha256:"
+                + hashlib.sha256(json_codec.dumps(selected, option=json_codec.OPT_SORT_KEYS)).hexdigest()
             )
             with RolloutStore.open_for_rejudgment(output) as store:
                 store.close_rejudgment(identity, pending.operation_id)

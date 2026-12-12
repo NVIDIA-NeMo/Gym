@@ -19,7 +19,6 @@ from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from urllib.parse import urlsplit
 
-import orjson
 import pytest
 from fastapi import Body, FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -51,6 +50,7 @@ from nemo_gym.server_runtime.request_handling.model_sampling import (
     ModelSamplingContextMiddleware,
     ModelSamplingMiddleware,
 )
+from nemo_gym.utils import json_codec
 
 
 def _prefix(sampling: ModelCallSampling | None) -> str:
@@ -579,7 +579,7 @@ class _Agent(SimpleResponsesAPIAgent):
             url_path="/v1/responses",
             json=body.responses_create_params,
         )
-        response = orjson.loads(await policy.read())
+        response = json_codec.loads(await policy.read())
         tool = await self.server_client.post(server_name="resources", url_path="/tool", json={"input": "lookup"})
         await get_response_json(tool)
         verify = await self.server_client.post(
@@ -587,7 +587,7 @@ class _Agent(SimpleResponsesAPIAgent):
             url_path="/verify",
             json={"responses_create_params": body.responses_create_params.model_dump(), "response": response},
         )
-        return BaseVerifyResponse.model_validate(orjson.loads(await verify.read()))
+        return BaseVerifyResponse.model_validate(json_codec.loads(await verify.read()))
 
 
 class _Response:
@@ -649,7 +649,7 @@ async def test_a_rollouts_values_reach_its_agents_calls_and_untrained_callers_ke
 
     verify = await server_client.post(server_name="agent", url_path="/run", json=row)
 
-    assert orjson.loads(await verify.read())["reward"] == 1.0
+    assert json_codec.loads(await verify.read())["reward"] == 1.0
     agent_call, tool_call, judge_call = policy.calls
     assert agent_call["path"] == tool_call["path"] == judge_call["path"] == "/v1/responses"
     if training:

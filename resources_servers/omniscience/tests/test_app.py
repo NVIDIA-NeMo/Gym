@@ -14,7 +14,6 @@
 # limitations under the License.
 from unittest.mock import AsyncMock, MagicMock
 
-import orjson
 import pytest
 from pytest import approx, fixture
 
@@ -27,6 +26,7 @@ from nemo_gym.core import (
     NeMoGymResponseOutputText,
 )
 from nemo_gym.server_runtime import BaseRunRequest
+from nemo_gym.utils import json_codec
 from nemo_gym.verification import JudgeError
 from resources_servers.omniscience.app import (
     OmniscienceConfig,
@@ -224,7 +224,7 @@ class TestOmniscienceServer:
 
         response_mock = AsyncMock()
         response_mock.json = AsyncMock(return_value=self._make_judge_response("A"))
-        response_mock.read = AsyncMock(return_value=orjson.dumps(response_mock.json.return_value))
+        response_mock.read = AsyncMock(return_value=json_codec.dumps(response_mock.json.return_value))
         server_mock.post = AsyncMock(return_value=response_mock)
 
         model_response = self._make_model_response("1989")
@@ -253,7 +253,7 @@ class TestOmniscienceServer:
 
         response_mock = AsyncMock()
         response_mock.json = AsyncMock(return_value=self._make_judge_response("B"))
-        response_mock.read = AsyncMock(return_value=orjson.dumps(response_mock.json.return_value))
+        response_mock.read = AsyncMock(return_value=json_codec.dumps(response_mock.json.return_value))
         server_mock.post = AsyncMock(return_value=response_mock)
 
         model_response = self._make_model_response("1991")
@@ -278,7 +278,7 @@ class TestOmniscienceServer:
 
         response_mock = AsyncMock()
         response_mock.json = AsyncMock(return_value=self._make_judge_response("C"))
-        response_mock.read = AsyncMock(return_value=orjson.dumps(response_mock.json.return_value))
+        response_mock.read = AsyncMock(return_value=json_codec.dumps(response_mock.json.return_value))
         server_mock.post = AsyncMock(return_value=response_mock)
 
         model_response = self._make_model_response("About 28 million")
@@ -304,7 +304,7 @@ class TestOmniscienceServer:
 
         response_mock = AsyncMock()
         response_mock.json = AsyncMock(return_value=self._make_judge_response("D"))
-        response_mock.read = AsyncMock(return_value=orjson.dumps(response_mock.json.return_value))
+        response_mock.read = AsyncMock(return_value=json_codec.dumps(response_mock.json.return_value))
         server_mock.post = AsyncMock(return_value=response_mock)
 
         model_response = self._make_model_response("I don't have enough information to answer this question.")
@@ -330,7 +330,7 @@ class TestOmniscienceServer:
 
         response_mock = AsyncMock()
         response_mock.json = AsyncMock(return_value=self._make_judge_response("A"))
-        response_mock.read = AsyncMock(return_value=orjson.dumps(response_mock.json.return_value))
+        response_mock.read = AsyncMock(return_value=json_codec.dumps(response_mock.json.return_value))
         server_mock.post = AsyncMock(return_value=response_mock)
 
         model_response = self._make_model_response("<think>Let me recall...</think>Pancreas")
@@ -352,7 +352,7 @@ class TestOmniscienceServer:
 
         response_mock = AsyncMock()
         response_mock.json = AsyncMock(return_value=self._make_judge_response("A"))
-        response_mock.read = AsyncMock(return_value=orjson.dumps(response_mock.json.return_value))
+        response_mock.read = AsyncMock(return_value=json_codec.dumps(response_mock.json.return_value))
         server_mock.post = AsyncMock(return_value=response_mock)
 
         model_response = self._make_model_response("Test answer")
@@ -384,7 +384,7 @@ class TestOmniscienceServer:
 
         response_mock = AsyncMock()
         response_mock.json = AsyncMock(return_value=self._make_judge_response("D"))
-        response_mock.read = AsyncMock(return_value=orjson.dumps(response_mock.json.return_value))
+        response_mock.read = AsyncMock(return_value=json_codec.dumps(response_mock.json.return_value))
         server_mock.post = AsyncMock(return_value=response_mock)
 
         # Empty model output
@@ -415,7 +415,7 @@ class TestOmniscienceServer:
 
         response_mock = AsyncMock()
         response_mock.json = AsyncMock(return_value=self._make_judge_response("A"))
-        response_mock.read = AsyncMock(return_value=orjson.dumps(response_mock.json.return_value))
+        response_mock.read = AsyncMock(return_value=json_codec.dumps(response_mock.json.return_value))
         server_mock.post = AsyncMock(return_value=response_mock)
 
         model_response = self._make_model_response("Paris")
@@ -442,7 +442,7 @@ class TestOmniscienceServer:
 
         response_mock = AsyncMock()
         response_mock.json = AsyncMock(return_value=self._make_judge_response("A"))
-        response_mock.read = AsyncMock(return_value=orjson.dumps(response_mock.json.return_value))
+        response_mock.read = AsyncMock(return_value=json_codec.dumps(response_mock.json.return_value))
         server_mock.post = AsyncMock(return_value=response_mock)
 
         model_response = self._make_model_response("Paris")
@@ -464,7 +464,7 @@ class TestOmniscienceServer:
 
         response_mock = AsyncMock()
         response_mock.json = AsyncMock(return_value=self._make_judge_response("D"))
-        response_mock.read = AsyncMock(return_value=orjson.dumps(response_mock.json.return_value))
+        response_mock.read = AsyncMock(return_value=json_codec.dumps(response_mock.json.return_value))
         server_mock.post = AsyncMock(return_value=response_mock)
 
         model_response = self._make_model_response("<think>Let me think about this...")
@@ -516,7 +516,7 @@ class TestOmniscienceServer:
     def _mock_judge_reply(self, server_mock: MagicMock, payload: dict) -> None:
         response_mock = AsyncMock()
         response_mock.json = AsyncMock(return_value=payload)
-        response_mock.read = AsyncMock(return_value=orjson.dumps(payload))
+        response_mock.read = AsyncMock(return_value=json_codec.dumps(payload))
         server_mock.post = AsyncMock(return_value=response_mock)
 
     def _make_request(self, policy_text: str) -> OmniscienceVerifyRequest:
@@ -750,7 +750,7 @@ class TestChatCompletionsJudge:
             "model": "judge_model",
             "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": content}}],
         }
-        reply.read = AsyncMock(return_value=orjson.dumps(body))
+        reply.read = AsyncMock(return_value=json_codec.dumps(body))
         server_mock.post = AsyncMock(return_value=reply)
         return OmniscienceServer(config=config, server_client=server_mock), server_mock
 

@@ -6,13 +6,13 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import aiohttp
-import orjson
 import pytest
 from fastapi import Response
 
 from nemo_gym.config_types import ModelServerRef, ResourcesServerRef
 from nemo_gym.openai_utils import NeMoGymEasyInputMessage, NeMoGymResponseCreateParamsNonStreaming
 from nemo_gym.server_utils import ServerClient
+from nemo_gym.utils import json_codec
 from resources_servers.cuagym.schemas import (
     WebArenaAgentRunRequest,
     WebArenaEnvStateEasyInputMessage,
@@ -37,7 +37,7 @@ class FakeResponse:
         self.ok = True
 
     async def read(self):
-        return orjson.dumps(self.payload)
+        return json_codec.dumps(self.payload)
 
 
 def _task():

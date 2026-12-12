@@ -6,7 +6,6 @@
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
-import orjson
 import pytest
 from pydantic import ValidationError
 
@@ -24,6 +23,7 @@ from nemo_gym.rollout_collection import (
     failures_path_for,
 )
 from nemo_gym.trajectory import AgentInvocation
+from nemo_gym.utils import json_codec
 from responses_api_agents.nooa_agent import sandbox_entrypoint as entrypoint
 from responses_api_agents.nooa_agent.app import NOOAAgent
 from responses_api_agents.nooa_agent.termination import NOOATerminationReason
@@ -100,7 +100,7 @@ async def test_model_rejection_obeys_environment_policy_and_closes(
     )
     assert root.status == "failed"
     assert root.error_type == "GenerationError"
-    assert orjson.loads(response.metadata[AGENT_OUTCOME_METADATA_KEY]) == {
+    assert json_codec.loads(response.metadata[AGENT_OUTCOME_METADATA_KEY]) == {
         "failure_kind": "model_request_error",
         "status_code": status,
     }
@@ -135,10 +135,10 @@ async def test_rejection_policy_respects_collector_attempt_cap(
         output_jsonl_fpath=str(tmp_path / "output.jsonl"),
         resume_from_cache=True,
     )
-    config.materialized_jsonl_fpath.write_bytes(orjson.dumps(key) + b"\n")
+    config.materialized_jsonl_fpath.write_bytes(json_codec.dumps(key) + b"\n")
     Path(config.output_jsonl_fpath).write_bytes(b"")
     failures_path_for(Path(config.output_jsonl_fpath)).write_bytes(
-        (orjson.dumps({**record, **key}) + b"\n") * prior_attempts
+        (json_codec.dumps({**record, **key}) + b"\n") * prior_attempts
     )
     monkeypatch.setenv("NEMO_GYM_MAX_ROLLOUT_ATTEMPTS", "2")
 
@@ -188,7 +188,7 @@ async def test_worker_result_and_checkpoint_preserve_model_status(
     run.return_value = restored
     request = await open_session(instance)
     response = await instance.responses(request, NeMoGymResponseCreateParamsNonStreaming(input="task"))
-    assert orjson.loads(response.metadata[AGENT_OUTCOME_METADATA_KEY]) == {
+    assert json_codec.loads(response.metadata[AGENT_OUTCOME_METADATA_KEY]) == {
         "failure_kind": "model_request_error",
         "status_code": status,
     }

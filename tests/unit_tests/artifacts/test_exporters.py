@@ -19,7 +19,6 @@ from types import SimpleNamespace
 from typing import Any, ClassVar, Optional
 from unittest.mock import MagicMock, call
 
-import orjson
 import pytest
 from mlflow.exceptions import MlflowException
 from mlflow.protos.databricks_pb2 import INVALID_PARAMETER_VALUE
@@ -48,6 +47,7 @@ from nemo_gym.artifacts.exporters.wandb import WandbExporter
 from nemo_gym.artifacts.rollout_rows import NG_FAILURE_CLASS_KEY, NG_NO_PERSIST_KEY
 from nemo_gym.config.config_types import ExporterConfig, MLFlowConfig, WANDBConfig
 from nemo_gym.config.secret_utils import recursively_hide_secrets
+from nemo_gym.utils import json_codec
 
 
 class RecordingConfig(ExporterConfig):
@@ -491,7 +491,7 @@ class TestWandbExporter:
         (payload,) = run.log.call_args.args
         table = payload["Rollouts"]
         assert table.columns == ["Rollout"]
-        assert [orjson.loads(row) for (row,) in table.data] == [{"reward": 1.0}, {"reward": 0.0}]
+        assert [json_codec.loads(row) for (row,) in table.data] == [{"reward": 1.0}, {"reward": 0.0}]
 
     def test_metrics_pass_the_step_through(self, monkeypatch: MonkeyPatch, wandb_config: DictConfig) -> None:
         run = MagicMock()
@@ -787,7 +787,7 @@ class TestMLflowExporter:
         exporter._log_rollouts([{"reward": 1.0}, {"reward": 0.0}])
 
         kwargs = client.log_table.call_args.kwargs
-        assert [orjson.loads(row) for row in kwargs["data"]["Rollout"]] == [{"reward": 1.0}, {"reward": 0.0}]
+        assert [json_codec.loads(row) for row in kwargs["data"]["Rollout"]] == [{"reward": 1.0}, {"reward": 0.0}]
         # log_table rejects any other extension.
         assert kwargs["artifact_file"].endswith(".json")
 
@@ -967,8 +967,8 @@ def _failed_attempt(task: int) -> dict[str, Any]:
 
 
 def _table(client: Any, run_id: str) -> list[dict[str, Any]]:
-    table = orjson.loads(Path(client.download_artifacts(run_id, "rollouts.json")).read_bytes())
-    return [orjson.loads(row[table["columns"].index("Rollout")]) for row in table["data"]]
+    table = json_codec.loads(Path(client.download_artifacts(run_id, "rollouts.json")).read_bytes())
+    return [json_codec.loads(row[table["columns"].index("Rollout")]) for row in table["data"]]
 
 
 class TestMLflowReopenAgainstARealStore:
@@ -997,13 +997,13 @@ class TestMLflowReopenAgainstARealStore:
         second = MLflowExporter(mlflow_store)
         second.setup()
         second.export_rollouts([_rollout(0), _rollout(1), _rollout(2), _failed_attempt(3)])
-        table = orjson.loads(Path(second.client.download_artifacts(second.run_id, "rollouts.json")).read_bytes())
+        table = json_codec.loads(Path(second.client.download_artifacts(second.run_id, "rollouts.json")).read_bytes())
         second_run = second.run_id
         second.teardown()
 
         assert second_run == first_run
 
-        rows = [orjson.loads(row[table["columns"].index("Rollout")]) for row in table["data"]]
+        rows = [json_codec.loads(row[table["columns"].index("Rollout")]) for row in table["data"]]
         assert [(row["_ng_task_index"], NG_FAILURE_CLASS_KEY in row) for row in rows] == [
             (0, False),
             (1, False),

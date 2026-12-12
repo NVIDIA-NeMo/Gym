@@ -15,8 +15,9 @@
 from argparse import ArgumentParser
 from pathlib import Path
 
-import orjson
 from tqdm.auto import tqdm
+
+from nemo_gym.utils import json_codec
 
 
 parser = ArgumentParser()
@@ -28,7 +29,7 @@ args = parser.parse_args()
 print(f"Writing results to `{Path(args.output_jsonl).absolute()}`")
 with open(args.input_jsonl) as f_in, open(args.output_jsonl, "w") as f_out:
     for line in tqdm(f_in):
-        row = orjson.loads(line)
+        row = json_codec.loads(line)
         if row.get("agent_ref", dict()).get("name") != args.agent:
             continue
 

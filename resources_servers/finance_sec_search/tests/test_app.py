@@ -1358,9 +1358,9 @@ class TestRetrieveInformation:
             "doc": 'Revenue {"COGS": 500, "net": 1000} end of report',
         }
 
-        import orjson
+        from nemo_gym.utils import json_codec
 
-        payload = orjson.dumps(
+        payload = json_codec.dumps(
             {
                 "id": "r1",
                 "created_at": 0,
@@ -1410,11 +1410,11 @@ class TestRetrieveInformation:
     @pytest.mark.asyncio
     async def test_large_prompt_sent_to_llm(self, server) -> None:
         """Large prompts are forwarded to the LLM (no client-side size rejection)."""
-        import orjson
+        from nemo_gym.utils import json_codec
 
         server._data_storage[_TEST_SESSION_ID] = {"huge": "x" * 600_000}
         server.config.retrieval_model_server = MagicMock()
-        payload = orjson.dumps(
+        payload = json_codec.dumps(
             {
                 "id": "resp_1",
                 "created_at": 0,
@@ -1501,10 +1501,10 @@ class TestRetrieveInformation:
         branch must surface ``incomplete_details.reason`` so the operator
         can distinguish max-output-token truncation from a model bug.
         """
-        import orjson
+        from nemo_gym.utils import json_codec
 
         server._data_storage[_TEST_SESSION_ID] = {"doc": "Annual Report 2023"}
-        payload = orjson.dumps(
+        payload = json_codec.dumps(
             {
                 "id": "resp_1",
                 "created_at": 0,

@@ -69,7 +69,7 @@ PAYLOADS: dict[str, Any] = {
     "decimal": Decimal("1.5"),
     "object": object(),
     "circular": _circular(),
-    # Deeper than orjson supports, so it takes the slower check.
+    # Deeper than json_codec supports, so it takes the slower check.
     "deep": json.loads("[" * 400 + "]" * 400),
 }
 

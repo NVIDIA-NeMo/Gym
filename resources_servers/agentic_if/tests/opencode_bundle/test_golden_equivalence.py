@@ -4,7 +4,7 @@
 
 ``fixtures/index.json`` lists every fixture; each must match:
 
-- the request body the plugin sends == the recorded outgoing request (``orjson.dumps`` of it);
+- the request body the plugin sends == the recorded outgoing request (``json_codec.dumps`` of it);
 - the reply OpenCode receives == the recorded reply (its SSE text, or compact JSON);
 - refusals: the plugin refuses with the recorded exception type and message and sends nothing (four fixtures
   expect the plugin's wording, which names OpenCode's user prompts, permission configuration and history);
@@ -14,9 +14,9 @@
 import json
 from pathlib import Path
 
-import orjson
 import pytest
 
+from nemo_gym.utils import json_codec
 from resources_servers.agentic_if.opencode_bundle.boundary import compile_boundary
 from resources_servers.agentic_if.task_variants.builder import content_text
 from resources_servers.agentic_if.task_variants.runtime import RuntimeSpec
@@ -80,7 +80,7 @@ def _replay_calls(tmp_path: Path, fixture: dict, entry: dict) -> None:
         if expected["outgoing_request"] is None:
             assert actual["sent"] is None, where
         else:
-            assert actual["sent"] == orjson.dumps(expected["outgoing_request"]).decode(), where
+            assert actual["sent"] == json_codec.dumps(expected["outgoing_request"]).decode(), where
         if expected["error"] is not None and entry.get("returned") == "pass_through":
             # The upstream HTTP error reaches OpenCode unchanged (the fixture recorded a refusal here).
             assert actual["status"] == expected["upstream_reply"]["status"], where
@@ -125,7 +125,7 @@ def _replay_prepare(tmp_path: Path, fixture: dict) -> None:
         assert run.records.issues[-1] == fixture["error"].split(":")[0]
         return
     assert actual["error"] is None
-    assert actual["sent"] == orjson.dumps(fixture["prepared"]["payload"]).decode()
+    assert actual["sent"] == json_codec.dumps(fixture["prepared"]["payload"]).decode()
     observation = run.records.observations[-1]
     assert observation["session_id"] == session and observation["assistant_message_id"] == "msg-prepare"
     assert observation["execution_tools"] == fixture["prepared"]["execution_tools"]

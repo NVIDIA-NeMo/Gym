@@ -17,7 +17,6 @@
 from dataclasses import replace
 from pathlib import Path
 
-import orjson
 import pytest
 import yaml
 from pydantic import ValidationError
@@ -35,6 +34,7 @@ from nemo_gym.eval.comparison.suite.schema import (
     SuiteMetricResult,
     SuiteRunSource,
 )
+from nemo_gym.utils import json_codec
 from nemo_gym.utils.path_utils import aggregate_metrics_path_for, materialized_path_for
 
 
@@ -74,14 +74,14 @@ def _write_run(
             for task in tasks
         ],
     }
-    aggregate_metrics_path_for(rollouts).write_bytes(orjson.dumps([entry]))
+    aggregate_metrics_path_for(rollouts).write_bytes(json_codec.dumps([entry]))
     if write_inputs:
         rows = [
             {"agent_ref": {"name": AGENT}, "_ng_task_index": task, "_ng_rollout_index": repeat}
             for task in (planned_tasks if planned_tasks is not None else tasks)
             for repeat in range(len(values))
         ]
-        materialized_path_for(rollouts).write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in rows))
+        materialized_path_for(rollouts).write_bytes(b"".join(json_codec.dumps(row) + b"\n" for row in rows))
     return str(rollouts)
 
 
@@ -116,9 +116,9 @@ def _pair(tmp_path: Path, name: str, baseline: list[dict[str, float]], candidate
 
 def _edit_entry(rollouts: str, update) -> None:
     path = aggregate_metrics_path_for(Path(rollouts))
-    entries = orjson.loads(path.read_bytes())
+    entries = json_codec.loads(path.read_bytes())
     update(entries[0])
-    path.write_bytes(orjson.dumps(entries))
+    path.write_bytes(json_codec.dumps(entries))
 
 
 def _write_routed_run(
@@ -159,8 +159,8 @@ def _write_routed_run(
             for task in tasks
             for repeat in range(len(values))
         )
-    aggregate_metrics_path_for(rollouts).write_bytes(orjson.dumps(entries))
-    materialized_path_for(rollouts).write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in rows))
+    aggregate_metrics_path_for(rollouts).write_bytes(json_codec.dumps(entries))
+    materialized_path_for(rollouts).write_bytes(b"".join(json_codec.dumps(row) + b"\n" for row in rows))
     return str(rollouts)
 
 
@@ -312,9 +312,9 @@ def test_all_single_repeat_cells_fail_with_exclusion_reason(tmp_path: Path) -> N
 def test_multiple_agents_require_explicit_selection(tmp_path: Path) -> None:
     pair = _pair(tmp_path, "run", _values(0.2, 0.4), _values(0.4, 0.6))
     metrics = aggregate_metrics_path_for(Path(pair["baseline"]["rollouts"]))
-    entries = orjson.loads(metrics.read_bytes())
+    entries = json_codec.loads(metrics.read_bytes())
     other = dict(entries[0]) | {"agent_ref": {"name": "other_agent"}}
-    metrics.write_bytes(orjson.dumps([*entries, other]))
+    metrics.write_bytes(json_codec.dumps([*entries, other]))
     path = _manifest(tmp_path, benchmarks={"test": {"metrics": [_scale()]}}, models={"model": {"test": pair}})
     with pytest.raises(ConfigError, match="multiple aggregate entries.*set 'agent'.*'environment_server'"):
         _compare(path)
@@ -483,9 +483,9 @@ def test_server_filtering_reports_missing_tasks_only_for_selected_server(tmp_pat
         ],
     )
     aggregate_path = aggregate_metrics_path_for(Path(candidate))
-    entries = orjson.loads(aggregate_path.read_bytes())
+    entries = json_codec.loads(aggregate_path.read_bytes())
     entries[0 if missing_server == "selected" else 1]["group_level_metrics"].pop()
-    aggregate_path.write_bytes(orjson.dumps(entries))
+    aggregate_path.write_bytes(json_codec.dumps(entries))
     path = _manifest(
         tmp_path,
         benchmarks={"bird": {"metrics": [_scale()]}},
@@ -531,7 +531,7 @@ def test_stamped_rows_use_server_while_unstamped_rows_keep_agent_fallback(tmp_pa
         {"agent_ref": {"name": "mcqa_agent"}, "_ng_task_index": 4},
     ]
     materialized_path_for(Path(rollouts)).write_bytes(
-        b"".join(orjson.dumps(row | {"_ng_rollout_index": repeat}) + b"\n" for row in rows for repeat in (0, 1))
+        b"".join(json_codec.dumps(row | {"_ng_rollout_index": repeat}) + b"\n" for row in rows for repeat in (0, 1))
     )
     run = load_suite_run(SuiteRunSource(rollouts=Path(rollouts)), directory=tmp_path)
     assert run.planned_tasks_by_repeat == {0: frozenset((0, 1, 2)), 1: frozenset((0, 1, 2))}
@@ -540,8 +540,10 @@ def test_stamped_rows_use_server_while_unstamped_rows_keep_agent_fallback(tmp_pa
 def test_unstamped_aggregate_cannot_claim_server_stamped_inputs(tmp_path: Path) -> None:
     rollouts = _write_run(tmp_path, _values(0.2, 0.4))
     inputs = materialized_path_for(Path(rollouts))
-    rows = [orjson.loads(line) | {"_ng_environment_server": "bird_env"} for line in inputs.read_bytes().splitlines()]
-    inputs.write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in rows))
+    rows = [
+        json_codec.loads(line) | {"_ng_environment_server": "bird_env"} for line in inputs.read_bytes().splitlines()
+    ]
+    inputs.write_bytes(b"".join(json_codec.dumps(row) + b"\n" for row in rows))
     with pytest.raises(ConfigError, match="Cannot match stamped materialized inputs.*has no _ng_environment_server"):
         load_suite_run(SuiteRunSource(rollouts=Path(rollouts)), directory=tmp_path)
 
@@ -854,7 +856,7 @@ def test_companion_inventory_follows_relative_rollout_path_and_ignores_other_age
         for task in tasks
         for repeat in (0, 1)
     ]
-    inventory.write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in rows))
+    inventory.write_bytes(b"".join(json_codec.dumps(row) + b"\n" for row in rows))
     path = _manifest(tmp_path, benchmarks={"test": {"metrics": [_scale()]}}, models={"model": {"test": pair}})
     unrelated_directory = tmp_path / "unrelated"
     unrelated_directory.mkdir()
@@ -906,7 +908,7 @@ def test_different_plans_suppress_intervals_when_recorded_task_groups_are_unavai
         for task in (2, 3)
         for repeat in (0, 1)
     ]
-    inventory.write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in rows))
+    inventory.write_bytes(b"".join(json_codec.dumps(row) + b"\n" for row in rows))
     result = _compare(path)
     cell = next(cell for cell in result.cells if cell.benchmark == "different_plan")
     complete = next(cell for cell in result.cells if cell.benchmark == "complete")
@@ -955,9 +957,9 @@ def test_differing_repeat_plans_suppress_intervals_with_partial_recorded_identit
         rows = [
             row
             for line in inventory.read_bytes().splitlines()
-            if (row := orjson.loads(line))["_ng_task_index"] != 1 or row["_ng_rollout_index"] != 0
+            if (row := json_codec.loads(line))["_ng_task_index"] != 1 or row["_ng_rollout_index"] != 0
         ]
-        inventory.write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in rows))
+        inventory.write_bytes(b"".join(json_codec.dumps(row) + b"\n" for row in rows))
     result = _compare(path)
     cell = result.cells[0]
     note = "Planned task sets differ between repeats."

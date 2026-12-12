@@ -6,7 +6,6 @@
 from pathlib import Path
 from statistics import mean, variance
 
-import orjson
 import pytest
 from scipy.stats import ttest_ind
 
@@ -14,6 +13,7 @@ from nemo_gym.config.config_types import ConfigError
 from nemo_gym.eval.comparison.suite.report import render_suite_markdown, write_suite_reports
 from nemo_gym.eval.comparison.suite.schema import SuiteComparisonResult
 from nemo_gym.metrics.reward_profile import compute_aggregate_metrics
+from nemo_gym.utils import json_codec
 from nemo_gym.utils.path_utils import aggregate_metrics_path_for, materialized_path_for
 from tests.unit_tests.eval.test_comparison_suite import (
     _compare,
@@ -47,10 +47,10 @@ def _source(
 
         _edit_entry(rollouts, offset)
         path = materialized_path_for(Path(rollouts))
-        rows = [orjson.loads(line) for line in path.read_bytes().splitlines()]
+        rows = [json_codec.loads(line) for line in path.read_bytes().splitlines()]
         for row in rows:
             row["_ng_rollout_index"] += repeat_offset
-        path.write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in rows))
+        path.write_bytes(b"".join(json_codec.dumps(row) + b"\n" for row in rows))
     return {"rollouts": rollouts, "agent": agent, "environment_server": server}
 
 
@@ -165,10 +165,10 @@ def test_incomplete_later_source_suppresses_all_dependent_intervals(tmp_path: Pa
         baseline[1] = _source(tmp_path / "other-taskset", [0.2, 0.4], tasks=(2, 3))
     elif evidence == "planned_tasks":
         inventory = materialized_path_for(Path(later))
-        rows = [orjson.loads(line) for line in inventory.read_bytes().splitlines()]
+        rows = [json_codec.loads(line) for line in inventory.read_bytes().splitlines()]
         for row in rows:
             row["_ng_task_index"] += 10
-        inventory.write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in rows))
+        inventory.write_bytes(b"".join(json_codec.dumps(row) + b"\n" for row in rows))
         # Leave only planned identities to detect a mismatch across independent source plans.
         for source in (*baseline, *candidate):
             _edit_entry(source["rollouts"], lambda entry: entry.update({"group_level_metrics": []}))
@@ -226,7 +226,7 @@ def test_later_source_saved_failures_preserve_statistics_and_source_provenance(
     zero = _coverage(Path(baseline[0]["rollouts"]), total=0)
     source = _coverage(Path(candidate[1]["rollouts"]), version=version, total=total)
     if malformed:
-        source.write_bytes(orjson.dumps(orjson.loads(source.read_bytes()) | {"failed": True}))
+        source.write_bytes(json_codec.dumps(json_codec.loads(source.read_bytes()) | {"failed": True}))
     before = {file: file.read_bytes() for file in tmp_path.rglob("*") if file.is_file()}
     rollouts = {Path(item["rollouts"]) for item in (*baseline, *candidate)}
     opened_rollouts = []
@@ -289,7 +289,7 @@ def test_later_source_saved_failures_preserve_statistics_and_source_provenance(
     assert restored == result
     output = tmp_path / "reports"
     write_suite_reports(restored, output, "both")
-    payload = orjson.loads((output / "suite_compare_report.json").read_bytes())
+    payload = json_codec.loads((output / "suite_compare_report.json").read_bytes())
     assert payload["cells"][0]["candidate"]["failures"] is None
     assert payload["cells"][0]["candidate"]["sources"][1]["failures"]["source"] == str(source)
     markdown = (output / "suite_compare_report.md").read_text()
@@ -316,8 +316,8 @@ def test_shared_pooled_source_keeps_one_failure_snapshot_and_groups_warning_usag
     path = _suite(tmp_path, baseline, candidate)
     control = _compare(path)
     snapshot = _coverage(Path(shared))
-    payload = orjson.loads(snapshot.read_bytes()) | {"final_zeros": 1}
-    snapshot.write_bytes(orjson.dumps(payload))
+    payload = json_codec.loads(snapshot.read_bytes()) | {"final_zeros": 1}
+    snapshot.write_bytes(json_codec.dumps(payload))
     updated = payload | {
         "failed": 0,
         "failed_final": 0,
@@ -333,7 +333,7 @@ def test_shared_pooled_source_keeps_one_failure_snapshot_and_groups_warning_usag
         saved = read_bytes(file)
         if file == snapshot:
             replacement = snapshot.with_suffix(".next.json")
-            replacement.write_bytes(orjson.dumps(updated))
+            replacement.write_bytes(json_codec.dumps(updated))
             replacement.replace(snapshot)
         return saved
 
@@ -341,7 +341,7 @@ def test_shared_pooled_source_keeps_one_failure_snapshot_and_groups_warning_usag
         patch.setattr(Path, "read_bytes", read_while_snapshot_is_replaced)
         result = _compare(path)
 
-    assert orjson.loads(snapshot.read_bytes())["failed"] == 0
+    assert json_codec.loads(snapshot.read_bytes())["failed"] == 0
     assert result.warnings == [
         "model/test candidate source 1, model/test candidate source 2: Saved failures (entire rollout file): 2 "
         "(1 scored as zero, 1 not in the score; agent_run_error=2)."

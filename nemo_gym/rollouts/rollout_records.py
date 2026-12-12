@@ -30,7 +30,6 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import BinaryIO
 
-import orjson
 from pydantic import ValidationError
 
 from nemo_gym.config.config_types import ConfigError
@@ -64,6 +63,7 @@ from nemo_gym.rollouts.rollout_recovery import (
     observed_elapsed,
     saved_failure_classification,
 )
+from nemo_gym.utils import json_codec
 from nemo_gym.utils.path_utils import failures_path_for, resubmit_offset_path_for
 
 
@@ -192,7 +192,7 @@ class RolloutRecord:
             if row is None:
                 raise ConfigError(f"Saved record at byte {self.offset} of {self.path} is incomplete.")
         else:
-            row = orjson.loads(file.read(self.length))
+            row = json_codec.loads(file.read(self.length))
         if self.legacy_attempt_index is not None:
             row[ATTEMPT_INDEX_KEY_NAME] = self.legacy_attempt_index
         if self.expected_identity is not None:
@@ -367,7 +367,7 @@ def _read_row(file: BinaryIO, limit: int | None, skip_keys: frozenset[str]) -> t
         return None, consumed
     if not ended:
         raise _IncompleteRow(consumed)
-    value = orjson.loads(raw)
+    value = json_codec.loads(raw)
     for key in skip_keys if projector is not None else ():
         value.pop(key, None)
     return value, consumed
@@ -401,7 +401,7 @@ def _indexed_records(
                 except _IncompleteRow:
                     warnings.warn(f"Ignoring incomplete final record in {path} at line {number + 1}.", stacklevel=2)
                     return
-                except orjson.JSONDecodeError as error:
+                except json_codec.JSONDecodeError as error:
                     raise ConfigError(f"Malformed JSON in {path} at line {number + 1}: {error}") from error
                 if not length:
                     break
@@ -420,8 +420,8 @@ def _indexed_records(
                 if not raw.strip():
                     continue
                 try:
-                    value = orjson.loads(raw)
-                except orjson.JSONDecodeError as error:
+                    value = json_codec.loads(raw)
+                except json_codec.JSONDecodeError as error:
                     if not raw.endswith(b"\n"):
                         warnings.warn(f"Ignoring incomplete final record in {path} at line {number}.", stacklevel=2)
                         return
@@ -460,8 +460,8 @@ def prepare_append(path: Path) -> None:
         file.seek(start)
         tail = file.read(end - start)
         try:
-            orjson.loads(tail)
-        except orjson.JSONDecodeError:
+            json_codec.loads(tail)
+        except json_codec.JSONDecodeError:
             file.truncate(start)
             warnings.warn(f"Removed {end - start} bytes of incomplete final JSON from {path}.", stacklevel=2)
         else:
@@ -502,7 +502,7 @@ def rejudge_predecessor_id(row: dict, *, record: RolloutRecord | None = None) ->
     if record is not None and record.skip_keys and record.length > PROJECTED_ROW_BYTES:
         # A digest reference authenticates the complete saved predecessor, including omitted observations.
         row = replace(record, skip_keys=frozenset()).read()
-    return prefix + hashlib.sha256(orjson.dumps(row, option=orjson.OPT_SORT_KEYS)).hexdigest()
+    return prefix + hashlib.sha256(json_codec.dumps(row, option=json_codec.OPT_SORT_KEYS)).hexdigest()
 
 
 def rejudgment_admission_closed_by(
@@ -526,7 +526,7 @@ def rejudgment_admission_closed_by(
             return (
                 logical_rollout_id(row) == identity
                 and row.get(ATTEMPT_INDEX_KEY_NAME, 0) == outcome.get(ATTEMPT_INDEX_KEY_NAME, 0)
-                and hashlib.sha256(orjson.dumps(row, option=orjson.OPT_SORT_KEYS)).hexdigest()
+                and hashlib.sha256(json_codec.dumps(row, option=json_codec.OPT_SORT_KEYS)).hexdigest()
                 == pending.predecessor_sha256
             )
     return False

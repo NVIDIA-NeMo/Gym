@@ -19,8 +19,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
-import orjson
-
+from nemo_gym.utils import json_codec
 from resources_servers.cuagym.browser_worker import _best_effort_reset_hub_state
 from resources_servers.cuagym.episode_code import app_url, parse_reward, run_code, substitute
 from resources_servers.cuagym.schemas import WebArenaTaskRow, task_info_from_row
@@ -70,7 +69,7 @@ def _load_episodes(
     hub_url: str,
     base_port: int,
 ) -> list[Episode]:
-    rows = [orjson.loads(line) for line in dataset.read_bytes().splitlines() if line.strip()]
+    rows = [json_codec.loads(line) for line in dataset.read_bytes().splitlines() if line.strip()]
     if not rows:
         raise ValueError(f"No rows found in {dataset}")
     rng = random.Random(seed)
@@ -335,12 +334,12 @@ async def _main(args: argparse.Namespace) -> None:
 
     with args.output.open("wb") as output:
         for result in all_results:
-            output.write(orjson.dumps({"record_type": "request", **asdict(result)}) + b"\n")
+            output.write(json_codec.dumps({"record_type": "request", **asdict(result)}) + b"\n")
         grouped: dict[tuple[str, int], list[ProgramResult]] = {}
         for result in all_results:
             grouped.setdefault((result.phase, result.concurrency), []).append(result)
         for results in grouped.values():
-            output.write(orjson.dumps(_summary(results)) + b"\n")
+            output.write(json_codec.dumps(_summary(results)) + b"\n")
     print(f"Wrote {args.output}")
 
 

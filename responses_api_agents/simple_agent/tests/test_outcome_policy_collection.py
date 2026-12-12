@@ -7,7 +7,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
-import orjson
 import pytest
 from aiohttp import ClientResponseError
 from omegaconf import OmegaConf
@@ -22,6 +21,7 @@ from nemo_gym.core import MODEL_POLICY_RESPONSE_TIMEOUT, NeMoGymResponseCreatePa
 from nemo_gym.metrics import compute_aggregate_metrics
 from nemo_gym.rollouts import NG_TERMINAL_KEY, RolloutCollectionConfig, RolloutCollectionHelper
 from nemo_gym.rollouts.rollout_collection import NG_FAILURE_COUNTS_AS_ZERO_KEY, _failures_path_for
+from nemo_gym.utils import json_codec
 from responses_api_agents.simple_agent.app import SimpleAgentConfig, SimpleAgentOutcomePolicyConfig
 
 
@@ -45,7 +45,7 @@ class FakeResponse:
         self.released = True
 
     async def read(self) -> bytes:
-        return orjson.dumps(self.payload)
+        return json_codec.dumps(self.payload)
 
 
 def http_error(status: int, message: str = "boom", body: bytes | None = None) -> ClientResponseError:
@@ -304,7 +304,7 @@ async def test_confirmed_timeout_policy_actions_keep_facts_and_collection_budget
             inputs = case / "input.jsonl"
             inputs.write_text(
                 "".join(
-                    orjson.dumps(
+                    json_codec.dumps(
                         {
                             "responses_create_params": {"input": "fixture"},
                             "agent_ref": {"name": "my_agent"},
@@ -323,7 +323,7 @@ async def test_confirmed_timeout_policy_actions_keep_facts_and_collection_budget
                 calls == 1 and client.post.await_count == 2
             )  # Seed + one loop, no action-dependent immediate model retry.
             rows = [
-                orjson.loads(line)
+                json_codec.loads(line)
                 for line in _failures_path_for(Path(cfg.output_jsonl_fpath)).read_bytes().splitlines()
             ]
             assert len(rows) == 1
@@ -345,7 +345,7 @@ async def test_confirmed_timeout_policy_actions_keep_facts_and_collection_budget
             assert calls == (2 if action == OutcomeAction.RETRY else 1)
             if action == OutcomeAction.RETRY:
                 rows = [
-                    orjson.loads(line)
+                    json_codec.loads(line)
                     for line in _failures_path_for(Path(cfg.output_jsonl_fpath)).read_bytes().splitlines()
                 ]
                 assert [r.get(ATTEMPT_INDEX_KEY_NAME, 0) for r in rows] == [0, 1]

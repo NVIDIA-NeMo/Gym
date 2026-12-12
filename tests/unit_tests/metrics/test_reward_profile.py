@@ -18,7 +18,6 @@ import sys
 from pathlib import Path
 
 import numpy as np
-import orjson
 import pandas as pd
 import pytest
 
@@ -29,6 +28,7 @@ from nemo_gym.metrics.reward_profile import (
     coverage_by_agent,
     select_measured,
 )
+from nemo_gym.utils import json_codec
 
 
 def _row(task_idx: int, rollout_idx: int) -> dict:
@@ -863,7 +863,7 @@ class TestWriteToDisk:
 
         lines = reward_profiling_fpath.read_text().splitlines()
         assert len(lines) == 2
-        assert [orjson.loads(line) for line in lines] == group_level_metrics
+        assert [json_codec.loads(line) for line in lines] == group_level_metrics
 
     def test_agent_level_metrics_file_is_json_array(self, tmp_path: Path) -> None:
         agent_level_metrics = [{"agent_ref": {"name": "agent"}, "mean/reward": 1.0}]
@@ -873,7 +873,7 @@ class TestWriteToDisk:
             [], agent_level_metrics, [], base_output_fpath
         )
 
-        assert orjson.loads(agent_level_metrics_fpath.read_bytes()) == agent_level_metrics
+        assert json_codec.loads(agent_level_metrics_fpath.read_bytes()) == agent_level_metrics
 
     def test_repeat_level_metrics_file_is_json_array(self, tmp_path: Path) -> None:
         repeat_level_metrics = [
@@ -886,7 +886,7 @@ class TestWriteToDisk:
             [], [], repeat_level_metrics, base_output_fpath
         )
 
-        assert orjson.loads(repeat_level_metrics_fpath.read_bytes()) == repeat_level_metrics
+        assert json_codec.loads(repeat_level_metrics_fpath.read_bytes()) == repeat_level_metrics
 
     def test_repeat_level_metrics_file_empty_list_when_single_repeat(self, tmp_path: Path) -> None:
         """repeat_level_metrics is [] when there's only one rollout_index -- the file should
@@ -897,7 +897,7 @@ class TestWriteToDisk:
         _, _, repeat_level_metrics_fpath = RewardProfiler().write_to_disk([], [], [], base_output_fpath)
 
         assert repeat_level_metrics_fpath.exists()
-        assert orjson.loads(repeat_level_metrics_fpath.read_bytes()) == []
+        assert json_codec.loads(repeat_level_metrics_fpath.read_bytes()) == []
 
     def test_histograms_stripped_from_repeat_level_metrics_file(self, tmp_path: Path) -> None:
         repeat_level_metrics = [
@@ -909,7 +909,7 @@ class TestWriteToDisk:
             [], [], repeat_level_metrics, base_output_fpath
         )
 
-        written = orjson.loads(repeat_level_metrics_fpath.read_bytes())
+        written = json_codec.loads(repeat_level_metrics_fpath.read_bytes())
         assert "histogram/reward" not in written[0]
 
 

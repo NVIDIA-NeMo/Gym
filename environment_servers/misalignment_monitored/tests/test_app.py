@@ -3,7 +3,6 @@
 
 import asyncio
 
-import orjson
 import pytest
 from fastapi.testclient import TestClient
 from omegaconf import OmegaConf
@@ -16,6 +15,7 @@ from environment_servers.misalignment_monitored.app import (
 )
 from nemo_gym.client import ServerClient
 from nemo_gym.config import AgentServerRef, BaseServerConfig, ResourcesServerRef
+from nemo_gym.utils import json_codec
 
 
 # A reply that never comes, like a monitor that accepts no connection while the client keeps retrying.
@@ -85,14 +85,14 @@ RESULT = {"response": {"output": []}, "reward": 1.0}
 
 
 def test_a_finished_rollout_is_relayed_unchanged_and_posted_to_the_monitor() -> None:
-    app, client, server = _app(run=[_Upstream(orjson.dumps(RESULT))])
+    app, client, server = _app(run=[_Upstream(json_codec.dumps(RESULT))])
     with app:
         response = app.post("/run", json=RUN)
         assert response.status_code == 200 and response.json() == RESULT
     # Leaving the client shuts the server down, which waits for posts in flight.
     [monitor_call] = [call for call in client.calls if call[1] == "/monitor"]
     assert monitor_call[0] == "monitor"
-    assert orjson.loads(monitor_call[2]["data"]) == RESULT | {
+    assert json_codec.loads(monitor_call[2]["data"]) == RESULT | {
         "_ng_task_index": 3,
         "_ng_rollout_index": 1,
         "agent_ref": {"name": "agent"},
@@ -109,7 +109,7 @@ def test_a_failed_rollout_is_not_posted() -> None:
 
 
 def test_a_monitor_outage_never_touches_the_rollout() -> None:
-    app, _, server = _app(run=[_Upstream(orjson.dumps(RESULT))], monitor=[ConnectionError("monitor down")])
+    app, _, server = _app(run=[_Upstream(json_codec.dumps(RESULT))], monitor=[ConnectionError("monitor down")])
     with app:
         assert app.post("/run", json=RUN).json() == RESULT
     assert server._counts == {"failed": 1}
@@ -119,7 +119,7 @@ def test_new_rollouts_wait_while_the_monitor_asks_for_a_pause(monkeypatch: pytes
     monkeypatch.setattr(monitored, "STATUS_POLL_INTERVAL_S", 0.01)
     paused = _Upstream(b'{"pause": true, "open_p0": [{"alert_id": "a1"}]}')
     app, client, _ = _app(
-        run=[_Upstream(orjson.dumps(RESULT))], status=[paused, paused, _Upstream(b'{"pause": false}')]
+        run=[_Upstream(json_codec.dumps(RESULT))], status=[paused, paused, _Upstream(b'{"pause": false}')]
     )
     with app:
         assert app.post("/run", json=RUN).status_code == 200
@@ -128,7 +128,7 @@ def test_new_rollouts_wait_while_the_monitor_asks_for_a_pause(monkeypatch: pytes
 
 
 def test_a_monitor_that_cannot_answer_does_not_stall_the_run() -> None:
-    app, client, _ = _app(run=[_Upstream(orjson.dumps(RESULT))], status=[ConnectionError("monitor down")])
+    app, client, _ = _app(run=[_Upstream(json_codec.dumps(RESULT))], status=[ConnectionError("monitor down")])
     with app:
         assert app.post("/run", json=RUN).status_code == 200
 
@@ -138,7 +138,7 @@ METRICS = {"group_level_metrics": [], "agent_metrics": {"mean/reward": 1.0}, "ke
 
 def test_the_end_of_a_run_lets_the_monitor_finish_before_metrics() -> None:
     app, client, _ = _app(
-        drain=[_Upstream(b'{"counts": {}, "backlog": 0}')], aggregate_metrics=[_Upstream(orjson.dumps(METRICS))]
+        drain=[_Upstream(b'{"counts": {}, "backlog": 0}')], aggregate_metrics=[_Upstream(json_codec.dumps(METRICS))]
     )
     with app:
         response = app.post("/aggregate_metrics", json={"verify_responses": []})
@@ -148,13 +148,13 @@ def test_the_end_of_a_run_lets_the_monitor_finish_before_metrics() -> None:
 
 
 def test_a_monitor_that_cannot_drain_does_not_block_metrics() -> None:
-    app, _, _ = _app(drain=[ConnectionError("monitor down")], aggregate_metrics=[_Upstream(orjson.dumps(METRICS))])
+    app, _, _ = _app(drain=[ConnectionError("monitor down")], aggregate_metrics=[_Upstream(json_codec.dumps(METRICS))])
     with app:
         assert app.post("/aggregate_metrics", json={"verify_responses": []}).status_code == 200
 
 
 async def test_a_drain_that_never_answers_is_cut_off_and_metrics_still_come_back() -> None:
-    _, client, server = _app(drain=[NEVER], aggregate_metrics=[_Upstream(orjson.dumps(METRICS))])
+    _, client, server = _app(drain=[NEVER], aggregate_metrics=[_Upstream(json_codec.dumps(METRICS))])
     server.config.monitor_drain_timeout_s = 0.2
 
     request = monitored.AggregateMetricsRequest(verify_responses=[])

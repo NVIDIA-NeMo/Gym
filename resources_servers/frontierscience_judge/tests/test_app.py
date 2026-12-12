@@ -15,7 +15,6 @@
 
 from unittest.mock import AsyncMock, MagicMock
 
-import orjson
 from pytest import approx, fixture, mark, raises
 
 from nemo_gym.client import ServerClient
@@ -27,6 +26,7 @@ from nemo_gym.core import (
     NeMoGymResponseOutputMessage,
     NeMoGymResponseOutputText,
 )
+from nemo_gym.utils import json_codec
 from nemo_gym.verification import JudgeError, judge_failsafe
 from resources_servers.frontierscience_judge.app import (
     FrontierScienceJudgeConfig,
@@ -246,7 +246,7 @@ class TestFrontierScienceJudgeServer:
 
         response_mock = AsyncMock()
         response_mock.json = AsyncMock(return_value=self._make_judge_response("Reasoning ...\nJudgement: YES"))
-        response_mock.read = AsyncMock(return_value=orjson.dumps(response_mock.json.return_value))
+        response_mock.read = AsyncMock(return_value=json_codec.dumps(response_mock.json.return_value))
         server_mock.post = AsyncMock(return_value=response_mock)
 
         model_response = self._make_model_response("CO2")
@@ -270,7 +270,7 @@ class TestFrontierScienceJudgeServer:
 
         response_mock = AsyncMock()
         response_mock.json = AsyncMock(return_value=self._make_judge_response("Wrong: Judgement: NO"))
-        response_mock.read = AsyncMock(return_value=orjson.dumps(response_mock.json.return_value))
+        response_mock.read = AsyncMock(return_value=json_codec.dumps(response_mock.json.return_value))
         server_mock.post = AsyncMock(return_value=response_mock)
 
         model_response = self._make_model_response("H2O")
@@ -293,7 +293,7 @@ class TestFrontierScienceJudgeServer:
 
         response_mock = AsyncMock()
         response_mock.json = AsyncMock(return_value=self._make_judge_response("hand-wavy reasoning, no marker"))
-        response_mock.read = AsyncMock(return_value=orjson.dumps(response_mock.json.return_value))
+        response_mock.read = AsyncMock(return_value=json_codec.dumps(response_mock.json.return_value))
         server_mock.post = AsyncMock(return_value=response_mock)
 
         model_response = self._make_model_response("H2O")
@@ -315,7 +315,7 @@ class TestFrontierScienceJudgeServer:
 
         response_mock = AsyncMock()
         response_mock.json = AsyncMock(return_value=self._make_judge_response("Judgement: YES"))
-        response_mock.read = AsyncMock(return_value=orjson.dumps(response_mock.json.return_value))
+        response_mock.read = AsyncMock(return_value=json_codec.dumps(response_mock.json.return_value))
         server_mock.post = AsyncMock(return_value=response_mock)
 
         model_response = self._make_model_response("<think>Let me recall...</think>Pancreas")
@@ -339,7 +339,7 @@ class TestFrontierScienceJudgeServer:
 
         response_mock = AsyncMock()
         response_mock.json = AsyncMock(return_value=self._make_judge_response("Judgement: NO"))
-        response_mock.read = AsyncMock(return_value=orjson.dumps(response_mock.json.return_value))
+        response_mock.read = AsyncMock(return_value=json_codec.dumps(response_mock.json.return_value))
         server_mock.post = AsyncMock(return_value=response_mock)
 
         # Model output has <think>... but no </think>: truncated mid-reasoning.
@@ -361,7 +361,7 @@ class TestFrontierScienceJudgeServer:
 
         response_mock = AsyncMock()
         response_mock.json = AsyncMock(return_value=self._make_judge_response("Judgement: YES"))
-        response_mock.read = AsyncMock(return_value=orjson.dumps(response_mock.json.return_value))
+        response_mock.read = AsyncMock(return_value=json_codec.dumps(response_mock.json.return_value))
         server_mock.post = AsyncMock(return_value=response_mock)
 
         model_response = self._make_model_response("Paris")
@@ -391,7 +391,7 @@ class TestFrontierScienceJudgeServer:
 
         response_mock = AsyncMock()
         response_mock.json = AsyncMock(return_value=self._make_judge_response("Judgement: YES"))
-        response_mock.read = AsyncMock(return_value=orjson.dumps(response_mock.json.return_value))
+        response_mock.read = AsyncMock(return_value=json_codec.dumps(response_mock.json.return_value))
         server_mock.post = AsyncMock(return_value=response_mock)
 
         model_response = self._make_model_response("answer")
@@ -433,7 +433,7 @@ class TestFrontierScienceJudgeServer:
         }
         response_mock = AsyncMock()
         response_mock.json = AsyncMock(return_value=chat_response_dict)
-        response_mock.read = AsyncMock(return_value=orjson.dumps(response_mock.json.return_value))
+        response_mock.read = AsyncMock(return_value=json_codec.dumps(response_mock.json.return_value))
         server_mock.post = AsyncMock(return_value=response_mock)
 
         model_response = self._make_model_response("Pancreas")
@@ -473,7 +473,7 @@ class TestFrontierScienceJudgeServer:
         }
         response_mock = AsyncMock()
         response_mock.json = AsyncMock(return_value=chat_response_dict)
-        response_mock.read = AsyncMock(return_value=orjson.dumps(response_mock.json.return_value))
+        response_mock.read = AsyncMock(return_value=json_codec.dumps(response_mock.json.return_value))
         server_mock.post = AsyncMock(return_value=response_mock)
 
         model_response = self._make_model_response("anything")
@@ -495,7 +495,7 @@ class TestFrontierScienceJudgeServer:
 
         response_mock = AsyncMock()
         response_mock.json = AsyncMock(return_value=self._make_judge_response("Judgement: YES"))
-        response_mock.read = AsyncMock(return_value=orjson.dumps(response_mock.json.return_value))
+        response_mock.read = AsyncMock(return_value=json_codec.dumps(response_mock.json.return_value))
         server_mock.post = AsyncMock(return_value=response_mock)
 
         model_response = self._make_model_response("Test answer")
@@ -523,7 +523,7 @@ class TestFrontierScienceJudgeServer:
 
         response_mock = AsyncMock()
         response_mock.json = AsyncMock(return_value=self._make_judge_response("Rubric notes...\nVERDICT: 7.0"))
-        response_mock.read = AsyncMock(return_value=orjson.dumps(response_mock.json.return_value))
+        response_mock.read = AsyncMock(return_value=json_codec.dumps(response_mock.json.return_value))
         server_mock.post = AsyncMock(return_value=response_mock)
 
         model_response = self._make_model_response("Detailed research answer")
@@ -555,7 +555,7 @@ class TestFrontierScienceJudgeServer:
 
         response_mock = AsyncMock()
         response_mock.json = AsyncMock(return_value=self._make_judge_response(judge_text))
-        response_mock.read = AsyncMock(return_value=orjson.dumps(response_mock.json.return_value))
+        response_mock.read = AsyncMock(return_value=json_codec.dumps(response_mock.json.return_value))
         server_mock.post = AsyncMock(return_value=response_mock)
 
         model_response = self._make_model_response("Incomplete research answer")
@@ -583,7 +583,7 @@ class TestFrontierScienceJudgeServer:
 
         response_mock = AsyncMock()
         response_mock.json = AsyncMock(return_value=self._make_judge_response("VERDICT: 8"))
-        response_mock.read = AsyncMock(return_value=orjson.dumps(response_mock.json.return_value))
+        response_mock.read = AsyncMock(return_value=json_codec.dumps(response_mock.json.return_value))
         server_mock.post = AsyncMock(return_value=response_mock)
 
         model_response = self._make_model_response("answer")
@@ -634,7 +634,7 @@ class TestFrontierScienceJudgeServer:
         }
         response_mock = AsyncMock()
         response_mock.json = AsyncMock(return_value=chat_response_dict)
-        response_mock.read = AsyncMock(return_value=orjson.dumps(response_mock.json.return_value))
+        response_mock.read = AsyncMock(return_value=json_codec.dumps(response_mock.json.return_value))
         server_mock.post = AsyncMock(return_value=response_mock)
 
         model_response = self._make_model_response("answer")
@@ -675,7 +675,7 @@ class TestFrontierScienceJudgeServer:
             ],
         }
         response = AsyncMock()
-        response.read = AsyncMock(return_value=orjson.dumps(payload))
+        response.read = AsyncMock(return_value=json_codec.dumps(payload))
         server.server_client.post = AsyncMock(return_value=response)
         assert await server._call_judge("prompt") == "VERDICT: 7"
         request = server.server_client.post.call_args.kwargs["json"].model_dump(exclude_unset=True)
@@ -700,7 +700,7 @@ class TestFrontierScienceJudgeServer:
             expected_answer="rubric",
         )
         response = await judge_failsafe(server.verify)(request)
-        failure = orjson.loads(response.body)
+        failure = json_codec.loads(response.body)
         assert failure["_ng_failure_class"] == "judge_failed"
         assert "no valid rubric score" in failure["_ng_failure_judge_error"]
         assert failure["response"] == request.response.model_dump(mode="json")
@@ -747,7 +747,7 @@ class TestFrontierScienceJudgeServer:
             assert getattr(choice, key) == value
             assert type(getattr(choice, key)) is type(value)
         response = AsyncMock()
-        response.read = AsyncMock(return_value=orjson.dumps(payload))
+        response.read = AsyncMock(return_value=json_codec.dumps(payload))
         server.server_client.post = AsyncMock(return_value=response)
         if completed:
             assert await server._call_judge("prompt") == "VERDICT: 7"
@@ -761,7 +761,7 @@ class TestFrontierScienceJudgeServer:
         server = FrontierScienceJudgeServer(config=config, server_client=MagicMock(spec=ServerClient))
         payload = self._make_judge_response("VERDICT: 7") | {"status": status}
         response = AsyncMock()
-        response.read = AsyncMock(return_value=orjson.dumps(payload))
+        response.read = AsyncMock(return_value=json_codec.dumps(payload))
         server.server_client.post = AsyncMock(return_value=response)
         if status in (None, "completed"):
             assert await server._call_judge("prompt") == "VERDICT: 7"
@@ -781,7 +781,7 @@ class TestFrontierScienceJudgeServer:
         server = FrontierScienceJudgeServer(config=config, server_client=MagicMock(spec=ServerClient))
         payload = self._make_judge_response("VERDICT: 7") | {"status": None} | failure
         response = AsyncMock()
-        response.read = AsyncMock(return_value=orjson.dumps(payload))
+        response.read = AsyncMock(return_value=json_codec.dumps(payload))
         server.server_client.post = AsyncMock(return_value=response)
         with raises(JudgeError, match="did not complete"):
             await server._call_judge("prompt")
@@ -793,7 +793,7 @@ class TestFrontierScienceJudgeServer:
         )
         server = FrontierScienceJudgeServer(config=config, server_client=MagicMock(spec=ServerClient))
         response = AsyncMock()
-        response.read = AsyncMock(return_value=orjson.dumps(self._make_judge_response("VERDICT: 7")))
+        response.read = AsyncMock(return_value=json_codec.dumps(self._make_judge_response("VERDICT: 7")))
         server.server_client.post = AsyncMock(return_value=response)
         assert await server._call_judge("prompt") == "VERDICT: 7"
         request = server.server_client.post.call_args.kwargs["json"].model_dump(exclude_unset=True)

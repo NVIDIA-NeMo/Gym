@@ -10,7 +10,6 @@ import sys
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, Mock
 
-import orjson
 import pytest
 from aiohttp import ClientPayloadError, ClientResponseError
 
@@ -36,6 +35,7 @@ from nemo_gym.eval.rollout_reverification import bind_judge_failures, due_judge_
 from nemo_gym.rollouts.rollout_records import logical_rollout_id, rejudge_predecessor_id
 from nemo_gym.rollouts.rollout_recovery import RunManifest
 from nemo_gym.rollouts.rollout_store import RolloutStore
+from nemo_gym.utils import json_codec
 from tests.unit_tests.eval.recovery.test_eval_recovery_gate import OK_BUDGET, ident, infra_failure, inventory, scored
 
 
@@ -284,7 +284,7 @@ def _run(tmp_path: Path, outcomes: list[dict], *, not_started: int = 0, task_fie
         for i in range(len(outcomes) + not_started)
     ]
     source = tmp_path / "source.jsonl"
-    source.write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in rows))
+    source.write_bytes(b"".join(json_codec.dumps(row) + b"\n" for row in rows))
     prepare = Mock(
         side_effect=lambda: (rows, RunManifest.create(source, rows, {}, {"agent": {"responses_api_agents": {}}}))
     )
@@ -475,12 +475,13 @@ async def test_rejudgment_keeps_superseded_grade_only_in_prior_observations(tmp_
     task_fields = {"instance_config": {"source": "archive", "mask_sample": True}} if task_mask else {}
     output = _run(tmp_path, [row], task_fields=task_fields)
     (identity,) = due_judge_failures(output)
-    verifier["grade"] = lambda request: {
-        k: v for k, v in request.items() if k not in archived and k != "instance_config"
-    } | {
-        "reward": 1.0,
-        "judge_evaluations": [{"verdict_label": "Judgement: yes"}],
-    }
+    verifier["grade"] = lambda request: (
+        {k: v for k, v in request.items() if k not in archived and k != "instance_config"}
+        | {
+            "reward": 1.0,
+            "judge_evaluations": [{"verdict_label": "Judgement: yes"}],
+        }
+    )
     assert await rejudge_saved_judge_failures({"output_jsonl_fpath": str(output)}, output) == 1
     saved = _selected(output)[0][identity]
     assert saved["reward"] == 1 and saved["judge_evaluations"] == [{"verdict_label": "Judgement: yes"}]
@@ -508,16 +509,19 @@ async def test_rejudged_abstention_stops_retries_on_the_saved_attempt(tmp_path, 
             "reason_code": "conflicting_reference",
             "evidence": "The reference contradicts itself.",
         }
-    verifier["grade"] = lambda request: request | {
-        "reward": 0.0,
-        "mask_sample": True,
-        "evaluation_completed": True,
-        "failure_kind": None,
-        "grading_status": "judge_unresolved",
-        "verdict": "unresolved",
-        "correctness": None,
-        "judge_evaluations": [evaluation],
-    }
+    verifier["grade"] = lambda request: (
+        request
+        | {
+            "reward": 0.0,
+            "mask_sample": True,
+            "evaluation_completed": True,
+            "failure_kind": None,
+            "grading_status": "judge_unresolved",
+            "verdict": "unresolved",
+            "correctness": None,
+            "judge_evaluations": [evaluation],
+        }
+    )
 
     for settled in (1, 0, 0):
         assert await rejudge_saved_judge_failures({"output_jsonl_fpath": str(output)}, output) == settled

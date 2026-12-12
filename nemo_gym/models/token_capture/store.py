@@ -40,8 +40,6 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-import orjson
-
 from nemo_gym.models.token_capture.lineage_scope import OutcomeAttribution, inherited_identity_columns
 from nemo_gym.models.token_capture.protocols import (
     RolloutRemovalPayload,
@@ -50,6 +48,7 @@ from nemo_gym.models.token_capture.protocols import (
     TokenCaptureSnapshot,
 )
 from nemo_gym.models.token_capture.records import CallIdentity, EngineRefusalRecord, ParentResolutionStatus, TokenEntry
+from nemo_gym.utils import json_codec
 
 
 logger = logging.getLogger(__name__)
@@ -77,7 +76,7 @@ def _call_line(model_call_id: str, identity: CallIdentity | None) -> bytes:
     columns = identity.columns() if identity is not None else {}
     if not columns:
         return model_call_id.encode("utf-8") + b"\n"
-    return orjson.dumps({"model_call_id": model_call_id, **columns}, option=orjson.OPT_SORT_KEYS) + b"\n"
+    return json_codec.dumps({"model_call_id": model_call_id, **columns}, option=json_codec.OPT_SORT_KEYS) + b"\n"
 
 
 def _read_call_line(line: bytes) -> dict[str, Any]:
@@ -89,8 +88,8 @@ def _read_call_line(line: bytes) -> dict[str, Any]:
     line = line.strip()
     if line.startswith(b"{"):
         try:
-            row = orjson.loads(line)
-        except orjson.JSONDecodeError:
+            row = json_codec.loads(line)
+        except json_codec.JSONDecodeError:
             row = None
         if isinstance(row, dict) and isinstance(row.get("model_call_id"), str):
             return row
@@ -147,7 +146,7 @@ class TokenCaptureStore:
                 "indexed_size": 0,
                 "engine_refusals": [],
             }
-        state = orjson.loads(path.read_bytes())
+        state = json_codec.loads(path.read_bytes())
         if not isinstance(state, dict):
             raise ValueError(f"Invalid token-capture state for rollout {rollout_id}")
         return state
@@ -188,8 +187,8 @@ class TokenCaptureStore:
                 payload = tail[position:end].strip()
                 if payload:
                     try:
-                        parsed = orjson.loads(payload)
-                    except orjson.JSONDecodeError:
+                        parsed = json_codec.loads(payload)
+                    except json_codec.JSONDecodeError:
                         remainder = tail[end + 1 :] if newline != -1 else b""
                         if remainder.strip():
                             # A malformed line before more content is corrupt.
@@ -228,7 +227,7 @@ class TokenCaptureStore:
         # The temporary-file replacement remains atomic.
         # Use it only for state reconstructed from the JSONL tail.
         # Lifecycle flags are not reconstructible.
-        payload = orjson.dumps(state, option=orjson.OPT_SORT_KEYS | orjson.OPT_APPEND_NEWLINE)
+        payload = json_codec.dumps(state, option=json_codec.OPT_SORT_KEYS | json_codec.OPT_APPEND_NEWLINE)
         with tempfile.NamedTemporaryFile(dir=self._root, prefix=".tokens-state-", delete=False) as handle:
             temporary_path = Path(handle.name)
             try:
@@ -282,7 +281,7 @@ class TokenCaptureStore:
 
     def append(self, entry: TokenEntry) -> None:
         """Idempotently append one entry and fsync."""
-        canonical = orjson.dumps(entry.model_dump(mode="json"), option=orjson.OPT_SORT_KEYS)
+        canonical = json_codec.dumps(entry.model_dump(mode="json"), option=json_codec.OPT_SORT_KEYS)
         line = canonical + b"\n"
         digest = self._entry_digest(canonical)
         rollout_id = entry.capture_key
@@ -643,7 +642,7 @@ class TokenCaptureStore:
             for line in handle:
                 stripped = line.strip()
                 if stripped:
-                    entries.append(TokenEntry.model_validate(orjson.loads(stripped)))
+                    entries.append(TokenEntry.model_validate(json_codec.loads(stripped)))
         return entries
 
 

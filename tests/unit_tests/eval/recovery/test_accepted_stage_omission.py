@@ -20,7 +20,6 @@ import subprocess
 import sys
 from typing import Any, ClassVar, Optional
 
-import orjson
 import pytest
 from omegaconf import DictConfig, OmegaConf
 
@@ -33,6 +32,7 @@ from nemo_gym.eval.recovery.evidence import (
 )
 from nemo_gym.eval.recovery.gate import gate_task_summary
 from nemo_gym.eval.recovery.rows import decide_recovery
+from nemo_gym.utils import json_codec
 
 
 _BUDGET = RecoveryBudget(max_infra_retries=2, infra_retries_used=0, walltime_used_s=0.0, live_job=False)
@@ -138,18 +138,18 @@ def test_the_export_receipt_carries_the_gate_count(tmp_path):
     (tmp_path / "artifacts").mkdir()
     artifacts = RunArtifacts(tmp_path / "artifacts" / "rollouts.jsonl")
     planned = _planned(marked=True)
-    artifacts.rollouts_jsonl_fpath.write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in _RESULTS))
-    artifacts.materialized_inputs_jsonl_fpath.write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in planned))
+    artifacts.rollouts_jsonl_fpath.write_bytes(b"".join(json_codec.dumps(row) + b"\n" for row in _RESULTS))
+    artifacts.materialized_inputs_jsonl_fpath.write_bytes(b"".join(json_codec.dumps(row) + b"\n" for row in planned))
     artifacts.failures_jsonl_fpath.write_bytes(b"")
     artifacts.aggregate_metrics_json_fpath.write_bytes(
-        orjson.dumps([{"agent_ref": {"name": "a"}, "agent_metrics": {"mean/reward": 1.0}, "key_metrics": {}}])
+        json_codec.dumps([{"agent_ref": {"name": "a"}, "agent_metrics": {"mean/reward": 1.0}, "key_metrics": {}}])
     )
     artifacts.resolved_config_yaml_fpath.write_text("model: m\n")
     stamp = artifacts.rollouts_jsonl_fpath.stat().st_mtime + 10
     os.utime(artifacts.aggregate_metrics_json_fpath, (stamp, stamp))
     exporter = _Backend(OmegaConf.create({"rollouts_jsonl_fpath": str(artifacts.rollouts_jsonl_fpath)}))
     assert exporter.export(artifacts).state is ExportState.SUCCEEDED
-    receipt = orjson.loads(artifacts.export_done_fpath("mlflow").read_bytes())
+    receipt = json_codec.loads(artifacts.export_done_fpath("mlflow").read_bytes())
     gate = _gate(decide_recovery(materialized=planned, results=_RESULTS, failures=[], budget=_BUDGET))
     # The receipt carries the gate's own number; a run without omissions keeps the receipt as it was.
     assert receipt["accepted_stage_omissions"] == gate["omitted_samples"] == 1

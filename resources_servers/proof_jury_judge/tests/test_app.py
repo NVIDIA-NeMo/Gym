@@ -17,7 +17,6 @@ import runpy
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
-import orjson
 import pytest
 
 from nemo_gym.client import ServerClient
@@ -31,6 +30,7 @@ from nemo_gym.core import (
     NeMoGymSummary,
 )
 from nemo_gym.server_runtime import SimpleServer
+from nemo_gym.utils import json_codec
 from nemo_gym.verification import JudgeError, exercise_verifier_fixture
 from resources_servers.proof_jury_judge.app import (
     VERIFIER_FIXTURE,
@@ -88,7 +88,7 @@ def make_server(replies):
         http_response = AsyncMock()
         reply = replies[server_name][round_idx]
         payload = (reply if isinstance(reply, NeMoGymResponse) else make_response(reply)).model_dump(mode="json")
-        http_response.read = AsyncMock(return_value=orjson.dumps(payload))
+        http_response.read = AsyncMock(return_value=json_codec.dumps(payload))
         return http_response
 
     server_client = MagicMock(spec=ServerClient)

@@ -22,7 +22,6 @@ import json
 import math
 from typing import Any, NamedTuple, Optional
 
-import orjson
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -34,6 +33,7 @@ from nemo_gym.core.model_call_sampling import (
     model_sampling_context,
 )
 from nemo_gym.server_runtime.request_handling.rollout_context import scope_with_routed_path
+from nemo_gym.utils import json_codec
 
 
 # Each generation API's output-token limit fields. The values' cap replaces them all, under the last name.
@@ -156,7 +156,7 @@ class ModelSamplingMiddleware:
             if not message.get("more_body", False):
                 break
         try:
-            # Parse as FastAPI does: orjson refuses lone surrogates and turns integers wider than 64 bits into floats.
+            # Parse as FastAPI does: json_codec refuses lone surrogates.
             body: Any = json.loads(chunks)
         except ValueError:
             body = None
@@ -178,9 +178,9 @@ class ModelSamplingMiddleware:
                     cap = min(cap, limit)
             body[limit_fields[-1]] = cap
         try:
-            rewritten = orjson.dumps(body)
-        except orjson.JSONEncodeError:
-            # What orjson cannot write (a lone surrogate, an integer wider than 64 bits), json writes as it was read.
+            rewritten = json_codec.dumps(body)
+        except json_codec.JSONEncodeError:
+            # What json_codec cannot write (a lone surrogate, an integer wider than 64 bits), json writes as it was read.
             rewritten = json.dumps(body, separators=(",", ":")).encode()
         scope = {
             **scope,

@@ -19,7 +19,6 @@ import tracemalloc
 from pathlib import Path
 from types import SimpleNamespace
 
-import orjson
 import pytest
 from omegaconf import OmegaConf
 
@@ -36,6 +35,7 @@ from nemo_gym.rollouts.rollout_collection import (
     _metric_input_row,
 )
 from nemo_gym.rollouts.rollout_records import RolloutRecord
+from nemo_gym.utils import json_codec
 
 
 class _Reply:
@@ -62,10 +62,10 @@ def _install_aggregating_server(monkeypatch: pytest.MonkeyPatch) -> list[bytes]:
 
     async def post(*, server_name: str, url_path: str, json, **kwargs):
         assert (server_name, url_path) == ("my_environment_server", "/aggregate_metrics")
-        body = orjson.dumps(json.model_dump(exclude_unset=True))
+        body = json_codec.dumps(json.model_dump(exclude_unset=True))
         bodies.append(body)
-        metrics = compute_aggregate_metrics(orjson.loads(body)["verify_responses"])
-        return _Reply(orjson.dumps(metrics.model_dump()))
+        metrics = compute_aggregate_metrics(json_codec.loads(body)["verify_responses"])
+        return _Reply(json_codec.dumps(metrics.model_dump()))
 
     client = SimpleNamespace(
         post=post,
@@ -121,7 +121,7 @@ class _ScriptedHelper(RolloutCollectionHelper):
 def _write_inputs(path: Path, cases: list[str], size: int) -> None:
     path.write_bytes(
         b"".join(
-            orjson.dumps(
+            json_codec.dumps(
                 {
                     "responses_create_params": {"input": [{"role": "user", "content": f"task {task}"}]},
                     AGENT_REF_KEY_NAME: {"name": "my_agent"},
@@ -173,9 +173,9 @@ async def test_non_retaining_collection_writes_what_retaining_collection_writes(
 
     # The status file stamps when it was written; nothing else in any artifact may differ.
     for saved in artifacts.values():
-        status = orjson.loads(saved["rollouts_batch_status.json"])
+        status = json_codec.loads(saved["rollouts_batch_status.json"])
         assert status.pop("updated_at")
-        saved["rollouts_batch_status.json"] = orjson.dumps(status)
+        saved["rollouts_batch_status.json"] = json_codec.dumps(status)
     assert artifacts[False] == artifacts[True]
     names = set(artifacts[False])
     for name in (
@@ -191,7 +191,7 @@ async def test_non_retaining_collection_writes_what_retaining_collection_writes(
     # The scored rows and the counted failures reach the aggregation, without their generated content.
     retaining_body, non_retaining_body = bodies
     assert non_retaining_body == retaining_body
-    sent = orjson.loads(non_retaining_body)["verify_responses"]
+    sent = json_codec.loads(non_retaining_body)["verify_responses"]
     assert len(sent) == _CASES.count("success") + _CASES.count("counted failure")
     assert all(set(entry.get("response", {})) <= {"usage", "incomplete_details", "metrics"} for entry in sent)
     assert [entry[TASK_INDEX_KEY_NAME] for entry in sent] == sorted(entry[TASK_INDEX_KEY_NAME] for entry in sent)
@@ -204,7 +204,7 @@ async def test_collection_memory_follows_the_largest_row_without_retained_result
     """Without retained results the collector holds a few rows at a time, whatever the run's size.
 
     Live traced memory is sampled as each outcome is saved, as each saved row is read back after collection, and as
-    the aggregation starts. (Not the traced peak: orjson reserves several times a row's size while it serializes
+    the aggregation starts. (Not the traced peak: the encoder reserves several times a row's size while it serializes
     one, address space the process never touches.) The retaining run is the control: the same samples see it hold
     every row it saved.
     """
@@ -293,7 +293,7 @@ async def test_load_from_cache_reads_no_saved_rows_for_a_config_that_retains_non
         again, rows, results, lines = RolloutCollectionHelper()._load_from_cache(config, **kwargs)
         assert again == pending
         assert len(results) == len(rows) == len(lines) == _CASES.count("success")
-        assert [orjson.loads(line) for [line] in lines] == results
+        assert [json_codec.loads(line) for [line] in lines] == results
 
 
 async def test_store_streams_the_rows_it_selects(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -355,8 +355,10 @@ def _install_agents(monkeypatch: pytest.MonkeyPatch, agents: tuple[str, ...]) ->
 
     async def post(*, server_name: str, url_path: str, json, **kwargs):
         assert url_path == "/aggregate_metrics"
-        body = orjson.dumps(json.model_dump(exclude_unset=True))
-        return _Reply(orjson.dumps(compute_aggregate_metrics(orjson.loads(body)["verify_responses"]).model_dump()))
+        body = json_codec.dumps(json.model_dump(exclude_unset=True))
+        return _Reply(
+            json_codec.dumps(compute_aggregate_metrics(json_codec.loads(body)["verify_responses"]).model_dump())
+        )
 
     config = {}
     for agent in agents:
@@ -373,7 +375,7 @@ def _write_agent_inputs(root: Path, rows: list[tuple[str, str]], size: int) -> N
     root.mkdir(parents=True, exist_ok=True)
     (root / "input.jsonl").write_bytes(
         b"".join(
-            orjson.dumps(
+            json_codec.dumps(
                 {
                     "responses_create_params": {"input": [{"role": "user", "content": f"task {task}"}]},
                     AGENT_REF_KEY_NAME: {"name": agent},
@@ -457,7 +459,7 @@ async def test_an_agents_completion_file_reads_its_rows_one_at_a_time(
 
     complete = tmp_path / "run" / "rollouts_agent_complete"
     assert sorted(path.name for path in complete.iterdir()) == ["alpha.json", "beta.json"]
-    assert orjson.loads((complete / "alpha.json").read_bytes())["completed_rollouts"] == alpha.count("success")
+    assert json_codec.loads((complete / "alpha.json").read_bytes())["completed_rollouts"] == alpha.count("success")
     # Completion files are written as each agent completes, while collection still holds in-flight rows.
     assert max(live.values()) < 6, live
 

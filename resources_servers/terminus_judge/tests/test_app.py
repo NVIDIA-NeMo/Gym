@@ -15,7 +15,6 @@
 import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import orjson
 import pytest
 from pytest import fixture
 
@@ -29,6 +28,7 @@ from nemo_gym.core import (
     NeMoGymResponseReasoningItem,
     NeMoGymSummary,
 )
+from nemo_gym.utils import json_codec
 from resources_servers.terminus_judge.app import (
     FailureCode,
     TerminusJudgeResourcesServer,
@@ -538,7 +538,7 @@ class TestTerminusJudgeResourcesServerVerify:
                 "tools": [],
             }
         )
-        mock_response.read = AsyncMock(return_value=orjson.dumps(mock_response.json.return_value))
+        mock_response.read = AsyncMock(return_value=json_codec.dumps(mock_response.json.return_value))
         resources_server.server_client.post = AsyncMock(return_value=mock_response)
 
         response = await resources_server.verify(request)
@@ -577,7 +577,7 @@ class TestTerminusJudgeResourcesServerVerify:
                 "tools": [],
             }
         )
-        mock_response.read = AsyncMock(return_value=orjson.dumps(mock_response.json.return_value))
+        mock_response.read = AsyncMock(return_value=json_codec.dumps(mock_response.json.return_value))
         resources_server.server_client.post = AsyncMock(return_value=mock_response)
 
         response = await resources_server.verify(request)
@@ -618,7 +618,7 @@ class TestTerminusJudgeResourcesServerVerify:
                 "tools": [],
             }
         )
-        mock_response.read = AsyncMock(return_value=orjson.dumps(mock_response.json.return_value))
+        mock_response.read = AsyncMock(return_value=json_codec.dumps(mock_response.json.return_value))
         resources_server.server_client.post = AsyncMock(return_value=mock_response)
 
         response = await resources_server.verify(request)
@@ -1004,7 +1004,7 @@ class TestVerifyWithRubricsV4JudgeResponse:
                 "tools": [],
             }
         )
-        mock_response.read = AsyncMock(return_value=orjson.dumps(mock_response.json.return_value))
+        mock_response.read = AsyncMock(return_value=json_codec.dumps(mock_response.json.return_value))
         resources_server.server_client.post = AsyncMock(return_value=mock_response)
 
         response = await resources_server.verify(request)
@@ -1044,7 +1044,7 @@ class TestVerifyWithRubricsV4JudgeResponse:
                 "tools": [],
             }
         )
-        mock_response.read = AsyncMock(return_value=orjson.dumps(mock_response.json.return_value))
+        mock_response.read = AsyncMock(return_value=json_codec.dumps(mock_response.json.return_value))
         resources_server.server_client.post = AsyncMock(return_value=mock_response)
 
         response = await resources_server.verify(request)
@@ -1087,7 +1087,7 @@ class TestVerifyWithRubricsV4JudgeResponse:
                 "tools": [],
             }
         )
-        mock_response.read = AsyncMock(return_value=orjson.dumps(mock_response.json.return_value))
+        mock_response.read = AsyncMock(return_value=json_codec.dumps(mock_response.json.return_value))
         resources_server.server_client.post = AsyncMock(return_value=mock_response)
 
         response = await resources_server.verify(request)
@@ -1127,7 +1127,7 @@ class TestVerifyWithRubricsV4JudgeResponse:
                 "tools": [],
             }
         )
-        mock_response.read = AsyncMock(return_value=orjson.dumps(mock_response.json.return_value))
+        mock_response.read = AsyncMock(return_value=json_codec.dumps(mock_response.json.return_value))
         resources_server.server_client.post = AsyncMock(return_value=mock_response)
 
         response = await resources_server.verify(request)
@@ -1407,7 +1407,7 @@ class TestVerifyAdditionalScenarios:
         mock_response.json = mock_json
 
         async def mock_read():
-            return orjson.dumps(await mock_json())
+            return json_codec.dumps(await mock_json())
 
         mock_response.read = mock_read
         resources_server_with_swap.server_client.post = AsyncMock(return_value=mock_response)
@@ -1455,7 +1455,7 @@ class TestVerifyAdditionalScenarios:
         mock_response.json = mock_json
 
         async def mock_read():
-            return orjson.dumps(await mock_json())
+            return json_codec.dumps(await mock_json())
 
         mock_response.read = mock_read
         resources_server_with_swap.server_client.post = AsyncMock(return_value=mock_response)

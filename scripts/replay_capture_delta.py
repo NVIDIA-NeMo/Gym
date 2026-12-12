@@ -40,10 +40,9 @@ import time
 from pathlib import Path
 from typing import Any
 
-import orjson
-
 from nemo_gym.models import CAPTURE_FORMAT_KEY, CaptureStore
 from nemo_gym.rollouts import merge_model_call_capture_into_record
+from nemo_gym.utils import json_codec
 
 
 _CAPTURE_SUFFIX = ".capture.jsonl"
@@ -76,8 +75,8 @@ def convert(source: Path, out_dir: Path) -> dict[str, Any]:
             if not stripped:
                 continue
             try:
-                exchange = orjson.loads(stripped)
-            except orjson.JSONDecodeError:
+                exchange = json_codec.loads(stripped)
+            except json_codec.JSONDecodeError:
                 exchange = None
             if not isinstance(exchange, dict):
                 # A damaged line cannot be re-encoded; copied as it is, it keeps every later line's capture index.
@@ -105,9 +104,9 @@ def convert(source: Path, out_dir: Path) -> dict[str, Any]:
                 if _parses_to_dict(original):
                     mismatches.append(index)
                 continue
-            serialized = orjson.dumps(rebuilt)
+            serialized = json_codec.dumps(rebuilt)
             # Compared serialized, not with ``==``, which equates ``1.0`` with ``true`` and ignores key order.
-            if serialized == orjson.dumps(orjson.loads(original)):
+            if serialized == json_codec.dumps(json_codec.loads(original)):
                 equal += 1
                 identical += serialized == original
             else:
@@ -140,8 +139,8 @@ def convert(source: Path, out_dir: Path) -> dict[str, Any]:
 
 def _parses_to_dict(line: bytes) -> bool:
     try:
-        return isinstance(orjson.loads(line), dict)
-    except orjson.JSONDecodeError:
+        return isinstance(json_codec.loads(line), dict)
+    except json_codec.JSONDecodeError:
         return False
 
 
@@ -157,7 +156,7 @@ def merge(capture_dir: Path, rollout_id: str, payloads: str) -> dict[str, Any]:
         "payloads": payloads,
         "calls": len(capture.get("calls") or []),
         "gaps": capture.get("gaps") or [],
-        "record_bytes": len(orjson.dumps(record, default=str)),
+        "record_bytes": len(json_codec.dumps(record, default=str)),
         "merge_seconds": round(elapsed, 1),
         "peak_rss_bytes": _peak_rss_bytes(),
     }

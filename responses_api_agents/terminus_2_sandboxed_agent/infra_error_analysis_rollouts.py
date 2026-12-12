@@ -5,8 +5,9 @@ from collections import Counter
 from contextlib import nullcontext
 from os import stat
 
-import orjson
 from tqdm.auto import tqdm
+
+from nemo_gym.utils import json_codec
 
 
 parser = ArgumentParser()
@@ -21,7 +22,7 @@ failed_counts = Counter()
 success_counts = Counter()
 with open(args.fpath, "rb") as f, open(f_out_path, "wb") if args.group_to_write_out else nullcontext() as f_out:
     for i, line in tqdm(enumerate(f)):
-        row = orjson.loads(line)
+        row = json_codec.loads(line)
 
         count = 0
         stuck_count = 0
@@ -70,7 +71,7 @@ with open(args.fpath, "rb") as f, open(f_out_path, "wb") if args.group_to_write_
         if args.group_to_write_out and count_dict[args.group_to_write_out]:
             num_wrote_out += 1
             row = row | count_dict
-            f_out.write(orjson.dumps(row) + b"\n")
+            f_out.write(json_codec.dumps(row) + b"\n")
 
 
 def print_counts(counts: Counter):

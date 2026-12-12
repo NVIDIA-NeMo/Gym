@@ -8,7 +8,6 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import aiohttp
-import orjson
 import pytest
 from nooa import Agent
 from omegaconf import OmegaConf
@@ -23,6 +22,7 @@ from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming, current_rollo
 from nemo_gym.rollouts.rollout_collection import _episode_record
 from nemo_gym.server_runtime import SingleAgentTurnRequest
 from nemo_gym.trajectory import AgentInvocation, ToolCallObservation
+from nemo_gym.utils import json_codec
 from responses_api_agents.nooa_agent import resource_tools
 from responses_api_agents.nooa_agent.app import NOOAAgent
 from responses_api_agents.nooa_agent.result import finalize_run_result
@@ -43,7 +43,7 @@ class _Response:
         self.cookies = {key: SimpleNamespace(value=value) for key, value in (cookies or {}).items()}
 
     async def read(self) -> bytes:
-        return orjson.dumps(self.body)
+        return json_codec.dumps(self.body)
 
 
 def _request() -> SingleAgentTurnRequest:
@@ -170,8 +170,8 @@ async def test_resource_client_error_feedback_allows_correction_and_verification
     assert response.result.reward == 1
     assert all(not getattr(item, "synthetic", False) for item in response.result.response.output)
     outputs = [item for item in response.result.response.output if item.type == "function_call_output"]
-    assert (outputs[0].output if isinstance(feedback, str) else orjson.loads(outputs[0].output)) == feedback
-    assert orjson.loads(outputs[1].output) == {"weather": "sunny"}
+    assert (outputs[0].output if isinstance(feedback, str) else json_codec.loads(outputs[0].output)) == feedback
+    assert json_codec.loads(outputs[1].output) == {"weather": "sunny"}
     assert [call.kwargs["json"]["city"] for call in outbound.await_args_list] == ["unknown", "Paris"]
     assert outbound.await_args_list[0].kwargs["cookies"] == {"resource": "seed"}
     assert outbound.await_args_list[1].kwargs["cookies"] == {"resource": "seed", "session": "feedback"}
@@ -232,8 +232,8 @@ async def test_swallowed_resource_failure_still_skips_verification_and_closes_wi
         for item in record.conversation
         if item.type == "function_call_output"
     ]
-    assert orjson.loads(outputs[0].output)["error_type"] == error_type
-    assert orjson.loads(outputs[1].output) == {"weather": "sunny"}
+    assert json_codec.loads(outputs[0].output)["error_type"] == error_type
+    assert json_codec.loads(outputs[1].output) == {"weather": "sunny"}
 
 
 async def test_nooa_close_precedes_verification_with_final_cookies_and_evidence(

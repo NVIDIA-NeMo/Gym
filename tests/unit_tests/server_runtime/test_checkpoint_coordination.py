@@ -5,7 +5,6 @@ from pathlib import Path
 from typing import Any, Optional
 
 import httpx
-import orjson
 import pytest
 from fastapi import FastAPI
 from omegaconf import OmegaConf
@@ -23,6 +22,7 @@ from nemo_gym.server_runtime._checkpoint.control import (
     next_attempt,
 )
 from nemo_gym.server_runtime._checkpoint.coordination import CoordinationError
+from nemo_gym.utils import json_codec
 
 
 TOKEN = "t"
@@ -224,7 +224,7 @@ async def test_each_prepare_stage_carries_the_restarts_every_earlier_stage_repor
 
     async def recording(self, server_name: str, url_path: str, method: str, **kwargs: Any) -> _Response:
         if url_path.endswith("/prepare"):
-            prepares[server_name] = orjson.loads(kwargs["data"])
+            prepares[server_name] = json_codec.loads(kwargs["data"])
         return await real_request(self, server_name, url_path, method, **kwargs)
 
     monkeypatch.setattr(InProcessClient, "request", recording)
@@ -343,7 +343,7 @@ async def _leases(client: "InProcessClient", participants: coordination.Particip
         response = await client.request(
             member.server_name, "/ng-control/v1/checkpoint/status", "GET", headers={"Authorization": f"Bearer {TOKEN}"}
         )
-        leases[member.server_name] = orjson.loads(await response.read())["lease_expires_at"]
+        leases[member.server_name] = json_codec.loads(await response.read())["lease_expires_at"]
     return leases
 
 
@@ -486,7 +486,7 @@ async def test_a_fan_out_encodes_its_body_once_and_sends_every_participant_the_s
         return await real_request(self, server_name, url_path, method, **kwargs)
 
     encoded: list[object] = []
-    real_dumps = orjson.dumps
+    real_dumps = json_codec.dumps
 
     def counting(value: Any, *args: Any, **kwargs: Any) -> bytes:
         if isinstance(value, dict) and "checkpoint_dir" in value:
@@ -494,7 +494,7 @@ async def test_a_fan_out_encodes_its_body_once_and_sends_every_participant_the_s
         return real_dumps(value, *args, **kwargs)
 
     monkeypatch.setattr(InProcessClient, "request", recording)
-    monkeypatch.setattr(orjson, "dumps", counting)
+    monkeypatch.setattr(json_codec, "dumps", counting)
     await coordination.prepare(participants, "c1", deadline_ts=deadline())
     sent.clear()
     episodes = [EpisodeId(rollout_id=f"r{index}") for index in range(3)]

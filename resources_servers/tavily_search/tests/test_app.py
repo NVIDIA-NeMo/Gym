@@ -16,11 +16,11 @@ import os
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, call
 
-import orjson
 from fastapi.testclient import TestClient
 from pytest import approx, fixture
 
 from nemo_gym.client import SESSION_ID_KEY
+from nemo_gym.utils import json_codec
 from resources_servers.tavily_search import app as tavily_search_app
 
 
@@ -293,7 +293,7 @@ class TestApp:
 
         post_mock = MagicMock()
         post_mock.json = AsyncMock(return_value=self._create_judge_response("correct: yes"))
-        post_mock.read = AsyncMock(return_value=orjson.dumps(post_mock.json.return_value))
+        post_mock.read = AsyncMock(return_value=json_codec.dumps(post_mock.json.return_value))
         server_client.post = AsyncMock(return_value=post_mock)
 
         req = TavilySearchVerifyRequest(
@@ -316,7 +316,7 @@ class TestApp:
 
         post_mock = MagicMock()
         post_mock.json = AsyncMock(return_value=self._create_judge_response("correct: no"))
-        post_mock.read = AsyncMock(return_value=orjson.dumps(post_mock.json.return_value))
+        post_mock.read = AsyncMock(return_value=json_codec.dumps(post_mock.json.return_value))
         server_client.post = AsyncMock(return_value=post_mock)
 
         req = TavilySearchVerifyRequest(
@@ -416,5 +416,5 @@ class TestApp:
 
         assert not (tmp_path / "session_id_metrics.json").exists()
         assert list(
-            orjson.loads((tmp_path / f"session_id_metrics.{os.getppid()}.{os.getpid()}.json").read_bytes())
+            json_codec.loads((tmp_path / f"session_id_metrics.{os.getppid()}.{os.getpid()}.json").read_bytes())
         ) == ["abcd"]

@@ -15,8 +15,9 @@
 from argparse import ArgumentParser
 from collections import Counter
 
-import orjson
 from tqdm.auto import tqdm
+
+from nemo_gym.utils import json_codec
 
 
 parser = ArgumentParser()
@@ -26,7 +27,7 @@ args = parser.parse_args()
 rewards = Counter()
 with open(args.rollout_jsonl) as f:
     for line in tqdm(f):
-        row = orjson.loads(line)
+        row = json_codec.loads(line)
 
         instance_id = row["instance_id"]
         reward = row["reward"]

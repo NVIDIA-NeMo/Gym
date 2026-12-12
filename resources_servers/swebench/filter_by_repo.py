@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import orjson
+from nemo_gym.utils import json_codec
 
 
 repos = {
@@ -24,7 +24,7 @@ repos = {
 
 with open("benchmarks/swebench/data/swebench_multilingual_benchmark.jsonl") as f_in, open("temp.jsonl", "w") as f_out:
     for line in f_in:
-        row = orjson.loads(line)
+        row = json_codec.loads(line)
 
         if not any(r in row["instance_id"] for r in repos):
             continue

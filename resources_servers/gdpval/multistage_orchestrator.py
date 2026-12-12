@@ -68,8 +68,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import AbstractSet, Any, Awaitable, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
-import orjson
-
 from nemo_gym.artifacts import NG_DISPATCH_DRAINED_KEY, NG_FAILURE_CLASS_KEY, NG_NO_PERSIST_KEY
 from nemo_gym.client import get_response_json, raise_for_status
 from nemo_gym.config import (
@@ -126,6 +124,7 @@ from nemo_gym.trajectory import NG_TRAJECTORY_KEY
 from nemo_gym.utils import (
     aggregation_sources_path_for,
     failures_path_for,
+    json_codec,
     materialized_path_for,
     resubmit_offset_path_for,
 )
@@ -330,7 +329,7 @@ def _elo_evidence_sha256(rows: Sequence[Mapping[str, Any]]) -> str:
         }
         for reference_id, counts in pooled.items()
     }
-    return hashlib.sha256(orjson.dumps(normalized, option=orjson.OPT_SORT_KEYS)).hexdigest()
+    return hashlib.sha256(json_codec.dumps(normalized, option=json_codec.OPT_SORT_KEYS)).hexdigest()
 
 
 def _partial_stage_outcome(
@@ -582,8 +581,8 @@ def compute_fingerprint_with_components(
 
 
 def _fingerprint_digest(value: Any) -> str:
-    """SHA-256 of ``value`` in the fingerprint's canonical form (orjson with sorted keys)."""
-    return hashlib.sha256(orjson.dumps(value, option=orjson.OPT_SORT_KEYS)).hexdigest()
+    """SHA-256 of ``value`` in the fingerprint's canonical form (json_codec with sorted keys)."""
+    return hashlib.sha256(json_codec.dumps(value, option=json_codec.OPT_SORT_KEYS)).hexdigest()
 
 
 def _fingerprint_payload(
@@ -700,7 +699,7 @@ def _fingerprint_payload(
     if materialized_rows is not None:
         materialized_hasher = hashlib.sha256()
         for row in materialized_rows:
-            materialized_hasher.update(orjson.dumps(row, option=orjson.OPT_SORT_KEYS))
+            materialized_hasher.update(json_codec.dumps(row, option=json_codec.OPT_SORT_KEYS))
             materialized_hasher.update(b"\n")
         payload["materialized_rows"] = {
             "count": len(materialized_rows),
@@ -2012,7 +2011,7 @@ def write_materialized_inputs(
                     }
         rows.extend(stage_rows)
     path = materialized_path_for(Path(output_fpath))
-    path.write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in rows))
+    path.write_bytes(b"".join(json_codec.dumps(row) + b"\n" for row in rows))
     return path
 
 
@@ -2053,7 +2052,7 @@ def write_rollouts(all_results: Sequence[Mapping[str, Any]], output_fpath: str |
 
         with os.fdopen(fd, "wb") as handle:
             for row in ordered:
-                handle.write(orjson.dumps(row) + b"\n")
+                handle.write(json_codec.dumps(row) + b"\n")
             handle.flush()
             os.fsync(handle.fileno())
         if prior_mode is not None:
@@ -2102,7 +2101,7 @@ def read_journal(journal_fpath: str | Path) -> Tuple[Dict[int, dict], Dict[int, 
             line = line.strip()
             if not line:
                 continue
-            record = orjson.loads(line)
+            record = json_codec.loads(line)
             fingerprint = record.get("fingerprint", fingerprint)
             index = record.get("stage_index")
             if index is None:
@@ -2144,7 +2143,7 @@ def read_journal_fingerprint_components(journal_fpath: str | Path) -> Optional[D
             line = line.strip()
             if not line:
                 continue
-            record = orjson.loads(line)
+            record = json_codec.loads(line)
             if "fingerprint" in record:
                 value = record.get(FINGERPRINT_COMPONENTS_KEY)
                 components = dict(value) if isinstance(value, Mapping) else None
@@ -2186,7 +2185,7 @@ def load_latest_attempt_dispositions(
             line = line.strip()
             if not line:
                 continue
-            record = orjson.loads(line)
+            record = json_codec.loads(line)
             status = record.get("status")
             if status == "restart_from_stage":
                 restart_stage = int(record["stage_index"])
@@ -2215,7 +2214,7 @@ def _pending_restart_stage(journal_fpath: str | Path) -> Optional[int]:
             line = line.strip()
             if not line:
                 continue
-            record = orjson.loads(line)
+            record = json_codec.loads(line)
             status = record.get("status")
             if status == "restart_from_stage":
                 pending = int(record["stage_index"])
@@ -2238,7 +2237,7 @@ def _atomic_filter_jsonl(path: Path, keep: Callable[[Mapping[str, Any]], bool]) 
             with path.open("rb") as source:
                 for line in source:
                     stripped = line.strip()
-                    if stripped and keep(orjson.loads(stripped)):
+                    if stripped and keep(json_codec.loads(stripped)):
                         out.write(stripped + b"\n")
             out.flush()
             os.fsync(out.fileno())
@@ -2270,7 +2269,7 @@ def _prune_downstream_files(output_fpath: str | Path, restart_stage: int) -> Non
         with path.open("rb") as handle:
             for line in handle:
                 stripped = line.strip()
-                if stripped and not keep(orjson.loads(stripped)):
+                if stripped and not keep(json_codec.loads(stripped)):
                     dropped.append(stripped)
         if dropped:
             quarantine = path.with_name(path.name + stale_suffix)
@@ -2299,7 +2298,7 @@ def load_persisted_rows(output_fpath: str | Path) -> Dict[int, List[Dict[str, An
             line = line.strip()
             if not line:
                 continue
-            row = orjson.loads(line)
+            row = json_codec.loads(line)
             if not _is_success_row(row):
                 continue
             index = int(row.get("stage_index", 0) or 0)
@@ -2338,7 +2337,7 @@ def load_gated_keys(
             line = line.strip()
             if not line:
                 continue
-            fr = orjson.loads(line)
+            fr = json_codec.loads(line)
             if TASK_INDEX_KEY_NAME not in fr or ROLLOUT_INDEX_KEY_NAME not in fr:
                 continue
             key = (int(fr.get("stage_index", 0) or 0), fr[TASK_INDEX_KEY_NAME], fr[ROLLOUT_INDEX_KEY_NAME])
@@ -2365,7 +2364,7 @@ def load_failure_timings(output_fpath: str | Path) -> Dict[int, Dict[Tuple[Any, 
             line = line.strip()
             if not line:
                 continue
-            row = orjson.loads(line)
+            row = json_codec.loads(line)
             if TASK_INDEX_KEY_NAME not in row or ROLLOUT_INDEX_KEY_NAME not in row:
                 continue
             elapsed = observed_elapsed(row)
@@ -2395,7 +2394,7 @@ def load_failure_attempts(
                 continue
             if not line:
                 continue
-            row = orjson.loads(line)
+            row = json_codec.loads(line)
             if TASK_INDEX_KEY_NAME not in row or ROLLOUT_INDEX_KEY_NAME not in row:
                 continue
             stage_index = int(row.get("stage_index", 0) or 0)
@@ -2417,7 +2416,7 @@ def load_latest_failures(output_fpath: str | Path) -> Dict[int, Dict[Tuple[Any, 
             line = line.strip()
             if not line:
                 continue
-            row = orjson.loads(line)
+            row = json_codec.loads(line)
             if TASK_INDEX_KEY_NAME not in row or ROLLOUT_INDEX_KEY_NAME not in row:
                 continue
             stage_index = int(row.get("stage_index", 0) or 0)
@@ -2447,7 +2446,7 @@ def load_retryable_failure_stages(
             line = line.strip()
             if not line:
                 continue
-            row = orjson.loads(line)
+            row = json_codec.loads(line)
             if TASK_INDEX_KEY_NAME not in row or ROLLOUT_INDEX_KEY_NAME not in row:
                 continue
             stage_index = int(row.get("stage_index", 0) or 0)
@@ -2471,7 +2470,7 @@ def load_reuse_cached_keys(output_fpath: str | Path) -> Dict[int, set[Tuple[Any,
             line = line.strip()
             if not line:
                 continue
-            row = orjson.loads(line)
+            row = json_codec.loads(line)
             if not (row.get("reuse_cached_deliverable") or _is_rejudgeable_judge_failure(row)):
                 continue
             if TASK_INDEX_KEY_NAME not in row or ROLLOUT_INDEX_KEY_NAME not in row:
@@ -2499,7 +2498,7 @@ def append_journal_record(
     if fingerprint_components is not None:
         out[FINGERPRINT_COMPONENTS_KEY] = dict(fingerprint_components)
     with path.open("ab") as handle:
-        handle.write(orjson.dumps(out) + b"\n")
+        handle.write(json_codec.dumps(out) + b"\n")
         handle.flush()
         os.fsync(handle.fileno())
 
@@ -2521,7 +2520,7 @@ def route_stage_rows(output_fpath: str | Path, rows: Sequence[Mapping[str, Any]]
         for row in rows:
             if row.get(NG_NO_PERSIST_KEY):
                 continue
-            serialized = orjson.dumps(row) + b"\n"
+            serialized = json_codec.dumps(row) + b"\n"
             if not sources_dropped:
                 # The rows this run writes are not the merged ones an aggregation's shard list names. Dropped only
                 # once both files are open and a row is ready, so a run that cannot write keeps the list.
@@ -3052,7 +3051,7 @@ async def run_e2e_multistage(
         f"""[multistage-elo] finished multi-stage rollout collection!
 Rollouts: {output_fpath}
 Aggregate metrics: {aggregate_metrics_fpath}
-Stages: {orjson.dumps(stage_summaries, option=orjson.OPT_INDENT_2).decode()}"""
+Stages: {json_codec.dumps(stage_summaries, option=json_codec.OPT_INDENT_2).decode()}"""
     )
     # A stage accepted by its partial-completion policy is complete at its accepted size; every other stage
     # owes all planned rollouts, so a stop with retryable or undispatched rows still fails the run.

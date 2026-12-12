@@ -1635,14 +1635,13 @@ async def test_independent_configs_route_prepared_rows_through_environment_run(
 ):
     from http.cookies import SimpleCookie
 
-    import orjson
-
     import nemo_gym.rollouts.rollout_collection as collection
     from environment_servers.single_agent_turn_legacy.app import (
         SingleAgentTurnLegacyEnvironmentServer,
         SingleAgentTurnLegacyEnvironmentServerConfig,
     )
     from nemo_gym.config import GlobalConfigDictParser, GlobalConfigDictParserConfig
+    from nemo_gym.utils import json_codec
 
     agent, sandbox = setup
     global_config = GlobalConfigDictParser().parse(
@@ -1712,7 +1711,7 @@ async def test_independent_configs_route_prepared_rows_through_environment_run(
             self.payload = payload
 
         async def read(self):
-            return orjson.dumps(self.payload)
+            return json_codec.dumps(self.payload)
 
         def raise_for_status(self):
             assert self.ok, self.payload
@@ -1760,7 +1759,7 @@ async def test_independent_configs_route_prepared_rows_through_environment_run(
         num_repeats=1,
     )
     rows = collection.RolloutCollectionHelper._preprocess_raw_rows(
-        [(0, orjson.dumps(prepared).decode(), prepared)], config
+        [(0, json_codec.dumps(prepared).decode(), prepared)], config
     )
     with (
         TestClient(agent.setup_webserver()) as agent_http,

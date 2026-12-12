@@ -7,7 +7,6 @@ import asyncio
 from types import SimpleNamespace
 from typing import Any
 
-import orjson
 import pytest
 from aiohttp import ClientResponseError, web
 from aiohttp.test_utils import TestServer as HTTPTestServer
@@ -28,12 +27,15 @@ from nemo_gym.server_runtime.base_resources_server import (
     RESOURCES_TASK_STATE_PATH,
     RESOURCES_TASK_STATE_RELEASE_PATH,
 )
+from nemo_gym.utils import json_codec
 from tests.helpers.single_agent_turn import _request
 
 
 ACTIVATION_PATH = "/ng-rollout/rollout-a2/v1/responses"
 STOP_PATH = "/rollouts/rollout-a2/stop"
-SESSION_LOST_BODY = orjson.dumps({"detail": {"failure_kind": "session_lost", "message": "This session has ended."}})
+SESSION_LOST_BODY = json_codec.dumps(
+    {"detail": {"failure_kind": "session_lost", "message": "This session has ended."}}
+)
 WATCH = {"watch": "true"}
 WATCH_AND_WAIT = {"watch": "true", "wait_s": "30"}
 
@@ -48,7 +50,7 @@ class _Response:
     status = 200
 
     def __init__(self, body: dict, cookies: dict[str, str] | None = None) -> None:
-        self.body = orjson.dumps(body)
+        self.body = json_codec.dumps(body)
         self.headers: dict[str, str] = {}
         self.cookies = {name: _Cookie(value) for name, value in (cookies or {}).items()}
 

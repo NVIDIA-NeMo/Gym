@@ -6,7 +6,6 @@
 import asyncio
 from typing import Literal
 
-import orjson
 from omegaconf import OmegaConf
 from pydantic import BaseModel, ConfigDict
 
@@ -21,6 +20,7 @@ from nemo_gym.core.episode_context import current_rollout_id
 from nemo_gym.core.episode_types import EpisodeId, MaterializedTask, TaskId
 from nemo_gym.core.responses_api_types import NeMoGymResponse
 from nemo_gym.server_runtime.single_agent_turn_types import SingleAgentTurnRequest, SingleAgentTurnTaskInput
+from nemo_gym.utils import json_codec
 
 
 class _Cookie:
@@ -32,7 +32,7 @@ class _Response:
     cookies = {"session": _Cookie()}
 
     def __init__(self, body: dict, headers: dict | None = None) -> None:
-        self.body = orjson.dumps(body)
+        self.body = json_codec.dumps(body)
         self.headers = headers or {}
 
     async def read(self) -> bytes:
@@ -88,10 +88,10 @@ class _Client(ServerClient):
         if isinstance(body, BaseModel):
             body = body.model_dump(exclude_unset=True)
         if body is not None:
-            encoded = orjson.dumps(body)
+            encoded = json_codec.dumps(body)
             if url_path == "/v1/agent_sessions":
                 AgentSeedSessionRequest.model_validate_json(encoded)
-            kwargs["json"] = orjson.loads(encoded)
+            kwargs["json"] = json_codec.loads(encoded)
         self.calls.append((server_name, url_path, kwargs))
         self.rollout_ids.append(current_rollout_id())
         if url_path == self.slow_path:
@@ -102,7 +102,7 @@ class _Client(ServerClient):
         response = self.responses.pop(0)
         if isinstance(response, Exception):
             raise response
-        payload = orjson.loads(response.body)
+        payload = json_codec.loads(response.body)
         body = kwargs.get("json")
         if url_path == "/seed_session" and "resources_session_id" in body:
             payload["resources_session_id"] = body["resources_session_id"]

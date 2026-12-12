@@ -24,8 +24,9 @@ from numbers import Real
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
-import orjson
 from pydantic import Field
+
+from nemo_gym.utils import json_codec
 
 
 # numpy, pandas and scipy are imported where profiling uses them, so that importing this module, as every agent
@@ -576,17 +577,17 @@ class RewardProfiler:
         )
         with reward_profiling_fpath.open("wb") as f:
             for row in self.prepare_for_serialization(group_level_metrics):
-                f.write(orjson.dumps(row) + b"\n")
+                f.write(json_codec.dumps(row) + b"\n")
 
         agent_level_metrics_fpath = base_output_fpath.with_stem(base_output_fpath.stem + "_agent_metrics").with_suffix(
             ".json"
         )
-        agent_level_metrics_fpath.write_bytes(orjson.dumps(self.prepare_for_serialization(agent_level_metrics)))
+        agent_level_metrics_fpath.write_bytes(json_codec.dumps(self.prepare_for_serialization(agent_level_metrics)))
 
         repeat_level_metrics_fpath = base_output_fpath.with_stem(
             base_output_fpath.stem + "_repeat_level_metrics"
         ).with_suffix(".json")
-        repeat_level_metrics_fpath.write_bytes(orjson.dumps(self.prepare_for_serialization(repeat_level_metrics)))
+        repeat_level_metrics_fpath.write_bytes(json_codec.dumps(self.prepare_for_serialization(repeat_level_metrics)))
 
         return reward_profiling_fpath, agent_level_metrics_fpath, repeat_level_metrics_fpath
 

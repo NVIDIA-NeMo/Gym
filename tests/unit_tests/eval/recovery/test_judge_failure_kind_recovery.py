@@ -11,7 +11,6 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import Mock
 
-import orjson
 import pytest
 from pydantic import BaseModel
 
@@ -23,6 +22,7 @@ from nemo_gym.rollouts import rollout_collection as collection
 from nemo_gym.rollouts.rollout_records import logical_rollout_id
 from nemo_gym.rollouts.rollout_recovery import RunManifest
 from nemo_gym.rollouts.rollout_store import RolloutStore
+from nemo_gym.utils import json_codec
 from nemo_gym.verification.judge import JudgeError, judge_failsafe, judge_provider_stopped
 from tests.unit_tests.eval.test_rejudge_saved_judge_failures import ANSWER, _decision, _verifier
 
@@ -54,7 +54,7 @@ async def _collected_job(tmp_path: Path, failure: Callable[[], BaseException]) -
     (job / "artifacts").mkdir(parents=True)
     rows = [{"_ng_task_index": i, "_ng_rollout_index": 0, "agent_ref": {"name": "agent"}} for i in range(2)]
     source = job / "artifacts" / "source.jsonl"
-    source.write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in rows))
+    source.write_bytes(b"".join(json_codec.dumps(row) + b"\n" for row in rows))
     prepare = Mock(
         side_effect=lambda: (rows, RunManifest.create(source, rows, {}, {"agent": {"responses_api_agents": {}}}))
     )
@@ -68,7 +68,7 @@ async def _collected_job(tmp_path: Path, failure: Callable[[], BaseException]) -
         for index, row in enumerate(store.pending()):
             store.record_dispatch(row)
             if index == 0:
-                result = orjson.loads((await judge_failsafe(verify)(_VerifyRequest(response=ANSWER))).body)
+                result = json_codec.loads((await judge_failsafe(verify)(_VerifyRequest(response=ANSWER))).body)
                 completed = collection._CompletedRollout(row=row, result=result, rollout_latency_ms=1.0)
                 saved = collection._collected_outcome(completed, result).record
                 saved[collection.RUN_ID_KEY] = store.manifest.run_id

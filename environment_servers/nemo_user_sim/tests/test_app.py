@@ -8,7 +8,6 @@ from types import ModuleType, SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
-import orjson
 import pytest
 import usersim.engine.external as usersim_external
 from aiohttp import ClientConnectionError, ClientResponseError, InvalidURL, InvalidUrlRedirectClientError
@@ -36,6 +35,7 @@ from nemo_gym.core import EpisodeId, MaterializedTask, TaskId
 from nemo_gym.data import materialize_task
 from nemo_gym.rollouts.rollout_collection import _episode_record
 from nemo_gym.server_runtime import is_handled_episode_failure
+from nemo_gym.utils import json_codec
 from resources_servers.nemo_user_sim.app import (
     UserSimResourcesServer,
     UserSimResourcesServerConfig,
@@ -152,7 +152,7 @@ def test_episode_result_projects_verification_into_gym_scoring_contract() -> Non
 
 def test_example_rows_materialize_as_episode_requests() -> None:
     examples_path = Path(__file__).parents[3] / "resources_servers/nemo_user_sim/data/example.jsonl"
-    rows = [orjson.loads(line) for line in examples_path.read_bytes().splitlines() if line]
+    rows = [json_codec.loads(line) for line in examples_path.read_bytes().splitlines() if line]
 
     assert len(rows) == 5
     for index, row in enumerate(rows):
@@ -403,7 +403,7 @@ async def test_environment_drives_probe_runtime_at_activation_boundaries(
 async def test_real_probe_runtime_routes_tools_disabled_response_to_policy_failure() -> None:
     assert usersim_external.ProbeEpisodeRuntime is not None
     examples_path = Path(__file__).parents[3] / "resources_servers/nemo_user_sim/data/example.jsonl"
-    example = orjson.loads(next(line for line in examples_path.read_bytes().splitlines() if line))
+    example = json_codec.loads(next(line for line in examples_path.read_bytes().splitlines() if line))
     server, client = _lifecycle_server()
     client.responses = [
         _Response(
@@ -585,7 +585,7 @@ class _Response:
     ok = True
 
     def __init__(self, body: dict[str, Any], *, cookie: str | None = None) -> None:
-        self.body = orjson.dumps(body)
+        self.body = json_codec.dumps(body)
         self.cookies = {"session": _Cookie(cookie)} if cookie is not None else {}
 
     async def read(self) -> bytes:
@@ -677,19 +677,19 @@ class _Client(ServerClient):
         if isinstance(response, Exception):
             raise response
         if url_path == "/seed_session":
-            payload = orjson.loads(response.body)
+            payload = json_codec.loads(response.body)
             payload["resources_session_id"] = kwargs["json"].resources_session_id
-            response.body = orjson.dumps(payload)
+            response.body = json_codec.dumps(payload)
         elif url_path == "/v1/agent_sessions":
-            payload = orjson.loads(response.body)
+            payload = json_codec.loads(response.body)
             payload["agent_session_id"] = kwargs["json"]["agent_session_id"]
-            response.body = orjson.dumps(payload)
+            response.body = json_codec.dumps(payload)
         elif url_path == "/close_session":
-            response.body = orjson.dumps({"resources_session_id": kwargs["json"].resources_session_id})
+            response.body = json_codec.dumps({"resources_session_id": kwargs["json"].resources_session_id})
         elif url_path == "/v1/agent_sessions/close":
-            payload = orjson.loads(response.body)
+            payload = json_codec.loads(response.body)
             payload["agent_session_id"] = kwargs["json"].agent_session_id
-            response.body = orjson.dumps(payload)
+            response.body = json_codec.dumps(payload)
         return response
 
 

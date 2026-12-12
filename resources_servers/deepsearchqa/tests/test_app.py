@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 from unittest.mock import AsyncMock, MagicMock
 
-import orjson
 from pytest import approx
 
 from nemo_gym.client import ServerClient
@@ -15,6 +14,7 @@ from nemo_gym.core import (
     NeMoGymResponseOutputText,
 )
 from nemo_gym.server_runtime import ReverifyMode
+from nemo_gym.utils import json_codec
 from resources_servers.deepsearchqa.app import (
     DeepSearchQAConfig,
     DeepSearchQAServer,
@@ -64,7 +64,7 @@ async def test_verify_scores_valid_output_and_handles_invalid_output() -> None:
     )
     http_response = AsyncMock()
     http_response.json = AsyncMock(return_value=judged.model_dump())
-    http_response.read = AsyncMock(return_value=orjson.dumps(judged.model_dump()))
+    http_response.read = AsyncMock(return_value=json_codec.dumps(judged.model_dump()))
     client.post = AsyncMock(return_value=http_response)
     server = DeepSearchQAServer(
         config=DeepSearchQAConfig(
@@ -96,7 +96,7 @@ async def test_verify_scores_valid_output_and_handles_invalid_output() -> None:
 
     invalid = response("null")
     http_response.json = AsyncMock(return_value=invalid.model_dump())
-    http_response.read = AsyncMock(return_value=orjson.dumps(invalid.model_dump()))
+    http_response.read = AsyncMock(return_value=json_codec.dumps(invalid.model_dump()))
     result = await server.verify(request)
 
     assert result.reward == 0.0

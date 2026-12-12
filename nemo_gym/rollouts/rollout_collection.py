@@ -45,7 +45,6 @@ from urllib.parse import quote
 from uuid import uuid4
 
 import aiohttp
-import orjson
 from aiohttp import ClientConnectorError, ClientError, ConnectionTimeoutError
 from omegaconf import DictConfig, ListConfig, OmegaConf
 from omegaconf.errors import OmegaConfBaseException
@@ -223,6 +222,7 @@ from nemo_gym.trajectory.trajectory_record import (
     NG_VERIFIER_INVOCATIONS_KEY,
     failure_observations,
 )
+from nemo_gym.utils import json_codec
 from nemo_gym.utils.path_utils import (
     agent_complete_dir_for,
     aggregate_metrics_path_for,
@@ -1502,7 +1502,7 @@ class _RunRecordWriter:
             if rows is not None:
                 with self._at(self.materialized_fpath).open("wb") as file:
                     for row in rows:
-                        file.write(orjson.dumps(row) + b"\n")
+                        file.write(json_codec.dumps(row) + b"\n")
                 # A verified run manifest with every row's attempt reserved before the first request, as collection
                 # writes its own: resume and recovery accept the shard, and the Store checks each record's identity
                 # against it. ``rows`` are the copies as dispatched (run id, rollout id and attempt index stamped).
@@ -1599,11 +1599,11 @@ class _RunRecordWriter:
                     self.flush_status()
                 return None
             omitted = _without_inline_media(omitted_rollout_record(result))
-            kind, fpath, line = "omitted", self.failures_fpath, orjson.dumps(omitted)
+            kind, fpath, line = "omitted", self.failures_fpath, json_codec.dumps(omitted)
         elif result.get(NG_FAILURE_CLASS_KEY) is not None:
             # The cap this attempt ran under travels with it, as collection stamps it from the run manifest.
             kind, fpath = "failure", self.failures_fpath
-            line = orjson.dumps(
+            line = json_codec.dumps(
                 _without_inline_media(
                     result
                     if NG_FAILURE_MAX_ATTEMPTS_KEY in result
@@ -1611,7 +1611,7 @@ class _RunRecordWriter:
                 )
             )
         else:
-            kind, fpath, line = "rollout", self.rollouts_fpath, orjson.dumps(result)
+            kind, fpath, line = "rollout", self.rollouts_fpath, json_codec.dumps(result)
         staged = self._staging is not None
         # A staging folder is this writer's alone; a later writer of the same shard is noticed when it publishes.
         with nullcontext() if staged else self._locked() as lock:
@@ -1630,7 +1630,7 @@ class _RunRecordWriter:
             # The status follows under the same lock, so a writer superseded meanwhile cannot overwrite the newer
             # writer's counts. It reads the line back, as the sink does, so both see exactly what the shard holds.
             if self._status is not None and self._status.enabled:
-                status_row = _batch_status_row(orjson.loads(line), self._status_agent_refs)
+                status_row = _batch_status_row(json_codec.loads(line), self._status_agent_refs)
                 (self._status_completed if fpath == self.rollouts_fpath else self._status_failures).append(status_row)
                 last = self._status_expected is not None and self._status_written >= self._status_expected
                 self._status.write_status(self._status_completed, self._status_failures, force=last)
@@ -1640,7 +1640,7 @@ class _RunRecordWriter:
         elif self.sink is not None:
             # A copy of its own: the status keeps its rows until a throttled write, and a sink that edits its record
             # (renaming a field for its table) must not change them.
-            self.sink(kind, orjson.loads(line))
+            self.sink(kind, json_codec.loads(line))
         return fpath
 
     @property
@@ -1761,7 +1761,7 @@ class _RunRecordWriter:
             for kind in undelivered:
                 line = (rollouts if kind == "rollout" else failures).readline()
                 try:
-                    self.sink(kind, orjson.loads(line))
+                    self.sink(kind, json_codec.loads(line))
                 except Exception as error:
                     first_error = first_error or error
         if first_error is not None:
@@ -2808,7 +2808,7 @@ def _rollout_request_debug_summary(row: Dict[str, Any]) -> Dict[str, Any]:
 
 
 # Request failures that are data, not bugs. Anything else still propagates.
-_RUN_FAILURE_ERRORS = (ClientError, orjson.JSONDecodeError, TimeoutError)
+_RUN_FAILURE_ERRORS = (ClientError, json_codec.JSONDecodeError, TimeoutError)
 # Statuses something in front of the environment server answers with; it returns 500 itself.
 _SERVER_DID_NOT_RUN_STATUSES = frozenset({429, 502, 503, 504})
 _MAX_FAILURE_BODY_CHARS = 2000
@@ -3000,7 +3000,7 @@ def _agent_request_failure_row(exc: BaseException, status: Optional[int], header
     rollout_ran = status is not None and status not in _SERVER_DID_NOT_RUN_STATUSES
     body = getattr(exc, "response_content", None)
     try:
-        observations = failure_observations(orjson.loads(body)) if body else {}
+        observations = failure_observations(json_codec.loads(body)) if body else {}
     except (TypeError, ValueError):
         observations = {}
     # A reply that ran and broke names its cause's kind, so the row is typed instead of a bare agent_run_error.
@@ -3185,7 +3185,7 @@ def _raise_for_aggregation_errors(metrics_fpath: Optional[Path]) -> None:
         return
     failed_agents = sorted(
         entry[AGENT_REF_KEY_NAME]["name"]
-        for entry in orjson.loads(metrics_fpath.read_bytes())
+        for entry in json_codec.loads(metrics_fpath.read_bytes())
         if AGGREGATION_ERROR_KEY in entry
     )
     if failed_agents:
@@ -3214,7 +3214,7 @@ def _refresh_shard_status_aggregation(
         # Run status is best-effort: a shard whose status cannot be read or written is logged and skipped, never a
         # reason to fail the aggregation or hide its own error.
         try:
-            status = orjson.loads(status_fpath.read_bytes())
+            status = json_codec.loads(status_fpath.read_bytes())
             members = status.get("members")
             if status.get("tracking") != "enabled" or not isinstance(members, dict):
                 continue
@@ -3545,7 +3545,7 @@ async def _read_jsonl(path: Path) -> List[Dict]:
     with path.open("rb") as f:
         for line in f:
             if line.strip():
-                rows.append(orjson.loads(line))
+                rows.append(json_codec.loads(line))
             if time.monotonic() - yielded_at >= _READ_JSONL_YIELD_INTERVAL_S:
                 await asyncio.sleep(0)
                 yielded_at = time.monotonic()
@@ -3557,7 +3557,7 @@ def _iter_jsonl(path: Path) -> Iterator[Dict]:
     with path.open("rb") as f:
         for line in f:
             if line.strip():
-                yield orjson.loads(line)
+                yield json_codec.loads(line)
 
 
 AGENT_COMPLETE_SCHEMA_VERSION = "1"
@@ -3600,7 +3600,7 @@ def refresh_agent_complete_files(output_fpath: Path, global_config_dict: DictCon
         entry[NG_ENVIRONMENT_SERVER_KEY]: {
             key: value for key, value in entry.items() if key != "_ng_run_health_metrics"
         }
-        for entry in orjson.loads(aggregate_metrics_path_for(output_fpath).read_bytes())
+        for entry in json_codec.loads(aggregate_metrics_path_for(output_fpath).read_bytes())
     }
     store = RolloutStore.read(output_fpath, import_legacy=False)
     if store is None:
@@ -3614,7 +3614,7 @@ def refresh_agent_complete_files(output_fpath: Path, global_config_dict: DictCon
             group_name = _metrics_group(row, lambda: servers_by_agent) or RolloutCollectionHelper._dispatch_name(row)
             counts[group_name][column] += 1
     for fpath in complete_dir.glob("*.json"):
-        current = orjson.loads(fpath.read_bytes())
+        current = json_codec.loads(fpath.read_bytes())
         entry = entries.get(current.get(NG_ENVIRONMENT_SERVER_KEY))
         if entry is None:
             fpath.unlink()
@@ -4215,7 +4215,7 @@ class RolloutCollectionHelper(BaseModel):
         )
         selected = range(len(examples)) if task_ids is None else select_tasks(examples, task_ids)
         raw_rows = [
-            (idx, orjson.dumps(examples[idx], option=orjson.OPT_SORT_KEYS).decode(), examples[idx].copy())
+            (idx, json_codec.dumps(examples[idx], option=json_codec.OPT_SORT_KEYS).decode(), examples[idx].copy())
             for idx in selected
         ]
         rows = self._preprocess_raw_rows(raw_rows, config)
@@ -4504,10 +4504,10 @@ class RolloutCollectionHelper(BaseModel):
                 ),
                 rows,
                 results,
-                [[orjson.dumps(r)] for r in results],
+                [[json_codec.dumps(r)] for r in results],
             )
         with config.materialized_jsonl_fpath.open() as f:
-            original_input_rows = list(map(orjson.loads, tqdm(f, desc="Reading materialized input rows")))
+            original_input_rows = list(map(json_codec.loads, tqdm(f, desc="Reading materialized input rows")))
         _reject_attempt_qualified_rollout_ids(original_input_rows, config.materialized_jsonl_fpath)
 
         get_key = lambda r: (r[TASK_INDEX_KEY_NAME], r[ROLLOUT_INDEX_KEY_NAME])
@@ -4522,7 +4522,7 @@ class RolloutCollectionHelper(BaseModel):
                 if not stripped:
                     continue
 
-                result = orjson.loads(stripped)
+                result = json_codec.loads(stripped)
                 successes_seen.add(get_key(result))
 
                 if retain_results_in_memory:
@@ -4548,7 +4548,7 @@ class RolloutCollectionHelper(BaseModel):
                     line = line.strip()
                     if not line:
                         continue
-                    fr = orjson.loads(line)
+                    fr = json_codec.loads(line)
                     if TASK_INDEX_KEY_NAME not in fr or ROLLOUT_INDEX_KEY_NAME not in fr:
                         continue
                     k = (fr[TASK_INDEX_KEY_NAME], fr[ROLLOUT_INDEX_KEY_NAME])
@@ -4760,7 +4760,7 @@ executions → not run again (left to recovery)
                 # Legacy imports can skip preparation. Validate their full saved
                 # inventory before the store repairs or migrates any artifacts.
                 with config.materialized_jsonl_fpath.open("rb") as materialized_file:
-                    validate_batch([orjson.loads(line) for line in materialized_file if line.strip()])
+                    validate_batch([json_codec.loads(line) for line in materialized_file if line.strip()])
 
         def prepare_inputs(selection: Optional[TaskSelection]) -> tuple[list[dict], RunManifest]:
             input_rows = self._preprocess_rows_from_config(config, selection)
@@ -5099,7 +5099,7 @@ executions → not run again (left to recovery)
                 )
                 upload_spool = output_files.enter_context(upload_spool_fpath.open("w+b"))
                 for record in store.selected_records("success").values():
-                    upload_spool.write(orjson.dumps(_rollout_for_export(record.read())) + b"\n")
+                    upload_spool.write(json_codec.dumps(_rollout_for_export(record.read())) + b"\n")
             if run_timing is not None:
 
                 async def _timing_heartbeat() -> None:
@@ -5282,7 +5282,7 @@ executions → not run again (left to recovery)
                     rows.append(row)
                     results.append(result)
                 if upload_spool is not None:
-                    upload_spool.write(orjson.dumps(_rollout_for_export(result)) + b"\n")
+                    upload_spool.write(json_codec.dumps(_rollout_for_export(result)) + b"\n")
 
                 dispatch_name = self._dispatch_name(row)
                 if completed.run_error is not None:
@@ -5892,7 +5892,7 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
 
         # Write single file with all agents
         metrics_fpath = aggregate_metrics_path_for(output_fpath)
-        metrics_fpath.write_bytes(orjson.dumps(all_agent_metrics, option=orjson.OPT_INDENT_2))
+        metrics_fpath.write_bytes(json_codec.dumps(all_agent_metrics, option=json_codec.OPT_INDENT_2))
 
         if raise_on_error and first_error is not None:
             raise first_error
@@ -6629,7 +6629,7 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
                     )
                     if (
                         (typed_outcomes or validate_results)
-                        and isinstance(e, (InvalidRolloutResult, orjson.JSONDecodeError))
+                        and isinstance(e, (InvalidRolloutResult, json_codec.JSONDecodeError))
                         and not isinstance(e, StaleRolloutResult)
                     ):
                         failure[NG_FAILURE_CLASS_KEY] = ENVIRONMENT_PROTOCOL_VIOLATION
@@ -7206,8 +7206,8 @@ class RolloutAggregationConfig(RunHealthConfig, BaseNeMoGymCLIConfig):
 def loads_jsonl_line(raw, fpath, line_no: int):
     """Parse one JSONL line, raising a clean `ConfigError` (naming file + line) on malformed JSON."""
     try:
-        return orjson.loads(raw)
-    except orjson.JSONDecodeError as e:
+        return json_codec.loads(raw)
+    except json_codec.JSONDecodeError as e:
         raise ConfigError(f"Malformed JSON in '{fpath}' at line {line_no}: {e}") from e
 
 
@@ -7400,7 +7400,7 @@ class RolloutAggregationHelper(BaseModel):
                     "+materialized_inputs_jsonl_fpath=<path> when aggregating a batch from shards."
                 )
             with materialized_fpath.open("rb") as materialized_file:
-                materialized_rows = [orjson.loads(line) for line in materialized_file if line.strip()]
+                materialized_rows = [json_codec.loads(line) for line in materialized_file if line.strip()]
             batch_tracker = BatchStatusTracker(Path(config.batch_manifest_fpath), materialized_rows)
             batch_agent_refs = {
                 (row[TASK_INDEX_KEY_NAME], row[ROLLOUT_INDEX_KEY_NAME]): row[AGENT_REF_KEY_NAME]
@@ -7435,7 +7435,7 @@ class RolloutAggregationHelper(BaseModel):
             try:
                 with os.fdopen(fd, "wb") as out:
                     for r in results:
-                        out.write(orjson.dumps(r) + b"\n")
+                        out.write(json_codec.dumps(r) + b"\n")
                     out.flush()
                     os.fsync(out.fileno())
                 if prior_mode is not None:

@@ -807,7 +807,7 @@ class TestHTTPClient:
         ("value", "encoded"),
         [(2**70, str(2**70)), ("\ud83d", '"\\ud83d"')],
     )
-    async def test_request_sends_a_json_body_orjson_rejects(
+    async def test_request_sends_a_json_body_json_codec_rejects(
         self, monkeypatch: MonkeyPatch, value: object, encoded: str
     ) -> None:
         client = self._mock_global_client(monkeypatch, ClientOSError(), failures=0)

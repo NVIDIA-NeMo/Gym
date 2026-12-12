@@ -17,7 +17,6 @@ import json
 from http.cookies import SimpleCookie
 from unittest.mock import AsyncMock, MagicMock
 
-import orjson
 import pytest
 from aiohttp import ClientConnectorError, ClientPayloadError, ClientResponseError, ServerDisconnectedError
 from fastapi import Response
@@ -31,6 +30,7 @@ from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
 from nemo_gym.rollouts import NG_TERMINAL_KEY
 from nemo_gym.rollouts.rollout_recovery import has_saved_generation
 from nemo_gym.telemetry import connection_pool
+from nemo_gym.utils import json_codec
 from responses_api_agents.remote_agent.app import (
     REMOTE_AGENT_FAILURE_CLASS,
     RemoteAgent,
@@ -181,7 +181,7 @@ class FakeServerClientResponse:
         reader = MagicMock()
 
         async def _read():
-            return orjson.dumps(self._body)
+            return json_codec.dumps(self._body)
 
         reader.read = _read
         return reader
@@ -193,7 +193,7 @@ class FakeServerClientResponse:
             raise ClientResponseError(request_info=MagicMock(), history=(), status=self.status, message="error")
 
     async def read(self) -> bytes:
-        return orjson.dumps(self._body)
+        return json_codec.dumps(self._body)
 
 
 def mock_remote(monkeypatch: pytest.MonkeyPatch, request_mock: AsyncMock) -> MagicMock:
@@ -210,11 +210,11 @@ def scripted_service(*turns):
     received = []
 
     async def handler(method, url, data=None, headers=None, cookies=None, **kwargs):
-        received.append({"payload": orjson.loads(data), "cookies": dict(cookies or {})})
+        received.append({"payload": json_codec.loads(data), "cookies": dict(cookies or {})})
         turn = turns[min(len(received) - 1, len(turns) - 1)]
         if isinstance(turn, FakeRemoteResponse):
             return turn
-        return FakeRemoteResponse(200, orjson.dumps(turn))
+        return FakeRemoteResponse(200, json_codec.dumps(turn))
 
     request_mock = AsyncMock(side_effect=handler)
     request_mock.received = received
@@ -507,7 +507,7 @@ class TestAgentToolLoop:
     async def test_service_cookies_round_trip(self, monkeypatch: pytest.MonkeyPatch) -> None:
         turn1 = FakeRemoteResponse(
             200,
-            orjson.dumps(traj([fn_call("c1", "increment_counter", '{"count": 1}')])),
+            json_codec.dumps(traj([fn_call("c1", "increment_counter", '{"count": 1}')])),
             set_cookies={"svc_session": "svc1"},
         )
         service = scripted_service(turn1, traj([msg("done")]))
@@ -566,7 +566,7 @@ class TestRemoteFailuresBecomeSentinelRows:
 
     async def test_disconnect_then_success_retries(self, monkeypatch: pytest.MonkeyPatch) -> None:
         request_mock = AsyncMock(
-            side_effect=[ServerDisconnectedError(), FakeRemoteResponse(200, orjson.dumps(_MINIMAL_TRAJECTORY))]
+            side_effect=[ServerDisconnectedError(), FakeRemoteResponse(200, json_codec.dumps(_MINIMAL_TRAJECTORY))]
         )
         client, _, result = await self._run(monkeypatch, request_mock)
         assert client.request.call_count == 2
@@ -611,7 +611,7 @@ class TestRemoteFailuresBecomeSentinelRows:
     ) -> None:
         bad = {"id": "x", "object": "response"}  # missing required Responses API fields
         client, server_client, result = await self._run(
-            monkeypatch, AsyncMock(return_value=FakeRemoteResponse(200, orjson.dumps(bad)))
+            monkeypatch, AsyncMock(return_value=FakeRemoteResponse(200, json_codec.dumps(bad)))
         )
         assert result[NG_FAILURE_CLASS_KEY] == REMOTE_AGENT_FAILURE_CLASS
         # Terminal classification survives the HTTP self-post boundary (exception-name match)
@@ -749,7 +749,7 @@ class TestRunTimeoutAndSemaphore:
                 await release_first.wait()
             else:
                 await asyncio.sleep(run_time)
-            return FakeRemoteResponse(200, orjson.dumps(_MINIMAL_TRAJECTORY))
+            return FakeRemoteResponse(200, json_codec.dumps(_MINIMAL_TRAJECTORY))
 
         agent, _, _ = make_wired_agent(
             monkeypatch, AsyncMock(side_effect=gated_request), concurrency=1, run_timeout_secs=budget
@@ -900,10 +900,10 @@ class TestCollectorRoundTrip:
         monkeypatch.setattr(nemo_gym.rollouts.rollout_collection, "get_global_config_dict", MagicMock(return_value={}))
 
         async def remote_service(method, url, data=None, headers=None, cookies=None, **kwargs):
-            params = orjson.loads(data)
+            params = json_codec.loads(data)
             if "fail" in params["input"][0]["content"]:
                 return FakeRemoteResponse(500, b"remote exploded")
-            return FakeRemoteResponse(200, orjson.dumps(_MINIMAL_TRAJECTORY))
+            return FakeRemoteResponse(200, json_codec.dumps(_MINIMAL_TRAJECTORY))
 
         agent, _, _ = make_wired_agent(monkeypatch, AsyncMock(side_effect=remote_service))
         agent_http = TestClient(agent.setup_webserver(), raise_server_exceptions=False)

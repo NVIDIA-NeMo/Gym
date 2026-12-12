@@ -7,12 +7,12 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from threading import Thread
 
-import orjson
 import pytest
 from omegaconf import OmegaConf
 
 from nemo_gym.config.config_types import HeadServerUnreachableError
 from nemo_gym.rollouts import provenance
+from nemo_gym.utils import json_codec
 from nemo_gym.utils.path_utils import materialized_path_for, provenance_path_for
 
 
@@ -24,7 +24,7 @@ def known_commit(monkeypatch):
 def test_provenance_hashes_materialized_inputs_and_selects_safe_metadata(tmp_path: Path) -> None:
     inputs = tmp_path / "inputs.jsonl"
     inputs.write_bytes(
-        orjson.dumps(
+        json_codec.dumps(
             {
                 "task_source": "dataset-v2",
                 "responses_create_params": {
@@ -92,7 +92,7 @@ def test_provenance_uses_applied_template_and_canonical_artifact_name(tmp_path: 
     prompt.write_text('user: "Question: {question}"\n')
     path = provenance.write_run_provenance(output, {}, prompt_config=str(prompt))
     assert path == provenance_path_for(output) == tmp_path / "custom_provenance.json"
-    payload = orjson.loads(path.read_bytes())
+    payload = json_codec.loads(path.read_bytes())
     assert payload["prompt_config"]["path"] == str(prompt)
     assert len(payload["prompt_config"]["sha256"]) == 64
     assert payload["models"] == {}
@@ -147,7 +147,7 @@ def test_review_provenance_failure_writes_safe_unavailable_record(tmp_path: Path
     prompt = tmp_path / "prompt.yaml"
     prompt.write_text("user: [secret]\n")
     path = provenance.write_run_provenance(output, {}, prompt_config=str(prompt))
-    payload = orjson.loads(path.read_bytes())
+    payload = json_codec.loads(path.read_bytes())
     assert payload["status"] == "unavailable"
     assert payload["error_type"]
     assert "secret" not in path.read_text() + caplog.text
@@ -156,14 +156,14 @@ def test_review_provenance_failure_writes_safe_unavailable_record(tmp_path: Path
 def test_review_provenance_bounds_row_decoding_but_hashes_all_bytes(tmp_path: Path, monkeypatch) -> None:
     inputs = tmp_path / "inputs.jsonl"
     inputs.write_bytes(b'{"responses_create_params":{"temperature":0.5}}\n' * 105)
-    original = orjson.loads
+    original = json_codec.loads
     decoded = []
 
     def decode(payload):
         decoded.append(payload)
         return original(payload)
 
-    monkeypatch.setattr(provenance.orjson, "loads", decode)
+    monkeypatch.setattr(provenance.json_codec, "loads", decode)
     record = provenance.build_provenance({}, materialized_fpath=inputs)
     assert len(decoded) <= 100
     assert record.materialized_inputs_sha256 == sha256(inputs.read_bytes()).hexdigest()
@@ -199,7 +199,7 @@ def test_provenance_skips_malformed_sampling_metadata_and_keeps_input_hash(tmp_p
         b'{"responses_create_params":{"temperature":0.5,"metadata":{}}}\n'
     )
     path = provenance.write_run_provenance(output, {"model": "policy"})
-    record = orjson.loads(path.read_bytes())
+    record = json_codec.loads(path.read_bytes())
     assert record["status"] == "available"
     assert record["materialized_inputs_sha256"] == sha256(inputs.read_bytes()).hexdigest()
     assert record["input_sampling_rows"] == 2
@@ -253,7 +253,7 @@ class _ModelsHandler(BaseHTTPRequestHandler):
         if self.path != "/v1/models":
             self.send_error(404)
             return
-        body = orjson.dumps({"data": [{"id": "nemotron-super-3.5", "root": "/checkpoints/super-3/step-900"}]})
+        body = json_codec.dumps({"data": [{"id": "nemotron-super-3.5", "root": "/checkpoints/super-3/step-900"}]})
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.end_headers()
@@ -313,7 +313,7 @@ def test_written_provenance_keeps_the_served_models_and_the_efb_config_ref_but_n
     finally:
         server.shutdown()
 
-    written = orjson.loads(path.read_bytes())
+    written = json_codec.loads(path.read_bytes())
     assert written["efb_config_ref"] == "nvidia-eval-factory-benchmarking/configs/benchmarks/gpqa@v3"
     assert written["served_models"]["policy_model"] == [
         {"id": "nemotron-super-3.5", "root": "/checkpoints/super-3/step-900", "unknown_reason": None}
@@ -339,7 +339,7 @@ def test_a_no_serve_collection_asks_the_head_server_for_the_model_servers(tmp_pa
     finally:
         server.shutdown()
 
-    written = orjson.loads(path.read_bytes())
+    written = json_codec.loads(path.read_bytes())
     assert written["served_models"]["policy_model"][0]["root"] == "/checkpoints/super-3/step-900"
     assert written["served_models_unknown_reason"] is None
 
@@ -353,7 +353,7 @@ def test_an_unreachable_head_server_leaves_the_served_models_unknown_with_a_reas
         tmp_path / "rollouts.jsonl", {"policy_model_name": "super-3.5"}, model_server_config=unreachable
     )
 
-    written = orjson.loads(path.read_bytes())
+    written = json_codec.loads(path.read_bytes())
     assert (written["status"], written["served_models"]) == ("available", {})
     assert written["served_models_unknown_reason"] == "HeadServerUnreachableError"
     assert "10.0.0.1" not in path.read_text()
@@ -361,7 +361,7 @@ def test_an_unreachable_head_server_leaves_the_served_models_unknown_with_a_reas
 
 class _CatalogHandler(_ModelsHandler):
     def do_GET(self) -> None:
-        body = orjson.dumps({"data": [{"id": "tts-1"}, {"id": "gpt-6-luna"}, {"id": "gpt-6-luna-2026-09-01"}]})
+        body = json_codec.dumps({"data": [{"id": "tts-1"}, {"id": "gpt-6-luna"}, {"id": "gpt-6-luna-2026-09-01"}]})
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.end_headers()
@@ -418,7 +418,7 @@ def test_a_protocol_relative_or_at_sign_password_leaves_no_credential() -> None:
 
 class _MalformedHandler(_ModelsHandler):
     def do_GET(self) -> None:
-        body = orjson.dumps({"data": 123})
+        body = json_codec.dumps({"data": 123})
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.end_headers()

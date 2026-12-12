@@ -16,7 +16,6 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-import orjson
 import yaml
 from omegaconf import DictConfig, OmegaConf
 from omegaconf.errors import InterpolationResolutionError
@@ -52,6 +51,7 @@ from nemo_gym.environment.manifest import (
 from nemo_gym.environment.registry import folder_in_other_catalog_tree
 from nemo_gym.server_runtime.base_resources_server import BaseRunRequest
 from nemo_gym.server_runtime.single_agent_turn_types import SingleAgentTurnTaskInput
+from nemo_gym.utils import json_codec
 
 
 logger = logging.getLogger(__name__)
@@ -756,8 +756,8 @@ def _iter_dataset_rows(path: Path) -> Iterator[tuple[int, dict[str, Any]]]:
         with path.open(encoding="utf-8") as stream:
             for line_number, line in enumerate(stream, 1):
                 try:
-                    row = orjson.loads(line)
-                except orjson.JSONDecodeError as error:
+                    row = json_codec.loads(line)
+                except json_codec.JSONDecodeError as error:
                     raise EnvironmentValidationError(
                         f"Malformed JSON in '{path}' at line {line_number}: {error}"
                     ) from error

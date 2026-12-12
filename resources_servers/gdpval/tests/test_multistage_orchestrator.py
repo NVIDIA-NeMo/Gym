@@ -809,7 +809,7 @@ class TestWriteRollouts:
         out = tmp_path / "rollouts.jsonl"
         original = b'{"previous":true}\n'
         out.write_bytes(original)
-        real_dumps = multistage_module.orjson.dumps
+        real_dumps = multistage_module.json_codec.dumps
         calls = 0
 
         def fail_on_second_row(value, *args, **kwargs):
@@ -819,7 +819,7 @@ class TestWriteRollouts:
                 raise RuntimeError("injected serialization failure")
             return real_dumps(value, *args, **kwargs)
 
-        monkeypatch.setattr(multistage_module.orjson, "dumps", fail_on_second_row)
+        monkeypatch.setattr(multistage_module.json_codec, "dumps", fail_on_second_row)
         rows = [
             {"stage_index": 0, TASK_INDEX_KEY_NAME: 0, ROLLOUT_INDEX_KEY_NAME: 0},
             {"stage_index": 0, TASK_INDEX_KEY_NAME: 1, ROLLOUT_INDEX_KEY_NAME: 0},
@@ -5482,8 +5482,6 @@ class TestRetryInProcess:
 def test_single_pass_history_is_quarantined_before_switching_to_multistage(tmp_path):
     from types import SimpleNamespace
 
-    import orjson
-
     from nemo_gym.rollouts import (
         RolloutStore,
         RunManifest,
@@ -5492,11 +5490,12 @@ def test_single_pass_history_is_quarantined_before_switching_to_multistage(tmp_p
         materialized_path_for,
     )
     from nemo_gym.rollouts import journal_path_for as attempts_path_for
+    from nemo_gym.utils import json_codec
 
     output = tmp_path / "rollouts.jsonl"
     source = tmp_path / "source.jsonl"
     rows = [{"_ng_task_index": 0, "_ng_rollout_index": 0}]
-    source.write_bytes(orjson.dumps(rows[0]) + b"\n")
+    source.write_bytes(json_codec.dumps(rows[0]) + b"\n")
     manifest = RunManifest.create(source, rows, {}, {})
     with RolloutStore.start_or_resume(output, lambda: (rows, manifest), resume=False) as store:
         row = store.pending(3)[0]
@@ -5518,7 +5517,7 @@ def test_single_pass_history_is_quarantined_before_switching_to_multistage(tmp_p
         assert not path.exists()
         moved = list(tmp_path.glob(path.name + ".stale.*"))
         assert len(moved) == 1 and moved[0].read_bytes() == data
-    output.write_bytes(orjson.dumps(rows[0] | {"stage_index": 0, "reward": 1.0}) + b"\n")
+    output.write_bytes(json_codec.dumps(rows[0] | {"stage_index": 0, "reward": 1.0}) + b"\n")
     assert RolloutStore.read(output, import_legacy=False) is None
 
 

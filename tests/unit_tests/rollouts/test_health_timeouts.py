@@ -17,7 +17,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
-import orjson
 import pytest
 
 import nemo_gym.artifacts.exporters
@@ -48,6 +47,7 @@ from nemo_gym.rollouts.rollout_collection import (
 )
 from nemo_gym.rollouts.rollout_health import health_check_run_dir
 from nemo_gym.rollouts.trajectory_builder import _attach_trajectory_record
+from nemo_gym.utils import json_codec
 from nemo_gym.utils.path_utils import failures_path_for
 from tests.unit_tests.rollouts.test_rollout_collection import (  # noqa: F401 - fixture
     FakeResponse,
@@ -565,7 +565,7 @@ class TestCapturesOfFailedRollouts:
         """Each capture here lacks the second of two 40 s calls, so timing it would halve the policy share."""
         store = CaptureStore(tmp_path / "model-calls")
         if partial == "torn record":
-            store.path_for("0-0").write_bytes(orjson.dumps(exchange(40, 80))[:40] + b"\n")
+            store.path_for("0-0").write_bytes(json_codec.dumps(exchange(40, 80))[:40] + b"\n")
         elif partial == "pending write":
             store.mark_pending("0-0", "second-call")
         elif partial == "earlier version's pending write":
@@ -768,12 +768,12 @@ async def test_collection_writes_and_exports_the_section_and_a_recheck_agrees(
         )
     )
 
-    timeouts = orjson.loads((tmp_path / QUALITY_SUMMARY_FILENAME).read_bytes())["run"]["stats"]["timeouts"]
+    timeouts = json_codec.loads((tmp_path / QUALITY_SUMMARY_FILENAME).read_bytes())["run"]["stats"]["timeouts"]
     assert (timeouts["rollouts"], timeouts["timed_out"]) == (3, 2)
     assert timeouts["by_limit"] == {"_ng_failure_class=timeout_exceeded": 1, "default_episode_timeout_seconds": 1}
     assert _exported_keys(export_metrics)["health/timeouts/timed_out"] == 2
     # The score is what it was: the failure row is not in it.
-    [entry] = orjson.loads((tmp_path / "rollouts_aggregate_metrics.json").read_bytes())
+    [entry] = json_codec.loads((tmp_path / "rollouts_aggregate_metrics.json").read_bytes())
     assert entry["key_metrics"]["mean/reward"] == 0.5
     assert health_check_run_dir(tmp_path).summary["run"]["stats"]["timeouts"] == timeouts
 
@@ -791,7 +791,7 @@ async def test_offline_aggregation_writes_the_same_section(
             dispatch_reservation_interval_s=0.0,
         )
     )
-    after_run = orjson.loads((tmp_path / QUALITY_SUMMARY_FILENAME).read_bytes())["run"]["stats"]["timeouts"]
+    after_run = json_codec.loads((tmp_path / QUALITY_SUMMARY_FILENAME).read_bytes())["run"]["stats"]["timeouts"]
     (tmp_path / QUALITY_SUMMARY_FILENAME).unlink()
 
     await RolloutAggregationHelper().run_from_config(
@@ -799,7 +799,9 @@ async def test_offline_aggregation_writes_the_same_section(
         RolloutAggregationConfig(input_glob=str(output), output_jsonl_fpath=str(output), merge_shards=False)
     )
 
-    assert orjson.loads((tmp_path / QUALITY_SUMMARY_FILENAME).read_bytes())["run"]["stats"]["timeouts"] == after_run
+    assert (
+        json_codec.loads((tmp_path / QUALITY_SUMMARY_FILENAME).read_bytes())["run"]["stats"]["timeouts"] == after_run
+    )
 
 
 def _saved_run(tmp_path: Path) -> Path:

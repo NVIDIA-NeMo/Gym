@@ -29,7 +29,6 @@ from typing import (
 )
 
 import openai
-import orjson
 import pytest
 from openai.types.chat import ChatCompletionToolChoiceOptionParam
 from openai.types.chat.chat_completion import ChatCompletion
@@ -117,6 +116,7 @@ from nemo_gym.models.chat_completions_converter import (
     _RESPONSE_OUTPUT_BOUNDARY_TYPES,
 )
 from nemo_gym.trajectory.trajectory_record import AgentInvocation
+from nemo_gym.utils import json_codec
 
 
 def _response_with_output(output: list) -> dict:
@@ -413,7 +413,7 @@ class TestNeMoGymResponse:
         )
 
         for _ in range(2):
-            encoded = orjson.loads(orjson.dumps(new_body.model_dump(exclude_unset=True)))
+            encoded = json_codec.loads(json_codec.dumps(new_body.model_dump(exclude_unset=True)))
             assert encoded["input"][1]["content"][0]["logprobs"] == logprobs
             assert encoded["input"][2]["type"] == "function_call"
             assert encoded["input"][3] == {"call_id": "call_1", "output": "ok"}
@@ -993,8 +993,8 @@ class TestNeMoGymChatCompletionSchemas:
         assert field in params.model_fields_set
         assert params.model_dump(exclude_unset=True) == {"messages": [{"role": "user", "content": "hi"}]}
         assert field not in params.model_dump()
-        assert field not in orjson.loads(params.model_dump_json())
-        assert field not in orjson.loads(params.model_dump_json(exclude_unset=True))
+        assert field not in json_codec.loads(params.model_dump_json())
+        assert field not in json_codec.loads(params.model_dump_json(exclude_unset=True))
 
     def test_tool_message_accepts_openhands_name(self) -> None:
         # OpenHands' Message serializer includes name on tool-result messages.
@@ -2414,7 +2414,7 @@ def _generator_schema_paths(schema: Any, path: str, definitions: Dict[str, Any],
 def test_public_wire_models_have_no_lazy_iterable_fields(model: type) -> None:
     """Pydantic validates an ``Iterable`` field into an iterator that can be read only once.
 
-    orjson cannot encode it, ``model_copy(deep=True)`` cannot pickle it,
+    json_codec cannot encode it, ``model_copy(deep=True)`` cannot pickle it,
     and a second ``model_dump`` returns an empty list.
     """
     paths = _generator_schema_paths(model.__pydantic_core_schema__, model.__name__, {}, frozenset())
@@ -2527,13 +2527,13 @@ def test_list_copies_of_sdk_unions_keep_every_member_in_order(gym_union: Any, sd
     ids=["namespace_tools", "allowed_tool_choice", "compound_filter", "shell_skills", "chat_prediction_tool_choice"],
 )
 def test_requests_with_sdk_iterable_fields_encode_copy_and_dump_repeatedly(model: type, payload: dict) -> None:
-    """``ServerClient.request`` encodes a python-mode dump with orjson; agents deep-copy and re-send request bodies."""
+    """``ServerClient.request`` encodes a python-mode dump with json_codec; agents deep-copy and re-send request bodies."""
     params = model.model_validate(payload)
 
     for _ in range(2):
-        assert orjson.loads(orjson.dumps(params.model_dump(exclude_unset=True))) == payload
+        assert json_codec.loads(json_codec.dumps(params.model_dump(exclude_unset=True))) == payload
         assert params.model_dump(mode="json", exclude_unset=True) == payload
-    assert orjson.loads(orjson.dumps(params.model_copy(deep=True).model_dump(exclude_unset=True))) == payload
+    assert json_codec.loads(json_codec.dumps(params.model_copy(deep=True).model_dump(exclude_unset=True))) == payload
 
 
 def test_response_accepts_provider_specific_service_tier() -> None:

@@ -17,7 +17,6 @@ import asyncio
 from contextlib import contextmanager
 from unittest.mock import AsyncMock, MagicMock
 
-import orjson
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.messages.tool import tool_call
@@ -35,6 +34,7 @@ from nemo_gym.core import (
     NeMoGymResponseReasoningItem,
     NeMoGymSummary,
 )
+from nemo_gym.utils import json_codec
 from responses_api_agents.langchain_deepagents_agent.responses_chat_model import message_text, to_gym_input
 from responses_api_agents.langchain_deepagents_agent.responses_langchain_bridge import (
     GymResponsesChatModel,
@@ -50,7 +50,7 @@ def _fake_model_response(text: str = "ok", cookies: dict | None = None):
     resp = MagicMock()
     resp.ok = True
     resp.cookies = cookies or {}
-    resp.read = AsyncMock(return_value=orjson.dumps(to_responses([AIMessage(content=text)], "test-model")))
+    resp.read = AsyncMock(return_value=json_codec.dumps(to_responses([AIMessage(content=text)], "test-model")))
     return resp
 
 
@@ -61,7 +61,7 @@ def _fake_tool_call_response(name: str, args: dict, call_id: str = "call_1"):
     resp.ok = True
     resp.cookies = {}
     message = AIMessage(content="", tool_calls=[tool_call(name=name, args=args, id=call_id)])
-    resp.read = AsyncMock(return_value=orjson.dumps(to_responses([message], "test-model")))
+    resp.read = AsyncMock(return_value=json_codec.dumps(to_responses([message], "test-model")))
     return resp
 
 
@@ -302,11 +302,11 @@ async def test_agenerate_forwards_model_reasoning_into_request_body():
 
     request_json = post.call_args.kwargs["json"]
     assert request_json["reasoning"] == {"summary": "auto"}
-    # server_client.post()'s real path serializes via orjson.dumps(), which has no default handler for a
+    # server_client.post()'s real path serializes via json_codec.dumps(), which has no default handler for a
     # bare Pydantic object — this would raise TypeError if DeepAgentsAgent.responses() stashed a live
     # `Reasoning` instance in `configurable` instead of a plain dict. The mocked `post` above bypasses
     # that layer, so this assertion is what actually catches the regression.
-    orjson.dumps(request_json)
+    json_codec.dumps(request_json)
 
 
 @pytest.mark.asyncio

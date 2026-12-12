@@ -315,7 +315,7 @@ class NeMoGymLogprob(TypedDict, total=False):
 
     Pydantic validates an Iterable field into a lazy iterator that can be read only once.
     The model server fills these logprobs, and the agent sends the output message back as input on the next turn.
-    With the lazy form, orjson cannot encode that next request, and a second serialization returns empty lists.
+    With the lazy form, json_codec cannot encode that next request, and a second serialization returns empty lists.
     """
 
     token: Required[str]
@@ -997,7 +997,7 @@ def _normalize_tool_for_replay(tool: Any) -> Any:
 
 # The request tool and tool-choice types below override each SDK Iterable field with a List.
 # Pydantic validates an Iterable into a lazy iterator that can be read only once.
-# A request holding one cannot be encoded by orjson, cannot be deep-copied,
+# A request holding one cannot be encoded by json_codec, cannot be deep-copied,
 # and returns an empty list on its second serialization.
 
 

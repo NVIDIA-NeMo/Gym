@@ -32,7 +32,6 @@ import logging
 from unittest.mock import AsyncMock, MagicMock
 from urllib.parse import urlsplit
 
-import orjson
 from omegaconf import DictConfig, OmegaConf
 from pytest import LogCaptureFixture, MonkeyPatch, mark, raises
 from requests.exceptions import ProxyError
@@ -54,6 +53,7 @@ from nemo_gym.config.global_config import (
 from nemo_gym.core.episode_context import rollout_context
 from nemo_gym.core.model_call_sampling import model_sampling_context
 from nemo_gym.core.responses_api_types import NeMoGymResponseCreateParamsNonStreaming
+from nemo_gym.utils import json_codec
 
 
 @mark.parametrize("header", [None, b"X-Other-Harness-Reply"])
@@ -503,7 +503,7 @@ class TestServerClient:
 
         await server_client.post(server_name="my_server", url_path="/v1/responses", json=body)
 
-        sent = orjson.loads(aiohttp_client_request_mock.call_args.kwargs["data"])
+        sent = json_codec.loads(aiohttp_client_request_mock.call_args.kwargs["data"])
         assert sent["input"][0]["content"][0]["logprobs"] == logprobs
 
 

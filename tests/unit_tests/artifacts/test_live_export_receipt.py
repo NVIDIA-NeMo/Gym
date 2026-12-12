@@ -21,7 +21,6 @@ from concurrent.futures import Future
 from pathlib import Path
 from types import SimpleNamespace
 
-import orjson
 import pytest
 from mlflow.utils.async_logging.run_operations import RunOperations
 from omegaconf import OmegaConf
@@ -36,6 +35,7 @@ from nemo_gym.cli.eval import _finalize_live_exporters
 from nemo_gym.rollouts.rollout_health import run_health_checks
 from nemo_gym.rollouts.rollout_recovery import RunManifest
 from nemo_gym.rollouts.rollout_store import RolloutStore
+from nemo_gym.utils import json_codec
 from tests.unit_tests.artifacts.test_export_receipt import _collected_mlflow
 
 
@@ -97,7 +97,7 @@ def live(tmp_path, monkeypatch, request):
     output.parent.mkdir()
     source = tmp_path / "inputs.jsonl"
     inputs = [{"_ng_task_index": i, "_ng_rollout_index": 0, "agent_ref": {"name": "agent"}} for i in range(2)]
-    source.write_bytes(b"".join(orjson.dumps(r) + b"\n" for r in inputs))
+    source.write_bytes(b"".join(json_codec.dumps(r) + b"\n" for r in inputs))
     prepare = lambda: (
         inputs,
         RunManifest.create(source, inputs, {}, {"agent": {"responses_api_agents": {"impl": {}}}}),
@@ -141,7 +141,7 @@ def live(tmp_path, monkeypatch, request):
     config = OmegaConf.merge(config, getattr(request, "param", {}))
     write_resolved_config(config, output)
     aggregate = [{"agent_ref": {"name": "agent"}, "agent_metrics": {"mean/reward": 0.5}, "key_metrics": {}}]
-    artifacts.aggregate_metrics_json_fpath.write_bytes(orjson.dumps(aggregate))
+    artifacts.aggregate_metrics_json_fpath.write_bytes(json_codec.dumps(aggregate))
     run_health_checks(output, workers=1, run_coverage=[RolloutStore.read(output).coverage()])
     client = Client()
     monkeypatch.setattr(module, "MlflowClient", lambda **kwargs: client)
@@ -169,10 +169,10 @@ def test_live_delivery_with_integer_config_keys_certifies_the_delivered_json(liv
     artifacts, exporter, client = live
     post = _post_run_client(monkeypatch)
     saved_config = artifacts.resolved_config_yaml_fpath.read_bytes()
-    scientific = orjson.loads(artifacts.aggregate_metrics_json_fpath.read_bytes())
+    scientific = json_codec.loads(artifacts.aggregate_metrics_json_fpath.read_bytes())
     _finalize_live_exporters(artifacts.rollouts_jsonl_fpath)
 
-    receipt = orjson.loads(artifacts.export_done_fpath("mlflow").read_bytes())
+    receipt = json_codec.loads(artifacts.export_done_fpath("mlflow").read_bytes())
     assert receipt["run_id"] == "live-run"
     assert receipt["artifacts"] == _artifact_version(artifacts)
     assert receipt["uploaded_rollouts"] is exporter.global_config_dict.upload_rollouts
@@ -190,7 +190,7 @@ def test_live_delivery_with_integer_config_keys_certifies_the_delivered_json(liv
         413: "fail",
         422: "fail",
     }
-    changed = orjson.loads(artifacts.aggregate_metrics_json_fpath.read_bytes())
+    changed = json_codec.loads(artifacts.aggregate_metrics_json_fpath.read_bytes())
     changed[0].pop("_ng_run_health_metrics")
     assert changed == scientific
     assert _collected_mlflow(artifacts)["receipt"]["current"] is True
@@ -222,7 +222,7 @@ def test_post_run_export_with_integer_config_keys_preserves_saved_artifacts(live
         "422": "fail",
     }
     assert _artifact_version(artifacts) == before
-    receipt = orjson.loads(artifacts.export_done_fpath("mlflow").read_bytes())
+    receipt = json_codec.loads(artifacts.export_done_fpath("mlflow").read_bytes())
     assert receipt == {
         "version": 1,
         "run_id": "post-run",
@@ -278,7 +278,7 @@ def test_string_config_digest_and_strict_rollout_json_are_unchanged(live):
     assert client.artifacts["global_config.json"] == original
     assert (
         exporter._delivered_config_digest
-        == hashlib.sha256(orjson.dumps(original, option=orjson.OPT_SORT_KEYS)).digest()
+        == hashlib.sha256(json_codec.dumps(original, option=json_codec.OPT_SORT_KEYS)).digest()
     )
     table = client.artifacts["rollouts.json"]
     with pytest.raises(TypeError, match="Dict key must be str"):
@@ -295,7 +295,7 @@ def test_live_setup_validates_the_credential_safe_configuration(live, monkeypatc
     assert exporter.global_config_dict.secrets.opaque == 2**70
     assert client.artifacts["global_config.json"]["secrets"] == {"opaque": "****"}
     assert client.status == "FINISHED" and post.runs == []
-    assert orjson.loads(artifacts.export_done_fpath("mlflow").read_bytes())["run_id"] == "live-run"
+    assert json_codec.loads(artifacts.export_done_fpath("mlflow").read_bytes())["run_id"] == "live-run"
 
 
 def test_a_reopened_run_logs_integer_config_keys_in_its_segment(live):
@@ -314,10 +314,10 @@ def test_a_reopened_run_logs_integer_config_keys_in_its_segment(live):
 def test_final_live_delivery_uses_same_run_and_existing_consumer(live):
     artifacts, exporter, client = live
     before = _artifact_version(artifacts)
-    scientific = orjson.loads(artifacts.aggregate_metrics_json_fpath.read_bytes())
+    scientific = json_codec.loads(artifacts.aggregate_metrics_json_fpath.read_bytes())
     assert not artifacts.export_done_fpath("mlflow").exists()
     _finalize_live_exporters(artifacts.rollouts_jsonl_fpath)
-    receipt = orjson.loads(artifacts.export_done_fpath("mlflow").read_bytes())
+    receipt = json_codec.loads(artifacts.export_done_fpath("mlflow").read_bytes())
     assert receipt == {
         "version": 1,
         "run_id": "live-run",
@@ -330,7 +330,7 @@ def test_final_live_delivery_uses_same_run_and_existing_consumer(live):
     assert {k: v for k, v in after.items() if k != "aggregate_metrics_json_fpath"} == {
         k: v for k, v in before.items() if k != "aggregate_metrics_json_fpath"
     }
-    changed = orjson.loads(artifacts.aggregate_metrics_json_fpath.read_bytes())
+    changed = json_codec.loads(artifacts.aggregate_metrics_json_fpath.read_bytes())
     health = changed[0].pop("_ng_run_health_metrics")
     assert changed == scientific
     assert health["metrics"]["health/trial/known"] == 0
@@ -426,7 +426,7 @@ def test_live_finalization_never_certifies_incomplete_delivery(live, monkeypatch
         assert not marker.exists()
     else:
         # The live run is never certified; the completed run gets a separate post-run export instead.
-        assert orjson.loads(marker.read_bytes())["run_id"] == "post-run" and post.runs == ["post-run"]
+        assert json_codec.loads(marker.read_bytes())["run_id"] == "post-run" and post.runs == ["post-run"]
 
 
 def _post_run_client(monkeypatch) -> Client:
@@ -450,9 +450,9 @@ def test_a_reopened_live_run_is_exported_after_the_run_with_a_bound_receipt(live
     # A later segment reopened the live run an earlier segment opened, and completes the run.
     exporter.reopened = True
     post = _post_run_client(monkeypatch)
-    scientific = orjson.loads(artifacts.aggregate_metrics_json_fpath.read_bytes())
+    scientific = json_codec.loads(artifacts.aggregate_metrics_json_fpath.read_bytes())
     _finalize_live_exporters(artifacts.rollouts_jsonl_fpath)
-    receipt = orjson.loads(artifacts.export_done_fpath("mlflow").read_bytes())
+    receipt = json_codec.loads(artifacts.export_done_fpath("mlflow").read_bytes())
     assert receipt == {
         "version": 1,
         "run_id": "post-run",
@@ -464,7 +464,7 @@ def test_a_reopened_live_run_is_exported_after_the_run_with_a_bound_receipt(live
     assert post.metrics["health/trial/known"] == 0
     # The live run is left to its own teardown, and the scores are unchanged.
     assert client.status == "RUNNING"
-    changed = orjson.loads(artifacts.aggregate_metrics_json_fpath.read_bytes())
+    changed = json_codec.loads(artifacts.aggregate_metrics_json_fpath.read_bytes())
     changed[0].pop("_ng_run_health_metrics")
     assert changed == scientific
     assert not registry.run_failed()
@@ -479,7 +479,7 @@ def test_the_post_run_export_and_the_live_run_it_supersedes_name_each_other(live
     post = _post_run_client(monkeypatch)
     metrics, params = dict(client.metrics), dict(client.artifacts)
     _finalize_live_exporters(artifacts.rollouts_jsonl_fpath)
-    assert orjson.loads(artifacts.export_done_fpath("mlflow").read_bytes())["run_id"] == "post-run"
+    assert json_codec.loads(artifacts.export_done_fpath("mlflow").read_bytes())["run_id"] == "post-run"
     # Both tags go through the live exporter's client; they are tags only, on the two runs.
     assert client.run_tags == {"live-run": {"superseded_by": "post-run"}, "post-run": {"supersedes": "live-run"}}
     assert not post.run_tags
@@ -500,7 +500,7 @@ def test_a_failed_supersession_tag_is_logged_and_keeps_the_receipt(live, monkeyp
 
     client.set_tag = refused
     _finalize_live_exporters(artifacts.rollouts_jsonl_fpath)
-    assert orjson.loads(artifacts.export_done_fpath("mlflow").read_bytes())["run_id"] == "post-run"
+    assert json_codec.loads(artifacts.export_done_fpath("mlflow").read_bytes())["run_id"] == "post-run"
     assert "could not tag" in caplog.text and "tagging refused" in caplog.text
     assert not registry.run_failed()
 
@@ -508,7 +508,7 @@ def test_a_failed_supersession_tag_is_logged_and_keeps_the_receipt(live, monkeyp
 def test_a_certified_live_run_is_not_tagged(live):
     artifacts, exporter, client = live
     _finalize_live_exporters(artifacts.rollouts_jsonl_fpath)
-    assert orjson.loads(artifacts.export_done_fpath("mlflow").read_bytes())["run_id"] == "live-run"
+    assert json_codec.loads(artifacts.export_done_fpath("mlflow").read_bytes())["run_id"] == "live-run"
     assert client.run_tags == {}
 
 
@@ -531,12 +531,12 @@ def test_a_failed_post_run_export_warns_and_changes_no_score(live, monkeypatch, 
         raise RuntimeError("tracking server refused the table")
 
     post.log_table = refused
-    scientific = orjson.loads(artifacts.aggregate_metrics_json_fpath.read_bytes())
+    scientific = json_codec.loads(artifacts.aggregate_metrics_json_fpath.read_bytes())
     _finalize_live_exporters(artifacts.rollouts_jsonl_fpath)
     assert not artifacts.export_done_fpath("mlflow").exists()
     assert "Post-run mlflow export after live finalization failed" in caplog.text
     assert "tracking server refused the table" in caplog.text
-    changed = orjson.loads(artifacts.aggregate_metrics_json_fpath.read_bytes())
+    changed = json_codec.loads(artifacts.aggregate_metrics_json_fpath.read_bytes())
     changed[0].pop("_ng_run_health_metrics")
     assert changed == scientific and not registry.run_failed()
 
@@ -575,7 +575,7 @@ def test_live_upload_uses_actual_producer_default_when_key_is_absent(live):
         run_coverage=[RolloutStore.read(artifacts.rollouts_jsonl_fpath).coverage()],
     )
     _finalize_live_exporters(artifacts.rollouts_jsonl_fpath)
-    assert orjson.loads(artifacts.export_done_fpath("mlflow").read_bytes())["uploaded_rollouts"] is True
+    assert json_codec.loads(artifacts.export_done_fpath("mlflow").read_bytes())["uploaded_rollouts"] is True
 
 
 def test_a_live_run_that_uploads_no_rollouts_is_certified_and_not_exported_again(live, monkeypatch):
@@ -591,7 +591,7 @@ def test_a_live_run_that_uploads_no_rollouts_is_certified_and_not_exported_again
         run_coverage=[RolloutStore.read(artifacts.rollouts_jsonl_fpath).coverage()],
     )
     _finalize_live_exporters(artifacts.rollouts_jsonl_fpath)
-    receipt = orjson.loads(artifacts.export_done_fpath("mlflow").read_bytes())
+    receipt = json_codec.loads(artifacts.export_done_fpath("mlflow").read_bytes())
     assert receipt["run_id"] == "live-run" and receipt["uploaded_rollouts"] is False
     assert client.status == "FINISHED" and post.runs == []  # one MLflow run, the live one
 
@@ -636,7 +636,9 @@ def test_live_finalizer_rejects_changed_completion_identity(live, monkeypatch, f
         from nemo_gym.rollouts.rollout_recovery import manifest_path_for
 
         manifest = RunManifest.model_validate_json(manifest_path_for(output).read_bytes())
-        inputs = [orjson.loads(line) for line in artifacts.materialized_inputs_jsonl_fpath.read_bytes().splitlines()]
+        inputs = [
+            json_codec.loads(line) for line in artifacts.materialized_inputs_jsonl_fpath.read_bytes().splitlines()
+        ]
         with RolloutStore.start_or_resume(output, lambda: (inputs, manifest), resume=True) as store:
             row = store.selected("success")[0]
             row["_ng_attempt_index"] = 1
@@ -645,15 +647,15 @@ def test_live_finalizer_rejects_changed_completion_identity(live, monkeypatch, f
     _finalize_live_exporters(output)
     if fault == "wrong_backend_run":
         # Verified saved artifacts whose live run cannot be certified get a separate post-run export.
-        assert orjson.loads(artifacts.export_done_fpath("mlflow").read_bytes())["run_id"] == "post-run"
+        assert json_codec.loads(artifacts.export_done_fpath("mlflow").read_bytes())["run_id"] == "post-run"
     else:
         assert not artifacts.export_done_fpath("mlflow").exists() and not post.runs
 
 
 def test_live_delivery_retains_canonical_observations_without_raw_capture(live):
     artifacts, exporter, client = live
-    saved = [orjson.loads(line) for line in artifacts.rollouts_jsonl_fpath.read_bytes().splitlines()]
-    delivered = [orjson.loads(row[0]) for row in client.artifacts["rollouts.json"]["data"]]
+    saved = [json_codec.loads(line) for line in artifacts.rollouts_jsonl_fpath.read_bytes().splitlines()]
+    delivered = [json_codec.loads(row[0]) for row in client.artifacts["rollouts.json"]["data"]]
     _finalize_live_exporters(artifacts.rollouts_jsonl_fpath)
     assert artifacts.export_done_fpath("mlflow").exists()
     for original, uploaded in zip(saved, delivered, strict=True):
@@ -676,13 +678,13 @@ def test_live_receipt_rejects_verifier_observations_not_in_acknowledged_rows(liv
     artifacts, exporter, client = live
     _post_run_client(monkeypatch)
     output = artifacts.rollouts_jsonl_fpath
-    rows = [orjson.loads(line) for line in output.read_bytes().splitlines()]
+    rows = [json_codec.loads(line) for line in output.read_bytes().splitlines()]
     rows[0]["ng_trajectory"]["verifier_invocations"].append({"invocation_id": "late-verifier", "status": "completed"})
-    output.write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in rows))
+    output.write_bytes(b"".join(json_codec.dumps(row) + b"\n" for row in rows))
     run_health_checks(output, workers=1, run_coverage=[RolloutStore.read(output).coverage()])
     _finalize_live_exporters(output)
     # The live run is not certified; the post-run export sends the saved rows, late observation included.
-    assert orjson.loads(artifacts.export_done_fpath("mlflow").read_bytes())["run_id"] == "post-run"
+    assert json_codec.loads(artifacts.export_done_fpath("mlflow").read_bytes())["run_id"] == "post-run"
 
 
 @pytest.mark.parametrize("projection", [None, 0, 2, True, "1"])
@@ -692,12 +694,12 @@ def test_old_or_unknown_projection_receipt_cannot_certify_canonical_delivery(liv
     artifacts, exporter, client = live
     _finalize_live_exporters(artifacts.rollouts_jsonl_fpath)
     marker = artifacts.export_done_fpath("mlflow")
-    receipt = orjson.loads(marker.read_bytes())
+    receipt = json_codec.loads(marker.read_bytes())
     if projection is None:
         del receipt["rollout_projection_version"]
     else:
         receipt["rollout_projection_version"] = projection
-    marker.write_bytes(orjson.dumps(receipt))
+    marker.write_bytes(json_codec.dumps(receipt))
     before = marker.read_bytes()
     collected = _collected_mlflow(artifacts)
     assert collected["receipt"]["current"] is True
@@ -713,9 +715,9 @@ def test_old_or_unknown_projection_receipt_cannot_certify_canonical_delivery(liv
 def test_malformed_canonical_observations_cannot_be_silently_certified(live):
     artifacts, exporter, client = live
     output = artifacts.rollouts_jsonl_fpath
-    rows = [orjson.loads(line) for line in output.read_bytes().splitlines()]
+    rows = [json_codec.loads(line) for line in output.read_bytes().splitlines()]
     rows[0]["ng_trajectory"]["verifier_invocations"].append({"invocation_id": "verify-0", "status": "completed"})
-    output.write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in rows))
+    output.write_bytes(b"".join(json_codec.dumps(row) + b"\n" for row in rows))
     run_health_checks(output, workers=1, run_coverage=[RolloutStore.read(output).coverage()])
     _finalize_live_exporters(output)
     assert not artifacts.export_done_fpath("mlflow").exists()
@@ -730,12 +732,12 @@ def test_postrun_mlflow_export_keeps_canonical_evidence_and_projection_receipt(l
     exporter = module.MLflowExporter(live_exporter.global_config_dict)
     result = exporter.export(artifacts)
     assert result.state.value == "succeeded"
-    delivered = [orjson.loads(row[0]) for row in client.artifacts["rollouts.json"]["data"]]
+    delivered = [json_codec.loads(row[0]) for row in client.artifacts["rollouts.json"]["data"]]
     assert [row["ng_trajectory"]["verifier_invocations"][0]["invocation_id"] for row in delivered] == [
         "verify-0",
         "verify-1",
     ]
-    receipt = orjson.loads(artifacts.export_done_fpath("mlflow").read_bytes())
+    receipt = json_codec.loads(artifacts.export_done_fpath("mlflow").read_bytes())
     assert receipt["rollout_projection_version"] == 1
     assert mlflow_errors(_collected_mlflow(artifacts), "FINISHED", observed_run_id=receipt["run_id"]) == []
 
@@ -794,7 +796,7 @@ def test_live_receipt_rejects_changed_capture_controls(live, monkeypatch, field,
     )
     _finalize_live_exporters(artifacts.rollouts_jsonl_fpath)
     # The live run is not certified; the post-run export sends the final saved config.
-    assert orjson.loads(artifacts.export_done_fpath("mlflow").read_bytes())["run_id"] == "post-run"
+    assert json_codec.loads(artifacts.export_done_fpath("mlflow").read_bytes())["run_id"] == "post-run"
 
 
 def test_live_config_projection_masks_secret_ancestry_without_mutating_config(live):
@@ -915,7 +917,7 @@ def test_postrun_exports_the_same_bound_health_metric_snapshot(live, monkeypatch
     from nemo_gym.cli.eval import _prepare_run_health_metrics
 
     artifacts, live_exporter, _ = live
-    scientific = orjson.loads(artifacts.aggregate_metrics_json_fpath.read_bytes())
+    scientific = json_codec.loads(artifacts.aggregate_metrics_json_fpath.read_bytes())
     values = _prepare_run_health_metrics(artifacts.rollouts_jsonl_fpath)
     client = Client()
     monkeypatch.setattr(module, "MlflowClient", lambda **kwargs: client)
@@ -923,10 +925,10 @@ def test_postrun_exports_the_same_bound_health_metric_snapshot(live, monkeypatch
     result = exporter.export(artifacts)
     assert result.state.value == "succeeded"
     assert all(client.metrics[key] == value for key, value in values.items())
-    changed = orjson.loads(artifacts.aggregate_metrics_json_fpath.read_bytes())
+    changed = json_codec.loads(artifacts.aggregate_metrics_json_fpath.read_bytes())
     payload = changed[0].pop("_ng_run_health_metrics")
     assert changed == scientific
-    summary = orjson.loads((artifacts.rollouts_jsonl_fpath.parent / "quality_summary.json").read_bytes())
+    summary = json_codec.loads((artifacts.rollouts_jsonl_fpath.parent / "quality_summary.json").read_bytes())
     assert payload == summary["run"]["stats"]["acceptance_health"]
     assert payload["metrics"] == values
     assert _collected_mlflow(artifacts)["receipt"]["current"] is True
@@ -954,9 +956,9 @@ def test_postrun_exports_a_benchmark_declared_metric_coverage(live):
     from nemo_gym.cli.eval import _prepare_run_health_metrics
 
     artifacts, _, _ = live
-    entries = orjson.loads(artifacts.aggregate_metrics_json_fpath.read_bytes())
+    entries = json_codec.loads(artifacts.aggregate_metrics_json_fpath.read_bytes())
     entries[0]["agent_metrics"] |= {"metric_coverage/trials": 1, "metric_coverage/expected": 2}
-    artifacts.aggregate_metrics_json_fpath.write_bytes(orjson.dumps(entries))
+    artifacts.aggregate_metrics_json_fpath.write_bytes(json_codec.dumps(entries))
     values = _prepare_run_health_metrics(artifacts.rollouts_jsonl_fpath)
     assert (values["health/metric_coverage/trials"], values["health/metric_coverage/expected"]) == (1, 2)
     assert values["health/metric_coverage/source/benchmark"] == 1
@@ -968,7 +970,7 @@ def test_postrun_rejects_unbound_or_malformed_health_metrics(live, fault):
 
     artifacts, exporter, _ = live
     _prepare_run_health_metrics(artifacts.rollouts_jsonl_fpath)
-    entries = orjson.loads(artifacts.aggregate_metrics_json_fpath.read_bytes())
+    entries = json_codec.loads(artifacts.aggregate_metrics_json_fpath.read_bytes())
     payload = entries[0]["_ng_run_health_metrics"]
     if fault == "duplicate":
         entries.append(dict(entries[0]))
@@ -988,19 +990,19 @@ def test_current_unknown_health_replaces_stale_healthy_metadata_without_changing
     from nemo_gym.cli.eval import _prepare_run_health_metrics
 
     artifacts, _, _ = live
-    entries = orjson.loads(artifacts.aggregate_metrics_json_fpath.read_bytes())
-    original = orjson.loads(artifacts.aggregate_metrics_json_fpath.read_bytes())
+    entries = json_codec.loads(artifacts.aggregate_metrics_json_fpath.read_bytes())
+    original = json_codec.loads(artifacts.aggregate_metrics_json_fpath.read_bytes())
     entries[0]["_ng_run_health_metrics"] = {
         "metrics": {"health/trial/known": 1, "health/trial/passed": 1, "health/trial/failure_rate": 0}
     }
-    artifacts.aggregate_metrics_json_fpath.write_bytes(orjson.dumps(entries))
+    artifacts.aggregate_metrics_json_fpath.write_bytes(json_codec.dumps(entries))
     values = _prepare_run_health_metrics(artifacts.rollouts_jsonl_fpath)
     assert values["health/trial/known"] == 0
     assert values["health/trial/passed"] == 0 and "health/trial/failure_rate" not in values
     assert values["health/trial/expected"] == 2
     assert values["health/trial/failed_lower_bound"] == 0
     assert values["health/trial/failure_rate_lower_bound"] == 0
-    changed = orjson.loads(artifacts.aggregate_metrics_json_fpath.read_bytes())
+    changed = json_codec.loads(artifacts.aggregate_metrics_json_fpath.read_bytes())
     changed[0].pop("_ng_run_health_metrics")
     assert changed == original
 
@@ -1046,9 +1048,9 @@ def test_existing_receipt_does_not_certify_changed_health_inputs_or_resend(live,
     before_backend = (dict(client.metrics), dict(client.tags), dict(client.artifacts))
     if source == "quality":
         path = artifacts.rollouts_jsonl_fpath.parent / "quality_summary.json"
-        summary = orjson.loads(path.read_bytes())
+        summary = json_codec.loads(path.read_bytes())
         summary["run"]["stats"]["responses"]["faulted"] += 1
-        path.write_bytes(orjson.dumps(summary))
+        path.write_bytes(json_codec.dumps(summary))
     else:
         suffix = "manifest.json" if source == "manifest" else "attempts.jsonl"
         path = artifacts.rollouts_jsonl_fpath.with_name(f"rollouts_{suffix}")
@@ -1067,7 +1069,9 @@ def test_unknown_snapshot_invalidates_interpretation_of_prior_backend_pass_metri
     assert client.metrics["health/trial/known"] == 0
     # Unknown resets the current pass flag without fabricating a failure count or rate.
     assert client.metrics["health/trial/passed"] == 0
-    payload = orjson.loads(artifacts.aggregate_metrics_json_fpath.read_bytes())[0]["_ng_run_health_metrics"]["metrics"]
+    payload = json_codec.loads(artifacts.aggregate_metrics_json_fpath.read_bytes())[0]["_ng_run_health_metrics"][
+        "metrics"
+    ]
     assert payload["health/trial/known"] == 0
     assert payload["health/trial/passed"] == 0 and "health/trial/failure_rate" not in payload
 
@@ -1125,7 +1129,7 @@ def test_health_export_projects_validated_collector_facts_without_changing_score
         "operations_without_terminal_observation": 0,
     }
     before = collected.model_dump()
-    scientific = orjson.loads(artifacts.aggregate_metrics_json_fpath.read_bytes())
+    scientific = json_codec.loads(artifacts.aggregate_metrics_json_fpath.read_bytes())
     monkeypatch.setattr(evidence, "select_managed_evidence", lambda *_: collected)
     values = _prepare_run_health_metrics(artifacts.rollouts_jsonl_fpath)
     assert collected.model_dump() == before
@@ -1141,7 +1145,7 @@ def test_health_export_projects_validated_collector_facts_without_changing_score
     assert values["health/upstream_recovery/known"] == 1
     assert values["health/grading_recovery/judge_recovered_attempts"] == int(case == "recovered")
     assert values["health/grading_recovery/judge_recovered_operations"] == int(case == "recovered")
-    changed = orjson.loads(artifacts.aggregate_metrics_json_fpath.read_bytes())
+    changed = json_codec.loads(artifacts.aggregate_metrics_json_fpath.read_bytes())
     changed[0].pop("_ng_run_health_metrics")
     assert changed == scientific
     exporter.export_metrics(values)
@@ -1153,10 +1157,10 @@ def test_health_collision_refuses_before_artifact_or_backend_mutation(live, monk
     from nemo_gym.cli import eval as cli
 
     artifacts, exporter, client = live
-    entries = orjson.loads(artifacts.aggregate_metrics_json_fpath.read_bytes())
+    entries = json_codec.loads(artifacts.aggregate_metrics_json_fpath.read_bytes())
     entries[0]["agent_ref"]["name"] = "health"
     entries[0]["agent_metrics"] = {"trial/passed": 123}
-    artifacts.aggregate_metrics_json_fpath.write_bytes(orjson.dumps(entries))
+    artifacts.aggregate_metrics_json_fpath.write_bytes(json_codec.dumps(entries))
     exporter.export_metrics({"health/trial/passed": 123})
     protected = [
         artifacts.rollouts_jsonl_fpath,
@@ -1205,7 +1209,7 @@ def test_live_health_delivery_cannot_certify_a_changed_summary(live, monkeypatch
     artifacts, exporter, client = live
     health = artifacts.rollouts_jsonl_fpath.parent / "quality_summary.json"
     rows = artifacts.rollouts_jsonl_fpath.read_bytes()
-    scientific = orjson.loads(artifacts.aggregate_metrics_json_fpath.read_bytes())
+    scientific = json_codec.loads(artifacts.aggregate_metrics_json_fpath.read_bytes())
     original = type(exporter).export_metrics
 
     def change_summary(self, metrics):
@@ -1219,7 +1223,7 @@ def test_live_health_delivery_cannot_certify_a_changed_summary(live, monkeypatch
     assert not artifacts.export_done_fpath("mlflow").exists()
     assert client.status == "RUNNING"
     assert artifacts.rollouts_jsonl_fpath.read_bytes() == rows
-    changed = orjson.loads(artifacts.aggregate_metrics_json_fpath.read_bytes())
+    changed = json_codec.loads(artifacts.aggregate_metrics_json_fpath.read_bytes())
     changed[0].pop("_ng_run_health_metrics")
     assert changed == scientific
     assert client.metrics["agent/mean/reward"] == 0.5
@@ -1242,10 +1246,10 @@ def test_canonical_health_collision_refuses_before_any_mutation(
     from nemo_gym.cli import eval as cli
 
     artifacts, exporter, client = live
-    entries = orjson.loads(artifacts.aggregate_metrics_json_fpath.read_bytes())
+    entries = json_codec.loads(artifacts.aggregate_metrics_json_fpath.read_bytes())
     entries[0]["agent_ref"]["name"] = "health"
     entries[0]["agent_metrics"] = {scientific_key: 123}
-    artifacts.aggregate_metrics_json_fpath.write_bytes(orjson.dumps(entries))
+    artifacts.aggregate_metrics_json_fpath.write_bytes(json_codec.dumps(entries))
     exporter.export_metrics({f"health/{scientific_key}": 123})
     assert client.metrics[canonical_key] == 123
     protected = [
@@ -1277,10 +1281,10 @@ def test_noncolliding_sanitized_scientific_metric_still_exports(live, monkeypatc
     from nemo_gym.cli import eval as cli
 
     artifacts, exporter, client = live
-    entries = orjson.loads(artifacts.aggregate_metrics_json_fpath.read_bytes())
+    entries = json_codec.loads(artifacts.aggregate_metrics_json_fpath.read_bytes())
     entries[0]["agent_ref"]["name"] = "health"
     entries[0]["agent_metrics"] = {scientific_key: 123}
-    artifacts.aggregate_metrics_json_fpath.write_bytes(orjson.dumps(entries))
+    artifacts.aggregate_metrics_json_fpath.write_bytes(json_codec.dumps(entries))
     rows = artifacts.rollouts_jsonl_fpath.read_bytes()
     exporter.export_metrics({f"health/{scientific_key}": 123})
     canonical_key = module._sanitize_key(f"health/{scientific_key}")
@@ -1298,7 +1302,7 @@ def test_noncolliding_sanitized_scientific_metric_still_exports(live, monkeypatc
     assert client.status == "FINISHED"
     assert artifacts.export_done_fpath("mlflow").exists()
     assert artifacts.rollouts_jsonl_fpath.read_bytes() == rows
-    changed = orjson.loads(artifacts.aggregate_metrics_json_fpath.read_bytes())
+    changed = json_codec.loads(artifacts.aggregate_metrics_json_fpath.read_bytes())
     changed[0].pop("_ng_run_health_metrics")
     assert changed == entries
 

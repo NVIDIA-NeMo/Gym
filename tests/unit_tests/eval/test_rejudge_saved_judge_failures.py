@@ -7,7 +7,6 @@ from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import Mock
 
-import orjson
 import pytest
 
 from nemo_gym import rollout_reverification
@@ -29,6 +28,7 @@ from nemo_gym.rollouts.rollout_records import (
 )
 from nemo_gym.rollouts.rollout_recovery import RunManifest, manifest_path_for
 from nemo_gym.rollouts.rollout_store import RolloutStore
+from nemo_gym.utils import json_codec
 from tests.unit_tests.artifacts.test_rollout_rows import DATA_URL, REFERENCE, request_with
 from tests.unit_tests.rollouts.test_rollout_store import snapshot
 
@@ -47,7 +47,7 @@ def _run(
     """A managed run of ``rollouts`` rollouts: the first ``judge_failures`` failed to judge, the others scored 1.0."""
     rows = [{"_ng_task_index": i, "_ng_rollout_index": 0, "agent_ref": {"name": "agent"}} for i in range(rollouts)]
     source = tmp_path / "source.jsonl"
-    source.write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in rows))
+    source.write_bytes(b"".join(json_codec.dumps(row) + b"\n" for row in rows))
     prepare = Mock(
         side_effect=lambda: (rows, RunManifest.create(source, rows, {}, {"agent": {"responses_api_agents": {}}}))
     )
@@ -196,7 +196,7 @@ def test_a_judge_failure_is_judged_again_with_its_full_input(tmp_path):
     # A judge that reads the task's image gets it from the materialized inputs, not from the shortened failure row.
     rows = [{"_ng_task_index": 0, "_ng_rollout_index": 0, "responses_create_params": request_with(DATA_URL)}]
     source = tmp_path / "source.jsonl"
-    source.write_bytes(orjson.dumps(rows[0]) + b"\n")
+    source.write_bytes(json_codec.dumps(rows[0]) + b"\n")
     output = tmp_path / "rollouts.jsonl"
     with RolloutStore.start_or_resume(
         output, lambda: (rows, RunManifest.create(source, rows, {}, {})), resume=False
@@ -1006,9 +1006,9 @@ def test_saved_rejudgment_is_closed_after_an_interruption_without_being_counted_
 def test_judge_only_binding_refuses_a_saved_run_without_a_failure_cap(tmp_path):
     output, _ = _run(tmp_path, judge_failures=1)
     path = manifest_path_for(output)
-    manifest = orjson.loads(path.read_bytes())
+    manifest = json_codec.loads(path.read_bytes())
     manifest.pop("max_rollout_attempts")
-    path.write_bytes(orjson.dumps(manifest))
+    path.write_bytes(json_codec.dumps(manifest))
     before = snapshot(output)
 
     with pytest.raises(ConfigError, match="no saved failure cap"):
@@ -1037,7 +1037,7 @@ def _referenced_judge_failure(tmp_path: Path, root: str) -> tuple[Path, dict, di
         }
     ]
     source = tmp_path / "source.jsonl"
-    source.write_bytes(orjson.dumps(rows[0]) + b"\n")
+    source.write_bytes(json_codec.dumps(rows[0]) + b"\n")
     prepare = Mock(
         side_effect=lambda: (rows, RunManifest.create(source, rows, {}, {"agent": {"responses_api_agents": {}}}))
     )
@@ -1111,7 +1111,7 @@ async def test_a_rejudgment_forwards_referenced_images_and_its_settled_row_resto
         pass
 
     output, failure, images = _referenced_judge_failure(tmp_path, root)
-    saved_failure = orjson.dumps(failure)
+    saved_failure = json_codec.dumps(failure)
     seen: list[tuple[str | None, list[str | None]]] = []
 
     async def reply(task, json):

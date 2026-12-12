@@ -38,10 +38,9 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
-import orjson
-
 from nemo_gym.core import maybe_rollout_id_from_run_body
 from nemo_gym.trajectory import NG_ROW_MEDIA_KEY, reference_row_media, restore_row_media, rollouts_media_location
+from nemo_gym.utils import json_codec
 
 
 _CHUNK = 64 << 20
@@ -148,10 +147,10 @@ def convert(
     raw = _read_line(source, offset, length, line)
     original_bytes = len(raw)
     original_sha = hashlib.sha256(raw).hexdigest()
-    row = orjson.loads(raw)
+    row = json_codec.loads(raw)
     del raw
-    # Rows are written by orjson, so a parsed row serializes back to its line; the check below relies on it.
-    report["orjson_round_trip_identical"] = hashlib.sha256(orjson.dumps(row)).hexdigest() == original_sha
+    # Rows are written by json_codec, so a parsed row serializes back to its line; the check below relies on it.
+    report["json_codec_round_trip_identical"] = hashlib.sha256(json_codec.dumps(row)).hexdigest() == original_sha
     _phase(report, "read_and_parse", started)
 
     rollout_id = maybe_rollout_id_from_run_body(row)
@@ -165,7 +164,7 @@ def convert(
     _phase(report, "reference", started)
 
     started = _start()
-    new_line = orjson.dumps(row)
+    new_line = json_codec.dumps(row)
     with rows_out.open("ab") as handle:
         handle.write(new_line + b"\n")
     _phase(report, "serialize_referenced", started)
@@ -179,7 +178,7 @@ def convert(
         rollout_id=rollout_id,
         original_row_bytes=original_bytes,
         referenced_row_bytes=len(new_line),
-        row_media_listing_bytes=len(orjson.dumps(references)) if references else 0,
+        row_media_listing_bytes=len(json_codec.dumps(references)) if references else 0,
         image_references=stats.references,
         unique_images=stats.unique,
         referenced_chars=stats.referenced_chars,
@@ -206,7 +205,7 @@ def convert(
     _phase(report, "restore", started)
 
     started = _start()
-    restored_line = orjson.dumps(restored)
+    restored_line = json_codec.dumps(restored)
     report["restored_bytes"] = len(restored_line)
     report["restored_identical"] = hashlib.sha256(restored_line).hexdigest() == original_sha
     del restored_line, restored, row

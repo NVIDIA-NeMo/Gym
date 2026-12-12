@@ -6,13 +6,13 @@
 from pathlib import Path
 from unittest.mock import AsyncMock
 
-import orjson
 import pytest
 
 import nemo_gym.eval.rollout_reverification as reverify
 from nemo_gym.rollouts.rollout_records import RUN_ID_KEY, RolloutRecord, materialized_path_for, read_records
 from nemo_gym.rollouts.rollout_recovery import RunManifest
 from nemo_gym.rollouts.rollout_store import RolloutStore
+from nemo_gym.utils import json_codec
 from tests.unit_tests.rollouts.test_rollout_store import prepared_run, snapshot  # noqa: F401
 
 
@@ -318,13 +318,13 @@ async def test_rescore_resume_refuses_unbound_or_foreign_cache(prepared_run, mon
     if change == "invalid_json":
         encoded = b'{"incomplete":'
     elif change == "non_object":
-        encoded = orjson.dumps([cached])
+        encoded = json_codec.dumps([cached])
     elif change == "binding_not_object":
         cached["_ng_reverification_source_answer"] = []
-        encoded = orjson.dumps(cached)
+        encoded = json_codec.dumps(cached)
     elif change == "missing_binding":
         cached.pop("_ng_reverification_source_answer")
-        encoded = orjson.dumps(cached)
+        encoded = json_codec.dumps(cached)
     else:
         key, value = {
             "wrong_answer": ("answer_sha256", "0" * 64),
@@ -334,7 +334,7 @@ async def test_rescore_resume_refuses_unbound_or_foreign_cache(prepared_run, mon
             "float_attempt": ("attempt", 0.0),
         }[change]
         cached["_ng_reverification_source_answer"][key] = value
-        encoded = orjson.dumps(cached)
+        encoded = json_codec.dumps(cached)
     destination.write_bytes(encoded + b"\n")
     before = snapshot(destination)
     source_before = snapshot(output)
@@ -351,7 +351,7 @@ async def test_rescore_resume_refuses_unbound_or_foreign_cache(prepared_run, mon
 async def test_rescore_decodes_only_requested_selected_answers(tmp_path, monkeypatch, limit):
     rows = [{"_ng_task_index": i, "_ng_rollout_index": 0, "agent_ref": {"name": "agent"}} for i in range(6)]
     source = tmp_path / "source.jsonl"
-    source.write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in rows))
+    source.write_bytes(b"".join(json_codec.dumps(row) + b"\n" for row in rows))
 
     def prepare():
         return rows, RunManifest.create(source, rows, {}, {"agent": {"responses_api_agents": {"impl": {}}}})

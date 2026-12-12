@@ -1987,7 +1987,7 @@ class _StateRecord(CheckpointRecord):
 async def test_restore_does_not_check_payloads_read_back_from_storage_again(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import orjson
+    from nemo_gym.utils import json_codec
 
     write_participant_state(
         tmp_path,
@@ -1997,7 +1997,7 @@ async def test_restore_does_not_check_payloads_read_back_from_storage_again(
         records=[{"episode_id": {"rollout_id": "r"}, "value": 1, "state": {"probe": [1, 2, 3]}}],
     )
     checked: list[object] = []
-    real_dumps = orjson.dumps
+    real_dumps = json_codec.dumps
 
     def counting(value, *args, **kwargs):
         if isinstance(value, dict) and "probe" in value:
@@ -2008,7 +2008,7 @@ async def test_restore_does_not_check_payloads_read_back_from_storage_again(
         record_model = _StateRecord
 
     participant = WithState()
-    monkeypatch.setattr(orjson, "dumps", counting)
+    monkeypatch.setattr(json_codec, "dumps", counting)
     async with make_client(participant) as client:
         restored = await client.post(
             "/ng-control/v1/checkpoint/restore",

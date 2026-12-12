@@ -20,7 +20,6 @@ from pathlib import Path
 from statistics import mean, variance
 from typing import Any, Dict, List, Optional
 
-import orjson
 import pytest
 from scipy.stats import t
 
@@ -39,6 +38,7 @@ from nemo_gym.eval.comparison.loading import (
 from nemo_gym.eval.comparison.report import render_key_metrics_tables, render_markdown, summary_lines, write_reports
 from nemo_gym.eval.comparison.runner import build_comparison_result, resolve_output_dir
 from nemo_gym.eval.comparison.schema import ComparisonConfig
+from nemo_gym.utils import json_codec
 from nemo_gym.utils.path_utils import aggregate_metrics_path_for
 
 
@@ -99,7 +99,7 @@ def _write_run(tmp_path: Path, name: str, entries: List[Dict[str, Any]], *, writ
     rollouts = run_dir / "rollouts.jsonl"
     if write_rollouts:
         rollouts.write_text("")
-    aggregate_metrics_path_for(rollouts).write_bytes(orjson.dumps(entries))
+    aggregate_metrics_path_for(rollouts).write_bytes(json_codec.dumps(entries))
     return rollouts
 
 
@@ -169,7 +169,7 @@ class TestLoadRunFile:
     def test_override_is_used_instead_of_the_sibling(self, tmp_path):
         rollouts = _write_run(tmp_path, "base", [_entry()])
         override = tmp_path / "elsewhere.json"
-        override.write_bytes(orjson.dumps([_entry(agent="other")]))
+        override.write_bytes(json_codec.dumps([_entry(agent="other")]))
         run_file = load_agg_metrics_file(
             str(rollouts),
             role="baseline",
@@ -192,7 +192,7 @@ class TestLoadRunFile:
         run_dir.mkdir()
         rollouts = run_dir / "rollouts.jsonl"
         rollouts.write_text("")
-        aggregate_metrics_path_for(rollouts).write_bytes(orjson.dumps(payload))
+        aggregate_metrics_path_for(rollouts).write_bytes(json_codec.dumps(payload))
         with pytest.raises(ConfigError, match=message):
             load_agg_metrics_file(str(rollouts), role="baseline")
 
@@ -276,7 +276,7 @@ class TestLegacyRepeatMetrics:
 
         changed = self._legacy_entry()
         changed["group_level_metrics"][0]["rollout_infos"][0]["reward"] = 0.0
-        aggregate_metrics_path_for(rollouts).write_bytes(orjson.dumps([changed]))
+        aggregate_metrics_path_for(rollouts).write_bytes(json_codec.dumps([changed]))
         with pytest.warns(UserWarning, match="calculating"):
             second = build_loaded_run(load_agg_metrics_file(str(rollouts), role="baseline"), AGENT)
 
@@ -315,7 +315,7 @@ class TestLegacyRepeatMetrics:
         rollout_identity = tmp_path / "identity" / "rollouts.jsonl"
         override = tmp_path / "elsewhere" / "legacy_metrics.json"
         override.parent.mkdir()
-        override.write_bytes(orjson.dumps([self._legacy_entry()]))
+        override.write_bytes(json_codec.dumps([self._legacy_entry()]))
         existing_files = set(override.parent.iterdir())
         override.parent.chmod(0o555)
 
@@ -1288,7 +1288,7 @@ class TestEndToEnd:
         assert (row.candidates[0].ci_low, row.candidates[0].ci_high) == (0.19, 0.31)
 
         written = write_reports(result, tmp_path / "reports", "both")
-        payload = orjson.loads(next(path for path in written if path.suffix == ".json").read_bytes())
+        payload = json_codec.loads(next(path for path in written if path.suffix == ".json").read_bytes())
         assert payload["confidence_level"] == confidence_level
         json_row = next(row for row in payload["comparisons"][0]["metrics"] if row["metric"] == "mean/reward")
         assert json_row["candidates"][0]["delta_ci_low"] == pytest.approx(-0.5 - margin)
@@ -1422,7 +1422,7 @@ class TestEndToEnd:
     def test_json_report_round_trips(self, tmp_path):
         _, result = self._result(tmp_path)
         (json_fpath,) = write_reports(result, tmp_path / "report", "json")
-        payload = orjson.loads(json_fpath.read_bytes())
+        payload = json_codec.loads(json_fpath.read_bytes())
         assert payload["schema_version"] == "1"
         # Candidate-varying fields stay list-shaped so a second candidate needs no schema change.
         assert isinstance(payload["candidates"], list)
@@ -1434,7 +1434,7 @@ class TestEndToEnd:
         assert delta["delta_ci_low"] < delta["delta"] < delta["delta_ci_high"]
         assert (delta["delta_ci_low"] + delta["delta_ci_high"]) / 2 == pytest.approx(-0.5)
         assert rows["pass@1[avg-of-2]/accuracy"]["candidates"][0]["delta_ci_low"] is None
-        assert payload == orjson.loads(result.model_dump_json())
+        assert payload == json_codec.loads(result.model_dump_json())
 
     def test_output_dir_cannot_be_a_file(self, tmp_path):
         _, result = self._result(tmp_path)
@@ -1705,7 +1705,7 @@ def test_comparison_uses_reverification_metrics_through_alias(tmp_path, legacy_a
     if legacy_alias_sidecars:
         failures_path_for(alias).touch()
     output = _prepare_output_fpaths("", str(alias), True, False, False).output
-    aggregate_metrics_path_for(output).write_bytes(orjson.dumps([_entry()]))
+    aggregate_metrics_path_for(output).write_bytes(json_codec.dumps([_entry()]))
     loaded = load_agg_metrics_file(str(alias), role="baseline")
     assert build_loaded_run(loaded, AGENT).key_metrics == {"mean/reward": 0.5}
 
@@ -1734,7 +1734,7 @@ async def test_compare_reads_fresh_metrics_after_aggregation_through_alias(
     )
 
     source = tmp_path / "source.jsonl"
-    source.write_bytes(orjson.dumps(failing_row(0) | {"reward": 1.0, "response": {}}) + b"\n")
+    source.write_bytes(json_codec.dumps(failing_row(0) | {"reward": 1.0, "response": {}}) + b"\n")
     target = tmp_path / "merged.jsonl" if merge else source
     if merge:
         target.touch()
@@ -1742,7 +1742,7 @@ async def test_compare_reads_fresh_metrics_after_aggregation_through_alias(
     alias.symlink_to(target)
     if stale_metrics:
         aggregate_metrics_path_for(target).write_bytes(
-            orjson.dumps([_entry(agent="my_agent", key_metrics={"mean/reward": 0.0})])
+            json_codec.dumps([_entry(agent="my_agent", key_metrics={"mean/reward": 0.0})])
         )
 
     async def post(**kwargs):
@@ -1782,7 +1782,7 @@ async def test_aggregation_and_compare_retain_legacy_alias_sidecars(tmp_path, mo
     )
 
     target = tmp_path / "source.jsonl"
-    target.write_bytes(orjson.dumps(failing_row(0) | {"reward": 1.0, "response": {}}) + b"\n")
+    target.write_bytes(json_codec.dumps(failing_row(0) | {"reward": 1.0, "response": {}}) + b"\n")
     alias = tmp_path / "latest.jsonl"
     alias.symlink_to(target)
     failures_path_for(alias).touch()
@@ -1828,7 +1828,7 @@ async def test_aggregate_destination_with_competing_alias_companions_is_unchange
 
     install_fake_server_client(monkeypatch, AsyncMock(side_effect=post))
     source = tmp_path / "source.jsonl"
-    source.write_bytes(orjson.dumps(failing_row(0) | {"reward": 1.0, "response": {}}) + b"\n")
+    source.write_bytes(json_codec.dumps(failing_row(0) | {"reward": 1.0, "response": {}}) + b"\n")
     target = tmp_path / "target.jsonl"
     target.write_text("target data\n")
     alias = tmp_path / "latest.jsonl"
@@ -1848,9 +1848,9 @@ async def test_aggregate_destination_with_competing_alias_companions_is_unchange
 def _rows(path: Path, count: int) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     rows = [{"_ng_task_index": i, "_ng_rollout_index": 0, "agent_ref": {"name": "agent"}} for i in range(count)]
-    path.write_bytes(b"".join(orjson.dumps(row | {"reward": 1.0, "response": {}}) + b"\n" for row in rows))
+    path.write_bytes(b"".join(json_codec.dumps(row | {"reward": 1.0, "response": {}}) + b"\n" for row in rows))
     path.with_name(path.stem + "_materialized_inputs.jsonl").write_bytes(
-        b"".join(orjson.dumps(row) + b"\n" for row in rows)
+        b"".join(json_codec.dumps(row) + b"\n" for row in rows)
     )
 
 
@@ -1867,7 +1867,7 @@ def fake_aggregation(monkeypatch):
     # Same destination rule as the real _call_aggregate_metrics: beside the path it is given.
     async def aggregate(self, results, rows, path, *, raise_on_error=True, export=True, timeout_s=None):
         metrics = aggregate_metrics_path_for(path)
-        metrics.write_bytes(orjson.dumps([{"agent_ref": {"name": "agent"}, "rows": len(results)}]))
+        metrics.write_bytes(json_codec.dumps([{"agent_ref": {"name": "agent"}, "rows": len(results)}]))
         return metrics
 
     monkeypatch.setattr(collection.RolloutCollectionHelper, "_call_aggregate_metrics", aggregate)
@@ -1934,7 +1934,7 @@ async def test_metrics_only_aggregation_allows_explicit_or_new_output(tmp_path, 
         )
     )
     assert metrics == aggregate_metrics_path_for(target)
-    assert orjson.loads(metrics.read_bytes())[0]["rows"] == 2
+    assert json_codec.loads(metrics.read_bytes())[0]["rows"] == 2
     assert coverage_path_for(target.with_stem(target.stem + "_aggregate")).exists()
     if target_before is None:
         assert destination.is_symlink() and not target.exists()

@@ -13,13 +13,13 @@ from itertools import islice
 from pathlib import Path
 from typing import Literal
 
-import orjson
 from omegaconf import DictConfig, ListConfig, OmegaConf
 from pydantic import BaseModel, Field, JsonValue
 
 from nemo_gym.config.secret_utils import is_credential_name, looks_like_secret_key, url_without_credentials
 from nemo_gym.data.prompt import load_prompt_config
 from nemo_gym.package_info import __version__
+from nemo_gym.utils import json_codec
 from nemo_gym.utils.gym_commit import installed_gym_commit
 from nemo_gym.utils.path_utils import provenance_path_for
 
@@ -157,7 +157,7 @@ def build_provenance(
                     else value
                 )
                 record.template_sha256[location] = sha256(
-                    orjson.dumps(template, option=orjson.OPT_SORT_KEYS)
+                    json_codec.dumps(template, option=json_codec.OPT_SORT_KEYS)
                 ).hexdigest()
             elif key == "judge_prompt_version" and isinstance(value, (str, int)):
                 record.judge_prompt_versions[location] = str(value)
@@ -174,7 +174,7 @@ def build_provenance(
         prompt = load_prompt_config(prompt_config)
         record.prompt_config = {
             "path": url_without_credentials(prompt_config),
-            "sha256": sha256(orjson.dumps(prompt.model_dump(), option=orjson.OPT_SORT_KEYS)).hexdigest(),
+            "sha256": sha256(json_codec.dumps(prompt.model_dump(), option=json_codec.OPT_SORT_KEYS)).hexdigest(),
         }
     if materialized_fpath is not None:
         digest = sha256()
@@ -188,7 +188,7 @@ def build_provenance(
             for line in islice(inputs, INPUT_SAMPLING_ROW_LIMIT):
                 if not line.strip():
                     continue
-                row = orjson.loads(line)
+                row = json_codec.loads(line)
                 record.input_sampling_rows += 1
                 params = row.get("responses_create_params") or {}
                 if not isinstance(params, Mapping):
@@ -207,13 +207,13 @@ def build_provenance(
                 extra = metadata.get("extra_body") or {}
                 if isinstance(extra, str):
                     try:
-                        extra = orjson.loads(extra)
-                    except orjson.JSONDecodeError:
+                        extra = json_codec.loads(extra)
+                    except json_codec.JSONDecodeError:
                         extra = {}
                 if isinstance(extra, Mapping):
                     selected.update(_sampling(extra))
                 if selected:
-                    sampling_profiles[orjson.dumps(selected, option=orjson.OPT_SORT_KEYS)] = selected
+                    sampling_profiles[json_codec.dumps(selected, option=json_codec.OPT_SORT_KEYS)] = selected
         record.materialized_inputs_sha256 = digest.hexdigest()
         record.datasets = sorted(datasets)
         record.input_sampling_parameters = [sampling_profiles[key] for key in sorted(sampling_profiles)]
@@ -242,7 +242,7 @@ def _ask_backend(base_url: str, api_key: object, configured: set[str]) -> list[S
         if isinstance(api_key, str) and api_key and not api_key.startswith("${"):
             request.add_header("Authorization", f"Bearer {api_key}")
         with urllib.request.urlopen(request, timeout=SERVED_MODEL_TIMEOUT_S) as response:
-            models = orjson.loads(response.read()).get("data") or []
+            models = json_codec.loads(response.read()).get("data") or []
         if not isinstance(models, list):
             return [ServedBackend(unknown_reason="malformed /models answer")]
         served = [

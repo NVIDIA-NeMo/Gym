@@ -112,7 +112,7 @@ class RawJSON(bytes):
 
 def _frame(message: dict[str, Any]) -> bytes:
     # The same encoder as the checkpoint writer:
-    # orjson would refuse integers beyond 64 bits and silently turn NaN and infinities into null,
+    # json_codec would refuse integers beyond 64 bits and silently turn NaN and infinities into null,
     # so a record could fail to reach a worker, or arrive changed.
     body = message.get("body")
     if isinstance(body, RawJSON):

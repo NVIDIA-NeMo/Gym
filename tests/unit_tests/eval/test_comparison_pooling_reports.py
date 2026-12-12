@@ -15,12 +15,11 @@
 
 from pathlib import Path
 
-import orjson
-
 from nemo_gym.eval.comparison.report import render_markdown
 from nemo_gym.eval.comparison.runner import build_comparison_result
 from nemo_gym.eval.comparison.schema import ComparisonConfig, ComparisonResult
 from nemo_gym.metrics.reward_profile import compute_aggregate_metrics, compute_pass_majority_metrics
+from nemo_gym.utils import json_codec
 from nemo_gym.utils.path_utils import aggregate_metrics_path_for
 
 
@@ -43,7 +42,7 @@ def _write_source(directory: Path, entries: list[dict]) -> str:
     directory.mkdir()
     rollouts = directory / "rollouts.jsonl"
     rollouts.write_text("aggregate artifacts are sufficient", encoding="utf-8")
-    aggregate_metrics_path_for(rollouts).write_bytes(orjson.dumps(entries))
+    aggregate_metrics_path_for(rollouts).write_bytes(json_codec.dumps(entries))
     return str(rollouts)
 
 

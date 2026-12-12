@@ -27,7 +27,6 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, ClassVar, Dict, Iterator, List, Optional, Protocol
 
-import orjson
 from pydantic import ConfigDict, Field, ValidationError
 
 from nemo_gym.config import ROLLOUT_INDEX_KEY_NAME, TASK_INDEX_KEY_NAME, ConfigError, ModelServerRef
@@ -46,7 +45,7 @@ from nemo_gym.server_runtime import (
     observe_llm_judge_grading,
 )
 from nemo_gym.trajectory import NG_AGENT_OBSERVATIONS_KEY, AtifExportError, transcript_to_atif
-from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
+from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint, json_codec
 from nemo_gym.verification import (
     JUDGE_FAILURES,
     JudgeError,
@@ -136,7 +135,7 @@ class _JsonlRow:
     def read(self) -> dict:
         with self.path.open("rb") as file:
             file.seek(self.offset)
-            return orjson.loads(file.read(self.length))
+            return json_codec.loads(file.read(self.length))
 
 
 @dataclass(frozen=True)
@@ -168,7 +167,7 @@ def _source_rows(path: Path) -> Iterator[tuple[dict[str, Any], SavedRow]]:
         offset = 0
         for line in file:
             if line.strip():
-                yield orjson.loads(line), _JsonlRow(path, offset, len(line))
+                yield json_codec.loads(line), _JsonlRow(path, offset, len(line))
             offset += len(line)
 
 

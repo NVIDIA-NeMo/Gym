@@ -89,16 +89,15 @@ async def test_resume_preserves_health_and_isolates_failed_attempt(
 
 @pytest.mark.parametrize("field", ["_ng_run_id", "_ng_attempt_index", "_ng_task_index"])
 def test_health_rejects_same_inode_rewritten_identity(tmp_path, field):
-    import orjson
-
     from nemo_gym.rollouts.rollout_health import _index_jsonl, _read_record
     from nemo_gym.rollouts.rollout_recovery import RunManifest
     from nemo_gym.rollouts.rollout_store import RolloutStore
+    from nemo_gym.utils import json_codec
 
     output = tmp_path / "out.jsonl"
     source = tmp_path / "source.jsonl"
     rows = [{"_ng_task_index": 0, "_ng_rollout_index": 0}]
-    source.write_bytes(orjson.dumps(rows[0]) + b"\n")
+    source.write_bytes(json_codec.dumps(rows[0]) + b"\n")
     manifest = RunManifest.create(source, rows, {}, {})
     with RolloutStore.start_or_resume(output, lambda: (rows, manifest), resume=False) as store:
         row = store.pending(3)[0]
@@ -109,7 +108,7 @@ def test_health_rejects_same_inode_rewritten_identity(tmp_path, field):
     original_size = output.stat().st_size
     original_inode = output.stat().st_ino
     payload[field] = "x" * len(payload[field]) if field == "_ng_run_id" else 9
-    output.write_bytes(orjson.dumps(payload) + b"\n")
+    output.write_bytes(json_codec.dumps(payload) + b"\n")
     assert output.stat().st_ino == original_inode and output.stat().st_size == original_size
     assert _read_record(indexed) == ({}, "rollout identity changed after indexing")
 

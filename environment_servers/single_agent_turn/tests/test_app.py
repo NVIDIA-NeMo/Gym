@@ -14,7 +14,6 @@ from typing import Any, Literal
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
-import orjson
 import pytest
 from aiohttp import ClientConnectionError, ClientPayloadError, ClientResponseError
 from fastapi import Response
@@ -67,6 +66,7 @@ from nemo_gym.server_runtime import (
     is_retryable_dependency_error,
 )
 from nemo_gym.trajectory import AgentObservationBundle, TrajectoryRecord
+from nemo_gym.utils import json_codec
 from tests.helpers.single_agent_turn import _agent_response, _Client, _environment_server, _request, _Response
 
 
@@ -629,7 +629,7 @@ async def test_every_dependency_refusal_carries_the_servers_reason(
     refusal = ClientResponseError(
         request_info=SimpleNamespace(real_url=f"http://dependency:8000{path}"), history=(), status=status
     )
-    refusal.response_content = orjson.dumps({"detail": detail})
+    refusal.response_content = json_codec.dumps({"detail": detail})
     responses = client.responses
     client.responses = {
         "agent": [responses[0], responses[1], refusal, responses[3], responses[5]],
@@ -648,7 +648,7 @@ async def test_every_dependency_refusal_carries_the_servers_reason(
 
 async def test_verifier_only_episode_does_not_expose_resource_tools() -> None:
     environment, client = _environment_server()
-    seed = orjson.loads(client.responses[0].body)
+    seed = json_codec.loads(client.responses[0].body)
     seed["sandbox_access"] = {
         "connection": {"kind": "direct", "provider_config_ref": "runtime", "descriptor": {"sandbox_id": "task"}},
         "workdir": "/app",
@@ -994,7 +994,7 @@ async def test_failed_agent_response_still_reaches_verification(reward: float, m
         metadata={"partial": "true", "turns": "26"},
     )
     client.responses[2] = _Response(failed_response)
-    verification = orjson.loads(client.responses[4].body)
+    verification = json_codec.loads(client.responses[4].body)
     verification.update(response=failed_response, reward=reward, mask_sample=mask_sample)
     client.responses[4] = _Response(verification)
 
@@ -1050,11 +1050,11 @@ async def test_results_preserve_verification_and_observations(
             }
         ],
     }
-    close_body = orjson.loads(client.responses[3].body)
+    close_body = json_codec.loads(client.responses[3].body)
     close_body["agent_observations"] = observations
     close_body["trajectory"] = trajectory
     client.responses[3] = _Response(close_body)
-    verification_body = orjson.loads(client.responses[4].body)
+    verification_body = json_codec.loads(client.responses[4].body)
     verification_body.update(mask_sample=mask_sample, grader_output={"resolved": True})
     client.responses[4] = _Response(verification_body)
 
@@ -1132,7 +1132,7 @@ async def test_dependency_failure_closes_sessions(stage: str, error: Exception) 
             }
         ],
     }
-    close_body = orjson.loads(client.responses[3].body)
+    close_body = json_codec.loads(client.responses[3].body)
     close_body["agent_observations"] = observations
     close_body["trajectory"] = trajectory
     client.responses[3] = _Response(close_body)
@@ -1255,7 +1255,7 @@ async def test_a_seed_reply_that_cannot_be_captured_makes_the_episode_a_restart(
     if restarting_seed is not None:
         # Response 0 answers the resources seed, response 1 the agent seed.
         reply = client.responses[restarting_seed]
-        client.responses[restarting_seed] = _Response(orjson.loads(reply.body), {"x-ng-checkpoint-restart": "1"})
+        client.responses[restarting_seed] = _Response(json_codec.loads(reply.body), {"x-ng-checkpoint-restart": "1"})
     restarts: list[object] = []
 
     async def record_restart(request: object) -> None:
@@ -1527,7 +1527,7 @@ async def test_an_agent_failure_during_a_checkpoint_closes_the_agent_only_after_
         "source": "hermes",
         "records": [{"kind": "agent_invocation", "invocation_id": "root", "status": "failed", "model_calls": []}],
     }
-    close_body = orjson.loads(client.responses[3].body)
+    close_body = json_codec.loads(client.responses[3].body)
     close_body["agent_observations"] = observations
     # The agent call takes no scripted reply; the close and the final resources close follow it.
     client.responses = [*client.responses[:2], _Response(close_body), client.responses[5]]
@@ -1622,7 +1622,7 @@ def _checkpointed_agent(model_calls: list[str]) -> tuple[Any, httpx.AsyncClient]
     async def model(*, url_path: str, **kwargs: Any) -> Any:
         model_calls.append(url_path)
         reply = MagicMock(status=200, cookies={}, ok=True)
-        reply.read = AsyncMock(return_value=orjson.dumps(_agent_response().model_dump(mode="json")))
+        reply.read = AsyncMock(return_value=json_codec.dumps(_agent_response().model_dump(mode="json")))
         return reply
 
     client.post = AsyncMock(side_effect=model)
@@ -1768,7 +1768,7 @@ def _tool_calling_agent() -> Any:
 
     def reply(body: dict) -> MagicMock:
         response = MagicMock(status=200, cookies={}, ok=True)
-        response.read = AsyncMock(return_value=orjson.dumps(body))
+        response.read = AsyncMock(return_value=json_codec.dumps(body))
         return response
 
     async def post(*, server_name: str, url_path: str, **kwargs: Any) -> Any:
@@ -1947,7 +1947,7 @@ async def _assert_classified_agent_failure_policy(
         "source": "agent",
         "records": [{"kind": "agent_invocation", "invocation_id": "root", "status": "failed"}],
     }
-    close = orjson.loads(client.responses[3].body)
+    close = json_codec.loads(client.responses[3].body)
     close["agent_observations"] = observations
     client.responses[3] = _Response(close)
     if not verifiable:
@@ -2082,7 +2082,7 @@ async def test_a_stopped_run_is_verified_and_its_result_keeps_the_stop_marker(ac
     stopped = _agent_response().model_dump(mode="json")
     stopped.update(status="incomplete", metadata={ROLLOUT_STOP_METADATA_KEY: '{"reason":"budget"}'})
     client.responses[2] = _Response(stopped)
-    verification = orjson.loads(client.responses[4].body)
+    verification = json_codec.loads(client.responses[4].body)
     verification.update(response=stopped)
     client.responses[4] = _Response(verification)
 

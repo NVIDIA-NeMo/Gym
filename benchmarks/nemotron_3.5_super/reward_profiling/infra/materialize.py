@@ -36,7 +36,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-import orjson
+import pydantic_core
 import yaml
 
 from .manifest import AGENT_REF_KEY, SweepManifest, SweepValidationError
@@ -205,7 +205,7 @@ def _expand_entry(
                 continue
             if sample == "head" and limit is not None and src_rows >= limit:
                 break
-            row = orjson.loads(line)
+            row = pydantic_core.from_json(line)
             ref = row.get(AGENT_REF_KEY)
             if not isinstance(ref, dict):
                 raise SweepValidationError(f"[{label}] row {src_rows} has no agent_ref; cannot route it")
@@ -215,7 +215,7 @@ def _expand_entry(
             row[TASK_INDEX_KEY] = task_offset + src_rows
             for rollout_index in range(repeats):
                 row[ROLLOUT_INDEX_KEY] = rollout_index
-                sink.write(orjson.dumps(row) + b"\n")
+                sink.write(pydantic_core.to_json(row) + b"\n")
                 written += 1
             src_rows += 1
     return label, src_rows, written

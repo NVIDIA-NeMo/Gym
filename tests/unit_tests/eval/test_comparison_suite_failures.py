@@ -5,7 +5,6 @@
 
 from pathlib import Path
 
-import orjson
 import pytest
 from pydantic import ValidationError
 
@@ -19,6 +18,7 @@ from nemo_gym.rollouts.rollout_collection import _counted_failure_rows
 from nemo_gym.rollouts.rollout_records import coverage_path_for
 from nemo_gym.rollouts.rollout_recovery import RunManifest
 from nemo_gym.rollouts.rollout_store import RolloutStore
+from nemo_gym.utils import json_codec
 from nemo_gym.utils.path_utils import aggregate_metrics_path_for, failures_path_for
 from tests.unit_tests.eval.test_comparison_suite import (
     _compare,
@@ -39,7 +39,7 @@ def _suite(tmp_path: Path) -> tuple[Path, Path, Path]:
 def _coverage(rollouts: Path, *, version: int = 2, total: int = 2) -> Path:
     path = coverage_path_for(rollouts)
     path.write_bytes(
-        orjson.dumps(
+        json_codec.dumps(
             {
                 "schema_version": version,
                 "failed": total,
@@ -89,7 +89,7 @@ def _scored_store(
         for repeat in (0, 1)
     ]
     source = directory / "source.jsonl"
-    source.write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in rows))
+    source.write_bytes(b"".join(json_codec.dumps(row) + b"\n" for row in rows))
     manifest = RunManifest.create(source, rows, {}, {"agent": {"responses_api_agents": {"impl": {}}}})
     with RolloutStore.start_or_resume(output, lambda: (rows, manifest), resume=False) as store:
         for row in store.pending():
@@ -112,7 +112,7 @@ def _scored_store(
         "agent_ref": {"name": "agent"},
         **compute_aggregate_metrics(scored).model_dump(mode="json", exclude_none=True),
     }
-    aggregate_metrics_path_for(output).write_bytes(orjson.dumps([entry]))
+    aggregate_metrics_path_for(output).write_bytes(json_codec.dumps([entry]))
     return store, len(counted), len(scored)
 
 
@@ -160,7 +160,7 @@ def test_saved_failures_warn_without_changing_statistics_or_reading_rollouts(
     assert baseline.read_text() == candidate.read_text() == "trajectory contents are deliberately unavailable\n"
     assert {file: file.read_bytes() for file in sources} == sources
     write_suite_reports(result, tmp_path / "reports", "both")
-    saved = orjson.loads((tmp_path / "reports/suite_compare_report.json").read_bytes())
+    saved = json_codec.loads((tmp_path / "reports/suite_compare_report.json").read_bytes())
     assert saved["cells"][0]["candidate"]["failures"]["counts"]["total"] == 2
     assert saved["cells"][0]["baseline"]["failures"] is None
     markdown = (tmp_path / "reports/suite_compare_report.md").read_text()
@@ -189,7 +189,7 @@ def test_unrecorded_counts_are_reported_as_unavailable_not_zero(tmp_path: Path, 
     path, _, candidate = _suite(tmp_path)
     control = _compare(path)
     source = coverage_path_for(candidate)
-    source.write_bytes(orjson.dumps(payload))
+    source.write_bytes(json_codec.dumps(payload))
 
     result = _compare(path)
 
@@ -221,7 +221,7 @@ def test_invalid_saved_counts_remain_advisory(tmp_path: Path, change: dict, expe
     path, _, candidate = _suite(tmp_path)
     control = _compare(path)
     source = _coverage(candidate)
-    source.write_bytes(orjson.dumps(orjson.loads(source.read_bytes()) | change))
+    source.write_bytes(json_codec.dumps(json_codec.loads(source.read_bytes()) | change))
     original = source.read_bytes()
 
     result = _compare(path)
@@ -266,7 +266,7 @@ def test_counts_from_real_store_exclude_a_failure_recovered_by_a_later_attempt(t
         for repeat in (0, 1)
     ]
     source = tmp_path / "source.jsonl"
-    source.write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in rows))
+    source.write_bytes(b"".join(json_codec.dumps(row) + b"\n" for row in rows))
     manifest = RunManifest.create(source, rows, {}, {"agent": {"responses_api_agents": {"impl": {}}}})
     with RolloutStore.start_or_resume(output, lambda: (rows, manifest), resume=False) as store:
         for row in store.pending():
@@ -321,7 +321,7 @@ def test_complete_scored_run_identifies_terminal_policy_zeros(tmp_path: Path, re
     if record_aggregation_count:
         reporting["failures_counted_as_zero"] = counted
     store.write_coverage(**reporting)
-    coverage = orjson.loads(coverage_path_for(store.output).read_bytes())
+    coverage = json_codec.loads(coverage_path_for(store.output).read_bytes())
     sources = {file: file.read_bytes() for file in tmp_path.rglob("*") if file.is_file()}
 
     result = _compare(path)
@@ -341,7 +341,7 @@ def test_complete_scored_run_identifies_terminal_policy_zeros(tmp_path: Path, re
     _unchanged_statistics(control, result)
     assert {file: file.read_bytes() for file in sources} == sources
     write_suite_reports(result, tmp_path / "reports", "both")
-    saved = orjson.loads((tmp_path / "reports/suite_compare_report.json").read_bytes())
+    saved = json_codec.loads((tmp_path / "reports/suite_compare_report.json").read_bytes())
     assert saved["cells"][0]["candidate"]["failures"]["counts"]["final_zeros"] == 3
     assert expected in (tmp_path / "reports/suite_compare_report.md").read_text()
 
@@ -361,7 +361,7 @@ def test_aggregation_zero_count_includes_nonterminal_failures_beyond_final_polic
     assert summary.counts.total == counted == 2
     assert summary.counts.final_zeros == 1
     assert summary.counts.counted_as_zero == 2
-    assert orjson.loads(original)["scored"] == 4
+    assert json_codec.loads(original)["scored"] == 4
     assert "2 scored as zero, 0 not in the score" in saved_failure_warning(summary)
     assert coverage_path_for(store.output).read_bytes() == original
 
@@ -369,10 +369,10 @@ def test_aggregation_zero_count_includes_nonterminal_failures_beyond_final_polic
 def test_partial_final_zero_count_does_not_classify_other_failures_as_unscored(tmp_path: Path) -> None:
     _, _, candidate = _suite(tmp_path)
     source = _coverage(candidate)
-    payload = orjson.loads(source.read_bytes())
+    payload = json_codec.loads(source.read_bytes())
     payload.pop("failures_counted_as_zero")
     payload["final_zeros"] = 1
-    source.write_bytes(orjson.dumps(payload))
+    source.write_bytes(json_codec.dumps(payload))
 
     summary = read_saved_failures(candidate)
 
@@ -391,9 +391,9 @@ def test_missing_zero_count_split_preserves_known_failures_with_unknown_score_in
     path, _, candidate = _suite(tmp_path)
     control = _compare(path)
     source = _coverage(candidate, version=version)
-    payload = orjson.loads(source.read_bytes())
+    payload = json_codec.loads(source.read_bytes())
     payload.pop("failures_counted_as_zero")
-    source.write_bytes(orjson.dumps(payload))
+    source.write_bytes(json_codec.dumps(payload))
 
     result = _compare(path)
 
@@ -441,7 +441,7 @@ def test_invalid_zero_count_splits_remain_advisory(tmp_path: Path, change: dict,
     path, _, candidate = _suite(tmp_path)
     control = _compare(path)
     source = _coverage(candidate)
-    source.write_bytes(orjson.dumps(orjson.loads(source.read_bytes()) | change))
+    source.write_bytes(json_codec.dumps(json_codec.loads(source.read_bytes()) | change))
     original = source.read_bytes()
 
     result = _compare(path)
@@ -482,7 +482,7 @@ def test_shared_rollout_file_keeps_one_saved_snapshot_across_selected_agents(tmp
         benchmarks={name: {"metrics": [_scale()]} for name in cells},
         models={"model": cells},
     )
-    updated = orjson.loads(source.read_bytes()) | {
+    updated = json_codec.loads(source.read_bytes()) | {
         "failed": 0,
         "failed_final": 0,
         "failed_not_final": 0,
@@ -495,7 +495,7 @@ def test_shared_rollout_file_keeps_one_saved_snapshot_across_selected_agents(tmp
         saved = read_bytes(path)
         if path == source:
             replacement = source.with_suffix(".next.json")
-            replacement.write_bytes(orjson.dumps(updated))
+            replacement.write_bytes(json_codec.dumps(updated))
             replacement.replace(source)
         return saved
 
@@ -503,7 +503,7 @@ def test_shared_rollout_file_keeps_one_saved_snapshot_across_selected_agents(tmp
         patch.setattr(Path, "read_bytes", read_while_collector_replaces_snapshot)
         result = _compare(manifest)
 
-    assert orjson.loads(source.read_bytes())["failed"] == 0
+    assert json_codec.loads(source.read_bytes())["failed"] == 0
     assert result.warnings == [
         "model/first candidate, model/second candidate: Saved failures (entire rollout file): 2 "
         "(1 scored as zero, 1 not in the score; agent_run_error=2)."

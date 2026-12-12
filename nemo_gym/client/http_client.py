@@ -23,7 +23,6 @@ from collections.abc import Callable
 from traceback import print_exc
 from typing import Any, NamedTuple, Optional, Type, Union, Unpack
 
-import orjson
 from aiohttp import (
     ClientConnectorError,
     ClientOSError,
@@ -63,6 +62,7 @@ from nemo_gym.telemetry.connection_pool import (
 from nemo_gym.telemetry.observer import request_counts
 from nemo_gym.telemetry.setup import is_trace_exporter_active
 from nemo_gym.telemetry.span_groups import GymSpanGroup
+from nemo_gym.utils import json_codec
 from nemo_gym.utils.server_process import (
     get_nemo_gym_fastapi_num_workers,
     is_nemo_gym_fastapi_worker,
@@ -488,9 +488,9 @@ async def request(
     if kwargs.get("json"):
         body = kwargs.pop("json")
         try:
-            kwargs["data"] = orjson.dumps(body)
+            kwargs["data"] = json_codec.dumps(body)
         except TypeError:
-            # orjson rejects integers wider than 64 bits and lone surrogates, which a model can write into a
+            # json_codec rejects integers wider than 64 bits and lone surrogates, which a model can write into a
             # tool argument. The stdlib encoder escapes non-ASCII text, so both still produce valid UTF-8.
             kwargs["data"] = json.dumps(body, separators=(",", ":")).encode("utf-8")
         kwargs.setdefault("headers", dict())
@@ -969,4 +969,4 @@ async def raise_boundary_failure(response: ClientResponse, content: bytes | None
 
 
 async def get_response_json(response: ClientResponse) -> Any:
-    return orjson.loads(await response.read())
+    return json_codec.loads(await response.read())

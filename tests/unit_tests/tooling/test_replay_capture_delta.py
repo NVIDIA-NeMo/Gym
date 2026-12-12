@@ -6,8 +6,9 @@ import base64
 import importlib.util
 from pathlib import Path
 
-import orjson
 import pytest
+
+from nemo_gym.utils import json_codec
 
 
 SCRIPT = Path(__file__).resolve().parents[3] / "scripts" / "replay_capture_delta.py"
@@ -34,7 +35,7 @@ def _full_capture(path: Path, calls: int) -> list[bytes]:
             "request": {"model": "m", "instructions": "x" * 500, "input": history},
             "response": {"id": f"r{index}", "output": []},
         }
-        lines.append(orjson.dumps(exchange))
+        lines.append(json_codec.dumps(exchange))
     path.write_bytes(b"\n".join(lines[:3]) + b"\n{damaged\n" + b"\n".join(lines[3:]) + b"\n")
     return lines
 
@@ -47,7 +48,7 @@ def test_convert_verifies_every_exchange_and_leaves_the_source_alone(tmp_path: P
 
     assert replay_capture_delta.main(["convert", str(source), "--out-dir", str(tmp_path / "delta")]) == 0
 
-    report = orjson.loads(capsys.readouterr().out)
+    report = json_codec.loads(capsys.readouterr().out)
     assert source.read_bytes() == before
     assert report["lines"] == 13 and report["unreadable_source_lines"] == 1
     assert report["verified_equal"] == report["verified_byte_identical"] == 12
@@ -94,7 +95,7 @@ def test_merge_reports_the_merged_calls(tmp_path: Path, capsys) -> None:
 
     assert replay_capture_delta.main(["merge", str(source.parent), "4-0", "--payloads", "reference"]) == 0
 
-    report = orjson.loads(capsys.readouterr().out)
+    report = json_codec.loads(capsys.readouterr().out)
     assert report["calls"] == 5 and report["gaps"] == [
         {"code": "model_call_capture_records_unreadable", "detail": "count=1"}
     ]
@@ -105,7 +106,7 @@ def test_a_reconstruction_that_changes_a_value_type_fails_verification(tmp_path:
     source = tmp_path / "source" / "4-0.capture.jsonl"
     source.parent.mkdir()
     exchange = {"model_call_id": "c0", "request": {"model": "m", "input": [], "temperature": 1.0}}
-    source.write_bytes(orjson.dumps(exchange) + b"\n")
+    source.write_bytes(json_codec.dumps(exchange) + b"\n")
     real_iter_available = replay_capture_delta.CaptureStore.iter_available
 
     def number_becomes_boolean(self, rollout_id, **kwargs):
@@ -116,7 +117,7 @@ def test_a_reconstruction_that_changes_a_value_type_fails_verification(tmp_path:
     monkeypatch.setattr(replay_capture_delta.CaptureStore, "iter_available", number_becomes_boolean)
 
     assert replay_capture_delta.main(["convert", str(source), "--out-dir", str(tmp_path / "delta")]) == 1
-    report = orjson.loads(capsys.readouterr().out)
+    report = json_codec.loads(capsys.readouterr().out)
     assert report["verified_equal"] == 0 and report["mismatch_count"] == 1
 
 
@@ -126,5 +127,5 @@ def test_whitespace_in_the_source_line_is_not_a_mismatch(tmp_path: Path, capsys)
     source.write_bytes(b'{"model_call_id": "c0", "request": {"model": "m", "input": []}}\n')
 
     assert replay_capture_delta.main(["convert", str(source), "--out-dir", str(tmp_path / "delta")]) == 0
-    report = orjson.loads(capsys.readouterr().out)
+    report = json_codec.loads(capsys.readouterr().out)
     assert report["verified_equal"] == 1 and report["verified_byte_identical"] == 0

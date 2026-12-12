@@ -23,7 +23,6 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
 
-import orjson
 import pytest
 from mlflow import MlflowClient
 from mlflow.exceptions import MlflowException
@@ -36,6 +35,7 @@ import nemo_gym.rollouts.rollout_collection as collection_module
 from nemo_gym.artifacts.exporters import export_rollouts, get_exporters, setup_exporters, teardown_exporters
 from nemo_gym.eval.rollout_reverification import OutputPaths
 from nemo_gym.rollouts.rollout_collection import RolloutCollectionConfig, RolloutCollectionHelper, _CompletedRollout
+from nemo_gym.utils import json_codec
 
 
 @pytest.fixture(autouse=True)
@@ -65,8 +65,8 @@ def _rollout(task: int, reward: float) -> dict[str, Any]:
 
 
 def _table(client: MlflowClient, run_id: str) -> list[dict[str, Any]]:
-    table = orjson.loads(Path(client.download_artifacts(run_id, "rollouts.json")).read_bytes())
-    return [orjson.loads(row[table["columns"].index("Rollout")]) for row in table["data"]]
+    table = json_codec.loads(Path(client.download_artifacts(run_id, "rollouts.json")).read_bytes())
+    return [json_codec.loads(row[table["columns"].index("Rollout")]) for row in table["data"]]
 
 
 def _snapshot(client: MlflowClient, run_id: str) -> dict[str, Any]:
@@ -296,7 +296,7 @@ class TestReverificationThroughTheHelper:
         }
         inputs = tmp_path / "inputs.jsonl"
         inputs.write_bytes(
-            orjson.dumps(
+            json_codec.dumps(
                 {
                     "_ng_task_index": 0,
                     "_ng_rollout_index": 0,
@@ -309,7 +309,7 @@ class TestReverificationThroughTheHelper:
         )
         saved = tmp_path / "rollouts.jsonl"
         saved.write_bytes(
-            orjson.dumps({**_rollout(0, 1.0), "agent_ref": {"name": "agent"}, "response": answer}) + b"\n"
+            json_codec.dumps({**_rollout(0, 1.0), "agent_ref": {"name": "agent"}, "response": answer}) + b"\n"
         )
         saved_bytes = {p: p.read_bytes() for p in (inputs, saved)}
         output = tmp_path / "reverified.jsonl"
@@ -416,7 +416,7 @@ class TestStringFlags:
         monkeypatch.setattr(collection_module, "setup_server_client_utils", lambda *args, **kwargs: servers)
         inputs = tmp_path / "input.jsonl"
         inputs.write_bytes(
-            orjson.dumps({"responses_create_params": {"input": []}, "agent_ref": {"name": "a"}}) + b"\n"
+            json_codec.dumps({"responses_create_params": {"input": []}, "agent_ref": {"name": "a"}}) + b"\n"
         )
 
         class Helper(RolloutCollectionHelper):
