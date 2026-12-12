@@ -1,0 +1,37 @@
+# ZeroBench subquestions split (Roberts et al., ICML 2026): 334 diagnostic subquestions
+# decomposed from the 100 main questions, evaluated with deterministic curly-brace exact match.
+config_paths:
+  - resources_servers/zerobench/configs/zerobench.yaml
+
+zerobench_subquestions_benchmark_resources_server:
+  _inherit_from: zerobench_resources_server
+  resources_servers:
+    zerobench:
+      datasets:
+      - name: zerobench_subquestions
+        type: benchmark
+        jsonl_fpath: benchmarks/zerobench_subquestions/data/zerobench_subquestions_benchmark.jsonl
+        prepare_script: benchmarks/zerobench_subquestions/prepare.py
+        prepare_dependencies:
+        - pyarrow
+        num_repeats: 1
+        license: LicenseRef-ZeroBench-Dataset-Terms
+
+zerobench_subquestions_benchmark_simple_agent:
+  _inherit_from: zerobench_simple_agent
+  responses_api_agents:
+    simple_agent:
+      resources_server:
+        type: resources_servers
+        name: zerobench_subquestions_benchmark_resources_server
+
+zerobench_subquestions_benchmark_environment_server:
+  _inherit_from: zerobench_environment_server
+  environment_servers:
+    single_agent_turn_legacy:
+      resources_server:
+        type: resources_servers
+        name: zerobench_subquestions_benchmark_resources_server
+      agent_server:
+        type: responses_api_agents
+        name: zerobench_subquestions_benchmark_simple_agent
