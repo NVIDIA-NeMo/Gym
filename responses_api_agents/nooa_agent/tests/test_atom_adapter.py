@@ -122,6 +122,96 @@ async def test_atom_runs_through_the_runner_with_a_scripted_model(tmp_path: Path
     assert [gap.code for gap in observations.gaps] == ["public_assistant_metadata_unavailable"]
 
 
+def _render_events_only(monkeypatch) -> None:
+    """Make NOOA's renderer behave as it does with context views: an event is rendered itself, and a
+    ResolvedBlock is refused. On a NOOA that already behaves so, nothing is changed."""
+    from nooa.context_blocks import renderer
+    from nooa.context_blocks.models import BlockMetadata, ResolvedBlock
+
+    real = renderer.render_context
+    try:
+        import nooa.runtime.context_builder  # noqa: F401  (removed together with the old renderer input)
+    except ModuleNotFoundError:
+        return  # this NOOA has context views
+
+    def events_only(items, **kwargs):
+        if any(isinstance(item, ResolvedBlock) for item in items):
+            raise TypeError("Expected Block, EventBase, or CacheBoundary, got ResolvedBlock")
+        blocks = [
+            ResolvedBlock(
+                key=f"event_{event.tag if event.tag is not None else event.id}",
+                content="",
+                role=event.event_role,
+                metadata=BlockMetadata(tag=event.tag if event.tag is not None else event.id),
+                event=event,
+            )
+            for event in items
+        ]
+        return real(blocks, **kwargs)
+
+    monkeypatch.setattr(renderer, "render_context", events_only)
+
+
+@pytest.mark.asyncio
+async def test_cell_output_is_saved_when_the_renderer_takes_events_only(tmp_path: Path, monkeypatch):
+    """With NOOA's context views the renderer refuses the block this agent used to pass. The cell's
+    output must still be the tool call's saved output, with no projection gap."""
+    _render_events_only(monkeypatch)
+    workdir = tmp_path / "task"
+    workdir.mkdir()
+    monkeypatch.chdir(workdir)
+    config = atom_config()
+    invocation = NOOAInvocationConfig.model_validate(
+        config.nooa.model_dump()
+        | {"init_kwargs": {"turn_method": "handle_batch", "sessions_dir": str(tmp_path / "sessions")}}
+    )
+    cells = [
+        "print('cell output 4729')",
+        "return_result(Done(explanation='printed', result=TaskResult("
+        "solution_description='printed a line', evidence='the output', how_to_verify='read it', report='done')))",
+    ]
+    calls: list[dict] = []
+
+    async def post(**kwargs):
+        calls.append(kwargs)
+        index = len(calls) - 1
+        output = NeMoGymResponseFunctionToolCall(
+            id=f"function-{index}",
+            call_id=f"call-{index}",
+            name="python_cell",
+            arguments=json.dumps({"code": cells[index]}),
+        )
+        return FakeHTTPResponse(model_response(output, response_id=f"response-{index}"))
+
+    runner = InProcessNOOARunner(
+        invocation=invocation,
+        server_client=SimpleNamespace(post=post),
+        model_server_name=config.model_server.name,
+        max_policy_calls=3,
+    )
+    result = await runner.run(
+        NOOARunRequest(
+            responses_create_params=NeMoGymResponseCreateParamsNonStreaming(input="Print a line, then finish."),
+            model_url_path="/v1/responses",
+            task_id="atom-task",
+            rollout_id="atom-rollout",
+        )
+    )
+    assert result.termination_reason is None, result.termination_error
+    assert len(calls) == 2
+    saved = next(call.output for call in result.trajectory.tool_calls if call.tool_call_id == "call-0")
+    # What Gym saves for the cell is what the model was shown for it in its next request.
+    assert "cell output 4729" in saved and "PythonOutput(" in saved
+    shown = [
+        item.get("content")
+        for item in calls[1]["json"].model_dump(mode="json")["input"]
+        if isinstance(item, dict) and item.get("role") == "user"
+    ]
+    assert saved in shown
+    _response, observations = finalize_run_result(result)
+    assert "python_output_projection_unavailable" not in [gap.code for gap in observations.gaps]
+
+
 @pytest.mark.asyncio
 async def test_adapter_unwraps_atoms_turn_failure_to_the_strategy_error():
     """The runner classifies CodeAct stops and model rejections by the error the strategy raised;
