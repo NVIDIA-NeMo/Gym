@@ -1474,27 +1474,86 @@ the check."""
         return held
 
     @staticmethod
-    def _sandbox_blocks_derived_from(config: DictConfig, block_names: set[str]) -> dict[str, list[str]]:
+    def _named_sandbox_provider_blocks(config: DictConfig) -> set[str]:
+        """The top-level block names that sandbox provider settings anywhere in `config` point to.
+
+        A setting is `sandbox_provider`, a field whose name ends in `_sandbox_provider` (a server's second
+        provider), or `sandbox_provider_ref`. Read without resolving: a setting names a block by its name, as
+        the block itself (`${sandbox}`), or through an `oc.select`, whose key names the block when `config` sets
+        it and whose default does otherwise; any other interpolation and an inline mapping name no block.
+        """
+        names: set[str] = set()
+        raw = OmegaConf.to_container(config, resolve=False)
+
+        def named(value: object, depth: int = 0) -> str | None:
+            if not isinstance(value, str) or depth > 2:
+                return None
+            value = value.strip()
+            if not value.startswith("${"):
+                return value or None
+            if match := re.fullmatch(r"\$\{\s*([A-Za-z0-9_]+)\s*\}", value):
+                return match.group(1)
+            if match := re.fullmatch(r"\$\{\s*oc\.select:\s*([^,}]+?)\s*,\s*(.*?)\s*\}", value):
+                selected: object = raw
+                for part in match.group(1).strip("'\"").split("."):
+                    selected = selected.get(part) if isinstance(selected, dict) else None
+                if selected is not None:
+                    return named(selected, depth + 1)
+                default = match.group(2)
+                if default[:1] in ("'", '"'):
+                    return named(default.strip("'\""), depth + 1)
+                # An unquoted default that is not a name (`null`, a boolean, a number) names no block.
+                if default in ("null", "true", "false") or re.fullmatch(r"[-+]?[0-9.]+", default):
+                    return None
+                return named(default, depth + 1)
+            return None
+
+        def walk(node: object) -> None:
+            if isinstance(node, dict):
+                for key, value in node.items():
+                    names_a_block = isinstance(key, str) and (
+                        key in ("sandbox_provider", "sandbox_provider_ref") or key.endswith("_sandbox_provider")
+                    )
+                    if names_a_block:
+                        if name := named(value):
+                            names.add(name)
+                    else:
+                        walk(value)
+            elif isinstance(node, list):
+                for item in node:
+                    walk(item)
+
+        walk(raw)
+        return names
+
+    @staticmethod
+    def _sandbox_blocks_derived_from(
+        config: DictConfig, block_names: set[str], *, with_aliases: bool = False
+    ) -> dict[str, list[str]]:
         """Per block name, the top-level blocks written as a copy of it (`_copy`, `_inherit_from`), directly or
-        through another copy. Read without resolving, before the directives are applied."""
+        through another copy or an alias (`other: ${block}`). With `with_aliases`, the aliases are listed too.
+        Read without resolving, before the directives are applied."""
         raw = OmegaConf.to_container(config, resolve=False)
         sources: dict[str, str] = {}
+        aliases: set[str] = set()
         for name, value in raw.items():
+            source = None
             if isinstance(value, dict):
                 source = value.get(COPY_KEY_NAME) or value.get(INHERIT_FROM_KEY_NAME)
             elif isinstance(value, str) and value.startswith(("${inherit_from:", "${copy:")):
                 source = value.partition(":")[2].removesuffix("}")
-            else:
-                source = None
+            elif isinstance(value, str) and (match := re.fullmatch(r"\$\{\s*([A-Za-z0-9_]+)\s*\}", value.strip())):
+                source = match.group(1)
+                aliases.add(str(name))
             if isinstance(source, str):
                 sources[str(name)] = source
         derived: dict[str, list[str]] = {name: [] for name in block_names}
         for name in sources:
             seen, source = {name}, sources[name]
-            while source in sources and source not in seen:
+            while source in sources and source not in derived and source not in seen:
                 seen.add(source)
                 source = sources[source]
-            if source in derived and name not in derived:
+            if source in derived and name not in derived and (with_aliases or name not in aliases):
                 derived[source].append(name)
         return derived
 
@@ -1554,7 +1613,7 @@ the check."""
             shipped = OmegaConf.to_container(shipped, resolve=False)
             selected_providers = [key for key in shipped if key not in SANDBOX_BLOCK_SETTINGS_KEYS]
             source_providers: set[str] = set(selected_providers)
-            source_moved = False
+            source_moved = source_bare = False
             for target in (block_name, *derived.get(block_name, ())):
                 # Selected, not read from the raw config: an alias to another block resolves in the whole config.
                 block = OmegaConf.select(global_config_dict, target)
@@ -1572,7 +1631,9 @@ the check."""
                 present = {str(key) for key in settings if key not in SANDBOX_BLOCK_SETTINGS_KEYS}
                 if target == block_name:
                     source_providers |= present
-                elif not source_moved and not present & source_providers:
+                    # A block that held settings and no provider: its copies hold none either.
+                    source_bare = block is not None and not present
+                elif not source_moved and not present & source_providers and not (source_bare and not present):
                     continue
                 dropped = sorted(present - set(selected_providers))
                 in_files = OmegaConf.select(config_files, target, default=None, throw_on_resolution_failure=False)
@@ -2149,24 +2210,60 @@ Pass each config with --config (it builds the list for you), e.g.:
         config_paths, extra_configs = self.load_extra_config_paths(config_paths)
 
         if selected_sandbox_config_path:
-            # The selected provider becomes the only provider of the blocks of the same name that the agent
-            # selection loads, such as a harness's benchmark profile. Nothing is merged here: the merged block
-            # is held to the selected provider once the configs' directives are applied, with the provider's
-            # config as the defaults under what the configs give (`_hold_sandbox_blocks_to_selected_provider`).
+            # The selected provider becomes the only provider of the blocks of the same name that this run
+            # creates sandboxes from. Nothing is merged here: the merged block is held to the selected provider
+            # once the configs' directives are applied, with the provider's config as the defaults under what
+            # the configs give (`_hold_sandbox_blocks_to_selected_provider`).
             selected_sandbox_config = _load_config_yaml(selected_sandbox_config_path)
-            # Only the sandbox blocks that the agent selection itself loads are the selected agent's to
-            # create sandboxes with. Any other block belongs to the workload, which runs as its configs wrote it.
-            # A workload server that names the same block shares it, so it gets the selected provider too.
+            loaded_blocks = OmegaConf.merge(*extra_configs) if extra_configs else DictConfig({})
+            # A block is this run's when a config file, env.yaml or the command line names it as a sandbox
+            # provider or defines it, or when the agent selection's own config loads it. A server that names the
+            # block only through the default of its config class is not seen here, so the run says what to set.
+            # A provider config binds one block name, so a server that names another block keeps the provider
+            # its config wrote, and the run says so.
             agent_blocks = (
                 OmegaConf.merge(*self.load_extra_config_paths([selected_config_path])[1])
                 if selected_config_path
                 else DictConfig({})
             )
-            for block_name in [name for name in selected_sandbox_config if name not in agent_blocks]:
+            run_blocks = OmegaConf.merge(loaded_blocks, dotenv_extra_config, cli_global_config_dict)
+            named_blocks = self._named_sandbox_provider_blocks(run_blocks)
+            # A block written as a copy of a selected block, or as an alias to one, directly or through
+            # other copies and aliases, follows it. Read from the raw config: an alias to a block this flag
+            # supplies does not resolve before the merge.
+            selected_names = {str(name) for name in selected_sandbox_config}
+            following = {
+                name: set(names)
+                for name, names in self._sandbox_blocks_derived_from(
+                    run_blocks, selected_names, with_aliases=True
+                ).items()
+            }
+            used_blocks = named_blocks | set(agent_blocks) | {str(name) for name in run_blocks}
+            # A block is also this run's when a server names a block that follows it.
+            used_blocks |= {name for name in selected_names if named_blocks & following[name]}
+            for block_name in [name for name in selected_sandbox_config if name not in used_blocks]:
                 selected_sandbox_config.pop(block_name)
+                other_blocks = ", ".join(f"`{name}`" for name in sorted(named_blocks))
                 logger.warning(
-                    f"--sandbox is ignored: without a task TARGET it chooses the provider of the `{block_name}` "
-                    "block that an --agent-type selection loads, and this run loads none."
+                    f"--sandbox is ignored: it chooses the provider of the `{block_name}` block, and no config "
+                    "file, env.yaml or command line value of this run names or defines that block. For a server "
+                    f"that creates sandboxes from it by default, set its `sandbox_provider: {block_name}`."
+                    + (
+                        f" Sandboxes created from {other_blocks} keep the provider their config sets."
+                        if other_blocks
+                        else ""
+                    )
+                )
+            kept_blocks = sorted(
+                named_blocks
+                - {str(name) for name in selected_sandbox_config}
+                - {name for names in following.values() for name in names}
+            )
+            if kept_blocks and selected_sandbox_config:
+                logger.warning(
+                    f"--sandbox chooses the provider of the {', '.join(f'`{name}`' for name in selected_sandbox_config)} "
+                    f"block. Sandboxes created from {', '.join(f'`{name}`' for name in kept_blocks)} keep the "
+                    "provider their config sets."
                 )
             selected_sandbox_blocks = OmegaConf.create(OmegaConf.to_container(selected_sandbox_config, resolve=False))
 
@@ -2194,6 +2291,12 @@ Pass each config with --config (it builds the list for you), e.g.:
                 global_config_dict[CONFIG_PATHS_KEY_NAME] = config_paths
 
         if selected_sandbox_config_path:
+            # A block nothing defines is the provider's own config. It goes in before the directives are
+            # applied, so that a copy of it resolves.
+            for name, shipped_block in selected_sandbox_blocks.items():
+                if name not in global_config_dict:
+                    with open_dict(global_config_dict):
+                        global_config_dict[name] = deepcopy(shipped_block)
             # Read before the directives are applied: which blocks are copies of a selected block, and which
             # blocks exist at all (a directive may move one to another name).
             derived_sandbox_blocks = self._sandbox_blocks_derived_from(
