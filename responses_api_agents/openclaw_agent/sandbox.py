@@ -29,6 +29,9 @@ from nemo_gym.trajectory import AgentObservationBundle
 
 LOG = logging.getLogger(__name__)
 
+# What provider_plugin/index.mjs writes in the session when OpenClaw resolves the nemo provider's replay policy.
+PROVIDER_REPLAY_RECEIPT = "provider_plugin/policy.ready"
+PROVIDER_REPLAY_READY = "nemo-gym-replay-v1\n"
 # Exports a session's SQLite history through the runtime's OpenClaw SDK (see export_sessions.mjs).
 _EXPORT_SCRIPT = Path(__file__).with_name("export_sessions.mjs")
 
@@ -250,7 +253,7 @@ class OpenClawSandboxSession(AgentSessionState):
         """Retain transcript and diagnostics before releasing the task sandbox."""
         artifacts = {}
         session_id = self.session.session_dir.rsplit("/", 1)[-1]
-        for name in ("stdout.log", "stderr.log"):
+        for name in ("stdout.log", "stderr.log", PROVIDER_REPLAY_RECEIPT):
             try:
                 artifacts[name] = await self.read_text(name)
             except Exception:
