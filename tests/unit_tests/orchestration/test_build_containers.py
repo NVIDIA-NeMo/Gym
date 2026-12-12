@@ -670,6 +670,38 @@ def test_cli_loads_configs_and_overrides(entrypoint, overwrite_existing, tmp_pat
 
 
 @pytest.fixture
+def image_uv_cache(tmp_path):
+    """An image package that is a symlink into the image's uv cache, as `uv sync --link-mode symlink` leaves it."""
+    cache = tmp_path / "image uv cache"
+    package = cache / "archive-v0/build/imagepkg"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text("VALUE = 'from the image'\n")
+    site_packages = tmp_path / "image site-packages"
+    site_packages.mkdir()
+    (site_packages / "imagepkg").symlink_to(package)
+
+    def imports() -> str:
+        # A fresh interpreter resolves the symlink again instead of reusing an import.
+        result = subprocess.run(
+            [sys.executable, "-c", "import imagepkg; print(imagepkg.VALUE)"],
+            env={**os.environ, "PYTHONPATH": str(site_packages)},
+            capture_output=True,
+            text=True,
+        )
+        return result.stdout.strip()
+
+    return SimpleNamespace(cache=cache, imports=imports)
+
+
+def assert_stage_caches(calls: list[dict]) -> None:
+    """Every uv call downloads into the stage's build directory and copies installed files out of it."""
+    uv_calls = [call for call in calls if call["tool"] == "uv"]
+    assert uv_calls
+    for call in uv_calls:
+        assert call["caches"] == [f"{call['build_dir']}/uv-cache", f"{call['build_dir']}/pip-cache", "copy"]
+
+
+@pytest.fixture
 def vllm_builder(tmp_path):
     return VLLMBuilder(
         config=VLLMConfig(
@@ -832,15 +864,19 @@ def test_nemo_rl_build_pins_refit_dependencies(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("unsupported", [None, "csrc/kernel.cu", "csrc/kernel.h", "setup.cfg"])
-def test_vllm_build_guard_and_rust_install(vllm_builder, container_config, tmp_path, unsupported):
+def test_vllm_build_guard_and_rust_install(vllm_builder, container_config, tmp_path, image_uv_cache, unsupported):
     vllm_builder._head_sha = "a" * 40
     argv = shlex.split(vllm_builder.get_srun_command_str())
     subprocess.run(["bash", "-n", "-c", argv[2]], check=True)
     for block in argv[2].split("<<'PY'\n")[1:]:
         ast.parse(block.split("\nPY\n", 1)[0])
+    # Keep the OS cleanup inside tmp_path. /opt/uv/cache is the uv cache of Gym's image (docker/Dockerfile).
+    for system_path in ("/var/lib/apt/lists", "/usr/lib/aarch64-linux-gnu", "/usr/local/cuda-13.0", "/root/.cache"):
+        argv[2] = argv[2].replace(system_path, str(tmp_path / "system" / system_path.strip("/")))
+    argv[2] = argv[2].replace("/opt/uv/cache", shlex.quote(str(image_uv_cache.cache)))
 
-    # Execute the generated shell with fake external tools. Stop before package
-    # verification/OS cleanup; only the temporary checkout and fake install exist.
+    # Execute the generated shell with fake external tools. Package verification
+    # is skipped; only the temporary checkout and fake install exist.
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     driver = bin_dir / "driver"
@@ -854,6 +890,7 @@ args = sys.argv[1:]
 with open(os.environ["CAPTURE_FILE"], "a") as f:
     f.write(json.dumps({"tool": tool, "args": args, "cwd": os.getcwd(),
                         "build_dir": os.environ["BUILD_DIR"],
+                        "caches": [os.environ.get(k) for k in ("UV_CACHE_DIR", "PIP_CACHE_DIR", "UV_LINK_MODE")],
                         "precompiled": os.environ.get("VLLM_USE_PRECOMPILED"),
                         "precompiled_rust": os.environ.get("VLLM_USE_PRECOMPILED_RUST")}) + "\\n")
 if tool == "git":
@@ -876,7 +913,7 @@ elif tool == "python3":
     if args[0] == "-c":
         print(os.environ["INSTALLED_DIR"])
     elif args[0] == "-":
-        sys.exit(23)  # Stop before the real import checks and container cleanup.
+        pass  # Skip the real import checks.
 """
     )
     driver.chmod(0o755)
@@ -898,6 +935,7 @@ elif tool == "python3":
             "INSTALLED_DIR": str(installed),
             "CHANGED_FILES": changed,
             "VLLM_USE_PRECOMPILED_RUST": "1",
+            "UV_CACHE_DIR": str(image_uv_cache.cache),
         },
         cwd=tmp_path,
         capture_output=True,
@@ -917,7 +955,7 @@ elif tool == "python3":
         assert not any(call["tool"] in {"uv", "record-rust"} for call in calls)
         assert not list(installed.iterdir())
     else:
-        assert result.returncode == 23, result.stderr
+        assert result.returncode == 0, result.stderr
         install_index = next(i for i, call in enumerate(calls) if call["tool"] == "uv")
         rust_index = next(i for i, call in enumerate(calls) if call["tool"] == "record-rust")
         assert install_index < rust_index
@@ -926,8 +964,12 @@ elif tool == "python3":
         assert calls[rust_index]["precompiled_rust"] is None
         assert (installed / "vllm-rs").read_text() == "rebuilt"
         assert (installed / "_rust_test.so").read_text() == "extension"
-        assert calls[-1]["args"] == ["-"]  # Dependency verification has no overrides in this config.
-        assert calls[-1]["cwd"] == "/"
+        verification = next(call for call in calls if call["tool"] == "python3" and call["args"][0] == "-")
+        assert verification["args"] == ["-"]  # Dependency verification has no overrides in this config.
+        assert verification["cwd"] == "/"
+        assert calls[-1]["tool"] == "apt-get" and calls[-1]["args"] == ["clean"]
+        assert_stage_caches(calls)
+        assert image_uv_cache.imports() == "from the image"
 
 
 @pytest.mark.parametrize("mode", [None, "--run", "--run-only"])
@@ -1253,7 +1295,7 @@ async def test_router_preflight_pins_branch_and_clears_failed_resolution(tmp_pat
 
 
 @pytest.mark.parametrize("failure", [None, "source", "binary", "commit", "tests", "install"])
-def test_router_build_install_and_guards(tmp_path, container_config, failure):
+def test_router_build_install_and_guards(tmp_path, container_config, image_uv_cache, failure):
     builder = VLLMRouterBuilder(
         config=VLLMRouterConfig(repo="https://example.invalid/router", branch="dev", cpus_per_task=16),
         log_file=tmp_path / "router.log",
@@ -1278,13 +1320,14 @@ def test_router_build_install_and_guards(tmp_path, container_config, failure):
     driver = bin_dir / "driver"
     driver.write_text(
         f"#!{sys.executable}\n"
-        + r"""import json, os, sys
+        + r"""import json, os, shutil, sys
 from pathlib import Path
 tool, args = Path(sys.argv[0]).name, sys.argv[1:]
 failure = os.environ["FAILURE"]
 with open(os.environ["CAPTURE_FILE"], "a") as f:
     f.write(json.dumps({"tool": tool, "args": args, "cwd": os.getcwd(),
                         "build_dir": os.environ.get("BUILD_DIR"),
+                        "caches": [os.environ.get(k) for k in ("UV_CACHE_DIR", "PIP_CACHE_DIR", "UV_LINK_MODE")],
                         "jobs": os.environ.get("CARGO_BUILD_JOBS")}) + "\n")
 if tool == "git":
     if args[0] == "init":
@@ -1296,7 +1339,9 @@ if tool == "git":
 elif tool == "cargo" and args[0] == "test" and failure == "tests":
     sys.exit(42)
 elif tool == "uv":
-    if args[0] == "venv":
+    if args == ["cache", "clean"]:
+        shutil.rmtree(os.environ["UV_CACHE_DIR"])
+    elif args[0] == "venv":
         bindir = Path(args[-1]) / "bin"
         bindir.mkdir(parents=True)
         (bindir / "python").symlink_to(Path(sys.argv[0]).resolve())
@@ -1343,6 +1388,7 @@ elif tool == "python3" and "__file__" in args[-1]:
             "CAPTURE_FILE": str(capture),
             "ROUTER_SO": str(router_so),
             "FAILURE": failure or "",
+            "UV_CACHE_DIR": str(image_uv_cache.cache),
         },
         capture_output=True,
         text=True,
@@ -1364,6 +1410,8 @@ elif tool == "python3" and "__file__" in args[-1]:
         assert len(tests) == 1
         assert all(c["jobs"] == "16" for c in calls)
         assert any(c["tool"] == "vllm-router" and c["args"] == ["--help"] and c["cwd"] == "/" for c in calls)
+        assert_stage_caches(calls)
+        assert image_uv_cache.imports() == "from the image"
 
 
 @pytest.fixture
@@ -1403,7 +1451,14 @@ async def test_mooncake_preflight_and_resources(mooncake_builder, container_conf
 @pytest.mark.parametrize("extra_apt_packages", [None, [], ["cuda-cudart-dev-13-0", "literal $(touch INJECTED)"]])
 @pytest.mark.parametrize("custom_python", [False, True])
 def test_mooncake_build_and_cleanup(
-    mooncake_builder, container_config, tmp_path, cuda_version, install_failure, extra_apt_packages, custom_python
+    mooncake_builder,
+    container_config,
+    tmp_path,
+    image_uv_cache,
+    cuda_version,
+    install_failure,
+    extra_apt_packages,
+    custom_python,
 ):
     pip_target = ["--system"]
     if custom_python:
@@ -1420,6 +1475,7 @@ def test_mooncake_build_and_cleanup(
     manifest.write_text("STALE_BUILD=1\n")
     assert "/opt/mooncake-build.env" in argv[2]
     argv[2] = argv[2].replace("/opt/mooncake-build.env", shlex.quote(str(manifest)))
+    argv[2] = argv[2].replace("/var/lib/apt/lists", str(tmp_path / "apt-lists"))
     subprocess.run(["bash", "-n", "-c", argv[2]], check=True)
     cuda_home = tmp_path / "cuda toolkit"
     cuda_bin = cuda_home / "bin"
@@ -1432,7 +1488,7 @@ def test_mooncake_build_and_cleanup(
     driver = bin_dir / "driver"
     driver.write_text(
         f"#!{sys.executable}\n"
-        + """import json, os, sys
+        + """import json, os, shutil, sys
 from pathlib import Path
 tool = Path(sys.argv[0]).name
 args = sys.argv[1:]
@@ -1440,6 +1496,7 @@ build_dir = os.environ.get("BUILD_DIR")
 with open(os.environ["CAPTURE_FILE"], "a") as f:
     f.write(json.dumps({"tool": tool, "args": args, "cwd": os.getcwd(),
                         "build_dir": build_dir,
+                        "caches": [os.environ.get(k) for k in ("UV_CACHE_DIR", "PIP_CACHE_DIR", "UV_LINK_MODE")],
                         "build_exists": bool(build_dir and Path(build_dir).exists())}) + "\\n")
 if tool == "git":
     if args[0] == "init":
@@ -1450,7 +1507,7 @@ elif tool == "uv" and args[:2] == ["pip", "install"]:
     if os.environ["INSTALL_FAILURE"] == "1":
         sys.exit(42)
 elif tool == "uv" and args == ["cache", "clean"]:
-    sys.exit(23)  # Stop before OS cleanup.
+    shutil.rmtree(os.environ["UV_CACHE_DIR"])
 """
     )
     driver.chmod(0o755)
@@ -1466,6 +1523,7 @@ elif tool == "uv" and args == ["cache", "clean"]:
             "PATH": f"{bin_dir}:{os.environ['PATH']}",
             "CAPTURE_FILE": str(capture),
             "INSTALL_FAILURE": str(int(install_failure)),
+            "UV_CACHE_DIR": str(image_uv_cache.cache),
         },
         cwd=tmp_path,
         capture_output=True,
@@ -1512,13 +1570,15 @@ elif tool == "uv" and args == ["cache", "clean"]:
     assert f"--config-settings=cmake.define.CUDAToolkit_ROOT={cuda_home}" in uv_args[1]
     assert not Path(calls[-1]["build_dir"]).exists()
     assert not (tmp_path / "INJECTED").exists()
+    assert_stage_caches(calls)
+    assert image_uv_cache.imports() == "from the image"
     if install_failure:
         assert result.returncode == 42, result.stderr
-        assert ["cache", "clean"] not in uv_args
+        assert ["clean"] not in [call["args"] for call in calls if call["tool"] == "apt-get"]
         assert not manifest.exists()
     else:
-        assert result.returncode == 23, result.stderr
-        assert calls[-1]["args"] == ["cache", "clean"]
+        assert result.returncode == 0, result.stderr
+        assert calls[-1]["tool"] == "apt-get" and calls[-1]["args"] == ["clean"]
         assert calls[-1]["cwd"] == "/"
         assert not calls[-1]["build_exists"]
         manifest_values = subprocess.run(

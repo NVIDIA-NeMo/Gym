@@ -318,6 +318,9 @@ class FlashInferBuilder(BaseBuilder):
             BUILD_DIR=$(mktemp -d /tmp/flashinfer-slim.XXXXXX)
             export BUILD_DIR
             trap 'cd /; rm -rf "$BUILD_DIR"' EXIT
+            # Download into this stage's directory. An image's own uv cache can hold the
+            # files its installed packages link to, so the build never cleans it.
+            export UV_CACHE_DIR="$BUILD_DIR/uv-cache" PIP_CACHE_DIR="$BUILD_DIR/pip-cache" UV_LINK_MODE=copy
             unset FLASHINFER_DISABLE_JIT FLASHINFER_DISABLE_VERSION_CHECK FLASHINFER_CUBIN_DIR
             git init "$BUILD_DIR/source"
             git -C "$BUILD_DIR/source" remote add origin "$FLASHINFER_REPO"
@@ -537,6 +540,9 @@ class VLLMBuilder(BaseBuilder):
             BUILD_DIR=$(mktemp -d /tmp/vllm-build.XXXXXX)
             export BUILD_DIR
             trap 'cd /; rm -rf "$BUILD_DIR"' EXIT
+            # Download into this stage's directory. An image's own uv cache can hold the
+            # files its installed packages link to, so the build never cleans it.
+            export UV_CACHE_DIR="$BUILD_DIR/uv-cache" PIP_CACHE_DIR="$BUILD_DIR/pip-cache" UV_LINK_MODE=copy
             command -v python >/dev/null || ln -sf "$(command -v python3)" /usr/local/bin/python
             export DEBIAN_FRONTEND=noninteractive
             apt-get update -y
@@ -655,7 +661,7 @@ class VLLMBuilder(BaseBuilder):
                         )
             VERIFY_DEPENDENCIES
 
-            rm -rf /opt/uv/cache /root/.cache/uv /root/.cache/pip /var/lib/apt/lists/* 2>/dev/null || true
+            rm -rf /var/lib/apt/lists/* 2>/dev/null || true
             apt-get clean || true
             rm -rf "$BUILD_DIR/source"
             find /usr/lib/aarch64-linux-gnu /usr/local/cuda-13.0 -name '*_static*.a' -delete 2>/dev/null || true
@@ -727,6 +733,9 @@ class VLLMRouterBuilder(BaseBuilder):
             BUILD_DIR=$(mktemp -d /tmp/vllm-router-build.XXXXXX)
             export BUILD_DIR
             trap 'cd /; rm -rf "$BUILD_DIR"' EXIT
+            # Download into this stage's directory. An image's own uv cache can hold the
+            # files its installed packages link to, so the build never cleans it.
+            export UV_CACHE_DIR="$BUILD_DIR/uv-cache" PIP_CACHE_DIR="$BUILD_DIR/pip-cache" UV_LINK_MODE=copy
             export CARGO_HOME="$BUILD_DIR/cargo"
             export RUSTUP_HOME="$BUILD_DIR/rustup"
             export CARGO_TARGET_DIR="$BUILD_DIR/target"
@@ -783,7 +792,6 @@ class VLLMRouterBuilder(BaseBuilder):
             fi
             uv pip show "${BUILD_PIP_ARGS[@]}" vllm-router
             rm -rf "$BUILD_DIR"
-            uv cache clean
             apt-get clean
             rm -rf /var/lib/apt/lists/*
             """
@@ -860,11 +868,14 @@ class MooncakeBuilder(BaseBuilder):
                 # Restore files that earlier image stages may have stripped.
                 apt-get install -y --no-install-recommends --reinstall -- "$@"
             fi
-            command -v uv >/dev/null || "$BUILD_PYTHON" -m pip install uv
 
             BUILD_DIR=$(mktemp -d /tmp/mooncake-build.XXXXXX)
             export BUILD_DIR
             trap 'cd /; rm -rf "${BUILD_DIR}"' EXIT
+            # Download into this stage's directory. An image's own uv cache can hold the
+            # files its installed packages link to, so the build never cleans it.
+            export UV_CACHE_DIR="$BUILD_DIR/uv-cache" PIP_CACHE_DIR="$BUILD_DIR/pip-cache" UV_LINK_MODE=copy
+            command -v uv >/dev/null || "$BUILD_PYTHON" -m pip install uv
             git init "${BUILD_DIR}/source"
             cd "${BUILD_DIR}/source"
             git remote add origin "${MOONCAKE_REPO}"
@@ -900,7 +911,6 @@ class MooncakeBuilder(BaseBuilder):
 
             cd /
             rm -rf "${BUILD_DIR}"
-            uv cache clean
             apt-get clean
             rm -rf /var/lib/apt/lists/*
             """
