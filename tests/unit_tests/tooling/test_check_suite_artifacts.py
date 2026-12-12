@@ -14,7 +14,7 @@ from scripts.harness_conformance import checks
 def job(harness, *, start=10, end=20, status="completed"):
     # GitHub copies retained jobs into the new attempt with their original times.
     return {
-        "name": f"Harness conformance (non-blocking) / {harness} conformance probes",
+        "name": f"Harness conformance / {harness} conformance probes",
         "run_attempt": 2,
         "status": status,
         "started_at": f"2026-11-06T15:{start:02}:00Z",

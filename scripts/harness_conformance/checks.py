@@ -3,6 +3,7 @@
 
 """Publish the existing P0 suite as a GitHub check, independently of probe execution."""
 
+import argparse
 import json
 import os
 from pathlib import Path
@@ -24,7 +25,7 @@ from .feedback import failure_details, reproduction
 from .registry import HARNESSES
 
 
-CHECK_NAME = "Harness conformance (non-blocking)"
+CHECK_NAME = "Harness conformance report (advisory)"
 ARTIFACT_PREFIX = "harness-conformance"
 RESULT_FILE = f"probes/{CI_RESULT}"
 JOB_NAMES = {harness: f"{harness} conformance probes" for harness in HARNESSES}
@@ -78,7 +79,7 @@ def p0_check(
     }
 
 
-def main() -> int:
+def main(*, required: bool = False) -> int:
     # No adapter imports or runtime installation: only this reporting job has checks:write.
     repo = os.environ["GITHUB_REPOSITORY"]
     run_id = os.environ["GITHUB_RUN_ID"]
@@ -107,6 +108,12 @@ def main() -> int:
     event_sha = os.environ["GITHUB_SHA"]
     tested = tested_sha()
     payload = p0_check(harnesses, artifacts=artifacts, sha=tested, artifact_urls=artifact_urls)
+    if required:
+        output = payload["output"]
+        with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as handle:
+            handle.write(f"## Required harness P0 conformance\n\n{output['title']}\n\n{output['summary']}\n")
+        return int(payload["conclusion"] != "success")
+
     payload["head_sha"] = event_sha
     payload["details_url"] = run_url
     payload["external_id"] = f"harness-conformance-p0-{run_id}-{attempt}"
@@ -122,4 +129,8 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--required", action="store_true", help="Enforce the selected harnesses without posting a check"
+    )
+    raise SystemExit(main(required=parser.parse_args().required))

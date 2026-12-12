@@ -11,10 +11,14 @@ on:
         type: string
         required: false
         default: ""
-      base-ref:
-        description: Base ref for the full PR diff; empty runs all registered harnesses
+      harnesses:
+        description: Selected harnesses as a JSON list
         type: string
-        default: ""
+        required: true
+      matrix:
+        description: Selected probe jobs as a JSON matrix
+        type: string
+        required: true
 
 env:
   # Check publication targets the event head; evidence identifies the checked-out tree.
@@ -29,41 +33,15 @@ defaults:
     shell: bash
 
 jobs:
-  select:
-    runs-on: ubuntu-latest
-    outputs:
-      harnesses: ${{ steps.select.outputs.harnesses }}
-      matrix: ${{ steps.select.outputs.matrix }}
-    steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
-        with:
-          ref: ${{ inputs.checkout-ref }}
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Select affected harnesses
-        id: select
-        env:
-          BASE_REF: ${{ inputs.base-ref }}
-          # A push to main passes the commit before the push, which is compared directly.
-          COMPARE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'commit' || 'branch' }}
-          FORCE_ALL: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
-        run: |
-          if [[ "$FORCE_ALL" == 'true' ]]; then BASE_REF=''; fi
-          python3 -m scripts.harness_conformance.ci select --base "$BASE_REF" --compare "$COMPARE"
-      - name: Report selection failure
-        if: failure()
-        run: echo '::warning::Harness conformance could not select affected harnesses; see the selection log.'
-
   probe:
     name: ${{ matrix.harness }} conformance probes
-    needs: select
-    if: needs.select.outputs.harnesses != '' && needs.select.outputs.harnesses != '[]'
+    if: inputs.harnesses != '' && inputs.harnesses != '[]'
     runs-on: ubuntu-latest
     timeout-minutes: 35
     container: ${{ matrix.container }}
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.select.outputs.matrix) }}
+      matrix: ${{ fromJSON(inputs.matrix) }}
     env:
       HARNESS: ${{ matrix.harness }}
       PROBE_REQUIRES_ROOT: ${{ matrix.requires_root }}
@@ -171,7 +149,7 @@ jobs:
 
   report:
     name: Publish check
-    needs: [select, probe]
+    needs: probe
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -187,13 +165,13 @@ jobs:
       - name: Publish result from this attempt's evidence
         env:
           GH_TOKEN: ${{ github.token }}
-          SELECTED_HARNESSES: ${{ needs.select.outputs.harnesses }}
+          SELECTED_HARNESSES: ${{ inputs.harnesses }}
           PROBE_JOB_RESULT: ${{ needs.probe.result }}
         run: python3 -m scripts.harness_conformance.checks
 
   docs_table:
     name: Render documentation table
-    needs: [select, probe]
+    needs: probe
     if: always() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     timeout-minutes: 15
