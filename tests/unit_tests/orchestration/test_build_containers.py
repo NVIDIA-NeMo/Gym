@@ -906,7 +906,20 @@ def test_nemo_rl_build_pins_refit_dependencies(monkeypatch, tmp_path):
     assert resolved.run is None
 
 
-@pytest.mark.parametrize("unsupported", [None, "csrc/kernel.cu", "csrc/kernel.h", "setup.cfg"])
+@pytest.mark.parametrize(
+    "unsupported",
+    [
+        None,
+        "csrc/kernel.cu",
+        "csrc/kernel.h",
+        "setup.cfg",
+        "setup.py",
+        "CMakeLists.txt",
+        "vllm/third_party/CMakeLists.txt",
+        "cmake/hipify.py",
+        "csrc/quantization/generate_kernels.py",
+    ],
+)
 def test_vllm_build_guard_and_rust_install(vllm_builder, container_config, tmp_path, image_uv_cache, unsupported):
     vllm_builder._head_sha = "a" * 40
     argv = shlex.split(vllm_builder.get_srun_command_str())
@@ -965,9 +978,15 @@ elif tool == "python3":
     installed = tmp_path / "installed"
     installed.mkdir()
     capture = tmp_path / "calls.jsonl"
-    changed = (
-        unsupported or "vllm/v1/utils.py\nrust/src/main.rs\nrust-toolchain.toml\ntools/build_rust.sh\ndocs/rust.md"
-    )
+    accepted = [
+        "vllm/v1/utils.py",
+        "requirements/cuda.txt",
+        "rust/src/main.rs",
+        "rust-toolchain.toml",
+        "tools/build_rust.sh",
+        "docs/rust.md",
+    ]
+    changed = unsupported or "\n".join(accepted)
     result = subprocess.run(
         argv,
         env={

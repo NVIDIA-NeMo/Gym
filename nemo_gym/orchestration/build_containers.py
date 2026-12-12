@@ -574,8 +574,13 @@ class VLLMBuilder(BaseBuilder):
             precompiled_base_sha=$(git rev-parse 'FETCH_HEAD^{commit}')
             changed_files=$(git diff --name-only "$precompiled_base_sha" HEAD --)
             unsupported_changes=$(
-                printf '%s\n' "$changed_files" | grep -Ev \
-                    '(^$|\.(py|txt|yaml)$|^rust/|^rust-toolchain\.toml$|^tools/build_rust\.sh$|^docs/.*\.md$)' || true
+                {
+                    printf '%s\n' "$changed_files" | grep -Ev -e '^$|\.(py|txt|yaml)$|^rust/|^rust-toolchain\.toml$' \
+                        -e '^tools/build_rust\.sh$|^docs/.*\.md$' || true
+                    # Native build inputs, whatever their extension: CMake files, setup.py, and
+                    # sources and kernel generators under csrc/.
+                    printf '%s\n' "$changed_files" | grep -E '(^|/)CMakeLists\.txt$|^(csrc|cmake)/|^setup\.py$' || true
+                } | sort -u
             )
             if [[ -n "$unsupported_changes" ]]; then
                 echo "ERROR: precompiled CUDA/C++ build cannot consume these changes (Rust is rebuilt separately):" >&2
