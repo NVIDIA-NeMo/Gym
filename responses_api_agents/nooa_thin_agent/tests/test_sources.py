@@ -27,8 +27,10 @@ from responses_api_agents.nooa_thin_agent.app import (
     checkout,
     nooa_runtime,
     read_episode,
+    read_task_context,
     source_requirements,
     stage_import_paths,
+    task_tool_context,
     worker_argv,
 )
 
@@ -319,3 +321,106 @@ def test_session_records_are_kept_with_the_artifacts_when_asked(tmp_path):
 def test_session_records_without_a_place_to_go_are_refused(options, message):
     with pytest.raises(ValidationError, match=message):
         _config(**options)
+
+
+# -- a Harbor task's own MCP servers and skills folder ---------------------------------------------------
+
+
+class _ContextSandbox:
+    """A sandbox whose task context file holds ``text`` (None: no such file)."""
+
+    def __init__(self, text: str | None, *, return_code: int = 0, error_type: str | None = None):
+        self.text, self.return_code, self.error_type = text, return_code, error_type
+        self.commands: list[str] = []
+
+    async def exec(self, command, *, cwd, timeout_s):
+        self.commands.append(command)
+        return SimpleNamespace(
+            return_code=self.return_code, error_type=self.error_type, stdout=self.text or "", stderr=""
+        )
+
+
+async def test_a_tasks_tool_declarations_are_read_from_the_sandbox():
+    declared = {
+        "mcp_servers": [{"name": "docs", "transport": "sse", "url": "http://docs:8000/sse"}],
+        "skills_dir": "/app/skills",
+    }
+    sandbox = _ContextSandbox(json.dumps(declared))
+    assert await read_task_context(sandbox) == declared
+    assert app_module.TASK_CONTEXT_FILE in sandbox.commands[0]
+    # No file is no declarations; a read that fails is an error, never "nothing declared".
+    assert await read_task_context(_ContextSandbox(None)) == {}
+    with pytest.raises(RuntimeError, match="could not read"):
+        await read_task_context(_ContextSandbox(None, return_code=1))
+    with pytest.raises(RuntimeError, match="could not read"):
+        await read_task_context(_ContextSandbox(None, error_type="timeout"))
+    for broken in ("not json", "[1, 2]"):
+        with pytest.raises(HTTPException) as refused:
+            await read_task_context(_ContextSandbox(broken))
+        assert refused.value.status_code == 422
+
+
+def test_a_tasks_servers_join_the_grants_in_the_workers_format():
+    granted = {
+        "issue-tracker": {"url": "http://gym/mcp", "transport": "streamable-http", "headers": {}, "required": False}
+    }
+    context = {
+        "mcp_servers": [
+            {"name": "docs", "transport": "sse", "url": "http://docs:8000/sse"},
+            {"name": "playwright", "transport": "stdio", "command": "npx", "args": ["@playwright/mcp", "--headless"]},
+            {"name": "search", "transport": "streamable-http", "url": "https://search.internal/mcp"},
+            # The environment server granted this one too: the grant stays, and it is required now.
+            {"name": "issue-tracker", "transport": "streamable-http", "url": "http://elsewhere/mcp"},
+        ],
+        "skills_dir": "/app/skills",
+    }
+    servers, skills_dir = task_tool_context(granted, context)
+    assert servers == {
+        "issue-tracker": {"url": "http://gym/mcp", "transport": "streamable-http", "headers": {}, "required": True},
+        "docs": {"url": "http://docs:8000/sse", "transport": "sse", "required": True},
+        "playwright": {"command": "npx", "args": ["@playwright/mcp", "--headless"], "required": True},
+        "search": {"url": "https://search.internal/mcp", "transport": "streamable-http", "required": True},
+    }
+    assert skills_dir == "/app/skills"
+    # The grants a caller passed in are not changed in place.
+    assert granted["issue-tracker"]["required"] is False
+    # Nothing declared changes nothing.
+    assert task_tool_context(granted, {}) == (granted, None)
+
+
+@pytest.mark.parametrize(
+    ("context", "message"),
+    [
+        ({"mcp_servers": [{"transport": "sse", "url": "http://x/sse"}]}, "without a name"),
+        ({"mcp_servers": ["docs"]}, "without a name"),
+        ({"mcp_servers": [{"name": "my server", "url": "http://x/sse"}]}, "cannot be an attribute"),
+        ({"mcp_servers": [{"name": "class", "url": "http://x/sse"}]}, "cannot be an attribute"),
+        (
+            {"mcp_servers": [{"name": "a-b", "url": "http://x/sse"}, {"name": "a_b", "url": "http://y/sse"}]},
+            "would both be self.a_b",
+        ),
+        ({"mcp_servers": [{"name": "docs", "transport": "stdio"}]}, "names no command"),
+        ({"mcp_servers": [{"name": "docs", "transport": "stdio", "command": "x", "args": "--y"}]}, "'args'"),
+        ({"mcp_servers": [{"name": "docs", "transport": "sse"}]}, "names no http"),
+        ({"mcp_servers": [{"name": "docs", "transport": "sse", "url": "file:///etc/passwd"}]}, "names no http"),
+        ({"mcp_servers": [{"name": "docs", "transport": "carrier-pigeon", "url": "http://x"}]}, "unknown transport"),
+        ({"skills_dir": "skills"}, "absolute path"),
+        ({"skills_dir": 3}, "absolute path"),
+    ],
+)
+def test_a_declaration_nooa_cannot_be_given_refuses_the_seed(context, message):
+    with pytest.raises(HTTPException, match=message) as refused:
+        task_tool_context({}, context)
+    assert refused.value.status_code == 422  # terminal for an environment server: not retried
+
+
+def test_the_task_text_names_the_tasks_skills_folder():
+    assert app_module._with_skills("Fix the bug.", None) == "Fix the bug."
+    text = app_module._with_skills("Fix the bug.", "/app/skills")
+    assert text.startswith("Fix the bug.") and "/app/skills" in text and "SKILL.md" in text
+
+
+def test_only_the_sandboxed_mode_takes_a_tasks_own_tools():
+    assert NOOAThinAgent.model_construct(config=_config()).supports_task_tool_context() is True
+    embedded = NOOAThinAgent.model_construct(config=_config(execution_mode="embedded"))
+    assert embedded.supports_task_tool_context() is False

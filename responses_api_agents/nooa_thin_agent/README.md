@@ -162,8 +162,31 @@ task's instructions refer to its servers by name:
 A `-` in the name is read as `_`. A name that cannot be an attribute, two names that would be the same attribute,
 and a name the agent already uses are refused, not renamed. A required server that does not connect fails the
 rollout; an optional one is left out with a warning. Only streamable-HTTP servers can be granted, which is Gym's
-rule. The agent does not read `/tmp/.nemo-gym/task.json`, so it does not declare `supports_task_tool_context`: a
-task with a stdio or SSE server is refused by the environment server.
+rule.
+
+### A Harbor task's own MCP servers and skills
+
+A Harbor task can declare `[[environment.mcp_servers]]` and `skills_dir`. The `harbor` environment server leaves
+them in `/tmp/.nemo-gym/task.json` in the sandbox. In sandboxed mode this agent declares
+`supports_task_tool_context`, reads that file at seed, and hands the task's servers to NOOA's worker with the
+grants, under the same naming rules:
+
+- a server given by address (`sse` or `streamable-http`) is connected from inside the sandbox;
+- a `stdio` server is started by the worker as the task's command, inside the sandbox;
+- every task server is required: one that does not connect or start fails the rollout;
+- a server the environment server also granted keeps its grant;
+- `skills_dir` is named at the end of the task text ("Task skills are in ... Read the relevant SKILL.md files."),
+  as `mini_swe_agent` does. NOOA has no loader for `SKILL.md` folders.
+
+A declaration NOOA cannot be given refuses the seed with HTTP 422: no name, a name that cannot be an attribute or
+that two servers would share, no address or command, an unknown transport, a `skills_dir` that is not an absolute
+path. A file that cannot be read fails the seed, rather than run the task without its tools. Embedded mode does
+not declare the capability: there NOOA runs in this server's process, and a task's command would run on this
+host.
+
+This needs a NOOA with labs-OO-Agents#774 in the sandbox: before it, NOOA's worker takes servers given by address
+only, and Atom takes `streamable-http` only. With an older NOOA such a task fails at the start of the rollout
+with the worker's refusal.
 
 ## What Gym gets back
 
@@ -236,6 +259,10 @@ sandbox is Gym's local provider, so sandboxed mode there uses the host's Python 
 `NOOA_THIN_CONFORMANCE_RUNTIME=staged` makes the agent build and install NOOA's runtime instead.
 
 ## Not done yet
+
+- A Harbor task's own MCP servers and skills: unit-tested here and in NOOA (a real stdio server through the
+  worker and through Atom), not yet run on a Harbor task in a remote sandbox. A call the model's code makes to a
+  task server is recorded as part of the Python cell that made it, not as a tool call of its own.
 
 - Task images: 20 BabyVision tasks ran with Atom in remote sandboxes with the picture in every first model request
   (`benchmarks/babyvision_opencode_question_only/nooa_thin.yaml`). That run used a plain Python sandbox image and a

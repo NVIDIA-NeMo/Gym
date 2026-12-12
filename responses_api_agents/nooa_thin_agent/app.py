@@ -48,6 +48,7 @@ from nemo_gym.agents.agent_outcome import AGENT_OUTCOME_METADATA_KEY, AgentOutco
 from nemo_gym.agents.utils.sandbox_python import SandboxPythonRuntime
 from nemo_gym.base_responses_api_agent import (
     AgentCloseSessionResponse,
+    AgentSeedRejectedError,
     AgentSeedSessionRequest,
     AgentSessionSetupError,
     AgentSessionState,
@@ -221,6 +222,8 @@ class NOOAThinSession(AgentSessionState):
     # MCP servers granted to the rollout, in the worker's format: name -> definition.
     mcp_servers: dict[str, dict[str, Any]] = field(default_factory=dict)
     runtime_python: str | None = None
+    # The folder of skills a Harbor task brings, as the task declares it; named in the task text.
+    skills_dir: str | None = None
     # Sandbox folders of the configured agent sources that the worker imports from.
     import_paths: list[str] = field(default_factory=list)
     model_cookies: dict[str, str] = field(default_factory=dict)
@@ -374,6 +377,95 @@ def _check_payload_version(episode: GymEpisode) -> None:
         )
 
 
+# Where a Harbor environment server leaves the task's own tool declarations in the agent's sandbox.
+TASK_CONTEXT_FILE = "/tmp/.nemo-gym/task.json"
+
+
+async def read_task_context(sandbox: AsyncSandbox) -> dict[str, Any]:
+    """The task's own MCP servers and skills folder, from the file a Harbor environment server writes.
+
+    No file is no declarations. A read that fails raises, because running the task without the tools it
+    declares would score a silent zero. A file that is not a JSON object is the task's own error: the seed
+    is refused, not retried.
+    """
+    path = shlex.quote(TASK_CONTEXT_FILE)
+    # A file that exists but cannot be read fails the read instead of passing for an absent one.
+    result = await sandbox.exec(f"if [ -e {path} ]; then cat {path}; fi", cwd="/", timeout_s=30)
+    if result.error_type is not None or result.return_code != 0:
+        raise RuntimeError(
+            f"The sandbox could not read {TASK_CONTEXT_FILE}: {result.error_type or result.return_code}"
+        )
+    text = (result.stdout or "").strip()
+    if not text:
+        return {}
+    try:
+        context = json.loads(text)
+    except json.JSONDecodeError as error:
+        raise AgentSeedRejectedError(f"{TASK_CONTEXT_FILE} is not JSON") from error
+    if not isinstance(context, dict):
+        raise AgentSeedRejectedError(f"{TASK_CONTEXT_FILE} is not a JSON object")
+    return context
+
+
+def task_tool_context(
+    granted: dict[str, dict[str, Any]], context: dict[str, Any]
+) -> tuple[dict[str, dict[str, Any]], str | None]:
+    """The MCP servers the worker connects (the episode's grants, then the task's own) and the task's skills folder.
+
+    A task server is required: the task declares it for its tools. One the environment server also granted
+    keeps the grant, under the same name. A declaration NOOA cannot be given refuses the seed: no name, a name
+    that cannot be an attribute or that two servers would share, no address or command, or a skills folder
+    that is not an absolute path.
+    """
+    servers = dict(granted)
+    attributes = {name.replace("-", "_"): name for name in servers}
+    for server in context.get("mcp_servers") or []:
+        name = server.get("name") if isinstance(server, dict) else None
+        if not isinstance(name, str) or not name:
+            raise AgentSeedRejectedError("The task declares an MCP server without a name")
+        if name in servers:
+            servers[name] = {**servers[name], "required": True}
+            continue
+        attribute = name.replace("-", "_")
+        if not _MCP_ATTRIBUTE.fullmatch(name) or keyword.iskeyword(attribute) or "__" in attribute:
+            raise AgentSeedRejectedError(
+                f"NOOA names an MCP server by its own name; the task's server {name!r} cannot be an attribute "
+                "(letters, digits, '_' and '-', starting with a letter, no '__')"
+            )
+        if attribute in attributes:
+            raise AgentSeedRejectedError(
+                f"MCP servers {attributes[attribute]!r} and {name!r} would both be self.{attribute}"
+            )
+        attributes[attribute] = name
+        transport = server.get("transport", "sse")
+        if transport == "stdio":
+            command, arguments = server.get("command"), server.get("args") or []
+            if not isinstance(command, str) or not command:
+                raise AgentSeedRejectedError(f"The task's stdio MCP server {name!r} names no command")
+            if not isinstance(arguments, list) or not all(isinstance(item, str) for item in arguments):
+                raise AgentSeedRejectedError(f"The task's MCP server {name!r}: 'args' must be a list of strings")
+            # Started by the worker inside the task sandbox, as the task means it to be.
+            servers[name] = {"command": command, "args": list(arguments), "required": True}
+        elif transport in ("sse", "streamable-http"):
+            url = server.get("url")
+            if not isinstance(url, str) or not url.startswith(("http://", "https://")):
+                raise AgentSeedRejectedError(f"The task's MCP server {name!r} names no http(s) address")
+            servers[name] = {"url": url, "transport": transport, "required": True}
+        else:
+            raise AgentSeedRejectedError(f"The task's MCP server {name!r} has an unknown transport")
+    skills_dir = context.get("skills_dir")
+    if skills_dir is not None and not (isinstance(skills_dir, str) and skills_dir.startswith("/")):
+        raise AgentSeedRejectedError("The task's skills_dir is not an absolute path in the sandbox")
+    return servers, skills_dir or None
+
+
+def _with_skills(task: str, skills_dir: str | None) -> str:
+    """The task text, naming the folder of skills the task brings: NOOA has no loader for SKILL.md folders."""
+    if not skills_dir:
+        return task
+    return f"{task}\nTask skills are in {skills_dir}. Read the relevant SKILL.md files.\n"
+
+
 def _zero_usage() -> NeMoGymResponseUsage:
     return NeMoGymResponseUsage(
         input_tokens=0,
@@ -391,6 +483,16 @@ class NOOAThinAgent(SimpleResponsesAPIAgent):
 
     async def run(self, body: object) -> None:
         raise NotImplementedError("Use the single_agent_turn Environment Server")
+
+    def supports_task_tool_context(self) -> bool:
+        """Whether a Harbor task's own MCP servers and skills folder reach the agent.
+
+        In sandboxed mode NOOA's worker runs inside the task sandbox: it connects to the task's servers
+        there, starting the ones the task gives as a command. In embedded mode NOOA runs in this server's
+        process, where such a command would run on this host, so the capability is not declared and an
+        environment server refuses such a task to this agent.
+        """
+        return self.config.execution_mode == "sandboxed"
 
     # -- sessions ---------------------------------------------------------------------------------
 
@@ -475,6 +577,11 @@ class NOOAThinAgent(SimpleResponsesAPIAgent):
         state.import_paths = await stage_import_paths(
             sandbox, self.config.agent_sources, f"{state.session.session_dir}/sources"
         )
+        if not state.owns_sandbox:
+            # A sandbox an environment server seeded may hold the task's own tool declarations.
+            state.mcp_servers, state.skills_dir = task_tool_context(
+                state.mcp_servers, await read_task_context(sandbox)
+            )
 
     async def _release(self, state: NOOAThinSession) -> None:
         """Stop the harness if one ran, then stop an owned sandbox or disconnect a borrowed one."""
@@ -533,7 +640,9 @@ class NOOAThinAgent(SimpleResponsesAPIAgent):
             if state.execution is None:
                 state.activation_key = key
                 state.task_media = media
-                state.execution = asyncio.create_task(self._execute(state, task, body, route))
+                state.execution = asyncio.create_task(
+                    self._execute(state, _with_skills(task, state.skills_dir), body, route)
+                )
             execution = state.execution
         return await asyncio.shield(execution)
 
