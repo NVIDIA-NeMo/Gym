@@ -15,13 +15,17 @@
 """Tests for the gdp_pdf agent's manifest-based document embedding, reactive DPI backoff, and
 page compositing."""
 
+import asyncio
 import base64
 import io
 import json
 import random
+import threading
+import time
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Iterator
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
@@ -1113,3 +1117,157 @@ class TestVerifyTransportRetry:
         assert result.mask_sample is True and result.reward == 0.0 and result.response == _response()
         assert result.failure_kind == AGENT_ROUTE_FAILED
         assert result.failure_reason == "Agent operation verify failed: ClientPayloadError"
+
+
+def _write_noise_manifest(base_dir: Path, *, pages: int, size: tuple[int, int] = (640, 820)) -> str:
+    """A manifest of ``pages`` noise screenshots under ``base_dir``; returns its path relative to it.
+
+    Noise does not compress, so each page costs about as much to decode and re-encode as a dense scan.
+    """
+    document_dir = base_dir / "documents" / "large"
+    document_dir.mkdir(parents=True)
+    rng = random.Random(0)
+    entries = []
+    for number in range(1, pages + 1):
+        Image.frombytes("RGB", size, rng.randbytes(size[0] * size[1] * 3)).save(document_dir / f"page_{number}.png")
+        entries.append({"page_number": number, "text": f"Page {number} text.", "image": f"page_{number}.png"})
+    (document_dir / "manifest.json").write_text(json.dumps({"source_dpi": 150, "pages": entries}), encoding="utf-8")
+    return "documents/large/manifest.json"
+
+
+async def _max_loop_lag(stop: asyncio.Event, interval_s: float = 0.01) -> float:
+    """The longest time the running event loop was late to wake this task, until ``stop`` is set."""
+    loop = asyncio.get_running_loop()
+    worst = 0.0
+    while not stop.is_set():
+        started = loop.time()
+        await asyncio.sleep(interval_s)
+        worst = max(worst, loop.time() - started - interval_s)
+    return worst
+
+
+@contextmanager
+def _instant_policy() -> Iterator[None]:
+    """The policy answers at once; the agent's other server calls go to its mocked server client."""
+    with (
+        patch.object(GdpPdfAgent, "_create_episode", new=AsyncMock(return_value=(_response(), None, {}, {}))),
+        patch.object(GdpPdfAgent, "_model_call_capture_enabled", return_value=False),
+        patch.object(gdp_pdf_agent_app, "raise_for_status", new=AsyncMock()),
+        patch.object(gdp_pdf_agent_app, "get_response_json", new=AsyncMock(side_effect=lambda r: r.data)),
+    ):
+        yield
+
+
+async def _run_concurrently(agent: GdpPdfAgent, manifest: str, rollouts: int) -> list[SimpleAgentVerifyResponse]:
+    with _instant_policy():
+        return await asyncio.gather(
+            *(agent.run(SimpleNamespace(cookies={}), _run_request(manifest)) for _ in range(rollouts))
+        )
+
+
+class TestRenderingKeepsTheEventLoopResponsive:
+    """Regression: GDP.pdf evals lost 5-8% of rollouts to ``ConnectionTimeoutError`` at ``seed_session``.
+    Page images were rendered on the agent's event loop, so while a large document rendered, every other
+    rollout's pending connect waited past its 60 s handshake timeout."""
+
+    async def test_concurrent_large_documents_do_not_stall_the_loop(self, tmp_path: Path) -> None:
+        manifest = _write_noise_manifest(tmp_path, pages=24)
+        agent = _agent(documents_base_dir=str(tmp_path))
+        agent.server_client.post = AsyncMock(
+            side_effect=lambda **kw: SimpleNamespace(cookies={}, data=kw["json"] | {"reward": 0.0})
+        )
+
+        # How long one document takes to render on this machine, so the bound below holds on fast and slow hosts.
+        loaded = _load_manifest(tmp_path / manifest)
+        started = time.perf_counter()
+        _render_manifest_images(
+            loaded, (tmp_path / manifest).parent, delivery=DocumentDelivery(150, None), max_pages=None, source_dpi=150
+        )
+        render_s = time.perf_counter() - started
+        assert render_s > 0.2, f"the test document renders in {render_s:.3f} s, too fast to detect a stall"
+
+        stop = asyncio.Event()
+        lag = asyncio.create_task(_max_loop_lag(stop))
+        results = await _run_concurrently(agent, manifest, rollouts=4)
+        stop.set()
+        worst_lag_s = await lag
+
+        assert all(len(r.document_delivery) for r in results)
+        # Rendering on the loop stalls it for a whole render (or several). Off the loop, it only waits for the GIL
+        # in short Python steps between PIL calls.
+        assert worst_lag_s < render_s / 4, f"loop stalled {worst_lag_s:.3f} s; one render takes {render_s:.3f} s"
+
+    async def test_concurrent_renders_are_capped(self, tmp_path: Path) -> None:
+        manifest = _write_noise_manifest(tmp_path, pages=1, size=(60, 80))
+        agent = _agent(documents_base_dir=str(tmp_path), max_concurrent_renders=2)
+        agent.server_client.post = AsyncMock(
+            side_effect=lambda **kw: SimpleNamespace(cookies={}, data=kw["json"] | {"reward": 0.0})
+        )
+        active = 0
+        peak = 0
+        lock = threading.Lock()
+        render = _render_manifest_images
+
+        def counting_render(*args, **kwargs):
+            nonlocal active, peak
+            with lock:
+                active += 1
+                peak = max(peak, active)
+            try:
+                time.sleep(0.05)
+                return render(*args, **kwargs)
+            finally:
+                with lock:
+                    active -= 1
+
+        with patch.object(gdp_pdf_agent_app, "_render_manifest_images", side_effect=counting_render):
+            await _run_concurrently(agent, manifest, rollouts=6)
+        assert peak == 2
+
+    async def test_a_cancelled_request_keeps_its_slot_until_its_render_ends(self, tmp_path: Path) -> None:
+        # A client disconnect cancels the request, but its worker thread renders on. A replacement request must
+        # wait for that thread, or the renders in flight exceed max_concurrent_renders.
+        manifest = _write_noise_manifest(tmp_path, pages=1, size=(60, 80))
+        agent = _agent(documents_base_dir=str(tmp_path), max_concurrent_renders=1)
+        agent.server_client.post = AsyncMock(
+            side_effect=lambda **kw: SimpleNamespace(cookies={}, data=kw["json"] | {"reward": 0.0})
+        )
+        render_started = threading.Semaphore(0)
+        finish_first_render = threading.Event()
+        lock = threading.Lock()
+        calls = active = peak = 0
+        render = _render_manifest_images
+
+        def blocking_render(*args, **kwargs):
+            nonlocal calls, active, peak
+            with lock:
+                calls += 1
+                is_first = calls == 1
+                active += 1
+                peak = max(peak, active)
+            render_started.release()
+            try:
+                if is_first:
+                    assert finish_first_render.wait(timeout=10)
+                return render(*args, **kwargs)
+            finally:
+                with lock:
+                    active -= 1
+
+        with (
+            _instant_policy(),
+            patch.object(gdp_pdf_agent_app, "_render_manifest_images", side_effect=blocking_render),
+        ):
+            first = asyncio.create_task(agent.run(SimpleNamespace(cookies={}), _run_request(manifest)))
+            assert await asyncio.to_thread(render_started.acquire, timeout=10)
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+
+            second = asyncio.create_task(agent.run(SimpleNamespace(cookies={}), _run_request(manifest)))
+            assert not await asyncio.to_thread(render_started.acquire, timeout=0.5), "replacement render started early"
+            finish_first_render.set()
+            await second
+
+        assert calls == 2
+        assert peak == 1
