@@ -10,7 +10,7 @@ from pydantic import BaseModel
 from nemo_gym.server_runtime import verifier_observability
 from nemo_gym.server_runtime.verifier_observability import observe_llm_judge_grading
 from nemo_gym.trajectory.trajectory_record import VerifierInvocation, grading_result_binding
-from nemo_gym.verification import judge
+from nemo_gym.verification import judge, record_judge_response
 from nemo_gym.verification.judge import call_judge, record_parsed_judge_verdict, record_rejected_judge_reply
 
 
@@ -76,6 +76,32 @@ async def test_a_parsed_verdict_completes_with_the_judge_reply_as_its_only_depen
     ]
     # A grading that rejected no reply saves the same fields as before rejected replies were recorded.
     assert "rejected_dependencies" not in operation.model_dump(mode="json")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("response_id", ["direct-response", None])
+async def test_direct_judge_reply_records_its_dependency(response_id):
+    async def calculate():
+        record_judge_response(JudgeReply(id=response_id), server_name="direct-judge")
+        record_parsed_judge_verdict()
+        return _result(1.0)
+
+    invocation = VerifierInvocation(invocation_id="verify-direct")
+    token = verifier_observability._active_verifier.set(invocation)
+    try:
+        value = await observe_llm_judge_grading(calculate)
+    finally:
+        verifier_observability._active_verifier.reset(token)
+
+    assert value == _result(1.0)
+    operation = invocation.grading_operations[0]
+    dependencies = [(reply.model_ref.name, reply.response_id) for reply in operation.dependencies]
+    if response_id is None:
+        assert operation.outcome == "unknown"
+        assert dependencies == []
+    else:
+        assert operation.outcome == "completed"
+        assert dependencies == [("direct-judge", response_id)]
 
 
 @pytest.mark.asyncio
