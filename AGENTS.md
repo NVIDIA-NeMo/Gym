@@ -151,8 +151,9 @@ The second way to define tasks is task folders in the Harbor format (`task.toml`
 
 To contribute an environment or benchmark, search for an existing one first (`gym search`), scaffold with
 `gym env init`, then run `gym env validate` and `gym env test`. See
-`fern/versions/latest/pages/contribute/environments/` and the `add-benchmark` skill. For an agent harness, see
-`fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx` and the `add-harness` skill.
+`fern/versions/latest/pages/contribute/environments/`. To bring in an existing benchmark, use the `add-benchmark`
+skill. For an agent harness, see `fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx` and the
+`add-harness` skill.
 
 For guidance on how to build environments, see `fern/versions/latest/pages/environment-tutorials/`. For evaluation, see `fern/versions/latest/pages/get-started/quickstart.mdx`. For training framework integrations, see `fern/versions/latest/pages/training-tutorials/`.
 

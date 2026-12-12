@@ -1,199 +1,109 @@
 ---
 name: add-benchmark
-description: >
-  Guide for adding a new benchmark or training environment to NeMo-Gym.
-  Use when the user asks to add, create, or integrate a benchmark, evaluation,
-  training environment, or resources server into NeMo-Gym. Also use when wrapping
-  an existing 3rd-party benchmark library. Covers the full workflow: data preparation,
-  resources server implementation, agent wiring, YAML config, testing, and reward
-  profiling (baselining). Triggered by: "add benchmark", "new resources server",
-  "integrate benchmark", "wrap benchmark", "add training environment", "add eval".
+description: >-
+  Use when bringing an existing public or third-party benchmark into NeMo Gym and
+  reproducing its published or reference score, including wrapping an upstream dataset,
+  scorer or evaluation harness, and contributing that benchmark to Gym. Not for writing
+  your own tasks or verifier, building a training environment, profiling rewards for RL
+  training, adding a general-purpose agent harness, or running a benchmark that Gym already has.
 ---
 
-# Add Benchmark to NeMo-Gym
+# Add an existing benchmark to NeMo Gym
 
-The Gym page [Add a benchmark](../../../fern/versions/latest/pages/contribute/environments/adding-a-benchmark.mdx) is the current command reference. When it and this skill disagree, the page wins. This skill adds the order of work and the checks a benchmark must pass before it merges (Step 7).
+The benchmark already exists outside Gym: it has its own data, its own scorer and a score that someone published. The job is to bring it into Gym so that a Gym run reproduces that score, and to pass the checks a benchmark needs before it merges.
 
-## Determine Integration Type
+The Gym page [Add a benchmark](../../../fern/versions/latest/pages/contribute/environments/adding-a-benchmark.mdx) is the command reference. When it and this skill disagree, the page wins. This skill adds the order of work, the reproduction of the reference score, and the exit checks (Step 7).
 
-Choose the task format and episode owner before wiring the preset. Gym rows and Harbor task folders
-are both supported. Use agent sessions for interchangeable harnesses. Flat rows can use
-`single_agent_turn_legacy`; a taskset can use `single_agent_turn`. A benchmark that must run its
-upstream harness's entire episode through `/run` may use `legacy_agent` when it documents why
-that single harness is required. This exception does not introduce new users of deprecated agents.
-See [Choose an environment server](../../../fern/versions/latest/pages/agent-interactions/index.mdx#choose-an-environment-server).
+## Use something else for these jobs
 
-Determine which type of benchmark you're adding:
+| Job | Where to go |
+| --- | --- |
+| Write your own tasks, or design a verifier with no upstream scorer to match | [Single Step Environment](../../../fern/versions/latest/pages/environment-tutorials/single-step-environment.mdx) and [Contribute environments](../../../fern/versions/latest/pages/contribute/environments/new-environment.mdx) |
+| Build a training environment | [Contribute environments](../../../fern/versions/latest/pages/contribute/environments/new-environment.mdx): `gym env init --environment NAME` for one with its own resources server, `gym dataset init NAME` for task folders |
+| Choose RL training tasks by their reward signal | the [`nemo-gym-reward-profiling`](../nemo-gym-reward-profiling/SKILL.md) skill |
+| Add or update a general-purpose agent harness, one that many benchmarks can pair with | the [`add-harness`](../add-harness/SKILL.md) skill |
+| Run, resume or recover an evaluation of a benchmark Gym already has | the [`run-and-babysit-eval`](../run-and-babysit-eval/SKILL.md) skill |
+| Explain a score gap between two runs | the [`nemo-gym-analyzing-results`](../nemo-gym-analyzing-results/SKILL.md) skill |
+| A crash, a stack trace, or servers that never start | the [`nemo-gym-debugging`](../nemo-gym-debugging/SKILL.md) skill |
 
-**Native benchmark** — verification logic implemented directly in a Gym resources server:
-- Resources server implements `verify()` with reward logic
-- Agent server orchestrates model calls (use `simple_agent` for single-turn, or custom agent for multi-turn)
-- Example: `code_gen`, `instruction_following`, `math_with_judge`
+## Step 0: Write down the reference before any code
 
-**External benchmark** — wrapping a 3rd-party library that has its own orchestration:
-- Integrate at the agent server level (not resources server)
-- When the single-harness exception above applies, the agent's `/run` endpoint wraps the external library
-- Pre-process from Gym schema to library input, post-process back to `BaseVerifyResponse`
-- Reproduce publicly reported numbers with the original repo first, then reproduce again after Gym integration
-- Add the dependency in `pyproject.toml` and commit its `uv.lock`
+Collect these from the upstream repository, paper or leaderboard. Ask the user for anything you cannot find. Never invent a revision, a licence, a maintainer or a score.
 
-## Workflow
+- **Source:** the repository or dataset, a pinned revision (commit, tag or dataset revision), the licences of the data and the code, the split and the task count.
+- **Reference score:** the number, the metric, where it comes from, and the conditions that produced it: model and provider, prompt, sampling (temperature, `top_p`, reasoning setting), token or step budgets, judge model, harness, repeats. The exit checks need it on a current frontier model (Step 7).
+- **Tolerance:** how far a Gym run may differ, and why (the published spread, or the spread between repeats).
 
-### Step 1: Scaffold the workload or server
+If no credible reference score exists, say so and do not make one up.
 
-For a manifest-backed benchmark, start with the [benchmark onboarding workflow](../../../fern/versions/latest/pages/contribute/environments/adding-a-benchmark.mdx#1-reuse-components-and-scaffold):
+When the upstream code runs, run it yourself first, on the full split or a fixed sample, and keep its per-task outputs. Then a later gap is easy to place: the benchmark itself, or the Gym integration. If the published score is for an older model, run the upstream code on the full split with a current frontier model: that run becomes the reference score, and the published number stays in the README as historical.
+
+## Step 1: Reuse and scaffold
+
+A benchmark made of task folders (Harbor format: `task.toml`, `tests/`, `solution/`) has no resources server, manifest or `gym env` checks. Follow [Task-folder benchmarks](../../../fern/versions/latest/pages/contribute/environments/adding-a-benchmark.mdx#task-folder-benchmarks) instead of this step and Steps 2 to 5. Then reproduce the reference score (Step 6) with that page's `gym eval run <target> --agent <harness> --sandbox <provider>` command, and pass the exit checks (Step 7).
+
+For any other benchmark, search before you build:
 
 ```bash
+gym search "what the tasks test"
+gym list resources-servers
 gym env init --benchmark my_benchmark --profile custom-gym-verifier
 ```
 
-This creates `benchmarks/my_benchmark/` with its config, manifest, preparation script, prompt, sample data and README, plus `resources_servers/my_benchmark/` with the scorer and its tests. Use `--environment` for a training environment. Follow the onboarding page for benchmark preparation and prompting; the prepared-input and component-config examples below also cover standalone servers and training data.
+- `gym env init` prints a deprecation notice. It is about new task-folder datasets, which `gym dataset init` scaffolds. A benchmark with its own resources server still uses `gym env init`.
+- If an existing scorer exports `VERIFIER_FIXTURE` and computes the upstream metric, reuse it: `--reuse-verifier NAME` with its real reward contract, for example `--reward-range 0 1 --higher-is-better`.
+- Pick `--profile` by who drives the episode ([Integration Profiles](../../../fern/versions/latest/pages/contribute/environments/new-environment.mdx#integration-profiles)). `custom-gym-verifier`: Gym's standard agent loop, and only the model's answers are scored. `external-agent-loop`: the upstream harness owns the episode and Gym adapts its result. `custom-gym-agent-loop` and `external-rollout-driver` are for agent behavior or rollout coordination that is itself part of what the benchmark measures.
 
-To add only a reusable resources server, use the standalone scaffold instead:
+### Pairing policy
 
-```bash
-gym env init --resources-server my_benchmark
-```
+Choose the task format and the episode owner before you wire the preset. Gym rows and Harbor task folders are both supported. Use agent sessions so harnesses stay interchangeable. Flat rows can use `single_agent_turn_legacy`; a taskset can use `single_agent_turn`. A benchmark that must run its upstream harness's entire episode through `/run` may use `legacy_agent` when its README documents why that single harness is required. This exception does not introduce new users of deprecated agents. See [Choose an environment server](../../../fern/versions/latest/pages/agent-interactions/index.mdx#choose-an-environment-server).
 
-The standalone command creates the following server files, without a workload manifest:
-```
-resources_servers/my_benchmark/
-├── app.py              # Server template
-├── configs/my_benchmark.yaml
-├── data/.gitignore
-├── tests/test_app.py
-├── pyproject.toml
-├── uv.lock
-└── README.md
-```
+`gym env init` still wires `legacy_agent` around `simple_agent`. Unless the benchmark needs the exception above, switch flat rows to `single_agent_turn_legacy`, as `benchmarks/simpleqa/config.yaml` does.
 
-For external benchmarks, create the agent server manually under `responses_api_agents/my_agent/` with the same structure.
+For a coding harness in a task sandbox, pair the resources server with a session harness (`pi_agent`, `codex_agent`, `opencode_agent`, `openclaw_agent`, `hermes_agent`) through an environment server; see [Integrate existing agents](../../../fern/versions/latest/pages/agent-server/integrate-existing-agents.mdx). Do not wire a new benchmark to `opencode_sandboxed_agent`, `pi_sandboxed_agent`, `hermes_sandboxed_agent` or `miniswe_sandboxed_agent`, or to the `/run` path of `terminus_2_sandboxed_agent`: that path is deprecated, even though older presets still use it.
 
-### Step 2: Prepare data
+A benchmark that uses the `legacy_agent` exception still has its own manifest, as `benchmarks/pinchbench/` does. The rule against manifests in Step 4 covers `*_legacy_agent` run presets, such as `benchmarks/hle/opencode_legacy_agent.yaml`.
 
-Convert your source dataset to Gym JSONL format. For template-based benchmarks, follow the [preparation and prompt instructions](../../../fern/versions/latest/pages/contribute/environments/adding-a-benchmark.mdx#2-prepare-data-and-complete-the-manifest). For already-rendered inputs, each line has `responses_create_params.input` (OpenAI message format), as below. Task-specific verification data goes in `verifier_metadata`.
+Never change the benchmark's data, prompt or scorer to fit a harness.
 
-```json
-{
-  "responses_create_params": {
-    "input": [
-      {"role": "system", "content": "System prompt"},
-      {"role": "user", "content": "Problem statement"}
-    ]
-  },
-  "verifier_metadata": {
-    "test_cases": [{"input": "...", "expected_output": "..."}],
-    "task_id": "unique_id"
-  }
-}
-```
+## Step 2: Prepare the data from the pinned source
 
-**Data conversion**: Write conversion scripts in the **source repo** (e.g. your dataset repository), not in NeMo-Gym. Prompt files also belong in the source repo. Exception: when there is no external source repo. See `references/patterns.md` § "Data Conversion Script Pattern".
-
-**`example.jsonl`**: Generate 5 entries for smoke testing. This file is committed directly to git in `data/example.jsonl`.
-
-**`train`/`validation` datasets**: Upload to the GitLab dataset registry — these must NOT be committed to git.
+- `benchmarks/my_benchmark/prepare.py` holds a synchronous `prepare()`. It downloads the pinned upstream revision, converts it to Gym rows, writes the dataset declared in `config.yaml` and returns its `Path`. Pass parameters through `prepare_script_args`, and declare extra preparation packages in `prepare_dependencies`.
+- Keep the upstream task IDs and filtering. Put reference answers in `verifier_metadata` only, never in model-visible input.
+- Reproduce the upstream prompt word for word. Use `prompt_source: template` with `prompt.yaml` for templated rows, `prepared` when the rows already hold `responses_create_params.input`, and `agent` when the harness builds the prompt.
+- Commit only small representative examples, never the full data. A registry upload is not part of onboarding; see [Dataset sources](references/patterns.md#dataset-sources).
 
 ```bash
-gym dataset upload --storage gitlab \
-    --name my_benchmark \
-    --revision 0.0.1 \
-    --input resources_servers/my_benchmark/data/my_dataset.jsonl
+gym eval prepare --benchmark my_benchmark
 ```
 
-Requires MLflow credentials in `env.yaml` (or passed via CLI):
-```yaml
-mlflow_tracking_uri: <your-gitlab-mlflow-tracking-uri>
-mlflow_tracking_token: <your-gitlab-api-token>
-```
+Run preparation before validation: validation reads the prepared rows and does not download anything.
 
-**`data/.gitignore`**: The scaffold generates default patterns (`*train.jsonl`, `*validation.jsonl`, etc.). If your filename doesn't match (e.g. `my_eval.jsonl`), add a custom pattern (e.g. `*eval.jsonl`). If data was previously tracked, run `git rm --cached <file>`.
+## Step 3: Port the scoring faithfully
 
-**Validate** your data:
-```bash
-# Validate example data (for PR submission)
-gym dataset collate --config resources_servers/my_benchmark/configs/my_benchmark.yaml \
-    --output-dir /tmp/prepare \
-    --mode example_validation
+The reward must mean exactly what the upstream metric means.
 
-# Download and prepare train/validation from GitLab
-gym dataset collate --config resources_servers/my_benchmark/configs/my_benchmark.yaml \
-    --output-dir data/my_benchmark \
-    --mode train_preparation \
-    --download \
-    +data_source=gitlab
-```
+- Keep the upstream metric: its reward range, partial credit, answer extraction, normalization and known quirks. Do not round a partial-credit metric to pass or fail. Declare the real range in the manifest.
+- Add regression cases taken from upstream examples: an input, the upstream score, and the Gym score, which must be equal.
+- To score exactly as upstream does, call the upstream scorer as a pinned dependency (a package version, or a git URL pinned to a commit) when its licence is compatible with Apache-2.0: add it to the server's `pyproject.toml` and commit its `uv.lock`. Otherwise write an independent implementation, checked by the regression cases. Copy or adapt upstream code only when neither works, and then follow "Code provenance" in the root `AGENTS.md`: the source URL, revision and licence go in the file header and in the PR.
+- Missing or malformed model output gets the score upstream gives it, usually 0. It must not crash the server.
+- If scoring can hit an infrastructure failure (sandbox, provider, judge), that failure is not a wrong answer. Retry it a bounded number of times. When no grade is possible, report a typed ungraded failure, or return `mask_sample` with `failure_kind` (as `<server>:<kind>`) and `failure_reason`, and add a test for that path. A genuine wrong answer stays an unmasked zero.
+- Make the server's async HTTP calls through `nemo_gym.client.http_client.request()` (aiohttp). If an upstream library imported into the server uses `httpx`, replace its transport with an adapter, as `resources_servers/tavily_search/app.py` does. An upstream harness that runs as its own process, as in `responses_api_agents/pinchbench/`, sends its model calls to Gym's model server instead; see [references/patterns.md](references/patterns.md#an-upstream-harness-that-owns-the-episode).
 
-### Step 3: Implement verify()
+Read [references/patterns.md](references/patterns.md) for the repository examples to copy from: a judge, subprocesses, external tools, per-session state, and an upstream harness that owns the episode.
 
-Edit `app.py`. The `verify()` method receives model output + `verifier_metadata`, returns reward.
+Before you write `verify()`, read [references/failure-handling.md](references/failure-handling.md). It says who must record the grade, which faults must be typed, and the fixtures that prove it.
 
-For code execution benchmarks, see `references/patterns.md` § "Subprocess Execution with Ray" and "Resources Server Pattern".
+## Step 4: Declare it: config, manifest and README
 
-Critical rules:
-- Return `reward` as 0.0 or 1.0 (binary)
-- Handle empty/missing model output gracefully — return 0.0, don't crash
-- For an environment failure (sandbox down, judge unreachable), do not score 0.0. Return `mask_sample`, `failure_kind` (as `<server>:<kind>`) and `failure_reason` so the row leaves the aggregate. Add one test case that masks a row
-- Decide who records the grade before you write `verify()`: see Step 7b, "Failure-handling conformance"
-- Must handle 4k-65k concurrent requests without crashing
-- Use `asyncio.Semaphore` for subprocess concurrency control
-- For Ray remote tasks: `result = await future` (Ray futures are directly awaitable). Never call `ray.get()` in async context.
-- Ray is optional. A server that uses Ray must declare `ray_enabled = True` on the class its entrypoint runs and request `nemo-gym[ray]` in its own `pyproject.toml`; otherwise Gym doesn't start Ray for it and Ray calls fail with "Ray has not been started yet". For isolated code execution, use the Sandbox API instead of Ray.
-- Decode subprocess output with `errors="replace"`
-- Strip `<think>`/`<thinking>` blocks before parsing model output (thinking models emit these)
-- Tests should `pytest.mark.skipif` when external tools aren't installed
-- If the benchmark auto-installs its tool (see Step 3b), add a `pytest_configure` hook in `conftest.py` to run the install before test collection — `skipif` evaluates at import time, before fixtures run
-
-If the server keeps state per session (a sandbox handle, a connection, a session dict):
-- State keyed by the session ID needs no `num_workers: 1`: session routing sends every request of a session to the worker that owns it, and a lost owner answers 410. Override `multiple_workers_unsupported_reason()` only for state keyed by another ID in the request body
-- Implement the state hooks `has_session_state()`, `initialize_session_state()` and `release_session_state()`, and set `seed_request_model`; the base then serves seed, close and checkpoint retirement under a per-session lock. Score inside `async with self.verifying(session_id) as verification`; mask `verification.is_lost`, and use `verification.retain(payload)` for compact retry evidence. Call `retain` before an awaited judge; use `retain(None)` explicitly only when the request contains everything needed to score a retry. Omitting retention makes the retry `session_lost`, including after a judge failure. The context releases state even when scoring raises. Cleanup failure is observed without replacing the score or original scoring exception, and ownership stays available for close or retirement to retry release. Release hooks must be async, idempotent, and retain handles on failure. Exported servers restore ownership through `restore_session_identity()` or `restore_session_identities()`. Use `verifying(session_id, allow_missing=True)` for a request-scored verifier that accepts an unseeded call. A seed override that widens the cookie arm declares it as `Annotated[CookieModel, BeforeValidator(reject_partial_typed_seed)]`. Override `seed_session()` and `close_resources_session()` only when the hooks cannot express the lifecycle, refuse an unfixable seed with `ResourcesSeedRejectedError` (422) or `ResourcesSessionConflictError` (409) and never a plain exception, and never add your own `/close_session` route. Close must succeed for a session that is already closed or never seeded, must not let a later seed recreate the session, and must raise if the release fails
-- A custom lifecycle holds a per-session `asyncio.Lock` around the session dict, so a close racing a seed cannot leak a sandbox
-- If seed fails after allocating a resource, free it before re-raising
-- Export `VERIFIER_FIXTURE` (`gym env test` needs it). Set `REVERIFY_MODE = ReverifyMode.STATELESS` on the config only when `verify()` uses just the request payload
-
-### Step 3b: Auto-install external tools (if applicable)
-
-If the benchmark requires an external tool (compiler, runtime, etc.), auto-install it on server startup so users don't need manual setup. See `references/patterns.md` § "External Tool Auto-Install Pattern".
-
-Key points:
-- Create `setup_<tool>.py` with `ensure_<tool>()` — checks PATH, forks on `sys.platform` (brew on macOS, build from source on Linux)
-- Call it in `model_post_init()` before semaphore init
-- Build scripts should be idempotent and install into a local gitignored prefix
-- Add a `pytest_configure` hook in `tests/conftest.py` that calls `ensure_<tool>()` before collection
-
-### Step 4: Wire YAML config
-
-For a manifest-backed workload, edit `benchmarks/my_benchmark/config.yaml` (or `environments/my_benchmark/config.yaml`) and the component configs it includes. A standalone server's primary config lives at `resources_servers/my_benchmark/configs/my_benchmark.yaml`. A compatibility relay kept alongside that config uses `my_benchmark_legacy_agent.yaml`. Define the resources server instance and agent pairing(s). See `references/patterns.md` § "YAML Config Pattern".
+Edit `benchmarks/my_benchmark/config.yaml` and the component configs it includes. Define the resources server instance and the agent pairing.
 
 Key points:
 - `verified: false` is auto-added by pre-commit hook (set to `true` after baselining)
 - `license` is required for `train` and `validation` datasets
 - Agent references resources server and model server by instance name
 
-For multi-turn benchmarks, create a custom agent. See `references/patterns.md` § "Agent Patterns".
-
-For a coding harness in a task sandbox, pair the resources server with a session harness (`pi_agent`, `codex_agent`, `opencode_agent`, `openclaw_agent`, `hermes_agent`) through an environment server; see [Integrate existing agents](../../../fern/versions/latest/pages/agent-server/integrate-existing-agents.mdx). Do not wire a new benchmark to `opencode_sandboxed_agent`, `pi_sandboxed_agent` or `hermes_sandboxed_agent`, or to `miniswe_sandboxed_agent`, or to the `/run` path of `terminus_2_sandboxed_agent`: that legacy path is deprecated, even though older presets still use it.
-
-For data fetched from a registry, declare its `source` alongside the local `jsonl_fpath`. For example:
-```yaml
-datasets:
-- name: my_dataset
-  type: train
-  jsonl_fpath: resources_servers/my_benchmark/data/my_dataset.jsonl
-  source:
-    type: gitlab
-    dataset_name: my_benchmark
-    version: 0.0.1
-    artifact_fpath: my_dataset.jsonl
-  license: MIT
-- name: example
-  type: example
-  jsonl_fpath: resources_servers/my_benchmark/data/example.jsonl
-```
-
-A dataset already available at its local path can omit `source`. Commit example data with the server.
-
-### Step 4b: Complete the manifest
+For a multi-turn benchmark, reuse the upstream harness or an existing agent; see [references/patterns.md](references/patterns.md#an-upstream-harness-that-owns-the-episode). Building a new agent is harness work: use the [`add-harness`](../add-harness/SKILL.md) skill.
 
 For a manifest-backed workload, follow [Prepare data and complete the manifest](../../../fern/versions/latest/pages/contribute/environments/adding-a-benchmark.mdx#2-prepare-data-and-complete-the-manifest). Complete the metadata the author chooses: identity, description, authors, licensing, reward declaration and, for benchmarks, split and prompt source. Also complete the selection metadata: maintainers, capabilities, domains, overlaps, the benchmark's headline metric and run requirements. The [field reference](../../../fern/versions/latest/pages/contribute/environments/new-environment.mdx#field-reference) defines the allowed values.
 
@@ -205,129 +115,111 @@ Replace every scaffold `TODO`. The `check-manifest-selection-fields` pre-commit 
 gym env validate --manifest <path> --sync
 ```
 
-Synchronization does not complete authored metadata. Skip this step when adding only a standalone server with no workload manifest.
+Synchronization does not complete authored metadata. Keep `experimental: true`: it changes only with the Gym developers' approval.
 
-### Step 5: Test
+Write the measurement contract in the benchmark README: the provenance from Step 0, the task contract (inputs, prompt, tools, sandbox, what the verifier reads), the scoring and run conditions, the reference score with its tolerance, and every known difference from upstream.
 
 ```bash
-# Run server tests (creates isolated .venv, slow on first run)
+gym env validate my_benchmark
+gym env test my_benchmark
 gym env test --resources-server my_benchmark
-
-# Run core library tests to check nothing broke
-pytest tests/unit_tests/ -x
 ```
 
-Run the server's behavior tests. The repository coverage threshold applies to the core suite. Cover: verify pass, verify fail (wrong output), verify fail (no code extracted), verify fail (compilation error if applicable), verify timeout.
+A benchmark whose manifest has `resources_server: null` cannot use the fixture-based `gym env test my_benchmark` or `gym env publish my_benchmark` yet: test its scoring directly, run representative rollouts, and say so in the PR.
 
-### Step 6: Smoke test end-to-end
+## Step 5: Smoke run, then read every trajectory
 
-For a manifest-backed benchmark, use the [representative evaluation workflow](../../../fern/versions/latest/pages/contribute/environments/adding-a-benchmark.mdx#4-run-a-representative-evaluation). The commands below exercise a standalone server's example data.
+[Configure a model endpoint](../../../fern/versions/latest/pages/model-server/index.mdx), then run a few tasks. Give each run its own folder: `gym eval run` writes `quality_summary.json` next to the output file.
 
 ```bash
-# Start servers
-gym env start \
-    --config resources_servers/my_benchmark/configs/my_benchmark.yaml \
-    --model-type openai_model
-
-# Quick test with example data
-gym eval run --no-serve \
-  --agent my_benchmark_simple_agent \
-  --input resources_servers/my_benchmark/data/example.jsonl \
-  --output results/example_rollouts.jsonl \
-  --num-repeats 1 \
-  --max-output-tokens 16384 \
-  --temperature 1.0
-
-# Inspect results
+gym eval run --benchmark my_benchmark --model-type openai_model \
+    --split benchmark --limit 5 --num-repeats 1 \
+    --output results/my_benchmark_smoke/rollouts.jsonl \
+    ++observability_enabled=true ++model_call_capture_dir="$PWD/results/my_benchmark_smoke/capture"
 ```
 
-### Step 7: Exit checks
+The two `++` settings turn on model-call capture, which local runs leave off. Without capture, the health check reports every rollout as `unobserved`.
+
+Pick tasks that exercise the prompt, tool, state, parsing and scoring paths that matter; the first five rows are often not representative. Read each trajectory, not only the mean reward. Look for truncated answers, malformed tool calls, parser mistakes, unexpected masks, infrastructure errors, verifier errors and leaked reference answers. Check that every reward is inside the declared range. A low reward alone does not mean the smoke failed.
+
+## Step 6: Reproduce the reference score
+
+Run the whole declared split under the reference conditions from Step 0, with repeats. Set `--temperature`, `--top-p` and `--max-output-tokens` to the reference's values; this example assumes temperature 0:
+
+```bash
+gym eval run --benchmark my_benchmark --model-type openai_model \
+    --split benchmark --num-repeats 4 --temperature 0 \
+    --output results/my_benchmark_full/rollouts.jsonl \
+    ++observability_enabled=true ++model_call_capture_dir="$PWD/results/my_benchmark_full/capture"
+```
+
+- Compare the mean in `rollouts_aggregate_metrics.json`, with its spread across repeats, to the reference score and its tolerance. Then diff the per-task scores against the upstream per-task outputs from Step 0. `gym eval compare --baseline <rollouts> --candidates <rollouts>` compares two Gym runs, for example before and after a fix.
+- Outside the tolerance, find the cause before you claim anything. Diff the per-task scores against the upstream outputs, then check the prompt, the answer parser, the sampling settings and the judge. Use more repeats when the spread between repeats is wide.
+- A gap you cannot close is written in the README with its cause and size, never hidden.
+- Check fidelity on more than one model, as the contribution guide asks of a fixed benchmark: an instruct and a thinking model, and an open and a closed model where you can. A closed model scoring below an open one, or any model far below what comparable models publish, usually means a parser or chat-template bug. Add repeats until the spread between repeats is under 1 percentage point.
+
+Report the mean and each repeat, the difference from the reference and whether it is inside the tolerance, the counts of completed, missing, masked, infrastructure-error, verifier-error and malformed-output rollouts, every setting that differs from the reference, and what you found in the trajectories.
+
+## Step 7: Exit checks
 
 A benchmark merges only when it passes these checks. Put the evidence in the PR.
 
 | Check | What it asks | How to check |
 |---|---|---|
 | Health | Very few rollouts are unhealthy. | `gym eval run` writes `quality_summary.json` into the run folder. `gym eval health-check <run_dir>` reruns the checks. Read the counts: it does not fail the run for you. `unobserved` means Gym has no model-call record to judge by. It is not unhealthy. |
-| Evidence | Every rollout passes the `gym-p0/v1` evidence gate. Harness work only. | `python scripts/inspect_harness_conformance.py --bundle <run_dir>/rollouts.jsonl --output <dir>`. Exit 0 pass, 1 evidence failure, 2 checker error. |
-| Score | The score matches the reference score, inside the tolerance, on one current frontier model. | `gym eval compare` |
-| Config | The resolved Gym config is saved with the result. | `resolved-config.yaml` is in the run folder. |
+| Evidence | Harness work only, which includes an upstream harness wrapped as an agent server. What it must pass depends on the capability level that [add-harness](../add-harness/SKILL.md) assigns: from the Observability level up, every rollout passes the `gym-p0/v1` evidence gate; at the Evaluation level it fails by design, so record the result and the gaps. | `python scripts/inspect_harness_conformance.py --bundle <run_dir>/rollouts.jsonl --output <dir>`. Exit 0 pass, 1 evidence failure, 2 checker error. |
+| Score | The score matches the reference score, inside the tolerance, on one current frontier model. If the published score is for an older model, the reference is your upstream run from Step 0. | Step 6: the mean in `rollouts_aggregate_metrics.json` against the reference score. |
+| Config | The resolved Gym config is saved with the result. | `gym eval run` saves `<stem>_resolved_config.yaml` beside the rollouts (here `rollouts_resolved_config.yaml`); `gym eval submit` saves `resolved-config.yaml` in its run folder. |
 
-To run the finished benchmark as a submitted evaluation on a cluster (submit, resume, recover, acceptance gates),
-follow the [run-and-babysit-eval](../run-and-babysit-eval/SKILL.md) skill.
+Read the rollouts, not the exit code: an exit of 0, an empty failures file and a rising rollout count prove nothing. List every health check you ignore (`--health-check-ignore`) in the PR, with the reason.
 
-Run on one benchmark and harness pair. Read the rollouts, not the exit code: an exit of 0, an empty failures file and a rising rollout count prove nothing. List every health check you ignore (`--health-check-ignore`) in the PR, with the reason.
+To run the finished benchmark as a submitted evaluation on a cluster (submit, resume, recover, acceptance gates), follow the [run-and-babysit-eval](../run-and-babysit-eval/SKILL.md) skill.
 
-Use the [reward profiling guidance](references/patterns.md#reward-profiling-best-practices) for a fixed benchmark.
-For a training environment, the [contribution requirements](../../../CONTRIBUTING.md#checks-a-new-environment-or-benchmark-must-satisfy)
-call for a representative real-model smoke with agent and verifier behavior inspected. Reward profiling and training runs are optional.
+## Step 8: Publish check and PR
 
-For an external benchmark: reproduce the original repo's published numbers first, then again after the Gym integration. The scores should match.
+```bash
+gym env publish my_benchmark
+pre-commit run --files benchmarks/my_benchmark/**/* resources_servers/my_benchmark/**/*
+```
 
-### Step 7b: Failure-handling conformance
+`gym env publish` reruns validation and the fixture, rejects unfinished metadata, and checks catalog discovery. It uploads nothing and pushes nothing, and it cannot run yet with `resources_server: null` (Step 4). Hooks may edit files on the first run: review the edits, stage them and run again. Discard hook edits outside your benchmark.
 
-The evidence gate in the exit checks and the session-contract checker (named at the end of this step) are necessary but not sufficient for failure handling. They do not show that the benchmark's grade is observable, that its characteristic failures are typed, or that interrupted work resumes correctly. A benchmark is conformant when a small real run shows all three. Submit, resume, recover and the acceptance gates are in [run-and-babysit-eval](../run-and-babysit-eval/SKILL.md); this step adds what a new benchmark has to provide for them to work.
+Sign off every commit (`git commit -s`); the cryptographic `-S` signature is optional. Follow the root `AGENTS.md` for the PR title and body. CI does not start on its own for unverified commits or external contributors: a maintainer must comment `/ok to test <full-sha>`. Use the `nemo-gym-pr-checks-and-labels` skill for CI routing and labels.
 
-The state hooks and `verifying()` manage resource ownership and compact retry evidence; they do not record a grade. Moving scoring into that context does not replace any grading path below. The registered base `/verify` route still applies `observe_verifier`; a custom route must preserve its observation wrapper. An in-memory retry receipt is neither a saved policy answer nor durable grading evidence: keep the policy answer in the rollout, declare `REVERIFY_MODE` truthfully, and test any state-dependent re-judge before claiming offline recovery. Only servers that explicitly call `verifying()` adopt its release behavior.
+Keep each piece of evidence where it lasts:
 
-**1. Declare the grading path.** Name who grades, pick one path and say which in the benchmark's README. Every scored result, including a legitimate wrong-answer zero, must bind the graded response and the reward to that grader. Grading that nothing records reads `UNVERIFIED`.
-
-| Path | What to provide |
+| Where | What |
 | --- | --- |
-| A. The resources server observes it | For a judge, run the grading inside `observe_llm_judge_grading` (`nemo_gym.server_runtime.verifier_observability`), make the judge calls through `call_judge`, and call `record_parsed_judge_verdict()` (`nemo_gym.verification.judge`) only after a real verdict was parsed. For a plain calculation, wrap the actual calculation in `observe_programmatic_grading`. |
-| B. The shared verifier record | `observe_verifier` records a verify that completes without sending a model request: its name, score and verdict, bound to the response. Return the actual response and reward. Set `grading_may_use_uninstrumented_model = True` on the resources server class when `verify()` may ask a model through a client that notes no request (an external SDK client); it then gets no record, because a missing note does not show that grading was model-free. |
-| C. A saved grading artifact | The row carries one of the artifacts in `GRADING_ARTIFACTS` (`nemo_gym.eval.recovery.grading`: `judge_record`, `rubric_verdict`, `symbolic_match`, `metric_record`, `test_execution`, `environment_reward`, `repository_test_run`, `substep_tests`, `unit_test_results`, `node_set_f1`, `session_reward_file`, `guarded_objective_score`, `native_scorer_score`), with fields that map to the graded response, the reward and the trial. Test that a mismatched or stale artifact is rejected. An aggregate score file alone is not one. |
-| D. The agent grades its own rollouts | With no resources server, the invocation's grading record names the agent (`agent_ref.name`) and binds the actual response and reward. Do not invent a resources-server name. This covers programmatic rubrics; a rubric that is asynchronous or judged by a hidden model needs its own observation, as in path A. Check that your pin supports the rubric you use. |
+| Benchmark README | The measurement contract, the canonical run command, the reference score and tolerance, full-run results, known variance and limitations. |
+| PR description | Evidence from the final tested commit, in the template below. |
+| Run artifacts | Rollouts, logs, resolved config and aggregate metrics. Keep them outside Git and link them. |
 
-**2. Type each characteristic failure where it happens.** Keep the response and the cause. A context-window rejection is `model_context_limit` and is final. Sandbox and provider faults use the matching registered kind, such as `provider_unavailable` or `provider_credentials_rejected`. A judge outage is a typed judge failure (`judge_failed`, or `judge_unparseable` for a verdict that cannot be parsed) with `mask_sample`: the row leaves the score and is re-judged from the saved answer. It is never a zero for the model. A genuine wrong answer stays an unmasked zero. Never infer a cause from a substring of an error body.
+```markdown
+### Validation evidence
 
-**3. Declare the time contract and the resume identity.** In the config or README, name the per-task deadline: its config path, the function that enforces it, the clock it runs on and the outcome when it expires. If there is no episode deadline, say so and list the step and token bounds that apply; an adapter may use `agent_timeout_sec`, but there is no universal key. Keep the model-call, setup, sandbox, scheduler-segment and whole-chain limits distinct. Persist `recovery_outcome_policy` in the saved config: a model failure or an expired deadline is final, and recovery of infrastructure or judge faults never retries it. Classify the settings a resume compares. Data, repeats, model, prompts, sampling and grading are material. Connection grace, ports and placement are operational where the implementation declares them so. A new operational setting with a default must keep the fingerprint of runs started before it existed, or those runs stop resuming. Set `mlflow_tracking_required` before launch. Required delivery needs the current export receipt `rollouts_mlflow_export_done` and the terminal status of its run; run-and-babysit-eval reports it as `gate_task.mlflow_delivery`, apart from `gate_task.evaluation_health`. Set it to `false` only for a documented choice; it removes no health requirement. Prove resume compatibility before any GPU job: `gym eval submit --resolve-only` does not compare an old run's identity.
+- Tested commit:
+- Upstream source, revision and licences:
+- Reference score, its conditions and the tolerance:
+- Preparation, validation, fixture and component tests (commands and results):
+- Smoke command and trajectory findings:
+- Reproduction command, model and provider, sampling, budgets, repeats:
+- Result: mean, each repeat, difference from the reference; completed, missing, masked,
+  infrastructure-error, verifier-error and malformed-output counts:
+- Health: `quality_summary.json` counts and any ignored checks with reasons:
+- Artifact link:
+- Differences from upstream, limitations and checks not run:
+```
 
-**4. Show it with three fixtures.** Run `gym eval submit --config onboarding.yaml --resolve-only`, then `--dry-run`, and keep the resolved config and rendered scripts. Run a smoke of three distinct tasks (`run: {limit: 3, num_repeats: 1}`, `gym eval submit --config onboarding.yaml --json`) and read its gate with `gym eval resubmit "$GYM_JOB_ID" "$BENCHMARK" --recover --inspect --score-agent "$AGENT" --score-key "$SCORE_KEY"`; require complete reconciled rows, grading known for every trial, health `PASS` and `gate_task.status` `SUCCESS`; a `NOOP` is not acceptance. Then submit one fixture per row and inspect each. Gym has no fault-injection switch, so the fixture causes the fault. A fixture does not have to pass health: one evaluation fault in three trials is above the 2% limit. Assert the typed verdict and the accounting, then show a healthy completion separately. Never edit saved evidence; run `gym eval health-check` on a copy.
+Leave API keys, other secrets and private task contents out of the PR.
 
-| Fixture | What it proves |
+## Common mistakes
+
+| Mistake | Instead |
 | --- | --- |
-| Induced infrastructure fault (a known sandbox or provider failure) | The typed event, the attempt, the mask, the retained response, the bounded recovery or typed stop, and the cause and count in health. |
-| Judge fault (a known outage or a malformed verdict) | A typed judge failure and the retained policy answer; a re-judge uses that answer without sampling the policy again. |
-| Cut and resume (one saved row and unfinished work when a short segment ends) | Settled rows byte for byte, the original identities and budgets, the operational drift the resume names, and the typed refusal of material drift. Never resubmit a live chain, and never use `allow_unsafe_resume` to pass. |
-
-**Tests required before you call a benchmark conformant.** (1) A scored rollout carries the grading record of the path you chose, bound to its response and reward, and a changed grader or response invalidates it. (2) The benchmark's typical failure is typed and routed correctly, and a genuine wrong answer stays an unmasked zero. (3) A cut and resume keeps the settled rows, accepts the declared operational drift including a setting that was absent and now has a default, and rejects material drift. Run them with `gym env test --resources-server <server>`, or the agent's own suite for agent-side grading. If the server keeps state per session, its tests also call `check_resources_session_contract` (`nemo_gym.server_runtime.testing.session_conformance`). Keep the test receipts next to the real smoke, fixture and resume evidence: fixture tests do not replace a real run.
-
-### Step 8: Pre-commit and PR
-
-```bash
-pre-commit run --all-files
-```
-
-First run may fail as hooks auto-modify files (`verified: false` flag, README table). Stage changes and run again.
-
-To propose `verified: true`, link the run folder, its `quality_summary.json`, and the baselining results after the exit checks pass. The maintainer reviews that evidence before merging the change.
-
-CI does not start on its own for unverified commits or external contributors; a maintainer must comment `/ok to test <full-sha>`. Use the `nemo-gym-pr-checks-and-labels` skill for CI routing and labels.
-
-To avoid committing unrelated auto-fixes from other servers, scope pre-commit to your files:
-```bash
-pre-commit run --files resources_servers/my_benchmark/**/*
-```
-If hooks modify files in other directories, discard those changes:
-```bash
-git checkout -- resources_servers/other_server/
-```
-
-
-## Adding a harness instead
-
-Use the [`add-harness`](../add-harness/SKILL.md) skill. It covers the session contract, pairing configuration, harness conformance, real pairing runs, and the harness exit checks. The health and evidence checks above apply to harness work too, on live rollouts: the conformance probes use scripted replies and no real sandbox. An Evaluation-level adapter fails the evidence check by design; `add-harness` says what to record instead.
-
-## Constraints
-
-- Use NeMo Gym's OpenAI client (`nemo_gym/client/openai_client.py`), not LiteLLM/Anthropic/other
-- **Use aiohttp, not httpx, for async HTTP.** All async HTTP calls must go through `nemo_gym.client.http_client.request()` (aiohttp). httpx has O(n^2) connection pooling that hangs at high concurrency. When wrapping external libraries that use httpx internally, replace their HTTP transport with an aiohttp adapter — see `resources_servers/tavily_search/app.py` (`TavilySearchAIOHTTPClient`) for the pattern and `fern/versions/latest/pages/infrastructure/engineering-notes/aiohttp-vs-httpx.mdx` for the rationale.
-- Pass configuration through Gym config (YAML), not environment variables
-- Code must run on Linux
-- `/run` endpoint must be async
-- Errors from tool execution or bad model output must return error responses, not crash
-- All commits require DCO sign-off (`-s`) and cryptographic signature (`-S`)
-
-## Reference
-
-For detailed code patterns, schemas, and examples: see [references/patterns.md](references/patterns.md).
+| Scoring a partial-credit metric as pass or fail | Keep the upstream metric and declare its real range. |
+| Claiming parity from a five-task smoke | Run the full split with repeats (Step 6). |
+| Changing the prompt or parser until the score matches | Find the cause of the gap; document any gap that remains. |
+| Scoring an infrastructure failure as 0 | Mask it with `failure_kind` and `failure_reason`. |
+| Committing the full dataset | Download it in `prepare.py` from the pinned revision. |
+| Reading exit code 0 as a healthy run | Read the counts in `quality_summary.json`. |
+| Inventing a revision, a maintainer or a reference score | Ask the user, or write that it is unknown. |
