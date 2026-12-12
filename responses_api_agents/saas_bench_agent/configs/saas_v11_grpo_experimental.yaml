@@ -1,0 +1,6 @@
+# OpenCode + browser-use MCP agent: experimental actor budgets; GRPO history rewriting stays OFF.
+config_paths:
+- responses_api_agents/saas_bench_agent/configs/saas_v11_grpo.yaml
+saas_v11_token_profile: experimental
+saas_v11_context_tokens: 131072
+saas_v11_output_tokens: 32768
