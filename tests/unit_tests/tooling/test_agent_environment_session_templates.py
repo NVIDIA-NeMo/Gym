@@ -49,6 +49,7 @@ migration = load_migration()
         "claude_code_agent",
         "cline_agent",
         "osworld_agent",
+        "direct_text_agent",
         "harbor_oracle_agent",
         "terminus_2_agent",
         "terminus_2_sandboxed_agent",

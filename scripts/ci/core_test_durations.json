@@ -133,6 +133,7 @@
     "tests/unit_tests/benchmarks/test_arc_agi_create_dataset.py": 1.72,
     "tests/unit_tests/rollouts/test_batch_status.py": 0.5,
     "tests/unit_tests/benchmarks/test_beam_prepare.py": 0.04,
+    "tests/unit_tests/benchmarks/test_bioprobench.py": 0.04,
     "tests/unit_tests/environment/test_benchmarks.py": 205.12,
     "tests/unit_tests/tooling/test_blade_toolkit.py": 0.05,
     "tests/unit_tests/tooling/test_ci_environment.py": 5.3,
