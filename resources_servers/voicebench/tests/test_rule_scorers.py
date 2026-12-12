@@ -514,17 +514,18 @@ def test_dataset_ifeval_random_order_and_duplicate_prompts(reference_modules, mo
     assert totals["loose_instruction_correct"] / totals["instruction_total"] == expected["loose-instruction"]
 
 
-@pytest.mark.parametrize("outputs", [["4.5", "[[4]]"], ["0", "6"], ["NaN"], [], ["garbage"]])
+@pytest.mark.parametrize("outputs", [["4.5", "[[4]]"], ["1", "5"], [], ["0", "6"], ["NaN"], ["garbage"]])
 def test_independent_open_judge_source_parity(reference_modules, outputs):
+    """Valid grades match the public evaluator. Where it would accept an unusable grade or fail on one, this server
+    raises an unparseable ``JudgeError`` (masks the row) instead."""
     import math
 
+    from nemo_gym.verification import JudgeError
     from resources_servers.voicebench.scorers.open_judge import score_outputs
 
     evaluator = reference_modules["open"].OpenEvaluator()
-    if outputs == ["garbage"]:
-        with pytest.raises(NotImplementedError):
-            evaluator.evaluate([{"score": outputs}])
-        with pytest.raises(NotImplementedError):
+    if outputs in (["0", "6"], ["NaN"], ["garbage"]):
+        with pytest.raises(JudgeError):
             score_outputs(outputs)
     else:
         expected = evaluator.evaluate([{"score": outputs}])["gpt"]
