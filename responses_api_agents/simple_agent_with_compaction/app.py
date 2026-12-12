@@ -128,6 +128,8 @@ class SimpleAgentWithCompaction(SimpleResponsesAPIAgent):
                         url_path=f"/{call.name}",
                         json=arguments,
                         cookies=cookies,
+                        # The model named this path: without the run's token it reaches no route that requires it.
+                        send_run_token=False,
                         _resend_after_disconnect=False,
                     )
                     tool_output = (await tool_response.content.read()).decode()

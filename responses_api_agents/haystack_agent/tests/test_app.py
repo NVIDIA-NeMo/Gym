@@ -651,6 +651,7 @@ class TestHTTPTool:
             url_path="/lookup",
             json={"query": "Ada"},
             cookies={"seed": "seeded", "sid": "current"},
+            send_run_token=False,
         )
         assert seeded_cookies == {"seed": "seeded", "sid": "current"}
         for cookies in (state.resources_server_cookies, server_client.post.call_args.kwargs["cookies"]):
@@ -873,7 +874,7 @@ class TestApp:
 
         assert [item.type for item in model_response.output] == ["function_call", "function_call_output", "message"]
         server.server_client.post.assert_awaited_once_with(
-            server_name="res", url_path="/environment_tool", json={"value": 3}, cookies={}
+            server_name="res", url_path="/environment_tool", json={"value": 3}, cookies={}, send_run_token=False
         )
         assert [tool["name"] for tool in model_client.post.call_args_list[0].kwargs["json"].tools] == [
             "get_weather",
@@ -939,6 +940,7 @@ class TestApp:
                 url_path="/environment_tool",
                 json={"city": "San Francisco"},
                 cookies={"sid": "token"},
+                send_run_token=False,
             )
 
     @pytest.mark.parametrize("collision", [False, True])
