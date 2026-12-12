@@ -287,7 +287,7 @@ class TestFrontierScienceJudgeServer:
         assert result.verdict == "NO"
 
     async def test_verify_unparseable_judge(self, config: FrontierScienceJudgeConfig) -> None:
-        """Judge response with no Judgement: marker => verdict=None, reward=0."""
+        """Judge response with no Judgement: marker => verdict=None, reward=0, flagged as invalid."""
         server_mock = MagicMock(spec=ServerClient)
         server = FrontierScienceJudgeServer(config=config, server_client=server_mock)
 
@@ -308,6 +308,65 @@ class TestFrontierScienceJudgeServer:
         result = await server.verify(request)
         assert result.reward == approx(0.0)
         assert result.verdict is None
+        assert result.invalid_judge_response
+
+    @mark.parametrize("judge_text", ["hand-wavy reasoning, no marker", ""])
+    async def test_verify_unparseable_judge_masked_when_configured(
+        self, config: FrontierScienceJudgeConfig, judge_text: str
+    ) -> None:
+        """unparseable_verdict_policy="mask": no Judgement line => JudgeError, a masked failures-sidecar row."""
+        assert config.unparseable_verdict_policy == "zero"
+        config.unparseable_verdict_policy = "mask"
+        server_mock = MagicMock(spec=ServerClient)
+        server = FrontierScienceJudgeServer(config=config, server_client=server_mock)
+
+        response_mock = AsyncMock()
+        response_mock.json = AsyncMock(return_value=self._make_judge_response(judge_text))
+        response_mock.read = AsyncMock(return_value=orjson.dumps(response_mock.json.return_value))
+        server_mock.post = AsyncMock(return_value=response_mock)
+
+        request = FrontierScienceJudgeVerifyRequest(
+            responses_create_params=NeMoGymResponseCreateParamsNonStreaming(input=[]),
+            response=self._make_model_response("H2O"),
+            question="Q",
+            expected_answer="A",
+            subject="biology",
+        )
+
+        with raises(JudgeError, match="no Judgement: YES or NO line"):
+            await server.verify(request)
+        response = await judge_failsafe(server.verify)(request)
+        failure = orjson.loads(response.body)
+        assert failure["reward"] == approx(0.0)
+        assert failure["mask_sample"] is True
+        assert failure["_ng_failure_class"] == "judge_failed"
+        assert "no Judgement: YES or NO line" in failure["_ng_failure_judge_error"]
+        assert failure["response"] == request.response.model_dump(mode="json")
+
+    @mark.parametrize("judge_text,reward", [("Reasoning.\nJudgement: YES", 1.0), ("Reasoning.\nJudgement: NO", 0.0)])
+    async def test_verify_parsed_verdict_scored_under_mask_policy(
+        self, config: FrontierScienceJudgeConfig, judge_text: str, reward: float
+    ) -> None:
+        """A readable verdict, including NO, is scored as before under the mask policy."""
+        config.unparseable_verdict_policy = "mask"
+        server_mock = MagicMock(spec=ServerClient)
+        server = FrontierScienceJudgeServer(config=config, server_client=server_mock)
+
+        response_mock = AsyncMock()
+        response_mock.json = AsyncMock(return_value=self._make_judge_response(judge_text))
+        response_mock.read = AsyncMock(return_value=orjson.dumps(response_mock.json.return_value))
+        server_mock.post = AsyncMock(return_value=response_mock)
+
+        request = FrontierScienceJudgeVerifyRequest(
+            responses_create_params=NeMoGymResponseCreateParamsNonStreaming(input=[]),
+            response=self._make_model_response("H2O"),
+            question="Q",
+            expected_answer="A",
+            subject="biology",
+        )
+        result = await server.verify(request)
+        assert result.reward == approx(reward)
+        assert not result.invalid_judge_response
 
     async def test_verify_with_thinking_traces(self, config: FrontierScienceJudgeConfig) -> None:
         server_mock = MagicMock(spec=ServerClient)

@@ -186,6 +186,14 @@ class FrontierScienceJudgeConfig(BaseResourcesServerConfig):
             "Required for endpoints that don't support the OpenAI Responses API."
         ),
     )
+    unparseable_verdict_policy: Literal["zero", "mask"] = Field(
+        default="zero",
+        description=(
+            "Olympiad mode, a judge reply with no 'Judgement: YES' or 'Judgement: NO' line: 'zero' scores the "
+            "row 0 and sets invalid_judge_response; 'mask' raises JudgeError, so the row is masked and routed to "
+            "the failures sidecar for judge-only recovery, as research mode does for an invalid rubric score."
+        ),
+    )
 
 
 class FrontierScienceJudgeRunRequest(BaseRunRequest):
@@ -374,6 +382,10 @@ class FrontierScienceJudgeServer(SimpleResourcesServer):
             verdict = "YES" if reward else "NO"
         else:
             verdict = parse_judgement(judge_text)
+            if verdict is None:
+                invalid_judge_response = True
+                if self.config.unparseable_verdict_policy == "mask":
+                    raise JudgeError("FrontierScience Olympiad judge reply has no Judgement: YES or NO line")
             reward = 1.0 if verdict == "YES" else 0.0
 
         return FrontierScienceJudgeVerifyResponse(
