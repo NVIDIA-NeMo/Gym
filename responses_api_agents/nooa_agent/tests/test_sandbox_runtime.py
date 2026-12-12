@@ -20,6 +20,12 @@ from nemo_gym.sandbox import SandboxExecResult
 from responses_api_agents.nooa_agent import sandbox_runtime
 
 
+@pytest.fixture(autouse=True)
+def no_packaged_checkout(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A package is kept for the life of the process; each test starts without one.
+    monkeypatch.setattr(sandbox_runtime, "_PACKAGES", {})
+
+
 @pytest.fixture
 def source_tree(tmp_path: Path) -> Path:
     for name in ("README.md", "LICENSE"):
@@ -716,6 +722,74 @@ async def test_runtime_packaging_does_not_block_other_requests(
     finally:
         release.set()
         await preparation
+
+
+@pytest.mark.asyncio
+async def test_sessions_of_one_server_package_the_checkout_once(
+    monkeypatch: pytest.MonkeyPatch, sandbox: AsyncMock, runtime_package: tuple[bytes, str]
+) -> None:
+    import threading
+
+    source, fingerprint = runtime_package
+    first_started = threading.Event()
+    release = threading.Event()
+    calls = []
+
+    def archive(root: Path) -> tuple[bytes, str]:
+        calls.append(root)
+        first_started.set()
+        assert release.wait(5), "Packaging was never released"
+        return runtime_package
+
+    async def execute(command: str, **kwargs: object) -> SandboxExecResult:
+        mode = shlex.split(command)[2] if command.startswith("bash ") else "cleanup"
+        return SandboxExecResult("x86_64/gnu" if mode == "probe" else "", "", 0)
+
+    monkeypatch.setattr(sandbox_runtime, "_runtime_archive", archive)
+    sandbox.exec.side_effect = execute
+    sessions = [asyncio.create_task(sandbox_runtime.prepare_nooa_runtime(sandbox)) for _ in range(5)]
+    try:
+        assert await asyncio.to_thread(first_started.wait, 3)
+        # The other sessions wait for the first packaging instead of starting their own.
+        await asyncio.sleep(0.05)
+        assert len(calls) == 1
+    finally:
+        release.set()
+        pythons = await asyncio.gather(*sessions)
+    assert set(pythons) == {f"/opt/nemo-gym-nooa/{fingerprint}-x86_64-gnu/python/bin/python3"}
+    # A session that starts after the package exists reuses it as well.
+    assert await sandbox_runtime.prepare_nooa_runtime(sandbox) == pythons[0]
+    assert len(calls) == 1
+    scripts = [contents for path, contents in sandbox.uploaded.items() if path.endswith(".sh")]
+    assert len(scripts) == 6
+    with tarfile.open(fileobj=io.BytesIO(source)) as packaged:
+        assert set(scripts) == {packaged.extractfile(sandbox_runtime._INSTALLER_PATH).read()}
+
+
+@pytest.mark.asyncio
+async def test_failed_packaging_is_not_kept_and_the_next_session_retries(
+    monkeypatch: pytest.MonkeyPatch, sandbox: AsyncMock, runtime_package: tuple[bytes, str]
+) -> None:
+    outcomes = [OSError("checkout unreadable"), runtime_package]
+
+    def archive(root: Path) -> tuple[bytes, str]:
+        outcome = outcomes.pop(0)
+        if isinstance(outcome, OSError):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr(sandbox_runtime, "_runtime_archive", archive)
+    with pytest.raises(OSError, match="checkout unreadable"):
+        await sandbox_runtime.prepare_nooa_runtime(sandbox)
+    sandbox.upload.assert_not_awaited()
+    sandbox.exec.side_effect = [
+        SandboxExecResult("x86_64/gnu", "", 0),
+        SandboxExecResult("", "", 0),
+        SandboxExecResult("", "", 0),
+    ]
+    python = await sandbox_runtime.prepare_nooa_runtime(sandbox)
+    assert python == f"/opt/nemo-gym-nooa/{runtime_package[1]}-x86_64-gnu/python/bin/python3"
+    assert outcomes == []
 
 
 @pytest.mark.asyncio

@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+import threading
 import tomllib
 from collections.abc import Callable
 from pathlib import Path
@@ -46,12 +47,16 @@ async def _runtime_io(function: Callable[..., _T], *args: object, **kwargs: obje
             raise
 
 
-def _stage_installer(source: bytes, local: Path) -> Path:
+def _packaged_installer(source: bytes) -> bytes:
     with tarfile.open(fileobj=io.BytesIO(source), mode="r:gz") as archive:
         member = archive.extractfile(_INSTALLER_PATH)
         assert member is not None
-        installer = local / "install_nooa_runtime.sh"
-        installer.write_bytes(member.read())
+        return member.read()
+
+
+def _stage_installer(script: bytes, local: Path) -> Path:
+    installer = local / "install_nooa_runtime.sh"
+    installer.write_bytes(script)
     return installer
 
 
@@ -167,6 +172,25 @@ def _runtime_archive(root: Path) -> tuple[bytes, str]:
     return output.getvalue(), digest.hexdigest()
 
 
+_PACKAGE_LOCK = threading.Lock()
+_PACKAGES: dict[Path, tuple[bytes, str, bytes]] = {}
+
+
+def _packaged_checkout(root: Path) -> tuple[bytes, str, bytes]:
+    """Package a checkout once per process: its source archive, fingerprint and installer.
+
+    Every session of an agent server process stages the same checkout, and packaging it reads and
+    compresses every tracked package file. Sessions that arrive during the first packaging wait for it
+    and share its result. The package is kept for the life of the process, so later source edits need
+    a restart. A failed packaging is not kept: the next session retries.
+    """
+    with _PACKAGE_LOCK:
+        if root not in _PACKAGES:
+            source, fingerprint = _runtime_archive(root)
+            _PACKAGES[root] = (source, fingerprint, _packaged_installer(source))
+        return _PACKAGES[root]
+
+
 def _installer_archive() -> bytes:
     """Package the installed controller's installer; offline code comes from wheels."""
     contents = Path(__file__).with_name("install_nooa_runtime.sh").read_bytes()
@@ -234,11 +258,13 @@ async def prepare_nooa_runtime(
     reused without writing into it.
     """
     if wheelhouse_path is None and musl_wheelhouse_path is None:
-        source, fingerprint = await _runtime_io(_runtime_archive, Path(__file__).resolve().parents[2])
+        checkout = Path(__file__).resolve().parents[2]
+        source, fingerprint, installer_script = await _runtime_io(_packaged_checkout, checkout)
     else:
         # The bundle already contains Gym, NOOA and their dependencies. Do not
         # inspect a checkout or substitute local source for its installed wheels.
         source = await _runtime_io(_installer_archive)
+        installer_script = await _runtime_io(_packaged_installer, source)
         fingerprint = None
     scratch = f"/tmp/nemo-gym-nooa-setup-{uuid4().hex}"
     script = scratch + ".sh"
@@ -247,7 +273,7 @@ async def prepare_nooa_runtime(
         with tempfile.TemporaryDirectory(prefix="nooa-runtime-") as directory:
             local = Path(directory)
             # Execute precisely the installer included in this source fingerprint.
-            installer = await _runtime_io(_stage_installer, source, local)
+            installer = await _runtime_io(_stage_installer, installer_script, local)
             await sandbox.upload(installer, script)
             probe = await sandbox.exec(shlex.join(["bash", script, "probe"]), cwd="/", timeout_s=30)
             target = (probe.stdout or "").strip()
