@@ -1485,11 +1485,16 @@ class TestRunWebserverProxyKwargs:
             MagicMock(return_value=is_worker),
         )
 
+        # The real helper would point this test process's fault handler at another stream.
+        enable_fault_handler = MagicMock()
+        monkeypatch.setattr(nemo_gym.server_runtime.base_server, "_enable_fault_handler", enable_fault_handler)
+
         captured: dict = {}
         self.uvicorn_kwargs = captured
 
         def run(**kwargs) -> None:
             captured.update(kwargs)
+            self.fault_handler_enabled_at_run = enable_fault_handler.call_count
             self.session_secret_at_run = os.environ.get(_run_secret_variable("my_server"))
             self.blocked_signals_at_run = signal.pthread_sigmask(signal.SIG_BLOCK, ())  # reads the mask, adds nothing
 
@@ -1711,6 +1716,12 @@ class TestRunWebserverProxyKwargs:
             pool.submit(launch_from_a_ray_worker_thread).result()
 
         assert not {signal.SIGINT, signal.SIGTERM} & self.blocked_signals_at_run
+
+    def test_uvicorn_starts_with_the_fault_handler_enabled(self, monkeypatch: MonkeyPatch) -> None:
+        # What the helper does in a real process is covered by tests/unit_tests/server_runtime/test_fault_handler.py.
+        self._capture_uvicorn_kwargs(monkeypatch, {}, num_workers=1)
+
+        assert self.fault_handler_enabled_at_run == 1
 
     def test_server_without_a_reason_runs_several_workers(self, monkeypatch: MonkeyPatch) -> None:
         kwargs = self._capture_uvicorn_kwargs(monkeypatch, {}, num_workers=2)

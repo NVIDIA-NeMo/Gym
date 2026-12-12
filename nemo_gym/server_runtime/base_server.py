@@ -14,6 +14,7 @@
 # limitations under the License.
 import asyncio
 import atexit
+import faulthandler
 import hashlib
 import json
 import logging
@@ -326,6 +327,18 @@ def _unblock_shutdown_signals() -> None:
     any thread of a Ray worker, would otherwise leave ServerSupervisor's interrupt pending and never run its shutdown.
     Unblocking a signal that is not blocked changes nothing."""
     signal.pthread_sigmask(signal.SIG_UNBLOCK, (signal.SIGINT, signal.SIGTERM))
+
+
+def _enable_fault_handler() -> None:
+    """Have this process print the Python stack of each thread when a fatal signal ends it, such as a segmentation
+    fault or an abort of the C library, so a crash outside Python code says what was running.
+
+    It is turned on in this process, not through PYTHONFAULTHANDLER, so a program this process executes does not
+    inherit it; a child it forks does. A process that already has it on, or has no stderr, is left as it is.
+    """
+    if faulthandler.is_enabled() or sys.__stderr__ is None:
+        return
+    faulthandler.enable(file=sys.__stderr__)
 
 
 class SimpleServer(BaseServer):
@@ -763,6 +776,7 @@ repr(e): {repr(e)}"""
     @classmethod
     def run_webserver(cls) -> Optional[FastAPI]:  # pragma: no cover
         _unblock_shutdown_signals()
+        _enable_fault_handler()
         startup = ServerStartupTimeline(
             getenv(NEMO_GYM_CONFIG_PATH_ENV_VAR_NAME, cls.__name__),
             _telemetry_server_type(cls),
