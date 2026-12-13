@@ -21,6 +21,7 @@ import re
 import shlex
 import socket
 import sys
+from collections.abc import Coroutine
 from math import isfinite
 from pathlib import Path
 from signal import SIGINT, SIGKILL
@@ -28,7 +29,7 @@ from subprocess import PIPE, Popen, TimeoutExpired
 from tempfile import mkstemp
 from threading import Lock, Thread
 from time import monotonic, sleep, time
-from typing import IO, Dict, Iterator, List, NamedTuple, Optional, Tuple
+from typing import IO, Any, Dict, Iterator, List, NamedTuple, Optional, Tuple
 
 import requests
 import uvicorn
@@ -1101,6 +1102,49 @@ Process `{process_name}` stderr:
                         errno=_bind_errno(proc_err if isinstance(proc_err, str) else None),
                     )
                 raise RuntimeError(print_str)
+
+    async def run_until_a_server_exits[T](self, work: Coroutine[Any, Any, T], *, interval_s: float = 5.0) -> T:
+        """Await ``work``, and end it with ``poll()``'s error when a server exits while it runs.
+
+        Nothing else notices a server that exits after every server was ready: each later request to it fails as
+        a refused connection, and the work runs on to its end. Here ``poll()`` runs every ``interval_s`` beside the
+        work. At its first error the work is cancelled, so it unwinds through its own cleanup, and that error is
+        raised in the cancellation's place, or with the work's own error as its cause. ``work`` runs in the calling
+        task, so a cancellation from outside reaches it as it does without this call. While another cancellation
+        is pending on the task, from outside or from a timeout of the work's own, the watch adds none and looks
+        again at the next interval.
+        """
+        task = asyncio.current_task()
+        cancellations_at_start = task.cancelling()
+        failures: list[Exception] = []
+
+        async def watch() -> None:
+            while not failures:
+                await asyncio.sleep(interval_s)
+                try:
+                    await asyncio.to_thread(self.poll)
+                except Exception as error:
+                    if task.cancelling() > cancellations_at_start:
+                        continue
+                    failures.append(error)
+                    task.cancel()
+
+        watcher = asyncio.create_task(watch())
+        cause: Exception | None = None
+        try:
+            result = await work
+        except (asyncio.CancelledError, Exception) as error:
+            if not failures:
+                raise
+            if not isinstance(error, asyncio.CancelledError):
+                cause = error
+        finally:
+            watcher.cancel()
+        if failures:
+            # Also when the work returned: it swallowed the cancellation, or ended as the server exited.
+            task.uncancel()
+            raise failures[0] from cause
+        return result
 
     def wait_for_dry_run_spinup(self) -> None:
         """Wait for every dry-run process to finish, and fail if any of them did.

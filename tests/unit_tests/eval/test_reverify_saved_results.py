@@ -678,6 +678,40 @@ def test_a_resumed_run_reverifies_its_saved_answers_before_its_policy_work(tmp_p
     assert order == ["collect", ("reverify", True)]  # a fresh run has nothing saved to grade first
 
 
+def test_the_collection_runs_inside_the_guard_it_is_given(tmp_path, monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from nemo_gym.cli import eval as eval_cli
+
+    output = _run(tmp_path, [verify_transport_masked()], not_started=1)
+    order: list = []
+    monkeypatch.setattr(
+        eval_cli,
+        "_rejudge_saved_judge_failures",
+        lambda run_config, out, config, aggregate=True: order.append(("reverify", aggregate)),
+    )
+    config = SimpleNamespace(resume_from_cache=False, require_complete=True)
+
+    async def guard(collection):
+        order.append("guard")
+        return await collection
+
+    eval_cli._collect_and_rejudge(_Collection(order), config, {}, output, guard=guard)
+    assert order == ["guard", "collect", ("reverify", True)]
+
+    # The guard's error ends the run before the saved-answer pass: that pass needs the servers too.
+    order.clear()
+    server_exited = RuntimeError("Process `resources_server` finished unexpectedly!")
+
+    async def failing_guard(collection):
+        collection.close()
+        raise server_exited
+
+    with pytest.raises(RuntimeError) as raised:
+        eval_cli._collect_and_rejudge(_Collection(order), config, {}, output, guard=failing_guard)
+    assert raised.value is server_exited and order == []
+
+
 def test_a_strict_rejection_is_decided_from_the_settled_run(tmp_path, monkeypatch) -> None:
     from types import SimpleNamespace
 
