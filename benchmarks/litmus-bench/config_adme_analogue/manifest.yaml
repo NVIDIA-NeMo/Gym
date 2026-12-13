@@ -1,5 +1,5 @@
 name: litmus-bench/config_adme_analogue
-version: 0.2.0
+version: 0.3.0
 experimental: true
 kind: benchmark
 integration_profile: custom-gym-verifier

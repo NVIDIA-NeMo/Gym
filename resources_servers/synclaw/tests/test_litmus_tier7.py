@@ -1,0 +1,85 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Exercise Litmus preparation in the project that pins SynClaw."""
+
+import hashlib
+import importlib
+import json
+
+import pytest
+from synclaw.rollout.prompts import DEFAULT_SYSTEM_PROMPT, PROMPT_FINGERPRINT
+
+from resources_servers.synclaw.task_data import TASK_BUDGET_FIELDS, SynClawAgentContext, TaskData
+
+
+litmus = importlib.import_module("benchmarks.litmus-bench.prepare")
+
+
+def _source():
+    return {
+        "uuid": "example",
+        "dataset": "litmus_bench_v0.3",
+        "question_family": "tier7_synclaw",
+        "question_license": "CC-BY-SA-4.0",
+        "method": "agentic",
+        "answer_type": "string",
+        "expected_answer": "CCO",
+        "output_regex": None,
+        "property": "retrosynthesis",
+        "agent_ref": {"name": "ignored"},
+        "responses_create_params": {
+            "input": [
+                {"type": "message", "role": "system", "content": DEFAULT_SYSTEM_PROMPT},
+                {"type": "message", "role": "user", "content": "Target molecule: OCC"},
+            ]
+        },
+        "metadata": {
+            "sources": [{"dataset": "fixture"}],
+            "synclaw": {
+                "target_smiles": "OCC",
+                "prompt_fingerprint": PROMPT_FINGERPRINT,
+                "excluded_tools": ["similarity"],
+                "stock": "eMolecules 2026-12-01 and common reagents",
+                "synclaw_version": "v0.1.1",
+                **dict.fromkeys(TASK_BUDGET_FIELDS, "inf"),
+            },
+        },
+    }
+
+
+def test_training_routes_and_reproduces_synclaw_context(tmp_path, monkeypatch):
+    row = _source()
+    direct = dict(
+        row,
+        uuid="direct",
+        question_family="tier1_rdkit",
+        method="direct",
+        output_regex="(.+)",
+        metadata={"sources": [{"dataset": "fixture"}]},
+    )
+    payload = (json.dumps(row) + "\n" + json.dumps(direct) + "\n").encode()
+    (tmp_path / "train.jsonl").write_bytes(payload)
+    monkeypatch.setattr(litmus, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(litmus, "TRAIN_FILE", ("train.jsonl", 2, hashlib.sha256(payload).hexdigest()))
+    monkeypatch.setattr(litmus, "TRAIN_COUNTS", {"tier1_rdkit": 1, "tier7_synclaw": 1})
+    litmus.prepare_train(str(tmp_path))
+    assert json.loads((tmp_path / "litmus-direct_train.jsonl").read_text())["task_id"] == "direct"
+    prepared = json.loads((tmp_path / "litmus-tier7_train.jsonl").read_text())
+    task = TaskData.model_validate(prepared)
+    context = SynClawAgentContext.model_validate(prepared["agent_context"]["agent"]["values"])
+    assert task.task_id == context.task_id == "example"
+    assert context.target_smiles == task.target_smiles == "OCC"
+    assert task.canonical_target_smiles == "CCO"
+    assert context.excluded_tools == ["similarity"]
+    assert prepared["responses_create_params"] == row["responses_create_params"]
+    assert "agent_ref" not in prepared
+    for key in TASK_BUDGET_FIELDS:
+        assert getattr(context, key) == "inf"
+        assert key not in prepared
+
+
+def test_prompt_must_agree_with_task_budget():
+    row = _source()
+    row["metadata"]["synclaw"]["max_turns"] = 2
+    with pytest.raises(ValueError, match="prompt does not match"):
+        litmus._render_rows([row], expected_rows=1)

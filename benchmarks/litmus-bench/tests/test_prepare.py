@@ -38,7 +38,8 @@ def _source_row(*, uuid: str = "litmus-1", answer: float | str = 1.9231974) -> d
         "match": {"rule": "abs_window", "abs_tol": 0.3},
         "property": "LOG HLM_CLint (mL/min/kg)",
         "method": "direct",
-        "metadata": {"uuid": uuid, "sources": [{"dataset": "biogen", "row_id": "Mol2465"}]},
+        "uuid": uuid,
+        "metadata": {"sources": [{"dataset": "biogen", "row_id": "Mol2465"}]},
         "agent_ref": {"name": "litmus_agent_agent"},
     }
 
@@ -94,7 +95,7 @@ def test_prepare_downloads_release_and_preserves_scoring_and_provenance(monkeypa
     for source, result in zip(rows, prepared):
         expected = deepcopy(source)
         expected.pop("agent_ref")
-        expected["task_id"] = source["metadata"]["uuid"]
+        expected["task_id"] = source["uuid"]
         assert result == expected
     assert prepared[0]["expected_answer"] == 1.9231974
     assert "match" not in prepared[1]
@@ -115,7 +116,7 @@ def test_prepare_downloads_release_and_preserves_scoring_and_provenance(monkeypa
         (lambda row: row.update(answer_type="bool", expected_answer=2), "must be 0 or 1"),
         (lambda row: row.update(output_regex="("), "invalid output_regex"),
         (lambda row: row.update(output_regex="(one)(two)"), "exactly one capture group"),
-        (lambda row: row["metadata"].pop("uuid"), "metadata.uuid"),
+        (lambda row: row.pop("uuid"), "uuid"),
     ],
 )
 def test_prepare_rejects_schema_drift(monkeypatch, tmp_path, mutate, error) -> None:
@@ -127,7 +128,7 @@ def test_prepare_rejects_schema_drift(monkeypatch, tmp_path, mutate, error) -> N
     assert not (tmp_path / "prepared/litmus-bench_benchmark.jsonl").exists()
 
 
-def test_prepare_rejects_duplicate_metadata_uuids(monkeypatch, tmp_path) -> None:
+def test_prepare_rejects_duplicate_uuids(monkeypatch, tmp_path) -> None:
     _patch_release(monkeypatch, tmp_path, [_source_row(), _source_row()])
     with pytest.raises(ValueError, match="duplicate uuid"):
         prepare_module.prepare()
@@ -257,7 +258,7 @@ def test_training_sources_use_release_layout_and_combined_license(config_name: s
     dataset = DatasetConfig.model_validate(
         OmegaConf.to_container(config.litmus_agent_agent.responses_api_agents.simple_agent.datasets[0])
     )
-    assert dataset.source.repo_id == prepare_module.HF_DATASET
+    assert dataset.source.repo_id == "nvidia/Nemotron-RL-litmus-bench-v0.2"
     assert dataset.source.artifact_fpath == "train.jsonl"
     assert dataset.jsonl_fpath == "resources_servers/litmus_agent/data/litmus-bench/train.jsonl"
     assert dataset.license == "CC-BY-SA-4.0 AND LicenseRef-OpenMDW-1.1"
@@ -298,7 +299,7 @@ def test_subset_filters_by_family_and_preserves_rows_without_match(monkeypatch, 
         output = prepare_module.prepare(subset=subset)
         expected = deepcopy(source)
         expected.pop("agent_ref")
-        expected["task_id"] = source["metadata"]["uuid"]
+        expected["task_id"] = source["uuid"]
         assert json.loads(output.read_text()) == expected
         assert prepare_module.is_prepared_data_current(output)
 
@@ -316,6 +317,9 @@ def test_examples_follow_release_schema_and_subset(subset: str) -> None:
     name = "litmus-tier12" if subset == "tier12" else f"adme-tier5-{subset}"
     path = BENCHMARK_DIR / "data/examples" / f"{name}_example.jsonl"
     rows = [json.loads(line) for line in path.read_text().splitlines()]
+    # The committed examples are public v0.2 rows.
+    for row in rows:
+        row["uuid"] = row["metadata"].pop("uuid")
     rendered = prepare_module._render_rows(rows, expected_rows=10)
     assert len(rendered.splitlines()) == 10
     assert all(row["question_family"] in prepare_module.SUBSET_FAMILIES[subset] for row in rows)
@@ -327,3 +331,56 @@ def test_examples_follow_release_schema_and_subset(subset: str) -> None:
 def test_unknown_subset_is_rejected() -> None:
     with pytest.raises(ValueError, match="Unknown Litmus-Bench subset"):
         prepare_module.prepare(subset="unknown")
+
+
+def test_tier7_uses_synclaw_project_and_agent():
+    benchmark = BenchmarkConfig.from_config_path(BENCHMARK_DIR / "config_tier7.yaml", strict=False)
+    assert benchmark.agent_name == "litmus_tier7_agent"
+    assert benchmark.dataset.prepare_project == Path("resources_servers/synclaw")
+    assert benchmark.dataset.jsonl_fpath.name == prepare_module._output_filename("tier7")
+    assert benchmark.num_repeats == 1
+    manifest = EnvironmentManifest.model_validate(
+        OmegaConf.to_container(OmegaConf.load(BENCHMARK_DIR / "config_tier7/manifest.yaml"))
+    )
+    assert manifest.agent_server == "synclaw_agent"
+    assert manifest.resources_server == "synclaw"
+
+
+def test_direct_preparation_checks_but_never_dispatches_tier7(monkeypatch, tmp_path):
+    direct = _source_row()
+    tier7 = _source_row(uuid="route", answer="CCO")
+    tier7.update(question_family="tier7_synclaw", method="agentic", answer_type="string", output_regex=None)
+    tier7["metadata"]["synclaw"] = {"synclaw_version": "v0.1.1", "stock": "eMolecules 2026-12-01 and common reagents"}
+    tier7["metadata"]["synclaw"].update(
+        target_smiles="CCO",
+        prompt_fingerprint="fixture",
+        excluded_tools=[],
+        max_turns=2,
+        max_tool_calls=3,
+        max_model_len=8192,
+        max_tokens=100,
+    )
+    tier7["responses_create_params"]["input"].insert(0, {"role": "system", "content": "Plan"})
+    _patch_release(monkeypatch, tmp_path, [direct, tier7])
+    monkeypatch.setattr(
+        prepare_module, "SUBSET_FAMILIES", {"direct": {"tier5_admet_direct": 1}, "tier7": {"tier7_synclaw": 1}}
+    )
+    assert json.loads(prepare_module.prepare().read_text())["task_id"] == direct["uuid"]
+    tier7["metadata"]["synclaw"]["stock"] = "wrong"
+    with pytest.raises(ValueError, match="stock"):
+        prepare_module._render_rows([tier7], expected_rows=1)
+
+
+def test_training_config_binds_each_dataset_to_its_own_agent():
+    config = OmegaConf.merge(
+        OmegaConf.load(BENCHMARK_DIR / "config_train.yaml"), GlobalConfigDictParserConfig.NO_MODEL_GLOBAL_CONFIG_DICT
+    )
+    resolved = GlobalConfigDictParser().parse_no_environment(initial_global_config_dict=config)
+    for agent, kind, name in [
+        ("litmus_agent_agent", "simple_agent", "litmus-direct"),
+        ("synclaw_agent", "synclaw_agent", "litmus-tier7"),
+    ]:
+        [data] = resolved[agent].responses_api_agents[kind].datasets
+        dataset = DatasetConfig.model_validate(OmegaConf.to_container(data))
+        assert dataset.type == "train"
+        assert dataset.jsonl_fpath == f"benchmarks/litmus-bench/data/{name}_train.jsonl"

@@ -21,7 +21,8 @@ def test_prepared_rows_carry_the_source_uuid_as_task_id() -> None:
             "match": {"rule": "abs_window", "abs_tol": 0.3},
             "property": "LOG HLM_CLint (mL/min/kg)",
             "method": "direct",
-            "metadata": {"uuid": uuid, "sources": [{"dataset": "biogen", "row_id": "Mol1"}]},
+            "uuid": uuid,
+            "metadata": {"sources": [{"dataset": "biogen", "row_id": "Mol1"}]},
         }
         for uuid in ("b2", "a1")
     ]

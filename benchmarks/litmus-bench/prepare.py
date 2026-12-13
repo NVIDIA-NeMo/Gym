@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Prepare the content-pinned Litmus-Bench held-out data for NeMo Gym."""
+"""Prepare the content-pinned Litmus-Bench data for NeMo Gym."""
 
 from __future__ import annotations
 
@@ -20,15 +20,30 @@ from huggingface_hub import hf_hub_download
 
 BENCHMARK_DIR = Path(__file__).resolve().parent
 DATA_DIR = BENCHMARK_DIR / "data"
-HF_DATASET = "nvidia/Nemotron-RL-litmus-bench-v0.2"
+HF_DATASET = "nvidia/Nemotron-RL-litmus-bench-v0.3"
 
 # Pin the public source content and select subsets by the published question families.
 RELEASE_FILE = (
     "validation.jsonl",
-    2056,
-    "5a46a7412e0ca6ac92091fde426f639bb87e8de1312ed7e9829635d44f9dbb96",  # pragma: allowlist secret
+    3056,
+    "6e9711f2ddf37550207182529f7d002c7879cb091dfc0154eaa6bc6d27ef0726",  # pragma: allowlist secret
 )
+TRAIN_FILE = (
+    "train.jsonl",
+    94335,
+    "3a6edea06001a70a813d7891d72d4de4c3d85edbde168a9ac7eb09a9e67de9e1",  # pragma: allowlist secret
+)
+TIER7 = "tier7_synclaw"
+TRAIN_COUNTS = {
+    "tier1_rdkit": 10520,
+    "tier2_rdkit": 11282,
+    "tier5_admet_direct": 19740,
+    "tier5_admet_analog": 2429,
+    "tier5_admet_comparison": 3147,
+    TIER7: 47217,
+}
 SUBSET_FAMILIES = {
+    "tier7": {TIER7: 1000},
     "tier12": {"tier1_rdkit": 419, "tier2_rdkit": 581},
     "direct": {"tier5_admet_direct": 598},
     "analogue": {"tier5_admet_analog": 358},
@@ -51,13 +66,60 @@ REQUIRED_FIELDS = frozenset(
 
 
 def _row_error(row_number: int, message: str) -> ValueError:
-    return ValueError(f"Litmus-Bench held-out row {row_number}: {message}")
+    return ValueError(f"Litmus-Bench row {row_number}: {message}")
 
 
 def _validate_row(row: Mapping[str, Any], row_number: int) -> None:
     missing = sorted(REQUIRED_FIELDS - row.keys())
     if missing:
         raise _row_error(row_number, f"missing required fields: {missing}")
+    params = row["responses_create_params"]
+    if not isinstance(params, Mapping):
+        raise _row_error(row_number, "responses_create_params must be an object")
+    messages = params.get("input")
+    if not isinstance(messages, list) or not messages:
+        raise _row_error(row_number, "responses_create_params.input must be a non-empty list")
+    for message in messages:
+        if not isinstance(message, Mapping):
+            raise _row_error(row_number, "input messages must be objects")
+        if not isinstance(message.get("role"), str) or not isinstance(message.get("content"), str):
+            raise _row_error(row_number, "input messages must have string role and content")
+    metadata = row["metadata"]
+    if not isinstance(metadata, Mapping):
+        raise _row_error(row_number, "metadata must be an object")
+    if not isinstance(row.get("uuid"), str) or not row["uuid"]:
+        raise _row_error(row_number, "uuid must be a non-empty string")
+    if not isinstance(metadata.get("sources"), list) or not metadata["sources"]:
+        raise _row_error(row_number, "metadata.sources must be a non-empty list")
+
+    if row["question_family"] == TIER7:
+        if not isinstance(row["expected_answer"], str) or not row["expected_answer"]:
+            raise _row_error(row_number, "expected a canonical target SMILES")
+        if (row["method"], row["answer_type"], row["output_regex"]) != ("agentic", "string", None):
+            raise _row_error(row_number, "expected a Tier 7 pathway task without regex extraction")
+        if [msg["role"] for msg in messages] != ["system", "user"]:
+            raise _row_error(row_number, "expected system and user messages")
+        settings = metadata.get("synclaw")
+        if not isinstance(settings, Mapping) or settings.get("synclaw_version") != "v0.1.1":
+            raise _row_error(row_number, "expected metadata.synclaw for v0.1.1")
+        if settings.get("stock") != "eMolecules 2026-12-01 and common reagents":
+            raise _row_error(row_number, "unexpected SynClaw stock")
+        for key in (
+            "target_smiles",
+            "prompt_fingerprint",
+            "excluded_tools",
+            "max_turns",
+            "max_tool_calls",
+            "max_model_len",
+            "max_tokens",
+        ):
+            if settings.get(key) is None:
+                raise _row_error(row_number, f"missing metadata.synclaw.{key}")
+        return
+
+    if "tools" in params and (not isinstance(params["tools"], list) or params["tools"]):
+        raise _row_error(row_number, "direct-answer rows must not expose tools")
+
     if row["method"] != "direct":
         raise _row_error(row_number, f"method must be 'direct', got {row['method']!r}")
     if row["answer_type"] not in {"float", "bool", "string"}:
@@ -85,49 +147,82 @@ def _validate_row(row: Mapping[str, Any], row_number: int) -> None:
     if pattern.groups != 1:
         raise _row_error(row_number, "output_regex must have exactly one capture group")
 
-    params = row["responses_create_params"]
-    if not isinstance(params, Mapping):
-        raise _row_error(row_number, "responses_create_params must be an object")
-    messages = params.get("input")
-    if not isinstance(messages, list) or not messages:
-        raise _row_error(row_number, "responses_create_params.input must be a non-empty list")
-    for message in messages:
-        if not isinstance(message, Mapping):
-            raise _row_error(row_number, "input messages must be objects")
-        if not isinstance(message.get("role"), str) or not isinstance(message.get("content"), str):
-            raise _row_error(row_number, "input messages must have string role and content")
-    if "tools" in params and (not isinstance(params["tools"], list) or params["tools"]):
-        raise _row_error(row_number, "direct-answer rows must not expose tools")
 
-    metadata = row["metadata"]
-    if not isinstance(metadata, Mapping):
-        raise _row_error(row_number, "metadata must be an object")
-    if not isinstance(metadata.get("uuid"), str) or not metadata["uuid"]:
-        raise _row_error(row_number, "metadata.uuid must be a non-empty string")
-    if not isinstance(metadata.get("sources"), list) or not metadata["sources"]:
-        raise _row_error(row_number, "metadata.sources must be a non-empty list")
+def _synclaw_task(row: dict[str, Any]) -> dict[str, Any]:
+    # Keep direct-answer preparation independent of the SynClaw installation.
+    from synclaw.rollout.prompts import DEFAULT_PROMPT_TEMPLATE, DEFAULT_SYSTEM_PROMPT, PROMPT_FINGERPRINT
+
+    from resources_servers.synclaw.dataset import dataset_row
+    from resources_servers.synclaw.task_data import TASK_BUDGET_FIELDS
+
+    settings = row["metadata"]["synclaw"]
+    if settings["prompt_fingerprint"] != PROMPT_FINGERPRINT:
+        raise ValueError(f"SynClaw prompt fingerprint mismatch for {row['uuid']}")
+    task = {
+        "task_id": row["uuid"],
+        "system_prompt": DEFAULT_SYSTEM_PROMPT,
+        "question": DEFAULT_PROMPT_TEMPLATE.format(target_smiles=settings["target_smiles"]),
+        "canonical_target_smiles": row["expected_answer"],
+        **{
+            key: settings[key]
+            for key in ("target_smiles", "excluded_tools", "prompt_fingerprint", *TASK_BUDGET_FIELDS)
+        },
+    }
+    prepared = dataset_row(task, agent_name="synclaw_agent")
+    if prepared["responses_create_params"]["input"] != row["responses_create_params"]["input"]:
+        raise ValueError(f"SynClaw prompt does not match target and budgets for {row['uuid']}")
+    # Gym aggregates each top-level scalar as a single type. A budget may be an
+    # integer or "inf". Keep it in agent_context and metadata, where it is consumed.
+    for field in TASK_BUDGET_FIELDS:
+        del prepared[field]
+    prepared.pop("agent_ref")
+    return row | prepared
 
 
-def _render_rows(dataset: Iterable[Mapping[str, Any]], *, expected_rows: int) -> str:
-    rendered: list[str] = []
+def _validated_rows(
+    dataset: Iterable[Mapping[str, Any]],
+    *,
+    expected_rows: int,
+    families: dict[str, int] | None = None,
+) -> Iterable[dict[str, Any]]:
+    counts = Counter()
     seen_uuids: set[str] = set()
     for row_number, source_row in enumerate(dataset, start=1):
         if not isinstance(source_row, Mapping):
             raise _row_error(row_number, "row must be an object")
         row = dict(source_row)
         _validate_row(row, row_number)
-        uuid = row["metadata"]["uuid"]
+        uuid = row["uuid"]
         if uuid in seen_uuids:
             raise _row_error(row_number, f"duplicate uuid {uuid!r}")
         seen_uuids.add(uuid)
-        # Collation assigns the configured agent. Preserve prompts, numeric
-        # precision, extraction regexes, match rules, licenses, and provenance.
+        family = row["question_family"]
+        counts[family] += 1
+        # Gym routes by the declaring dataset. Never trust a published agent name.
         row.pop("agent_ref", None)
         row["task_id"] = uuid
-        rendered.append(json.dumps(row, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n")
-    if len(rendered) != expected_rows:
-        raise ValueError(f"Litmus-Bench held-out data has {len(rendered)} rows; expected {expected_rows}")
-    return "".join(rendered)
+        yield row
+    if counts.total() != expected_rows:
+        raise ValueError(f"Litmus-Bench data has {counts.total()} rows; expected {expected_rows}")
+    if families is not None and counts != families:
+        raise ValueError(f"Litmus-Bench question family counts are {dict(counts)}; expected {families}")
+
+
+def _render_row(row: dict[str, Any]) -> str:
+    if row["question_family"] == TIER7:
+        row = _synclaw_task(row)
+    return json.dumps(row, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n"
+
+
+def _render_rows(
+    dataset: Iterable[Mapping[str, Any]],
+    *,
+    expected_rows: int,
+    families: dict[str, int] | None = None,
+    selected: dict[str, int] | None = None,
+) -> str:
+    rows = _validated_rows(dataset, expected_rows=expected_rows, families=families)
+    return "".join(_render_row(row) for row in rows if selected is None or row["question_family"] in selected)
 
 
 def _atomic_write(output_path: Path, content: str) -> None:
@@ -153,13 +248,15 @@ def _selected_families(subset: str | None) -> dict[str, int]:
 
 
 def _source_fingerprint(subset: str | None) -> str:
-    source = [HF_DATASET, RELEASE_FILE, _selected_families(subset), "task_id=metadata.uuid"]
+    source = [HF_DATASET, RELEASE_FILE, _selected_families(subset), "task_id=uuid"]
     return hashlib.sha256(json.dumps(source, sort_keys=True).encode()).hexdigest()
 
 
 def _output_filename(subset: str | None) -> str:
     if subset is None:
         return "litmus-bench_benchmark.jsonl"
+    if subset == "tier7":
+        return "litmus-tier7_benchmark.jsonl"
     if subset == "tier12":
         return "litmus-tier12_benchmark.jsonl"
     return f"adme-tier5-{subset}_benchmark.jsonl"
@@ -179,28 +276,31 @@ def is_prepared_data_current(output_path: str | Path) -> bool:
         return False
 
 
-def prepare(*, subset: str | None = None, source_dir: str | None = None) -> Path:
-    """Materialize all held-out subsets, or one subset, from the Hub or an exact local export."""
-    selected = _selected_families(subset)
-    filename, count, sha256 = RELEASE_FILE
+def _read_release(release: tuple[str, int, str], source_dir: str | None) -> Iterable[dict]:
+    filename, _, sha256 = release
     source = (
         Path(source_dir) / filename
         if source_dir is not None
         else Path(hf_hub_download(repo_id=HF_DATASET, filename=filename, repo_type="dataset"))
     )
-    payload = source.read_bytes()
-    if hashlib.sha256(payload).hexdigest() != sha256:
-        raise ValueError(f"Litmus-Bench source checksum mismatch: {filename}; review the release before updating pins")
-    source_rows = [json.loads(line) for line in payload.splitlines() if line.strip()]
-    # Validate the full release before filtering so unknown or missing families
-    # cannot silently disappear from an individual subset evaluation.
-    _render_rows(source_rows, expected_rows=count)
-    family_counts = Counter(row["question_family"] for row in source_rows)
-    expected_counts = _selected_families(None)
-    if family_counts != expected_counts:
-        raise ValueError(f"Litmus-Bench question family counts are {dict(family_counts)}; expected {expected_counts}")
-    rows = [row for row in source_rows if row["question_family"] in selected]
-    content = _render_rows(rows, expected_rows=sum(selected.values()))
+    with source.open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != sha256:
+            raise ValueError(
+                f"Litmus-Bench source checksum mismatch: {filename}; review the release before updating pins"
+            )
+        stream.seek(0)
+        for line in stream:
+            if line.strip():
+                yield json.loads(line)
+
+
+def prepare(*, subset: str | None = None, source_dir: str | None = None) -> Path:
+    """Prepare direct answers by default. Tier 7 uses a separate agent and verifier."""
+    families = _selected_families(None)
+    selected = _selected_families(subset) if subset is not None else {k: v for k, v in families.items() if k != TIER7}
+    content = _render_rows(
+        _read_release(RELEASE_FILE, source_dir), expected_rows=RELEASE_FILE[1], families=families, selected=selected
+    )
     output_path = DATA_DIR / _output_filename(subset)
     _atomic_write(output_path, content)
     _atomic_write(
@@ -211,9 +311,29 @@ def prepare(*, subset: str | None = None, source_dir: str | None = None) -> Path
         )
         + "\n",
     )
-    print(f"Wrote {len(rows)} Litmus-Bench rows to {output_path}")
+    print(f"Wrote {sum(selected.values())} Litmus-Bench rows to {output_path}")
     return output_path
 
 
+def prepare_train(source_dir: str | None = None) -> None:
+    """Split the shared release into the two datasets declared in config_train.yaml."""
+    outputs: dict[str, list[str]] = {"litmus-direct": [], "litmus-tier7": []}
+    rows = _validated_rows(_read_release(TRAIN_FILE, source_dir), expected_rows=TRAIN_FILE[1], families=TRAIN_COUNTS)
+    for row in rows:
+        name = "litmus-tier7" if row["question_family"] == TIER7 else "litmus-direct"
+        outputs[name].append(_render_row(row))
+    for name, lines in outputs.items():
+        _atomic_write(DATA_DIR / f"{name}_train.jsonl", "".join(lines))
+
+
 if __name__ == "__main__":
-    prepare()
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--train", action="store_true")
+    parser.add_argument("--source-dir")
+    args = parser.parse_args()
+    if args.train:
+        prepare_train(args.source_dir)
+    else:
+        prepare(source_dir=args.source_dir)

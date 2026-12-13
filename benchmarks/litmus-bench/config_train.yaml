@@ -1,0 +1,23 @@
+# Prepare both training datasets before collation (see README).
+config_paths:
+  - resources_servers/litmus_agent/configs/litmus_agent.yaml
+  - resources_servers/synclaw/configs/synclaw.yaml
+  - responses_api_agents/synclaw_agent/configs/synclaw_agent.yaml
+
+litmus_agent_agent:
+  responses_api_agents:
+    simple_agent:
+      datasets:
+        - name: litmus-direct
+          type: train
+          jsonl_fpath: benchmarks/litmus-bench/data/litmus-direct_train.jsonl
+          license: CC-BY-SA-4.0 AND LicenseRef-OpenMDW-1.1
+
+synclaw_agent:
+  responses_api_agents:
+    synclaw_agent:
+      datasets:
+        - name: litmus-tier7
+          type: train
+          jsonl_fpath: benchmarks/litmus-bench/data/litmus-tier7_train.jsonl
+          license: CC BY-SA 4.0

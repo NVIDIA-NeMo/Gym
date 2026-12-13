@@ -20,7 +20,7 @@ The [Litmus-Bench benchmark](../../benchmarks/litmus-bench/README.md) selects
 the released evaluation data and documents its licenses. Its rows use
 `output_regex`, `answer_type`, and optional `match` rules; the verifier keeps
 release selection in the benchmark configuration and preparation code.
-Both server configs register the full training split under
+Both standalone server configs register the v0.2 training split under
 `data/litmus-bench/train.jsonl` with its combined dataset license.
 
 ### What it deliberately is *not*
