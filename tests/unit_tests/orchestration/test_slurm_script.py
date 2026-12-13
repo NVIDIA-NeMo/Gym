@@ -857,14 +857,177 @@ def test_driver_checkout_failure_stops_before_environment_setup(tmp_path: Path, 
     assert not marker.exists()
 
 
-def test_render_driver_entrypoint_puts_uv_on_path_without_env_file():
-    # The uv installer does not write $HOME/.local/bin/env when that directory is
-    # already on PATH, so sourcing it would abort the `set -e` preamble.
+def test_render_driver_entrypoint_puts_run_owned_uv_on_path_without_env_file():
+    # Install uv into a run-owned directory rather than $HOME/.local/bin: Pyxis may reset HOME,
+    # a shared ~/.local/bin may hold an older uv, and UV_UNMANAGED_INSTALL never requires sourcing
+    # an env file that the installer may skip writing.
     out = render_driver_entrypoint("https://github.com/NVIDIA-NeMo/gym", "main", None)
     assert ".local/bin/env" not in out
-    assert 'export PATH="$HOME/.local/bin:$PATH"' in out
-    assert out.index("astral.sh/uv/install.sh") < out.index('export PATH="$HOME/.local/bin:$PATH"')
-    assert out.index('export PATH="$HOME/.local/bin:$PATH"') < out.index("uv venv --seed .venv")
+    assert 'export PATH="$HOME/.local/bin:$PATH"' not in out
+    assert 'UV_UNMANAGED_INSTALL="$GYM_SRC/uv-bin"' in out
+    assert 'export PATH="$GYM_SRC/uv-bin:$PATH"' in out
+    assert out.index("astral.sh/uv/install.sh") < out.index('export PATH="$GYM_SRC/uv-bin:$PATH"')
+    assert out.index('export PATH="$GYM_SRC/uv-bin:$PATH"') < out.index("uv venv --seed .venv")
+
+
+def _run_driver_uv_entrypoint(
+    tmp_path: Path,
+    *,
+    home_uv_version: str | None = "0.11.32",
+    path_uv_version: str | None = None,
+    fresh_uv_version: str | None = "0.13.8",
+    curl_exit_code: int = 0,
+    required_version: str | None = ">=0.13.4",
+    home_dir: Path | None = None,
+    put_home_bin_on_path: bool = False,
+    private_uv: bool = False,
+    record_install_failure: bool = False,
+    failure_file: Path | None = None,
+    check: bool = True,
+) -> tuple[subprocess.CompletedProcess[str], Path]:
+    """Run a rendered driver entrypoint with stub git, curl, and uv binaries."""
+    home = home_dir if home_dir is not None else tmp_path / "home"
+    tools = tmp_path / "tools"
+    tools.mkdir(exist_ok=True)
+
+    def fake_uv_script(version: str) -> str:
+        return (
+            f'#!/bin/bash\ncase "$1" in --version) echo "uv {version}";; venv) mkdir -p .venv/bin; '
+            "printf 'export VIRTUAL_ENV=%q\\n' \"$PWD/.venv\" > .venv/bin/activate;; esac\n"
+        )
+
+    if home_uv_version is not None:
+        (home / ".local/bin").mkdir(parents=True, exist_ok=True)
+        shared = home / ".local/bin/uv"
+        shared.write_text(fake_uv_script(home_uv_version))
+        shared.chmod(0o755)
+
+    if path_uv_version is not None:
+        path_uv = tools / "uv"
+        path_uv.write_text(fake_uv_script(path_uv_version))
+        path_uv.chmod(0o755)
+
+    (tools / "git").write_text(
+        '#!/bin/bash\nif [[ $1 == clone ]]; then mkdir -p "${@: -1}"; '
+        'printf "[tool.uv]\\n%b[project.optional-dependencies]\\nray = []\\n" '
+        + shlex.quote(f'required-version = "{required_version}"\\n' if required_version else "")
+        + ' > "${@: -1}/pyproject.toml"; fi\nexit 0\n'
+    )
+    (tools / "git").chmod(0o755)
+    if not (tools / "python").exists():
+        (tools / "python").symlink_to(sys.executable)
+
+    curl_log = tmp_path / "curl.log"
+    if curl_exit_code != 0:
+        (tools / "curl").write_text(
+            f"#!/bin/bash\necho called >> {shlex.quote(str(curl_log))}\n"
+            f"echo 'curl: ({curl_exit_code}) Could not resolve host' >&2\nexit {curl_exit_code}\n"
+        )
+    else:
+        installer = (
+            'dir="${UV_UNMANAGED_INSTALL:-${UV_INSTALL_DIR:-$HOME/.local/bin}}"; mkdir -p "$dir"; printf %s '
+            + shlex.quote(fake_uv_script(fresh_uv_version or "0.13.8"))
+            + ' > "$dir/uv"; chmod +x "$dir/uv"'
+        )
+        (tools / "curl").write_text(
+            f"#!/bin/bash\necho called >> {shlex.quote(str(curl_log))}\necho {shlex.quote(installer)}\n"
+        )
+    (tools / "curl").chmod(0o755)
+
+    report = "echo \"UV=$(command -v uv) VER=$(uv --version | awk '{print $2}') SRC=$GYM_SRC\""
+    out = render_driver_entrypoint(
+        "https://github.com/NVIDIA-NeMo/gym",
+        "main",
+        None,
+        command=report,
+        cleanup=not record_install_failure,
+        record_install_failure=record_install_failure,
+        private_uv=private_uv,
+    )
+    path_parts = [str(tools)]
+    if put_home_bin_on_path:
+        path_parts.insert(0, str(home / ".local/bin"))
+    path_parts.extend(["/usr/bin", "/bin"])
+    env = {"HOME": str(home), "PATH": ":".join(path_parts)}
+    if failure_file is not None:
+        env["GYM_DRIVER_FAILURE_FILE"] = str(failure_file)
+    result = subprocess.run(["bash", "-c", out], env=env, capture_output=True, text=True, check=check)
+    return result, curl_log
+
+
+def test_driver_entrypoint_installs_run_owned_uv_and_ignores_stale_home_uv(tmp_path: Path) -> None:
+    result, curl_log = _run_driver_uv_entrypoint(
+        tmp_path,
+        home_uv_version="0.11.32",
+        fresh_uv_version="0.13.8",
+        required_version=">=0.13.4",
+        put_home_bin_on_path=True,
+    )
+    fields = dict(part.split("=", 1) for part in result.stdout.split())
+    assert curl_log.exists()
+    assert fields["UV"] == f"{fields['SRC']}/uv-bin/uv"
+    assert fields["VER"] == "0.13.8"
+    # The shared ~/.local/bin/uv is left untouched and never used.
+    assert "0.11.32" in (tmp_path / "home/.local/bin/uv").read_text()
+
+
+def test_driver_entrypoint_succeeds_when_pyxis_resets_home_to_unwritable_path(tmp_path: Path) -> None:
+    result, _ = _run_driver_uv_entrypoint(
+        tmp_path,
+        home_uv_version=None,
+        fresh_uv_version="0.13.8",
+        required_version=">=0.13.4",
+        home_dir=tmp_path / "nonexistent-pyxis-home",
+    )
+    fields = dict(part.split("=", 1) for part in result.stdout.split())
+    assert fields["UV"] == f"{fields['SRC']}/uv-bin/uv"
+    assert fields["VER"] == "0.13.8"
+    assert not (tmp_path / "nonexistent-pyxis-home").exists()
+
+
+def test_driver_entrypoint_falls_back_to_compliant_uv_on_path_when_installer_is_unreachable(tmp_path: Path) -> None:
+    result, _ = _run_driver_uv_entrypoint(
+        tmp_path,
+        home_uv_version=None,
+        path_uv_version="0.13.8",
+        curl_exit_code=6,
+        required_version=">=0.13.4",
+    )
+    fields = dict(part.split("=", 1) for part in result.stdout.split())
+    assert fields["UV"] == str(tmp_path / "tools/uv")
+    assert fields["VER"] == "0.13.8"
+
+
+def test_driver_entrypoint_rejects_uv_older_than_checkout_requires(tmp_path: Path) -> None:
+    failure_file = tmp_path / "driver.failure"
+    result, _ = _run_driver_uv_entrypoint(
+        tmp_path,
+        home_uv_version="0.11.32",
+        fresh_uv_version="0.11.32",
+        required_version=">=0.13.4",
+        record_install_failure=True,
+        failure_file=failure_file,
+        check=False,
+    )
+    assert result.returncode != 0
+    combined = result.stdout + result.stderr
+    assert "uv 0.11.32" in combined and "0.13.4" in combined and "older" in combined
+    assert "UV=" not in result.stdout
+    assert failure_file.read_text().strip() == "driver_install_failed"
+
+
+def test_private_uv_prefers_newer_uv_on_path_over_stale_home_local_bin(tmp_path: Path) -> None:
+    result, curl_log = _run_driver_uv_entrypoint(
+        tmp_path,
+        home_uv_version="0.11.32",
+        path_uv_version="0.13.8",
+        required_version=">=0.13.4",
+        private_uv=True,
+    )
+    fields = dict(part.split("=", 1) for part in result.stdout.split())
+    assert fields["UV"] == f"{fields['SRC']}/uv-bin/uv"
+    assert fields["VER"] == "0.13.8"
+    assert not curl_log.exists()
 
 
 def _run_private_uv_entrypoint(
@@ -1016,9 +1179,11 @@ def test_a_private_uv_reader_never_bases_its_venv_on_a_shared_python_on_path(tmp
     assert "managed installations" in result.stderr, result.stderr
 
 
-def test_the_driver_entrypoint_keeps_the_shared_uv_install() -> None:
+def test_the_driver_entrypoint_uses_run_owned_uv_without_overriding_cache() -> None:
     out = render_driver_entrypoint("https://github.com/NVIDIA-NeMo/gym", "main", None)
-    assert "UV_CACHE_DIR" not in out and "uv-bin" not in out
+    assert 'UV_UNMANAGED_INSTALL="$GYM_SRC/uv-bin"' in out
+    assert 'export PATH="$GYM_SRC/uv-bin:$PATH"' in out
+    assert "UV_CACHE_DIR" not in out and "UV_PYTHON_INSTALL_DIR" not in out
 
 
 def test_render_driver_entrypoint_installs_git_if_missing():
@@ -1448,6 +1613,119 @@ def test_resolve_env_runtime_marker_alongside_literal():
     out = _resolve_env({"LIT": "val", "RUN": "runtime:NEL_INVOCATION_ID"})
     assert "LIT=val" in out
     assert "RUN=${NEL_INVOCATION_ID}" in out
+
+
+def test_resolve_env_path_preserves_host_slurm_directories(tmp_path: Path) -> None:
+    slurm_bin = tmp_path / "slurm" / "bin"
+    slurm_sbin = tmp_path / "slurm" / "sbin"
+    custom_bin = tmp_path / "custom uv"
+    for directory in (slurm_bin, slurm_sbin, custom_bin):
+        directory.mkdir(parents=True)
+    fake_srun = slurm_bin / "srun"
+    fake_srun.write_text('#!/bin/bash\nprintf "%s\\n" "$PATH"\n')
+    fake_srun.chmod(0o755)
+
+    prefix = _resolve_env({"PATH": f"{custom_bin}:/usr/local/bin"})
+    host_path = f"{slurm_bin}:{slurm_sbin}:/usr/bin:/bin"
+    result = subprocess.run(
+        ["/bin/bash", "-c", f"{prefix}srun"],
+        env={"PATH": host_path},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    resolved_dirs = result.stdout.strip().split(":")
+    assert resolved_dirs[:2] == [str(custom_bin), "/usr/local/bin"]
+    assert str(slurm_bin) in resolved_dirs
+    assert str(slurm_sbin) in resolved_dirs
+    # Empty literal PATH and runtime:PATH preserve host PATH without adding empty ':' segments.
+    assert _resolve_env({"PATH": ""}) == 'env PATH="${PATH:-}" '
+    assert _resolve_env({"PATH": "runtime:PATH"}) == 'env PATH="${PATH:-}" '
+
+
+@pytest.mark.parametrize(
+    ("extra_env", "expected_prefix"),
+    [
+        ({"CUSTOM_PATH": "/opt/uv/bin"}, ["/opt/uv/bin"]),
+        ({"CUSTOM_PATH": ""}, []),
+        ({}, []),
+    ],
+)
+def test_resolve_env_runtime_path_preserves_host_path_without_empty_segments(
+    tmp_path: Path, extra_env: dict[str, str], expected_prefix: list[str]
+) -> None:
+    slurm_bin = tmp_path / "slurm" / "bin"
+    slurm_bin.mkdir(parents=True)
+    fake_srun = slurm_bin / "srun"
+    fake_srun.write_text('#!/bin/bash\nprintf "%s\\n" "$PATH"\n')
+    fake_srun.chmod(0o755)
+
+    prefix = _resolve_env({"PATH": "runtime:CUSTOM_PATH"})
+    host_path = f"{slurm_bin}:/usr/bin:/bin"
+    result = subprocess.run(
+        ["/bin/bash", "-eu", "-c", f"{prefix}srun"],
+        env={"PATH": host_path, **extra_env},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    resolved_dirs = result.stdout.strip().split(":")
+    assert "" not in resolved_dirs
+    assert resolved_dirs == [*expected_prefix, str(slurm_bin), "/usr/bin", "/bin"]
+
+
+def test_build_sbatch_script_driver_env_path_keeps_srun_and_slurm_dirs(tmp_path: Path) -> None:
+    slurm_bin = tmp_path / "slurm" / "bin"
+    slurm_sbin = tmp_path / "slurm" / "sbin"
+    custom_bin = tmp_path / "custom" / "bin"
+    for directory in (slurm_bin, slurm_sbin, custom_bin):
+        directory.mkdir(parents=True)
+    captured = tmp_path / "driver_path.txt"
+    fake_srun = slurm_bin / "srun"
+    fake_srun.write_text(
+        f'#!/bin/bash\ncase "$*" in *logs/driver-*) printf "%s\\n" "$PATH" > {shlex.quote(str(captured))}; exit 0 ;; '
+        "*) exec sleep 60 ;; esac\n"
+    )
+    fake_srun.chmod(0o755)
+    fake_curl = slurm_bin / "curl"
+    fake_curl.write_text("#!/bin/bash\nexit 0\n")
+    fake_curl.chmod(0o755)
+
+    config = SubmitConfig.model_validate(
+        {
+            "services": {"vllm_model": {"type": "vllm", "container": "vllm:latest", "model": "org/model"}},
+            "compute": {"cluster": {"type": "slurm", "account": "acct"}},
+            "driver": {
+                "container": "gym:latest",
+                "benchmarks": {"b": {"run": {}}},
+                "env": {"PATH": f"lit:{custom_bin}:/usr/bin:/bin"},
+            },
+            "job": {"output_path": str(tmp_path)},
+            "otel": {"enabled": False},
+        }
+    )
+    script = build_sbatch_script(config, "b", config.driver.benchmarks["b"], config.compute["cluster"], tmp_path)
+    (tmp_path / "job.sh").write_text(script)
+    with (tmp_path / "job.out").open("w") as out:
+        process = subprocess.Popen(
+            ["/bin/bash", "job.sh"],
+            stdout=out,
+            stderr=subprocess.STDOUT,
+            cwd=tmp_path,
+            env={"PATH": f"{slurm_bin}:{slurm_sbin}:/usr/bin:/bin", "SLURM_JOB_ID": "1"},
+            start_new_session=True,
+        )
+        try:
+            returncode = process.wait(timeout=30)
+        finally:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+
+    assert returncode == 0, (tmp_path / "job.out").read_text()
+    resolved_dirs = captured.read_text().strip().split(":")
+    assert resolved_dirs[0] == str(custom_bin)
+    assert str(slurm_bin) in resolved_dirs
+    assert str(slurm_sbin) in resolved_dirs
 
 
 # ---------------------------------------------------------------------------
