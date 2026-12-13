@@ -1339,6 +1339,137 @@ sleep() { "$TEST_SLEEP" 0.01; }
                 self.assertEqual(argv[argv.index("--data-parallel-start-rank") + 1], "4")
                 self.assertEqual(argv[argv.index("--data-parallel-address") + 1], "node6")
 
+    def test_nt4_bf16_prefill_group_with_four_decode_groups(self) -> None:
+        """Execute every node's command: TP1/DP8 prefill and four separate TP1/DP8 decode groups."""
+        recipe = yaml.safe_load((SCRIPT.parent / "build_container_configs/nemotron_4_super_bf16.yaml").read_text())
+        config = SCRIPT.parent / "vllm_configs/nemotron_4_super_bf16.sh"
+        env = {key: str(value) for key, value in recipe["shared_run_warmup_env_vars"].items()}
+        env.update(
+            VLLM_CONFIG=str(config),
+            NUM_NODES="10",
+            NUM_PREFILL_NODES="2",
+            NUM_DECODE_NODES="8",
+            ALL_NODES=" ".join(f"node{i}" for i in range(10)),
+            SEGMENT="10",
+        )
+        self.assertEqual(env["VLLM_PD_DEPLOYMENT_MODE"], "independent")
+        self.assertEqual(env["ROUTER_INTRA_NODE_DATA_PARALLEL_SIZE"], "1")
+        endpoints = [f"http://node{i}:8001" for i in range(10)]
+        decode_groups: dict[str, list[int]] = {}
+        for rank in range(10):
+            with self.subTest(rank=rank):
+                status, stdout, stderr, recorded = self.run_independent_services(
+                    mode="pd", rank=rank, engines_per_node=1, config_path=config, env_overrides=env
+                )
+                self.assertEqual(status, 7, stderr)
+                [argv] = [args for key, args in recorded.items() if key.startswith("engine-")]
+                device, host, nixl_port, *args = argv
+
+                def value(option: str) -> str:
+                    return args[max(i for i, arg in enumerate(args) if arg == option) + 1]
+
+                is_prefill = rank < 2
+                head = f"node{rank // 2 * 2}"
+                start_rank = rank % 2 * 4
+                self.assertEqual(device, "GPU-d,GPU-b,GPU-a,GPU-c")
+                self.assertEqual(host, f"node{rank}")
+                self.assertEqual(nixl_port, "5600" if is_prefill else "5700")
+                self.assertEqual(value("--tensor-parallel-size"), "1")
+                self.assertEqual(value("--data-parallel-size"), "8")
+                self.assertEqual(value("--data-parallel-size-local"), "4")
+                self.assertEqual(value("--data-parallel-start-rank"), str(start_rank))
+                self.assertEqual(value("--data-parallel-address"), head)
+                self.assertEqual(value("--data-parallel-rpc-port"), "13345" if is_prefill else "13346")
+                self.assertEqual(value("--host"), host)
+                self.assertEqual(value("--port"), "8001")
+                self.assertEqual(value("--dtype"), "bfloat16")
+                self.assertEqual(value("--moe-backend"), "flashinfer_trtllm")
+                self.assertIn("--enable-expert-parallel", args)
+                self.assertNotIn("--headless", args)
+                self.assertNotIn("--quantization", args)
+                self.assertNotIn("--dwdp-config", args)
+                transfer = json.loads(value("--kv-transfer-config"))
+                self.assertEqual(transfer["kv_role"], "kv_producer" if is_prefill else "kv_consumer")
+                self.assertIn(f"{'Prefill' if is_prefill else 'Decode'} DP group head={head}", stdout)
+                if not is_prefill:
+                    decode_groups.setdefault(head, []).extend(range(start_rank, start_rank + 4))
+                if rank == 0:
+                    self.assert_router_arguments(recorded["router"], endpoints[:2], endpoints[2:])
+                else:
+                    self.assertNotIn("router", recorded)
+        self.assertEqual(decode_groups, {f"node{i}": list(range(8)) for i in (2, 4, 6, 8)})
+
+        command, _, batch, calls = self.capture_submission(env=env)
+        self.assertIn("--nodes=10", calls[0])
+        self.assertIn("--segment=10", calls[0])
+        # Hybrid DP exposes one API per node, so both nodes of every group are scraped and warmed.
+        start = 'read -r -a nodes <<< "$ALL_NODES"'
+        setup = start + command.split(start, 1)[1].split("gym_config_args+=(--config", 1)[0]
+        path = Path(self.workdir) / "metrics.yaml"
+        status, _, stderr = self.run_shell(setup, env=env | {"inference_metrics_config": str(path)})
+        self.assertEqual(status, 0, stderr)
+        self.assertEqual(
+            yaml.safe_load(path.read_text())["inference_metrics"]["endpoints"],
+            {f"node{i}": f"{url}/metrics" for i, url in enumerate(endpoints)},
+        )
+        setup = "cache_urls=()" + batch.split("cache_urls=()", 1)[1].split("    python3 -c", 1)[0]
+        status, stdout, stderr = self.run_shell(
+            'read -r -a nodes <<< "$ALL_NODES"\n' + setup + '\nprintf "%s\\n" "${cache_urls[@]}"', env=env
+        )
+        self.assertEqual(status, 0, stderr)
+        self.assertEqual(stdout.splitlines(), endpoints)
+
+    def test_prefill_dp_group_argument_forms_and_local_ranks(self) -> None:
+        config = Path(self.workdir) / "prefill-dp.sh"
+        for args in (
+            "--data-parallel-size 8 --data-parallel-size-local 4",
+            "--data-parallel-size=8 --data-parallel-size-local=4",
+            "-dp 8 -dpl 4",
+        ):
+            with self.subTest(args=args):
+                config.write_text(
+                    f"VLLM_COMMON_ARGS=(--data-parallel-size 1)\nVLLM_PREFILL_ARGS=({args})\nVLLM_DECODE_ARGS=()\n"
+                )
+                status, _, stderr, recorded = self.run_independent_services(
+                    mode="pd",
+                    rank=3,
+                    engines_per_node=1,
+                    config_path=config,
+                    env_overrides={
+                        "NUM_NODES": "8",
+                        "NUM_PREFILL_NODES": "4",
+                        "NUM_DECODE_NODES": "4",
+                        "ALL_NODES": " ".join(f"node{i}" for i in range(8)),
+                    },
+                )
+                self.assertEqual(status, 7, stderr)
+                [argv] = recorded.values()
+                self.assertEqual(argv[argv.index("--data-parallel-start-rank") + 1], "4")
+                self.assertEqual(argv[argv.index("--data-parallel-address") + 1], "node2")
+                self.assertEqual(argv[argv.index("--data-parallel-rpc-port") + 1], "13345")
+
+    def test_prefill_dp_groups_reject_invalid_layouts_before_launch(self) -> None:
+        config = Path(self.workdir) / "invalid-prefill-dp.sh"
+        for args, overrides, error in (
+            ("-dp 8 -dpl 4", {"NUM_PREFILL_NODES": "3"}, "NUM_PREFILL_NODES must be a multiple"),
+            ("-dp 8 -dpl 4", {"ROUTER_INTRA_NODE_DATA_PARALLEL_SIZE": "8"}, "vLLM balances local ranks"),
+            ("-dp 3 -dpl 2", {}, "must be a multiple of data-parallel-size-local"),
+            ("-dp 1 -dpl 2", {}, "must be a multiple of data-parallel-size-local"),
+            ("-dp 8 -dpl 0", {}, "must be positive integers"),
+            ("-dp 8 -dpl", {}, "must be positive integers"),
+        ):
+            with self.subTest(args=args, overrides=overrides):
+                config.write_text(f"VLLM_COMMON_ARGS=()\nVLLM_PREFILL_ARGS=({args})\nVLLM_DECODE_ARGS=()\n")
+                env = {"VLLM_CONFIG": str(config), "NUM_PREFILL_NODES": "2"} | overrides
+                _, command = self.generate_commands(env=env)
+                status, stdout, stderr = self.run_shell(
+                    "vllm() { echo UNEXPECTED_LAUNCH; }; vllm-router() { echo UNEXPECTED_LAUNCH; };\n" + command,
+                    env=env,
+                )
+                self.assertEqual(status, 1, stderr)
+                self.assertIn(error, stderr)
+                self.assertNotIn("UNEXPECTED_LAUNCH", stdout)
+
     def test_decode_dp_groups_reject_invalid_sizes(self) -> None:
         config = Path(self.workdir) / "invalid-decode-dp.sh"
         for args, error in (

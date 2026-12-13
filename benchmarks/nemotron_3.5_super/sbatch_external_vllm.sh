@@ -49,6 +49,9 @@ set -euo pipefail
 # DP address/port and starting ranks automatically. Keep router intra-node DP at 1.
 # Decode nodes form consecutive groups of DP size / local DP size nodes. For example,
 # NUM_DECODE_NODES=6 with DP2/local DP1 launches three independent two-node groups.
+# Prefill supports the same grouping independently: BF16 TP1/DP8/local DP4 with
+# NUM_PREFILL_NODES=2 NUM_DECODE_NODES=8 forms one prefill and four decode groups.
+# Use independent mode, one engine per node in each pool, and router intra-node DP=1.
 # SAVE_WARMED_CONTAINER=/shared/images/warmed.sqsh runs startup only (omit eval args),
 # collects all nodes' FlashInfer autotuning caches, compiled JIT modules, CuTe-DSL
 # file caches, and vLLM startup plans inside one image, exports it, and exits.
@@ -203,8 +206,8 @@ if [[ "$VLLM_AGGREGATED_MULTINODE" != 0 && "${VLLM_ENGINES_PER_NODE:-1}" != 1 ]]
     echo "VLLM_AGGREGATED_MULTINODE requires VLLM_ENGINES_PER_NODE=1" >&2
     exit 1
 fi
-# Independent mode starts one TP replica, two TP2 replicas, or four TP1 replicas per node. Coupled mode
-# forms one multi-node DP/EP engine per tier for models that cannot fit per node.
+# Independent mode supports per-node replicas or separate DP/EP groups in each pool.
+# Coupled mode forms one multi-node DP/EP engine spanning each entire pool.
 VLLM_PD_DEPLOYMENT_MODE="${VLLM_PD_DEPLOYMENT_MODE:-independent}"
 SLURM_COMMENT="${SLURM_COMMENT:-}"
 OPENSANDBOX_DOMAIN="${OPENSANDBOX_DOMAIN:-}"
@@ -524,60 +527,77 @@ fi
 this_node_hostname=\$(hostname)
 read -r -a nodes <<< "\$ALL_NODES"
 
-# Form independent decode DP groups from consecutive nodes after the prefill pool.
+# Form independent DP groups within each pool using its model-configured sizes.
 # Each node serves its local ranks; router endpoints, readiness, and metrics cover every node.
 # Multiple independent engines deliberately replace the model's DP arguments,
 # and coupled mode manages both tiers' ranks separately below.
-decode_distributed_args=()
-if [[ "$VLLM_MODE" == pd && "$VLLM_PD_DEPLOYMENT_MODE" == independent ]] && \
-    (( $VLLM_DECODE_ENGINES_PER_NODE == 1 )); then
-    decode_dp_size=1
-    decode_dp_local=""
-    decode_dp_option=""
-    for arg in \${VLLM_COMMON_ARGS[@]+"\${VLLM_COMMON_ARGS[@]}"} \${VLLM_DECODE_ARGS[@]+"\${VLLM_DECODE_ARGS[@]}"}; do
-        if [[ -n "\$decode_dp_option" ]]; then
-            printf -v "\$decode_dp_option" '%s' "\$arg"
-            decode_dp_option=""
+configure_pd_group() {
+    local role=\$1 pool_nodes=\$2 first_node=\$3 rpc_port=\$4 engines=\$5
+    shift 5
+    pd_distributed_args=()
+    if (( engines != 1 )); then
+        return
+    fi
+    local dp_size=1 dp_local="" dp_option="" arg
+    local nodes_per_group node_index group_head start_rank
+    local pool_setting=NUM_DECODE_NODES
+    if [[ "\$role" == Prefill ]]; then
+        pool_setting=NUM_PREFILL_NODES
+    fi
+    for arg in "\$@"; do
+        if [[ -n "\$dp_option" ]]; then
+            printf -v "\$dp_option" '%s' "\$arg"
+            dp_option=""
             continue
         fi
         case "\$arg" in
-            (--data-parallel-size|-dp) decode_dp_option=decode_dp_size ;;
-            (--data-parallel-size=*|-dp=*) decode_dp_size=\${arg#*=} ;;
-            (--data-parallel-size-local|-dpl) decode_dp_option=decode_dp_local ;;
-            (--data-parallel-size-local=*|-dpl=*) decode_dp_local=\${arg#*=} ;;
+            (--data-parallel-size|-dp) dp_option=dp_size ;;
+            (--data-parallel-size=*|-dp=*) dp_size=\${arg#*=} ;;
+            (--data-parallel-size-local|-dpl) dp_option=dp_local ;;
+            (--data-parallel-size-local=*|-dpl=*) dp_local=\${arg#*=} ;;
         esac
     done
-    decode_dp_local=\${decode_dp_local:-\$decode_dp_size}
-    if [[ -n "\$decode_dp_option" || ! "\$decode_dp_size" =~ ^[1-9][0-9]*$ || ! "\$decode_dp_local" =~ ^[1-9][0-9]*$ ]]; then
-        echo 'ERROR: Decode DP sizes must be positive integers.' >&2
+    dp_local=\${dp_local:-\$dp_size}
+    if [[ -n "\$dp_option" || ! "\$dp_size" =~ ^[1-9][0-9]*$ || ! "\$dp_local" =~ ^[1-9][0-9]*$ ]]; then
+        echo "ERROR: \$role DP sizes must be positive integers." >&2
         exit 1
     fi
-    if (( decode_dp_size < decode_dp_local || decode_dp_size % decode_dp_local != 0 )); then
-        echo 'ERROR: Decode data-parallel-size must be a multiple of data-parallel-size-local.' >&2
+    if (( dp_size < dp_local || dp_size % dp_local != 0 )); then
+        echo "ERROR: \$role data-parallel-size must be a multiple of data-parallel-size-local." >&2
         exit 1
     fi
-    if (( decode_dp_size > decode_dp_local )); then
-        decode_nodes_per_group=\$(( decode_dp_size / decode_dp_local ))
-        if (( $NUM_DECODE_NODES % decode_nodes_per_group != 0 )); then
-            echo 'ERROR: NUM_DECODE_NODES must be a multiple of the decode DP group node count.' >&2
+    if (( dp_size > dp_local )); then
+        nodes_per_group=\$(( dp_size / dp_local ))
+        if (( pool_nodes % nodes_per_group != 0 )); then
+            echo "ERROR: \$pool_setting must be a multiple of the \$role DP group node count." >&2
             exit 1
         fi
         if [[ "$ROUTER_INTRA_NODE_DATA_PARALLEL_SIZE" != 1 ]]; then
-            echo 'ERROR: Multi-node decode DP requires ROUTER_INTRA_NODE_DATA_PARALLEL_SIZE=1; vLLM balances local ranks.' >&2
+            echo "ERROR: Multi-node \$role DP requires ROUTER_INTRA_NODE_DATA_PARALLEL_SIZE=1; vLLM balances local ranks." >&2
             exit 1
         fi
-        if (( SLURM_PROCID >= $NUM_PREFILL_NODES )); then
-            decode_node_index=\$(( SLURM_PROCID - $NUM_PREFILL_NODES ))
-            decode_group_head=\$(( $NUM_PREFILL_NODES + decode_node_index / decode_nodes_per_group * decode_nodes_per_group ))
-            decode_start_rank=\$(( decode_node_index % decode_nodes_per_group * decode_dp_local ))
-            decode_distributed_args=(
-                --data-parallel-start-rank "\$decode_start_rank"
-                --data-parallel-address "\${nodes[decode_group_head]}"
-                --data-parallel-rpc-port $DECODE_DP_RPC_PORT
+        if (( SLURM_PROCID >= first_node && SLURM_PROCID < first_node + pool_nodes )); then
+            node_index=\$(( SLURM_PROCID - first_node ))
+            group_head=\$(( first_node + node_index / nodes_per_group * nodes_per_group ))
+            start_rank=\$(( node_index % nodes_per_group * dp_local ))
+            pd_distributed_args=(
+                --data-parallel-start-rank "\$start_rank"
+                --data-parallel-address "\${nodes[group_head]}"
+                --data-parallel-rpc-port "\$rpc_port"
             )
-            echo "Decode DP group head=\${nodes[decode_group_head]} start_rank=\$decode_start_rank size=\$decode_dp_size local_size=\$decode_dp_local"
+            echo "\$role DP group head=\${nodes[group_head]} start_rank=\$start_rank size=\$dp_size local_size=\$dp_local"
         fi
     fi
+}
+prefill_distributed_args=()
+decode_distributed_args=()
+if [[ "$VLLM_MODE" == pd && "$VLLM_PD_DEPLOYMENT_MODE" == independent ]]; then
+    configure_pd_group Prefill $NUM_PREFILL_NODES 0 $PREFILL_DP_RPC_PORT $VLLM_PREFILL_ENGINES_PER_NODE \
+        \${VLLM_COMMON_ARGS[@]+"\${VLLM_COMMON_ARGS[@]}"} \${VLLM_PREFILL_ARGS[@]+"\${VLLM_PREFILL_ARGS[@]}"}
+    prefill_distributed_args=(\${pd_distributed_args[@]+"\${pd_distributed_args[@]}"})
+    configure_pd_group Decode $NUM_DECODE_NODES $NUM_PREFILL_NODES $DECODE_DP_RPC_PORT $VLLM_DECODE_ENGINES_PER_NODE \
+        \${VLLM_COMMON_ARGS[@]+"\${VLLM_COMMON_ARGS[@]}"} \${VLLM_DECODE_ARGS[@]+"\${VLLM_DECODE_ARGS[@]}"}
+    decode_distributed_args=(\${pd_distributed_args[@]+"\${pd_distributed_args[@]}"})
 fi
 
 # Form independent aggregated DP groups from consecutive nodes. Each node serves
@@ -1382,6 +1402,7 @@ if not isinstance(config, dict) or config.get("kv_connector") != "MooncakeStoreC
         VLLM_NIXL_SIDE_CHANNEL_HOST=\$this_node_hostname \
         VLLM_NIXL_SIDE_CHANNEL_PORT=$PREFILL_VLLM_NIXL_SIDE_CHANNEL_PORT \
         serve_prefill $WORKER_SERVER_PORT "$MODEL" --served-model-name "$MODEL_NAME" "\${VLLM_COMMON_ARGS[@]}" "\${VLLM_PREFILL_ARGS[@]}" \
+            \${prefill_distributed_args[@]+"\${prefill_distributed_args[@]}"} \
             --host \$this_node_hostname \
             --port $WORKER_SERVER_PORT
     else

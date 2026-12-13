@@ -7,7 +7,7 @@
 # Hidden-state-only ReplaySSM uses a 16-token buffer on both pools.
 NUM_SPECULATIVE_TOKENS="${NUM_SPECULATIVE_TOKENS:-7}"
 # Four local ranks per decode node: 8 spans two nodes; 16 spans four nodes.
-# The coupled launcher overrides this with the full decode pool's DP size.
+# Independent mode repeats groups of this size across the decode pool.
 VLLM_DECODE_DP_SIZE="${VLLM_DECODE_DP_SIZE:-8}"
 
 # Use the checkpoint's sparse-attention settings and built-in Rust parsers.
@@ -64,7 +64,7 @@ VLLM_COMMON_ARGS=(
     --model-loader-extra-config '{"enable_multithread_load":false}'
 )
 
-# Each two-node pool runs TP1 x DP8/EP8, with four DP ranks per node.
+# Prefill runs TP1 x DP8/EP8 across two nodes, with four DP ranks and one API per node.
 # Keep MTP metadata but disable drafting for prefill batches of 1–1024 requests.
 VLLM_PREFILL_ARGS=(
     --enable-expert-parallel

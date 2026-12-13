@@ -16,11 +16,13 @@ mooncake: null
 
 shared_run_warmup_env_vars:
   VLLM_CONFIG: benchmarks/nemotron_3.5_super/vllm_configs/nemotron_4_super_bf16.sh
-  VLLM_PD_DEPLOYMENT_MODE: coupled
+  VLLM_PD_DEPLOYMENT_MODE: independent
   VLLM_PREFILL_ENGINES_PER_NODE: 1
   VLLM_DECODE_ENGINES_PER_NODE: 1
-  # Each pool's API exposes all eight DP ranks to cache-aware routing.
-  ROUTER_INTRA_NODE_DATA_PARALLEL_SIZE: 8
+  # One two-node TP1/DP8 prefill group. Decode repeats two-node TP1/DP8 groups:
+  # NUM_DECODE_NODES=8 gives four groups. Every node's API balances its four local ranks.
+  VLLM_DECODE_DP_SIZE: 8
+  ROUTER_INTRA_NODE_DATA_PARALLEL_SIZE: 1
 
 run:
   env:
