@@ -160,7 +160,7 @@ def _with_subagent_turn(record: dict, *, answer: str | None) -> dict:
 _SUBAGENT_CALLS = [_call(), _call(model_call_id="c2", call_index=1)]
 
 
-@pytest.mark.parametrize("answer,hollow", [(None, [{"turn": 1}]), ("done", [])])
+@pytest.mark.parametrize("answer,hollow", [(None, [{"turn": 1, "invocation_id": "child"}]), ("done", [])])
 def test_an_empty_turn_of_a_subagent_is_its_own_finding(tmp_path: Path, answer: str | None, hollow: list) -> None:
     """A sub-agent's empty turn is `subagent_turn_hollow`, never `agent_turn_hollow`, and makes the rollout
     unhealthy as the root's empty turn does."""

@@ -692,11 +692,14 @@ def _agent_turn_hollow(
                 # This turn cannot be judged; the others still are.
                 unavailable = error
                 continue
+        # Turn numbers restart in each invocation, so a sub-agent's finding also names its invocation.
+        invocation_id = turn.get("invocation_id")
+        locator = step.locator | {"invocation_id": invocation_id} if subagent else step.locator
         findings.append(
             Finding(
                 check=check,
                 subject=subject,
-                locator=step.locator,
+                locator=locator,
                 detail={"reason": "agent turn has no message or tool calls"},
             )
         )
