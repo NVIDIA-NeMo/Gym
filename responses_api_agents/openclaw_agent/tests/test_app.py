@@ -300,8 +300,7 @@ class TestParseOpenclawSession:
         transcript = "".join(json.dumps(event, ensure_ascii=False) + "\r\n" for event in events)
 
         assert parse_openclaw_session_events(transcript) == events
-        call, result, answer = parse_openclaw_session(transcript)
-        assert (call.call_id, call.name) == ("c1", "read")
+        result, answer = parse_openclaw_session(transcript)
         assert result.output == text
         assert answer.content[0].text == text
 
@@ -336,53 +335,48 @@ class TestParseOpenclawSession:
         assert items[1].summary[0].text == "need a tool"
 
     @pytest.mark.parametrize("include_input", [False, True])
-    def test_result_of_a_dropped_call_gets_its_call_back(self, include_input: bool) -> None:
-        events = [
-            {"type": "message", "message": {"role": "user", "content": "solve this"}},
+    @pytest.mark.parametrize("error_first", [False, True])
+    def test_result_of_a_dropped_call_gets_its_call_back(self, include_input: bool, error_first: bool) -> None:
+        # The model asked for `read` and `str_replace` in one turn; OpenClaw saved only the `read` call.
+        results = [
             {
-                "type": "message",
-                "message": {
-                    "role": "assistant",
-                    "content": [
-                        {"type": "text", "text": "two calls"},
-                        {"type": "toolCall", "id": "known", "name": "read", "arguments": {"path": "a"}},
-                    ],
-                },
+                "role": "toolResult",
+                "toolCallId": "known",
+                "toolName": "read",
+                "content": [{"type": "text", "text": "file a"}],
             },
             {
-                "type": "message",
-                "message": {
-                    "role": "toolResult",
-                    "toolCallId": "dropped",
-                    "toolName": "str_replace",
-                    "isError": True,
-                    "content": [{"type": "text", "text": "Tool str_replace not found"}],
-                },
+                "role": "toolResult",
+                "toolCallId": "dropped",
+                "toolName": "str_replace",
+                "isError": True,
+                "content": [{"type": "text", "text": "Tool str_replace not found"}],
             },
-            {
-                "type": "message",
-                "message": {
-                    "role": "toolResult",
-                    "toolCallId": "known",
-                    "toolName": "read",
-                    "content": [{"type": "text", "text": "file a"}],
-                },
-            },
-            {"type": "message", "message": {"role": "assistant", "content": [{"type": "text", "text": "done"}]}},
         ]
+        messages = [
+            {"role": "user", "content": "solve this"},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "text", "text": "two calls"},
+                    {"type": "toolCall", "id": "known", "name": "read", "arguments": {"path": "a"}},
+                ],
+            },
+            *(reversed(results) if error_first else results),
+            {"role": "assistant", "content": [{"type": "text", "text": "done"}]},
+        ]
+        events = [{"type": "message", "message": message} for message in messages]
 
         items = parse_openclaw_session_items(events, include_input=include_input)
 
         tool_items = [item for item in items if item.type in {"function_call", "function_call_output"}]
+        result_order = ["dropped", "known"] if error_first else ["known", "dropped"]
         assert [(item.type, item.call_id) for item in tool_items] == [
             ("function_call", "known"),
             ("function_call", "dropped"),
-            ("function_call_output", "dropped"),
-            ("function_call_output", "known"),
+            *[("function_call_output", call_id) for call_id in result_order],
         ]
-        restored = tool_items[1]
-        assert (restored.name, restored.arguments) == ("str_replace", "")
-        assert tool_items[2].output == "Tool str_replace not found"
+        assert (tool_items[1].name, tool_items[1].arguments) == ("str_replace", "")
 
         trajectory = transcript_to_atif(
             "solve this",
@@ -391,23 +385,25 @@ class TestParseOpenclawSession:
             agent_name="openclaw",
             agent_version="0",
         )
-        calls = [call for step in trajectory.steps for call in step.tool_calls or []]
-        assert [(call.tool_call_id, call.function_name) for call in calls] == [
+        steps = [step for step in trajectory.steps if step.tool_calls]
+        assert len(steps) == 1
+        assert [(call.tool_call_id, call.function_name) for call in steps[0].tool_calls] == [
             ("known", "read"),
             ("dropped", "str_replace"),
         ]
+        assert sorted(result.source_call_id for result in steps[0].observation.results) == ["dropped", "known"]
 
-    def test_result_without_a_tool_name_gets_no_call(self) -> None:
-        events = [
-            {
-                "type": "message",
-                "message": {
-                    "role": "toolResult",
-                    "toolCallId": "dropped",
-                    "content": [{"type": "text", "text": "no name"}],
-                },
-            },
-        ]
+    @pytest.mark.parametrize(
+        "result",
+        [
+            {"toolName": "read", "content": [{"type": "text", "text": "file a"}]},
+            {"toolName": "read", "isError": True, "content": [{"type": "text", "text": "permission denied"}]},
+            {"isError": True, "content": [{"type": "text", "text": "Tool read not found"}]},
+        ],
+        ids=["successful", "another_error", "no_tool_name"],
+    )
+    def test_any_other_result_without_a_call_gets_no_call(self, result: dict) -> None:
+        events = [{"type": "message", "message": {"role": "toolResult", "toolCallId": "c1", **result}}]
 
         items = parse_openclaw_session_items(events)
 

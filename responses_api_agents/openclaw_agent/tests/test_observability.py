@@ -630,6 +630,55 @@ def _linked(events: list[dict]) -> list[dict]:
     ]
 
 
+def test_a_fork_owns_the_call_openclaw_dropped_from_its_own_entries() -> None:
+    from responses_api_agents.openclaw_agent.app import openclaw_session_conversation
+
+    forked = _spawn_events("spawn-1", 1, {"status": "accepted", "childSessionKey": "fork"})
+    root_events = _linked(forked)
+    fork_events = [
+        _fork_header("entry-1"),
+        *_linked(
+            [
+                forked[0],
+                {
+                    "type": "message",
+                    "id": "entry-3",
+                    "message": {
+                        "role": "assistant",
+                        "responseId": "fork-response",
+                        "content": [{"type": "text", "text": "x"}],
+                    },
+                },
+                {
+                    "type": "message",
+                    "id": "entry-4",
+                    "message": {
+                        "role": "toolResult",
+                        "toolCallId": "dropped",
+                        "toolName": "grep",
+                        "isError": True,
+                        "content": [{"type": "text", "text": "Tool grep not found"}],
+                    },
+                },
+            ]
+        ),
+    ]
+
+    bundle = build_openclaw_observation_tree(
+        [
+            ("root", None, openclaw_session_conversation(root_events), root_events),
+            ("fork", "root", openclaw_session_conversation(fork_events), fork_events),
+        ]
+    )
+
+    assert [
+        (tool.tool_call_id, tool.tool_name, tool.status)
+        for tool in _records(bundle, ToolCallObservation)
+        if tool.invocation_id == "fork"
+    ] == [("dropped", "grep", "failed")]
+    assert not [gap for gap in bundle.gaps if gap.invocation_id == "fork" and gap.code == "tool_result_unowned"]
+
+
 def test_a_fork_does_not_repeat_the_spawns_and_tool_executions_its_transcript_inherits() -> None:
     from responses_api_agents.openclaw_agent.app import openclaw_session_conversation
 

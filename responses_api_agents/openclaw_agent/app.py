@@ -121,6 +121,7 @@ from responses_api_agents.openclaw_agent.observability import (
     build_openclaw_observation_tree,
     build_openclaw_observations,
     discover_openclaw_session_tree,
+    openclaw_dropped_call_name,
     openclaw_model_call_messages,
     openclaw_own_events,
     openclaw_subagent_session_id,
@@ -285,11 +286,14 @@ def parse_openclaw_session_items(events: list[dict[str, Any]], *, include_input:
     """Convert OpenClaw session events into Gym conversation items.
 
     OpenClaw drops a call to a tool it does not know from the assistant message it saves, but saves the
-    error result for it. Such a result gets its call back, named by the result's ``toolName`` and with
-    empty arguments (the session does not keep them), so every result follows a call with its ID.
+    error result for it (see ``openclaw_dropped_call_name``). Such a result gets its call back, named by the
+    result's ``toolName`` and with empty arguments (the session does not keep them). The call goes at the
+    end of the assistant turn it belongs to, before that turn's first result, so the calls of one turn stay
+    together whatever the order of their results.
     """
     output_items: list[Any] = []
     call_ids: set[str] = set()
+    turn_end: int | None = None
     for event in events:
         event_id = event.get("id")
         if event.get("type") != "message":
@@ -405,6 +409,7 @@ def parse_openclaw_session_items(events: list[dict[str, Any]], *, include_input:
                         status="completed",
                     )
                 )
+            turn_end = len(output_items)
 
         elif role == "toolResult":
             call_id = message.get("toolCallId") or (message.get("tool_call_id") if include_input else "") or ""
@@ -417,10 +422,12 @@ def parse_openclaw_session_items(events: list[dict[str, Any]], *, include_input:
                 )
             if include_input and not result_text and message.get("details") is not None:
                 result_text = json.dumps(message["details"], ensure_ascii=False)
-            tool_name = message.get("toolName")
-            if call_id and call_id not in call_ids and isinstance(tool_name, str) and tool_name.strip():
+            tool_name = openclaw_dropped_call_name(message)
+            if call_id and call_id not in call_ids and tool_name is not None:
                 call_ids.add(call_id)
-                output_items.append(
+                position = len(output_items) if turn_end is None else turn_end
+                output_items.insert(
+                    position,
                     NeMoGymResponseFunctionToolCall(
                         arguments="",
                         call_id=call_id,
@@ -428,8 +435,9 @@ def parse_openclaw_session_items(events: list[dict[str, Any]], *, include_input:
                         type="function_call",
                         id=call_id,
                         status="completed",
-                    )
+                    ),
                 )
+                turn_end = position + 1
             output_items.append(
                 NeMoGymFunctionCallOutput(
                     type="function_call_output",

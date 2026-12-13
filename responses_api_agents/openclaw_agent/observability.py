@@ -209,6 +209,24 @@ def openclaw_model_call_messages(events: Iterable[dict[str, Any]]) -> list[dict[
     ]
 
 
+def openclaw_dropped_call_name(message: dict[str, Any]) -> str | None:
+    """Return the tool's name when a tool result is the error for a call to a tool OpenClaw does not know.
+
+    OpenClaw drops such a call from the assistant message it saves and keeps only this result, whose text is
+    ``Tool <name> not found``. Any other result returns ``None``.
+    """
+    name = message.get("toolName")
+    content = message.get("content")
+    text = content if isinstance(content, str) else ""
+    if isinstance(content, list):
+        text = "".join(
+            block.get("text", "") for block in content if isinstance(block, dict) and block.get("type") == "text"
+        )
+    if isinstance(name, str) and name.strip() and text.strip() == f"Tool {name} not found":
+        return name
+    return None
+
+
 def _spawned_sessions(events: Iterable[dict[str, Any]]) -> dict[str, str]:
     """Map each sub-agent session key that an accepted ``sessions_spawn`` result names to that tool call's ID."""
     spawned: dict[str, str] = {}
@@ -394,6 +412,17 @@ def build_openclaw_observations(
             for part in (message["content"] if isinstance(message.get("content"), list) else [])
             if isinstance(part, dict) and part.get("type") == "toolCall" and isinstance(part.get("id"), str)
         ]
+        # The conversation gives the result of a call OpenClaw dropped its call back; the fork owns that call too.
+        saved_calls = {call_id for call_id, _ in visible_tools}
+        for event in events:
+            message = event.get("message") if isinstance(event, dict) else None
+            if not isinstance(message, dict) or event.get("type") != "message" or message.get("role") != "toolResult":
+                continue
+            call_id = message.get("toolCallId") or message.get("tool_call_id")
+            tool_name = openclaw_dropped_call_name(message)
+            if isinstance(call_id, str) and call_id not in saved_calls and tool_name is not None:
+                saved_calls.add(call_id)
+                visible_tools.append((call_id, tool_name))
     response_ids = list(
         dict.fromkeys(
             response_id
