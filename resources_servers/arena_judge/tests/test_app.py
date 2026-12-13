@@ -12,8 +12,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import math
 from unittest.mock import AsyncMock, MagicMock
 
+import pandas as pd
 import pytest
 from pytest import approx, fixture
 
@@ -420,6 +422,22 @@ class TestArenaJudgeServer:
             system_messages = [m for m in request_params.messages if m["role"] == "system"]
             assert len(system_messages) == 1
             assert "generating your own answer" not in system_messages[0]["content"]
+
+
+class TestMleElo:
+    @pytest.mark.parametrize("repetitions", [1, 10])
+    def test_unregularized_fit_matches_observed_win_rate(self, repetitions: int) -> None:
+        # Three wins, one loss and two ties give the candidate a 2/3 win rate.
+        winners = ["model_a"] * 3 + ["model_b"] + ["tie", "tie (bothbad)"]
+        battles = pd.DataFrame(
+            [{"model_a": "candidate", "model_b": "baseline", "winner": winner} for winner in winners * repetitions]
+        )
+
+        ratings = ArenaJudgeServer._compute_mle_elo(battles)
+
+        # Regularization would shrink this rating gap, especially for the smaller table.
+        assert ratings["baseline"] == approx(1000.0)
+        assert ratings["candidate"] == approx(1000.0 + 400.0 * math.log10(2.0), abs=1e-4)
 
 
 class TestComputeAndKeyMetrics:

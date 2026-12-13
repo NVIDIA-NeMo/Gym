@@ -8,4 +8,5 @@ scipy
 joblib
 threadpoolctl
 pandas
-scikit-learn
+# Keep the penalty=None Elo fit compatible with the pre-1.10 API.
+scikit-learn==1.9.1
