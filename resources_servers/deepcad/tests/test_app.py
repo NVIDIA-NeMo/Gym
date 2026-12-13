@@ -230,6 +230,56 @@ async def test_sandbox_outcomes(
     )
 
 
+@pytest.mark.asyncio
+async def test_opensandbox_grading_runs_code_unprivileged_without_egress(server: DeepCADResourcesServer) -> None:
+    server.config.inconclusive_verification_retries = 0
+    server.config.sandbox_provider = {"opensandbox": {}}
+    server.config.sandbox_user = "cad"
+    sandbox = AsyncMock()
+    sandbox.exec.side_effect = [
+        SandboxExecResult("", "", 0),
+        SandboxExecResult("", "", 0),
+        SandboxExecResult("100", "", 0),
+        SandboxExecResult('{"path":"/tmp/deepcad-sealed-test/prediction.step"}', "", 0),
+    ]
+    context = MagicMock()
+    context.__aenter__ = AsyncMock(return_value=sandbox)
+    context.__aexit__ = AsyncMock(return_value=False)
+    with patch("resources_servers.deepcad.app.AsyncSandbox", return_value=context) as factory:
+        with patch.object(DeepCADResourcesServer, "_score", AsyncMock(return_value={"reward": 0.82})):
+            result = await server._evaluate("result=1", "box.step")
+    assert result["reward"] == 0.82
+    assert factory.call_args.args[1].provider_options == {"network_policy": {"defaultAction": "deny", "egress": []}}
+    probe, execution, check, seal = sandbox.exec.call_args_list
+    assert probe.kwargs["user"] == execution.kwargs["user"] == "cad"
+    assert "user" not in check.kwargs and seal.kwargs["user"] == "root"
+
+
+@pytest.mark.asyncio
+async def test_opensandbox_grading_needs_an_unprivileged_user(server: DeepCADResourcesServer) -> None:
+    server.config.inconclusive_verification_retries = 0
+    server.config.sandbox_provider = {"opensandbox": {}}
+    with patch("resources_servers.deepcad.app.AsyncSandbox") as factory:
+        result = await server._evaluate("result=1", "box.step")
+    assert result["mask_sample"] and result["failure_kind"] == PROVIDER_UNAVAILABLE
+    assert "sandbox_user" in result["failure_reason"]
+    factory.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_local_grading_keeps_provider_defaults(server: DeepCADResourcesServer) -> None:
+    server.config.inconclusive_verification_retries = 0
+    sandbox = AsyncMock()
+    sandbox.exec.side_effect = [SandboxExecResult("", "", 0), SandboxExecResult("", "", 1)]
+    context = MagicMock()
+    context.__aenter__ = AsyncMock(return_value=sandbox)
+    context.__aexit__ = AsyncMock(return_value=False)
+    with patch("resources_servers.deepcad.app.AsyncSandbox", return_value=context) as factory:
+        await server._evaluate("result=1", "box.step")
+    assert factory.call_args.args[1].provider_options == {}
+    assert all("user" not in call.kwargs for call in sandbox.exec.call_args_list)
+
+
 def test_identical_translated_scaled_and_wrong_orientation() -> None:
     reference = cq.Workplane("XY").box(1, 2, 3).val()
     result = score(reference, reference)

@@ -39,6 +39,9 @@ from resources_servers.deepcad.task_data import TaskData
 
 LOGGER = logging.getLogger(__name__)
 HERE = Path(__file__).resolve().parent
+# Generated code never needs the network. Without a policy of its own, an OpenSandbox sandbox gets the provider's
+# default rule, which can still reach the run's model servers (``model_only``) or send no policy (``inherit``).
+NO_EGRESS = {"defaultAction": "deny", "egress": []}
 
 
 class RewardWeights(BaseModel):
@@ -61,6 +64,9 @@ class DeepCADResourcesServerConfig(BaseResourcesServerConfig):
     sandbox_provider: str | dict[str, Any] = "sandbox"
     sandbox_image: str = "deepcad-cadquery:2.8.0"
     sandbox_python: str = "python"
+    # The user that runs the import probe and generated code; null keeps the provider's default. OpenSandbox runs
+    # commands as root by default, so set it there to an image user (``cad`` in this Dockerfile) for the seal to hold.
+    sandbox_user: str | None = None
     preload_cq: bool = False  # Supply cq to generated code for legacy-reward experiments.
     max_concurrency: int = Field(default=4, ge=1)
     execution_timeout_s: int = Field(default=60, ge=1)
@@ -282,6 +288,9 @@ class DeepCADResourcesServer(SimpleResourcesServer):
         failure_kind = PROVIDER_UNAVAILABLE
         try:
             provider = resolve_provider_config(self.config.sandbox_provider, self.server_client.global_config_dict)
+            remote = "opensandbox" in provider
+            if remote and not self.config.sandbox_user:
+                raise RuntimeError("OpenSandbox grading needs sandbox_user, so generated code does not run as root")
             spec = SandboxSpec(
                 image=self.config.sandbox_image,
                 metadata=resolve_provider_metadata(
@@ -300,6 +309,7 @@ class DeepCADResourcesServer(SimpleResourcesServer):
                     "ENROOT_MOUNT_HOME": "no",
                 },
                 resources=SandboxResources(cpu=1, memory_mib=2048),
+                provider_options={"network_policy": dict(NO_EGRESS)} if remote else {},
                 files={
                     "/sandbox/model.py": code,
                     "/sandbox/runner.py": (HERE / "runner.py").read_text(),
@@ -310,7 +320,8 @@ class DeepCADResourcesServer(SimpleResourcesServer):
                 async with AsyncSandbox(provider, spec) as sandbox:
                     await sandbox.start()
                     python = shlex.quote(self.config.sandbox_python)
-                    probe = await sandbox.exec(f"{python} -c 'import cadquery'", timeout_s=30)
+                    as_user = {"user": self.config.sandbox_user} if self.config.sandbox_user else {}
+                    probe = await sandbox.exec(f"{python} -c 'import cadquery'", timeout_s=30, **as_user)
                     if probe.return_code or probe.error_type:
                         raise RuntimeError("Sandbox image cannot import CadQuery")
                     preload_flag = " --preload-cq" if self.config.preload_cq else ""
@@ -318,6 +329,7 @@ class DeepCADResourcesServer(SimpleResourcesServer):
                     execution = await sandbox.exec(
                         f"{python} /sandbox/runner.py{preload_flag} > /sandbox/run.log 2>&1",
                         timeout_s=self.config.execution_timeout_s,
+                        **as_user,
                     )
                     if execution.error_type and execution.error_type != "timeout":
                         raise RuntimeError(f"Sandbox execution failed: {execution.error_type}")

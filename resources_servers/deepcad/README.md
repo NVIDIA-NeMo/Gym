@@ -33,6 +33,12 @@ The execution sandbox has no network and receives only the submitted program
 and runner. It receives no reference geometry. Host scoring dependencies must
 also be installed separately from the sandbox image.
 
+To grade in OpenSandbox, point `sandbox_provider` at an OpenSandbox block and
+push the [image](Dockerfile) to a registry that the service can pull. Set
+`sandbox_user: cad` too: OpenSandbox runs commands as root by default, and the
+root seal step only protects the download when the program runs as another
+user. Each grading sandbox gets a deny-all egress policy.
+
 ## Rewards and failures
 
 The default reward is B-rep Boolean volume IoU. Each solid is independently
