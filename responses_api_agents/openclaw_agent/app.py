@@ -282,8 +282,14 @@ def _reasoning_tokens(usage_messages: list[dict[str, Any]]) -> int | None:
 
 
 def parse_openclaw_session_items(events: list[dict[str, Any]], *, include_input: bool = False) -> list[Any]:
-    """Convert OpenClaw session events into Gym conversation items."""
+    """Convert OpenClaw session events into Gym conversation items.
+
+    OpenClaw drops a call to a tool it does not know from the assistant message it saves, but saves the
+    error result for it. Such a result gets its call back, named by the result's ``toolName`` and with
+    empty arguments (the session does not keep them), so every result follows a call with its ID.
+    """
     output_items: list[Any] = []
+    call_ids: set[str] = set()
     for event in events:
         event_id = event.get("id")
         if event.get("type") != "message":
@@ -388,6 +394,7 @@ def parse_openclaw_session_items(events: list[dict[str, Any]], *, include_input:
                     args = block.get("partialArgs")
                 arguments = json.dumps(args) if isinstance(args, (dict, list)) else str(args or "")
                 call_id = block.get("id") or f"call-{uuid4().hex[:8]}"
+                call_ids.add(call_id)
                 output_items.append(
                     NeMoGymResponseFunctionToolCall(
                         arguments=arguments,
@@ -410,6 +417,19 @@ def parse_openclaw_session_items(events: list[dict[str, Any]], *, include_input:
                 )
             if include_input and not result_text and message.get("details") is not None:
                 result_text = json.dumps(message["details"], ensure_ascii=False)
+            tool_name = message.get("toolName")
+            if call_id and call_id not in call_ids and isinstance(tool_name, str) and tool_name.strip():
+                call_ids.add(call_id)
+                output_items.append(
+                    NeMoGymResponseFunctionToolCall(
+                        arguments="",
+                        call_id=call_id,
+                        name=tool_name,
+                        type="function_call",
+                        id=call_id,
+                        status="completed",
+                    )
+                )
             output_items.append(
                 NeMoGymFunctionCallOutput(
                     type="function_call_output",

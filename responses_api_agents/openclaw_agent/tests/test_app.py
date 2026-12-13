@@ -38,7 +38,7 @@ from nemo_gym.core import (
     NeMoGymResponseFunctionToolCall,
     NeMoGymResponseOutputMessage,
 )
-from nemo_gym.trajectory import AgentInvocation, ObservationGap
+from nemo_gym.trajectory import AgentInvocation, ObservationGap, transcript_to_atif
 from responses_api_agents.openclaw_agent.app import (
     OpenClawAgent,
     OpenClawAgentConfig,
@@ -300,7 +300,8 @@ class TestParseOpenclawSession:
         transcript = "".join(json.dumps(event, ensure_ascii=False) + "\r\n" for event in events)
 
         assert parse_openclaw_session_events(transcript) == events
-        result, answer = parse_openclaw_session(transcript)
+        call, result, answer = parse_openclaw_session(transcript)
+        assert (call.call_id, call.name) == ("c1", "read")
         assert result.output == text
         assert answer.content[0].text == text
 
@@ -333,6 +334,84 @@ class TestParseOpenclawSession:
         assert [item.type for item in items] == ["message", "reasoning", "function_call"]
         assert items[0].content == "solve this"
         assert items[1].summary[0].text == "need a tool"
+
+    @pytest.mark.parametrize("include_input", [False, True])
+    def test_result_of_a_dropped_call_gets_its_call_back(self, include_input: bool) -> None:
+        events = [
+            {"type": "message", "message": {"role": "user", "content": "solve this"}},
+            {
+                "type": "message",
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "text", "text": "two calls"},
+                        {"type": "toolCall", "id": "known", "name": "read", "arguments": {"path": "a"}},
+                    ],
+                },
+            },
+            {
+                "type": "message",
+                "message": {
+                    "role": "toolResult",
+                    "toolCallId": "dropped",
+                    "toolName": "str_replace",
+                    "isError": True,
+                    "content": [{"type": "text", "text": "Tool str_replace not found"}],
+                },
+            },
+            {
+                "type": "message",
+                "message": {
+                    "role": "toolResult",
+                    "toolCallId": "known",
+                    "toolName": "read",
+                    "content": [{"type": "text", "text": "file a"}],
+                },
+            },
+            {"type": "message", "message": {"role": "assistant", "content": [{"type": "text", "text": "done"}]}},
+        ]
+
+        items = parse_openclaw_session_items(events, include_input=include_input)
+
+        tool_items = [item for item in items if item.type in {"function_call", "function_call_output"}]
+        assert [(item.type, item.call_id) for item in tool_items] == [
+            ("function_call", "known"),
+            ("function_call", "dropped"),
+            ("function_call_output", "dropped"),
+            ("function_call_output", "known"),
+        ]
+        restored = tool_items[1]
+        assert (restored.name, restored.arguments) == ("str_replace", "")
+        assert tool_items[2].output == "Tool str_replace not found"
+
+        trajectory = transcript_to_atif(
+            "solve this",
+            items[1:] if include_input else items,
+            session_id="s",
+            agent_name="openclaw",
+            agent_version="0",
+        )
+        calls = [call for step in trajectory.steps for call in step.tool_calls or []]
+        assert [(call.tool_call_id, call.function_name) for call in calls] == [
+            ("known", "read"),
+            ("dropped", "str_replace"),
+        ]
+
+    def test_result_without_a_tool_name_gets_no_call(self) -> None:
+        events = [
+            {
+                "type": "message",
+                "message": {
+                    "role": "toolResult",
+                    "toolCallId": "dropped",
+                    "content": [{"type": "text", "text": "no name"}],
+                },
+            },
+        ]
+
+        items = parse_openclaw_session_items(events)
+
+        assert [item.type for item in items] == ["function_call_output"]
 
     def test_input_only_transcript_uses_fallback_output(self) -> None:
         fallback = NeMoGymResponseOutputMessage(
