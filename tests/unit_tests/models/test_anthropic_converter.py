@@ -481,6 +481,50 @@ class TestAnthropicRequestToResponses:
             {"type": "input_image", "image_url": PNG_DATA_URL, "detail": "auto"},
         ]
 
+    def test_tool_result_document_content_becomes_a_file_part(self) -> None:
+        # Claude Code's Read tool returns a PDF as a text line and a base64 document block.
+        document = {
+            "type": "document",
+            "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0="},
+        }
+        params = _converter().anthropic_request_to_responses(
+            {
+                "max_tokens": 10,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": "toolu_1",
+                                "content": [
+                                    {"type": "text", "text": "PDF file read: /app/score.pdf (8B)"},
+                                    document,
+                                    {**document, "title": "score.pdf"},
+                                ],
+                            }
+                        ],
+                    }
+                ],
+            }
+        )
+
+        assert params.input[0].output == [
+            {"type": "input_text", "text": "PDF file read: /app/score.pdf (8B)"},
+            {"type": "input_file", "file_data": "data:application/pdf;base64,JVBERi0="},
+            {"type": "input_file", "file_data": "data:application/pdf;base64,JVBERi0=", "filename": "score.pdf"},
+        ]
+
+    def test_tool_result_document_requires_a_base64_source(self) -> None:
+        with pytest.raises(NotImplementedError, match="base64 document sources only"):
+            _converter()._anthropic_tool_result_content(
+                [{"type": "document", "source": {"type": "url", "url": "http://x/score.pdf"}}]
+            )
+
+    def test_tool_result_block_of_another_type_is_refused(self) -> None:
+        with pytest.raises(NotImplementedError, match="tool_result content block for ingress: search_result"):
+            _converter()._anthropic_tool_result_content([{"type": "search_result"}])
+
 
 class TestResponsesToAnthropicResponse:
     def _response_from_anthropic(self, anthropic_response: dict):
