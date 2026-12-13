@@ -59,6 +59,11 @@ deepswe_claude_code_agent:
         # Wait for one model call's first bytes; after the 600 s default Claude Code drops a long reasoning call
         # and sends it again.
         API_TIMEOUT_MS: "1800000"
+        # Wait as long for a streamed call that is open. A model server with `stream_keepalive_s` opens the stream,
+        # sends pings and delivers the reply only when it is complete; with the default of 300000 Claude Code gives
+        # such a call up after about 13 minutes, sends it again, and ends the run when the resends fail too.
+        # 1800000 is the highest value Claude Code takes.
+        CLAUDE_STREAM_IDLE_TIMEOUT_MS: "1800000"
       # One worker runs every session; an admitted episode already holds its agent sandbox.
       concurrency: 1024
       datasets:

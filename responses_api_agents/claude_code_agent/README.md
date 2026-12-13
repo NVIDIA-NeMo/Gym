@@ -494,7 +494,10 @@ container runs it, for benchmarks that grade such a harness.
   default).
 - `extra_env`: further client environment, e.g. `{API_TIMEOUT_MS: "3600000", CLAUDE_CODE_AUTO_COMPACT_WINDOW:
   "1000000"}`. The variables the agent sets itself (endpoint, credentials, model, `CLAUDE_CONFIG_DIR`, the
-  output cap) are rejected.
+  output cap) are rejected. With a model server that sets `stream_keepalive_s`, also raise
+  `CLAUDE_STREAM_IDLE_TIMEOUT_MS` (default 300000, highest value 1800000): that server opens the stream, sends
+  pings and delivers the reply only when it is complete, and Claude Code gives up a call that stays open
+  without content for about 13 minutes at the default, whatever `API_TIMEOUT_MS` says.
 - `sandbox_logs_dir` (sandbox sessions): after Claude Code stops, copy its transcripts
   (`CLAUDE_CONFIG_DIR/projects`: one JSONL file for each session and for each subagent, with per-call token
   counts and timestamps, also for a run stopped at its time limit) to `<sandbox_logs_dir>/sessions/projects`
