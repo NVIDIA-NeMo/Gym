@@ -369,3 +369,140 @@ def test_output_validation_uses_contents_not_filename(tmp_path, image_format):
     path = tmp_path / "output.png"
     Image.new("RGB", (80, 60), "red").save(path, format=image_format)
     assert module.validate_image(path) == (80, 60)
+
+
+@pytest.fixture
+def remote_sandbox(monkeypatch):
+    """A provider other than Enroot: the program runs as an unprivileged user, and a root check snapshots the output."""
+    instances = []
+
+    class RemoteSandbox:
+        snapshot = "/tmp/vision2code-output-abc_123/output.png"
+        chown_code = 0
+
+        def __init__(self, provider, spec):
+            self.provider, self.spec = provider, spec
+            self.calls, self.downloads = [], []
+            instances.append(self)
+
+        async def start(self):
+            pass
+
+        async def upload(self, local_path, remote_path):
+            pass
+
+        async def exec(self, command, **kwargs):
+            self.calls.append((command, kwargs))
+            if command.startswith("chown"):
+                return SandboxExecResult("", "", self.chown_code)
+            if "launcher.py" in command:
+                return SandboxExecResult("rendered", "", 0)
+            info = {"exists": True, "regular": True, "readable": True, "bytes": 100, "path": self.snapshot}
+            return SandboxExecResult(json.dumps(info), "", 0)
+
+        async def download(self, remote_path, local_path):
+            self.downloads.append(remote_path)
+            Image.new("RGB", (40, 50), "white").save(local_path)
+
+        async def stop(self):
+            pass
+
+    monkeypatch.setattr(module, "AsyncSandbox", RemoteSandbox)
+    return RemoteSandbox, instances
+
+
+async def remote_attempt(tmp_path):
+    return await module.render(
+        code="print('hello')",
+        width=40,
+        height=50,
+        image="registry.example/vision2code-render:1",
+        provider={"opensandbox": {"connection": {"domain": "https://sandbox.example"}}},
+        artifact_dir=tmp_path,
+        timeout=60,
+        resources=module.SandboxResources(cpu=2, memory_mib=2048),
+        metadata={"team": "rl"},
+    )
+
+
+@pytest.mark.asyncio
+async def test_remote_render_runs_program_unprivileged_without_egress(remote_sandbox, tmp_path):
+    _, instances = remote_sandbox
+    result = await remote_attempt(tmp_path)
+    assert result.status == "ok" and (result.width, result.height) == (40, 50)
+    (sandbox,) = instances
+    assert sandbox.spec.image == "registry.example/vision2code-render:1"
+    assert sandbox.spec.provider_options == {"network_policy": {"defaultAction": "deny", "egress": []}}
+    assert sandbox.spec.resources == module.SandboxResources(cpu=2, memory_mib=2048)
+    assert sandbox.spec.metadata == {"team": "rl"}
+    (chown, _), (program, as_program), (check, as_check) = sandbox.calls
+    assert chown == "chown nobody /workspace"
+    assert "launcher.py" in program and as_program["user"] == "nobody"
+    assert as_check == {"cwd": "/", "timeout_s": 15, "user": "root"}
+    assert check.endswith(f" {module.MAX_BYTES}") and "vision2code-output-" in check
+    # The mount probe and unshare belong to Enroot; the remote sandbox is the boundary.
+    assert all("mountinfo" not in command and "unshare" not in command for command, _ in sandbox.calls)
+    assert sandbox.downloads == ["/tmp/vision2code-output-abc_123/output.png"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "snapshot", [None, "/workspace/output.png", "/tmp/vision2code-output-x/../../etc/output.png", "/etc/passwd"]
+)
+async def test_remote_render_downloads_only_the_snapshot(remote_sandbox, tmp_path, snapshot):
+    cls, instances = remote_sandbox
+    cls.snapshot = snapshot
+    result = await remote_attempt(tmp_path)
+    assert result.status == "infrastructure_failure"
+    assert instances[0].downloads == []
+
+
+@pytest.mark.asyncio
+async def test_remote_render_runs_no_code_without_its_workspace(remote_sandbox, tmp_path):
+    cls, instances = remote_sandbox
+    cls.chown_code = 1
+    result = await remote_attempt(tmp_path)
+    assert result.status == "infrastructure_failure"
+    assert [command for command, _ in instances[0].calls] == ["chown nobody /workspace"]
+
+
+def _snapshot(tmp_path, make, limit=module.MAX_BYTES):
+    import subprocess
+    import sys
+
+    output = tmp_path / "workspace" / "output.png"
+    output.parent.mkdir()
+    make(output)
+    script = module.SNAPSHOT_OUTPUT.replace("/workspace/output.png", str(output))
+    completed = subprocess.run(
+        [sys.executable, "-I", "-c", script, str(limit)], capture_output=True, text=True, timeout=30, check=True
+    )
+    return json.loads(completed.stdout)
+
+
+def test_snapshot_copies_a_regular_output_into_a_private_directory(tmp_path):
+    info = _snapshot(tmp_path, lambda path: path.write_bytes(b"png bytes"))
+    assert module.SNAPSHOT_PATH.fullmatch(info["path"])
+    snapshot = Path(info["path"])
+    try:
+        assert snapshot.read_bytes() == b"png bytes" and info["bytes"] == 9
+        assert info["exists"] and info["regular"] and info["readable"]
+        assert snapshot.parent.stat().st_mode & 0o777 == 0o700
+    finally:
+        snapshot.unlink()
+        snapshot.parent.rmdir()
+
+
+@pytest.mark.parametrize(
+    "make,expected",
+    [
+        (lambda path: None, {"exists": False, "path": None}),
+        (lambda path: path.symlink_to("/etc/hostname"), {"exists": True, "readable": False, "path": None}),
+        (lambda path: os.mkfifo(path), {"exists": True, "regular": False, "path": None}),
+        (lambda path: path.write_bytes(b"x" * 11), {"exists": True, "regular": True, "bytes": 11, "path": None}),
+    ],
+    ids=["missing", "symlink", "fifo", "oversized"],
+)
+def test_snapshot_refuses_what_it_must_not_copy(tmp_path, make, expected):
+    info = _snapshot(tmp_path, make, limit=10)
+    assert {key: info[key] for key in expected} == expected

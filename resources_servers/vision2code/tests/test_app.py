@@ -473,6 +473,43 @@ def test_no_provider_mount_override(setup, provider):
         app.Vision2CodeConfig.model_validate(values)
 
 
+def test_opensandbox_renderer_takes_a_registry_image(setup):
+    server, *_ = setup
+    values = server.config.model_dump()
+    values.update(sandbox_provider={"opensandbox": {}}, sandbox_image="registry.example/vision2code-render:1")
+    assert app.Vision2CodeConfig.model_validate(values).sandbox_provider == {"opensandbox": {}}
+    values["sandbox_image"] = ""
+    with pytest.raises(ValidationError):
+        app.Vision2CodeConfig.model_validate(values)
+
+
+@pytest.mark.parametrize(
+    "block,image,error",
+    [
+        ({"opensandbox": {"connection": {}}, "default_metadata": {"team": "rl"}}, "registry.example/render:1", None),
+        ({"docker": {}}, "registry.example/render:1", "Enroot or OpenSandbox"),
+        ({"enroot": {}}, "registry.example/render:1", "absolute local .sqsh"),
+        ({"enroot": {"exec": {"default_mounts": ["/:/host"]}}}, "/image.sqsh", "Enroot create"),
+    ],
+)
+def test_named_renderer_block_gets_the_inline_checks(setup, block, image, error):
+    server, *_ = setup
+    values = server.config.model_dump()
+    values.update(sandbox_provider="render_sandbox", sandbox_image=image)
+    server.config = app.Vision2CodeConfig.model_validate(values)
+    server.server_client.global_config_dict = {"render_sandbox": block}
+    if error is None:
+        assert server._renderer() == ({"opensandbox": {"connection": {}}}, {"team": "rl"})
+    else:
+        with pytest.raises(ValueError, match=error):
+            server._renderer()
+
+
+def test_inline_enroot_renderer_keeps_no_metadata(setup):
+    server, *_ = setup
+    assert server._renderer() == ({"enroot": {}}, {})
+
+
 @pytest.mark.asyncio
 async def test_masking_excludes_judge_failures_from_gym_metrics(setup):
     from nemo_gym.metrics import compute_aggregate_metrics

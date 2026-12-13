@@ -4,7 +4,7 @@
 # Judge recovery adapted from https://github.com/image2code/vision2code
 # Source: vision2code/benchmark/run_benchmark.py; revision 000f2e162dd62fac5637c718e018d7123b3aff1e.
 # License: Apache-2.0; see NOTICE.
-"""Stateless verification of reference image → Python → Enroot render → rubric reward."""
+"""Stateless verification of reference image → Python → sandboxed render → rubric reward."""
 
 import asyncio
 import hashlib
@@ -23,7 +23,7 @@ from pydantic import ConfigDict, Field, JsonValue, PrivateAttr, model_validator
 
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming, NgFailureEvent
-from nemo_gym.sandbox import AsyncSandbox
+from nemo_gym.sandbox import AsyncSandbox, SandboxResources, resolve_provider_config, resolve_provider_metadata
 from nemo_gym.server_runtime import (
     BaseResourcesServerConfig,
     BaseVerifyRequest,
@@ -60,7 +60,15 @@ class Vision2CodeConfig(BaseResourcesServerConfig):
     preparation: PreparationConfig = Field(default_factory=PreparationConfig)
     judge_repair_max_output_tokens: int | None = Field(default=None, gt=0, strict=True)
     sandbox_image: str
-    sandbox_provider: dict[str, dict] = Field(default_factory=lambda: {"enroot": {}})
+    sandbox_provider: str | dict[str, dict] = Field(
+        default_factory=lambda: {"enroot": {}},
+        description="Renderer provider: inline Enroot on the worker (the default), or a provider such as OpenSandbox, "
+        "inline or by the name of a top-level sandbox block.",
+    )
+    sandbox_resources: SandboxResources = Field(
+        default_factory=lambda: SandboxResources(cpu=1, memory_mib=4096),
+        description="Resources of each render sandbox on a provider other than Enroot.",
+    )
     execution_timeout: float = Field(default=60, gt=0)
     render_concurrency: int = Field(default=8, ge=1)
     image_metrics_concurrency: int = Field(default=2, ge=1, strict=True)
@@ -85,21 +93,34 @@ class Vision2CodeConfig(BaseResourcesServerConfig):
 
     @model_validator(mode="after")
     def validate_renderer(self) -> "Vision2CodeConfig":
-        if set(self.sandbox_provider) != {"enroot"}:
-            raise ValueError("vision2code requires Gym's Enroot provider")
-        if not self.sandbox_image.endswith(".sqsh") or not Path(self.sandbox_image).is_absolute():
-            raise ValueError("sandbox_image must be an absolute local .sqsh path")
         if self.reference_root is not None and not Path(self.reference_root).is_absolute():
             raise ValueError("reference_root must be an absolute directory")
-        config = self.sandbox_provider["enroot"]
-        # This environment only needs provider storage paths and startup timeouts.
-        # Do not let provider overrides add host mounts, hooks, or commands.
-        if set(config) - {"create"}:
-            raise ValueError("Only Enroot create storage paths and timeouts may be configured")
-        allowed = {"base_dir", "data_path", "cache_path", "runtime_path", "create_timeout_s", "start_timeout_s"}
-        if set(config.get("create", {})) - allowed:
-            raise ValueError(f"Allowed Enroot create settings: {sorted(allowed)}")
+        if isinstance(self.sandbox_provider, dict):
+            validate_renderer_provider(self.sandbox_provider, self.sandbox_image)
+        elif not self.sandbox_image:
+            raise ValueError("sandbox_image must name the renderer image")
         return self
+
+
+def validate_renderer_provider(provider: dict[str, dict], image: str) -> None:
+    """Refuse a renderer that would run submitted code without isolation and without network access denied."""
+    if set(provider) == {"opensandbox"}:
+        # render() runs the program as an unprivileged user with a deny-all egress policy of its own.
+        if not image:
+            raise ValueError("sandbox_image must name the renderer image")
+        return
+    if set(provider) != {"enroot"}:
+        raise ValueError("vision2code renders with Gym's Enroot or OpenSandbox provider")
+    if not image.endswith(".sqsh") or not Path(image).is_absolute():
+        raise ValueError("sandbox_image must be an absolute local .sqsh path")
+    config = provider["enroot"]
+    # This environment only needs provider storage paths and startup timeouts.
+    # Do not let provider overrides add host mounts, hooks, or commands.
+    if set(config) - {"create"}:
+        raise ValueError("Only Enroot create storage paths and timeouts may be configured")
+    allowed = {"base_dir", "data_path", "cache_path", "runtime_path", "create_timeout_s", "start_timeout_s"}
+    if set(config.get("create", {})) - allowed:
+        raise ValueError(f"Allowed Enroot create settings: {sorted(allowed)}")
 
 
 class Vision2CodeVerifyRequest(BaseVerifyRequest):
@@ -165,6 +186,8 @@ class Vision2CodeServer(SimpleResourcesServer):
         super().model_post_init(context)
 
     def setup_webserver(self) -> FastAPI:
+        # Refuse a renderer block that does not resolve before admitting rollouts.
+        self._renderer()
         app = super().setup_webserver()
         parent_lifespan = app.router.lifespan_context
 
@@ -206,6 +229,15 @@ class Vision2CodeServer(SimpleResourcesServer):
         # Cancellation cannot stop a thread: retain its slot until the work has actually finished.
         async with self._image_metrics_slots:
             return await finish_task(asyncio.create_task(asyncio.to_thread(image_metrics, reference, candidate)))
+
+    def _renderer(self) -> tuple[dict[str, dict], dict[str, str]]:
+        """The resolved provider block and its default metadata; a named block gets the inline checks."""
+        named = self.server_client.global_config_dict if isinstance(self.config.sandbox_provider, str) else None
+        provider = resolve_provider_config(self.config.sandbox_provider, named)
+        validate_renderer_provider(provider, self.config.sandbox_image)
+        if "enroot" in provider:
+            return provider, {}
+        return provider, resolve_provider_metadata(self.config.sandbox_provider, named)
 
     async def verify(self, body: Vision2CodeVerifyRequest) -> Vision2CodeVerifyResponse:
         ref = body.verifier_metadata
@@ -252,6 +284,7 @@ class Vision2CodeServer(SimpleResourcesServer):
                     source.save(source_path, format="PNG")
             result.artifacts["source_image"] = str(source_path)
             stage = "render"
+            provider, metadata = self._renderer()
             for attempt in range(self.config.inconclusive_verification_retries + 1):
                 render_directory = directory if attempt == 0 else directory / f"render-attempt-{attempt + 1}"
                 async with self._render_slots:
@@ -263,11 +296,13 @@ class Vision2CodeServer(SimpleResourcesServer):
                             width=ref.width,
                             height=ref.height,
                             image=self.config.sandbox_image,
-                            provider=self.config.sandbox_provider,
+                            provider=provider,
                             artifact_dir=render_directory,
                             timeout=self.config.execution_timeout,
                             cleanup_attempts=self.config.sandbox_cleanup_attempts,
                             pending_cleanup=self._pending_cleanup,
+                            resources=self.config.sandbox_resources,
+                            metadata=metadata,
                         )
                     )
                     self._render_tasks.add(render_task)
