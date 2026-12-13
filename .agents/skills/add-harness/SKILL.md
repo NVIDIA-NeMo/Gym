@@ -78,8 +78,8 @@ gym env test +entrypoint=responses_api_agents/<adapter_name>
 
 Wire the adapter to the benchmark you named in Step 0 so that the benchmark's tasks run through the harness. Follow [Configure an experiment](../../../fern/versions/latest/pages/agent-server/integrate-existing-agents.mdx#configure-an-experiment) (separate model, benchmark, agent, and run configs) and the paired benchmark's README.
 
-- New pairings use typed tasksets: the benchmark's dataset declares `taskset`, `environment_server_routes` maps it to a `single_agent_turn` instance, and that instance's `agent_server` selects the harness.
-- Existing flat-row configs migrate to `single_agent_turn_legacy`. Name both `resources_server` and `agent_server` in its block.
+- New JSONL pairings use `single_agent_turn` with a taskset: the benchmark's dataset declares `taskset`, `environment_server_routes` maps it to a `single_agent_turn` instance, and that instance's `agent_server` selects the harness (for `simple_agent`, see [`example_single_tool_call_taskset.yaml`](../../../resources_servers/example_single_tool_call/configs/example_single_tool_call_taskset.yaml)).
+- Avoid `single_agent_turn_legacy` in new pairings: it is only for existing flat-row configurations that have not moved to a taskset. When updating an existing flat-row config from `legacy_agent`, name both `resources_server` and `agent_server` in its `single_agent_turn_legacy` block.
 - Set `resources_tool_transports` to the grants the adapter consumes, or `[]` when it uses only its own tools.
 - Swapping in another compatible harness must change only agent configuration and wiring. A pairing that needs pair-specific adapter code is a design problem; stop and report it.
 

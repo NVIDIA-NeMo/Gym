@@ -1,0 +1,44 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Example JSONL + simple_agent pairing through the single_agent_turn Environment Server using a taskset route.
+config_paths:
+  - environment_servers/single_agent_turn/configs/single_agent_turn.yaml
+
+environment_server_routes:
+  "example_single_tool_call:example": example_single_tool_call_environment_server
+
+example_single_tool_call:
+  resources_servers:
+    example_single_tool_call:
+      entrypoint: app.py
+      domain: agent
+      verified: false
+      description: Basic single-step tool calling
+      datasets:
+        - name: example
+          type: example
+          taskset: example_single_tool_call:example
+          jsonl_fpath: resources_servers/example_single_tool_call/data/example.jsonl
+
+example_single_tool_call_simple_agent:
+  responses_api_agents:
+    simple_agent:
+      entrypoint: app.py
+      resources_server: null
+      model_server:
+        type: responses_api_models
+        name: policy_model
+
+example_single_tool_call_environment_server:
+  _inherit_from: single_agent_turn
+  environment_servers:
+    single_agent_turn:
+      resources_server:
+        type: resources_servers
+        name: example_single_tool_call
+      agent_server:
+        type: responses_api_agents
+        name: example_single_tool_call_simple_agent
+      resources_tool_transports:
+        - direct_http

@@ -66,15 +66,17 @@ pick the interaction you want.
 
 | Environment Server | What it does | Use it when |
 | --- | --- | --- |
-| `single_agent_turn` | Gives your agent one turn at a task, then has your Resources Server score the result. | Your tasks are JSONL rows with a Resources Server, and your agent supports agent sessions (see [Integrate Existing Agents](/main/agent-server/integrate-existing-agents)). |
+| `single_agent_turn` | Gives your agent one turn at a task, then has your Resources Server score the result. | Your tasks are JSONL rows with a Resources Server and your agent supports agent sessions. Give each dataset a `taskset:` and map it in `environment_server_routes` (see [Integrate Existing Agents](/main/agent-server/integrate-existing-agents) and [example_single_tool_call_taskset.yaml](https://github.com/NVIDIA-NeMo/Gym/blob/main/resources_servers/example_single_tool_call/configs/example_single_tool_call_taskset.yaml)). |
 | `nemo_user_sim` | Runs a multi-turn conversation between your assistant and a simulated user, then scores the conversation. | You want to test an assistant across a conversation, using NeMo User Sim scenarios. It uses its own Resources Server for scoring. See [Run Multi-Turn User Simulation with NeMo User Sim](/main/tutorials/evaluation-tutorials/nemo-user-sim-rollout-collection). |
 | `harbor` | Starts each task folder's own container, lets your agent work in it, then runs the task's tests to score the attempt. | Your tasks are task folders. See [Harbor Environment Server](/main/agent-interactions/harbor). |
 
-For flat rows, `single_agent_turn_legacy` runs a session-based episode without converting the dataset
-to a taskset. Use agent sessions when benchmarking several interchangeable harnesses. A benchmark
-whose upstream harness must run the whole episode itself can retain the `legacy_agent` relay and
-document that single-harness requirement. Gym can also add the relay with a deprecation warning for
-an agent that no environment server names. See [Integrate existing agents](/main/agent-server/integrate-existing-agents)
+New JSONL benchmarks and pairings use `single_agent_turn`, with each dataset declaring a `taskset:`
+that `environment_server_routes` maps to the Environment Server. Do not use `single_agent_turn_legacy`
+in new configurations: it exists only for existing flat-row configurations that have not moved to
+tasksets. Use agent sessions when benchmarking several interchangeable harnesses. A benchmark whose
+upstream harness must run the whole episode itself can retain the `legacy_agent` relay and document
+that single-harness requirement. NeMo Gym can also add the relay with a deprecation warning for an
+agent that no environment server names. See [Integrate Existing Agents](/main/agent-server/integrate-existing-agents)
 for the migration constraints on individual harnesses.
 
 Some benchmarks ship their own Environment Server under `environment_servers/<name>/`, such as `swe_together`. The

@@ -1,5 +1,6 @@
-# The example through the single-agent-turn Environment Server. The Environment Server seeds the Resources Server
-# and Simple Agent sessions, grants the agent direct HTTP access to the tools, runs one agent turn, then verifies.
+# Flat-row example through the single_agent_turn_legacy Environment Server (inherited by
+# example_single_tool_call_tool_sidecar.yaml). For new JSONL configurations on single_agent_turn with a taskset,
+# see example_single_tool_call_taskset.yaml.
 config_paths:
   - environment_servers/single_agent_turn_legacy/configs/single_agent_turn_legacy.yaml
 

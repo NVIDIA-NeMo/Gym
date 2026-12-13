@@ -4,8 +4,8 @@ This is an example environment with simple tool calls. The example data can be f
 
 ## Configs
 
-- `configs/example_single_tool_call.yaml` runs the example through Simple Agent's `/run`.
-- `configs/example_single_tool_call_single_agent_turn.yaml` runs it through the single-agent-turn Environment Server, which seeds the Resources Server and Simple Agent sessions, grants the agent direct HTTP access to the tools, and verifies the response.
+- `configs/example_single_tool_call_taskset.yaml` runs the example with `simple_agent` through the `single_agent_turn` Environment Server using a `taskset` and `environment_server_routes` (the recommended pattern for new JSONL pairings).
+- `configs/example_single_tool_call.yaml` and `configs/example_single_tool_call_single_agent_turn.yaml` run the flat-row dataset through `single_agent_turn_legacy`, retained for flat-row compatibility and `configs/example_single_tool_call_tool_sidecar.yaml` inheritance.
 - `configs/example_single_tool_call_tool_sidecar.yaml` runs `get_weather` in a sidecar of each attempt's sandbox group on OpenSandbox, with Simple Agent's loop in the group's main container. The Resources Server starts its own class there as the tool host, and no tool call reaches the Resources Server process. See "Tools in a sidecar" in the single-agent-turn Environment Server's README.
 
 ## Tutorial

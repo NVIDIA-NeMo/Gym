@@ -17,10 +17,13 @@ The Gym page [Add a benchmark](../../../fern/versions/latest/pages/contribute/en
 ## Determine Integration Type
 
 Choose the task format and episode owner before wiring the preset. Gym rows and Harbor task folders
-are both supported. Use agent sessions for interchangeable harnesses. Flat rows can use
-`single_agent_turn_legacy`; a taskset can use `single_agent_turn`. A benchmark that must run its
-upstream harness's entire episode through `/run` may use `legacy_agent` when it documents why
-that single harness is required. This exception does not introduce new users of deprecated agents.
+are both supported. Use agent sessions for interchangeable harnesses. New JSONL benchmarks use
+`single_agent_turn` with a `taskset:` on each dataset mapped in `environment_server_routes` (see
+[`example_single_tool_call_taskset.yaml`](../../../resources_servers/example_single_tool_call/configs/example_single_tool_call_taskset.yaml)).
+Avoid `single_agent_turn_legacy` in new benchmarks: it is only for existing flat-row
+configurations that have not moved to a taskset. A benchmark that must run its upstream
+harness's entire episode through `/run` may use `legacy_agent` when it documents why that single
+harness is required. This exception does not introduce new users of deprecated agents.
 See [Choose an environment server](../../../fern/versions/latest/pages/agent-interactions/index.mdx#choose-an-environment-server).
 
 Determine which type of benchmark you're adding:
