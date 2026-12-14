@@ -2246,6 +2246,23 @@ class _LendingOnly(_NoLending):
         raise NotImplementedError
 
 
+class _SidecarsWithoutUpload(_LendingOnly):
+    """A provider that lends and starts sidecars, but cannot upload a file into one."""
+
+    async def sidecar_exec(
+        self, handle: SandboxHandle, sidecar: str, argv: list[str], *, timeout_s: float, on_stdout: Any = None
+    ) -> SandboxExecResult:
+        raise NotImplementedError
+
+    async def download_sidecar_file(
+        self, handle: SandboxHandle, sidecar: str, source_path: str, target_path: Path
+    ) -> None:
+        raise NotImplementedError
+
+    def sidecar_host(self, handle: SandboxHandle, sidecar: str) -> str:
+        return "127.0.0.1"
+
+
 def _agent_container(tmp_path: Path, **overrides: Any) -> dict[str, Any]:
     return {"image": "catalog:1", "workdir": str(tmp_path / "agent"), "network": "inherit", "ttl_s": 7200} | overrides
 
@@ -2374,9 +2391,10 @@ class TestSandboxGroup:
         [
             (LocalProvider, "cannot apply network 'no_network'"),
             (_NoLending, "cannot lend"),
-            (_LendingOnly, "cannot start"),
+            (_LendingOnly, "starts the database as a sidecar"),
+            (_SidecarsWithoutUpload, "uploads its files there"),
         ],
-        ids=["no no_network rule", "no lending", "no sidecars"],
+        ids=["no no_network rule", "no lending", "no sidecars", "no sidecar upload"],
     )
     def test_startup_refuses_a_provider_the_group_cannot_run_on(
         self, provider: type, message: str, tmp_path: Path

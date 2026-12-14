@@ -111,6 +111,7 @@ from nemo_gym.sandbox import (
     SandboxSidecarSpec,
     SandboxSpec,
     SupportsSandboxSidecars,
+    SupportsSandboxSidecarUpload,
 )
 from nemo_gym.server_runtime import (
     AttemptSandboxConfig,
@@ -747,10 +748,11 @@ class BirdInteractEnvironmentServer(BaseEnvironmentServerWithTools[BirdInteractR
         if self.config.sandbox_config is None:
             return
         self.sandboxes.check_provider(configs=[SandboxConfig(network="no_network")], lends=True)
-        if not isinstance(self.sandboxes.provider, SupportsSandboxSidecars):
+        provider = self.sandboxes.provider
+        if not (isinstance(provider, SupportsSandboxSidecars) and isinstance(provider, SupportsSandboxSidecarUpload)):
             raise ValueError(
-                f"{self.config.name}: sandbox_config starts the database as a sidecar, which provider "
-                f"{type(self.sandboxes.provider).__name__} cannot start"
+                f"{self.config.name}: sandbox_config starts the database as a sidecar and uploads its files there, "
+                f"which provider {type(provider).__name__} cannot do"
             )
 
     async def aggregate_metrics(self, body: AggregateMetricsRequest) -> AggregateMetrics:
