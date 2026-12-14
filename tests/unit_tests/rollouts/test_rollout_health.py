@@ -4653,13 +4653,7 @@ def test_rollouts_are_counted_by_the_failure_kind_in_their_agent_outcome(tmp_pat
             "model_context_limit": 1,
             "model_output_limit": 1,
         },
-        "by_failure_kind": {
-            "agent_limit": 1,
-            "agent_timeout": 2,
-            "model_context_limit": 1,
-            "model_output_limit": 1,
-            "model_request_error": 1,
-        },
+        "other_failure_kinds": {"model_request_error": 1},
     }
 
 
@@ -4678,7 +4672,7 @@ def test_a_run_without_agent_outcomes_names_every_limit_kind_as_zero(tmp_path: P
             "model_context_limit": 0,
             "model_output_limit": 0,
         },
-        "by_failure_kind": {},
+        "other_failure_kinds": {},
     }
 
 

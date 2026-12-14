@@ -643,9 +643,10 @@ _LIMIT_OUTCOME_KINDS = (AGENT_TIMEOUT, AGENT_LIMIT, MODEL_OUTPUT_LIMIT, MODEL_CO
 def _agent_outcome_stats(digests: list[RolloutDigest]) -> dict[str, Any]:
     """``run.stats.agent_outcomes``: the rollouts by the failure kind in their agent outcome.
 
-    The agent outcome is the only evidence read: the response's status never counts. ``ended_on_limit`` holds the
-    rollouts a limit ended: their total, and one count for each kind that names a limit, zero included, so the
-    section itself says which kinds the total is made of. ``by_failure_kind`` lists every kind a rollout reported.
+    The agent outcome is the only evidence read: the response's status never counts. Each reported rollout is
+    counted once, under its kind. ``ended_on_limit`` holds the rollouts a limit ended: their total, and one count
+    for each kind that names a limit, zero included, so the section itself says which kinds the total is made of.
+    ``other_failure_kinds`` holds every other kind that a rollout reported.
     """
     by_kind = Counter(digest.agent_outcome_kind for digest in digests if digest.agent_outcome_kind is not None)
     limits = {kind: by_kind[kind] for kind in sorted(_LIMIT_OUTCOME_KINDS)}
@@ -653,7 +654,7 @@ def _agent_outcome_stats(digests: list[RolloutDigest]) -> dict[str, Any]:
         "rollouts": len(digests),
         "reported": by_kind.total(),
         "ended_on_limit": {"total": sum(limits.values()), **limits},
-        "by_failure_kind": dict(sorted(by_kind.items())),
+        "other_failure_kinds": {kind: count for kind, count in sorted(by_kind.items()) if kind not in limits},
     }
 
 

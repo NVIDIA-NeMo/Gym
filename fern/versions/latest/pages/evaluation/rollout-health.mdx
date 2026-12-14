@@ -385,10 +385,7 @@ for what an agent server reports and when.
     "model_context_limit": 2,
     "model_output_limit": 1
   },
-  "by_failure_kind": {
-    "agent_timeout": 6,
-    "model_context_limit": 2,
-    "model_output_limit": 1,
+  "other_failure_kinds": {
     "model_request_error": 1
   }
 }
@@ -402,8 +399,11 @@ for what an agent server reports and when.
   run's time limit), `agent_limit` (the harness's own cap on steps or turns), `model_output_limit` (a model reply
   stopped at its output-token limit) and `model_context_limit` (the model's context window was full). Each of the four
   is the model's own result: the shared failure classification, which recovery applies, puts them in the `model` class.
-- `by_failure_kind`: the reported rollouts by the outcome's failure kind, the four above and any other kind, such as
-  `model_request_error`. A kind is listed once a rollout reports it.
+- `other_failure_kinds`: the reported rollouts whose outcome names any other failure kind, such as
+  `model_request_error`, by kind. A kind is listed once a rollout reports it.
+
+Each reported rollout is counted once, so `reported` is `ended_on_limit.total` plus the counts in
+`other_failure_kinds`.
 
 A malformed outcome, or one with a kind that is not registered in `nemo_gym/core/failure_kinds.py`, is not counted. Nor
 is a run that a limit ended when its agent names no limit: an `incomplete` response alone is not an agent outcome. A
