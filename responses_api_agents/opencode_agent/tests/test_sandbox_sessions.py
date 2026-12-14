@@ -1972,6 +1972,24 @@ def test_partial_output_survives_model_failure_and_timeout(setup, kind, tmp_path
     sandbox.disconnect.assert_awaited_once()
 
 
+def test_an_expired_checkpoint_pause_is_incomplete_without_an_agent_timeout(setup, tmp_path):
+    """The supervisor ends a run whose checkpoint pause expired as at its time limit (``timed_out`` and
+    ``pause_expired``), but the run did not spend its time budget: the reply names no limit."""
+    agent, sandbox = setup
+    sandbox.result["timed_out"] = True
+    sandbox.result["pause_expired"] = True
+    sandbox.result["return_code"] = -9
+    capture_observations(sandbox, tmp_path)
+    with TestClient(agent.setup_webserver()) as client:
+        created = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json"))
+        result = client.post("/ng-rollout/opencode-smoke-a2/v1/responses", json={"input": "task"})
+        assert result.json()["status"] == "incomplete"
+        assert result.json()["output"][-1]["content"][0]["text"] == "Fixed"
+        assert "ng_agent_outcome" not in (result.json()["metadata"] or {})
+        closed = client.post("/v1/agent_sessions/close", json=close_body(created.json()["agent_session_id"]))
+        assert closed.status_code == 200
+
+
 @pytest.mark.parametrize("case", ["initial", "later", "partial", "auxiliary", "usage", "unknown-usage"])
 def test_terminal_model_error_reports_partial_output_and_usage(setup, tmp_path, case):
     agent, sandbox = setup
