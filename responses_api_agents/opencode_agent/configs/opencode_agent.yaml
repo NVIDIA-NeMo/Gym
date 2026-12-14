@@ -10,6 +10,7 @@ opencode_agent:
     opencode_agent:
       entrypoint: app.py
       num_workers: 1
+      opencode_version: "1.19.6"
       resources_server: null
       model: ${policy_model_name}
       model_server:
@@ -18,6 +19,8 @@ opencode_agent:
 
       # Set this to the actual model context window; it is metadata, not an output-token limit.
       context_window: 262144
+      # max_output_tokens (default 131072) is the output limit OpenCode asks for on each model call. An endpoint whose
+      # model allows fewer refuses every call; set it within that cap (--max-output-tokens on a task-folder run).
       timeout: 10800
       sandbox_install_timeout_seconds: 600
       session_close_timeout_seconds: 60

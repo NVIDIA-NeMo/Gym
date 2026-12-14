@@ -213,7 +213,6 @@ observations and the plugin log instead:
 | `ng_trajectory` and `ng_agent_observations`, only when the agent correlates rollouts, for example with `++observability_enabled=true` | Both, from the agent's close |
 | `response.output`: the assistant items, and the user messages OpenCode adds during the run, such as the one that continues it after a compaction | The assistant items only |
 | An errored tool call's `function_call_output`: empty | The tool's error text, and both items' status is `incomplete` |
-| A last reply cut at the output limit: `status: incomplete` with `incomplete_details.reason: max_output_tokens` | `status: incomplete` with `incomplete_details: null` |
 | `response.metadata`: none | `harness_execution`, `opencode_version`, `harness_hostname`, `harness_pid` and `agent_timeout_sec`, and `ng_agent_outcome` on a failed response |
 
 Grading reads only the last assistant text, so none of these changes a reward. Two relay agent settings have no session

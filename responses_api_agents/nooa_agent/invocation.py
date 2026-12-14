@@ -69,8 +69,14 @@ class NOOAInvocationConfig(BaseModel):
     @field_validator("init_kwargs")
     @classmethod
     def validate_init_kwargs(cls, init_kwargs: dict[str, Any]) -> dict[str, Any]:
+        if init_kwargs.get("mcp_servers"):
+            raise ValueError("NOOA MCP servers are not supported; use direct HTTP tool grants")
         if "llm" in init_kwargs:
             raise ValueError("init_kwargs.llm is reserved; Gym always injects the rollout LLM")
+        if "benchmark_policy_path" in init_kwargs:
+            raise ValueError(
+                "init_kwargs.benchmark_policy_path is reserved; Gym writes a fresh receipt file for every rollout"
+            )
         return init_kwargs
 
 

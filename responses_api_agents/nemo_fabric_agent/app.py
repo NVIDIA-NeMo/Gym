@@ -36,6 +36,7 @@ from nemo_gym.core import (
     NeMoGymSummary,
 )
 from nemo_gym.server_runtime import NEMO_GYM_MCP_METADATA_KEY, BaseRunRequest, BaseVerifyResponse
+from nemo_gym.trajectory import AgentObservationBundle, ToolCallObservation, normalize_operation_timing
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 
 
@@ -490,11 +491,77 @@ class NeMoFabricAgentRunRequest(BaseRunRequest):
     model_config = ConfigDict(extra="allow")
 
 
+def _relay_tool_observations(trajectories: list[dict[str, Any]]) -> AgentObservationBundle | None:
+    records: dict[tuple[str, str, str], ToolCallObservation | None] = {}
+    pending = list(trajectories)
+    while pending:
+        trajectory = _mapping(pending.pop())
+        pending.extend(trajectory.get("subagent_trajectories") or [])
+        owner = trajectory.get("trajectory_id")
+        if not isinstance(owner, str) or not owner:
+            continue
+        session_id = trajectory.get("session_id")
+        # Relay stamps this session's executions from one host wall clock; retain its identity on replay.
+        clock_domain = f"nemo-relay-wall:{session_id}" if isinstance(session_id, str) and session_id else None
+        for step in trajectory.get("steps") or []:
+            if not isinstance(step, dict) or step.get("is_copied_context"):
+                continue
+            calls = {
+                c["tool_call_id"]: c.get("function_name")
+                for c in step.get("tool_calls") or []
+                if isinstance(c, dict) and isinstance(c.get("tool_call_id"), str)
+            }
+            extra = _mapping(step.get("extra"))
+            invocations = extra.get("tool_invocations")
+            if not isinstance(invocations, list):
+                continue
+            ancestry = extra.get("tool_ancestry")
+            # Relay aligns invocation and ancestry entries by position; mismatched lists cannot identify executions.
+            if not isinstance(ancestry, list) or len(ancestry) != len(invocations):
+                ancestry = [None] * len(invocations)
+            for invocation, ancestor in zip(invocations, ancestry, strict=True):
+                value = _mapping(invocation)
+                call_id = value.get("invocation_id")
+                if not isinstance(call_id, str) or not call_id or call_id not in calls:
+                    continue
+                try:
+                    timing, _ = normalize_operation_timing(
+                        boundary="lifecycle",
+                        timing_source="nemo_relay",
+                        clock_domain=clock_domain,
+                        started_at=value.get("start_timestamp"),
+                        completed_at=value.get("end_timestamp"),
+                    )
+                except OverflowError:
+                    continue
+                if timing is None or timing.started_at is None or timing.completed_at is None:
+                    continue
+                span_id = _mapping(ancestor).get("function_id")
+                span_id = span_id if isinstance(span_id, str) and span_id else None
+                record = ToolCallObservation(
+                    invocation_id=owner,
+                    span_id=span_id,
+                    tool_call_id=call_id,
+                    tool_name=calls[call_id] if isinstance(calls[call_id], str) else None,
+                    timings=[timing],
+                )
+                # Call IDs may repeat across executions; a Relay function ID identifies one execution.
+                key = (owner, "span", span_id) if span_id else (owner, "call", call_id)
+                # Repeated evidence for one execution must agree; without its identity, conflicting calls stay unknown.
+                records[key] = record if records.get(key, record) == record else None
+    measured = [r for r in records.values() if r is not None]
+    return AgentObservationBundle(schema_version="2.0", source="nemo_fabric", records=measured) if measured else None
+
+
 class NeMoFabricAgentVerifyResponse(BaseVerifyResponse):
     model_config = ConfigDict(extra="allow")
     turns_used: int = 0
     finished_naturally: bool = False
     fabric_result: dict[str, Any] = Field(default_factory=dict)
+    ng_agent_observations: AgentObservationBundle | None = Field(
+        default_factory=lambda data: _relay_tool_observations(data["fabric_result"].get("relay_atif") or []),
+        exclude_if=lambda value: value is None,
+    )
 
 
 class NeMoFabricAgent(SimpleResponsesAPIAgent):
@@ -824,6 +891,8 @@ class NeMoFabricAgent(SimpleResponsesAPIAgent):
                     "turns_used": _turns_used(fabric_output),
                     "finished_naturally": finished_naturally,
                     "fabric_result": fabric_result,
+                    # Verifiers may echo request extras; only this run can supply its measurements.
+                    "ng_agent_observations": _relay_tool_observations(fabric_result.get("relay_atif") or []),
                 }
             )
 
