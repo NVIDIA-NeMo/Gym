@@ -193,7 +193,7 @@ def _selection_lines(result: ComparisonResult, *, markdown: bool = False) -> lis
         )
         if selection.imputed_standard_error is not None:
             lines.append(
-                f"Each checkpoint without runs uses an estimated standard error of "
+                f"Each checkpoint without runs uses an imputed standard error of "
                 f"{selection.imputed_standard_error:.4g} (the median among the supplied competitors)."
             )
     if value.delta is None:

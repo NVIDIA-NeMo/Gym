@@ -122,7 +122,11 @@ class ComparisonConfig(BaseNeMoGymCLIConfig):
         description="Report each checkpoint against the baseline in input order.",
     )
     candidates_without_runs: int = Field(
-        default=0, ge=0, strict=True, description="Number of additional screened checkpoints with no supplied results."
+        default=0,
+        ge=0,
+        le=2**64 - 1,
+        strict=True,
+        description="Number of additional screened checkpoints with no supplied results.",
     )
     maximize: _Nonblank | None = Field(
         default=None, description="Select the checkpoint with the highest metric value."

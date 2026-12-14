@@ -16,10 +16,12 @@
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from math import isqrt
 from statistics import median
 from typing import Literal
 
 import numpy as np
+from scipy.special import ndtri_exp
 
 from nemo_gym.config.config_types import ConfigError
 from nemo_gym.config.global_config import ENVIRONMENT_SERVER_STAMP_KEY_NAME
@@ -32,6 +34,9 @@ from nemo_gym.eval.comparison.loading import (
 )
 from nemo_gym.eval.comparison.pooling import pool_loaded_runs
 from nemo_gym.eval.comparison.schema import CheckpointSelection, ComparisonConfig, RunFile, SelectionCandidate
+
+
+_MAX_NORMAL_DRAWS_PER_BATCH = 100_000
 
 
 def _checkpoint_agent(file: RunFile, selector: str | None, *, flags: str) -> str:
@@ -90,26 +95,56 @@ def _source_agents(files: Sequence[RunFile], *, names: Sequence[str] | None, sha
 
 
 def expected_selection_bias(
-    standard_errors: Sequence[float], *, direction: Literal["maximize", "minimize"], seed: int, trials: int
+    standard_errors: Sequence[float],
+    *,
+    direction: Literal["maximize", "minimize"],
+    seed: int,
+    trials: int,
+    candidates_without_runs: int = 0,
+    imputed_standard_error: float | None = None,
 ) -> float:
     """Estimate E[max_i s_i Z_i] (or E[min_i s_i Z_i]) in the selection metric's units.
 
     Each s_i is a checkpoint mean's estimated standard error, treated as fixed. In each trial
     the Z_i are independent standard normal draws, representing a screen with equal true means.
-    The returned average is signed and subject to Monte Carlo error.
+    The `candidates_without_runs` additional checkpoints share `imputed_standard_error`.
+    For a large group of N such checkpoints, sample their maximum directly. The maximum of N
+    independent standard normals has CDF Φ(x)^N, so its quantile at U is Φ⁻¹(exp(log(U)/N)).
+    Draw U uniformly on (0, 1) and multiply the result by the group's common standard error.
+    By symmetry the minimum has the distribution of the negative maximum. The returned average
+    is signed and subject to Monte Carlo error.
     """
-    if len(standard_errors) == 1:
+    if len(standard_errors) + candidates_without_runs == 1:
         return 0.0
+    group_extreme_se = None
+    if candidates_without_runs:
+        if imputed_standard_error is None:
+            raise ValueError("An imputed standard error is required for checkpoints without runs.")
+        # With this width a square block of trials and checkpoints fits within the batch budget.
+        # Preserve the individual seeded draws for small screens. Sample larger groups as one extreme.
+        if len(standard_errors) + candidates_without_runs <= isqrt(_MAX_NORMAL_DRAWS_PER_BATCH):
+            standard_errors = tuple(standard_errors) + (imputed_standard_error,) * candidates_without_runs
+        else:
+            group_extreme_se = imputed_standard_error
     rng = np.random.default_rng(seed)
     extreme = np.max if direction == "maximize" else np.min
     # Keep temporary storage bounded even for large trial counts.
-    batch_size = max(1, 100_000 // len(standard_errors))
+    batch_size = max(1, _MAX_NORMAL_DRAWS_PER_BATCH // len(standard_errors))
     total = 0.0
     for start in range(0, trials, batch_size):
         count = min(batch_size, trials - start)
         errors = rng.standard_normal((count, len(standard_errors)))
         errors *= standard_errors
-        total += float(extreme(errors, axis=1).sum())
+        winners = extreme(errors, axis=1)
+        if group_extreme_se is not None:
+            # Keep log(U)/N before inversion: exp(log(U)/N) rounds to 1 for very large N.
+            uniform = np.maximum(rng.random(count), np.finfo(float).tiny)
+            missing_max = group_extreme_se * ndtri_exp(np.log(uniform) / candidates_without_runs)
+            if direction == "maximize":
+                winners = np.maximum(winners, missing_max)
+            else:
+                winners = np.minimum(winners, -missing_max)
+        total += float(winners.sum())
     return total / trials
 
 
@@ -226,8 +261,13 @@ def select_checkpoint(
             message += " Choose a metric with scores using --maximize METRIC or --minimize METRIC."
         raise ConfigError(message)
 
-    # Ranking treats the entire supplied screen as independent, including across checkpoint groups.
-    _validate_checkpoint_sources(checkpoints, baseline_files=baseline_files, baseline_agents=baseline_agents)
+    try:
+        _validate_checkpoint_sources(checkpoints, baseline_files=baseline_files, baseline_agents=baseline_agents)
+    except ConfigError as exc:
+        raise ConfigError(
+            f"{exc} Checkpoint selection assumes independent checkpoint scores. "
+            "If checkpoints share a source, run a separate comparison against the baseline for each checkpoint."
+        ) from exc
     extreme = max if direction == "maximize" else min
     best = extreme(record.score for record in competed)
     tied = [index for index, record in enumerate(records) if record.score == best]
@@ -251,11 +291,12 @@ def select_checkpoint(
     standard_errors = [record.standard_error for record in competed if record.standard_error is not None]
     if selection.candidates_without_runs:
         selection.imputed_standard_error = median(standard_errors)
-        standard_errors.extend([selection.imputed_standard_error] * selection.candidates_without_runs)
     bias = expected_selection_bias(
         standard_errors,
         direction=direction,
         seed=selection.simulation_seed,
         trials=selection.simulation_trials,
+        candidates_without_runs=selection.candidates_without_runs,
+        imputed_standard_error=selection.imputed_standard_error,
     )
     return selection, bias

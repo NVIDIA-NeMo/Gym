@@ -1148,7 +1148,7 @@ class TestCliFlagTranslation:
         assert (config.selection_direction, config.selection_metric) == ("minimize", "latency_ms")
         assert (config.selection_simulation_seed, config.selection_simulation_trials) == (7398, 100_000)
 
-    @pytest.mark.parametrize("count", ["-1", "1.5", "true"])
+    @pytest.mark.parametrize("count", ["-1", "1.5", "true", str(2**64)])
     def test_candidates_without_runs_requires_nonnegative_integer(self, count):
         with pytest.raises(ValueError, match="candidates_without_runs"):
             self._config(
@@ -1572,6 +1572,7 @@ class TestEndToEnd:
         payload = orjson.loads(json_fpath.read_bytes())
         assert payload["schema_version"] == "1"
         assert "selection" not in payload
+        assert "selection_unavailable_reason" not in payload
         # Candidate-varying fields stay list-shaped so a second candidate needs no schema change.
         assert isinstance(payload["candidates"], list)
         assert isinstance(payload["comparisons"][0]["metrics"][0]["candidates"], list)
@@ -2397,4 +2398,4 @@ def test_default_reward_screen_reports_observed_scores_and_imputed_uncertainty(
         assert "Candidate 2 (second) vs baseline (selected)" in rendered
         assert ("Candidate 1 (first) vs baseline" in rendered) == show_all
         assert "2 with scores + 6 without runs = 8 checkpoints" in rendered
-        assert "estimated standard error of 0.1875" in rendered
+        assert "imputed standard error of 0.1875" in rendered

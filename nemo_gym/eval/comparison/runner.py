@@ -129,9 +129,8 @@ def build_comparison_result(config: ComparisonConfig, command: str) -> Compariso
             )
             if expanded:
                 comparison.candidate_index = index
-                summary = summary.model_copy(update={"index": index})
             comparisons.append(comparison)
-            candidate_summaries.append(summary)
+            candidate_summaries.append(summary.model_copy(update={"index": index}))
         baseline_agent_selections = [baseline_agents]
         warnings, skipped = [], {}
     else:
