@@ -19,7 +19,7 @@ from uuid import uuid4
 
 from openai.types.responses.response_input_text_param import ResponseInputTextParam
 
-from nemo_gym.openai_utils import NeMoGymMessage, NeMoGymResponseOutputMessageForTraining, NeMoGymResponseOutputText
+from nemo_gym.core import NeMoGymMessage, NeMoGymResponseOutputMessageForTraining, NeMoGymResponseOutputText
 
 
 @dataclass
@@ -53,6 +53,7 @@ class MiniSWEAgentUtils:
                 prompt_token_ids = provider_specific_fields.get("prompt_token_ids", [])
                 generation_token_ids = provider_specific_fields.get("generation_token_ids", [])
                 generation_log_probs = provider_specific_fields.get("generation_log_probs", [])
+                routed_experts = provider_specific_fields.get("routed_experts")
 
                 wrapped_message = NeMoGymResponseOutputMessageForTraining(
                     id=f"cht_{str(uuid4())}",
@@ -70,6 +71,7 @@ class MiniSWEAgentUtils:
                     prompt_token_ids=prompt_token_ids,
                     generation_token_ids=generation_token_ids,
                     generation_log_probs=generation_log_probs,
+                    routed_experts=routed_experts,
                 )
                 responses_idx += 1
 
@@ -107,7 +109,8 @@ class MiniSWEAgentUtils:
             "truncation": "disabled",
             "usage": {
                 "input_tokens": 0,
-                "input_tokens_details": {"cached_tokens": 0},
+                # /run reads no harness cache counts into this response, so they stay unknown.
+                "input_tokens_details": {"cached_tokens": None},
                 "output_tokens": 0,
                 "output_tokens_details": {"reasoning_tokens": 0},
                 "total_tokens": 0,

@@ -20,13 +20,15 @@ from typing import Any, Optional
 
 from fastapi import FastAPI
 
-from nemo_gym.base_resources_server import (
+from nemo_gym.core import VERIFIER_ERROR, FailureBoundary, observe_scored_despite_failure
+from nemo_gym.server_runtime import (
     BaseResourcesServerConfig,
     BaseRunRequest,
     BaseVerifyRequest,
     BaseVerifyResponse,
     SimpleResourcesServer,
 )
+from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from resources_servers.swerl_gen.eval.process_patch import (
     extract_pred_patch,
     extract_pred_patch_relaxed_formatting,
@@ -84,6 +86,7 @@ def _extract_last_assistant_text(body: BaseVerifyRequest) -> str:
 
 
 class SWEGenResourcesServer(SimpleResourcesServer):
+    ray_enabled = True
     config: SWEGenResourcesServerConfig
 
     def setup_webserver(self) -> FastAPI:
@@ -163,6 +166,22 @@ class SWEGenResourcesServer(SimpleResourcesServer):
             reward, verification_result = await future
             verification_time = time.time() - start_time
 
+        # The reward is used as computed. Where the sandbox could not run the instance, the rollout is recorded as
+        # scored despite that, so it is not mistaken for a patch that was run and found wrong.
+        if verification_result is None:
+            sandbox_failure = "the task row lacks the fields needed to run it (image or instance_info)"
+        elif verification_result.get("status") == "error":
+            sandbox_failure = "the sandbox subprocess could not run the instance"
+        else:
+            sandbox_failure = None
+        if sandbox_failure is not None:
+            observe_scored_despite_failure(
+                boundary=FailureBoundary.RESOURCES_SERVER,
+                failure_kind=VERIFIER_ERROR,
+                failure_reason=f"The patch was not evaluated: {sandbox_failure}",
+                stage="verification",
+            )
+
         return SWEGenVerifyResponse(
             **body.model_dump(),
             reward=float(reward),
@@ -176,3 +195,6 @@ class SWEGenResourcesServer(SimpleResourcesServer):
 
 if __name__ == "__main__":
     SWEGenResourcesServer.run_webserver()
+elif is_nemo_gym_fastapi_entrypoint(__file__):
+    # With num_workers > 1, uvicorn imports this module in each worker and serves its module-level `app`.
+    app = SWEGenResourcesServer.run_webserver()  # noqa: F401

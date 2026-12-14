@@ -18,7 +18,7 @@ All commands below should be run from the **NeMo-Gym repository root** (the dire
 
 ```bash
 # Set up the project venv
-uv venv --python 3.12 && source .venv/bin/activate
+uv venv --python 3.13.14 && source .venv/bin/activate
 uv sync --extra dev
 ```
 
@@ -36,23 +36,25 @@ policy_model_name: <your-model-name>
 
 Running an environment is a **two-step process**:
 
-1. **Start the servers** with `ng_run` — this launches the resource server, agent server, and model server. Wait until you see `All 3 / 3 servers ready!`.
-2. **Collect rollouts** with `ng_collect_rollouts` in a **separate terminal** — this sends the JSONL prompts through the agent, which calls the LLM and environment in a loop, and writes trajectories with rewards to an output file.
+1. **Start the servers** with `gym env start` — this launches the resources server, agent server, and model server. Wait until you see `All 3 / 3 servers ready!`.
+2. **Collect rollouts** with `gym eval run --no-serve` in a **separate terminal** — this sends the JSONL prompts through the agent, which calls the LLM and environment in a loop, and writes trajectories with rewards to an output file.
 
 #### Echo
 
 ```bash
 # Terminal 1: Start servers
 source .venv/bin/activate
-ng_run "+config_paths=[resources_servers/openenv/configs/openenv_echo.yaml,responses_api_models/openai_model/configs/openai_model.yaml]"
+gym env start \
+    --resources-server openenv/openenv_echo \
+    --model-type openai_model
 
 # Terminal 2: Collect rollouts (after "All 3 / 3 servers ready!")
 source .venv/bin/activate
-ng_collect_rollouts \
-  +agent_name=openenv_echo_simple_agent \
-  +input_jsonl_fpath=resources_servers/openenv/data/echo/example.jsonl \
-  +output_jsonl_fpath=output_echo.jsonl \
-  +num_samples_in_parallel=5
+gym eval run --no-serve \
+  --agent openenv_echo_simple_agent \
+  --input resources_servers/openenv/data/echo/example.jsonl \
+  --output output_echo.jsonl \
+  --concurrency 5
 ```
 
 #### Coding
@@ -60,15 +62,17 @@ ng_collect_rollouts \
 ```bash
 # Terminal 1: Start servers
 source .venv/bin/activate
-ng_run "+config_paths=[resources_servers/openenv/configs/openenv_coding.yaml,responses_api_models/openai_model/configs/openai_model.yaml]"
+gym env start \
+    --resources-server openenv/openenv_coding \
+    --model-type openai_model
 
 # Terminal 2: Collect rollouts
 source .venv/bin/activate
-ng_collect_rollouts \
-  +agent_name=openenv_coding_simple_agent \
-  +input_jsonl_fpath=resources_servers/openenv/data/coding/example.jsonl \
-  +output_jsonl_fpath=output_coding.jsonl \
-  +num_samples_in_parallel=5
+gym eval run --no-serve \
+  --agent openenv_coding_simple_agent \
+  --input resources_servers/openenv/data/coding/example.jsonl \
+  --output output_coding.jsonl \
+  --concurrency 5
 ```
 
 #### Maze
@@ -76,20 +80,22 @@ ng_collect_rollouts \
 ```bash
 # Terminal 1: Start servers
 source .venv/bin/activate
-ng_run "+config_paths=[resources_servers/openenv/configs/openenv_maze.yaml,responses_api_models/openai_model/configs/openai_model.yaml]"
+gym env start \
+    --resources-server openenv/openenv_maze \
+    --model-type openai_model
 
 # Terminal 2: Collect rollouts
 source .venv/bin/activate
-ng_collect_rollouts \
-  +agent_name=openenv_maze_simple_agent \
-  +input_jsonl_fpath=resources_servers/openenv/data/maze/example.jsonl \
-  +output_jsonl_fpath=output_maze.jsonl \
-  +num_samples_in_parallel=5
+gym eval run --no-serve \
+  --agent openenv_maze_simple_agent \
+  --input resources_servers/openenv/data/maze/example.jsonl \
+  --output output_maze.jsonl \
+  --concurrency 5
 ```
 
 ## Adding a New Environment
 
-Adding a new OpenEnv environment requires **no Python code** -- only a YAML config, JSONL data, and the environment's package in `requirements.txt`.
+Adding a new OpenEnv environment requires **no Python code** -- only a YAML config, JSONL data, and the environment's package in `pyproject.toml`.
 
 ### Step 1: Create a YAML Config
 
@@ -167,35 +173,68 @@ Create `resources_servers/openenv/data/<name>/example.jsonl` with 5+ examples:
 
 ### Step 3: Add Dependencies and Run
 
-Add the environment's package to `resources_servers/openenv/requirements.txt`:
+Add the environment's package to the `project.dependencies` array in
+`resources_servers/openenv/pyproject.toml`, pinning its reviewed Git commit:
 
-```
-openenv-my-env @ git+https://github.com/meta-pytorch/OpenEnv.git#subdirectory=envs/my_env
+```toml
+"openenv-my-env @ git+https://github.com/meta-pytorch/OpenEnv.git@<reviewed-commit>#subdirectory=envs/my_env",
 ```
 
-Then start servers and collect rollouts:
+Regenerate and commit the project and lock together before setup:
+
+```bash
+uv lock --project resources_servers/openenv
+uv lock --check --project resources_servers/openenv
+```
+
+Then start servers and collect rollouts; setup uses `uv sync --locked`:
 
 ```bash
 # Terminal 1: Start servers
 source .venv/bin/activate
-ng_run "+config_paths=[resources_servers/openenv/configs/openenv_<name>.yaml,responses_api_models/openai_model/configs/openai_model.yaml]"
+gym env start \
+    --config resources_servers/openenv/configs/openenv_<name>.yaml \
+    --model-type openai_model
 
 # Terminal 2: Collect rollouts (after servers are ready)
 source .venv/bin/activate
-ng_collect_rollouts \
-  +agent_name=openenv_<name>_simple_agent \
-  +input_jsonl_fpath=resources_servers/openenv/data/<name>/example.jsonl \
-  +output_jsonl_fpath=output_<name>.jsonl \
-  +num_samples_in_parallel=5
+gym eval run --no-serve \
+  --agent openenv_<name>_simple_agent \
+  --input resources_servers/openenv/data/<name>/example.jsonl \
+  --output output_<name>.jsonl \
+  --concurrency 5
 ```
 
 ## How It Works
 
 1. **`POST /seed_session`** — Creates an environment instance and calls `env.reset()`.
 2. **`POST /<tool_name>`** (MCP) or **`POST /step`** (non-MCP) — Calls `env.step(action)` and accumulates reward.
-3. **`POST /verify`** — Returns accumulated reward, closes the environment, cleans up session. If `verifier_metadata.expected_output` is present, checks stdout match instead.
+3. **`POST /verify`** — Returns accumulated reward and releases the environment, keeping only a bounded retry record.
 
 For MCP environments, tool endpoints are discovered at startup via `ListToolsAction`.
+
+### Sessions under an Environment Server
+
+`SimpleResourcesServer` supplies seed, close, and checkpoint retirement. OpenEnv implements live-state lookup,
+environment initialization, and environment release. Its `/verify` uses the shared `verifying` context to lock the
+session, release its environment, and retain the measured reward for retries. The base owns identity checks,
+closed-session masking, failed-initialization cleanup, and retry bookkeeping. A partly reset environment stays
+reachable for cleanup but cannot serve tools or supply a verification reward.
+
+An Environment Server such as `single_agent_turn` seeds with a typed `ResourcesSeedSessionRequest`. The environment instance is keyed by its `resources_session_id`, and the session cookie is bound to that ID so
+the agent's tool calls reach it. Seeding the same ID again for the same episode keeps the instance it already has; a
+seed that binds the ID to another episode is refused with 409. The rows carry no task fields, so the seed reads nothing from `task_data`.
+
+`/verify` closes the environment before checkpoint tracking ends. It keeps only the measured
+reward and the session identity for `session_close_retry_window_seconds`, so a lost reply can be retried without
+keeping an environment alive. `/close_session` releases any still-active or incomplete
+instance, drops that record and fences the episode, so a later `/verify` is masked. If `env.close()` raises, ownership is retained and close or checkpoint retirement can retry. An instance
+whose reset and cleanup both failed remains owned until cleanup succeeds. Checkpoint retirement also releases live
+instances. A typed seed cannot reopen a verified or closed ID.
+
+A tool call (`/step` or `/<tool_name>`) for a session the server no longer holds fails with 404
+(`failure_kind: session_lost`), and `/verify` for it returns a masked sample (`mask_sample: true`) instead of a
+reward of 0.
 
 ## Tests
 

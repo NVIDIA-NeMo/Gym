@@ -1,0 +1,5 @@
+{"instance_id": "legal_agent_bench::trusts-estates-private-client__compare-trust-documents-against-client-instructions", "responses_create_params": {"input": []}}
+{"instance_id": "legal_agent_bench::corporate-ma__analyze-transition-services-agreement-markup", "responses_create_params": {"input": []}}
+{"instance_id": "legal_agent_bench::healthcare-life-sciences__analyze-compliance-program-gaps", "responses_create_params": {"input": []}}
+{"instance_id": "legal_agent_bench::employment-labor__analyze-reasonable-accommodation-request-under-ada-requirements", "responses_create_params": {"input": []}}
+{"instance_id": "legal_agent_bench::litigation-dispute-resolution__categorize-document-production-set-by-relevance-and-privilege", "responses_create_params": {"input": []}}

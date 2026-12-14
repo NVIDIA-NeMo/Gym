@@ -1,0 +1,53 @@
+name: tau2/configs/banking_alltools
+version: 0.1.0
+experimental: true
+kind: benchmark
+integration_profile: external-agent-loop
+domain: agent
+description: 'Tau benchmark tasks with a native agent loop, simulated user, tool execution,
+  and task-completion reward. Profile: banking_alltools.'
+modality:
+- text
+licensing: unknown
+authors:
+- NVIDIA NeMo Gym contributors
+maintainers:
+- bxyu-nvidia
+- jkyi-nvidia
+capabilities:
+- tool_and_computer_use
+- tool_and_computer_use/multi_step_tool_use
+- tool_and_computer_use/tool_calling
+- instruction_and_format_following
+- instruction_and_format_following/instruction_following
+- human_ai_interaction
+- human_ai_interaction/clarification_and_assumption_management
+- retrieval_and_grounding
+- retrieval_and_grounding/open_retrieval
+- safety
+- safety/agentic_action_safety
+domains:
+- finance
+primary_metric: mean/reward
+requirements:
+  gpu: false
+  network: allowlist
+reward:
+  range:
+  - 0.0
+  - 1.0
+  higher_is_better: true
+determinism: unknown
+config_path: ../banking_alltools.yaml
+agent_server: tau2
+datasets:
+- name: tau2_banking_knowledge_alltools
+  type: benchmark
+  jsonl_fpath: benchmarks/tau2/data/tau2_banking_knowledge_alltools.jsonl
+  prepare_script: benchmarks/tau2/prepare_utils/banking_alltools.py
+  num_repeats: 8
+model_server: policy_model
+canonical_split: benchmark
+prompt_source: agent
+lifecycle: active
+resources_server: null

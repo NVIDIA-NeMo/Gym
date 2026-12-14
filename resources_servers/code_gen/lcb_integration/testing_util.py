@@ -27,7 +27,7 @@ import traceback
 from datetime import datetime
 from decimal import Decimal
 from enum import Enum
-from io import StringIO
+from io import BytesIO, StringIO, TextIOWrapper
 
 # from pyext import RuntimeModule
 from types import ModuleType
@@ -38,7 +38,7 @@ from unittest.mock import mock_open, patch
 import numpy as np
 
 
-import_string = "from string import *\nfrom re import *\nfrom datetime import *\nfrom collections import *\nfrom heapq import *\nfrom bisect import *\nfrom copy import *\nfrom math import *\nfrom random import *\nfrom statistics import *\nfrom itertools import *\nfrom functools import *\nfrom operator import *\nfrom io import *\nfrom sys import *\nfrom json import *\nfrom builtins import *\nfrom typing import *\nimport string\nimport re\nimport datetime\nimport collections\nimport heapq\nimport bisect\nimport copy\nimport math\nimport random\nimport statistics\nimport itertools\nimport functools\nimport operator\nimport io\nimport sys\nimport json\nsys.setrecursionlimit(50000)\n"
+import_string = "from string import *\nfrom re import *\nfrom datetime import *\nfrom collections import *\nfrom heapq import *\nfrom bisect import *\nfrom copy import *\nfrom math import *\nfrom random import *\nfrom statistics import *\nfrom itertools import *\nfrom functools import *\nfrom operator import *\nfrom io import *\nfrom sys import *\nfrom json import *\nfrom builtins import *\nfrom typing import *\nimport string\nimport re\nimport datetime\nimport collections\nimport heapq\nimport bisect\nimport copy\nimport math\nimport random\nimport statistics\nimport itertools\nimport functools\nimport operator\nimport io\nimport sys\nimport json\nsys.setrecursionlimit(50000)\nsys.set_int_max_str_digits(1 << 20)\n"
 
 
 def truncatefn(s, length=300):
@@ -71,21 +71,38 @@ def timeout_handler_factory(debug: bool):
     return timeout_handler
 
 
+def _start_timer(seconds: float) -> None:
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+
+
+def _cancel_timer() -> None:
+    signal.setitimer(signal.ITIMER_REAL, 0)
+
+
 # used to capture stdout as a list
 # from https://stackoverflow.com/a/16571630/6416660
 # alternative use redirect_stdout() from contextlib
 class Capturing(list):
     def __enter__(self):
         self._stdout = sys.stdout
-        sys.stdout = self._stringio = StringIO()
-        # Make closing the StringIO a no-op
-        self._stringio.close = lambda x: 1
+        self._bytes_buffer = BytesIO()
+        self._stringio = TextIOWrapper(
+            self._bytes_buffer,
+            encoding="utf-8",
+            newline="",
+            write_through=True,
+        )
+        # Make closing the stream a no-op
+        self._stringio.close = lambda *args, **kwargs: None
+        sys.stdout = self._stringio
         return self
 
     def __exit__(self, *args):
-        self.append(self._stringio.getvalue())
-        del self._stringio  # free up some memory
+        self._stringio.flush()
+        self.append(self._bytes_buffer.getvalue().decode("utf-8", errors="replace"))
         sys.stdout = self._stdout
+        del self._stringio  # free up some memory
+        del self._bytes_buffer
 
 
 # Custom mock for sys.stdin that supports buffer attribute
@@ -104,6 +121,12 @@ class MockStdinWithBuffer:
     def readlines(self, *args):
         return self.inputs.split("\n")
 
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        return next(self._stringio)
+
     def __getattr__(self, name):
         # Delegate other attributes to StringIO
         return getattr(self._stringio, name)
@@ -112,13 +135,26 @@ class MockStdinWithBuffer:
 class MockBuffer:
     def __init__(self, inputs: str):
         self.inputs = inputs.encode("utf-8")  # Convert to bytes
+        self._bytesio = BytesIO(self.inputs)
 
     def read(self, *args):
         # Return as byte strings that can be split
-        return self.inputs
+        return self._bytesio.read(*args)
 
     def readline(self, *args):
-        return self.inputs.split(b"\n")[0] + b"\n"
+        return self._bytesio.readline(*args)
+
+    def readlines(self, *args):
+        return self._bytesio.readlines(*args)
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        return next(self._bytesio)
+
+    def __getattr__(self, name):
+        return getattr(self._bytesio, name)
 
 
 def clean_if_name(code: str) -> str:
@@ -204,8 +240,8 @@ def get_function(compiled_sol, fn_name: str):  # type: ignore
         return
 
 
-def compile_code(code: str, timeout: int):
-    signal.alarm(timeout)
+def compile_code(code: str, timeout: float):
+    _start_timer(timeout)
     try:
         tmp_sol = ModuleType("tmp_sol", "")
         exec(code, tmp_sol.__dict__)
@@ -221,7 +257,7 @@ def compile_code(code: str, timeout: int):
 
         assert compiled_sol is not None
     finally:
-        signal.alarm(0)
+        _cancel_timer()
 
     return compiled_sol
 
@@ -234,6 +270,51 @@ def convert_line_to_decimals(line: str) -> tuple[bool, list[Decimal]]:
     return True, decimal_line
 
 
+FLOAT_ERROR_TOLERANCE = Decimal("1e-6")
+
+
+def token_is_floating_point(token: str) -> bool:
+    return "." in token or "e" in token.lower()
+
+
+def decimal_tokens_match(expected_token: str, predicted_token: str, expected: Decimal, predicted: Decimal) -> bool:
+    if expected == predicted:
+        return True
+    if not (token_is_floating_point(expected_token) or token_is_floating_point(predicted_token)):
+        return False
+    if not (expected.is_finite() and predicted.is_finite()):
+        return False
+    absolute_error = abs(expected - predicted)
+    relative_scale = max(abs(expected), Decimal(1))
+    return absolute_error <= FLOAT_ERROR_TOLERANCE or absolute_error / relative_scale <= FLOAT_ERROR_TOLERANCE
+
+
+def decimal_lines_match(
+    expected_tokens: list[str],
+    predicted_tokens: list[str],
+    expected_line: list[Decimal],
+    predicted_line: list[Decimal],
+) -> bool:
+    if len(expected_line) != len(predicted_line):
+        return False
+    return all(
+        decimal_tokens_match(expected_token, predicted_token, expected, predicted)
+        for expected_token, predicted_token, expected, predicted in zip(
+            expected_tokens, predicted_tokens, expected_line, predicted_line
+        )
+    )
+
+
+CASE_INSENSITIVE_VERDICTS = ("yes", "no")
+
+
+def is_case_insensitive_verdict(expected_line: str, predicted_line: str) -> bool:
+    predicted = predicted_line.strip().lower()
+    if predicted not in CASE_INSENSITIVE_VERDICTS:
+        return False
+    return predicted == expected_line.strip().lower()
+
+
 def get_stripped_lines(val: str):
     ## you don't want empty lines to add empty list after splitlines!
     val = val.strip()
@@ -241,11 +322,34 @@ def get_stripped_lines(val: str):
     return [val_line.strip() for val_line in val.split("\n")]
 
 
-def grade_call_based(code: str, all_inputs: list, all_outputs: list, fn_name: str, timeout: int):
+def values_are_close(expected, predicted) -> bool:
+    if expected == predicted:
+        return True
+    if isinstance(expected, bool) or isinstance(predicted, bool):
+        return False
+    if not (isinstance(expected, float) or isinstance(predicted, float)):
+        return False
+    if not isinstance(expected, (int, float, str)) or not isinstance(predicted, (int, float, str)):
+        return False
+    try:
+        return bool(np.allclose(float(predicted), float(expected)))
+    except (TypeError, ValueError):
+        return False
+
+
+def grade_call_based(code: str, all_inputs: list, all_outputs: list, fn_name: str, timeout: float):
     # call-based clean up logic
     # need to wrap in try-catch logic after to catch the correct errors, but for now this is fine.
     code = import_string + "\n\n" + code
-    compiled_sol = compile_code(code, timeout)
+    try:
+        compiled_sol = compile_code(code, timeout)
+    except TimeoutException as e:
+        return [-3], {
+            "error": repr(e),
+            "error_code": -3,
+            "error_message": "Time Limit Exceeded",
+            "stage": "compilation",
+        }
 
     if compiled_sol is None:
         return
@@ -262,14 +366,14 @@ def grade_call_based(code: str, all_inputs: list, all_outputs: list, fn_name: st
     total_execution = 0
     all_results = []
     for idx, (gt_inp, gt_out) in enumerate(zip(all_inputs, all_outputs)):
-        signal.alarm(timeout)
+        _start_timer(timeout)
         faulthandler.enable()
         try:
             # can lock here so time is useful
             start = time.time()
             prediction = method(*gt_inp)
             total_execution += time.time() - start
-            signal.alarm(0)
+            _cancel_timer()
 
             # don't penalize model if it produces tuples instead of lists
             # ground truth sequences are not tuples
@@ -285,10 +389,14 @@ def grade_call_based(code: str, all_inputs: list, all_outputs: list, fn_name: st
             except Exception:
                 pass
 
-            try:
-                tmp_result = tmp_result or (np.allclose(float(prediction), float(gt_out)))
-            except Exception:
-                pass
+            if not tmp_result:
+                tmp_result = values_are_close(gt_out, prediction)
+
+            if not tmp_result and isinstance(prediction, list) and isinstance(gt_out, list):
+                tmp_result = len(prediction) == len(gt_out) and all(
+                    values_are_close(expected_item, predicted_item)
+                    for predicted_item, expected_item in zip(prediction, gt_out)
+                )
 
             all_results.append(tmp_result)
 
@@ -301,13 +409,14 @@ def grade_call_based(code: str, all_inputs: list, all_outputs: list, fn_name: st
                     "error_message": "Wrong Answer",
                 }
         except Exception as e:
-            signal.alarm(0)
-            if "timeoutexception" in repr(e).lower():
+            _cancel_timer()
+            if isinstance(e, TimeoutException):
                 all_results.append(-3)
                 return all_results, {
                     "error": repr(e),
                     "error_code": -3,
                     "error_message": "Time Limit Exceeded",
+                    "stage": "test",
                     "inputs": truncatefn(gt_inp),
                     "expected": truncatefn(gt_out),
                 }
@@ -323,7 +432,7 @@ def grade_call_based(code: str, all_inputs: list, all_outputs: list, fn_name: st
                 }
 
         finally:
-            signal.alarm(0)
+            _cancel_timer()
             faulthandler.disable()
 
     return all_results, {"execution time": total_execution}
@@ -333,7 +442,7 @@ def grade_stdio(
     code: str,
     all_inputs: list,
     all_outputs: list,
-    timeout: int,
+    timeout: float,
 ):
     ## runtime doesn't interact well with __name__ == '__main__'
     code = clean_if_name(code)
@@ -341,7 +450,15 @@ def grade_stdio(
     ## we wrap the given code inside another function
     code = make_function(code)
 
-    compiled_sol = compile_code(code, timeout)
+    try:
+        compiled_sol = compile_code(code, timeout)
+    except TimeoutException as e:
+        return [-3], {
+            "error": repr(e),
+            "error_code": -3,
+            "error_message": "Time Limit Exceeded",
+            "stage": "compilation",
+        }
     if compiled_sol is None:
         return
 
@@ -353,25 +470,26 @@ def grade_stdio(
     all_results = []
     total_execution_time = 0
     for idx, (gt_inp, gt_out) in enumerate(zip(all_inputs, all_outputs)):
-        signal.alarm(timeout)
+        _start_timer(timeout)
         faulthandler.enable()
 
-        signal.alarm(timeout)
+        _start_timer(timeout)
         with Capturing() as captured_output:
             try:
                 start = time.time()
                 call_method(method, gt_inp)
                 total_execution_time += time.time() - start
                 # reset the alarm
-                signal.alarm(0)
+                _cancel_timer()
             except Exception as e:
-                signal.alarm(0)
-                if "timeoutexception" in repr(e).lower():
+                _cancel_timer()
+                if isinstance(e, TimeoutException):
                     all_results.append(-3)
                     return all_results, {
                         "error": repr(e),
                         "error_code": -3,
                         "error_message": "Time Limit Exceeded",
+                        "stage": "test",
                         "inputs": truncatefn(gt_inp),
                         "expected": truncatefn(gt_out),
                     }
@@ -387,7 +505,7 @@ def grade_stdio(
                     }
 
             finally:
-                signal.alarm(0)
+                _cancel_timer()
                 faulthandler.disable()
 
         prediction = captured_output[0]
@@ -421,6 +539,9 @@ def grade_stdio(
             if stripped_prediction_line == stripped_gt_out_line:
                 continue
 
+            if is_case_insensitive_verdict(stripped_gt_out_line, stripped_prediction_line):
+                continue
+
             ## CASE 2: element-wise comparision
             ## if there are floating elements
             ## use `decimal` library for good floating point comparision
@@ -436,7 +557,12 @@ def grade_stdio(
                 all_results.append(-2)
                 return all_results, WA_send_args
 
-            if decimal_prediction_line == decimal_gtout_line:
+            if decimal_lines_match(
+                stripped_gt_out_line.split(),
+                stripped_prediction_line.split(),
+                decimal_gtout_line,
+                decimal_prediction_line,
+            ):
                 continue
 
             all_results.append(-2)
@@ -488,7 +614,7 @@ def run_test(in_outs, test=None, debug=False, timeout=6):
             print(f"loading test code = {datetime.now().time()}")
 
         if which_type == CODE_TYPE.call_based:
-            signal.alarm(timeout)
+            _start_timer(timeout)
             try:
                 results, metadata = grade_call_based(
                     code=test,
@@ -498,18 +624,25 @@ def run_test(in_outs, test=None, debug=False, timeout=6):
                     timeout=timeout,
                 )
                 return results, metadata
+            except TimeoutException as e:
+                return [-3], {
+                    "error": repr(e),
+                    "error_code": -3,
+                    "error_message": "Time Limit Exceeded",
+                    "stage": "preparation",
+                }
             except Exception as e:
                 return [-4], {
                     "error_code": -4,
                     "error_message": f"Error during testing: {e}",
                 }
             finally:
-                signal.alarm(0)
+                _cancel_timer()
         elif which_type == CODE_TYPE.standard_input:
             # sol
             # if code has if __name__ == "__main__": then remove it
 
-            signal.alarm(timeout)
+            _start_timer(timeout)
             try:
                 results, metadata = grade_stdio(
                     code=test,
@@ -518,13 +651,20 @@ def run_test(in_outs, test=None, debug=False, timeout=6):
                     timeout=timeout,
                 )
                 return results, metadata
+            except TimeoutException as e:
+                return [-3], {
+                    "error": repr(e),
+                    "error_code": -3,
+                    "error_message": "Time Limit Exceeded",
+                    "stage": "preparation",
+                }
             except Exception as e:
                 return [-4], {
                     "error_code": -4,
                     "error_message": f"Error during testing: {e}",
                 }
             finally:
-                signal.alarm(0)
+                _cancel_timer()
 
 
 def _set_resource_limit(resource_type: str, target_soft_limit):

@@ -1,5 +1,5 @@
 ---
-title: "Overview"
+title: "Build Environments"
 subtitle: "Build your own custom environment"
 description: ""
 position: 1
@@ -11,10 +11,19 @@ Looking to use an existing environment rather than build your own? See the [Avai
 
 </Tip>
 
+<Note>
+These guides define tasks as JSONL rows plus a Resources Server, and focus on the Resources Server's implementation — tools, state management, and verification logic. For verification pattern reference (equivalence match, execution-based checking, LLM-as-Judge, reward models), see [Verification Patterns](/build-verifiers/verification-patterns). For data preparation, see [Prepare Tasks](/data). For agent harness setup, see [Agent Server](/agent-server). For running and analyzing evaluations, see [Evaluation](/evaluation).
+</Note>
+
+<Info>
+NeMo Gym also runs tasks defined as task folders in the Harbor format. Each folder holds the task's instruction, container environment, and verifier, and the `harbor` Environment Server runs it with no Resources Server to write. To build tasks that way, start with [Author Task Folders](/main/data/task-folders/harbor-tasks). To see how Environment Servers, `harbor` included, order an episode, see [Design Agent-Environment Interactions](/main/agent-interactions).
+</Info>
+
 <Accordion title="Key Concepts">
 Before diving in, review these foundational pages:
 
-- [Environment Components](/about/architecture) — Model, Resources, and Agent servers
+- [Environment Components](/about/architecture) — Environment, Agent, Model, and Resources Servers
+- [Verification Patterns](/build-verifiers/verification-patterns) — common scoring approaches (equivalence match, execution and state match, LLM-as-Judge, and more)
 </Accordion>
 
 ---
@@ -24,6 +33,12 @@ Before diving in, review these foundational pages:
 Start with the single-step tutorial, then progress through increasingly complex patterns:
 
 <Cards>
+
+<Card title="Choose a Resources Server API" href="/environment-tutorials/resources-server-apis">
+Compare Gym's `seed_session()` and `verify()` interface with the Gymnasium `reset()` and `step()` interface.
+
+<Badge intent="success" minimal outlined>start here</Badge>
+</Card>
 
 <Card title="Single-Step Environment" href="/environment-tutorials/single-step-environment">
 Build a complete environment from scratch: scaffolding, task data, tools, verification, testing, and rollout collection.
@@ -43,13 +58,19 @@ Per-episode session state with `SESSION_ID_KEY`.
 <Badge intent="success" minimal outlined>intermediate</Badge>
 </Card>
 
+<Card title="Make a Resources Server Checkpointable" href="/environment-tutorials/checkpointable-resources-server">
+Checkpoint the task sandbox an episode session lends, so a training run continues its unfinished rollouts after a crash.
+
+<Badge intent="success" minimal outlined>advanced</Badge>
+</Card>
+
 <Card title="Real-World Environment" href="/environment-tutorials/real-world-environment">
 Production environment with dynamic routing and state-based verification.
 
 <Badge intent="success" minimal outlined>advanced</Badge>
 </Card>
 
-<Card title="Verification Patterns" href="/environment-tutorials/verification-patterns">
+<Card title="Build Verifiers" href="/build-verifiers">
 How environments compute rewards — equivalence matching, execution-based checking, LLM-as-Judge, and reward models.
 </Card>
 
@@ -59,14 +80,10 @@ Wrap a third-party benchmark or agent framework as a NeMo Gym agent server.
 <Badge minimal outlined>advanced</Badge>
 </Card>
 
-<Card title="Add a Benchmark" href="/environment-tutorials/adding-a-benchmark">
+<Card title="Add a Benchmark" href="/contribute/environments/adding-a-benchmark">
 End-to-end checklist for contributing a new benchmark — data, config, tests, and baselining.
 
 <Badge minimal outlined>contributor</Badge>
-</Card>
-
-<Card title="Aggregate Metrics" href="/environment-tutorials/aggregate-metrics">
-Compute per-task pass rates and roll-up metrics from collected rollouts.
 </Card>
 
 </Cards>

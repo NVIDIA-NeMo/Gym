@@ -6,17 +6,18 @@ Evaluates model responses on the **Inverse IF** (Instruction Following) benchmar
 
 ```bash
 # 1. Run unit tests
-ng_test +entrypoint=resources_servers/inverse_if
+gym env test --resources-server inverse_if
 
 # 2. Start servers (in terminal 1)
-config_paths="resources_servers/inverse_if/configs/inverse_if.yaml,responses_api_models/vllm_model/configs/vllm_model.yaml"
-ng_run "+config_paths=[${config_paths}]"
+gym env start \
+    --resources-server inverse_if \
+    --model-type vllm_model
 
 # 3. Collect rollouts on example data (in terminal 2)
-ng_collect_rollouts \
-  +agent_name=inverse_if_simple_agent \
-  +input_jsonl_fpath=resources_servers/inverse_if/data/example.jsonl \
-  +output_jsonl_fpath=/tmp/inverse_if_rollouts.jsonl
+gym eval run --no-serve \
+  --agent inverse_if_simple_agent \
+  --input resources_servers/inverse_if/data/example.jsonl \
+  --output /tmp/inverse_if_rollouts.jsonl
 ```
 
 ## Overview
@@ -58,10 +59,10 @@ The environment:
 The `data/example.jsonl` file contains 3 synthetic tasks ready to use:
 
 ```bash
-ng_collect_rollouts \
-  +agent_name=inverse_if_simple_agent \
-  +input_jsonl_fpath=resources_servers/inverse_if/data/example.jsonl \
-  +output_jsonl_fpath=/tmp/test_rollouts.jsonl
+gym eval run --no-serve \
+  --agent inverse_if_simple_agent \
+  --input resources_servers/inverse_if/data/example.jsonl \
+  --output /tmp/test_rollouts.jsonl
 ```
 
 ### Option B: Full Dataset Setup
@@ -88,10 +89,10 @@ ng_collect_rollouts \
 
 2. **Run on full dataset**:
    ```bash
-   ng_collect_rollouts \
-     +agent_name=inverse_if_simple_agent \
-     +input_jsonl_fpath=resources_servers/inverse_if/data/inverse_if.jsonl \
-     +output_jsonl_fpath=/tmp/inverse_if_rollouts.jsonl
+   gym eval run --no-serve \
+     --agent inverse_if_simple_agent \
+     --input resources_servers/inverse_if/data/inverse_if.jsonl \
+     --output /tmp/inverse_if_rollouts.jsonl
    ```
 
 ## Testing
@@ -100,7 +101,7 @@ ng_collect_rollouts \
 
 ```bash
 # Run all unit tests
-ng_test +entrypoint=resources_servers/inverse_if
+gym env test --resources-server inverse_if
 
 # Or run directly with pytest
 cd resources_servers/inverse_if
@@ -117,17 +118,18 @@ Tests cover:
 
 1. **Start servers**:
    ```bash
-   config_paths="resources_servers/inverse_if/configs/inverse_if.yaml,responses_api_models/vllm_model/configs/vllm_model.yaml"
-   ng_run "+config_paths=[${config_paths}]"
+   gym env start \
+       --resources-server inverse_if \
+       --model-type vllm_model
    ```
 
 2. **In another terminal, run on example data**:
    ```bash
-   ng_collect_rollouts \
-     +agent_name=inverse_if_simple_agent \
-     +input_jsonl_fpath=resources_servers/inverse_if/data/example.jsonl \
-     +output_jsonl_fpath=/tmp/inverse_if_rollouts.jsonl \
-     +limit=3
+   gym eval run --no-serve \
+     --agent inverse_if_simple_agent \
+     --input resources_servers/inverse_if/data/example.jsonl \
+     --output /tmp/inverse_if_rollouts.jsonl \
+     --limit 3
    ```
 
 3. **View results**:
@@ -172,6 +174,20 @@ inverse_if:
 | `all` | All criteria must pass (binary: 0 or 1) |
 | `any` | Any criterion passes (binary: 0 or 1) |
 | `weighted` | Weighted average (falls back to mean for this dataset) |
+
+### Judge Replies Without a Verdict
+
+| Setting | Default | Behavior |
+|---------|---------|----------|
+| `fail_on_unparseable_judge_response` | `true` | When enabled, a judge reply without a PASS or FAIL verdict, or a reply cut at the judge's output limit, raises `JudgeError` with failure kind `judge_unparseable`. The row is masked (`mask_sample: true`) and goes to the failures sidecar, so recovery can judge it again. When disabled, such a reply receives `FAIL`. |
+
+A reply without a JSON verdict is read from its last lines. Only the whole word PASS or FAIL in capitals counts
+there. A word such as "passenger" or "passed", a lowercase or mixed-case word ("criteria pass", "Result: Pass"),
+and a line that names both words are not a verdict. The line must also state the verdict: the word alone or after a label such as "Result:" or "Verdict:", with an optional reason after it. A verdict word inside a sentence ("I cannot assign a PASS without further evidence.") is not a verdict.
+
+An empty final answer (no text after reasoning is removed) scores 0 without a judge call. The row stays in training.
+If the judge server refuses the prompt for its length (`max_output_tokens` with zero output tokens), the criterion receives
+`FAIL`.
 
 ## Data Format
 
@@ -227,7 +243,7 @@ Each line contains:
 Key transformations:
 - Inconsistent rubric keys normalised to `{"id", "criteria"}`
 - Per-task judge template and system prompt extracted from messages
-- `responses_create_params` wraps input for `ng_collect_rollouts`
+- `responses_create_params` wraps input for `gym eval run --no-serve`
 - `model_responses` are discarded
 
 ## File Structure
@@ -236,7 +252,8 @@ Key transformations:
 inverse_if/
 ├── app.py                   # Main server implementation
 ├── dataset_preprocess.py    # JSON → JSONL converter
-├── requirements.txt         # Dependencies (-e nemo-gym[dev])
+├── pyproject.toml          # Dependency declarations
+├── uv.lock                 # Locked dependencies
 ├── README.md                # This file
 ├── .gitignore               # Excludes data from git
 ├── configs/

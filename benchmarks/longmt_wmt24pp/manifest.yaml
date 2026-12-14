@@ -1,0 +1,47 @@
+name: longmt_wmt24pp
+version: 0.1.0
+experimental: true
+kind: benchmark
+integration_profile: custom-gym-verifier
+domain: translation
+description: Document-level MT verifier for wmt24pp short docs using the SEGALE pipeline
+  (ersatz segment → LASER2 embed → vecalign align → COMETKiwi score).
+modality:
+- text
+licensing: unknown
+authors:
+- jeffwillette
+maintainers:
+- jeffwillette
+capabilities:
+- multilingual_and_multicultural
+- multilingual_and_multicultural/translation
+- multilingual_and_multicultural/requested_language_response
+- multilingual_and_multicultural/language_consistency
+- retrieval_and_grounding
+- retrieval_and_grounding/long_context_learning
+domains:
+- language_linguistics
+primary_metric: unknown
+requirements:
+  gpu: true
+  network: no-network
+reward:
+  range:
+  - 0.0
+  - 1.0
+  higher_is_better: true
+determinism: unknown
+resources_server: longmt_eval
+agent_server: simple_agent
+datasets:
+- name: wmt24pp_benchmark
+  type: benchmark
+  jsonl_fpath: benchmarks/longmt_wmt24pp/data/wmt24pp_benchmark.jsonl
+  prepare_script: benchmarks/longmt_wmt24pp/prepare.py
+  prompt_config: benchmarks/prompts/generic/longmt.yaml
+  num_repeats: 5
+model_server: policy_model
+canonical_split: train
+standard_prompt_config: benchmarks/prompts/generic/longmt.yaml
+lifecycle: active

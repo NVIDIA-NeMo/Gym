@@ -110,6 +110,7 @@ class Terminus2NemoGym(Terminus2):
         entire rollout batch.
         """
         self._memory_limit_exceeded = False
+        self._agent_run_error = None
         try:
             await super().run(instruction, environment, context)
         except MemoryLimitExceededError as e:
@@ -117,14 +118,55 @@ class Terminus2NemoGym(Terminus2):
             self.logger.info(f"Agent error: {type(e).__name__}: {e}. Returning history from completed turns.")
         except Exception as e:
             self.logger.info(f"Agent error: {type(e).__name__}: {e}. Returning history from completed turns.")
+            # The trial goes on to the verifier, so the crash would otherwise leave no trace outside this log:
+            # the flags file carries it to the server, which records the rollout as scored despite it.
+            self._agent_run_error = f"{type(e).__name__}: {e}"[:500]
         finally:
+            self._attach_routed_experts_to_trajectory()
             self._write_agent_error_flags()
+            # Close the LLM's persistent HTTP client now the episode is done.
+            llm = getattr(self, "_llm", None)
+            if isinstance(llm, NemoGymLLM):
+                try:
+                    await llm.aclose()
+                except Exception:
+                    pass  # teardown is best-effort; never fail the trial on cleanup
+
+    def _attach_routed_experts_to_trajectory(self) -> None:
+        """Add NeMo Gym routed experts to Harbor metrics.extra before Gym converts the trajectory."""
+        llm = getattr(self, "_llm", None)
+        if not isinstance(llm, NemoGymLLM):
+            return
+
+        modified = False
+        for step in getattr(self, "_trajectory_steps", []):
+            if getattr(step, "source", None) != "agent":
+                continue
+            metrics = getattr(step, "metrics", None)
+            if metrics is None:
+                continue
+
+            routed_experts = llm.pop_routed_experts_for_rollout_details(
+                getattr(metrics, "prompt_token_ids", None),
+                getattr(metrics, "completion_token_ids", None),
+                getattr(metrics, "logprobs", None),
+            )
+            if routed_experts is None:
+                continue
+            metrics_extra = metrics.extra or {}
+            metrics_extra["routed_experts"] = routed_experts
+            metrics.extra = metrics_extra
+            modified = True
+
+        if modified:
+            self._dump_trajectory()
 
     def _write_agent_error_flags(self) -> None:
         """Write agent error flags to disk for app.py to pick up."""
         try:
-            flags: dict[str, bool] = {
+            flags: dict[str, bool | str | None] = {
                 "memory_limit_exceeded": self._memory_limit_exceeded,
+                "agent_run_error": getattr(self, "_agent_run_error", None),
             }
             llm = getattr(self, "_llm", None)
             if llm and isinstance(llm, NemoGymLLM):

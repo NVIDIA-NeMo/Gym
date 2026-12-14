@@ -1,0 +1,19 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Pi borrows SandboxAccess from EnvironmentServer. The run configuration
+# binds the independent benchmark and agent; this config selects only the harness and model.
+pi_agent:
+  responses_api_agents:
+    pi_agent:
+      entrypoint: app.py
+      num_workers: 1
+      resources_server: null
+      model_server:
+        type: responses_api_models
+        name: policy_model
+      model: ${policy_model_name}
+      pi_version: 1.5.2
+      timeout: 900
+      # max_output_tokens (default 131072) caps each model call as max_tokens. An endpoint whose model allows fewer
+      # refuses every call; set it within that cap (--max-output-tokens on a task-folder run).

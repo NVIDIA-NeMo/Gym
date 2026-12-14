@@ -1,0 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Harbor is the Environment Server; this alias uses the native LAB harness.
+config_paths:
+- benchmarks/legal_agent_bench/config_native.yaml

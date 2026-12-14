@@ -33,44 +33,57 @@ python benchmarks/mrcr/prepare.py \
 
 ```bash
 # Default (o200k_base, no filter)
-ng_prepare_benchmark "+config_paths=[benchmarks/mrcr/config.yaml]"
+gym eval prepare --benchmark mrcr
 
 # N3 128k variant
-ng_prepare_benchmark "+config_paths=[benchmarks/mrcr/config_n3_128k.yaml]"
+gym eval prepare --benchmark mrcr/config_n3_128k
 
 # N3 1M variant
-ng_prepare_benchmark "+config_paths=[benchmarks/mrcr/config_n3_1m.yaml]"
+gym eval prepare --benchmark mrcr/config_n3_1m
 ```
+
+When Gym runs preparation inside a daemon worker (`num_prepare_benchmark_processes > 1`),
+inner token counting falls back to one worker with a warning. Set
+`num_prepare_benchmark_processes=1` to use the requested inner worker count.
+
+For parallel token counting with the default preparation script, pass
+`+prepare_script_args.num_workers=64` to `gym eval prepare --benchmark mrcr`,
+or `--num_workers 64` when running `benchmarks/mrcr/prepare.py` directly.
+Each worker loads its own tokenizer. Select a count that fits the allocated CPU
+and memory budget; the default is one worker. Rows retain source order, token
+counts and length filtering regardless of the worker count.
 
 ## Start environment
 
 ```bash
-ng_run "+config_paths=[benchmarks/mrcr/config.yaml,responses_api_models/vllm_model/configs/vllm_model.yaml]"
+gym env start \
+    --benchmark mrcr \
+    --model-type vllm_model
 ```
 
 ## Collect rollouts
 
 ```bash
 # Default variant
-ng_collect_rollouts \
-    +agent_name=mrcr_benchmark_simple_agent \
-    +input_jsonl_fpath=benchmarks/mrcr/data/mrcr_benchmark.jsonl \
-    +output_jsonl_fpath=results/mrcr_rollouts.jsonl \
-    +num_repeats=4
+gym eval run --no-serve \
+    --agent mrcr_benchmark_simple_agent \
+    --input benchmarks/mrcr/data/mrcr_benchmark.jsonl \
+    --output results/mrcr_rollouts.jsonl \
+    --num-repeats 4
 
 # N3 128k variant
-ng_collect_rollouts \
-    +agent_name=mrcr_n3_128k_benchmark_simple_agent \
-    +input_jsonl_fpath=benchmarks/mrcr/data/mrcr_n3_128k_benchmark.jsonl \
-    +output_jsonl_fpath=results/mrcr_n3_128k_rollouts.jsonl \
-    +num_repeats=4
+gym eval run --no-serve \
+    --agent mrcr_n3_128k_benchmark_simple_agent \
+    --input benchmarks/mrcr/data/mrcr_n3_128k_benchmark.jsonl \
+    --output results/mrcr_n3_128k_rollouts.jsonl \
+    --num-repeats 4
 
 # N3 1M variant
-ng_collect_rollouts \
-    +agent_name=mrcr_n3_1m_benchmark_simple_agent \
-    +input_jsonl_fpath=benchmarks/mrcr/data/mrcr_n3_1m_benchmark.jsonl \
-    +output_jsonl_fpath=results/mrcr_n3_1m_rollouts.jsonl \
-    +num_repeats=4
+gym eval run --no-serve \
+    --agent mrcr_n3_1m_benchmark_simple_agent \
+    --input benchmarks/mrcr/data/mrcr_n3_1m_benchmark.jsonl \
+    --output results/mrcr_n3_1m_rollouts.jsonl \
+    --num-repeats 4
 ```
 
 ## Metrics

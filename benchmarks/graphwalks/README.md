@@ -28,10 +28,10 @@ The N3 1M variant requires HF auth for the gated NVIDIA repo
 
 ```bash
 # Default (o200k_base, no filter)
-ng_prepare_benchmark "+config_paths=[benchmarks/graphwalks/config.yaml]"
+gym eval prepare --benchmark graphwalks
 
 # N3 1M variant
-ng_prepare_benchmark "+config_paths=[benchmarks/graphwalks/config_n3_1m.yaml]"
+gym eval prepare --benchmark graphwalks/config_n3_1m
 ```
 
 For one-off custom builds (different tokenizer / cap / output path),
@@ -44,28 +44,41 @@ python benchmarks/graphwalks/prepare.py \
     --output_fpath benchmarks/graphwalks/data/graphwalks_llama_128k_benchmark.jsonl
 ```
 
+When Gym runs preparation inside a daemon worker (`num_prepare_benchmark_processes > 1`),
+inner token counting falls back to one worker with a warning. Set
+`num_prepare_benchmark_processes=1` to use the requested inner worker count.
+
+For parallel token counting with the default preparation script, pass
+`+prepare_script_args.num_workers=64` to `gym eval prepare --benchmark graphwalks`,
+or `--num_workers 64` when running `benchmarks/graphwalks/prepare.py` directly.
+Each worker loads its own tokenizer. Select a count that fits the allocated CPU
+and memory budget; the default is one worker. Rows retain source order, prompt
+corrections, token counts, and length filtering regardless of the worker count.
+
 ## Start environment
 
 ```bash
-ng_run "+config_paths=[benchmarks/graphwalks/config.yaml,responses_api_models/vllm_model/configs/vllm_model.yaml]"
+gym env start \
+    --benchmark graphwalks \
+    --model-type vllm_model
 ```
 
 ## Collect rollouts
 
 ```bash
 # Default variant
-ng_collect_rollouts \
-    +agent_name=graphwalks_benchmark_simple_agent \
-    +input_jsonl_fpath=benchmarks/graphwalks/data/graphwalks_benchmark.jsonl \
-    +output_jsonl_fpath=results/graphwalks_rollouts.jsonl \
-    +num_repeats=4
+gym eval run --no-serve \
+    --agent graphwalks_benchmark_simple_agent \
+    --input benchmarks/graphwalks/data/graphwalks_benchmark.jsonl \
+    --output results/graphwalks_rollouts.jsonl \
+    --num-repeats 4
 
 # N3 1M variant
-ng_collect_rollouts \
-    +agent_name=graphwalks_n3_1m_benchmark_simple_agent \
-    +input_jsonl_fpath=benchmarks/graphwalks/data/graphwalks_n3_1m_benchmark.jsonl \
-    +output_jsonl_fpath=results/graphwalks_n3_1m_rollouts.jsonl \
-    +num_repeats=4
+gym eval run --no-serve \
+    --agent graphwalks_n3_1m_benchmark_simple_agent \
+    --input benchmarks/graphwalks/data/graphwalks_n3_1m_benchmark.jsonl \
+    --output results/graphwalks_n3_1m_rollouts.jsonl \
+    --num-repeats 4
 ```
 
 ## Metrics

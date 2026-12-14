@@ -11,9 +11,10 @@ from app import (
     LongmtEvalVerifyRequest,
     _assert_no_reasoning,
 )
+from fastapi.testclient import TestClient
 
-from nemo_gym.openai_utils import NeMoGymResponse
-from nemo_gym.server_utils import ServerClient
+from nemo_gym.client import ServerClient
+from nemo_gym.core import NeMoGymResponse
 
 
 def _make_response(text: str) -> NeMoGymResponse:
@@ -72,6 +73,19 @@ def _make_request(
         target_language=target_language,
         doc_id="test-doc-1",
     )
+
+
+@pytest.mark.parametrize("compute_segale", [False, True])
+def test_reverify_mode_is_stateless(compute_segale: bool) -> None:
+    server = _make_server(compute_segale=compute_segale)
+    with patch.object(LongmtEvalServer, "_ensure_actors") as ensure_actors:
+        with TestClient(server.setup_webserver()) as client:
+            assert ensure_actors.call_count == int(compute_segale)
+            ensure_actors.reset_mock()
+            response = client.get("/reverify_mode")
+        assert response.status_code == 200
+        assert response.json() == "stateless"
+        ensure_actors.assert_not_called()
 
 
 class TestAssertNoReasoning:
@@ -274,6 +288,12 @@ class TestBuildSegaleActorClass:
     ray.remote to capture decoration kwargs and verify the setup logic.
     """
 
+    @pytest.fixture(autouse=True)
+    def scoring_runtime(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        import setup_scoring
+
+        monkeypatch.setattr(setup_scoring, "ensure_scoring_python", lambda _: tmp_path / "scoring-python")
+
     def _stub_ray_remote(self, captured: dict):
         def _ray_remote(**decorator_kwargs):
             captured["decorator_kwargs"] = decorator_kwargs
@@ -380,6 +400,30 @@ class TestBuildSegaleActorClass:
         assert py_exec.endswith("bin/python3.12")
         assert (mirror_root / "cpython-3.12.12-linux-x86_64-gnu" / "bin" / "python3.12").exists()
 
+    def test_default_paths_use_configured_gym_cache_dir(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        import segale_actor as sa_module
+
+        fake_python = self._fake_venv(tmp_path)
+        cache_dir = tmp_path / "gym_cache"
+
+        monkeypatch.setattr(sys, "executable", str(fake_python))
+        monkeypatch.setattr(sa_module, "maybe_get_global_config_dict", lambda: {"cache_dir": str(cache_dir)})
+        monkeypatch.delenv("LONGMT_EVAL_PY_CACHE", raising=False)
+        monkeypatch.delenv("LASER_HOME", raising=False)
+        monkeypatch.delenv("ERSATZ", raising=False)
+        monkeypatch.delenv("LONGMT_COMET_CACHE", raising=False)
+
+        captured = {}
+        monkeypatch.setattr(sa_module, "ray", MagicMock(remote=self._stub_ray_remote(captured)))
+
+        sa_module._build_segale_actor_class()
+
+        runtime_env = captured["decorator_kwargs"]["runtime_env"]
+        assert runtime_env["py_executable"].startswith(str(cache_dir / "longmt-python"))
+        assert runtime_env["env_vars"]["LASER_HOME"] == str(cache_dir / "longmt-laser")
+        assert runtime_env["env_vars"]["ERSATZ"] == str(cache_dir / "longmt-ersatz")
+        assert runtime_env["env_vars"]["LONGMT_COMET_CACHE"] == str(cache_dir / "longmt-comet")
+
     def test_extra_gpu_sets_noset_cuda_env_var(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         """use_extra_gpu=True must set RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES."""
         import segale_actor as sa_module
@@ -469,3 +513,148 @@ class TestBuildSegaleActorClass:
 
         with pytest.raises(RuntimeError, match="not found"):
             _build_segale_actor_class()
+
+
+class TestActorStartup:
+    @pytest.mark.parametrize("compute_segale", [False, True])
+    def test_construction_does_not_provision(self, compute_segale: bool) -> None:
+        with patch.object(LongmtEvalServer, "_ensure_actors") as initialize:
+            _make_server(compute_segale=compute_segale)
+            initialize.assert_not_called()
+
+    def test_dry_run_does_not_provision_or_setup_webserver(self) -> None:
+        server = _make_server(compute_segale=True)
+        server.config.uvicorn_reuse_port = False
+        with (
+            patch("nemo_gym.server_runtime.base_server.get_global_config_dict", return_value={"dry_run": True}),
+            patch("nemo_gym.server_runtime.base_server._connect_server_to_ray"),
+            patch("nemo_gym.server_runtime.base_server.ServerClient", return_value=server.server_client),
+            patch.object(LongmtEvalServer, "load_config_from_global_config", return_value=server.config),
+            patch.object(LongmtEvalServer, "_ensure_actors") as initialize,
+            patch.object(LongmtEvalServer, "setup_webserver") as setup,
+        ):
+            LongmtEvalServer.run_webserver()
+        initialize.assert_not_called()
+        setup.assert_not_called()
+
+    @pytest.mark.parametrize("compute_segale", [False, True])
+    def test_provisions_before_serving(self, compute_segale: bool) -> None:
+        server = _make_server(compute_segale=compute_segale)
+        with patch.object(LongmtEvalServer, "_ensure_actors") as initialize:
+            server.setup_webserver()
+            assert initialize.call_count == int(compute_segale)
+
+    def test_startup_failure_prevents_webserver_setup(self) -> None:
+        server = _make_server(compute_segale=True)
+        with patch.object(LongmtEvalServer, "_ensure_actors", side_effect=RuntimeError("setup failed")):
+            with pytest.raises(RuntimeError, match="setup failed"):
+                server.setup_webserver()
+
+    def test_failed_startup_releases_actors_without_retries(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import app
+        import segale_actor
+
+        actor = MagicMock()
+        ping = object()
+        actor.ping.remote.return_value = ping
+        factory = MagicMock()
+        factory.remote.return_value = actor
+        build = MagicMock(return_value=factory)
+        monkeypatch.setattr(segale_actor, "_build_segale_actor_class", build)
+        monkeypatch.setattr(app.ray, "wait", lambda *a, **kw: ([], [ping]))
+        killed = []
+        monkeypatch.setattr(app.ray, "kill", killed.append)
+        server = _make_server(comet_num_shards=1)
+        server.config.actors_per_gpu = 1
+        with pytest.raises(RuntimeError, match="0/1"):
+            server._ensure_actors()
+        assert killed == [actor]
+        with pytest.raises(RuntimeError, match="restart the server"):
+            server._ensure_actors()
+        build.assert_called_once()
+
+    def test_partial_creation_failure_releases_existing_actors(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import app
+        import segale_actor
+
+        actor = MagicMock()
+        factory = MagicMock()
+        factory.remote.side_effect = [actor, RuntimeError("creation failed")]
+        monkeypatch.setattr(segale_actor, "_build_segale_actor_class", lambda **kw: factory)
+        killed = []
+        monkeypatch.setattr(app.ray, "kill", killed.append)
+        with pytest.raises(RuntimeError, match="creation failed"):
+            _make_server(compute_segale=True).setup_webserver()
+        assert killed == [actor]
+
+
+@pytest.mark.parametrize("failure", ["unavailable", "exception", "error_result"])
+async def test_scoring_failures_are_masked_without_reprovisioning(failure: str) -> None:
+    server = _make_server()
+    server.config.compute_segale = True
+
+    async def score() -> dict:
+        if failure == "exception":
+            raise TimeoutError("worker timeout")
+        return {"error": "non-finite score"}
+
+    with patch.object(LongmtEvalServer, "_ensure_actors") as initialize:
+        with patch.object(
+            LongmtEvalServer, "_dispatch", side_effect=lambda *a: None if failure == "unavailable" else score()
+        ):
+            result = await server.verify(_make_request("hello", "bonjour"))
+    initialize.assert_not_called()
+    assert result.mask_sample is True
+    assert result.evaluation_completed is False
+    assert result.failure_kind == "verifier_error"
+    assert result.segale_error == result.failure_reason
+    assert server.compute_metrics([[result.model_dump()]]) == {}
+
+
+async def test_successful_scoring_remains_unmasked() -> None:
+    server = _make_server()
+    server.config.compute_segale = True
+
+    async def score() -> dict:
+        return {"comet_qe": 0.8, "total_seg": 2, "misaligned_seg": 0}
+
+    with patch.object(LongmtEvalServer, "_dispatch", side_effect=lambda *args: score()):
+        result = await server.verify(_make_request("hello", "bonjour"))
+    assert result.reward == 0.8
+    assert result.evaluation_completed is True
+    assert result.mask_sample is False
+    assert result.failure_kind is None
+    assert result.segale_error is None
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_actor_pool_reuse_and_dispatch_order(monkeypatch: pytest.MonkeyPatch, partial: bool) -> None:
+    import app
+    import segale_actor
+
+    actors = [MagicMock(name=f"actor-{i}") for i in range(4)]
+    pings = [actor.ping.remote.return_value for actor in actors]
+    factory = MagicMock()
+    factory.remote.side_effect = actors
+    build = MagicMock(return_value=factory)
+    monkeypatch.setattr(segale_actor, "_build_segale_actor_class", build)
+    monkeypatch.setattr(app.ray, "wait", lambda *a, **kw: (pings[:3] if partial else pings, []))
+
+    def get(ping: object) -> None:
+        if partial and ping is pings[1]:
+            raise RuntimeError("actor initialization failed")
+
+    monkeypatch.setattr(app.ray, "get", get)
+    killed = []
+    monkeypatch.setattr(app.ray, "kill", killed.append)
+    server = _make_server(comet_num_shards=2)
+    server.config.actors_per_gpu = 2
+    server.config.use_extra_gpu = False
+    server._ensure_actors()
+    server._ensure_actors()
+    build.assert_called_once()
+    assert factory.remote.call_count == 4
+    expected = [actors[0], actors[2]] if partial else [actors[0], actors[2], actors[1], actors[3]]
+    assert killed == ([actors[1], actors[3]] if partial else [])
+    for actor in expected * 2:
+        assert server._dispatch("source", "translation", "fr_FR") is actor.score.remote.return_value

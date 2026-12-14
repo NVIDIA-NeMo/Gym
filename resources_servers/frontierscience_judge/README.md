@@ -23,28 +23,39 @@ verification pipeline:
   page 13). The path is configurable via `judge_prompt_path` so other
   free-form-grading benchmarks can reuse this server with their own prompt.
 - Research mode uses `prompts/research_judge.yaml`, which asks the judge for
-  `Score: X/10` and `Judgement: YES/NO`.
+  the paper's numeric `VERDICT: <total_points>` (Appendix B, page 14).
+  Correctness is computed from the numeric score at the configured threshold.
+  Research accepts a final numeric `VERDICT` line or a response containing only
+  a number on the rubric scale. Judges with incomplete
+  responses or invalid scores raise `JudgeError` and are routed to the failure
+  sidecar, preserving the policy answer for judge-only recovery.
+- Research configuration sets high reasoning effort and no explicit token cap;
+  provider limits still apply. Chat Completions forwards the reasoning effort
+  and omits token-limit fields when `max_output_tokens` is null.
 
 The judge is invoked once per attempt (no two-order A/B comparison). Output
 fields: `reward` (1.0 if `YES`, else 0.0), `verdict` (`YES`/`NO`/`null`),
 `extracted_answer` (the model's post-thinking text), `judge_output` (the
 judge's full text), and in research mode `rubric_score` plus
-`rubric_score_normalized`.
+`rubric_score_normalized`. `mean/rubric_score` reports the mean raw points
+(0–10 for the Research benchmark), while `pass@1[avg-of-k]/accuracy` reports
+solved rate across repeats and `pass@1[avg-of-k]/rubric_score` retains the
+normalized percentage metric.
 
 ## Example usage
 
 ```bash
 # Running servers
-config_paths="responses_api_models/vllm_model/configs/vllm_model.yaml,\
-resources_servers/frontierscience_judge/configs/frontierscience_judge.yaml"
-ng_run "+config_paths=[$config_paths]"
+gym env start \
+    --model-type vllm_model \
+    --resources-server frontierscience_judge
 
 # Collecting rollouts (5-example smoke test)
-ng_collect_rollouts \
-    +agent_name=frontierscience_judge_simple_agent \
-    +input_jsonl_fpath=resources_servers/frontierscience_judge/data/example.jsonl \
-    +output_jsonl_fpath=results/frontierscience_judge_rollouts.jsonl \
-    +num_repeats=1
+gym eval run --no-serve \
+    --agent frontierscience_judge_simple_agent \
+    --input resources_servers/frontierscience_judge/data/example.jsonl \
+    --output results/frontierscience_judge_rollouts.jsonl \
+    --num-repeats 1
 ```
 
 The default `judge_model` config points at the public NVIDIA inference

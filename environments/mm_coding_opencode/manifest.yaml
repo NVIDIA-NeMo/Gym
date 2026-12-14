@@ -1,0 +1,50 @@
+name: mm_coding_opencode
+version: 0.1.0
+experimental: true
+kind: environment
+integration_profile: custom-gym-agent-loop
+domain: coding
+description: Opencode visual coding with resource-owned task sandboxes and independent
+  quality grading.
+modality:
+- text
+- image
+licensing: Apache-2.0
+authors:
+- Fuxiao Liu
+maintainers:
+- yfw
+capabilities:
+- coding
+- coding/code_generation
+- multimodal_input_understanding
+- multimodal_input_understanding/structured_visual_artifact_understanding
+- multimodal_input_understanding/cross_modal_understanding
+- multimodal_generation_and_editing
+- multimodal_generation_and_editing/image_generation_and_editing
+- tool_and_computer_use
+- tool_and_computer_use/terminal_and_cli_use
+- planning_and_autonomy
+- planning_and_autonomy/self_verification
+domains:
+- computer_science
+- arts_design
+requirements:
+  gpu: false
+  network: allowlist
+reward:
+  range:
+  - 0.0
+  - 1.0
+  higher_is_better: true
+determinism: stochastic
+resources_server: mm_coding_training
+agent_server: opencode_agent
+model_server: policy_model
+prompt_source: prepared
+dataset_owner: mm_coding_opencode_resources
+datasets:
+- name: example
+  type: example
+  jsonl_fpath: environments/mm_coding_opencode/data/example.jsonl
+  num_repeats: 1

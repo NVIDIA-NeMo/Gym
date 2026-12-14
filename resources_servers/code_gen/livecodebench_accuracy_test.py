@@ -26,7 +26,7 @@ Run the comp coding server via:
 ```bash
 config_paths="responses_api_models/openai_model/configs/openai_model.yaml,\
 resources_servers/code_gen/configs/code_gen.yaml"
-ng_run "+config_paths=[${config_paths}]"
+gym env start "+config_paths=[${config_paths}]"
 ```
 """
 
@@ -36,7 +36,7 @@ from typing import Optional
 
 from tqdm.auto import tqdm
 
-from nemo_gym.server_utils import ServerClient, get_response_json, raise_for_status
+from nemo_gym.client import ServerClient, get_response_json, raise_for_status
 
 
 async def _single_post(semaphore: Semaphore, server_client: ServerClient, agent_name: str, url_path: str, f) -> dict:

@@ -14,10 +14,13 @@
 # limitations under the License.
 
 import re
-from typing import Optional
+from typing import ClassVar, Optional
 
+from nemo_gym.server_runtime import ReverifyMode
+from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from resources_servers.mcqa.app import (
     MCQAResourcesServer,
+    MCQAResourcesServerConfig,
     MCQAVerifyRequest,
     MCQAVerifyResponse,
     _extract_options_and_expected,
@@ -44,8 +47,16 @@ def extract_letter(text: str) -> Optional[str]:
     return None
 
 
+class GPQADiamondResourcesServerConfig(MCQAResourcesServerConfig):
+    # Reuses mcqa's MCQAResourcesServerConfig (STATELESS); pin back to the safe default so this
+    # benchmark does not inherit reverify support until it is separately reviewed.
+    REVERIFY_MODE: ClassVar[ReverifyMode] = ReverifyMode.UNKNOWN
+
+
 class GPQADiamondResourcesServer(MCQAResourcesServer):
     """GPQA-Diamond verifier with GPQA-specific answer extraction."""
+
+    config: GPQADiamondResourcesServerConfig
 
     async def verify(self, body: MCQAVerifyRequest) -> MCQAVerifyResponse:
         text = body.response.output_text.strip()
@@ -79,3 +90,6 @@ class GPQADiamondResourcesServer(MCQAResourcesServer):
 
 if __name__ == "__main__":
     GPQADiamondResourcesServer.run_webserver()
+elif is_nemo_gym_fastapi_entrypoint(__file__):
+    # With num_workers > 1, uvicorn imports this module in each worker and serves its module-level `app`.
+    app = GPQADiamondResourcesServer.run_webserver()  # noqa: F401

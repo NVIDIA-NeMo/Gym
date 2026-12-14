@@ -1,136 +1,73 @@
-# Stirrup Agent: GDPVal Evaluation Environment
+# Stirrup Agent
 
-A NeMo Gym responses API agent that uses the [Stirrup](https://github.com/ArtificialAnalysis/Stirrup)
-agent-loop framework to evaluate language models on [GDPVal](https://huggingface.co/datasets/openai/gdpval) —
-a benchmark of real-world professional knowledge-work tasks across sectors like finance, law,
-healthcare, and engineering.
+A NeMo Gym responses API agent that runs the [Stirrup](https://github.com/ArtificialAnalysis/Stirrup) agent loop.
+It is benchmark-agnostic: the task prompt, the task tools and the sandbox come from the environment. GDPVal
+(`benchmarks/gdpval/`) is the benchmark that uses it.
 
-## Table of Contents
-- [Overview](#overview)
-- [How It Works](#how-it-works)
-- [Dataset](#dataset)
-- [Prerequisites](#prerequisites)
-- [Quick Start](#quick-start)
-- [Full GDPVal Evaluation](#full-gdpval-evaluation)
-- [Configuration](#configuration)
-- [Advanced Features](#advanced-features)
-  - [Apptainer Sandboxing](#apptainer-sandboxing)
-  - [Pairwise ELO Judging](#pairwise-elo-judging)
-  - [Tavily Web Search](#tavily-web-search)
-- [Extending to New Tasks](#extending-to-new-tasks)
-- [Licensing](#licensing)
+## How it works
 
-## Overview
+Stirrup runs only in agent sessions, seeded by an environment server with these grants:
 
-Stirrup Agent is a pluggable agent wrapper built on the Stirrup framework. Task-specific
-logic (prompt construction, scoring, file handling) lives in a `TaskStrategy` — this repo
-ships the GDPVal strategy out of the box, and new benchmarks can be added in a single file.
+- `sandbox_access`: the task sandbox, owned by the resources server. Without it, the agent starts its own sandbox from
+  `sandbox_provider` and `sandbox_config`. At seed, the agent uploads a Python runtime with the server's Stirrup
+  version, built on the agent's host, to a directory outside the working directory, and stages `sandbox_runner.py`
+  with the modules it imports. The sandbox needs no network access or Python of its own.
+- At most one `direct_http` tool access: the resources server's routes and the session cookies. A request with `tools`
+  needs it.
 
-For each GDPVal task, the agent:
-1. Receives a professional prompt (e.g. *"Prepare a patent filing brief..."*), an optional
-   set of reference files, and a scoring rubric.
-2. Runs a tool-using loop (shell, code execution, file I/O, optional web search) until it
-   produces one or more deliverable files.
-3. A judge LLM scores each deliverable against the rubric, producing a reward in `[0, 1]`.
+The sandbox must be x86_64 or aarch64 Linux with glibc 2.28 or newer, `bash`, and `tar` with gzip. musl images, such as
+Alpine, and older glibc are not supported: `imageio-ffmpeg` publishes no musllinux wheel, and the Pillow version in
+`pyproject.toml` publishes only manylinux_2_28 wheels. The agent's host builds the runtime with `uv` and caches it under
+`sandbox_python` in Gym's `cache_dir`. Building needs the Python package index and the python-build-standalone
+releases on GitHub; `HTTPS_PROXY` and `UV_PYTHON_INSTALL_MIRROR` apply, and a host that cannot download the Python
+build can be given the file in that cache directory.
 
-## How It Works
+The activation (`/ng-rollout/<id>/v1/responses`) runs `sandbox_runner.py` in the sandbox under Gym's process
+supervisor. The runner builds Stirrup's messages from `responses_create_params.input` and gives the model:
 
-```
-┌─────────────┐   prompt    ┌─────────────┐   tool calls   ┌──────────────┐
-│ Input JSONL │ ──────────► │  Stirrup    │ ─────────────► │  sandbox     │
-│  (task)     │             │  Agent      │                │ (optionally  │
-└─────────────┘             │  (policy    │ ◄───────────── │  Apptainer)  │
-                            │   model)    │   tool results └──────────────┘
-                            └──────┬──────┘
-                                   │ deliverables
-                                   ▼
-                            ┌─────────────┐   rubric score
-                            │  Judge LLM  │ ─────────────►  reward ∈ [0, 1]
-                            └─────────────┘
-```
+- `code_exec` (unless the config sets `code_exec: false`), which runs each command in a fresh shell in the working
+  directory (`cd <workdir> && ( timeout -k 10 300 bash -c ... )`), so files persist and shell state does not;
+- the request's `tools`, each posted to `{base_url}/{name}` with the session cookies. A 400 or 422 answer goes back to
+  the model; any other error fails the episode. The tools named in `finish_tool_names` end the episode.
 
-## Dataset
+The model server is reached directly from the sandbox, so its address must be reachable from there. The trajectory
+comes back as the response's output items; verification belongs to the resources server.
 
-- **Source**: [`openai/gdpval`](https://huggingface.co/datasets/openai/gdpval) — 220 tasks
-  across 9 occupational sectors. Each task contains a prompt, optional reference files, and
-  a scoring rubric.
-- **Download**:
-  ```bash
-  bash responses_api_agents/stirrup_agent/setup_scripts/gdpval.sh
-  ```
-  This writes `responses_api_agents/stirrup_agent/data/gdpval.jsonl` (220 tasks).
-- **Smoke-test example**: `responses_api_agents/stirrup_agent/data/example.jsonl` ships with
-  one synthetic task for fast iteration (no network required).
+If the model server rejects a request as invalid (HTTP 400, 413 or 422, such as a context overflow), the episode ends
+there. The response carries the turns completed so far, with `status: failed`, an `error` and
+`metadata.stop_reason: model_error`, and the resources server verifies it. Any other model server error fails the
+episode.
 
-## Prerequisites
+The one exception is opt-in: with `context_overflow_recovery` on, an HTTP 400 or 413 rejection that carries the error
+code `context_length_exceeded` does not end the episode while Stirrup can still drop a completed turn. See
+[Context overflow recovery](#context-overflow-recovery).
 
-1. **Install NeMo Gym** (see the [top-level README](../../README.md)):
-   ```bash
-   uv venv --python 3.12 && source .venv/bin/activate
-   uv sync --extra dev --group docs
-   ```
-2. **Install document-generation dependencies** (needed for the GDPVal deliverable formats —
-   `.docx`, `.xlsx`, `.pptx`, `.pdf`):
-   ```bash
-   uv pip install python-docx fpdf2 reportlab weasyprint PyPDF2 \
-                  beautifulsoup4 seaborn python-pptx markdown2 \
-                  pdfminer.six openpyxl lxml Pillow
-   # System-level (Ubuntu/Debian):
-   sudo apt install libreoffice libpango1.0-dev libcairo2-dev libgdk-pixbuf2.0-dev
-   ```
-3. **(Optional) Install Apptainer** if you want sandboxed code execution
-   (see [Apptainer Sandboxing](#apptainer-sandboxing)).
-
-## Quick Start
-
-The canonical entry point for GDPVal is the benchmark at
-[`benchmarks/gdpval/`](../../benchmarks/gdpval/README.md), which composes this
-agent with the GDPVal resources server and supports
-`ng_prepare_benchmark` + `ng_e2e_collect_rollouts`:
-
-```bash
-# 1. Prepare the GDPVal benchmark JSONL.
-ng_prepare_benchmark "+config_paths=[benchmarks/gdpval/config.yaml]"
-
-# 2. Collect rollouts end-to-end (servers spin up automatically).
-config_paths="responses_api_models/openai_model/configs/openai_model.yaml,\
-benchmarks/gdpval/config.yaml"
-JUDGE_API_KEY=... HF_TOKEN=... \
-ng_e2e_collect_rollouts \
-  "+config_paths=[${config_paths}]" \
-  ++split=benchmark \
-  ++output_jsonl_fpath=results/gdpval_rubric.jsonl \
-  ++policy_base_url=https://api.openai.com/v1 \
-  ++policy_api_key=$OPENAI_API_KEY \
-  ++policy_model_name=gpt-4.1-2025-04-14
-```
-
-Each output line contains `responses_create_params`, the full `response`, a
-`reward` in `[0, 1]`, and a `judge_response` with per-criterion breakdown.
-Aggregate metrics (`mean/reward` for rubric mode, ELO for comparison mode)
-land in `results/gdpval_rubric_metrics.json`.
+An environment server can end a run early with `POST /rollouts/{rollout_id}/stop`, for example once the task has
+ended (`end_on_task_state`). The run then ends as it does at its time limit, but the response metadata carries
+`ng_rollout_stop` in place of `stop_reason: wall_time`. A stop with `completed: true` answers `status: completed`, and
+any other stop keeps `status: incomplete`. When a run ends while a turn's tool calls run, at the time limit or on a
+stop, the response ends with that turn's reply, and those calls have no answers. A stop that ends the runner before
+it writes anything (during the seed, before the activation or while the runner starts) answers with no output items.
 
 ## Configuration
 
-The agent reads its Hydra config at `configs/stirrup_gdpval.yaml`. Notable keys:
+`configs/stirrup_agent.yaml` is the stand-alone config. Keys:
 
 | Key | Default | Meaning |
 |-----|---------|---------|
-| `task` | `gdpval` | Which `TaskStrategy` to use. |
-| `agent_max_turns` | `100` | Turn cap for the agent loop. |
-| `concurrency` | `32` | Stirrup's internal parallelism per worker. |
-| `temperature` | `1.0` | Policy sampling temperature. |
-| `system_prompt_template` | `???` | Path to the system prompt Jinja2 template. |
-| `user_prompt_template` | `???` | Path to the user prompt Jinja2 template. |
-| `resources_server` | required | Reference to the GDPVal resources server (which scores the deliverable via `/verify`). |
-| `gdpval_container_path` | `null` | Path to an Apptainer `.sif` (see below). |
-| `persist_deliverables_dir` | `null` | If set, each task's artifacts land in `<dir>/task_<task_id>/`. The resources server reads this dir to score the deliverable. |
-| `model_id` | `null` | HF model id or local path used to load a tokenizer for dynamic output sizing. |
+| `model_server` | required | The policy model. |
+| `agent_max_turns` | `250` | Turn cap for the agent loop. A run that uses every turn without a finish call answers `status: incomplete` with `metadata.stop_reason: max_turns`. |
+| `concurrency` | `32` | Maximum concurrent episodes. |
+| `temperature` | `0.6` | Sampling temperature when the request sets none. |
+| `finish_tool_names` | `null` | Request tools that end the episode when they succeed; `null` uses Stirrup's own finish tool. |
+| `code_exec` | `true` | Whether the model gets the `code_exec` shell tool. Off when the request's tools are the only tools the task allows (EnterpriseOps-Gym). |
+| `sandbox_install_timeout_seconds` | `900` | Bound on building, uploading and installing the runtime at seed. |
+| `sandbox_runner_timeout_seconds` | `12600` | Bound on one episode; a request's `metadata.agent_timeout_sec` (as Harbor task rows carry) can shorten it, never extend it, and the response metadata records the applied `agent_timeout_sec`. At the limit the response carries the turns completed so far, with `status: incomplete` and `metadata.stop_reason: wall_time`. |
+| `session_close_timeout_seconds` | `30` | Bound on each cleanup phase at close. |
 | `completion_token_buffer` | `1000` | Safety margin (in tokens) reserved when sizing `max_completion_tokens` per call. |
+| `image_token_estimate` | `1536` | Prompt tokens counted per image when sizing `max_completion_tokens`; the base64 bytes are not counted. |
 
-Env vars honored: `TAVILY_API_KEY`, `HF_TOKEN`, `OPENAI_API_KEY`.
-
-### Dynamic `max_completion_tokens` sizing
+## Dynamic `max_completion_tokens` sizing
 
 Stirrup's `ChatCompletionsClient` sends a static
 `max_completion_tokens = self._max_tokens` on every call.  For long-context
@@ -142,88 +79,89 @@ agent cannot recover from.
 The wrapper ships a `DynamicMaxTokensChatCompletionsClient`
 (`nemo_client.py`) that, on every request:
 
-1. Tokenises the message history + tool schemas with a HuggingFace
-   `AutoTokenizer` loaded from `model_id`.
+1. Estimates the input tokens from a character count of the whole serialized history and tool schemas, tool
+   calls included.
 2. Computes `max_completion_tokens = context_window − input_tokens − completion_token_buffer`.
 3. Replicates upstream's response parsing but does **not** raise
    `ContextOverflowError` on `finish_reason=length`; the agent loop
    terminates normally via the `finish` tool or `max_turns`.
 
-Set `model_id` to the same checkpoint (or HF id) you are serving via
-vLLM and the tokeniser match is exact.  Leave it unset and the client
-falls back to a conservative character-count estimate — slower to
-allocate completion budget but always safe.  `completion_token_buffer`
-absorbs the residual gap between our estimate and the exact prompt the
-server renders (chat-template wrappers, tool-schema injection).  The
-default `1000` works in practice; raise it (e.g. 2000–5000) if you see
-sporadic HTTP 400 responses at the vLLM proxy.
+`completion_token_buffer` absorbs the residual gap between our estimate and the exact prompt the server renders
+(chat-template wrappers, tool-schema injection). The default `1000` works in practice; raise it (e.g. 2000–5000) if
+you see sporadic HTTP 400 responses at the vLLM proxy.
 
-## Advanced Features
+Each image counts as `image_token_estimate` tokens (default `1536`) instead of its base64 length. A model that spends
+more than that on an image takes the difference out of `completion_token_buffer`, so the buffer has to cover
+`N_images × (real tokens per image − image_token_estimate)`. For high-resolution screenshots or many images, raise
+`image_token_estimate` to the model's real per-image cost, or raise the buffer. `input_video` parts are not covered:
+stirrup serializes them as `file` parts, which are still counted by their characters.
 
-### Apptainer Sandboxing
+The character estimate can substantially overcount retained reasoning, so the client still dispatches the configured
+completion floor; the hard completion cap always applies.
 
-Some GDPVal tasks ask the model to install packages or run untrusted code. By default the
-agent uses a local sandbox; setting `gdpval_container_path` to an Apptainer `.sif` routes
-all `code_exec` calls through a persistent container.
+### Client and agent options
 
-Build the supplied container definition:
+These are constructor arguments of `DynamicMaxTokensChatCompletionsClient`
+(`nemo_client.py`) and `NeMoAgent` (`nemo_agent.py`).
 
-```bash
-apptainer build gdpval.sif responses_api_agents/stirrup_agent/containers/gdpval.def
-```
+| Argument | Default | Description |
+|---|---|---|
+| `min_completion_tokens` (client) | `1024` | Target per-call completion floor. The hard cap always applies, and the approximate estimate keeps this floor even when it exceeds the context. Agents that write a whole script or deliverable in one tool call may need a higher floor: a 1024-token completion cannot reliably hold one. |
+| `prompt_estimator_truncate_history_thinking` (client) | `None` | Estimator-only. When `True`, the character estimate drops completed reasoning from assistant turns before the last user turn, as Nemotron's template does. It is never sent to the provider and never changes the recorded history. |
+| `truncation_recovery` (client) | `False` | When `True`, a turn that uses its whole completion budget without a schema-valid tool call is followed by one turn that requests thinking off and appends a one-time instruction to act now. The instruction is sent to the model but not recorded in the trajectory. |
+| `context_overflow_recovery` (client) | `False` | When `True`, a request the model server rejects with HTTP 400 or 413 and the error code `context_length_exceeded` does not end the episode while a completed turn can still be dropped: Stirrup drops the latest one and sends the request again. See [Context overflow recovery](#context-overflow-recovery) for the model server settings it needs and what bounds repeated recovery. |
+| `min_compaction_summary_words` (agent) | `1` | Minimum word count for a context-compaction summary, counted after a leading `<think>` block is stripped. The agent makes up to 3 summary attempts (the last one without tools) and never replaces the history with an unusable summary: when every attempt is unusable, the episode ends as a failed response on the turns so far, classified `agent_invalid_output`, so it is graded as the model's result and not retried. |
+| `context_summarization_cutoff` (agent) | `0.7` | Fraction of the context window, above 0 and at most 1, at which Stirrup replaces the history with a summary. `None` never summarizes, so an episode that reaches the context limit ends there. See [Keeping the recorded history](#keeping-the-recorded-history). |
 
-Then:
+Thinking control (`enable_thinking`, and the thinking-off turn of
+`truncation_recovery`) is sent as `extra_body.chat_template_kwargs`. It only
+takes effect if the model server passes request `chat_template_kwargs` through
+to vLLM.
 
-```yaml
-# env.yaml or ng_run override
-stirrup_agent:
-  responses_api_agents:
-    stirrup_agent:
-      gdpval_container_path: /abs/path/to/gdpval.sif
-```
+### Context overflow recovery
 
-### Pairwise ELO Judging
+With `context_overflow_recovery: true`, a request the model server rejects with HTTP 400 or 413 and the structured
+error code `context_length_exceeded` is handed to Stirrup's own overflow handling. Stirrup removes the latest
+completed turn from the history and sends the policy call, or the compaction summary request, again. Only the error
+code counts, not the message text; every other rejection ends the episode.
 
-Pairwise comparison vs. a reference model is built into the GDPVal resources
-server (`resources_servers/gdpval`). Drive it from the benchmark config:
+Stirrup never removes the original task or anything before the latest compaction summary, and at least one completed
+turn must remain after that point. When no further turn can be removed, the episode ends as any rejected request
+does: `status: failed`, `metadata.stop_reason: model_error`, and the model server's own status and message. If the
+rejected request was a compaction summary request, the turn completed just before it is missing from the output
+items, although its model call, token usage and tool executions are reported.
 
-```bash
-ng_e2e_collect_rollouts \
-  "+config_paths=[responses_api_models/vllm_model/configs/vllm_model.yaml,benchmarks/gdpval/config.yaml]" \
-  ++split=benchmark \
-  ++output_jsonl_fpath=results/gdpval_compare.jsonl \
-  ++gdpval_resources_server.resources_servers.gdpval.reward_mode=comparison \
-  ++gdpval_resources_server.resources_servers.gdpval.reference_deliverables_dir=output/gdpval/reference-model
-```
+The model server has to be set up for it. For `vllm_model`:
 
-LibreOffice preconversion of Office docs runs inside `verify()` automatically;
-ELO is computed in `aggregate_metrics()`. See `benchmarks/gdpval/README.md`
-for the full recipe.
+- `propagate_context_overflow_errors: true`, so that the rejection reaches the agent. With the default, an overflow
+  comes back as an empty `finish_reason=length` completion and nothing is recovered.
+- A budget fit such as `refit_output_budget_to_prompt: true`. The same error code is sent when the prompt fits and
+  only the prompt plus the requested output budget overflow, which this client can cause because it keeps its
+  `min_completion_tokens` floor past its own estimate. With the fit, the model server answers that case by lowering
+  the budget itself, so a turn is dropped for a prompt that alone fills the context window and not for a budget the
+  model server could have lowered.
 
-### Tavily Web Search
+A dropped turn is absent from the response's output items, but it did run: its model call, token usage and tool
+executions stay in the reported evidence, although no output item refers to those tool executions, and whatever its
+commands changed in the sandbox stays changed. Stirrup counts turns by the assistant messages still in the history,
+so a dropped turn is refunded against `agent_max_turns` and an episode can make more model calls than that limit. A
+turn that is redone can overflow again, so recovery can repeat without progress. Only the wall-clock limit
+`sandbox_runner_timeout_seconds` bounds that, and an episode stopped there answers `metadata.stop_reason: wall_time`.
 
-To give the agent web access (some GDPVal tasks benefit from fresh facts), set
-`TAVILY_API_KEY` in the environment. The agent automatically exposes `web_search` and
-`web_fetch` tools backed by the [Tavily Search API](https://tavily.com).
+### Keeping the recorded history
 
-## Extending to New Tasks
+Training on recorded tokens (token capture) needs each model call of an episode to continue the previous call as the
+model wrote it. A context summary, a dropped turn and the one-time instruction of a truncation recovery turn each
+change that history, so the next call matches no recorded call. To keep the history, a training config sets
+`context_summarization_cutoff: null` and keeps `context_overflow_recovery` and `truncation_recovery` off, their
+defaults. Long episodes then end at the context limit.
 
-To add a benchmark `my_bench`:
-
-1. Implement `responses_api_agents/stirrup_agent/tasks/my_bench.py` as a `TaskStrategy`
-   subclass (`extract_task_info`, `build_system_prompt`, `build_user_prompt`,
-   `score_deliverable`).
-2. Register it in `app.py:_load_task_registry()`.
-3. Add `configs/stirrup_my_bench.yaml` setting `task: my_bench`.
-
-That's it — the agent loop, sandboxing, caching, and rollout collection are shared.
+Two rewrites stay. An assistant turn with no parsed tool call goes back to the model without its `<tool_call>` and
+`<function=` text. Reasoning that the model server returns in its own field, not inline as `<think>`, is not sent
+back. The call after such a turn does not continue it.
 
 ## Licensing
 
 - **Code**: Apache License 2.0 (see repository `LICENSE`).
-- **Dependencies**: `stirrup` (Apache 2.0), `jinja2` (BSD 3-Clause), `datasets` (Apache 2.0),
-  `python-docx`, `openpyxl`, `PyPDF2`, etc. See `requirements.txt` and the top-level
-  `pyproject.toml` for full attribution.
-- **Dataset**: GDPVal is released by OpenAI at
-  [huggingface.co/datasets/openai/gdpval](https://huggingface.co/datasets/openai/gdpval).
-  Refer to that page for dataset licensing terms.
+- **Dependencies**: `stirrup` (Apache 2.0). See `pyproject.toml` and the top-level `pyproject.toml` for full
+  attribution.

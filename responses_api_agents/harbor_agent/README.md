@@ -1,5 +1,15 @@
 # Harbor Agent for NeMo Gym
 
+> [!warning]
+> **Deprecated.** This agent is superseded by the Harbor task format, where Harbor tasks run through the Harbor
+> environment server with NeMo Gym's own sandboxed harnesses and the `harbor_oracle` agent, with no Harbor
+> dependency. The built-in benchmarks that still run through this agent (biomnibench_da, biomysterybench,
+> bixbench_hypothesis, genebench_pro, labbench2_pdf, legal_agent_bench, openthoughts_tblite and skillsbench) will be
+> migrated to the
+> [`harbor` environment server](https://github.com/NVIDIA-NeMo/Gym/tree/main/environment_servers/harbor); no action is
+> needed from you yet, and they keep working as they are. New work should use the `harbor` environment server, whose
+> README links to its documentation.
+
 This agent integrates [Harbor](https://github.com/laude-institute/harbor) into NeMo Gym.
 It runs Harbor agents (e.g., `terminus-2`) in Harbor-managed environments and returns NeMo Gym-compatible outputs.
 
@@ -9,6 +19,7 @@ It runs Harbor agents (e.g., `terminus-2`) in Harbor-managed environments and re
   - [Custom agents](#custom-agents)
   - [Custom environments](#custom-environments)
 - [Quick Start](#quick-start)
+- [Other datasets through this bridge](#other-datasets-through-this-bridge)
 - [Daytona execution path](#daytona-execution-path)
 - [NeMo RL Training](#nemo-rl-training)
   - [Required patches to Gym](#required-patches-to-gym)
@@ -58,6 +69,7 @@ Common `harbor_environment_kwargs` for this environment:
 - `singularity_image_cache_dir`: cache directory for converted `.sif` images.
 - `singularity_force_pull`: force re-pull/re-convert the image instead of using cache.
 - `singularity_no_mount`: override/suppress selected Singularity default mounts.
+- `singularity_server_startup_timeout_sec`: seconds to wait for the container to become ready, including `setup.sh`, per start attempt (up to 3; default 60). The whole start is still bounded by the task's `build_timeout_sec` × `harbor_timeout_multiplier`.
 - `workdir`: override container working directory.
 
 Singularity does not enforce cgroups-based memory limits on most HPC clusters (no
@@ -84,7 +96,7 @@ tar -xzf responses_api_agents/harbor_agent/data/nemotron_terminal_synthetic_task
 
 ### 2) Set up dependencies and task images
 
-- Install `git` (required because `requirements.txt` installs Harbor from a Git URL)
+- Install `git` (required because `pyproject.toml` installs Harbor from a Git URL)
   and Apptainer/Singularity (required when running Harbor tasks on HPC clusters
   with the Singularity environment).
 
@@ -200,9 +212,9 @@ export APPTAINER_DOCKER_PASSWORD=<registry-password-or-token>
 Then start NeMo Gym:
 
 ```bash
-config_paths="responses_api_agents/harbor_agent/configs/harbor_agent.yaml,\
-responses_api_models/vllm_model/configs/vllm_model_for_training.yaml"
-ng_run "+config_paths=[${config_paths}]"
+gym env start \
+  --config responses_api_agents/harbor_agent/configs/harbor_agent.yaml \
+  --model-type vllm_model/vllm_model_for_training
 ```
 
 ### 6) Test Harbor agent
@@ -211,25 +223,60 @@ ng_run "+config_paths=[${config_paths}]"
 python responses_api_agents/harbor_agent/client.py
 ```
 
-After a test run, inspect NeMo Gym rollout outputs under `results/`. For Harbor-
-specific trial artifacts, use `harbor_jobs_dir` (configured in
-`configs/harbor_agent.yaml`, default `jobs/`), where each Harbor run writes a
-timestamped job directory containing per-trial outputs and a top-level
-`result.json` summary.
+### Where rollouts are stored
+
+Each `/run` call writes to **two** places, for two different audiences:
+
+- **`results/runs/<YYYYMMDD>/<dataset_alias>/<model_name>/<run_id>/<instance_id>.json`**
+  — the NeMo Gym-facing `HarborVerifyResponse` (`app.py:run`), i.e. what
+  `ng_collect_rollouts`/`gym eval run` actually consume: `reward`,
+  `response.output` (converted from the ATIF trajectory), `usage`, and
+  `responses_create_params`. This is derived/recomputed from the Harbor job
+  below — it is not the source of truth. If this file has an empty `output`,
+  `reward: 0.0`, and `metadata: {}` even though the trial clearly succeeded, that
+  means the `try` block in `HarborAgent.run()` hit an exception and fell through
+  to the `except` fallback — check the server logs for `Error running Harbor
+  job: ...` to find the real cause.
+- **`harbor_jobs_dir`** (set via `configs/harbor_agent*.yaml`, default `jobs/`,
+  grouped the same way: `<YYYYMMDD>/<dataset_alias>/<model_name>/<job_id>/`) —
+  Harbor's own raw trial artifacts and the actual source of truth: per-trial
+  `result.json` (reward, token counts, timing), `agent/trajectory.json` (full
+  ATIF conversation), and `verifier/{reward.txt,reward.json,test-stdout.txt}`.
+
+When debugging a suspicious `results/runs/...` file, always cross-check the
+corresponding `harbor_jobs_dir/.../<trial_name>/result.json` and
+`verifier/reward.txt` first — if those show the real reward/trajectory, the bug
+is in the `run()` bridge (`app.py`/`utils.py`), not in Harbor or the task itself.
+`run_harbor_job()` has a known-fixed race here: `job.run()` can return before the
+trial's `result.json` is visible on disk, so it retries for up to 5s before
+giving up.
 
 ### 7) Collect rollouts
 
 ```bash
-ng_collect_rollouts +agent_name=harbor_agent \
-  +input_jsonl_fpath=responses_api_agents/harbor_agent/example/example_input.jsonl \
-  +output_jsonl_fpath=responses_api_agents/harbor_agent/example/example_output.jsonl
+gym eval run --no-serve \
+  --agent harbor_agent \
+  --input responses_api_agents/harbor_agent/example/example_input.jsonl \
+  --output responses_api_agents/harbor_agent/example/example_output.jsonl
 ```
 
 ### 8) View trajectories
 
 ```bash
-ng_viewer +jsonl_fpath=responses_api_agents/harbor_agent/example/example_output.jsonl
+jq -C . responses_api_agents/harbor_agent/example/example_output.jsonl | less -R
 ```
+
+## Other datasets through this bridge
+
+Datasets that need their own materialization/download pipeline (rather than a
+checked-in `example/*.jsonl`) live in a folder of their own and reuse this same
+Harbor agent bridge — only the dataset alias in `harbor_datasets` and the
+`--environment-type`/config differ. See
+[`benchmarks/biomnibench_da/terminus_2`](../../benchmarks/biomnibench_da/terminus_2) for a worked
+example (BiomniBench-DA data-analysis tasks): dataset download + materialization
+script, docker/singularity configs, and an LLM-judge verifier, all wired to this
+agent via `harbor_agent_import_path`/`harbor_datasets` the same way as the Quick
+Start above.
 
 ## Daytona execution path
 
@@ -270,10 +317,15 @@ harbor_agent_kwargs:
     output_cost_per_token: 0.0
 ```
 
-Before running, export Daytona credentials:
+Before running, follow the [Daytona access prerequisites](https://docs.nvidia.com/nemo/gym/main/infrastructure/sandbox/daytona-access)
+for an organization key, sandbox permissions, and quota. This example uses Harbor's
+Daytona environment and its configuration.
+
+Set the key in the host environment using your secret manager. The example below
+uses a placeholder:
 
 ```bash
-export DAYTONA_API_KEY=<your-daytona-api-key>
+export DAYTONA_API_KEY="<your-daytona-api-key>"
 ```
 
 Then add the policy model server settings to repo-root `env.yaml`, using the
@@ -288,32 +340,35 @@ policy_model_name: <served-model-name>
 Then follow the same Harbor-agent workflow with the Daytona config:
 
 ```bash
-config_paths="responses_api_agents/harbor_agent/configs/harbor_agent_daytona.yaml,\
-responses_api_models/vllm_model/configs/vllm_model.yaml"
-ng_run "+config_paths=[${config_paths}]"
+gym env start \
+  --config responses_api_agents/harbor_agent/configs/harbor_agent_daytona.yaml \
+  --model-type vllm_model
 ```
 
 Alternatively, pass those values as CLI overrides:
 
 ```bash
-ng_run "+config_paths=[${config_paths}]" \
-  +policy_base_url=<openai-compatible-base-url> \
-  +policy_api_key=<policy-api-key> \
-  +policy_model_name=<served-model-name>
+gym env start \
+  --config responses_api_agents/harbor_agent/configs/harbor_agent_daytona.yaml \
+  --model-type vllm_model \
+  --model-url <openai-compatible-base-url> \
+  --model-api-key <policy-api-key> \
+  --model <served-model-name>
 ```
 
 For five Terminal-Bench rollout inputs, use the checked-in input file:
 
 ```bash
-ng_collect_rollouts +agent_name=harbor_agent \
-  +input_jsonl_fpath=responses_api_agents/harbor_agent/example/terminal_bench_daytona_input.jsonl \
-  +output_jsonl_fpath=/tmp/harbor_daytona_terminal_bench_output.jsonl
+gym eval run --no-serve \
+  --agent harbor_agent \
+  --input responses_api_agents/harbor_agent/example/terminal_bench_daytona_input.jsonl \
+  --output /tmp/harbor_daytona_terminal_bench_output.jsonl
 ```
 
 Inspect the rollout and Harbor job directory:
 
 ```bash
-ng_viewer +jsonl_fpath=/tmp/harbor_daytona_terminal_bench_output.jsonl
+jq -C . /tmp/harbor_daytona_terminal_bench_output.jsonl | less -R
 find responses_api_agents/harbor_agent/jobs -name result.json | tail
 ```
 
@@ -330,7 +385,7 @@ with five trials, zero errors, and mean reward `1.000`.
 To regenerate the Harbor-side smoke evidence:
 
 ```bash
-export DAYTONA_API_KEY=<your-daytona-api-key>
+export DAYTONA_API_KEY="<your-daytona-api-key>"
 
 harbor run --dataset terminal-bench@2.0 \
   --n-tasks 5 \
@@ -348,7 +403,7 @@ For an environment-only smoke that does not require a model provider key, run th
 Terminal-Bench 2.0 `fix-git` task through Harbor's Oracle agent on Daytona:
 
 ```bash
-export DAYTONA_API_KEY=<your-daytona-api-key>
+export DAYTONA_API_KEY="<your-daytona-api-key>"
 
 harbor run --dataset terminal-bench@2.0 \
   --task-name fix-git \

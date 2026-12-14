@@ -14,6 +14,7 @@
 # limitations under the License.
 import asyncio
 import json
+import logging
 import re
 import sys
 from asyncio import Semaphore
@@ -26,24 +27,31 @@ import ray
 from fastapi import Body, FastAPI
 from pydantic import BaseModel, ConfigDict
 
-from nemo_gym.base_resources_server import (
-    BaseRunRequest,
-    BaseVerifyResponse,
-)
-from nemo_gym.base_responses_api_agent import (
+from nemo_gym.agents import (
     BaseResponsesAPIAgentConfig,
     SimpleResponsesAPIAgent,
 )
-from nemo_gym.config_types import ModelServerRef
-from nemo_gym.global_config import (
+from nemo_gym.config import (
+    ModelServerRef,
     get_first_server_config_dict,
     get_global_config_dict,
 )
-from nemo_gym.openai_utils import (
+from nemo_gym.core import (
+    AGENT_RUN_ERROR,
+    FailureBoundary,
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
+    observe_scored_despite_failure,
 )
+from nemo_gym.server_runtime import (
+    BaseRunRequest,
+    BaseVerifyResponse,
+)
+from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from responses_api_agents.harbor_agent.utils import HarborAgentUtils
+
+
+LOGGER = logging.getLogger(__name__)
 
 
 class HarborDatasetSourceConfig(BaseModel):
@@ -55,6 +63,11 @@ class HarborDatasetSourceConfig(BaseModel):
 
 class HarborAgentConfig(BaseResponsesAPIAgentConfig):
     concurrency: int
+
+    # CPUs Ray reserves per Harbor job. Jobs are I/O-bound, so a fractional
+    # value runs far more of them than Ray's default of 1 CPU/task, which caps
+    # concurrency at the driver's CPU count.
+    harbor_ray_task_num_cpus: Optional[float] = None
 
     # --- Harbor agent settings ---
     # Name of a built-in Harbor agent (e.g. "terminus-2", "claude-code", "aider").
@@ -103,6 +116,9 @@ class HarborAgentConfig(BaseResponsesAPIAgentConfig):
     # Directory where Harbor writes job results and trial artifacts.
     harbor_jobs_dir: str = "jobs"
 
+    # Keep Docker runtime images between trials (maps to EnvironmentConfig.delete=False).
+    harbor_no_delete: bool = True
+
     # --- Model routing ---
     # NeMo Gym model server reference used to resolve Harbor model base URL.
     model_server: ModelServerRef
@@ -117,8 +133,26 @@ class HarborVerifyResponse(BaseVerifyResponse):
     model_config = ConfigDict(extra="allow")
 
 
+class HarborVerifierSetupError(RuntimeError):
+    """Harbor could not move the verifier's files to or from the sandbox, so the trial was never measured.
+
+    ``/run`` fails with it instead of returning a reward of 0: the collector then records the rollout as a failed
+    ``/run`` (a failures-sidecar row with ``route_failures_to_sidecar``, otherwise the end of the run), so an
+    infrastructure failure is not scored as a model failure.
+    """
+
+
+def _find_trial_dir_with_result(job_dir: Path) -> Optional[Path]:
+    if not job_dir.exists():
+        return None
+    for trial_dir in job_dir.iterdir():
+        if trial_dir.is_dir() and (trial_dir / "result.json").exists():
+            return trial_dir
+    return None
+
+
 async def run_harbor_job(job_config_dict: dict) -> str:
-    """Runs a single Harbor Job and returns the trial directory path.
+    """Runs a single Harbor Job and returns the *absolute* trial directory path.
 
     The trial directory contains:
     - result.json: Summary result with reward, agent_result, verifier_result, etc.
@@ -129,6 +163,18 @@ async def run_harbor_job(job_config_dict: dict) -> str:
     fails (e.g. verifier timeout, reward file not found, OOM).  We recover the
     trial directory after an exception so the caller can still use the partial
     trajectory for training.
+
+    This runs inside a Ray remote worker (see ``runner_ray_remote``), whose cwd
+    is inherited from wherever the Ray cluster was started (the Gym repo root,
+    via ``ng_run``) -- NOT the `harbor_agent` server process's own cwd (which
+    `ng_run` `cd`s into `responses_api_agents/harbor_agent/` before launching).
+    `config.jobs_dir` is a relative path (e.g. `responses_api_agents/harbor_agent/
+    jobs/...`), so it only resolves correctly from the *former*. We therefore
+    MUST resolve to an absolute path before returning, since the caller
+    (`HarborAgent.run()`) re-opens `result.json` from the server process's own
+    cwd -- a relative path here silently resolves to the wrong (nonexistent,
+    doubled) location there, and every trial looks like it failed even though
+    it ran and wrote everything correctly to disk.
     """
     from harbor.job import Job
     from harbor.models.job.config import JobConfig
@@ -142,23 +188,19 @@ async def run_harbor_job(job_config_dict: dict) -> str:
     except Exception as e:
         job_error = e
 
-    # Find the trial directory from the job output directory.  Harbor writes
+    # Find the trial directory from the job output directory. Harbor writes
     # result.json before propagating most exceptions, so we can usually
     # recover the trial even when job.run() raised.
     job_dir = config.jobs_dir / config.job_name
-    if job_dir.exists():
-        for trial_dir in job_dir.iterdir():
-            if not trial_dir.is_dir():
-                continue
-            result_path = trial_dir / "result.json"
-            if result_path.exists():
-                return str(trial_dir)
+    trial_dir = _find_trial_dir_with_result(job_dir)
+    if trial_dir is not None:
+        return str(trial_dir.resolve())
 
     # No trial directory found — re-raise the original error if there was one,
     # otherwise raise FileNotFoundError.
     if job_error is not None:
         raise job_error
-    raise FileNotFoundError(f"No trial result found in {job_dir}")
+    raise FileNotFoundError(f"No trial result found in {job_dir.resolve()}")
 
 
 _RAY_WORKER_EVENT_LOOP: Optional[asyncio.AbstractEventLoop] = None
@@ -189,17 +231,29 @@ def runner_ray_remote(runner: Callable, params: dict[str, Any]) -> Any:
 
 
 class HarborAgent(SimpleResponsesAPIAgent):
+    ray_enabled = True
     config: HarborAgentConfig
     sem: Semaphore = None
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
     def model_post_init(self, __context: Any) -> None:
         self.sem = Semaphore(self.config.concurrency)
+        LOGGER.warning(
+            "responses_api_agents/harbor_agent is deprecated. The built-in benchmarks that use it will be migrated to "
+            "the harbor environment server (environment_servers/harbor, see its README.md); no action is needed "
+            "from you yet. New work should use the harbor environment server."
+        )
 
     def setup_webserver(self) -> FastAPI:
         app = FastAPI()
         app.post("/v1/responses")(self.responses)
         app.post("/run")(self.run)
+        # Registered explicitly because this override replaces (rather than extends)
+        # SimpleResponsesAPIAgent.setup_webserver(), which would otherwise add this route
+        # by default. HarborAgent doesn't override compute_metrics/get_key_metrics, so this
+        # uses AggregateMetricsMixin's generic reward-based aggregation (mean/max/min/median/std
+        # via RewardProfiler) over the `reward` field already present on every /run response.
+        app.post("/aggregate_metrics")(self.aggregate_metrics)
         return app
 
     async def responses(self, body: NeMoGymResponseCreateParamsNonStreaming = Body()) -> NeMoGymResponse:
@@ -210,7 +264,7 @@ class HarborAgent(SimpleResponsesAPIAgent):
             global_config_dict = get_global_config_dict()
 
             policy_model_name = global_config_dict["policy_model_name"]
-            base_url = self._resolve_model_base_url(global_config_dict)
+            base_url = self._resolve_model_base_url(global_config_dict, body)
             run_timestamp = datetime.now(timezone.utc)
             run_id = self._build_run_id(run_timestamp)
 
@@ -240,27 +294,38 @@ class HarborAgent(SimpleResponsesAPIAgent):
                 params = dict(
                     job_config_dict=job_config_dict,
                 )
-                future = runner_ray_remote.remote(_run_harbor_job_sync, params)
-                trial_dir_path = await asyncio.to_thread(ray.get, future)
+                runner = runner_ray_remote
+                if self.config.harbor_ray_task_num_cpus is not None:
+                    runner = runner_ray_remote.options(num_cpus=self.config.harbor_ray_task_num_cpus)
+                future = runner.remote(_run_harbor_job_sync, params)
+                # Await the ObjectRef directly; to_thread(ray.get, ...) would pin
+                # one executor thread per in-flight trial, so completed trials
+                # would queue behind long-running ones.
+                trial_dir_path = await future
                 trial_dir = Path(trial_dir_path)
 
-                # Read the trial result (summary: reward, agent_result, verifier_result)
-                with open(trial_dir / "result.json", "r") as f:
-                    trial_result = json.load(f)
+                def _read_trial_files():
+                    traj_path = trial_dir / "agent" / "trajectory.json"
+                    flags_path = trial_dir / "agent" / "agent_error_flags.json"
+                    return (
+                        json.loads((trial_dir / "result.json").read_text()),
+                        json.loads(traj_path.read_text()) if traj_path.exists() else None,
+                        json.loads(flags_path.read_text()) if flags_path.exists() else {},
+                    )
 
-                # Read the ATIF trajectory (full conversation with per-token logprobs)
-                trajectory = None
-                trajectory_path = trial_dir / "agent" / "trajectory.json"
-                if trajectory_path.exists():
-                    with open(trajectory_path, "r") as f:
-                        trajectory = json.load(f)
+                # Trajectories can be many MB; parse off the event loop.
+                trial_result, trajectory, agent_error_flags = await asyncio.to_thread(_read_trial_files)
 
-                # Read agent error flags written by the agent
-                agent_error_flags = {}
-                agent_error_flags_path = trial_dir / "agent" / "agent_error_flags.json"
-                if agent_error_flags_path.exists():
-                    with open(agent_error_flags_path, "r") as f:
-                        agent_error_flags = json.load(f)
+                # A harness that catches its own crash lets the trial go on to the verifier. The reward is the
+                # verifier's, as before; the crash is recorded so the rollout is not mistaken for a clean run.
+                agent_run_error = agent_error_flags.get("agent_run_error")
+                if agent_run_error and not agent_error_flags.get("context_length_exceeded"):
+                    observe_scored_despite_failure(
+                        boundary=FailureBoundary.AGENT,
+                        failure_kind=AGENT_RUN_ERROR,
+                        failure_reason=f"The agent harness crashed and the rollout was scored: {agent_run_error}",
+                        stage="agent",
+                    )
 
                 # Extract reward from verifier result
                 verifier_result = trial_result.get("verifier_result")
@@ -278,6 +343,13 @@ class HarborAgent(SimpleResponsesAPIAgent):
 
             except Exception as e:
                 print(f"Error running Harbor job: {e}")
+                # The reward stays 0; the rollout is recorded as scored despite the failed Harbor job.
+                observe_scored_despite_failure(
+                    boundary=FailureBoundary.AGENT,
+                    failure_kind=AGENT_RUN_ERROR,
+                    failure_reason=f"The Harbor job failed and the rollout was scored 0: {type(e).__name__}: {e}",
+                    stage="agent",
+                )
                 trial_result = None
                 trajectory = None
                 agent_error_flags = {}
@@ -285,6 +357,10 @@ class HarborAgent(SimpleResponsesAPIAgent):
                 input_messages = []
                 usage = None
                 reward = 0.0
+
+            setup_failure = HarborAgentUtils.verifier_setup_failure(trial_result)
+            if setup_failure is not None:
+                raise HarborVerifierSetupError(f"{instance_id}: {setup_failure}")
 
             response = HarborAgentUtils.get_default_response_object()
             response["model"] = policy_model_name
@@ -372,14 +448,15 @@ class HarborAgent(SimpleResponsesAPIAgent):
         sanitized = sanitized.strip("._")
         return sanitized or "unknown"
 
-    def _resolve_model_base_url(self, global_config_dict: Any) -> str:
-        """Resolve model base URL from required model_server reference."""
+    def _resolve_model_base_url(self, global_config_dict: Any, body: HarborRunRequest) -> str:
+        """Resolve the model base URL from the required model_server reference, with this run's URL segments."""
         server_name = self.config.model_server.name
         model_server_config = get_first_server_config_dict(
             global_config_dict,
             server_name,
         )
-        return f"http://{model_server_config['host']}:{model_server_config['port']}/v1"
+        base_url = f"http://{model_server_config['host']}:{model_server_config['port']}"
+        return f"{self.base_url_for_run(base_url, body)}/v1"
 
     def _build_job_config(
         self,
@@ -456,6 +533,7 @@ class HarborAgent(SimpleResponsesAPIAgent):
         environment_config = EnvironmentConfig(
             type=self.config.harbor_environment_type if not self.config.harbor_environment_import_path else None,
             import_path=self.config.harbor_environment_import_path,
+            delete=not self.config.harbor_no_delete,
             kwargs=environment_kwargs,
         )
 
@@ -508,3 +586,6 @@ class HarborAgent(SimpleResponsesAPIAgent):
 
 if __name__ == "__main__":
     HarborAgent.run_webserver()
+elif is_nemo_gym_fastapi_entrypoint(__file__):
+    # With num_workers > 1, uvicorn imports this module in each worker and serves its module-level `app`.
+    app = HarborAgent.run_webserver()  # noqa: F401

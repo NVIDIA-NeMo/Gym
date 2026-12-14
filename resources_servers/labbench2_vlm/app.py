@@ -29,24 +29,26 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import nullcontext
-from typing import Any, Dict, List, Optional
+from typing import Any, ClassVar, Dict, List, Optional
 
 from pydantic import BaseModel, ConfigDict
 
-from nemo_gym.base_resources_server import (
-    BaseResourcesServerConfig,
-    BaseVerifyRequest,
-    BaseVerifyResponse,
-    SimpleResourcesServer,
-)
-from nemo_gym.config_types import ModelServerRef
-from nemo_gym.openai_utils import (
+from nemo_gym.config import ModelServerRef
+from nemo_gym.core import (
     NeMoGymEasyInputMessage,
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
 )
-from nemo_gym.reward_profile import compute_pass_majority_metrics, highest_k_metrics
-from nemo_gym.server_utils import get_response_json
+from nemo_gym.metrics import compute_pass_majority_metrics, highest_k_metrics
+from nemo_gym.server_runtime import (
+    BaseResourcesServerConfig,
+    BaseVerifyRequest,
+    BaseVerifyResponse,
+    ReverifyMode,
+    SimpleResourcesServer,
+)
+from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
+from nemo_gym.verification import JUDGE_FAILURES, call_judge, is_judge_failure
 
 
 # ---------------------------------------------------------------------------
@@ -67,6 +69,9 @@ class LabbenchVLMConfig(BaseResourcesServerConfig):
 
     # Limit concurrent calls to the judge model. Set to None to disable.
     judge_endpoint_max_concurrency: Optional[int] = 64
+
+    # verify() grades only the saved response and verifier_metadata, so recovery can re-judge saved answers.
+    REVERIFY_MODE: ClassVar[ReverifyMode] = ReverifyMode.STATELESS
 
 
 # ---------------------------------------------------------------------------
@@ -174,7 +179,6 @@ class LabbenchVLMResourcesServer(SimpleResourcesServer):
             include_reference_passage=is_protocol,
             reference_passage=reference_passage,
         )
-
         reward = 1.0 if is_equal else 0.0
         return LabbenchVLMVerifyResponse(
             **body.model_dump(),
@@ -212,14 +216,17 @@ class LabbenchVLMResourcesServer(SimpleResourcesServer):
 
         async with self._judge_sem:
             try:
-                raw = await self.server_client.post(
+                judge_response = await call_judge(
+                    self.server_client,
                     server_name=cfg.judge_model_server.name,
                     url_path="/v1/responses",
                     json=params,
+                    response_model=NeMoGymResponse,
                 )
-                judge_response = NeMoGymResponse.model_validate(await get_response_json(raw))
-            except Exception as e:
-                print(f"[labbench2_vlm] judge HTTP error: {type(e).__name__}: {e}", flush=True)
+            except JUDGE_FAILURES as e:
+                if not is_judge_failure(e):
+                    raise
+                print(f"[labbench2_vlm] judge HTTP error: {e}", flush=True)
                 raise
 
         eval_record = JudgeEvaluation(
@@ -292,3 +299,6 @@ class LabbenchVLMResourcesServer(SimpleResourcesServer):
 
 if __name__ == "__main__":
     LabbenchVLMResourcesServer.run_webserver()
+elif is_nemo_gym_fastapi_entrypoint(__file__):
+    # With num_workers > 1, uvicorn imports this module in each worker and serves its module-level `app`.
+    app = LabbenchVLMResourcesServer.run_webserver()  # noqa: F401
