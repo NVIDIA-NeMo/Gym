@@ -94,3 +94,5 @@ class SynClawVerifyResponse(BaseVerifyResponse):
     similarity: float = 0.0
     exact_reconstruction: bool = False
     target_hidden_from_stock: bool = False
+    db_sha256: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    staged_db_sha256: str | None = Field(default=None, exclude_if=lambda value: value is None)
