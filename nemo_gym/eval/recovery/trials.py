@@ -1939,10 +1939,123 @@ def _observed_incomplete_answer(row: Mapping[str, Any]) -> bool:
     )
 
 
+def _recorded_model_failure(event_id: str, event: Any, saved: Mapping[str, Any]) -> bool:
+    """Whether an event is a recorded model-request failure, and matches the row's saved copy when it kept one."""
+    return (
+        isinstance(event, dict)
+        and event_id == event.get("event_id")
+        and isinstance(event.get("attempt_id"), str)
+        and bool(event["attempt_id"].strip())
+        and event.get("boundary") == "model"
+        and event.get("operation") == "model_request"
+        and event.get("failure_kind") == MODEL_REQUEST_ERROR
+        and event.get("cause_id") is None
+        and (
+            event.get("http_status") is None
+            or (type(event.get("http_status")) is int and 400 <= event["http_status"] <= 599)
+        )
+        and (
+            event_id not in saved
+            or (
+                isinstance(saved[event_id], dict)
+                and all(saved[event_id].get(name) == value for name, value in event.items())
+            )
+        )
+    )
+
+
+def _failed_operation_events(
+    operation: Any, events: Mapping[str, Any], saved: Mapping[str, Any]
+) -> dict[str, dict] | None:
+    """The failure events of a failed model operation, keyed by event id, or None when its record is inconsistent.
+
+    A failed operation states the failure of its own last HTTP attempt (``failure_id``) and accounts for every other
+    attempt: one event per failed HTTP attempt and transport failure, the ones without an HTTP status being transport
+    failures.
+    """
+    if not isinstance(operation, dict) or operation.get("outcome") != "failed":
+        return None
+    op_id = operation.get("operation_id")
+    failure_id = operation.get("failure_id")
+    answer = operation.get("final_attempt_id")
+    tries, transport = operation.get("http_attempts"), operation.get("transport_failures")
+    if (
+        not isinstance(op_id, str)
+        or not op_id.strip()
+        or not isinstance(failure_id, str)
+        or not failure_id.strip()
+        or not isinstance(answer, str)
+        or not answer.strip()
+        or type(tries) is not int
+        or type(transport) is not int
+        or tries < 1
+        or transport < 0
+    ):
+        return None
+    owned = {
+        key: event for key, event in events.items() if isinstance(event, dict) and event.get("operation_id") == op_id
+    }
+    ids = {event.get("attempt_id") for event in owned.values()}
+    final = [key for key, event in owned.items() if event.get("attempt_id") == answer]
+    if (
+        not owned
+        or failure_id not in owned
+        or len(final) != 1
+        or final[0] != failure_id
+        or len(ids) != len(owned)
+        # A failed operation's last attempt failed too, unlike a completed one whose answer attempt left no event.
+        or len(owned) != tries + transport
+        or sum(event.get("http_status") is None for event in owned.values()) != transport
+        or not all(_recorded_model_failure(key, event, saved) for key, event in owned.items())
+    ):
+        return None
+    return owned
+
+
+def _refit_recovered_operation(
+    meta: Mapping[str, Any],
+    operations: list[Any],
+    completed_index: int,
+    events: Mapping[str, Any],
+    saved: Mapping[str, Any],
+) -> tuple[str, dict[str, dict]] | None:
+    """The failed operation an output-budget refit recovered by a completed operation later in the same call.
+
+    The call must record an ``output_budget_refit`` whose applied budget is lower than the requested one, and its
+    completed operation must come after a failed operation whose failure events are wholly recorded. An answer in
+    another call, a call whose resend failed, or a call without the refit evidence leaves the failure unaccounted for.
+    """
+    refit = meta.get("output_budget_refit")
+    if not isinstance(refit, dict):
+        return None
+    requested = refit.get("requested_max_tokens")
+    window = refit.get("window")
+    applied = refit.get("applied_max_tokens")
+    completed = operations[completed_index]
+    if (
+        type(requested) is not int
+        or type(window) is not int
+        or type(applied) is not int
+        or window < 1
+        or applied < 1
+        or applied >= requested
+        or not isinstance(completed, dict)
+        or completed.get("outcome") != "completed"
+    ):
+        return None
+    for earlier in reversed(operations[:completed_index]):
+        owned = _failed_operation_events(earlier, events, saved)
+        if owned is not None:
+            return f"{earlier['operation_id']}", owned
+    return None
+
+
 def _row_recovered_attempts(row: Mapping[str, Any]) -> list[tuple[str, dict[str, dict]]]:
     """The row's recovered model attempts, by the completed operation that recovered them (``recovered_attempt_joins``).
 
-    Each entry is an operation id and its failure events, keyed by event id, from one answered call of the row.
+    Each entry is an operation id and its failure events, keyed by event id, from one answered call of the row. An
+    attempt a retry recovered is keyed by the completed operation that retried it; an attempt an output-budget refit
+    recovered (``output_budget_refit``) is keyed by the failed operation the call then completed anew.
     """
 
     def nonempty(value: Any) -> bool:
@@ -1955,6 +2068,7 @@ def _row_recovered_attempts(row: Mapping[str, Any]) -> list[tuple[str, dict[str,
     found: list[tuple[str, dict[str, dict]]] = []
     seen: set[str] = set()
     for call in calls if isinstance(calls, list) else []:
+        refit_joined = False
         meta = call.get("response_metadata") if isinstance(call, dict) else None
         report = meta.get("failure_report") if isinstance(meta, dict) else None
         events = report.get("events") if isinstance(report, dict) else None
@@ -1971,10 +2085,16 @@ def _row_recovered_attempts(row: Mapping[str, Any]) -> list[tuple[str, dict[str,
             or meta.get("response_status") in ("failed", "error", "cancelled")
         ):
             continue
-        for operation in operations:
+        for index, operation in enumerate(operations):
             op_id = operation.get("operation_id") if isinstance(operation, dict) else None
             if not nonempty(op_id) or operation.get("outcome") != "completed" or op_id in seen:
                 continue
+            if not refit_joined:
+                recovered = _refit_recovered_operation(meta, operations, index, events, saved)
+                if recovered is not None and recovered[0] not in seen:
+                    seen.add(recovered[0])
+                    found.append(recovered)
+                    refit_joined = True
             owned = {
                 key: event
                 for key, event in events.items()
@@ -1995,26 +2115,7 @@ def _row_recovered_attempts(row: Mapping[str, Any]) -> list[tuple[str, dict[str,
                 or answer in ids
                 or len(ids) != len(owned)
                 or operation.get("failure_id") is not None
-                or any(
-                    key != event.get("event_id")
-                    or not nonempty(event.get("attempt_id"))
-                    or event.get("boundary") != "model"
-                    or event.get("operation") != "model_request"
-                    or event.get("failure_kind") != MODEL_REQUEST_ERROR
-                    or event.get("cause_id") is not None
-                    or not (
-                        event.get("http_status") is None
-                        or (type(event["http_status"]) is int and 400 <= event["http_status"] <= 599)
-                    )
-                    or (
-                        key in saved
-                        and (
-                            not isinstance(saved[key], dict)
-                            or any(saved[key].get(name) != value for name, value in event.items())
-                        )
-                    )
-                    for key, event in owned.items()
-                )
+                or not all(_recorded_model_failure(key, event, saved) for key, event in owned.items())
             ):
                 continue
             seen.add(op_id)
@@ -2081,7 +2182,9 @@ def recovered_attempt_joins(decision: RecoveryDecision, collected: CollectedEvid
     whose operation completed in an answered call. Here the event must be in the failure report of the same call
     whose one completed operation it names, as a failed attempt other than the answer, and the operation's attempts
     must account for every failed attempt of it (``http_attempts - 1 + transport_failures``, the HTTP-less ones being
-    the transport failures). A copy the row saved must agree, and no event, attempt or operation joins twice. The
+    the transport failures). An operation the call recovered from with an ``output_budget_refit`` joins too: the
+    failed operation precedes the completed one the call answered with, and the refit records a lower applied budget.
+    A copy the row saved must agree, and no event, attempt or operation joins twice. The
     join holds for any model the trial called (its policy, a judge or a simulated user). It says nothing about how
     the trial was graded: whether the final answer is bound to its grading is the coverage join's question
     (``_observed_trial_operations``).
