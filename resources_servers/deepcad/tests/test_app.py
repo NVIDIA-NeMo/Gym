@@ -267,6 +267,18 @@ async def test_opensandbox_grading_needs_an_unprivileged_user(server: DeepCADRes
 
 
 @pytest.mark.asyncio
+async def test_opensandbox_grading_needs_network_policy_enforcement(server: DeepCADResourcesServer) -> None:
+    server.config.inconclusive_verification_retries = 0
+    server.config.sandbox_provider = {"opensandbox": {"networking": {"enforces_network_policy": False}}}
+    server.config.sandbox_user = "cad"
+    with patch("resources_servers.deepcad.app.AsyncSandbox") as factory:
+        result = await server._evaluate("result=1", "box.step")
+    assert result["mask_sample"] and result["failure_kind"] == PROVIDER_UNAVAILABLE
+    assert "enforces_network_policy" in result["failure_reason"]
+    factory.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_local_grading_keeps_provider_defaults(server: DeepCADResourcesServer) -> None:
     server.config.inconclusive_verification_retries = 0
     sandbox = AsyncMock()

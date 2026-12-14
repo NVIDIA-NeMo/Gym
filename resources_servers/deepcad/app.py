@@ -291,6 +291,16 @@ class DeepCADResourcesServer(SimpleResourcesServer):
             remote = "opensandbox" in provider
             if remote and not self.config.sandbox_user:
                 raise RuntimeError("OpenSandbox grading needs sandbox_user, so generated code does not run as root")
+            if remote:
+                # Only a deployment that declares packet-level enforcement applies the NO_EGRESS policy.
+                from nemo_gym.sandbox.providers.opensandbox.provider import OpenSandboxProvider
+
+                capabilities = OpenSandboxProvider.capabilities_for_config(provider["opensandbox"] or {})
+                if "no_network" not in capabilities.network_rules:
+                    raise RuntimeError(
+                        "OpenSandbox grading needs networking.enforces_network_policy: true, "
+                        "so generated code has no network"
+                    )
             spec = SandboxSpec(
                 image=self.config.sandbox_image,
                 metadata=resolve_provider_metadata(
