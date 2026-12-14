@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "source_commit": "a7387be3f65e0a8d18a8e81f809a3f56d407ffa0",
-  "scope": "Real-model evaluation before the subsequent grading-readiness correction; does not qualify later runtime changes or training.",
+  "source_commit": "1754be6ae2939b8c8f79b90daa7604ece64e34f5",
+  "scope": "Final actor-deadline, readiness and failure-attribution runtime: ten official evaluation rows. Later preparation-only routing correction does not change evaluated actor/verifier bytes. Does not qualify GRPO.",
   "architecture": "aarch64",
   "model_identity": {
     "config_sha256": "be121eafe4c174c8bc7204da2cd063baa0392c0adfd41dd82fc9e0bba5b0f9a0",
@@ -10,13 +10,13 @@
   },
   "max_browser_actions": 10,
   "rows": 10,
-  "mean_reward": 0.0178,
+  "mean_reward": 0.0223,
   "full_reward_rows": 0,
-  "partial_reward_rows": 3,
+  "partial_reward_rows": 4,
   "masked_rows": 0,
   "exit_code": 0,
-  "wall_seconds": 1797.24,
-  "model_startup_seconds": 258.13,
+  "wall_seconds": 1820.32,
+  "model_startup_seconds": 270.2,
   "results": [
     {
       "task_id": "agriculture_031",
@@ -24,9 +24,12 @@
       "mask_sample": false,
       "failure_kind": null,
       "verify_status": "FAIL",
-      "browser_steps": 7,
+      "browser_steps": 8,
       "live_verdict_matches_row": true,
-      "remaining_app_journals": 0
+      "remaining_app_journals": 0,
+      "policy_model_server": "saas_v11_policy_model",
+      "captured_model_calls": 10,
+      "termination": "action_budget"
     },
     {
       "task_id": "media_020",
@@ -34,9 +37,12 @@
       "mask_sample": false,
       "failure_kind": null,
       "verify_status": "FAIL",
-      "browser_steps": 7,
+      "browser_steps": 8,
       "live_verdict_matches_row": true,
-      "remaining_app_journals": 0
+      "remaining_app_journals": 0,
+      "policy_model_server": "saas_v11_policy_model",
+      "captured_model_calls": 11,
+      "termination": "action_budget"
     },
     {
       "task_id": "media_065",
@@ -44,9 +50,12 @@
       "mask_sample": false,
       "failure_kind": null,
       "verify_status": "FAIL",
-      "browser_steps": 8,
+      "browser_steps": 7,
       "live_verdict_matches_row": true,
-      "remaining_app_journals": 0
+      "remaining_app_journals": 0,
+      "policy_model_server": "saas_v11_policy_model",
+      "captured_model_calls": 9,
+      "termination": "action_budget"
     },
     {
       "task_id": "business_032",
@@ -56,7 +65,10 @@
       "verify_status": "FAIL",
       "browser_steps": 10,
       "live_verdict_matches_row": true,
-      "remaining_app_journals": 0
+      "remaining_app_journals": 0,
+      "policy_model_server": "saas_v11_policy_model",
+      "captured_model_calls": 15,
+      "termination": "step_budget"
     },
     {
       "task_id": "business_155",
@@ -64,9 +76,12 @@
       "mask_sample": false,
       "failure_kind": null,
       "verify_status": "FAIL",
-      "browser_steps": 10,
+      "browser_steps": 8,
       "live_verdict_matches_row": true,
-      "remaining_app_journals": 0
+      "remaining_app_journals": 0,
+      "policy_model_server": "saas_v11_policy_model",
+      "captured_model_calls": 11,
+      "termination": "action_budget"
     },
     {
       "task_id": "healthcare_048",
@@ -76,7 +91,10 @@
       "verify_status": "FAIL",
       "browser_steps": 5,
       "live_verdict_matches_row": true,
-      "remaining_app_journals": 0
+      "remaining_app_journals": 0,
+      "policy_model_server": "saas_v11_policy_model",
+      "captured_model_calls": 8,
+      "termination": "action_budget"
     },
     {
       "task_id": "software_038",
@@ -84,9 +102,12 @@
       "mask_sample": false,
       "failure_kind": null,
       "verify_status": "FAIL",
-      "browser_steps": 8,
+      "browser_steps": 10,
       "live_verdict_matches_row": true,
-      "remaining_app_journals": 0
+      "remaining_app_journals": 0,
+      "policy_model_server": "saas_v11_policy_model",
+      "captured_model_calls": 13,
+      "termination": "action_budget"
     },
     {
       "task_id": "teamwork_074",
@@ -94,19 +115,25 @@
       "mask_sample": false,
       "failure_kind": null,
       "verify_status": "FAIL",
-      "browser_steps": 10,
+      "browser_steps": 9,
       "live_verdict_matches_row": true,
-      "remaining_app_journals": 0
+      "remaining_app_journals": 0,
+      "policy_model_server": "saas_v11_policy_model",
+      "captured_model_calls": 11,
+      "termination": "action_budget"
     },
     {
       "task_id": "teamwork_082",
-      "reward": 0.0,
+      "reward": 0.045,
       "mask_sample": false,
       "failure_kind": null,
       "verify_status": "FAIL",
       "browser_steps": 9,
       "live_verdict_matches_row": true,
-      "remaining_app_journals": 0
+      "remaining_app_journals": 0,
+      "policy_model_server": "saas_v11_policy_model",
+      "captured_model_calls": 12,
+      "termination": "action_budget"
     },
     {
       "task_id": "teamwork_083",
@@ -116,7 +143,14 @@
       "verify_status": "FAIL",
       "browser_steps": 8,
       "live_verdict_matches_row": true,
-      "remaining_app_journals": 0
+      "remaining_app_journals": 0,
+      "policy_model_server": "saas_v11_policy_model",
+      "captured_model_calls": 10,
+      "termination": "action_budget"
     }
+  ],
+  "runtime_manifest_sha256": "1d26b99e3afc5d9293dca9b7802ed1b2526149de41ef8179a45e0629249623cb",
+  "commands": [
+    "gym eval run --benchmark saas_bench_v11 --config <site-config> --task-ids agriculture_031,media_020,media_065,business_032,business_155,healthcare_048,software_038,teamwork_074,teamwork_082,teamwork_083 --split benchmark --concurrency 1 --num-repeats 1 --output <rollouts.jsonl> +require_complete=true ++saas_bench_max_steps=10"
   ]
 }

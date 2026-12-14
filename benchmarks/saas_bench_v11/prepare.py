@@ -50,6 +50,7 @@ with Path(sys.argv[4]).open("x") as stream:
  for row in dataset_rows(tasks):
   row["verifier_metadata"].update(harness=sys.argv[5],harness_version=sys.argv[6],benchmark_version="v1.1",purpose=purpose)
   row["task_id"]=row["verifier_metadata"]["task_id"]
+  row.update(task_source="saas_bench_agent",agent_ref={"type":"responses_api_agents","name":"saas_bench_agent"})
   row["agent_context"]={"agent":{"values":{"row":{k:row[k] for k in ("responses_create_params","verifier_metadata")}}}}
   stream.write(json.dumps(row,ensure_ascii=False)+"\\n")
 """

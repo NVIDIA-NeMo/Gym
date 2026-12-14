@@ -38,6 +38,44 @@ def test_verifier_requires_summary_and_retains_task_failures(native, tmp_path, m
         assert result["checks"][1]["status"] == "FAIL"
 
 
+@pytest.mark.parametrize("purpose", ["evaluation", "grpo"])
+def test_prepared_rows_bind_routing_and_seed_context(native, tmp_path, monkeypatch, purpose):
+    from benchmarks.saas_bench_v11 import prepare
+
+    bundle = tmp_path / "bundle"
+    for name in ["saas_bench/__init__.py", "saas_bench/opencode/__init__.py"]:
+        target = bundle / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("")
+    for name in ["loader.py", "opencode/core.py", "opencode/prompts.py"]:
+        shutil.copy2(RELEASE / "saas_bench" / name, bundle / "saas_bench" / name)
+    (bundle / "saas_bench/apps.yaml").write_text("apps:\n  fixture: {}\n")
+    (bundle / "environment-manifest.json").write_text(json.dumps({"training_tasks_dir": "custom"}))
+    task = bundle / ("tasks" if purpose == "evaluation" else "custom") / "fixture"
+    task.mkdir(parents=True)
+    (task / "meta.json").write_text(json.dumps({"task_id": "fixture", "meta_data": {"sites": ["fixture"]}}))
+    (task / "description.md").write_text("Create the requested record")
+    (task / "verify.py").write_text("print('SCORE: 0.000 PASS: False (0/1)')\n")
+    monkeypatch.setattr(prepare, "prepare_bundle", lambda **kwargs: bundle)
+    output = prepare.prepare(
+        data_dir=tmp_path,
+        image_dir=tmp_path,
+        raw_images_dir=tmp_path,
+        bundle_root=bundle,
+        output_fpath=tmp_path / "rows.jsonl",
+        training_tasks=task.parent if purpose == "grpo" else None,
+        task_selector="fixture",
+        purpose=purpose,
+    )
+    (row,) = [json.loads(line) for line in output.read_text().splitlines()]
+    assert row["agent_ref"] == {"type": "responses_api_agents", "name": "saas_bench_agent"}
+    assert row["task_source"] == row["agent_ref"]["name"]
+    assert row["task_id"] == row["verifier_metadata"]["task_id"] == "fixture"
+    assert row["agent_context"]["agent"]["values"]["row"] == {
+        key: row[key] for key in ("responses_create_params", "verifier_metadata")
+    }
+
+
 @pytest.mark.parametrize("invalid", ["json", "description"])
 def test_public_training_preparation_rejects_partial_inventory(native, tmp_path, monkeypatch, invalid):
     from benchmarks.saas_bench_v11 import prepare
