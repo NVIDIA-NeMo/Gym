@@ -14,6 +14,7 @@
 
 import re
 import textwrap
+from fractions import Fraction
 from typing import Any, Optional
 
 import reasoning_gym
@@ -64,6 +65,8 @@ class ReasoningGymResourcesServer(SimpleResourcesServer):
 
         if not task_name:
             raise ValueError(f"No task name found in metadata: {body.metadata}")
+
+        model_answer = _normalize_task_answer(task_name, model_answer)
 
         entry = {
             "question": body.question,
@@ -130,6 +133,48 @@ class ReasoningGymResourcesServer(SimpleResourcesServer):
             if text.strip():
                 return text.strip()
         return ""
+
+
+def _normalize_task_answer(task_name: str, answer: str) -> str:
+    # Keep normalization local to the task's answer grammar: text and symbolic tasks may use these literally.
+    match task_name:
+        case "prime_factorization":
+            candidate = answer.replace(r"\times", "×").replace(r"\cdot", "×")
+            return candidate if re.fullmatch(r"\s*\d+(?:\s*×\s*\d+)*\s*", candidate) else answer
+        case "coin_flip":
+            fraction = re.fullmatch(
+                r"\s*\\(?:frac|dfrac|tfrac)\{(-?\d+)\}\{(\d+)\}"
+                r"(?:\s*\\approx\s*([+-]?\d+(?:\.\d+)?))?\s*",
+                answer,
+            )
+            if fraction is None or int(fraction[2]) == 0:
+                return answer
+            value = Fraction(int(fraction[1]), int(fraction[2]))
+            # Do not silently discard a contradictory second answer.
+            if fraction[3] is not None and abs(value - Fraction(fraction[3])) > Fraction(1, 1_000_000):
+                return answer
+            return str(value)
+        case "pool_matrix":
+            matrix = re.fullmatch(
+                r"\s*\\begin\{(matrix|pmatrix|bmatrix|array)\}(?:\{[clr]+\})?"
+                r"(.*?)\\end\{\1\}\s*",
+                answer,
+                flags=re.DOTALL,
+            )
+            if matrix is None:
+                return answer
+            rows = matrix[2].strip().split(r"\\")
+            if rows and not rows[-1].strip():
+                rows.pop()
+            cells = [[cell.strip() for cell in row.split("&")] for row in rows]
+            if not cells or any(
+                len(row) != len(cells[0]) or any(re.fullmatch(r"[+-]?\d+(?:\.\d+)?", cell) is None for cell in row)
+                for row in cells
+            ):
+                return answer
+            return "\n".join(" ".join(row) for row in cells)
+        case _:
+            return answer
 
 
 _BOXED_MARKER = "\\boxed{"

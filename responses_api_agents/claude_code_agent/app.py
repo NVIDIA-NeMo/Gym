@@ -34,7 +34,6 @@ from fastapi import HTTPException, Request
 from pydantic import ConfigDict, Field, PrivateAttr, field_validator
 
 from nemo_gym.agents import (
-    AGENT_OUTCOME_METADATA_KEY,
     AGENT_TIMEOUT_METADATA_KEY,
     HARNESS_RUNNER_FILE,
     HARNESS_RUNNER_SCRIPT,
@@ -47,9 +46,11 @@ from nemo_gym.agents import (
     AgentSessionState,
     BaseResponsesAPIAgentConfig,
     Body,
+    SandboxLogsDir,
     SandboxNetworkAccess,
     SandboxSession,
     SimpleResponsesAPIAgent,
+    check_sandbox_access_env,
     resolve_agent_timeout,
     restrict_sandbox_network,
     stage_skills,
@@ -57,7 +58,10 @@ from nemo_gym.agents import (
 from nemo_gym.client import apply_rollout_prefix, get_response_json, raise_for_status
 from nemo_gym.config import SKILLS_REF_KEY_NAME, ModelServerRef, ResourcesServerRef, get_first_server_config_dict
 from nemo_gym.core import (
+    AGENT_LIMIT,
+    AGENT_TIMEOUT,
     MODEL_CONTEXT_LIMIT,
+    MODEL_OUTPUT_LIMIT,
     MODEL_REQUEST_ERROR,
     MODEL_TRANSPORT_ERROR,
     NeMoGymEasyInputMessage,
@@ -235,6 +239,12 @@ class ClaudeCodeAgentConfig(BaseResponsesAPIAgentConfig):
     # Further Claude Code client environment, e.g. {API_TIMEOUT_MS: "3600000"}. The variables the agent
     # sets itself (endpoint, credentials, model, CLAUDE_CONFIG_DIR, the output cap) are rejected.
     extra_env: dict[str, str] = Field(default_factory=dict)
+    # Sandbox sessions: copy Claude Code's transcripts (CLAUDE_CONFIG_DIR/projects, one JSONL file for each session
+    # and for each subagent, with per-call token counts and timestamps) into <sandbox_logs_dir>/sessions/projects
+    # after Claude Code stops, before the session directory is removed. Point it at a directory the resources
+    # server collects, such as /logs/agent for Harbor-format tasks. The sandbox image must provide timeout(1),
+    # which ends the copy at its limit.
+    sandbox_logs_dir: SandboxLogsDir | None = None
 
     @field_validator("extra_env", mode="before")
     @classmethod
@@ -271,11 +281,17 @@ class ClaudeCodeAgentVerifyResponse(BaseVerifyResponse):
 
 class ClaudeCodeAgent(SimpleResponsesAPIAgent):
     def classify_outcome(self, native_result: Mapping[str, Any]) -> AgentOutcome:
-        """Read the failed model request that ended the turn from Claude Code 2.1.312's ``result`` event.
+        """Read what ended the turn from Claude Code 2.1.312's ``result`` event.
 
-        ``api_error_status`` is the HTTP status of that request. An ending that names no failed model request
+        ``api_error_status`` is the HTTP status of the failed model request that ended it. A turn that ended on a
+        limit names the limit: the agent's own deadline (``timed_out``, which the caller adds, since a run stopped
+        at its deadline writes no ``result`` event), the turn cap, or the per-call output cap. Any other ending
         stays unknown.
         """
+        if native_result.get("timed_out"):
+            return AgentOutcome(failure_kind=AGENT_TIMEOUT)
+        if native_result.get("subtype") == "error_max_turns":
+            return AgentOutcome(failure_kind=AGENT_LIMIT)
         status = native_result.get("api_error_status")
         # Claude Code names a context overflow itself.
         if native_result.get("terminal_reason") == "prompt_too_long":
@@ -292,12 +308,12 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
             return AgentOutcome(failure_kind=MODEL_CONTEXT_LIMIT)
         if type(status) is int and 400 <= status <= 599:
             return AgentOutcome(failure_kind=MODEL_REQUEST_ERROR, status_code=status)
-        # A request without an HTTP response, such as a refused connection, has no status. A turn at the per-call
-        # output cap has none either, although its requests got responses, and ``api_error`` names it.
-        if (
-            native_result.get("terminal_reason") == "api_error"
-            and native_result.get("api_error") != OUTPUT_LIMIT_API_ERROR
-        ):
+        # A turn at the per-call output cap has no status, although its requests got responses, and ``api_error``
+        # names it.
+        if native_result.get("api_error") == OUTPUT_LIMIT_API_ERROR:
+            return AgentOutcome(failure_kind=MODEL_OUTPUT_LIMIT)
+        # A request without an HTTP response, such as a refused connection, has no status either.
+        if native_result.get("terminal_reason") == "api_error":
             return AgentOutcome(failure_kind=MODEL_TRANSPORT_ERROR)
         return AgentOutcome(failure_kind="unknown")
 
@@ -705,6 +721,7 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
         *,
         status: str | None = None,
         error: dict[str, str] | None = None,
+        metadata: dict[str, str] | None = None,
         incomplete_details: dict[str, str] | None = None,
     ) -> NeMoGymResponse:
         if not any(
@@ -737,6 +754,7 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
         return NeMoGymResponse(
             **({"status": status} if status is not None else {}),
             error=error,
+            metadata=metadata,
             incomplete_details=incomplete_details,
             id=response_id,
             created_at=int(time()),
@@ -778,6 +796,9 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
             raise AgentSeedRejectedError(
                 "Claude network_access applies only to a sandbox it creates, not a borrowed one"
             )
+        # ANTHROPIC_ and CLAUDE_CODE_ begin the names of Claude Code's own settings, among them the model endpoint and
+        # the credentials.
+        check_sandbox_access_env(access, harness="Claude Code", reserved_prefixes=("ANTHROPIC_", "CLAUDE_CODE_"))
         if owns_sandbox and not self.config.sandbox_provider:
             raise HTTPException(422, "Claude requires sandbox_access or a configured sandbox_provider")
         spec = SandboxSpec(**{"workdir": "/app", **self.config.sandbox_config}) if owns_sandbox else None
@@ -830,6 +851,7 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
                 harness="Claude Code",
                 owns_sandbox=owns_sandbox,
             ),
+            logs_dir=self.config.sandbox_logs_dir,
         )
         try:
             dependencies = self.config.harbor_system_dependencies
@@ -968,6 +990,7 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
                 ANTHROPIC_AUTH_TOKEN="gym" if self.config.model_server else self.config.anthropic_api_key or "local",
             )
         env.update(self._client_env())
+        timeout = resolve_agent_timeout(body.metadata, ceiling=self.config.timeout)
         artifacts = None
         failure = None
         try:
@@ -990,7 +1013,7 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
                         "skills_path": skills_path,
                         **({"prompt": prompt} if stdin else {}),
                     },
-                    timeout=resolve_agent_timeout(body.metadata, ceiling=self.config.timeout),
+                    timeout=timeout,
                     close_timeout=self.config.session_close_timeout_seconds,
                 )
         except BaseException as error:
@@ -1008,7 +1031,10 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
                 transcript_records=transcripts.usage_records if transcripts is not None else None,
             )
         cleanup = state.session.cleanup
-        outcome = self.classify_outcome(run_metadata)
+        # The deadline, not a rollout stop (POST /rollouts/{rollout_id}/stop), which is no limit of the agent's.
+        timed_out = bool(cleanup and cleanup["timed_out"] and not state.session.expired)
+        native_result = {**run_metadata, "timed_out": timed_out}
+        outcome = self.classify_outcome(native_result)
         if cleanup and cleanup["timed_out"]:
             status, reason = "incomplete", "timeout"
         elif isinstance(failure, asyncio.CancelledError):
@@ -1033,7 +1059,12 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
             state.observations = AgentObservationBundle(
                 source="claude_code", gaps=[ObservationGap(code="agent_artifact_unavailable")]
             )
-        model_request_failed = status == "failed" and outcome.failure_kind != "unknown"
+        # A failed turn names its failed model request. A limit is named on an incomplete turn only (below).
+        model_request_failed = status == "failed" and outcome.failure_kind in (
+            MODEL_REQUEST_ERROR,
+            MODEL_TRANSPORT_ERROR,
+        )
+        runtime = state.runtime_info
         response = self._response_from_output(
             body,
             items,
@@ -1046,17 +1077,22 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
             }
             if model_request_failed
             else None,
+            metadata={
+                "harness_execution": "sandbox",
+                **({"harness_hostname": runtime.hostname, "harness_pid": str(runtime.pid)} if runtime else {}),
+                **({"claude_code_version": version} if (version := self.config.claude_code_version) else {}),
+                AGENT_TIMEOUT_METADATA_KEY: str(timeout),
+            },
             incomplete_details={"reason": "max_output_tokens"} if reason == OUTPUT_LIMIT_API_ERROR else None,
         )
         if model_request_failed:
             # A turn that failed otherwise stays unclassified, which the Environment Server verifies.
-            response = self.report_outcome(response, run_metadata)
+            response = self.report_outcome(response, native_result)
         elif reason == "context_limit":
-            # report_outcome states the cause of a failed response only.
-            response.metadata = {
-                **(response.metadata or {}),
-                AGENT_OUTCOME_METADATA_KEY: outcome.model_dump_json(exclude_none=True),
-            }
+            response = self.report_context_limit(response)
+        elif status == "incomplete":
+            # The limit that ended the turn: the agent's deadline, the turn cap, or the per-call output cap.
+            response = self.report_outcome(response, native_result)
         state.observations = await self._reconcile_captured_calls(
             state.observations, rollout_id=state.request.episode_id.capture_key, response=response
         )

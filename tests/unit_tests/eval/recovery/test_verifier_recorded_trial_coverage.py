@@ -84,6 +84,19 @@ def test_verification_retry_uses_the_final_bound_grade(case, source):
     assert len(attempts) == 3
 
 
+def test_artifact_cannot_replace_an_unbound_grade_after_verifier_retry():
+    collected = fixture("healthy")
+    row = collected.results[0]
+    attempts = row["ng_trial_observations"]["verifier_invocations"]
+    attempts.insert(0, _timeout("verify-first"))
+    attempts[-1]["grading_operations"][0]["result_binding_sha256"] = "0" * 64
+    row["_ng_collected_grading_facts"] = {"sentence_metrics": ["sentence_chrf"]}
+
+    passed, _, counts, covered = _gate(collected)
+    assert covered is False and passed is None
+    assert counts["unobserved"] == 1
+
+
 @pytest.mark.parametrize(
     "change",
     [

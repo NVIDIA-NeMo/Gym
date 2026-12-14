@@ -28,7 +28,7 @@ Preparing makes no model calls.
 Each row has a fixed opening question (UserSim tactic), pressure strategy and locale. Per
 locale, there are `single_per_tactic` single-turn rows per opening (default 5) and
 `multi_per_strategy` multi-turn rows per strategy (default 10). The locales are the ones
-UserSim's spec has every opening written in. At Gym's pinned UserSim revision (spec 1.7.0, 24
+UserSim's spec has every opening written in. At Gym's pinned UserSim revision (spec 1.8.0, 24
 openings and 11 pressure strategies) these are en_US, pt_BR, fr_FR, de_DE, ja_JP, ko_KR,
 hi_Deva_IN and hi_Latn_IN: 230 rows each, 1,840 in all. Each row gets a persona from its own
 locale's pinned dataset.
@@ -80,6 +80,10 @@ Any `--model` is graded against the expected identity. Configure `user_model_*` 
 simulated user and `support_model_*` for the claim extractor separately; neither has a default.
 Missing extractor settings produce a configuration error. Neither should be the model under test.
 If the extractor comes from the same company as the model under test, every sample is flagged for review.
+
+For the committed `example_rollouts.jsonl`, pass
+`--panel resources_servers/model_identity/data/example_rollouts_panel.jsonl` to the report.
+That panel records the inputs used to collect those rollouts under UserSim `c91d9b2d9daa`.
 
 ## Scoring
 

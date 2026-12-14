@@ -30,8 +30,9 @@ import math
 import os
 import random
 import re
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from resources_servers.gdpval.judge_panel import ResolvedJudge, merge_create_kwargs, sample_judge
 
@@ -393,6 +394,207 @@ async def score_with_rubric(
         return 0.0, None
 
 
+# ---------------------------------------------------------------------------
+# Per-member transport preflight (visual rubric scoring)
+# ---------------------------------------------------------------------------
+
+_VISUAL_SYSTEM_PROMPT = "You are an expert evaluator. You must respond with valid JSON only."
+
+# File-reader omission notes ("[attachment omitted ...]") and the page-cut marker are lossy by
+# design and already reach the judge today; they must not make a task unjudgeable.
+_RUBRIC_IGNORED_REASONS = frozenset({"lossy_attachment_omission"})
+
+
+class JudgeTransportError(ValueError):
+    """The deliverable payload fits no panel member's transport caps.
+
+    The text carries a permanent-error marker so the rollout is stamped as a permanent
+    judge failure instead of being retried against the same payload.
+    """
+
+
+@dataclass
+class RubricRender:
+    """How the deliverable blocks were built, and how to rebuild them for another member.
+
+    ``build(media_mode, render_dpi, max_pages)`` re-renders the deliverables;
+    the other fields describe the rendering that produced the blocks handed to
+    ``score_with_rubric_visual`` (the server-level one).
+    """
+
+    build: Callable[[str, int, int], list[dict]]
+    media_mode: str
+    render_dpi: int
+    max_pages: int
+    include_text: bool
+    max_images: int
+
+
+def _with_transport(metadata: Any, transport: Optional[dict[str, Any]]) -> Any:
+    if transport is not None and isinstance(metadata, dict):
+        metadata["judge_transport"] = transport
+    return metadata
+
+
+def _visual_messages(content: list[dict]) -> list[dict]:
+    return [
+        {"role": "system", "content": _VISUAL_SYSTEM_PROMPT},
+        {"role": "user", "content": content},
+    ]
+
+
+def _fit_member_transport(
+    judge: ResolvedJudge,
+    judge_text: str,
+    base_blocks: list[dict],
+    render: RubricRender,
+    *,
+    telemetry: Any = None,
+    telemetry_context: Optional[dict[str, Any]] = None,
+) -> tuple[Optional[list[dict]], dict[str, Any]]:
+    """Find the richest deliverable rendering *judge* can take.
+
+    The attempt order is: the member's own media mode at its first DPI tier (the
+    server-level blocks are reused untouched when they already are that rendering),
+    each further ``raster_dpi_tiers`` step, then the lowest tier with the pages cut
+    per file (the existing ``[truncated: rendered N of M pages]`` marker tells the
+    judge). A raster rendering that dropped a page for its size or for the payload
+    budget is taken only when no attempt shows every page; the first such rendering
+    is then sent, as before the preflight. Returns ``(blocks, record)``; blocks is
+    ``None`` when nothing fits.
+    """
+    from resources_servers.gdpval.comparison import (
+        apply_native_pdf_overflow,
+        filter_media_eligible_judges,
+        native_pdf_stats,
+        plan_native_pdf_overflow,
+        preflight_request_transport,
+    )
+    from resources_servers.gdpval.file_reader import is_render_omission
+
+    mode = judge.media_mode
+    raster = mode == "images_and_text"
+    text_block = {"type": "text", "text": judge_text}
+    attempts: list[dict[str, Any]] = []
+    lossy: Optional[tuple[list[dict], dict[str, Any]]] = None
+
+    def _attempt(blocks: list[dict], *, dpi: Optional[int], max_pages: Optional[int]) -> Optional[list[dict]]:
+        plan = None
+        source = blocks
+        if (
+            mode == "native_pdf_overflow_images"
+            and judge.max_native_pdf_pages
+            and judge.max_native_pdf_bytes_per_document
+        ):
+            plan = plan_native_pdf_overflow(
+                {"deliverables": blocks},
+                native_page_cap=judge.max_native_pdf_pages,
+                native_pdf_bytes_per_document=judge.max_native_pdf_bytes_per_document,
+                image_cap=render.max_images,
+                render_page_cap=render.max_pages,
+            )
+            # An ineligible plan excludes the member below; applying it could fail before another member is tried.
+            if plan["selected"] and plan["eligible"]:
+                blocks = apply_native_pdf_overflow(
+                    {"deliverables": blocks},
+                    plan,
+                    render_dpi=render.render_dpi,
+                    max_pages=render.max_pages,
+                    include_text=render.include_text,
+                )["deliverables"]
+        stats = native_pdf_stats(source)
+        image_blocks = sum(
+            1
+            for block in source
+            if block.get("type") == "image_url"
+            and str((block.get("image_url") or {}).get("url", "")).startswith("data:image/")
+        )
+        _eligible, exclusions = filter_media_eligible_judges(
+            [judge],
+            native_stats=stats,
+            estimated_images=stats["pages"] + image_blocks,
+            image_cap=render.max_images,
+            overflow_plan=plan,
+        )
+        receipt = preflight_request_transport(
+            judge,
+            _visual_messages([text_block, *blocks]),
+            telemetry=telemetry,
+            telemetry_context={**(telemetry_context or {}), "render_dpi": dpi, "max_pages": max_pages},
+            ignore_reasons=_RUBRIC_IGNORED_REASONS,
+        )
+        reasons = [exclusion["reason"] for exclusion in exclusions] + list(receipt["reasons"])
+        omitted = raster and any(is_render_omission(block) for block in blocks)
+        attempts.append(
+            {
+                "render_dpi": dpi,
+                "max_pages_per_file": max_pages,
+                "serialized_request_bytes": receipt["serialized_request_bytes"],
+                "reasons": reasons + (["render_omission"] if omitted else []),
+            }
+        )
+        if reasons:
+            return None
+        if omitted:
+            nonlocal lossy
+            if lossy is None:
+                lossy = (blocks, {"render_dpi": dpi, "max_pages": max_pages})
+            return None
+        return blocks
+
+    def _record(blocks: Optional[list[dict]], **fit: Any) -> tuple[Optional[list[dict]], dict[str, Any]]:
+        return blocks, {"judge": judge.name, "media_mode": mode, "attempts": attempts, **fit}
+
+    if not raster:
+        # A native member reads the PDFs as they are; the server-level native blocks are that rendering.
+        native = (
+            base_blocks
+            if render.media_mode != "images_and_text"
+            else render.build("native_pdf", render.render_dpi, render.max_pages)
+        )
+        return _record(_attempt(native, dpi=None, max_pages=None), render_dpi=None, pages_cut=False)
+
+    tiers = tuple(judge.raster_dpi_tiers) or (render.render_dpi,)
+    if any(dpi < 36 or dpi > 600 for dpi in tiers):
+        raise ValueError(f"invalid raster DPI tiers for {judge.name}: {tiers}")
+
+    def _blocks(dpi: int, max_pages: int) -> list[dict]:
+        if render.media_mode == "images_and_text" and dpi == render.render_dpi and max_pages == render.max_pages:
+            return base_blocks
+        return render.build("images_and_text", dpi, max_pages)
+
+    for dpi in tiers:
+        fitted = _attempt(_blocks(dpi, render.max_pages), dpi=dpi, max_pages=render.max_pages)
+        if fitted is not None:
+            return _record(fitted, render_dpi=dpi, pages_cut=False, dpi_stepped_down=dpi != tiers[0])
+
+    # Lowest tier, pages cut per file. Halve the per-file page budget until the request fits; a file
+    # that is cut carries the "[truncated: rendered N of M pages]" marker.
+    dpi = tiers[-1]
+    pages = render.max_pages
+    previous_images = -1
+    while pages > 1:
+        pages //= 2
+        blocks = _blocks(dpi, pages)
+        images = sum(1 for block in blocks if block.get("type") == "image_url")
+        if images == previous_images:
+            continue
+        previous_images = images
+        fitted = _attempt(blocks, dpi=dpi, max_pages=pages)
+        if fitted is not None:
+            return _record(fitted, render_dpi=dpi, pages_cut=True, dpi_stepped_down=dpi != tiers[0])
+    if lossy is not None:
+        blocks, fit = lossy
+        return _record(
+            blocks,
+            render_dpi=fit["render_dpi"],
+            pages_cut=fit["max_pages"] != render.max_pages,
+            dpi_stepped_down=fit["render_dpi"] != tiers[0],
+            render_omission=True,
+        )
+    return _record(None, render_dpi=None, pages_cut=False)
+
+
 async def score_with_rubric_visual(
     deliverable_content_blocks: list[dict],
     rubric_json: Any,
@@ -402,6 +604,9 @@ async def score_with_rubric_visual(
     judges: list[ResolvedJudge],
     rng: Optional[random.Random] = None,
     include_raw_responses: bool = False,
+    render: Optional[RubricRender] = None,
+    telemetry: Any = None,
+    telemetry_context: Optional[dict[str, Any]] = None,
 ) -> tuple[float, dict | None]:
     """Score deliverables visually using a multimodal judge (e.g., Gemini 3 Pro).
 
@@ -415,11 +620,20 @@ async def score_with_rubric_visual(
     ``create_overrides`` are merged into ``client.chat.completions.create``.
     Pass *rng* (a seeded ``random.Random``) for reproducible selection.
 
+    With *render* given, the sampled member's request is preflighted against its
+    transport caps (see :func:`_fit_member_transport`): a request that does not fit
+    is re-rendered at lower DPI, then page-cut, and a member that still cannot take
+    it is replaced by another member sampled from the rest of the panel. When
+    nothing fits, :class:`JudgeTransportError` is raised. Whatever was changed is
+    recorded under ``judge_transport`` in the returned metadata; a request that
+    fits as-is is sent unchanged and records nothing.
+
     Returns ``(score, judge_response)`` — same contract as ``score_with_rubric``.
     """
     from openai import AsyncOpenAI
 
-    judge = sample_judge(judges, rng or random.Random())
+    rng = rng or random.Random()
+    judge = sample_judge(judges, rng)
 
     rubric_str = rubric_pretty if rubric_pretty else json.dumps(rubric_json, indent=2)
 
@@ -429,6 +643,34 @@ async def score_with_rubric_visual(
         rubric=rubric_str,
         deliverable_text="[Deliverable files are attached below as PDFs/images.]",
     )
+
+    transport: Optional[dict[str, Any]] = None
+    if render is not None:
+        remaining = list(judges)
+        rejected: list[dict[str, Any]] = []
+        while True:
+            fitted, fit = await asyncio.to_thread(
+                _fit_member_transport,
+                judge,
+                judge_text,
+                deliverable_content_blocks,
+                render,
+                telemetry=telemetry,
+                telemetry_context=telemetry_context,
+            )
+            if fitted is not None:
+                break
+            rejected.append(fit)
+            remaining = [member for member in remaining if member is not judge]
+            if not remaining:
+                raise JudgeTransportError(
+                    "request size is too large: the deliverable payload fits no judge on the panel "
+                    f"(rejected: {json.dumps(rejected, default=str)[:2000]})"
+                )
+            judge = sample_judge(remaining, rng)
+        deliverable_content_blocks = fitted
+        if rejected or fit.get("pages_cut") or fit.get("dpi_stepped_down") or fit.get("render_omission"):
+            transport = {**fit, "resampled_from": [item["judge"] for item in rejected], "rejected": rejected}
 
     # Build multimodal content: prompt text + file content blocks
     content: list[dict] = [{"type": "text", "text": judge_text}]
@@ -451,13 +693,7 @@ async def score_with_rubric_visual(
                 create_kwargs: dict = merge_create_kwargs(
                     {
                         "model": judge.model,
-                        "messages": [
-                            {
-                                "role": "system",
-                                "content": "You are an expert evaluator. You must respond with valid JSON only.",
-                            },
-                            {"role": "user", "content": content},
-                        ],
+                        "messages": _visual_messages(content),
                         "temperature": 0.1,
                         "max_tokens": 65535,
                     },
@@ -502,7 +738,7 @@ async def score_with_rubric_visual(
             # A salvage, not a judgement: criteria the judge never emitted are
             # simply absent, so the number is biased low. Tag it so the caller
             # can flag the row instead of averaging it in as a real score.
-            return score, {SCORING_ERROR_KEY: "truncated_json", "partial_score": score}
+            return score, _with_transport({SCORING_ERROR_KEY: "truncated_json", "partial_score": score}, transport)
 
         print(
             f"Visual judge parsed keys: {list(result.keys()) if isinstance(result, dict) else '<non-object JSON>'}",
@@ -518,11 +754,14 @@ async def score_with_rubric_visual(
 
         if score is None:
             print(f"Could not extract score. Full result: {json.dumps(result)[:1000]}", flush=True)
-            return 0.0, _no_score_metadata(
-                result,
-                judge_name=judge.name,
-                raw_response_text=raw_response_text,
-                include_raw_responses=include_raw_responses,
+            return 0.0, _with_transport(
+                _no_score_metadata(
+                    result,
+                    judge_name=judge.name,
+                    raw_response_text=raw_response_text,
+                    include_raw_responses=include_raw_responses,
+                ),
+                transport,
             )
 
         print(f"Visual judge final score: {score} (judge: {judge.name})", flush=True)
@@ -530,6 +769,7 @@ async def score_with_rubric_visual(
             result["judge_name"] = judge.name
             if include_raw_responses:
                 result["raw_responses"] = [raw_response_text]
+            _with_transport(result, transport)
         return max(0.0, min(1.0, score)), result
 
     except Exception as e:

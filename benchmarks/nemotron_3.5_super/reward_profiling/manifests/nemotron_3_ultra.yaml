@@ -1,15 +1,15 @@
 # ARCHIVED. nemotron_3_5_super.yaml is the manifest in use; this is kept as the state the
-# ultra-3 measurements in RATES.md were taken against. Edit that one, not this.
+# ultra-3 measurements in RATES.md were taken against. Edit that one, not this. Its four
+# sandbox-backed entries (math_tir, stem_mcqa_tools_ultra_0, stem_openqa_tools_ultra_0, lean)
+# were removed with the ns_tools and math_formal_lean servers they ran on.
 #
 # The reward-profiling sweep: every environment, one Gym deployment, one input file.
 #
-# Rows carry their own agent_ref and rollout collection dispatches per row, so 36 environments
-# across judge / sandbox / neither run as one job rather than 36. That is the whole point of the
+# Rows carry their own agent_ref and rollout collection dispatches per row, so 32 environments
+# across judge / neither run as one job rather than 32. That is the whole point of the
 # sweep abstraction -- the pre-sweep infrastructure ran ~110 separate sbatch jobs for this.
 #
-# Requires SANDBOX_CONTAINER (ns_tools, math_formal_lean) and env.yaml (the judge entries). Without
-# a sandbox those environments fail per rollout rather than at startup, so check the launcher's
-# /health gate rather than waiting on the rollout count.
+# Requires env.yaml (the judge entries).
 #
 # Provenance: data_gym/ultra_v3_sets/260603_ultra_v3_set_final.
 
@@ -107,28 +107,6 @@ gym_env_start:
           name: nl2bash_judge_model
 
 
-  # The shipped ns_tools.yaml registers only math_with_judge. Our rows carry per-row verifier_type
-  # of mcqa and equivalence_llm_judge, and an unregistered name is a hard failure --
-  # "ValueError: Unknown verifier: mcqa" surfaces to the driver as a bare 500 from the agent.
-  # Registering all three is what lets the three ns_tools entries share one agent.
-  ns_tools:
-    resources_servers:
-      ns_tools:
-        verifiers:
-          math_with_judge:
-            type: resources_servers
-            name: math_with_judge
-          mcqa:
-            type: resources_servers
-            name: mcqa
-          equivalence_llm_judge:
-            type: resources_servers
-            name: equivalence_llm_judge
-        # Carried over from the pre-sweep configs, which note it improves stability: after a
-        # sandbox worker restarts, replaying the session is what tends to wedge the tool call.
-        disable_session_restore: true
-
-
 # Which rows enter the sweep, read by `01_materialize.sh`.
 # Unset limits mean every row of every dataset, which is what a real profiling run wants.
 # Uncomment to commit a subset -- LIMIT_PER_ENTRY is for smoke runs and only lowers these.
@@ -156,9 +134,6 @@ sbatch:
 
 # Containers, for `srun --container-image`.
 srun:
-  # Only one arm64 build of the sandbox exists; ns_tools and math_formal_lean need it, and without
-  # it they fall back to 127.0.0.1:6000 and fail with a bare 500 per rollout.
-  sandbox_container: /lustre/fsw/portfolios/llmservice/users/igitman/images/nemo-skills-sandbox-0.7.1-arm64.sqsh
   # Built by ../../build_eval_container.sh from configs/container_config.yaml, which is generated
   # from this manifest -- so the image has exactly these entries' servers baked in. Rebuild and
   # update this when an entry pulls in a new server; running against an image built for a different
@@ -437,38 +412,3 @@ entries:
       - resources_servers/inverse_if/configs/inverse_if.yaml
     data: /lustre/fsw/portfolios/llmservice/users/jkyi/current/nemo/data_gym/ultra_v3_sets/260501_ultra_v3_set/inverse_if/inverse_if.jsonl
     owner: ???
-
-  # --- sandbox-backed ----------------------------------------------------------------------
-
-  - label: math_tir
-    agent: ns_tools_simple_agent
-    configs:
-      - resources_servers/ns_tools/configs/ns_tools.yaml
-      - resources_servers/math_with_judge/configs/math_with_judge.yaml
-    data: /lustre/fsw/portfolios/llmservice/users/jkyi/current/nemo/data_gym/ultra_v3_sets/260501_ultra_v3_set/math_tir/math_tir_260501.jsonl
-    owner: igitman
-
-  - label: stem_mcqa_tools_ultra_0
-    agent: ns_tools_simple_agent
-    configs:
-      - resources_servers/ns_tools/configs/ns_tools.yaml
-      - resources_servers/equivalence_llm_judge/configs/equivalence_llm_judge.yaml
-      - resources_servers/mcqa/configs/mcqa.yaml
-    data: /lustre/fsw/portfolios/llmservice/users/jkyi/current/nemo/data_gym/science_rl_rima/subsampled/stem0417_tools_mcq_converted_subsampled_20k.jsonl
-    owner: ???
-
-  - label: stem_openqa_tools_ultra_0
-    agent: ns_tools_simple_agent
-    configs:
-      - resources_servers/ns_tools/configs/ns_tools.yaml
-      - resources_servers/equivalence_llm_judge/configs/equivalence_llm_judge.yaml
-      - resources_servers/mcqa/configs/mcqa.yaml
-    data: /lustre/fsw/portfolios/llmservice/users/jiaqiz/data/gym/science_rl_rima/subsampled/openq-hard-moderate-tools.jsonl
-    owner: ???
-
-  - label: lean
-    agent: math_formal_lean_refinement_agent
-    configs:
-      - resources_servers/math_formal_lean/configs/math_formal_lean_multi_turn.yaml
-    data: /lustre/fs1/portfolios/llmservice/projects/llmservice_modelalignment_ppo/users/jiaqiz/data/gym/all_super_env/lean/nemotron_math_proofs_10k_with_pass_rate_1000.jsonl
-    owner: igitman

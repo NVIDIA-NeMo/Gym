@@ -13,7 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import json
+import os
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any, Dict, Optional
@@ -22,9 +24,16 @@ from unittest.mock import MagicMock, patch
 import pytest
 import yaml
 from fastapi.testclient import TestClient
+from omegaconf import OmegaConf
 
 from nemo_gym.client import ServerClient
-from nemo_gym.config import ROLLOUT_INDEX_KEY_NAME, TASK_INDEX_KEY_NAME, AggregateMetricsRequest, ModelServerRef
+from nemo_gym.config import (
+    ROLLOUT_INDEX_KEY_NAME,
+    TASK_INDEX_KEY_NAME,
+    AggregateMetricsRequest,
+    BaseServerConfig,
+    ModelServerRef,
+)
 from nemo_gym.core import (
     NeMoGymChatCompletionCreateParamsNonStreaming,
     NeMoGymResponseCreateParamsNonStreaming,
@@ -48,6 +57,7 @@ except ModuleNotFoundError as exc:
 from responses_api_agents.mini_swe_agent_2 import app as mini_swe_app_module
 from responses_api_agents.mini_swe_agent_2.app import (
     E2B_API_KEY_ENV,
+    E2B_HEADERS_ENV,
     OPENSANDBOX_API_KEY_ENV,
     MiniSWEAgent,
     MiniSWEAgentConfig,
@@ -737,6 +747,210 @@ class TestApp:
 
         with pytest.raises(ValueError, match="instance_dict"):
             _run_mini_swe_v2(**(params | {"instance_dict": None}))
+
+    @pytest.mark.parametrize(
+        "provider",
+        [
+            {
+                "opensandbox": {
+                    "connection": {"domain": "sandbox.example", "api_key": "FAKE-SANDBOX-KEY"},
+                    "images": {"auth": {"registry.example/": {"password": "FAKE-REGISTRY-PASSWORD"}}},
+                }
+            },
+            {"e2b": {"connection": {"api_key": "FAKE-E2B-KEY", "headers": {"X-Fixture": "FAKE-HEADER"}}}},
+            {"daytona": {"connection": {"api_key": "FAKE-DAYTONA-KEY", "jwt_token": "FAKE-JWT"}}},
+            {"openshell": {"connection": {"bearer_token": "FAKE-BEARER"}}},
+        ],
+        ids=["opensandbox", "e2b", "daytona", "openshell"],
+    )
+    def test_run_endpoint_trajectory_file_omits_credentials(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, provider: dict[str, Any]
+    ) -> None:
+        # Keep the HTTP handler, public worker and pinned writer; replace external execution and inference.
+        from copy import deepcopy
+        from dataclasses import asdict
+
+        import litellm
+        from minisweagent.exceptions import Submitted
+
+        from responses_api_agents.mini_swe_agent_2.sandbox_environment import (
+            MiniSWESandboxEnvironment,
+            MiniSWESandboxEnvironmentConfig,
+        )
+
+        policy_key = "FAKE-POLICY-KEY-7"  # pragma: allowlist secret
+        holder: dict[str, Any] = {"calls": []}
+
+        class FakeEnv:
+            def __init__(self, config: dict[str, Any]) -> None:
+                self.config = MiniSWESandboxEnvironmentConfig(
+                    **{k: v for k, v in config.items() if k != "environment_class"}
+                )
+
+            def execute(self, action: dict[str, Any]) -> dict[str, Any]:
+                if action["command"] == "submit":
+                    raise Submitted(
+                        {
+                            "role": "exit",
+                            "content": "done",
+                            "extra": {"exit_status": "submitted", "submission": "diff --git a/f b/f"},
+                        }
+                    )
+                return {"output": "first step works", "returncode": 0, "exception_info": ""}
+
+            def get_template_vars(self) -> dict[str, Any]:
+                return asdict(self.config)
+
+            serialize = MiniSWESandboxEnvironment.serialize
+
+        def get_environment(config: dict[str, Any]) -> FakeEnv:
+            # E2B's SDK authenticates from the worker environment rather than a restored config key.
+            holder["e2b_sdk_key"] = os.environ.get(E2B_API_KEY_ENV)
+            holder["env"] = FakeEnv(config)
+            return holder["env"]
+
+        def completion(**kwargs: Any) -> litellm.ModelResponse:
+            holder["calls"].append(kwargs)
+            if len(holder["calls"]) == 2:
+                trajectory_path = next((tmp_path / "results").rglob("*.traj.json"))
+                holder["after_first_step"] = trajectory_path.read_text()
+            command = "echo first" if len(holder["calls"]) == 1 else "submit"
+            return litellm.ModelResponse(
+                choices=[
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "id": f"call-{len(holder['calls'])}",
+                                    "type": "function",
+                                    "function": {"name": "bash", "arguments": json.dumps({"command": command})},
+                                }
+                            ],
+                        }
+                    }
+                ]
+            )
+
+        monkeypatch.setattr("minisweagent.environments.get_environment", get_environment)
+        monkeypatch.setattr(litellm, "completion", completion)
+        monkeypatch.setattr(
+            mini_swe_app_module,
+            "_run_eval_v2",
+            lambda **_kwargs: {
+                "eval_report": {
+                    "django__django-123": {
+                        "resolved": True,
+                        "tests_status": {"FAIL_TO_PASS": {"success": ["test_fixed_bug"], "failure": []}},
+                    }
+                }
+            },
+        )
+        config_path = tmp_path / "swebench.yaml"
+        config_path.write_text(
+            yaml.safe_dump(
+                {
+                    "model": {"model_kwargs": {"temperature": 0.5}},
+                    "environment": {"provider": deepcopy(provider)},
+                    "agent": {"system_template": "Use bash", "instance_template": "{{task}}"},
+                }
+            )
+        )
+
+        def fixture_config_path(value: str | Path) -> Path:
+            candidate = Path(value)
+            return candidate if candidate.is_relative_to(tmp_path) and candidate.is_file() else config_path
+
+        monkeypatch.setattr(mini_swe_app_module, "get_config_path", fixture_config_path)
+        # No inherited credentials should affect the fixture's provider configuration.
+        for name in (OPENSANDBOX_API_KEY_ENV, E2B_API_KEY_ENV, E2B_HEADERS_ENV, "NEMO_GYM_E2B_API_HEADERS"):
+            monkeypatch.delenv(name, raising=False)
+
+        class RayTransport:
+            """Run the supplied worker locally with the environment a Ray worker would receive."""
+
+            def __init__(self) -> None:
+                self.runtime_env: dict[str, Any] = {}
+
+            def options(self, *, runtime_env: dict[str, Any]) -> "RayTransport":
+                self.runtime_env = runtime_env
+                return self
+
+            def remote(self, runner: Callable[..., dict[str, Any]], params: dict[str, Any]) -> FakeObjectRef:
+                with monkeypatch.context() as worker_env:
+                    for name, value in self.runtime_env.get("env_vars", {}).items():
+                        worker_env.setenv(name, value)
+                    return FakeObjectRef(runner(**params))
+
+        monkeypatch.setattr(mini_swe_app_module, "runner_ray_remote", RayTransport())
+        monkeypatch.chdir(tmp_path)
+        config = create_test_config()
+        config.sandbox_provider = deepcopy(provider)
+        config.step_limit = 7
+        client = ServerClient(
+            head_server_config=BaseServerConfig(host="127.0.0.1", port=11000),
+            global_config_dict=OmegaConf.create(
+                {
+                    "policy_model_name": "fixture-model",
+                    "test_model": {
+                        "responses_api_models": {
+                            "vllm_model": {"entrypoint": "app.py", "host": "127.0.0.1", "port": 8333}
+                        }
+                    },
+                }
+            ),
+        )
+        server = MiniSWEAgent(config=config, server_client=client)
+        response = TestClient(server.setup_webserver()).post(
+            "/run",
+            json={
+                "instance_id": "django__django-123",
+                "problem_statement": "Fix the bug",
+                "subset": "verified",
+                "split": "test",
+                "policy_api_key": policy_key,
+                "responses_create_params": {"input": []},
+            },
+        )
+
+        assert response.status_code == 200
+        result = response.json()
+        assert result["instance_id"] == "django__django-123"
+        assert result["reward"] == 1.0
+        assert result["response"]["model"] == "fixture-model"
+        assert result["responses_create_params"]["input"][1]["content"] == "Fix the bug"
+        calls = [item for item in result["response"]["output"] if item["type"] == "function_call"]
+        assert [json.loads(call["arguments"])["command"] for call in calls] == ["echo first", "submit"]
+        assert any(
+            item["type"] == "function_call_output" and "first step works" in item["output"]
+            for item in result["response"]["output"]
+        )
+        assert len(holder["calls"]) == 2
+        assert all(call["api_key"] == policy_key for call in holder["calls"])
+        assert all(call["base_url"] == "http://127.0.0.1:8333/v1" for call in holder["calls"])
+        expected_provider = deepcopy(provider)
+        if "e2b" in expected_provider:
+            assert holder["e2b_sdk_key"] == expected_provider["e2b"]["connection"].pop("api_key")
+        assert holder["env"].config.provider == expected_provider
+        assert server.config.sandbox_provider == provider
+        trajectory_files = list((tmp_path / "results").rglob("*.traj.json"))
+        assert len(trajectory_files) == 1
+        final_text = trajectory_files[0].read_text()
+        for text in (holder["after_first_step"], final_text):
+            assert policy_key not in text
+            for value in json.dumps(provider).split('"'):
+                if value.startswith("FAKE-"):
+                    assert value not in text
+            saved = json.loads(text)
+            assert saved["info"]["config"]["environment"]["provider"] == {name: {} for name in provider}
+            assert saved["info"]["config"]["model"]["model_kwargs"]["temperature"] == 0.5
+            assert saved["messages"][1]["content"] == "Fix the bug"
+        trajectory = json.loads(final_text)
+        assert trajectory["instance_id"] == "django__django-123"
+        assert trajectory["info"]["exit_status"] == "submitted"
+        assert trajectory["info"]["model_stats"]["api_calls"] == 2
+        assert trajectory["info"]["mini_version"] == "2.1.0"
 
     def test_run_mini_swe_v2_keeps_policy_api_key_out_of_trajectory(self, monkeypatch, tmp_path) -> None:
         pytest.importorskip("minisweagent.agents.default")
