@@ -110,14 +110,24 @@ def test_tier7_checks_the_installed_release_and_invalidates_stale_cache(monkeypa
         litmus._render_rows([row], expected_rows=1)
 
 
-def test_stock_is_optional_provenance():
+@pytest.mark.parametrize("field", ["stock", "subset", "prompt_fingerprint"])
+def test_optional_provenance_does_not_change_task(field):
     row = _source()
-    del row["metadata"]["synclaw"]["stock"]
-    without_stock = json.loads(litmus._render_rows([row], expected_rows=1))
-    row["metadata"]["synclaw"]["stock"] = "Custom catalog"
-    with_stock = json.loads(litmus._render_rows([row], expected_rows=1))
-    assert with_stock["metadata"]["synclaw"].pop("stock") == "Custom catalog"
-    assert with_stock == without_stock
+    del row["metadata"]["synclaw"][field]
+    baseline = json.loads(litmus._render_rows([row], expected_rows=1))
+    row["metadata"]["synclaw"][field] = "alternate"
+    prepared = json.loads(litmus._render_rows([row], expected_rows=1))
+    assert prepared["metadata"]["synclaw"].pop(field) == "alternate"
+    assert prepared["prompt_fingerprint"] == PROMPT_FINGERPRINT
+    assert prepared == baseline
+
+
+def test_changed_message_is_rejected_without_fingerprint():
+    row = _source()
+    del row["metadata"]["synclaw"]["prompt_fingerprint"]
+    row["messages"][0]["content"] += " Changed."
+    with pytest.raises(ValueError, match="prompt does not match"):
+        litmus._render_rows([row], expected_rows=1)
 
 
 def test_prompt_must_agree_with_task_budget():

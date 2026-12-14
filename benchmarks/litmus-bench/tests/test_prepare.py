@@ -385,11 +385,7 @@ def test_direct_preparation_checks_but_never_dispatches_tier7(monkeypatch, tmp_p
     direct = _source_row()
     tier7 = _source_row(uuid="route", answer="CCO")
     tier7.update(question_family="tier7_synclaw", method="agentic", answer_type="string")
-    tier7["metadata"]["synclaw"] = {
-        "synclaw_version": "v0.1.1",
-        "subset": "chembl-1k",
-        "prompt_fingerprint": "fixture",
-    }
+    tier7["metadata"]["synclaw"] = {"synclaw_version": "v0.1.1"}
     tier7["task_config"] = dict(
         target_smiles="CCO",
         excluded_tools=[],

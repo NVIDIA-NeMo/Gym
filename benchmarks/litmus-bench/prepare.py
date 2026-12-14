@@ -105,10 +105,6 @@ def _validate_row(row: Mapping[str, Any], row_number: int) -> None:
             raise _row_error(row_number, "metadata.synclaw must be an object")
         if not isinstance(settings.get("synclaw_version"), str) or not settings["synclaw_version"]:
             raise _row_error(row_number, "missing metadata.synclaw.synclaw_version")
-        if not isinstance(settings.get("subset"), str) or not settings["subset"]:
-            raise _row_error(row_number, "missing metadata.synclaw.subset")
-        if not settings.get("prompt_fingerprint"):
-            raise _row_error(row_number, "missing metadata.synclaw.prompt_fingerprint")
         for key in (
             "target_smiles",
             "excluded_tools",
@@ -165,13 +161,10 @@ def _synclaw_task(row: dict[str, Any]) -> dict[str, Any]:
     from resources_servers.synclaw.task_data import TASK_BUDGET_FIELDS
 
     config = row["task_config"]
-    settings = row["metadata"]["synclaw"]
-    required = settings["synclaw_version"]
+    required = row["metadata"]["synclaw"]["synclaw_version"]
     installed = _synclaw_version()
     if required.removeprefix("v") != installed:
         raise ValueError(f"Task {row['uuid']} requires BioNeMo-SynClaw {required}, but Gym has {installed} installed")
-    if settings["prompt_fingerprint"] != PROMPT_FINGERPRINT:
-        raise ValueError(f"SynClaw prompt fingerprint mismatch for {row['uuid']}")
     task = {
         "task_id": row["uuid"],
         "system_prompt": DEFAULT_SYSTEM_PROMPT,
