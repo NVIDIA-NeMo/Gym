@@ -38,7 +38,7 @@ owner:
 | Setting | Comes from | Goes to |
 | --- | --- | --- |
 | **From the model card** | | |
-| Sampling (`temperature`, `top_p`, `top_k`, `min_p`, ...) | The card, else the checkpoint's `generation_config.json` | The server default for what a benchmark leaves unset: `--generation-config auto`, or `--override-generation-config` in `extra_args` where the card and the file disagree. Never the client's `sampling_overrides`; the benchmark's own values win (section 3). |
+| Sampling (`temperature`, `top_p`, `top_k`, `min_p`, ...) | The card's evaluation settings for the benchmark and reasoning mode run, else the checkpoint's `generation_config.json` | The server default for what a benchmark leaves unset: `--generation-config auto`, or `--override-generation-config` in `extra_args` only when the card's value applies to every benchmark and reasoning mode using this serving config. A value for one benchmark (Qwen3.6-27B: temperature 1.0 for Terminal-Bench 2.0) gets that run its own serving config; the other runs keep the checkpoint defaults. Never the client's `sampling_overrides`; the benchmark's own values win (section 3). |
 | Chat template | The checkpoint's own; another only when the card names it | `--chat-template <path>` in `extra_args`, only in that case (section 2). |
 | Reasoning on or off, and the switch's name | The card, and the template (`chat_template.jinja`) | `chat_template_kwargs` on the client, unless the benchmark sets it (section 3). |
 | Output budget | Never the card: the benchmark's | Nothing to set; record the card's value (section 3). |
