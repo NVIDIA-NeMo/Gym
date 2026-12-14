@@ -11,6 +11,7 @@ was worse: an empty ``<body>`` with no error, indistinguishable from a blank pag
 
 import asyncio
 import threading
+import time
 
 import httpx
 
@@ -114,6 +115,40 @@ def test_extraction_runs_off_the_event_loop(monkeypatch):
     _fetch(_LINK_HEAVY)
 
     assert threads and threads[0] is not threading.main_thread()
+
+
+def test_pages_fetched_together_are_extracted_one_at_a_time(monkeypatch):
+    """Two threads inside trafilatura at once crashed the server, so no two calls may overlap."""
+    import trafilatura
+
+    inside = 0
+    most_inside = 0
+    count_lock = threading.Lock()
+
+    def slow_extract(html, **kwargs):
+        """The markdown pass finds nothing, so every page also takes the fallback pass."""
+        nonlocal inside, most_inside
+        with count_lock:
+            inside += 1
+            most_inside = max(most_inside, inside)
+        time.sleep(0.02)
+        with count_lock:
+            inside -= 1
+        return None if kwargs.get("output_format") == "markdown" else "text"
+
+    monkeypatch.setattr(trafilatura, "extract", slow_extract)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text=_LINK_HEAVY, headers={"content-type": "text/html; charset=utf-8"})
+
+    async def run() -> list[str]:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            return await asyncio.gather(*(fetch_web_page(f"https://example.test/{i}", client) for i in range(8)))
+
+    results = asyncio.run(run())
+
+    assert all("<body>text</body>" in result for result in results)
+    assert most_inside == 1, f"{most_inside} extractions ran inside trafilatura at the same time"
 
 
 async def _read_streamed(chunks: list[bytes], encoding: str = "utf-8") -> tuple[str, int]:

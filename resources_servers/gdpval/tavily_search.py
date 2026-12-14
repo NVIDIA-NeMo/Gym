@@ -11,6 +11,7 @@ injects). With several keys it rotates round-robin per call and retries key-spec
 from __future__ import annotations
 
 import asyncio
+import threading
 from html import escape
 from typing import TYPE_CHECKING, List, Optional, Union
 
@@ -175,6 +176,11 @@ class TavilySearch:
 _SUSPICIOUS_EXTRACTION_RATIO = 0.01
 _MIN_HTML_FOR_RATIO_CHECK = 20_000
 
+# One page is extracted at a time. Each fetch extracts in a worker thread, and two threads inside
+# ``trafilatura.extract`` at once have crashed the process (a segmentation fault, or a glibc abort
+# such as ``munmap_chunk(): invalid pointer``).
+_EXTRACTION_LOCK = threading.Lock()
+
 
 def _extract_page_text(html: str) -> str:
     """Extract readable text from *html* as markdown, falling back to a bare pass.
@@ -184,10 +190,11 @@ def _extract_page_text(html: str) -> str:
     """
     import trafilatura
 
-    extracted = trafilatura.extract(html, output_format="markdown")
-    if extracted and extracted.strip():
-        return extracted.strip()
-    return (trafilatura.extract(html, include_comments=True) or "").strip()
+    with _EXTRACTION_LOCK:
+        extracted = trafilatura.extract(html, output_format="markdown")
+        if extracted and extracted.strip():
+            return extracted.strip()
+        return (trafilatura.extract(html, include_comments=True) or "").strip()
 
 
 async def _read_page(url: str, client: httpx.AsyncClient) -> str:
