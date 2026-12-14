@@ -36,9 +36,11 @@ def expected_selection_bias(
     Under equal true scores, independent checkpoint errors are s_i Z_i, with estimated
     standard errors s_i held fixed and standard normal Z_i. Their maximum M has CDF
     F(x) = product_i Φ(x/s_i). Its expectation is the integral from zero to infinity of
-    1 - F(x) - F(-x). By symmetry the expected minimum is its negative. Both use the
-    selection metric's units. Return None if the result exceeds the finite float range.
-    A zero SE is a constant zero error.
+    1 - F(x) - F(-x). Each draw contributes +1 for every positive threshold x below M
+    and -1 for every x with M ≤ -x, so integrating the average contribution
+    P(M > x) - P(M ≤ -x) recovers the mean. By symmetry the expected minimum is its
+    negative. Both use the selection metric's units. Return None if the result exceeds
+    the finite float range. A zero SE is a constant zero error.
 
     Each additional checkpoint without runs contributes the same imputed SE to the product.
     """
