@@ -38,7 +38,7 @@ _SimulationSeed = Annotated[int, Field(ge=0, le=2**64 - 1, strict=True)]
 _DEFAULT_SELECTION_SEED = 7398
 _DEFAULT_SELECTION_TRIALS = 100_000
 
-# An ordinary comparison has one candidate side, which can pool several independent runs.
+# An ordinary comparison has one candidate side. Additional checkpoints trigger selection.
 MAX_CANDIDATES = 1
 
 # Flips shown per direction in the markdown table, and the cap `diff.py` uses to decide which
@@ -120,6 +120,9 @@ class ComparisonConfig(BaseNeMoGymCLIConfig):
     all_candidates: bool = Field(
         default=False,
         description="Report each checkpoint against the baseline in input order.",
+    )
+    candidates_without_runs: int = Field(
+        default=0, ge=0, strict=True, description="Number of additional screened checkpoints with no supplied results."
     )
     maximize: _Nonblank | None = Field(
         default=None, description="Select the checkpoint with the highest metric value."
@@ -203,35 +206,51 @@ class ComparisonConfig(BaseNeMoGymCLIConfig):
         return {**data, "baseline_rollouts_jsonl_fpath": None, "baseline_rollouts_jsonl_fpaths": baseline}
 
     @property
-    def candidate_groups(self) -> list[str | list[str]] | None:
-        """Checkpoints in input order when comparing several or selecting the best."""
-        if (
-            self.maximize is not None
-            or self.minimize is not None
-            or (self.all_candidates and len(self.candidate_rollouts_jsonl_fpaths) > 1)
-        ):
-            return self.candidate_rollouts_jsonl_fpaths
+    def selection_metric(self) -> str | None:
+        """Metric used to rank checkpoints, including the default for a screen."""
+        if self.maximize is not None or self.minimize is not None:
+            return self.maximize or self.minimize
+        if self.candidates_without_runs > 0 or len(self.candidate_rollouts_jsonl_fpaths) > MAX_CANDIDATES:
+            return "mean/reward"
         return None
+
+    @property
+    def selection_direction(self) -> Literal["maximize", "minimize"] | None:
+        """Ranking direction, or None for an ordinary baseline comparison."""
+        if self.selection_metric is None:
+            return None
+        return "minimize" if self.minimize is not None else "maximize"
+
+    @property
+    def candidate_groups(self) -> list[str | list[str]] | None:
+        """Supplied checkpoints in input order when selection is requested or implied."""
+        if self.selection_metric is None:
+            return None
+        if self.pooled_candidate_rollouts_jsonl_fpaths is not None:
+            return [self.pooled_candidate_rollouts_jsonl_fpaths]
+        return self.candidate_rollouts_jsonl_fpaths
 
     @model_validator(mode="after")
     def _check_candidate_parallel_lists(self) -> "ComparisonConfig":
         if self.maximize is not None and self.minimize is not None:
             raise ValueError("Give only one of --maximize or --minimize.")
-        selecting = self.maximize is not None or self.minimize is not None
-        if selecting and self.pooled_candidate_rollouts_jsonl_fpaths is not None:
-            raise ValueError("Use --candidates with --maximize or --minimize. Group runs of one checkpoint in a list.")
-        if not selecting and self.model_fields_set & {"selection_simulation_seed", "selection_simulation_trials"}:
-            raise ValueError("Selection simulation options require --maximize or --minimize.")
+        if self.selection_metric is None and self.model_fields_set & {
+            "selection_simulation_seed",
+            "selection_simulation_trials",
+        }:
+            raise ValueError(
+                "Selection simulation options require multiple screened checkpoints or an explicit "
+                "--maximize or --minimize metric."
+            )
         if (self.baseline_rollouts_jsonl_fpath is not None) == (self.baseline_rollouts_jsonl_fpaths is not None):
             raise ValueError("Give exactly one of --baseline or --baseline-runs.")
         if bool(self.candidate_rollouts_jsonl_fpaths) == (self.pooled_candidate_rollouts_jsonl_fpaths is not None):
             raise ValueError("Give exactly one of --candidates or --candidate-runs.")
-        if self.all_candidates and not selecting:
-            match self.candidate_rollouts_jsonl_fpaths:
-                case [list() as runs]:
-                    # The sole checkpoint is a pool, just as if it were supplied with --candidate-runs.
-                    self.pooled_candidate_rollouts_jsonl_fpaths = runs
-                    self.candidate_rollouts_jsonl_fpaths = []
+        match self.candidate_rollouts_jsonl_fpaths:
+            case [list() as runs]:
+                # The sole checkpoint is a pool, just as if it were supplied with --candidate-runs.
+                self.pooled_candidate_rollouts_jsonl_fpaths = runs
+                self.candidate_rollouts_jsonl_fpaths = []
         candidate_groups = self.candidate_groups
         if self.baseline_rollouts_jsonl_fpaths is None:
             if self.baseline_aggregate_metrics_fpaths is not None or self.baseline_agent_names is not None:
@@ -254,13 +273,6 @@ class ComparisonConfig(BaseNeMoGymCLIConfig):
             if any(isinstance(group, str) and not group.strip() for group in candidate_groups):
                 raise ValueError("--candidates requires a nonempty rollout path for each checkpoint.")
             candidate_source_count = sum(len(group) if isinstance(group, list) else 1 for group in candidate_groups)
-        elif any(isinstance(group, list) for group in self.candidate_rollouts_jsonl_fpaths):
-            raise ValueError("Grouped --candidates requires --all-candidates, --maximize or --minimize.")
-        elif self.pooled_candidate_rollouts_jsonl_fpaths is None and candidate_source_count > MAX_CANDIDATES:
-            raise ValueError(
-                f"{candidate_source_count} candidates were given. Use --all-candidates to report each comparison, "
-                "or select one with --maximize or --minimize."
-            )
         for field_name, value in (
             ("candidate_agent_names", self.candidate_agent_names),
             ("candidate_aggregate_metrics_fpaths", self.candidate_aggregate_metrics_fpaths),
@@ -434,6 +446,11 @@ class CheckpointSelection(BaseModel):
     simulation_seed: _SimulationSeed
     simulation_trials: int = Field(gt=0)
 
+    candidates_without_runs: int = Field(default=0, ge=0, exclude_if=lambda value: value == 0)
+    imputed_standard_error: float | None = Field(
+        default=None, ge=0, allow_inf_nan=False, exclude_if=lambda value: value is None
+    )
+
     @computed_field
     @property
     def competed(self) -> int:
@@ -477,3 +494,4 @@ class ComparisonResult(BaseModel):
     skipped_agents: Dict[str, List[str]] = Field(default_factory=dict)
     warnings: List[str] = Field(default_factory=list)
     selection: CheckpointSelection | None = Field(default=None, exclude_if=lambda value: value is None)
+    selection_unavailable_reason: str | None = Field(default=None, exclude_if=lambda value: value is None)

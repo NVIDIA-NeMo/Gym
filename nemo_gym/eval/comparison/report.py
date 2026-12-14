@@ -123,15 +123,18 @@ def _candidate_labels(candidates: Sequence[RunFile]) -> list[str]:
     return [f"Candidate {index + 1}" for index in range(len(candidates))]
 
 
-def _pair_title(result: ComparisonResult, comparison: AgentComparison) -> str:
-    index = comparison.candidate_index
-    if index is None:
-        return ""
-    title = f"Candidate {index + 1} ({result.candidates[index].label}) vs baseline"
-    if result.selection is not None:
-        if index == result.selection.winner_index:
+def _pair_title(result: ComparisonResult, candidate_index: int | None) -> str:
+    selection = result.selection
+    # Compact reports contain just one run, even when it won from a later input position.
+    index = candidate_index or 0
+    run = result.candidates[index]
+    if candidate_index is None and selection is not None:
+        index = selection.winner_index
+    title = f"Candidate {index + 1} ({run.label}) vs baseline"
+    if selection is not None:
+        if index == selection.winner_index:
             return f"{title} (selected)"
-        if result.selection.candidates[index].score is None:
+        if selection.candidates[index].score is None:
             return f"{title} (excluded from selection)"
     return title
 
@@ -148,7 +151,7 @@ def _selection_lines(result: ComparisonResult, *, markdown: bool = False) -> lis
     """Describe the ranking and the signed estimate on the metric that chose the winner."""
     selection = result.selection
     if selection is None:
-        return []
+        return [result.selection_unavailable_reason] if result.selection_unavailable_reason else []
 
     def checkpoint(index: int) -> str:
         paths = ", ".join(map(str, selection.candidates[index].run_paths))
@@ -158,8 +161,9 @@ def _selection_lines(result: ComparisonResult, *, markdown: bool = False) -> lis
     comparison = next(c for c in result.comparisons if c.candidate_index in (None, selection.winner_index))
     value = next(row for row in comparison.metrics if row.metric == selection.metric).candidates[0]
     direction = "highest" if selection.direction == "maximize" else "lowest"
+    winner = "Winner among supplied checkpoints" if selection.candidates_without_runs else "Winner"
     lines = [
-        f"Winner for {direction} {selection.metric}: {checkpoint(selection.winner_index)}.",
+        f"{winner} for {direction} {selection.metric}: {checkpoint(selection.winner_index)}.",
         f"Checkpoints with scores: {selection.competed} of {len(selection.candidates)}.",
     ]
     scores = ", ".join(
@@ -181,6 +185,17 @@ def _selection_lines(result: ComparisonResult, *, markdown: bool = False) -> lis
         lines.append(
             f"{selection.metric} · Screening delta (candidate − baseline): {delta}. Estimated selection bias: {bias}."
         )
+    if selection.candidates_without_runs:
+        total = selection.competed + selection.candidates_without_runs
+        lines.append(
+            f"Screen size for the bias estimate: {selection.competed} with scores + "
+            f"{selection.candidates_without_runs} without runs = {total} checkpoints."
+        )
+        if selection.imputed_standard_error is not None:
+            lines.append(
+                f"Each checkpoint without runs uses an estimated standard error of "
+                f"{selection.imputed_standard_error:.4g} (the median among the supplied competitors)."
+            )
     if value.delta is None:
         lines.append(f"The baseline has no score for {selection.metric}. The screening delta is unavailable.")
     if selection.tied_indices:
@@ -190,7 +205,7 @@ def _selection_lines(result: ComparisonResult, *, markdown: bool = False) -> lis
         for index in selection.excluded_indices:
             reason = selection.candidates[index].exclusion_reason or f"No finite {selection.metric} score."
             lines.append(f"Excluded {checkpoint(index)}: {reason}")
-    if selection.missing_standard_error_indices:
+    if value.expected_selection_bias is None and selection.missing_standard_error_indices:
         missing = ", ".join(checkpoint(index) for index in selection.missing_standard_error_indices)
         lines.append(f"Bias unavailable. Missing standard error for {selection.metric}: {missing}.")
     lines.append(
@@ -369,13 +384,15 @@ def render_markdown(result: ComparisonResult) -> str:
         f"Command: `{result.command}`",
         "",
     ]
-    if result.selection is not None:
-        lines += ["### Checkpoint selection", "", "\n\n".join(_selection_lines(result, markdown=True)), ""]
+    if selection_lines := _selection_lines(result, markdown=True):
+        lines += ["### Checkpoint selection", "", "\n\n".join(selection_lines), ""]
     lines += _pooled_source_tables(result)
     if result.baseline.sources or any(run.sources for run in result.candidates):
         lines.append("")
     if any(comparison.candidate_index is not None for comparison in result.comparisons):
         lines += provenance
+    if len(result.candidates) == 1:
+        lines += [f"## {_pair_title(result, None)}", ""]
 
     for comparison in result.comparisons:
         candidates = result.candidates
@@ -384,7 +401,7 @@ def render_markdown(result: ComparisonResult) -> str:
             index = comparison.candidate_index
             candidates = [result.candidates[index]]
             presence_labels = {"baseline": "Baseline", f"candidate[{index}]": f"Candidate {index + 1}"}
-            lines += [f"## {_pair_title(result, comparison)}", ""]
+            lines += [f"## {_pair_title(result, index)}", ""]
         elif len(result.comparisons) > 1:
             lines += [f"## Agent: `{comparison.baseline_agent}`", ""]
         candidate_labels = _candidate_labels(candidates)
@@ -504,8 +521,10 @@ def render_key_metrics_tables(result: ComparisonResult) -> List["Table"]:
 
     tables: List["Table"] = []
     for comparison in result.comparisons:
-        pair = _pair_title(result, comparison)
-        table = Table(title=f"{escape(pair)} — Key metrics" if pair else f"Key metrics — {comparison.baseline_agent}")
+        title = f"Key metrics — {comparison.baseline_agent}"
+        if result.selection is not None or comparison.candidate_index is not None:
+            title = f"{escape(_pair_title(result, comparison.candidate_index))} — Key metrics"
+        table = Table(title=title)
         table.caption = _no_shared_metrics_note(comparison)
         table.add_column("Metric")
         table.add_column(DELTA_HEADER, justify="right")
@@ -545,9 +564,8 @@ def summary_lines(result: ComparisonResult, written: Sequence[Path]) -> Tuple[st
         *_selection_lines(result),
     ]
     for comparison in result.comparisons:
-        pair = _pair_title(result, comparison)
-        if pair and comparison.flips:
-            lines.append(pair)
+        if comparison.candidate_index is not None and comparison.flips:
+            lines.append(_pair_title(result, comparison.candidate_index))
         for summary in comparison.flips:
             if summary.mode == "binary":
                 lines.append(

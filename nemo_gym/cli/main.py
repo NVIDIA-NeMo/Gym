@@ -183,8 +183,8 @@ def _compare_candidates_flag() -> Flag:
     flat = _comma_list_flag(
         "candidates",
         "candidate_rollouts_jsonl_fpaths",
-        "Candidate rollout paths in checkpoint order. With --all-candidates, --maximize or --minimize, "
-        "use 'a,b' for two checkpoints or '[a,[b1,b2]]' to pool two runs of the second checkpoint.",
+        "Candidate rollout paths in checkpoint order. Use 'a,b' for two checkpoints or '[a,[b1,b2]]' to pool "
+        "two runs of the second checkpoint. Multiple checkpoints are ranked by highest mean/reward by default.",
         metavar="PATHS",
     )
 
@@ -193,7 +193,9 @@ def _compare_candidates_flag() -> Flag:
         if paths and (
             args.maximize is not None
             or args.minimize is not None
-            or (args.all_candidates and ("," in paths or paths.startswith("[")))
+            or args.candidates_without_runs is not None
+            or "," in paths
+            or (paths.startswith("[") and (args.all_candidates or paths[1:].lstrip().startswith("[")))
         ):
             if paths.startswith("[") and paths.endswith("]"):
                 return [f"+candidate_rollouts_jsonl_fpaths={_hydra_quote(paths)}"]
@@ -2280,7 +2282,7 @@ COMMANDS = {
     ),
     "eval compare": Command(
         target="nemo_gym.cli.eval:compare",
-        summary="Compare runs against a baseline, optionally selecting the best checkpoint on one metric.",
+        summary="Compare a checkpoint with a baseline, or select the best of several checkpoints.",
         flags=(
             _value_flag(
                 "baseline",
@@ -2292,8 +2294,15 @@ COMMANDS = {
             _bool_flag(
                 "all-candidates",
                 "all_candidates",
-                "Report each checkpoint against the baseline in input order. "
-                "Optionally select the best checkpoint with --maximize or --minimize.",
+                "Report each supplied checkpoint against the baseline in input order. "
+                "Mark the selected checkpoint when ranking succeeds.",
+            ),
+            _value_flag(
+                "candidates-without-runs",
+                "candidates_without_runs",
+                "Number of additional screened checkpoints with no supplied results (default: 0). "
+                "Use the median standard error of the supplied competitors for these checkpoints.",
+                metavar="N",
             ),
             _value_flag(
                 "maximize",

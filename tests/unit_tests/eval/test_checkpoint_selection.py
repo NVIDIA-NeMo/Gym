@@ -85,11 +85,14 @@ def test_pooled_candidate_uses_all_repeats_and_skips_incomplete_metrics(tmp_path
         baseline_rollouts_jsonl_fpath=baseline,
         candidate_rollouts_jsonl_fpaths=[competitor, [left, right], [partial]],
         maximize=METRIC,
+        candidates_without_runs=5,
     )
     result = build_comparison_result(config, "gym eval compare")
     assert result.selection.winner_index == 1
     assert result.selection.excluded_indices == [2]
     assert result.selection.missing_standard_error_indices == [0]
+    assert result.selection.candidates_without_runs == 5
+    assert result.selection.imputed_standard_error is None
     assert result.selection.candidates[1].score == pytest.approx(0.7)
     assert result.selection.candidates[1].standard_error == pytest.approx(sqrt(1.1 / 30))
     assert result.selection.candidates[1].agents == ["alpha", "beta"]
@@ -124,7 +127,8 @@ def test_selects_ambiguous_environment_and_keeps_different_singletons(tmp_path):
 
 
 @pytest.mark.parametrize("recorded_se", [None, 0])
-def test_one_finite_score_without_estimable_uncertainty_remains_unavailable(tmp_path, recorded_se):
+@pytest.mark.parametrize(("without_runs", "expected_bias"), [(0, 0.0), (7, None)])
+def test_one_supplied_score_without_an_estimable_se(tmp_path, recorded_se, without_runs, expected_bias):
     base = _write_run(
         tmp_path,
         "base",
@@ -139,6 +143,7 @@ def test_one_finite_score_without_estimable_uncertainty_remains_unavailable(tmp_
             baseline_rollouts_jsonl_fpath=base,
             candidate_rollouts_jsonl_fpaths=[cand],
             maximize=METRIC,
+            candidates_without_runs=without_runs,
         ),
         "gym eval compare",
     )
@@ -146,7 +151,8 @@ def test_one_finite_score_without_estimable_uncertainty_remains_unavailable(tmp_
     assert result.selection.missing_standard_error_indices == [0]
     row = next(row for row in result.comparisons[0].metrics if row.metric == METRIC)
     assert row.candidates[0].delta is None
-    assert row.candidates[0].expected_selection_bias is None
+    assert row.candidates[0].expected_selection_bias == expected_bias
+    assert result.selection.imputed_standard_error is None
 
 
 def test_no_eligible_checkpoint_names_every_exclusion(tmp_path):
@@ -263,6 +269,7 @@ def test_stored_zero_se_needs_evidence_specific_to_selected_metric(tmp_path, has
             baseline_rollouts_jsonl_fpath=base,
             candidate_rollouts_jsonl_fpaths=[candidate],
             maximize=METRIC,
+            candidates_without_runs=2,
         ),
         "gym eval compare",
     )
@@ -306,15 +313,16 @@ def test_all_candidates_compare_independently_with_pooled_sources_and_overrides(
             candidate_aggregate_metrics_fpaths=[str(override)],
         ),
     ]
-    assert result.selection is None
+    assert result.selection.metric == METRIC
+    assert result.selection.winner_index == 0
     assert [candidate.index for candidate in result.candidates] == [0, 1]
     assert [comparison.candidate_index for comparison in result.comparisons] == [0, 1]
     rewards = [next(row for row in comparison.metrics if row.metric == METRIC) for comparison in result.comparisons]
     assert [row.candidates[0].delta for row in rewards] == pytest.approx([0.5, 0.2])
-    # The numbers and per-task movements match a standalone comparison. Only checkpoint references differ.
+    # Compare the ordinary pairwise results independently of screening bias and checkpoint references.
     references = {
         "candidate_index": True,
-        "metrics": {"__all__": {"present_in"}},
+        "metrics": {"__all__": {"present_in": True, "candidates": {"__all__": {"expected_selection_bias"}}}},
         "flips": {"__all__": {"candidate_index"}},
     }
     for index, expected in enumerate(ordinary):
@@ -370,37 +378,18 @@ def test_all_candidates_report_bias_only_for_the_best_metric_and_keep_excluded_c
     assert f"Excluded candidate 3 ({others[2]})" in markdown
 
 
-def test_unranked_candidates_can_share_a_source_across_pairs(tmp_path):
-    base_entry = _entry([0, 0])
-    base_entry["agent_metrics"][METRIC] = 0
-    base = _write_run(tmp_path, "baseline", [base_entry])
+def test_default_screen_requires_independent_sources_across_checkpoints(tmp_path):
+    base = _write_run(tmp_path, "baseline", [_entry([0, 0])])
     shared = _write_run(tmp_path, "shared", [_entry([0.2, 0.2])])
     left = _write_run(tmp_path, "left", [_entry([0.4, 0.4])])
     right = _write_run(tmp_path, "right", [_entry([0.8, 0.8])])
-
-    def compare(groups, *, maximize=None):
-        return build_comparison_result(
-            ComparisonConfig(
-                baseline_rollouts_jsonl_fpath=base,
-                candidate_rollouts_jsonl_fpaths=groups,
-                all_candidates=True,
-                maximize=maximize,
-            ),
-            "gym eval compare",
-        )
-
-    groups = [[shared, left], [shared, right]]
-    result = compare(groups)
-    rewards = [next(row for row in comparison.metrics if row.metric == METRIC) for comparison in result.comparisons]
-    assert [row.candidates[0].delta for row in rewards] == pytest.approx([0.3, 0.5])
-    self_comparison, _ = compare([base, left]).comparisons
-    assert next(row for row in self_comparison.metrics if row.metric == METRIC).candidates[0].delta == 0
+    config = ComparisonConfig(
+        baseline_rollouts_jsonl_fpath=base,
+        candidate_rollouts_jsonl_fpaths=[[shared, left], [shared, right]],
+        all_candidates=True,
+    )
     with pytest.raises(ConfigError, match=r"reused by candidate\[0\] and candidate\[2\]"):
-        compare(groups, maximize=METRIC)
-    with pytest.raises(ConfigError, match=r"reused by candidate\[1\] and candidate\[2\]"):
-        compare([left, [shared, shared]])
-    with pytest.raises(ConfigError, match=r"reused by baseline\[0\] and candidate\[1\]"):
-        compare([left, [base, shared]])
+        build_comparison_result(config, "gym eval compare")
 
 
 def test_disjoint_metrics_in_one_pair_preserve_other_candidate_comparisons(tmp_path):
@@ -438,6 +427,113 @@ def test_disjoint_metrics_in_one_pair_preserve_other_candidate_comparisons(tmp_p
     first_table, second_table = render_key_metrics_tables(result)
     assert first_table.caption is None
     assert "no metrics in common" in second_table.caption
-    first_section, second_section = render_markdown(result).split("## Candidate 2 (different) vs baseline\n")
+    first_section, second_section = render_markdown(result).split("## Candidate 2 (different)")
     assert second_table.caption not in first_section
     assert second_table.caption in second_section
+
+
+@pytest.mark.parametrize(
+    ("scores_and_ses", "expected_scales"),
+    [
+        pytest.param([(2, 5)], [5] * 8, id="only-winner"),
+        pytest.param([(6, 1), (2, 5)], [1, 5] + [3] * 6, id="two-supplied"),
+        pytest.param([(2, 1), (6, 9), (4, 2), (None, 100)], [1, 9, 2] + [2] * 5, id="three-with-scores"),
+    ],
+)
+@pytest.mark.parametrize(("direction", "extreme"), [("maximize", max), ("minimize", min)])
+def test_additional_candidates_use_median_competing_se_without_entering_the_ranking(
+    tmp_path, scores_and_ses, expected_scales, direction, extreme
+):
+    base = _write_run(tmp_path, "baseline", [_entry([0, 0])])
+    paths = []
+    for i, (score, se) in enumerate(scores_and_ses):
+        entry = {
+            "agent_ref": {"name": "agent"},
+            "agent_metrics": {METRIC: score, f"se_across_repeats/{METRIC}": se},
+            "repeat_level_metrics": [],
+        }
+        paths.append(_write_run(tmp_path, f"checkpoint{i}", [entry]))
+    scores = [score for score, _ in scores_and_ses]
+    eligible_scores = [score for score in scores if score is not None]
+    seed, trials = 817, 37
+    without_runs = len(expected_scales) - len(eligible_scores)
+    config = ComparisonConfig(
+        baseline_rollouts_jsonl_fpath=base,
+        candidate_rollouts_jsonl_fpaths=paths,
+        candidates_without_runs=without_runs,
+        selection_simulation_seed=seed,
+        selection_simulation_trials=trials,
+        **{direction: METRIC},
+    )
+    result = build_comparison_result(config, "gym eval compare")
+    selection = result.selection
+    assert [entry.score for entry in selection.candidates] == scores
+    assert selection.winner_index == scores.index(extreme(eligible_scores))
+    assert selection.competed == len(eligible_scores)
+    assert selection.excluded_indices == [i for i, score in enumerate(scores) if score is None]
+    assert selection.candidates_without_runs == without_runs
+    assert selection.imputed_standard_error == expected_scales[-1]
+    # Draw each trial directly with its observed and substituted scales.
+    rng = np.random.default_rng(seed)
+    expected_bias = fmean(extreme(rng.normal(scale=expected_scales)) for _ in range(trials))
+    (candidate,) = result.candidates
+    assert candidate.rollouts_jsonl_fpath == Path(paths[selection.winner_index])
+    row = next(row for row in result.comparisons[0].metrics if row.metric == METRIC)
+    assert row.candidates[0].expected_selection_bias == pytest.approx(expected_bias)
+
+
+def test_no_default_score_explains_metric_override_and_can_show_all_pairs(tmp_path):
+    def write(name, score):
+        return _write_run(
+            tmp_path,
+            name,
+            [{"agent_ref": {"name": "agent"}, "agent_metrics": {"latency": score}, "repeat_level_metrics": []}],
+        )
+
+    baseline, fast, slow = (write(name, value) for name, value in [("baseline", 10), ("fast", 8), ("slow", 11)])
+    config = ComparisonConfig(
+        baseline_rollouts_jsonl_fpath=baseline, candidate_rollouts_jsonl_fpaths=[fast, slow], candidates_without_runs=3
+    )
+    with pytest.raises(ConfigError, match=r"mean/reward.*--maximize METRIC or --minimize METRIC"):
+        build_comparison_result(config, "gym eval compare")
+    result = build_comparison_result(config.model_copy(update={"all_candidates": True}), "gym eval compare")
+    serialized = result.model_dump()
+    assert "selection" not in serialized
+    reason = serialized["selection_unavailable_reason"]
+    assert "mean/reward" in reason and "No winner or selection bias" in reason
+    assert "Additional checkpoints without runs: 3" in reason
+    assert [pair.metrics[0].candidates[0].delta for pair in result.comparisons] == [-2, 1]
+    assert all(pair.metrics[0].candidates[0].expected_selection_bias is None for pair in result.comparisons)
+
+
+def test_no_default_score_keeps_independence_checks_within_each_pooled_pair(tmp_path):
+    def write(name, latency):
+        entry = {
+            "agent_ref": {"name": "agent"},
+            "agent_metrics": {"latency": latency},
+            "repeat_level_metrics": [{"_ng_rollout_index": 0, "latency": latency}],
+        }
+        return _write_run(tmp_path, name, [entry])
+
+    base, shared, first, second = [
+        write(name, value) for name, value in (("base", 10), ("shared", 8), ("first", 6), ("second", 14))
+    ]
+
+    def compare(groups, **baseline):
+        config = ComparisonConfig(
+            candidate_rollouts_jsonl_fpaths=groups,
+            all_candidates=True,
+            **(baseline or {"baseline_rollouts_jsonl_fpath": base}),
+        )
+        return build_comparison_result(config, "gym eval compare")
+
+    result = compare([base, [shared, first], [shared, second]])
+    assert result.selection is None
+    assert [pair.metrics[0].candidates[0].delta for pair in result.comparisons] == [0, -3, 1]
+
+    with pytest.raises(ConfigError, match=r"reused by candidate\[1\] and candidate\[2\]"):
+        compare([first, [shared, shared]])
+    with pytest.raises(ConfigError, match=r"reused by baseline\[0\] and candidate\[1\]"):
+        compare([first, [base, shared]])
+    with pytest.raises(ConfigError, match=r"reused by baseline\[0\] and candidate\[1\]"):
+        compare([first, base], baseline_rollouts_jsonl_fpaths=[base, shared])
