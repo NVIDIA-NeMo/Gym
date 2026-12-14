@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import filecmp
 import hashlib
 import json
 import math
@@ -13,7 +14,7 @@ import tempfile
 from collections import Counter
 from collections.abc import Iterable, Mapping
 from functools import cache
-from importlib.metadata import version
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any
 
@@ -257,6 +258,11 @@ def _atomic_write(output_path: Path, content: str) -> None:
             output.write(content)
             output.flush()
             os.fsync(output.fileno())
+        # Gym checks cached metrics during collation. Compare on disk to avoid loading training files twice.
+        metrics = output_path.with_name(f"{output_path.stem}_metrics.json")
+        if output_path.suffix == ".jsonl" and metrics.exists():
+            if not output_path.exists() or not filecmp.cmp(temp_path, output_path, shallow=False):
+                metrics.unlink(missing_ok=True)
         os.replace(temp_path, output_path)
     finally:
         temp_path.unlink(missing_ok=True)
@@ -299,7 +305,7 @@ def is_prepared_data_current(output_path: str | Path) -> bool:
             "source": _source_fingerprint(subset),
             "prepared_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
         }
-    except (OSError, ValueError):
+    except (OSError, ValueError, PackageNotFoundError):
         return False
 
 
@@ -333,10 +339,6 @@ def prepare(*, subset: str | None = None, source_dir: str | None = None) -> Path
         max_output_tokens=EVAL_MAX_OUTPUT_TOKENS.get(subset),
     )
     output_path = DATA_DIR / _output_filename(subset)
-    # Gym checks cached word counts during collation, including the serialized output limit.
-    metrics = output_path.with_name(f"{output_path.stem}_metrics.json")
-    if metrics.exists() and (not output_path.exists() or output_path.read_bytes() != content.encode()):
-        metrics.unlink(missing_ok=True)
     _atomic_write(output_path, content)
     _atomic_write(
         output_path.with_suffix(".source.json"),

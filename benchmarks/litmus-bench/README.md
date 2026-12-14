@@ -55,6 +55,10 @@ For an exact local copy, pass `+prepare_script_args.source_dir=/path/to/release`
 that directory must contain the published `validation.jsonl`. The same checks
 apply. Source selection and content pins live in `prepare.py`.
 
+`gym eval plan` accepts one dataset at a time, so plan the full benchmark in
+two calls using `--benchmark litmus-bench/config_direct` and
+`--benchmark litmus-bench/config_tier7` with separate `--out` paths.
+
 ## Evaluate
 
 For Tier 7, [build the BioNeMo-SynClaw database](../../environments/synclaw/README.md#building-the-bionemo-synclaw-database)

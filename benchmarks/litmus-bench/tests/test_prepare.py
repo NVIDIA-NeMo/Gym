@@ -7,6 +7,7 @@ from __future__ import annotations
 import hashlib
 import importlib
 import json
+from importlib.metadata import PackageNotFoundError
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -256,7 +257,7 @@ def test_direct_config_is_discoverable_and_isolated() -> None:
     assert benchmark.num_repeats == 5
     assert benchmark.dataset.prompt_config is None
     assert benchmark.dataset.jsonl_fpath == Path("benchmarks/litmus-bench/data/litmus-bench_benchmark.jsonl")
-    assert benchmark.dataset.prepare_script == Path("benchmarks/litmus-bench/prepare.py")
+    assert benchmark.dataset.prepare_script == Path("benchmarks/litmus-bench/prepare_direct.py")
 
     initial_config = OmegaConf.merge(
         OmegaConf.load(DIRECT_CONFIG), GlobalConfigDictParserConfig.NO_MODEL_GLOBAL_CONFIG_DICT
@@ -287,6 +288,7 @@ def test_standalone_verifier_registers_only_examples(config_name: str) -> None:
 
 
 SUBSET_PREPARERS = {
+    None: "prepare_direct",
     "tier12": "prepare_tier12",
     "direct": "prepare_adme_direct",
     "analogue": "prepare_adme_analogue",
@@ -369,6 +371,14 @@ def test_unknown_subset_is_rejected() -> None:
         prepare_module.prepare(subset="unknown")
 
 
+def test_tier7_cache_is_stale_without_synclaw(monkeypatch, tmp_path):
+    path = tmp_path / prepare_module._output_filename("tier7")
+    path.write_text("{}")
+    path.with_suffix(".source.json").write_text("{}")
+    monkeypatch.setattr(prepare_module, "_synclaw_version", MagicMock(side_effect=PackageNotFoundError("synclaw")))
+    assert not prepare_module.is_prepared_data_current(path)
+
+
 def test_tier7_uses_synclaw_project_and_agent():
     benchmark = BenchmarkConfig.from_config_path(BENCHMARK_DIR / "config_tier7.yaml", strict=False)
     assert benchmark.agent_name == "litmus_tier7_agent"
@@ -382,8 +392,8 @@ def test_tier7_uses_synclaw_project_and_agent():
     assert manifest.resources_server == "synclaw"
 
 
-@pytest.mark.parametrize("subset", sorted(SUBSET_PREPARERS))
-def test_subset_preparer_ignores_subset_of_another_benchmark(monkeypatch, subset: str) -> None:
+@pytest.mark.parametrize("subset", list(SUBSET_PREPARERS))
+def test_subset_preparer_ignores_subset_of_another_benchmark(monkeypatch, subset: str | None) -> None:
     # Gym passes a run's top-level prepare_script_args to every benchmark it prepares, whoever set them.
     module = importlib.import_module(f"benchmarks.litmus-bench.{SUBSET_PREPARERS[subset]}")
     calls = []
@@ -394,10 +404,10 @@ def test_subset_preparer_ignores_subset_of_another_benchmark(monkeypatch, subset
     assert module.is_prepared_data_current is prepare_module.is_prepared_data_current
 
 
-def test_only_direct_config_uses_shared_preparation() -> None:
+def test_benchmark_configs_use_dedicated_preparers() -> None:
     configs = sorted(BENCHMARK_DIR.glob("config*.yaml"))
     shared = [path.name for path in configs if "litmus-bench/prepare.py" in path.read_text()]
-    assert shared == ["config_direct.yaml"]
+    assert not shared
     assert not [path.name for path in configs if "prepare_script_args" in path.read_text()]
 
 
@@ -439,6 +449,21 @@ def test_direct_training_omits_direct_output_limit(monkeypatch, tmp_path):
     prepare_module.prepare_train()
     row = json.loads((prepare_module.DATA_DIR / "litmus-direct_train.jsonl").read_text())
     assert "max_output_tokens" not in row["responses_create_params"]
+
+
+def test_training_invalidates_metrics_only_for_changed_rows(monkeypatch, tmp_path):
+    _patch_release(monkeypatch, tmp_path, [_source_row()])
+    monkeypatch.setattr(prepare_module, "TRAIN_FILE", prepare_module.RELEASE_FILE)
+    monkeypatch.setattr(prepare_module, "TRAIN_COUNTS", {"tier5_admet_direct": 1})
+    prepare_module.prepare_train(direct_only=True)
+    metrics = prepare_module.DATA_DIR / "litmus-direct_train_metrics.json"
+    metrics.write_text("{}")
+    prepare_module.prepare_train(direct_only=True)
+    assert metrics.exists()
+    _patch_release(monkeypatch, tmp_path, [_source_row(answer=2.9231974)])
+    monkeypatch.setattr(prepare_module, "TRAIN_FILE", prepare_module.RELEASE_FILE)
+    prepare_module.prepare_train(direct_only=True)
+    assert not metrics.exists()
 
 
 def test_training_config_binds_each_dataset_to_its_own_agent():
