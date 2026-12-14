@@ -57,8 +57,11 @@ def test_confirmation_compares_the_selected_metric_on_fresh_repeats(
 
     screen = _screen(tmp_path, direction=direction, all_candidates=show_all)
     # Each fresh pool has four repeat observations and a different baseline from screening.
-    bases = [_score_run(tmp_path, "base-a", 20), _score_run(tmp_path, "base-b", 24)]
-    candidates = [_score_run(tmp_path, "fixed-a", 20 + 5 * sign), _score_run(tmp_path, "fixed-b", 24 + 5 * sign)]
+    bases = [_score_run(tmp_path, "base-a", 20, agent="base1"), _score_run(tmp_path, "base-b", 24, agent="base2")]
+    candidates = [
+        _score_run(tmp_path, "fixed-a", 20 + 5 * sign, agent="candidate1"),
+        _score_run(tmp_path, "fixed-b", 24 + 5 * sign, agent="candidate2"),
+    ]
     output = tmp_path / "confirm"
     monkeypatch.setenv("COLUMNS", "160")
     monkeypatch.setattr(
@@ -106,7 +109,18 @@ def test_confirmation_rejects_reuse_of_unreported_competitor_aggregate(tmp_path)
         screening_report=screen,
         candidate_agent_names=["other"],
     )
-    with pytest.raises(ConfigError, match=r"(?i)(reuse|overlap|fresh)"):
+    with pytest.raises(ConfigError, match="Confirmation reuses screening input"):
+        run_comparison(config, "gym eval compare")
+
+
+def test_confirmation_rejects_same_fresh_run_on_both_sides(tmp_path):
+    fresh_run = _score_run(tmp_path, "fresh", 10)
+    config = ComparisonConfig(
+        baseline_rollouts_jsonl_fpath=fresh_run,
+        candidate_rollouts_jsonl_fpaths=[fresh_run],
+        screening_report=_screen(tmp_path),
+    )
+    with pytest.raises(ConfigError, match=r"reused by baseline\[0\] and candidate\[0\]"):
         run_comparison(config, "gym eval compare")
 
 
@@ -143,7 +157,7 @@ def test_confirmation_requires_a_selection_and_shared_metric(tmp_path, invalid):
 
 
 def test_confirmation_requires_one_fixed_checkpoint():
-    with pytest.raises(ValueError, match=r"(?i)(one|single)"):
+    with pytest.raises(ValueError, match="--screening-report confirms one fixed candidate"):
         ComparisonConfig(
             baseline_rollouts_jsonl_fpath="base", candidate_rollouts_jsonl_fpaths=["a", "b"], screening_report="screen"
         )
