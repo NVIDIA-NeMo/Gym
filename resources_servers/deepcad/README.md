@@ -35,9 +35,20 @@ also be installed separately from the sandbox image.
 
 To grade in OpenSandbox, point `sandbox_provider` at an OpenSandbox block and
 push the [image](Dockerfile) to a registry that the service can pull. Set
-`sandbox_user: cad` too: OpenSandbox runs commands as root by default, and the
-root seal step only protects the download when the program runs as another
-user. Each grading sandbox gets a deny-all egress policy.
+`sandbox_user: cad` too. OpenSandbox runs commands as root by default, and the
+root seal step protects the download only when the program runs as another
+user. `sandbox_user: root` is rejected. The service must run the program as
+`cad` and the seal step as root. Some deployments refuse the switch to root when
+the image user is not root, and then DeepCAD masks every sample. There, use a
+copy of the image whose default user is root and that keeps the `cad` user.
+Before the program runs, DeepCAD checks as `sandbox_user` that the user ID is
+not 0, that the user can read the program and the runner, and that it can write
+`/sandbox` and the log. If a check fails, DeepCAD masks the sample.
+
+Each grading sandbox asks for a deny-all egress policy. Only the deployment can
+enforce it, at the packet level. The provider setting
+`networking.enforces_network_policy` records that it does, and it is `true` by
+default. If it is `false`, DeepCAD masks the sample before it creates a sandbox.
 
 ## Rewards and failures
 

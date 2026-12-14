@@ -4,11 +4,15 @@
 import asyncio
 import json
 import os
+import re
+import subprocess
+import sys
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import cadquery as cq
 import pytest
+from pydantic import ValidationError
 
 from nemo_gym.core import PROVIDER_UNAVAILABLE, VERIFIER_ERROR
 from nemo_gym.sandbox.providers.base import SandboxExecResult
@@ -267,15 +271,133 @@ async def test_opensandbox_grading_needs_an_unprivileged_user(server: DeepCADRes
 
 
 @pytest.mark.asyncio
-async def test_opensandbox_grading_needs_network_policy_enforcement(server: DeepCADResourcesServer) -> None:
+@pytest.mark.parametrize("by_name", [False, True], ids=["inline", "named"])
+async def test_opensandbox_grading_needs_network_policy_enforcement(server: DeepCADResourcesServer, by_name) -> None:
     server.config.inconclusive_verification_retries = 0
-    server.config.sandbox_provider = {"opensandbox": {"networking": {"enforces_network_policy": False}}}
+    block = {"opensandbox": {"networking": {"enforces_network_policy": False}}}
+    if by_name:
+        server.server_client.global_config_dict = {"sandbox": block}
+    server.config.sandbox_provider = "sandbox" if by_name else block
     server.config.sandbox_user = "cad"
     with patch("resources_servers.deepcad.app.AsyncSandbox") as factory:
         result = await server._evaluate("result=1", "box.step")
     assert result["mask_sample"] and result["failure_kind"] == PROVIDER_UNAVAILABLE
     assert "enforces_network_policy" in result["failure_reason"]
     factory.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_opensandbox_grading_by_name_runs_code_as_the_configured_user(server: DeepCADResourcesServer) -> None:
+    # The provider must come from the named block, and the account from the config, not a fixed name.
+    server.config.inconclusive_verification_retries = 0
+    server.server_client.global_config_dict = {"sandbox": {"opensandbox": {}}}
+    server.config.sandbox_provider = "sandbox"
+    server.config.sandbox_user = "builder"
+    sandbox = AsyncMock()
+    sandbox.exec.side_effect = [
+        SandboxExecResult("", "", 0),
+        SandboxExecResult("", "", 0),
+        SandboxExecResult("100", "", 0),
+        SandboxExecResult('{"path":"/tmp/deepcad-sealed-test/prediction.step"}', "", 0),
+    ]
+    context = MagicMock()
+    context.__aenter__ = AsyncMock(return_value=sandbox)
+    context.__aexit__ = AsyncMock(return_value=False)
+    with patch("resources_servers.deepcad.app.AsyncSandbox", return_value=context) as factory:
+        with patch.object(DeepCADResourcesServer, "_score", AsyncMock(return_value={"reward": 0.82})):
+            result = await server._evaluate("result=1", "box.step")
+    assert result["reward"] == 0.82
+    assert factory.call_args.args[1].provider_options == {"network_policy": {"defaultAction": "deny", "egress": []}}
+    probe, execution, check, seal = sandbox.exec.call_args_list
+    assert probe.kwargs["user"] == execution.kwargs["user"] == "builder"
+    assert 'test "$(id -u)" -ne 0' in probe.args[0] and ": > /sandbox/run.log" in probe.args[0]
+
+
+def test_sandbox_user_cannot_be_root(tmp_path: Path) -> None:
+    with pytest.raises(ValidationError, match="sandbox_user must not be root"):
+        DeepCADResourcesServerConfig(
+            host="0.0.0.0",
+            port=8080,
+            entrypoint="app.py",
+            name="deepcad",
+            reference_root=str(tmp_path),
+            sandbox_provider={"opensandbox": {}},
+            sandbox_user="root",
+        )
+
+
+def _can_map_root() -> bool:
+    try:
+        return subprocess.run(["unshare", "--user", "--map-root-user", "true"], timeout=10).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "prepare, as_root, masked",
+    [
+        (lambda workspace: None, False, False),
+        (lambda workspace: workspace.chmod(0o555), False, True),
+        (lambda workspace: (workspace / "run.log").touch(mode=0o444), False, True),
+        (lambda workspace: (workspace / "model.py").chmod(0), False, True),
+        (lambda workspace: None, True, True),
+    ],
+    ids=["usable", "read-only-workspace", "read-only-log", "unreadable-program", "user-id-0"],
+)
+async def test_sandbox_user_setup_errors_are_masked_not_scored(
+    server: DeepCADResourcesServer, tmp_path: Path, prepare, as_root, masked
+) -> None:
+    # The probe and the program's shell run for real here, with /sandbox mapped to a local folder. A setup error
+    # must mask the sample. In the program's shell, it counts as a wrong answer.
+    if os.geteuid() == 0:
+        pytest.skip("Root ignores file modes")
+    if as_root and not _can_map_root():
+        pytest.skip("Needs an unprivileged user namespace")
+    workspace = tmp_path / "sandbox"
+    workspace.mkdir()
+    (workspace / "model.py").write_text("result = 1\n")
+    (workspace / "runner.py").write_text("")
+    prepare(workspace)
+    server.config.inconclusive_verification_retries = 0
+    server.config.sandbox_provider = {"opensandbox": {}}
+    server.config.sandbox_user = "cad"
+    server.config.sandbox_python = sys.executable
+    # The probe and the program run for real. The artifact check and the seal are canned.
+    canned = [
+        None,
+        None,
+        SandboxExecResult("100", "", 0),
+        SandboxExecResult('{"path":"/tmp/deepcad-sealed-test/prediction.step"}', "", 0),
+    ]
+
+    async def run(command: str, **kwargs) -> SandboxExecResult:
+        if canned[sandbox.exec.await_count - 1] is not None:
+            return canned[sandbox.exec.await_count - 1]
+        # A user namespace maps this user to user ID 0, like a sandbox_user that names root under another name.
+        prefix = ["unshare", "--user", "--map-root-user"] if as_root else []
+        local = re.sub(r"(?<![\w/.-])/sandbox", str(workspace), command)
+        done = subprocess.run([*prefix, "sh", "-c", local], capture_output=True, text=True, timeout=120)
+        return SandboxExecResult(done.stdout, done.stderr, done.returncode)
+
+    sandbox = AsyncMock()
+    sandbox.exec.side_effect = run
+    context = MagicMock()
+    context.__aenter__ = AsyncMock(return_value=sandbox)
+    context.__aexit__ = AsyncMock(return_value=False)
+    try:
+        with patch("resources_servers.deepcad.app.AsyncSandbox", return_value=context):
+            with patch.object(DeepCADResourcesServer, "_score", AsyncMock(return_value={"reward": 0.82})):
+                result = await server._evaluate("result = 1", "box.step")
+    finally:
+        workspace.chmod(0o755)
+    if masked:
+        assert result["mask_sample"] and result["failure_kind"] == PROVIDER_UNAVAILABLE
+        assert "Sandbox user cad" in result["failure_reason"]
+        # The program never ran.
+        assert sandbox.exec.await_count == 1
+    else:
+        assert result["reward"] == 0.82 and not result.get("mask_sample", False)
 
 
 @pytest.mark.asyncio

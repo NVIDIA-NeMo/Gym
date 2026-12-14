@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import FastAPI
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
 
 from nemo_gym.core import PROVIDER_UNAVAILABLE, VERIFIER_ERROR
 from nemo_gym.sandbox import (
@@ -82,6 +82,16 @@ class DeepCADResourcesServerConfig(BaseResourcesServerConfig):
     voxel_resolution: int = Field(default=64, ge=8, le=256)
     reference_cache_root: str | None = None
     reward_weights: RewardWeights = Field(default_factory=RewardWeights)
+
+    @field_validator("sandbox_user")
+    @classmethod
+    def validate_sandbox_user(cls, value: str | None) -> str | None:
+        if value == "root":
+            # The probe also refuses user ID 0 under another name.
+            raise ValueError(
+                "sandbox_user must not be root, because the root seal step protects the download only from another user"
+            )
+        return value
 
     @model_validator(mode="after")
     def validate_metric(self) -> "DeepCADResourcesServerConfig":
@@ -333,8 +343,21 @@ class DeepCADResourcesServer(SimpleResourcesServer):
                     await sandbox.start()
                     python = shlex.quote(self.config.sandbox_python)
                     as_user = {"user": self.config.sandbox_user} if self.config.sandbox_user else {}
-                    probe = await sandbox.exec(f"{python} -c 'import cadquery'", timeout_s=30, **as_user)
+                    probe_command = f"{python} -c 'import cadquery'"
+                    if as_user:
+                        # Find setup errors here, where they mask the sample. In the program's shell they count as a
+                        # wrong answer. A program that runs as root can also change the sealed copy.
+                        probe_command = (
+                            'test "$(id -u)" -ne 0 && test -r /sandbox/model.py && test -r /sandbox/runner.py && '
+                            f"test -w /sandbox && : > /sandbox/run.log && {probe_command}"
+                        )
+                    probe = await sandbox.exec(probe_command, timeout_s=30, **as_user)
                     if probe.return_code or probe.error_type:
+                        if as_user:
+                            raise RuntimeError(
+                                f"Sandbox user {self.config.sandbox_user} is root, cannot read the program or write "
+                                "/sandbox/run.log, or cannot import CadQuery"
+                            )
                         raise RuntimeError("Sandbox image cannot import CadQuery")
                     preload_flag = " --preload-cq" if self.config.preload_cq else ""
                     execution_deadline = time.monotonic() + self.config.execution_timeout_s
