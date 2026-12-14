@@ -33,6 +33,11 @@ constraint-dependencies = [
     "prometheus-fastapi-instrumentator>=8.0.2",
 ]
 
+# vLLM 0.33 imports torchvision during engine warmup, including text-only models.
+override-dependencies = [
+    "torchvision==0.29.0; sys_platform != 'darwin'",
+]
+
 [tool.uv.sources]
 nemo-gym = { path = "../..", editable = true }
 

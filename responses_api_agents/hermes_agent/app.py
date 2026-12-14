@@ -506,7 +506,7 @@ class HermesAgent(SimpleResponsesAPIAgent):
         session in this sandbox is reused.
         """
         check = await sandbox.exec(
-            f"{quote(_SANDBOX_PYTHON)} -c 'import run_agent, mcp'",
+            f"{quote(_SANDBOX_PYTHON)} -c 'import run_agent; from mcp.client.streamable_http import streamablehttp_client'",
             cwd=workdir,
             timeout_s=120,
         )
@@ -522,7 +522,7 @@ class HermesAgent(SimpleResponsesAPIAgent):
         install = await sandbox.exec(
             f"chmod 755 {quote(_SANDBOX_UV)} && rm -rf {venv} && "
             f"{quote(_SANDBOX_UV)} venv {venv} --python 3.13 && "
-            f"{quote(_SANDBOX_UV)} pip install --python {quote(_SANDBOX_PYTHON)} {quote(_HERMES_REQUIREMENT)}",
+            f"{quote(_SANDBOX_UV)} pip install --python {quote(_SANDBOX_PYTHON)} {quote(_HERMES_REQUIREMENT)} 'mcp>=1.30.0,<2'",
             cwd=workdir,
             timeout_s=self.config.sandbox_install_timeout_seconds,
         )

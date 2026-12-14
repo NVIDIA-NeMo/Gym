@@ -26,12 +26,6 @@ from ray import available_resources, cluster_resources
 from ray.util.placement_group import PlacementGroup
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 from requests.exceptions import ConnectionError
-from vllm.entrypoints.openai.api_server import (
-    FlexibleArgumentParser,
-    cli_env_setup,
-    make_arg_parser,
-    validate_parsed_serve_args,
-)
 
 from nemo_gym.global_config import (
     DISALLOWED_PORTS_KEY_NAME,
@@ -41,6 +35,21 @@ from nemo_gym.global_config import (
 )
 from responses_api_models.local_vllm_model.local_vllm_model_actor import LocalVLLMModelActor
 from responses_api_models.vllm_model.app import VLLMModel, VLLMModelConfig
+
+
+try:
+    # vLLM 0.33 serves these CLI helpers from vllm.entrypoints.common.
+    # Its vllm.entrypoints.openai.api_server module is a deprecated shim that does not export them.
+    from vllm.entrypoints.common.cli_args import make_arg_parser, validate_parsed_serve_args
+    from vllm.entrypoints.common.startup import cli_env_setup
+    from vllm.utils.argparse_utils import FlexibleArgumentParser
+except ImportError:  # Older vLLM, such as the macOS pin in setup.py.
+    from vllm.entrypoints.openai.api_server import (
+        FlexibleArgumentParser,
+        cli_env_setup,
+        make_arg_parser,
+        validate_parsed_serve_args,
+    )
 
 
 class LocalVLLMModelConfig(VLLMModelConfig):
