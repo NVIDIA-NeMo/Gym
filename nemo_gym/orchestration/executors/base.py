@@ -171,6 +171,11 @@ class BaseExecutor(ABC):
         when the executor has no such limit to check."""
         return None
 
+    def job_script_refusal(self, record: SubmissionRecord, benchmark: str, *, extend_retries: int = 0) -> str | None:
+        """Why a budget-keeping resubmit would refuse the benchmark's saved job script as it is, checked before any
+        evidence is read; None when it would queue it or when the executor has no such check."""
+        return None
+
     @staticmethod
     def submission_environment(
         config: SubmitConfig, *, required_env: list[str], forwarded_env: list[str]
