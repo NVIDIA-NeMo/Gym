@@ -11,7 +11,7 @@ import pytest
 import nemo_gym
 from benchmarks.indic.arena_proxy_v1.summarize import summarize
 from nemo_gym.artifacts.exporters.metrics import flatten_aggregate_metrics
-from nemo_gym.config import AggregateMetricsRequest
+from nemo_gym.config.config_types import AggregateMetricsRequest
 from nemo_gym.eval.rollout_reverification import (
     OutputPaths,
     _drop_cache_from_payloads,
