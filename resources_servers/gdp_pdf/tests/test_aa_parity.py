@@ -87,6 +87,18 @@ class TestPrepareDocument:
             prepare.prepare_document(pdf, tmp_path / "out")
         assert len(fake_liteparse.calls) == 1
 
+    def test_an_empty_parse_cannot_create_or_reuse_a_manifest(self, tmp_path: Path, fake_liteparse) -> None:
+        pdf = _pdf(tmp_path)
+        with patch.object(prepare, "version", return_value="2.5.0"):
+            path = prepare.prepare_document(pdf, tmp_path / "out")
+            manifest = json.loads(path.read_text())
+            path.write_text(json.dumps(manifest | {"pages": [], "page_count": 0}))
+            with patch.object(fake_liteparse, "parse", return_value=types.SimpleNamespace(pages=[])):
+                with pytest.raises(RuntimeError, match="LiteParse returned no pages"):
+                    prepare.prepare_document(pdf, path.parent)
+            prepare.prepare_document(pdf, path.parent)
+        assert len(json.loads(path.read_text())["pages"]) == 2
+
     def test_rerenders_a_manifest_from_another_version(self, tmp_path: Path, fake_liteparse) -> None:
         pdf = _pdf(tmp_path)
         with patch.object(prepare, "version", return_value="2.17.0"):
