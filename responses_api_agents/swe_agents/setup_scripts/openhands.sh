@@ -93,6 +93,13 @@ git checkout $agent_framework_commit
 # find-and-replace against the OpenHands code). Each patch script is idempotent, all applied
 # unconditionally here, regardless of which dataset(s) are actually used during training:
 #   - swesmith_dataset_type: adds a dedicated 'SWE-smith' DATASET_TYPE
+#   - swesmith_hide_history: commits the SWE-smith bugged tree as the repo's only commit, so
+#     the agent cannot read the bug-free parent or the bug diff from git. Must run after the
+#     SWE-smith patch above, which introduces the text it edits. Also applied to an existing
+#     setup by OpenHandsHarnessProcessor.setup() (app.py), which skips this script otherwise.
+#   - agent_deadline: stops the agent at NEMO_GYM_AGENT_DEADLINE (set by app.py shortly before
+#     swebench_agent_timeout) so complete_runtime() still extracts its patch and the episode is
+#     graded instead of killed. Also applied to an existing setup by setup(), like hide_history.
 #   - swerebench_v1_skip_entry: adds plain SWE-rebench (V1) to SKIP_ENTRY_SCRIPT_TYPES, so
 #     OpenHands' default entry script doesn't destroy app.py's pre-populated workspace bind mount.
 #     Must run after the SWE-smith patch above -- both touch the same tuple.
@@ -118,6 +125,12 @@ git checkout $agent_framework_commit
 #     Touches openhands/, so openhands_pkg.img must be rebuilt afterwards (presync.sbatch).
 echo "Applying CUSTOM-SWESMITH dataset-type patch to OpenHands' run_infer.py..."
 python3 "$(dirname "${BASH_SOURCE[0]}")/patch_openhands_swesmith_dataset_type.py" "$openhands_dir"
+
+echo "Applying CUSTOM-SWESMITH-HIDE-HISTORY patch to OpenHands' run_infer.py..."
+python3 "$(dirname "${BASH_SOURCE[0]}")/patch_openhands_swesmith_hide_history.py" "$openhands_dir"
+
+echo "Applying CUSTOM-SWE-AGENT-DEADLINE patch to OpenHands' run_infer.py..."
+python3 "$(dirname "${BASH_SOURCE[0]}")/patch_openhands_agent_deadline.py" "$openhands_dir"
 
 echo "Applying CUSTOM-SWEREBENCH-V1-SKIP-ENTRY patch to OpenHands' run_infer.py..."
 python3 "$(dirname "${BASH_SOURCE[0]}")/patch_openhands_swerebench_v1_skip_entry.py" "$openhands_dir"

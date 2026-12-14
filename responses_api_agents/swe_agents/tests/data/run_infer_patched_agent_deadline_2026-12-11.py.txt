@@ -1,0 +1,75 @@
+import asyncio
+
+# [CUSTOM-SWE-AGENT-DEADLINE 2026-12-11] see swe_agents' setup_scripts/patch_openhands_agent_deadline.py.
+AGENT_DEADLINE_ERROR = 'NemoGymAgentDeadline: the agent was stopped at its wall-clock deadline'
+
+
+class _AgentDeadline:
+    """Sends STOPPED to the agent once NEMO_GYM_AGENT_DEADLINE has passed, until stop()."""
+
+    RESEND_SECONDS = 5.0
+
+    def __init__(self, runtime: Runtime) -> None:
+        import threading
+
+        self._runtime = runtime
+        self._done = threading.Event()
+        self.reached = False
+        deadline = os.environ.get('NEMO_GYM_AGENT_DEADLINE')
+        self._deadline = float(deadline) if deadline else None
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        if self._deadline is not None:
+            self._thread.start()
+
+    def _run(self) -> None:
+        from openhands.core.schema import AgentState
+        from openhands.events import EventSource
+        from openhands.events.action import ChangeAgentStateAction
+
+        if self._done.wait(max(0.0, self._deadline - time.time())):
+            return
+        self.reached = True
+        logger.warning('Agent wall-clock deadline reached: stopping the agent to extract its patch.')
+        while not self._done.is_set():
+            try:
+                self._runtime.event_stream.add_event(
+                    ChangeAgentStateAction(AgentState.STOPPED), EventSource.ENVIRONMENT
+                )
+            except Exception as e:  # noqa: BLE001 -- keep trying until run_controller returns
+                logger.warning(f'Could not send STOPPED at the deadline: {e}')
+            self._done.wait(self.RESEND_SECONDS)
+
+    def stop(self) -> None:
+        self._done.set()
+
+
+def process_instance(
+    instance,
+):
+    try:
+        start_time = time.perf_counter()
+        # [CUSTOM-SWE-AGENT-DEADLINE 2026-12-11] Stop the agent at NEMO_GYM_AGENT_DEADLINE, so that
+        # complete_runtime() below still extracts its patch.
+        agent_deadline = _AgentDeadline(runtime)
+        try:
+            state: State | None = asyncio.run(
+                run_controller(
+                    config=config,
+                    initial_user_action=message_action,
+                    runtime=runtime,
+                    fake_user_response_fn=AGENT_CLS_TO_FAKE_USER_RESPONSE_FN[
+                        metadata.agent_class
+                    ],
+                    replay_events=replay_events,
+                )
+            )
+        finally:
+            agent_deadline.stop()
+        if agent_deadline.reached and state is not None:
+            state.last_error = AGENT_DEADLINE_ERROR
+        end_time = time.perf_counter()
+        print(f"run controller: {end_time - start_time} seconds", flush = True)
+
+        return_val = complete_runtime_fn(runtime, instance)
+    finally:
+        runtime.close()

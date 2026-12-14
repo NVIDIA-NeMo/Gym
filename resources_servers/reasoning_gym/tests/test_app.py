@@ -175,7 +175,9 @@ class TestApp:
     async def test_execute_tool_dispatches_and_tracks_timing(self, server) -> None:
         """execute_tool() should dispatch to the ToolManager and record per-session timing."""
         server.tool_manager = MagicMock()
-        server.tool_manager.execute_tool = AsyncMock(return_value=json.dumps({"process_status": "completed", "stdout": "4\n"}))
+        server.tool_manager.execute_tool = AsyncMock(
+            return_value=json.dumps({"process_status": "completed", "stdout": "4\n"})
+        )
         server._tool_name_map = {"stateful_python_code_exec": "stateful_python_code_exec"}
 
         request = _FakeRequest(session={SESSION_ID_KEY: "test-session"}, body={"code": "print(2+2)"})
@@ -521,6 +523,47 @@ class TestScoring:
     )
     def test_normalize_answer(self, answer, oracle, expected) -> None:
         assert ReasoningGymResourcesServer._normalize_answer(answer, oracle) == expected
+
+    @pytest.mark.asyncio
+    async def test_futoshiki_grid_without_constraint_rows_is_correct(self) -> None:
+        """[2026-12-10] The library gives 0.9 to the right numbers in another layout."""
+        entry = self._entry("futoshiki")
+        number_rows = [line for line in entry["answer"].splitlines() if any(c.isdigit() for c in line)]
+        compact = "\n".join(" ".join(c for c in line if c.isdigit()) for line in number_rows)
+        for answer in (entry["answer"], compact, f"```\n{compact}\n```"):
+            result, _ = await self._verify(
+                self._server(), "futoshiki", [_message(f"<answer>{answer}</answer>")], entry
+            )
+            assert result.reward == 1.0, answer
+
+    @pytest.mark.asyncio
+    async def test_futoshiki_wrong_or_hedged_grid_scores_zero(self) -> None:
+        entry = self._entry("futoshiki")
+        number_rows = [line for line in entry["answer"].splitlines() if any(c.isdigit() for c in line)]
+        compact = "\n".join(" ".join(c for c in line if c.isdigit()) for line in number_rows)
+        first, second = compact[0], compact[2]
+        swapped = second + compact[1] + first + compact[3:]
+        for answer in (swapped, f"{compact}\nor maybe\n{swapped}", f"{compact}\nI am not sure about row 2"):
+            result, _ = await self._verify(
+                self._server(), "futoshiki", [_message(f"<answer>{answer}</answer>")], entry
+            )
+            assert result.reward == 0.0, answer
+
+    @pytest.mark.asyncio
+    async def test_caesar_cipher_final_period_is_correct(self) -> None:
+        entry = self._entry("caesar_cipher")
+        for answer, reward in ((f"{entry['answer']}.", 1.0), (f"{entry['answer']} X.", 0.0)):
+            result, _ = await self._verify(
+                self._server(), "caesar_cipher", [_message(f"<answer>{answer}</answer>")], entry
+            )
+            assert result.reward == reward, answer
+
+    @pytest.mark.asyncio
+    async def test_codeio_json_in_code_block_is_correct(self) -> None:
+        entry = self._entry("codeio")
+        for answer, reward in ((f"```json\n{entry['answer']}\n```", 1.0), ('```json\n{"other": 1}\n```', 0.0)):
+            result, _ = await self._verify(self._server(), "codeio", [_message(f"<answer>{answer}</answer>")], entry)
+            assert result.reward == reward, answer
 
 
 class TestProxyTimeoutConfig:

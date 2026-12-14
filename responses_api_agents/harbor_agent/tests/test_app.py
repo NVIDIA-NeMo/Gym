@@ -12,8 +12,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import asyncio
+import concurrent.futures
 import json
 import tempfile
+import time
 from asyncio import Semaphore
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -24,10 +27,14 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from nemo_gym.openai_utils import NeMoGymResponseCreateParamsNonStreaming
+from nemo_gym.server_utils import RUN_DEADLINE_HEADER, RunDeadlineExceeded
+from responses_api_agents.harbor_agent import app as harbor_app
 from responses_api_agents.harbor_agent.app import (
     HarborAgent,
     HarborAgentConfig,
     HarborRunRequest,
+    _infra_failure_reason,
+    _run_harbor_job_sync,
 )
 from responses_api_agents.harbor_agent.utils import HarborAgentUtils
 
@@ -274,28 +281,30 @@ def _harbor_run_mocks(
     trajectory: Optional[Dict[str, Any]] = None,
     side_effect: Optional[Exception] = None,
 ):
-    """Patch external deps and wire up mocks for HarborAgent.run()."""
+    """Patch external deps and wire up mocks for HarborAgent.run(). Yields the runner_ray_remote mock."""
     with (
         patch("responses_api_agents.harbor_agent.app.get_global_config_dict") as mock_gc,
         patch("responses_api_agents.harbor_agent.app.runner_ray_remote") as mock_ray,
-        patch("asyncio.to_thread") as mock_to_thread,
         patch.object(HarborAgent, "_build_job_config", return_value={"job_name": "mock_job"}),
     ):
         mock_gc.return_value = _GLOBAL_CONFIG
-        mock_ray.remote.return_value = MagicMock()
 
-        if side_effect:
-            mock_to_thread.side_effect = side_effect
-        else:
+        trial_dir = None
+        if not side_effect:
             trial_dir = tempfile.mkdtemp(prefix="harbor_trial_")
             (Path(trial_dir) / "result.json").write_text(json.dumps(trial_result or DEFAULT_TRIAL_RESULT))
             if trajectory is not None:
                 agent_dir = Path(trial_dir) / "agent"
                 agent_dir.mkdir(parents=True, exist_ok=True)
                 (agent_dir / "trajectory.json").write_text(json.dumps(trajectory))
-            mock_to_thread.return_value = trial_dir
 
-        yield
+        async def ray_future():  # the ObjectRef _run awaits
+            if side_effect:
+                raise side_effect
+            return trial_dir
+
+        mock_ray.options.return_value.remote.side_effect = lambda *args, **kwargs: ray_future()
+        yield mock_ray
 
 
 # ===========================================================================
@@ -403,6 +412,193 @@ class TestApp:
         assert len(response.response.output) == 0
         assert response.responses_create_params.temperature == 0.3
         assert response.responses_create_params.input == []
+
+    # [CUSTOM-RUN-DEADLINE 2026-12-11]
+    @staticmethod
+    def _request_with_deadline(seconds_from_now: float) -> MagicMock:
+        return MagicMock(headers={RUN_DEADLINE_HEADER: str(time.time() + seconds_from_now)})
+
+    async def test_run_masks_a_trial_stopped_at_the_deadline(self):
+        server = _make_server()
+        with _harbor_run_mocks(side_effect=RunDeadlineExceeded("the /run deadline passed (12:00:00)")):
+            response = await server.run(_make_run_request())
+
+        assert response.mask_sample is True
+        assert response.mask_reason.startswith("stopped at the /run deadline")
+        assert response.run_deadline_exceeded == 1
+
+    async def test_run_passes_the_trial_an_earlier_deadline(self):
+        server = _make_server(run_deadline_margin_seconds=100, run_deadline_cleanup_seconds=50)
+        with _harbor_run_mocks(trajectory=DEFAULT_TRAJECTORY) as mock_ray:
+            await server.run(_make_run_request(), request=self._request_with_deadline(1000))
+        params = mock_ray.options.return_value.remote.call_args.args[1]
+        assert params["deadline"] == pytest.approx(time.time() + 1000 - 100 - 50, abs=5)
+
+    async def test_run_returns_masked_and_cancels_a_trial_past_the_deadline(self):
+        server = _make_server(run_deadline_margin_seconds=0, run_deadline_cleanup_seconds=0.05)
+
+        async def never_returns():
+            await asyncio.sleep(10)
+
+        with (
+            _harbor_run_mocks() as mock_runner,
+            patch("responses_api_agents.harbor_agent.app.ray") as mock_ray,
+        ):
+            mock_runner.options.return_value.remote.side_effect = lambda *args, **kwargs: never_returns()
+            response = await server.run(_make_run_request(), request=self._request_with_deadline(0.2))
+
+        assert response.mask_sample is True
+        assert response.response.output == []
+        assert "before the trial stopped" in response.mask_reason
+        mock_ray.cancel.assert_called_once()
+
+    async def test_run_skips_the_trial_when_the_deadline_passed_in_the_queue(self):
+        server = _make_server()
+        with _harbor_run_mocks(trajectory=DEFAULT_TRAJECTORY) as mock_ray:
+            response = await server._run(_make_run_request(), worker_deadline=time.time() - 1)
+        mock_ray.options.assert_not_called()
+        assert response.mask_sample is True
+        assert "trial slot" in response.mask_reason
+
+    async def test_run_without_deadline(self):
+        server = _make_server(run_deadline_margin_seconds=None)
+        with _harbor_run_mocks(trajectory=DEFAULT_TRAJECTORY) as mock_ray:
+            await server.run(_make_run_request())
+        assert mock_ray.options.return_value.remote.call_args.args[1]["deadline"] is None
+
+    async def test_run_awaits_the_trial_without_an_executor_thread(self):
+        # [CUSTOM-RUN-DEADLINE 2026-12-14] asyncio.to_thread(ray.get) held one of the default
+        # executor's min(32, cpu + 4) threads per trial, against `concurrency` trials.
+        class NoThreads(concurrent.futures.ThreadPoolExecutor):
+            def submit(self, *args, **kwargs):
+                raise AssertionError("the trial result must not be waited for in an executor thread")
+
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(NoThreads())
+        try:
+            server = _make_server()
+            with _harbor_run_mocks(trajectory=DEFAULT_TRAJECTORY):
+                response = await server.run(_make_run_request())
+        finally:
+            loop.set_default_executor(concurrent.futures.ThreadPoolExecutor())
+        assert response.reward == 1.0  # the trial result was read, not lost to the executor
+        assert response.response.output
+
+    def test_job_is_cancelled_at_the_worker_deadline(self):
+        cleaned_up = []
+
+        async def slow_job(job_config_dict):
+            try:
+                await asyncio.sleep(10)
+            finally:
+                cleaned_up.append(True)  # Harbor's Trial.run() stops the container here
+
+        with patch("responses_api_agents.harbor_agent.app.run_harbor_job", side_effect=slow_job):
+            with pytest.raises(RunDeadlineExceeded):
+                _run_harbor_job_sync({}, deadline=time.time() + 0.05)
+        assert cleaned_up == [True]
+
+    # [CUSTOM-RUN-DEADLINE 2026-12-14] A non-force ray.cancel raises KeyboardInterrupt in the worker,
+    # mostly out of the event loop itself (simulated by a loop callback raising it), which leaves
+    # the job pending on the loop the worker reuses.
+
+    @pytest.fixture
+    def worker_loop(self, monkeypatch):
+        loop = asyncio.new_event_loop()
+        monkeypatch.setattr(harbor_app, "_RAY_WORKER_EVENT_LOOP", loop)
+        yield loop
+        loop.close()
+
+    @staticmethod
+    def _interrupt_after(loop, seconds: float) -> None:
+        def interrupt():
+            raise KeyboardInterrupt
+
+        loop.call_later(seconds, interrupt)
+
+    def test_an_interrupted_job_is_stopped_before_the_next_one(self, worker_loop):
+        events = []
+
+        async def trial(job_config_dict):
+            try:
+                while True:
+                    await asyncio.sleep(0.01)
+                    events.append("model call")
+            finally:
+                await asyncio.sleep(0.01)  # Trial.run's async container cleanup
+                events.append("container stopped")
+
+        async def next_trial(job_config_dict):
+            await asyncio.sleep(0.1)
+            return "next_trial_dir"
+
+        self._interrupt_after(worker_loop, 0.05)
+        with patch("responses_api_agents.harbor_agent.app.run_harbor_job", side_effect=trial):
+            with pytest.raises(KeyboardInterrupt):
+                _run_harbor_job_sync({})
+        assert events[-1] == "container stopped"
+        assert asyncio.all_tasks(worker_loop) == set()
+
+        calls_before = len(events)
+        with patch("responses_api_agents.harbor_agent.app.run_harbor_job", side_effect=next_trial):
+            assert _run_harbor_job_sync({}) == "next_trial_dir"
+        assert len(events) == calls_before  # the interrupted trial did not resume
+
+    def test_a_cleanup_in_progress_is_not_cancelled_again(self, worker_loop):
+        # At the worker deadline the job is already cancelling: an interrupt during its cleanup
+        # must let the cleanup finish instead of cancelling it.
+        events = []
+
+        async def trial(job_config_dict):
+            try:
+                await asyncio.sleep(10)
+            finally:
+                await asyncio.sleep(0.2)
+                events.append("container stopped")
+
+        self._interrupt_after(worker_loop, 0.1)
+        with patch("responses_api_agents.harbor_agent.app.run_harbor_job", side_effect=trial):
+            with pytest.raises(KeyboardInterrupt):
+                _run_harbor_job_sync({}, deadline=time.time() + 0.05)
+        assert events == ["container stopped"]
+        assert asyncio.all_tasks(worker_loop) == set()
+
+    def test_tasks_the_job_started_are_cancelled_too(self, worker_loop):
+        events = []
+
+        async def background():
+            try:
+                await asyncio.sleep(10)
+            finally:
+                events.append("background stopped")
+
+        async def trial(job_config_dict):
+            asyncio.get_running_loop().create_task(background())
+            await asyncio.sleep(10)
+
+        self._interrupt_after(worker_loop, 0.05)
+        with patch("responses_api_agents.harbor_agent.app.run_harbor_job", side_effect=trial):
+            with pytest.raises(KeyboardInterrupt):
+                _run_harbor_job_sync({})
+        assert events == ["background stopped"]
+        assert asyncio.all_tasks(worker_loop) == set()
+
+    def test_a_failed_job_leaves_other_tasks_alone(self, worker_loop):
+        # Not interrupted: e.g. LiteLLM's logging worker, started by the job, keeps running.
+        async def background():
+            await asyncio.sleep(10)
+
+        async def trial(job_config_dict):
+            asyncio.get_running_loop().create_task(background())
+            raise FileNotFoundError("No trial result found")
+
+        with patch("responses_api_agents.harbor_agent.app.run_harbor_job", side_effect=trial):
+            with pytest.raises(FileNotFoundError):
+                _run_harbor_job_sync({})
+        (left,) = asyncio.all_tasks(worker_loop)
+        assert not left.cancelling()
+        left.cancel()
+        worker_loop.run_until_complete(asyncio.wait([left]))
 
     @pytest.mark.parametrize(
         "model_name, expected",
@@ -724,3 +920,81 @@ class TestMergeMessageAndReasoning:
     def test_returns_message_when_no_reasoning(self) -> None:
         assert HarborAgentUtils._merge_message_and_reasoning("answer", None) == "answer"
         assert HarborAgentUtils._merge_message_and_reasoning("answer", "") == "answer"
+
+
+class TestInfraFailureReason:
+    """[CUSTOM-HARBOR-MASK-INFRA] Which trials are masked from training."""
+
+    OUTPUT = [{"type": "message"}]
+    AGENT_RAN = {"agent_execution": {"started_at": "2026-12-10T00:00:00Z"}}
+    GRADED = {**AGENT_RAN, "verifier_result": {"rewards": {"reward": 0.0}}, "exception_info": None}
+    INSTALL_FAILED = (
+        "Installing pytest...\n"
+        "Installing test dependencies from /tests/test_requirements.txt...\n"
+        "  Installing: numpy==1.21.0\n"
+        "ERROR: Could not find a version that satisfies the requirement numpy==1.21.0\n"
+        "Warning: Failed to install numpy==1.21.0\n"
+        "Test dependencies installed.\n"
+        "Running pytest...\n"
+        "Some tests failed."
+    )
+
+    def test_graded_trial_is_kept(self) -> None:
+        assert _infra_failure_reason(self.GRADED, self.OUTPUT, 0.0, "Running pytest...") is None
+
+    def test_failed_job_is_masked(self) -> None:
+        assert _infra_failure_reason(None, [], 0.0) is not None
+
+    def test_no_model_output_is_masked(self) -> None:
+        assert _infra_failure_reason(self.GRADED, [], 0.0) is not None
+
+    @pytest.mark.parametrize(
+        "exception_type", ["EnvironmentBuildTimeoutError", "EnvironmentStartTimeoutError", "AgentSetupTimeoutError"]
+    )
+    def test_failure_before_the_agent_started_is_masked(self, exception_type: str) -> None:
+        trial = {
+            "agent_execution": None,
+            "verifier_result": None,
+            "exception_info": {"exception_type": exception_type},
+        }
+        assert exception_type in _infra_failure_reason(trial, self.OUTPUT, 0.0)
+
+    def test_agent_timeout_with_verifier_result_is_kept(self) -> None:
+        trial = {**self.GRADED, "exception_info": {"exception_type": "AgentTimeoutError"}}
+        assert _infra_failure_reason(trial, self.OUTPUT, 0.0) is None
+
+    @pytest.mark.parametrize(
+        "exception_type",
+        [
+            # The agent can cause each of these: a `pip install --user` that shadows a test
+            # dependency, deleted files the tests need, code that hangs the tests.
+            "RewardFileNotFoundError",
+            "RewardFileEmptyError",
+            "VerifierOutputParseError",
+            "VerifierTimeoutError",
+            "AddTestsDirError",
+            "HTTPStatusError",
+            None,
+        ],
+    )
+    def test_failure_after_the_agent_ran_is_kept(self, exception_type) -> None:
+        trial = {**self.AGENT_RAN, "verifier_result": None, "exception_info": {"exception_type": exception_type}}
+        assert _infra_failure_reason(trial, self.OUTPUT, 0.0) is None
+
+    def test_failed_test_requirement_masks_only_a_zero_reward(self) -> None:
+        assert "numpy==1.21.0" in _infra_failure_reason(self.GRADED, self.OUTPUT, 0.0, self.INSTALL_FAILED)
+        assert _infra_failure_reason(self.GRADED, self.OUTPUT, 1.0, self.INSTALL_FAILED) is None
+
+    @pytest.mark.parametrize(
+        "stdout",
+        [
+            # Printed by the agent's code while the tests run.
+            "  Installing: numpy\nRunning pytest...\n  Installing: x\nWarning: Failed to install x\n",
+            # Not the package the runner was installing.
+            "  Installing: numpy==1.21.0\nWarning: Failed to install scipy\nRunning pytest...\n",
+            # Disk full is no longer a marker.
+            "Running pytest...\nOSError: [Errno 28] No space left on device\n",
+        ],
+    )
+    def test_only_the_runners_own_install_failure_masks(self, stdout: str) -> None:
+        assert _infra_failure_reason(self.GRADED, self.OUTPUT, 0.0, stdout) is None

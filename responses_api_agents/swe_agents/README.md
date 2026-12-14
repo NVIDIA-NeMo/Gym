@@ -190,6 +190,8 @@ The full schema lives in `SWEBenchWrapperConfig` (and the per-override `AgentPro
 | `agent_tools_file`                 | `null`                                            | (SWE-agent only) JSON tool list in OpenAI format.                       |
 | `container_formatter`              | `docker://swebench/sweb.eval.x86_64.{instance_id}`| Path template (or list of templates) for SIFs. Supports the `_1776_` / `_s_` rewrites and fuzzy glob fallbacks. |
 | `swebench_agent_timeout`           | `2700` (45 min)                                   | Per-instance agent wall-clock budget.                                   |
+| `swebench_agent_deadline_grace_seconds` | `300`                                        | OpenHands stops the agent at the latest this long before `swebench_agent_timeout`, so it still extracts the patch. `0` disables the soft deadline. |
+| `swebench_agent_setup_allowance_seconds` | `180`                                       | Runtime setup the agent's budget leaves room for: the budget is `swebench_agent_timeout - grace - this`, counted from when the agent starts. |
 | `swebench_tests_timeout`           | `1800` (30 min)                                   | Per-instance eval wall-clock budget.                                    |
 | `apptainer_memory_limit_mb`        | `32768`                                           | `ulimit -v` applied before `apptainer exec`.                            |
 | `command_exec_timeout`             | `300`                                             | OpenHands per-command timeout inside the agent container.               |
@@ -312,8 +314,9 @@ Each `responses` call returns a `NeMoGymResponse` whose `output` is a Responses-
   "resolved": true,
   "patch_exists": true,
   "model_patch": "diff --git ...",
-  "agent_error_kind": null, // "max_iteration" | "context_window" | "stuck_in_loop" | "other" | null
+  "agent_error_kind": null, // "max_iteration" | "context_window" | "stuck_in_loop" | "wall_clock_timeout" | "setup_overrun" | "other" | null
   "agent_timed_out": false,
+  "agent_soft_stop": null,  // "budget" | "setup_overrun" | null: why the soft deadline stopped the agent, if it did
   "eval_timed_out": false,
   "ray_queue_time": 0.12,
   "openhands_run_time": 412.3,
@@ -330,14 +333,27 @@ Each `responses` call returns a `NeMoGymResponse` whose `output` is a Responses-
 
 `SWEBenchWrapperInstanceConfig.mask_sample` is set to `True` (so downstream RL drops the gradient for this rollout) when:
 
-1. The patch resolved the tests **but** the agent terminated in a `max_iteration` or `context_window` error — the reward is accidental.
+1. The patch resolved the tests **but** the agent terminated in a `max_iteration` error — the reward is accidental. A resolved episode that filled the context window (`context_window`) keeps its reward, as in `harbor_agent`.
 2. The eval container hit `swebench_tests_timeout` — reward is unreliable.
-3. The agent hit `swebench_agent_timeout` (wall-clock) regardless of `resolved`.
+3. The rollout was stopped at the `/run` deadline (`run_deadline_exceeded: true`): `/run` answers `run_deadline_margin_seconds` (default 120) before the client gives up, and the Ray task is stopped, its containers killed, `run_deadline_cleanup_seconds` (default 120) earlier.
+
+An agent that used up its wall-clock budget is not masked. The budget is `swebench_agent_timeout - swebench_agent_deadline_grace_seconds - swebench_agent_setup_allowance_seconds` (default 2700 - 300 - 180 = 2220 s), counted from when OpenHands starts the agent, so runtime setup (container start, `initialize_runtime`, SWE-smith's history repack) does not eat into it. When it runs out, OpenHands stops the agent, extracts its patch and the episode is graded (`agent_error_kind: "wall_clock_timeout"`, `agent_soft_stop: "budget"`), as `harbor_agent` grades what the agent left after its timeout. If the hard timeout still kills the run after that stop, the episode trains as 0 (`agent_timed_out: true`). Masking either case would let an episode heading for reward 0 leave the loss by running out the clock.
+
+The agent is never stopped later than `swebench_agent_deadline_grace_seconds` before `swebench_agent_timeout`, counted from the start of the container command. If setup ran past its allowance, that latest stop comes before the budget is used up, and the rollout is masked:
+
+4. The agent was stopped at the latest stop before its budget was used up (`agent_error_kind: "setup_overrun"`, or `agent_soft_stop: "setup_overrun"` if the hard timeout then killed the run).
+5. The hard timeout killed the run and the soft deadline never fired (`agent_timed_out: true`, `agent_soft_stop: null`): setup took the whole timeout, or `run_infer.py` lacks the deadline patch.
+
+The soft deadline is `setup_scripts/patch_openhands_agent_deadline.py`, applied to OpenHands' `run_infer.py` at every server start (an earlier version of the patch is upgraded in place). It writes `agent_deadline_state.json` into the instance's `persistent_dir` when the agent starts and when it stops it; `agent_soft_stop` is read from that file, so it survives a hard kill that leaves no `output.jsonl`.
+
+Killing a container command (hard timeout, `/run` deadline, cancellation) also stops it on the VM sidecar (SWE-Gym, R2E-Gym, SWE-smith, SWE-rebench). There the local process is the `ssh` client, and killing it alone leaves the container running in the VM. Each command therefore runs `apptainer exec` in a transient systemd scope named after its `persistent_dir` and mode (`systemd-run --scope`). A kill writes to that scope's `cgroup.kill` over a second ssh connection, then waits for the first one to exit. A host-side container dies with its local process and needs nothing more.
 
 Agent error strings are bucketed by `_classify_agent_error`:
 
 | Substring (case-insensitive)        | Bucket           |
 |-------------------------------------|------------------|
+| `NemoGymAgentSetupOverrun`          | `setup_overrun`  |
+| `NemoGymAgentDeadline`              | `wall_clock_timeout` |
 | `maximum iteration`                 | `max_iteration`  |
 | `ContextWindow` / `context window`  | `context_window` |
 | `stuck in a loop`                   | `stuck_in_loop`  |

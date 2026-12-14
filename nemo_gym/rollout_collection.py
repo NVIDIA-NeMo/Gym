@@ -46,6 +46,7 @@ from nemo_gym.prompt import apply_prompt_to_row, load_prompt_config, validate_pr
 from nemo_gym.server_utils import (
     GlobalAIOHTTPAsyncClientConfig,
     ServerClient,
+    client_deadline_headers,
     get_response_json,
     is_global_aiohttp_client_request_debug_enabled,
     is_global_aiohttp_client_setup,
@@ -248,6 +249,23 @@ def _rollout_request_debug_summary(row: Dict[str, Any]) -> Dict[str, Any]:
         "agent_name": agent_ref.get("name") if isinstance(agent_ref, dict) else None,
     }
     return {k: v for k, v in summary.items() if v is not None}
+
+
+def timed_out_rollout_result(row: Dict[str, Any]) -> Dict[str, Any]:
+    """The result returned for a /run that outlived the client timeout.
+
+    [CUSTOM-NO-RETRY-ON-TIMEOUT 2026-12-10] No model output and mask_sample=True: NeMo-RL's
+    nemo_gym.py builds its fixed-shape placeholder from this, and rollouts.py zeroes the
+    sample's loss and leaves it out of the group baseline, as for any env-masked sample.
+    The agent may still be running the abandoned episode on its side.
+    """
+    return {
+        "responses_create_params": row.get("responses_create_params"),
+        "response": {"output": []},
+        "reward": 0.0,
+        "mask_sample": True,
+        "rollout_timed_out": True,
+    }
 
 
 class RolloutCollectionHelper(BaseModel):
@@ -677,16 +695,40 @@ Aggregate metrics: {aggregate_metrics_fpath}""")
         examples: List[Dict],
         head_server_config: Optional[BaseServerConfig] = None,
         semaphore: Optional[Semaphore] = None,
+        mask_timeouts: bool = False,
     ) -> Iterator[Future]:  # pragma: no cover
         """
         We provide this function as a lower level interface for running rollout collection.
+
+        [CUSTOM-NO-RETRY-ON-TIMEOUT 2026-12-10] mask_timeouts=True: a /run that outlives the
+        global client timeout is not sent again (see server_utils.request); the row comes back
+        as a masked result (timed_out_rollout_result) that NeMo-RL turns into a placeholder,
+        excluded from the loss and from its group's baseline.
         """
         server_client = self.setup_server_client(head_server_config)
         semaphore = semaphore or nullcontext()
 
         async def _post_subroutine(row: Dict) -> Tuple[Dict, Dict]:
             async with semaphore:
-                res = await server_client.post(server_name=row["agent_ref"]["name"], url_path="/run", json=row)
+                try:
+                    res = await server_client.post(
+                        server_name=row["agent_ref"]["name"],
+                        url_path="/run",
+                        json=row,
+                        retry_on_timeout=not mask_timeouts,
+                        # [CUSTOM-RUN-DEADLINE 2026-12-11] Lets the agent stop the episode and
+                        # answer with a masked result before this request times out.
+                        headers=client_deadline_headers(),
+                    )
+                except asyncio.TimeoutError:
+                    if not mask_timeouts:
+                        raise
+                    print(
+                        "[rollout_collection] /run timed out, masking the sample "
+                        f"row={json.dumps(_rollout_request_debug_summary(row), sort_keys=True)}",
+                        flush=True,
+                    )
+                    return row, timed_out_rollout_result(row)
                 try:
                     await raise_for_status(res)
                 except Exception:

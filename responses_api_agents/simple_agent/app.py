@@ -13,7 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import json
-from typing import List
+import time
+from typing import Any, Dict, List
 
 from fastapi import Request, Response
 from pydantic import ConfigDict, ValidationError
@@ -58,6 +59,37 @@ class SimpleAgentVerifyRequest(BaseVerifyRequest):
 
 class SimpleAgentVerifyResponse(BaseVerifyResponse):
     model_config = ConfigDict(extra="allow")
+
+
+def _skipped_rollout(body: SimpleAgentRunRequest, seed_session: Dict[str, Any]) -> SimpleAgentVerifyResponse:
+    """The result of a rollout that /seed_session asked to skip.
+
+    [CUSTOM-SEED-SESSION-MASK 2026-12-11] A resources server whose /seed_session answers
+    mask_sample=True cannot grade this rollout (e.g. brave_search's search pre-flight failed):
+    no model call is made, and the sample comes back with no output and mask_sample=True, which
+    NeMo-RL's nemo_gym.py turns into a placeholder excluded from the loss and from its group's
+    baseline, as for a timed-out /run (see rollout_collection.timed_out_rollout_result).
+    """
+    params = body.responses_create_params
+    response = NeMoGymResponse(
+        id=f"skipped-{time.time_ns()}",
+        created_at=int(time.time()),
+        model=params.model or "",
+        object="response",
+        output=[],
+        parallel_tool_calls=params.parallel_tool_calls if params.parallel_tool_calls is not None else True,
+        tool_choice=params.tool_choice if params.tool_choice is not None else "auto",
+        tools=[],
+    )
+    return SimpleAgentVerifyResponse.model_validate(
+        body.model_dump()
+        | {
+            "response": response.model_dump(),
+            "reward": 0.0,
+            "mask_sample": True,
+            "mask_reason": seed_session.get("mask_reason"),
+        }
+    )
 
 
 class SimpleAgent(SimpleResponsesAPIAgent):
@@ -203,6 +235,13 @@ class SimpleAgent(SimpleResponsesAPIAgent):
         )
         await raise_for_status(seed_session_response)
         cookies = seed_session_response.cookies
+        # [CUSTOM-SEED-SESSION-MASK 2026-12-11] see _skipped_rollout.
+        try:
+            seed_session = await get_response_json(seed_session_response)
+        except ValueError:  # an empty or non-JSON body asks for nothing
+            seed_session = None
+        if isinstance(seed_session, dict) and seed_session.get("mask_sample"):
+            return _skipped_rollout(body, seed_session)
 
         response = await self.server_client.post(
             server_name=self.config.name,

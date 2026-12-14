@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Domyn. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 """
 Brave Search Resources Server.
 
@@ -19,6 +21,7 @@ import asyncio
 import importlib.util
 import io
 import ipaddress
+import json
 import logging
 import multiprocessing
 import os
@@ -41,6 +44,8 @@ from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 from nemo_gym.base_resources_server import (
     BaseResourcesServerConfig,
     BaseRunRequest,
+    BaseSeedSessionRequest,
+    BaseSeedSessionResponse,
     BaseVerifyRequest,
     BaseVerifyResponse,
     SimpleResourcesServer,
@@ -65,8 +70,8 @@ def _load_rate_limiter_class() -> type:
     package.
 
     This resources server builds its own isolated venv and has no normal import path to
-    `nemo_rl`. We  deliberately do not do `import nemo_rl.utils.rate_limiter` (even 
-    with `nemo_rl` on `sys.path`): importing the `nemo_rl` package runs 
+    `nemo_rl`. We  deliberately do not do `import nemo_rl.utils.rate_limiter` (even
+    with `nemo_rl` on `sys.path`): importing the `nemo_rl` package runs
     `nemo_rl/__init__.py`'s module-level side effects (reconfiguring the root logger via
     `logging.basicConfig()`, a container fingerprint check, a nsight.py patch, etc.), none
     of which this process has any reason to inherit.
@@ -169,6 +174,17 @@ class BraveSearchResourcesServerConfig(BaseResourcesServerConfig):
     rate_limit_max_wait_sec: int = 10
     rate_limit_raise_after: int = 60
 
+    # [CUSTOM-SEARCH-PREFLIGHT 2026-12-11] Before each rollout, /seed_session checks that a fixed
+    # query gets search results (see BraveSearchResourcesServer._search_preflight_error). If it
+    # does not, the rollout is skipped and masked (simple_agent reads mask_sample from the
+    # /seed_session response) instead of generating a whole episode without search. The result
+    # is shared by every rollout seeded within search_preflight_ttl_sec, so a step costs a few
+    # Brave requests, not one per rollout.
+    search_preflight_enabled: bool = True
+    search_preflight_query: str = "wikipedia"
+    search_preflight_ttl_sec: float = 15.0
+    search_preflight_timeout_sec: float = 30.0
+
     # [CUSTOM-VERIFIER-DISPATCH 2026-11-06] Per-row verifier selection, mirroring ns_tools's
     # own default_verifier/verifiers dispatch (resources_servers/ns_tools/app.py) -- added so
     # brave_search's shared tools (search/browse) can be reused by datasets needing a different
@@ -218,6 +234,13 @@ class BraveSearchVerifyResponse(BaseVerifyResponse):
 
     parsed_option: Optional[str] = None
     delegated_response: Optional[Dict[str, Any]] = None
+
+
+class BraveSearchSeedSessionResponse(BaseSeedSessionResponse):
+    """[CUSTOM-SEARCH-PREFLIGHT 2026-12-11] mask_sample: skip the rollout, search is down."""
+
+    mask_sample: bool = False
+    mask_reason: Optional[str] = None
 
 
 _BOXED = "\\boxed"
@@ -280,6 +303,46 @@ def _extract_last_assistant_text(body: BraveSearchVerifyRequest) -> Optional[str
     if isinstance(content, str):
         return content
     return "".join(getattr(part, "text", None) or "" for part in content)
+
+
+# [CUSTOM-SEARCH-OUTAGE-MASK 2026-12-10] The search result of a call that never reached Brave.
+# The Brave MCP server returns a thrown error's message as the tool's text, and Node's fetch
+# throws "fetch failed" on a network failure (proxy or internet down). Errors Brave's API
+# returns, which the policy can cause (a query over 400 characters, invalid parameters), carry
+# an HTTP status and body instead, and that body can echo the query: only an exact match counts.
+_SEARCH_OUTAGE_RESULT = "Error: fetch failed"
+
+
+def _every_search_hit_an_outage(body: BraveSearchVerifyRequest) -> bool:
+    """True if the rollout called the search tool and no call reached Brave.
+
+    [CUSTOM-SEARCH-OUTAGE-MASK 2026-12-10] During a Brave API outage every search returns
+    {"search_results": "Error: fetch failed"}: in edge-agenticv3-32node-1e-6, steps 261-266,
+    399 rollouts saw it and 81% of them scored 0, trained as the policy's own failures. A
+    rollout where at least one search worked or failed for another reason, or that never
+    searched, is a real outcome. The /seed_session pre-flight catches an outage that is already
+    there when the rollout starts; this catches one that starts during the rollout.
+    """
+    tool_names = {}
+    search_outputs = []
+    for item in body.response.output:
+        item_type = getattr(item, "type", None)
+        if item_type == "function_call":
+            tool_names[item.call_id] = item.name
+        elif item_type == "function_call_output":
+            search_outputs.append(item)
+    search_outputs = [item.output for item in search_outputs if tool_names.get(item.call_id) == "search"]
+    if not search_outputs:
+        return False
+
+    def hit_an_outage(raw_output: Any) -> bool:
+        try:
+            text = json.loads(raw_output).get("search_results", "")
+        except (TypeError, ValueError, AttributeError):
+            text = str(raw_output)
+        return isinstance(text, str) and text.strip() == _SEARCH_OUTAGE_RESULT
+
+    return all(hit_an_outage(raw_output) for raw_output in search_outputs)
 
 
 class _BlockedURLError(Exception):
@@ -453,6 +516,51 @@ class BraveSearchResourcesServer(SimpleResourcesServer):
     # checking that they refuse non-public destinations (see _check_public_url). None: no proxy in
     # the environment, browse() connects directly and checks hosts itself.
     _browse_proxies: Optional[Dict[str, str]] = None
+    # [CUSTOM-SEARCH-PREFLIGHT] The last pre-flight check: when it ran (time.monotonic()) and its
+    # error (None: search worked). The lock makes concurrent rollouts wait for one check.
+    _preflight_lock: asyncio.Lock = PrivateAttr(default_factory=asyncio.Lock)
+    _preflight_checked_at: Optional[float] = PrivateAttr(default=None)
+    _preflight_error: Optional[str] = PrivateAttr(default=None)
+
+    async def _search_preflight_error(self) -> Optional[str]:
+        """[CUSTOM-SEARCH-PREFLIGHT 2026-12-11] Why search is down, or None if a fixed query works.
+
+        Runs search() itself, so the check goes through the rate limiter, the MCP session and the
+        Brave MCP server's proxy exactly as the policy's calls do. The query is fixed, so any
+        error means search is down, not that the policy asked for something Brave rejects. The
+        result is reused for search_preflight_ttl_sec.
+        """
+        async with self._preflight_lock:
+            now = time.monotonic()
+            if self._preflight_checked_at is not None and now - self._preflight_checked_at < (
+                self.config.search_preflight_ttl_sec
+            ):
+                return self._preflight_error
+            try:
+                response = await asyncio.wait_for(
+                    self.search(BaseSearchQueryRequest(query=self.config.search_preflight_query)),
+                    timeout=self.config.search_preflight_timeout_sec,
+                )
+                results = response.search_results
+                error = results if results.startswith("Error:") or not results.strip() else None
+            except asyncio.TimeoutError:
+                error = f"no answer within {self.config.search_preflight_timeout_sec:g}s"
+            if error is not None:
+                logger.error(f"brave_search: search pre-flight failed, masking new rollouts: {error[:500]}")
+            elif self._preflight_error is not None:
+                logger.warning("brave_search: search pre-flight works again")
+            self._preflight_checked_at = time.monotonic()
+            self._preflight_error = error
+            return error
+
+    async def seed_session(self, body: BaseSeedSessionRequest) -> BraveSearchSeedSessionResponse:
+        """[CUSTOM-SEARCH-PREFLIGHT 2026-12-11] Mask the rollout if search is down before it starts."""
+        if not self.config.search_preflight_enabled:
+            return BraveSearchSeedSessionResponse()
+        error = await self._search_preflight_error()
+        if error is None:
+            return BraveSearchSeedSessionResponse()
+        return BraveSearchSeedSessionResponse(mask_sample=True, mask_reason=f"search pre-flight failed: {error[:500]}")
 
     async def _verified_browse_proxies(self) -> Optional[Dict[str, str]]:
         """The environment's forward proxies, after checking that they refuse non-public destinations.
@@ -728,6 +836,10 @@ class BraveSearchResourcesServer(SimpleResourcesServer):
                 result = await self._call_search_tool(body)
             text = "\n".join(part.text for part in result.content if hasattr(part, "text"))
             if result.isError:
+                # [CUSTOM-SEARCH-OUTAGE-MASK 2026-12-10] Logged: a Brave API outage (every
+                # call "fetch failed", steps 261-266 of edge-agenticv3-32node-1e-6) used to
+                # show up only in the rollouts.
+                logger.error(f"brave_search.search() tool returned an error: {text[:500]}")
                 return BaseGetSearchQueryResponse(search_results=f"Error: {text}")
             return BaseGetSearchQueryResponse(search_results=text)
         except Exception as e:
@@ -864,6 +976,9 @@ class BraveSearchResourcesServer(SimpleResourcesServer):
         # resources server registered for it in `verifiers`, exactly like ns_tools delegates to
         # math_with_judge.
         verifier_type = body.verifier_type or self.config.default_verifier
+        # [CUSTOM-SEARCH-OUTAGE-MASK 2026-12-10] A zero reward while search was down is masked
+        # from training (see _every_search_hit_an_outage). mask_sample is read by NeMo-RL.
+        search_outage = _every_search_hit_an_outage(body)
 
         if verifier_type == self.config.default_verifier:
             # Normalized like the response, so an expected "{C}" or "C " still matches.
@@ -871,7 +986,13 @@ class BraveSearchResourcesServer(SimpleResourcesServer):
             response_text = _extract_last_assistant_text(body)
             parsed_option = _normalize_option(box_parser(response_text))
             reward = 1.0 if parsed_option == expected_answer else 0.0
-            return BraveSearchVerifyResponse(**body.model_dump(), reward=reward, parsed_option=parsed_option)
+            return BraveSearchVerifyResponse(
+                **body.model_dump(),
+                reward=reward,
+                parsed_option=parsed_option,
+                search_outage=search_outage,
+                mask_sample=search_outage and reward <= 0.0,
+            )
 
         if verifier_type not in self.config.verifiers:
             raise ValueError(
@@ -888,7 +1009,13 @@ class BraveSearchResourcesServer(SimpleResourcesServer):
         if "reward" not in result:
             raise ValueError(f"Verifier did not return 'reward' field. Response: {result}")
 
-        return BraveSearchVerifyResponse(**body.model_dump(), reward=result["reward"], delegated_response=result)
+        return BraveSearchVerifyResponse(
+            **body.model_dump(),
+            reward=result["reward"],
+            delegated_response=result,
+            search_outage=search_outage,
+            mask_sample=search_outage and result["reward"] <= 0.0,
+        )
 
 
 if __name__ == "__main__":

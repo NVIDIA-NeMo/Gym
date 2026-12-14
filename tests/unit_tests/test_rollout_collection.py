@@ -12,6 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import asyncio
 import json
 from asyncio import Future
 from collections import Counter
@@ -38,7 +39,9 @@ from nemo_gym.rollout_collection import (
     _get_max_rollout_attempts,
     _rollout_request_debug_summary,
     loads_jsonl_line,
+    timed_out_rollout_result,
 )
+from nemo_gym.server_utils import RUN_DEADLINE_HEADER
 
 
 class TestLoadsJsonlLine:
@@ -137,6 +140,44 @@ class TestRolloutCollection:
             assert "do not log this" not in captured.out
         else:
             assert "[rollout_collection] /run failed" not in captured.out
+
+    # [CUSTOM-NO-RETRY-ON-TIMEOUT 2026-12-10]
+    async def test_run_examples_masks_timed_out_run(self) -> None:
+        row = {
+            AGENT_REF_KEY_NAME: {"name": "my_agent"},
+            TASK_INDEX_KEY_NAME: 7,
+            ROLLOUT_INDEX_KEY_NAME: 0,
+            "responses_create_params": {"input": "prompt"},
+        }
+        mock_server_client = MagicMock()
+        mock_server_client.post = AsyncMock(side_effect=asyncio.TimeoutError())
+
+        class MockHelper(RolloutCollectionHelper):
+            def setup_server_client(self, *args, **kwargs):
+                return mock_server_client
+
+        returned_row, result = await next(MockHelper().run_examples([row], mask_timeouts=True))
+
+        assert returned_row is row
+        assert result == timed_out_rollout_result(row)
+        assert result["mask_sample"] is True
+        assert result["response"]["output"] == []
+        assert mock_server_client.post.await_args.kwargs["retry_on_timeout"] is False
+        # [CUSTOM-RUN-DEADLINE] The agent learns when this client gives up.
+        assert RUN_DEADLINE_HEADER in mock_server_client.post.await_args.kwargs["headers"]
+
+    async def test_run_examples_keeps_timeout_retries_by_default(self) -> None:
+        row = {AGENT_REF_KEY_NAME: {"name": "my_agent"}, "responses_create_params": {"input": "prompt"}}
+        mock_server_client = MagicMock()
+        mock_server_client.post = AsyncMock(side_effect=asyncio.TimeoutError())
+
+        class MockHelper(RolloutCollectionHelper):
+            def setup_server_client(self, *args, **kwargs):
+                return mock_server_client
+
+        with pytest.raises(asyncio.TimeoutError):
+            await next(MockHelper().run_examples([row]))
+        assert mock_server_client.post.await_args.kwargs["retry_on_timeout"] is True
 
     def test_preprocess_rows_with_prompt_config(self, tmp_path: Path) -> None:
         """prompt_config builds responses_create_params.input from template."""

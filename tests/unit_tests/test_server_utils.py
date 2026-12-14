@@ -12,6 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import asyncio
 from unittest.mock import AsyncMock, MagicMock
 
 from pytest import MonkeyPatch, raises
@@ -22,14 +23,21 @@ from nemo_gym.global_config import (
     NEMO_GYM_CONFIG_PATH_ENV_VAR_NAME,
 )
 from nemo_gym.server_utils import (
+    CLIENT_TIMEOUT_SECONDS,
+    RUN_DEADLINE_HEADER,
     BaseServer,
     BaseServerConfig,
     ConnectionError,
     DictConfig,
     HeadServer,
+    RunDeadlineExceeded,
     ServerClient,
     SimpleServer,
+    client_deadline_headers,
     initialize_ray,
+    is_run_deadline_exceeded,
+    run_deadline,
+    run_with_deadline,
 )
 
 
@@ -249,3 +257,69 @@ class TestServerUtils:
                 pass
 
         TestSimpleServer.run_webserver()
+
+    # [CUSTOM-NO-RETRY-ON-TIMEOUT 2026-12-10]
+    async def test_request_does_not_retry_timeout_when_asked(self, monkeypatch: MonkeyPatch) -> None:
+        client = MagicMock()
+        client.request = AsyncMock(side_effect=asyncio.TimeoutError())
+        monkeypatch.setattr(nemo_gym.server_utils, "get_global_aiohttp_client", lambda: client)
+        monkeypatch.setattr(nemo_gym.server_utils.asyncio, "sleep", AsyncMock())
+
+        with raises(asyncio.TimeoutError):
+            await nemo_gym.server_utils.request("POST", "http://agent/run", _internal=True, retry_on_timeout=False)
+        assert client.request.await_count == 1
+
+    async def test_request_retries_internal_timeout_by_default(self, monkeypatch: MonkeyPatch) -> None:
+        response = MagicMock()
+        client = MagicMock()
+        client.request = AsyncMock(side_effect=[asyncio.TimeoutError(), asyncio.TimeoutError(), response])
+        monkeypatch.setattr(nemo_gym.server_utils, "get_global_aiohttp_client", lambda: client)
+        monkeypatch.setattr(nemo_gym.server_utils.asyncio, "sleep", AsyncMock())
+
+        assert await nemo_gym.server_utils.request("POST", "http://agent/run", _internal=True) is response
+        assert client.request.await_count == 3
+
+    # [CUSTOM-RUN-DEADLINE 2026-12-11]
+    def test_run_deadline_uses_the_clients_header(self, monkeypatch: MonkeyPatch) -> None:
+        monkeypatch.setattr(nemo_gym.server_utils.time, "time", lambda: 1000.0)
+        headers = client_deadline_headers()
+        assert float(headers[RUN_DEADLINE_HEADER]) == 1000.0 + CLIENT_TIMEOUT_SECONDS
+
+        # The client sent its request 600 s ago (e.g. it waited for a connection).
+        assert run_deadline({RUN_DEADLINE_HEADER: "4000"}, margin_seconds=100) == 3900.0
+        # Without (or with a broken) header: CLIENT_TIMEOUT_SECONDS from now.
+        assert run_deadline(None, margin_seconds=100) == 1000.0 + CLIENT_TIMEOUT_SECONDS - 100
+        assert run_deadline({RUN_DEADLINE_HEADER: "soon"}, margin_seconds=0) == 1000.0 + CLIENT_TIMEOUT_SECONDS
+        # A header later than our own clock allows is capped.
+        assert run_deadline({RUN_DEADLINE_HEADER: "99999"}, margin_seconds=0) == 1000.0 + CLIENT_TIMEOUT_SECONDS
+
+    async def test_run_with_deadline_cancels_and_raises(self) -> None:
+        cleaned_up = asyncio.Event()
+
+        async def slow() -> None:
+            try:
+                await asyncio.sleep(10)
+            finally:
+                cleaned_up.set()
+
+        with raises(RunDeadlineExceeded):
+            await run_with_deadline(slow(), nemo_gym.server_utils.time.time() + 0.05)
+        assert cleaned_up.is_set()
+
+    async def test_run_with_deadline_returns_and_keeps_inner_timeouts(self) -> None:
+        async def answer() -> int:
+            return 42
+
+        async def inner_timeout() -> None:
+            raise asyncio.TimeoutError()
+
+        assert await run_with_deadline(answer(), nemo_gym.server_utils.time.time() + 10) == 42
+        with raises(asyncio.TimeoutError):
+            await run_with_deadline(inner_timeout(), nemo_gym.server_utils.time.time() + 10)
+
+    def test_is_run_deadline_exceeded(self) -> None:
+        wrapped = Exception("ray task error")
+        wrapped.cause = RunDeadlineExceeded("late")
+        assert is_run_deadline_exceeded(RunDeadlineExceeded("late"))
+        assert is_run_deadline_exceeded(wrapped)
+        assert not is_run_deadline_exceeded(ValueError("other"))

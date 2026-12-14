@@ -36,6 +36,7 @@ from nemo_gym.base_resources_server import (
 from nemo_gym.sandbox_launcher import ensure_sandbox
 from nemo_gym.server_utils import SESSION_ID_KEY
 
+
 logger = logging.getLogger(__name__)
 
 # [CUSTOM-REASONING-GYM-SCORING 2026-11-27] Answer extraction and normalization helpers, see
@@ -131,9 +132,59 @@ def _score_if_only(task_name: str, is_only_answer) -> Any:
     return score
 
 
+# [CUSTOM-REASONING-GYM-SCORING 2026-12-10] Exactly-correct answers the library scores just
+# below 1.0, which the binary reward then turns into 0 (edge-agenticv3-32node-1e-6 audit):
+# - futoshiki: the oracle grid has a row between each two number rows for the vertical
+#   constraints (∧/∨, usually only spaces); an otherwise identical grid without them, or spaced
+#   differently, falls to the 0.9 "right numbers, wrong format" credit. Two all-zero groups at
+#   step 98 held such correct grids. Graded now on the digits of each row (the constraints are
+#   the puzzle's, not the answer); every line must hold only digits, spaces and constraint
+#   symbols, and the rows must be exactly the oracle's, so prose or a second grid still gets
+#   the library's score.
+# - caesar_cipher: the oracle sentence has no final punctuation, the decrypted text often
+#   does ("... LIGHT."), and the default substring scorer gives len(oracle)/len(answer).
+# - codeio: the JSON scorer gives 1.0 to an equal JSON object only with no characters around
+#   it, so a ```json code block cost the full credit.
+_FUTOSHIKI_GRID_LINE_RE = re.compile(r"[\d\s∧∨^v<>|]*")
+
+
+def _futoshiki_number_rows(text: str, strict: bool) -> Optional[List[str]]:
+    """The digits of each line that has any; None if strict and a line holds anything but grid characters."""
+    rows = []
+    for line in text.splitlines():
+        if strict and not _FUTOSHIKI_GRID_LINE_RE.fullmatch(line):
+            return None
+        digits = re.sub(r"\D", "", line)
+        if digits:
+            rows.append(digits)
+    return rows
+
+
+def _score_futoshiki(answer: str, entry: Dict[str, Any]) -> float:
+    rows = _futoshiki_number_rows(_answer_lines(answer), strict=True)
+    if rows and rows == _futoshiki_number_rows(str(entry["answer"]), strict=False):
+        return 1.0
+    return reasoning_gym.get_score_answer_fn("futoshiki")(answer=answer, entry=entry)
+
+
+def _score_caesar_cipher(answer: str, entry: Dict[str, Any]) -> float:
+    answer = answer.strip()
+    oracle = str(entry["answer"]).strip()
+    if answer[-1:] in (".", "!", "?") and oracle[-1:] != answer[-1:]:
+        answer = answer[:-1].rstrip()
+    return reasoning_gym.get_score_answer_fn("caesar_cipher")(answer=answer, entry=entry)
+
+
+def _score_codeio(answer: str, entry: Dict[str, Any]) -> float:
+    return reasoning_gym.get_score_answer_fn("codeio")(answer=_answer_lines(answer), entry=entry)
+
+
 _SCORER_OVERRIDES = {
     "game_of_life_halting": _score_game_of_life_halting,
     "gsm_symbolic": _score_gsm_symbolic,
+    "futoshiki": _score_futoshiki,
+    "caesar_cipher": _score_caesar_cipher,
+    "codeio": _score_codeio,
     "knights_knaves": _score_if_only("knights_knaves", _only_knights_knaves_assignments),
     "survo": _score_if_only("survo", lambda a, e: _only_lines(a, _GRID_INT_LINE_RE)),
     "kakurasu": _score_if_only("kakurasu", lambda a, e: _only_lines(a, _GRID_BIT_LINE_RE)),
@@ -165,7 +216,7 @@ class ReasoningGymResourcesServerConfig(BaseResourcesServerConfig):
     sandbox_venv_path: str = ""
 
     # [CUSTOM-REASONING-GYM-SANDBOX-PROXY 2026-10-23] local_sandbox_server.py was a bare
-    # single-threaded `app.run(port=6000)` -- it served exactly one request at a time. 
+    # single-threaded `app.run(port=6000)` -- it served exactly one request at a time.
     # Under concurrent load, excess connections got dropped with
     # "Server disconnected without sending a response" (httpcore.RemoteProtocolError)
     # instead of queued. Two fixes combined:

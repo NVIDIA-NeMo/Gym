@@ -15,6 +15,7 @@
 import json
 from unittest.mock import AsyncMock, MagicMock, call
 
+import pytest
 from fastapi.testclient import TestClient
 from pytest import MonkeyPatch
 
@@ -32,6 +33,7 @@ from responses_api_agents.simple_agent.app import (
     ResourcesServerRef,
     SimpleAgent,
     SimpleAgentConfig,
+    SimpleAgentRunRequest,
 )
 
 
@@ -672,3 +674,43 @@ class TestApp:
             "safety_identifier": None,
         }
         assert expected_responses_dict == actual_responses_dict
+
+    @staticmethod
+    def _run_agent(seed_session_body: bytes) -> SimpleAgent:
+        config = SimpleAgentConfig(
+            host="0.0.0.0",
+            port=8080,
+            entrypoint="",
+            name="agent",
+            resources_server=ResourcesServerRef(type="resources_servers", name="resources"),
+            model_server=ModelServerRef(type="responses_api_models", name="model"),
+        )
+        server_client = MagicMock(spec=ServerClient)
+        seed_session_response = MagicMock(ok=True, cookies={})
+        seed_session_response.read = AsyncMock(return_value=seed_session_body)
+        server_client.post = AsyncMock(return_value=seed_session_response)
+        return SimpleAgent(config=config, server_client=server_client)
+
+    async def test_run_skips_a_rollout_masked_at_seed_session(self) -> None:
+        # [CUSTOM-SEED-SESSION-MASK] e.g. brave_search's search pre-flight failed.
+        agent = self._run_agent(b'{"mask_sample": true, "mask_reason": "search pre-flight failed: fetch failed"}')
+        body = SimpleAgentRunRequest.model_validate(
+            {"responses_create_params": {"input": "hello"}, "expected_answer": "C"}
+        )
+
+        result = await agent.run(MagicMock(cookies={}), body)
+
+        assert agent.server_client.post.await_count == 1  # /seed_session only, no model call
+        assert result.mask_sample is True
+        assert result.mask_reason == "search pre-flight failed: fetch failed"
+        assert result.reward == 0.0
+        assert result.response.output == []
+        assert result.expected_answer == "C"
+
+    async def test_run_goes_on_when_seed_session_asks_for_nothing(self) -> None:
+        agent = self._run_agent(b'{"mask_sample": false}')
+        agent.server_client.post.side_effect = [agent.server_client.post.return_value, RuntimeError("model called")]
+        body = SimpleAgentRunRequest.model_validate({"responses_create_params": {"input": "hello"}})
+
+        with pytest.raises(RuntimeError, match="model called"):
+            await agent.run(MagicMock(cookies={}), body)
