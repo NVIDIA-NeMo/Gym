@@ -303,6 +303,16 @@ def test_adaptive_capture_selected_parameters_and_resume(
     if permissions is not None:
         # The process umask decides who reads the files a mode opens; this is what umask 027 leaves.
         resource["output_permissions"] = permissions
+        if permissions == "reports_umask":
+            # Any other numeric field of a prepared row would reach the shared aggregate, so it is refused up front.
+            frozen = prepared.read_text()
+            prepared.write_text(
+                "".join(json.dumps({**row, "account_balance": 7}) + "\n" for row in dataset.prepared())
+            )
+            with pytest.raises(ValueError, match="reports_umask needs prepared rows"):
+                asyncio.run(rollout_driver.run_rollout_collection(config, settings))
+            prepared.write_text(frozen)
+            assert not (tmp_path / "out.jsonl").exists()
         monkeypatch.setattr(rollout_driver, "umask_read_mode", lambda: 0o640)
         report_mode = 0o600 if permissions == "private" else 0o640
         result_mode = 0o640 if permissions == "umask" else 0o600

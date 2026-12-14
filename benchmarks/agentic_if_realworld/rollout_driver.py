@@ -185,6 +185,11 @@ async def run_rollout_collection(rollout_collection_config, global_config_dict) 
     ]
     if canonical_rows != dataset.prepared():
         raise ValueError("Prepared input differs from frozen dataset")
+    if output_permissions == "reports_umask" and raw_rows != canonical_rows:
+        # The shared aggregate carries every numeric field of a record, so no other input field may enter one.
+        raise ValueError(
+            "reports_umask needs prepared rows with only task_id, verifier_metadata and responses_create_params"
+        )
     selected_rows = raw_rows[: config.limit] if config.limit else raw_rows
     rows = helper.preprocess_examples(
         selected_rows,
