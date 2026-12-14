@@ -292,7 +292,9 @@ registry.
 
 The ground-truth query runs once per database and query: the repeats of a task
 share its result, and a ground-truth timeout or error is not kept, so the next
-repeat runs it again. It has the same time limit as the predicted query unless
+repeat runs it again. A ground-truth query that reads the clock or draws random
+numbers, and any ground-truth query run on PostgreSQL or MySQL
+(`postgres_gold`, `mysql_gold`), runs on every row instead. It has the same time limit as the predicted query unless
 `gold_sql_execution_timeout_s` sets its own. A few BIRD dev ground-truth queries
 need more than the default 30 s, so a higher gold limit keeps their rows scored.
 That limit does not apply with `sandbox_provider`; there, store slow gold results

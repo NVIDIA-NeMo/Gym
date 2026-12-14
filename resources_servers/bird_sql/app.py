@@ -468,8 +468,9 @@ class BirdSqlResourcesServer(SimpleResourcesServer):
                 FailureCode.DATABASE_MISSING, f"BIRD database for db_id={body.db_id!r} is missing"
             )
 
-        # A gold query that reads the clock or draws random numbers can change between rows, so it is not shared.
-        gold_cache = None if result_can_change(body.gt_sql) else self._gold_cache
+        # A gold result is shared only when it cannot change between rows: ``result_can_change`` knows SQLite's clock
+        # and random functions, not PostgreSQL's or MySQL's, so a gold that runs there is never shared.
+        gold_cache = self._gold_cache if gold_on_sqlite and not result_can_change(body.gt_sql) else None
         try:
             if self.config.dialect == "spark":
                 match, _gold, _pred, err = await execute_and_compare_spark(

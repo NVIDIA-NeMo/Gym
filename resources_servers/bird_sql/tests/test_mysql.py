@@ -111,6 +111,31 @@ async def test_verify_mysql_gold_routes_to_mysql(tmp_path, monkeypatch):
     assert seen["gold_sql"] == "SELECT `x` FROM t"  # untouched, never transpiled
 
 
+@pytest.mark.asyncio
+async def test_mysql_gold_reading_the_clock_is_graded_against_the_current_clock(tmp_path, monkeypatch):
+    monkeypatch.setattr("resources_servers.bird_sql.setup_bird_mysql.check_mysql_loaded", lambda *_a: None)
+    today = ["2026-12-14"]
+
+    async def clock_mysql(dsn, db_id, sql, semaphore, timeout_s=30.0, raise_on_timeout=False):
+        return [(today[0],)]
+
+    monkeypatch.setattr("resources_servers.bird_sql.eval_utils.execute_mysql_async", clock_mysql)
+    config = BirdSqlResourcesServerConfig(
+        host="127.0.0.1",
+        port=20099,
+        entrypoint="",
+        bird_sql_dir=str(tmp_path),
+        dialect="mysql",
+        mysql_dsn="mysql://r@h",
+        mysql_gold=True,
+    )
+    server = BirdSqlResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+    body = _make_verify_request("```sql\nSELECT CURDATE()\n```", gt_sql="SELECT CURDATE()")
+    assert (await server.verify(body)).reward == 1.0
+    today[0] = "2026-12-15"  # the date turns between two rows
+    assert (await server.verify(body)).reward == 1.0
+
+
 @pytest.fixture(scope="module")
 def mysql_db():
     from resources_servers.bird_sql.setup_bird_mysql import connect, ensure_meta, ensure_reader_user, load_sql_script

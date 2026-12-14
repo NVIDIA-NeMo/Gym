@@ -794,19 +794,20 @@ async def test_verify_repeats_share_one_gold_run_with_the_gold_time_limit(
 
 
 @pytest.mark.asyncio
-async def test_verify_runs_a_clock_reading_gold_query_on_every_row(server_with_mocked_dbs, tiny_db, monkeypatch):
-    runs = []
+async def test_verify_grades_a_clock_reading_gold_query_against_the_current_clock(
+    server_with_mocked_dbs, tiny_db, monkeypatch
+):
+    gold = "SELECT strftime('%Y', 'now') FROM t WHERE x = 1"
+    year = ["2026"]
 
-    def counting_execute(db_path, sql, timeout_s=None):
-        runs.append(sql)
-        return execute_sqlite(db_path, sql, timeout_s)
+    def clock_execute(db_path, sql, timeout_s=None):
+        return [(year[0],)] if sql == gold else execute_sqlite(db_path, sql, timeout_s)
 
-    monkeypatch.setattr("resources_servers.bird_sql.eval_utils.execute_sqlite", counting_execute)
-    gold = "SELECT strftime('%Y', 'now') - 2000 FROM t WHERE x = 1"
+    monkeypatch.setattr("resources_servers.bird_sql.eval_utils.execute_sqlite", clock_execute)
     body = _make_verify_request(f"```sql\n{gold}\n```", gt_sql=gold)
-    for _ in range(2):
-        _assert_scored(await server_with_mocked_dbs.verify(body), 1.0, FailureCode.NONE)
-    assert runs.count(gold) == 4  # gold and prediction on both rows: the clock query is never shared
+    _assert_scored(await server_with_mocked_dbs.verify(body), 1.0, FailureCode.NONE)
+    year[0] = "2027"  # the year turns between two rows
+    _assert_scored(await server_with_mocked_dbs.verify(body), 1.0, FailureCode.NONE)
 
 
 @pytest.mark.asyncio
