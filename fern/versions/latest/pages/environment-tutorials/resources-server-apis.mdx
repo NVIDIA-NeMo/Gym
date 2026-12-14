@@ -566,7 +566,9 @@ The source JSONL stays unchanged and can still be shared with flat-row recipes.
 A `taskset` that `environment_server_routes` does not list only names the tasks:
 collation keeps the rows flat, they route as they would without a taskset, and each
 row and its result record the name in `_ng_taskset`. Results of episode requests
-record it there too. With `taskset`, collation also
+record it there too. Every result also names its task in `_ng_task_id` as
+`{taskset, task_id}`, as an episode result does: the row's own `task_id`,
+`problem_id` or `instance_id`, else its position. With `taskset`, collation also
 accepts already materialized rows whose `task_id.taskset` matches the dataset's
 declaration and preserves their task input. Rows prepared under a taskset that was
 since renamed (`nemo_gym/data/taskset_renames.py`) are accepted when the dataset's
