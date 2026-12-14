@@ -1,0 +1,355 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+import asyncio
+import json
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
+from fastapi.testclient import TestClient
+
+from nemo_gym.client import SESSION_ID_KEY, ServerClient
+from nemo_gym.server_runtime import ResourcesSessionLostError
+from resources_servers.r2e_gym.app import R2EGymResourcesServer, R2EGymVerifyResponse
+from resources_servers.swe_toolswap.app import (
+    REPLAY_MISMATCH,
+    AsyncSandboxOps,
+    SweToolswapConfigFields,
+    SweToolswapMixin,
+    unoffered_tool_calls,
+)
+from resources_servers.swe_toolswap.r2e_gym import SweToolswapR2EGymConfig, SweToolswapR2EGymResourcesServer
+from resources_servers.swe_toolswap.swemer_v1 import SweToolswapSwemerV1Config, SweToolswapSwemerV1ResourcesServer
+from resources_servers.swemer_v1 import app as swemer_v1_app
+from resources_servers.swemer_v1.app import SwemerV1ResourcesServer, SwemerV1VerifyResponse
+
+
+class FakeSandbox:
+    def __init__(self) -> None:
+        self.commands: list[str] = []
+
+    async def exec(self, command, *, cwd=None, timeout_s=None):
+        self.commands.append(command)
+        return SimpleNamespace(stdout="hello\n", stderr="", return_code=0, error_type=None)
+
+
+class FakeSweServer:
+    """Stands in for an SWE resources server: owns the sandbox per session and grades with a fixed reward."""
+
+    def __init__(self, reward: float = 1.0, mask: bool = False) -> None:
+        self.config = SweToolswapConfigFields()
+        self.reward, self.mask = reward, mask
+        self._session_id_to_sandbox: dict[str, FakeSandbox] = {}
+        self.model_post_init(None)
+
+    def model_post_init(self, context) -> None:
+        pass
+
+    async def _start_task_sandbox(self, session_id, body) -> str:
+        self._session_id_to_sandbox[session_id] = FakeSandbox()
+        return "/workspace/repo"
+
+    def _forget_task_sandbox_state(self, session_id) -> None:
+        pass
+
+    async def _verify(self, request, body):
+        return SimpleNamespace(reward=self.reward, mask_sample=self.mask, failure_kind=None, failure_reason=None)
+
+
+class Server(SweToolswapMixin, FakeSweServer):
+    pass
+
+
+def tool(name: str, properties: dict | None, **extra) -> dict:
+    parameters = {"type": "object"} if properties is None else {"type": "object", "properties": properties, **extra}
+    return {"type": "function", "name": name, "parameters": parameters, "strict": False}
+
+
+CLAUDE_TOOLS = [
+    tool("Bash", {"command": {"type": "string"}}, required=["command"], additionalProperties=False),
+    tool("Read", {"file_path": {"type": "string"}}),
+    tool("Glob", None),
+]
+
+
+def toolswap(**plan) -> dict:
+    return {"toolswap": json.dumps(plan)}
+
+
+ROW = {  # Codex history, read-only: replay runs nothing
+    "input": [
+        {"role": "system", "content": "You are a coding agent."},
+        {"role": "user", "content": "Fix it."},
+        {"type": "function_call", "name": "exec_command", "arguments": '{"cmd": "ls"}', "call_id": "h1"},
+        {"type": "function_call_output", "call_id": "h1", "output": "README.md\n"},
+    ],
+    "tools": CLAUDE_TOOLS,
+    "metadata": toolswap(profile_a="codex", profile_b="claude_code"),
+}
+
+
+def replay_row(recorded_returncode: int) -> dict:
+    """A mini-SWE history that ends after a shell write, recorded with ``recorded_returncode``."""
+    output = json.dumps({"returncode": recorded_returncode, "output": ""})
+    return ROW | {
+        "input": ROW["input"][:2]
+        + [
+            {"type": "function_call", "name": "bash", "arguments": '{"command": "touch made.txt"}', "call_id": "h1"},
+            {"type": "function_call_output", "call_id": "h1", "output": output},
+        ],
+        "metadata": toolswap(profile_a="mini_swe", profile_b="claude_code", replay=True),
+    }
+
+
+class FakeRequest:
+    def __init__(self, session_id: str, body: dict | None = None) -> None:
+        self.session = {SESSION_ID_KEY: session_id}
+        self._body = json.dumps(body or {}).encode()
+
+    async def body(self) -> bytes:
+        return self._body
+
+
+def seeded(server: Server, row: dict = ROW) -> Server:
+    asyncio.run(server._start_task_sandbox("s1", SimpleNamespace(responses_create_params=row)))
+    return server
+
+
+def test_seed_keeps_b_tools_and_replays_nothing_for_a_read_only_history():
+    server = seeded(Server())
+    session = server._toolswap_sessions["s1"]
+    assert (session.profile_b, session.offered, session.replay_ok) == ("claude_code", ["Bash", "Read", "Glob"], True)
+    assert server._session_id_to_sandbox["s1"].commands == []
+
+
+def test_seed_refuses_an_unknown_profile_before_starting_a_sandbox():
+    server = Server()
+    with pytest.raises(ValueError, match="profile_b"):
+        seeded(server, ROW | {"metadata": toolswap(profile_a="codex", profile_b="vim")})
+    with pytest.raises(ValueError, match="responses_create_params"):
+        asyncio.run(server._start_task_sandbox("s1", SimpleNamespace()))
+    assert server._session_id_to_sandbox == {}
+
+
+def test_seed_replays_a_shell_write_and_records_a_mismatch():
+    matched = seeded(Server(), replay_row(0))
+    assert matched._toolswap_sessions["s1"].replay_ok
+    assert any("touch made.txt" in command for command in matched._session_id_to_sandbox["s1"].commands)
+    assert not seeded(Server(), replay_row(1))._toolswap_sessions["s1"].replay_ok  # the sandbox's touch exited 0
+
+
+def test_tool_route_answers_an_unoffered_name_with_b_error_and_runs_an_offered_one():
+    server = seeded(Server())
+    unoffered = asyncio.run(server.run_tool("exec_command", FakeRequest("s1", {"cmd": "ls"})))
+    assert unoffered.body.decode() == "<tool_use_error>Error: No such tool available: exec_command</tool_use_error>"
+    assert server._session_id_to_sandbox["s1"].commands == []
+    extra = asyncio.run(server.run_tool("Bash", FakeRequest("s1", {"command": "ls", "workdir": "/x"})))
+    assert "workdir" in extra.body.decode() and server._session_id_to_sandbox["s1"].commands == []
+    ok = asyncio.run(server.run_tool("Bash", FakeRequest("s1", {"command": "echo hello"})))
+    assert "hello" in ok.body.decode() and any("echo hello" in c for c in server._session_id_to_sandbox["s1"].commands)
+    with pytest.raises(ResourcesSessionLostError):
+        asyncio.run(server.run_tool("Bash", FakeRequest("other", {"command": "ls"})))
+
+
+def verify(server: Server, names: list[str]):
+    output = [{"type": "reasoning", "summary": []}] + [
+        {"type": "function_call", "name": n, "arguments": "{}", "call_id": f"c{i}"} for i, n in enumerate(names)
+    ]
+    body = SimpleNamespace(responses_create_params=ROW, response=SimpleNamespace(output=output))
+    return asyncio.run(server._verify(FakeRequest("s1"), body))
+
+
+def test_verify_keeps_the_task_reward_when_calls_are_unoffered():
+    for names in (["Bash", "Read"], ["Bash", "exec_command"], ["read"]):
+        result = verify(seeded(Server(reward=1.0)), names)
+        assert (result.reward, result.mask_sample, result.failure_kind) == (1.0, False, None)
+
+
+def test_failed_replay_masks_the_rollout_and_keeps_the_grade():
+    result = verify(seeded(Server(reward=1.0), replay_row(1)), ["Bash"])
+    assert (result.reward, result.mask_sample, result.failure_kind) == (1.0, True, REPLAY_MISMATCH)
+    already_masked = verify(seeded(Server(reward=0.0, mask=True), replay_row(1)), ["Bash"])
+    assert already_masked.failure_kind is None  # the grade's own mask and reason are kept
+
+
+def function_call(call_id: str, name: str, arguments: str) -> dict:
+    return {"type": "function_call", "id": f"fc_{call_id}", "call_id": call_id, "name": name, "arguments": arguments}
+
+
+OUTPUT = [
+    {"type": "reasoning", "id": "rs_0", "summary": []},
+    function_call("c1", "Bash", '{"command": "ls"}'),
+    function_call("c2", "exec_command", '{"cmd": "ls"}'),  # harness A's tool
+    function_call("c3", "read", '{"file_path": "a.py"}'),  # case-only difference: not offered
+    function_call("c4", "Bash", '{"command": "ls", "workdir": "/x", "cwd": "/y"}'),
+    function_call("c5", "Read", "not json"),  # malformed: the tool's own error, not reported
+    function_call("c6", "Glob", '{"anything": 1}'),  # declares no properties: any argument is accepted
+    {"type": "message", "id": "msg_7", "role": "assistant", "status": "completed",
+     "content": [{"type": "output_text", "text": "Done.", "annotations": []}]},
+]  # fmt: skip
+
+
+def test_unoffered_tool_calls_name_each_call_with_its_output_index_and_reason():
+    fields = unoffered_tool_calls(OUTPUT, CLAUDE_TOOLS)
+    assert (fields.tool_call_count, fields.tool_not_offered_count, fields.argument_not_offered_count) == (6, 2, 1)
+    assert [(c.output_index, c.call_id, c.name, c.reason, c.arguments) for c in fields.unoffered_tool_calls] == [
+        (2, "c2", "exec_command", "tool_not_offered", []),
+        (3, "c3", "read", "tool_not_offered", []),
+        (4, "c4", "Bash", "argument_not_offered", ["cwd", "workdir"]),
+    ]
+    assert unoffered_tool_calls(OUTPUT, []).tool_not_offered_count == 6
+
+
+def test_unoffered_tool_calls_index_every_output_item_across_turns():
+    """Indices count every item of response.output, tool outputs and reasoning included, over several turns."""
+    output = [
+        {"type": "reasoning", "id": "rs_0", "summary": []},
+        function_call("c1", "Bash", '{"command": "ls"}'),
+        {"type": "function_call_output", "call_id": "c1", "output": "a.py"},
+        {"type": "reasoning", "id": "rs_3", "summary": []},
+        function_call("c2", "exec_command", '{"cmd": "ls"}'),  # two calls in one turn: one unoffered
+        function_call("c3", "Bash", '{"command": "ls"}'),
+        {"type": "function_call_output", "call_id": "c2", "output": "error"},
+        {"type": "function_call_output", "call_id": "c3", "output": "a.py"},
+        function_call("c4", "Read", '{"file_path": "a.py", "offset": 1}'),
+    ]
+    fields = unoffered_tool_calls(output, CLAUDE_TOOLS)
+    assert [(c.output_index, c.call_id, c.reason, c.arguments) for c in fields.unoffered_tool_calls] == [
+        (4, "c2", "tool_not_offered", []),
+        (8, "c4", "argument_not_offered", ["offset"]),
+    ]
+    assert (fields.tool_call_count, fields.tool_not_offered_count, fields.argument_not_offered_count) == (4, 1, 1)
+
+
+def test_unoffered_tool_calls_match_names_case_sensitively():
+    lower = [tool("bash", {"command": {"type": "string"}})]
+    calls = [function_call("c1", "Bash", '{"command": "ls"}'), function_call("c2", "bash", '{"command": "ls"}')]
+    assert [(c.call_id, c.reason) for c in unoffered_tool_calls(calls, lower).unoffered_tool_calls] == [
+        ("c1", "tool_not_offered")
+    ]
+    assert [c.call_id for c in unoffered_tool_calls(calls, CLAUDE_TOOLS).unoffered_tool_calls] == ["c2"]
+
+
+def test_unoffered_tool_calls_of_a_text_only_reply_and_of_a_row_without_tools():
+    text_only = unoffered_tool_calls([OUTPUT[0], OUTPUT[-1]], CLAUDE_TOOLS)
+    assert text_only.model_dump() == {
+        "tool_call_count": 0,
+        "tool_not_offered_count": 0,
+        "argument_not_offered_count": 0,
+        "unoffered_tool_calls": [],
+    }
+    assert unoffered_tool_calls([], []).tool_call_count == 0
+    no_tools = unoffered_tool_calls(OUTPUT, [])
+    assert [(c.output_index, c.reason) for c in no_tools.unoffered_tool_calls] == [
+        (index, "tool_not_offered") for index in range(1, 7)
+    ]
+
+
+UNKNOWN_TOOL_REPLIES = {
+    "claude_code": ([tool("Bash", {})], "<tool_use_error>Error: No such tool available: nope</tool_use_error>"),
+    "codex": ([tool("exec_command", {})], "unsupported call: nope"),
+    "kilocode": (
+        [tool("bash", {}), tool("read", {})],
+        "The arguments provided to the tool are invalid: "
+        "Model tried to call unavailable tool 'nope'. Available tools: bash, read.",
+    ),
+    "pi": ([tool("read", {}), tool("bash", {})], "Tool nope not found"),
+    "mini_swe": ([tool("bash", {})], "Tool call error:\n\n<error>\nUnknown tool 'nope'.\n</error>"),
+    "hermes": ([tool("terminal", {})], "Tool 'nope' does not exist. Available tools: terminal"),
+}
+
+
+@pytest.mark.parametrize("profile_b", sorted(UNKNOWN_TOOL_REPLIES))
+def test_tool_route_answers_an_unknown_name_with_each_profiles_own_text(profile_b):
+    tools, reply = UNKNOWN_TOOL_REPLIES[profile_b]
+    server = seeded(Server(), ROW | {"tools": tools, "metadata": toolswap(profile_b=profile_b)})
+    assert asyncio.run(server.run_tool("nope", FakeRequest("s1", {"command": "ls"}))).body.decode() == reply
+    assert server._session_id_to_sandbox["s1"].commands == []
+
+
+def test_kilocode_repairs_a_case_only_mismatch_as_opencode_does():
+    server = seeded(Server(), ROW | {"tools": [tool("bash", {})], "metadata": toolswap(profile_b="kilocode")})
+    assert asyncio.run(server.run_tool("Bash", FakeRequest("s1", {"command": "echo hi"}))).body.decode() == "hello\n"
+    assert any("echo hi" in c for c in server._session_id_to_sandbox["s1"].commands)
+
+
+GRADE = {"evaluation_completed": True, "patch_applied": True, "test_results": {}, "test_output": "", "error": None,
+         "eval_sandbox_start_time_taken": 0.0, "patch_verification_time_taken": 0.0}  # fmt: skip
+ENTRIES = {  # entry: (base server, its verify response, entry config, entry server, task fields)
+    "r2e_gym": (R2EGymResourcesServer, R2EGymVerifyResponse, SweToolswapR2EGymConfig, SweToolswapR2EGymResourcesServer,
+                {"instance_id": "repo__0", "repo_name": "repo", "image_name": "image"}),
+    "swemer_v1": (SwemerV1ResourcesServer, SwemerV1VerifyResponse, SweToolswapSwemerV1Config,
+                  SweToolswapSwemerV1ResourcesServer,
+                  {"instance_id": "repo__1", "image_ref": "image", "test_framework": "pytest", "test_command": "pytest"}),
+}  # fmt: skip
+
+
+@pytest.mark.parametrize(("entry", "resolved"), [("r2e_gym", True), ("swemer_v1", False)])
+def test_entry_verify_route_returns_the_grade_and_the_unoffered_tool_calls(monkeypatch, entry, resolved):
+    """Through the server's own app: /verify still reaches verify, not the tool route, and its response keeps the
+    grade (resolved or not) next to the new fields."""
+    base, response_model, config_model, server_model, task = ENTRIES[entry]
+
+    async def grade(self, request, body):
+        return response_model.model_validate(
+            body.model_dump() | GRADE | {"reward": float(resolved), "resolved": resolved}
+        )
+
+    monkeypatch.setattr(base, "verify", grade)
+    # swemer_v1 reads the global config at start; without one it would parse pytest's own arguments.
+    monkeypatch.setattr(swemer_v1_app, "get_global_config_dict", dict)
+    config = config_model(
+        host="0.0.0.0", port=8080, entrypoint="", name="swe_toolswap", sandbox_provider="docker", sandbox_config={}
+    )
+    server = server_model(config=config, server_client=MagicMock(spec=ServerClient))
+    body = task | {
+        "responses_create_params": {"input": ROW["input"], "tools": CLAUDE_TOOLS},
+        "response": {"id": "resp_1", "created_at": 0, "model": "", "object": "response", "output": OUTPUT,
+                     "parallel_tool_calls": True, "tool_choice": "auto", "tools": CLAUDE_TOOLS},
+    }  # fmt: skip
+    reply = TestClient(server.setup_webserver()).post("/verify", json=body)
+    assert reply.status_code == 200, reply.text
+    result = reply.json()
+    assert (result["reward"], result["resolved"], result["mask_sample"]) == (float(resolved), resolved, False)
+    assert (result["tool_call_count"], result["tool_not_offered_count"], result["argument_not_offered_count"]) == (
+        6,
+        2,
+        1,
+    )
+    assert [(c["output_index"], c["call_id"], c["reason"]) for c in result["unoffered_tool_calls"]] == [
+        (2, "c2", "tool_not_offered"),
+        (3, "c3", "tool_not_offered"),
+        (4, "c4", "argument_not_offered"),
+    ]
+
+
+class ModeSandbox:
+    """stat answers the file's mode (exit 1 for a missing file); uploads are recorded."""
+
+    def __init__(self, modes: dict[str, str]) -> None:
+        self.modes, self.commands, self.uploads = modes, [], []
+
+    async def exec(self, command, *, cwd=None, timeout_s=None):
+        self.commands.append(command)
+        path = command.rsplit(" ", 1)[-1]
+        if "stat -c %a" in command:
+            found = path in self.modes
+            return SimpleNamespace(
+                stdout=self.modes.get(path, ""), stderr="", return_code=0 if found else 1, error_type=None
+            )
+        return SimpleNamespace(stdout="", stderr="", return_code=0, error_type=None)
+
+    async def upload(self, local, remote):
+        self.uploads.append(remote)
+
+
+def test_write_keeps_the_file_mode_and_new_files_get_0644():
+    sandbox = ModeSandbox({"/repo/run.sh": "755"})
+    ops = AsyncSandboxOps(sandbox)
+    asyncio.run(ops.write_bytes("/repo/run.sh", b"echo\n"))
+    asyncio.run(ops.write_bytes("/repo/new.py", b"x = 1\n"))
+    assert sandbox.uploads == ["/repo/run.sh", "/repo/new.py"]
+    assert [c for c in sandbox.commands if c.startswith("chmod")] == [
+        "chmod 755 /repo/run.sh",
+        "chmod 644 /repo/new.py",
+    ]
