@@ -246,7 +246,12 @@ def test_cicd_main_wires_preflight_cpu_and_gpu_workflows() -> None:
     assert "      send_notification:" in workflow
     assert "  contents: read\n" in workflow
     assert "  pull-requests: read\n" in workflow
-    assert "id-token:" not in workflow
+    assert workflow.count("id-token:") == 1
+    assert _cicd_main_jobs()["pre-flight"]["permissions"] == {
+        "contents": "read",
+        "pull-requests": "read",
+        "id-token": "write",
+    }
     assert "uses: ./.github/workflows/unit-tests.yml" in workflow
     assert workflow.count("base-ref: ${{ needs.pre-flight.outputs.base_ref }}") == 2
     assert "uses: ./.github/actions/classify-changes" in workflow
