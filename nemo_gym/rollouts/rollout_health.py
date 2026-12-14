@@ -42,8 +42,8 @@ from nemo_gym.rollouts.health.checks import (
     PayloadUnavailable,
     _bind_policy_call_views,
     _canonical_trajectory,
-    _ended_on_failed_call,
-    _ended_on_model_outcome,
+    _ended_on_failed_call,  # noqa: F401  (recorded at this path by test_moved_paths)
+    _failed_endings,
     _is_failed,
     _is_failed_attempt,
     _is_length_refusal,
@@ -354,12 +354,11 @@ def _evaluate_record(
     duplicated = sum(count - 1 for count in Counter(identities).values() if count > 1)
     transcript_prompt, transcript_completion, _ = _transcript_tokens(record)
     # Counted only where `rollout_ended_on_failed_model_call` could judge: a model whose conversations cannot be
-    # compared leaves that check unobserved, and the count leaves it out (`_ended_on_failed_call`).
+    # compared leaves that check unobserved, and the counts leave it out (`_failed_endings`).
     verifier_calls = _verifier_calls(trajectory if trajectory_observed else {}, calls)
-    ended_on_error = model_calls_observed and _ended_on_failed_call(calls, record, owned_bindings, verifier_calls)
-    ended_on_model_outcome = model_calls_observed and _ended_on_model_outcome(
-        calls, record, owned_bindings, verifier_calls
-    )
+    endings = _failed_endings(calls, record, owned_bindings, verifier_calls) if model_calls_observed else []
+    ended_on_error = not all(endings)
+    ended_on_model_outcome = bool(endings) and all(endings)
 
     return RolloutDigest(
         task_index=task_index,

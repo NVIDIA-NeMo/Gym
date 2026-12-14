@@ -2104,20 +2104,22 @@ def _budget_cut_episode(
     metadata: dict[str, str] | None = None,
     verifier_timeouts: Any = None,
     stop_reason: str | None = None,
+    source: str = "opencode",
 ):
-    """A run whose top-level invocations, one per ``(activation_id, error_type)``, ended as given."""
+    """A run whose root invocations, one per ``(activation_id, error_type)``, ended as given."""
     environment, client = _environment_server()
     response = _agent_response().model_dump(mode="json")
     response.update(status=status, metadata={"agent_timeout_sec": "1800.0"} if metadata is None else metadata)
     client.responses[2] = _Response(response)
     close_body = orjson.loads(client.responses[3].body)
     close_body["agent_observations"] = {
-        "source": "opencode",
+        "source": source,
         "records": [
             {
                 "kind": "agent_invocation",
                 "invocation_id": f"root-{activation}",
                 "activation_id": activation,
+                "status": "incomplete",
                 "error_type": error_type,
                 **({"stop_reason": stop_reason} if stop_reason else {}),
             }
@@ -2137,7 +2139,7 @@ def _budget_cut_episode(
 @pytest.mark.parametrize("activation", [1, None], ids=["stepped-session", "plain-session"])
 async def test_a_run_cut_at_its_agent_budget_is_scored_with_a_model_outcome_timeout(activation: int | None) -> None:
     """The row names the cut, so rollout health counts the timeout and does not flag the call it cancelled. A plain
-    OpenCode session records its top-level invocation without an activation id."""
+    OpenCode session records its root invocation without an activation id."""
     from nemo_gym.rollouts.health.checks import _has_model_outcome_timeout
     from nemo_gym.rollouts.health.timeouts import TimeoutEvent, _timeout_events
 
@@ -2151,7 +2153,7 @@ async def test_a_run_cut_at_its_agent_budget_is_scored_with_a_model_outcome_time
     assert row["timeouts"] == [
         {
             "event_id": f"{result.episode_id.capture_key}:agent-budget",
-            "limit": "agent.timeout_sec",
+            "limit": "agent_timeout_sec",
             "enforcer": environment.config.agent_server.name,
             "evidence": "internal",
             "model_outcome": True,
@@ -2165,13 +2167,54 @@ async def test_a_run_cut_at_its_agent_budget_is_scored_with_a_model_outcome_time
     assert _has_model_outcome_timeout(row)
 
 
+@pytest.mark.parametrize(
+    ("budget", "configured_s"),
+    [("1800", 1800.0), ("0", 0.0), ("inf", None), ("nan", None), ("-1", None), ("soon", None), (None, None)],
+)
+async def test_the_budget_event_states_only_a_valid_configured_budget(budget: str | None, configured_s) -> None:
+    metadata = {} if budget is None else {"agent_timeout_sec": budget}
+    environment = _budget_cut_episode(roots=[(1, "timeout")], metadata=metadata)
+
+    result = await environment.run_request(_request())
+
+    [event] = result.result.model_dump(mode="json")["timeouts"]
+    assert event.get("configured_s") == configured_s
+    assert event["model_outcome"] is True
+
+
 async def test_a_stirrup_wall_time_stop_is_not_taken_as_a_budget_cut() -> None:
-    """Stirrup reports any SIGTERM without a stop marker as ``wall_time``, also one that came before its deadline."""
-    environment = _budget_cut_episode(roots=[], metadata={"stop_reason": "wall_time", "agent_timeout_sec": "12600"})
+    """Stirrup reports any SIGTERM without a stop marker as ``wall_time``, also one that came before its deadline. Its
+    root invocation is ``incomplete`` with no ``error_type``, so the reply's ``stop_reason`` is never read."""
+    environment = _budget_cut_episode(
+        roots=[(None, None)], metadata={"stop_reason": "wall_time", "agent_timeout_sec": "12600"}, source="stirrup"
+    )
 
     result = await environment.run_request(_request())
 
     assert "timeouts" not in result.result.model_dump(mode="json")
+
+
+@pytest.mark.parametrize(
+    ("source", "stop_reason"),
+    [
+        ("opencode", None),
+        ("claude_code", None),
+        ("qwen_code", None),
+        ("droid", "timeout"),
+        ("terminus_2", "wall_time"),
+    ],
+)
+async def test_each_harness_that_writes_the_budget_cut_shape_gets_the_event(
+    source: str, stop_reason: str | None
+) -> None:
+    """These harnesses write ``error_type: timeout`` on the root only when their supervisor ended the run at its
+    deadline, and mark a stop the session confirmed; only OpenCode runs a checkpoint pause that can expire."""
+    environment = _budget_cut_episode(roots=[(None, "timeout")], stop_reason=stop_reason, source=source)
+
+    result = await environment.run_request(_request())
+
+    [event] = result.result.model_dump(mode="json")["timeouts"]
+    assert event["model_outcome"] is True
 
 
 async def test_a_verifier_timeout_event_is_kept_beside_the_agent_budget_cut() -> None:
@@ -2222,7 +2265,7 @@ async def test_a_run_not_cut_at_its_agent_budget_carries_no_timeout_event(
     ids=["stop-request", "task-end-stop"],
 )
 async def test_a_run_a_stop_ended_is_not_a_budget_cut(stop: dict[str, str]) -> None:
-    """A stopped harness can record its top-level invocation as timed out; the stop, not the budget, ended it."""
+    """A stopped harness can record its root invocation as timed out; the stop, not the budget, ended it."""
     environment = _budget_cut_episode(roots=[(1, "timeout")], metadata={"agent_timeout_sec": "1800.0"} | stop)
 
     result = await environment.run_request(_request())
@@ -2246,7 +2289,7 @@ async def test_only_the_last_activation_of_a_continued_session_names_the_cut() -
     result = await environment.run_request(_request())
 
     [event] = result.result.model_dump(mode="json")["timeouts"]
-    assert event["limit"] == "agent.timeout_sec"
+    assert event["limit"] == "agent_timeout_sec"
 
 
 @pytest.mark.parametrize("raw", ["not valid JSON", '{"failure_kind":"unregistered_error"}'])

@@ -1924,6 +1924,26 @@ def test_task_repository_project_config_follows_the_session_setting(setup, proje
     assert "OPENCODE_CONFIG_CONTENT" in payload["env"]
 
 
+def test_a_pause_that_expired_after_opencode_exited_leaves_the_root_unlabelled(setup, tmp_path):
+    """In hold mode the supervisor does not watch OpenCode during a pause: OpenCode can exit 0 in it, and the pause
+    then expires with ``timed_out: false``. The run ended by itself, so its root gets no ``pause_expired``."""
+    agent, sandbox = setup
+    sandbox.result["pause_expired"] = True
+    capture_observations(sandbox, tmp_path)
+    with TestClient(agent.setup_webserver()) as client:
+        created = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json"))
+        session_id = created.json()["agent_session_id"]
+        result = client.post("/ng-rollout/opencode-smoke-a2/v1/responses", json={"input": "task"})
+        assert result.json()["status"] == "completed"
+        closed = client.post("/v1/agent_sessions/close", json=close_body(session_id))
+    invocation = next(
+        record for record in closed.json()["agent_observations"]["records"] if record["kind"] == "agent_invocation"
+    )
+    assert invocation["status"] == "completed"
+    assert invocation.get("error_type") is None
+    assert invocation.get("stop_reason") is None
+
+
 @pytest.mark.parametrize("kind", ["error", "timeout", "length", "timeout_after_length", "timeout_pause_expired"])
 def test_partial_output_survives_model_failure_and_timeout(setup, kind, tmp_path):
     agent, sandbox = setup

@@ -14,8 +14,9 @@
 # limitations under the License.
 """``run.stats.timeouts``: which rollouts ran out of time, and where their time went.
 
-The section is a report. It changes no row, reward, score or health verdict, and
-``gym eval health-check`` recomputes it from the saved rows.
+The section is a report. It changes no row, reward or score, and ``gym eval health-check`` recomputes it from the
+saved rows. A row's own events are read by the health checks too: a model-outcome timeout event keeps
+``rollout_ended_on_failed_model_call`` from flagging the call its limit cancelled.
 
 A rollout counts as timed out on one of two kinds of evidence:
 
@@ -59,9 +60,10 @@ class TimeoutEvent(BaseModel):
 
     An event listed twice keeps its ``event_id``, so one firing counts once.
 
-    ``model_outcome`` marks a limit that is part of the task, such as the agent's own time budget: the producer scores
-    the rollout like any other answer, so ``rollout_ended_on_failed_model_call`` does not flag the cancelled call the
-    limit cut.
+    ``model_outcome`` marks a model-outcome timeout event: a limit that is part of the task, such as the agent's own
+    time budget. The producer scores the rollout like any other answer, so ``rollout_ended_on_failed_model_call``
+    does not flag the cancelled call the limit cut. The key is left out of the dump when false, so other events keep
+    their wire shape.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -73,7 +75,7 @@ class TimeoutEvent(BaseModel):
     configured_s: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
     elapsed_s: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
     fired_at: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
-    model_outcome: bool = False
+    model_outcome: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class LegacySignal(NamedTuple):

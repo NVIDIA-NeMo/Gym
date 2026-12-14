@@ -3665,7 +3665,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                     record.error_type = "server_error"
                 elif graded_error is not None:
                     record.error_type = "timeout" if result["timed_out"] else "agent_error"
-                if result is not None and result.get("pause_expired"):
+                if result is not None and result["timed_out"] and result.get("pause_expired"):
                     # The supervisor ended it as at its time limit because a checkpoint pause outlived --max-pause.
                     record.stop_reason = "pause_expired"
         cancelled = isinstance(failure, asyncio.CancelledError)

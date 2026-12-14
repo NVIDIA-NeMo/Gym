@@ -2224,12 +2224,15 @@ HTTP_503 = {
 }
 BUDGET_EVENT = {
     "event_id": "agent-budget",
-    "limit": "agent.timeout_sec",
+    "limit": "agent_timeout_sec",
     "enforcer": "opencode_agent",
     "evidence": "internal",
     "configured_s": 1800.0,
     "model_outcome": True,
 }
+BUDGET_EVENT_WITHOUT_THE_KEY = {key: value for key, value in BUDGET_EVENT.items() if key != "model_outcome"}
+# Marked cancelled only in the response status, as some clients record an aborted stream.
+CANCELLED_STATUS_ONLY = {"status_code": None, "error_category": None, "response": None, "response_status": "cancelled"}
 
 
 def _ended_on(tmp_path: Path, ending: dict, **typed_events: list[dict]):
@@ -2239,7 +2242,24 @@ def _ended_on(tmp_path: Path, ending: dict, **typed_events: list[dict]):
     return run_health_checks(_write_fixture(tmp_path, [(record, [succeeded, last])]), workers=1)
 
 
-@pytest.mark.parametrize("ending", [BUDGET_CUT, BUDGET_CUT_NO_STATUS], ids=["status-200", "no-status"])
+def test_only_a_model_outcome_event_dumps_the_model_outcome_key() -> None:
+    """Other producers dump their events with ``exclude_none``; a false ``model_outcome`` must not change their wire
+    shape, which a reader from before the field rejects (``extra="forbid"``)."""
+    from nemo_gym.rollouts.health.timeouts import TimeoutEvent
+
+    plain = {"event_id": "e1", "limit": "model_request", "enforcer": "policy_model", "evidence": "internal"}
+
+    assert TimeoutEvent(**plain, elapsed_s=1.0).model_dump(mode="json", exclude_none=True) == plain | {
+        "elapsed_s": 1.0
+    }
+    assert TimeoutEvent(**BUDGET_EVENT).model_dump(mode="json", exclude_none=True) == BUDGET_EVENT
+
+
+@pytest.mark.parametrize(
+    "ending",
+    [BUDGET_CUT, BUDGET_CUT_NO_STATUS, CANCELLED_STATUS_ONLY],
+    ids=["status-200", "no-status", "response-status-only"],
+)
 def test_a_budget_cut_with_a_model_outcome_timeout_is_counted_not_flagged(tmp_path, ending):
     """The producer scored the rollout as the model's own result and said so with a typed event."""
     result = _ended_on(tmp_path, ending, timeouts=[BUDGET_EVENT])
@@ -2257,9 +2277,19 @@ def test_a_budget_cut_with_a_model_outcome_timeout_is_counted_not_flagged(tmp_pa
     [
         (BUDGET_CUT, {}),
         (BUDGET_CUT, {"timeouts": [BUDGET_EVENT | {"model_outcome": False}]}),
+        (BUDGET_CUT, {"timeouts": [BUDGET_EVENT_WITHOUT_THE_KEY]}),
         (HTTP_503, {"timeouts": [BUDGET_EVENT]}),
+        (BUDGET_CUT | {"status_code": 503}, {"timeouts": [BUDGET_EVENT]}),
+        (BUDGET_CUT_NO_STATUS | {"error_category": "timeout"}, {"timeouts": [BUDGET_EVENT]}),
     ],
-    ids=["untyped-cut", "timeout-not-a-model-outcome", "5xx-with-a-model-outcome-timeout"],
+    ids=[
+        "untyped-cut",
+        "timeout-not-a-model-outcome",
+        "event-without-the-key",
+        "5xx-with-a-model-outcome-timeout",
+        "cancelled-with-http-503",
+        "timeout-category-without-status",
+    ],
 )
 def test_a_failed_ending_without_a_matching_typed_event_is_still_flagged(tmp_path, ending, typed_events):
     result = _ended_on(tmp_path, ending, **typed_events)
@@ -2268,6 +2298,19 @@ def test_a_failed_ending_without_a_matching_typed_event_is_still_flagged(tmp_pat
     assert "rollout_ended_on_failed_model_call" in {finding.check for finding in digest.findings}
     assert result.summary["run"]["stats"]["model_call_errors"]["ended_on_error"] == 1
     assert result.summary["run"]["stats"]["model_call_errors"]["ended_on_model_outcome"] == 0
+
+
+def test_a_rollout_with_the_event_and_no_failed_ending_counts_under_neither(tmp_path):
+    first = _call(model_call_id="first", started_at=1.0)
+    last = _call(model_call_id="last", started_at=2.0, response_id="r2")
+    record = _owned_attempts(first, last) | {"timeouts": [BUDGET_EVENT]}
+    result = run_health_checks(_write_fixture(tmp_path, [(record, [first, last])]), workers=1)
+    [digest] = result.rollouts
+
+    assert digest.ended_on_error is False
+    assert digest.ended_on_model_outcome is False
+    assert result.summary["run"]["stats"]["model_call_errors"]["ended_on_model_outcome"] == 0
+    assert result.summary["run"]["stats"]["timeouts"]["timed_out"] == 1
 
 
 def test_a_typed_ending_beside_an_untyped_one_counts_once_as_an_error(tmp_path):
@@ -2401,6 +2444,68 @@ def test_another_caller_on_the_agents_model_server_leaves_the_cut_unexcused(tmp_
     assert digest.ended_on_error is True
     assert digest.ended_on_model_outcome is False
     assert result.summary["run"]["stats"]["timeouts"]["timed_out"] == 1
+
+
+_TASK_OPENING = {"instructions": _SHARED_OPENING, "input": "solve the task"}
+_SUBAGENT_OPENING = {"instructions": "You summarize a session.", "input": "summarize"}
+
+
+def _unbound_cut_beside_bound_calls(case: str) -> tuple[list[dict], list[dict]]:
+    """The calls the agent's turns bind, and every call on the agent's model server, ending on an unbound cut."""
+    policy = {"model_ref": {"type": "responses_api_models", "name": "policy"}}
+    cut = {"tokens_in": None, "tokens_out": None, **BUDGET_CUT}
+    bound = _call(model_call_id="p1", started_at=1.0, request=_TASK_OPENING, client_session_id="agent", **policy)
+    if case == "another-session-with-the-same-opening":
+        unbound = _call(model_call_id="u1", started_at=2.0, request=_TASK_OPENING, client_session_id="other", **policy)
+        return [bound], [bound, unbound | cut]
+    subagent = _call(
+        model_call_id="q1",
+        started_at=1.5,
+        response_id="r2",
+        request=_SUBAGENT_OPENING,
+        client_session_id="summary",
+        **policy,
+    )
+    unbound = _call(model_call_id="u1", started_at=2.0, request=_TASK_OPENING, client_session_id="agent", **policy)
+    return [bound, subagent], [bound, subagent, unbound | cut]
+
+
+def test_an_unbound_cut_in_another_session_with_the_agents_opening_stays_flagged(tmp_path):
+    """Two agents can share instructions: a captured session tells their conversations apart."""
+    owned, calls = _unbound_cut_beside_bound_calls("another-session-with-the-same-opening")
+    record = _owned_attempts(*owned) | {"timeouts": [BUDGET_EVENT]}
+    [digest] = run_health_checks(_write_fixture(tmp_path, [(record, calls)]), workers=1).rollouts
+
+    assert "rollout_ended_on_failed_model_call" in {finding.check for finding in digest.findings}
+    assert digest.ended_on_model_outcome is False
+
+
+def test_an_unbound_cut_that_continues_a_bound_conversation_is_excused(tmp_path):
+    """The chain holds two conversations the agent's turns own; the cut continues one of them without a binding."""
+    owned, calls = _unbound_cut_beside_bound_calls("continues-a-bound-conversation")
+    record = _owned_attempts(*owned) | {"timeouts": [BUDGET_EVENT]}
+    [digest] = run_health_checks(_write_fixture(tmp_path, [(record, calls)]), workers=1).rollouts
+
+    assert "rollout_ended_on_failed_model_call" not in {finding.check for finding in digest.findings}
+    assert digest.ended_on_model_outcome is True
+
+
+def test_an_unbound_chain_saved_without_requests_stays_flagged(tmp_path):
+    """No call is bound and no request was saved, so nothing shows the chain is one conversation."""
+    policy = {"model_ref": {"type": "responses_api_models", "name": "policy_model"}, "request": None}
+    calls = [
+        _call(model_call_id="p1", started_at=1.0, **policy),
+        _call(model_call_id="p2", started_at=2.0, tokens_in=None, tokens_out=None, **policy, **BUDGET_CUT),
+    ]
+    record = _record(0, 0, refs=[], include_turn=False) | {
+        "ng_policy_model_server": "policy_model",
+        "timeouts": [BUDGET_EVENT],
+    }
+    record["ng_trajectory"]["gaps"] = [{"code": "model_call_ownership_unavailable", "detail": "capture:p1"}]
+    [digest] = run_health_checks(_write_fixture(tmp_path, [(record, calls)]), workers=1).rollouts
+
+    assert "rollout_ended_on_failed_model_call" in {finding.check for finding in digest.findings}
+    assert digest.ended_on_model_outcome is False
 
 
 def test_an_agent_cut_its_turn_binds_is_excused_without_request_payloads(tmp_path):

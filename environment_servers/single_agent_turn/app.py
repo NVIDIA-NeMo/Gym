@@ -7,7 +7,6 @@ import asyncio
 import functools
 import json
 import logging
-import math
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from time import time
@@ -82,6 +81,7 @@ from nemo_gym.core import (
 )
 from nemo_gym.core.failure_kinds import PROVIDER_CREDENTIALS_REJECTED
 from nemo_gym.metrics import add_perf_metrics
+from nemo_gym.rollouts.health.timeouts import TimeoutEvent
 from nemo_gym.sandbox import SandboxAccess
 from nemo_gym.server_runtime import (
     ATTEMPT_SANDBOX_BLOCKS,
@@ -1724,31 +1724,32 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
         observations: AgentObservationBundle | None,
         verification: SingleAgentTurnResult,
     ) -> SingleAgentTurnResult:
-        """``verification`` plus a ``TimeoutEvent`` with ``model_outcome: true`` when the harness stopped the run at
-        its own time budget.
+        """``verification`` plus a model-outcome timeout event when the harness stopped the run at its own time
+        budget (`_agent_budget_cut`).
 
-        The cut cancels the model call in flight, and the run is scored like any other answer. The event lets rollout
-        health count the timeout and not flag that call. Timeout events the verifier returned are kept.
+        A model call still in flight is cancelled, and the run is scored like any other answer. The event lets rollout
+        health count the timeout and not flag that call. Its ``limit`` names the reply's ``agent_timeout_sec``, the
+        budget the harness enforced. Timeout events the verifier returned are kept.
         """
         if not _agent_budget_cut(response, observations):
             return verification
-        event: dict[str, Any] = {
+        fields: dict[str, Any] = {
             "event_id": f"{request.episode_id.capture_key}:agent-budget",
-            "limit": "agent.timeout_sec",
+            "limit": AGENT_TIMEOUT_METADATA_KEY,
             "enforcer": self.config.agent_server.name,
             "evidence": "internal",
             "model_outcome": True,
         }
         try:
-            configured_s = float((response.metadata or {}).get(AGENT_TIMEOUT_METADATA_KEY))
-        except (TypeError, ValueError):
-            configured_s = None
-        if configured_s is not None and math.isfinite(configured_s) and configured_s >= 0:
-            event["configured_s"] = configured_s
+            event = TimeoutEvent(**fields, configured_s=(response.metadata or {}).get(AGENT_TIMEOUT_METADATA_KEY))
+        except ValidationError:
+            # A budget the reply does not state as a finite, non-negative number is left out.
+            event = TimeoutEvent(**fields)
         existing = (verification.model_extra or {}).get("timeouts")
         # A malformed value stays one entry, which rollout health counts as an invalid event.
         timeouts = existing if isinstance(existing, list) else [] if existing is None else [existing]
-        return verification.model_copy(update={"timeouts": [*timeouts, event]})
+        dumped = event.model_dump(mode="json", exclude_none=True)
+        return verification.model_copy(update={"timeouts": [*timeouts, dumped]})
 
     def _skipped_verification_reward(self) -> float | None:
         """The fixed reward that replaces /verify, or None to verify.
@@ -1839,10 +1840,12 @@ def _reply_without_run(params: Any) -> NeMoGymResponse:
 
 
 def _agent_budget_cut(response: NeMoGymResponse, observations: AgentObservationBundle | None) -> bool:
-    """Whether the harness stopped the run at its own time budget: OpenCode's top-level invocation with
-    ``error_type: timeout``, which its supervisor sets only when the run reached its deadline. A continued session's
-    observations hold every activation; only the last one's invocation counts. A run a stop ended is not a budget cut,
-    nor one OpenCode's supervisor ended because a checkpoint pause expired (``stop_reason: pause_expired``).
+    """Whether the harness stopped the run at its own time budget.
+
+    That is an ``incomplete`` reply with no stop marker (``ng_rollout_stop``, ``ng_task_end_stop``) whose root
+    invocation, in the last activation, has ``error_type: timeout`` and no ``stop_reason: pause_expired``. A harness
+    writes that shape only when its supervisor ended the run at its deadline: a stop the session confirmed carries
+    ``ng_rollout_stop``, and an expired checkpoint pause carries ``stop_reason: pause_expired``.
     """
     metadata = response.metadata or {}
     if (
