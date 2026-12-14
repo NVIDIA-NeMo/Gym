@@ -405,6 +405,10 @@ class Molmo2VideoTrackVerifier:
 
 
 class Molmo2VideoTrackResourcesServer(Molmo2VideoTrackVerifier, SimpleResourcesServer):
+    # Each verification scores the predicted points against the request's object masks: there is no session state to
+    # export, and a checkpoint can re-run a verification after a crash instead of waiting for it.
+    checkpoint_mode = "stateless"
+    checkpoint_verify = "replay"
     config: Molmo2VideoTrackResourcesServerConfig
 
     def compute_metrics(self, tasks: list[list[dict[str, Any]]]) -> dict[str, Any]:
