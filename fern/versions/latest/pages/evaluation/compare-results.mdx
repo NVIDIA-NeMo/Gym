@@ -126,7 +126,8 @@ Supply every checkpoint you considered, including any you dropped after an earli
 ```bash
 gym eval compare \
     --baseline '[base1/rollouts.jsonl,base2/rollouts.jsonl]' \
-    --candidates '[a/rollouts.jsonl,b/rollouts.jsonl,[c1/rollouts.jsonl,c2/rollouts.jsonl],d/rollouts.jsonl,e/rollouts.jsonl]'
+    --candidates '[a/rollouts.jsonl,b/rollouts.jsonl,[c1/rollouts.jsonl,c2/rollouts.jsonl],d/rollouts.jsonl,e/rollouts.jsonl]' \
+    --output-dir screening
 ```
 
 Gym ranks the supplied checkpoints by their unrounded scores, picks the first in an exact tie, and lists ties and exclusions. If every supplied checkpoint lacks a finite reward score, choosing one requires a metric with scores. For example, use `--minimize mean/output_tokens` to select the shortest answers on average. A file with one aggregate entry uses it automatically, even if names differ across files. For other files, see the [agent selection options](/main/reference/cli-commands#gym-eval-compare).
@@ -150,6 +151,20 @@ The calculation models each checkpoint’s measurement error as an independent n
 | Two competitors from a screen of eight | `6` | Compare the best supplied checkpoint, or both with `--all-candidates`. Use both supplied SEs and their median for each of the six missing checkpoints. |
 
 A positive count starts a screen even with a single supplied checkpoint. The default metric is `mean/reward`. In the JSON report, `selection.competed` counts supplied checkpoints with eligible scores. Add the number passed to `--candidates-without-runs` to get the screen size used for the bias estimate. If the screen includes multiple checkpoints and a supplied checkpoint with a score lacks an SE, Gym names it and marks the bias unavailable.
+
+### Confirm the selected checkpoint
+
+How much of C’s observed gain repeats? Keep C fixed and collect fresh repeats for both C and the same baseline. Pass those runs and the screening JSON to `compare`. The report reads the selection metric from the JSON.
+
+```bash
+gym eval compare \
+    --baseline fresh/base/rollouts.jsonl \
+    --candidates fresh/c/rollouts.jsonl \
+    --screening-report screening/compare_report.json \
+    --output-dir confirmation
+```
+
+Both deltas are candidate minus baseline. **Drop** is screening delta minus confirmation delta, including when lower scores are better. For example, if C’s gain falls from **+2.9** to **+1.0 points**, the drop is **+1.9 points**. NeMo Gym checks for reused screening input paths. Collect independent repeats even when files have different names.
 
 ## Read the Report
 

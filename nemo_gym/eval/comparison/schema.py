@@ -129,6 +129,9 @@ class ComparisonConfig(BaseNeMoGymCLIConfig):
         default=None, description="Select the checkpoint with the highest metric value."
     )
     minimize: _Nonblank | None = Field(default=None, description="Select the checkpoint with the lowest metric value.")
+    screening_report: Path | None = Field(
+        default=None, description="Screening comparison JSON to confirm on fresh runs."
+    )
 
     agent_name: Optional[str] = Field(
         default=None,
@@ -233,6 +236,11 @@ class ComparisonConfig(BaseNeMoGymCLIConfig):
                 self.pooled_candidate_rollouts_jsonl_fpaths = runs
                 self.candidate_rollouts_jsonl_fpaths = []
         candidate_groups = self.candidate_groups
+        if self.screening_report is not None and (candidate_groups is not None or self.all_candidates):
+            raise ValueError(
+                "--screening-report confirms one fixed candidate using the recorded selection metric. "
+                "Supply one checkpoint and omit --maximize, --minimize, --all-candidates and --candidates-without-runs."
+            )
         if self.baseline_rollouts_jsonl_fpaths is None:
             if self.baseline_aggregate_metrics_fpaths is not None or self.baseline_agent_names is not None:
                 raise ValueError("baseline_aggregate_metrics_fpaths and baseline_agent_names require --baseline-runs.")
@@ -456,6 +464,16 @@ class CheckpointSelection(BaseModel):
         ]
 
 
+class CheckpointConfirmation(BaseModel):
+    """Observed deltas for the selection metric, in its original units."""
+
+    screening_report: Path
+    metric: str
+    screening_delta: float
+    confirmation_delta: float
+    drop: float
+
+
 class ComparisonResult(BaseModel):
     """The machine-readable artifact written as `compare_report.json`."""
 
@@ -477,3 +495,19 @@ class ComparisonResult(BaseModel):
     warnings: List[str] = Field(default_factory=list)
     selection: CheckpointSelection | None = Field(default=None, exclude_if=lambda value: value is None)
     selection_unavailable_reason: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    confirmation: CheckpointConfirmation | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    def input_paths(self) -> set[Path]:
+        """Resolved input artifacts, including every screened checkpoint and pooled source."""
+        paths = {
+            path.resolve()
+            for run in (self.baseline, *self.candidates)
+            for source in (run.sources or [run])
+            for path in (source.rollouts_jsonl_fpath, source.aggregate_metrics_fpath)
+        }
+        if self.selection is not None:
+            for candidate in self.selection.candidates:
+                paths.update(path.resolve() for path in (*candidate.run_paths, *candidate.aggregate_metrics_paths))
+        if self.confirmation is not None:
+            paths.add(self.confirmation.screening_report.resolve())
+        return paths

@@ -29,6 +29,7 @@ from nemo_gym.eval.comparison.diff import _comparison_value
 from nemo_gym.eval.comparison.schema import (
     MAX_FLIPS_SHOWN,
     AgentComparison,
+    CheckpointConfirmation,
     ComparisonResult,
     FlipSummary,
     MetricRow,
@@ -45,6 +46,12 @@ MARKDOWN_REPORT_NAME = "compare_report.md"
 JSON_REPORT_NAME = "compare_report.json"
 
 MISSING = "—"
+_CONFIRMATION_COLUMNS = (
+    "Selection metric",
+    "Screening delta",
+    "Confirmation delta",
+    "Drop (screening − confirmation)",
+)
 
 
 def _confidence_percent(confidence_level: float) -> str:
@@ -81,6 +88,14 @@ def _fmt_signed(value: Optional[float]) -> str:
     if value is None:
         return MISSING
     return f"{value:+.4f}" if abs(value) < 10 else f"{value:+.2f}"
+
+
+def _confirmation_deltas(confirmation: CheckpointConfirmation) -> tuple[str, str, str]:
+    return (
+        _fmt_signed(confirmation.screening_delta),
+        _fmt_signed(confirmation.confirmation_delta),
+        _fmt_signed(confirmation.drop),
+    )
 
 
 def _fmt_ci(value: Optional[MetricValue]) -> str:
@@ -416,6 +431,14 @@ def render_markdown(result: ComparisonResult) -> str:
         lines += provenance
     if selection_lines := _selection_lines(result, markdown=True):
         lines += ["### Checkpoint selection", "", "\n\n".join(selection_lines), ""]
+    if confirmation := result.confirmation:
+        row = [f"`{confirmation.metric}`", *_confirmation_deltas(confirmation)]
+        lines += [
+            "## Checkpoint confirmation",
+            "",
+            *_table(_CONFIRMATION_COLUMNS, ["---", "---:", "---:", "---:"], [row]),
+            "",
+        ]
     lines += _pooled_source_tables(result)
     if result.baseline.sources or any(run.sources for run in result.candidates):
         lines.append("")
@@ -507,15 +530,7 @@ def write_reports(result: ComparisonResult, output_dir: Path, report_format: str
     except OSError as e:
         raise ConfigError(f"Cannot write to --output-dir '{output_dir}': {e}") from e
 
-    inputs = {
-        path.resolve()
-        for run in (result.baseline, *result.candidates)
-        for source in (run.sources or [run])
-        for path in (source.rollouts_jsonl_fpath, source.aggregate_metrics_fpath)
-    }
-    if result.selection is not None:
-        for candidate in result.selection.candidates:
-            inputs.update(path.resolve() for path in (*candidate.run_paths, *candidate.aggregate_metrics_paths))
+    inputs = result.input_paths()
     destinations = []
     if report_format in ("md", "both"):
         destinations.append(output_dir / MARKDOWN_REPORT_NAME)
@@ -542,12 +557,18 @@ def write_reports(result: ComparisonResult, output_dir: Path, report_format: str
     return written
 
 
-def render_key_metrics_tables(result: ComparisonResult) -> List["Table"]:
-    """Render a terminal table of key metrics for each baseline and candidate comparison."""
+def render_key_metrics_tables(result: ComparisonResult) -> list["Table"]:
+    """Render the confirmation summary, when supplied, and each comparison's key metrics."""
     from rich.markup import escape
     from rich.table import Table
 
-    tables: List["Table"] = []
+    tables: list["Table"] = []
+    if confirmation := result.confirmation:
+        table = Table(_CONFIRMATION_COLUMNS[0], title="Checkpoint confirmation")
+        for column in _CONFIRMATION_COLUMNS[1:]:
+            table.add_column(column, justify="right")
+        table.add_row(escape(confirmation.metric), *_confirmation_deltas(confirmation))
+        tables.append(table)
     for comparison in result.comparisons:
         title = f"Key metrics — {comparison.baseline_agent}"
         if result.selection is not None or comparison.candidate_index is not None:
