@@ -2313,6 +2313,19 @@ def test_a_rollout_with_the_event_and_no_failed_ending_counts_under_neither(tmp_
     assert result.summary["run"]["stats"]["timeouts"]["timed_out"] == 1
 
 
+@pytest.mark.parametrize(("timeouts", "ended_on_error"), [([], True), ([BUDGET_EVENT], False)])
+def test_the_recorded_ended_on_failed_call_agrees_with_the_summary(tmp_path, timeouts, ended_on_error):
+    """`_ended_on_failed_call` stays importable at its recorded paths and answers as `ended_on_error` counts."""
+    first = _call(model_call_id="p1", started_at=1.0)
+    last = _call(model_call_id="p2", started_at=2.0, tokens_in=None, tokens_out=None, **BUDGET_CUT)
+    record = _owned_attempts(first, last) | {"timeouts": timeouts}
+    owned = health_checks._bind_policy_call_views(record["ng_trajectory"], [first, last])[1]
+
+    assert health._ended_on_failed_call([first, last], record, owned) is ended_on_error
+    result = run_health_checks(_write_fixture(tmp_path, [(record, [first, last])]), workers=1)
+    assert result.summary["run"]["stats"]["model_call_errors"]["ended_on_error"] == int(ended_on_error)
+
+
 def test_a_typed_ending_beside_an_untyped_one_counts_once_as_an_error(tmp_path):
     """Two models end on failed calls and the row's event accounts for one: the rollout is flagged, and the run
     counts it under ended_on_error only, never under both."""

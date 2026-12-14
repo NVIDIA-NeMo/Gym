@@ -934,9 +934,7 @@ def _verifier_calls(trajectory: dict[str, Any], calls: Sequence[dict[str, Any]])
             by_response[(*key, str(call["response_id"]))].append(id(call))
     owned: set[int] = set()
     for invocation in trajectory.get("verifier_invocations") or []:
-        for reference in (invocation.get("model_calls") if isinstance(invocation, dict) else None) or []:
-            if not isinstance(reference, dict):
-                continue
+        for reference in invocation.get("model_calls") or []:
             if reference.get("model_call_id"):
                 owned.update(by_call_id.get(str(reference["model_call_id"]), ()))
             ref = reference.get("model_ref")

@@ -32,9 +32,11 @@ from nemo_gym.config.global_config import (
 )
 from nemo_gym.metrics.reward_profile import compute_aggregate_metrics
 from nemo_gym.models.model_call_capture import CaptureStore
+from nemo_gym.rollouts.health.checks import _has_model_outcome_timeout
 from nemo_gym.rollouts.health.timeouts import (
     ELAPSED_S_KEY,
     LEGACY_TIMEOUT_SIGNALS,
+    _timeout_events,
     export_keys,
     read_rollout_timing,
     summarize_timeouts,
@@ -49,6 +51,7 @@ from nemo_gym.rollouts.rollout_collection import (
 from nemo_gym.rollouts.rollout_health import health_check_run_dir
 from nemo_gym.rollouts.trajectory_builder import _attach_trajectory_record
 from nemo_gym.utils.path_utils import failures_path_for
+from tests.helpers.single_agent_turn import _agent_response, _environment_server, _request, _Response
 from tests.unit_tests.rollouts.test_rollout_collection import (  # noqa: F401 - fixture
     FakeResponse,
     empty_global_config,
@@ -903,3 +906,36 @@ def test_interrupted_tool_label_does_not_change_timeout_health(status):
     actual = timed_out_row(tools=[{"status": status, "started_at": T0}])
     assert section(actual) == section(baseline)
     assert read_rollout_timing(actual).timed_out
+
+
+@pytest.mark.parametrize(("budget", "configured_s"), [("1800", 1800.0), ("inf", None)])
+async def test_the_budget_event_single_agent_turn_writes_is_a_valid_model_outcome_timeout(
+    budget, configured_s
+) -> None:
+    """The emitter and the reader ship together: the event a budget cut gets reads back as one valid timeout."""
+    environment, client = _environment_server()
+    response = _agent_response().model_dump(mode="json")
+    response.update(status="incomplete", metadata={"agent_timeout_sec": budget})
+    client.responses[2] = _Response(response)
+    close_body = orjson.loads(client.responses[3].body)
+    close_body["agent_observations"] = {
+        "source": "opencode",
+        "records": [
+            {"kind": "agent_invocation", "invocation_id": "root", "status": "incomplete", "error_type": "timeout"}
+        ],
+        "gaps": [],
+    }
+    client.responses[3] = _Response(close_body)
+    verification = orjson.loads(client.responses[4].body)
+    verification.update(response=response, reward=0.0)
+    client.responses[4] = _Response(verification)
+
+    result = await environment.run_request(_request())
+
+    row = result.result.model_dump(mode="json")
+    events, invalid = _timeout_events(row)
+    assert invalid == 0
+    assert [(event.limit, event.model_outcome, event.configured_s) for event in events] == [
+        ("agent_timeout_sec", True, configured_s)
+    ]
+    assert _has_model_outcome_timeout(row)
