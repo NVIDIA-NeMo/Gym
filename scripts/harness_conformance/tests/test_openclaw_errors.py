@@ -106,7 +106,8 @@ def test_openclaw_startup_timeout_reaches_verifier(tmp_path: Path) -> None:
     (response,) = witness["agent_responses"]
     assert response["status"] == "incomplete"
     assert response["error"] is None
-    assert "ng_agent_outcome" not in response["metadata"]
+    # Startup counts toward the task budget, so the reply names the time limit that ended it.
+    assert json.loads(response["metadata"]["ng_agent_outcome"]) == {"failure_kind": "agent_timeout"}
     assert witness["verifications"] == [{"reward": 0.0, "answer_seen": False}]
     assert not (output / "rollouts_failures.jsonl").read_text().strip()
     (rollout,) = [json.loads(line) for line in (output / "rollouts.jsonl").read_text().splitlines()]
