@@ -47,6 +47,8 @@ conversation; the policy plays the turn that answers the last user message.
   `sandbox` rows default to the 11 sandbox tools and Cline rows to Cline's tool names. Cline rows carry no function
   tools (`"tools": []` or no `tools` key).
 - `reasoning`, `instructions`, `tool_choice` and `parallel_tool_calls` are optional and passed to the policy as given.
+  The AgentArena benchmark's preparation drops `reasoning.effort`, so the policy model server's configured effort
+  applies.
   `instructions`, when present, counts as part of the system prompt, which the judge and the simulator see only when
   the harness shows it (see `show_agent_system_prompt`).
 - `agent_ref` points rollouts at the paired agent.
