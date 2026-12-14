@@ -26,12 +26,12 @@ HF_DATASET = "nvidia/Nemotron-RL-litmus-bench-v0.3"
 RELEASE_FILE = (
     "validation.jsonl",
     3056,
-    "6b5df7e331a749921530a87c9e7e47ca94fe01fac3e684751ec4eab11ad52326",  # pragma: allowlist secret
+    "7d151c289fdfc9e13c8192d75b893607d0a722747fe9c4815194e214854adf51",  # pragma: allowlist secret
 )
 TRAIN_FILE = (
     "train.jsonl",
     94335,
-    "8e873c13d90c64c7b446b2cc8ccf070844e1862e3acacd5dc8bee09690a5bf30",  # pragma: allowlist secret
+    "dbe307c3b4066ffd919344c1d3e6bdab3e214f3eadc54e57517ca9758fd3c03e",  # pragma: allowlist secret
 )
 TIER7 = "tier7_synclaw"
 TRAIN_COUNTS = {

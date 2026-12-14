@@ -73,8 +73,10 @@ and individual ADME configs allow 8,192. Tier 7 enforces each task's own budgets
 ### Tier 7 retrosynthesis
 
 `--benchmark litmus-bench/config_tier7` replaces `--benchmark synclaw_chembl_1k`.
-It uses the same 1,000 [SynFormer](https://github.com/wenhao-gao/synformer)
-ChEMBL targets (`chembl_filtered_1k.txt`) with new IDs and ordering. The release
+It uses the same 1,000 ChEMBL targets with new IDs and ordering.
+`metadata.sources[0].row_id` points to the line in
+[SynFormer's target file](https://github.com/wenhao-gao/synformer/blob/bef02bc4481adf3ed792090fc6169331d4d0553a/data/chembl_filtered_1k.txt)
+(lines 2–1001, with the header on line 1). The release
 strips isotope labels from three radiotracers because the stock lacks labelled
 building blocks. Match historical results by `canonical_target_smiles`.
 
