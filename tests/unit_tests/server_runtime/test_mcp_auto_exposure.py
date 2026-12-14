@@ -45,6 +45,7 @@ from starlette.routing import Mount
 pytest.importorskip("mcp")
 
 from nemo_gym.client.server_client import SESSION_ID_KEY, ServerClient  # noqa: E402
+from nemo_gym.server_runtime.attempt_sandbox import ResourcesPrepareSandboxRequest  # noqa: E402
 from nemo_gym.server_runtime.base_resources_server import (  # noqa: E402
     BaseResourcesServerConfig,
     BaseSeedSessionRequest,
@@ -1001,10 +1002,23 @@ def test_dispatcher_ignoring_catchall_soft_warns_instead_of_raising(caplog):
     assert "catch-all" in caplog.text
 
 
-def test_refuses_reserved_tool_name():
+def test_prepare_sandbox_is_excluded_from_mcp_tools() -> None:
+    class PreparingStore(Store):
+        async def prepare_sandbox(self, body: ResourcesPrepareSandboxRequest) -> None:
+            pytest.fail("MCP entered the preparation hook")
+
+    with _mcp(PreparingStore) as (client, token):
+        assert "prepare_sandbox" not in {tool["name"] for tool in _list(client, token)}
+        refused = _call(client, "prepare_sandbox", {}, token)
+        assert refused["isError"] and "Unknown tool" in refused["content"][0]["text"]
+        assert _payload(_call(client, "append", {"value": "ok"}, token)) == {"values": ["ok"]}
+
+
+@pytest.mark.parametrize("name", ["verify", "prepare_sandbox"])
+def test_refuses_reserved_tool_name(name: str) -> None:
     class ReservedInventory(Store):
         def mcp_tools(self, harvested, catchall):
-            return harvested + [catchall.tool("verify")]
+            return harvested + [catchall.tool(name)]
 
     server = _server(ReservedInventory)
     with pytest.raises(ValueError, match="reserved"):

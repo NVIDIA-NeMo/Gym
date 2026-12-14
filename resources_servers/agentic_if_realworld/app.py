@@ -58,6 +58,7 @@ class ResourcesConfig(BaseResourcesServerConfig):
     split_registry_path: str = ""
     ground_truth_path: str = ""
     response_source: Literal["raw_receipt", "gym_response"] = "raw_receipt"
+    output_permissions: Literal["private", "umask"] = "private"
 
 
 class ResourcesServer(SimpleResourcesServer):

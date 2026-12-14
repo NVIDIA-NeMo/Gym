@@ -23,9 +23,11 @@ from responses_api_agents.opencode_agent.tests.test_mcp_grants import grant
 from responses_api_agents.opencode_agent.tests.test_sandbox_extensions import (
     episode,
     index,
+    intercept,
     launch_config,
     positional,
     record,
+    result,
     seed_status,
     session_store,
 )
@@ -262,7 +264,6 @@ def test_mcp_grants_are_direct_servers_that_the_plugin_checks(opencode2):
             {"sandbox_plugin_dependencies_path": "/opt/deps.tar", "sandbox_plugin_dependencies_sha256": "a" * 64},
             "plugin dependencies",
         ),
-        ({"opencode_version": "2.9.0"}, "no pinned release digest"),
         ({"reasoning_effort": "max"}, "reasoning_effort apply only to OpenCode 1"),
         ({"interleaved_reasoning_field": "reasoning"}, "interleaved_reasoning_field apply only to OpenCode 1"),
         ({"output_token_policy": "remaining_context"}, "output_token_policy apply only to OpenCode 1"),
@@ -290,6 +291,21 @@ def test_settings_opencode_2_cannot_use_refuse_the_seed(opencode2, setting, mess
     sandbox.exec.assert_not_awaited()
 
 
+def test_a_task_s_reasoning_effort_is_refused_in_an_opencode_2_session(opencode2):
+    """OpenCode 2 has no reasoningEffort provider option to override, as for the configured reasoning_effort."""
+    agent, sandbox = opencode2
+    body = seed()
+    request = {"input": "task", "metadata": {"chat_template_kwargs": json.dumps({"reasoning_effort": "low"})}}
+    with TestClient(agent.setup_webserver()) as client:
+        created = client.post("/v1/agent_sessions", json=body.model_dump(mode="json"))
+        assert created.status_code == 200, created.text
+        response = client.post("/ng-rollout/opencode-smoke-a2/v1/responses", json=request)
+        assert response.status_code == 422, response.text
+        assert "reasoning_effort only with OpenCode 1" in response.text
+        client.post("/v1/agent_sessions/close", json=close_body(body.agent_session_id))
+    sandbox.launch.assert_not_awaited()
+
+
 @pytest.mark.parametrize("enabled", [False, True])
 async def test_oom_score_setting_reaches_the_opencode_2_runner(opencode2, enabled):
     agent, sandbox = opencode2
@@ -298,6 +314,56 @@ async def test_oom_score_setting_reaches_the_opencode_2_runner(opencode2, enable
     assert response.status == "completed"
     params, _ = launch_config(sandbox)
     assert ("oom_score_adj" in params["setup"]) is enabled
+
+
+@pytest.mark.parametrize(
+    ("upstream_status", "expected_status", "reason"),
+    [
+        (404, 422, "release v2.9.0 was not found"),
+        (200, 422, "no published Linux release checksums"),
+        (403, 503, "check GITHUB_TOKEN"),
+        (429, 503, "GitHub API rate limit"),
+        (503, 500, None),
+    ],
+)
+def test_release_lookup_failure_at_seed(
+    opencode2, monkeypatch, requests_mock, upstream_status, expected_status, reason
+):
+    from nemo_gym.utils import release_metadata
+
+    monkeypatch.setattr(release_metadata, "_github_retry_at", 0)
+    monkeypatch.setattr(release_metadata, "_github_retry_token", None)
+    agent, sandbox = opencode2
+    agent.config.opencode_version = "2.9.0"
+    requests_mock.get(
+        "https://api.github.com/repos/anomalyco/opencode/releases/tags/v2.9.0",
+        status_code=upstream_status,
+        json={"tag_name": "v2.9.0", "assets": []},
+    )
+    response = seed_status(agent, raise_server_exceptions=False)
+    assert response.status_code == expected_status, response.text
+    if reason:
+        assert reason in response.json()["detail"]
+        assert "sandbox_executable_sha256" in response.json()["detail"]
+    if upstream_status == 429:
+        assert response.headers["Retry-After"] == "60"
+        assert seed_status(agent, raise_server_exceptions=False).status_code == 503
+        assert requests_mock.call_count == 1
+    sandbox.exec.assert_not_awaited()
+
+
+def test_platform_without_a_release_digest_refuses_the_seed(opencode2):
+    agent, sandbox = opencode2
+
+    async def no_arch_digest(command, **kwargs):
+        return result(78, stderr="No pinned SHA-256 for opencode-linux-arm64.tar.gz 2.2.7\n")
+
+    intercept(sandbox, "install_opencode_runtime.sh", no_arch_digest)
+    response = seed_status(agent)
+    assert response.status_code == 422
+    assert "opencode-linux-arm64.tar.gz" in response.json()["detail"]
+    sandbox.disconnect.assert_awaited_once()
+    sandbox.launch.assert_not_awaited()
 
 
 async def test_an_unpinned_version_runs_from_a_pinned_binary(opencode2):

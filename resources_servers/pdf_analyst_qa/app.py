@@ -16,10 +16,9 @@ from fastapi import FastAPI, Request
 from pydantic import ConfigDict, Field, JsonValue, PrivateAttr, field_validator
 
 from nemo_gym.agents import (
-    AGENT_OUTCOME_METADATA_KEY,
-    AgentOutcome,
     OutcomeAction,
     agent_outcome_policy,
+    reported_agent_outcome,
     restricted_network_policy,
     sandbox_server_url,
 )
@@ -357,13 +356,13 @@ class PdfAnalystQaResourcesServer(SimpleResourcesServer):
                 ):
                     failure = VERIFIER_ERROR
                 elif body.response.status == "failed" or body.response.error is not None:
-                    outcome = (body.response.metadata or {}).get(AGENT_OUTCOME_METADATA_KEY)
+                    outcome = reported_agent_outcome(body.response)
                     if (
                         body.response.status == "failed"
                         and outcome is not None
                         and agent_outcome_policy(body.response) == OutcomeAction.VERIFY
                     ):
-                        failure = AgentOutcome.model_validate_json(outcome).failure_kind
+                        failure = outcome.failure_kind
                         completed = True
                     else:
                         failure = "pdf_analyst_qa:agent_response_failed"

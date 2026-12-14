@@ -679,14 +679,11 @@ def test_shared_container_config_with_core_suite_covers_both_batches(monkeypatch
 def test_container_builder_forwards_configs_to_prepare_and_setup(checkout, extra_configs, skip_prepare: str) -> None:
     """Builds preserve config arguments and install dependencies without starting servers."""
     root, env = checkout
-    wheel = root / "router.whl"
-    wheel.touch()
     env.update(
         INPUT_CONTAINER="base.sqsh",
         OUTPUT_CONTAINER=str(root / "built.sqsh"),
         MOUNTS="",
         GYM_CONFIG="base with spaces.yaml",
-        VLLM_ROUTER_WHEEL=str(wheel),
         SKIP_PREPARE=skip_prepare,
     )
     extras = [arg for path in extra_configs for arg in ("--config", path)]
@@ -754,11 +751,9 @@ def test_container_builder_fails_on_missing_scicode_data_unless_skipped(
         OUTPUT_CONTAINER=str(root / "built.sqsh"),
         MOUNTS="",
         GYM_CONFIG="base.yaml",
-        VLLM_ROUTER_WHEEL=str(root / "router.whl"),
         SKIP_PREPARE="1",
         SKIP_SCICODE_DATA=skip,
     )
-    (root / "router.whl").touch()
     (root / "benchmarks/scicode/data").mkdir(parents=True, exist_ok=True)
     capture = 'srun() { cat > "$CAPTURE/build-command"; touch "$OUTPUT_CONTAINER.partial"; }\n'
     result = run_shell(capture + shlex.join(["source", str(BUILDER)]), root, env)

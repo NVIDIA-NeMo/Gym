@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Check the pinned non-TTY CLI's process identity and forced termination."""
+"""Check the pinned non-TTY CLI's process identity, forced termination and returned reasoning."""
 
 import asyncio
 import json
@@ -31,6 +31,7 @@ async def test_pinned_non_tty_cli_stays_in_supervised_group_and_stops(setup, tmp
     assert json.loads(Path(entrypoint).with_name("package.json").read_text())["version"] == DEFAULT_OPENCLAW_VERSION
     requested = asyncio.Event()
     release = asyncio.Event()
+    returned_reasoning: list[str | None] = []
 
     async def hold_model_call(request: web.Request) -> web.Response:
         body = await request.json()
@@ -41,11 +42,19 @@ async def test_pinned_non_tty_cli_stays_in_supervised_group_and_stops(setup, tmp
                 "type": "function",
                 "function": {"name": "read", "arguments": json.dumps({"path": str(workdir / "input.txt")})},
             }
-            delta = {"role": "assistant", "tool_calls": [tool]}
-            chunk = {"id": "chatcmpl-first", "choices": [{"index": 0, "delta": delta, "finish_reason": "tool_calls"}]}
-            return web.Response(
-                text=f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n", content_type="text/event-stream"
-            )
+            deltas = [
+                ({"role": "assistant", "reasoning_content": "Read the input file first."}, None),
+                ({"tool_calls": [tool]}, "tool_calls"),
+            ]
+            chunks = [
+                {"id": "chatcmpl-first", "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}]}
+                for delta, finish_reason in deltas
+            ]
+            events = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks)
+            return web.Response(text=f"{events}data: [DONE]\n\n", content_type="text/event-stream")
+        returned_reasoning.extend(
+            message.get("reasoning_content") for message in body["messages"] if message["role"] == "assistant"
+        )
         requested.set()
         await release.wait()
         return web.json_response({"error": "test finished"}, status=503)
@@ -59,6 +68,8 @@ async def test_pinned_non_tty_cli_stays_in_supervised_group_and_stops(setup, tmp
         await site.start()
         agent, sandbox = setup
         agent.config.openclaw_version = DEFAULT_OPENCLAW_VERSION
+        # At the default thinking level the CLI keeps a reply's reasoning only with this compat flag.
+        agent.config.model_compat = {"requiresReasoningContentOnAssistantMessages": True}
         agent.server_client._build_server_base_url.return_value = f"http://127.0.0.1:{runner.addresses[0][1]}"
         directory = tmp_path / "session"
         (directory / "home/.openclaw").mkdir(parents=True)
@@ -112,6 +123,8 @@ async def test_pinned_non_tty_cli_stays_in_supervised_group_and_stops(setup, tmp
             # A real model HTTP request proves the CLI completed startup. Holding its
             # response makes the forced-stop check independent of model throughput.
             await asyncio.wait_for(requested.wait(), 60)
+            # The request after the tool call returns the first reply's reasoning in its own field.
+            assert returned_reasoning == ["Read the input file first."]
             worker = json.loads((directory / "runtime.json").read_text())["pid"]
             observed = [json.loads(line) for line in identities.read_text().splitlines()]
             assert observed

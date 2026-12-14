@@ -18,7 +18,7 @@ Humans: see [Development Setup → Use of AI and LLM Tools](https://docs.nvidia.
 - AI-generated tests must assert real behavior; avoid vacuous pass-through tests.
 - Prefer the vetted skills under `.agents/skills/` (see [Agent Skills](https://docs.nvidia.com/nemo/gym/latest/contribute/agent-skills)).
 - Follow [Terminology](#terminology) in code, docs, and PR text.
-- Docs live under `fern/versions/latest/pages/`. Bleeding-edge nav is `fern/versions/main.yml`. See `fern/README.md` and the `nemo-gym-docs` skill.
+- Docs live under `fern/versions/latest/pages/`. Bleeding-edge nav is `fern/versions/main.yml`. See the `nemo-gym-docs` skill (one-time local setup: `fern/README.md`).
 - Do not introduce licenses incompatible with Apache-2.0. New source files need the standard NVIDIA SPDX header.
 
 ## Terminology
@@ -78,7 +78,9 @@ error messages, test names, docs, commit messages, and PR text.
 
 ## What This Is
 
-NeMo Gym is a library for evaluating and improving models and agents using environments. It provides infrastructure to develop environments, scalably run evaluation and training, and a collection of popular benchmarks and training environments. All components are composable and modular — bring your own agent, model, or environment and integrate with Gym where you need it.
+NeMo Gym is an open-source library for evaluating and improving AI agents: run agents on tasks, score every attempt, and use the results to optimize the agent or train the model.
+
+`README.md` says when to use NeMo Gym and what it provides. Keep that description there and do not repeat it in this file.
 
 An environment is the complete system an agent interacts with to complete a task. It consists of a dataset (tasks to solve), an agent harness (how the model interacts with the world), a verifier (task completion scoring), and state (per-task execution context).
 
@@ -218,7 +220,9 @@ Servers and agent harnesses run tasks in remote sandboxes through `nemo_gym.sand
   means the sandbox did not report a process exit code. Treat `stdout`/`stderr` as optional (`result.stdout or ""`).
 - **Separate infrastructure failures from task failures.** When verification is inconclusive (sandbox start, exec,
   or provider error), retry on a fresh sandbox a bounded, configurable number of times
-  (`inconclusive_verification_retries`), and report `evaluation_completed=False` instead of a silent reward of 0.
+  (`inconclusive_verification_retries`). When no grade is possible, report a typed ungraded failure, or return a
+  verification result with `mask_sample: true` and a `failure_kind`. Only `mask_sample` excludes a result from the
+  score. A row with `evaluation_completed: false` alone still counts. Keep genuine wrong answers as unmasked zeros.
 
 ## Common Commands for Building & Testing Environments
 

@@ -63,6 +63,7 @@ from nemo_gym.sandbox.providers.e2b.provider import (
     E2BSnapshotError,
 )
 from nemo_gym.sandbox.providers.registry import get_provider_class
+from nemo_gym.utils import network_policy
 
 
 pytestmark = pytest.mark.sandbox
@@ -1129,12 +1130,64 @@ class TestCreateAndLifecycle:
         with pytest.raises(E2BCreateError, match="gateway exploded"):
             await provider.create(_spec())
 
-    async def test_network_is_passed_to_sdk_create_only_when_set(self) -> None:
-        default = await E2BProvider(create={"template": "base"}).create(_spec())
-        assert "network" not in default.raw.create_kwargs
+    async def test_the_default_rule_denies_all_egress_but_its_hosts(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(network_policy, "model_server_hosts", lambda: ["10.0.0.7"])
 
+        async def created(create: dict[str, object], **spec: object) -> tuple[object, object]:
+            handle = await E2BProvider(create={"template": "base", **create}).create(_spec(**spec))
+            return handle.raw.create_kwargs["allow_internet_access"], handle.raw.create_kwargs.get("network")
+
+        deny = ["0.0.0.0/0"]
+        assert await created({}) == (False, {"deny_out": deny, "allow_out": ["10.0.0.7"]})
+        assert await created({"allowed_hosts": ["pypi.org"]}) == (
+            False,
+            {"deny_out": deny, "allow_out": ["10.0.0.7", "pypi.org"]},
+        )
+        hosts_only = {"network_rule": "hosts_only", "allowed_hosts": ["pypi.org"]}
+        assert await created(hosts_only) == (False, {"deny_out": deny, "allow_out": ["pypi.org"]})
+        assert await created({"network_rule": "no_network"}) == (False, {"deny_out": deny, "allow_out": []})
+        assert await created({"network_rule": "inherit"}) == (True, None)
+
+        # A sandbox's own policy is used as given.
+        own = {"defaultAction": "deny", "egress": []}
+        assert await created({}, provider_options={"network_policy": own}) == (
+            False,
+            {"deny_out": deny, "allow_out": []},
+        )
+
+    async def test_the_default_rule_allows_no_host_without_a_model_server(self) -> None:
+        handle = await E2BProvider(create={"template": "base"}).create(_spec())
+        assert handle.raw.create_kwargs["allow_internet_access"] is False
+        assert handle.raw.create_kwargs["network"] == {"deny_out": ["0.0.0.0/0"], "allow_out": []}
+
+    @pytest.mark.parametrize("rule", [None, "model_only", "no_network", "inherit"])
+    async def test_an_explicit_allow_internet_access_takes_priority_over_the_rule(
+        self, monkeypatch: pytest.MonkeyPatch, rule: str | None
+    ) -> None:
+        monkeypatch.setattr(network_policy, "model_server_hosts", lambda: ["10.0.0.7"])
+        rule_setting = {} if rule is None else {"network_rule": rule}
+
+        opened = {"template": "base", "allow_internet_access": True, **rule_setting}
+        handle = await E2BProvider(create=opened).create(_spec())
+        assert handle.raw.create_kwargs["allow_internet_access"] is True
+        assert "network" not in handle.raw.create_kwargs
+
+        # false denies all egress: the rule's hosts, the model servers included, are not added.
+        closed = {"template": "base", "allow_internet_access": False, **rule_setting}
+        handle = await E2BProvider(create=closed).create(_spec())
+        assert handle.raw.create_kwargs["allow_internet_access"] is False
+        assert "network" not in handle.raw.create_kwargs
+
+    async def test_an_operators_own_network_is_used_as_written_in_place_of_the_rule(self) -> None:
         handle = await E2BProvider(create={"template": "base", "network": _NETWORK}).create(_spec())
+        assert handle.raw.create_kwargs["allow_internet_access"] is True
         assert handle.raw.create_kwargs["network"] == _NETWORK
+
+    def test_an_invalid_default_network_is_refused(self) -> None:
+        with pytest.raises(ValueError, match="create.network_rule must be one of"):
+            E2BProvider(create={"template": "base", "network_rule": "model_and_tools"})
+        with pytest.raises(ValueError, match="create.allowed_hosts must be a list"):
+            E2BProvider(create={"template": "base", "allowed_hosts": "pypi.org"})
 
     async def test_extension_params_create_through_rest_api_then_connect(self) -> None:
         provider = E2BProvider(
@@ -1680,6 +1733,7 @@ def test_invalid_network_config_is_rejected(create: dict[str, object], message: 
         ("connection", {"request_timeout_s": float("nan")}, "connection.request_timeout_s must be >= 0"),
         ("create", {"timeout_s": 0}, "create.timeout_s must be > 0"),
         ("create", {"timeout_s": float("inf")}, "create.timeout_s must be > 0"),
+        ("create", {"allow_internet_access": "false"}, "create.allow_internet_access must be a boolean or None"),
         ("exec", {"default_timeout_s": -1}, "exec.default_timeout_s must be >= 0"),
         ("exec", {"request_timeout_s": -1}, "exec.request_timeout_s must be >= 0"),
         ("exec", {"reconnect_attempts": -1}, "exec.reconnect_attempts must be >= 0"),
@@ -2642,20 +2696,24 @@ class TestProviderOptions:
             await provider.create(_spec())
         # The operator's deny_out is gone from the sandbox with the policy, and kept without one.
         assert handle.raw.create_kwargs["network"] == {}
+        assert handle.raw.create_kwargs["allow_internet_access"] is True
         assert FakeSandbox.instances[-1].create_kwargs["network"] == {"deny_out": ["10.0.0.0/8"]}
+        assert FakeSandbox.instances[-1].create_kwargs["allow_internet_access"] is True
         assert sum("replaces create.network" in record.getMessage() for record in caplog.records) == 1
 
     async def test_a_deny_by_default_network_policy_maps_to_deny_all_but_the_allowed(self) -> None:
-        provider = E2BProvider(create={"template": "base"})
+        provider = E2BProvider(create={"template": "base", "allow_internet_access": True})
         policy = {"defaultAction": "deny", "egress": [{"action": "allow", "target": "10.0.0.5"}]}
         handle = await provider.create(_spec(provider_options={"network_policy": policy}))
         assert handle.raw.create_kwargs["network"] == {"deny_out": ["0.0.0.0/0"], "allow_out": ["10.0.0.5"]}
+        assert handle.raw.create_kwargs["allow_internet_access"] is False
 
     async def test_an_allow_by_default_network_policy_denies_only_the_denied(self) -> None:
         provider = E2BProvider(create={"template": "base"})
         policy = {"defaultAction": "allow", "egress": [{"action": "deny", "target": "169.254.169.254"}]}
         handle = await provider.create(_spec(provider_options={"network_policy": policy}))
         assert handle.raw.create_kwargs["network"] == {"deny_out": ["169.254.169.254"]}
+        assert handle.raw.create_kwargs["allow_internet_access"] is True
 
     @pytest.mark.parametrize(
         "policy",
@@ -2683,6 +2741,7 @@ class TestProviderOptions:
         provider = E2BProvider(create={"template": "base"}, snapshots={"keep_guest_clock": True})
         policy = {"defaultAction": "deny", "egress": [{"action": "allow", "target": "10.0.0.0/8"}]}
         await provider.create_from_snapshot("tmpl7:default", _spec(provider_options={"network_policy": policy}))
+        assert FakeApiClient.calls[-1]["json"]["allow_internet_access"] is False
         assert FakeApiClient.calls[-1]["json"]["network"] == {"denyOut": ["0.0.0.0/0"], "allowOut": ["10.0.0.0/8"]}
 
 
@@ -2883,6 +2942,8 @@ def test_the_shipped_configs_build_a_provider(name: str, monkeypatch: pytest.Mon
     config = OmegaConf.to_container(loaded, resolve=True)
     # An unknown or misspelt key fails here, not when a job starts.
     provider = E2BProvider(**config["sandbox"]["e2b"])
+    assert (provider._create.network_rule, provider._create.allowed_hosts) == ("model_only", ())
+    assert provider._create.allow_internet_access is None
     if name == "agentenv.yaml":
         assert provider._create.renew_ttl_s == 1200.0 and provider._create.reachable_timeout_s == 120.0
         assert provider._create.timeout_s == 10800.0 and provider._create.auto_resume is False

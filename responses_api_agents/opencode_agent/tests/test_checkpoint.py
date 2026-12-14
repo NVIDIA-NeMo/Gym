@@ -61,7 +61,7 @@ from nemo_gym.trajectory import (
 )
 from responses_api_agents.opencode_agent.app import OpenCodeAgent, OpenCodeAgentConfig, _PinnedFile, _request_digest
 from responses_api_agents.opencode_agent.reprompt import interrupted_tool_calls, reprompt_decision, reprompt_payload
-from responses_api_agents.opencode_agent.runtime import OPENCODE_VERSION
+from responses_api_agents.opencode_agent.runtime import OPENCODE_RELEASE_SHA256, OPENCODE_VERSION
 from responses_api_agents.opencode_agent.sandbox import OpenCodeSandboxSession, UnparsableConversationError
 
 
@@ -1218,6 +1218,7 @@ async def test_a_re_bind_into_a_sandbox_without_the_runtime_installs_it_from_the
     agent, state, body = _restored(
         monkeypatch,
         sandbox,
+        opencode_version="1.17.11",
         sandbox_ripgrep_path="/pins/rg",
         sandbox_ripgrep_sha256="A" * 64,
         sandbox_plugin_dependencies_path="/pins/plugin-dependencies.tar",
@@ -1250,7 +1251,13 @@ async def test_a_re_bind_into_a_sandbox_without_the_runtime_installs_it_from_the
             "/app",
             "/rt",
             None,
-            {"checkpointed": True, "ripgrep": ripgrep, "plugin_dependencies": dependencies, "model_relay": False},
+            {
+                "checkpointed": True,
+                "release_digests": OPENCODE_RELEASE_SHA256["1.17.11"],
+                "ripgrep": ripgrep,
+                "plugin_dependencies": dependencies,
+                "model_relay": False,
+            },
         )
     ]
     commands = [call.args[0] for call in sandbox.exec.await_args_list]

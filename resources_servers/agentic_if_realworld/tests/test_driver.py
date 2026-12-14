@@ -5,7 +5,9 @@
 import asyncio
 import copy
 import json
+import os
 import shutil
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -17,8 +19,12 @@ from benchmarks.agentic_if_realworld import rollout_driver
 from nemo_gym.client import ServerClient, http_client
 from nemo_gym.config import AggregateMetricsRequest
 from nemo_gym.config.secret_utils import recursively_hide_secrets
-from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming, maybe_rollout_id_from_run_body
-from nemo_gym.models import CaptureStore
+from nemo_gym.core import (
+    NeMoGymChatCompletion,
+    NeMoGymResponseCreateParamsNonStreaming,
+    maybe_rollout_id_from_run_body,
+)
+from nemo_gym.models import CaptureStore, ChatCompletionsConverter
 from nemo_gym.rollouts import rollout_collection, run_health_checks
 from nemo_gym.rollouts.harness_capabilities import EvidenceScope, inspect_record
 from nemo_gym.utils import gym_commit, materialized_path_for
@@ -29,23 +35,33 @@ from resources_servers.agentic_if_realworld.benchmark.synthetic import create, r
 from resources_servers.agentic_if_realworld.benchmark.transport import RetryableTransportError
 from resources_servers.agentic_if_realworld.tests.test_transport import Response
 from responses_api_agents.simple_agent.tests.test_app import _make_agent, _mock_response
+from responses_api_models.agentic_if_text import app as text_model
 
 
 @pytest.mark.parametrize(
-    "complete_stage,fail_last_dispatch,interrupted,fresh_resume,multiple",
+    "complete_stage,fail_last_dispatch,interrupted,fresh_resume,multiple,shared",
     [
-        (1, False, False, False, False),
-        (3, False, False, False, False),
-        (None, False, False, False, False),
-        (None, True, False, False, False),
-        (1, False, True, False, False),
-        (1, False, False, True, False),
-        (1, False, False, False, True),
+        (1, False, False, False, False, False),
+        (3, False, False, False, False, False),
+        (None, False, False, False, False, False),
+        (None, True, False, False, False, False),
+        (1, False, True, False, False, False),
+        (1, False, False, True, False, False),
+        (1, False, False, False, True, False),
+        (1, False, False, False, False, True),
     ],
 )
 @pytest.mark.parametrize("reasoning_effort", [None, "max"])
 def test_adaptive_capture_selected_parameters_and_resume(
-    tmp_path, monkeypatch, complete_stage, fail_last_dispatch, interrupted, fresh_resume, multiple, reasoning_effort
+    tmp_path,
+    monkeypatch,
+    complete_stage,
+    fail_last_dispatch,
+    interrupted,
+    fresh_resume,
+    multiple,
+    shared,
+    reasoning_effort,
 ):
     monkeypatch.setattr(gym_commit, "installed_gym_commit", lambda: "runtime-revision")
     # Keep checkout-wide identity fixed while exercising adaptive dispatch and resume.
@@ -271,6 +287,18 @@ def test_adaptive_capture_selected_parameters_and_resume(
             }
         },
     }
+    result_mode = 0o600
+    resource = settings["agentic_if_realworld_resources"]["resources_servers"]["agentic_if_realworld"]
+    # A value the driver does not know is refused before any work, not read as private.
+    resource["output_permissions"] = "group"
+    with pytest.raises(ValueError, match="output_permissions"):
+        asyncio.run(rollout_driver.run_rollout_collection(config, settings))
+    del resource["output_permissions"]
+    if shared:
+        # The process umask decides who reads the result files; this is what umask 027 leaves.
+        resource["output_permissions"] = "umask"
+        monkeypatch.setattr(rollout_driver, "umask_read_mode", lambda: 0o640)
+        result_mode = 0o640
     if fresh_resume:
         prewritten = OmegaConf.create(settings)
         recursively_hide_secrets(prewritten)
@@ -284,9 +312,9 @@ def test_adaptive_capture_selected_parameters_and_resume(
     inventory_bytes = inventory_path.read_bytes()
     inventory = [json.loads(line) for line in inventory_bytes.splitlines()]
     assert len(inventory) == (2 if interrupted or multiple else 1)
-    assert inventory_path.stat().st_mode & 0o077 == 0
+    assert inventory_path.stat().st_mode & 0o777 == result_mode
     assert all(
-        (tmp_path / name).stat().st_mode & 0o077 == 0
+        (tmp_path / name).stat().st_mode & 0o777 == result_mode
         for name in ["out.jsonl", "out.summary.json", "out_aggregate_metrics.json"]
     )
     assert all("_ng_attempt_index" not in row for row in inventory)
@@ -338,9 +366,11 @@ def test_adaptive_capture_selected_parameters_and_resume(
 
         merge = model_calls.merge_model_call_capture_into_record
         assembled = []
+        merged_on_loop = []
 
         def assemble(record, *args, **kwargs):
             assembled.append(record["task_id"])
+            merged_on_loop.append(threading.current_thread() is threading.main_thread())
             if record["task_id"] == later_id:
                 raise ValueError("Later saved rollout cannot be assembled")
             return merge(record, *args, **kwargs)
@@ -351,6 +381,8 @@ def test_adaptive_capture_selected_parameters_and_resume(
             with pytest.raises(ValueError, match="cannot be assembled"):
                 asyncio.run(rollout_driver.run_rollout_collection(config, settings))
         assert assembled == [row["task_id"] for row in inventory]
+        # The merge waits on the claims file's lock, so it runs off the event loop.
+        assert merged_on_loop and not any(merged_on_loop)
         assert all(path.read_bytes() == saved for path, saved in artifacts.items())
         assert len(calls) == 4 and len(judge_calls) == 2
 
@@ -439,7 +471,10 @@ def test_adaptive_capture_selected_parameters_and_resume(
     assert run_settings["profile"] == (
         "adaptive_first_complete_max_effort_v1" if reasoning_effort else "adaptive_first_complete_v1"
     )
-    assert snapshot.observability_enabled is True and snapshot_path.stat().st_mode & 0o077 == 0
+    assert snapshot.observability_enabled is True and snapshot_path.stat().st_mode & 0o777 == result_mode
+    assert (tmp_path / "out.run.json").stat().st_mode & 0o777 == result_mode
+    # Receipts and journals stay private whatever the result files' permissions are.
+    assert all(path.stat().st_mode & 0o077 == 0 for path in verifier.receipt_dir.rglob("*.json"))
     snapshot_bytes = snapshot_path.read_bytes()
     last_stage = complete_stage if complete_stage is not None else len(core.PHASES) - 1
     assert [(seed, cap) for seed, cap, _ in calls] == list(core.PHASES[: last_stage + 1])
@@ -452,8 +487,16 @@ def test_adaptive_capture_selected_parameters_and_resume(
         assert verification[0]["responses_create_params"]["metadata"] == record["responses_create_params"]["metadata"]
         assert verification[0]["responses_create_params"]["max_output_tokens"] == selected[1]
         assert record["item_verdict"] == "pass" and record["mask_sample"] is False
-    else:
+    elif fail_last_dispatch:
+        # A failed dispatch took the last attempt away from the model: the task stays unscored.
         assert not verification and record["mask_sample"] is True and record["scoring_status"] == "not_scored"
+    else:
+        # The model answered every attempt and completed none: a scored failure that is never judged.
+        assert not verification and record["mask_sample"] is False and record["item_verdict"] == "fail"
+        assert record["reason"] == core.UNDELIVERED and record["reward"] == 0.0
+        metrics = core.read(tmp_path / "out_aggregate_metrics.json")[0]["key_metrics"]
+        assert metrics["composite/complete_accuracy"] == 0.0 and metrics["complete"] is True
+        assert metrics["fail"] == metrics["undelivered"] == 1
     assert record["_ng_attempt_index"] == last_stage
     assert record["ng_model_call_capture"]["rollout_id"] == calls[-1][2]
     assert len(record["ng_model_call_capture"]["calls"]) == 1
@@ -541,6 +584,256 @@ def test_adaptive_capture_selected_parameters_and_resume(
         assert len(calls) == last_stage + 1 and len(judge_calls) == 1
 
 
+GYM_RECEIPT = {"status": "generated", "response_format": "gym_responses_v1"}
+SYNTHETIC_TOOL_CALL = {"id": "call", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
+
+
+def raw_receipt(finish, **message):
+    choice = {"finish_reason": finish, "message": {"role": "assistant", "content": "", **message}}
+    return {"status": "generated", "response": {"choices": [choice]}}
+
+
+@pytest.mark.parametrize(
+    "receipt,response,answered",
+    [
+        (GYM_RECEIPT, {"status": "completed", "usage": {"output_tokens": 9}, "incomplete_details": None}, True),
+        (
+            GYM_RECEIPT,
+            {
+                "status": "incomplete",
+                "usage": {"output_tokens": 131072},
+                "incomplete_details": {"reason": "max_output_tokens"},
+            },
+            True,
+        ),
+        # A request refused before generation, such as one beyond the context window, has no output tokens.
+        (GYM_RECEIPT, {"status": "completed", "usage": {"output_tokens": 0}}, False),
+        ({**GYM_RECEIPT, "terminal": True}, {"status": "completed", "usage": {"output_tokens": 0}}, False),
+        ({**GYM_RECEIPT, "terminal": True}, {"status": "failed", "error": {"code": "server_error"}}, False),
+        (
+            GYM_RECEIPT,
+            {
+                "status": "incomplete",
+                "usage": {"output_tokens": 5},
+                "incomplete_details": {"reason": "content_filter"},
+            },
+            False,
+        ),
+        # The agent marks a turn the model ended with reasoning only, or with nothing, as incomplete with no details.
+        (
+            GYM_RECEIPT,
+            {
+                "status": "incomplete",
+                "usage": {"output_tokens": 5},
+                "metadata": {"ng_termination_reason": "incomplete_reasoning"},
+            },
+            True,
+        ),
+        (
+            GYM_RECEIPT,
+            {
+                "status": "incomplete",
+                "usage": {"output_tokens": 5},
+                "metadata": {"ng_termination_reason": "empty_output"},
+            },
+            True,
+        ),
+        # Any other incomplete response, such as a run that was stopped, is not the model's ending.
+        (GYM_RECEIPT, {"status": "incomplete", "usage": {"output_tokens": 5}}, False),
+        (
+            GYM_RECEIPT,
+            {"status": "incomplete", "usage": {"output_tokens": 5}, "metadata": {"ng_rollout_stop": "timeout"}},
+            False,
+        ),
+        (GYM_RECEIPT, {"status": "cancelled", "usage": {"output_tokens": 5}}, False),
+        (GYM_RECEIPT, None, False),
+        # A raw receipt: an empty or reasoning-only answer, a length stop and a repetition stop are the model's.
+        (raw_receipt("stop"), {"usage": {"output_tokens": 5}}, True),
+        (raw_receipt("length"), {"usage": {"output_tokens": 32768}}, True),
+        (raw_receipt("repetition"), {"usage": {"output_tokens": 5}}, True),
+        # So is a tool call the request never offered, whichever finish reason the provider gives it.
+        (raw_receipt("tool_calls", tool_calls=[{"id": "call"}]), {"usage": {"output_tokens": 5}}, True),
+        (raw_receipt("stop", tool_calls=[{"id": "call"}]), {"usage": {"output_tokens": 5}}, True),
+        (raw_receipt("function_call", function_call={"name": "call"}), {"usage": {"output_tokens": 5}}, True),
+        # A generation the provider cancelled or filtered and any other ending are not.
+        (raw_receipt("abort"), {"usage": {"output_tokens": 5}}, False),
+        (raw_receipt("content_filter"), {"usage": {"output_tokens": 5}}, False),
+        (raw_receipt(None), {"usage": {"output_tokens": 5}}, False),
+        (raw_receipt(["stop"]), {"usage": {"output_tokens": 5}}, False),
+        ({"status": "generated", "response": {"choices": []}}, {"usage": {"output_tokens": 5}}, False),
+        (
+            {"status": "generated", "response": {"choices": [{"finish_reason": "stop"}]}},
+            {"usage": {"output_tokens": 5}},
+            False,
+        ),
+        (
+            {"status": "generated", "response": {"choices": raw_receipt("stop")["response"]["choices"] * 2}},
+            {"usage": {"output_tokens": 5}},
+            False,
+        ),
+        ({"status": "delivery_error"}, {"usage": {"output_tokens": 5}}, False),
+    ],
+)
+def test_model_responded_only_when_the_model_ended_the_generation(receipt, response, answered):
+    rollout = {} if response is None else {"response": response}
+    assert rollout_driver.model_responded(receipt, rollout) is answered
+
+
+@pytest.mark.parametrize(
+    "message,finish,extra,answered",
+    [
+        ({"content": "OK."}, "stop", {}, True),
+        ({"content": "partial"}, "length", {}, True),
+        ({"content": "again again"}, "stop", {"native_finish_reason": "repetition"}, True),
+        ({"content": ""}, "stop", {}, True),
+        # The model server hands reasoning to the converter inside think tags.
+        ({"content": "<think>thinking</think>"}, "stop", {}, True),
+        ({"content": "<think>thinking</think>"}, "length", {}, True),
+        # A tool call the request never offered: the profile's agent does not run it.
+        ({"content": None, "tool_calls": [SYNTHETIC_TOOL_CALL]}, "tool_calls", {}, True),
+        ({"content": "partial"}, "content_filter", {}, False),
+    ],
+)
+def test_model_responded_on_the_agent_response_to_each_ending(message, finish, extra, answered):
+    """Take one chat completion through the converter and the agent, as the Gym model server profile does."""
+    completion = NeMoGymChatCompletion.model_validate(
+        {
+            "id": "synthetic",
+            "object": "chat.completion",
+            "created": 0,
+            "model": "synthetic-policy",
+            "choices": [{"index": 0, "finish_reason": finish, "message": {"role": "assistant", **message}, **extra}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 7, "total_tokens": 17},
+        }
+    )
+    params = NeMoGymResponseCreateParamsNonStreaming(
+        input=[{"role": "user", "content": "synthetic"}], max_output_tokens=32768, model="synthetic-policy"
+    )
+    converter = ChatCompletionsConverter(return_token_id_information=False, uses_reasoning_parser=True)
+    response = converter.chat_completion_to_response(params, completion)
+    agent, client = _make_agent(True)
+    agent.config.max_steps = 1
+    client.post = AsyncMock(return_value=_mock_response(response.model_dump(mode="json")))
+    projected, *_ = asyncio.run(
+        agent._create_episode(
+            params,
+            model_url_path="/v1/responses",
+            rollout_id="synthetic",
+            task_id="synthetic",
+            collect_trajectory=True,
+            # As config.yaml sets it.
+            execute_tools=False,
+        )
+    )
+    rollout = {"response": projected.model_dump(mode="json")}
+    assert rollout_driver.model_responded(GYM_RECEIPT, rollout) is answered
+
+
+# One streamed reply of the raw adapter's endpoint: the answer's delta, then the terminal choice's fields.
+STREAMED_ENDINGS = {
+    "complete": ({"content": "OK."}, {"finish_reason": "stop"}),
+    "length": ({"content": "partial"}, {"finish_reason": "length"}),
+    "repetition": ({"content": "again again"}, {"finish_reason": "stop", "native_finish_reason": "repetition"}),
+    "repetition_finish": ({"content": "again again"}, {"finish_reason": "repetition"}),
+    "empty": ({"content": ""}, {"finish_reason": "stop"}),
+    "reasoning_only": ({"reasoning_content": "thinking"}, {"finish_reason": "stop"}),
+    "tool_call": ({"tool_calls": [{"index": 0, **SYNTHETIC_TOOL_CALL}]}, {"finish_reason": "tool_calls"}),
+    "provider_cancelled": ({"content": "partial"}, {"finish_reason": "abort"}),
+}
+
+
+@pytest.mark.parametrize(
+    "endings,outcome",
+    [
+        (["length", "repetition", "empty", "reasoning_only", "repetition_finish"], "undelivered"),
+        (["tool_call"] * 5, "undelivered"),
+        (["tool_call", "provider_cancelled", "tool_call", "tool_call", "tool_call"], "masked"),
+        (["tool_call", "complete"], "judged"),
+        (["length", "provider_cancelled", "length", "length", "length"], "masked"),
+        (["provider_cancelled"] * 5, "masked"),
+        (["length", "complete"], "judged"),
+    ],
+)
+def test_raw_adapter_schedule_fails_only_when_the_model_ended_every_attempt(tmp_path, monkeypatch, endings, outcome):
+    """Run the stream decoder, the transport, the text model and the runner on synthetic HTTP replies."""
+    create(tmp_path / "data")
+    dataset = core.Dataset(tmp_path / "data", synthetic=True)
+    replies, judged = iter(endings), []
+
+    async def request(*args, **kwargs):
+        delta, terminal = STREAMED_ENDINGS[next(replies)]
+        events = [
+            {"choices": [{"index": 0, "delta": {"role": "assistant", **delta}}]},
+            {"choices": [{"index": 0, "delta": {}, **terminal}]},
+            {"choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12}},
+        ]
+        raw = "".join("data: " + json.dumps(event) + "\n\n" for event in events).encode() + b"data: [DONE]\n\n"
+
+        class Stream(Response):
+            async def iter_chunked(self, size):
+                yield raw
+
+        response = Stream(200, None)
+        response.headers = {"content-type": "text/event-stream"}
+        return response
+
+    model = text_model.TextModel.model_construct(
+        config=SimpleNamespace(
+            model="synthetic-policy",
+            endpoint="http://synthetic.invalid",
+            api_key_env="SYNTHETIC",
+            receipt_dir=str(tmp_path / "receipts"),
+            reasoning_effort=None,
+        )
+    )
+
+    async def generate(row, seed, cap, receipt_id, attempt_index):
+        body = NeMoGymResponseCreateParamsNonStreaming(
+            input=dataset.request("synthetic")["messages"],
+            temperature=0.7,
+            max_output_tokens=cap,
+            metadata={"seed": str(seed), "receipt_id": receipt_id},
+        )
+        response = await model.responses(body)
+        path = tmp_path / "receipts" / "model" / (receipt_id + ".json")
+        receipt = core.read(path)
+        # The driver settles an attempt from the saved receipt and the text model's response, as here.
+        return {
+            "complete": response.status == "completed",
+            "model_responded": rollout_driver.model_responded(receipt, {"response": response.model_dump(mode="json")}),
+            "terminal": receipt.get("terminal", False),
+            "dispatch_status": receipt.get("dispatch_status"),
+            "canonical_response": response.output_text,
+            "receipt_path": str(path),
+            "receipt_sha256": core.digest(path),
+        }
+
+    async def verify(selected, criteria, **kwargs):
+        judged.append(selected["canonical_response"])
+        return {"item_id": "synthetic", "scoring_status": "scored", "item_verdict": "pass", "mask_sample": False}
+
+    monkeypatch.setattr(http_client, "request", request)
+    monkeypatch.setenv("SYNTHETIC", "synthetic")
+    args = {"directory": tmp_path / "run", "settings": {}, "generate": generate, "verify": verify}
+    result = asyncio.run(run_cell(dataset, "synthetic", **args))
+    assert next(replies, None) is None
+    if outcome == "judged":
+        assert judged == ["OK."] and result["item_verdict"] == "pass"
+        return
+    assert judged == []
+    summary = core.summarize([result], dataset)
+    if outcome == "undelivered":
+        assert result["reason"] == core.UNDELIVERED and result["scoring_status"] == "scored"
+        assert result["mask_sample"] is False and result["reward"] == 0.0
+        assert summary["complete_accuracy"] == 0.0 and summary["undelivered"] == 1
+    else:
+        # One attempt the provider cancelled keeps the task out of the score, whatever the others were.
+        assert result["reason"] == "incomplete_delivery_budget_exhausted" and result["scoring_status"] == "not_scored"
+        assert result["mask_sample"] is True
+        assert summary["complete_accuracy"] is None and summary["undelivered"] == 0
+    assert asyncio.run(run_cell(dataset, "synthetic", **args, resume=True)) == result
+
+
 @pytest.mark.parametrize("revision", [None, "runtime-revision", "runtime-revision-dirty"])
 def test_runtime_fingerprint_normalizes_only_checkout_dirtiness(monkeypatch, revision):
     monkeypatch.setattr(gym_commit, "installed_gym_commit", lambda: revision)
@@ -626,3 +919,14 @@ def test_pending_resume_binds_runtime_inputs(tmp_path, monkeypatch, change):
         with pytest.raises(RetryableTransportError, match="before dispatch"):
             asyncio.run(run_cell(dataset, "synthetic", **args, resume=True))
         assert generate.await_count == 2 and verify.await_count == 0
+
+
+@pytest.mark.parametrize("umask,mode", [(0o027, 0o640), (0o077, 0o600), (0o022, 0o644), (0o000, 0o644)])
+def test_umask_read_mode_follows_the_process_umask_without_changing_it(umask, mode):
+    previous = os.umask(umask)
+    try:
+        # Group and others get at most read access, even under a umask that would let them write.
+        assert rollout_driver.umask_read_mode() == mode
+        assert os.umask(umask) == umask
+    finally:
+        os.umask(previous)

@@ -32,6 +32,7 @@ from nemo_gym._moved_paths import moved_names_getattr
 from nemo_gym.artifacts.exporter_registry import DEFAULT_RUN_EXPORTER, RUN_EXPORTERS
 from nemo_gym.cli.utils import exit_cleanly_on_config_error, exit_cleanly_on_job_error
 from nemo_gym.environment.assets import asset_config_path
+from nemo_gym.package_info import __description__
 from nemo_gym.utils.text import did_you_mean
 from nemo_gym.utils.text import hydra_quote as _hydra_quote
 
@@ -1249,6 +1250,18 @@ GROUPS = {
 
 # NOTE: none of the flags are argparse-required (every value can also be supplied as a Hydra `+key=value` override).
 COMMANDS = {
+    "build-containers": Command(
+        target="nemo_gym.orchestration.build_containers:main",
+        summary="Build container images using configured Slurm stages.",
+        flags=(
+            CONFIG,
+            _bool_flag("run", "run_after_build", "Build the image, then submit the YAML's run configuration."),
+            _bool_flag("run-only", "run_only", "Submit the YAML's run configuration using the existing image."),
+            _bool_flag(
+                "overwrite-existing", "overwrite_existing", "Allow the build to replace an existing output image."
+            ),
+        ),
+    ),
     "list benchmarks": Command(
         target=_list_benchmarks,
         summary="List or inspect available benchmarks.",
@@ -1621,7 +1634,17 @@ COMMANDS = {
     "eval prepare": Command(
         target=_eval_prepare,
         summary="Prepare benchmark data and dump it to disk.",
-        flags=(CONFIG, BENCHMARK, SEARCH_DIR),
+        flags=(
+            CONFIG,
+            BENCHMARK,
+            SEARCH_DIR,
+            _value_flag(
+                "input",
+                "input_jsonl_fpath",
+                "Use an existing JSONL of prepared task rows and skip preparation.",
+                aliases=("-i",),
+            ),
+        ),
     ),
     "eval plan": Command(
         target="nemo_gym.cli.eval:plan_benchmark",
@@ -1669,7 +1692,12 @@ COMMANDS = {
             _value_flag("agent", "agent_name", "Agent to collect rollouts with.", aliases=("-a",)),
             EXCLUDE_TASKS,
             ONLY_TASKS,
-            _value_flag("input", "input_jsonl_fpath", "Input tasks JSONL file.", aliases=("-i",)),
+            _value_flag(
+                "input",
+                "input_jsonl_fpath",
+                "JSONL of prepared task rows to run; takes precedence over --split.",
+                aliases=("-i",),
+            ),
             _value_flag("output", "output_jsonl_fpath", "Output rollouts JSONL file.", aliases=("-o",)),
             _value_flag("limit", "limit", "Maximum number of tasks to run."),
             _comma_list_flag(
@@ -2022,7 +2050,7 @@ COMMANDS = {
                     help="The submission's run directory: when this machine's job index lacks the submission, its "
                     "entry is restored from the run's gym-job.json (checked to be this submission's and this "
                     "directory's) and the restore is journaled in the index. This writes the index, also with "
-                    "--inspect.",
+                    "--inspect. When the index has the submission in another run directory, the command is refused.",
                 ),
             ),
             Flag(
@@ -2337,7 +2365,7 @@ COMMANDS = {
             _value_flag(
                 "confidence-level",
                 "confidence_level",
-                "Confidence level as a fraction between 0 and 1 (default: 0.90).",
+                "Two-sided confidence level as a fraction between 0 and 1 (default: 0.95).",
             ),
             _value_flag(
                 "output-dir",
@@ -2572,7 +2600,7 @@ def _add_leaf(subparsers: argparse._SubParsersAction, name: str, command: Comman
 
 def build_parser() -> argparse.ArgumentParser:
     # _GymArgumentParser propagates to every subparser (argparse defaults parser_class to type(self)).
-    parser = _GymArgumentParser(prog="gym", add_help=True)
+    parser = _GymArgumentParser(prog="gym", description=__description__, add_help=True)
     parser.add_argument("--version", action="store_true", help="Show the NeMo Gym version and exit.")
     # Also registered on every command that emits JSON, so `--json` is accepted before or after the subcommand.
     parser.add_argument(

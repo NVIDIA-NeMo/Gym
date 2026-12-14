@@ -7,7 +7,7 @@ import json
 import logging
 import shlex
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from time import monotonic
 from uuid import uuid4
@@ -82,6 +82,10 @@ class OpenClawSandboxSession(AgentSessionState):
     activation_request: NeMoGymResponseCreateParamsNonStreaming | None = None
     # An MCP probe whose termination is not yet confirmed; close stops it before releasing the sandbox.
     probe: SandboxSession[dict[str, str]] | None = None
+    # The task's own MCP servers and skills directory, as the borrowed sandbox's task context file declares them,
+    # and the names of the skills in that directory.
+    task_context: dict[str, JsonValue] = field(default_factory=dict)
+    task_skills: list[str] = field(default_factory=list)
 
     async def upload_json(self, name: str, payload: JsonValue) -> None:
         """Stage adapter input using the shared text-transfer utility."""

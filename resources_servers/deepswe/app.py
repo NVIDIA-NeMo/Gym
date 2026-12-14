@@ -3,7 +3,7 @@
 
 """DeepSWE v1.1 resources server.
 
-The server serves two kinds of seed. An Environment Server such as ``single_agent_turn_legacy`` seeds an episode
+The server serves two kinds of seed. An Environment Server such as ``single_agent_turn`` seeds an episode
 session with a ``ResourcesSeedSessionRequest`` and hands the agent sandbox to the agent through ``sandbox_access``;
 the session lifecycle (verify once, close, expiry, shutdown) is ``SandboxSessionResourcesServer``'s. An agent that
 runs the episode itself through ``/run`` seeds with the flat task row and gets the sandbox handle back.
@@ -349,10 +349,23 @@ _TEST_DEADLINE_EXIT_CODES = (124, 137)
 _TEST_DEADLINE_NOTICE = "timeout: sending signal TERM to command"
 
 
+# The verifier command keeps its output and exit status in the sandbox. Processes the tests leave behind then hold a
+# file, not the exec stream, so the stream ends when the tests do. A stream the provider still loses is recovered from
+# the two files (see ``_recover_verifier_exit``).
+_VERIFIER_RUN_DIR = "/logs/gym-verifier"
+_VERIFIER_OUTPUT_PATH = f"{_VERIFIER_RUN_DIR}/output.log"
+_VERIFIER_EXIT_PATH = f"{_VERIFIER_RUN_DIR}/exit"
+
+
 def _verifier_command(limit_s: float) -> str:
     """The verifier command: the task's test.sh, stopped by GNU timeout at the task's limit where the image has it."""
     bounded = f"timeout --verbose --kill-after={_VERIFIER_KILL_GRACE_S:g} {limit_s:g} bash /tests/test.sh"
-    return f"if command -v timeout >/dev/null 2>&1; then exec {bounded}; else exec bash /tests/test.sh; fi"
+    tests = f"if command -v timeout >/dev/null 2>&1; then {bounded}; else bash /tests/test.sh; fi"
+    return (
+        f"mkdir -p {_VERIFIER_RUN_DIR} && {{ {tests}; }} >{_VERIFIER_OUTPUT_PATH} 2>&1; status=$?; "
+        f"echo $status >{_VERIFIER_EXIT_PATH}.tmp && mv -f {_VERIFIER_EXIT_PATH}.tmp {_VERIFIER_EXIT_PATH}; "
+        f"cat {_VERIFIER_OUTPUT_PATH}; exit $status"
+    )
 
 
 def _tests_hit_their_limit(return_code: int | None, output: str) -> bool:
@@ -618,6 +631,34 @@ class DeepSWEResourcesServer(SandboxSessionResourcesServer):
         await sandbox.download(remote_path, local_path)
         return True
 
+    async def _recover_verifier_exit(
+        self, sandbox: AsyncSandbox, tests_deadline: float, log_dir: Path
+    ) -> tuple[int, str] | None:
+        """The exit status and output the verifier command saved, after the provider lost its exec stream.
+
+        The command may still be running, so this waits for its exit status until the tests' own deadline. None when
+        the command left no status: then nothing confirms how the tests ended.
+        """
+        remaining_s = max(0, ceil(tests_deadline - monotonic()))
+        waited = await sandbox.exec(
+            f"n={remaining_s}; while [ ! -f {_VERIFIER_EXIT_PATH} ] && [ $n -gt 0 ]; do sleep 1; n=$((n-1)); done; "
+            f"test -f {_VERIFIER_EXIT_PATH}",
+            timeout_s=remaining_s + _VERIFIER_PROVIDER_HEADROOM_S,
+        )
+        if waited.error_type is not None or waited.return_code != 0:
+            return None
+        exit_path, output_path = log_dir / "test-exit", log_dir / "test-output.log"
+        if not await self._download_if_present(sandbox, _VERIFIER_EXIT_PATH, exit_path):
+            return None
+        try:
+            return_code = int(exit_path.read_text(encoding="utf-8").strip())
+        except ValueError:
+            return None
+        output = ""
+        if await self._download_if_present(sandbox, _VERIFIER_OUTPUT_PATH, output_path):
+            output = output_path.read_text(encoding="utf-8", errors="replace")
+        return return_code, output
+
     def _verifier_workdir(self, task: Task) -> str:
         """Directory test.sh runs from. DeepSWE tasks live at /app; subclasses may read it from the row."""
         return AGENT_WORKDIR
@@ -631,6 +672,7 @@ class DeepSWEResourcesServer(SandboxSessionResourcesServer):
     ) -> VerifierResult:
         await self._stage_verifier(sandbox, task, model_patch)
         limit_s = task.config.verifier.timeout_sec
+        tests_deadline = monotonic() + limit_s + _VERIFIER_KILL_GRACE_S
         command_result = await sandbox.exec(
             _verifier_command(limit_s),
             cwd=self._verifier_workdir(task),
@@ -638,16 +680,20 @@ class DeepSWEResourcesServer(SandboxSessionResourcesServer):
         )
 
         log_dir.mkdir(parents=True, exist_ok=True)
+        return_code, error_type = command_result.return_code, command_result.error_type
         combined_output = (command_result.stdout or "") + (command_result.stderr or "")
+        if error_type is not None and (
+            recovered := await self._recover_verifier_exit(sandbox, tests_deadline, log_dir)
+        ):
+            return_code, combined_output = recovered
+            error_type = None
 
-        if command_result.error_type == "timeout":
+        if error_type == "timeout":
             return VerifierResult(
                 evaluation_completed=False,
                 reward=0.0,
-                verifier_exit_code=command_result.return_code,
-                verifier_error=(
-                    f"Verifier command failed with code {command_result.return_code}, error_type='timeout'"
-                ),
+                verifier_exit_code=return_code,
+                verifier_error=(f"Verifier command failed with code {return_code}, error_type='timeout'"),
                 test_output=combined_output,
             )
 
@@ -660,13 +706,13 @@ class DeepSWEResourcesServer(SandboxSessionResourcesServer):
             name: await self._download_if_present(sandbox, f"/logs/verifier/{name}", path)
             for name, path in artifact_paths.items()
         }
-        if not present["reward.json"] and _tests_hit_their_limit(command_result.return_code, combined_output):
+        if not present["reward.json"] and _tests_hit_their_limit(return_code, combined_output):
             if self.config.is_verifying_golden_patch:
                 # The reference patch must finish: a golden patch past the limit means the task itself is broken.
                 return VerifierResult(
                     evaluation_completed=False,
                     reward=0.0,
-                    verifier_exit_code=command_result.return_code,
+                    verifier_exit_code=return_code,
                     verifier_error=f"Tests did not finish within {limit_s:g}s on the golden patch",
                     test_output=combined_output,
                 )
@@ -675,7 +721,7 @@ class DeepSWEResourcesServer(SandboxSessionResourcesServer):
             return VerifierResult(
                 evaluation_completed=True,
                 reward=0.0,
-                verifier_exit_code=command_result.return_code,
+                verifier_exit_code=return_code,
                 verifier_timeout_s=limit_s,
                 test_output=combined_output,
             )
@@ -683,22 +729,19 @@ class DeepSWEResourcesServer(SandboxSessionResourcesServer):
             return VerifierResult(
                 evaluation_completed=False,
                 reward=0.0,
-                verifier_exit_code=command_result.return_code,
+                verifier_exit_code=return_code,
                 verifier_error=_NO_VERDICT_FILE,
                 test_output=combined_output,
             )
         # All 113 tasks at the pinned DeepSWE revision run failing test suites under `set +e`;
         # their shared grader writes reward 0 plus CTRF and exits 0. A nonzero verifier exit
         # therefore is not the benchmark's completed failing verdict.
-        if command_result.return_code != 0 or command_result.error_type is not None:
+        if return_code != 0 or error_type is not None:
             return VerifierResult(
                 evaluation_completed=False,
                 reward=0.0,
-                verifier_exit_code=command_result.return_code,
-                verifier_error=(
-                    f"Verifier command failed with code {command_result.return_code}, "
-                    f"error_type={command_result.error_type!r}"
-                ),
+                verifier_exit_code=return_code,
+                verifier_error=(f"Verifier command failed with code {return_code}, error_type={error_type!r}"),
                 test_output=combined_output,
             )
         try:
@@ -707,7 +750,7 @@ class DeepSWEResourcesServer(SandboxSessionResourcesServer):
             return VerifierResult(
                 evaluation_completed=False,
                 reward=0.0,
-                verifier_exit_code=command_result.return_code,
+                verifier_exit_code=return_code,
                 verifier_error=f"Invalid verifier reward.json: {error}",
                 test_output=combined_output,
             )
@@ -716,7 +759,7 @@ class DeepSWEResourcesServer(SandboxSessionResourcesServer):
             return VerifierResult(
                 evaluation_completed=False,
                 reward=0.0,
-                verifier_exit_code=command_result.return_code,
+                verifier_exit_code=return_code,
                 verifier_error="Verifier reward.json is missing its reward field",
                 test_output=combined_output,
             )
@@ -727,7 +770,7 @@ class DeepSWEResourcesServer(SandboxSessionResourcesServer):
             return VerifierResult(
                 evaluation_completed=False,
                 reward=0.0,
-                verifier_exit_code=command_result.return_code,
+                verifier_exit_code=return_code,
                 verifier_error=f"Verifier returned non-binary reward: {reward!r}",
                 test_output=combined_output,
             )
@@ -736,7 +779,7 @@ class DeepSWEResourcesServer(SandboxSessionResourcesServer):
             return VerifierResult(
                 evaluation_completed=False,
                 reward=0.0,
-                verifier_exit_code=command_result.return_code,
+                verifier_exit_code=return_code,
                 verifier_error="Verifier did not produce /logs/verifier/ctrf.json",
                 test_output=combined_output,
             )
@@ -746,7 +789,7 @@ class DeepSWEResourcesServer(SandboxSessionResourcesServer):
             return VerifierResult(
                 evaluation_completed=False,
                 reward=0.0,
-                verifier_exit_code=command_result.return_code,
+                verifier_exit_code=return_code,
                 verifier_error=f"Invalid verifier ctrf.json: {error}",
                 test_output=combined_output,
             )
@@ -754,7 +797,7 @@ class DeepSWEResourcesServer(SandboxSessionResourcesServer):
             return VerifierResult(
                 evaluation_completed=False,
                 reward=0.0,
-                verifier_exit_code=command_result.return_code,
+                verifier_exit_code=return_code,
                 verifier_error="Invalid verifier ctrf.json: expected a JSON object",
                 test_output=combined_output,
             )
@@ -763,7 +806,7 @@ class DeepSWEResourcesServer(SandboxSessionResourcesServer):
             evaluation_completed=True,
             reward=reward,
             apply_failed=bool(reward_data.get("apply_failed", False)),
-            verifier_exit_code=command_result.return_code,
+            verifier_exit_code=return_code,
             test_output=combined_output,
             f2p_total=int(reward_data.get("f2p_total", 0)),
             f2p_passed=int(reward_data.get("f2p_passed", 0)),

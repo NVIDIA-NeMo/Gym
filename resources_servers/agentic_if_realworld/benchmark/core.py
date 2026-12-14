@@ -23,6 +23,7 @@ DEFAULT_DATA_DIR = Path.home() / ".cache/nemo-gym/agentic_if_realworld/1.0.0"
 BASE_INPUT_STRINGS = judge.input_strings
 TRANSPORT_VERSION = "exact-payload-binding-enum-transport-v2"
 PHASES = ((17, 32768), (17, 65536), (17, 131072), (29, 131072), (43, 131072))
+UNDELIVERED = "no_complete_model_delivery"
 
 
 def read(path: Path) -> dict:
@@ -326,8 +327,26 @@ def unscored(identifier: str, reason: str) -> dict:
     }
 
 
+def undelivered(identifier: str, criteria: dict) -> dict:
+    """Fail every check: the model answered each scheduled attempt and completed none."""
+    return {
+        "item_id": identifier,
+        "policy_version": judge.VERSION,
+        "validation_status": "valid",
+        "scoring_status": "scored",
+        "model_verdict": None,
+        "item_verdict": "fail",
+        "subtype_verdicts": {constraint["subtype"]: "fail" for constraint in criteria["constraints"]},
+        "reason": UNDELIVERED,
+        "reward": 0.0,
+        "mask_sample": False,
+    }
+
+
 def summarize(records: list[dict], dataset: Dataset) -> dict:
     result = judge.summarize_records(records, sorted(dataset.inputs))
+    # These fails were never judged: report how many, so a reader can tell them from judged violations.
+    result["undelivered"] = sum(r.get("reason") == UNDELIVERED for r in records)
     by_id = {r["item_id"]: r for r in records}
     result["views"] = {}
     for view in sorted({r["scoring_view"] for r in dataset.criteria.values()}):
@@ -356,6 +375,7 @@ def summary_metrics(summary: dict) -> dict:
         {
             "composite/complete_accuracy": summary["complete_accuracy"],
             "masked": summary["not_scored"] - summary["unattempted"],
+            "undelivered": summary["undelivered"],
             "subtype_denominators_overlap": summary["subtype_denominators_overlap"],
         }
     )

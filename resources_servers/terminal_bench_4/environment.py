@@ -32,6 +32,7 @@ from nemo_gym.sandbox import (
     resolve_provider_metadata,
     rewrite_image,
 )
+from nemo_gym.utils import public_network_options
 from resources_servers.terminal_bench_4.compose_config import merge_patch, prebuilt_compose, resolve_compose
 from resources_servers.terminal_bench_4.task import Settings, Task, resolve_env
 
@@ -264,6 +265,13 @@ class Environment:
         if self.uses_compose and config.compose_image_configs is None:
             raise ValueError("Compose requires verified image startup metadata")
 
+    def _public_options(self, options: dict[str, Any]) -> dict[str, Any]:
+        """``options`` for a sandbox of this environment: one that declares public internet keeps it where the
+        provider would deny egress by default. Unchanged for ``no-network`` and on local Docker."""
+        if self.settings.network_mode == "no-network" or "docker" in self.provider_config:
+            return options
+        return public_network_options(resolve_provider_config(self.provider_config), options)
+
     def build_spec(self):
         settings, config = self.settings, self.config
         metadata = {
@@ -295,6 +303,8 @@ class Environment:
             options["run_args"] = [*([run_args] if isinstance(run_args, str) else run_args), "--network", "none"]
         elif settings.network_mode == "no-network":
             options["network_policy"] = {"defaultAction": "deny", "egress": []}
+        else:
+            options = self._public_options(options)
         resources = SandboxResources(
             cpu=settings.cpus,
             memory_mib=settings.memory_mb,
@@ -374,7 +384,9 @@ class Environment:
                         spec,
                         resources=SandboxResources(),
                         env={},
-                        provider_options=deepcopy(self.config.sandbox_provider_options),
+                        # Every service of a public task keeps its internet, not only main: services reach each
+                        # other, and the deployment's own restrictions still win.
+                        provider_options=self._public_options(deepcopy(self.config.sandbox_provider_options)),
                     )
                     for name in document["services"]
                 },

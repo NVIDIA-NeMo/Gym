@@ -71,6 +71,7 @@ from nemo_gym.sandbox.providers.base import (
     SandboxEndpoint,
     SandboxExecResult,
     SandboxHandle,
+    SandboxProviderOptionTypeError,
     SandboxSnapshotError,
     SandboxSnapshotInfo,
     SandboxSnapshotNotFoundError,
@@ -79,7 +80,7 @@ from nemo_gym.sandbox.providers.base import (
 )
 from nemo_gym.sandbox.providers.e2b._sdk import E2B_SDK_CONSTRAINT, require_e2b_sdk
 from nemo_gym.sandbox.providers.utils import require_shell_text
-from nemo_gym.utils.network_policy import allowlist_policy
+from nemo_gym.utils.network_policy import allowlist_policy, check_default_network, default_network_hosts
 
 
 LOGGER = logging.getLogger(__name__)
@@ -427,7 +428,15 @@ class E2BCreateConfig:
     # declares. A sandbox whose hook cannot be written is killed and the create fails. False, the default, leaves
     # login shells as the template has them.
     restore_login_env: bool = field(default=False, kw_only=True)
-    allow_internet_access: bool = True
+    # E2B's own switch for outbound access. Unset, the default, leaves egress to ``network_rule``. Set, it takes
+    # priority over the rule: ``true`` is unrestricted egress and ``false`` denies all of it.
+    allow_internet_access: bool | None = None
+    # The egress rule (see ``NetworkRule``) of a sandbox whose provider_options names no network_policy.
+    # ``model_only``, the default, denies all egress but the hosts of the run's model servers and
+    # ``allowed_hosts``; ``no_network`` and ``hosts_only`` allow only ``allowed_hosts``; ``inherit`` is
+    # unrestricted egress. A ``network`` of your own (below) is used as written in place of the rule.
+    network_rule: NetworkRule = field(default="model_only", kw_only=True)
+    allowed_hosts: tuple[str, ...] = field(default=(), kw_only=True)
     secure: bool = True
     # Outbound traffic rules, passed as the SDK's ``network`` option:
     # ``allow_out``/``deny_out`` lists of CIDRs, IPs or hostnames. ``deny_out:
@@ -473,6 +482,11 @@ class E2BCreateConfig:
         _validate_optional_number("create.reachable_timeout_s", self.reachable_timeout_s, positive=True)
         if not isinstance(self.restore_login_env, bool):
             raise ValueError("create.restore_login_env must be a boolean")
+        if self.allow_internet_access is not None and not isinstance(self.allow_internet_access, bool):
+            raise ValueError("create.allow_internet_access must be a boolean or None")
+        object.__setattr__(
+            self, "allowed_hosts", check_default_network("create", self.network_rule, self.allowed_hosts)
+        )
 
 
 @dataclass(frozen=True)
@@ -681,7 +695,7 @@ class E2BProvider:
     def _provider_options(self, spec: SandboxSpec) -> Mapping[str, Any]:
         options = spec.provider_options or {}
         if not isinstance(options, Mapping):
-            raise TypeError("E2B provider_options must be a mapping")
+            raise SandboxProviderOptionTypeError("E2B provider_options must be a mapping")
         unknown = set(options) - _PROVIDER_OPTION_KEYS
         if unknown:
             raise ValueError(
@@ -690,7 +704,9 @@ class E2BProvider:
             )
         requests = options.get("resource_requests")
         if requests is not None and requests != "limits" and not isinstance(requests, Mapping):
-            raise TypeError("E2B provider option 'resource_requests' must be a mapping or 'limits'")
+            raise SandboxProviderOptionTypeError(
+                "E2B provider option 'resource_requests' must be a mapping or 'limits'"
+            )
         return options
 
     def _check_resources(self, spec: SandboxSpec, template: str) -> None:
@@ -822,7 +838,8 @@ class E2BProvider:
         kwargs: dict[str, Any] = {
             "template": template,
             "timeout": max(1, math.ceil(timeout_s)) if timeout_s is not None else None,
-            "allow_internet_access": self._create.allow_internet_access,
+            # Unset, egress is open unless a rule below denies it.
+            "allow_internet_access": self._create.allow_internet_access is not False,
             "secure": self._create.secure,
             **self._api_params(),
         }
@@ -835,6 +852,16 @@ class E2BProvider:
             kwargs["network"] = {key: list(rules) for key, rules in self._create.network.items()}
         # A sandbox's own network policy overrides the provider-wide default.
         network_policy = (spec.provider_options or {}).get("network_policy")
+        rule = self._create.network_rule
+        if (
+            network_policy is None
+            and self._create.allow_internet_access is None
+            and rule != "inherit"
+            and not self._create.network
+        ):
+            # No policy of its own and no explicit allow_internet_access: ``create.network_rule`` applies.
+            hosts = default_network_hosts(rule, self._create.allowed_hosts)
+            network_policy = self.network_options(rule, hosts, {})["network_policy"]
         if network_policy is not None:
             if self._create.network and not self._warned_network_replaced:
                 self._warned_network_replaced = True
@@ -843,6 +870,7 @@ class E2BProvider:
                     "allow_out rules; logged once per provider"
                 )
             kwargs["network"] = _network_options(network_policy)
+            kwargs["allow_internet_access"] = network_policy.get("defaultAction", "allow") == "allow"
         if spec.ready_timeout_s is not None:
             # E2B retains this on the returned sandbox connection. Subsequent
             # provider calls explicitly reapply connection.request_timeout_s

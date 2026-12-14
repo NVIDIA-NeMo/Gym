@@ -358,17 +358,23 @@ class TestRequestRetries:
         assert nemo_gym.client.http_client.is_unsent_connection_failure(error) is unsent
 
     def test_global_clients_bound_the_tcp_handshake_only(self, monkeypatch: MonkeyPatch) -> None:
-        for name in ("_GLOBAL_AIOHTTP_CLIENT", "_GLOBAL_AIOHTTP_CLIENT_LOOP", "_GLOBAL_AIOHTTP_CONTROL_CLIENT"):
+        for name in (
+            "_GLOBAL_AIOHTTP_CLIENT",
+            "_GLOBAL_AIOHTTP_CLIENT_LOOP",
+            "_GLOBAL_AIOHTTP_CONTROL_CLIENT",
+            "_GLOBAL_AIOHTTP_LONG_POLL_CLIENT",
+        ):
             monkeypatch.setattr(f"nemo_gym.client.http_client.{name}", None)
 
         async def timeouts() -> list[ClientTimeout]:
             data = nemo_gym.client.http_client.get_global_aiohttp_client()
             control = nemo_gym.client.http_client.get_global_aiohttp_control_client()
+            watch = nemo_gym.client.http_client._get_long_poll_client()
             try:
-                return [data.timeout, control.timeout]
+                assert len({data.connector, control.connector, watch.connector}) == 3
+                return [data.timeout, control.timeout, watch.timeout]
             finally:
-                await data.close()
-                await control.close()
+                await nemo_gym.client.http_client.close_global_aiohttp_client()
 
         for timeout in asyncio.run(timeouts()):
             # The pool-slot wait (`connect`) and the read stay unlimited: a queued request is not a failure.
@@ -621,7 +627,7 @@ class TestHTTPClient:
         assert second is not first
         assert first.closed
 
-    def test_global_aiohttp_client_exit_closes_control_client_on_owner_loop(self, monkeypatch: MonkeyPatch) -> None:
+    def test_global_aiohttp_client_exit_closes_all_clients_on_owner_loop(self, monkeypatch: MonkeyPatch) -> None:
         owner_loop = asyncio.new_event_loop()
 
         class LoopBoundClient:
@@ -631,9 +637,10 @@ class TestHTTPClient:
                 assert asyncio.get_running_loop() is owner_loop
                 self.closed = True
 
-        data_client, control_client = LoopBoundClient(), LoopBoundClient()
+        data_client, control_client, watch_client = LoopBoundClient(), LoopBoundClient(), LoopBoundClient()
         monkeypatch.setattr("nemo_gym.client.http_client._GLOBAL_AIOHTTP_CLIENT", data_client)
         monkeypatch.setattr("nemo_gym.client.http_client._GLOBAL_AIOHTTP_CONTROL_CLIENT", control_client)
+        monkeypatch.setattr("nemo_gym.client.http_client._GLOBAL_AIOHTTP_LONG_POLL_CLIENT", watch_client)
         monkeypatch.setattr("nemo_gym.client.http_client._GLOBAL_AIOHTTP_CLIENT_LOOP", owner_loop)
 
         try:
@@ -643,8 +650,10 @@ class TestHTTPClient:
 
         assert data_client.closed
         assert control_client.closed
+        assert watch_client.closed
         assert nemo_gym.client.http_client._GLOBAL_AIOHTTP_CLIENT is None
         assert nemo_gym.client.http_client._GLOBAL_AIOHTTP_CONTROL_CLIENT is None
+        assert nemo_gym.client.http_client._GLOBAL_AIOHTTP_LONG_POLL_CLIENT is None
         assert nemo_gym.client.http_client._GLOBAL_AIOHTTP_CLIENT_LOOP is None
 
     async def test_raise_for_status_preserves_message_across_process_boundary(self) -> None:
