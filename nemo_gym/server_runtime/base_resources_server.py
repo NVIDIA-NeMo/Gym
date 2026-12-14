@@ -409,7 +409,8 @@ class ResourcesSeedSessionResponse(BaseModel):
     resources_session_id: str
     resources_tools: MCPServerMetadata | None = None
     sandbox_access: SandboxAccess | None = None
-    # The single_agent_turn Environment Server appends this to the agent's input as one user message.
+    # The single_agent_turn Environment Server sends this to the agent as one user message: after the row's input,
+    # or in its place with seed_observation: replace_input.
     observation: str | None = None
     # What the attempt's sandbox group holds; the Environment Server starts it. A seed declares a group or lends a
     # sandbox (sandbox_access), never both.

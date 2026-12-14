@@ -599,20 +599,20 @@ def _sweep_dir_with_ranges(tmp_path, ranges, inputs, rollouts):
 
 
 def test_split_separates_entries_that_share_an_agent(tmp_path):
-    """agent_ref cannot do this: ns_tools entries share one agent, task_index_range does not."""
+    """agent_ref cannot do this: entries can share one agent, task_index_range does not."""
     d = _sweep_dir_with_ranges(
         tmp_path,
-        [("math_tir", 0, 1), ("stem_mcqa", 2, 3), ("stem_openqa", 4, 4)],
+        [("env_a", 0, 1), ("env_b", 2, 3), ("env_c", 4, 4)],
         inputs=[0, 1, 2, 3, 4],
         rollouts=[0, 0, 2, 4],
     )
     result = split_sweep(d)
     assert {k: (v.inputs, v.rollouts) for k, v in result.counts.items()} == {
-        "math_tir": (2, 2),
-        "stem_mcqa": (2, 1),
-        "stem_openqa": (1, 1),
+        "env_a": (2, 2),
+        "env_b": (2, 1),
+        "env_c": (1, 1),
     }
-    written = json.loads((result.out_dir / "math_tir" / "rollouts.jsonl").read_text().splitlines()[0])
+    written = json.loads((result.out_dir / "env_a" / "rollouts.jsonl").read_text().splitlines()[0])
     assert written["_ng_task_index"] == 0
 
 
