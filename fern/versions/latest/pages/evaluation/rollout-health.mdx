@@ -368,6 +368,12 @@ to `response.metadata.ng_agent_outcome` to name the limit that ended a run or th
 The agent outcome is the only evidence read: the response's status, how long a rollout took, its model calls and
 its other row fields never count. It is a report only and changes no score or verdict.
 
+Each agent server, with the harness adapter it runs, is responsible for reporting its outcome correctly. This section
+counts what the agent stated and does not check it against anything else: a run whose agent states no outcome is not
+counted, and one that states the wrong kind is counted under that kind. See
+[Report a cause; let the environment decide](/main/agent-server/add-or-update-a-harness#report-a-cause-let-the-environment-decide)
+for what an agent server reports and when.
+
 ```json
 {
   "rollouts": 100,
