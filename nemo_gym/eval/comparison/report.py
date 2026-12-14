@@ -185,12 +185,16 @@ def _selection_lines(result: ComparisonResult, *, markdown: bool = False) -> lis
         lines.append(
             f"{selection.metric} · Screening delta (candidate − baseline): {delta}. Worst-case expected bias: {bias}."
         )
-    lines.append(
-        "With independent normal errors and the given standard errors, expected selection bias is largest in magnitude "
-        "when the checkpoints have equal true scores. True score differences can reduce the average bias across screens."
-    )
+    total = selection.competed + selection.candidates_without_runs
+    if total == 1:
+        lines.append("Only one checkpoint competed, so selection bias is zero.")
+    else:
+        lines.append(
+            "With independent normal errors and these estimated standard errors, expected selection bias is largest "
+            "in magnitude when the checkpoints have equal true scores. True differences can reduce the average bias, "
+            "so subtracting the full estimate can overcorrect the screening delta."
+        )
     if selection.candidates_without_runs:
-        total = selection.competed + selection.candidates_without_runs
         lines.append(
             f"Screen size for the bias estimate: {selection.competed} with scores + "
             f"{selection.candidates_without_runs} without runs = {total} checkpoints."
@@ -216,7 +220,7 @@ def _selection_lines(result: ComparisonResult, *, markdown: bool = False) -> lis
         else:
             lines.append("Bias unavailable. The estimate exceeds the floating-point range in this metric's units.")
     lines.append(
-        "The Welch interval treats the winner as fixed. Use fresh repeats of the winner and baseline "
+        "Any Welch interval treats the winner as fixed. Use fresh repeats of the winner and baseline "
         "to estimate its gain."
     )
     return lines

@@ -2330,6 +2330,7 @@ def test_all_candidates_preserves_single_checkpoint_report(tmp_path: Path, selec
     assert "candidate_index" not in flagged.comparisons[0].model_dump()
     heading = "## Candidate 1 (candidate) vs baseline" + (" (selected)" if select else "")
     assert heading in render_markdown(flagged).splitlines()
+    assert ("Only one checkpoint competed, so selection bias is zero." in render_markdown(flagged)) == select
 
 
 @pytest.mark.parametrize("show_all", [False, True])

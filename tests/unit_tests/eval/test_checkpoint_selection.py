@@ -69,6 +69,7 @@ async def test_pass_at_one_accuracy_selection_uses_mcqa_aggregate_standard_error
     assert value.delta == pytest.approx(25.0)
     assert value.expected_selection_bias == pytest.approx(25.0 / sqrt(2 * pi))
     assert value.delta_ci_low is None and value.delta_ci_high is None
+    assert f"| `{metric}` | +25.00 | +9.974 |" in render_markdown(result)
 
 
 @pytest.mark.parametrize(
@@ -77,8 +78,10 @@ async def test_pass_at_one_accuracy_selection_uses_mcqa_aggregate_standard_error
         (5.0, None, [72.0, 78.0], (75.0, 5.0)),
         (5.0, 80.0, [], (80.0, None)),
         (5.0, 80.0, [73.0, 87.0], (80.0, 7.0)),
+        (0.0, None, [], (75.0, 0.0)),
         (-5.0, None, [], (75.0, None)),
         (float("inf"), None, [], (75.0, None)),
+        (float("nan"), None, [], (75.0, None)),
     ],
 )
 def test_whole_run_standard_error_matches_the_selected_score(whole_run_se, repeat_mean, repeat_scores, expected):

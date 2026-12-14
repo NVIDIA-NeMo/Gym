@@ -295,7 +295,7 @@ class CandidateMetricValue(MetricValue):
     expected_selection_bias: float | None = Field(
         default=None,
         exclude_if=lambda value: value is None,
-        description="Estimated signed selection bias on the metric used to choose the winner.",
+        description="Signed worst-case expected bias on the selection metric, assuming equal true scores and fixed SEs.",
     )
 
 
