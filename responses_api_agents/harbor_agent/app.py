@@ -178,6 +178,10 @@ async def run_harbor_job(job_config_dict: dict) -> str:
 
 _RAY_WORKER_EVENT_LOOP: Optional[asyncio.AbstractEventLoop] = None
 
+# [CUSTOM-RUN-DEADLINE 2026-12-14] How long an interrupted job gets to finish stopping (Trial.run's
+# container cleanup) before _run_harbor_job_sync gives up waiting for it.
+_INTERRUPTED_JOB_DRAIN_SECONDS = 120.0
+
 
 def _run_harbor_job_sync(job_config_dict: dict, deadline: Optional[float] = None) -> str:
     """Synchronous wrapper for run_harbor_job for use in Ray remote.
@@ -189,15 +193,80 @@ def _run_harbor_job_sync(job_config_dict: dict, deadline: Optional[float] = None
     [CUSTOM-RUN-DEADLINE 2026-12-11] With a deadline (epoch seconds), the job is cancelled
     when it passes: Harbor's Trial.run() then stops the container in its `finally`, and
     RunDeadlineExceeded is raised once it has.
+
+    [CUSTOM-RUN-DEADLINE 2026-12-14] A job interrupted from outside is stopped before this
+    returns: see _stop_interrupted_job.
     """
     global _RAY_WORKER_EVENT_LOOP
     if _RAY_WORKER_EVENT_LOOP is None or _RAY_WORKER_EVENT_LOOP.is_closed():
         _RAY_WORKER_EVENT_LOOP = asyncio.new_event_loop()
         asyncio.set_event_loop(_RAY_WORKER_EVENT_LOOP)
+    loop = _RAY_WORKER_EVENT_LOOP
     job = run_harbor_job(job_config_dict)
     if deadline is not None:
         job = run_with_deadline(job, deadline)
-    return _RAY_WORKER_EVENT_LOOP.run_until_complete(job)
+    tasks_before = asyncio.all_tasks(loop)
+    task = loop.create_task(job)
+    try:
+        return loop.run_until_complete(task)
+    except Exception:
+        raise  # the job itself failed: it has finished
+    except BaseException:
+        _stop_interrupted_job(loop, task, tasks_before)
+        raise
+
+
+def _stop_interrupted_job(
+    loop: asyncio.AbstractEventLoop,
+    task: asyncio.Task,
+    tasks_before: set[asyncio.Task],
+    timeout_s: float = _INTERRUPTED_JOB_DRAIN_SECONDS,
+) -> None:
+    """[CUSTOM-RUN-DEADLINE 2026-12-14] Cancel what is left of an interrupted job and let it stop.
+
+    The non-force ray.cancel of HarborAgent._run (when the trial outlives the /run deadline)
+    raises KeyboardInterrupt in this worker, mostly out of the event loop's own select(). That
+    stops run_until_complete but leaves the job pending on the loop, which the worker reuses:
+    Trial.run's `finally` (the container cleanup) did not run, and the trial resumed, calling
+    the model again, during the next job in this worker (reproduced with Ray 2.54).
+
+    The job's task is cancelled once (not if it is already cancelling, e.g. at the worker
+    deadline: a second cancel would cut its cleanup short), then any task it started that is
+    still pending, and the loop runs until they have stopped, for at most timeout_s. A task
+    still running after that (a stuck cleanup) stays on the loop and resumes with the next job:
+    the trial itself has been cancelled by then. Replacing the loop instead would break LiteLLM,
+    whose logging queue stays bound to it.
+    """
+
+    def drain(tasks: list[asyncio.Task]) -> list[asyncio.Task]:
+        while True:
+            pending = [t for t in tasks if not t.done()]
+            remaining = deadline - time.monotonic()
+            if not pending or remaining <= 0:
+                return pending
+            try:
+                loop.run_until_complete(asyncio.wait(pending, timeout=remaining))
+            except (KeyboardInterrupt, Exception) as e:  # e.g. another interrupt: keep draining
+                print(f"[harbor_agent] Interrupted again while stopping a cancelled job: {e!r}", flush=True)
+
+    deadline = time.monotonic() + timeout_s
+    if not task.done() and not task.cancelling():
+        task.cancel()
+    drain([task])
+    leftover = [t for t in asyncio.all_tasks(loop) - tasks_before if t is not task]
+    for t in leftover:
+        if not t.cancelling():
+            t.cancel()
+    pending = drain([task, *leftover])
+    for t in (task, *leftover):
+        if t.done() and not t.cancelled():
+            t.exception()  # retrieved: the job ends with the interrupt, re-raised by the caller
+    if pending:
+        print(
+            f"[harbor_agent] WARNING: {len(pending)} task(s) of a cancelled Harbor job still running "
+            f"after {timeout_s:.0f}s; they continue with the next job in this worker.",
+            flush=True,
+        )
 
 
 @ray.remote(
@@ -421,7 +490,12 @@ class HarborAgent(SimpleResponsesAPIAgent):
                     runtime_env={"py_executable": sys.executable, "env_vars": _container_proxy_env()},
                 ).remote(_run_harbor_job_sync, params)
                 try:
-                    trial_dir_path = await asyncio.to_thread(ray.get, future)
+                    # [CUSTOM-RUN-DEADLINE 2026-12-14] Awaited directly, as Gym's CLAUDE.md asks for
+                    # Ray futures. asyncio.to_thread(ray.get) held a default-executor thread for the
+                    # whole trial, and there are min(32, cpu + 4) of them against `concurrency`
+                    # trials (192 in edge-agenticv4): a finished trial could wait for a thread past
+                    # the /run deadline and be masked, its graded reward discarded.
+                    trial_dir_path = await future
                 except asyncio.CancelledError:
                     # [CUSTOM-RUN-DEADLINE] /run gave up (see run()): the Ray task did not stop
                     # in time. Cancelling the await alone would leave it running.

@@ -16,6 +16,7 @@ import asyncio
 import json
 import re
 import shutil
+import signal
 import tempfile
 import time
 from pathlib import Path
@@ -30,6 +31,7 @@ from nemo_gym.openai_utils import (
     NeMoGymResponseCreateParamsNonStreaming,
 )
 from nemo_gym.server_utils import CLIENT_TIMEOUT_SECONDS, RUN_DEADLINE_HEADER, RunDeadlineExceeded, ServerClient
+from nemo_gym.vm_launcher import VMConnectionInfo
 from responses_api_agents.swe_agents.app import (
     ActiveContainerCommand,
     AgentPromptOverride,
@@ -433,11 +435,25 @@ class TestComputeMaskSample:
     def test_eval_timed_out_is_masked(self) -> None:
         assert self._clean(eval_timed_out=True) is True
 
-    def test_agent_timed_out_is_not_masked(self) -> None:
+    def test_hard_kill_after_the_agent_used_its_budget_is_not_masked(self) -> None:
         # [CUSTOM-SWE-AGENT-DEADLINE] A hard kill after the agent ran trains as 0, as harbor
         # trains its post-agent failures: masking it would reward running out the clock.
-        assert self._clean(agent_timed_out=True) is False
-        assert self._clean(agent_timed_out=True, lost_trajectory=True) is True
+        assert self._clean(agent_timed_out=True, agent_soft_stop="budget") is False
+        assert self._clean(agent_timed_out=True, agent_soft_stop="budget", lost_trajectory=True) is True
+
+    def test_hard_kill_without_a_soft_stop_is_masked(self) -> None:
+        # [CUSTOM-SWE-AGENT-BUDGET] Setup took the whole timeout (or the deadline patch is
+        # missing): the agent never got its budget.
+        assert self._clean(agent_timed_out=True) is True
+
+    def test_setup_overrun_is_masked(self) -> None:
+        # [CUSTOM-SWE-AGENT-BUDGET] Stopped at the latest stop before its budget was used up.
+        assert self._clean(agent_error_kind="setup_overrun") is True
+        assert self._clean(resolved_now=True, agent_error_kind="setup_overrun") is True
+        assert self._clean(agent_timed_out=True, agent_soft_stop="setup_overrun") is True
+
+    def test_soft_stop_after_the_budget_is_graded(self) -> None:
+        assert self._clean(agent_error_kind="wall_clock_timeout", agent_soft_stop="budget") is False
 
     def test_wall_clock_timeout_is_graded(self) -> None:
         assert self._clean(resolved_now=True, agent_error_kind="wall_clock_timeout") is False
@@ -1103,22 +1119,45 @@ class TestOpenHandsHarnessProcessor:
             assert "timeout" in result.command
             assert "run_infer.sh" in self._read_agent_script(config)
 
-    def test_agent_deadline_is_exported_grace_seconds_before_the_timeout(self) -> None:
-        # [CUSTOM-SWE-AGENT-DEADLINE]
+    def test_agent_budget_and_latest_stop_are_exported(self) -> None:
+        # [CUSTOM-SWE-AGENT-DEADLINE, CUSTOM-SWE-AGENT-BUDGET] The budget (counted by the patch from
+        # when the agent starts) leaves the setup allowance and the grace; the latest stop (epoch
+        # seconds from the script start) leaves only the grace.
         with tempfile.TemporaryDirectory() as tmpdir:
             config = _make_instance_config(
-                tmpdir, swebench_agent_timeout=2200, swebench_agent_deadline_grace_seconds=300
+                tmpdir,
+                swebench_agent_timeout=2200,
+                swebench_agent_deadline_grace_seconds=300,
+                swebench_agent_setup_allowance_seconds=180,
             )
             config.persistent_dir.mkdir(parents=True, exist_ok=True)
             OpenHandsHarnessProcessor(config=config).get_run_command()
-            assert "export NEMO_GYM_AGENT_DEADLINE=$(( $(date +%s) + 1900 )) && " in self._read_agent_script(config)
+            script = self._read_agent_script(config)
+            assert "export NEMO_GYM_AGENT_BUDGET_SECONDS=1720 && " in script
+            assert "export NEMO_GYM_AGENT_DEADLINE=$(( $(date +%s) + 1900 )) && " in script
+            assert (
+                "export NEMO_GYM_AGENT_DEADLINE_STATE_FPATH=/trajectories_mount/agent_deadline_state.json && "
+                in script
+            )
+            assert script.index("NEMO_GYM_AGENT_DEADLINE=") < script.index("run_infer.sh")
 
-    def test_agent_deadline_disabled(self) -> None:
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            dict(swebench_agent_deadline_grace_seconds=0),
+            dict(
+                swebench_agent_timeout=600,
+                swebench_agent_deadline_grace_seconds=300,
+                swebench_agent_setup_allowance_seconds=300,
+            ),
+        ],
+    )
+    def test_agent_deadline_disabled(self, overrides) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
-            config = _make_instance_config(tmpdir, swebench_agent_deadline_grace_seconds=0)
+            config = _make_instance_config(tmpdir, **overrides)
             config.persistent_dir.mkdir(parents=True, exist_ok=True)
             OpenHandsHarnessProcessor(config=config).get_run_command()
-            assert "NEMO_GYM_AGENT_DEADLINE" not in self._read_agent_script(config)
+            assert "NEMO_GYM_AGENT_" not in self._read_agent_script(config)
 
     def _read_agent_script(self, config) -> str:
         # The script is written at persistent_dir / agent_script_{agent_run_id}.sh
@@ -1436,6 +1475,105 @@ class TestRunOpenHandsAgent:
             active = await agent._start_container_command(cmd, "sleep 100")
             await agent._kill_active_command(active)
             assert active.process.returncode is not None
+
+    # [CUSTOM-SWE-AGENT-BUDGET] A hard-killed agent leaves no output.jsonl: whether the soft
+    # deadline stopped it first comes from the patch's state file.
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "state, expected",
+        [
+            (None, None),
+            ({"stopped_at": None, "capped": False}, None),
+            ({"stopped_at": 1.0, "capped": False}, "budget"),
+            ({"stopped_at": 1.0, "capped": True}, "setup_overrun"),
+        ],
+    )
+    async def test_a_killed_agent_records_whether_it_was_stopped_first(self, tmp_path, state, expected) -> None:
+        agent = self._make_agent(str(tmp_path), swebench_agent_timeout=0)
+        agent.config.metrics_fpath.write_text("{}")
+        if state is not None:
+            (agent.config.persistent_dir / swe_app.AGENT_DEADLINE_STATE_FILENAME).write_text(json.dumps(state))
+        with (
+            patch.object(RunOpenHandsAgent, "_start_container_command", new=AsyncMock(return_value=MagicMock())),
+            patch.object(
+                RunOpenHandsAgent, "_finish_container_command", new=AsyncMock(side_effect=ValueError("timed out"))
+            ),
+            patch.object(RunOpenHandsAgent, "_kill_active_command", new=AsyncMock()),
+        ):
+            assert await agent.process_single_datapoint() is None
+        metrics = SWEBenchMetrics.model_validate(json.loads(agent.config.metrics_fpath.read_text()))
+        assert metrics.agent_timed_out is True
+        assert metrics.agent_soft_stop == expected
+
+    # [CUSTOM-VM-SCOPE-KILL] In the VM sidecar the local process is the ssh client: the container's
+    # scope is killed in the VM first, and ssh then exits by itself.
+
+    @staticmethod
+    async def _vm_command(tmp_path, *argv) -> ActiveContainerCommand:
+        process = await asyncio.create_subprocess_exec(*argv)
+        return ActiveContainerCommand(
+            process=process,
+            log_file=open(tmp_path / "container.log", "w"),
+            log_file_path=tmp_path / "container.log",
+            vm_info=VMConnectionInfo("/key", 2222),
+            vm_scope_unit="nemo-gym-run_agent",
+        )
+
+    @staticmethod
+    def _remote_kill(active: ActiveContainerCommand) -> AsyncMock:
+        async def kill_scope(info, unit):
+            active.process.terminate()  # the container died in the VM: ssh returns
+            return True
+
+        return AsyncMock(side_effect=kill_scope)
+
+    @pytest.mark.asyncio
+    async def test_killing_a_vm_command_kills_its_scope_before_ssh(self, tmp_path) -> None:
+        agent = self._make_agent(str(tmp_path))
+        active = await self._vm_command(tmp_path, "sleep", "100")
+        with patch.object(swe_app, "kill_scope_in_vm", new=self._remote_kill(active)) as kill_scope:
+            await agent._kill_active_command(active)
+        kill_scope.assert_awaited_once_with(active.vm_info, "nemo-gym-run_agent")
+        assert active.process.returncode == -signal.SIGTERM  # exited by itself, not SIGKILLed here
+
+    @pytest.mark.asyncio
+    async def test_a_timed_out_vm_command_has_its_scope_killed(self, tmp_path) -> None:
+        agent = self._make_agent(str(tmp_path))
+        active = await self._vm_command(tmp_path, "sleep", "100")
+        cmd = ExecuteContainerCommandArgs(
+            command="sleep 100", expected_file_pattern=str(tmp_path / "*.json"), mode="agent", timeout=1
+        )
+        with patch.object(swe_app, "kill_scope_in_vm", new=self._remote_kill(active)) as kill_scope:
+            with pytest.raises(ValueError, match="timed out"):
+                await agent._finish_container_command(active, cmd)
+        kill_scope.assert_awaited_once()
+        assert active.process.returncode == -signal.SIGTERM
+
+    @pytest.mark.asyncio
+    async def test_an_ssh_failure_kills_the_vm_scope(self, tmp_path) -> None:
+        # Exit 255 is ssh's own failure: the container may still be running in the VM.
+        agent = self._make_agent(str(tmp_path))
+        active = await self._vm_command(tmp_path, "bash", "-c", "exit 255")
+        cmd = ExecuteContainerCommandArgs(
+            command="x", expected_file_pattern=str(tmp_path / "*.json"), mode="eval", timeout=10
+        )
+        with patch.object(swe_app, "kill_scope_in_vm", new=AsyncMock(return_value=True)) as kill_scope:
+            with pytest.raises(RuntimeError, match="return code 255"):
+                await agent._finish_container_command(active, cmd)
+        kill_scope.assert_awaited_once_with(active.vm_info, "nemo-gym-run_agent")
+
+    @pytest.mark.asyncio
+    async def test_a_host_command_is_only_killed_locally(self, tmp_path) -> None:
+        agent = self._make_agent(str(tmp_path))
+        cmd = ExecuteContainerCommandArgs(
+            command="sleep 100", expected_file_pattern="/tmp/*.json", mode="agent", timeout=60
+        )
+        active = await agent._start_container_command(cmd, "sleep 100")
+        assert active.vm_scope_unit is None
+        with patch.object(swe_app, "kill_scope_in_vm", new=AsyncMock()) as kill_scope:
+            await agent._kill_active_command(active)
+        kill_scope.assert_not_awaited()
+        assert active.process.returncode is not None
 
     @pytest.mark.asyncio
     async def test_kill_active_command_already_finished(self) -> None:
@@ -1905,6 +2043,22 @@ class TestSWEBenchWrapperBuildApptainerCommand:
         for subdir in [".eval_sessions", "logs", "evaluation/oh"]:
             (oh_dir / subdir).mkdir(parents=True, exist_ok=True)
         (Path(params.openhands_setup_dir) / "miniforge3").mkdir(parents=True, exist_ok=True)
+
+    def test_vm_container_runs_in_its_own_scope(self, monkeypatch) -> None:
+        """[CUSTOM-VM-SCOPE-KILL] Only the container is in the scope: the shell around it must
+        survive a scope kill to remove the guest scratch dirs."""
+        wrapper = self._create_wrapper_no_real_setup(monkeypatch)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            params = self._make_swesmith_params(tmpdir)
+            self._setup_swesmith_dirs(params)
+            cmd_args = ExecuteContainerCommandArgs(
+                command="echo hello", expected_file_pattern="/tmp/*.json", mode="eval", timeout=300
+            )
+            result = wrapper._build_apptainer_command(params, cmd_args)
+            unit = swe_app._vm_scope_unit(params.persistent_dir, "eval")
+        scope = f"systemd-run --scope --quiet --collect --unit={unit} -- {params.apptainer_binary} exec "
+        assert scope in result
+        assert result.index("mkdir -p ") < result.index(scope) < result.index("; _rc=$?") < result.index("rm -rf")
 
     def test_swesmith_home_mounted_outside_root(self, monkeypatch) -> None:
         """Per-rollout $HOME must not overwrite /root, so the image's own baked Maven/Gradle
@@ -2528,6 +2682,21 @@ class TestSWEBenchWrapperRun:
         with patch.object(swe_app, "_kill_and_reap_process", new_callable=AsyncMock) as kill:
             await run_oh.kill_active_commands()
         assert [c.args[0] for c in kill.await_args_list] == [running]
+
+
+class TestVMScopeUnit:
+    """[CUSTOM-VM-SCOPE-KILL] The systemd scope of a VM-sidecar container command."""
+
+    def test_unique_per_rollout_and_mode(self) -> None:
+        rollout = Path("/results/django__django-1+2_1797222255890_95c325a6")
+        assert swe_app._vm_scope_unit(rollout, "agent") == "nemo-gym-django__django-1_2_1797222255890_95c325a6_agent"
+        assert swe_app._vm_scope_unit(rollout, "agent") != swe_app._vm_scope_unit(rollout, "eval")
+
+    def test_long_names_keep_their_unique_end(self) -> None:
+        unit = swe_app._vm_scope_unit(Path("/results/" + "x" * 400 + "_1797222255890_95c325a6"), "eval")
+        assert len(unit + ".scope") <= 255
+        assert unit.endswith("_1797222255890_95c325a6_eval")
+        assert re.fullmatch(r"[A-Za-z0-9:_.-]+", unit)
 
 
 ########################################

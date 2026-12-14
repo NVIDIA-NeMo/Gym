@@ -68,7 +68,7 @@ from nemo_gym.server_utils import (
     run_deadline,
     run_with_deadline,
 )
-from nemo_gym.vm_launcher import ensure_vm, run_in_vm
+from nemo_gym.vm_launcher import VMConnectionInfo, ensure_vm, kill_scope_in_vm, run_in_vm, scope_prefix
 from responses_api_models.vllm_model.app import VLLMConverter, split_responses_input_output_items
 
 
@@ -169,9 +169,23 @@ class SWEBenchWrapperConfig(BaseResponsesAPIAgentConfig):
     swebench_agent_deadline_grace_seconds: int = Field(
         default=300,
         description=(
-            "How long before swebench_agent_timeout OpenHands stops the agent itself, so that it "
-            "still extracts the git patch and the episode is graded instead of killed. Must cover "
-            "complete_runtime()'s patch extraction. 0 or less disables the soft deadline."
+            "How long before swebench_agent_timeout OpenHands stops the agent at the latest, so "
+            "that it still extracts the git patch and the episode is graded instead of killed. "
+            "Must cover complete_runtime()'s patch extraction. 0 or less disables the soft deadline."
+        ),
+    )
+    # [CUSTOM-SWE-AGENT-BUDGET 2026-12-14] The agent's own wall-clock budget is
+    # swebench_agent_timeout - swebench_agent_deadline_grace_seconds - this, counted from when
+    # OpenHands starts the agent. Runtime setup before that (runtime start and connect,
+    # initialize_runtime, SWE-smith's history repack) took p50 11 s, p99 50-100 s and at most
+    # 156 s over 5,700 rollouts (Dec 8-13).
+    swebench_agent_setup_allowance_seconds: int = Field(
+        default=180,
+        description=(
+            "How long OpenHands' runtime setup may take before it eats into the agent's budget "
+            "(swebench_agent_timeout - swebench_agent_deadline_grace_seconds - this, counted from "
+            "when the agent starts). A rollout whose setup ran longer and whose agent was then "
+            "stopped at the latest stop (or killed) is masked: agent_error_kind='setup_overrun'."
         ),
     )
 
@@ -357,9 +371,16 @@ class SWEBenchMetrics(BaseModel):
 
     # Failure-mode signals used to decide mask_sample downstream.
     # agent_error_kind is one of: "max_iteration", "context_window",
-    # "stuck_in_loop", "wall_clock_timeout", "other", or None if the agent finished cleanly.
+    # "stuck_in_loop", "wall_clock_timeout", "setup_overrun", "other", or None if the agent
+    # finished cleanly.
     agent_error_kind: Optional[str] = None
     agent_timed_out: Optional[bool] = None
+    # [CUSTOM-SWE-AGENT-BUDGET 2026-12-14] How OpenHands' soft deadline stopped the agent, from
+    # the state file patch_openhands_agent_deadline.py writes: "budget" (the agent used its whole
+    # budget), "setup_overrun" (stopped at the latest stop, before its budget was used up,
+    # because setup ran past swebench_agent_setup_allowance_seconds), or None (it never fired).
+    # Read even when the hard timeout killed the run before output.jsonl was written.
+    agent_soft_stop: Optional[str] = None
     eval_timed_out: Optional[bool] = None
     # [CUSTOM-SWE-RETRY-SKIP-MASK 2026-12-03] OpenHands' own retry mechanism
     # (run_infer.py) can find a prior attempt's llm_completions/<instance_id>/*.json
@@ -1658,12 +1679,23 @@ AGENT_FRAMEWORK_COMMIT={self.config.agent_framework_commit} \\
 
         workspace_check_cmd = ""
 
-        # [CUSTOM-SWE-AGENT-DEADLINE 2026-12-11] The absolute time at which OpenHands stops the
-        # agent and extracts its patch (patch_openhands_agent_deadline.py), grace seconds before
-        # the hard `timeout` below kills the whole run. The script starts with that timeout.
-        deadline_after = self.config.swebench_agent_timeout - self.config.swebench_agent_deadline_grace_seconds
-        if self.config.swebench_agent_deadline_grace_seconds > 0 and deadline_after > 0:
-            agent_deadline_cmd = f"export NEMO_GYM_AGENT_DEADLINE=$(( $(date +%s) + {deadline_after} )) && "
+        # [CUSTOM-SWE-AGENT-DEADLINE 2026-12-11, CUSTOM-SWE-AGENT-BUDGET 2026-12-14] When OpenHands
+        # stops the agent and extracts its patch (patch_openhands_agent_deadline.py): once the
+        # agent has used its budget, counted from when it starts, so that runtime setup does not
+        # eat into it; but no later than grace seconds before the hard `timeout` below kills the
+        # whole run (NEMO_GYM_AGENT_DEADLINE, epoch seconds: the script starts with that timeout).
+        # Being stopped at that cap means setup ran past its allowance: the patch records it in
+        # the state file, and the episode is masked.
+        grace = self.config.swebench_agent_deadline_grace_seconds
+        latest_stop_after = self.config.swebench_agent_timeout - grace
+        agent_budget = latest_stop_after - self.config.swebench_agent_setup_allowance_seconds
+        if grace > 0 and agent_budget > 0:
+            agent_deadline_cmd = (
+                f"export NEMO_GYM_AGENT_BUDGET_SECONDS={agent_budget} && "
+                f"export NEMO_GYM_AGENT_DEADLINE=$(( $(date +%s) + {latest_stop_after} )) && "
+                f"export NEMO_GYM_AGENT_DEADLINE_STATE_FPATH="
+                f"{self.config.base_mounted_dir / AGENT_DEADLINE_STATE_FILENAME} && "
+            )
         else:
             agent_deadline_cmd = ""
 
@@ -1776,10 +1808,31 @@ AGENT_FRAMEWORK_COMMIT={self.config.agent_framework_commit} \\
 ########################################
 
 
+# [CUSTOM-SWE-AGENT-BUDGET 2026-12-14] Written in persistent_dir by patch_openhands_agent_deadline.py
+# (NEMO_GYM_AGENT_DEADLINE_STATE_FPATH): when the agent started, its deadline, whether that is the
+# latest stop rather than the end of its budget ("capped"), and when it was stopped ("stopped_at").
+AGENT_DEADLINE_STATE_FILENAME = "agent_deadline_state.json"
+
+
+def _read_agent_soft_stop(state_fpath: Path) -> Optional[str]:
+    """SWEBenchMetrics.agent_soft_stop from the patch's state file: "budget", "setup_overrun" or None."""
+    try:
+        state = json.loads(state_fpath.read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(state, dict) or state.get("stopped_at") is None:
+        return None
+    return "setup_overrun" if state.get("capped") else "budget"
+
+
 def _classify_agent_error(err: Optional[str]) -> Optional[str]:
     if not err:
         return None
     s = str(err)
+    # [CUSTOM-SWE-AGENT-BUDGET 2026-12-14] AGENT_SETUP_OVERRUN_ERROR of
+    # patch_openhands_agent_deadline.py: stopped at the latest stop before its budget was used up.
+    if "NemoGymAgentSetupOverrun" in s:
+        return "setup_overrun"
     # [CUSTOM-SWE-AGENT-DEADLINE 2026-12-11] AGENT_DEADLINE_ERROR of
     # patch_openhands_agent_deadline.py: the agent was stopped at its wall-clock deadline.
     if "NemoGymAgentDeadline" in s:
@@ -1950,6 +2003,7 @@ def _compute_mask_sample(
     lost_trajectory: bool,
     skip_reason: Optional[str] = None,
     rebuild_infra_suspected: Optional[bool] = None,
+    agent_soft_stop: Optional[str] = None,
 ) -> bool:
     """Decide whether to mask this sample from the GRPO gradient.
 
@@ -1958,13 +2012,17 @@ def _compute_mask_sample(
        window filled up: harbor_agent keeps the verifier's reward in that case
        (CUSTOM-CONTEXT-FULL), so a resolved episode trains as 1 in both agents.
     2) Final eval step timed out -- reward is unreliable.
-    [CUSTOM-SWE-AGENT-DEADLINE 2026-12-11] A wall-clock agent timeout no longer masks (it used
-    to, whatever the outcome). OpenHands now stops the agent at a soft deadline and the patch
-    it left is graded (agent_error_kind="wall_clock_timeout"), as harbor grades what the agent
-    left after AgentTimeoutError. If the hard timeout still kills the run, the episode has no
-    patch and trains as 0 (agent_timed_out=True), unless no trajectory was recovered at all
-    (4). Masking either case would let an episode heading for 0 leave the loss by running out
-    the clock. agent_timed_out is still taken, and recorded in the metrics, but ignored here.
+    3) [CUSTOM-SWE-AGENT-DEADLINE 2026-12-11, CUSTOM-SWE-AGENT-BUDGET 2026-12-14] The agent
+       did not get its whole wall-clock budget. A budget the agent used up does not mask:
+       OpenHands stops it and the patch it left is graded (agent_error_kind=
+       "wall_clock_timeout"), as harbor grades what the agent left after AgentTimeoutError; if
+       the hard timeout still kills the run after that stop (agent_soft_stop="budget"), it trains
+       as 0. Masking those would let an episode heading for 0 leave the loss by running out the
+       clock. But the budget counts from when the agent starts and is capped by the hard
+       timeout, so setup that ran past swebench_agent_setup_allowance_seconds cuts the agent
+       short: an agent stopped at that cap (agent_error_kind or agent_soft_stop
+       "setup_overrun") is masked, and so is a hard kill the soft deadline never preceded
+       (agent_soft_stop None: setup took the whole timeout, or the deadline patch is missing).
     4) [CUSTOM-SWE-LOST-TRAJECTORY-MASK 2026-11-27] No trajectory was recovered at all
        (chat_completions_trajectory empty -- see get_openhands_trajectory_from_completions's
        own fail-open "no completions file" paths, e.g. the agent subprocess crashed before
@@ -1997,6 +2055,8 @@ def _compute_mask_sample(
     return (
         (resolved_now and agent_error_kind == "max_iteration")
         or eval_timed_out
+        or agent_error_kind == "setup_overrun"
+        or (agent_timed_out and agent_soft_stop != "budget")
         or lost_trajectory
         or bool(rebuild_infra_suspected)
         or skip_reason == "completions_exist_no_result"
@@ -2021,6 +2081,10 @@ class ActiveContainerCommand(BaseModel):
     process: Process
     log_file: Any
     log_file_path: Path
+    # [CUSTOM-VM-SCOPE-KILL 2026-12-14] For a command run in the VM sidecar: the VM and the
+    # systemd scope (vm_launcher.scope_prefix) the container runs in.
+    vm_info: Optional[VMConnectionInfo] = None
+    vm_scope_unit: Optional[str] = None
 
 
 class RunOpenHandsAgent(BaseModel):
@@ -2145,12 +2209,36 @@ class RunOpenHandsAgent(BaseModel):
                 ],
             )
             process = await run_in_vm(vm_info, apptainer_cmd, env=proxy_env, stdout=log_file, stderr=log_file)
+            vm_scope_unit = _vm_scope_unit(self.config.persistent_dir, command.mode)
         else:
             process = await asyncio.create_subprocess_shell(apptainer_cmd, stdout=log_file, stderr=log_file)
+            vm_info = vm_scope_unit = None
 
-        active_command = ActiveContainerCommand(process=process, log_file=log_file, log_file_path=log_file_path)
+        active_command = ActiveContainerCommand(
+            process=process,
+            log_file=log_file,
+            log_file_path=log_file_path,
+            vm_info=vm_info,
+            vm_scope_unit=vm_scope_unit,
+        )
         self._active_commands.append(active_command)
         return active_command
+
+    async def _stop_container_command(self, active_command: ActiveContainerCommand, context: str) -> None:
+        """Kill a container command and reap its local process.
+
+        [CUSTOM-VM-SCOPE-KILL 2026-12-14] In the VM sidecar the local process is run_in_vm's ssh
+        client, and killing it leaves the container running in the VM until its own timeout. Its
+        scope is killed first, while ssh is still connected (see vm_launcher.kill_scope_in_vm):
+        the remote shell then cleans up its scratch dirs and exits, and so does ssh.
+        """
+        if active_command.vm_scope_unit is not None and active_command.process.returncode is None:
+            await kill_scope_in_vm(active_command.vm_info, active_command.vm_scope_unit)
+            try:
+                await asyncio.wait_for(active_command.process.wait(), timeout=_VM_SSH_EXIT_GRACE_SECONDS)
+            except asyncio.TimeoutError:
+                pass
+        await _kill_and_reap_process(active_command.process, context=context)
 
     async def _finish_container_command(
         self, active_command: ActiveContainerCommand, command: ExecuteContainerCommandArgs
@@ -2161,8 +2249,8 @@ class RunOpenHandsAgent(BaseModel):
             # Wait for completion with timeout
             await asyncio.wait_for(active_command.process.communicate(), timeout=command.timeout)
         except asyncio.TimeoutError:
-            await _kill_and_reap_process(
-                active_command.process, context=f"{command.mode} container command for {self.config.instance_id}"
+            await self._stop_container_command(
+                active_command, context=f"{command.mode} container command for {self.config.instance_id}"
             )
             active_command.log_file.close()
             log_tail = active_command.log_file_path.read_text(errors="replace")[-4000:]
@@ -2175,6 +2263,10 @@ class RunOpenHandsAgent(BaseModel):
             if not active_command.log_file.closed:
                 active_command.log_file.close()
 
+        if active_command.process.returncode == 255 and active_command.vm_scope_unit is not None:
+            # [CUSTOM-VM-SCOPE-KILL 2026-12-14] ssh's own failure code (e.g. the VM's sshd stalled
+            # past ServerAliveInterval): the container may still be running in the VM.
+            await kill_scope_in_vm(active_command.vm_info, active_command.vm_scope_unit)
         if active_command.process.returncode != 0:
             raise RuntimeError(
                 f"Command failed with return code {active_command.process.returncode}. "
@@ -2204,9 +2296,7 @@ class RunOpenHandsAgent(BaseModel):
             )
 
     async def _kill_active_command(self, active_command: ActiveContainerCommand) -> None:
-        await _kill_and_reap_process(
-            active_command.process, context=f"container command for {self.config.instance_id}"
-        )
+        await self._stop_container_command(active_command, context=f"container command for {self.config.instance_id}")
         active_command.log_file.close()
 
     async def process_single_datapoint(self) -> Optional[Path]:
@@ -2257,6 +2347,8 @@ class RunOpenHandsAgent(BaseModel):
                 metrics.openhands_run_time is not None
                 and metrics.openhands_run_time >= self.config.swebench_agent_timeout
             )
+            # [CUSTOM-SWE-AGENT-BUDGET] Whether the soft deadline stopped the agent before the kill.
+            metrics.agent_soft_stop = _read_agent_soft_stop(self.config.persistent_dir / AGENT_DEADLINE_STATE_FILENAME)
             update_metrics(self.config.metrics_fpath, metrics.model_dump())
             if self.config.debug:
                 profiler.stop()
@@ -2272,6 +2364,7 @@ class RunOpenHandsAgent(BaseModel):
             out_dict = json.loads(f.read().strip())
 
         metrics.agent_error_kind = _classify_agent_error(out_dict.get("error"))
+        metrics.agent_soft_stop = _read_agent_soft_stop(self.config.persistent_dir / AGENT_DEADLINE_STATE_FILENAME)
         metrics.skip_reason = out_dict["test_result"].get("skip_reason")
 
         patch = out_dict["test_result"]["git_patch"] or None
@@ -2458,6 +2551,11 @@ def _find_sif_normalized(container_dir: str, image_stem: str) -> list[str]:
     ]
 
 
+# [CUSTOM-VM-SCOPE-KILL 2026-12-14] How long run_in_vm's ssh client gets to exit by itself once
+# the container's scope was killed in the VM, before it is killed too.
+_VM_SSH_EXIT_GRACE_SECONDS = 15.0
+
+
 # [CUSTOM-COPYOUT-DSTATE-REAP 2026-10-26] `process.kill()` sends SIGKILL, but a process blocked
 # in kernel D-state (uninterruptible I/O wait) cannot be killed by ANY signal until the
 # I/O it's blocked on completes or the filesystem driver gives up. `await process.wait()`
@@ -2507,6 +2605,16 @@ def _uses_vm_sidecar(dataset_name: Optional[str]) -> bool:
         or "SWE-smith" in dataset_name
         or "SWE-rebench" in dataset_name  # covers both V1 and V2
     )
+
+
+def _vm_scope_unit(persistent_dir: Path, mode: str) -> str:
+    """[CUSTOM-VM-SCOPE-KILL 2026-12-14] The systemd scope a VM-sidecar container command runs in.
+
+    Unique per rollout and mode, like its guest scratch dir: persistent_dir's name ends with a
+    timestamp and a random suffix. Characters systemd does not allow in unit names become "_".
+    """
+    name = re.sub(r"[^A-Za-z0-9:_.-]", "_", f"{persistent_dir.name}_{mode}")
+    return f"nemo-gym-{name[-200:]}"
 
 
 class SWEBenchWrapper(SimpleResponsesAPIAgent):
@@ -3233,8 +3341,13 @@ class SWEBenchWrapper(SimpleResponsesAPIAgent):
             # `--contain` only gives `-H {guest_home_dir}` an implicit bind; `--env TMPDIR=...`
             # does not get one, so guest_scratch_dir also needs its own explicit same-path bind
             # mount to be visible inside the container.
+            # [CUSTOM-VM-SCOPE-KILL 2026-12-14] The container runs in its own systemd scope, so that
+            # RunOpenHandsAgent can stop it inside the VM (killing the local ssh client does not):
+            # see vm_launcher.scope_prefix. Only the container: this shell must survive the kill to
+            # clean up the scratch dirs.
             apptainer_cmd = (
                 f"mkdir -p {guest_scratch_dir} {guest_home_dir} && "
+                f"{scope_prefix(_vm_scope_unit(params.persistent_dir, command.mode))}"
                 f"{params.apptainer_binary} exec --contain --writable-tmpfs --cleanenv --pid "
                 f"--no-mount tmp,bind-paths -H {guest_home_spec} --env TMPDIR={guest_scratch_dir} "
                 f"--mount type=bind,src={guest_scratch_dir},dst={guest_scratch_dir} "
@@ -3502,6 +3615,7 @@ class SWEBenchWrapper(SimpleResponsesAPIAgent):
             agent_error_kind=agent_error_kind,
             eval_timed_out=bool(persisted_metrics.eval_timed_out),
             agent_timed_out=bool(persisted_metrics.agent_timed_out),
+            agent_soft_stop=persisted_metrics.agent_soft_stop,
             lost_trajectory=len(output_items) == 0,
             skip_reason=persisted_metrics.skip_reason,
             # Not read from persisted_metrics: it's computed fresh above, in THIS call, from

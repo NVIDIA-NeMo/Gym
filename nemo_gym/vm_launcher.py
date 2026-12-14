@@ -683,14 +683,75 @@ async def run_in_vm(
     `env` vars are exported in the remote shell before `command_str` runs (SSH does not punch
     through arbitrary environment variables by default) -- used for the same HTTP_PROXY/
     HTTPS_PROXY passthrough app.py's _build_apptainer_command already does for SWE-rebench-V2.
+
+    [CUSTOM-VM-ENV-EXPORT 2026-12-14] `export`, not `K=v command_str`: an assignment prefix only
+    reaches the first simple command, and app.py's command starts with `mkdir -p ... &&`, so
+    apptainer never got the proxies.
     """
     env_prefix = ""
     if env:
-        env_prefix = " ".join(f"{k}={shlex.quote(v)}" for k, v in env.items()) + " "
+        env_prefix = "export " + " ".join(f"{k}={shlex.quote(v)}" for k, v in env.items()) + "; "
     remote_cmd = f"{env_prefix}{command_str}"
-    ssh_cmd = (
+    return await asyncio.create_subprocess_shell(_ssh_command(info, remote_cmd), **popen_kwargs)
+
+
+def _ssh_command(info: VMConnectionInfo, remote_cmd: str) -> str:
+    return (
         f"ssh -q -i {shlex.quote(info.ssh_key)} -p {info.ssh_port} -o BatchMode=yes "
         f"-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 "
         f"root@127.0.0.1 {shlex.quote(remote_cmd)}"
     )
-    return await asyncio.create_subprocess_shell(ssh_cmd, **popen_kwargs)
+
+
+def scope_prefix(unit: str) -> str:
+    """[CUSTOM-VM-SCOPE-KILL 2026-12-14] Prefix a command in the VM with this to run it in its own
+    systemd scope, `<unit>.scope`, which kill_scope_in_vm() can stop as a whole.
+
+    Killing run_in_vm's local ssh client does not stop the remote command: without a tty, sshd
+    does not signal it when the connection drops, so a killed SWE rollout kept running in the
+    VM until its own `timeout` (up to swebench_agent_timeout), holding its container and calling
+    the model. A scope's cgroup holds every process the command starts, including daemons that
+    leave its process group (OpenHands' tmux server). `unit` must be unique among the commands
+    running in the VM: systemd-run refuses a name already in use.
+    """
+    return f"systemd-run --scope --quiet --collect --unit={shlex.quote(unit)} -- "
+
+
+async def kill_scope_in_vm(info: VMConnectionInfo, unit: str, timeout_s: float = 30.0) -> bool:
+    """[CUSTOM-VM-SCOPE-KILL 2026-12-14] SIGKILL every process of a scope_prefix(unit) command.
+
+    Kill the scope while run_in_vm's ssh client is still connected: the remote shell around the
+    command then goes on to its own cleanup (the guest scratch dirs, see swe_agents'
+    _build_apptainer_command) and exits, ending the ssh client. Once that client is gone, the
+    shell dies of SIGPIPE when it reports the killed command, and the cleanup never runs.
+
+    Writes cgroup.kill rather than calling `systemctl kill`, which exits 1 on the VM's systemd 255
+    even when every process was killed ("Failed to send signal SIGKILL to auxiliary processes").
+    A scope that has already exited is not an error.
+
+    Returns:
+        Whether the kill went through: False if ssh failed or did not return within timeout_s.
+    """
+    remote_cmd = (
+        f"cg=$(systemctl show --property=ControlGroup --value {shlex.quote(unit + '.scope')}) && "
+        '{ [ -z "$cg" ] || echo 1 > "/sys/fs/cgroup$cg/cgroup.kill" || [ ! -e "/sys/fs/cgroup$cg" ]; }'
+    )
+    process = await asyncio.create_subprocess_shell(
+        _ssh_command(info, remote_cmd), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
+    )
+    try:
+        output, _ = await asyncio.wait_for(process.communicate(), timeout=timeout_s)
+    except asyncio.TimeoutError:
+        process.kill()
+        await process.wait()
+        logger.warning("Killing %s.scope in the VM timed out after %.0fs", unit, timeout_s)
+        return False
+    if process.returncode != 0:
+        logger.warning(
+            "Killing %s.scope in the VM failed (exit %s): %s",
+            unit,
+            process.returncode,
+            output.decode(errors="replace").strip()[-500:],
+        )
+        return False
+    return True
