@@ -12,10 +12,13 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import asyncio
 import logging
-from typing import ClassVar
-from unittest.mock import MagicMock
+from typing import Any, ClassVar
+from unittest.mock import AsyncMock, MagicMock
 
+import anyio
+import httpx
 import pytest
 from fastapi import Body, Request
 from fastapi.testclient import TestClient
@@ -34,7 +37,16 @@ from nemo_gym.client.server_client import ServerClient
 from nemo_gym.config.config_types import ModelServerRef
 from nemo_gym.core.model_call_sampling import ModelCallSampling, encode_model_sampling
 from nemo_gym.core.responses_api_types import NeMoGymResponseCreateParamsNonStreaming
-from nemo_gym.server_runtime.base_resources_server import AggregateMetricsRequest, BaseRunRequest
+from nemo_gym.server_runtime.base_resources_server import (
+    AggregateMetricsRequest,
+    BaseResourcesServerConfig,
+    BaseRunRequest,
+    BaseSeedSessionRequest,
+    BaseVerifyRequest,
+    BaseVerifyResponse,
+    SimpleResourcesServer,
+)
+from nemo_gym.server_runtime.request_handling.session_routing import SessionRoutingMiddleware
 
 
 class TestBaseResponsesAPIAgent:
@@ -516,3 +528,162 @@ class TestAssertModelUrlReachableFromSandbox:
     def test_unparseable_hosts_are_not_loopback(self, url: str) -> None:
         assert is_loopback_host(url) is False
         assert_model_url_reachable_from_sandbox(url, provider_name="opensandbox")
+
+
+class _StatefulCookieResourcesServer(SimpleResourcesServer):
+    """Real stateful SimpleResourcesServer using cookie-seeded session hooks."""
+
+    live: set[str] = set()
+
+    def has_session_state(self, session_id: str) -> bool:
+        return session_id in self.live
+
+    async def initialize_session_state(self, session_id: str, body: BaseSeedSessionRequest) -> None:
+        self.live.add(session_id)
+
+    async def release_session_state(self, session_id: str) -> None:
+        self.live.discard(session_id)
+
+    async def verify(self, body: BaseVerifyRequest) -> BaseVerifyResponse:
+        raise AssertionError("/verify must not be called")
+
+
+class _HttpxResponseAdapter:
+    def __init__(self, response: httpx.Response) -> None:
+        self._response = response
+        self.ok = response.is_success
+        self.status = response.status_code
+        self.headers = response.headers
+        self.cookies = dict(response.cookies.items())
+
+    async def read(self) -> bytes:
+        return self._response.content
+
+    def raise_for_status(self) -> None:
+        self._response.raise_for_status()
+
+
+class TestCloseResourcesSessionForRun:
+    def _agent(self, *, close_timeout: float = 5.0) -> SimpleResponsesAPIAgent:
+        config = BaseResponsesAPIAgentConfig(
+            host="",
+            port=0,
+            entrypoint="",
+            name="agent",
+            session_close_timeout_seconds=close_timeout,
+        )
+
+        class _Agent(SimpleResponsesAPIAgent):
+            async def responses(self, body=...):
+                raise NotImplementedError
+
+        client = MagicMock(spec=ServerClient)
+        client.global_config_dict = {"observability_enabled": True}
+        return _Agent(config=config, server_client=client)
+
+    async def test_closes_cookie_seeded_session_on_routed_stateful_resources_server(self) -> None:
+        resources_client = MagicMock(spec=ServerClient)
+        resources_client.global_config_dict = {}
+        resources = _StatefulCookieResourcesServer(
+            config=BaseResourcesServerConfig(host="127.0.0.1", port=0, entrypoint="", name="resources"),
+            server_client=resources_client,
+            live=set(),
+        )
+        app = resources.setup_webserver()
+        app.add_middleware(
+            SessionRoutingMiddleware,
+            kind=resources.owned_session_routing()["kind"],
+            session_cookie=resources.get_session_cookie_name(),
+            secret_key=resources.session_secret,
+        )
+
+        agent = self._agent()
+        seen_closes: list[tuple[int, dict[str, Any], dict[str, str]]] = []
+
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://resources") as http:
+
+            async def post(*, server_name, url_path, json=None, cookies=None, **kwargs):
+                http.cookies.clear()
+                resp = await http.post(url_path, json=json, cookies=cookies or {})
+                if url_path == "/close_session":
+                    seen_closes.append((resp.status_code, json, dict(cookies or {})))
+                return _HttpxResponseAdapter(resp)
+
+            agent.server_client.post = AsyncMock(side_effect=post)
+
+            # Seed two concurrent rollouts (checkpointing off -> no x-ng-checkpoint-resources-session-id header).
+            seed_1 = await post(server_name="resources", url_path="/seed_session", json={})
+            seed_2 = await post(server_name="resources", url_path="/seed_session", json={})
+            sid_1 = await agent.resources_session_id_from_seed(seed_1)
+            sid_2 = await agent.resources_session_id_from_seed(seed_2)
+
+            assert sid_1 is not None and sid_2 is not None and sid_1 != sid_2
+            assert resources.live == {sid_1, sid_2}
+
+            class _ExtraRunRequest(BaseRunRequest):
+                model_config = ConfigDict(extra="allow")
+
+            body_1 = _ExtraRunRequest.model_validate(
+                {"responses_create_params": {"input": "a"}, "_ng_task_index": 1, "_ng_rollout_index": 0}
+            )
+            body_2 = _ExtraRunRequest.model_validate(
+                {"responses_create_params": {"input": "b"}, "_ng_task_index": 2, "_ng_rollout_index": 0}
+            )
+
+            # Closing rollout 1 gets 200 (no 409 routing conflict) and leaves rollout 2's session open.
+            await agent.close_resources_session_for_run(
+                resources_server_name="resources",
+                body=body_1,
+                cookies=seed_1.cookies,
+                resources_session_id=sid_1,
+            )
+            assert resources.live == {sid_2}
+            assert resources.session_is_closed(sid_1)
+            assert not resources.session_is_closed(sid_2)
+
+            # Closing rollout 2 releases the remaining session.
+            await agent.close_resources_session_for_run(
+                resources_server_name="resources",
+                body=body_2,
+                cookies=seed_2.cookies,
+                resources_session_id=sid_2,
+            )
+            assert resources.live == set()
+            assert [status for status, _, _ in seen_closes] == [200, 200]
+            assert seen_closes[0][1] == {
+                "resources_session_id": sid_1,
+                "episode_id": {"rollout_id": "1-0", "attempt": 0},
+            }
+            assert seen_closes[0][2] == seed_1.cookies
+            assert seen_closes[1][1] == {
+                "resources_session_id": sid_2,
+                "episode_id": {"rollout_id": "2-0", "attempt": 0},
+            }
+            assert seen_closes[1][2] == seed_2.cookies
+
+    async def test_close_runs_inside_cancelled_anyio_scope_and_logs_failures(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        agent = self._agent()
+        closed = asyncio.Event()
+
+        async def post(**kwargs):
+            await asyncio.sleep(0)
+            closed.set()
+            raise RuntimeError("close endpoint unreachable")
+
+        agent.server_client.post = AsyncMock(side_effect=post)
+        body = BaseRunRequest.model_validate({"responses_create_params": {"input": "q"}})
+
+        with caplog.at_level(logging.WARNING, logger="nemo_gym.agents.base_responses_api_agent"):
+            with anyio.CancelScope() as scope:
+                scope.cancel()
+                await agent.close_resources_session_for_run(
+                    resources_server_name="resources",
+                    body=body,
+                    cookies={"session": "s"},
+                    resources_session_id="sess-1",
+                )
+
+        assert closed.is_set()
+        assert "could not close the resources session" in caplog.text

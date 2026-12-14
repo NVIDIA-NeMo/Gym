@@ -85,6 +85,8 @@ async def exercise(
                     "custom_metric": 7,
                 }
             )
+        if path == "/close_session":
+            return http_response({"resources_session_id": payload["resources_session_id"]})
         raise AssertionError(path)
 
     server.post = AsyncMock(side_effect=post)

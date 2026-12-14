@@ -13,7 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import asyncio
+import base64
 import contextvars
+import inspect
 import ipaddress
 import json
 import logging
@@ -28,11 +30,12 @@ from functools import wraps
 from time import monotonic, time
 from types import UnionType
 from typing import Any, Awaitable, Callable, ClassVar, Optional, Union, get_args, get_origin
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 from uuid import uuid4
 from warnings import warn
 
 from aiohttp import ClientResponseError
+from anyio import CancelScope
 from fastapi import Body, FastAPI, HTTPException, Request, Response
 from pydantic import (
     BaseModel,
@@ -61,7 +64,8 @@ from nemo_gym.agents.agent_outcome import (
 from nemo_gym.agents.agent_tools import verification_failure_fields
 from nemo_gym.agents.utils.ordered_operations import ActivationConflictError, OrderedOperationLedger
 from nemo_gym.agents.utils.sandbox_session import ExpiryUnsupportedError, SandboxSession, observe_sandbox_oom
-from nemo_gym.client.server_client import apply_rollout_prefix, rollout_path_prefix
+from nemo_gym.client.http_client import raise_for_status
+from nemo_gym.client.server_client import SESSION_ID_KEY, apply_rollout_prefix, rollout_path_prefix
 from nemo_gym.config.config_types import (
     ROLLOUT_PATH_PREFIX,
     TOKEN_CAPTURE_PATH_SEGMENT,
@@ -120,7 +124,9 @@ from nemo_gym.server_runtime._checkpoint.participant_workers import install_serv
 from nemo_gym.server_runtime._checkpoint.settings import checkpoint_settings
 from nemo_gym.server_runtime._checkpoint.steps import (
     CHECKPOINT_REBINDS_TOOL_ACCESSES_HEADER,
+    CHECKPOINT_RESOURCES_SESSION_ID_HEADER,
     CHECKPOINT_RESTART_HEADER,
+    seed_resources_session_id,
 )
 from nemo_gym.server_runtime.agent_context import AgentContext, AgentContextArtifact
 from nemo_gym.server_runtime.base_resources_server import (
@@ -128,6 +134,7 @@ from nemo_gym.server_runtime.base_resources_server import (
     AggregateMetricsRequest,
     BaseRunRequest,
     BaseVerifyResponse,
+    ResourcesCloseSessionRequest,
 )
 from nemo_gym.server_runtime.base_server import BaseRunServerInstanceConfig, BaseServer, SimpleServer
 from nemo_gym.server_runtime.request_handling.model_sampling import ModelSamplingContextMiddleware
@@ -185,7 +192,37 @@ ROLLOUT_STOP_TIMEOUT_SECONDS = 60.0
 # reason. It is not a failure: the run keeps a timeout's ``incomplete`` status and is verified like one. A stop with
 # ``completed`` (a run whose task has ended) answers as completed instead, and the object says ``"completed": true``.
 ROLLOUT_STOP_METADATA_KEY = "ng_rollout_stop"
+_LEGACY_RUN_SESSION_PREFIX = "run:"
 LOG = logging.getLogger(__name__)
+
+
+def cookie_values(cookies: Any) -> dict[str, str]:
+    """Flatten a plain dict or an aiohttp cookie jar of morsels into name-to-value pairs."""
+    if not isinstance(cookies, Mapping):
+        return {}
+    return {str(name): str(getattr(value, "value", value)) for name, value in cookies.items()}
+
+
+def _session_id_from_cookies(cookies: Mapping[str, str]) -> str | None:
+    """Decode the Gym session ID from a Starlette SessionMiddleware cookie payload, if present."""
+    for value in cookies.values():
+        if not isinstance(value, str) or "." not in value:
+            continue
+        payload = value.split(".", 1)[0]
+        if not payload:
+            continue
+        try:
+            padded = payload + "=" * (-len(payload) % 4)
+            altchars = b"-_" if ("-" in payload or "_" in payload) else None
+            decoded = base64.b64decode(padded, altchars=altchars)
+            data = json.loads(decoded.decode("utf-8"))
+        except Exception:
+            continue
+        if isinstance(data, Mapping):
+            session_id = data.get(SESSION_ID_KEY)
+            if isinstance(session_id, str) and session_id:
+                return session_id
+    return None
 
 
 class AgentSeedSessionRequest(BaseModel):
@@ -1714,6 +1751,132 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
             f"{type(self).__name__} does not implement /run; "
             "drive it through agent sessions from an environment server",
         )
+
+    _cookie_values = staticmethod(cookie_values)
+
+    @staticmethod
+    def _seed_header_session_id(seed_response: Any) -> str | None:
+        headers = getattr(seed_response, "headers", None)
+        if not isinstance(headers, Mapping):
+            return None
+        session_id = seed_resources_session_id(headers)
+        if session_id is not None:
+            return session_id
+        for key, value in headers.items():
+            if (
+                isinstance(key, str)
+                and key.lower() == CHECKPOINT_RESOURCES_SESSION_ID_HEADER
+                and isinstance(value, str)
+                and value
+            ):
+                return unquote(value)
+        return None
+
+    @classmethod
+    def _resources_session_id_from_seed_sync(
+        cls,
+        seed_response: Any,
+        *,
+        seed_json: Any = None,
+        cookies: Mapping[str, str] | None = None,
+    ) -> str | None:
+        """Synchronously resolve the resources session ID from seed headers, decoded JSON, or session cookie."""
+        if session_id := cls._seed_header_session_id(seed_response):
+            return session_id
+        if isinstance(seed_json, Mapping):
+            session_id = seed_json.get("resources_session_id")
+            if isinstance(session_id, str) and session_id:
+                return session_id
+        seed_cookies = cookie_values(cookies if cookies is not None else getattr(seed_response, "cookies", None))
+        return _session_id_from_cookies(seed_cookies)
+
+    @classmethod
+    async def resources_session_id_from_seed(
+        cls,
+        seed_response: Any,
+        *,
+        seed_json: Any = None,
+        cookies: Mapping[str, str] | None = None,
+    ) -> str | None:
+        """Resolve the resources session ID bound to a `/seed_session` reply.
+
+        Checks the checkpoint resources-session header, the JSON body's ``resources_session_id`` (reading the
+        response body if ``seed_json`` was not already decoded), and the Starlette session cookie payload.
+        """
+        if session_id := cls._seed_header_session_id(seed_response):
+            return session_id
+        if seed_json is None:
+            read = getattr(seed_response, "read", None)
+            if callable(read):
+                try:
+                    raw = read()
+                    if inspect.isawaitable(raw):
+                        raw = await raw
+                    if isinstance(raw, (bytes, bytearray)) and raw:
+                        seed_json = json.loads(raw)
+                except Exception:
+                    seed_json = None
+        return cls._resources_session_id_from_seed_sync(seed_response, seed_json=seed_json, cookies=cookies)
+
+    async def close_resources_session_for_run(
+        self,
+        *,
+        resources_server_name: str,
+        body: Any,
+        cookies: Any,
+        resources_session_id: str | None = None,
+        fallback_rollout_id: str | None = None,
+        extra_post_kwargs: Mapping[str, Any] | None = None,
+    ) -> None:
+        """Close the resources session a `/run` seeded without masking the run's result, error, or cancellation.
+
+        The close request carries the seeded session's ID and cookies, runs shielded from enclosing cancellation
+        within ``session_close_timeout_seconds``, and logs any close failure cleanly.
+        """
+        rollout_id = self.rollout_id_from_run(body) or maybe_rollout_id_from_run_body(body) or fallback_rollout_id
+        try:
+            episode_id = (
+                EpisodeId.from_capture_key(rollout_id) if rollout_id else EpisodeId(rollout_id=f"run-{uuid4().hex}")
+            )
+        except ValidationError:
+            episode_id = EpisodeId(rollout_id=f"run-{uuid4().hex}")
+        cookie_map = cookie_values(cookies)
+        resolved_session_id = (
+            resources_session_id
+            or _session_id_from_cookies(cookie_map)
+            or f"{_LEGACY_RUN_SESSION_PREFIX}{episode_id.capture_key}"
+        )
+        post_kwargs: dict[str, Any] = {
+            "server_name": resources_server_name,
+            "url_path": "/close_session",
+            "json": ResourcesCloseSessionRequest(
+                resources_session_id=resolved_session_id,
+                episode_id=episode_id,
+            ).model_dump(mode="json"),
+            "cookies": cookie_map,
+        }
+        if extra_post_kwargs:
+            post_kwargs.update(extra_post_kwargs)
+
+        async def _close() -> None:
+            with CancelScope(shield=True):
+                try:
+                    async with asyncio.timeout(self.config.session_close_timeout_seconds):
+                        close_response = await self.server_client.post(**post_kwargs)
+                        await raise_for_status(close_response)
+                except Exception:
+                    LOG.warning("could not close the resources session of %s", episode_id.capture_key, exc_info=True)
+
+        cancelled: asyncio.CancelledError | None = None
+        with CancelScope(shield=True):
+            cleanup_task = asyncio.create_task(_close())
+            while not cleanup_task.done():
+                try:
+                    await asyncio.shield(cleanup_task)
+                except asyncio.CancelledError as exc:
+                    cancelled = exc
+        if cancelled is not None:
+            raise cancelled
 
     async def aggregate_metrics(self, body: AggregateMetricsRequest = Body()) -> AggregateMetrics:
         """Default: same RewardProfiler aggregation as resources server. Override to proxy."""

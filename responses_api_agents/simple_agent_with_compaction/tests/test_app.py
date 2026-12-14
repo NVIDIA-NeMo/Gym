@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import asyncio
 import json
 from copy import deepcopy
 from unittest.mock import AsyncMock, MagicMock
@@ -55,6 +56,8 @@ def make_agent(*, responses=None, agent_type=SimpleAgentWithCompaction, config=N
             )
         if path == "/verify":
             return http_response(kwargs["json"] | {"reward": 0.75, "resolved": True})
+        if path == "/close_session":
+            return http_response({"resources_session_id": kwargs["json"]["resources_session_id"]})
         if path == "/aggregate_metrics":
             return http_response({"custom_metric": 4})
         raise AssertionError(f"Unexpected HTTP hop: {path}")
@@ -247,6 +250,9 @@ async def test_skip_verification_uses_configured_reward_and_same_capture_result(
     assert result.reward == 0.3 and result.verification_skipped is True
     assert result.response.id == "response-2"
     assert all(call["url_path"] != "/verify" for call in calls)
+    assert calls[-1]["url_path"] == "/close_session"
+    assert calls[-1]["cookies"] == {"upstream": "kept", "resource_session": "advanced", "model_session": "model"}
+    assert calls[-1]["json"]["episode_id"] == {"rollout_id": "dispatch_g0", "attempt": 0}
 
 
 @pytest.mark.parametrize("missing", ["capture", "identity", "invalid_identity"])
@@ -370,3 +376,151 @@ async def test_a_run_that_finishes_before_max_steps_is_not_recorded(monkeypatch)
 
     assert (await run_agent(agent)).reward == 0.75
     assert recorded == []
+
+
+async def test_skip_verification_closes_seeded_session_and_keeps_concurrent_session_open():
+    server = MagicMock(
+        spec=ServerClient,
+        global_config_dict={"token_id_capture": {"enabled": True, "parent_resolution": "source_history"}},
+    )
+    open_sessions: dict[str, str] = {}
+    closes: list[dict] = []
+    next_id = 0
+    both_seeded = asyncio.Event()
+    second_waiting = asyncio.Event()
+    release_second = asyncio.Event()
+
+    async def post(**kwargs):
+        nonlocal next_id
+        path = kwargs["url_path"]
+        if path == "/seed_session":
+            next_id += 1
+            sid = f"compact-sid-{next_id}"
+            cookie_val = f"compact-cookie-{next_id}"
+            open_sessions[sid] = cookie_val
+            if len(open_sessions) == 2:
+                both_seeded.set()
+            return http_response({"resources_session_id": sid}, cookies={"resource_session": cookie_val})
+        if path.endswith("/v1/responses"):
+            await both_seeded.wait()
+            if "/rollout_2/" in path:
+                second_waiting.set()
+                await release_second.wait()
+            return http_response(answer(1).model_dump(mode="json") | {"id": f"resp-{path}"})
+        if path == "/close_session":
+            closes.append({"json": kwargs["json"], "cookies": dict(kwargs.get("cookies") or {})})
+            sid = kwargs["json"]["resources_session_id"]
+            assert open_sessions.get(sid) == (kwargs.get("cookies") or {}).get("resource_session")
+            del open_sessions[sid]
+            return http_response({"resources_session_id": sid})
+        raise AssertionError(f"Unexpected path {path}")
+
+    server.post = AsyncMock(side_effect=post)
+    agent = SimpleAgentWithCompaction(
+        config=SimpleAgentWithCompactionConfig.model_validate(
+            {
+                "host": "127.0.0.1",
+                "port": 8080,
+                "entrypoint": "",
+                "name": "simple",
+                "model_server": {"type": "responses_api_models", "name": "policy"},
+                "resources_server": {"type": "resources_servers", "name": "resources"},
+                "max_steps": 5,
+                "skip_verification": True,
+                "skip_verification_reward": 0.45,
+            }
+        ),
+        server_client=server,
+    )
+    body_1 = SimpleAgentWithCompactionRunRequest.model_validate(
+        {"responses_create_params": {"input": "t1"}, "_ng_rollout_id": "rollout_1"}
+    )
+    body_2 = SimpleAgentWithCompactionRunRequest.model_validate(
+        {"responses_create_params": {"input": "t2"}, "_ng_rollout_id": "rollout_2"}
+    )
+
+    task_1 = asyncio.create_task(agent.run(MagicMock(cookies={}), body_1))
+    task_2 = asyncio.create_task(agent.run(MagicMock(cookies={}), body_2))
+
+    await asyncio.wait_for(second_waiting.wait(), timeout=5)
+    result_1 = await asyncio.wait_for(task_1, timeout=5)
+
+    assert result_1.reward == 0.45 and result_1.verification_skipped is True
+    assert len(closes) == 1
+    assert closes[0]["json"]["episode_id"] == {"rollout_id": "rollout_1", "attempt": 0}
+    assert len(open_sessions) == 1
+    assert closes[0]["json"]["resources_session_id"] not in open_sessions
+
+    release_second.set()
+    result_2 = await asyncio.wait_for(task_2, timeout=5)
+
+    assert result_2.reward == 0.45 and result_2.verification_skipped is True
+    assert open_sessions == {}
+    assert len(closes) == 2
+    assert closes[1]["json"]["episode_id"] == {"rollout_id": "rollout_2", "attempt": 0}
+    assert closes[0]["json"]["resources_session_id"] != closes[1]["json"]["resources_session_id"]
+    assert closes[0]["cookies"] != closes[1]["cookies"]
+
+
+@pytest.mark.parametrize("error_type", [RuntimeError, asyncio.CancelledError])
+@pytest.mark.parametrize("close_fails", [False, True])
+async def test_run_closes_seeded_session_on_error_and_cancellation(error_type, close_fails):
+    server = MagicMock(
+        spec=ServerClient,
+        global_config_dict={"token_id_capture": {"enabled": True, "parent_resolution": "source_history"}},
+    )
+    closes: list[dict] = []
+    started = asyncio.Event()
+
+    async def post(**kwargs):
+        path = kwargs["url_path"]
+        if path == "/seed_session":
+            return http_response({"resources_session_id": "compact-err-sid"}, cookies={"resource_session": "seeded"})
+        if path.endswith("/v1/responses"):
+            if error_type is asyncio.CancelledError:
+                started.set()
+                await asyncio.Event().wait()
+            raise RuntimeError("model failed")
+        if path == "/close_session":
+            closes.append({"json": kwargs["json"], "cookies": dict(kwargs.get("cookies") or {})})
+            if close_fails:
+                raise ConnectionError("close failed")
+            return http_response({"resources_session_id": kwargs["json"]["resources_session_id"]})
+        raise AssertionError(f"Unexpected path {path}")
+
+    server.post = AsyncMock(side_effect=post)
+    agent = SimpleAgentWithCompaction(
+        config=SimpleAgentWithCompactionConfig.model_validate(
+            {
+                "host": "127.0.0.1",
+                "port": 8080,
+                "entrypoint": "",
+                "name": "simple",
+                "model_server": {"type": "responses_api_models", "name": "policy"},
+                "resources_server": {"type": "resources_servers", "name": "resources"},
+                "max_steps": 5,
+                "skip_verification": True,
+            }
+        ),
+        server_client=server,
+    )
+
+    if error_type is asyncio.CancelledError:
+        task = asyncio.create_task(run_agent(agent))
+        await asyncio.wait_for(started.wait(), timeout=5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    else:
+        with pytest.raises(RuntimeError, match="model failed"):
+            await run_agent(agent)
+
+    assert closes == [
+        {
+            "json": {
+                "resources_session_id": "compact-err-sid",
+                "episode_id": {"rollout_id": "dispatch_g0", "attempt": 0},
+            },
+            "cookies": {"upstream": "kept", "resource_session": "seeded"},
+        }
+    ]
