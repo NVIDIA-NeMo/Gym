@@ -79,7 +79,9 @@ from nemo_gym.agents import (
 from nemo_gym.config import ModelServerRef, ResourcesServerRef, get_global_config_dict
 from nemo_gym.core import (
     AGENT_ROUTE_FAILED,
+    AGENT_TIMEOUT,
     MODEL_CONTEXT_LIMIT,
+    MODEL_OUTPUT_LIMIT,
     MODEL_REQUEST_ERROR,
     MODEL_TRANSPORT_ERROR,
     EpisodeId,
@@ -203,6 +205,8 @@ _CONTEXT_OVERFLOW_ERROR = "ContextOverflowError"
 _ABORTED_MESSAGE_ERROR = "MessageAbortedError"
 # Sandbox-session plugin that drops max_tokens from the session provider's requests.
 _REMAINING_CONTEXT_PLUGIN = "remaining_context.mjs"
+# Sandbox-session plugin that keeps the first date OpenCode renders into its system prompt.
+_CACHED_DATE_PLUGIN = "cached_date.mjs"
 # A lost connection in an error OpenCode could not classify itself.
 _CONNECTION_ERROR = re.compile(
     r"ECONNREFUSED|ECONNRESET|ETIMEDOUT|EPIPE|fetch failed|socket hang up|other side closed|"
@@ -971,6 +975,9 @@ class OpenCodeAgentConfig(BaseResponsesAPIAgentConfig):
     # Sandbox sessions: "remaining_context" sends no max_tokens, so the endpoint chooses the output
     # budget from the context left; "fixed" caps every call at max_output_tokens.
     output_token_policy: Literal["fixed", "remaining_context"] = "fixed"
+    # Sandbox sessions: keep OpenCode's first rendered environment date for the session, including subagent calls.
+    # A date that changes at midnight near the start of the prompt invalidates the endpoint's whole cached prefix.
+    cache_prompt_date: bool = False
     # Sandbox sessions: declare context_window and max_output_tokens as the model's limits. False leaves
     # the model's size unknown to OpenCode, which then compacts only when the endpoint reports an overflow.
     declare_model_limits: bool = True
@@ -1077,6 +1084,10 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         interrupted streams retryable without an HTTP status. Preserve that evidence;
         the Environment Server still decides whether to retry the episode.
         """
+        if native_result.get("timed_out"):
+            return AgentOutcome(failure_kind=AGENT_TIMEOUT)
+        if native_result.get("incomplete_reason") == "max_output_tokens":
+            return AgentOutcome(failure_kind=MODEL_OUTPUT_LIMIT)
         error = native_result.get("error") or {}
         if error.get("name") == _CONTEXT_OVERFLOW_ERROR:
             return AgentOutcome(failure_kind=MODEL_CONTEXT_LIMIT)
@@ -2035,6 +2046,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                     ("reasoning_effort", self.config.reasoning_effort is not None),
                     ("interleaved_reasoning_field", self.config.interleaved_reasoning_field != "reasoning_content"),
                     ("output_token_policy", self.config.output_token_policy != "fixed"),
+                    ("cache_prompt_date", self.config.cache_prompt_date),
                     ("declare_model_limits", not self.config.declare_model_limits),
                     ("argv_prompt_quoting", self.config.argv_prompt_quoting),
                 )
@@ -2535,6 +2547,10 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             await sandbox.upload(OPENCODE2_PLUGIN_SOURCE, f"{plugin}/{OPENCODE2_PLUGIN_SOURCE.name}")
         else:
             await sandbox.upload(TASK_ENVIRONMENT_PLUGIN_SOURCE, f"{directory}/{TASK_ENVIRONMENT_PLUGIN_FILE}")
+            if self.config.cache_prompt_date:
+                await sandbox.upload(
+                    Path(__file__).with_name(_CACHED_DATE_PLUGIN), f"{directory}/{_CACHED_DATE_PLUGIN}"
+                )
             if self.config.output_token_policy == "remaining_context":
                 await sandbox.upload(
                     Path(__file__).with_name(_REMAINING_CONTEXT_PLUGIN), f"{directory}/{_REMAINING_CONTEXT_PLUGIN}"
@@ -3430,8 +3446,10 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             config["plugin"].append((Path(state.session.session_dir) / "request_gzip_plugin.mjs").as_uri())
         if mcp_servers:
             config["plugin"].append((Path(state.session.session_dir) / REQUIRED_MCP_PLUGIN_FILE).as_uri())
+        # These are uploaded once at seed into the session root, which every activation shares.
+        if self.config.cache_prompt_date:
+            config["plugin"].append((Path(state.persistent_directory) / _CACHED_DATE_PLUGIN).as_uri())
         if self.config.output_token_policy == "remaining_context":
-            # Uploaded once at seed into the session root, which every activation shares.
             config["plugin"].append((Path(state.persistent_directory) / _REMAINING_CONTEXT_PLUGIN).as_uri())
         # Owner-staged plugins load after Gym's; a plugin that matters must fail closed through its own receipt.
         config["plugin"].extend(PurePosixPath(path).as_uri() for path in self.config.plugins)
@@ -3818,6 +3836,14 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             # The environment decides whether an answer given at or after the step limit is scored.
             response = response.model_copy(
                 update={"metadata": {**(response.metadata or {}), HARNESS_STEP_LIMIT_METADATA_KEY: "true"}}
+            )
+        if response.status == "incomplete" and not context_limit:
+            # The limit that ended the run: the whole-run deadline, or a reply that stopped at its output-token limit.
+            # A context-limit stop is reported below. A checkpoint pause that expired also ends the run as at its
+            # time limit, but the run did not spend its time budget, so it states no time limit.
+            deadline = timed_out and not result.get("pause_expired", False)
+            return self.report_outcome(
+                response, {"timed_out": deadline, "incomplete_reason": outcome.incomplete_reason}
             )
         if graded_error is not None:
             # A graded run is the agent's result, not a provider report for the outcome policy.

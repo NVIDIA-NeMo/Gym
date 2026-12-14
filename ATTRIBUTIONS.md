@@ -148,6 +148,20 @@ is retained in `resources_servers/visgym/vendor_licenses/gymnasium-v1.1.1-LICENS
 for the inherited Gymnasium code. The source pin and installation checks prevent
 confusing the fork with the similarly named stock Gymnasium distribution.
 
+## Synthetic Hospital summarization
+
+`benchmarks/synthetic_hospital_summarization/` and `resources_servers/synthetic_hospital_summarization/` adapt the
+whole-patient summarization task of [sparkcpark/synthetic_hospital](https://github.com/sparkcpark/synthetic_hospital),
+revision `911f34c4ac65a508543c4b3b90c373a0cd16534d`, under MIT (Copyright (c) 2026 sparkcpark); the license text is in
+[SOURCE_LICENSE](resources_servers/synthetic_hospital_summarization/SOURCE_LICENSE).
+`prompt.yaml` copies `SUMMARIZATION_SYSTEM` and `SUMMARIZATION_STRUCTURED` of `eval/prompts.py` without change.
+`matcher.py` is `eval/semantic_match.py` without its pairwise similarity functions. `verification.py` adapts the
+whole-patient metrics of `eval/scoring.py`, `parse_output` of `eval/tasks/summarization.py` and `_strip_markdown` of
+`eval/tasks/diagnosis.py`. `task_data.py` adapts `_finding_names` of `eval/scoring.py`. `prepare.py` adapts the
+loader and the hint block (`eval/tasks/summarization.py`, `eval/tasks/diagnosis.py`, `eval/hints.py`) to the released
+SQLite database. Each file names its source and its changes. The database itself is downloaded at preparation time
+and is not included in this repository.
+
 ## Python Package Dependencies
 
 | Component | Version | License | URL |
@@ -356,6 +370,7 @@ upstream copyright header and adds an NVIDIA modifications block.
 | Vision2Code | Apache-2.0 | `resources_servers/vision2code/` (adapted scoring, prompts, and image metrics; see [NOTICE](resources_servers/vision2code/NOTICE)) | https://github.com/image2code/vision2code |
 | ToolSandbox | Apple MIT License (original); Apache-2.0 (NVIDIA modifications) | `resources_servers/toolsandbox/tool_sandbox/` | https://github.com/apple/ToolSandbox |
 | Harvey Legal Agent Benchmark (LAB) | MIT (original); Apache-2.0 (NVIDIA modifications) | `resources_servers/legal_agent_bench/` (runtime adaptation; license and attribution under `vendor/harvey_labs/`) | https://github.com/harveyai/harvey-labs |
+| Synthetic Hospital | MIT (original); Apache-2.0 (NVIDIA modifications) | `resources_servers/synthetic_hospital_summarization/` (`matcher.py`, `verification.py`, `task_data.py`; license in `SOURCE_LICENSE`) and `benchmarks/synthetic_hospital_summarization/` (`prepare.py`, `prompt.yaml`) | https://github.com/sparkcpark/synthetic_hospital |
 | tau2-bench | MIT (original); Apache-2.0 (NVIDIA modifications) | `resources_servers/indian_banking/core/` (`action_compare.py`, `state_normalize.py`; adapted judge prompt shape in `judge.py`, edited user-simulator guidelines in `prompts/user-sim-guidelines.md`) | https://github.com/sierra-research/tau2-bench |
 | AssayBench reference harness | MIT (original); Apache-2.0 (NVIDIA modifications) | `resources_servers/assaybench/gene_parsing.py` (`parse_genes_from_output`, `extract_genes_from_raw_response` from `benchmarking/predictions_generation/collect_llm_predictions.py`; formatting and type hints only) | https://github.com/Genentech/AssayBench |
 | Open ASR Leaderboard English normalizer | Apache-2.0 (original and NVIDIA modifications) | `resources_servers/asr_with_pc/open_asr_normalizer.py` (replacements, name, spelling and compound tables and acronym rule from `normalizer/normalizer.py` and `normalizer/english_abbreviations.py`), at commit `8d338ca0115a18f90d74e67b29efb480210bbd96` | https://github.com/huggingface/open_asr_leaderboard |

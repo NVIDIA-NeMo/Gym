@@ -5061,3 +5061,17 @@ class TestScoredDespiteFailureCheck:
         )
 
         assert all(finding.check != "rollout_scored_despite_failure" for finding in result.rollouts[0].findings)
+
+
+@pytest.mark.parametrize("tokens_out", [2, None])
+def test_accepted_judge_refusal_preserves_candidate_health_checks(tmp_path, tokens_out):
+    from tests.unit_tests.core.test_evaluation_exclusion import REFUSED
+
+    record = _record(0, 0, usage={"input_tokens": 3, "output_tokens": 2}) | REFUSED
+    rollout = _write_fixture(tmp_path, [(record, [_call(tokens_out=tokens_out)])])
+    [digest] = run_health_checks(rollout, workers=1).rollouts
+    if tokens_out is None:
+        assert digest.verdict == "unhealthy"
+        assert "model_call_missing_token_counts" in {finding.check for finding in digest.findings}
+    else:
+        assert digest.verdict == "healthy"
