@@ -33,7 +33,7 @@ RELEASE_FILE = (
 TRAIN_FILE = (
     "train.jsonl",
     94335,
-    "dbe307c3b4066ffd919344c1d3e6bdab3e214f3eadc54e57517ca9758fd3c03e",  # pragma: allowlist secret
+    "ee186c87bd072afd83ded55876df577e963d587cce30bb45fa8e466da8cd39fb",  # pragma: allowlist secret
 )
 TIER7 = "tier7_synclaw"
 TRAIN_COUNTS = {
