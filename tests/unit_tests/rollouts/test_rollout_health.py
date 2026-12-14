@@ -2193,6 +2193,213 @@ def test_a_context_overflow_after_only_failed_calls_still_flags(tmp_path, failur
     assert "rollout_ended_on_failed_model_call" in {finding.check for finding in digest.findings}
 
 
+def _agent_outcome(failure_kind: str, **fields: object) -> dict:
+    return {"ng_agent_outcome": json.dumps({"failure_kind": failure_kind, **fields})}
+
+
+# How an agent's response says that a limit of the agent's own ended the run.
+AGENT_LIMIT_ENDINGS = {
+    "incomplete": {"status": "incomplete"},
+    "incomplete_naming_the_time_limit": {"status": "incomplete", "metadata": _agent_outcome("agent_timeout")},
+    "failed_naming_the_time_limit": {"status": "failed", "metadata": _agent_outcome("agent_timeout")},
+    "failed_naming_the_agent_limit": {"status": "failed", "metadata": _agent_outcome("agent_limit")},
+}
+# Responses that say nothing of a limit: a cancelled last call under one of these is a failure like any other.
+OTHER_ENDINGS = {
+    "completed": {"status": "completed"},
+    "no_status": {},
+    "failed_without_an_outcome": {"status": "failed"},
+    "failed_on_a_model_error": {
+        "status": "failed",
+        "metadata": _agent_outcome("model_request_error", status_code=500),
+    },
+    "failed_with_an_unreadable_outcome": {"status": "failed", "metadata": {"ng_agent_outcome": "{not json"}},
+    "failed_with_an_outcome_that_is_no_object": {
+        "status": "failed",
+        "metadata": {"ng_agent_outcome": '"agent_timeout"'},
+    },
+    "metadata_that_is_no_object": {"status": "failed", "metadata": "agent_timeout"},
+}
+_CANCELLED = {"tokens_in": None, "tokens_out": None, **FAILED_ATTEMPTS["cancelled"]}
+
+
+def _ended(record: dict, ending: dict) -> dict:
+    record["response"].update(ending)
+    return record
+
+
+@pytest.mark.parametrize("ending", AGENT_LIMIT_ENDINGS.values(), ids=AGENT_LIMIT_ENDINGS.keys())
+def test_a_last_call_cut_by_the_agents_own_limit_is_not_a_failed_ending(tmp_path, ending):
+    """The agent stopped at its limit with a model call in flight: the cancelled call is how the run ended, and the
+    rollout is scored on the work done before it."""
+    succeeded = _call(model_call_id="first", started_at=1.0)
+    cut = _call(model_call_id="last", started_at=2.0, **_CANCELLED)
+    record = _ended(_owned_attempts(succeeded, cut), ending)
+
+    result = run_health_checks(_write_fixture(tmp_path, [(record, [succeeded, cut])]), workers=1)
+    [digest] = result.rollouts
+
+    assert digest.verdict == "healthy"
+    assert not digest.findings
+    assert digest.ended_on_error is False
+    assert result.summary["run"]["stats"]["model_call_errors"]["ended_on_error"] == 0
+    # The cut call is still a failed call in the error counts, with unknown usage.
+    assert digest.model_call_errors == 1
+    assert digest.model_call_errors_usage_unknown == 1
+
+
+@pytest.mark.parametrize("ending", OTHER_ENDINGS.values(), ids=OTHER_ENDINGS.keys())
+def test_a_cancelled_last_call_still_flags_when_no_agent_limit_ended_the_run(tmp_path, ending):
+    """Without the agent saying a limit ended the run, nothing explains the cancelled call: it was never replaced."""
+    succeeded = _call(model_call_id="first", started_at=1.0)
+    cancelled = _call(model_call_id="last", started_at=2.0, **_CANCELLED)
+    record = _ended(_owned_attempts(succeeded, cancelled), ending)
+
+    result = run_health_checks(_write_fixture(tmp_path, [(record, [succeeded, cancelled])]), workers=1)
+    [digest] = result.rollouts
+
+    assert {finding.check for finding in digest.findings} == {"rollout_ended_on_failed_model_call"}
+    assert result.summary["run"]["stats"]["model_call_errors"]["ended_on_error"] == 1
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        FAILED_ATTEMPTS["http_429"],
+        FAILED_ATTEMPTS["http_500"],
+        {"status_code": None, "error_category": "timeout", "response": None, **_NO_GENERATION},
+        {"status_code": None, "error_category": "connection", "response": None, **_NO_GENERATION},
+        # A cancelled stream that had already finished is not a call the stop cut short.
+        {"status_code": 200, "error_category": "cancelled", "response_status": None, "finish_reason": "stop"},
+    ],
+    ids=["http_429", "http_500", "timeout", "connection", "cancelled-after-finishing"],
+)
+@pytest.mark.parametrize("ending", AGENT_LIMIT_ENDINGS.values(), ids=AGENT_LIMIT_ENDINGS.keys())
+def test_an_agent_limit_excuses_only_a_cancelled_last_call(tmp_path, ending, failure):
+    """A last call that failed any other way is a failed call, whatever ended the run."""
+    succeeded = _call(model_call_id="first", started_at=1.0)
+    failed = _call(model_call_id="last", started_at=2.0, tokens_in=None, tokens_out=None, **failure)
+    record = _ended(_owned_attempts(succeeded, failed), ending)
+
+    [digest] = run_health_checks(_write_fixture(tmp_path, [(record, [succeeded, failed])]), workers=1).rollouts
+
+    assert "rollout_ended_on_failed_model_call" in {finding.check for finding in digest.findings}
+
+
+@pytest.mark.parametrize("ordered", [True, False], ids=["ordered", "unordered"])
+@pytest.mark.parametrize("ending", AGENT_LIMIT_ENDINGS.values(), ids=AGENT_LIMIT_ENDINGS.keys())
+def test_an_agent_limit_before_the_model_ever_answered_still_flags(tmp_path, ending, ordered):
+    """A model that never answered before the limit is a broken run, not a run the limit cut short."""
+    calls = [
+        _call(
+            call_index=index,
+            model_call_id=None,
+            response_id=None,
+            **({"started_at": float(index)} if ordered else {}),
+            **_CANCELLED,
+        )
+        for index in range(2)
+    ]
+    record = _ended(_unreferenced_failure_record([]), ending)
+
+    result = run_health_checks(_write_fixture(tmp_path, [(record, calls)]), workers=1)
+    [digest] = result.rollouts
+
+    assert "rollout_ended_on_failed_model_call" in {finding.check for finding in digest.findings}
+    assert result.summary["run"]["stats"]["model_call_errors"]["ended_on_error"] == 1
+
+
+def test_another_models_answer_does_not_excuse_a_call_the_limit_cut(tmp_path):
+    """Judged per model: a judge's answer says nothing of whether the policy ever answered."""
+    judge = _call(
+        model_call_id="judge", started_at=1.0, model_ref={"type": "responses_api_models", "name": "judge_model"}
+    )
+    cut = _call(model_call_id="last", started_at=2.0, model_ref=_POLICY_REF, **_CANCELLED)
+    record = _ended(_owned_attempts(judge, cut), AGENT_LIMIT_ENDINGS["incomplete_naming_the_time_limit"])
+
+    [digest] = run_health_checks(_write_fixture(tmp_path, [(record, [judge, cut])]), workers=1).rollouts
+
+    assert "rollout_ended_on_failed_model_call" in {finding.check for finding in digest.findings}
+
+
+def _turn(turn_no: int, answer: str | None, call_id: str) -> dict:
+    return {
+        "invocation_id": "root",
+        "task_id": "0",
+        "rollout_id": "0-0",
+        "turn_no": turn_no,
+        "timestamp": float(turn_no),
+        "answer": answer,
+        "step_count": 1,
+        "model_calls": [{"model_call_id": call_id}],
+    }
+
+
+def _turns_record(*turns: dict, ending: dict) -> dict:
+    answered = sum(turn["answer"] is not None for turn in turns)
+    record = _record(0, 0, usage={"input_tokens": 3 * answered, "output_tokens": 2 * answered})
+    record["ng_trajectory"]["turns"] = list(turns)
+    return _ended(record, ending)
+
+
+@pytest.mark.parametrize("ending", AGENT_LIMIT_ENDINGS.values(), ids=AGENT_LIMIT_ENDINGS.keys())
+def test_the_empty_turn_of_the_call_the_limit_cut_is_not_hollow(tmp_path, ending):
+    """The turn is empty because the agent's limit cut its model call, not because the model returned nothing."""
+    answered = _call(model_call_id="c1", started_at=1.0)
+    cut = _call(model_call_id="c2", started_at=2.0, **_CANCELLED)
+    record = _turns_record(_turn(1, "ok", "c1"), _turn(2, None, "c2"), ending=ending)
+
+    [digest] = run_health_checks(_write_fixture(tmp_path, [(record, [answered, cut])]), workers=1).rollouts
+
+    assert digest.verdict == "healthy"
+    assert not digest.findings
+
+
+@pytest.mark.parametrize("ending", OTHER_ENDINGS.values(), ids=OTHER_ENDINGS.keys())
+def test_the_empty_turn_of_a_cancelled_last_call_is_hollow_when_no_agent_limit_ended_the_run(tmp_path, ending):
+    answered = _call(model_call_id="c1", started_at=1.0)
+    cancelled = _call(model_call_id="c2", started_at=2.0, **_CANCELLED)
+    record = _turns_record(_turn(1, "ok", "c1"), _turn(2, None, "c2"), ending=ending)
+
+    [digest] = run_health_checks(_write_fixture(tmp_path, [(record, [answered, cancelled])]), workers=1).rollouts
+
+    assert {finding.check for finding in digest.findings} == {
+        "agent_turn_hollow",
+        "rollout_ended_on_failed_model_call",
+    }
+
+
+@pytest.mark.parametrize("ending", AGENT_LIMIT_ENDINGS.values(), ids=AGENT_LIMIT_ENDINGS.keys())
+def test_the_empty_turn_of_a_call_cancelled_before_the_limit_is_still_hollow(tmp_path, ending):
+    """Only the call in flight at the limit is cut by it. A call cancelled earlier, with further calls after it,
+    was cancelled for another reason, and its empty turn is flagged whatever ended the run later."""
+    answered = _call(model_call_id="c1", started_at=1.0)
+    cancelled = _call(model_call_id="c2", started_at=2.0, **_CANCELLED)
+    resumed = _call(model_call_id="c3", started_at=3.0)
+    cut = _call(model_call_id="c4", started_at=4.0, **_CANCELLED)
+    record = _turns_record(
+        _turn(1, "ok", "c1"), _turn(2, None, "c2"), _turn(3, "ok", "c3"), _turn(4, None, "c4"), ending=ending
+    )
+
+    rollout_path = _write_fixture(tmp_path, [(record, [answered, cancelled, resumed, cut])])
+    [digest] = run_health_checks(rollout_path, workers=1).rollouts
+
+    assert [(finding.check, finding.locator) for finding in digest.findings] == [("agent_turn_hollow", {"turn": 2})]
+
+
+def test_an_empty_turn_is_hollow_when_its_cancelled_call_cannot_be_ordered(tmp_path):
+    """Without timestamps nothing says the cancelled call was the one in flight at the limit."""
+    answered = _call(model_call_id="c1")
+    cancelled = _call(model_call_id="c2", **_CANCELLED)
+    record = _turns_record(
+        _turn(1, "ok", "c1"), _turn(2, None, "c2"), ending=AGENT_LIMIT_ENDINGS["incomplete_naming_the_time_limit"]
+    )
+
+    [digest] = run_health_checks(_write_fixture(tmp_path, [(record, [answered, cancelled])]), workers=1).rollouts
+
+    assert "agent_turn_hollow" in {finding.check for finding in digest.findings}
+
+
 def test_another_models_answer_does_not_excuse_an_overflow(tmp_path):
     """Judged per model: a judge's answer says nothing of whether the policy's request fit."""
     judge = _call(

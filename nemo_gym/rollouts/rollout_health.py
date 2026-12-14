@@ -353,7 +353,7 @@ def _evaluate_record(
     transcript_prompt, transcript_completion, _ = _transcript_tokens(record)
     # Counted only where `rollout_ended_on_failed_model_call` could judge: a model whose conversations cannot be
     # compared leaves that check unobserved, and the count leaves it out (`_ended_on_failed_call`).
-    ended_on_error = model_calls_observed and _ended_on_failed_call(calls)
+    ended_on_error = model_calls_observed and _ended_on_failed_call(record, calls)
 
     return RolloutDigest(
         task_index=task_index,
