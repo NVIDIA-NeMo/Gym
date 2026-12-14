@@ -2192,9 +2192,8 @@ def _agent_outcome(failure_kind: str, **fields: object) -> dict:
     return {"ng_agent_outcome": json.dumps({"failure_kind": failure_kind, **fields})}
 
 
-# How an agent's response says that a limit of the agent's own ended the run.
+# How an agent outcome says that a limit of the agent's own ended the run, whatever the response's status.
 AGENT_LIMIT_ENDINGS = {
-    "incomplete": {"status": "incomplete"},
     "incomplete_naming_the_time_limit": {"status": "incomplete", "metadata": _agent_outcome("agent_timeout")},
     "failed_naming_the_time_limit": {"status": "failed", "metadata": _agent_outcome("agent_timeout")},
     "failed_naming_the_agent_limit": {"status": "failed", "metadata": _agent_outcome("agent_limit")},
@@ -2203,6 +2202,8 @@ AGENT_LIMIT_ENDINGS = {
 OTHER_ENDINGS = {
     "completed": {"status": "completed"},
     "no_status": {},
+    "incomplete_without_an_outcome": {"status": "incomplete"},
+    "incomplete_naming_the_context_limit": {"status": "incomplete", "metadata": _agent_outcome("model_context_limit")},
     "failed_without_an_outcome": {"status": "failed"},
     "failed_on_a_model_error": {
         "status": "failed",
