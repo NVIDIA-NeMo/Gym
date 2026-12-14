@@ -54,8 +54,8 @@ uv sync --locked --project resources_servers/vision2code
 source resources_servers/vision2code/.venv/bin/activate
 ```
 
-The worker needs Enroot. Build the renderer image on a Docker host and place the resulting
-`.sqsh` on the worker:
+The default renderer needs Enroot on the worker. Build the renderer image on a Docker
+host and place the resulting `.sqsh` on the worker:
 
 ```bash
 docker build -t vision2code-render:1 resources_servers/vision2code/container
@@ -67,12 +67,13 @@ The [container](container/) pins Python, rendering libraries, and fonts. Rebuild
 rootfs, private `/workspace`, and network/PID isolation. References and host credentials
 are not mounted. The worker or scheduler must provide CPU/memory limits.
 
-To render off the worker, add
+To render off the worker, the worker needs neither Enroot nor the `.sqsh` file. Add
 [the OpenSandbox provider config](../../nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml)
 to `config_paths`, set `sandbox_provider: sandbox`, and set `sandbox_image` to the same
 image pushed to a registry that the sandbox service can pull (`linux/amd64` for most
-deployments). Each attempt then gets its own remote
-sandbox with `sandbox_resources` (1 CPU and 4 GiB by default) and a deny-all egress policy.
+deployments). Each attempt then gets its own remote sandbox with `sandbox_resources`
+(`cpu: 1` and `memory_mib: 4096` by default, and other names are refused) and a deny-all
+egress policy.
 The program runs as `nobody` in a `/workspace` it owns. A root process then copies the
 output into a private directory, in one read, before it is checked and downloaded. Other
 providers are refused, because they cannot give the program the same isolation.

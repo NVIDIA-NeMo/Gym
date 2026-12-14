@@ -50,10 +50,11 @@ except FileNotFoundError:
 except OSError:
     info["exists"] = True
 else:
-    info.update(exists=True, readable=True)
-    # Check the type before os.fdopen(), which raises IsADirectoryError for a directory.
-    info["regular"] = stat.S_ISREG(os.fstat(fd).st_mode)
-    if not info["regular"]:
+    mode = os.fstat(fd).st_mode
+    # Check the type before os.fdopen(), which raises IsADirectoryError for a directory. Root opens a file that its
+    # owner, the program's user, cannot read. The Enroot check runs as that owner and rejects such a file.
+    info.update(exists=True, regular=stat.S_ISREG(mode), readable=bool(mode & stat.S_IRUSR))
+    if not info["regular"] or not info["readable"]:
         os.close(fd)
     else:
         with os.fdopen(fd, "rb") as source:

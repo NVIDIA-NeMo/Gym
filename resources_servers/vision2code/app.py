@@ -12,14 +12,15 @@ import json
 import logging
 import time
 import uuid
+from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from io import BytesIO
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from fastapi import FastAPI
 from PIL import Image
-from pydantic import ConfigDict, Field, JsonValue, PrivateAttr, model_validator
+from pydantic import ConfigDict, Field, JsonValue, PrivateAttr, field_validator, model_validator
 
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming, NgFailureEvent
@@ -97,6 +98,14 @@ class Vision2CodeConfig(BaseResourcesServerConfig):
         description="Absolute directory that relative reference image paths (verifier_metadata.image_path) resolve "
         "against. Unset: the Gym checkout root, where the committed examples' repository-relative paths point.",
     )
+
+    @field_validator("sandbox_resources", mode="before")
+    @classmethod
+    def check_resource_names(cls, value: Any) -> Any:
+        # Pydantic drops unknown keys of a dataclass, so a misspelled limit such as memory_mb is lost without this.
+        if isinstance(value, Mapping):
+            SandboxResources.from_mapping(value)
+        return value
 
     @model_validator(mode="after")
     def validate_renderer(self) -> "Vision2CodeConfig":

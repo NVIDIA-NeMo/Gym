@@ -467,7 +467,7 @@ async def test_remote_render_runs_no_code_without_its_workspace(remote_sandbox, 
     assert [command for command, _ in instances[0].calls] == ["chown nobody /workspace"]
 
 
-def _snapshot(tmp_path, make, limit=module.MAX_BYTES):
+def _snapshot(tmp_path, make, limit=module.MAX_BYTES, *, as_root=False):
     import subprocess
     import sys
 
@@ -475,10 +475,25 @@ def _snapshot(tmp_path, make, limit=module.MAX_BYTES):
     output.parent.mkdir()
     make(output)
     script = module.SNAPSHOT_OUTPUT.replace("/workspace/output.png", str(output))
+    # A user namespace maps this user to root, which can open files that their owner cannot read, as in OpenSandbox.
+    prefix = ["unshare", "--user", "--map-root-user"] if as_root else []
     completed = subprocess.run(
-        [sys.executable, "-I", "-c", script, str(limit)], capture_output=True, text=True, timeout=30, check=True
+        [*prefix, sys.executable, "-I", "-c", script, str(limit)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
     )
     return json.loads(completed.stdout)
+
+
+def _can_map_root() -> bool:
+    import subprocess
+
+    try:
+        return subprocess.run(["unshare", "--user", "--map-root-user", "true"], timeout=10).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 def test_snapshot_copies_a_regular_output_into_a_private_directory(tmp_path):
@@ -510,11 +525,44 @@ def test_snapshot_refuses_what_it_must_not_copy(tmp_path, make, expected):
     assert {key: info[key] for key in expected} == expected
 
 
+@pytest.mark.parametrize("mode,readable", [(0o000, False), (0o200, False), (0o044, False), (0o400, True)])
+@pytest.mark.parametrize("as_root", [False, True], ids=["owner", "root"])
+def test_snapshot_reads_an_output_only_if_its_owner_can(tmp_path, mode, readable, as_root):
+    # The Enroot check runs as the owner. The OpenSandbox check runs as root, so it must not trust a successful open.
+    if as_root and not _can_map_root():
+        pytest.skip("Needs an unprivileged user namespace")
+
+    def make(path):
+        path.write_bytes(b"png bytes")
+        path.chmod(mode)
+
+    info = _snapshot(tmp_path, make, as_root=as_root)
+    assert info["exists"] and info["readable"] is readable
+    if as_root:
+        # Root opened the file, so the owner bit, not a refused open, decided.
+        assert info["regular"]
+    if readable:
+        snapshot = Path(info["path"])
+        assert snapshot.read_bytes() == b"png bytes"
+        snapshot.unlink()
+        snapshot.parent.rmdir()
+    else:
+        assert info["path"] is None
+
+
 @pytest.mark.asyncio
-async def test_remote_render_scores_a_directory_output_as_invalid(remote_sandbox, tmp_path):
+@pytest.mark.parametrize(
+    "output",
+    [
+        {"exists": True, "regular": False, "readable": True, "bytes": 0, "path": None},
+        {"exists": True, "regular": True, "readable": False, "bytes": 0, "path": None},
+    ],
+    ids=["directory", "unreadable"],
+)
+async def test_remote_render_scores_a_directory_or_unreadable_output_as_invalid(remote_sandbox, tmp_path, output):
     # The program's own output, not the infrastructure, so verify() scores it and does not mask it.
     cls, instances = remote_sandbox
-    cls.output = {"exists": True, "regular": False, "readable": True, "bytes": 0, "path": None}
+    cls.output = output
     result = await remote_attempt(tmp_path)
     assert result.status == "invalid_output"
     assert instances[0].downloads == []

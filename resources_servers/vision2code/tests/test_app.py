@@ -922,3 +922,18 @@ def test_invalid_resource_limits(setup, setting, value):
     server, _, _, _ = setup
     with pytest.raises(ValidationError):
         app.Vision2CodeConfig.model_validate({**server.config.model_dump(), setting: value})
+
+
+@pytest.mark.asyncio
+async def test_sandbox_resources_reject_unknown_names(setup):
+    # Pydantic alone drops an unknown dataclass key, so memory_mb left the sandbox with no memory limit.
+    server, body, renderer, _ = setup
+    values = server.config.model_dump()
+    with pytest.raises(ValidationError, match="memory_mb"):
+        app.Vision2CodeConfig.model_validate({**values, "sandbox_resources": {"cpu": 2, "memory_mb": 4096}})
+    resources = {"cpu": 2, "memory_mib": 4096}
+    server.config = app.Vision2CodeConfig.model_validate({**values, "sandbox_resources": resources})
+    renderer.side_effect = None
+    renderer.return_value = RenderResult(status="code_error")
+    await server.verify(body)
+    assert renderer.call_args.kwargs["resources"] == app.SandboxResources(cpu=2, memory_mib=4096)
