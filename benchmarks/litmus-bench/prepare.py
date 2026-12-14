@@ -101,8 +101,6 @@ def _validate_row(row: Mapping[str, Any], row_number: int) -> None:
         settings = metadata.get("synclaw")
         if not isinstance(settings, Mapping) or settings.get("synclaw_version") != "v0.1.1":
             raise _row_error(row_number, "expected metadata.synclaw for v0.1.1")
-        if settings.get("stock") != "eMolecules 2026-12-01 and common reagents":
-            raise _row_error(row_number, "unexpected SynClaw stock")
         if not isinstance(settings.get("subset"), str) or not settings["subset"]:
             raise _row_error(row_number, "missing metadata.synclaw.subset")
         if not settings.get("prompt_fingerprint"):

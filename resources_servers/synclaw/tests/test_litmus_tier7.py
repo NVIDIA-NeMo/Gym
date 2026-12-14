@@ -97,6 +97,16 @@ def test_training_routes_and_reproduces_synclaw_context(tmp_path, monkeypatch):
         assert key not in prepared
 
 
+def test_stock_is_optional_provenance():
+    row = _source()
+    del row["metadata"]["synclaw"]["stock"]
+    without_stock = json.loads(litmus._render_rows([row], expected_rows=1))
+    row["metadata"]["synclaw"]["stock"] = "Custom catalog"
+    with_stock = json.loads(litmus._render_rows([row], expected_rows=1))
+    assert with_stock["metadata"]["synclaw"].pop("stock") == "Custom catalog"
+    assert with_stock == without_stock
+
+
 def test_prompt_must_agree_with_task_budget():
     row = _source()
     row["task_config"]["max_turns"] = 2

@@ -385,9 +385,11 @@ def test_direct_preparation_checks_but_never_dispatches_tier7(monkeypatch, tmp_p
     direct = _source_row()
     tier7 = _source_row(uuid="route", answer="CCO")
     tier7.update(question_family="tier7_synclaw", method="agentic", answer_type="string")
-    tier7["metadata"]["synclaw"] = {"synclaw_version": "v0.1.1", "stock": "eMolecules 2026-12-01 and common reagents"}
-    tier7["metadata"]["synclaw"]["subset"] = "chembl-1k"
-    tier7["metadata"]["synclaw"]["prompt_fingerprint"] = "fixture"
+    tier7["metadata"]["synclaw"] = {
+        "synclaw_version": "v0.1.1",
+        "subset": "chembl-1k",
+        "prompt_fingerprint": "fixture",
+    }
     tier7["task_config"] = dict(
         target_smiles="CCO",
         excluded_tools=[],
@@ -402,8 +404,8 @@ def test_direct_preparation_checks_but_never_dispatches_tier7(monkeypatch, tmp_p
         prepare_module, "SUBSET_FAMILIES", {"direct": {"tier5_admet_direct": 1}, "tier7": {"tier7_synclaw": 1}}
     )
     assert json.loads(prepare_module.prepare().read_text())["task_id"] == direct["uuid"]
-    tier7["metadata"]["synclaw"]["stock"] = "wrong"
-    with pytest.raises(ValueError, match="stock"):
+    del tier7["task_config"]["target_smiles"]
+    with pytest.raises(ValueError, match="target_smiles"):
         prepare_module._render_rows([tier7], expected_rows=1)
 
 
