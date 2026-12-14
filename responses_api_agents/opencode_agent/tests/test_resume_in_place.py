@@ -1066,6 +1066,25 @@ def test_a_launch_on_a_process_keeping_sandbox_calls_the_model_through_the_relay
     assert json.loads(value)["provider"]["nemo_gym"]["options"]["baseURL"] == direct
 
 
+def test_the_relay_carries_a_configured_opencode_provider(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    agent = OpenCodeFixture(tmp_path, monkeypatch).make_agent({})
+    agent.config.opencode_provider_id = "custom"
+
+    payload = agent._launch_payload(
+        _session_state(agent, tmp_path, keeps_processes=True),
+        NeMoGymResponseCreateParamsNonStreaming(input="p"),
+        prompt="p",
+        system="",
+    )
+
+    relayed = json.loads(payload["env"]["OPENCODE_CONFIG_CONTENT"])
+    [fallback] = payload["relay"]["fallback_env"]
+    direct = json.loads(fallback.split("=", 1)[1])
+    assert relayed["model"] == direct["model"] == "custom/dummy_model"
+    assert relayed["provider"]["custom"]["options"]["baseURL"] == "http://127.0.0.1:18431/v1"
+    assert direct["provider"]["custom"]["options"]["baseURL"] == agent.resolve_model_base_url("policy_model", "r")
+
+
 def test_a_launch_elsewhere_calls_the_model_server_directly(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     agent = OpenCodeFixture(tmp_path, monkeypatch).make_agent({})
 

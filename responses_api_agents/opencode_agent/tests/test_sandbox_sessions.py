@@ -3097,6 +3097,42 @@ def test_explicit_native_model_and_runtime_paths_are_passed_to_the_harness(setup
         assert params["setup"].endswith("PATH=/runtime/bin:$PATH\n")
 
 
+@pytest.mark.parametrize(
+    ("settings", "provider"),
+    [({}, "nemo_gym"), ({"opencode_provider_id": "custom"}, "custom")],
+    ids=["default", "configured"],
+)
+def test_the_session_model_line_names_the_opencode_provider(setup, settings, provider):
+    # OpenCode's system prompt names the model as "<provider>/<model ID>", which a checkpoint may have been trained on.
+    agent, sandbox = setup
+    agent.config.sandbox_model_id = "served-model"
+    for name, value in settings.items():
+        setattr(agent.config, name, value)
+    with TestClient(agent.setup_webserver()) as client:
+        assert client.post("/v1/agent_sessions", json=seed().model_dump(mode="json")).status_code == 200
+        result = client.post(
+            "/ng-rollout/opencode-smoke-a2/v1/responses", json={"input": "Fix code", "temperature": 0.6}
+        )
+        assert result.status_code == 200, result.text
+        config = json.loads(sandbox.params()["env"]["OPENCODE_CONFIG_CONTENT"])
+    assert config["model"] == config["small_model"] == f"{provider}/served-model"
+    assert config["enabled_providers"] == list(config["provider"]) == [provider]
+    # The request temperature is declared under the same provider, or OpenCode would not send it.
+    assert config["provider"][provider]["models"]["served-model"]["temperature"] is True
+
+
+def test_an_opencode_provider_id_with_a_slash_is_refused():
+    # OpenCode reads the provider of "<provider>/<model ID>" up to the first slash.
+    with pytest.raises(ValidationError, match="should match pattern"):
+        OpenCodeAgentConfig(
+            name="opencode",
+            host="localhost",
+            port=8001,
+            entrypoint="app.py",
+            opencode_provider_id="custom/served-model",
+        )
+
+
 def test_a_seed_retries_setup_commands_a_new_sandbox_failed_to_run(setup):
     """A new sandbox can refuse its first commands (a gateway 502); the seed's idempotent setup is run again."""
     agent, sandbox = setup
