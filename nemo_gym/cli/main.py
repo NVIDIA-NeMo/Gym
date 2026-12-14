@@ -2318,18 +2318,6 @@ COMMANDS = {
                 metavar="METRIC",
                 quote=True,
             ),
-            _value_flag(
-                "selection-simulation-seed",
-                "selection_simulation_seed",
-                "Selection simulation seed (default: 7398).",
-                metavar="SEED",
-            ),
-            _value_flag(
-                "selection-simulation-trials",
-                "selection_simulation_trials",
-                "Number of simulation trials used to estimate selection bias (default: 100000).",
-                metavar="N",
-            ),
             _comma_list_flag(
                 "baseline-runs",
                 "baseline_rollouts_jsonl_fpaths",
