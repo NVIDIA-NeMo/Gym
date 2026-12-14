@@ -379,9 +379,14 @@ for what an agent server reports and when.
 {
   "rollouts": 100,
   "reported": 10,
-  "ended_on_limit": 9,
-  "by_failure_kind": {
+  "ended_on_limit": {
+    "total": 9,
     "agent_limit": 0,
+    "agent_timeout": 6,
+    "model_context_limit": 2,
+    "model_output_limit": 1
+  },
+  "by_failure_kind": {
     "agent_timeout": 6,
     "model_context_limit": 2,
     "model_output_limit": 1,
@@ -393,12 +398,13 @@ for what an agent server reports and when.
 - `rollouts`: rollouts with a saved row. A rollout that failed without a row has no response and is not counted here.
 - `reported`: rollouts whose response states a readable agent outcome. A run that ended normally states none, so this
   is the number of rollouts whose agent reported anything other than success.
-- `ended_on_limit`: rollouts whose agent outcome names a limit, the sum of the four limit kinds below.
-- `by_failure_kind`: the reported rollouts by the outcome's failure kind. The four kinds that name a limit are always
-  listed, so a run that hit none of them reports zeros: `agent_timeout` (the run's time limit), `agent_limit` (the
-  harness's own cap on steps or turns), `model_output_limit` (a model reply stopped at its output-token limit) and
-  `model_context_limit` (the model's context window was full). Any other kind, such as `model_request_error`, is listed
-  once a rollout reports it.
+- `ended_on_limit`: rollouts whose agent outcome names a limit. `total` is their number, and the other keys name the
+  four kinds it is made of, each always listed, so a run that hit none of them reports zeros: `agent_timeout` (the
+  run's time limit), `agent_limit` (the harness's own cap on steps or turns), `model_output_limit` (a model reply
+  stopped at its output-token limit) and `model_context_limit` (the model's context window was full). Each of the four
+  is the model's own result: the shared failure classification, which recovery applies, puts them in the `model` class.
+- `by_failure_kind`: the reported rollouts by the outcome's failure kind, the four above and any other kind, such as
+  `model_request_error`. A kind is listed once a rollout reports it.
 
 A malformed outcome, or one with a kind that is not registered in `nemo_gym/core/failure_kinds.py`, is not counted. Nor
 is a run that a limit ended when its agent names no limit: an `incomplete` response alone is not an agent outcome. A

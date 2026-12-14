@@ -21,7 +21,7 @@ import nemo_gym.cli.main as cli_main
 import nemo_gym.rollouts.health.checks as health_checks
 import nemo_gym.rollouts.rollout_collection as rollout_collection
 import nemo_gym.rollouts.rollout_health as health
-from nemo_gym.core.failure_kinds import VERIFIER_ERROR
+from nemo_gym.core.failure_kinds import VERIFIER_ERROR, FailureClass, FailureClassificationConfig
 from nemo_gym.core.responses_api_types import NeMoGymChatCompletion, NeMoGymResponseCreateParamsNonStreaming
 from nemo_gym.metrics.reward_profile import compute_aggregate_metrics
 from nemo_gym.models.capture_format import opening_key
@@ -4640,7 +4640,13 @@ def test_rollouts_are_counted_by_the_failure_kind_in_their_agent_outcome(tmp_pat
     assert json.loads(result.summary_path.read_text())["run"]["stats"]["agent_outcomes"] == {
         "rollouts": 11,
         "reported": 6,
-        "ended_on_limit": 5,
+        "ended_on_limit": {
+            "total": 5,
+            "agent_limit": 1,
+            "agent_timeout": 2,
+            "model_context_limit": 1,
+            "model_output_limit": 1,
+        },
         "by_failure_kind": {
             "agent_limit": 1,
             "agent_timeout": 2,
@@ -4651,7 +4657,7 @@ def test_rollouts_are_counted_by_the_failure_kind_in_their_agent_outcome(tmp_pat
     }
 
 
-def test_a_run_without_agent_outcomes_lists_every_limit_kind_as_zero(tmp_path: Path) -> None:
+def test_a_run_without_agent_outcomes_names_every_limit_kind_as_zero(tmp_path: Path) -> None:
     rows = [(_record(0, 0), [_call()])]
 
     result = run_health_checks(_write_fixture(tmp_path, rows), output_dir=tmp_path / "report", workers=1)
@@ -4659,9 +4665,24 @@ def test_a_run_without_agent_outcomes_lists_every_limit_kind_as_zero(tmp_path: P
     assert json.loads(result.summary_path.read_text())["run"]["stats"]["agent_outcomes"] == {
         "rollouts": 1,
         "reported": 0,
-        "ended_on_limit": 0,
-        "by_failure_kind": {"agent_limit": 0, "agent_timeout": 0, "model_context_limit": 0, "model_output_limit": 0},
+        "ended_on_limit": {
+            "total": 0,
+            "agent_limit": 0,
+            "agent_timeout": 0,
+            "model_context_limit": 0,
+            "model_output_limit": 0,
+        },
+        "by_failure_kind": {},
     }
+
+
+def test_every_limit_kind_is_a_model_failure_in_the_shared_classification() -> None:
+    # Recovery classifies failures with this table, so health and recovery read these endings the same way.
+    classes = FailureClassificationConfig().by_failure_kind
+
+    assert {kind: classes[kind] for kind in health._LIMIT_OUTCOME_KINDS} == dict.fromkeys(
+        ("agent_timeout", "agent_limit", "model_output_limit", "model_context_limit"), FailureClass.MODEL
+    )
 
 
 @pytest.mark.parametrize(
