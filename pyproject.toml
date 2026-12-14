@@ -127,9 +127,9 @@ dependencies = [
     "fastapi",
 
     # MCP Python SDK: Used by Gym-owned Streamable HTTP MCP resources servers.
-    # Updated Mon Dec 07, 2026 with mcp>=1.30.0,<2 (security bump)
+    # Updated Mon Dec 14, 2026 with mcp>=1.30.0,<3 (vLLM 0.33 requires MCP 2)
     # License: MIT https://github.com/modelcontextprotocol/python-sdk/blob/main/LICENSE
-    "mcp>=1.30.0,<2",
+    "mcp>=1.30.0,<3",
 
     # anyio: transitive dependency of mcp/fastapi/starlette; pinned directly since
     # mcp's own floor (>=4.10.0) resolves to a version with a known CVE.
@@ -284,12 +284,12 @@ all = [
 
 vllm = [
     # Pin to the same version used by local_vllm_model / genrm_model server venvs.
-    # Updated: Mon Sep 28, 2026 with vllm==0.29.0
-    "vllm==0.29.0",
-    # Pin flashinfer to the exact version vllm 0.29.0 specifies, ensuring pre-compiled
+    # Updated: Mon Dec 7, 2026 with vllm==0.33.0
+    "vllm==0.33.0",
+    # Pin flashinfer to the exact version vllm 0.33.0 specifies, ensuring pre-compiled
     # CUDA kernels are used (avoids JIT compilation on first generation == slow step time).
     # flashinfer>=0.2 bundles compiled kernels in the python package directly.
-    "flashinfer-python==0.6.18",
+    "flashinfer-python==0.7.2.post1",
 ]
 
 sandbox = [
@@ -477,10 +477,10 @@ exclude-dependencies = [
     # (missing #include <cstdint> in src/args.cc). Excluded as a transitive dep
     # of unbabel-comet; wmt_translation does not import fasttext at runtime.
     "fasttext-wheel",
+    # MCP 2 imports cryptography at startup via pyjwt[crypto]; keep it available.
     # Exclude unwanted dependencies from mlflow
     "alembic",
     "blinker",
-    "cryptography",
     "flask",
     "flask-cors",
     "graphene",
