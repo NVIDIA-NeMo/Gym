@@ -97,6 +97,19 @@ def test_training_routes_and_reproduces_synclaw_context(tmp_path, monkeypatch):
         assert key not in prepared
 
 
+def test_tier7_checks_the_installed_release_and_invalidates_stale_cache(monkeypatch):
+    row = _source()
+    row["metadata"]["synclaw"]["synclaw_version"] = "v1.2.3"
+    monkeypatch.setattr(litmus, "_synclaw_version", lambda: "1.2.3")
+    litmus._render_rows([row], expected_rows=1)
+    fingerprint = litmus._source_fingerprint("tier7")
+
+    monkeypatch.setattr(litmus, "_synclaw_version", lambda: "1.2.4")
+    assert litmus._source_fingerprint("tier7") != fingerprint
+    with pytest.raises(ValueError, match="requires BioNeMo-SynClaw v1.2.3, but Gym has 1.2.4"):
+        litmus._render_rows([row], expected_rows=1)
+
+
 def test_stock_is_optional_provenance():
     row = _source()
     del row["metadata"]["synclaw"]["stock"]

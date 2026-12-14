@@ -12,6 +12,8 @@ import re
 import tempfile
 from collections import Counter
 from collections.abc import Iterable, Mapping
+from functools import cache
+from importlib.metadata import version
 from pathlib import Path
 from typing import Any
 
@@ -99,8 +101,10 @@ def _validate_row(row: Mapping[str, Any], row_number: int) -> None:
         if [msg["role"] for msg in messages] != ["system", "user"]:
             raise _row_error(row_number, "expected system and user messages")
         settings = metadata.get("synclaw")
-        if not isinstance(settings, Mapping) or settings.get("synclaw_version") != "v0.1.1":
-            raise _row_error(row_number, "expected metadata.synclaw for v0.1.1")
+        if not isinstance(settings, Mapping):
+            raise _row_error(row_number, "metadata.synclaw must be an object")
+        if not isinstance(settings.get("synclaw_version"), str) or not settings["synclaw_version"]:
+            raise _row_error(row_number, "missing metadata.synclaw.synclaw_version")
         if not isinstance(settings.get("subset"), str) or not settings["subset"]:
             raise _row_error(row_number, "missing metadata.synclaw.subset")
         if not settings.get("prompt_fingerprint"):
@@ -147,6 +151,12 @@ def _validate_row(row: Mapping[str, Any], row_number: int) -> None:
         raise _row_error(row_number, "output_regex must have exactly one capture group")
 
 
+@cache
+def _synclaw_version() -> str:
+    """Read the installed release once in the locked Tier 7 preparation environment."""
+    return version("synclaw")
+
+
 def _synclaw_task(row: dict[str, Any]) -> dict[str, Any]:
     # Keep direct-answer preparation independent of the SynClaw installation.
     from synclaw.rollout.prompts import DEFAULT_PROMPT_TEMPLATE, DEFAULT_SYSTEM_PROMPT, PROMPT_FINGERPRINT
@@ -155,7 +165,12 @@ def _synclaw_task(row: dict[str, Any]) -> dict[str, Any]:
     from resources_servers.synclaw.task_data import TASK_BUDGET_FIELDS
 
     config = row["task_config"]
-    if row["metadata"]["synclaw"]["prompt_fingerprint"] != PROMPT_FINGERPRINT:
+    settings = row["metadata"]["synclaw"]
+    required = settings["synclaw_version"]
+    installed = _synclaw_version()
+    if required.removeprefix("v") != installed:
+        raise ValueError(f"Task {row['uuid']} requires BioNeMo-SynClaw {required}, but Gym has {installed} installed")
+    if settings["prompt_fingerprint"] != PROMPT_FINGERPRINT:
         raise ValueError(f"SynClaw prompt fingerprint mismatch for {row['uuid']}")
     task = {
         "task_id": row["uuid"],
@@ -255,6 +270,8 @@ def _selected_families(subset: str | None) -> dict[str, int]:
 
 def _source_fingerprint(subset: str | None) -> str:
     source = [HF_DATASET, RELEASE_FILE, _selected_families(subset), "task_id=uuid"]
+    if subset == "tier7":
+        source.append(_synclaw_version())
     return hashlib.sha256(json.dumps(source, sort_keys=True).encode()).hexdigest()
 
 
