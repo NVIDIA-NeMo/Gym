@@ -389,8 +389,12 @@ def test_grouped_input_contracts_are_validated(payload, message):
 
 
 def test_existing_candidates_argument_still_means_separate_candidates():
-    with pytest.raises(ValueError, match="2 candidates were given.*--all-candidates"):
-        ComparisonConfig(baseline_rollouts_jsonl_fpath="base", candidate_rollouts_jsonl_fpaths=["c1", "c2"])
+    separate = ComparisonConfig(baseline_rollouts_jsonl_fpath="base", candidate_rollouts_jsonl_fpaths=["c1", "c2"])
+    pooled = ComparisonConfig(
+        baseline_rollouts_jsonl_fpath="base", pooled_candidate_rollouts_jsonl_fpaths=["c1", "c2"]
+    )
+    assert separate.candidate_groups == ["c1", "c2"]
+    assert pooled.candidate_groups is None
 
 
 def test_existing_same_file_different_agents_remains_valid(tmp_path):

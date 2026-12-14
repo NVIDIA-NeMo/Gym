@@ -91,14 +91,23 @@ def build_comparison_result(config: ComparisonConfig, command: str) -> Compariso
     ]
     comparisons = []
     selection = None
-    bias = None
+    selection_unavailable_reason = None
     if config.candidate_groups is not None:
         baseline_agents, checkpoints = load_checkpoints(
             config, groups=config.candidate_groups, baseline_files=baseline_files, candidate_files=candidate_files
         )
-        metric = config.maximize or config.minimize
-        if metric is not None:
-            selection, bias = select_checkpoint(checkpoints, metric=metric, config=config)
+        selection, bias = select_checkpoint(
+            checkpoints, config=config, baseline_files=baseline_files, baseline_agents=baseline_agents
+        )
+        if selection is None:
+            selection_unavailable_reason = (
+                f"No supplied checkpoint has a finite score for the default metric {config.selection_metric!r}. "
+                "No winner or selection bias could be determined."
+            )
+            if config.candidates_without_runs:
+                selection_unavailable_reason += (
+                    f" Additional checkpoints without runs: {config.candidates_without_runs}."
+                )
         (baseline_run,) = _load_runs(baseline_files, baseline_agents, pooled=baseline_pooled)
         expanded = config.all_candidates and len(checkpoints) > 1
         candidate_summaries = []
@@ -161,6 +170,7 @@ def build_comparison_result(config: ComparisonConfig, command: str) -> Compariso
         # so the report renders each one once, under the agent it applies to.
         warnings=warnings,
         selection=selection,
+        selection_unavailable_reason=selection_unavailable_reason,
     )
 
 

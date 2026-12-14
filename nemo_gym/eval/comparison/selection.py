@@ -16,6 +16,7 @@
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from statistics import median
 from typing import Literal
 
 import numpy as np
@@ -159,33 +160,18 @@ def load_checkpoints(
         baseline_files, names=config.baseline_agent_names, shared=config.baseline_agent_name or config.agent_name
     )
     agents = _source_agents(candidate_files, names=config.candidate_agent_names, shared=config.agent_name)
-    selecting = config.maximize is not None or config.minimize is not None
-    if selecting:
-        # The selection simulation treats every checkpoint's error as independent.
-        validate_independent_sources(
-            baseline_files=baseline_files,
-            candidate_files=candidate_files,
-            selection=SourceAgentSelection(baseline_agents, agents),
-        )
     checkpoints = []
     start = 0
     for group in groups:
         pooled = isinstance(group, list)
         end = start + (len(group) if pooled else 1)
         sources, labels = candidate_files[start:end], agents[start:end]
-        if not selecting and (pooled or config.baseline_rollouts_jsonl_fpaths is not None):
-            # An ordinary pooled comparison requires independent runs within this pair.
-            validate_independent_sources(
-                baseline_files=baseline_files,
-                candidate_files=sources,
-                selection=SourceAgentSelection(baseline_agents, labels),
-            )
         parts = [build_loaded_run(source, label) for source, label in zip(sources, labels, strict=True)]
         run = (
             pool_loaded_runs(
                 parts,
                 source_labels=[str(source.aggregate_metrics_fpath) for source in sources],
-                omit_unavailable=selecting,
+                omit_unavailable=True,
             )
             if pooled
             else parts[0]
@@ -195,20 +181,53 @@ def load_checkpoints(
     return baseline_agents, checkpoints
 
 
+def _validate_checkpoint_sources(
+    checkpoints: Sequence[LoadedCheckpoint], *, baseline_files: list[RunFile], baseline_agents: tuple[str, ...]
+) -> None:
+    validate_independent_sources(
+        baseline_files=baseline_files,
+        candidate_files=[source for checkpoint in checkpoints for source in checkpoint.files],
+        selection=SourceAgentSelection(
+            baseline_agents, tuple(part.agent_name for checkpoint in checkpoints for part in checkpoint.parts)
+        ),
+    )
+
+
 def select_checkpoint(
-    checkpoints: list[LoadedCheckpoint], *, metric: str, config: ComparisonConfig
-) -> tuple[CheckpointSelection, float | None]:
-    """Rank the loaded checkpoints by one metric and estimate the signed bias of the selection."""
-    direction: Literal["maximize", "minimize"] = "maximize" if config.maximize is not None else "minimize"
+    checkpoints: list[LoadedCheckpoint],
+    *,
+    config: ComparisonConfig,
+    baseline_files: list[RunFile],
+    baseline_agents: tuple[str, ...],
+) -> tuple[CheckpointSelection | None, float | None]:
+    """Rank supplied scores and estimate signed selection bias across all screened checkpoints."""
+    metric, direction = config.selection_metric, config.selection_direction
+    if metric is None or direction is None:
+        raise ValueError("Selecting a checkpoint requires a selection metric and direction.")
     records = [checkpoint.selection_candidate(metric) for checkpoint in checkpoints]
     competed = [record for record in records if record.score is not None]
     if not competed:
+        implicit_metric = config.maximize is None and config.minimize is None
+        if implicit_metric and config.all_candidates:
+            # Each remaining comparison needs independent observations only within its own pooled sides.
+            for checkpoint in checkpoints:
+                if checkpoint.run.pooled or config.baseline_rollouts_jsonl_fpaths is not None:
+                    _validate_checkpoint_sources(
+                        [checkpoint], baseline_files=baseline_files, baseline_agents=baseline_agents
+                    )
+            return None, None
         listed = "; ".join(
             ", ".join(map(str, record.run_paths))
             + (f" ({record.exclusion_reason})" if record.exclusion_reason else "")
             for record in records
         )
-        raise ConfigError(f"No checkpoint has a finite score for {metric!r}. 0 competed. Excluded: {listed}.")
+        message = f"No checkpoint has a finite score for {metric!r}. 0 competed. Excluded: {listed}."
+        if implicit_metric:
+            message += " Choose a metric with scores using --maximize METRIC or --minimize METRIC."
+        raise ConfigError(message)
+
+    # Ranking treats the entire supplied screen as independent, including across checkpoint groups.
+    _validate_checkpoint_sources(checkpoints, baseline_files=baseline_files, baseline_agents=baseline_agents)
     extreme = max if direction == "maximize" else min
     best = extreme(record.score for record in competed)
     tied = [index for index, record in enumerate(records) if record.score == best]
@@ -221,13 +240,22 @@ def select_checkpoint(
         tied_indices=tied if len(tied) > 1 else [],
         simulation_seed=config.selection_simulation_seed,
         simulation_trials=config.selection_simulation_trials,
+        candidates_without_runs=config.candidates_without_runs,
     )
-    bias = None
-    if not selection.missing_standard_error_indices:
-        bias = expected_selection_bias(
-            [record.standard_error for record in competed if record.standard_error is not None],
-            direction=direction,
-            seed=selection.simulation_seed,
-            trials=selection.simulation_trials,
-        )
+    if len(competed) + selection.candidates_without_runs == 1:
+        return selection, 0.0
+    if selection.missing_standard_error_indices:
+        return selection, None
+
+    # Only the missing checkpoints borrow an SE. Every observed competitor keeps its own.
+    standard_errors = [record.standard_error for record in competed if record.standard_error is not None]
+    if selection.candidates_without_runs:
+        selection.imputed_standard_error = median(standard_errors)
+        standard_errors.extend([selection.imputed_standard_error] * selection.candidates_without_runs)
+    bias = expected_selection_bias(
+        standard_errors,
+        direction=direction,
+        seed=selection.simulation_seed,
+        trials=selection.simulation_trials,
+    )
     return selection, bias

@@ -1327,7 +1327,7 @@ See [Repeat-Level Metrics](/evaluation/aggregate-metrics#repeat-level-metrics) f
 
 ### `gym eval compare`
 
-Compare a candidate checkpoint against a baseline and write a report. To choose the candidate from several checkpoints, pass all of them to `--candidates` and name the metric with `--maximize` or `--minimize`.
+Compare candidate checkpoints against a baseline and write a report. With multiple checkpoints, Gym selects the highest finite `mean/reward` by default and compares that checkpoint with the baseline. Use `--maximize` or `--minimize` to choose another selection metric or direction.
 
 The report contains a table of point-estimate metrics (the change, plus each side's value and confidence interval), split into key metrics and all other metrics, and a per-task sample-flips table. Existing statistics such as percentile and confidence interval fields do not get separate rows. Each side's separate intervals stay at 95%: recorded intervals for a single run, recomputed intervals for pooled repeats. For eligible metrics with at least two finite repeat-level values on each side and cross-repeat means, the command also computes a two-sided unpaired Welch confidence interval for candidate minus baseline, at 95% by default. Use `--confidence-level` to change the delta confidence level; the JSON report records it in the top-level `confidence_level` field. The command does not issue a pass/fail verdict.
 
@@ -1336,9 +1336,10 @@ See [Compare Results](/main/evaluation/compare-results) for the evaluation workf
 | Option | Description |
 | --- | --- |
 | `--baseline PATH` | Baseline rollout path, or a quoted list such as `'[b1.jsonl,b2.jsonl]'` to pool independent baseline runs. Paths identify the associated aggregate metrics. An existing literal baseline with a bracketed name takes precedence. |
-| `--candidates PATH[,PATH...]` | One candidate for an ordinary comparison. Supply multiple checkpoints with `--all-candidates`, `--maximize` or `--minimize`. Use a quoted list such as `'[a.jsonl,[b1.jsonl,b2.jsonl]]'` to group two runs of B. |
-| `--all-candidates` | Show each checkpoint’s comparison with the same baseline in input order. Add `--maximize` or `--minimize` to also select the best checkpoint and estimate bias for its selection metric. |
-| `--maximize METRIC`, `--minimize METRIC` | Select the best checkpoint by one metric, e.g. `--maximize mean/reward` for highest reward or `--minimize mean/output_tokens` for fewest output tokens on average. The report gives the selected checkpoint’s delta and estimated bias on that metric. See [Find a selection metric](#find-a-selection-metric). |
+| `--candidates PATH[,PATH...]` | Supply one checkpoint for an ordinary comparison or several to select the best. Use a quoted list such as `'[a.jsonl,[b1.jsonl,b2.jsonl]]'` to group two runs of B. |
+| `--all-candidates` | Show each supplied checkpoint against the same baseline in input order and mark the selected checkpoint. With default ranking, if all lack finite reward scores, show their available metrics and explain why selection and bias are unavailable. |
+| `--maximize METRIC`, `--minimize METRIC` | Select the highest or lowest score for one metric, e.g. `--maximize mean/reward` for highest reward or `--minimize mean/output_tokens` for fewest output tokens on average. The report gives the selected checkpoint’s delta and estimates its signed bias on that metric. See [Find a selection metric](#find-a-selection-metric). |
+| `--candidates-without-runs N` | Number of additional screened checkpoints whose runs you cannot supply (nonnegative integer, default `0`). For each, the bias simulation uses the median standard error of the supplied competitors. See [Count screened checkpoints without runs](/main/evaluation/compare-results#count-screened-checkpoints-without-runs). |
 | `--selection-simulation-seed N` | Seed for simulating selection bias. Defaults to `7398`. |
 | `--selection-simulation-trials N` | Number of simulation trials used to estimate selection bias. Defaults to 100,000. |
 | `--baseline-runs PATH[,PATH...]` | Pool independent baseline runs into one repeat sample. Use instead of `--baseline`. |
@@ -1385,7 +1386,7 @@ jq -r '.[] | .agent_ref.name as $agent | (.key_metrics + .agent_metrics)
 In an ordinary two-checkpoint comparison, `compare_report.json` already contains Gym’s filtered point metrics. To list the names for its single candidate, run `jq -r '.comparisons[].metrics[] | select(.candidates[0] != null) | .metric' compare_report.json`.
 
 - **To rank checkpoints**, pass the exact name of a finite numeric point estimate. This includes benchmark-defined scores such as BirdBench’s `mean/execution_match` and scores outside the `mean/` list. For `se_across_repeats/mean/reward` or `mean_across_repeats/mean/reward`, use `mean/reward`. Companion statistics such as minima, maxima, percentiles, standard errors and interval endpoints are ineligible, as is metadata such as `num_repeats`. A pooled checkpoint needs a score Gym can compute from its combined runs. For example, a whole-run pass@k score can rank an individual run but cannot be pooled across runs.
-- **To estimate bias**, every checkpoint that competes needs a usable standard error on that same metric. Gym reads `se_across_repeats/<metric>` or derives it from at least two finite values of `<metric>` in `repeat_level_metrics`. A zero recorded for a single observation does not establish a standard error. A checkpoint with a score but no usable standard error still competes. The report names it and marks the bias unavailable. See [Repeat-Level Metrics](/main/evaluation/aggregate-metrics#repeat-level-metrics).
+- **To estimate bias** when several checkpoints competed, each supplied checkpoint with a score needs a usable standard error for that metric. Gym reads `se_across_repeats/<metric>` or derives it from at least two finite values of `<metric>` in `repeat_level_metrics`. A zero recorded for a single observation does not establish a standard error. A checkpoint with a score but no usable standard error still competes. The report names it and marks the bias unavailable. If exactly one checkpoint competed, selection bias is zero. See [Repeat-Level Metrics](/main/evaluation/aggregate-metrics#repeat-level-metrics).
 
 ### `gym eval compare-suite`
 

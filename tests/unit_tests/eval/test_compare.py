@@ -1031,6 +1031,8 @@ class TestComparisonConfig:
         assert config.report_format == "both"
         assert config.output_dirpath is None
         assert config.confidence_level == 0.95
+        assert config.candidates_without_runs == 0
+        assert config.selection_metric is None
         assert ComparisonConfig.model_validate(config.model_dump()) == config
 
     @pytest.mark.parametrize(
@@ -1039,11 +1041,6 @@ class TestComparisonConfig:
     def test_invalid_confidence_levels_are_rejected(self, confidence_level):
         with pytest.raises(ValueError, match="confidence_level"):
             ComparisonConfig.model_validate(self._config(confidence_level=confidence_level))
-
-    def test_multiple_candidates_require_reporting_all_or_selecting_one(self):
-        payload = self._config(candidate_rollouts_jsonl_fpaths=["b/r.jsonl", "c/r.jsonl"])
-        with pytest.raises(ValueError, match="Use --all-candidates.*--maximize or --minimize"):
-            ComparisonConfig.model_validate(payload)
 
     def test_candidate_agent_list_must_match_candidate_count(self):
         payload = self._config(candidate_agent_names=["one", "two"])
@@ -1059,20 +1056,16 @@ class TestComparisonConfig:
         "overrides, message",
         [
             ({"maximize": "reward", "minimize": "latency"}, "only one of --maximize or --minimize"),
-            (
-                {"candidate_rollouts_jsonl_fpaths": [["c1", "c2"]]},
-                "requires --all-candidates, --maximize or --minimize",
-            ),
             ({"maximize": "reward", "candidate_rollouts_jsonl_fpaths": [[]]}, "candidate_rollouts_jsonl_fpaths"),
             ({"maximize": " "}, "maximize"),
-            ({"selection_simulation_seed": 7}, "require --maximize or --minimize"),
-            ({"all_candidates": True, "selection_simulation_trials": 500}, "require --maximize or --minimize"),
+            ({"selection_simulation_seed": 7}, "require multiple screened checkpoints"),
+            ({"all_candidates": True, "selection_simulation_trials": 500}, "require multiple screened checkpoints"),
             ({"minimize": "latency", "selection_simulation_seed": 2**64}, "selection_simulation_seed"),
             ({"minimize": "latency", "selection_simulation_trials": 0}, "selection_simulation_trials"),
             ({"minimize": "latency", "selection_simulation_trials": True}, "selection_simulation_trials"),
             (
                 {"maximize": "r", "pooled_candidate_rollouts_jsonl_fpaths": ["c1", "c2"]},
-                "Use --candidates with --maximize or --minimize",
+                "exactly one of --candidates or --candidate-runs",
             ),
         ],
     )
@@ -1152,8 +1145,37 @@ class TestCliFlagTranslation:
             ["eval", "compare", "--baseline", "b", "--candidates", "x,y", "--minimize", "latency_ms"]
         )
         assert config.candidate_groups == ["x", "y"]
-        assert config.minimize == "latency_ms"
+        assert (config.selection_direction, config.selection_metric) == ("minimize", "latency_ms")
         assert (config.selection_simulation_seed, config.selection_simulation_trials) == (7398, 100_000)
+
+    @pytest.mark.parametrize("count", ["-1", "1.5", "true"])
+    def test_candidates_without_runs_requires_nonnegative_integer(self, count):
+        with pytest.raises(ValueError, match="candidates_without_runs"):
+            self._config(
+                [
+                    "eval",
+                    "compare",
+                    "--baseline",
+                    "base",
+                    "--candidates",
+                    "candidate",
+                    "--candidates-without-runs",
+                    count,
+                ]
+            )
+
+    @pytest.mark.parametrize("count", [0, 7])
+    def test_pooled_candidate_counts_as_one_checkpoint(self, count):
+        args = ["eval", "compare", "--baseline", "base", "--candidates-without-runs", str(count)]
+        config = self._config([*args, "--candidate-runs", "r1,r2"])
+        assert config == self._config([*args, "--candidates", "[[r1,r2]]"])
+        assert config.candidates_without_runs == count
+        if count:
+            assert config.candidate_groups == [["r1", "r2"]]
+            assert (config.selection_direction, config.selection_metric) == ("maximize", "mean/reward")
+        else:
+            assert config.candidate_groups is None
+            assert config.selection_metric is None
 
     @pytest.mark.parametrize("direction", [[], ["--maximize", "mean/reward"]])
     def test_all_candidates_preserves_checkpoint_groups_and_source_overrides(self, direction):
@@ -1251,9 +1273,17 @@ class TestCliFlagTranslation:
         assert config.candidate_rollouts_jsonl_fpaths == [path]
         assert config.output_dirpath == path
 
-    def test_comma_separated_candidates_split_into_a_list(self):
-        overrides = self._overrides(["eval", "compare", "--baseline", "a.jsonl", "--candidates", "b.jsonl, c.jsonl"])
-        assert '+candidate_rollouts_jsonl_fpaths=["b.jsonl","c.jsonl"]' in overrides
+    @pytest.mark.parametrize(
+        "paths, groups",
+        [("b.jsonl, c.jsonl", ["b.jsonl", "c.jsonl"]), ("[b,[c1,c2]]", ["b", ["c1", "c2"]])],
+    )
+    def test_multiple_candidates_default_to_highest_reward(self, paths, groups):
+        config = self._config(
+            ["eval", "compare", "--baseline", "a.jsonl", "--candidates", paths, "--selection-simulation-trials", "500"]
+        )
+        assert config.candidate_groups == groups
+        assert (config.selection_direction, config.selection_metric) == ("maximize", "mean/reward")
+        assert config.selection_simulation_trials == 500
 
     def test_report_format_and_agent_flags_translate(self):
         overrides = self._overrides(
@@ -2150,7 +2180,7 @@ def test_selection_cli_reports_one_metric_for_the_winner(
 
     metrics = {row["metric"]: row["candidates"][0] for row in report["comparisons"][0]["metrics"]}
     assert metrics["score"]["delta"] == expected_delta
-    # For three centered normal draws with SEs sqrt(2), 2 and 1, use the exact expected range.
+    # For three centered normal draws with SEs sqrt(2), 2 and 1, the expected maximum is half the expected range.
     expected_bias = (sqrt(6) + sqrt(3) + sqrt(5)) / (2 * sqrt(2 * pi))
     assert metrics["score"]["expected_selection_bias"] == pytest.approx(sign * expected_bias, abs=0.015)
     assert "expected_selection_bias" not in metrics["other"]
@@ -2288,7 +2318,10 @@ def test_all_candidates_cli_displays_each_delta_under_its_checkpoint(
         assert "Screening delta (candidate − baseline): +3.0000." in terminal
     else:
         assert "selection" not in report
-        assert "Estimated selection bias" not in markdown
+        reason = report["selection_unavailable_reason"]
+        assert "mean/reward" in reason
+        assert "winner" in reason.lower() and "bias" in reason.lower()
+        assert reason in terminal and reason in markdown
 
 
 @pytest.mark.parametrize("select", [False, True])
@@ -2307,3 +2340,61 @@ def test_all_candidates_preserves_single_checkpoint_report(tmp_path: Path, selec
     assert render_markdown(flagged) == render_markdown(ordinary)
     assert summary_lines(flagged, []) == summary_lines(ordinary, [])
     assert "candidate_index" not in flagged.comparisons[0].model_dump()
+    heading = "## Candidate 1 (candidate) vs baseline" + (" (selected)" if select else "")
+    assert heading in render_markdown(flagged).splitlines()
+
+
+@pytest.mark.parametrize("show_all", [False, True])
+def test_default_reward_screen_reports_observed_scores_and_imputed_uncertainty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], show_all: bool
+) -> None:
+    from nemo_gym.cli.main import main
+
+    def run(name: str, scores: tuple[float, float]) -> str:
+        entry = _entry(
+            agent=name,
+            agent_metrics={"mean/reward": mean(scores)},
+            key_metrics={"mean/reward": mean(scores)},
+            repeat_level_metrics=[{"_ng_rollout_index": i, "mean/reward": s} for i, s in enumerate(scores)],
+        )
+        return str(_write_run(tmp_path, name, [entry]))
+
+    baseline = run("baseline", (0.25, 0.75))
+    low = run("first", (0.125, 0.375))
+    high = run("second", (0.375, 0.875))
+    output = tmp_path / "report"
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "gym",
+            "eval",
+            "compare",
+            "--baseline",
+            baseline,
+            "--candidates",
+            f"{low},{high}",
+            "--candidates-without-runs",
+            "6",
+            *(["--all-candidates"] if show_all else []),
+            "--output-dir",
+            str(output),
+        ],
+    )
+    main()
+
+    report = orjson.loads((output / "compare_report.json").read_bytes())
+    selection = report["selection"]
+    assert (selection["metric"], selection["direction"], selection["winner_index"]) == ("mean/reward", "maximize", 1)
+    assert selection["competed"] == len(selection["candidates"]) == 2
+    assert selection["candidates_without_runs"] == 6
+    assert selection["imputed_standard_error"] == pytest.approx(0.1875)
+    assert [item["rollouts_jsonl_fpath"] for item in report["candidates"]] == ([low, high] if show_all else [high])
+    winner = report["comparisons"][-1]
+    score = next(row["candidates"][0] for row in winner["metrics"] if row["metric"] == "mean/reward")
+    assert score["delta"] == 0.125
+    assert score["expected_selection_bias"] > 0
+    for rendered in (capsys.readouterr().out, (output / "compare_report.md").read_text()):
+        assert "Candidate 2 (second) vs baseline (selected)" in rendered
+        assert ("Candidate 1 (first) vs baseline" in rendered) == show_all
+        assert "2 with scores + 6 without runs = 8 checkpoints" in rendered
+        assert "estimated standard error of 0.1875" in rendered
