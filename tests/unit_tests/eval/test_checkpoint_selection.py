@@ -13,12 +13,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from math import pi, sqrt
+from math import exp, expm1, pi, sqrt
 from pathlib import Path
 from statistics import fmean
 
 import numpy as np
 import pytest
+from scipy.integrate import quad
+from scipy.special import log_ndtr
 
 from nemo_gym.config.config_types import ConfigError
 from nemo_gym.eval.comparison.report import render_key_metrics_tables, render_markdown
@@ -34,6 +36,49 @@ def test_two_unequal_standard_errors_match_exact_normal_order_statistic(directio
     # max(X,Y) = (X+Y+|X-Y|)/2, with X-Y normal of variance 3²+4².
     estimate = expected_selection_bias([3, 4], direction=direction, seed=1901, trials=200_000)
     assert estimate == pytest.approx(sign * 5 / sqrt(2 * pi), abs=0.025)
+
+
+@pytest.mark.parametrize(("direction", "extreme"), [("maximize", np.max), ("minimize", np.min)])
+@pytest.mark.parametrize("without_runs", [0, 7])
+def test_small_screens_preserve_individual_seeded_draws(direction, extreme, without_runs):
+    observed = [1.0, 3.0]
+    scales = observed + [2.0] * without_runs
+    seed, trials = 7398, 1000
+    individual_errors = np.random.default_rng(seed).standard_normal((trials, len(scales))) * scales
+    expected = float(extreme(individual_errors, axis=1).sum()) / trials
+    assert (
+        expected_selection_bias(
+            observed,
+            direction=direction,
+            seed=seed,
+            trials=trials,
+            candidates_without_runs=without_runs,
+            imputed_standard_error=2.0 if without_runs else None,
+        )
+        == expected
+    )
+
+
+@pytest.mark.parametrize(("direction", "sign"), [("maximize", 1), ("minimize", -1)])
+def test_large_screen_matches_integral_of_maximum_distribution(direction, sign):
+    # The high-variance observed competitor can beat the maximum of the imputed group.
+    scales = [1.0, 2.0, 20.0]
+    without_runs = 2**64 - 1
+
+    def log_cdf(x):
+        return sum(log_ndtr(x / scale) for scale in scales) + without_runs * log_ndtr(x / 2.0)
+
+    # E[M] = integral_0^infinity (P(M > x) - P(M < -x)) dx, with sign reversed for the minimum.
+    expected, _ = quad(lambda x: -expm1(log_cdf(x)) - exp(log_cdf(-x)), 0, np.inf)
+    estimate = expected_selection_bias(
+        scales,
+        direction=direction,
+        seed=7398,
+        trials=100_000,
+        candidates_without_runs=without_runs,
+        imputed_standard_error=2.0,
+    )
+    assert estimate == pytest.approx(sign * expected, abs=0.1)
 
 
 @pytest.mark.parametrize(("direction", "sign", "extreme"), [("maximize", 1, max), ("minimize", -1, min)])
@@ -213,6 +258,9 @@ def test_pooled_tokens_require_repeat_rows_but_accept_missing_token_observations
     assert result.selection.winner_index == 1
     assert result.selection.excluded_indices == [0]
     excluded, winner = result.selection.candidates
+    (reported,) = result.candidates
+    assert reported.index == result.selection.winner_index
+    assert [source.rollouts_jsonl_fpath for source in reported.sources] == winner.run_paths
     assert excluded.exclusion_reason.startswith("No repeat observations in")
     assert str(aggregate_metrics_path_for(Path(empty))) in excluded.exclusion_reason
     assert (winner.score, winner.standard_error) == (6, 2)
@@ -388,8 +436,12 @@ def test_default_screen_requires_independent_sources_across_checkpoints(tmp_path
         candidate_rollouts_jsonl_fpaths=[[shared, left], [shared, right]],
         all_candidates=True,
     )
-    with pytest.raises(ConfigError, match=r"reused by candidate\[0\] and candidate\[2\]"):
+    with pytest.raises(ConfigError, match=r"reused by candidate\[0\] and candidate\[2\]") as exc:
         build_comparison_result(config, "gym eval compare")
+    message = str(exc.value)
+    assert str(aggregate_metrics_path_for(Path(shared))) in message
+    assert "selection assumes independent checkpoint scores" in message
+    assert "separate comparison against the baseline for each checkpoint" in message
 
 
 def test_disjoint_metrics_in_one_pair_preserve_other_candidate_comparisons(tmp_path):
@@ -531,8 +583,9 @@ def test_no_default_score_keeps_independence_checks_within_each_pooled_pair(tmp_
     assert result.selection is None
     assert [pair.metrics[0].candidates[0].delta for pair in result.comparisons] == [0, -3, 1]
 
-    with pytest.raises(ConfigError, match=r"reused by candidate\[1\] and candidate\[2\]"):
+    with pytest.raises(ConfigError, match=r"reused by candidate\[1\] and candidate\[2\]") as exc:
         compare([first, [shared, shared]])
+    assert "selection assumes independent checkpoint scores" not in str(exc.value)
     with pytest.raises(ConfigError, match=r"reused by baseline\[0\] and candidate\[1\]"):
         compare([first, [base, shared]])
     with pytest.raises(ConfigError, match=r"reused by baseline\[0\] and candidate\[1\]"):

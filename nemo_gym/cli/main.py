@@ -2301,7 +2301,7 @@ COMMANDS = {
                 "candidates-without-runs",
                 "candidates_without_runs",
                 "Number of additional screened checkpoints with no supplied results (default: 0). "
-                "Use the median standard error of the supplied competitors for these checkpoints.",
+                "Their imputed standard error is the median standard error of the supplied competitors.",
                 metavar="N",
             ),
             _value_flag(
