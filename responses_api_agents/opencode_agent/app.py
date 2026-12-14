@@ -3827,9 +3827,11 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             )
         if response.status == "incomplete" and not context_limit:
             # The limit that ended the run: the whole-run deadline, or a reply that stopped at its output-token limit.
-            # A context-limit stop is reported below.
+            # A context-limit stop is reported below. A checkpoint pause that expired also ends the run as at its
+            # time limit, but the run did not spend its time budget, so it states no time limit.
+            deadline = timed_out and not result.get("pause_expired", False)
             return self.report_outcome(
-                response, {"timed_out": timed_out, "incomplete_reason": outcome.incomplete_reason}
+                response, {"timed_out": deadline, "incomplete_reason": outcome.incomplete_reason}
             )
         if graded_error is not None:
             # A graded run is the agent's result, not a provider report for the outcome policy.

@@ -109,7 +109,8 @@ transport adaptation does not change the frozen prompt, criteria or validator.
 The `adaptive_first_complete_v1` schedule uses temperature 0.7 and these
 (seed, maximum-output-token) attempts:
 `(17,32768), (17,65536), (17,131072), (29,131072), (43,131072)`.
-Advance only after incomplete delivery. Keep the first complete answer regardless
+Advance after an incomplete delivery, or after a policy call the endpoint answered
+with HTTP 408 or 5xx (see [Model clients](#model-clients)). Keep the first complete answer regardless
 of its grade. Judge recovery never regenerates that answer. Two HTTP 2xx judge
 deliveries are allowed across resumes, with bounded transport retries and the
 existing timeouts. Malformed reviews consume that budget; failed connections and
@@ -124,16 +125,36 @@ still require reconciliation. After two delivered reviews, unresolved scoring
 stays unscored. Judge endpoint, model and credential presence are checked before
 policy generation.
 
-For a vLLM-backed model requiring maximum reasoning effort, set
-`policy_model.responses_api_models.vllm_model.chat_template_kwargs.reasoning_effort=max` in the
-run configuration. The stock model server sends `chat_template_kwargs.reasoning_effort: max`,
-using the same wire field as Gym's vLLM adapter. This selects the distinct
-`adaptive_first_complete_max_effort_v1` profile. Leaving the setting unset omits that
-field and retains the original request. Temperature 0.7, the delivery schedule,
-wrapper, criteria and judge settings stay unchanged. Use a new run directory;
-resuming across these effort settings is rejected. This parameter requires an
+To run a vLLM-backed model at a reasoning effort, set
+`policy_model.responses_api_models.vllm_model.chat_template_kwargs.reasoning_effort` to
+`medium`, `high` or `max` in the run configuration. The stock model server sends
+`chat_template_kwargs.reasoning_effort`, using the same wire field as Gym's vLLM adapter.
+Each effort selects its own profile: `adaptive_first_complete_medium_effort_v1`,
+`adaptive_first_complete_high_effort_v1` or `adaptive_first_complete_max_effort_v1`.
+Leaving the setting unset omits that field and retains the original request. Temperature 0.7,
+the delivery schedule, wrapper, criteria and judge settings stay unchanged. Use a new run
+directory; resuming across these effort settings is rejected. This parameter requires an
 endpoint that honors vLLM chat-template kwargs; an endpoint accepting the JSON
-alone does not establish that it applied maximum effort.
+alone does not establish that it applied the effort. Any other effort is refused before any work.
+
+An endpoint that refuses `chat_template_kwargs`, such as a hosted API behind an
+OpenAI-compatible gateway, reads the request's own `reasoning_effort` field. For such an
+endpoint set `policy_model.responses_api_models.vllm_model.extra_body.reasoning_effort`
+instead; the same three efforts and profiles apply. Set the effort in one of the two places,
+not in both. The request still carries temperature 0.7 and the schedule's seed; whether a
+hosted API applies them is its own behavior, so record it with the run.
+
+A model whose own output-token limit is below the schedule's 131072 refuses those attempts.
+Set the Resources Server's `policy_output_token_limit` to that limit: every attempt then asks
+for at most that many tokens, for example `(17,32768), (17,65536), (17,128000), (29,128000),
+(43,128000)` at 128000. The seeds and the number of attempts stay unchanged, so a limit at or
+below 65536 repeats one request in consecutive attempts. The run record keeps the limit and a
+resume across a different limit is rejected. A limit below 131072 changes the schedule, so the
+profile's name carries it, for example `adaptive_first_complete_max_effort_output_limit_128000_v1`;
+a limit at or above 131072 leaves the schedule and the name unchanged. A run at a limit differs from the unlimited
+schedule only for answers longer than the limit. Only the adaptive driver of the `config.yaml`
+profile reads the setting: the driver refuses it with `raw_receipt.yaml`, and `native.yaml`
+does not use it.
 
 Every run fingerprints model settings, source bytes and dependencies. Resume
 requires matching settings and rejects ambiguous in-flight receipts. A resume that
@@ -175,7 +196,10 @@ uses the full declared dataset denominator. Resume requires the identical saved
 inventory and never replaces it. Older runs without one require a new run directory.
 
 `rollouts.summary.json` reports both views, subtype overlap, expected tasks,
-pass/fail/unscored counts, the `undelivered` count among the fails and coverage. `rollouts_aggregate_metrics.json` exposes
+pass/fail/unscored counts, the `undelivered` count among the fails and coverage. It also reports
+`endpoint_error_attempts`, the attempts the policy endpoint's HTTP errors used up, and
+`endpoint_error_tasks`, the tasks they belong to; each such row carries its own
+`endpoint_error_attempts`. `rollouts_aggregate_metrics.json` exposes
 `composite/complete_accuracy`, which stays null until every declared task has a
 valid grade or is an undelivered failure. The driver calls the Resources Server's standard aggregation
 endpoint and saves Gym's task/repeat metrics, baseline statistics and environment
@@ -188,7 +212,8 @@ resolved-only mean reward for complete accuracy.
 `config.yaml` uses Gym's standard `vllm_model` for the frozen seeded adaptive
 schedule. Select it with `--model-type vllm_model`, just like other benchmarks.
 The driver supplies each seed through the client's existing `metadata.extra_body`
-interface. Configure maximum reasoning through `chat_template_kwargs`; reasoning
+interface. Configure a reasoning effort through `chat_template_kwargs`, or through
+`extra_body` for an endpoint that refuses that field; reasoning
 stays in Responses reasoning items, separate from the final answer.
 
 The `single_agent_turn_legacy` Environment Server accepts the existing flat rows
@@ -199,9 +224,27 @@ judges it separately.
 
 This profile pins the policy client to one upstream attempt, disables the agent's
 model retries and both output-budget refitting options, and rejects sampling
-overrides. The collector does not replay a disconnected `/run`. A policy dispatch
-with no observed response requires reconciliation before resume; it cannot advance
-the schedule or generate another answer automatically.
+overrides. The collector does not replay a disconnected `/run`. A policy call that
+the endpoint answered with HTTP 408 or 5xx is a used attempt: its receipt records the
+status, the task advances to its next scheduled attempt and the run continues. Nothing
+is sent again, and a task that completes no later attempt stays unscored.
+`raw_receipt.yaml`'s transport advances the same way after HTTP 429 or 5xx, once its
+three tries are spent. The driver logs a warning for each attempt lost this way, and the
+summary counts them (`endpoint_error_attempts`, `endpoint_error_tasks`), so a run shows
+how many of its tasks were judged on a later attempt or left unscored for the endpoint's
+errors. A gateway that answers HTTP 408 or 504 when a generation outlasts its timeout
+takes those attempts from the longest answers: set that timeout, and the policy client's,
+above the longest generation the schedule allows, and treat a run with many lost
+attempts as an endpoint problem, not as the model's result. When the endpoint's errors
+use up every attempt of one task, the driver takes the endpoint to be down: that task
+stays unscored, tasks already running settle, no further task is started and the run
+fails, so a resume once the endpoint serves again takes the remaining tasks. An outage
+therefore leaves at most twice the run's concurrency in unscored tasks in each run or
+resume that meets it: the tasks that had already used an attempt when it began, and the
+tasks running when it is detected. A task whose every attempt outlasts a gateway's
+timeout stops the run the same way: raise the timeout, then resume. Any other policy
+dispatch with no observed response requires reconciliation before resume; it cannot
+advance the schedule or generate another answer automatically.
 
 The full Responses output, including token IDs and log probabilities when enabled
 by the model server, passes unchanged through verification and saved rollouts.
@@ -209,6 +252,7 @@ Only a separate copy is projected for judging. These are explicitly marked Gym
 Responses receipts, not raw upstream HTTP receipts. Model-call and token capture
 remain owned by the standard client. This changes delivery transport and its
 proof format; it is not a claim of historical score reproduction. Transport failures with no Responses delivery
+and no HTTP 408 or 5xx answer from the endpoint
 remain uncertain and require reconciliation; the driver does not resend them.
 
 `native.yaml` uses ordinary single-turn Gym collection and any compatible standard
@@ -247,7 +291,9 @@ gym eval run --benchmark agentic_if_realworld --model-type vllm_model --split be
 
 Repeat the final command with `--resume` and the same paths to resume generation
 and judging independently. Preserve saved response hashes and receipts.
-`--concurrency N` runs up to N tasks at once, each with its own journal. A returned incomplete Responses delivery advances the bounded schedule. A failed
+`--concurrency N` runs up to N tasks at once, each with its own journal. A returned incomplete Responses delivery advances the bounded schedule.
+So does a policy call the endpoint answered with HTTP 408 or 5xx; a task that loses every
+attempt this way stops the admission of further tasks until a resume. Any other failed
 agent/model call without a response has an uncertain dispatch outcome: preserve
 its receipt and reconcile it before resume. There is no automatic regeneration
 of a saved complete answer. The older SSE-specific transport and connection
