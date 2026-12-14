@@ -1119,6 +1119,24 @@ class TestOpenHandsHarnessProcessor:
             assert "timeout" in result.command
             assert "run_infer.sh" in self._read_agent_script(config)
 
+    def test_max_output_tokens_written_to_openhands_config(self) -> None:
+        # [CUSTOM-SWE-MAX-OUTPUT-TOKENS] tokens_to_generate (from the request's max_output_tokens)
+        # reaches the [llm.model] section of the OpenHands config the agent script writes.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config = _make_instance_config(
+                tmpdir, inference_params={"temperature": 1.0, "top_p": 1.0, "tokens_to_generate": 4096}
+            )
+            config.persistent_dir.mkdir(parents=True, exist_ok=True)
+            OpenHandsHarnessProcessor(config=config).get_run_command()
+            assert "max_output_tokens = 4096" in self._read_agent_script(config)
+
+    def test_max_output_tokens_omitted_when_unset(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config = _make_instance_config(tmpdir)
+            config.persistent_dir.mkdir(parents=True, exist_ok=True)
+            OpenHandsHarnessProcessor(config=config).get_run_command()
+            assert "max_output_tokens" not in self._read_agent_script(config)
+
     def test_agent_budget_and_latest_stop_are_exported(self) -> None:
         # [CUSTOM-SWE-AGENT-DEADLINE, CUSTOM-SWE-AGENT-BUDGET] The budget (counted by the patch from
         # when the agent starts) leaves the setup allowance and the grace; the latest stop (epoch

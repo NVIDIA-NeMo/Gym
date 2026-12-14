@@ -1623,6 +1623,16 @@ AGENT_FRAMEWORK_COMMIT={self.config.agent_framework_commit} \\
             "temperature": self.config.inference_params["temperature"],
             "top_p": self.config.inference_params["top_p"],
         }
+        # [CUSTOM-SWE-MAX-OUTPUT-TOKENS 2026-12-14] Per-call output cap from the request's
+        # max_output_tokens (NeMo-RL sets it to min(row value, generation.max_new_tokens)). Before
+        # this it was mapped to tokens_to_generate in _setup_params but never read, so every call
+        # could generate up to the rest of the context window. The pinned OpenHands fork (87fbbca)
+        # sends LLMConfig.max_output_tokens as max_completion_tokens to /v1/chat/completions, and
+        # NeMo-RL's vLLM HTTP server clamps it to max_model_len minus the prompt, so a value equal
+        # to max_model_len is safe. Left out when unset: tomlkit cannot write None.
+        tokens_to_generate = self.config.inference_params.get("tokens_to_generate")
+        if tokens_to_generate is not None:
+            config["llm"]["model"]["max_output_tokens"] = tokens_to_generate
 
         config_str = tomlkit.dumps(config)
 
