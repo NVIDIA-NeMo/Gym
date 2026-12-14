@@ -13,7 +13,7 @@ whole eval run is a tool that is present but cannot produce a file.
 
 Sections:
   interp    CPython version matches the one pinned in the published closure
-  pins      every expected Python pin, at the exact published version
+  pins      every expected Python pin, including the required serializer replacement
   apt       the 762-entry published apt closure, split by whether the gap can
             affect behaviour or is an artefact of the base image differing
   binaries  every command line tool the task prompt advertises
@@ -129,12 +129,31 @@ def check_pins(rep: Report) -> None:
     effective = _read_pins(EFFECTIVE_MANIFEST) or published
     excluded = _read_pins(EXCLUDED_MANIFEST)
 
+    # The published snapshot retains upstream orjson for provenance. Every new
+    # image must substitute the maintained implementation and compatibility shim.
+    replacements = {"meteorjson==3.13.0", "meteorjson-orjson==0.1.0"}
+    retired = {pin for pin in published if pin.startswith("orjson==")}
+    if not retired <= set(excluded):
+        rep.fail("pins", "upstream orjson must be excluded from the published manifest")
+    for pin in sorted(replacements - set(effective)):
+        rep.fail("pins", f"missing required serializer replacement: {pin}")
+    if any(pin.startswith("orjson==") for pin in effective):
+        rep.fail("pins", "effective manifest must not install upstream orjson")
+    try:
+        upstream_version = version("orjson")
+    except PackageNotFoundError:
+        pass
+    else:
+        rep.fail("pins", f"upstream orjson is installed: {upstream_version}")
+
     # An arm64 build may drop pins, but only the ones on the published closed
     # list. Anything else dropped means the build quietly thinned the sandbox.
     allowed = {pin.split("==", 1)[0].lower().replace("_", "-") for pin in _read_pins(ARM64_EXCLUSIONS)}
     for pin in excluded:
         name = pin.split("==", 1)[0].lower().replace("_", "-")
-        if name in allowed:
+        if pin in retired:
+            rep.ok(f"replaced {pin} with meteorjson and its compatibility shim")
+        elif name in allowed:
             rep.warn("pins", f"excluded on {os.uname().machine} (no aarch64 distribution): {pin}")
         else:
             rep.fail("pins", f"excluded but not on the published exclusion list: {pin}")
@@ -155,8 +174,8 @@ def check_pins(rep: Report) -> None:
         rep.fail("pins", f"version drift: {item}")
     if not absent and not wrong:
         rep.ok(
-            f"all {len(effective)} expected pins present at the published versions"
-            + (f" ({len(excluded)} excluded for this architecture)" if excluded else "")
+            f"all {len(effective)} expected pins present at the required versions"
+            + (f" ({len(excluded)} published pins excluded)" if excluded else "")
         )
 
 
