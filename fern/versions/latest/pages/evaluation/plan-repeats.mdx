@@ -79,15 +79,15 @@ baseline:
 candidate_experiments: 48
 ```
 
-The planner pays for the baseline once and for each candidate's planned passes 48 times. All candidates share the supplied candidate SD forecast and receive the same per-candidate allocation. `candidate_experiments` defaults to one. It counts distinct candidate checkpoints, not repeat observations. One candidate does not require equal baseline and candidate repeat counts.
+The planner pays for the baseline once and for each candidate's planned passes 48 times. All candidates share the supplied candidate SD forecast and receive the same per-candidate allocation. `candidate_experiments` defaults to one. For a single model it counts competing checkpoints. In a multi-model suite, each candidate experiment covers all included model × benchmark cells and produces one suite score. One candidate does not require equal baseline and candidate repeat counts.
 
 `repeat_cost` optionally supplies a positive cost for one complete pass in a cell, using common units across all cells and the same per-pass cost in both arms. It defaults to one, which minimizes new pass count. With measured GPU-hours per pass, the result is projected additional GPU-hours. Candidate experiment count affects cost, not the variance or marginal power of one candidate comparison. Shared-baseline comparisons do not provide a simultaneous all-candidates guarantee.
 
 ### Screen checkpoints and confirm the selected one
 
-When screening two or more checkpoints, compare two numbers in the report. The **expected true delta** is the candidate-minus-baseline difference assumed when planning for power. The **expected screening bias** estimates how far the highest screening score exceeds the selected checkpoint's true score on average. Both use the same score points. Planning assumes higher is better and reports the upward bias as a nonnegative magnitude.
+For two or more candidates, the report shows the **expected true delta** used for power beside the **Worst-case expected bias (upward magnitude)**. The delta is the assumed true candidate-minus-baseline difference. The bias estimates how much the selected candidate's screening score exceeds its true score on average if you select the highest measured normalized score. The planner computes this magnitude assuming equal true candidate scores and independent normal measurement errors. Real differences can reduce the bias.
 
-The report shows how many checkpoints compete and how many screening passes each receives, summed across cells. The bias estimate uses the candidate SD forecasts and the planned repeats in each cell. It assumes independent normal measurement errors and is largest when all checkpoints have equal true scores. A shared baseline shifts every candidate's delta by the same amount, so it does not affect which checkpoint scores highest. For a worked example of the winner's curse, see [Select the best checkpoint](/main/evaluation/compare-results#select-the-best-checkpoint).
+If every candidate truly has the planned delta, the selected candidate's screening delta averages **the planned delta plus the displayed bias**. A shared baseline shifts all screening deltas by the same amount. The report lists the candidate count and screening passes per candidate, summed across cells. The estimate uses the SD forecast and planned repeats in each cell. For a worked example of the winner's curse, see [Select the best checkpoint](/main/evaluation/compare-results#select-the-best-checkpoint).
 
 To budget for a fresh measurement of the selected checkpoint's gain, set `confirmation` at the top level of the planning YAML.
 

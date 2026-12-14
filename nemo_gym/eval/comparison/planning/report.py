@@ -38,11 +38,19 @@ def _screening_forecast(result: RepeatPlanningResult, *, markdown: bool) -> str:
         "Planned checkpoints": str(result.settings.candidate_experiments),
         "Screening passes per checkpoint": str(result.totals.candidate_passes_per_experiment),
         "Expected true delta used for power": f"{_number(result.settings.expected_delta_points)} points",
-        "Expected upward screening bias (magnitude)": f"{bias:.4g} points" if bias is not None else "unavailable",
+        "Worst-case expected bias (upward magnitude)": f"{_number(bias)} points"
+        if bias is not None
+        else "unavailable",
     }
+    assumption = (
+        "The forecast assumes you select the highest normalized screening score. It uses equal true checkpoint scores "
+        "to give the largest expected upward bias for the supplied SDs under independent normal errors."
+    )
     if markdown:
-        return f"| {' | '.join(fields)} |\n| ---: | ---: | ---: | ---: |\n| {' | '.join(fields.values())} |"
-    return "; ".join(f"{label}: {value}" for label, value in fields.items())
+        row = f"| {' | '.join(fields)} |\n| ---: | ---: | ---: | ---: |\n| {' | '.join(fields.values())} |"
+        return f"{row}\n\n{assumption}"
+    row = "; ".join(f"{label}: {value}" for label, value in fields.items())
+    return f"{row}\n{assumption}"
 
 
 def render_repeat_planning_summary(result: RepeatPlanningResult) -> str:
@@ -62,21 +70,22 @@ def render_repeat_planning_summary(result: RepeatPlanningResult) -> str:
         )
         total_line += f"; allocation method: {result.allocation.method}"
     else:
-        screening, fresh = result.allocation, confirmation.allocation
-        lines.extend(
-            [
-                f"Screening: {screening.total_additional_passes} new passes; cost: {_number(screening.total_cost)}; "
-                f"existing baseline: {totals.existing_baseline_passes}; "
-                f"new baseline: {sum(screening.additional_baseline_counts)}; "
-                f"{totals.candidate_passes_per_experiment} passes per candidate; allocation method: {screening.method}",
-                f"Confirmation: {sum(fresh.baseline_counts)} fresh baseline passes and "
-                f"{sum(fresh.candidate_counts)} fresh selected-checkpoint passes; cost: {_number(fresh.total_cost)}; "
-                f"allocation method: {fresh.method}",
-            ]
+        screening = result.allocation
+        lines.append(
+            f"Screening: {screening.total_additional_passes} new passes; cost: {_number(screening.total_cost)}; "
+            f"existing baseline: {totals.existing_baseline_passes}; "
+            f"new baseline: {sum(screening.additional_baseline_counts)}; "
+            f"{totals.candidate_passes_per_experiment} passes per candidate; allocation method: {screening.method}"
         )
     if result.settings.candidate_experiments > 1:
-        lines.append("Screening selects the checkpoint with the highest normalized score.")
         lines.append(_screening_forecast(result, markdown=False))
+    if confirmation:
+        fresh = confirmation.allocation
+        lines.append(
+            f"Confirmation: {sum(fresh.baseline_counts)} fresh baseline passes and "
+            f"{sum(fresh.candidate_counts)} fresh selected-checkpoint passes; cost: {_number(fresh.total_cost)}; "
+            f"allocation method: {fresh.method}"
+        )
     lines.append(total_line)
     for stage, allocation, simulation in _planning_stages(result):
         prefix = f"{stage} — " if confirmation else ""
@@ -163,10 +172,8 @@ def render_repeat_planning_markdown(result: RepeatPlanningResult) -> str:
             [
                 "",
                 _screening_forecast(result, markdown=True),
-                "",
-                "Higher normalized scores are better. The bias magnitude is the expected upward shift from choosing "
-                "the highest screening score. It is largest when all checkpoints have equal true scores, "
-                "assuming independent normal screening errors with the forecast standard deviations.",
+                "If every checkpoint has the planned true delta, the selected checkpoint’s screening delta averages "
+                "that delta plus the bias.",
             ]
         )
     if confirmation:

@@ -274,18 +274,21 @@ def test_selection_bias_and_fresh_confirmation_budget(tmp_path: Path, monkeypatc
     markdown_lines = markdown.splitlines()
     screening_header = (
         "| Planned checkpoints | Screening passes per checkpoint | Expected true delta used for power | "
-        "Expected upward screening bias (magnitude) |"
+        "Worst-case expected bias (upward magnitude) |"
     )
-    assert markdown_lines[markdown_lines.index(screening_header) + 2] == "| 48 | 9 | 0.000 points | 0.7444 points |"
+    forecast_index = markdown_lines.index(screening_header)
+    assert markdown_lines[forecast_index + 2] == "| 48 | 9 | 0.000 points | 0.7444 points |"
     assert (
         "Planned checkpoints: 48; Screening passes per checkpoint: 9; Expected true delta used for power: "
-        "0.000 points; Expected upward screening bias (magnitude): 0.7444 points"
+        "0.000 points; Worst-case expected bias (upward magnitude): 0.7444 points"
     ) in terminal
     assert f"Total new passes: **{total}**. Total new cost: **{total}.0**." in markdown
     assert result.totals.candidate_passes_per_experiment == 9
     assert result.cells[0].new_repeat_cost == 462
     assert ("candidate experiments: 48. Fresh confirmation enabled." in markdown) == confirm
     if confirm:
+        assert markdown_lines.index("## Screening repeat allocation") < forecast_index
+        assert forecast_index < markdown_lines.index("## Confirmation repeat allocation")
         fresh = result.confirmation
         assert fresh.allocation.baseline_counts == (15,)
         assert fresh.allocation.candidate_counts == (12,)
@@ -325,7 +328,7 @@ def test_selection_bias_and_fresh_confirmation_budget(tmp_path: Path, monkeypatc
 
 
 def test_suite_confirmation_collects_fresh_baseline_and_charges_each_cell_its_own_cost(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, capsys
 ) -> None:
     plan = _write_plan(
         tmp_path / "suite.yaml",
@@ -367,7 +370,11 @@ def test_suite_confirmation_collects_fresh_baseline_and_charges_each_cell_its_ow
     expected_bias = math.sqrt(candidate_variance / math.pi)
     assert result.expected_selection_bias_points == pytest.approx(expected_bias)
     markdown = (output / "repeat_planning_report.md").read_text()
-    assert f"| 2 | {sum(screen.candidate_counts)} | -0.2500 points | {expected_bias:.4g} points |" in markdown
+    assert f"| 2 | {sum(screen.candidate_counts)} | -0.2500 points | {expected_bias:#.4g} points |" in markdown
+    assert (
+        "Expected true delta used for power: -0.2500 points; "
+        f"Worst-case expected bias (upward magnitude): {expected_bias:#.4g} points"
+    ) in capsys.readouterr().out
     fresh = result.confirmation.allocation
     assert result.confirmation.simulation is None
     assert fresh.baseline_counts == fresh.additional_baseline_counts
@@ -719,8 +726,17 @@ def test_checked_in_examples_reproduce_documented_allocations(
         assert "confirmation" not in payload and "confirmation" not in payload["settings"]
         assert "expected_selection_bias_points" not in payload
         markdown = (tmp_path / "reports" / "repeat_planning_report.md").read_text()
-        assert "Expected upward screening bias" not in markdown
-        assert "Expected upward screening bias" not in capsys.readouterr().out
+        assert "Worst-case expected bias" not in markdown
+        terminal = capsys.readouterr().out
+        summary = terminal[terminal.index("Repeat planning (") :].partition("\nWrote: ")[0]
+        assert summary.splitlines() == [
+            "Repeat planning (benchmark; 1 candidate experiments)",
+            "Existing baseline passes: 0; new baseline passes: 15; candidate passes per experiment: 12",
+            "Total new passes: 27; cost: 27.00; allocation method: exhaustive minimum of the bounded integer "
+            "analytic-power model",
+            "Approximate planning power: 0.8058",
+            "Simulated Welch decision power: 0.8066 (Wilson 95% CI [0.7987, 0.8142])",
+        ]
         assert set(payload["allocation"]["statistics"]) == {
             "variance",
             "standard_error",
