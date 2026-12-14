@@ -35,6 +35,7 @@ from nemo_gym.base_resources_server import (
 # [CUSTOM] ifx:* instructions live next to this file and are looked up after the registry.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ifx_instructions import INSTRUCTION_DICT as IFX_INSTRUCTION_DICT  # noqa: E402
+from fixed_instructions import FIXED_INSTRUCTION_DICT, FIXED_PREFIX  # noqa: E402
 
 
 # [CUSTOM]
@@ -47,7 +48,10 @@ MAX_CONCURRENT_CHECKS = 16
 
 
 class InstructionFollowingResourcesServerConfig(BaseResourcesServerConfig):
-    pass
+    # [CUSTOM] 2026-12 code+IF environment audit; on by default (false restores the old checkers). Grade the instructions listed in
+    # fixed_instructions.FIXED_INSTRUCTION_DICT with checkers that follow their prompt text (lowercase_counting,
+    # count_unique, keyword_specific_position, word_once, nth_paragraph_first_word, english_capital).
+    fixed_checkers: bool = True
 
 
 class InstructionFollowingRunRequest(BaseRunRequest):
@@ -84,7 +88,9 @@ def _check_instructions(instruction_list: List, kwargs_list: List, final_respons
         try:
             # Create instruction instance
             instruction_cls = (
-                instructions_registry.INSTRUCTION_DICT.get(instruction_id) or IFX_INSTRUCTION_DICT[instruction_id]
+                FIXED_INSTRUCTION_DICT.get(instruction_id)
+                or instructions_registry.INSTRUCTION_DICT.get(instruction_id)
+                or IFX_INSTRUCTION_DICT[instruction_id]
             )
             instruction = instruction_cls(instruction_id)
 
@@ -271,10 +277,16 @@ class InstructionFollowingResourcesServer(SimpleResourcesServer):
         # Verify each instruction using the verifiable instructions
         instruction_list = body.instruction_id_list
         kwargs_list = body.kwargs
+        # [CUSTOM] fixed_checkers: the worker looks "fixed:<id>" up in FIXED_INSTRUCTION_DICT first.
+        check_ids = instruction_list
+        if self.config.fixed_checkers:
+            check_ids = [
+                FIXED_PREFIX + i if FIXED_PREFIX + i in FIXED_INSTRUCTION_DICT else i for i in instruction_list
+            ]
         async with self._check_slots:
             is_following_list = await asyncio.to_thread(
                 _CHECKERS.check,
-                instruction_list,
+                check_ids,
                 kwargs_list,
                 final_response_text,
                 CHECK_TIMEOUT_S,

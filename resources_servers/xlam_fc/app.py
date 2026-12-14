@@ -26,7 +26,12 @@ from nemo_gym.base_resources_server import (
 
 
 class XlamFcResourcesServerConfig(BaseResourcesServerConfig):
-    pass
+    # [CUSTOM] 2026-12 code+IF environment audit; off by default (old behaviour). Compares arguments the way BFCL
+    # accepts equivalent calls: a label argument equal to the schema default may be omitted, schema defaults stored
+    # as strings ("20", "true") match the typed value, strings match ignoring case and surrounding whitespace, and an
+    # extra optional argument left empty ([], "", null) is allowed. On the code+IF mix this turns ~1,200 failing
+    # finished rollouts into passes (6.9% of FC failures).
+    lenient_argument_match: bool = False
 
 
 class XlamFcVerifyRequest(BaseVerifyRequest):
@@ -56,8 +61,25 @@ class XlamFcResourcesServer(SimpleResourcesServer):
             return {}
 
     @staticmethod
-    def _same_value(a: Any, b: Any) -> bool:
+    def _coerce_like(value: Any, like: Any) -> Any:
+        """[CUSTOM] A string schema default ("20", "1.5", "true") as the type of the value it is compared to."""
+        if not isinstance(value, str) or isinstance(like, str):
+            return value
+        text = value.strip()
+        if isinstance(like, bool):
+            return {"true": True, "false": False}.get(text.lower(), value)
+        if isinstance(like, (int, float)):
+            try:
+                return float(text) if any(c in text for c in ".eE") else int(text)
+            except ValueError:
+                return value
+        return value
+
+    @staticmethod
+    def _same_value(a: Any, b: Any, coerce: bool = False) -> bool:
         """BFCL-style comparison for schema defaults: numbers by value, strings case-insensitively."""
+        if coerce:
+            a, b = XlamFcResourcesServer._coerce_like(a, b), XlamFcResourcesServer._coerce_like(b, a)
         if isinstance(a, bool) or isinstance(b, bool):
             return a is b
         if isinstance(a, (int, float)) and isinstance(b, (int, float)):
@@ -67,8 +89,27 @@ class XlamFcResourcesServer(SimpleResourcesServer):
         return a == b
 
     @staticmethod
+    def _lenient_equal(predicted: Any, expected: Any) -> bool:
+        """[CUSTOM] lenient_argument_match value comparison: strings ignoring case and surrounding whitespace,
+        numbers by value ("1" and 1 included), lists and dicts element by element."""
+        if isinstance(predicted, list) and isinstance(expected, list):
+            return len(predicted) == len(expected) and all(
+                XlamFcResourcesServer._lenient_equal(p, e) for p, e in zip(predicted, expected)
+            )
+        if isinstance(predicted, dict) and isinstance(expected, dict):
+            return predicted.keys() == expected.keys() and all(
+                XlamFcResourcesServer._lenient_equal(predicted[k], expected[k]) for k in expected
+            )
+        if isinstance(predicted, str) and isinstance(expected, str):
+            return " ".join(predicted.split()).lower() == " ".join(expected.split()).lower()
+        return XlamFcResourcesServer._same_value(predicted, expected, coerce=True)
+
+    @staticmethod
     def _function_calls_match(
-        predicted: Dict[str, Any], expected: Dict[str, Any], properties: Optional[Dict[str, Any]] = None
+        predicted: Dict[str, Any],
+        expected: Dict[str, Any],
+        properties: Optional[Dict[str, Any]] = None,
+        lenient: bool = False,
     ) -> bool:
         if predicted.get("name") != expected.get("name"):
             return False
@@ -78,8 +119,20 @@ class XlamFcResourcesServer(SimpleResourcesServer):
 
         for key, expected_value in expected_args.items():
             if key not in predicted_args:
+                # [CUSTOM] lenient: the label spells out the schema default, the call leaves it to the default.
+                schema = (properties or {}).get(key)
+                if (
+                    lenient
+                    and isinstance(schema, dict)
+                    and "default" in schema
+                    and XlamFcResourcesServer._same_value(expected_value, schema["default"], coerce=True)
+                ):
+                    continue
                 return False
-            if predicted_args[key] != expected_value:
+            if lenient:
+                if not XlamFcResourcesServer._lenient_equal(predicted_args[key], expected_value):
+                    return False
+            elif predicted_args[key] != expected_value:
                 return False
 
         # [CUSTOM] Arguments beyond the label, as BFCL grades them: an extra argument passes only if the tool
@@ -90,9 +143,12 @@ class XlamFcResourcesServer(SimpleResourcesServer):
             if key in expected_args:
                 continue
             schema = (properties or {}).get(key)
+            # [CUSTOM] lenient: an optional argument of the schema left empty says nothing beyond the label.
+            if lenient and isinstance(schema, dict) and value in ([], "", None, {}):
+                continue
             if not isinstance(schema, dict) or "default" not in schema:
                 return False
-            if not XlamFcResourcesServer._same_value(value, schema["default"]):
+            if not XlamFcResourcesServer._same_value(value, schema["default"], coerce=lenient):
                 return False
 
         return True
@@ -139,7 +195,9 @@ class XlamFcResourcesServer(SimpleResourcesServer):
                     continue
 
                 properties = (tool_properties or {}).get(expected_call.get("name"))
-                if self._function_calls_match(predicted_call, expected_call, properties):
+                if self._function_calls_match(
+                    predicted_call, expected_call, properties, lenient=self.config.lenient_argument_match
+                ):
                     num_correct += 1
                     matched_predicted_indices.add(i)
                     break

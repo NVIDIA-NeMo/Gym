@@ -287,6 +287,103 @@ def _make_server():
     )
 
 
+def _verify(client: TestClient, unit_tests: dict, code: str) -> CompCodingVerifyResponse:
+    response = NeMoGymResponse(
+        id="resp",
+        created_at=0.0,
+        model="dummy",
+        object="response",
+        output=[
+            {
+                "id": "msg",
+                "content": [{"annotations": [], "text": f"```python\n{code}\n```", "type": "output_text"}],
+                "role": "assistant",
+                "status": "completed",
+                "type": "message",
+            }
+        ],
+        parallel_tool_calls=False,
+        tool_choice="auto",
+        tools=[],
+    )
+    req = CompCodingVerifyRequest(
+        responses_create_params={"input": [{"role": "user", "content": "task"}]},
+        response=response,
+        verifier_metadata={"unit_tests": unit_tests},
+    )
+    return CompCodingVerifyResponse.model_validate(client.post(url="/verify", json=req.model_dump()).json())
+
+
+class TestScorerFixesEndToEnd:
+    """The scorer fixes through /verify: row fields (checker, float_tol, always on) and the opt-in flags."""
+
+    @pytest.fixture(scope="class")
+    def clients(self) -> Generator[tuple[TestClient, TestClient], None, None]:
+        if not ray.is_initialized():
+            ray.init(num_cpus=1)
+
+        def make(**flags) -> TestClient:
+            config = CompCodingResourcesServerConfig(
+                host="0.0.0.0",
+                port=8080,
+                entrypoint="",
+                name="",
+                num_processes=1,
+                unit_test_timeout_secs=10,
+                debug=False,
+                **flags,
+            )
+            return TestClient(
+                CompCodingResourcesServer(config=config, server_client=MagicMock(spec=ServerClient)).setup_webserver()
+            )
+
+        with make() as off, make(token_compare=True, float_tolerance=True, retry_runner_failure=True) as on:
+            yield off, on
+
+    def test_custom_checker_accepts_another_valid_answer(self, clients) -> None:
+        off, on = clients
+        # "Print any two numbers whose sum is n"; the stored answer is one of many.
+        tests = {"inputs": ["5\n", "8\n"], "outputs": ["2 3\n", "4 4\n"]}
+        code = "n = int(input())\nprint(1, n - 1)"
+        checker = (
+            "def check(input, output, expected):\n    a, b = map(int, output.split())\n    return a + b == int(input)"
+        )
+        assert _verify(off, tests, code).reward == 0.0
+        for client in (off, on):
+            assert _verify(client, {**tests, "checker": "custom", "checker_code": checker}, code).reward == 1.0
+            assert (
+                _verify(client, {**tests, "checker": "custom", "checker_code": checker}, "print(0, 0)").reward == 0.0
+            )
+
+    def test_token_compare_accepts_other_line_layout_only_when_on(self, clients) -> None:
+        off, on = clients
+        tests = {"inputs": ["3\n"], "outputs": ["1\n2\n3\n"]}
+        code = "print(*range(1, int(input()) + 1))"  # same tokens on one line
+        assert _verify(off, tests, code).reward == 0.0
+        assert _verify(on, tests, code).reward == 1.0
+        assert _verify(on, tests, "print(1, 2)").reward == 0.0
+
+    def test_rows_float_tol_always_applies(self, clients) -> None:
+        for client in clients:
+            tests = {"inputs": ["1\n"], "outputs": ["0.333333\n"], "float_tol": 1e-4}
+            assert _verify(client, tests, "print(0.33335)").reward == 1.0
+            assert _verify(client, tests, "print(0.3337)").reward == 0.0
+
+    def test_printed_precision_only_with_float_tolerance(self, clients) -> None:
+        off, on = clients
+        tests = {"inputs": ["1\n"], "outputs": ["0.28571\n"]}
+        assert _verify(off, tests, "print(0.285714)").reward == 0.0
+        assert _verify(on, tests, "print(0.285714)").reward == 1.0
+        assert _verify(on, tests, "print(0.28581)").reward == 0.0
+
+    def test_crashed_runner_is_flagged(self, clients) -> None:
+        # retried by default; a program that always crashes still scores 0, marked as a verifier error
+        for client in clients:
+            res = _verify(client, {"inputs": ["1\n"], "outputs": ["1\n"]}, "import ctypes\nctypes.string_at(0)")
+            assert res.reward == 0.0
+            assert res.verifier_error is True
+
+
 class TestComputeMetrics:
     def test_produces_pass_at_k_and_subsets(self) -> None:
         server = _make_server()

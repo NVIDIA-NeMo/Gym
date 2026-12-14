@@ -81,6 +81,45 @@ NO_FENCE_RE = re.compile(
 )
 
 
+class _Yaml12CoreLoader(yaml.SafeLoader):
+    """[CUSTOM] SafeLoader with YAML 1.2 core-schema implicit types: no timestamps, no base-60 numbers, and only
+    true/false (any case) as booleans. Everything else that PyYAML would coerce stays a string."""
+
+
+_Yaml12CoreLoader.yaml_implicit_resolvers = {
+    first: [(tag, regexp) for tag, regexp in resolvers if tag not in (
+        "tag:yaml.org,2002:timestamp", "tag:yaml.org,2002:bool", "tag:yaml.org,2002:int", "tag:yaml.org,2002:float")]
+    for first, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
+}
+_Yaml12CoreLoader.add_implicit_resolver(
+    "tag:yaml.org,2002:bool", re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$"), list("tTfF")
+)
+_Yaml12CoreLoader.add_implicit_resolver(
+    "tag:yaml.org,2002:int", re.compile(r"^(?:[-+]?[0-9]+|0o[0-7]+|0x[0-9a-fA-F]+)$"), list("-+0123456789")
+)
+_Yaml12CoreLoader.add_implicit_resolver(
+    "tag:yaml.org,2002:float",
+    re.compile(r"^(?:[-+]?(?:\.[0-9]+|[0-9]+(?:\.[0-9]*)?)(?:[eE][-+]?[0-9]+)?|[-+]?\.(?:inf|Inf|INF)|\.(?:nan|NaN|NAN))$"),
+    list("-+.0123456789"),
+)
+def _yaml12_int(loader: yaml.SafeLoader, node: yaml.nodes.ScalarNode) -> int:
+    text = loader.construct_scalar(node)
+    if text[:2] in ("0o", "0x"):
+        return int(text, 0)
+    return int(text, 10)  # "007" is 7 in YAML 1.2 (int(text, 0) rejects leading zeros)
+
+
+_Yaml12CoreLoader.add_constructor("tag:yaml.org,2002:int", _yaml12_int)
+
+
+# Keywords whose value is one schema, or a list / map of schemas: strictify walks only into these, never into
+# a `properties` map itself (a property may be named "properties", "items", ...).
+_SUBSCHEMA = ("items", "additionalItems", "not", "if", "then", "else", "contains", "propertyNames",
+              "unevaluatedItems", "unevaluatedProperties")
+_SUBSCHEMA_LISTS = ("allOf", "anyOf", "oneOf", "prefixItems")
+_SUBSCHEMA_MAPS = ("properties", "patternProperties", "$defs", "definitions", "dependentSchemas")
+
+
 def split_code_fence(text: str) -> Optional[Tuple[str, str]]:
     """(language tag, body) if the text is exactly one fenced block, else None."""
     match = FENCE_RE.match(text)
@@ -104,6 +143,21 @@ def prompt_forbids_code_fence(responses_create_params: Any) -> bool:
 
 class StructuredOutputsResourcesServerConfig(BaseResourcesServerConfig):
     xml_coerce_types: bool = True
+    # [CUSTOM] Fixes from the 2026-12 code+IF environment audit. honor_nullable and yaml_core_schema are on by default
+    # (false restores the old grading); keep_schema_required is opt-in, because upstream grades strictly by design
+    # (every property required, as tests/test_app.py checks). With honor_nullable on, strictify always takes the
+    # corrected walk, which no longer corrupts a schema with a property named "properties".
+    # keep_schema_required: grade against the `required` lists of the schema the prompt shows. strictify_schema
+    # used to make every property required, so leaving out a field the prompt marks optional scored 0 (2,237 of
+    # 4,131 SO rows have optional fields). additionalProperties is still set to false. Also stops strictify from
+    # walking into a `properties` map, which corrupted schemas with a property named "properties".
+    keep_schema_required: bool = False
+    # honor_nullable: OAS 3.0 `nullable: true` (also the string "true") allows null. The validator is OAS 3.1,
+    # which ignores `nullable`, so a schema the prompt shows as nullable rejected null.
+    honor_nullable: bool = True
+    # yaml_core_schema: parse YAML with YAML 1.2 core rules. yaml.safe_load is YAML 1.1: an unquoted date
+    # becomes a date object, `15:00` the integer 900 and `yes` a boolean, so `type: string` fails.
+    yaml_core_schema: bool = True
 
 
 class SchemaType(StrEnum):
@@ -361,7 +415,10 @@ class StructuredOutputsResourcesServer(SimpleResourcesServer):
             case SchemaType.JSON:
                 parsed = json.loads(content)
             case SchemaType.YAML:
-                parsed = yaml.safe_load(content)
+                if self.config.yaml_core_schema:
+                    parsed = yaml.load(content, Loader=_Yaml12CoreLoader)  # noqa: S506 (SafeLoader subclass)
+                else:
+                    parsed = yaml.safe_load(content)
             case SchemaType.XML:
                 parsed = xmltodict.parse(content)
             case SchemaType.TOML:
@@ -374,12 +431,51 @@ class StructuredOutputsResourcesServer(SimpleResourcesServer):
 
     def strictify_schema(self, schema: Dict[str, Any]):
         """Make a schema strict as per OpenAPI guidelines"""
+        if self.config.keep_schema_required or self.config.honor_nullable:
+            self._strictify_schema_walk(schema)
+            return
         if isinstance(schema, Dict):
             if "properties" in schema:
                 schema["required"] = list(schema["properties"])
                 schema["additionalProperties"] = False
             for k, v in schema.items():
                 self.strictify_schema(v)
+
+    def _strictify_schema_walk(self, schema: Any) -> None:
+        """[CUSTOM] strictify_schema under keep_schema_required / honor_nullable (see the config).
+
+        Walks only real subschema positions. With keep_schema_required, an object keeps its own `required` and only
+        gets additionalProperties=false; without it, every property is made required as before. With
+        honor_nullable, `nullable: true` adds "null" to the type (and None to an enum).
+        """
+        if not isinstance(schema, dict):
+            return
+        if self.config.honor_nullable and schema.get("nullable") in (True, "true", "True"):
+            schema.pop("nullable")
+            declared = schema.get("type")
+            if isinstance(declared, str):
+                schema["type"] = [declared, "null"]
+            elif isinstance(declared, list) and "null" not in declared:
+                schema["type"] = [*declared, "null"]
+            if isinstance(schema.get("enum"), list) and None not in schema["enum"]:
+                schema["enum"] = [*schema["enum"], None]
+        if isinstance(schema.get("properties"), dict):
+            if not self.config.keep_schema_required:
+                schema["required"] = list(schema["properties"])
+            schema["additionalProperties"] = False
+        for key in _SUBSCHEMA:
+            self._strictify_schema_walk(schema.get(key))
+        for key in _SUBSCHEMA_LISTS:
+            for sub in schema.get(key) or []:
+                self._strictify_schema_walk(sub)
+        for key in _SUBSCHEMA_MAPS:
+            sub_map = schema.get(key)
+            if isinstance(sub_map, dict):
+                for sub in sub_map.values():
+                    self._strictify_schema_walk(sub)
+        additional = schema.get("additionalProperties")
+        if isinstance(additional, dict):
+            self._strictify_schema_walk(additional)
 
     def coerce_xml_types(self, data: Any, schema: Dict[str, Any]) -> Any:
         """Recursively coerce xmltodict string values to match the JSON schema types.

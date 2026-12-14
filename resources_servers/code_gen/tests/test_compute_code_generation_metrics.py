@@ -53,7 +53,8 @@ class TestCheckCorrectnessReap:
         assert first_join_timeout is not None
         assert second_join_timeout is not None
         assert result == [-1, -1]
-        assert metadata is None
+        # The runner failure is reported, so verify() can retry it.
+        assert metadata["runner_failure"] == "global_timeout"
         manager.shutdown.assert_called_once()
 
     def test_manager_shutdown_runs_when_process_start_raises(self, patched_mp):

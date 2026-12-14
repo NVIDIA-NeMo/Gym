@@ -85,7 +85,8 @@ def check_correctness(sample, generation, timeout, debug=True):
         )
         p.start()
         p.join(timeout=(timeout + 1) * len(in_outs["inputs"]) + 5)
-        if p.is_alive():
+        timed_out = p.is_alive()
+        if timed_out:
             p.kill()
             # Reap the worker after SIGKILL to release joinable resources.
             p.join(timeout=5)
@@ -97,10 +98,19 @@ def check_correctness(sample, generation, timeout, debug=True):
             metadata_local: list = list(metadata_list)
             return result_local[0], metadata_local[0]
 
+        # consider that all tests failed. The test process reported nothing: it hit the global
+        # timeout (still running at the deadline) or died (killed, out of memory, fork error).
+        # Compile errors, wrong answers and per-test timeouts always report a result, so this
+        # is a runner failure, not a judgement of the code; the metadata says which.
+        kind = "global_timeout" if timed_out else "process_died"
         if debug:
-            print("global timeout")
-        # consider that all tests failed
-        return [-1 for _ in range(len(in_outs["inputs"]))], None
+            print(kind)
+        return [-1 for _ in range(len(in_outs["inputs"]))], {
+            "runner_failure": kind,
+            "exitcode": p.exitcode,
+            "error_code": -1,
+            "error_message": f"Test runner failure: {kind}",
+        }
     finally:
         if p is not None and p.is_alive():
             # Defensive: reap the worker if an exception bypassed the join above.

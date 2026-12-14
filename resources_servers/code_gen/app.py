@@ -13,9 +13,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 from asyncio import Semaphore
 from time import time
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Literal, Optional, Union
 
 from lcb_integration.compute_code_generation_metrics import check_correctness_remote
 from lcb_integration.extraction_utils import LMStyle, extract_code
@@ -44,6 +45,18 @@ class CompCodingResourcesServerConfig(BaseResourcesServerConfig):
     unit_test_timeout_secs: int
     debug: bool
     reasoning_format_penalty: float = 0.0
+    # Scorer fixes. A row's own checker and its `float_tol` (the tolerance its statement states) always
+    # apply. The two relaxed comparators below are opt-in: they accept answers the statement does not
+    # explicitly allow.
+    # token_compare: stdin/stdout answers match when their whitespace-separated tokens match,
+    # however they are split into lines (Codeforces' default checker).
+    token_compare: bool = False
+    # float_tolerance: rows without a `float_tol` also accept reals that agree with the expected value
+    # at its printed precision.
+    float_tolerance: bool = False
+    # retry_runner_failure (on by default; false restores the old scoring): when the test process dies
+    # or hits the global timeout without reporting any result, run the tests once more before scoring 0.
+    retry_runner_failure: bool = True
 
 
 # ----------------------------
@@ -56,6 +69,17 @@ class UnitTests(BaseModel):
     inputs: List[str]
     outputs: List[str]
     fn_name: Optional[str] = None
+    # stdin problems whose statement accepts the answer in any letter case.
+    case_insensitive: bool = False
+    # How an output is compared with the expected one. "exact" is the historical rule.
+    # "unordered_lines": output lines may come in any order; "unordered_tokens": tokens within
+    # each line may come in any order (call-based: list elements in any order for both).
+    # "custom": `checker_code` defines check(input, output, expected) -> bool, for statements
+    # that accept any valid answer. An output equal to the expected one always passes.
+    checker: Literal["exact", "unordered_lines", "unordered_tokens", "custom"] = "exact"
+    checker_code: Optional[str] = None
+    # Absolute-or-relative tolerance for real-valued answers, from the statement. Always applied.
+    float_tol: Optional[float] = None
 
 
 class CompCodingRunRequest(BaseRunRequest):
@@ -74,6 +98,9 @@ class CompCodingVerifyResponse(BaseVerifyResponse):
     unit_tests_time_taken: Optional[float] = None
     reasoning_format_violation_rate: float = 0.0
     difficulty: Optional[str] = None
+    # True when the test runner itself failed (process died or global timeout with no result),
+    # so reward 0 does not mean the code is wrong. Set whether or not retries are enabled.
+    verifier_error: Optional[bool] = None
 
 
 # ----------------------------
@@ -196,15 +223,31 @@ class CompCodingResourcesServer(SimpleResourcesServer):
             # We can directly measure here since we are inside the semaphore.
             start_time = time()
 
+            input_output = tests.model_dump()
+            # Server-level comparator flags travel with the tests; only added when on, so the
+            # payload is unchanged with the flags off.
+            for flag in ("token_compare", "float_tolerance"):
+                if getattr(self.config, flag):
+                    input_output[flag] = True
+
             task_args = (
-                {"input_output": tests.model_dump_json()},  # sample
+                {"input_output": json.dumps(input_output)},  # sample
                 code,  # generation
                 self.config.unit_test_timeout_secs,  # timeout
                 self.config.debug,  # debug
             )
 
-            future = check_correctness_remote.remote(*task_args)
-            result, metadata = await future
+            attempts = 2 if self.config.retry_runner_failure else 1
+            for attempt in range(attempts):
+                future = check_correctness_remote.remote(*task_args)
+                result, metadata = await future
+                runner_failure = runner_failure_kind(metadata)
+                if runner_failure is None:
+                    break
+                print(
+                    f"[code_gen] test runner failure ({runner_failure}), attempt {attempt + 1}/{attempts}",
+                    flush=True,
+                )
 
             unit_tests_time_taken = time() - start_time
 
@@ -213,9 +256,7 @@ class CompCodingResourcesServer(SimpleResourcesServer):
         return CompCodingVerifyResponse(
             **body.model_dump(),
             reward=(
-                self.config.reasoning_format_penalty
-                if has_violation
-                else (1.0 if all(r == True for r in result) else 0.0)
+                self.config.reasoning_format_penalty if has_violation else (1.0 if all_tests_passed(result) else 0.0)
             ),
             extracted_model_output=model_out,
             extracted_model_code=code,
@@ -224,7 +265,28 @@ class CompCodingResourcesServer(SimpleResourcesServer):
             unit_tests_time_taken=unit_tests_time_taken,
             reasoning_format_violation_rate=1.0 if has_violation else 0.0,
             difficulty=difficulty,
+            verifier_error=True if runner_failure is not None else None,
         )
+
+
+def runner_failure_kind(metadata) -> Optional[str]:
+    """ "process_died" / "global_timeout" when check_correctness got no result from the test
+    process, else None (compile errors, wrong answers and per-test timeouts report normally)."""
+    if isinstance(metadata, dict):
+        return metadata.get("runner_failure")
+    return None
+
+
+def all_tests_passed(result) -> bool:
+    """True when every per-test result is the boolean True.
+
+    Results are True, or negative error codes (-2 wrong answer, -3 timeout,
+    -4 runtime error). `r == True` raised "truth value of an array is
+    ambiguous" when a result was a numpy array, crashing verify.
+    """
+    if not result:
+        return False
+    return all(isinstance(r, bool) and r for r in result)
 
 
 if __name__ == "__main__":
