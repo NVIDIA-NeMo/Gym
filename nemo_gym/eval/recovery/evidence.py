@@ -837,10 +837,11 @@ def rows(name, skip=0):
                         outcome = None
                         try:
                             value = json.loads(metadata["ng_agent_outcome"])
-                            if (isinstance(value, dict) and set(value) == {"failure_kind", "status_code"}
+                            # The outcome's optional error_codes stay on the host: only the classification leaves.
+                            if (isinstance(value, dict) and set(value) - {"error_codes"} == {"failure_kind", "status_code"}
                                 and value["failure_kind"] == "model_request_error"
                                 and type(value["status_code"]) is int and 400 <= value["status_code"] <= 599):
-                                outcome = json.dumps(value)
+                                outcome = json.dumps({"failure_kind": "model_request_error", "status_code": value["status_code"]})
                         except (TypeError, ValueError, RecursionError):
                             pass
                         selected[key]["metadata"] = {"ng_agent_outcome": outcome}
