@@ -32,10 +32,17 @@ def _text(value: object) -> str:
     return str(value).replace("\n", " ").replace("|", "\\|").replace("`", "\\`")
 
 
-def _selection_bias(result: RepeatPlanningResult) -> str:
+def _screening_forecast(result: RepeatPlanningResult, *, markdown: bool) -> str:
     bias = result.expected_selection_bias_points
-    value = f"{bias:+.4g} points" if bias is not None else "unavailable"
-    return f"Expected bias if the highest score is selected: {value}"
+    fields = {
+        "Planned checkpoints": str(result.settings.candidate_experiments),
+        "Screening passes per checkpoint": str(result.totals.candidate_passes_per_experiment),
+        "Expected true delta used for power": f"{_number(result.settings.expected_delta_points)} points",
+        "Expected upward screening bias (magnitude)": f"{bias:.4g} points" if bias is not None else "unavailable",
+    }
+    if markdown:
+        return f"| {' | '.join(fields)} |\n| ---: | ---: | ---: | ---: |\n| {' | '.join(fields.values())} |"
+    return "; ".join(f"{label}: {value}" for label, value in fields.items())
 
 
 def render_repeat_planning_summary(result: RepeatPlanningResult) -> str:
@@ -68,7 +75,8 @@ def render_repeat_planning_summary(result: RepeatPlanningResult) -> str:
             ]
         )
     if result.settings.candidate_experiments > 1:
-        lines.append(_selection_bias(result))
+        lines.append("Screening selects the checkpoint with the highest normalized score.")
+        lines.append(_screening_forecast(result, markdown=False))
     lines.append(total_line)
     for stage, allocation, simulation in _planning_stages(result):
         prefix = f"{stage} — " if confirmation else ""
@@ -154,10 +162,11 @@ def render_repeat_planning_markdown(result: RepeatPlanningResult) -> str:
         lines.extend(
             [
                 "",
-                _selection_bias(result),
+                _screening_forecast(result, markdown=True),
                 "",
-                "This forecast assumes equal true checkpoint scores and independent normal screening errors. "
-                "It uses each candidate’s planned repeats and the supplied variability forecasts.",
+                "Higher normalized scores are better. The bias magnitude is the expected upward shift from choosing "
+                "the highest screening score. It is largest when all checkpoints have equal true scores, "
+                "assuming independent normal screening errors with the forecast standard deviations.",
             ]
         )
     if confirmation:

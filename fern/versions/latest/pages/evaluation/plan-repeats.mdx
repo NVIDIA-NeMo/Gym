@@ -85,9 +85,9 @@ The planner pays for the baseline once and for each candidate's planned passes 4
 
 ### Screen checkpoints and confirm the selected one
 
-With two or more candidate checkpoints, the report shows **Expected bias if the highest score is selected**. Here, selection bias is the average difference between the selected checkpoint's screening score and its true score. The forecast assumes equal true candidate scores and independent, normally distributed measurement errors.
+When screening two or more checkpoints, compare two numbers in the report. The **expected true delta** is the candidate-minus-baseline difference assumed when planning for power. The **expected screening bias** estimates how far the highest screening score exceeds the selected checkpoint's true score on average. Both use the same score points. Planning assumes higher is better and reports the upward bias as a nonnegative magnitude.
 
-The estimate uses the candidate SD forecasts and planned screening repeats. A shared baseline shifts every candidate's delta by the same amount, so its variability does not affect which checkpoint scores highest. For a worked example of the winner's curse, see [Select the best checkpoint](/main/evaluation/compare-results#select-the-best-checkpoint).
+The report shows how many checkpoints compete and how many screening passes each receives, summed across cells. The bias estimate uses the candidate SD forecasts and the planned repeats in each cell. It assumes independent normal measurement errors and is largest when all checkpoints have equal true scores. A shared baseline shifts every candidate's delta by the same amount, so it does not affect which checkpoint scores highest. For a worked example of the winner's curse, see [Select the best checkpoint](/main/evaluation/compare-results#select-the-best-checkpoint).
 
 To budget for a fresh measurement of the selected checkpoint's gain, set `confirmation` at the top level of the planning YAML.
 

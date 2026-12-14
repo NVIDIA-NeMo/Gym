@@ -271,8 +271,16 @@ def test_selection_bias_and_fresh_confirmation_budget(tmp_path: Path, monkeypatc
     assert result.totals.total_additional_passes == result.totals.total_cost == total
     markdown = (output / "repeat_planning_report.md").read_text()
     terminal = capsys.readouterr().out.splitlines()
-    bias_line = "Expected bias if the highest score is selected: +0.7444 points"
-    assert bias_line in markdown.splitlines() and bias_line in terminal
+    markdown_lines = markdown.splitlines()
+    screening_header = (
+        "| Planned checkpoints | Screening passes per checkpoint | Expected true delta used for power | "
+        "Expected upward screening bias (magnitude) |"
+    )
+    assert markdown_lines[markdown_lines.index(screening_header) + 2] == "| 48 | 9 | 0.000 points | 0.7444 points |"
+    assert (
+        "Planned checkpoints: 48; Screening passes per checkpoint: 9; Expected true delta used for power: "
+        "0.000 points; Expected upward screening bias (magnitude): 0.7444 points"
+    ) in terminal
     assert f"Total new passes: **{total}**. Total new cost: **{total}.0**." in markdown
     assert result.totals.candidate_passes_per_experiment == 9
     assert result.cells[0].new_repeat_cost == 462
@@ -325,6 +333,7 @@ def test_suite_confirmation_collects_fresh_baseline_and_charges_each_cell_its_ow
             aggregation_level="suite",
             baseline={"mode": "existing"},
             candidate_experiments=2,
+            expected_delta_points=-0.25,
             confirmation=True,
             max_repeats=80,
             cells=[
@@ -349,12 +358,16 @@ def test_suite_confirmation_collects_fresh_baseline_and_charges_each_cell_its_ow
             ],
         ),
     )
-    result = _run_cli(plan, tmp_path / "reports", monkeypatch)
+    output = tmp_path / "reports"
+    result = _run_cli(plan, output, monkeypatch)
     screen = result.allocation
     assert screen.additional_baseline_counts == (0, 0)
     # E[max(Z1,Z2)] = 1/sqrt(pi). Only the candidate's weighted mean variance enters this expression.
     candidate_variance = (4 / screen.candidate_counts[0] + 1 / screen.candidate_counts[1]) / 4
-    assert result.expected_selection_bias_points == pytest.approx(math.sqrt(candidate_variance / math.pi))
+    expected_bias = math.sqrt(candidate_variance / math.pi)
+    assert result.expected_selection_bias_points == pytest.approx(expected_bias)
+    markdown = (output / "repeat_planning_report.md").read_text()
+    assert f"| 2 | {sum(screen.candidate_counts)} | -0.2500 points | {expected_bias:.4g} points |" in markdown
     fresh = result.confirmation.allocation
     assert result.confirmation.simulation is None
     assert fresh.baseline_counts == fresh.additional_baseline_counts
@@ -691,7 +704,7 @@ def test_cli_uses_the_explicit_candidate_sd_or_defaults_to_the_baseline(
     ],
 )
 def test_checked_in_examples_reproduce_documented_allocations(
-    tmp_path: Path, monkeypatch, name: str, baseline: tuple[int, ...], candidate: tuple[int, ...], power: float
+    tmp_path: Path, monkeypatch, capsys, name: str, baseline: tuple[int, ...], candidate: tuple[int, ...], power: float
 ) -> None:
     plan = Path(__file__).resolve().parents[3] / "examples" / "repeat-planning" / f"{name}.yaml"
     original = plan.read_bytes()
@@ -705,6 +718,9 @@ def test_checked_in_examples_reproduce_documented_allocations(
         payload = json.loads((tmp_path / "reports" / "repeat_planning_report.json").read_text())
         assert "confirmation" not in payload and "confirmation" not in payload["settings"]
         assert "expected_selection_bias_points" not in payload
+        markdown = (tmp_path / "reports" / "repeat_planning_report.md").read_text()
+        assert "Expected upward screening bias" not in markdown
+        assert "Expected upward screening bias" not in capsys.readouterr().out
         assert set(payload["allocation"]["statistics"]) == {
             "variance",
             "standard_error",
