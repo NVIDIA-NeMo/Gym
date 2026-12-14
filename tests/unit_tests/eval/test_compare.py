@@ -2218,6 +2218,7 @@ def test_ranked_checkpoint_without_precision_is_named_in_both_reports(tmp_path: 
     assert "| `score` | +2.0000 | — |" in markdown
     for rendered in (terminal, markdown):
         assert "Bias unavailable" in rendered
+        assert "largest in magnitude" not in rendered
         assert f"checkpoint 1 ({partial})" in rendered
         assert "Scores in checkpoint input order: #1: 4, #2: 4. Ranking uses unrounded scores." in rendered
 
