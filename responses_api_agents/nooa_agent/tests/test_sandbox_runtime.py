@@ -254,6 +254,24 @@ async def test_musl_probe_without_a_musl_bundle_fails_closed_before_downloads_or
 
 
 @pytest.mark.asyncio
+async def test_runtime_installs_under_the_configured_root(
+    sandbox: AsyncMock, runtime_package: tuple[bytes, str], portable_download: AsyncMock
+) -> None:
+    _, fingerprint = runtime_package
+    sandbox.exec.side_effect = [
+        SandboxExecResult("x86_64/gnu\n", "", 0),
+        SandboxExecResult("", "", 0),
+        SandboxExecResult("", "", 0),
+    ]
+    python = await sandbox_runtime.prepare_nooa_runtime(sandbox, runtime_root="/tmp/nemo-gym-nooa-runtime")
+    runtime = f"/tmp/nemo-gym-nooa-runtime/{fingerprint}-x86_64-gnu"
+    assert python == f"{runtime}/python/bin/python3"
+    assert f" check {runtime} " in sandbox.exec.await_args_list[1].args[0]
+    assert "/opt/nemo-gym-nooa" not in sandbox.exec.await_args_list[1].args[0]
+    portable_download.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("target", ["x86_64/gnu", "aarch64/gnu"])
 async def test_cached_runtime_requires_successful_health_check(
     sandbox: AsyncMock, runtime_package: tuple[bytes, str], portable_download: AsyncMock, target: str

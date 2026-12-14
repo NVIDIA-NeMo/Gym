@@ -10,6 +10,20 @@ The reusable `configs/nooa_agent.yaml` configuration runs `nooa_bench.bench_agen
 BenchAgent and preserves its structured result. Set `nooa.agent_class` and `nooa.invocation_adapter` together
 when selecting another agent.
 
+A CodeAct run ends on its `return_result` call, so the response has no closing assistant message, and a grader that
+reads the last message sees no answer. With `nooa.answer_message: true`, when a run completes and the agent returned a
+string, or a structured result with a non-empty `value` (the field NOOA's `TaskResult` defines as the exact output the
+task asks for), that text is appended verbatim as the response's final assistant message. The message is the agent's
+returned text, not a model call, and the trajectory record is unchanged. A run that ended on a limit or an error, or
+returned nothing, gets no message. The option is off by default. Before turning it on:
+
+- In sandboxed mode the worker inside the sandbox adds the message, so a supplied offline bundle must be built from a
+  Gym that has the option; an older bundle refuses the worker's input. If the controller's deadline expires after the
+  worker has written its result, the rollout is returned as a timeout with the message in place.
+- No model call recorded the message's id. Token capture therefore cannot use the last item to identify the final
+  model call, and the rebuilt response it delivers for training does not contain the message. The option has not been
+  run with token capture.
+
 Install the agent's requirements from its directory:
 
 ```bash
@@ -157,6 +171,11 @@ Without a supplied bundle, the runtime packages the launching Gym checkout with 
 and full core dependency set. Tracked package source and assets are copied with their current contents; untracked
 files, Git metadata and caches are excluded. This source-building path still requires Git and a checkout. Both paths
 install into NOOA's private Python, leaving the task's Python environment unchanged.
+
+The private runtime is installed under `sandbox_runtime_root` inside the task sandbox (default
+`/opt/nemo-gym-nooa`). The sandbox user must be able to create that directory; for a task image that does not run
+as root, set a writable path such as `/tmp/nemo-gym-nooa-runtime`.
+
 Agent and resource sessions use Gym's existing `single_agent_turn` environment. Agent close returns the evidence and final
 Resources cookies before verification; Resources closes its sandbox afterward.
 

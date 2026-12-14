@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
@@ -72,6 +73,14 @@ class NOOAAgentConfig(BaseResponsesAPIAgentConfig):
     )
     runtime_wheelhouse_required: bool = Field(
         default=False, description="Require an explicitly prepared offline runtime before starting this agent."
+    )
+    sandbox_runtime_root: str = Field(
+        default="/opt/nemo-gym-nooa",
+        description=(
+            "Directory inside the task sandbox where the private NOOA runtime is installed and cached. The sandbox "
+            "user must be able to create it; set a writable path such as /tmp/nemo-gym-nooa-runtime for a task "
+            "image that does not run as root."
+        ),
     )
     nooa: NOOAInvocationConfig
     max_policy_calls: int | None = Field(
@@ -135,6 +144,19 @@ class NOOAAgentConfig(BaseResponsesAPIAgentConfig):
                 "runtime_wheelhouse must be an absolute path (or ~/path); relative server paths are ambiguous"
             )
         return expanded.resolve()
+
+    @field_validator("sandbox_runtime_root")
+    @classmethod
+    def normalize_sandbox_runtime_root(cls, value: str) -> str:
+        # The path is interpolated into the runtime directory name and handed to the installer; keep it plain.
+        if not re.fullmatch(r"/[A-Za-z0-9._/-]+", value) or ".." in value.split("/"):
+            raise ValueError(
+                "sandbox_runtime_root must be an absolute sandbox path of letters, digits, '/', '.', '_', '-'"
+            )
+        normalized = value.rstrip("/")
+        if not normalized:
+            raise ValueError("sandbox_runtime_root must not be the sandbox root directory")
+        return normalized
 
     @property
     def policy_settings(self) -> PolicySettings:

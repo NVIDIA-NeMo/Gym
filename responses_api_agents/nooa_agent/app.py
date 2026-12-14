@@ -215,6 +215,7 @@ class NOOAAgent(SimpleResponsesAPIAgent):
                     sandbox,
                     wheelhouse_path=self.config.runtime_wheelhouse,
                     musl_wheelhouse_path=self.config.runtime_wheelhouse_musl,
+                    runtime_root=self.config.sandbox_runtime_root,
                 )
                 await runner.prepare()
             except BaseException as error:
@@ -285,7 +286,8 @@ class NOOAAgent(SimpleResponsesAPIAgent):
                 raise HTTPException(503, "NOOA dependency request failed") from error
             raise
         return self.report_outcome(
-            finalize_run_result(state.result)[0],
+            # A sandboxed worker has already applied nooa.answer_message; its restored result carries no return value.
+            finalize_run_result(state.result, answer_message=self.config.nooa.answer_message)[0],
             {
                 "termination_reason": state.result.termination_reason,
                 "model_status_code": state.result.model_status_code,

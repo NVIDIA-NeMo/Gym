@@ -252,7 +252,11 @@ async def execute(
                 NOOATerminationReason.CANCELLED if kind == "cancelled" else NOOATerminationReason.INFRASTRUCTURE_ERROR
             )
             result.termination_error = error.message
-    response, observations = finalize_run_result(result) if result else (None, AgentObservationBundle(source="nooa"))
+    response, observations = (
+        finalize_run_result(result, answer_message=payload.invocation.answer_message)
+        if result
+        else (None, AgentObservationBundle(source="nooa"))
+    )
     return SandboxResult(
         response=response,
         observations=observations,
