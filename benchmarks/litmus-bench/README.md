@@ -4,7 +4,7 @@
 contains 3,056 held-out questions. The `litmus-bench` benchmark keeps the 2,056
 direct-answer questions on the [Litmus verifier](../../resources_servers/litmus_agent/README.md).
 `litmus-bench/config_tier7` runs 1,000 retrosynthesis questions with the
-[SynClaw agent](../../responses_api_agents/synclaw_agent/README.md) and SynClaw resources server.
+[BioNeMo-SynClaw agent](../../responses_api_agents/synclaw_agent/README.md) and BioNeMo-SynClaw resources server.
 Select both benchmarks to evaluate the full release.
 
 | Subset | Question families | Questions | Config |
@@ -46,9 +46,9 @@ apply. Source selection and content pins live in `prepare.py`.
 
 ## Evaluate
 
-For Tier 7, [build the SynClaw database](../../environments/synclaw/README.md#building-the-bionemo-synclaw-database)
+For Tier 7, [build the BioNeMo-SynClaw database](../../environments/synclaw/README.md#building-the-bionemo-synclaw-database)
 with `python resources_servers/synclaw/prepare_db.py`. Direct-only runs need no
-SynClaw installation or database.
+BioNeMo-SynClaw installation or database.
 
 To run both benchmarks, supply both selectors. For Tier 7 alone, omit
 `--benchmark litmus-bench`.
@@ -77,7 +77,7 @@ ChEMBL targets (`chembl_filtered_1k.txt`) with new IDs and ordering. The release
 strips isotope labels from three radiotracers because the stock lacks labelled
 building blocks. Match historical results by `canonical_target_smiles`.
 
-For comparable scores, use SynClaw v0.1.1, the 2026-12-01 eMolecules stock
+For comparable scores, use BioNeMo-SynClaw v0.1.1, the 2026-12-01 eMolecules stock
 plus 37 common reagents, and a tool-capable endpoint with a 262,144-token
 context. Keep the vLLM overflow flag above so a context refusal ends the
 rollout with its best route. See [endpoint setup](../../environments/synclaw/README.md#hosted-model-endpoint)
@@ -90,7 +90,7 @@ and 0 without an accepted pathway.
 
 ## Training
 
-Use the SynClaw resources server project to prepare the unified `train.jsonl`.
+Use the BioNeMo-SynClaw resources server project to prepare the unified `train.jsonl`.
 The training config routes 47,118 direct questions and 47,217 Tier 7 questions
 to their respective agents. The standalone Litmus verifier configs still
 reference the v0.2 direct-only training data.
