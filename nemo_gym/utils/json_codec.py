@@ -18,7 +18,8 @@ Gym used ``orjson`` until it was found to have unpatched vulnerabilities (CVE-20
 keeps the part of its API Gym used, and writes the same bytes for JSON values: compact separators, UTF-8 text,
 the same float formatting, and ``null`` for NaN and infinities. So digests of rows written before the change still
 match. Like ``orjson``, ``dumps`` refuses dictionary keys that are not strings and integers outside 64 bits, which
-callers fall back from. Unlike ``orjson``, ``loads`` reads integers wider than 64 bits as integers, not floats.
+callers fall back from. Persistence opts into ``OPT_ALLOW_BIG_INTEGERS`` so dataset IDs round-trip without
+changing the default fingerprint encoding. Unlike ``orjson``, ``loads`` reads wide integers as integers, not floats.
 """
 
 import json
@@ -32,6 +33,8 @@ OPT_SORT_KEYS = 2
 OPT_APPEND_NEWLINE = 4
 # Write keys of other types as JSON scalars, as ``{None: 1}`` becomes ``{"null":1}``.
 OPT_NON_STR_KEYS = 8
+# Dataset and rollout persistence must round-trip the wider integers ``loads`` accepts.
+OPT_ALLOW_BIG_INTEGERS = 16
 
 # What ``loads`` raises for malformed input, so ``except json.JSONDecodeError`` and ``except ValueError`` catch it.
 JSONDecodeError = json.JSONDecodeError
@@ -45,7 +48,11 @@ def dumps(value: Any, default: Callable[[Any], Any] | None = None, option: int =
     try:
         if option & OPT_NON_STR_KEYS:
             value = _with_str_keys(value)
-        value = _checked(value, sort_keys=bool(option & OPT_SORT_KEYS))
+        value = _checked(
+            value,
+            sort_keys=bool(option & OPT_SORT_KEYS),
+            allow_big_integers=bool(option & OPT_ALLOW_BIG_INTEGERS),
+        )
         encoded = pydantic_core.to_json(
             value, indent=2 if option & OPT_INDENT_2 else None, inf_nan_mode="null", fallback=default
         )
@@ -81,7 +88,7 @@ _INT_MAX = 2**64 - 1
 _CONTAINERS = (dict, list, tuple)
 
 
-def _checked(value: Any, sort_keys: bool) -> Any:
+def _checked(value: Any, sort_keys: bool, allow_big_integers: bool) -> Any:
     """Refuse what orjson refused and pydantic_core writes: keys other than strings and integers outside 64 bits.
 
     With ``sort_keys``, return the value with each dictionary's keys in code point order, which is UTF-8 byte order
@@ -92,36 +99,47 @@ def _checked(value: Any, sort_keys: bool) -> Any:
         if not all(isinstance(key, str) for key in value):
             raise JSONEncodeError("Dict key must be str")
         if sort_keys:
-            return {key: _checked(value[key], sort_keys) for key in sorted(value)}
-        _checked_items(value.values(), sort_keys)
+            return {key: _checked(value[key], sort_keys, allow_big_integers) for key in sorted(value)}
+        _checked_items(value.values(), sort_keys, allow_big_integers)
         return value
     if isinstance(value, (list, tuple)):
-        rebuilt = _checked_items(value, sort_keys)
+        rebuilt = _checked_items(value, sort_keys, allow_big_integers)
         return value if rebuilt is None else rebuilt
-    if isinstance(value, int) and not isinstance(value, bool) and not _INT_MIN <= value <= _INT_MAX:
+    if (
+        not allow_big_integers
+        and isinstance(value, int)
+        and not isinstance(value, bool)
+        and not _INT_MIN <= value <= _INT_MAX
+    ):
         raise JSONEncodeError("Integer exceeds 64-bit range")
     return value
 
 
-def _checked_items(items: Any, sort_keys: bool) -> list | None:
+def _checked_items(items: Any, sort_keys: bool, allow_big_integers: bool) -> list | None:
     """Check each item; return a new list only when sorting changed a dictionary inside it."""
     kinds = set(map(type, items))
     if kinds == {int}:
-        if min(items) < _INT_MIN or max(items) > _INT_MAX:
+        if not allow_big_integers and (min(items) < _INT_MIN or max(items) > _INT_MAX):
             raise JSONEncodeError("Integer exceeds 64-bit range")
         return None
     if kinds <= {str, float, bool, type(None)}:
         return None
     if sort_keys and any(issubclass(kind, _CONTAINERS) for kind in kinds):
-        return [_checked(item, sort_keys) for item in items]
+        return [_checked(item, sort_keys, allow_big_integers) for item in items]
     for item in items:
-        _checked(item, sort_keys)
+        _checked(item, sort_keys, allow_big_integers)
     return None
 
 
 def _with_str_keys(value: Any) -> Any:
     if isinstance(value, dict):
-        return {key if isinstance(key, str) else json.dumps(key): _with_str_keys(item) for key, item in value.items()}
+        result = {}
+        for key, item in value.items():
+            encoded_key = key if isinstance(key, str) else json.dumps(key)
+            if encoded_key in result:
+                raise JSONEncodeError(f"Dict keys collide after JSON encoding: {encoded_key!r}")
+            result[encoded_key] = _with_str_keys(item)
+        return result
     if isinstance(value, (list, tuple)):
         return [_with_str_keys(item) for item in value]
     return value

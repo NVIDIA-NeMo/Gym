@@ -612,7 +612,7 @@ async def test_response_preparation_failure_does_not_commit(
         else:
             monkeypatch.setattr(type(h.model._converter), "chat_completion_to_response", fail_conversion)
     elif not stream:
-        monkeypatch.setattr("nemo_gym.models.base_responses_api_model._orjson_dispatch_response", fail_conversion)
+        monkeypatch.setattr("nemo_gym.models.base_responses_api_model._json_dispatch_response", fail_conversion)
     elif dialect in ("responses",):
         original = responses_streaming._sse_event
 

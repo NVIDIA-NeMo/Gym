@@ -312,7 +312,7 @@ class RolloutStore:
         state = RolloutRecords(manifest, rows, classification=saved_failure_classification(output))
         with materialized.open("wb") as file:
             for row in rows:
-                file.write(json_codec.dumps(row) + b"\n")
+                file.write(json_codec.dumps(row, option=json_codec.OPT_ALLOW_BIG_INTEGERS) + b"\n")
         observer = driver_metrics()
         if observer is not None:
             observer.materialize.record((perf_counter() - materialize_started) * 1000.0)
@@ -426,7 +426,9 @@ class RolloutStore:
         pending = PendingRejudge(
             operation_id=uuid.uuid4().hex,
             predecessor_failure_id=predecessor_id,
-            predecessor_sha256=hashlib.sha256(json_codec.dumps(failure, option=json_codec.OPT_SORT_KEYS)).hexdigest(),
+            predecessor_sha256=hashlib.sha256(
+                json_codec.dumps(failure, option=json_codec.OPT_SORT_KEYS | json_codec.OPT_ALLOW_BIG_INTEGERS)
+            ).hexdigest(),
             admitted_at=time.time(),
         )
         self._write_pending(self.manifest.pending_rejudge | {key[0]: pending})
@@ -540,7 +542,9 @@ class RolloutStore:
             or result.get(REJUDGE_OPERATION_ID_KEY) != pending.operation_id
             or result.get("_ng_rejudge_admitted_at") != pending.admitted_at
             or pending.predecessor_failure_id != rejudge_predecessor_id(failure)
-            or hashlib.sha256(json_codec.dumps(failure, option=json_codec.OPT_SORT_KEYS)).hexdigest()
+            or hashlib.sha256(
+                json_codec.dumps(failure, option=json_codec.OPT_SORT_KEYS | json_codec.OPT_ALLOW_BIG_INTEGERS)
+            ).hexdigest()
             != pending.predecessor_sha256
         ):
             raise ConfigError(f"Rollout attempt {key!r}: no matching admitted re-judgment for this result.")
@@ -661,7 +665,7 @@ class RolloutStore:
             result = _without_inline_media(result)
         self._state.check_outcome(result)
         file = self._failures_file if result.get("_ng_failure_class") is not None else self._results_file
-        raw = json_codec.dumps(result) + b"\n"
+        raw = json_codec.dumps(result, option=json_codec.OPT_ALLOW_BIG_INTEGERS) + b"\n"
         stat = os.fstat(file.fileno())
         record = RolloutRecord(Path(file.name), file.tell(), len(raw), file_identity=(stat.st_dev, stat.st_ino))
         write_started = perf_counter()
@@ -699,7 +703,7 @@ class RolloutStore:
         It is not an outcome: the history skips it on load, and resume still runs the rollout.
         """
         self._require_open()
-        raw = json_codec.dumps(_without_inline_media(row)) + b"\n"
+        raw = json_codec.dumps(_without_inline_media(row), option=json_codec.OPT_ALLOW_BIG_INTEGERS) + b"\n"
         write_started = perf_counter()
         self._failures_file.write(raw)
         self._failures_file.flush()

@@ -132,7 +132,7 @@ async def test_accepted_refusal_is_retained_and_settled_without_rejudging(tmp_pa
     (job / "artifacts").mkdir(parents=True)
     rows = [{"_ng_task_index": i, "_ng_rollout_index": 0, "agent_ref": {"name": "agent"}} for i in range(2)]
     source = job / "artifacts/source.jsonl"
-    source.write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in rows))
+    source.write_bytes(b"".join(json_codec.dumps(row) + b"\n" for row in rows))
     prepare = Mock(
         side_effect=lambda: (rows, RunManifest.create(source, rows, {}, {"agent": {"responses_api_agents": {}}}))
     )

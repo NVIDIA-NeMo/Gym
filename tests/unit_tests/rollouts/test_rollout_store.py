@@ -2120,3 +2120,40 @@ class TestIncompleteRunExportError:
 
     def test_a_run_without_a_store_is_not_judged(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         assert incomplete_run_export_error(self._run(monkeypatch, tmp_path, None, require_complete=True)) is None
+
+
+@pytest.mark.parametrize("outcome", ["success", "failure", "unstarted"])
+def test_file_backed_wide_integer_rows_survive_materialization_and_resume(tmp_path: Path, outcome: str) -> None:
+    import json
+
+    source = tmp_path / "dataset.jsonl"
+    source.write_text(
+        json.dumps({"_ng_task_index": 0, "_ng_rollout_index": 0, "verifier_metadata": {"id": 2**64}}) + "\n"
+    )
+    output = tmp_path / "rollouts.jsonl"
+
+    def prepare() -> tuple[list[dict], RunManifest]:
+        rows = list(read_records(source))
+        return rows, RunManifest.create(source, rows, {}, {})
+
+    with RolloutStore.start_or_resume(output, prepare, resume=False) as store:
+        [row] = store.pending(3)
+        assert row["verifier_metadata"]["id"] == 2**64
+        if outcome == "unstarted":
+            store.record_unstarted(row | {"_ng_omitted_rollout": True, "_ng_dispatch_drained": True})
+        else:
+            store.record_dispatch(row)
+            if outcome == "success":
+                store.record_outcome(row | {"reward": 1.0, "response": {}})
+            else:
+                store.record_outcome(row | {"_ng_failure_class": "agent_run_error"})
+    [materialized] = read_records(materialized_path_for(output))
+    assert materialized["verifier_metadata"] == {"id": 2**64}
+    [saved] = read_records(output if outcome == "success" else failures_path_for(output))
+    assert saved["verifier_metadata"] == {"id": 2**64}
+    with RolloutStore.start_or_resume(output, prepare, resume=True) as store:
+        if outcome == "success":
+            assert store.pending(3) == []
+            assert store.selected("success")[0]["verifier_metadata"]["id"] == 2**64
+        else:
+            assert store.pending(3)[0]["verifier_metadata"]["id"] == 2**64

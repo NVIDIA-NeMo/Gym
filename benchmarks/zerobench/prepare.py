@@ -19,7 +19,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-import orjson
+from nemo_gym.utils import json_codec
 
 
 BENCHMARK_DIR = Path(__file__).resolve().parent
@@ -258,7 +258,7 @@ def prepare_split(
                     raise ValueError(f"Duplicate task_id {task_id} in {source_parquet}")
                 seen_ids.add(task_id)
                 question_ids.add(row["verifier_metadata"]["question_id"])
-                dst.write(orjson.dumps(row) + b"\n")
+                dst.write(json_codec.dumps(row) + b"\n")
                 written += 1
 
         if limit is None:

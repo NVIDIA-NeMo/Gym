@@ -244,5 +244,7 @@ async def test_a_run_ended_by_a_limit_names_the_limit_on_its_incomplete_response
 
     assert response.status == "incomplete"
     outcome = (response.metadata or {}).get(AGENT_OUTCOME_METADATA_KEY)
-    assert (orjson.loads(outcome) if outcome else None) == ({"failure_kind": expected_kind} if expected_kind else None)
+    assert (json_codec.loads(outcome) if outcome else None) == (
+        {"failure_kind": expected_kind} if expected_kind else None
+    )
     await close(instance)

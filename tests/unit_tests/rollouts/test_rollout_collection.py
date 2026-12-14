@@ -19698,3 +19698,32 @@ def test_a_counted_judge_failure_counts_as_zero_whatever_placeholder_it_carries(
         [row | {"_ng_failure_class": "agent_run_error"}], ["agent_run_error"]
     )
     assert kept["reward"] == 3.0
+
+
+@pytest.mark.parametrize("kind", ["rollout", "failure", "omitted"])
+def test_recorded_shards_round_trip_wide_integer_inputs_and_outcomes(tmp_path: Path, kind: str) -> None:
+    from nemo_gym.rollouts.rollout_collection import _RunRecordWriter
+    from nemo_gym.rollouts.rollout_records import read_records
+
+    row = {TASK_INDEX_KEY_NAME: 0, ROLLOUT_INDEX_KEY_NAME: 0, "verifier_metadata": {"id": 2**64}}
+    received: list[tuple[str, dict]] = []
+    writer = _RunRecordWriter(
+        tmp_path,
+        "wide_ids",
+        rows=[row],
+        record_omitted_rollouts=True,
+        sink=lambda record_kind, record: received.append((record_kind, record)),
+    )
+    result = row | {"reward": 1.0}
+    if kind != "rollout":
+        result[NG_FAILURE_CLASS_KEY] = "agent_run_error"
+    if kind == "omitted":
+        result[NG_NO_PERSIST_KEY] = True
+    path = writer.write(result)
+    writer.close()
+
+    [materialized] = read_records(writer.materialized_fpath)
+    assert materialized["verifier_metadata"]["id"] == 2**64
+    [saved] = read_records(path)
+    assert saved["verifier_metadata"]["id"] == 2**64
+    assert received == [(kind, saved)]

@@ -11,7 +11,6 @@ import sys
 from pathlib import Path
 from typing import Any
 
-import orjson
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -20,6 +19,7 @@ import yaml
 from benchmarks.zerobench import prepare as main_prepare
 from benchmarks.zerobench_subquestions import prepare as sub_prepare
 from nemo_gym.data import TaskDataValidator, load_task_data_schema
+from nemo_gym.utils import json_codec
 
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -103,7 +103,7 @@ class TestImageAndRecordConversion:
         params = row["responses_create_params"]
         assert "temperature" not in params
         assert "top_p" not in params
-        assert "SECRET_ANSWER_99" not in orjson.dumps(params).decode("utf-8")
+        assert "SECRET_ANSWER_99" not in json_codec.dumps(params).decode("utf-8")
 
         messages = params["input"]
         assert len(messages) == 1
@@ -159,7 +159,7 @@ class TestPreparePipelines:
         adapter = load_task_data_schema(SERVER_DIR)
         assert adapter is not None
         validator = TaskDataValidator("zerobench", adapter, str(out_path))
-        first = orjson.loads(lines[0])
+        first = json_codec.loads(lines[0])
         assert first["task_id"] == "zerobench_1"
         validator.validate_row(0, first)
         assert validator.report.clean, validator.report.summary()
@@ -221,7 +221,7 @@ class TestPreparePipelines:
         adapter = load_task_data_schema(SERVER_DIR)
         assert adapter is not None
         validator = TaskDataValidator("zerobench_subquestions", adapter, str(out_path))
-        first = orjson.loads(lines[0])
+        first = json_codec.loads(lines[0])
         assert first["task_id"] == "zerobench_subquestions_1_1"
         assert first["verifier_metadata"]["parent_question_id"] == "1"
         assert first["verifier_metadata"]["split"] == "zerobench_subquestions"

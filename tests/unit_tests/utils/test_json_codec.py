@@ -111,3 +111,23 @@ def test_default_and_non_string_keys() -> None:
     assert json_codec.dumps({None: 1, 2: 2, True: 3}, option=json_codec.OPT_NON_STR_KEYS) == (
         b'{"null":1,"2":2,"true":3}'
     )
+
+
+@pytest.mark.parametrize("value", [{True: "first", "true": "second"}, {"nested": [{None: 1, "null": 2}]}])
+def test_converted_dictionary_key_collisions_are_rejected(value: object) -> None:
+    with pytest.raises(json_codec.JSONEncodeError, match="collide"):
+        json_codec.dumps(value, option=json_codec.OPT_NON_STR_KEYS)
+
+
+@pytest.mark.parametrize("value", [2**64, -(2**63) - 1, [0, 2**64], {"nested": [2**70, {"id": -(2**70)}]}])
+def test_persistence_can_opt_in_to_round_trip_wide_integers(value: object) -> None:
+    with pytest.raises(json_codec.JSONEncodeError, match="64-bit"):
+        json_codec.dumps(value)
+    for option in (0, json_codec.OPT_SORT_KEYS):
+        encoded = json_codec.dumps(value, option=option | json_codec.OPT_ALLOW_BIG_INTEGERS)
+        assert json_codec.loads(encoded) == value
+
+
+def test_allowing_wide_integers_does_not_coerce_non_string_keys() -> None:
+    with pytest.raises(json_codec.JSONEncodeError, match="key must be str"):
+        json_codec.dumps({1: 2**64}, option=json_codec.OPT_ALLOW_BIG_INTEGERS)

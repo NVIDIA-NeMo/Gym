@@ -112,7 +112,12 @@ def _config_payload(config_dict: DictConfig) -> dict[str, Any]:
             result[key] = value
         return result
 
-    encoded = json_codec.dumps(OmegaConf.to_container(config_dict, resolve=False), option=json_codec.OPT_NON_STR_KEYS)
+    try:
+        encoded = json_codec.dumps(
+            OmegaConf.to_container(config_dict, resolve=False), option=json_codec.OPT_NON_STR_KEYS
+        )
+    except json_codec.JSONEncodeError as error:
+        raise ValueError(f"MLflow configuration cannot be JSON encoded: {error}") from error
     return json.loads(encoded, object_pairs_hook=unique_keys)
 
 

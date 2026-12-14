@@ -1504,7 +1504,7 @@ class _RunRecordWriter:
             if rows is not None:
                 with self._at(self.materialized_fpath).open("wb") as file:
                     for row in rows:
-                        file.write(json_codec.dumps(row) + b"\n")
+                        file.write(json_codec.dumps(row, option=json_codec.OPT_ALLOW_BIG_INTEGERS) + b"\n")
                 # A verified run manifest with every row's attempt reserved before the first request, as collection
                 # writes its own: resume and recovery accept the shard, and the Store checks each record's identity
                 # against it. ``rows`` are the copies as dispatched (run id, rollout id and attempt index stamped).
@@ -1601,7 +1601,11 @@ class _RunRecordWriter:
                     self.flush_status()
                 return None
             omitted = _without_inline_media(omitted_rollout_record(result))
-            kind, fpath, line = "omitted", self.failures_fpath, json_codec.dumps(omitted)
+            kind, fpath, line = (
+                "omitted",
+                self.failures_fpath,
+                json_codec.dumps(omitted, option=json_codec.OPT_ALLOW_BIG_INTEGERS),
+            )
         elif result.get(NG_FAILURE_CLASS_KEY) is not None:
             # The cap this attempt ran under travels with it, as collection stamps it from the run manifest.
             kind, fpath = "failure", self.failures_fpath
@@ -1610,10 +1614,15 @@ class _RunRecordWriter:
                     result
                     if NG_FAILURE_MAX_ATTEMPTS_KEY in result
                     else {**result, NG_FAILURE_MAX_ATTEMPTS_KEY: get_max_rollout_attempts()}
-                )
+                ),
+                option=json_codec.OPT_ALLOW_BIG_INTEGERS,
             )
         else:
-            kind, fpath, line = "rollout", self.rollouts_fpath, json_codec.dumps(result)
+            kind, fpath, line = (
+                "rollout",
+                self.rollouts_fpath,
+                json_codec.dumps(result, option=json_codec.OPT_ALLOW_BIG_INTEGERS),
+            )
         staged = self._staging is not None
         # A staging folder is this writer's alone; a later writer of the same shard is noticed when it publishes.
         with nullcontext() if staged else self._locked() as lock:
@@ -4217,7 +4226,13 @@ class RolloutCollectionHelper(BaseModel):
         )
         selected = range(len(examples)) if task_ids is None else select_tasks(examples, task_ids)
         raw_rows = [
-            (idx, json_codec.dumps(examples[idx], option=json_codec.OPT_SORT_KEYS).decode(), examples[idx].copy())
+            (
+                idx,
+                json_codec.dumps(
+                    examples[idx], option=json_codec.OPT_SORT_KEYS | json_codec.OPT_ALLOW_BIG_INTEGERS
+                ).decode(),
+                examples[idx].copy(),
+            )
             for idx in selected
         ]
         rows = self._preprocess_raw_rows(raw_rows, config)
@@ -4506,7 +4521,7 @@ class RolloutCollectionHelper(BaseModel):
                 ),
                 rows,
                 results,
-                [[json_codec.dumps(r)] for r in results],
+                [[json_codec.dumps(r, option=json_codec.OPT_ALLOW_BIG_INTEGERS)] for r in results],
             )
         with config.materialized_jsonl_fpath.open() as f:
             original_input_rows = list(map(json_codec.loads, tqdm(f, desc="Reading materialized input rows")))
@@ -5101,7 +5116,10 @@ executions → not run again (left to recovery)
                 )
                 upload_spool = output_files.enter_context(upload_spool_fpath.open("w+b"))
                 for record in store.selected_records("success").values():
-                    upload_spool.write(json_codec.dumps(_rollout_for_export(record.read())) + b"\n")
+                    upload_spool.write(
+                        json_codec.dumps(_rollout_for_export(record.read()), option=json_codec.OPT_ALLOW_BIG_INTEGERS)
+                        + b"\n"
+                    )
             if run_timing is not None:
 
                 async def _timing_heartbeat() -> None:
@@ -5284,7 +5302,9 @@ executions → not run again (left to recovery)
                     rows.append(row)
                     results.append(result)
                 if upload_spool is not None:
-                    upload_spool.write(json_codec.dumps(_rollout_for_export(result)) + b"\n")
+                    upload_spool.write(
+                        json_codec.dumps(_rollout_for_export(result), option=json_codec.OPT_ALLOW_BIG_INTEGERS) + b"\n"
+                    )
 
                 dispatch_name = self._dispatch_name(row)
                 if completed.run_error is not None:
@@ -7437,7 +7457,7 @@ class RolloutAggregationHelper(BaseModel):
             try:
                 with os.fdopen(fd, "wb") as out:
                     for r in results:
-                        out.write(json_codec.dumps(r) + b"\n")
+                        out.write(json_codec.dumps(r, option=json_codec.OPT_ALLOW_BIG_INTEGERS) + b"\n")
                     out.flush()
                     os.fsync(out.fileno())
                 if prior_mode is not None:
