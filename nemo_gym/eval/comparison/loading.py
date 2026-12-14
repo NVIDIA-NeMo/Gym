@@ -284,13 +284,19 @@ def resolve_source_agent_selections(
     *,
     baseline_files: Sequence[RunFile],
     candidate_files: Sequence[RunFile],
-    agent_name: Optional[str] = None,
-    baseline_agent_name: Optional[str] = None,
-    baseline_agent_names: Optional[Sequence[str]] = None,
-    candidate_agent_names: Optional[Sequence[str]] = None,
-) -> Tuple[List[SourceAgentSelection], List[str], Dict[str, List[str]]]:
-    """Select common agents across all sources, or honor explicit per-source names."""
-    if baseline_agent_name is None and baseline_agent_names is None and candidate_agent_names is None:
+    agent_name: str | None = None,
+    baseline_agent_name: str | None = None,
+    baseline_agent_names: Sequence[str] | None = None,
+    candidate_agent_names: Sequence[str] | None = None,
+    single_pair: bool = False,
+) -> tuple[list[SourceAgentSelection], list[str], dict[str, list[str]]]:
+    """Select common agents, or resolve one agent per source for an explicit or fixed pair."""
+    if (
+        not single_pair
+        and baseline_agent_name is None
+        and baseline_agent_names is None
+        and candidate_agent_names is None
+    ):
         files = (*baseline_files, *candidate_files)
         if agent_name:
             for run_file in files:
