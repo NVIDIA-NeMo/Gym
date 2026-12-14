@@ -1,0 +1,58 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# SWE tool swap over scale_swe: harness A's history, then harness B's tools. The unchanged simple_agent (/run) posts
+# each tool call to this resources server, which runs it with B's executor in the scale_swe task sandbox. The reward
+# is scale_swe's grade; the verify response also lists the calls to tools or arguments the row does not offer.
+# Rows: scale_swe task rows whose responses_create_params hold B's system message, A's history and B's tools, with
+# metadata.toolswap (JSON) naming profile_a and profile_b. See the README.
+swe_toolswap_scale_swe:
+  resources_servers:
+    swe_toolswap:
+      entrypoint: scale_swe.py
+      allowed_agents: [simple_agent]
+      domain: coding
+      verified: false
+      description: SWE tasks whose tool list changes mid-episode, from harness A's history to harness B's tools
+      value: Keep calling only the offered tools after a change of agent harness
+      tool_timeout_s: 600
+      replay_timeout_s: 300
+      # scale_swe settings, as resources_servers/scale_swe/configs/scale_swe.yaml
+      evaluation_timeout: 1200
+      is_verifying_golden_patch: false
+      apply_anti_cheating: true
+      sandbox_provider: sandbox
+      enforce_agent_no_network: false
+      sandbox_model_server: null
+      sandbox_config:
+        ttl_s: 18000
+        ready_timeout_s: 1200
+        resources:
+          cpu: 4
+          memory_mib: 16384
+          disk_gib: 20
+        provider_options:
+          resource_requests:
+            cpu: 1
+            memory_mib: 4096
+            disk_gib: 20
+        metadata:
+          benchmark: scale-swe-toolswap
+swe_toolswap_scale_swe_simple_agent:
+  responses_api_agents:
+    simple_agent:
+      entrypoint: app.py
+      resources_server:
+        type: resources_servers
+        name: swe_toolswap_scale_swe
+      model_server:
+        type: responses_api_models
+        name: policy_model
+      max_steps: 150
+swe_toolswap_scale_swe_environment_server:
+  environment_servers:
+    legacy_agent:
+      entrypoint: app.py
+      agent_server:
+        type: responses_api_agents
+        name: swe_toolswap_scale_swe_simple_agent

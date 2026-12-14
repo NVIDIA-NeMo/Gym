@@ -3,10 +3,13 @@
 """The r2e_gym entry through its own app, with fake sandboxes: seed, tool route, verify, close, and two sessions."""
 
 import asyncio
+import dataclasses
+import importlib
 import json
 import shutil
 import subprocess
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -18,10 +21,21 @@ from nemo_gym.sandbox import SandboxExecResult, SandboxHandle
 from nemo_gym.server_runtime import TOOL_ERROR_HEADER
 from resources_servers.r2e_gym import app as r2e_gym_app
 from resources_servers.r2e_gym.app import R2EGymResourcesServer
-from resources_servers.r2e_gym.verification import REPO_DIRECTORY, VerificationResult
+from resources_servers.r2e_gym.verification import VerificationResult
+from resources_servers.scale_swe import app as scale_swe_app
+from resources_servers.swe_rebench import app as swe_rebench_app
 from resources_servers.swe_toolswap import app as toolswap_app
+from resources_servers.swe_toolswap import r2e_gym as toolswap_r2e_gym
+from resources_servers.swe_toolswap import scale_swe as toolswap_scale_swe
+from resources_servers.swe_toolswap import swe_rebench as toolswap_swe_rebench
+from resources_servers.swe_toolswap import swemer_oml as toolswap_swemer_oml
+from resources_servers.swe_toolswap import swemer_v1 as toolswap_swemer_v1
+from resources_servers.swe_toolswap import swemer_v2 as toolswap_swemer_v2
 from resources_servers.swe_toolswap.r2e_gym import SweToolswapR2EGymConfig, SweToolswapR2EGymResourcesServer
 from resources_servers.swebench.patch_capture import PatchCapture
+from resources_servers.swemer_oml import app as swemer_oml_app
+from resources_servers.swemer_v1 import app as swemer_v1_app
+from resources_servers.swemer_v2 import app as swemer_v2_app
 
 
 _BASE_COMMIT = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"  # pragma: allowlist secret
@@ -207,16 +221,17 @@ def test_two_sessions_keep_their_own_sandbox_and_profile(monkeypatch: MonkeyPatc
 
 
 class LocalGitSandbox:
-    """An ``AsyncSandbox`` stand-in that runs commands with a local bash in a git checkout, with the task's
-    ``/testbed`` mapped onto it, so the real r2e_gym seed, patch capture and verify run against real git."""
+    """An ``AsyncSandbox`` stand-in that runs commands with a local bash in a git checkout, with the task's workdir
+    (``remote``) mapped onto it, so the real seed, patch capture and verify of each SWE server run against real git."""
 
-    def __init__(self, root: Path) -> None:
-        self.root, self.commands = root, []
+    def __init__(self, root: Path, remote: str) -> None:
+        self.root, self.remote, self.commands = root, remote, []
         self._handle = SandboxHandle(sandbox_id="local", provider_name="test", raw=None)
+        self.sandbox_id = "local"
         self.stop = AsyncMock()
 
     def _local(self, text: str) -> str:
-        return text.replace(REPO_DIRECTORY, str(self.root))
+        return text.replace(self.remote, str(self.root))
 
     async def exec(self, command, *, cwd=None, env=None, timeout_s=None, **kwargs) -> SandboxExecResult:
         self.commands.append(command)
@@ -235,37 +250,82 @@ class LocalGitSandbox:
         shutil.copyfile(local, self._local(remote))
 
 
-def _git_server(monkeypatch: MonkeyPatch, root: Path) -> tuple[SweToolswapR2EGymResourcesServer, list[str]]:
-    """The r2e_gym entry with its real seed, patch capture and verify; only the task image and the grading run are
-    local. Returns the server and the patches the grading run was given."""
-    graded: list[str] = []
-    sandbox = LocalGitSandbox(root)
+GIT_DATASETS = {  # dataset: (base module, base server name, entry module, entry name, task workdir, task fields)
+    "r2e_gym": (r2e_gym_app, "R2EGym", toolswap_r2e_gym, "R2EGym", "/testbed",
+                lambda head: {"repo_name": "pillow", "image_name": "image", "expected_output_json": '{"t": "PASSED"}'}),
+    "swemer_v1": (swemer_v1_app, "SwemerV1", toolswap_swemer_v1, "SwemerV1", "/workspace/repo",
+                  lambda head: {"image_ref": "image", "test_framework": "pytest", "test_command": "pytest",
+                                "FAIL_TO_PASS": ["t"], "workdir": "/workspace/repo"}),
+    "swe_rebench": (swe_rebench_app, "SWERebench", toolswap_swe_rebench, "SweRebench", "/calc",
+                    lambda head: {"repo": "owner/calc", "base_commit": head, "image_name": "image",
+                                  "FAIL_TO_PASS": ["t"], "install_config": {"test_cmd": "pytest", "log_parser": "parse_log_pytest"}}),
+    "swemer_v2": (swemer_v2_app, "SwemerV2", toolswap_swemer_v2, "SwemerV2", "/workspace/repo",
+                  lambda head: {"image_ref": "image", "test_framework": "pytest", "test_command": "pytest",
+                                "FAIL_TO_PASS": ["t"], "workdir": "/workspace/repo"}),
+    "swemer_oml": (swemer_oml_app, "SwemerOml", toolswap_swemer_oml, "SwemerOml", "/workspace/repo",
+                   lambda head: {"image_ref": "image", "test_framework": "pytest", "base_commit": head,
+                                 "FAIL_TO_PASS": ["t"], "workdir": "/workspace/repo", "test_sh": "", "config_json": "{}",
+                                 "grade_py": ""}),
+    "scale_swe": (scale_swe_app, "ScaleSWE", toolswap_scale_swe, "ScaleSWE", "/workspace/repo",
+                  lambda head: {"image_url": "image", "FAIL_TO_PASS": ["t"], "workdir": "/workspace/repo"}),
+}  # fmt: skip
 
-    async def create_sandbox(self, body, files=None, *, session_id=None, verifier_session_id=None):
-        if session_id is not None:
-            self._session_id_to_sandbox[session_id] = sandbox
+
+def _verdict(module, resolved: bool):
+    """The base module's own VerificationResult of a completed run (with the marker of tests that started)."""
+    marker = getattr(
+        importlib.import_module(module.__name__.replace(".app", ".verification")), "TEST_OUTPUT_BEGIN", ""
+    )
+    given = {"completed": True, "resolved": resolved, "patch_applied": True, "test_results": {},
+             "test_output": f"{marker}\nok", "error": None}  # fmt: skip
+    required = {
+        f.name: None
+        for f in dataclasses.fields(module.VerificationResult)
+        if f.default is dataclasses.MISSING and f.default_factory is dataclasses.MISSING
+    }
+    return module.VerificationResult(**(required | given))
+
+
+def _git_server(monkeypatch: MonkeyPatch, dataset: str, root: Path) -> tuple[Any, list[str]]:
+    """The dataset's entry with its real seed, patch capture and verify; only the task image and the grading run are
+    local. Returns the server and the patches the grading run was given."""
+    module, base_name, entry_module, entry_name, remote, _ = GIT_DATASETS[dataset]
+    base = getattr(module, f"{base_name}ResourcesServer")
+    graded: list[str] = []
+    sandbox = LocalGitSandbox(root, remote)
+
+    async def create_sandbox(self, body, files=None, **kwargs):
+        if kwargs.get("session_id") is not None or kwargs.get("for_agent"):
+            if kwargs.get("session_id") is not None:
+                self._session_id_to_sandbox[kwargs["session_id"]] = sandbox
             return sandbox
         verifier = MagicMock()
         verifier.stop = AsyncMock()
-        self._verifier_sandboxes[verifier_session_id] = verifier
+        if kwargs.get("verifier_session_id") is not None:
+            self._verifier_sandboxes[kwargs["verifier_session_id"]] = verifier
         return verifier
 
-    async def grade(*, sandbox, inputs, timeout_s, log_dir):
-        graded.append(inputs.patch)
-        return VerificationResult(True, "a + b" in inputs.patch, True, {}, "ok")
+    async def grade(**kwargs):
+        graded.append(kwargs["inputs"].patch)
+        return _verdict(module, "a + b" in kwargs["inputs"].patch)
 
-    monkeypatch.setattr(R2EGymResourcesServer, "_create_sandbox", create_sandbox)
-    monkeypatch.setattr(R2EGymResourcesServer, "_hide_tests_from_agent", AsyncMock())
-    monkeypatch.setattr(r2e_gym_app, "prepare_git_for_commits", AsyncMock())  # it sets a global git identity
-    monkeypatch.setattr(r2e_gym_app, "run_verification", grade)
-    config = SweToolswapR2EGymConfig(
+    monkeypatch.setattr(base, "_create_sandbox", create_sandbox)
+    if hasattr(base, "_hide_tests_from_agent"):
+        monkeypatch.setattr(base, "_hide_tests_from_agent", AsyncMock())
+    monkeypatch.setattr(module, "prepare_git_for_commits", AsyncMock())  # it sets a global git identity
+    monkeypatch.setattr(module, "run_verification", grade)
+    monkeypatch.setattr(module, "get_global_config_dict", dict)
+    config_model = getattr(entry_module, f"SweToolswap{entry_name}Config")
+    settings = {"apply_anti_cheating": False, "inconclusive_verification_retries": 0}
+    config = config_model(
         host="0.0.0.0", port=8080, entrypoint="", name="swe_toolswap", sandbox_provider="docker", sandbox_config={},
-        apply_anti_cheating=False, inconclusive_verification_retries=0,
+        **{key: value for key, value in settings.items() if key in config_model.model_fields},
     )  # fmt: skip
-    return SweToolswapR2EGymResourcesServer(config=config, server_client=MagicMock(spec=ServerClient)), graded
+    server_model = getattr(entry_module, f"SweToolswap{entry_name}ResourcesServer")
+    return server_model(config=config, server_client=MagicMock(spec=ServerClient)), graded
 
 
-def _history_row(history: list[tuple[str, str]], *, profile_a: str = "claude_code") -> dict:
+def _history_row(dataset: str, head: str, history: list[tuple[str, str]]) -> dict:
     items = []
     for n, (command, output) in enumerate(history):
         items += [
@@ -277,13 +337,19 @@ def _history_row(history: list[tuple[str, str]], *, profile_a: str = "claude_cod
             },
             {"type": "function_call_output", "call_id": f"h{n}", "output": output},
         ]
-    return _TASK | {
-        "responses_create_params": {
-            "input": [{"role": "system", "content": "B system"}, {"role": "user", "content": "Fix it."}, *items],
-            "tools": _TOOLS["claude_code"],
-            "metadata": {"toolswap": json.dumps({"profile_a": profile_a, "profile_b": "claude_code", "replay": True})},
+    return (
+        {"instance_id": f"{dataset}__1"}
+        | GIT_DATASETS[dataset][5](head)
+        | {
+            "responses_create_params": {
+                "input": [{"role": "system", "content": "B system"}, {"role": "user", "content": "Fix it."}, *items],
+                "tools": _TOOLS["claude_code"],
+                "metadata": {
+                    "toolswap": json.dumps({"profile_a": "claude_code", "profile_b": "claude_code", "replay": True})
+                },
+            }
         }
-    }
+    )
 
 
 @pytest.fixture
@@ -298,24 +364,35 @@ def checkout(tmp_path: Path) -> Path:
     return tmp_path
 
 
+def _head(checkout: Path) -> str:
+    return subprocess.run(
+        "git rev-parse HEAD", shell=True, cwd=checkout, capture_output=True, text=True
+    ).stdout.strip()
+
+
 COMMITTED_FIX = [
     ("sed -i 's/a - b/a + b/' calc.py", "(Bash completed with no output)"),
     ("git -c user.email=a@b -c user.name=a commit -qam fix", "(Bash completed with no output)"),
 ]
 
 
-def test_a_commit_in_a_history_stays_in_the_graded_patch(monkeypatch: MonkeyPatch, checkout: Path) -> None:
-    """A's replayed `git commit` moves HEAD. The graded patch must still hold A's change: on a base whose r2e_gym
-    diffs against HEAD the commit would hide it."""
-    server, graded = _git_server(monkeypatch, checkout)
-    row = _history_row(COMMITTED_FIX)
+@pytest.mark.parametrize("dataset", sorted(GIT_DATASETS))
+def test_a_commit_in_a_history_stays_in_the_graded_patch(monkeypatch: MonkeyPatch, checkout: Path, dataset) -> None:
+    """Each dataset entry through its own app: A's replayed `git commit` moves HEAD, yet the graded patch still holds
+    A's change (an r2e_gym that diffs against HEAD would otherwise grade without it)."""
+    server, graded = _git_server(monkeypatch, dataset, checkout)
+    row = _history_row(dataset, _head(checkout), COMMITTED_FIX)
     with TestClient(server.setup_webserver(), raise_server_exceptions=False) as client:
-        assert client.post("/seed_session", json=row).status_code == 200
-        head = subprocess.run("git log --format=%s", shell=True, cwd=checkout, capture_output=True, text=True).stdout
-        assert head == "init\n"  # the commit was undone softly, its change kept in the index and working tree
-        result = client.post("/verify", json=_verify_body(row, ["Bash"])).json()
+        seeded = client.post("/seed_session", json=row)
+        assert seeded.status_code == 200, seeded.text
+        log = subprocess.run("git log --format=%s", shell=True, cwd=checkout, capture_output=True, text=True).stdout
+        assert log == "init\n"  # the commit was undone softly, its change kept in the index and working tree
+        assert client.post("/Bash", json={"command": "pwd"}).text.startswith(str(checkout))
+        result = client.post("/verify", json=_verify_body(row, ["Bash", "exec_command"])).json()
     assert (result["reward"], result["resolved"], result["mask_sample"]) == (1.0, True, False), result
+    assert (result["tool_call_count"], result["tool_not_offered_count"]) == (2, 1)
     assert len(graded) == 1 and "-    return a - b\n+    return a + b" in graded[0]
+    assert server._toolswap_sessions == {}
 
 
 def test_without_moving_head_back_a_committed_fix_would_not_be_graded(checkout: Path) -> None:
@@ -326,16 +403,17 @@ def test_without_moving_head_back_a_committed_fix_would_not_be_graded(checkout: 
     assert diff == ""
 
 
+@pytest.mark.parametrize("dataset", sorted(GIT_DATASETS))
 def test_a_replay_mismatch_masks_the_graded_rollout_through_the_real_lifecycle(
-    monkeypatch: MonkeyPatch, checkout: Path
+    monkeypatch: MonkeyPatch, checkout: Path, dataset
 ) -> None:
     """A's history says `sed -i` on a file succeeded; this task's checkout has no such file, so the replay fails."""
-    server, graded = _git_server(monkeypatch, checkout)
-    row = _history_row([("sed -i 's/x/y/' missing.py", "(Bash completed with no output)")])
+    server, graded = _git_server(monkeypatch, dataset, checkout)
+    row = _history_row(dataset, _head(checkout), [("sed -i 's/x/y/' missing.py", "(Bash completed with no output)")])
     with TestClient(server.setup_webserver(), raise_server_exceptions=False) as client:
         assert client.post("/seed_session", json=row).status_code == 200
         assert client.post("/Bash", json={"command": "sed -i 's/a - b/a + b/' calc.py"}).status_code == 200
         result = client.post("/verify", json=_verify_body(row, ["Bash"])).json()
-    assert (result["reward"], result["resolved"], result["mask_sample"]) == (1.0, True, True)
+    assert (result["reward"], result["resolved"], result["mask_sample"]) == (1.0, True, True), result
     assert result["failure_kind"] == "swe_toolswap:replay_mismatch"
     assert result["failure_reason"].endswith("first at call 0 (Bash: status)") and len(graded) == 1

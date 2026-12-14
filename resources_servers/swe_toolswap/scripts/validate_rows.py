@@ -11,9 +11,8 @@ Checks per row, each counted pass / fail with the first failing row ids:
   toolswap       metadata.toolswap is a JSON object naming a known profile_b, and a known profile_a when it sets replay
   tools          the tools are function tools with unique names and object parameters, and B's profile runs its shell
                  tool among them
-  task           the grading fields are present: r2e_gym instance_id, repo_name, image_name and a non-empty
-                 expected_output_json object; swemer_v1 instance_id, image_ref, test_framework, test_command and a
-                 non-empty FAIL_TO_PASS
+  task           the grading fields the dataset's grade reads are present and not empty (GRADING_FIELDS; r2e_gym
+                 also a non-empty expected_output_json object, swe_rebench an install_config.log_parser)
   replayable     (rows with replay) every call of A's history is a function call with a JSON-object argument string,
                  which replay can run or skip; a row that fails this is masked at verify
   unique_ids     metadata.toolswap row_id and pair_id, when present, are unique over all files
@@ -36,13 +35,32 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 from resources_servers.r2e_gym.app import R2EGymInstanceRequest  # noqa: E402
+from resources_servers.scale_swe.app import ScaleSWEInstanceRequest  # noqa: E402
+from resources_servers.swe_rebench.app import SWERebenchInstanceRequest  # noqa: E402
 from resources_servers.swe_toolswap.harness_tools import PROFILES  # noqa: E402
 from resources_servers.swe_toolswap.replay import SHELL, calls_from_items  # noqa: E402
+from resources_servers.swemer_oml.app import SwemerOmlInstanceRequest  # noqa: E402
 from resources_servers.swemer_v1.app import SwemerV1InstanceRequest  # noqa: E402
+from resources_servers.swemer_v2.app import SwemerV2InstanceRequest  # noqa: E402
 from responses_api_agents.simple_agent.app import SimpleAgentRunRequest  # noqa: E402
 
 
-TASK_MODELS = {"r2e_gym": R2EGymInstanceRequest, "swemer_v1": SwemerV1InstanceRequest}
+TASK_MODELS = {
+    "r2e_gym": R2EGymInstanceRequest,
+    "scale_swe": ScaleSWEInstanceRequest,
+    "swe_rebench": SWERebenchInstanceRequest,
+    "swemer_oml": SwemerOmlInstanceRequest,
+    "swemer_v1": SwemerV1InstanceRequest,
+    "swemer_v2": SwemerV2InstanceRequest,
+}
+GRADING_FIELDS = {  # non-empty fields each dataset's grade reads (r2e_gym also needs expected_output_json)
+    "r2e_gym": ("instance_id", "repo_name", "image_name"),
+    "scale_swe": ("instance_id", "workdir", "image_url", "FAIL_TO_PASS"),
+    "swe_rebench": ("instance_id", "repo", "base_commit", "image_name", "FAIL_TO_PASS"),
+    "swemer_oml": ("instance_id", "image_ref", "test_sh", "grade_py", "FAIL_TO_PASS"),
+    "swemer_v1": ("instance_id", "image_ref", "test_framework", "test_command", "FAIL_TO_PASS"),
+    "swemer_v2": ("instance_id", "image_ref", "test_framework", "test_command", "FAIL_TO_PASS"),
+}
 
 
 def _plan(row: dict[str, Any]) -> dict[str, Any] | None:
@@ -75,17 +93,17 @@ def _tools_ok(tools: list[Any], profile_b: str | None) -> bool:
 
 
 def _task_ok(row: dict[str, Any], dataset: str) -> bool:
+    ok = all(row.get(k) for k in GRADING_FIELDS[dataset])
     if dataset == "r2e_gym":
+        expected = row.get("expected_output_json")
         try:
-            expected = json.loads(row.get("expected_output_json") or "{}")
-        except (TypeError, ValueError):
+            expected = json.loads(expected) if isinstance(expected, str) else expected
+        except ValueError:
             expected = None
-        has_expected = (
-            isinstance(expected, dict) and bool(expected) or isinstance(row.get("expected_output_json"), dict)
-        )
-        return all(row.get(k) for k in ("instance_id", "repo_name", "image_name")) and has_expected
-    fields = ("instance_id", "image_ref", "test_framework", "test_command")
-    return all(row.get(k) for k in fields) and bool(row.get("FAIL_TO_PASS"))
+        ok = ok and isinstance(expected, dict) and bool(expected)
+    if dataset == "swe_rebench":
+        ok = ok and bool((row.get("install_config") or {}).get("log_parser"))
+    return ok
 
 
 def _replayable(items: list[Any]) -> bool:

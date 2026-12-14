@@ -12,6 +12,15 @@ server's own. One entry file per dataset:
 | --- | --- | --- |
 | `r2e_gym.py` | [`r2e_gym`](../r2e_gym/README.md) | `configs/swe_toolswap_r2e_gym.yaml` |
 | `swemer_v1.py` | [`swemer_v1`](../swemer_v1/README.md) | `configs/swe_toolswap_swemer_v1.yaml` |
+| `swemer_v2.py` | [`swemer_v2`](../swemer_v2/README.md) | `configs/swe_toolswap_swemer_v2.yaml` |
+| `swemer_oml.py` | [`swemer_oml`](../swemer_oml/README.md) | `configs/swe_toolswap_swemer_oml.yaml` |
+| `swe_rebench.py` | [`swe_rebench`](../swe_rebench/README.md) | `configs/swe_toolswap_swe_rebench.yaml` |
+| `scale_swe.py` | [`scale_swe`](../scale_swe/README.md) | `configs/swe_toolswap_scale_swe.yaml` |
+
+`SweToolswapMixin` hooks the SWE server's `_start_task_sandbox`, `_forget_task_sandbox_state` and
+`_verify(request, body)`; `scale_swe.py` hooks scale_swe's `_seed_session` and `_verify` instead. Every one of these
+servers grades the work against the commit the task started from (r2e_gym on some bases against `HEAD`, which the
+replay's `git reset --soft` keeps equal to it).
 
 ## How an episode runs
 

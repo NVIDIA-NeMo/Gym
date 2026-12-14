@@ -29,7 +29,7 @@ import shlex
 import shutil
 import tempfile
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -222,18 +222,23 @@ def _toolswap_row(params: Mapping[str, Any]) -> _ToolswapRow:
     row = _ToolswapRow(profile_b, offered, schemas, history, plan.get("profile_a"), bool(plan.get("replay")))
     for key in ("profile_b", "profile_a") if row.replay else ("profile_b",):
         if plan.get(key) not in PROFILES:
-            return _ToolswapRow(
-                **(row.__dict__ | {"problem": f"metadata.toolswap.{key} {plan.get(key)!r} is unknown"})
-            )
+            return replace(row, problem=f"metadata.toolswap.{key} {plan.get(key)!r} is unknown")
     return row
 
 
-class SweToolswapMixin:
-    """Mix in before an SWE resources server class that seeds its task sandbox in ``_start_task_sandbox``.
+def toolswap_row_params(body: BaseModel) -> Mapping[str, Any]:
+    """The row's ``responses_create_params`` from a seed request; ValueError when the seed did not come from a /run."""
+    params = getattr(body, "responses_create_params", None)
+    if not isinstance(params, Mapping):
+        raise ValueError("swe_toolswap seeds through an agent's /run only, with the row's responses_create_params")
+    return params
 
-    Seeds only through an agent's ``/run`` (``legacy_agent`` + ``simple_agent``), whose seed request carries the row's
-    ``responses_create_params``. An entry file also overrides ``verify`` to return the SWE server's verify response
-    with ``UnofferedToolCallFields``.
+
+class SweToolswapCore:
+    """What every dataset entry shares: the session per seeded task, the tool route, the replay and the mask.
+
+    A dataset's entry hooks it into the SWE server's own seed and verify; ``SweToolswapMixin`` does so for the servers
+    that seed in ``_start_task_sandbox`` and grade in ``_verify(request, body)``.
     """
 
     config: SweToolswapConfigFields
@@ -247,12 +252,11 @@ class SweToolswapMixin:
         app.post("/{tool_name}")(self.run_tool)  # after the server's own routes, so those match first
         return app
 
-    async def _start_task_sandbox(self, session_id: str, body: BaseModel) -> str:
-        params = getattr(body, "responses_create_params", None)
-        if not isinstance(params, Mapping):
-            raise ValueError("swe_toolswap seeds through an agent's /run only, with the row's responses_create_params")
+    async def _start_toolswap_session(self, session_id: str, params: Mapping[str, Any], workdir: str) -> None:
+        """Register the seeded task's tool-swap session and, for a replay row, replay A's calls into its sandbox."""
+        for stale in [s for s in self._toolswap_sessions if s not in self._session_id_to_sandbox]:
+            del self._toolswap_sessions[stale]  # sessions whose sandbox the server has already let go
         row = _toolswap_row(params)
-        workdir = await super()._start_task_sandbox(session_id, body)
         sandbox = AsyncSandboxOps(self._session_id_to_sandbox[session_id])
         session = ToolswapSession(
             profile_b=row.profile_b,
@@ -264,7 +268,6 @@ class SweToolswapMixin:
         if row.replay and row.problem is None:  # A's history ends after edits: run A's calls in the fresh sandbox
             session.mask_reason = await self._replay_history(session_id, sandbox, row, workdir)
         self._toolswap_sessions[session_id] = session
-        return workdir
 
     async def _replay_history(
         self, session_id: str, sandbox: AsyncSandboxOps, row: _ToolswapRow, workdir: str
@@ -300,10 +303,6 @@ class SweToolswapMixin:
             LOG.warning("toolswap replay %s failed: %s: %s", session_id, type(error).__name__, error)
             return f"replaying harness A's calls failed: {type(error).__name__}"
 
-    def _forget_task_sandbox_state(self, session_id: str) -> None:
-        super()._forget_task_sandbox_state(session_id)
-        self._toolswap_sessions.pop(session_id, None)
-
     async def run_tool(self, tool_name: str, request: Request) -> PlainTextResponse:
         session_id = request.session[SESSION_ID_KEY]
         session = self._toolswap_sessions.get(session_id)
@@ -319,11 +318,33 @@ class SweToolswapMixin:
         # simple_agent records a tool result with this header as failed.
         return PlainTextResponse(text, headers={TOOL_ERROR_HEADER: "true"} if status != "ok" else None)
 
-    async def _verify(self, request: Request, body: BaseVerifyRequest) -> BaseVerifyResponse:
-        session = self._toolswap_sessions.get(request.session[SESSION_ID_KEY])  # read before the grade forgets it
-        result = await super()._verify(request, body)
+    def _toolswap_mask(self, session: ToolswapSession | None, result: BaseVerifyResponse) -> BaseVerifyResponse:
         if session is not None and session.mask_reason and not result.mask_sample:
             # The sandbox did not match A's history (or the row could not be set up), so the grade is not evidence.
             result.mask_sample, result.failure_kind = True, REPLAY_MISMATCH
             result.failure_reason = session.mask_reason
         return result
+
+
+class SweToolswapMixin(SweToolswapCore):
+    """Mix in before an SWE resources server class that seeds its task sandbox in ``_start_task_sandbox``, forgets
+    it in ``_forget_task_sandbox_state`` and grades in ``_verify(request, body)``.
+
+    Seeds only through an agent's ``/run`` (``legacy_agent`` + ``simple_agent``), whose seed request carries the row's
+    ``responses_create_params``. An entry file also overrides ``verify`` to return the SWE server's verify response
+    with ``UnofferedToolCallFields``.
+    """
+
+    async def _start_task_sandbox(self, session_id: str, body: BaseModel) -> str:
+        params = toolswap_row_params(body)
+        workdir = await super()._start_task_sandbox(session_id, body)
+        await self._start_toolswap_session(session_id, params, workdir)
+        return workdir
+
+    def _forget_task_sandbox_state(self, session_id: str) -> None:
+        super()._forget_task_sandbox_state(session_id)
+        self._toolswap_sessions.pop(session_id, None)
+
+    async def _verify(self, request: Request, body: BaseVerifyRequest) -> BaseVerifyResponse:
+        session = self._toolswap_sessions.get(request.session[SESSION_ID_KEY])  # read before the grade forgets it
+        return self._toolswap_mask(session, await super()._verify(request, body))

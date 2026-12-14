@@ -12,8 +12,16 @@ from fastapi.testclient import TestClient
 
 from nemo_gym.client import SESSION_ID_KEY, ServerClient
 from nemo_gym.server_runtime import TOOL_ERROR_HEADER, ResourcesSessionLostError
-from resources_servers.r2e_gym.app import R2EGymResourcesServer, R2EGymVerifyResponse
+from resources_servers.r2e_gym import app as r2e_gym_app
+from resources_servers.scale_swe import app as scale_swe_app
+from resources_servers.swe_rebench import app as swe_rebench_app
 from resources_servers.swe_toolswap import app as toolswap_app
+from resources_servers.swe_toolswap import r2e_gym as toolswap_r2e_gym
+from resources_servers.swe_toolswap import scale_swe as toolswap_scale_swe
+from resources_servers.swe_toolswap import swe_rebench as toolswap_swe_rebench
+from resources_servers.swe_toolswap import swemer_oml as toolswap_swemer_oml
+from resources_servers.swe_toolswap import swemer_v1 as toolswap_swemer_v1
+from resources_servers.swe_toolswap import swemer_v2 as toolswap_swemer_v2
 from resources_servers.swe_toolswap.app import (
     REPLAY_MISMATCH,
     AsyncSandboxOps,
@@ -22,10 +30,9 @@ from resources_servers.swe_toolswap.app import (
     unoffered_tool_calls,
 )
 from resources_servers.swe_toolswap.harness_tools import MAX_FILE_BYTES, ToolError
-from resources_servers.swe_toolswap.r2e_gym import SweToolswapR2EGymConfig, SweToolswapR2EGymResourcesServer
-from resources_servers.swe_toolswap.swemer_v1 import SweToolswapSwemerV1Config, SweToolswapSwemerV1ResourcesServer
+from resources_servers.swemer_oml import app as swemer_oml_app
 from resources_servers.swemer_v1 import app as swemer_v1_app
-from resources_servers.swemer_v1.app import SwemerV1ResourcesServer, SwemerV1VerifyResponse
+from resources_servers.swemer_v2 import app as swemer_v2_app
 
 
 class FakeSandbox:
@@ -355,20 +362,31 @@ def test_kilocode_repairs_a_case_only_mismatch_as_opencode_does():
 
 GRADE = {"evaluation_completed": True, "patch_applied": True, "test_results": {}, "test_output": "", "error": None,
          "eval_sandbox_start_time_taken": 0.0, "patch_verification_time_taken": 0.0}  # fmt: skip
-ENTRIES = {  # entry: (base server, its verify response, entry config, entry server, task fields)
-    "r2e_gym": (R2EGymResourcesServer, R2EGymVerifyResponse, SweToolswapR2EGymConfig, SweToolswapR2EGymResourcesServer,
+ENTRIES = {  # entry: (base module, base server, its verify response, entry module, task fields)
+    "r2e_gym": (r2e_gym_app, "R2EGym", toolswap_r2e_gym, "R2EGym",
                 {"instance_id": "repo__0", "repo_name": "repo", "image_name": "image"}),
-    "swemer_v1": (SwemerV1ResourcesServer, SwemerV1VerifyResponse, SweToolswapSwemerV1Config,
-                  SweToolswapSwemerV1ResourcesServer,
+    "swemer_v1": (swemer_v1_app, "SwemerV1", toolswap_swemer_v1, "SwemerV1",
                   {"instance_id": "repo__1", "image_ref": "image", "test_framework": "pytest", "test_command": "pytest"}),
+    "swe_rebench": (swe_rebench_app, "SWERebench", toolswap_swe_rebench, "SweRebench",
+                    {"instance_id": "repo__2", "repo": "owner/repo", "base_commit": "abc", "image_name": "image"}),
+    "swemer_v2": (swemer_v2_app, "SwemerV2", toolswap_swemer_v2, "SwemerV2",
+                  {"instance_id": "repo__3", "image_ref": "image", "test_framework": "go", "test_command": "go test"}),
+    "swemer_oml": (swemer_oml_app, "SwemerOml", toolswap_swemer_oml, "SwemerOml",
+                   {"instance_id": "repo__4", "image_ref": "image", "test_sh": "", "config_json": "{}", "grade_py": ""}),
+    "scale_swe": (scale_swe_app, "ScaleSWE", toolswap_scale_swe, "ScaleSWE",
+                  {"instance_id": "repo__5", "workdir": "/workspace/repo", "image_url": "image"}),
 }  # fmt: skip
 
 
-@pytest.mark.parametrize(("entry", "resolved"), [("r2e_gym", True), ("swemer_v1", False)])
+@pytest.mark.parametrize(("entry", "resolved"), [(entry, n % 2 == 0) for n, entry in enumerate(ENTRIES)])
 def test_entry_verify_route_returns_the_grade_and_the_unoffered_tool_calls(monkeypatch, entry, resolved):
     """Through the server's own app: /verify still reaches verify, not the tool route, and its response keeps the
     grade (resolved or not) next to the new fields."""
-    base, response_model, config_model, server_model, task = ENTRIES[entry]
+    base_module, base_name, entry_module, entry_name, task = ENTRIES[entry]
+    base = getattr(base_module, f"{base_name}ResourcesServer")
+    response_model = getattr(base_module, f"{base_name}VerifyResponse")
+    config_model = getattr(entry_module, f"SweToolswap{entry_name}Config")
+    server_model = getattr(entry_module, f"SweToolswap{entry_name}ResourcesServer")
 
     async def grade(self, request, body):
         return response_model.model_validate(
@@ -376,8 +394,8 @@ def test_entry_verify_route_returns_the_grade_and_the_unoffered_tool_calls(monke
         )
 
     monkeypatch.setattr(base, "verify", grade)
-    # swemer_v1 reads the global config at start; without one it would parse pytest's own arguments.
-    monkeypatch.setattr(swemer_v1_app, "get_global_config_dict", dict)
+    # a server may read the global config at start; without one it would parse pytest's own arguments.
+    monkeypatch.setattr(base_module, "get_global_config_dict", dict)
     config = config_model(
         host="0.0.0.0", port=8080, entrypoint="", name="swe_toolswap", sandbox_provider="docker", sandbox_config={}
     )
