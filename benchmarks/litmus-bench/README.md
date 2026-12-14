@@ -64,6 +64,9 @@ BioNeMo-SynClaw installation or database.
 Use the same benchmark selector for preparation and evaluation. This example
 runs all four tiers.
 
+Because `--limit` selects the first tasks in the combined dataset and can skip
+entire tiers, use `--task-ids-file` instead for a smoke test across tiers.
+
 ```bash
 gym eval run \
   --benchmark litmus-bench \
