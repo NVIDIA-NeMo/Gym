@@ -266,14 +266,23 @@ def test_training_sources_use_release_layout_and_combined_license(config_name: s
     assert dataset.license == "CC-BY-SA-4.0 AND LicenseRef-OpenMDW-1.1"
 
 
+SUBSET_PREPARERS = {
+    "tier12": "prepare_tier12",
+    "direct": "prepare_adme_direct",
+    "analogue": "prepare_adme_analogue",
+    "comparison": "prepare_adme_comparison",
+    "tier7": "prepare_tier7",
+}
+
+
 @pytest.mark.parametrize("subset", ["tier12", "direct", "analogue", "comparison"])
-def test_subset_config_uses_shared_preparation(subset: str) -> None:
+def test_subset_config_uses_its_own_preparation(subset: str) -> None:
     name = "config_tier12" if subset == "tier12" else f"config_adme_{subset}"
     config = OmegaConf.load(BENCHMARK_DIR / f"{name}.yaml")
     benchmark = BenchmarkConfig.from_config_path(BENCHMARK_DIR / f"{name}.yaml", strict=False)
-    assert config.prepare_script_args.subset == subset
+    assert "prepare_script_args" not in config
     assert benchmark is not None
-    assert benchmark.dataset.prepare_script == Path("benchmarks/litmus-bench/prepare.py")
+    assert benchmark.dataset.prepare_script == Path(f"benchmarks/litmus-bench/{SUBSET_PREPARERS[subset]}.py")
     assert benchmark.dataset.jsonl_fpath.name == prepare_module._output_filename(subset)
     assert benchmark.num_repeats == 5
     manifest = EnvironmentManifest.model_validate(
@@ -353,17 +362,23 @@ def test_tier7_uses_synclaw_project_and_agent():
     assert manifest.resources_server == "synclaw"
 
 
-@pytest.mark.parametrize("other_config", ["config_tier12.yaml", "config_adme_direct.yaml"])
-def test_tier7_prepares_with_args_of_another_subset_config(monkeypatch, other_config: str) -> None:
-    # One run that prepares Tier 7 and another subset passes the other config's prepare_script_args to both.
-    tier7_module = importlib.import_module("benchmarks.litmus-bench.prepare_tier7")
+@pytest.mark.parametrize("subset", sorted(SUBSET_PREPARERS))
+def test_subset_preparer_ignores_subset_of_another_benchmark(monkeypatch, subset: str) -> None:
+    # Gym passes a run's top-level prepare_script_args to every benchmark it prepares, whoever set them.
+    module = importlib.import_module(f"benchmarks.litmus-bench.{SUBSET_PREPARERS[subset]}")
     calls = []
-    monkeypatch.setattr(tier7_module, "prepare_subset", lambda **kwargs: calls.append(kwargs) or Path("out.jsonl"))
-    args = OmegaConf.to_container(OmegaConf.load(BENCHMARK_DIR / other_config).prepare_script_args)
-    assert args["subset"] != "tier7"
+    monkeypatch.setattr(module, "prepare_subset", lambda **kwargs: calls.append(kwargs) or Path("out.jsonl"))
 
-    assert tier7_module.prepare(**args, source_dir="/src") == Path("out.jsonl")
-    assert calls == [{"subset": "tier7", "source_dir": "/src"}]
+    assert module.prepare(subset="other", source_dir="/src") == Path("out.jsonl")
+    assert calls == [{"subset": subset, "source_dir": "/src"}]
+    assert module.is_prepared_data_current is prepare_module.is_prepared_data_current
+
+
+def test_only_default_config_uses_shared_preparation() -> None:
+    configs = sorted(BENCHMARK_DIR.glob("config*.yaml"))
+    shared = [path.name for path in configs if "litmus-bench/prepare.py" in path.read_text()]
+    assert shared == ["config.yaml"]
+    assert not [path.name for path in configs if "prepare_script_args" in path.read_text()]
 
 
 def test_direct_preparation_checks_but_never_dispatches_tier7(monkeypatch, tmp_path):

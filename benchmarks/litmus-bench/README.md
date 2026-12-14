@@ -28,11 +28,11 @@ messages. `metadata.synclaw.subset` identifies the Tier 7 source subset.
 # Omit the second benchmark for direct questions only.
 gym eval prepare --benchmark litmus-bench --benchmark litmus-bench/config_tier7
 
-# Optional individual subsets:
-gym eval prepare --config benchmarks/litmus-bench/config_tier12.yaml
-gym eval prepare --config benchmarks/litmus-bench/config_adme_direct.yaml
-gym eval prepare --config benchmarks/litmus-bench/config_adme_analogue.yaml
-gym eval prepare --config benchmarks/litmus-bench/config_adme_comparison.yaml
+# Optional individual subsets, in one run or separately:
+gym eval prepare --benchmark litmus-bench/config_tier12 \
+    --benchmark litmus-bench/config_adme_direct \
+    --benchmark litmus-bench/config_adme_analogue \
+    --benchmark litmus-bench/config_adme_comparison
 ```
 
 Preparation downloads the held-out file, verifies its SHA-256, row count, schema,

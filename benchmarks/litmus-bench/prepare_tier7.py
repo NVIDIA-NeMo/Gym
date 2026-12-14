@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Prepare Tier 7 independently of the direct-answer subsets in the same run."""
+"""Prepare Tier 7, so it needs no prepare_script_args shared with other benchmarks in the run."""
 
 from pathlib import Path
 
