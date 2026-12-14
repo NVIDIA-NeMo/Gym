@@ -56,7 +56,10 @@ vLLM tool-call parser), whether its chat template has a reasoning switch and wha
 whether its repository ships a `generation_config.json`.
 
 Take sampling or reasoning settings from a card sentence only when it ties them to evaluation or named
-benchmarks (a "recommended sampling" table, "for evaluation use ..."). A quickstart or usage snippet is one
+benchmarks (a "recommended sampling" table, "for evaluation use ..."), and only for the benchmark and reasoning
+mode you are reproducing. A setting reported for one benchmark stays scoped to that benchmark and never becomes the
+server default for others (Qwen3.6-27B reports temperature 1.0 for Terminal-Bench 2.0 and 0.6 for QwenClawBench).
+A sampling field with no applicable recommendation keeps the checkpoint default. A quickstart or usage snippet is one
 example call: do not read sampling, a token limit or the reasoning switch from it. Say in your notes where
 each value came from.
 
@@ -75,9 +78,12 @@ sees no tool call, and every rollout ends in a format error and scores 0.0.
 ## 2. Write the policy service
 
 Write everything site-specific (images, paths, account, partition, hosts) as `${oc.env:VAR}` and
-export the variables before you submit. The serving image must match the GPU nodes: an ARM64 cluster (Grace, GB200,
-GB300) or a newer compute capability needs an image built for it. Check a node (`uname -m`,
-`nvidia-smi --query-gpu=compute_cap --format=csv`) and do not copy an image tag from a recipe for other hardware. Fill the angle-bracket values first: a placeholder does not
+export the variables before you submit. The serving image must match the GPU nodes. Check on a GPU node in the
+target partition, not the login node, which can have a different CPU architecture or no GPU: the image's
+architecture must match `uname -m` (an ARM64 cluster such as Grace, GB200 or GB300 needs an arm64 image), and its
+vLLM and CUDA build must support the GPU's `nvidia-smi --query-gpu=compute_cap --format=csv`, natively or through
+forward-compatible PTX ([CUDA compatibility guide](https://docs.nvidia.com/cuda/blackwell-compatibility-guide/index.html#application-compatibility-on-blackwell-architecture)).
+Do not copy an image tag from a recipe for other hardware. Fill the angle-bracket values first: a placeholder does not
 validate. This is the smallest config that resolves and runs:
 
 ```yaml
