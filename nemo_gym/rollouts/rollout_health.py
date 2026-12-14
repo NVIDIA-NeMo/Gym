@@ -635,23 +635,24 @@ def _response_population(scope_complete: bool, bindings: Any) -> dict[str, list[
 
 
 # The agent outcomes that name the limit which ended a run: the run's time limit, the harness's own cap on steps, a
-# model reply that stopped at its output-token limit, and a full context window.
+# model reply that stopped at its output-token limit, and a full context window. Each is the model's own result: the
+# shared failure classification, which recovery applies, puts every one of them in the `model` class.
 _LIMIT_OUTCOME_KINDS = (AGENT_TIMEOUT, AGENT_LIMIT, MODEL_OUTPUT_LIMIT, MODEL_CONTEXT_LIMIT)
 
 
 def _agent_outcome_stats(digests: list[RolloutDigest]) -> dict[str, Any]:
     """``run.stats.agent_outcomes``: the rollouts by the failure kind in their agent outcome.
 
-    The agent outcome is the only evidence read: the response's status never counts. ``ended_on_limit`` is the one
-    number for the rollouts a limit ended. The kinds that name a limit are always listed, so a run that hit none of
-    them reports zeros; any other kind is listed once a rollout reports it.
+    The agent outcome is the only evidence read: the response's status never counts. ``ended_on_limit`` holds the
+    rollouts a limit ended: their total, and one count for each kind that names a limit, zero included, so the
+    section itself says which kinds the total is made of. ``by_failure_kind`` lists every kind a rollout reported.
     """
-    by_kind = Counter(dict.fromkeys(_LIMIT_OUTCOME_KINDS, 0))
-    by_kind.update(digest.agent_outcome_kind for digest in digests if digest.agent_outcome_kind is not None)
+    by_kind = Counter(digest.agent_outcome_kind for digest in digests if digest.agent_outcome_kind is not None)
+    limits = {kind: by_kind[kind] for kind in sorted(_LIMIT_OUTCOME_KINDS)}
     return {
         "rollouts": len(digests),
         "reported": by_kind.total(),
-        "ended_on_limit": sum(by_kind[kind] for kind in _LIMIT_OUTCOME_KINDS),
+        "ended_on_limit": {"total": sum(limits.values()), **limits},
         "by_failure_kind": dict(sorted(by_kind.items())),
     }
 
