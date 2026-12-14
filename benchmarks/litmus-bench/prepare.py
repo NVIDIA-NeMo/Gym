@@ -26,12 +26,12 @@ HF_DATASET = "nvidia/Nemotron-RL-litmus-bench-v0.3"
 RELEASE_FILE = (
     "validation.jsonl",
     3056,
-    "d4c60c2e4dd1513af65ae3c47d42117d3ffa3d4ea8e62cc79441df9913cdd210",  # pragma: allowlist secret
+    "245d77151e003b87eee02851bc242e4528590407b1fac6ef440edf75e39e452f",  # pragma: allowlist secret
 )
 TRAIN_FILE = (
     "train.jsonl",
     94335,
-    "44ecddf5dc765119683eb46e795fd21ba699e9fa781e028d9ca5f86bedefc25c",  # pragma: allowlist secret
+    "db68489bc6b295476f68aa799dbda1948374833db85e5ff108be60fd592cfdb6",  # pragma: allowlist secret
 )
 TIER7 = "tier7_synclaw"
 TRAIN_COUNTS = {
@@ -56,7 +56,7 @@ REQUIRED_FIELDS = frozenset(
         "responses_create_params",
         "expected_answer",
         "answer_type",
-        "output_regex",
+        "task_config",
         "property",
         "method",
         "metadata",
@@ -84,6 +84,9 @@ def _validate_row(row: Mapping[str, Any], row_number: int) -> None:
             raise _row_error(row_number, "input messages must be objects")
         if not isinstance(message.get("role"), str) or not isinstance(message.get("content"), str):
             raise _row_error(row_number, "input messages must have string role and content")
+    config = row["task_config"]
+    if not isinstance(config, Mapping):
+        raise _row_error(row_number, "task_config must be an object")
     metadata = row["metadata"]
     if not isinstance(metadata, Mapping):
         raise _row_error(row_number, "metadata must be an object")
@@ -95,7 +98,7 @@ def _validate_row(row: Mapping[str, Any], row_number: int) -> None:
     if row["question_family"] == TIER7:
         if not isinstance(row["expected_answer"], str) or not row["expected_answer"]:
             raise _row_error(row_number, "expected a canonical target SMILES")
-        if (row["method"], row["answer_type"], row["output_regex"]) != ("agentic", "string", None):
+        if (row["method"], row["answer_type"]) != ("agentic", "string"):
             raise _row_error(row_number, "expected a Tier 7 pathway task without regex extraction")
         if [msg["role"] for msg in messages] != ["system", "user"]:
             raise _row_error(row_number, "expected system and user messages")
@@ -104,17 +107,18 @@ def _validate_row(row: Mapping[str, Any], row_number: int) -> None:
             raise _row_error(row_number, "expected metadata.synclaw for v0.1.1")
         if settings.get("stock") != "eMolecules 2026-12-01 and common reagents":
             raise _row_error(row_number, "unexpected SynClaw stock")
+        if not settings.get("prompt_fingerprint"):
+            raise _row_error(row_number, "missing metadata.synclaw.prompt_fingerprint")
         for key in (
             "target_smiles",
-            "prompt_fingerprint",
             "excluded_tools",
             "max_turns",
             "max_tool_calls",
             "max_model_len",
             "max_tokens",
         ):
-            if settings.get(key) is None:
-                raise _row_error(row_number, f"missing metadata.synclaw.{key}")
+            if config.get(key) is None:
+                raise _row_error(row_number, f"missing task_config.{key}")
         return
 
     if "tools" in params and (not isinstance(params["tools"], list) or params["tools"]):
@@ -137,11 +141,13 @@ def _validate_row(row: Mapping[str, Any], row_number: int) -> None:
     if row["answer_type"] == "bool" and expected_answer not in {0, 1}:
         raise _row_error(row_number, "bool expected_answer must be 0 or 1")
 
-    for field in ("dataset", "question_license", "property", "output_regex", "question_family"):
+    for field in ("dataset", "question_license", "property", "question_family"):
         if not isinstance(row[field], str) or not row[field]:
             raise _row_error(row_number, f"{field} must be a non-empty string")
+    if not isinstance(config.get("output_regex"), str) or not config["output_regex"]:
+        raise _row_error(row_number, "task_config.output_regex must be a non-empty string")
     try:
-        pattern = re.compile(row["output_regex"])
+        pattern = re.compile(config["output_regex"])
     except re.error as exc:
         raise _row_error(row_number, f"invalid output_regex: {exc}") from exc
     if pattern.groups != 1:
@@ -155,24 +161,22 @@ def _synclaw_task(row: dict[str, Any]) -> dict[str, Any]:
     from resources_servers.synclaw.dataset import dataset_row
     from resources_servers.synclaw.task_data import TASK_BUDGET_FIELDS
 
-    settings = row["metadata"]["synclaw"]
-    if settings["prompt_fingerprint"] != PROMPT_FINGERPRINT:
+    config = row["task_config"]
+    if row["metadata"]["synclaw"]["prompt_fingerprint"] != PROMPT_FINGERPRINT:
         raise ValueError(f"SynClaw prompt fingerprint mismatch for {row['uuid']}")
     task = {
         "task_id": row["uuid"],
         "system_prompt": DEFAULT_SYSTEM_PROMPT,
-        "question": DEFAULT_PROMPT_TEMPLATE.format(target_smiles=settings["target_smiles"]),
+        "question": DEFAULT_PROMPT_TEMPLATE.format(target_smiles=config["target_smiles"]),
         "canonical_target_smiles": row["expected_answer"],
-        **{
-            key: settings[key]
-            for key in ("target_smiles", "excluded_tools", "prompt_fingerprint", *TASK_BUDGET_FIELDS)
-        },
+        "prompt_fingerprint": PROMPT_FINGERPRINT,
+        **{key: config[key] for key in ("target_smiles", "excluded_tools", *TASK_BUDGET_FIELDS)},
     }
     prepared = dataset_row(task, agent_name="synclaw_agent")
     if prepared["responses_create_params"]["input"] != row["responses_create_params"]["input"]:
         raise ValueError(f"SynClaw prompt does not match target and budgets for {row['uuid']}")
     # Gym aggregates each top-level scalar as a single type. A budget may be an
-    # integer or "inf". Keep it in agent_context and metadata, where it is consumed.
+    # integer or "inf". Keep it in agent_context and task_config, where it is consumed.
     for field in TASK_BUDGET_FIELDS:
         del prepared[field]
     # dataset_row adds a standalone agent binding. The benchmark config selects the agent.
@@ -199,7 +203,6 @@ def _validated_rows(
         seen_uuids.add(uuid)
         family = row["question_family"]
         counts[family] += 1
-        # Gym routes by the declaring dataset. Never trust a published agent name.
         row["task_id"] = uuid
         yield row
     if counts.total() != expected_rows:
@@ -211,6 +214,11 @@ def _validated_rows(
 def _render_row(row: dict[str, Any]) -> str:
     if row["question_family"] == TIER7:
         row = _synclaw_task(row)
+    else:
+        config = row["task_config"]
+        row["output_regex"] = config["output_regex"]
+        if "match" in config:
+            row["match"] = config["match"]
     return json.dumps(row, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n"
 
 

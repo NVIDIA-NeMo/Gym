@@ -33,8 +33,10 @@ def _source_row(*, uuid: str = "litmus-1", answer: float | str = 1.9231974) -> d
         "responses_create_params": {"input": [{"role": "user", "content": "Predict the property. Answer: number"}]},
         "expected_answer": answer,
         "answer_type": "float",
-        "output_regex": r"Answer:\s*([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)",
-        "match": {"rule": "abs_window", "abs_tol": 0.3},
+        "task_config": {
+            "output_regex": r"Answer:\s*([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)",
+            "match": {"rule": "abs_window", "abs_tol": 0.3},
+        },
         "property": "LOG HLM_CLint (mL/min/kg)",
         "method": "direct",
         "uuid": uuid,
@@ -70,8 +72,9 @@ def test_prepare_downloads_release_and_preserves_scoring_and_provenance(monkeypa
         _source_row(uuid="string", answer=" Paris "),
     ]
     rows[1]["answer_type"] = "bool"
-    rows[1].pop("match")
-    rows[2].update(answer_type="string", output_regex=r"Answer:\s*(.+)", match={"rule": "string_eq"})
+    rows[1]["task_config"].pop("match")
+    rows[2]["answer_type"] = "string"
+    rows[2]["task_config"].update(output_regex=r"Answer:\s*(.+)", match={"rule": "string_eq"})
     calls = _patch_release(monkeypatch, tmp_path, rows)
 
     output_path = prepare_module.prepare()
@@ -91,7 +94,7 @@ def test_prepare_downloads_release_and_preserves_scoring_and_provenance(monkeypa
     )
     prepared = [json.loads(line) for line in first_content.splitlines()]
     for source, result in zip(rows, prepared):
-        expected = source | {"task_id": source["uuid"]}
+        expected = source | source["task_config"] | {"task_id": source["uuid"]}
         assert result == expected
     assert prepared[0]["expected_answer"] == 1.9231974
     assert "match" not in prepared[1]
@@ -101,7 +104,9 @@ def test_prepare_downloads_release_and_preserves_scoring_and_provenance(monkeypa
 @pytest.mark.parametrize(
     ("mutate", "error"),
     [
-        (lambda row: row.pop("output_regex"), "missing required fields"),
+        (lambda row: row.pop("task_config"), "missing required fields"),
+        (lambda row: row.update(task_config=None), "task_config must be an object"),
+        (lambda row: row["task_config"].pop("output_regex"), "task_config.output_regex"),
         (lambda row: row.update(method="mcp-python"), "method must be 'direct'"),
         (lambda row: row["responses_create_params"].update(tools=[{"type": "function"}]), "must not expose tools"),
         (lambda row: row.update(expected_answer=float("nan")), "finite and numeric"),
@@ -110,8 +115,8 @@ def test_prepare_downloads_release_and_preserves_scoring_and_provenance(monkeypa
         (lambda row: row.update(answer_type="string"), "expected_answer must be a string"),
         (lambda row: row.update(expected_answer="1.5"), "finite and numeric"),
         (lambda row: row.update(answer_type="bool", expected_answer=2), "must be 0 or 1"),
-        (lambda row: row.update(output_regex="("), "invalid output_regex"),
-        (lambda row: row.update(output_regex="(one)(two)"), "exactly one capture group"),
+        (lambda row: row["task_config"].update(output_regex="("), "invalid output_regex"),
+        (lambda row: row["task_config"].update(output_regex="(one)(two)"), "exactly one capture group"),
         (lambda row: row.pop("uuid"), "uuid"),
     ],
 )
@@ -187,11 +192,11 @@ async def test_prepared_rows_keep_verifier_semantics(answer_type, expected, matc
     row = _source_row(answer=expected)
     row["answer_type"] = answer_type
     if answer_type == "string":
-        row["output_regex"] = r"Answer:\s*(.+)"
+        row["task_config"]["output_regex"] = r"Answer:\s*(.+)"
     if match is None:
-        row.pop("match")
+        row["task_config"].pop("match")
     else:
-        row["match"] = match
+        row["task_config"]["match"] = match
     prepared = json.loads(prepare_module._render_rows([row], expected_rows=1))
     server = LitmusAgentResourcesServer(
         config=LitmusAgentConfig(host="127.0.0.1", port=8080, entrypoint=""),
@@ -278,10 +283,10 @@ def test_subset_config_uses_shared_preparation(subset: str) -> None:
 
 def test_subset_filters_by_family_and_preserves_rows_without_match(monkeypatch, tmp_path) -> None:
     direct = _source_row(uuid="direct")
-    direct.pop("match")
+    direct["task_config"].pop("match")
     comparison = _source_row(uuid="comparison", answer=1)
     comparison.update(question_family="tier5_admet_comparison", answer_type="bool")
-    comparison.pop("match")
+    comparison["task_config"].pop("match")
     _patch_release(monkeypatch, tmp_path, [direct, comparison])
     monkeypatch.setattr(
         prepare_module,
@@ -293,7 +298,7 @@ def test_subset_filters_by_family_and_preserves_rows_without_match(monkeypatch, 
     )
     for subset, source in [("direct", direct), ("comparison", comparison)]:
         output = prepare_module.prepare(subset=subset)
-        expected = source | {"task_id": source["uuid"]}
+        expected = source | source["task_config"] | {"task_id": source["uuid"]}
         assert json.loads(output.read_text()) == expected
         assert prepare_module.is_prepared_data_current(output)
 
@@ -344,11 +349,11 @@ def test_tier7_uses_synclaw_project_and_agent():
 def test_direct_preparation_checks_but_never_dispatches_tier7(monkeypatch, tmp_path):
     direct = _source_row()
     tier7 = _source_row(uuid="route", answer="CCO")
-    tier7.update(question_family="tier7_synclaw", method="agentic", answer_type="string", output_regex=None)
+    tier7.update(question_family="tier7_synclaw", method="agentic", answer_type="string")
     tier7["metadata"]["synclaw"] = {"synclaw_version": "v0.1.1", "stock": "eMolecules 2026-12-01 and common reagents"}
-    tier7["metadata"]["synclaw"].update(
+    tier7["metadata"]["synclaw"]["prompt_fingerprint"] = "fixture"
+    tier7["task_config"] = dict(
         target_smiles="CCO",
-        prompt_fingerprint="fixture",
         excluded_tools=[],
         max_turns=2,
         max_tool_calls=3,

@@ -17,8 +17,10 @@ def test_prepared_rows_carry_the_source_uuid_as_task_id() -> None:
             "responses_create_params": {"input": [{"role": "user", "content": "Answer: number"}]},
             "expected_answer": 1.5,
             "answer_type": "float",
-            "output_regex": r"Answer:\s*([-+]?\d*\.?\d+)",
-            "match": {"rule": "abs_window", "abs_tol": 0.3},
+            "task_config": {
+                "output_regex": r"Answer:\s*([-+]?\d*\.?\d+)",
+                "match": {"rule": "abs_window", "abs_tol": 0.3},
+            },
             "property": "LOG HLM_CLint (mL/min/kg)",
             "method": "direct",
             "uuid": uuid,

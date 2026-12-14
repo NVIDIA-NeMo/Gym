@@ -24,7 +24,11 @@ def _source():
         "method": "agentic",
         "answer_type": "string",
         "expected_answer": "CCO",
-        "output_regex": None,
+        "task_config": {
+            "target_smiles": "OCC",
+            "excluded_tools": ["similarity"],
+            **dict.fromkeys(TASK_BUDGET_FIELDS, "inf"),
+        },
         "property": "retrosynthesis",
         "responses_create_params": {
             "input": [
@@ -35,12 +39,9 @@ def _source():
         "metadata": {
             "sources": [{"dataset": "fixture"}],
             "synclaw": {
-                "target_smiles": "OCC",
                 "prompt_fingerprint": PROMPT_FINGERPRINT,
-                "excluded_tools": ["similarity"],
                 "stock": "eMolecules 2026-12-01 and common reagents",
                 "synclaw_version": "v0.1.1",
-                **dict.fromkeys(TASK_BUDGET_FIELDS, "inf"),
             },
         },
     }
@@ -66,7 +67,7 @@ def test_training_routes_and_reproduces_synclaw_context(tmp_path, monkeypatch):
         uuid="direct",
         question_family="tier1_rdkit",
         method="direct",
-        output_regex="(.+)",
+        task_config={"output_regex": "(.+)"},
         metadata={"sources": [{"dataset": "fixture"}]},
     )
     payload = (json.dumps(row) + "\n" + json.dumps(direct) + "\n").encode()
@@ -84,6 +85,7 @@ def test_training_routes_and_reproduces_synclaw_context(tmp_path, monkeypatch):
     assert task.canonical_target_smiles == "CCO"
     assert context.excluded_tools == ["similarity"]
     assert prepared["responses_create_params"] == row["responses_create_params"]
+    assert "output_regex" not in prepared
     assert "agent_ref" not in prepared
     for key in TASK_BUDGET_FIELDS:
         assert getattr(context, key) == "inf"
@@ -92,6 +94,6 @@ def test_training_routes_and_reproduces_synclaw_context(tmp_path, monkeypatch):
 
 def test_prompt_must_agree_with_task_budget():
     row = _source()
-    row["metadata"]["synclaw"]["max_turns"] = 2
+    row["task_config"]["max_turns"] = 2
     with pytest.raises(ValueError, match="prompt does not match"):
         litmus._render_rows([row], expected_rows=1)

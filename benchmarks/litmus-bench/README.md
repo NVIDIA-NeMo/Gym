@@ -16,11 +16,11 @@ Select both benchmarks to evaluate the full release. For training data, see
 | Tier 5 ADME comparison | `tier5_admet_comparison` | 100 | `config_adme_comparison.yaml` |
 | Tier 7 | `tier7_synclaw` | 1,000 | `config_tier7.yaml` |
 
-Preparation copies each top-level `uuid` to `task_id`.
-Gym routes each prepared dataset to its configured agent. Direct questions keep
-their answer extraction and matching rules. For Tier 7, preparation checks the
-published messages against the target and budgets in `metadata.synclaw` and
-builds the agent context. The verifier scores submitted pathways against the target.
+Gym uses each question's `uuid` as its `task_id` and routes it to the configured
+agent. For direct answers, Gym reads `output_regex` and the optional `match`
+rule from `task_config`. For Tier 7, it uses the target, tool exclusions and
+budgets in `task_config` to build the agent context and check the published
+messages. `metadata` records provenance.
 
 ## Prepare
 
