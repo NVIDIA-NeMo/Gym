@@ -24,7 +24,7 @@ from nemo_gym.config.config_types import ConfigError
 from nemo_gym.eval.comparison.report import render_key_metrics_tables, render_markdown
 from nemo_gym.eval.comparison.runner import build_comparison_result
 from nemo_gym.eval.comparison.schema import ComparisonConfig
-from nemo_gym.eval.comparison.selection import expected_selection_bias
+from nemo_gym.eval.comparison.statistics.selection_bias import expected_selection_bias
 from nemo_gym.utils.path_utils import aggregate_metrics_path_for
 from tests.unit_tests.eval.test_comparison_pooling import METRIC, _entry, _write_run
 
