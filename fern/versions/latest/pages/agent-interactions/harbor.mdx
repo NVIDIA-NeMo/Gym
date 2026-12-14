@@ -241,7 +241,7 @@ under it. Harbor, on a provider that can switch policies, applies `[agent]` arou
 step of a multi-step task must therefore come out with the same network, and a shared verifier must ask for the
 agent's network (set the same `network_mode` and `allowed_hosts` in `[verifier]`, or verify separately); the loader
 refuses the task otherwise. Networks compare by the policy they make: the order of hosts, their case, one trailing
-dot and how an IP address is written do not matter, and an `allowlist` without hosts is `no-network`. A separate verifier gets a sandbox with its own network.
+dot and how an IP address is written do not matter, and an `allowlist` without hosts is `no-network`. A separate verifier gets a sandbox with its own network, each separate step of a multi-step task one of its own.
 
 The task cannot name what the harness needs in the sandbox, so the policy also allows these hosts, on every port:
 

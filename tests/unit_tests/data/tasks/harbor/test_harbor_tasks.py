@@ -2700,13 +2700,8 @@ SHARED_MISMATCH = "verifies in the agent's sandbox (shared mode)"
         ("verifier", 'network_mode = "allowlist"', SHARED_MISMATCH),
         *[
             (section, 'allowed_hosts = ["example.org"]', "allowed_hosts is only valid when network_mode='allowlist'")
-            for section in ("environment", "agent", "verifier")
+            for section in ("environment", "agent", "verifier", "verifier.environment")
         ],
-        (
-            "verifier.environment",
-            'allowed_hosts = ["a.org"]',
-            "verifier.environment network restrictions are not supported yet",
-        ),
     ],
 )
 def test_loader_refuses_network_policies_it_cannot_apply_as_harbor_does(tmp_path, section, policy, message):
@@ -3000,17 +2995,16 @@ VERIFIER_IMAGE_TABLE = '\n[verifier.environment]\ndocker_image = "org/verifier:1
 def test_a_verifier_environments_restriction_is_the_separate_verifiers_network(tmp_path, restriction, network):
     """A separate verifier with no `[verifier]` policy runs under its `[verifier.environment]` baseline, as Harbor
     resolves it, so a restriction there (`allow_internet = false` in upstream tasks) is the verifier's network rather
-    than a refusal: the loader moves it to `[verifier]`, which the server applies to the verifier's sandbox alone, and
-    leaves the environment public. No dataset override is involved, so any task name loads this way."""
+    than a refusal: the server applies it to the verifier's sandbox alone. No dataset override is involved, so any
+    task name loads this way."""
     toml = SEPARATE_VERIFIER_TOML + VERIFIER_IMAGE_TABLE + restriction + "\n"
     task = load_task(write_task(tmp_path / "any-task", toml=toml))
     verifier = task.config.verifier
     assert not task.config.is_shared_verifier
-    assert (verifier.network_mode, verifier.allowed_hosts) == network
-    assert (verifier.environment.network_mode, verifier.environment.allowed_hosts) == ("public", None)
-    assert verifier.environment.docker_image == "org/verifier:1"
+    assert task.config.verifier_network(separate=True) == PhaseNetwork.of(*network)
+    assert verifier.network_mode is None and verifier.environment.docker_image == "org/verifier:1"
     # The agent's environment is untouched.
-    assert (task.config.environment.network_mode, task.config.environment.allowed_hosts) == ("public", None)
+    assert task.config.agent_network() == PhaseNetwork("public")
 
 
 PYPI_ALLOWLIST = 'network_mode = "allowlist"\nallowed_hosts = ["pypi.org"]'
@@ -3044,9 +3038,9 @@ def test_an_explicit_verifier_policy_must_be_its_restricted_environments(tmp_pat
         with pytest.raises(HarborTaskError, match=r"differs from the restricted \[verifier\.environment\] one"):
             load_task(folder)
         return
-    verifier = load_task(folder).config.verifier
-    assert (verifier.network_mode, verifier.allowed_hosts) == network
-    assert (verifier.environment.network_mode, verifier.environment.allowed_hosts) == ("public", None)
+    config = load_task(folder).config
+    assert (config.verifier.network_mode, config.verifier.allowed_hosts) == network
+    assert config.verifier_network(separate=True) == PhaseNetwork.of(*network)
 
 
 @pytest.mark.parametrize(
@@ -3072,18 +3066,18 @@ def test_each_tables_allowed_hosts_are_checked_against_its_own_mode_before_inher
         load_task(folder)
 
 
-def test_a_verifier_environments_restriction_with_steps_or_stray_hosts_is_still_refused(tmp_path):
-    """A multi-step task's steps resolve their own verifier environments, so its task-level `[verifier.environment]`
-    restriction is not moved to `[verifier]` and stays refused, as the steps' own are; so are `allowed_hosts` there
-    without an allowlist."""
+def test_a_multi_step_tasks_verifier_environment_restriction_is_each_inheriting_steps_network(tmp_path):
+    """A step without a `[steps.verifier.environment]` verifies in the task's `[verifier.environment]`, network
+    included (Harbor's `resolve_effective_verifier_env_config`), so a restriction there is the network of that step's
+    separate verifier; a step with its own environment runs under that one instead. The agent's network is untouched."""
     restricted = SEPARATE_VERIFIER_TOML + VERIFIER_IMAGE_TABLE + "allow_internet = false\n"
-    steps = _with_steps(write_task(tmp_path / "steps", toml=restricted + '\n[[steps]]\nname = "plan"\n'), ["plan"])
-    hosts = write_task(
-        tmp_path / "hosts", toml=SEPARATE_VERIFIER_TOML + VERIFIER_IMAGE_TABLE + 'allowed_hosts = ["example.org"]\n'
-    )
-    for folder in (steps, hosts):
-        with pytest.raises(HarborTaskError, match="verifier.environment network restrictions are not supported yet"):
-            load_task(folder)
+    steps = '\n[[steps]]\nname = "plan"\n[[steps]]\nname = "build"\n' + STEP_GRADER_IMAGE
+    task = load_task(_with_steps(write_task(tmp_path / "steps", toml=restricted + steps), ["plan", "build"]))
+    plan, build = task.config.steps
+    assert [turn.verifier_mode for turn in task.turns] == ["separate", "separate"]
+    assert task.config.verifier_network(plan, separate=True) == PhaseNetwork("no-network")
+    assert task.config.verifier_network(build, separate=True) == PhaseNetwork("public")
+    assert {task.config.agent_network(step) for step in task.config.steps} == {PhaseNetwork("public")}
 
 
 def test_declared_sidecar_inputs_come_from_dataset_toml_and_are_plain_file_names(tmp_path):
@@ -3129,25 +3123,81 @@ def _with_steps(root: Path, names: list[str]) -> Path:
 STEP_GRADER_IMAGE = '[steps.verifier.environment]\ndocker_image = "org/grader:1"\n'
 
 
-@pytest.mark.parametrize("restriction", ['network_mode = "no-network"', 'allowed_hosts = ["pypi.org"]'])
-def test_loader_refuses_a_step_verifier_environment_network_restriction(tmp_path, restriction):
-    """Round 38 review (P1): a `[steps.verifier.environment]` with a `docker_image` and `network_mode = "no-network"`
-    loaded and reached the verifier sandbox's creation with no egress policy, dropping the restriction the task asked
-    for, where the same restriction on `[verifier.environment]` is refused. The step's environment is checked like the
-    task's now; without the restriction the step loads in separate mode with its own image."""
-    steps = f'\n[[steps]]\nname = "plan"\n{STEP_GRADER_IMAGE}{restriction}\n'
-    with pytest.raises(
-        HarborTaskError, match="steps.plan.verifier.environment network restrictions are not supported"
-    ):
-        load_task(_with_steps(write_task(tmp_path / "restricted", toml=HELLO_TOML + steps), ["plan"]))
-    task = load_task(
-        _with_steps(
-            write_task(tmp_path / "plain", toml=HELLO_TOML + '\n[[steps]]\nname = "plan"\n' + STEP_GRADER_IMAGE),
-            ["plan"],
-        )
+@pytest.mark.parametrize(
+    ("policy", "network"),
+    [
+        ('network_mode = "no-network"', PhaseNetwork("no-network")),
+        ('network_mode = "allowlist"\nallowed_hosts = ["pypi.org"]', PhaseNetwork("allowlist", ("pypi.org",))),
+    ],
+)
+def test_a_step_verifiers_restriction_is_that_steps_separate_verifiers_network(tmp_path, policy, network):
+    """`[steps.verifier]` sets one step's verifier network over the task's `[verifier]`, and a restriction on
+    `[steps.verifier.environment]` is the step's when neither names one, as Harbor resolves a step's verifier phase
+    (`_explicit_phase_policy`, `resolve_effective_verifier_env_config`). Both were refused at load. Each separate
+    step's verifier gets a sandbox of its own, so the steps may differ, and the agent's network is untouched."""
+    explicit = f'\n[[steps]]\nname = "plan"\n[steps.verifier]\n{policy}\n{STEP_GRADER_IMAGE}'
+    inherited = f'\n[[steps]]\nname = "build"\n{STEP_GRADER_IMAGE}{policy}\n'
+    plain = f'\n[[steps]]\nname = "ship"\n{STEP_GRADER_IMAGE}'
+    folder = write_task(tmp_path / "t", toml=HELLO_TOML + explicit + inherited + plain)
+    task = load_task(_with_steps(folder, ["plan", "build", "ship"]))
+    assert [(turn.verifier_mode, turn.verifier_image) for turn in task.turns] == [("separate", "org/grader:1")] * 3
+    networks = [task.config.verifier_network(step, separate=True) for step in task.config.steps]
+    assert networks == [network, network, PhaseNetwork("public")]
+    assert {task.config.agent_network(step) for step in task.config.steps} == {PhaseNetwork("public")}
+
+
+def test_a_step_verifiers_policy_must_be_its_restricted_environments(tmp_path):
+    """The rule for `[verifier]` next to a restricted `[verifier.environment]` holds for a step's tables, the step's
+    over the task's: an explicit policy that makes the environment's own policy loads (in any spelling), and one Harbor
+    would switch to only around grading is refused, naming both tables. So are `allowed_hosts` without an allowlist."""
+    restricted_environment = STEP_GRADER_IMAGE + 'network_mode = "allowlist"\nallowed_hosts = ["pypi.org"]\n'
+    step = '\n[[steps]]\nname = "plan"\n'
+
+    def folder(name: str, toml: str) -> Path:
+        return _with_steps(write_task(tmp_path / name, toml=toml), ["plan"])
+
+    same = '[steps.verifier]\nnetwork_mode = "allowlist"\nallowed_hosts = ["PyPI.org."]\n'
+    task = load_task(folder("same", HELLO_TOML + step + same + restricted_environment))
+    (plan,) = task.config.steps
+    assert task.config.verifier_network(plan, separate=True) == PhaseNetwork("allowlist", ("pypi.org",))
+
+    own = '[steps.verifier]\nnetwork_mode = "no-network"\n'
+    message = (
+        "the [steps.plan.verifier] network policy (no-network) differs from the restricted "
+        "[steps.plan.verifier.environment] one (allowlist ['pypi.org'])"
     )
-    (plan,) = task.turns
-    assert (plan.verifier_mode, plan.verifier_image) == ("separate", "org/grader:1")
+    with pytest.raises(HarborTaskError, match=re.escape(message)):
+        load_task(folder("own", HELLO_TOML + step + own + restricted_environment))
+
+    task_wide = HELLO_TOML.replace("[verifier]\n", '[verifier]\nnetwork_mode = "no-network"\n')
+    message = (
+        "the [verifier] network policy (no-network) differs from the restricted [steps.plan.verifier.environment]"
+    )
+    with pytest.raises(HarborTaskError, match=re.escape(message)):
+        load_task(folder("task-wide", task_wide + step + restricted_environment))
+
+    stray = STEP_GRADER_IMAGE + 'allowed_hosts = ["pypi.org"]\n'
+    message = "[steps.plan.verifier.environment] allowed_hosts is only valid when network_mode='allowlist'"
+    with pytest.raises(HarborTaskError, match=re.escape(message)):
+        load_task(folder("stray", HELLO_TOML + step + stray))
+
+
+def test_a_shared_steps_verifier_policy_must_be_the_agents(tmp_path):
+    """A step that verifies in the agent's sandbox runs under the agent's network, so its `[steps.verifier]` policy
+    loads only when it is the agent's (a task that restricts the verifier as it restricts the agent); another is
+    refused, naming the step."""
+    root = write_multi_step_task(tmp_path / "t")
+    toml = (root / "task.toml").read_text().replace("[environment]\n", '[environment]\nnetwork_mode = "no-network"\n')
+    plan = 'name = "01_plan"\n'
+    (root / "task.toml").write_text(toml.replace(plan, plan + '[steps.verifier]\nnetwork_mode = "no-network"\n'))
+    task = load_task(root)
+    assert [turn.verifier_mode for turn in task.turns] == ["shared", "shared"]
+    for step in task.config.steps:
+        assert task.config.verifier_network(step, separate=False) == task.config.agent_network(step)
+        assert task.config.agent_network(step) == PhaseNetwork("no-network")
+    (root / "task.toml").write_text(toml.replace(plan, plan + '[steps.verifier]\nnetwork_mode = "public"\n'))
+    with pytest.raises(HarborTaskError, match=re.escape("step '01_plan' verifies in the agent's sandbox")):
+        load_task(root)
 
 
 def test_a_task_wide_verifier_restriction_checks_the_steps_resolved_modes(tmp_path):

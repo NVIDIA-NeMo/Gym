@@ -6115,8 +6115,10 @@ class TestVerifierNetwork:
         assert (result.verifier_mode, result.verifier_network) == ("separate", network)
         (spec,) = specs
         assert spec.provider_options.get("network_policy") == policy
-        # The agent's own sandbox runs under the agent's (public) network.
+        # The agent's own sandbox runs under the agent's (public) network, whatever `[environment]` restricts: it keeps
+        # the internet where the provider would deny it by default.
         assert agent.network_policy is None
+        assert server._sandbox_spec(task, "/app").provider_options == {"network_policy": PUBLIC_NETWORK}
 
     # An allow-by-default deployment that denies one host.
     BLOCKING = {"defaultAction": "allow", "egress": [{"action": "deny", "target": "blocked.example"}]}
@@ -6189,6 +6191,25 @@ class TestVerifierNetwork:
         assert response.result is not None, response.failure
         assert response.result.verifier_network == "no-network"
         assert specs[0].provider_options["network_policy"] == {"defaultAction": "deny", "egress": []}
+
+    async def test_a_verifier_environments_own_allowlist_runs_under_deny_rules(self, tmp_path, monkeypatch):
+        """An allowlist on the verifier's own ``[verifier.environment]`` is the verifier's declaration, as a
+        ``[verifier]`` one is, so it is not checked against the deployment's deny rules either: only a network the
+        verifier takes from ``[environment]`` is."""
+        toml = SEPARATE_TOML.replace(
+            'docker_image = "org/verifier:1"\n',
+            'docker_image = "org/verifier:1"\nnetwork_mode = "allowlist"\nallowed_hosts = ["blocked.example"]\n',
+        )
+        server, task, _, _, specs, _ = self.prepared(
+            tmp_path, monkeypatch, toml=toml, sandbox_provider_options={"network_policy": self.BLOCKING}
+        )
+        response = await run_episode(server, task)
+        assert response.result is not None, response.failure
+        assert response.result.verifier_network == "allowlist"
+        assert specs[0].provider_options["network_policy"] == {
+            "defaultAction": "deny",
+            "egress": [{"action": "allow", "target": "blocked.example"}],
+        }
 
 
 class TestAgentNetwork:

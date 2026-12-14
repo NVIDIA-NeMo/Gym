@@ -191,8 +191,10 @@ sandbox. Unset, the separate verifier runs under its `[verifier.environment]`'s 
 `allow_internet = false` there), else `[environment]`'s, as Harbor's copy of `[environment]` does. Harbor starts a
 separate verifier under its `[verifier.environment]` policy and switches to `[verifier]`'s only around grading, while
 Gym applies one policy for the verifier sandbox's whole lifetime. So a task whose `[verifier].network_mode` differs
-from a restricted `[verifier.environment]` (`allowed_hosts` included) is refused at load, and so is a restriction on a
-multi-step task's `[verifier.environment]`. The episode fails at seed without OpenSandbox, or for an allowlist under a
+from a restricted `[verifier.environment]` (`allowed_hosts` included) is refused at load. A step of a multi-step task
+resolves its verifier's network the same way from its own tables over the task's; see
+[Verification per step](/main/data/task-folders/multi-step-tasks#verification-per-step). The
+episode fails at seed without OpenSandbox, or for an allowlist under a
 deny-by-default `sandbox_provider_options.network_policy`. It also fails there for an allowlist the separate verifier
 takes from `[environment]` when the deployment's `network_policy` has deny rules: the verifier's policy replaces the
 deployment's, so an allowed host could be one the deployment denies. A shared verifier runs in the agent's sandbox,

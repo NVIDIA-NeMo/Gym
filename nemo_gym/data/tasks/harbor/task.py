@@ -35,6 +35,7 @@ from nemo_gym.data.tasks.harbor.models import (
     HarborPhaseSettings,
     HarborTaskConfig,
     HarborTaskStep,
+    PhaseNetwork,
 )
 from nemo_gym.data.tasks.harbor.python_verifier import VERIFIER_FILE, python_verifier_for
 from nemo_gym.data.tasks.harbor.records import (
@@ -400,69 +401,34 @@ def read_instruction(path: Path) -> str:
     return "\n".join(lines)
 
 
-def _verifier_network_from_its_environment(path: Path, config: HarborTaskConfig) -> HarborTaskConfig:
-    """``config`` with a restriction on ``[verifier.environment]`` resolved into ``[verifier]``, as Harbor resolves it.
-
-    A ``[verifier.environment]`` makes verification separate. Harbor starts a separate verifier's sandbox under the
-    baseline of ``[verifier.environment]`` and switches to an explicit ``[verifier]`` policy only around grading
-    (``resolve_trial_network_plan``, ``Trial._phase_network_policy``); so ``allow_internet = false`` there alone leaves
-    the verifier without network throughout. Gym applies one policy for the verifier sandbox's whole lifetime, image
-    startup and health checks included: the ``[verifier]`` one, as the sandbox's egress policy at its creation (refused
-    at seed on a provider that cannot enforce one), reported as ``verifier_network``. So the environment's restriction
-    becomes the ``[verifier]`` policy when ``[verifier]`` names none, and the environment is left public. An explicit
-    ``[verifier]`` policy is kept only when it is the environment's (the same mode and ``allowed_hosts`` as written, so
-    Harbor makes no switch either); one Harbor would switch to around grading is refused rather than applied from the
-    sandbox's creation.
-
-    Each table's ``allowed_hosts`` is checked against its own ``network_mode`` first, so hosts on a ``[verifier]``
-    without an allowlist are refused rather than overwritten by the inherited policy. A multi-step task's steps resolve
-    their own verifier environments, so its ``[verifier.environment]`` is kept as written and a restriction there is
-    refused below.
-    """
-    verifier = config.verifier
-    environment = verifier.environment
-    if config.steps or environment is None or environment.network_mode == "public":
-        return config
-    for name, table in (("verifier", verifier), ("verifier.environment", environment)):
-        if table.allowed_hosts and table.network_mode != "allowlist":
-            raise HarborTaskError(f"{path}: [{name}] allowed_hosts is only valid when network_mode='allowlist'")
-    baseline = (environment.network_mode, list(environment.allowed_hosts or []))
-    explicit = (verifier.network_mode, list(verifier.allowed_hosts or []))
-    if verifier.network_mode is not None and explicit != baseline:
-        raise HarborTaskError(
-            f"{path}: the [verifier] network policy (network_mode={explicit[0]!r}, allowed_hosts={explicit[1]}) "
-            f"differs from the restricted [verifier.environment] one (network_mode={baseline[0]!r}, "
-            f"allowed_hosts={baseline[1]}). Harbor starts the separate verifier under [verifier.environment]'s policy "
-            "and switches to [verifier]'s only around grading; Gym applies one policy for the verifier sandbox's whole "
-            "lifetime, so a [verifier] policy that needs that switch is not supported (leave [verifier].network_mode "
-            "unset to inherit the environment's, or set the same policy)"
-        )
-    inherited = {"network_mode": environment.network_mode, "allowed_hosts": environment.allowed_hosts}
-    public = environment.model_copy(update={"network_mode": "public", "allowed_hosts": None})
-    return config.model_copy(update={"verifier": verifier.model_copy(update={**inherited, "environment": public})})
-
-
 def _check_network_phases(path: Path, config: HarborTaskConfig) -> None:
     """Refuse the network settings the server cannot apply as Harbor would. Raises :class:`HarborTaskError`.
 
     The agent works in one sandbox for the whole episode, created with the agent's network policy (``[environment]``,
     or the ``[agent]`` and ``[steps.agent]`` policies over it) because an egress policy cannot change once a sandbox
     runs. So every step's agent must resolve to one policy, and a verifier that runs in that sandbox (shared mode)
-    must ask for that policy too, as Harbor requires on a provider that cannot switch policies after start. A
-    separate verifier's sandbox is created with its own policy. A verifier environment's own restriction and a
-    step verifier's are not applied yet, so they are refused rather than dropped.
+    must ask for that policy too, as Harbor requires on a provider that cannot switch policies after start.
+
+    A separate verifier's sandbox is created with the verifier's own policy
+    (:meth:`HarborTaskConfig.verifier_network`), for its whole life, image startup and health checks included. Harbor
+    starts that sandbox under the baseline of the environment the verifier declares (``[steps.verifier.environment]``,
+    else ``[verifier.environment]``) and switches to an explicit ``[steps.verifier]`` or ``[verifier]`` policy only
+    around grading (``resolve_trial_network_plan``, ``Trial._phase_network_policy``). So next to a restricted
+    environment of the verifier's own, an explicit policy loads only when it makes the same policy (Harbor makes no
+    switch either); one that needs the switch is refused rather than applied from the sandbox's creation.
     """
-    unsupported: dict[str, HarborPhaseSettings | None] = {"verifier.environment": config.verifier.environment}
+    tables: dict[str, HarborPhaseSettings | None] = {
+        "environment": config.environment,
+        "agent": config.agent,
+        "verifier": config.verifier,
+        "verifier.environment": config.verifier.environment,
+    }
     for step in config.steps:
-        unsupported[f"steps.{step.name}.verifier"] = step.verifier
-        unsupported[f"steps.{step.name}.verifier.environment"] = step.verifier.environment
-    for name, phase in unsupported.items():
-        if phase is not None and (phase.network_mode not in (None, "public") or phase.allowed_hosts):
-            raise HarborTaskError(f"{path}: {name} network restrictions are not supported yet")
-    phases = {"environment": config.environment, "agent": config.agent, "verifier": config.verifier}
-    phases |= {f"steps.{step.name}.agent": step.agent for step in config.steps}
-    for name, phase in phases.items():
-        if phase.allowed_hosts and phase.network_mode != "allowlist":
+        tables[f"steps.{step.name}.agent"] = step.agent
+        tables[f"steps.{step.name}.verifier"] = step.verifier
+        tables[f"steps.{step.name}.verifier.environment"] = step.verifier.environment
+    for name, table in tables.items():
+        if table is not None and table.allowed_hosts and table.network_mode != "allowlist":
             raise HarborTaskError(f"{path}: [{name}] allowed_hosts is only valid when network_mode='allowlist'")
     # A multi-step task's agents and graders are its steps' (the task-level verifier is never run by itself).
     steps: list[HarborTaskStep | None] = list(config.steps) or [None]
@@ -476,15 +442,35 @@ def _check_network_phases(path: Path, config: HarborTaskConfig) -> None:
     agent_network = next(iter(agent_networks.values()))
     for step in steps:
         shared = step_verifier_mode(config, step) == "shared" if step is not None else config.is_shared_verifier
-        verifier_network = config.verifier_network(step, separate=False)
-        if shared and verifier_network != agent_network:
-            where = f"step {step.name!r}" if step is not None else "the task"
+        if shared:
+            verifier_network = config.verifier_network(step, separate=False)
+            if verifier_network != agent_network:
+                where = f"step {step.name!r}" if step is not None else "the task"
+                raise HarborTaskError(
+                    f"{path}: {where} verifies in the agent's sandbox (shared mode), whose network policy is the "
+                    f"agent's ({agent_network}) for its whole life, but its verifier asks for {verifier_network}; "
+                    "give [verifier] the agent's network_mode and allowed_hosts, or declare separate verification "
+                    '([verifier].environment_mode = "separate" or a [verifier.environment], on every step of a '
+                    "multi-step task too)"
+                )
+            continue
+        # The step's table over the task's, as Harbor resolves both the explicit policy and the verifier's environment.
+        verifiers = [("verifier", config.verifier)]
+        if step is not None:
+            verifiers.insert(0, (f"steps.{step.name}.verifier", step.verifier))
+        explicit = next(((name, table) for name, table in verifiers if table.network_mode is not None), None)
+        own = next(((name, table.environment) for name, table in verifiers if table.environment is not None), None)
+        if explicit is None or own is None or own[1].network_mode == "public":
+            continue
+        asked = PhaseNetwork.of(explicit[1].network_mode, explicit[1].allowed_hosts)
+        baseline = PhaseNetwork.of(own[1].network_mode, own[1].allowed_hosts)
+        if asked != baseline:
             raise HarborTaskError(
-                f"{path}: {where} verifies in the agent's sandbox (shared mode), whose network policy is the "
-                f"agent's ({agent_network}) for its whole life, but its verifier asks for {verifier_network}; give "
-                "[verifier] the agent's network_mode and allowed_hosts, or declare separate verification "
-                '([verifier].environment_mode = "separate" or a [verifier.environment], on every step of a '
-                "multi-step task too)"
+                f"{path}: the [{explicit[0]}] network policy ({asked}) differs from the restricted "
+                f"[{own[0]}.environment] one ({baseline}). Harbor starts the separate verifier under its environment's "
+                "policy and switches to the explicit one only around grading; Gym applies one policy for the "
+                f"verifier sandbox's whole lifetime, so a policy that needs that switch is not supported (leave "
+                f"[{explicit[0]}].network_mode unset to inherit the environment's, or set the same policy)"
             )
 
 
@@ -526,8 +512,6 @@ def load_task(path: Path, *, root: Path | None = None, image_configs: Mapping[st
         config = apply_dataset_config(config, path.name, dataset)
     except ValueError as exc:
         raise HarborTaskError(str(exc)) from exc
-    config = _verifier_network_from_its_environment(path, config)
-
     _check_network_phases(path, config)
     environments = [("environment", config.environment), ("verifier.environment", config.verifier.environment)]
     environments += [(f"steps.{step.name}.verifier.environment", step.verifier.environment) for step in config.steps]

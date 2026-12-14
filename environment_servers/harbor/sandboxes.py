@@ -175,6 +175,12 @@ def _provider_name(provider_config: Any) -> str | None:
     return next(iter(provider_config)) if isinstance(provider_config, Mapping) else None
 
 
+def _agent_network_is_public(task: HarborTask) -> bool:
+    """Whether the agent works under public internet: its network is ``[steps.agent]``'s, else ``[agent]``'s, else
+    ``[environment]``'s, and the loader requires one network of every step's agent, so the first step's answers."""
+    return not task.config.agent_network(task.config.steps[0] if task.config.steps else None).restricted
+
+
 def _discard_private_document(done: "asyncio.Task[tuple[dict[str, Any], Path]]") -> None:
     """Remove the private Compose document a write finished after its seed was cancelled (``_create_compose``)."""
     if done.cancelled() or done.exception() is not None:
@@ -260,8 +266,9 @@ class HarborSandboxMixin:
         provider_options = self._provider_options_within(resources, task, role)
         if network_policy is not None:
             provider_options["network_policy"] = dict(network_policy)
-        elif role == "verifier" or task.config.environment.network_mode == "public":
-            # A phase that declares public internet (a verifier with no policy of its own is public) keeps it.
+        elif role == "verifier" or _agent_network_is_public(task):
+            # A phase whose network is public keeps its internet: a verifier that reaches here without a policy, and
+            # an agent whose own `[agent]` policy is public over a restricted `[environment]`.
             provider_options = self._public_options(self._provider_ref(task), provider_options, global_config_dict)
         return SandboxSpec(
             image=image or task.image,
@@ -298,17 +305,18 @@ class HarborSandboxMixin:
         ``defaultAction`` (its egress API only patches rules under the policy the sandbox was created with), so the
         restricted policy is applied to the separate verifier's sandbox at creation, for the whole of its life. Here
         the provider is checked (:func:`phase_network_policy` fails closed for every provider but OpenSandbox) and
-        the entries are turned into egress rules. A network the verifier takes from its environment, not its own
-        ``[verifier]`` (or, in a step's view, ``[steps.verifier]``) one, also keeps the deployment's deny rules
-        (:meth:`_refuse_dropping_the_deployments_denials`), as the agent's does. Raises ``ValueError``.
+        the entries are turned into egress rules. A network the verifier takes from ``[environment]``, with no
+        ``[verifier]`` policy or ``[verifier.environment]`` of its own (in a step's view, the step's over the task's),
+        also keeps the deployment's deny rules (:meth:`_refuse_dropping_the_deployments_denials`), as the agent's
+        does. Raises ``ValueError``.
         """
         network = task.config.verifier_network(separate=True)
         if not network.restricted:
             return None  # the common case: no provider lookup for a public verifier
         policy = phase_network_policy(self._task_provider_name(task), network.mode, network.allowed_hosts)
         self._refuse_widening_the_deployment(policy, sandbox="the verifier")
-        if task.config.verifier.network_mode is None:
-            # Inherited: the loader refuses a restriction on a verifier environment, so this is `[environment]`'s.
+        verifier = task.config.verifier
+        if verifier.network_mode is None and verifier.environment is None:
             self._refuse_dropping_the_deployments_denials(policy, sandbox="the separate verifier")
         return policy
 
@@ -1066,7 +1074,7 @@ class HarborSandboxMixin:
                 | {key: metadata[key] for key in ("nemo_gym_environment_server", "harbor_task", "harbor_role")}
             )
         provider_options = dict(self.config.sandbox_provider_options)
-        if task.config.environment.network_mode == "public":
+        if _agent_network_is_public(task):
             # Every service of a public task keeps its internet, not only main: services reach each other. The
             # sidecar's own block decides, which is the GPU block for a GPU sidecar.
             provider_options = self._public_options(

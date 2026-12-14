@@ -1386,6 +1386,8 @@ class HarborVerificationMixin:
         step = turn.config.verifier
         base = task.config.verifier
         forced = turn.verifier_mode != "separate"
+        # Harbor takes an explicit policy whole from one table: the step's mode with its hosts, else the task's.
+        policy = step if step.network_mode is not None else base
         verifier = HarborVerifier(
             timeout_sec=task.config.step_verifier_timeout_sec(turn.config),
             user=step.user if step.user is not None else base.user,
@@ -1393,8 +1395,8 @@ class HarborVerificationMixin:
             environment_mode="separate",
             environment=None if forced else (step.environment if step.environment is not None else base.environment),
             collect=[*base.collect, *step.collect],
-            network_mode=step.network_mode if step.network_mode is not None else base.network_mode,
-            allowed_hosts=step.allowed_hosts if step.allowed_hosts is not None else base.allowed_hosts,
+            network_mode=policy.network_mode,
+            allowed_hosts=policy.allowed_hosts,
         )
         return replace(
             task,
