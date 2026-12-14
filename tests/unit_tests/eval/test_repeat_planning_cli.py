@@ -266,9 +266,16 @@ def test_screening_bias_and_fresh_confirmation_budget(tmp_path: Path, monkeypatc
     assert result.allocation.candidate_counts == (9,)
     assert result.allocation.total_cost == 462
     # The independent normal maximum density is 48 * phi(x) * Phi(x)**47; the screening SE is 1/3.
-    assert result.expected_screening_bias_points == pytest.approx(0.7443736269486, abs=1e-10)
+    assert result.expected_selection_bias_points == pytest.approx(0.7443736269486, abs=1e-10)
     total = 489 if confirm else 462
     assert result.totals.total_additional_passes == result.totals.total_cost == total
+    markdown = (output / "repeat_planning_report.md").read_text()
+    terminal = capsys.readouterr().out.splitlines()
+    bias_line = "Expected bias if the highest score is selected: +0.7444 points"
+    assert bias_line in markdown.splitlines() and bias_line in terminal
+    assert f"Total new passes: **{total}**. Total new cost: **{total}.0**." in markdown
+    assert result.totals.candidate_passes_per_experiment == 9
+    assert result.cells[0].new_repeat_cost == 462
     if confirm:
         fresh = result.confirmation
         assert fresh.allocation.baseline_counts == (15,)
@@ -276,19 +283,36 @@ def test_screening_bias_and_fresh_confirmation_budget(tmp_path: Path, monkeypatc
         assert fresh.allocation.total_additional_passes == fresh.allocation.total_cost == 27
         assert fresh.allocation.statistics.power >= result.settings.target_power
         assert fresh.simulation.trials == result.simulation.trials == 25
+        assert fresh.simulation.seed != result.simulation.seed
         assert result.totals.new_baseline_passes == 45
         assert result.totals.candidate_passes_all_experiments == 444
+        assert (
+            "Screening: 462 new passes; cost: 462.0; existing baseline: 0; new baseline: 30; "
+            f"9 passes per candidate; allocation method: {result.allocation.method}"
+        ) in terminal
+        assert (
+            "Confirmation: 15 fresh baseline passes and 12 fresh selected-checkpoint passes; "
+            f"cost: 27.00; allocation method: {fresh.allocation.method}"
+        ) in terminal
+        assert "Total new passes: 489; cost: 489.0" in terminal
+        assert "| m | b | 0 | 30 | 9 |" in markdown and "| m | b | 15 | 12 |" in markdown
+        assert "| Screening | 462 | 462.0 |" in markdown and "| Confirmation | 27 | 27.00 |" in markdown
+        assert (
+            "| Stage | Approximate planning power | Variance | Standard error | Effective df | Critical value | Half-width |"
+            in markdown
+        )
+        assert "| Screening | 0.8017 | 0.1444 | 0.3801 | 13.19 | 1.769 | 0.6723 |" in markdown
+        assert "| Confirmation | 0.8058 | 0.1500 | 0.3873 | 23.71 | 1.712 | 0.6629 |" in markdown
+        assert f"Confirmation validation seed: {fresh.simulation.seed}." in markdown
+        for stage, simulation in (("Screening", result.simulation), ("Confirmation", fresh.simulation)):
+            power = simulation.power
+            assert f"| {stage} | Welch decision power | {power.successes} | 25 | {power.estimate:#.4g} |" in markdown
     else:
         assert result.confirmation is None
-    markdown = (output / "repeat_planning_report.md").read_text()
-    terminal = " ".join(capsys.readouterr().out.split())
-    for report in (markdown, terminal):
-        assert "Expected bias if the highest score is selected" in report
-        assert "0.7444" in report
-        assert str(total) in report
-        if confirm:
-            assert "confirmation" in report.lower()
-            assert "27" in report
+        assert result.totals.new_baseline_passes == 30
+        assert result.totals.candidate_passes_all_experiments == 432
+        assert f"Total new passes: 462; cost: 462.0; allocation method: {result.allocation.method}" in terminal
+        assert "## Confirmation repeat allocation" not in markdown
 
 
 def test_suite_confirmation_collects_fresh_baseline_and_charges_each_cell_its_own_cost(
@@ -329,13 +353,15 @@ def test_suite_confirmation_collects_fresh_baseline_and_charges_each_cell_its_ow
     assert screen.additional_baseline_counts == (0, 0)
     # E[max(Z1,Z2)] = 1/sqrt(pi). Only the candidate's weighted mean variance enters this expression.
     candidate_variance = (4 / screen.candidate_counts[0] + 1 / screen.candidate_counts[1]) / 4
-    assert result.expected_screening_bias_points == pytest.approx(math.sqrt(candidate_variance / math.pi))
+    assert result.expected_selection_bias_points == pytest.approx(math.sqrt(candidate_variance / math.pi))
     fresh = result.confirmation.allocation
     assert result.confirmation.simulation is None
     assert fresh.baseline_counts == fresh.additional_baseline_counts
     assert all(2 <= n <= 80 and n % 2 == 0 for n in (fresh.baseline_counts[0], fresh.candidate_counts[0]))
     assert all(3 <= n <= 80 and n % 3 == 0 for n in (fresh.baseline_counts[1], fresh.candidate_counts[1]))
-    screening_cost = 2 * (3 * screen.candidate_counts[0] + 0.5 * screen.candidate_counts[1])
+    screening_cell_costs = [2 * 3 * screen.candidate_counts[0], 2 * 0.5 * screen.candidate_counts[1]]
+    assert [cell.new_repeat_cost for cell in result.cells] == screening_cell_costs
+    screening_cost = sum(screening_cell_costs)
     confirmation_cost = 3 * (fresh.baseline_counts[0] + fresh.candidate_counts[0]) + 0.5 * (
         fresh.baseline_counts[1] + fresh.candidate_counts[1]
     )
@@ -363,7 +389,10 @@ def test_reported_bias_predicts_screening_gain_and_fresh_confirmation_centers_on
     fresh_candidates = rng.normal(0, 2 / math.sqrt(fresh.candidate_counts[0]), size=(trials, 5))
     fresh_baseline = rng.normal(0, 2 / math.sqrt(fresh.baseline_counts[0]), size=trials)
     fresh_deltas = fresh_candidates[np.arange(trials), winners] - fresh_baseline
-    for deltas, expected_mean in ((screening_deltas, result.expected_screening_bias_points), (fresh_deltas, 0.0)):
+    # For normal deltas, the sample SD's Monte Carlo error is approximately SD / sqrt(2*(trials-1)).
+    actual_sd = fresh_deltas.std(ddof=1)
+    assert actual_sd == pytest.approx(fresh.statistics.standard_error, rel=5 / math.sqrt(2 * (trials - 1)))
+    for deltas, expected_mean in ((screening_deltas, result.expected_selection_bias_points), (fresh_deltas, 0.0)):
         monte_carlo_se = deltas.std(ddof=1) / math.sqrt(trials)
         assert deltas.mean() == pytest.approx(expected_mean, abs=5 * monte_carlo_se)
 
@@ -657,7 +686,7 @@ def test_checked_in_examples_reproduce_documented_allocations(
     if name == "benchmark":
         payload = json.loads((tmp_path / "reports" / "repeat_planning_report.json").read_text())
         assert "confirmation" not in payload and "confirmation" not in payload["settings"]
-        assert "expected_screening_bias_points" not in payload
+        assert "expected_selection_bias_points" not in payload
         assert set(payload["allocation"]["statistics"]) == {
             "variance",
             "standard_error",

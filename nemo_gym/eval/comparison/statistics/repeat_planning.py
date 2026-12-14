@@ -105,7 +105,12 @@ class PlanningParameters:
 
 @dataclass(frozen=True, slots=True)
 class PlanningStatistics:
-    """Prospective Welch uncertainty and approximate noncentral-t power."""
+    """Prospective Welch uncertainty and approximate noncentral-t power.
+
+    The standard error describes candidate minus baseline. With multiple
+    checkpoints, candidate_standard_error is the forecast standard error of one
+    candidate's aggregate mean at the screening counts, in normalized score points.
+    """
 
     variance: float
     standard_error: float

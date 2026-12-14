@@ -32,8 +32,8 @@ def _text(value: object) -> str:
     return str(value).replace("\n", " ").replace("|", "\\|").replace("`", "\\`")
 
 
-def _screening_bias(result: RepeatPlanningResult) -> str:
-    bias = result.expected_screening_bias_points
+def _selection_bias(result: RepeatPlanningResult) -> str:
+    bias = result.expected_selection_bias_points
     value = f"{bias:+.4g} points" if bias is not None else "unavailable"
     return f"Expected bias if the highest score is selected: {value}"
 
@@ -46,30 +46,30 @@ def render_repeat_planning_summary(result: RepeatPlanningResult) -> str:
         f"Repeat planning ({result.settings.aggregation_level}; "
         f"{result.settings.candidate_experiments} candidate experiments)",
     ]
+    total_line = f"Total new passes: {totals.total_additional_passes}; cost: {_number(totals.total_cost)}"
     if confirmation is None:
         lines.append(
             f"Existing baseline passes: {totals.existing_baseline_passes}; "
             f"new baseline passes: {totals.new_baseline_passes}; "
             f"candidate passes per experiment: {totals.candidate_passes_per_experiment}"
         )
+        total_line += f"; allocation method: {result.allocation.method}"
     else:
+        screening, fresh = result.allocation, confirmation.allocation
         lines.extend(
             [
-                f"Screening: {result.allocation.total_additional_passes} new passes; "
-                f"cost: {_number(result.allocation.total_cost)}; "
-                f"{totals.candidate_passes_per_experiment} passes per candidate",
-                f"Confirmation: {sum(confirmation.allocation.baseline_counts)} fresh baseline passes and "
-                f"{sum(confirmation.allocation.candidate_counts)} fresh selected-checkpoint passes; "
-                f"cost: {_number(confirmation.allocation.total_cost)}",
+                f"Screening: {screening.total_additional_passes} new passes; cost: {_number(screening.total_cost)}; "
+                f"existing baseline: {totals.existing_baseline_passes}; "
+                f"new baseline: {sum(screening.additional_baseline_counts)}; "
+                f"{totals.candidate_passes_per_experiment} passes per candidate; allocation method: {screening.method}",
+                f"Confirmation: {sum(fresh.baseline_counts)} fresh baseline passes and "
+                f"{sum(fresh.candidate_counts)} fresh selected-checkpoint passes; cost: {_number(fresh.total_cost)}; "
+                f"allocation method: {fresh.method}",
             ]
         )
     if result.settings.candidate_experiments > 1:
-        lines.append(_screening_bias(result))
-    method_label = "screening allocation method" if confirmation else "allocation method"
-    lines.append(
-        f"Total new passes: {totals.total_additional_passes}; cost: {_number(totals.total_cost)}; "
-        f"{method_label}: {result.allocation.method}"
-    )
+        lines.append(_selection_bias(result))
+    lines.append(total_line)
     for stage, allocation, simulation in _planning_stages(result):
         prefix = f"{stage} — " if confirmation else ""
         lines.append(f"{prefix}Approximate planning power: {_number(allocation.statistics.power)}")
@@ -96,6 +96,7 @@ def render_repeat_planning_markdown(result: RepeatPlanningResult) -> str:
     confirmation = result.confirmation
     stages = _planning_stages(result)
     screening_prefix = "screening " if confirmation else ""
+    confirmation_setting = " Fresh confirmation enabled." if confirmation else ""
     lines = [
         "# gym eval plan-repeats",
         "",
@@ -106,7 +107,8 @@ def render_repeat_planning_markdown(result: RepeatPlanningResult) -> str:
         "## Settings",
         "",
         f"- Aggregation level: {settings.aggregation_level}; cells: {len(result.cells)}; equal model/benchmark cell weights.",
-        f"- Baseline mode: {settings.baseline.mode}; candidate experiments: {settings.candidate_experiments}.",
+        f"- Baseline mode: {settings.baseline.mode}; candidate experiments: {settings.candidate_experiments}."
+        f"{confirmation_setting}",
         f"- Margin: {_number(settings.margin_points)} score points; expected candidate-minus-baseline delta: "
         f"{_number(settings.expected_delta_points)} score points.",
         f"- Target power: {_number(settings.target_power)}; alpha: {_number(settings.alpha)}.",
@@ -134,16 +136,6 @@ def render_repeat_planning_markdown(result: RepeatPlanningResult) -> str:
         )
     if any(cell.candidate_std_points is None for cell in settings.cells):
         lines.extend(["", "Omitted candidate SDs default to the corresponding baseline SDs."])
-    if settings.candidate_experiments > 1:
-        lines.extend(
-            [
-                "",
-                _screening_bias(result),
-                "",
-                "This forecast assumes equal true checkpoint scores and independent normal screening errors. "
-                "It uses each candidate’s planned repeats and the supplied variability forecasts.",
-            ]
-        )
     lines.extend(
         [
             "",
@@ -157,6 +149,16 @@ def render_repeat_planning_markdown(result: RepeatPlanningResult) -> str:
         lines.append(
             f"| {_text(cell.model)} | {_text(cell.benchmark)} | {cell.existing_baseline_repeats} "
             f"| {cell.new_baseline_repeats} | {cell.candidate_repeats_per_experiment} |"
+        )
+    if settings.candidate_experiments > 1:
+        lines.extend(
+            [
+                "",
+                _selection_bias(result),
+                "",
+                "This forecast assumes equal true checkpoint scores and independent normal screening errors. "
+                "It uses each candidate’s planned repeats and the supplied variability forecasts.",
+            ]
         )
     if confirmation:
         fresh = confirmation.allocation

@@ -112,6 +112,8 @@ class RepeatPlanningManifest(_PlanningModel):
 
 
 class RepeatPlanningCellResult(_PlanningModel):
+    """Inputs, screening repeat counts, and screening cost for one benchmark cell."""
+
     model: str
     benchmark: str
     weight: float
@@ -128,6 +130,12 @@ class RepeatPlanningCellResult(_PlanningModel):
 
 
 class RepeatPlanningTotals(_PlanningModel):
+    """Counts and new cost across screening and any confirmation.
+
+    The per-experiment candidate count covers one screening checkpoint. The
+    all-experiments count also includes fresh repeats of the selected checkpoint.
+    """
+
     existing_baseline_passes: int
     new_baseline_passes: int
     candidate_passes_per_experiment: int
@@ -144,7 +152,11 @@ class RepeatPlanningStage(_PlanningModel):
 
 
 class RepeatPlanningResult(_PlanningModel):
-    """Completed numerical results and resolved inputs for JSON and Markdown reports."""
+    """Resolved inputs, screening results, and optional fresh confirmation.
+
+    The top-level cells, allocation, simulation, and expected selection bias
+    describe screening. Totals include the cost and passes of both stages.
+    """
 
     schema_version: Literal["1"] = "1"
     generated_at: str
@@ -156,5 +168,5 @@ class RepeatPlanningResult(_PlanningModel):
     allocation: RepeatAllocation
     simulation: SimulationResult | None
     totals: RepeatPlanningTotals
-    expected_screening_bias_points: float | None = Field(default=None, exclude_if=lambda value: value is None)
+    expected_selection_bias_points: float | None = Field(default=None, exclude_if=lambda value: value is None)
     confirmation: RepeatPlanningStage | None = Field(default=None, exclude_if=lambda value: value is None)

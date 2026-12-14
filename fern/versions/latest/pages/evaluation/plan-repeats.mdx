@@ -85,17 +85,17 @@ The planner pays for the baseline once and for each candidate's planned passes 4
 
 ### Screen checkpoints and confirm the selected one
 
-With two or more candidate checkpoints, the report shows **Expected bias if the highest score is selected**. This forecasts how far the selected checkpoint’s screening score will exceed its true score on average when the candidates have equal true scores and their measurement errors are independent and normally distributed.
+With two or more candidate checkpoints, the report shows **Expected bias if the highest score is selected**. Here, selection bias is the average difference between the selected checkpoint's screening score and its true score. The forecast assumes equal true candidate scores and independent, normally distributed measurement errors.
 
-The estimate uses the candidate SD forecasts and planned screening repeats. A shared baseline shifts every candidate’s delta by the same amount, so its variability does not affect which checkpoint scores highest. For a worked example of the winner’s curse, see [Select the best checkpoint](/main/evaluation/compare-results#select-the-best-checkpoint).
+The estimate uses the candidate SD forecasts and planned screening repeats. A shared baseline shifts every candidate's delta by the same amount, so its variability does not affect which checkpoint scores highest. For a worked example of the winner's curse, see [Select the best checkpoint](/main/evaluation/compare-results#select-the-best-checkpoint).
 
-To budget for a fresh measurement of the selected checkpoint’s gain, set `confirmation` at the top level of the planning YAML.
+To budget for a fresh measurement of the selected checkpoint's gain, set `confirmation` at the top level of the planning YAML.
 
 ```yaml
 confirmation: true
 ```
 
-Confirmation is optional and requires at least two candidates. The planner sizes one fresh comparison of the selected checkpoint and baseline using the same margin, power target, and SD forecasts. Even with `baseline.mode: existing` during screening, collect fresh repeats on both sides for confirmation. The report lists each stage’s cost and their combined total. Omitting `confirmation` budgets for screening alone and still reports its expected bias.
+Confirmation is optional and requires at least two candidates. The planner sizes one fresh comparison of the selected checkpoint and baseline using the same margin, power target, and SD forecasts. Even with `baseline.mode: existing` during screening, collect fresh repeats on both sides for confirmation. This keeps the confirmation measurement independent of the screening data, even if the screening delta influenced the decision to proceed. Omitting `confirmation` budgets for screening alone and still reports the expected selection bias.
 
 ## Prepare one score from several metrics
 
@@ -123,6 +123,8 @@ Every listed model × benchmark entry receives weight `1 / N` in a plan with `N`
 ## Inspect the result
 
 The command writes `repeat_planning_report.md` and `repeat_planning_report.json`. The Markdown report shows benchmark score inputs, equal entry weights, baseline and per-candidate counts, additional work and cost, analytic power, and validation results. JSON retains full precision. Neither report includes worked arithmetic.
+
+In multi-checkpoint plans, the top-level `cells`, `allocation`, and `simulation` describe screening. The `expected_selection_bias_points` field gives the selection bias forecast for that stage. When enabled, `confirmation` contains its own allocation and simulation. The `totals` object combines the passes and cost across stages. Its `candidate_passes_per_experiment` field gives the passes for one screening checkpoint.
 
 The analytic power calculation uses forecast variances, Welch–Satterthwaite degrees of freedom, and a noncentral-t tail. Its numerical implementation shares the uncertainty calculation with NeMo Gym's existing Welch comparison. This prospective power is approximate: the actual future comparison recalculates variances and degrees of freedom from collected scores.
 
