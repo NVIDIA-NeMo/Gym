@@ -278,10 +278,21 @@ def test_selection_bias_and_fresh_confirmation_budget(tmp_path: Path, monkeypatc
     )
     forecast_index = markdown_lines.index(screening_header)
     assert markdown_lines[forecast_index + 2] == "| 48 | 9 | 0.000 points | 0.7444 points |"
-    assert (
+    forecast_line = (
         "Planned checkpoints: 48; Screening passes per checkpoint: 9; Expected true delta used for power: "
         "0.000 points; Worst-case expected bias (upward magnitude): 0.7444 points"
-    ) in terminal
+    )
+    terminal_forecast_index = terminal.index(forecast_line)
+    assumption = (
+        "The forecast assumes you select the highest normalized screening score. It uses equal true checkpoint scores "
+        "to give the largest expected upward bias for the supplied SDs under independent normal errors."
+    )
+    assert terminal[terminal_forecast_index + 1] == assumption
+    assert assumption in markdown
+    assert (
+        "If every checkpoint has the planned true delta, the selected checkpoint’s screening delta averages "
+        "that delta plus the bias."
+    ) in markdown
     assert f"Total new passes: **{total}**. Total new cost: **{total}.0**." in markdown
     assert result.totals.candidate_passes_per_experiment == 9
     assert result.cells[0].new_repeat_cost == 462
@@ -298,14 +309,15 @@ def test_selection_bias_and_fresh_confirmation_budget(tmp_path: Path, monkeypatc
         assert fresh.simulation.seed != result.simulation.seed
         assert result.totals.new_baseline_passes == 45
         assert result.totals.candidate_passes_all_experiments == 444
-        assert (
+        screening_line = (
             "Screening: 462 new passes; cost: 462.0; existing baseline: 0; new baseline: 30; "
             f"9 passes per candidate; allocation method: {result.allocation.method}"
-        ) in terminal
-        assert (
+        )
+        confirmation_line = (
             "Confirmation: 15 fresh baseline passes and 12 fresh selected-checkpoint passes; "
             f"cost: 27.00; allocation method: {fresh.allocation.method}"
-        ) in terminal
+        )
+        assert terminal.index(screening_line) < terminal_forecast_index < terminal.index(confirmation_line)
         assert "Total new passes: 489; cost: 489.0" in terminal
         assert "| m | b | 0 | 30 | 9 |" in markdown and "| m | b | 15 | 12 |" in markdown
         assert "| Screening | 462 | 462.0 |" in markdown and "| Confirmation | 27 | 27.00 |" in markdown
