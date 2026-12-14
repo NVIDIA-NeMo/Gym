@@ -148,6 +148,24 @@ libreoffice_command: [docker, run, --rm, --init, --user, "<uid>:<gid>", -v, /pat
                       libreoffice-image, timeout, -k, "5", "100", libreoffice]
 ```
 
+## Judge transport preflight
+
+Each `judge_panel` member declares its own transport limits (`media_mode`, `max_native_pdf_*`,
+`max_image_base64_bytes`, `max_total_image_base64_bytes`, `max_serialized_request_bytes`,
+`max_video_files`, `raster_dpi_tiers`). Both comparison and visual rubric mode check the request
+against the sampled member's limits before sending it.
+
+- Comparison mode tries each DPI tier and excludes a member when nothing fits.
+- Rubric mode does the same for the sampled member, then cuts pages per file at the lowest tier
+  (the judge sees `[truncated: rendered N of M pages]`), then samples another member that fits,
+  deterministically from the task's seeded RNG. If no member fits, the row fails as a permanent
+  judge error ("fits no judge").
+
+A rubric request that already fits is sent exactly as before. When a rubric request was
+downscaled, cut or moved to another member, the `judge_response` carries a `judge_transport`
+record with the member, DPI, whether pages were cut, the members it was re-sampled from and the
+reasons they were rejected.
+
 ## Judge failure telemetry
 
 Comparison judging can optionally write structured request and failure metadata:

@@ -999,7 +999,11 @@ class SandboxSession[Artifacts]:
         except TimeoutError as error:
             raise RuntimeError(f"{self.harness} launch outcome is unknown; termination deadline exceeded") from error
         except NgFailureEvent as error:
-            if is_harness_termination_failure(error):
+            if _provider_oom_killed(error) and self.execution_oom is None:
+                # The launch can return when the sandbox dies, so the stop may be the first exec the provider
+                # answers with the OOM confirmation. The harness was running then, so it is the execution's OOM.
+                self.execution_oom = error
+            elif is_harness_termination_failure(error):
                 self.termination_error = error
             raise
 

@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Literal, Protocol, get_args, runtime_checkable
 from urllib.parse import urlsplit
 
-from nemo_gym.core.failure_kinds import PROVIDER_CREDENTIALS_REJECTED, FailureStage
+from nemo_gym.core.failure_kinds import PROVIDER_CREDENTIALS_REJECTED, PROVIDER_REQUEST_REJECTED, FailureStage
 from nemo_gym.core.failure_records import FailureBoundary, SandboxFailureDetails
 from nemo_gym.core.typed_exceptions import NgFailureEvent, sdk_error_details
 from nemo_gym.utils.exception_inspection import error_to_http_status
@@ -343,6 +343,16 @@ def sandbox_credentials_rejected(
     )
     rejected.__cause__ = error
     return rejected
+
+
+def sandbox_request_rejected(error: BaseException) -> NgFailureEvent | None:
+    """``error`` when it is a provider's typed refusal of the sandbox request itself; else ``None``.
+
+    The provider decides the kind (see ``PROVIDER_REQUEST_REJECTED``); the same request is refused again.
+    """
+    if isinstance(error, NgFailureEvent) and error.failure_kind == PROVIDER_REQUEST_REJECTED:
+        return error
+    return None
 
 
 class SandboxProviderOptionTypeError(TypeError):
