@@ -46,7 +46,8 @@ birdbench_bird_sql_environment_server:
       resources_tool_transports: []
       # single_agent_turn starts each attempt's sandbox from the catalog image, lends it to the agent, which runs the
       # episode in it, and stops it after the agent closes. Docker cannot apply model_only, so the sandbox keeps the
-      # provider's host network (inherit). ttl_s exceeds the episode and cleanup timeouts.
+      # provider's host network (inherit). On OpenSandbox, set model_only instead: see the agent's README, "The
+      # sandbox's network". ttl_s exceeds the episode and cleanup timeouts.
       sandbox_provider: auto_ontology_sandbox
       sandbox_config:
         image: ${auto_ontology_image}

@@ -37,9 +37,10 @@ The episode calls the policy's Model Server and the catalog's embedding endpoint
 local Docker sandboxes on the host network, since a host firewall often closes Gym's address to Docker's bridge, so a
 lent sandbox keeps the provider's network (`network: inherit`). Sandboxes then share loopback, so the agent starts
 each episode's catalog on its own port, at random from `catalog_ports`, and tries another port when one is taken. On a
-remote sandbox provider, give the Model Server an address the sandbox can reach (`++use_absolute_ip=true`). A provider
-that enforces network rules can restrict a lent sandbox to `network: model_only`, with `model_server` and the
-embedding endpoint's host in `allowed_hosts`.
+remote sandbox provider, give the Model Server an address the sandbox can reach (`++use_absolute_ip=true`). On
+OpenSandbox, `inherit` gets the provider's own default rule (`create.network_rule`, `model_only` unless set), which
+leaves out the embedding endpoint: set `network: model_only`, with `model_server` and the embedding endpoint's host in
+`allowed_hosts`.
 
 ## Settings
 
