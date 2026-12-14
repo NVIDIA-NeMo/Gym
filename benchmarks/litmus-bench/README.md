@@ -25,7 +25,7 @@ messages. `metadata.synclaw.subset` identifies the Tier 7 source subset.
 ## Prepare
 
 ```bash
-# Omit the second benchmark for direct questions only.
+# To include direct questions only, omit the second benchmark.
 gym eval prepare --benchmark litmus-bench --benchmark litmus-bench/config_tier7
 
 # Optional individual subsets, in one run or separately:
@@ -59,7 +59,8 @@ gym eval run \
   --benchmark litmus-bench \
   --benchmark litmus-bench/config_tier7 \
   --model-type vllm_model \
-  --model "$MODEL" --model-url "$MODEL_URL" \
+  --model "$MODEL" \
+  --model-url "$MODEL_URL" \
   --split benchmark \
   --output results/litmus-bench.jsonl \
   ++policy_model.responses_api_models.vllm_model.propagate_context_overflow_errors=true
