@@ -216,9 +216,9 @@ def _selection_lines(result: ComparisonResult, *, markdown: bool = False) -> lis
     if total > 1 and value.expected_selection_bias is not None:
         lines.append("#### Worst-case expected bias" if markdown else "Worst-case expected bias")
         lines.append(
-            f"{bias} is the estimated average error in the selected score when all checkpoints have the same true score. "
-            "Imagine repeating the screen many times. Each time, subtract the selected checkpoint’s true score "
-            "from its measured score."
+            f"{bias} is the estimated average error in the selected score when all checkpoints have the same true "
+            "score. Imagine repeating the screen many times. Each time, subtract the selected checkpoint’s true "
+            "score from its measured score."
         )
         if value.expected_selection_bias == 0:
             lines.append("With these estimated standard errors, the model predicts no average selection error.")
