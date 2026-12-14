@@ -136,6 +136,8 @@ _REJUDGE_GRADING_KEYS = frozenset(
         "library_reward",
         "mask_sample",
         "evaluation_completed",
+        "evaluation_exclusion",
+        "judge_failure_cause",
         "failure_kind",
         "failure_reason",
         "ng_verifier_invocations",

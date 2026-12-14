@@ -56,6 +56,7 @@ from nemo_gym.agents import (
     SandboxSession,
     SimpleResponsesAPIAgent,
     assert_model_url_reachable_from_sandbox,
+    check_sandbox_access_env,
     resolve_agent_timeout,
     restrict_sandbox_network,
 )
@@ -310,6 +311,7 @@ class MiniSWEAgent(SimpleResponsesAPIAgent):
                 raise AgentSeedRejectedError(
                     "mini-SWE network_access applies only to a sandbox it starts, not a borrowed one"
                 )
+            check_sandbox_access_env(access, harness="mini-SWE")
             provider_ref = access.connection.provider_config_ref
             workdir = access.workdir
         if (

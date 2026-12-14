@@ -36,6 +36,7 @@ swe_together:
       runtime_manifest_path: ${swe_together_runtime_manifest}
       protocol_profile: reference
       scoring_profile: reference
+      accept_judge_refusals: true
       user_context_chars: 3000
       max_resumes: 15
       sandbox_config:
