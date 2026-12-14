@@ -414,17 +414,14 @@ _AGENT_LIMIT_OUTCOMES = frozenset({AGENT_TIMEOUT, AGENT_LIMIT})
 
 
 def _ended_at_agent_limit(record: dict[str, Any]) -> bool:
-    """Whether the agent's response says that a limit of the agent's own ended the run.
+    """Whether the agent outcome says that a limit of the agent's own ended the run.
 
-    An agent reports such a run as an ``incomplete`` response, or names the limit in its agent outcome
-    (``ng_agent_outcome`` in the response metadata). Only what the agent states counts: how long the rollout took
-    never does.
+    An agent names the limit in its agent outcome (``ng_agent_outcome`` in the response metadata). Only that
+    outcome counts: neither the response's status nor how long the rollout took does.
     """
     response = record.get("response")
     if not isinstance(response, dict):
         return False
-    if response.get("status") == "incomplete":
-        return True
     metadata = response.get("metadata")
     raw_outcome = metadata.get(AGENT_OUTCOME_METADATA_KEY) if isinstance(metadata, dict) else None
     try:
