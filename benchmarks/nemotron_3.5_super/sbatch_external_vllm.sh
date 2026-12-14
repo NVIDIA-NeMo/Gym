@@ -5,7 +5,7 @@
 set -euo pipefail
 
 # Prefill profiling (set here via environment or in VLLM_CONFIG):
-# PROFILE_PREFILL=1 captures 20 worker steps, 300 seconds after router readiness.
+# PROFILE_PREFILL=1 captures 20 worker steps, 300 seconds after API readiness.
 # PREFILL_PROFILE_STEPS, PREFILL_PROFILE_DELAY_SECONDS (or manual), and
 # PREFILL_PROFILE_DIR (default: results/nsys under SLURM_SUBMIT_DIR) override this.
 # Detailed tracing adds overhead; use separate runs for throughput measurements.
@@ -22,8 +22,6 @@ set -euo pipefail
 # retains its embedded 150GB worker pools and needs no SSD mount or owner process.
 # MOONCAKE_DEFAULT_KV_LEASE_TTL overrides either default: 180000 ms without disk
 # offload, 30000 ms with it. Owner/master logs go to slurm-logs/%j-%x.log.
-# MOONCAKE_EVICTION_HIGH_WATERMARK overrides the RAM eviction threshold (0 to 1):
-# 0.9 without disk offload, 0.7 with it.
 # MOONCAKE_CACHE_TRACE=1 enables hash-removal summaries and master INFO logs.
 
 # Input arguments and validation
@@ -33,10 +31,6 @@ set -euo pipefail
 # Four TP1 replicas per node: VLLM_MODE=aggregated VLLM_ENGINES_PER_NODE=4 NUM_NODES=1
 # Disaggregated pools also support two TP2 replicas per node with VLLM_ENGINES_PER_NODE=2.
 # Disaggregated TP1 pools: VLLM_ENGINES_PER_NODE=4 NUM_PREFILL_NODES=1 NUM_DECODE_NODES=1
-# Multi-node decode with independent prefill: VLLM_DECODE_ENGINES_PER_NODE=1,
-# NUM_DECODE_NODES=2 and VLLM_DECODE_ARGS+=(--data-parallel-size 8 --data-parallel-size-local 4).
-# Each decode node serves its four local ranks; the launcher assigns the shared
-# DP address/port and starting ranks automatically. Keep router intra-node DP at 1.
 # SAVE_WARMED_CONTAINER=/shared/images/warmed.sqsh runs startup only (omit eval args),
 # collects all nodes' FlashInfer autotuning caches, compiled JIT modules, CuTe-DSL
 # file caches, and vLLM startup plans inside one image, exports it, and exits.
@@ -53,9 +47,6 @@ if [[ ! "$VLLM_CACHE_INVENTORY_INTERVAL" =~ ^(0|[1-9][0-9]{1,5})$ ]]; then
 fi
 VLLM_MODE="${VLLM_MODE:-pd}"
 VLLM_ENGINES_PER_NODE="${VLLM_ENGINES_PER_NODE:-1}"
-# PD pools can use independent TP1 prefill engines and a full-node decode engine.
-VLLM_PREFILL_ENGINES_PER_NODE="${VLLM_PREFILL_ENGINES_PER_NODE:-$VLLM_ENGINES_PER_NODE}"
-VLLM_DECODE_ENGINES_PER_NODE="${VLLM_DECODE_ENGINES_PER_NODE:-$VLLM_ENGINES_PER_NODE}"
 case "$VLLM_MODE" in
     pd)
         NUM_PREFILL_NODES=${NUM_PREFILL_NODES:?Required in PD mode}
@@ -72,19 +63,13 @@ case "$VLLM_MODE" in
         exit 1
         ;;
 esac
-for setting in VLLM_ENGINES_PER_NODE VLLM_PREFILL_ENGINES_PER_NODE VLLM_DECODE_ENGINES_PER_NODE; do
-    case "${!setting}" in
-        1 | 2 | 4) ;;
-        *)
-            echo "ERROR: $setting must be 1, 2, or 4." >&2
-            exit 1
-            ;;
-    esac
-done
-if [[ "$VLLM_MODE" == aggregated ]]; then
-    VLLM_PREFILL_ENGINES_PER_NODE=$VLLM_ENGINES_PER_NODE
-    VLLM_DECODE_ENGINES_PER_NODE=$VLLM_ENGINES_PER_NODE
-fi
+case "$VLLM_ENGINES_PER_NODE" in
+    1 | 2 | 4) ;;
+    *)
+        echo "ERROR: VLLM_ENGINES_PER_NODE must be 1, 2, or 4." >&2
+        exit 1
+        ;;
+esac
 MODEL=$MODEL
 MODEL_NAME="${MODEL_NAME:-$MODEL}"
 CONTAINER=$CONTAINER
@@ -145,7 +130,7 @@ if (( ENABLE_MOONCAKE_DISK_OFFLOAD )); then
             exit 1
         fi
     done
-    worker_mounts="$MOUNTS"
+    worker_mounts="$MOUNTS,$MOONCAKE_SSD_PATH:/mooncake-ssd"
     mooncake_mode=standalone-store
     mooncake_global_segment_size=0
     mooncake_enable_offload=true
@@ -155,30 +140,10 @@ if (( ENABLE_MOONCAKE_DISK_OFFLOAD )); then
     mooncake_default_lease_ttl=30000
 else
     # Values are expanded into the generated worker command even when disabled.
-    MOONCAKE_SSD_PATH=""
     MOONCAKE_CPU_CACHE_GIB=0
     MOONCAKE_DISK_QUOTA_GIB=0
 fi
-mooncake_eviction_high_watermark=${MOONCAKE_EVICTION_HIGH_WATERMARK:-$mooncake_eviction_high_watermark}
-if [[ ! "$mooncake_eviction_high_watermark" =~ ^(0([.][0-9]+)?|[.][0-9]+|1([.]0+)?)$ ]]; then
-    echo "ERROR: MOONCAKE_EVICTION_HIGH_WATERMARK must be a decimal number from 0 to 1." >&2
-    exit 1
-fi
 MOONCAKE_DEFAULT_KV_LEASE_TTL=${MOONCAKE_DEFAULT_KV_LEASE_TTL:-$mooncake_default_lease_ttl}
-# Owner capacity is independent of the connector's smaller per-GET budget.
-MOONCAKE_OWNER_RESTORE_BUFFER_BYTES=${MOONCAKE_OWNER_RESTORE_BUFFER_BYTES:-8589934592}
-if [[ ! "$MOONCAKE_OWNER_RESTORE_BUFFER_BYTES" =~ ^[1-9][0-9]*$ ]] || \
-    (( ${#MOONCAKE_OWNER_RESTORE_BUFFER_BYTES} > 18 )); then
-    echo "ERROR: MOONCAKE_OWNER_RESTORE_BUFFER_BYTES must be a positive integer of at most 18 digits." >&2
-    exit 1
-fi
-MOONCAKE_OFFLOAD_WRITE_WORKERS=${MOONCAKE_OFFLOAD_WRITE_WORKERS:-1}
-if [[ ! "$MOONCAKE_OFFLOAD_WRITE_WORKERS" =~ ^[1-9][0-9]*$ ]] || \
-    (( ${#MOONCAKE_OFFLOAD_WRITE_WORKERS} > 10 )) || \
-    (( MOONCAKE_OFFLOAD_WRITE_WORKERS > 2147483647 )); then
-    echo "ERROR: MOONCAKE_OFFLOAD_WRITE_WORKERS must be a positive 32-bit integer." >&2
-    exit 1
-fi
 if [[ "$VLLM_MODE" == aggregated && "$ENABLE_MOONCAKE" != 0 ]]; then
     echo "ENABLE_MOONCAKE requires VLLM_MODE=pd" >&2
     exit 1
@@ -216,8 +181,8 @@ if [[ "$VLLM_MODE" == aggregated && "$VLLM_PD_DEPLOYMENT_MODE" == coupled ]]; th
     echo "ERROR: VLLM_MODE=aggregated does not support VLLM_PD_DEPLOYMENT_MODE=coupled." >&2
     exit 1
 fi
-if (( VLLM_PREFILL_ENGINES_PER_NODE > 1 || VLLM_DECODE_ENGINES_PER_NODE > 1 )) && [[ "$VLLM_PD_DEPLOYMENT_MODE" == coupled ]]; then
-    echo "ERROR: Multiple independent engines require VLLM_PD_DEPLOYMENT_MODE=independent." >&2
+if [[ "$VLLM_ENGINES_PER_NODE" != 1 && "$VLLM_PD_DEPLOYMENT_MODE" == coupled ]]; then
+    echo "ERROR: VLLM_ENGINES_PER_NODE=$VLLM_ENGINES_PER_NODE requires VLLM_PD_DEPLOYMENT_MODE=independent." >&2
     exit 1
 fi
 
@@ -252,7 +217,7 @@ ROUTER_POLICY="${ROUTER_POLICY:-cache_aware}"
 ROUTER_WORKER_STARTUP_TIMEOUT_SECONDS="${ROUTER_WORKER_STARTUP_TIMEOUT_SECONDS:-1800}"
 VLLM_ENGINE_READY_TIMEOUT_S="${VLLM_ENGINE_READY_TIMEOUT_S:-$ROUTER_WORKER_STARTUP_TIMEOUT_SECONDS}"
 ROUTER_INTRA_NODE_DATA_PARALLEL_SIZE="${ROUTER_INTRA_NODE_DATA_PARALLEL_SIZE:-1}"
-if (( VLLM_PREFILL_ENGINES_PER_NODE > 1 || VLLM_DECODE_ENGINES_PER_NODE > 1 )) && [[ "$ROUTER_INTRA_NODE_DATA_PARALLEL_SIZE" != 1 ]]; then
+if [[ "$VLLM_ENGINES_PER_NODE" != 1 && "$ROUTER_INTRA_NODE_DATA_PARALLEL_SIZE" != 1 ]]; then
     echo "ERROR: Multiple independent engines require ROUTER_INTRA_NODE_DATA_PARALLEL_SIZE=1." >&2
     exit 1
 fi
@@ -277,8 +242,6 @@ export NEMO_GYM_USER="\${NEMO_GYM_USER:-\$SLURM_JOB_USER}"
 
 source "$VLLM_CONFIG"
 
-# With --input / ++input_jsonl_fpath, prepare validates the file and skips
-# dataset preparation; eval run then uses that file without collating a split.
 gym eval prepare $eval_arguments +use_cached_prepared_benchmarks=true
 
 experiment_name=$EXPERIMENT_NAME/slurm_job_id_\$SLURM_JOB_ID/date_\$(date +%Y%m%d_%H%M%S)
@@ -307,17 +270,11 @@ read -r -a nodes <<< "\$ALL_NODES"
         if [[ "$VLLM_AGGREGATED_MULTINODE" != 0 ]] && (( node_index != 0 )); then
             continue
         fi
-        engines_per_node=$VLLM_PREFILL_ENGINES_PER_NODE
-        replica_index=\$((node_index * engines_per_node))
-        if [[ "$VLLM_MODE" == pd ]] && (( node_index >= $NUM_PREFILL_NODES )); then
-            engines_per_node=$VLLM_DECODE_ENGINES_PER_NODE
-            replica_index=\$(($NUM_PREFILL_NODES * $VLLM_PREFILL_ENGINES_PER_NODE + (node_index - $NUM_PREFILL_NODES) * engines_per_node))
-        fi
-        for (( engine_index = 0; engine_index < \$engines_per_node; engine_index++ )); do
+        for (( engine_index = 0; engine_index < $VLLM_ENGINES_PER_NODE; engine_index++ )); do
+            replica_index=\$(( node_index * $VLLM_ENGINES_PER_NODE + engine_index ))
             worker_port=\$(( $WORKER_SERVER_PORT + engine_index ))
             printf '    node%s: "http://%s:%s/metrics"\n' \
                 "\$replica_index" "\${nodes[node_index]}" "\$worker_port"
-            replica_index=\$((replica_index + 1))
         done
     done
     if (( $VLLM_CACHE_INVENTORY_INTERVAL > 0 )); then
@@ -326,12 +283,6 @@ read -r -a nodes <<< "\$ALL_NODES"
     printf '  router_endpoints:\n    main: "http://%s:$ROUTER_METRICS_PORT/metrics"\n' "\$ROUTER_NODE"
     if (( $ENABLE_MOONCAKE )); then
         printf '  mooncake_endpoint: "http://%s:9003/metrics"\n' "\${nodes[0]}"
-        if (( $ENABLE_MOONCAKE_DISK_OFFLOAD )); then
-            printf '  mooncake_client_endpoints:\n'
-            for node_index in "\${!nodes[@]}"; do
-                printf '    ssd%s: "http://%s:9300/metrics"\n' "\$node_index" "\${nodes[node_index]}"
-            done
-        fi
     fi
 } > "\$inference_metrics_config"
 gym_config_args+=(--config "\$inference_metrics_config")
@@ -414,23 +365,19 @@ export ENABLE_MOONCAKE=$ENABLE_MOONCAKE
 export MOONCAKE_CACHE_TRACE=$MOONCAKE_CACHE_TRACE
 export VLLM_ENGINES_PER_NODE=$VLLM_ENGINES_PER_NODE
 source "$VLLM_CONFIG"
-engines_per_node=$VLLM_PREFILL_ENGINES_PER_NODE
-if [[ "$VLLM_MODE" == pd ]] && (( SLURM_PROCID >= $NUM_PREFILL_NODES )); then
-    engines_per_node=$VLLM_DECODE_ENGINES_PER_NODE
-fi
 
-if [[ -f /opt/flashinfer-autotune-cache/warmed-manifest.json ]]; then
+if [[ -f /opt/super-vl-evals/flashinfer-autotune-cache/warmed-manifest.json ]]; then
     python3 -c "\$warm_cache_helper" inspect
 fi
 
-baked_cache=/opt/flashinfer-autotune-cache
+baked_cache=/opt/super-vl-evals/flashinfer-autotune-cache
 if [[ -n "$SAVE_WARMED_CONTAINER" || -f "\$baked_cache/.baked" ]]; then
     export VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR="\$baked_cache"
     mkdir -p "\$baked_cache"
     echo "Using image-local FlashInfer autotune cache: \$baked_cache on \$(hostname)"
 fi
 if [[ -n "$SAVE_WARMED_CONTAINER" || -f "\$baked_cache/.startup-plans-baked" ]]; then
-    export VLLM_CACHE_ROOT=/opt/vllm-cache
+    export VLLM_CACHE_ROOT=/opt/super-vl-evals/vllm-cache
     export VLLM_ENABLE_STARTUP_PLAN="\${VLLM_ENABLE_STARTUP_PLAN:-1}"
     echo "Using image-local vLLM startup plans: \$VLLM_CACHE_ROOT/startup_plan on \$(hostname)"
 fi
@@ -439,13 +386,13 @@ if [[ -n "$SAVE_WARMED_CONTAINER" ]]; then
     export VLLM_ENABLE_STARTUP_PLAN=1
     # Keep every worker's runtime JIT output inside its named container. The
     # export step collects these libraries from all nodes and installs them as AOT.
-    export FLASHINFER_WORKSPACE_BASE=/opt/flashinfer-warmup-workspace
+    export FLASHINFER_WORKSPACE_BASE=/opt/super-vl-evals/flashinfer-warmup-workspace
     touch "\$baked_cache/.warmup-start"
 fi
 
 # Custom images contain patched AOT kernels and their build-time smoke check.
 # Do this once on every node before any prefill/decode/headless workers fork.
-flashinfer_manifest=/opt/flashinfer-build.env
+flashinfer_manifest=/opt/super-vl-evals/flashinfer-build.env
 if [[ -f "\$flashinfer_manifest" ]]; then
     if ! grep -qx 'FLASHINFER_REPLAY_VERIFIED=1' "\$flashinfer_manifest"; then
         echo "ERROR: Rebuild this image with the updated custom_flashinfer_version.sh (unverified ReplaySSM kernels)." >&2
@@ -459,12 +406,12 @@ if [[ -f "\$flashinfer_manifest" ]]; then
     mkdir -p "\$FLASHINFER_WORKSPACE_BASE"
     unset FLASHINFER_DISABLE_JIT
     echo "FlashInfer build=\$flashinfer_build_id workspace=\$FLASHINFER_WORKSPACE_BASE on \$(hostname)"
-    FLASHINFER_DISABLE_JIT=1 python3 /opt/verify-flashinfer.py \\
-        --verify /opt/flashinfer-warmup.env
-elif [[ -f /opt/flashinfer-slim.json ]]; then
+    FLASHINFER_DISABLE_JIT=1 python3 /opt/super-vl-evals/verify-flashinfer.py \\
+        --verify /opt/super-vl-evals/flashinfer-warmup.env
+elif [[ -f /opt/super-vl-evals/flashinfer-slim.json ]]; then
     # Slim images invalidate native modules instead of compiling them. A new
     # workspace namespace prevents mounted caches from supplying old binaries.
-    flashinfer_build_id=\$(sha256sum /opt/flashinfer-slim.json)
+    flashinfer_build_id=\$(sha256sum /opt/super-vl-evals/flashinfer-slim.json)
     flashinfer_build_id=\${flashinfer_build_id%% *}
     export FLASHINFER_WORKSPACE_BASE="\${FLASHINFER_WORKSPACE_BASE:-/tmp}/flashinfer-builds/\$flashinfer_build_id"
     mkdir -p "\$FLASHINFER_WORKSPACE_BASE"
@@ -473,7 +420,7 @@ elif [[ -f /opt/flashinfer-slim.json ]]; then
 fi
 
 # CuTe-DSL has its own cache, separate from the FlashInfer native module cache.
-prims_cache=/opt/prims-cute-cache
+prims_cache=/opt/super-vl-evals/prims-cute-cache
 if [[ -n "$SAVE_WARMED_CONTAINER" || -f "\$baked_cache/.cute-cache-baked" ]]; then
     # Set before workers import CuTe. Export/install merges this exact directory
     # across nodes, including Prims GEMMs compiled by either PD role.
@@ -496,52 +443,6 @@ fi
 this_node_hostname=\$(hostname)
 read -r -a nodes <<< "\$ALL_NODES"
 
-# One API endpoint per decode node can front a shared multi-node DP group.
-# Multiple independent engines deliberately replace the model's DP arguments,
-# and coupled mode manages both tiers' ranks separately below.
-decode_distributed_args=()
-if [[ "$VLLM_MODE" == pd && "$VLLM_PD_DEPLOYMENT_MODE" == independent ]] && \
-    (( $VLLM_DECODE_ENGINES_PER_NODE == 1 )); then
-    decode_dp_size=1
-    decode_dp_local=""
-    decode_dp_option=""
-    for arg in \${VLLM_COMMON_ARGS[@]+"\${VLLM_COMMON_ARGS[@]}"} \${VLLM_DECODE_ARGS[@]+"\${VLLM_DECODE_ARGS[@]}"}; do
-        if [[ -n "\$decode_dp_option" ]]; then
-            printf -v "\$decode_dp_option" '%s' "\$arg"
-            decode_dp_option=""
-            continue
-        fi
-        case "\$arg" in
-            (--data-parallel-size|-dp) decode_dp_option=decode_dp_size ;;
-            (--data-parallel-size=*|-dp=*) decode_dp_size=\${arg#*=} ;;
-            (--data-parallel-size-local|-dpl) decode_dp_option=decode_dp_local ;;
-            (--data-parallel-size-local=*|-dpl=*) decode_dp_local=\${arg#*=} ;;
-        esac
-    done
-    decode_dp_local=\${decode_dp_local:-\$decode_dp_size}
-    if [[ -n "\$decode_dp_option" || ! "\$decode_dp_size" =~ ^[1-9][0-9]*$ || ! "\$decode_dp_local" =~ ^[1-9][0-9]*$ ]]; then
-        echo 'ERROR: Decode DP sizes must be positive integers.' >&2
-        exit 1
-    fi
-    if (( decode_dp_size > decode_dp_local )); then
-        if (( decode_dp_size != $NUM_DECODE_NODES * decode_dp_local )); then
-            echo 'ERROR: Decode data-parallel-size must equal NUM_DECODE_NODES * data-parallel-size-local.' >&2
-            exit 1
-        fi
-        if [[ "$ROUTER_INTRA_NODE_DATA_PARALLEL_SIZE" != 1 ]]; then
-            echo 'ERROR: Multi-node decode DP requires ROUTER_INTRA_NODE_DATA_PARALLEL_SIZE=1; vLLM balances local ranks.' >&2
-            exit 1
-        fi
-        if (( SLURM_PROCID >= $NUM_PREFILL_NODES )); then
-            decode_distributed_args=(
-                --data-parallel-start-rank "\$(( (SLURM_PROCID - $NUM_PREFILL_NODES) * decode_dp_local ))"
-                --data-parallel-address "\${nodes[$NUM_PREFILL_NODES]}"
-                --data-parallel-rpc-port $DECODE_DP_RPC_PORT
-            )
-        fi
-    fi
-fi
-
 # The model config can opt prefill into a short, API-triggered GPU trace.
 # Keep profiler setup here so decode, evaluation, and aggregated workers are unaffected.
 profiler_pid=""
@@ -561,18 +462,15 @@ cleanup_prefill_profile() {
 
 trigger_prefill_profile() {
     local url="http://\$this_node_hostname:\$profile_port"
-    local router_url="http://\${nodes[0]}:$ROUTER_SERVER_PORT"
-    local deadline=\$(( SECONDS + $ROUTER_WORKER_STARTUP_TIMEOUT_SECONDS ))
-    # A prefill engine may become ready well before decode. Wait for the main
-    # router to report healthy workers before starting the profiling delay.
-    until curl --noproxy '*' --silent --fail --max-time 5 "\$router_url/health" >/dev/null; do
+    local deadline=\$(( SECONDS + 1200 ))
+    until curl --noproxy '*' --silent --fail --max-time 5 "\$url/health" >/dev/null; do
         if (( SECONDS >= deadline )); then
-            echo "WARNING: Timed out waiting for \$router_url/health; no prefill profile captured." >&2
+            echo "WARNING: Timed out waiting for \$url/health; no prefill profile captured." >&2
             return 1
         fi
         sleep 1
     done
-    echo "Prefill profiling: router \$router_url ready; capturing in \$profile_delay seconds." >&2
+    echo "Prefill profiling: \$url ready; capturing in \$profile_delay seconds." >&2
     # Short sleeps let teardown cancel the trigger without leaving a long-lived sleep process.
     deadline=\$(( SECONDS + 10#\$profile_delay ))
     while (( SECONDS < deadline )); do sleep 1; done
@@ -674,12 +572,10 @@ serve_prefill() {
     fi
     # Trace graph nodes and child TP workers. 'stop' ends collection without
     # shutting down the serving process; this captures one window per launch.
-    # Sample only this engine's GPU mask, including UUIDs and TP groups, so
-    # concurrent profilers do not all collect counters from the same GPUs.
     VLLM_WORKER_MULTIPROC_METHOD=spawn nsys profile \
         --trace=cuda,nvtx,osrt,nccl,cublas,cublas-verbose \
         --nccl-trace=all --pytorch=functions-trace-shapes \
-        --gpu-metrics-devices=cuda-visible \
+        --gpu-metrics-devices=all \
         --sample=process-tree --cpuctxsw=none \
         --cudabacktrace=all --python-backtrace=cuda --python-sampling=true \
         --trace-fork-before-exec=true --cuda-graph-trace=node \
@@ -745,11 +641,14 @@ MOONCAKE_CONFIG
     # W0924 18:25:48.906106 1830563 worker_pool.cpp:477] Worker: Cannot make connection for endpoint: 10.109.24.46:15741@mlx5_2, pausing peer rail and retrying through an alternate peer RNIC
     export MC_TE_FILTERS=mlx5_0,mlx5_1,mlx5_3,mlx5_4
 
-    # Use Mooncake and its native dependencies already installed in the image.
-    mooncake_manifest=/opt/mooncake-build.env
+    # custom_mooncake_version.sh bakes the fork and its native dependencies into
+    # the image. The PyPI distribution owns the same files and would overwrite it.
+    mooncake_manifest=/opt/super-vl-evals/mooncake-build.env
     if [[ -f "\$mooncake_manifest" ]]; then
         echo "Using image-local Mooncake build:"
         cat "\$mooncake_manifest"
+    else
+        uv pip install --system mooncake-transfer-engine-cuda13
     fi
     python3 -c 'from mooncake.engine import TransferEngine; from mooncake.store import MooncakeDistributedStore'
 
@@ -796,21 +695,21 @@ MOONCAKE_CONFIG
 
     if (( $ENABLE_MOONCAKE_DISK_OFFLOAD )); then
         # Fail before allocating the owner pool if the bind mount is not disk-backed.
-        disk_fs=\$(findmnt -n -T $MOONCAKE_SSD_PATH -o FSTYPE)
+        disk_fs=\$(findmnt -n -T /mooncake-ssd -o FSTYPE)
         if [[ "\$disk_fs" =~ ^(tmpfs|ramfs|overlay|nfs|nfs4|lustre)\$ ]]; then
-            echo "ERROR: $MOONCAKE_SSD_PATH must be node-local disk storage; found \$disk_fs." >&2
+            echo "ERROR: /mooncake-ssd must be node-local disk storage; found \$disk_fs." >&2
             exit 1
         fi
         disk_quota_bytes=\$(($MOONCAKE_DISK_QUOTA_GIB * 1024 * 1024 * 1024))
         python3 - "\$disk_quota_bytes" <<'DISK_CHECK'
 import shutil
 import sys
-free = shutil.disk_usage('$MOONCAKE_SSD_PATH').free
+free = shutil.disk_usage('/mooncake-ssd').free
 quota = int(sys.argv[1])
 if quota > free:
     raise SystemExit(f'Mooncake SSD quota {quota} bytes exceeds free space {free}; lower MOONCAKE_DISK_QUOTA_GIB')
 DISK_CHECK
-        mooncake_disk_dir=\$(mktemp -d "$MOONCAKE_SSD_PATH/mooncake-\$SLURM_JOB_ID-\${SLURM_RESTART_COUNT:-0}.XXXXXX")
+        mooncake_disk_dir=\$(mktemp -d "/mooncake-ssd/mooncake-\$SLURM_JOB_ID-\${SLURM_RESTART_COUNT:-0}.XXXXXX")
         export MOONCAKE_OFFLOAD_FILE_STORAGE_PATH="\$mooncake_disk_dir"
         export MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR=bucket_storage_backend
         # Drain pending SSD persistence promptly so RAM replicas become evictable.
@@ -819,13 +718,12 @@ DISK_CHECK
         export MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE="\$disk_quota_bytes"
         export MOONCAKE_OFFLOAD_BUCKET_MAX_PHYSICAL_BYTES="\$disk_quota_bytes"
         export MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES="\$disk_quota_bytes"
-        # Shared owner capacity; retain the connector's 1280 MiB batch budget.
-        export MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES=$MOONCAKE_OWNER_RESTORE_BUFFER_BYTES
-        export MOONCAKE_OFFLOAD_WRITE_WORKERS=$MOONCAKE_OFFLOAD_WRITE_WORKERS
+        # Match the connector's 1280 MiB DirectIO staging budget.
+        export MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES=1342177280
         owner_ip=\$(python3 -c 'from vllm.utils.network_utils import get_ip; print(get_ip())')
         # The preferred segment is the TransferEngine address, NOT the client RPC port.
         export MOONCAKE_PREFERRED_SEGMENT="\$owner_ip:50053"
-        echo "Starting Mooncake SSD owner on \$this_node_hostname: segment=\$MOONCAKE_PREFERRED_SEGMENT, CPU=$MOONCAKE_CPU_CACHE_GIB GiB, disk=\$mooncake_disk_dir, quota=\$disk_quota_bytes bytes, restore_buffer=$MOONCAKE_OWNER_RESTORE_BUFFER_BYTES bytes, write_workers=$MOONCAKE_OFFLOAD_WRITE_WORKERS"
+        echo "Starting Mooncake SSD owner on \$this_node_hostname: segment=\$MOONCAKE_PREFERRED_SEGMENT, CPU=$MOONCAKE_CPU_CACHE_GIB GiB, disk=\$mooncake_disk_dir, quota=\$disk_quota_bytes bytes"
         mooncake_client \\
             --host="\$MOONCAKE_PREFERRED_SEGMENT" \\
             --port=50052 \\
@@ -835,8 +733,6 @@ DISK_CHECK
             --device_names=mlx5_0,mlx5_1,mlx5_3,mlx5_4 \\
             --global_segment_size=$((MOONCAKE_CPU_CACHE_GIB * 1024 * 1024 * 1024)) \\
             --enable_offload=true \\
-            --enable_http_server=true \\
-            --http_port=9300 \\
             --threads=4 \\
             --logtostderr &
         mooncake_owner_pid=\$!
@@ -988,7 +884,6 @@ if [[ "$VLLM_MODE" == pd && "$VLLM_PD_DEPLOYMENT_MODE" == coupled ]]; then
 else
     router_pid=""
     worker_pids=()
-    worker_rpc_dir=""
 
     cleanup_vllm() {
         local status=\$? child_pid
@@ -1003,9 +898,6 @@ else
             kill "\${child_pids[@]}" 2>/dev/null || true
             wait "\${child_pids[@]}" 2>/dev/null || true
         fi
-        if [[ -n "\$worker_rpc_dir" ]]; then
-            rm -rf -- "\$worker_rpc_dir"
-        fi
         cleanup_worker_services
         exit "\$status"
     }
@@ -1017,14 +909,12 @@ else
         local nixl_base_port=\$1
         shift
         local arg skip_value engine_index worker_port service_pid failed_status gpu_start gpu_mask
-        local tensor_parallel_size=\$(( 4 / engines_per_node ))
-        local dwdp_config=""
-        local -a per_engine_args
+        local tensor_parallel_size=$(( 4 / VLLM_ENGINES_PER_NODE ))
         local -a visible_gpus engine_args service_pids serve_command
         # Respect the allocation's GPU order, including UUID-based masks.
         IFS=',' read -r -a visible_gpus <<< "\${CUDA_VISIBLE_DEVICES-0,1,2,3}"
         if (( \${#visible_gpus[@]} < 4 )); then
-            echo "ERROR: \$engines_per_node independent engines require at least four visible GPUs." >&2
+            echo "ERROR: $VLLM_ENGINES_PER_NODE independent engines require at least four visible GPUs." >&2
             exit 1
         fi
 
@@ -1033,18 +923,11 @@ else
         engine_args=()
         skip_value=0
         for arg in "\$@"; do
-            if [[ "\$skip_value" == 1 ]]; then
-                skip_value=0
-                continue
-            fi
-            if [[ "\$skip_value" == dwdp ]]; then
-                dwdp_config=\$arg
+            if (( skip_value )); then
                 skip_value=0
                 continue
             fi
             case "\$arg" in
-                (--dwdp-config) skip_value=dwdp ;;
-                (--dwdp-config=*) dwdp_config=\${arg#*=} ;;
                 (--tensor-parallel-size|--pipeline-parallel-size|--data-parallel-size|--data-parallel-size-local|--api-server-count|-tp|-pp|-dp)
                     skip_value=1 ;;
                 (--tensor-parallel-size=*|--pipeline-parallel-size=*|--data-parallel-size=*|--data-parallel-size-local=*|--api-server-count=*|-tp=*|-pp=*|-dp=*)
@@ -1059,24 +942,7 @@ else
             (( SLURM_PROCID < $NUM_PREFILL_NODES )); then
             ensure_nsys || return 1
         fi
-        # Independent DP=1 engines otherwise share Mooncake's rank-0 lookup socket.
-        # Keep the path short for Unix sockets and unique across concurrent launches.
-        worker_rpc_dir=\$(mktemp -d /tmp/vllm-rpc.XXXXXX)
-        for (( engine_index = 0; engine_index < \$engines_per_node; engine_index++ )); do
-            mkdir "\$worker_rpc_dir/\$engine_index"
-            per_engine_args=()
-            if [[ -n "\$dwdp_config" ]]; then
-                # Each independent process owns a distinct shard in a same-host group.
-                per_engine_args=(--dwdp-config "\$(python3 -c '
-import json, sys
-config = json.loads(sys.argv[1])
-world_size = int(sys.argv[3])
-if config.get("world_size", world_size) != world_size or world_size != 4:
-    raise ValueError("DWDP requires four independent TP1 engines per node")
-config.update(rank=int(sys.argv[2]), world_size=world_size)
-print(json.dumps(config))
-' "\$dwdp_config" "\$engine_index" "\$engines_per_node")")
-            fi
+        for (( engine_index = 0; engine_index < $VLLM_ENGINES_PER_NODE; engine_index++ )); do
             worker_port=\$(( $WORKER_SERVER_PORT + engine_index ))
             serve_command=(vllm serve)
             if [[ "$VLLM_MODE" == pd ]] && (( SLURM_PROCID < $NUM_PREFILL_NODES )); then
@@ -1087,10 +953,9 @@ print(json.dumps(config))
             gpu_mask=\${gpu_mask%,}
             echo "Starting TP\$tensor_parallel_size engine \$engine_index on GPUs \$gpu_mask, port \$worker_port"
             CUDA_VISIBLE_DEVICES="\$gpu_mask" \
-            VLLM_RPC_BASE_PATH="\$worker_rpc_dir/\$engine_index" \
             VLLM_NIXL_SIDE_CHANNEL_HOST="\$this_node_hostname" \
             VLLM_NIXL_SIDE_CHANNEL_PORT=\$(( nixl_base_port + engine_index )) \
-            "\${serve_command[@]}" "$MODEL" --served-model-name "$MODEL_NAME" "\${engine_args[@]}" \${per_engine_args[@]+"\${per_engine_args[@]}"} \
+            "\${serve_command[@]}" "$MODEL" --served-model-name "$MODEL_NAME" "\${engine_args[@]}" \
                 --host "\$this_node_hostname" --port "\$worker_port" &
             worker_pids+=("\$!")
         done
@@ -1135,14 +1000,14 @@ print(json.dumps(config))
                 --vllm-pd-disaggregation
             )
             for (( i = 0; i < $NUM_PREFILL_NODES; i++ )); do
-                for (( engine_index = 0; engine_index < $VLLM_PREFILL_ENGINES_PER_NODE; engine_index++ )); do
+                for (( engine_index = 0; engine_index < $VLLM_ENGINES_PER_NODE; engine_index++ )); do
                     worker_port=\$(( $WORKER_SERVER_PORT + engine_index ))
                     router_args+=(--prefill "http://\${nodes[i]}:\$worker_port")
                 done
             done
             for (( i = 0; i < $NUM_DECODE_NODES; i++ )); do
                 node_idx=\$(( $NUM_PREFILL_NODES + i ))
-                for (( engine_index = 0; engine_index < $VLLM_DECODE_ENGINES_PER_NODE; engine_index++ )); do
+                for (( engine_index = 0; engine_index < $VLLM_ENGINES_PER_NODE; engine_index++ )); do
                     worker_port=\$(( $WORKER_SERVER_PORT + engine_index ))
                     router_args+=(--decode "http://\${nodes[node_idx]}:\$worker_port")
                 done
@@ -1216,7 +1081,7 @@ print(json.dumps(config))
                 --port $WORKER_SERVER_PORT \
                 "\${multinode_args[@]}"
         fi
-    elif (( \$engines_per_node > 1 )); then
+    elif (( $VLLM_ENGINES_PER_NODE > 1 )); then
         if (( SLURM_PROCID < $NUM_PREFILL_NODES )); then
             serve_independent_engines $PREFILL_VLLM_NIXL_SIDE_CHANNEL_PORT \
                 "\${VLLM_COMMON_ARGS[@]}" "\${VLLM_PREFILL_ARGS[@]}"
@@ -1236,7 +1101,6 @@ print(json.dumps(config))
         VLLM_NIXL_SIDE_CHANNEL_HOST=\$this_node_hostname \
         VLLM_NIXL_SIDE_CHANNEL_PORT=$DECODE_VLLM_NIXL_SIDE_CHANNEL_PORT \
         vllm serve "$MODEL" --served-model-name "$MODEL_NAME" "\${VLLM_COMMON_ARGS[@]}" "\${VLLM_DECODE_ARGS[@]}" \
-            \${decode_distributed_args[@]+"\${decode_distributed_args[@]}"} \
             --host \$this_node_hostname \
             --port $WORKER_SERVER_PORT
     fi
@@ -1252,10 +1116,8 @@ nodes=(\$(scontrol show hostnames "\$SLURM_JOB_NODELIST"))
 # Scope names to a job attempt so a new warmed image is actually imported.
 container_attempt="\$SLURM_JOB_ID-\${SLURM_RESTART_COUNT:-0}"
 worker_container="vllm-\$container_attempt"
-cache_export_dir=""
 if [[ -n "$SAVE_WARMED_CONTAINER" ]]; then
     worker_container="vllm-warm-\$container_attempt"
-    cache_export_dir=\$(mktemp -d "$(dirname "$SAVE_WARMED_CONTAINER")/.vllm-warm.XXXXXX")
 fi
 echo "Starting vLLM image $CONTAINER in container \$worker_container"
 
@@ -1264,7 +1126,7 @@ srun --nodes=$NUM_NODES --ntasks=$NUM_NODES --ntasks-per-node=1 --kill-on-bad-ex
     --container-image=$CONTAINER \
     --container-name="\$worker_container" \
     --container-writable \
-    --container-mounts="$worker_mounts" \
+    --container-mounts=$worker_mounts \
     --container-workdir=\$SLURM_SUBMIT_DIR \
     --no-container-mount-home \
     bash -c '
@@ -1274,6 +1136,7 @@ srun --nodes=$NUM_NODES --ntasks=$NUM_NODES --ntasks-per-node=1 --kill-on-bad-ex
     ' bash bash -c "\$vllm_command" &
 server_step=\$!
 cache_warmup_step=""
+cache_export_dir=""
 
 cleanup_server() {
     job_status=\$?
@@ -1308,11 +1171,7 @@ if [[ -n "$SAVE_WARMED_CONTAINER" ]]; then
         if [[ "$VLLM_AGGREGATED_MULTINODE" != 0 ]] && (( node_index != 0 )); then
             continue
         fi
-        engines_per_node=$VLLM_PREFILL_ENGINES_PER_NODE
-        if [[ "$VLLM_MODE" == pd ]] && (( node_index >= $NUM_PREFILL_NODES )); then
-            engines_per_node=$VLLM_DECODE_ENGINES_PER_NODE
-        fi
-        for (( engine_index = 0; engine_index < \$engines_per_node; engine_index++ )); do
+        for (( engine_index = 0; engine_index < $VLLM_ENGINES_PER_NODE; engine_index++ )); do
             cache_urls+=("http://\${nodes[node_index]}:\$(( $WORKER_SERVER_PORT + engine_index ))")
         done
     done
@@ -1329,16 +1188,10 @@ if [[ -n "$SAVE_WARMED_CONTAINER" ]]; then
     (( completed_status == 0 )) || exit "\$completed_status"
     cache_warmup_step=""
 
-    # Stop and reap the serving step before collecting caches. The named rootfs
-    # retains the compiled files; collection must not attach to its live namespaces.
-    echo "Stopping vLLM before collecting warmed caches"
-    kill "\$server_step"
-    wait "\$server_step" || true
-    server_step=""
-
-    # Start fresh namespaces over each retained rootfs and mount the shared export
-    # directory explicitly. no_exec bypasses stale namespace PIDs reported by Enroot.
+    # Write archives directly to the shared export directory. Mount only this
+    # temporary transfer directory; runtime caches stay inside each container.
     # Include both PD roles and headless workers' compiled modules/startup plans.
+    cache_export_dir=\$(mktemp -d "$(dirname "$SAVE_WARMED_CONTAINER")/.vllm-warm.XXXXXX")
     for (( node_index = 0; node_index < \${#nodes[@]}; node_index++ )); do
         dump_args=(--output "\$cache_export_dir/caches.tar")
         if [[ "$VLLM_MODE" == pd && "$VLLM_PD_DEPLOYMENT_MODE" == coupled ]] && \
@@ -1350,15 +1203,20 @@ if [[ -n "$SAVE_WARMED_CONTAINER" ]]; then
             dump_args+=(--allow-empty)
         fi
         srun --overlap --exact --nodes=1 --ntasks=1 --cpus-per-task=1 --gpus=0 \
-            --nodelist="\${nodes[node_index]}" --container-name="\$worker_container:no_exec" \
+            --nodelist="\${nodes[node_index]}" --container-name="\$worker_container" \
             --container-writable --no-container-mount-home --container-workdir=/ \
             --container-mounts="\$cache_export_dir:\$cache_export_dir" \
             python3 -c "\$warm_cache_helper" dump "\${dump_args[@]}"
     done
 
+    # Stop the serving step before exporting. The named rootfs persists for the
+    # final single-node step; do not set --container-save on the multi-node step.
+    kill "\$server_step"
+    wait "\$server_step" || true
+    server_step=""
     # A GPU is needed to verify that the installed modules load with JIT disabled.
     srun --overlap --exact --nodes=1 --ntasks=1 --cpus-per-task=1 --gpus=1 \
-        --nodelist="\${nodes[0]}" --container-name="\$worker_container:no_exec" \
+        --nodelist="\${nodes[0]}" --container-name="\$worker_container" \
         --container-writable --no-container-mount-home --container-workdir=/ \
         --container-mounts="\$cache_export_dir:\$cache_export_dir" \
         --container-save="\$cache_export_dir/warmed.sqsh" \
