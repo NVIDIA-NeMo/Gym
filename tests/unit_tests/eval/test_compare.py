@@ -2182,6 +2182,7 @@ def test_selection_cli_reports_one_metric_for_the_winner(
     assert f"| `score` | {expected_delta:+.4f} | {bias:+.4g} |" in markdown
     for rendered in (terminal, markdown):
         assert "largest in magnitude when the checkpoints have equal true scores" in rendered
+        assert "Use fresh repeats of the winner and baseline" in rendered
         assert "Checkpoints with scores: 3 of 4" in rendered
         assert "Scores in checkpoint input order: #1: 5, #2: 5, #3: 1.031." in rendered
         assert f"checkpoint 4 ({excluded})" in rendered
@@ -2331,6 +2332,7 @@ def test_all_candidates_preserves_single_checkpoint_report(tmp_path: Path, selec
     heading = "## Candidate 1 (candidate) vs baseline" + (" (selected)" if select else "")
     assert heading in render_markdown(flagged).splitlines()
     assert ("Only one checkpoint competed, so selection bias is zero." in render_markdown(flagged)) == select
+    assert "Use fresh repeats of the winner and baseline" not in render_markdown(flagged)
 
 
 @pytest.mark.parametrize("show_all", [False, True])
