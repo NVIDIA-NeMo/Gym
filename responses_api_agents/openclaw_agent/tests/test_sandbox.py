@@ -2820,7 +2820,8 @@ def test_startup_timeout_without_replay_policy_remains_incomplete(setup, activit
             assert response.json()["status"] == "incomplete"
             assert response.json()["error"] is None
             assert response.json()["output"] == []
-            assert "ng_agent_outcome" not in response.json()["metadata"]
+            # Startup counts toward the task budget, so the reply names the time limit that ended it.
+            assert json.loads(response.json()["metadata"]["ng_agent_outcome"]) == {"failure_kind": "agent_timeout"}
         else:
             replay_policy_failure(response)
         closed = client.post("/v1/agent_sessions/close", json=close_body(created.json()["agent_session_id"]))
