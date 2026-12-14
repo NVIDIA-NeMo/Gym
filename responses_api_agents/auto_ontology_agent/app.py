@@ -34,7 +34,7 @@ from typing import Any, ClassVar, Optional, cast
 from uuid import uuid4
 
 from fastapi import HTTPException, Request
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import Field
 
 from nemo_gym.agents import (
     AgentCloseSessionResponse,
@@ -75,6 +75,7 @@ from nemo_gym.sandbox import (
 from nemo_gym.server_runtime import borrow
 from nemo_gym.trajectory import AgentObservationBundle, ObservationGap
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
+from responses_api_agents.auto_ontology_agent.task import AutoOntologyTask
 
 
 LOG = logging.getLogger(__name__)
@@ -84,17 +85,6 @@ RUNNER_SOURCE = Path(__file__).with_name("episode_runner.py")
 # episode's files.
 SANDBOX_DIR = "/tmp/nemo-gym-auto-ontology"
 SANDBOX_RUNNER = f"{SANDBOX_DIR}/episode_runner.py"
-
-
-class AutoOntologyTask(BaseModel):
-    """The task, from the seed's agent context."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    question: str = Field(min_length=1)
-    # The source database's name, as the catalog knows it (BIRD's db_id).
-    database: str = Field(pattern=r"^[A-Za-z0-9_-]+$")
-    evidence: str = ""
 
 
 class AutoOntologyAgentConfig(BaseResponsesAPIAgentConfig):

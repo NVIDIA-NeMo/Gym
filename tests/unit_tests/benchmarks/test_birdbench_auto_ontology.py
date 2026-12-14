@@ -139,7 +139,7 @@ def test_the_pairing_bounds_its_live_sandboxes():
 def test_the_prepared_agent_context_is_the_agent_s_task(include_evidence, evidence):
     """prepare.py writes the agent context that the agent reads: each prepared task must parse as AutoOntologyTask."""
     from benchmarks.birdbench.prepare import agent_task
-    from responses_api_agents.auto_ontology_agent.app import AutoOntologyTask
+    from responses_api_agents.auto_ontology_agent.task import AutoOntologyTask
 
     entry = {"question_id": 7, "question": "How many schools?", "evidence": evidence, "db_id": "california_schools"}
     task = agent_task(entry, include_evidence=include_evidence)
