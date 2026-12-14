@@ -123,9 +123,9 @@ def expected_selection_bias(
     if scale == 0:
         return 0.0
 
-    # Work in units of the largest SE. For a zero SE, x / 0 = +∞ at every positive threshold:
-    # its upper CDF factor is one and its lower CDF factor is zero.
-    scales = np.asarray(list(counts), dtype=float) / scale
+    # Work in units of the largest SE. Both signed zeros represent a constant zero error:
+    # at a positive threshold their standardized distance is +∞, giving CDF factors one and zero.
+    scales = np.abs(np.asarray(list(counts), dtype=float)) / scale
     multiplicities = np.asarray(list(counts.values()), dtype=float)
 
     def tail_area(log_x: float) -> float:

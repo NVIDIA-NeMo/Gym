@@ -44,7 +44,10 @@ def test_three_unequal_standard_errors_resolve_the_narrow_pair(small):
     assert expected_selection_bias([small, small, 1.0], direction="maximize") == pytest.approx(expected, abs=1e-11)
 
 
-@pytest.mark.parametrize(("scales", "expected"), [([7.0], 0.0), ([0.0, 0.0], 0.0), ([0.0, 3.0], 3 / sqrt(2 * pi))])
+@pytest.mark.parametrize(
+    ("scales", "expected"),
+    [([7.0], 0.0), ([0.0, 0.0], 0.0), ([0.0, 3.0], 3 / sqrt(2 * pi)), ([-0.0, 3.0], 3 / sqrt(2 * pi))],
+)
 def test_fixed_competitors_and_zero_standard_errors(scales, expected):
     # With one random and one constant-zero error, only the positive half of the normal contributes.
     assert expected_selection_bias(scales, direction="maximize") == pytest.approx(expected, abs=1e-11)
