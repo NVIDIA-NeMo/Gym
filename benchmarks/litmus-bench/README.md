@@ -1,7 +1,7 @@
 # Litmus-Bench
 
 [Litmus-Bench](https://huggingface.co/datasets/nvidia/Nemotron-RL-litmus-bench-v0.3)
-contains 3,056 held-out questions. The `litmus-bench` benchmark keeps the 2,056
+contains 3,056 benchmark questions. The `litmus-bench` benchmark keeps the 2,056
 direct-answer questions on the [Litmus verifier](../../resources_servers/litmus_agent/README.md).
 `litmus-bench/config_tier7` runs 1,000 retrosynthesis questions with the
 [BioNeMo-SynClaw agent](../../responses_api_agents/synclaw_agent/README.md) and BioNeMo-SynClaw resources server.
