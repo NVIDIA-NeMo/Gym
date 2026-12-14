@@ -158,6 +158,7 @@ if TYPE_CHECKING:
         ORPHAN_REAP_TIMEOUT_S,
         PLACEMENT_GROUP_KEY,
         sandbox_credentials_rejected,
+        sandbox_request_rejected,
     )
     from nemo_gym.sandbox.providers.docker.provider import DockerCreateConfig, DockerProvider
     from nemo_gym.sandbox.providers.e2b.provider import E2BProvider
@@ -225,6 +226,7 @@ _PUBLIC_API = {
     "remote_kind": "transfer",
     "resolve_compose": "compose_config",
     "sandbox_credentials_rejected": "providers.base",
+    "sandbox_request_rejected": "providers.base",
     "sandbox_failure": "failures",
     "sandbox_platform": "compose_config",
     "service_gpus": "compose_fields",

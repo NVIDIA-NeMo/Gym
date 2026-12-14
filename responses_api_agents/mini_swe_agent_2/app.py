@@ -201,6 +201,20 @@ def _sandbox_provider_for_config_dump(provider: dict[str, Any]) -> dict[str, Any
     return provider_for_disk
 
 
+def _trajectory_without_secrets(data: dict[str, Any]) -> dict[str, Any]:
+    """Drop the model API key and the sandbox provider secrets from a serialized trajectory, in place."""
+    config = (data.get("info") or {}).get("config") or {}
+    model_kwargs = (config.get("model") or {}).get("model_kwargs")
+    if isinstance(model_kwargs, dict):
+        model_kwargs.pop("api_key", None)
+    environment = config.get("environment")
+    if isinstance(environment, dict) and isinstance(environment.get("provider"), dict):
+        # Readers need the provider identity, not its connection, registry, or runtime configuration.
+        # Keep an allowlisted view so additional provider credential fields cannot enter saved trajectories.
+        environment["provider"] = {name: {} for name in environment["provider"]}
+    return data
+
+
 def _sandbox_runtime_env(provider: dict[str, Any] | None) -> dict[str, Any]:
     runtime_env: dict[str, Any] = {"py_executable": sys.executable}
     env_vars: dict[str, str] = {}
@@ -606,7 +620,13 @@ def _run_mini_swe_v2(**params: Any) -> dict[str, Any]:
         # mini-swe-agent writes model_kwargs into every saved trajectory, so the
         # policy key goes to litellm per call instead of through the model config.
         model.query = partial(model.query, api_key=params["api_key"])
-        agent = DefaultAgent(model, env, **agent_config)
+
+        class TrajectoryAgent(DefaultAgent):
+            # The agent saves the trajectory after every step and once more below, all through serialize().
+            def serialize(self, *extra_dicts: Any) -> dict[str, Any]:
+                return _trajectory_without_secrets(super().serialize(*extra_dicts))
+
+        agent = TrajectoryAgent(model, env, **agent_config)
 
         if params["run_golden"]:
             exit_status = "Gold Patch Applied"

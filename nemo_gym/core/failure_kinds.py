@@ -158,6 +158,8 @@ def is_configuration_refusal(message: str) -> bool:
 
 # --- environment: one episode attempt ------------------------------------------------ #
 ENVIRONMENT_SERVER_FAILED = "environment_server_failed"
+# The environment server observed its own episode deadline expire; currently emitted by the legacy_agent relay.
+ENVIRONMENT_SERVER_TIMEOUT = "environment_server_timeout"
 ENVIRONMENT_PROTOCOL_VIOLATION = "environment_protocol_violation"
 
 # --- verifier and judge --------------------------------------------------------------- #
@@ -211,6 +213,9 @@ PROVIDER_QUOTA_EXHAUSTED = "provider_quota_exhausted"
 PROVIDER_OOM_KILLED = "provider_oom_killed"
 # The provider answered HTTP 401 or 403: the credentials were refused (a sandbox provider's, or the grading API's).
 PROVIDER_CREDENTIALS_REJECTED = "provider_credentials_rejected"
+# The provider refused the request itself, for example a sandbox spec its policy does not admit, so the same request
+# fails again.
+PROVIDER_REQUEST_REJECTED = "provider_request_rejected"
 
 # --- resources session ------------------------------------------------------------------ #
 SESSION_LOST = "session_lost"
@@ -271,6 +276,7 @@ PROVIDER_FAILURE_KINDS: frozenset[str] = frozenset(
         PROVIDER_QUOTA_EXHAUSTED,
         PROVIDER_OOM_KILLED,
         PROVIDER_CREDENTIALS_REJECTED,
+        PROVIDER_REQUEST_REJECTED,
     }
 )
 """Registered provider observations; membership does not assign responsibility."""
@@ -287,6 +293,7 @@ FAILURE_KINDS: frozenset[str] = frozenset(
         AGENT_TIMEOUT,
         AGENT_COMMAND_NOT_ALLOWED,
         ENVIRONMENT_SERVER_FAILED,
+        ENVIRONMENT_SERVER_TIMEOUT,
         ENVIRONMENT_PROTOCOL_VIOLATION,
         AGENT_LIMIT,
         AGENT_INVALID_OUTPUT,

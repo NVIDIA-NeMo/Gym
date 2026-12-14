@@ -17,7 +17,7 @@ import re
 import sys
 import textwrap
 import threading
-from argparse import ArgumentParser
+from argparse import ArgumentParser, Namespace
 from collections import Counter, defaultdict
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
@@ -34,6 +34,7 @@ from platform import python_version
 from random import randint
 from socket import AF_INET, SOCK_DGRAM, gethostbyname, gethostname, socket
 from typing import Any, ClassVar, Dict, Iterable, List, Literal, Mapping, Optional, Set, Tuple, Type, get_args
+from urllib.parse import urlsplit
 
 import hydra
 import rich
@@ -545,6 +546,21 @@ OmegaConf.register_new_resolver("inherit_from", lambda a: f"${{inherit_from:{a}}
 OmegaConf.register_new_resolver("copy", lambda a: f"${{copy:{a}}}")
 
 
+def url_host(url: str | None) -> str:
+    """The host name of an endpoint URL, so a config that names the URL need not repeat its host.
+
+    A value that is not a URL, such as a placeholder filled in later, is returned unchanged. A null or empty URL gives
+    an empty host: a model URL is often filled in only when the model is served, after the config is planned. Whoever
+    uses the host refuses an empty one.
+    """
+    if not url:
+        return ""
+    return urlsplit(url).hostname or url
+
+
+OmegaConf.register_new_resolver("url_host", url_host)
+
+
 def rollout_run_key(row: Mapping[str, Any]) -> Optional[str]:
     """Identify what ran a rollout, for grouping: its Environment Server.
 
@@ -720,6 +736,11 @@ def _default_route_address() -> Optional[str]:
     return address if _advertisable(address) else None
 
 
+# Applied after the command-line overrides so Hydra writes no copy of the config or the overrides: no
+# outputs/<date>/<time>/.hydra/ folder, and no multirun/<date>/<time>/multirun.yaml.
+_HYDRA_NO_SAVED_CONFIG_OVERRIDES = ("hydra.output_subdir=null", "hydra.mode=RUN")
+
+
 class GlobalConfigDictParser(BaseModel):
     def parse_global_config_dict_from_cli(self) -> DictConfig:
         # We need to monkeypatch hydra here so that it doesn't use Hydra help so that we can use our own help down the line
@@ -750,6 +771,21 @@ class GlobalConfigDictParser(BaseModel):
             parser.conflict_handler = "error"
             for action_group in parser._action_groups:
                 action_group.conflict_handler = "error"
+
+            # Hydra would save copies of the composed config and the command-line overrides. Gym never reads them
+            # (`gym eval run` saves its own resolved config beside its rollouts), so they are not written. The
+            # overrides go last because Hydra applies the last value of a repeated override. Gym parses one config,
+            # so a multirun has no use here, and the --multirun flag, which Hydra applies after every override, is
+            # cleared too.
+            original_parse = parser.parse_intermixed_args
+
+            def parse_without_saved_hydra_config(*args: Any, **kwargs: Any) -> Namespace:
+                namespace = original_parse(*args, **kwargs)
+                namespace.overrides = [*namespace.overrides, *_HYDRA_NO_SAVED_CONFIG_OVERRIDES]
+                namespace.multirun = False
+                return namespace
+
+            parser.parse_intermixed_args = parse_without_saved_hydra_config
 
             return parser
 

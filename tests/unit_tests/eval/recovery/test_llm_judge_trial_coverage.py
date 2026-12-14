@@ -199,6 +199,34 @@ def test_stdlib_collector_preserves_only_bounded_chat_completion_metadata(tmp_pa
     assert (projected["dialect"], projected["finish_reason"]) == expected
 
 
+@pytest.mark.parametrize("rejected", [[0], None])
+def test_the_saved_trajectory_and_the_stdlib_collector_carry_rejected_dependencies(tmp_path, rejected):
+    from nemo_gym.trajectory.trajectory_record import TrajectoryRecord
+    from tests.unit_tests.eval.recovery.test_recovery_health_binding import collect, save_rows, setup
+
+    artifacts, rows = setup(tmp_path, n=1)
+    judge = {"type": "responses_api_models", "name": "judge"}
+    grade = {
+        "operation_id": "grade-1",
+        "kind": "llm_judge",
+        "dependencies": [
+            {"model_ref": judge, "response_id": "asked-again"},
+            {"model_ref": judge, "response_id": "final"},
+        ],
+    }
+    if rejected is not None:
+        grade["rejected_dependencies"] = rejected
+    trajectory = rows[0]["ng_trajectory"]
+    trajectory["verifier_invocations"][0]["grading_operations"] = [grade]
+    rows[0]["ng_trajectory"] = TrajectoryRecord.model_validate(trajectory).model_dump(mode="json")
+    saved = rows[0]["ng_trajectory"]["verifier_invocations"][0]["grading_operations"][0]
+    assert ("rejected_dependencies" in saved) == (rejected is not None)
+    assert saved.get("rejected_dependencies") == rejected
+    save_rows(artifacts, rows)
+    observed = collect(artifacts).results[0]["ng_trial_observations"]
+    assert observed["verifier_invocations"][0]["grading_operations"][0]["rejected_dependencies"] == rejected
+
+
 def _recovered_fixture():
     collected = copy.deepcopy(fixture("healthy"))
     observed = collected.results[0]["ng_trial_observations"]
@@ -461,6 +489,142 @@ def test_a_completed_grade_on_a_cut_judge_reply_is_a_grading_without_a_valid_ver
     assert len(faults) == 1
     # A caller that does not count gradings without a valid verdict still cannot accept the trial.
     assert _observed_trial_operations(d, collected) is False
+
+
+_CUT_REPLIES = {
+    "responses-incomplete": {"dialect": "responses", "response_status": "incomplete", "finish_reason": None},
+    "chat-length": {"dialect": "chat", "response_status": None, "finish_reason": "length"},
+    "chat-content-filter": {"dialect": "chat", "response_status": None, "finish_reason": "content_filter"},
+}
+
+
+def _asked_again(*, first=None, second=None, rejected):
+    """Two judge replies of one completed grade: the verifier rejected the first one and asked again, and the grade
+    rests on the second. ``first``/``second`` update their metadata; ``rejected`` is the saved
+    ``rejected_dependencies``, or None for a row saved without it."""
+    collected = copy.deepcopy(fixture("healthy"))
+    observed = collected.results[0]["ng_trial_observations"]
+    grade = observed["verifier_invocations"][0]["grading_operations"][0]
+    grade["kind"], grade["dependencies"] = "llm_judge", []
+    for number, update in enumerate((first, second)):
+        call = _judge_call(observed)
+        call["model_call_id"] = f"judge-call-{number}"
+        call["response_metadata"].update(response_id=f"judge-response-{number}", **(update or {}))
+        call["response_metadata"]["model_operations"][0].update(
+            operation_id=f"judge-op-{number}", final_attempt_id=f"judge-attempt-{number}"
+        )
+        _own(observed, call)
+        grade["dependencies"].append(_dep(call))
+    if rejected is not None:
+        grade["rejected_dependencies"] = rejected
+    return collected
+
+
+def _gate(collected):
+    """Whether the gate observes the trial, its gradings without a valid verdict, and whether a caller that does not
+    count those still accepts the trial."""
+    decision = decide_from_collected(collected, max_infra_retries=1, max_walltime_s=None, live_job=False)
+    faults = []
+    observed = _observed_trial_operations(decision, collected, grading_failures=faults)
+    return observed, faults, _observed_trial_operations(decision, collected)
+
+
+def _published(collected):
+    """The trial health, the trial counts and their unobserved identities, and the counts the gate summary publishes."""
+    from nemo_gym.eval.recovery.gate import gate_summary_from_collected, trial_health
+    from nemo_gym.eval.recovery.trials import trial_counts
+
+    decision = decide_from_collected(collected, max_infra_retries=1, max_walltime_s=None, live_job=False)
+    unobserved = set()
+    counts = trial_counts(decision, collected, unobserved_identities=unobserved)
+    summary = gate_summary_from_collected(decision, collected, max_unhealthy_fraction=None)["trial_counts"]
+    return trial_health(decision, collected)[0], counts, unobserved, summary
+
+
+_HEALTHY = {"observed_healthy": 1, "unhealthy": 0, "unobserved": 0, "verifier_recorded": 0}
+
+
+_NO_VALID_VERDICT = {"observed_healthy": 0, "unhealthy": 1, "unobserved": 0, "verifier_recorded": 0}
+
+
+@pytest.mark.parametrize("cut", _CUT_REPLIES)
+def test_a_cut_reply_the_verifier_rejected_and_asked_again_leaves_a_valid_grade(cut):
+    collected = _asked_again(first=_CUT_REPLIES[cut], rejected=[0])
+    assert _gate(collected) == (True, [], True)
+    assert _published(collected) == (True, _HEALTHY, set(), _HEALTHY)
+
+
+@pytest.mark.parametrize("cut", _CUT_REPLIES)
+def test_a_row_saved_without_rejected_dependencies_still_counts_its_cut_reply(cut):
+    collected = _asked_again(first=_CUT_REPLIES[cut], rejected=None)
+    assert _gate(collected) == (True, [(0, 0)], False)
+    assert _published(collected) == (False, _NO_VALID_VERDICT, set(), _NO_VALID_VERDICT)
+
+
+@pytest.mark.parametrize("cut", _CUT_REPLIES)
+def test_a_cut_reply_the_grade_rests_on_is_still_no_valid_verdict_beside_a_rejected_reply(cut):
+    collected = _asked_again(second=_CUT_REPLIES[cut], rejected=[0])
+    assert _gate(collected) == (True, [(0, 0)], False)
+    assert _published(collected) == (False, _NO_VALID_VERDICT, set(), _NO_VALID_VERDICT)
+
+
+@pytest.mark.parametrize(
+    "rejected",
+    [[2], [-1], [0, 0], ["0"], [True], 0, [0, 1]],
+    ids=["out_of_range", "negative", "duplicate", "string", "bool", "not_a_list", "every_reply_of_a_completed_grade"],
+)
+def test_malformed_rejected_dependencies_leave_the_trial_unobserved(rejected):
+    collected = _asked_again(first=_CUT_REPLIES["chat-length"], rejected=rejected)
+    observed, faults, _ = _gate(collected)
+    assert (observed, faults) == (False, [])
+    # The published counts agree with the unverified health: the trial is unobserved, never healthy.
+    health, counts, unobserved, summary = _published(collected)
+    assert (health, counts["observed_healthy"], counts["unobserved"], unobserved) == (None, 0, 1, {(0, 0)})
+    assert summary == counts
+
+
+def test_a_saved_judge_response_does_not_observe_a_grade_with_malformed_rejected_dependencies():
+    from nemo_gym.eval.recovery.grading import grading_artifact
+
+    collected = _asked_again(first=_CUT_REPLIES["chat-length"], rejected=[2])
+    row = collected.results[0]
+    row.setdefault("_ng_collected_grading_facts", {})["judge_response"] = True
+    assert grading_artifact(row) == "judge_record"
+    # As in the gate's join, a saved artifact resolves only a trial whose verifier recorded no grading operation.
+    health, counts, unobserved, summary = _published(collected)
+    assert (health, counts["observed_healthy"], counts["unobserved"], unobserved) == (None, 0, 1, {(0, 0)})
+    assert summary == counts
+
+
+@pytest.mark.parametrize("rejected", [[True], ["1"], [1.0]], ids=["bool", "string", "float"])
+def test_the_trajectory_schema_refuses_rejected_positions_that_are_not_ints(rejected):
+    from pydantic import ValidationError
+
+    from nemo_gym.trajectory.trajectory_record import GradingOperationObservation
+
+    collected = _asked_again(second=_CUT_REPLIES["chat-length"], rejected=rejected)
+    grade = collected.results[0]["ng_trial_observations"]["verifier_invocations"][0]["grading_operations"][0]
+    with pytest.raises(ValidationError):
+        GradingOperationObservation.model_validate(grade)
+
+
+def test_a_rejected_position_the_trajectory_schema_saves_reaches_the_gate():
+    from nemo_gym.trajectory.trajectory_record import GradingOperationObservation
+
+    collected = _asked_again(second=_CUT_REPLIES["chat-length"], rejected=[1])
+    grade = collected.results[0]["ng_trial_observations"]["verifier_invocations"][0]["grading_operations"][0]
+    saved = GradingOperationObservation.model_validate(grade).model_dump(mode="json")
+    grade["rejected_dependencies"] = saved["rejected_dependencies"]
+    assert grade["rejected_dependencies"] == [1]
+    assert _published(collected) == (True, _HEALTHY, set(), _HEALTHY)
+
+
+def test_an_unresolved_grade_may_have_rejected_every_reply():
+    collected = _asked_again(first=_CUT_REPLIES["chat-length"], rejected=[0, 1])
+    grade = collected.results[0]["ng_trial_observations"]["verifier_invocations"][0]["grading_operations"][0]
+    grade["outcome"] = "unknown"
+    # Counted once, as its own judge_unparseable fault.
+    assert _gate(collected) == (True, [], False)
 
 
 def _verifier_retried_judge(*, event=True, earlier=True, same_model=True):

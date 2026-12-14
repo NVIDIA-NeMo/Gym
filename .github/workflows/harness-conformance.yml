@@ -92,6 +92,9 @@ jobs:
       - name: Set output and runtime directories
         run: |
           echo "RESULTS=$RUNNER_TEMP/harness-conformance-$HARNESS" >> "$GITHUB_ENV"
+          if [[ "$HARNESS" == "opencode" ]]; then
+            echo "GYM_OPENCODE_PLUGIN_ARCHIVE=$RUNNER_TEMP/opencode-plugin.tar.gz" >> "$GITHUB_ENV"
+          fi
           echo "PROBE_OUTPUT=$RUNNER_TEMP/harness-conformance-$HARNESS/probes" >> "$GITHUB_ENV"
           # Install our own executable, even if the runner image has another version.
           echo "NPM_CONFIG_PREFIX=$RUNNER_TEMP/harness-runtime" >> "$GITHUB_ENV"
