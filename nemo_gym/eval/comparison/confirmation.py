@@ -24,12 +24,13 @@ from nemo_gym.config.config_types import ConfigError
 from nemo_gym.eval.comparison.schema import AgentComparison, CheckpointConfirmation, ComparisonResult
 
 
-def _metric_delta(comparison: AgentComparison, metric: str, *, stage: str) -> float:
+def _metric_delta_and_bias(comparison: AgentComparison, metric: str, *, stage: str) -> tuple[float, float | None]:
     rows = [row for row in comparison.metrics if row.metric == metric]
     if len(rows) == 1 and len(rows[0].candidates) == 1:
         value = rows[0].candidates[0]
         if value is not None and value.delta is not None and isfinite(value.delta):
-            return value.delta
+            bias = value.expected_selection_bias
+            return value.delta, bias if bias is not None and isfinite(bias) else None
     raise ConfigError(f"The {stage} comparison needs one finite candidate-minus-baseline delta for metric {metric!r}.")
 
 
@@ -65,8 +66,8 @@ def confirm_checkpoint(fresh: ComparisonResult, *, screening_report: Path) -> Ch
         raise ConfigError(
             f"Confirmation reuses screening input '{min(overlap)}'. Supply fresh candidate and baseline runs."
         )
-    screening_delta = _metric_delta(winners[0], selection.metric, stage="screening")
-    confirmation_delta = _metric_delta(fresh.comparisons[0], selection.metric, stage="confirmation")
+    screening_delta, expected_bias = _metric_delta_and_bias(winners[0], selection.metric, stage="screening")
+    confirmation_delta, _ = _metric_delta_and_bias(fresh.comparisons[0], selection.metric, stage="confirmation")
     drop = screening_delta - confirmation_delta
     if not isfinite(drop):
         raise ConfigError(f"The drop for metric {selection.metric!r} exceeds the finite numeric range.")
@@ -76,4 +77,5 @@ def confirm_checkpoint(fresh: ComparisonResult, *, screening_report: Path) -> Ch
         screening_delta=screening_delta,
         confirmation_delta=confirmation_delta,
         drop=drop,
+        expected_selection_bias=expected_bias,
     )

@@ -46,11 +46,22 @@ MARKDOWN_REPORT_NAME = "compare_report.md"
 JSON_REPORT_NAME = "compare_report.json"
 
 MISSING = "—"
+_SELECTION_BIAS_HEADER = "Worst-case expected bias"
 _CONFIRMATION_COLUMNS = (
     "Selection metric",
     "Screening delta",
     "Confirmation delta",
     "Drop (screening − confirmation)",
+    _SELECTION_BIAS_HEADER,
+)
+_CONFIRMATION_NOTE = (
+    "The drop comes from one confirmation run. It can differ in size and sign from the expected screening bias."
+)
+_SELECTION_BIAS_EXPLANATION = (
+    "Expected bias is the selected checkpoint’s measured score minus its true score, averaged across repeated screens. "
+    "“Worst-case” means the size of that average error is greatest when all checkpoints have the same true score "
+    "and noise alone determines which one wins. The estimate assumes independent normal errors and holds each "
+    "checkpoint’s estimated standard error fixed."
 )
 
 
@@ -90,11 +101,16 @@ def _fmt_signed(value: Optional[float]) -> str:
     return f"{value:+.4f}" if abs(value) < 10 else f"{value:+.2f}"
 
 
-def _confirmation_deltas(confirmation: CheckpointConfirmation) -> tuple[str, str, str]:
+def _fmt_selection_bias(value: float | None) -> str:
+    return MISSING if value is None else f"{value:+.4g}"
+
+
+def _confirmation_values(confirmation: CheckpointConfirmation) -> tuple[str, str, str, str]:
     return (
         _fmt_signed(confirmation.screening_delta),
         _fmt_signed(confirmation.confirmation_delta),
         _fmt_signed(confirmation.drop),
+        _fmt_selection_bias(confirmation.expected_selection_bias),
     )
 
 
@@ -192,17 +208,17 @@ def _selection_lines(result: ComparisonResult, *, markdown: bool = False) -> lis
     )
     lines.append(f"Scores in checkpoint input order: {scores}. Ranking uses unrounded scores.")
     delta = _fmt_signed(value.delta)
-    bias = f"{value.expected_selection_bias:+.4g}" if value.expected_selection_bias is not None else MISSING
+    bias = _fmt_selection_bias(value.expected_selection_bias)
     if markdown:
         table = _table(
-            ["Selection metric", "Screening delta (candidate − baseline)", "Worst-case expected bias"],
+            ["Selection metric", "Screening delta (candidate − baseline)", _SELECTION_BIAS_HEADER],
             ["---", "---:", "---:"],
             [[f"`{selection.metric}`", delta, bias]],
         )
         lines.append("\n".join(table))
     else:
         lines.append(
-            f"{selection.metric} · Screening delta (candidate − baseline): {delta}. Worst-case expected bias: {bias}."
+            f"{selection.metric} · Screening delta (candidate − baseline): {delta}. {_SELECTION_BIAS_HEADER}: {bias}."
         )
     total = selection.competed + selection.candidates_without_runs
     if total == 1:
@@ -432,11 +448,15 @@ def render_markdown(result: ComparisonResult) -> str:
     if selection_lines := _selection_lines(result, markdown=True):
         lines += ["### Checkpoint selection", "", "\n\n".join(selection_lines), ""]
     if confirmation := result.confirmation:
-        row = [f"`{confirmation.metric}`", *_confirmation_deltas(confirmation)]
+        row = [f"`{confirmation.metric}`", *_confirmation_values(confirmation)]
         lines += [
             "## Checkpoint confirmation",
             "",
-            *_table(_CONFIRMATION_COLUMNS, ["---", "---:", "---:", "---:"], [row]),
+            *_table(_CONFIRMATION_COLUMNS, ["---", "---:", "---:", "---:", "---:"], [row]),
+            "",
+            f"**{_CONFIRMATION_NOTE}**",
+            "",
+            _SELECTION_BIAS_EXPLANATION,
             "",
         ]
     lines += _pooled_source_tables(result)
@@ -564,10 +584,16 @@ def render_key_metrics_tables(result: ComparisonResult) -> list["Table"]:
 
     tables: list["Table"] = []
     if confirmation := result.confirmation:
-        table = Table(_CONFIRMATION_COLUMNS[0], title="Checkpoint confirmation")
+        table = Table(
+            _CONFIRMATION_COLUMNS[0],
+            title="Checkpoint confirmation",
+            caption=f"[bold]{_CONFIRMATION_NOTE}[/bold]\n\n{_SELECTION_BIAS_EXPLANATION}",
+            caption_style="none",
+            caption_justify="left",
+        )
         for column in _CONFIRMATION_COLUMNS[1:]:
             table.add_column(column, justify="right")
-        table.add_row(escape(confirmation.metric), *_confirmation_deltas(confirmation))
+        table.add_row(escape(confirmation.metric), *_confirmation_values(confirmation))
         tables.append(table)
     for comparison in result.comparisons:
         title = f"Key metrics — {comparison.baseline_agent}"

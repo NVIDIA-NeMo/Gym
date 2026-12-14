@@ -465,13 +465,14 @@ class CheckpointSelection(BaseModel):
 
 
 class CheckpointConfirmation(BaseModel):
-    """Observed deltas for the selection metric, in its original units."""
+    """Observed deltas and the screening report's signed bias estimate, in the selection metric's units."""
 
     screening_report: Path
     metric: str
     screening_delta: float
     confirmation_delta: float
     drop: float
+    expected_selection_bias: float | None = None
 
 
 class ComparisonResult(BaseModel):

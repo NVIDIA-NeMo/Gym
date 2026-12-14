@@ -49,13 +49,31 @@ def _screen(tmp_path: Path, *, direction: str = "minimize", all_candidates: bool
     return output / "compare_report.json"
 
 
-@pytest.mark.parametrize(("direction", "show_all", "sign"), [("minimize", True, -1), ("maximize", False, 1)])
+@pytest.mark.parametrize(
+    ("direction", "show_all", "sign", "saved_bias"),
+    [
+        ("minimize", True, -1, -0.123456789),
+        ("maximize", False, 1, 0.123456789),
+        ("maximize", True, 1, 0.0),
+        ("minimize", False, -1, None),
+    ],
+)
 def test_confirmation_compares_the_selected_metric_on_fresh_repeats(
-    tmp_path, monkeypatch, capsys, direction, show_all, sign
+    tmp_path, monkeypatch, capsys, direction, show_all, sign, saved_bias
 ):
     from nemo_gym.cli.main import main
 
     screen = _screen(tmp_path, direction=direction, all_candidates=show_all)
+    # The second checkpoint won, so its comparison is last in both layouts. Supply a
+    # recorded estimate that differs from one calculated using this fixture's standard errors.
+    snapshot = orjson.loads(screen.read_bytes())
+    winner = snapshot["comparisons"][-1]
+    score = next(row for row in winner["metrics"] if row["metric"] == "score")["candidates"][0]
+    if saved_bias is None:
+        del score["expected_selection_bias"]
+    else:
+        score["expected_selection_bias"] = saved_bias
+    screen.write_bytes(orjson.dumps(snapshot))
     # Each fresh pool has four repeat observations and a different baseline from screening.
     bases = [_score_run(tmp_path, "base-a", 20, agent="base1"), _score_run(tmp_path, "base-b", 24, agent="base2")]
     candidates = [
@@ -88,13 +106,22 @@ def test_confirmation_compares_the_selected_metric_on_fresh_repeats(
     assert confirmation["metric"] == "score"
     deltas = [(12 + 1 / 256) * sign, 5 * sign, (7 + 1 / 256) * sign]
     assert [confirmation[key] for key in ("screening_delta", "confirmation_delta", "drop")] == deltas
+    assert confirmation["expected_selection_bias"] == saved_bias
     assert "selection" not in report
-    for rendered in (capsys.readouterr().out, (output / "compare_report.md").read_text()):
+    note = "The drop comes from one confirmation run. It can differ in size and sign from the expected screening bias."
+    markdown = (output / "compare_report.md").read_text()
+    assert f"**{note}**" in markdown
+    for rendered in (capsys.readouterr().out, markdown):
         assert "Screening delta" in rendered and "Confirmation delta" in rendered and "Drop" in rendered
-        # The metric and all three signed values must share one row in the same order as JSON.
+        text = " ".join(rendered.split())
+        assert "Worst-case expected bias" in rendered and note in text
+        assert "all checkpoints have the same true score and noise alone determines which one wins" in text
+        assert text.index(note) < text.index("averaged across repeated screens")
+        # Check the displayed values share the metric row in both formats.
         rows = [line for line in rendered.splitlines() if "score" in line]
-        printed = [12 * sign, 5 * sign, 7.0039 * sign]
-        assert any([float(value) for value in re.findall(r"[+-]?\d+(?:\.\d+)?", line)] == printed for line in rows)
+        bias_cell = "—" if saved_bias is None else f"{saved_bias:+.4g}"
+        printed = [f"{12 * sign:+.2f}", f"{5 * sign:+.4f}", f"{7.0039 * sign:+.4f}", bias_cell]
+        assert any(re.findall(r"[+-]\d+(?:\.\d+)?|—", line) == printed for line in rows)
 
 
 def test_confirmation_rejects_reuse_of_unreported_competitor_aggregate(tmp_path):
