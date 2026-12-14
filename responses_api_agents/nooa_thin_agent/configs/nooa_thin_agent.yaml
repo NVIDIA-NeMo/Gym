@@ -5,6 +5,8 @@ nooa_thin_agent:
     nooa_thin_agent:
       entrypoint: app.py
       num_workers: 1
+      # The agent runs in agent sessions only: an environment server supplies the task and its sandbox.
+      resources_server: null
       model_server:
         type: responses_api_models
         name: policy_model

@@ -477,11 +477,13 @@ def _with_skills(task: str, skills_dir: str | None) -> str:
 
 
 def _zero_usage() -> NeMoGymResponseUsage:
+    """The usage of a rollout in which no model call finished: every count is a known zero."""
     return NeMoGymResponseUsage(
         input_tokens=0,
         output_tokens=0,
         total_tokens=0,
-        input_tokens_details=NeMoGymResponseInputTokensDetails(cached_tokens=0),
+        # No request reached a model, so nothing was read from a cache.
+        input_tokens_details=NeMoGymResponseInputTokensDetails(cached_tokens=0),  # known-zero
         output_tokens_details=NeMoGymResponseOutputTokensDetails(reasoning_tokens=0),
     )
 
