@@ -33,6 +33,7 @@ from nemo_gym.agents import (
     AGENT_ACTIVATION_HEADER,
     AGENT_SESSION_COOKIE_KEY,
     AgentCloseSessionRequest,
+    AgentSeedRejectedError,
     AgentSeedSessionRequest,
     AgentSessionConflictError,
     HarnessFixture,
@@ -1296,6 +1297,34 @@ async def test_a_re_bind_that_fails_releases_its_sandbox_connection(monkeypatch:
     # The seed that re-binds is retried: each attempt must not leave a connection behind.
     sandbox.disconnect.assert_awaited_once()
     assert state.session is None and state.restored == {"session": {}}
+
+
+@pytest.mark.parametrize(
+    ("env", "rejected", "connected"),
+    [
+        ({"HOME": "/task-home", "OPENAI_BASE_URL": "http://model.invalid"}, ["OPENAI_BASE_URL"], False),
+        # A state that holds its connection returns from the hook early, and its request is replaced all the same.
+        ({"NOT A NAME": "task-value"}, ["NOT A NAME"], True),
+    ],
+    ids=["reserved_name", "invalid_name_with_a_connection"],
+)
+async def test_a_re_bind_refuses_sandbox_access_env_that_opencode_cannot_take_before_connecting(
+    monkeypatch: pytest.MonkeyPatch, env: dict[str, str], rejected: list[str], connected: bool
+) -> None:
+    agent, state, body = _restored(monkeypatch, MagicMock(sandbox_id="fork"))
+    session = SimpleNamespace(root_dir="/sessions/s") if connected else None
+    state.session = session
+    # The session's request becomes this seed, so the activation would forward its entries.
+    body.sandbox_access.env = env
+    create_provider = MagicMock()
+    monkeypatch.setattr("responses_api_agents.opencode_agent.app.create_provider", create_provider)
+
+    with pytest.raises(AgentSeedRejectedError) as refused:
+        await agent._rebind_restored_agent_session_state(state, body)
+
+    assert refused.value.detail.endswith(f": {rejected}")
+    create_provider.assert_not_called()
+    assert state.session is session and state.restored == {"session": {}}
 
 
 @pytest.mark.parametrize(
