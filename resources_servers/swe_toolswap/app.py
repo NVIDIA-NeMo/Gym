@@ -9,20 +9,24 @@ A row holds harness A's history (calls of A's tools and their outputs) under har
 ``SweToolswapMixin`` goes before an SWE resources server class (one entry file per dataset, such as ``r2e_gym.py``):
 
 - seed: the SWE server's own task sandbox; when ``toolswap.replay`` is set (a history that ends after A's edits), A's
-  recorded calls are replayed with A's executors (``replay.py``) so the sandbox matches the history.
+  recorded calls are replayed with A's executors (``replay.py``) so the sandbox matches the history. A commit A made
+  is undone with ``git reset --soft``, so its changes stay in the working tree the grade diffs.
 - ``POST /{tool_name}``: runs the call with B's executor (``harness_tools.py``) in the session's sandbox. A name B does
   not offer gets B's own error text and runs nothing.
-- verify: the SWE server's grade is the reward. A replay that did not reproduce A's recorded results masks the
-  rollout. The verify response also lists the reply's unoffered tool calls (``unoffered_tool_call_fields``), so a
-  trainer can shape the advantage of the turns that made them; the reward does not depend on them.
+- verify: the SWE server's grade is the reward. A replay that did not reproduce A's recorded results, or a row whose
+  tool-swap fields cannot be used, masks the rollout; neither fails the seed. The verify response also lists the
+  reply's unoffered tool calls (``unoffered_tool_call_fields``), so a trainer can shape the advantage of the turns that
+  made them; the reward does not depend on them.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import posixpath
 import shlex
+import shutil
 import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -35,8 +39,20 @@ from pydantic import BaseModel, Field
 
 from nemo_gym.client import SESSION_ID_KEY
 from nemo_gym.sandbox import AsyncSandbox
-from nemo_gym.server_runtime import BaseVerifyRequest, BaseVerifyResponse, ResourcesSessionLostError
-from resources_servers.swe_toolswap.harness_tools import PROFILES, ExecOutcome, Workspace
+from nemo_gym.server_runtime import (
+    TOOL_ERROR_HEADER,
+    BaseVerifyRequest,
+    BaseVerifyResponse,
+    ResourcesSessionLostError,
+)
+from resources_servers.swe_toolswap.harness_tools import (
+    MAX_FILE_BYTES,
+    PROFILES,
+    ExecOutcome,
+    ToolError,
+    Workspace,
+    undeclared_arguments,
+)
 from resources_servers.swe_toolswap.replay import replay
 
 
@@ -95,23 +111,17 @@ def unoffered_tool_calls(
                 UnofferedToolCall(output_index=index, call_id=call_id, name=name, reason="tool_not_offered")
             )
             continue
-        declared = offered[name].get("properties")
         try:
             arguments = json.loads(item.get("arguments") or "{}")
         except json.JSONDecodeError:
-            continue  # malformed arguments are the tool's own error, not an unoffered call
-        if isinstance(declared, dict) and isinstance(arguments, dict):
-            undeclared = sorted(key for key in arguments if key not in declared)
-            if undeclared:
-                fields.unoffered_tool_calls.append(
-                    UnofferedToolCall(
-                        output_index=index,
-                        call_id=call_id,
-                        name=name,
-                        reason="argument_not_offered",
-                        arguments=undeclared,
-                    )
+            continue  # malformed arguments are the agent's or the tool's own error, not an unoffered call
+        undeclared = undeclared_arguments(arguments, offered[name]) if isinstance(arguments, dict) else []
+        if undeclared:
+            fields.unoffered_tool_calls.append(
+                UnofferedToolCall(
+                    output_index=index, call_id=call_id, name=name, reason="argument_not_offered", arguments=undeclared
                 )
+            )
     reasons = [call.reason for call in fields.unoffered_tool_calls]
     fields.tool_not_offered_count = reasons.count("tool_not_offered")
     fields.argument_not_offered_count = reasons.count("argument_not_offered")
@@ -119,7 +129,10 @@ def unoffered_tool_calls(
 
 
 class AsyncSandboxOps:
-    """``harness_tools.SandboxOps`` over an ``AsyncSandbox``: file text goes through upload/download, not shell text."""
+    """``harness_tools.SandboxOps`` over an ``AsyncSandbox``: file text goes through upload/download, not shell text.
+
+    A file over ``MAX_FILE_BYTES`` is refused before it is downloaded; local temporary files are handled off the event
+    loop. A sandbox command that fails raises ``ToolError``, which the tool answers as its error."""
 
     def __init__(self, sandbox: AsyncSandbox) -> None:
         self.sandbox = sandbox
@@ -127,36 +140,92 @@ class AsyncSandboxOps:
     async def run(self, command: str, *, cwd: str | None, timeout_s: float) -> ExecOutcome:
         result = await self.sandbox.exec(command, cwd=cwd, timeout_s=timeout_s)
         code = result.return_code if result.error_type is None else None
-        return ExecOutcome(result.stdout or "", result.stderr or "", code, result.error_type)
+        stderr = result.stderr or ""
+        if code is not None and stderr.strip() == f"exit status {code}":
+            stderr = ""  # the runtime's note of the exit code, which is reported anyway: not the command's output
+        return ExecOutcome(result.stdout or "", stderr, code, result.error_type)
+
+    async def _checked(self, command: str, what: str) -> ExecOutcome:
+        out = await self.run(command, cwd=None, timeout_s=30)
+        if out.return_code != 0:
+            reason = out.stderr.strip() or out.error_type or f"exit {out.return_code}"
+            raise ToolError(f"{what}: {reason}")
+        return out
 
     async def read_bytes(self, path: str) -> bytes | None:
-        if (await self.run(f"test -f {shlex.quote(path)}", cwd=None, timeout_s=30)).return_code != 0:
-            return None
-        with tempfile.TemporaryDirectory() as tmp:
-            await self.sandbox.download(path, Path(tmp) / "file")
-            return (Path(tmp) / "file").read_bytes()
+        quoted = shlex.quote(path)
+        size = (await self._checked(f"if [ -f {quoted} ]; then stat -c %s {quoted}; fi", f"cannot read {path}")).stdout
+        if not size.strip():
+            return None  # not a file
+        if not size.strip().isdigit() or int(size) > MAX_FILE_BYTES:
+            raise ToolError(f"{path} is {size.strip()} bytes, over the {MAX_FILE_BYTES}-byte limit for reading a file")
+        tmp = Path(await asyncio.to_thread(tempfile.mkdtemp))
+        try:
+            await self.sandbox.download(path, tmp / "file")
+            return await asyncio.to_thread((tmp / "file").read_bytes)
+        finally:
+            await asyncio.to_thread(shutil.rmtree, tmp, True)
 
     async def write_bytes(self, path: str, data: bytes) -> None:
         # An upload lands as 0755: keep the file's mode (a new file gets 0644), or the patch carries a mode change.
         quoted = shlex.quote(path)
-        mode = await self.run(
-            f"mkdir -p {shlex.quote(posixpath.dirname(path) or '.')}; stat -c %a {quoted}", cwd=None, timeout_s=30
+        folder = shlex.quote(posixpath.dirname(path) or ".")
+        mode = await self._checked(
+            f"mkdir -p {folder} && {{ stat -c %a {quoted} 2>/dev/null || true; }}", f"cannot write {path}"
         )
-        with tempfile.TemporaryDirectory() as tmp:
-            (Path(tmp) / "file").write_bytes(data)
-            await self.sandbox.upload(Path(tmp) / "file", path)
-        await self.run(
-            f"chmod {(mode.stdout.strip() if mode.return_code == 0 else '') or '644'} {quoted}", cwd=None, timeout_s=30
-        )
+        tmp = Path(await asyncio.to_thread(tempfile.mkdtemp))
+        try:
+            await asyncio.to_thread((tmp / "file").write_bytes, data)
+            await self.sandbox.upload(tmp / "file", path)
+        finally:
+            await asyncio.to_thread(shutil.rmtree, tmp, True)
+        await self._checked(f"chmod {mode.stdout.strip() or '644'} {quoted}", f"cannot set the mode of {path}")
 
 
 @dataclass
 class ToolswapSession:
-    profile_b: str
-    workspace: Workspace  # one per episode: B's executors keep state across calls (Codex's finished exec session)
+    profile_b: str | None  # None: the row names no harness this server has (the rollout is masked)
+    workspace: Workspace  # one per episode: B's executors keep state across calls (the shell's directory)
     offered: list[str]
     schemas: dict[str, dict[str, Any]]
-    replay_ok: bool = True
+    mask_reason: str | None = None  # why the rollout is masked at verify: a replay mismatch or an unusable row
+
+
+@dataclass(frozen=True)
+class _ToolswapRow:
+    profile_b: str | None
+    offered: list[str]
+    schemas: dict[str, dict[str, Any]]
+    history: list[Any]
+    profile_a: str | None = None
+    replay: bool = False
+    problem: str | None = None
+
+
+def _toolswap_row(params: Mapping[str, Any]) -> _ToolswapRow:
+    """B's profile and tools and A's replay plan from a row's ``responses_create_params``; never raises."""
+    tools = params.get("tools") if isinstance(params.get("tools"), list) else []
+    functions = [
+        t for t in tools if isinstance(t, dict) and t.get("type") == "function" and isinstance(t.get("name"), str)
+    ]
+    offered = [tool["name"] for tool in functions]
+    schemas = {tool["name"]: tool["parameters"] for tool in functions if isinstance(tool.get("parameters"), dict)}
+    history = params.get("input") if isinstance(params.get("input"), list) else []
+    metadata = params.get("metadata") if isinstance(params.get("metadata"), Mapping) else {}
+    try:
+        plan = json.loads(metadata.get("toolswap") or "{}")
+    except (TypeError, ValueError):
+        plan = None
+    if not isinstance(plan, dict):
+        return _ToolswapRow(None, offered, schemas, history, problem="metadata.toolswap is not a JSON object")
+    profile_b = plan.get("profile_b") if plan.get("profile_b") in PROFILES else None
+    row = _ToolswapRow(profile_b, offered, schemas, history, plan.get("profile_a"), bool(plan.get("replay")))
+    for key in ("profile_b", "profile_a") if row.replay else ("profile_b",):
+        if plan.get(key) not in PROFILES:
+            return _ToolswapRow(
+                **(row.__dict__ | {"problem": f"metadata.toolswap.{key} {plan.get(key)!r} is unknown"})
+            )
+    return row
 
 
 class SweToolswapMixin:
@@ -182,30 +251,54 @@ class SweToolswapMixin:
         params = getattr(body, "responses_create_params", None)
         if not isinstance(params, Mapping):
             raise ValueError("swe_toolswap seeds through an agent's /run only, with the row's responses_create_params")
-        plan = json.loads((params.get("metadata") or {}).get("toolswap") or "{}")
-        for key in ("profile_b", "profile_a") if plan.get("replay") else ("profile_b",):
-            if plan.get(key) not in PROFILES:
-                raise ValueError(f"metadata.toolswap.{key} must be one of {sorted(PROFILES)}, got {plan.get(key)!r}")
+        row = _toolswap_row(params)
         workdir = await super()._start_task_sandbox(session_id, body)
-        tools = [tool for tool in params.get("tools") or [] if tool.get("type") == "function"]
         sandbox = AsyncSandboxOps(self._session_id_to_sandbox[session_id])
         session = ToolswapSession(
-            profile_b=plan["profile_b"],
+            profile_b=row.profile_b,
             workspace=Workspace(sandbox, workdir, command_timeout_s=self.config.tool_timeout_s),
-            offered=[tool["name"] for tool in tools],
-            schemas={tool["name"]: tool["parameters"] for tool in tools if isinstance(tool.get("parameters"), dict)},
+            offered=row.offered,
+            schemas=row.schemas,
+            mask_reason=row.problem,
         )
-        if plan.get("replay"):  # A's history ends after edits: run A's calls in the fresh sandbox
-            items = [item for item in params.get("input") or [] if isinstance(item, dict)]
-            result = await replay(
-                sandbox, plan["profile_a"], items, workdir, timeout_s=self.config.replay_timeout_s, checks=False,
-                skip_tests=True,
-            )  # fmt: skip
-            session.replay_ok = result.ok
-            LOG.info("toolswap replay %s: %d calls, %d replayed, %d mismatches, %.1fs", session_id, result.n_calls,
-                     result.n_replayed, result.n_mismatch, result.seconds)  # fmt: skip
+        if row.replay and row.problem is None:  # A's history ends after edits: run A's calls in the fresh sandbox
+            session.mask_reason = await self._replay_history(session_id, sandbox, row, workdir)
         self._toolswap_sessions[session_id] = session
         return workdir
+
+    async def _replay_history(
+        self, session_id: str, sandbox: AsyncSandboxOps, row: _ToolswapRow, workdir: str
+    ) -> str | None:
+        """Replay A's calls; return why the rollout must be masked, or None. A replay problem never fails the seed: a
+        failed seed fails simple_agent's /run, and a trainer's collection then ends every rollout in flight."""
+        try:
+            head = await sandbox.run(f"git -C {shlex.quote(workdir)} rev-parse HEAD", cwd=None, timeout_s=60)
+            result = await replay(
+                sandbox, row.profile_a or "", row.history, workdir, timeout_s=self.config.replay_timeout_s,
+                checks=False, skip_tests=True,
+            )  # fmt: skip
+            LOG.info("toolswap replay %s: %d calls, %d replayed, %d mismatches, %.1fs", session_id, result.n_calls,
+                     result.n_replayed, result.n_mismatch, result.seconds)  # fmt: skip
+            # A commit A made moves HEAD; an SWE server that diffs the work against HEAD would then grade without
+            # A's changes. Moving HEAD back keeps them in the index and the working tree.
+            before = head.stdout.strip() if head.return_code == 0 else ""
+            now = await sandbox.run(f"git -C {shlex.quote(workdir)} rev-parse HEAD", cwd=None, timeout_s=60)
+            if before and now.return_code == 0 and now.stdout.strip() != before:
+                reset = await sandbox.run(
+                    f"git -C {shlex.quote(workdir)} reset -q --soft {shlex.quote(before)}", cwd=None, timeout_s=60
+                )
+                if reset.return_code != 0:
+                    return f"could not move HEAD back after replaying harness A's commits: {reset.stderr.strip()}"
+            if not result.ok:
+                first = result.first_mismatch or {}
+                return (
+                    f"replaying harness A's calls did not reproduce their recorded results: {result.n_mismatch} "
+                    f"mismatches, first at call {first.get('index')} ({first.get('name')}: {first.get('kind')})"
+                )
+            return None
+        except Exception as error:  # noqa: BLE001 - masked, see the docstring
+            LOG.warning("toolswap replay %s failed: %s: %s", session_id, type(error).__name__, error)
+            return f"replaying harness A's calls failed: {type(error).__name__}"
 
     def _forget_task_sandbox_state(self, session_id: str) -> None:
         super()._forget_task_sandbox_state(session_id)
@@ -217,18 +310,20 @@ class SweToolswapMixin:
         if session is None or session_id not in self._session_id_to_sandbox:
             raise ResourcesSessionLostError(f"No seeded tool-swap session for tool {tool_name!r}")
         arguments = (await request.body()).decode(errors="replace") or "{}"
-        text, _ = await PROFILES[session.profile_b].call(
-            session.workspace, tool_name, arguments, session.offered, session.schemas
-        )
-        return PlainTextResponse(text)
+        if session.profile_b is None:
+            text, status = f"tool '{tool_name}' is not available: this task names no known harness", "error"
+        else:
+            text, status = await PROFILES[session.profile_b].call(
+                session.workspace, tool_name, arguments, session.offered, session.schemas
+            )
+        # simple_agent records a tool result with this header as failed.
+        return PlainTextResponse(text, headers={TOOL_ERROR_HEADER: "true"} if status != "ok" else None)
 
     async def _verify(self, request: Request, body: BaseVerifyRequest) -> BaseVerifyResponse:
         session = self._toolswap_sessions.get(request.session[SESSION_ID_KEY])  # read before the grade forgets it
         result = await super()._verify(request, body)
-        if session is not None and not session.replay_ok and not result.mask_sample:
-            # The sandbox did not match A's history, so the grade is not evidence. Masked here, not by failing the seed:
-            # under simple_agent's /run a failed seed fails the /run, and a trainer's collection without failure rows
-            # then ends every rollout in flight.
+        if session is not None and session.mask_reason and not result.mask_sample:
+            # The sandbox did not match A's history (or the row could not be set up), so the grade is not evidence.
             result.mask_sample, result.failure_kind = True, REPLAY_MISMATCH
-            result.failure_reason = "Replaying harness A's calls did not reproduce their recorded results"
+            result.failure_reason = session.mask_reason
         return result

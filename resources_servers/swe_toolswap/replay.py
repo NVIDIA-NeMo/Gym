@@ -3,13 +3,19 @@
 """Replay harness A's recorded tool calls into a fresh task sandbox, so a teacher prefix can end after A's edits.
 
 ``replay(ops, profile_a, a_calls, workdir)`` runs A's calls in order through A's own executor
-(``harness_tools.PROFILES``) over any ``SandboxOps``. Calls that cannot change state (reads, plans, read-only shell
-pipelines) are skipped; with ``skip_tests`` so are shell commands that only run tests or builds. Fidelity: each
-replayed call must succeed or fail as A's recorded output did (exit code, edit applied or not), and, with ``checks``,
-A's later reads of files changed so far (Read/read, or cat/sed/head/tail/nl/grep/git diff) run again and must give
-A's recorded text once line-number prefixes and harness wrappers are removed. The policy still sees A's recorded
-outputs; replay outputs are only compared. The wrappers are the harness text ``harness_tools.py`` imitates (sources in
-its header).
+(``harness_tools.PROFILES``) over any ``SandboxOps``. Calls that cannot change state (each profile's read, search and
+plan tools, read-only shell pipelines, calls A's harness answered as unknown tools) are skipped; with ``skip_tests``
+so are shell commands that only run tests or builds. Where the harness's shell keeps its directory between calls
+(Claude Code, Hermes), the ``cd`` of a skipped command still runs.
+
+Fidelity: each replayed call must succeed or fail as A's recorded output says. For a shell call that is the exit
+status A's harness printed (Claude Code and Pi print one only on failure, so no status means 0); OpenCode prints none,
+so a replayed command that fails matches only when it prints what A recorded. What replay cannot reproduce is a
+mismatch and runs nothing: arguments that are not a JSON object of the tool's types, a command that timed out for A,
+ran in the background, was still running when A's history moved on, or was fed input; an offered tool A's profile
+cannot run; a history item other than a function call. With ``checks``, A's later reads of files changed so far
+(Read/read, or cat/sed/head/tail/nl/grep/git diff) run again and must give A's recorded text once line-number prefixes
+and harness wrappers are removed. The policy still sees A's recorded outputs; replay outputs are only compared.
 """
 
 from __future__ import annotations
@@ -23,61 +29,132 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
-from resources_servers.swe_toolswap.harness_tools import PROFILES, ExecOutcome, SandboxOps, Workspace, _heredoc_patch
-
-
-SHELL_ARG = {"Bash": "command", "bash": "command", "exec_command": "cmd", "terminal": "command"}
-NO_STATE = {"Read", "read", "Glob", "glob", "Grep", "grep", "update_plan", "todowrite"}
-READ_ONLY = {
-    "cat",
-    "head",
-    "tail",
-    "nl",
-    "wc",
-    "ls",
-    "pwd",
-    "grep",
-    "rg",
-    "find",
-    "echo",
-    "printf",
-    "sed",
-    "awk",
-    "git",
-    "cd",
-    "true",
-    "sort",
-    "uniq",
-    "cut",
-    "tr",
-    "diff",
-    "stat",
-    "file",
-    "which",
-    "test",
-    "[",
-    "sleep",
-    "tree",
-}
-CHECK = {"cat", "head", "tail", "nl", "sed", "grep", "git", "cd"}
-GIT_READ = {"status", "diff", "log", "show", "grep", "ls-files", "rev-parse", "blame"}
-TESTS = re.compile(r"(timeout \S+ )?(\S*python\S* -m (pytest|unittest)|pytest|py\.test|tox|nox|\S*runtests\.py|"
-                   r"go (test|vet|build)|cargo (test|check|build)|(npm|yarn|pnpm) (test|run test)|mvn test|gradle test)\b")  # fmt: skip
-_WRITES = re.compile(
-    r"(?<![0-9&])>(?!&|\s*/dev/null)|<<|\btee\b|-delete|-exec|\bsed\b[^|;&]*\s-i|--in-place"
-)  # unquoted
-_QUOTED = re.compile(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"")
-_CODE = re.compile(r'(?:^Exit code:? |exited with code |"returncode": |"exit_code": )(-?\d+)', re.M)
-_ERROR = re.compile(
-    r"<tool_use_error>|^Error|Could not find|not found|No match|[Mm]ultiple matches|matches \d+ times|Failed to|must be unique"
+from resources_servers.swe_toolswap.harness_tools import (
+    PROFILES,
+    HarnessProfile,
+    SandboxOps,
+    Workspace,
+    _heredoc_patch,
 )
+
+
+SHELL = {  # each profile's shell tool and its command argument
+    "claude_code": ("Bash", "command"),
+    "codex": ("exec_command", "cmd"),
+    "opencode": ("bash", "command"),
+    "kilocode": ("bash", "command"),
+    "pi": ("bash", "command"),
+    "mini_swe": ("bash", "command"),
+    "hermes": ("terminal", "command"),
+}
+TIMEOUT_ARG = {  # the shell tool's timeout argument and its unit per second; replay gives each command its own ceiling
+    "claude_code": ("timeout", 1000),
+    "opencode": ("timeout", 1000),
+    "kilocode": ("timeout", 1000),
+    "pi": ("timeout", 1),
+    "hermes": ("timeout", 1),
+}
+KEEPS_CWD = {"claude_code", "hermes"}  # their shell's directory carries over to the next call
+_OPENCODE_NO_STATE = frozenset(
+    {"read", "glob", "grep", "list", "todowrite", "todoread", "webfetch", "websearch", "codesearch", "skill",
+     "question", "lsp", "plan_exit", "invalid", "kilo_local_recall"}
+)  # fmt: skip
+NO_STATE: dict[str, frozenset[str]] = {  # tools of each harness that change nothing in the sandbox
+    "claude_code": frozenset(
+        {
+            "Read",
+            "Glob",
+            "Grep",
+            "LS",
+            "TodoWrite",
+            "TodoRead",
+            "WebFetch",
+            "WebSearch",
+            "BashOutput",
+            "KillShell",
+            "KillBash",
+            "NotebookRead",
+            "ExitPlanMode",
+            "EnterPlanMode",
+            "AskUserQuestion",
+            "ListMcpResourcesTool",
+            "ReadMcpResourceTool",
+        }
+    ),  # fmt: skip
+    "codex": frozenset({"update_plan", "view_image", "request_user_input", "get_goal", "create_goal", "update_goal"}),
+    "opencode": _OPENCODE_NO_STATE,
+    "kilocode": _OPENCODE_NO_STATE,
+    "pi": frozenset({"read", "grep", "find", "ls"}),
+    "mini_swe": frozenset(),
+    "hermes": frozenset(
+        {
+            "read_file",
+            "search_files",
+            "todo",
+            "todo_list",
+            "web_search",
+            "web_extract",
+            "vision_analyze",
+            "skills_list",
+            "skill_view",
+            "session_search",
+            "clarify",
+            "manage_connections",
+        }
+    ),  # fmt: skip
+}
+PROCESS_READS = {"list", "poll", "log", "wait"}  # Hermes `process` / `process_manage` actions that change nothing
+READ_ONLY = {
+    "cat", "head", "tail", "nl", "wc", "ls", "pwd", "grep", "rg", "find", "echo", "printf", "sed", "awk", "git", "cd",
+    "true", "false", ":", "sort", "uniq", "cut", "tr", "diff", "stat", "file", "which", "test", "[", "[[", "sleep",
+    "tree", "read", "basename", "dirname", "realpath", "readlink", "du", "tac", "seq", "comm", "paste", "column",
+}  # fmt: skip
+CHECK = {"cat", "head", "tail", "nl", "sed", "grep", "git", "cd"}
+GIT_READ = {
+    "status", "diff", "log", "show", "grep", "ls-files", "rev-parse", "blame", "rev-list", "cat-file", "ls-tree",
+    "describe", "shortlog", "merge-base", "for-each-ref", "name-rev", "check-ignore", "whatchanged", "count-objects",
+}  # fmt: skip
+GIT_LISTING = {  # subcommands that only list when given only these options
+    "branch": {"-a", "-r", "-v", "-vv", "-l", "--all", "--remotes", "--list", "--show-current", "--no-color"},
+    "tag": {"-l", "--list", "-n"},
+    "remote": {"-v", "--verbose"},
+    "stash": {"list"},
+}
+_KEYWORDS = {"do", "then", "else", "elif", "if", "while", "until", "!", "time"}  # a command follows them
+_CLOSERS = {"done", "fi", "esac", "{", "}"}
+TESTS = re.compile(  # a command that only runs tests or builds (its writes, such as caches, are not replayed)
+    r"([A-Za-z_]\w*=\S* )*((timeout|env) \S+ )?(\S*python\S* -m (pytest|unittest)|pytest|py\.test|tox|nox|\S*runtests\.py|go (test|vet|build)|"
+    r"cargo (test|check|build)|(npm|yarn|pnpm)( run)? [\w:.-]*test[\w:.-]*|(npx |yarn |pnpm )?(jest|vitest|mocha)|"
+    r"\S*mvnw?( \S+)* (test|verify)|\S*gradlew?( \S+)*[ :](test|check)|ctest|\S*phpunit|(bundle exec )?rspec)\b"
+)
+_QUOTED = re.compile(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"")
+_REDIRECT = re.compile(r"(?:\d+|&)?>>?\|?\s*(&-|&\d+|\S+)?")  # on the command with quoted text blanked
+_HARMLESS_TARGETS = {"/dev/null", "/dev/stdout", "/dev/stderr"}
+_FIND_WRITES = {"-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls"}
+_SED_WRITE = re.compile(r"(?:^|[;{}\n/0-9$])\s*[wW]\s+\S")  # a `w file` command or `s///w file` flag
+_CC_EXIT = re.compile(r"Exit code (-?\d+)(?:\n|$)")
+_CODEX_EXIT = re.compile(r"^(?:Process exited with code|Exit code:) (-?\d+)$", re.M)
+_CODEX_RUNNING = re.compile(r"^Process running with session ID (\d+)$", re.M)
+_PI_STATUS = re.compile(
+    r"(?:^|\n\n)(?:Command exited with code (-?\d+)|(Command timed out after \S+ seconds|Command aborted))\s*$"
+)
+_OC_TIMEOUT = re.compile(r"<shell_metadata>\s*\w+ tool terminated command after exceeding timeout")
+_TOOL_SUCCESS = {  # the start of what each harness's file tools print on success (Claude Code: no <tool_use_error>)
+    ("opencode", "edit"): "Edit applied successfully.",
+    ("opencode", "write"): "Wrote file successfully.",
+    ("kilocode", "edit"): "Edit applied successfully.",
+    ("kilocode", "write"): "Wrote file successfully.",
+    ("pi", "edit"): "Successfully replaced ",
+    ("pi", "write"): "Successfully wrote ",
+}
 
 
 @dataclass
 class RecordedCall:
     name: str
     arguments: str
-    output: str
+    output: str | None = None  # None: the history has no output for the call
+    problem: str | None = None  # why replay cannot run it (an item type or argument shape it does not handle)
 
 
 @dataclass
@@ -90,37 +167,137 @@ class ReplayResult:
     first_mismatch: dict[str, Any] | None = None
     seconds: float = 0.0
     mismatches: list[dict[str, Any]] = field(default_factory=list)  # all; recorded/replayed text on the first 5
-    steps: list[tuple[int, str, float]] = field(default_factory=list)  # (call index, "run" | "check", seconds)
+    steps: list[tuple[int, str, float]] = field(default_factory=list)  # (call index, "run" | "check" | "cd", seconds)
+
+    def add(self, index: int, call: RecordedCall, kind: str, replayed: str = "") -> None:
+        item: dict[str, Any] = {"index": index, "name": call.name, "kind": kind}
+        if len(self.mismatches) < 5:
+            item |= {"args": call.arguments[:300], "recorded": (call.output or "")[:400], "replayed": replayed[:400]}
+        self.n_mismatch, self.first_mismatch = self.n_mismatch + 1, self.first_mismatch or item
+        self.mismatches.append(item)
 
 
-def calls_from_items(items: list[dict[str, Any]]) -> list[RecordedCall]:
-    """A's calls in order with their recorded outputs, from Responses items or Chat Completions messages."""
-    outputs, order = {}, []
-    for it in items:
-        for c in it.get("tool_calls") or ([it] if it.get("type") == "function_call" else []):
-            fn = c.get("function", c)
-            order.append((c.get("call_id") or c.get("id"), fn.get("name", ""), fn.get("arguments") or "{}"))
-        if it.get("type") == "function_call_output" or it.get("role") == "tool":
-            out = it.get("output", it.get("content"))
+def calls_from_items(items: list[Any]) -> list[RecordedCall]:
+    """A's calls in order with their recorded outputs, from Responses items or Chat Completions messages. A call that
+    replay cannot run (another item type, arguments that are not a string) carries its ``problem``."""
+    outputs: dict[Any, str] = {}
+    order: list[tuple[Any, str, str, str | None]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        kind = item.get("type")
+        calls = (
+            [item]
+            if kind == "function_call"
+            else item.get("tool_calls")
+            if isinstance(item.get("tool_calls"), list)
+            else []
+        )
+        for call in calls:
+            fn = call.get("function", call) if isinstance(call, dict) else None
+            if not isinstance(fn, dict):
+                order.append((None, "", "", "bad_item"))
+                continue
+            arguments = fn.get("arguments")
+            arguments = json.dumps(arguments) if isinstance(arguments, dict) else arguments
+            problem = None if isinstance(arguments, str) or arguments is None else "bad_arguments"
+            name = fn.get("name") if isinstance(fn.get("name"), str) else ""
+            order.append(
+                (call.get("call_id") or call.get("id"), name, arguments if isinstance(arguments, str) else "", problem)
+            )
+        if (
+            isinstance(kind, str) and kind.endswith("_call") and kind != "function_call"
+        ):  # custom_tool_call, shell_call...
+            name = item.get("name") if isinstance(item.get("name"), str) else kind
+            order.append((item.get("call_id") or item.get("id"), name, "{}", "unsupported_item"))
+        if (isinstance(kind, str) and kind.endswith("_call_output")) or item.get("role") == "tool":
+            out = item.get("output", item.get("content"))
             parts = out if isinstance(out, list) else [out]
             text = "".join(p.get("text", "") if isinstance(p, dict) else str(p or "") for p in parts)
-            outputs[it.get("call_id") or it.get("tool_call_id")] = text
-    return [RecordedCall(name, args, outputs.get(cid, "")) for cid, name, args in order]
+            outputs[item.get("call_id") or item.get("tool_call_id")] = text
+    return [RecordedCall(name, args or "{}", outputs.get(cid), problem) for cid, name, args, problem in order]
+
+
+def _segments(cmd: str) -> list[list[str]] | None:
+    """The words of each simple command of a shell list or pipeline, without the compound-command keywords around it
+    (``for ... in ...; do cmd; done`` gives ``cmd``); None when the text does not parse."""
+    cmd = re.sub(r"\d*>&\d|&?\d*>\s*/dev/null", " ", cmd).replace("\n", ";")
+    segments: list[list[str]] = [[]]
+    try:
+        lex = shlex.shlex(cmd, posix=True, punctuation_chars=";&|")
+        lex.whitespace_split = True
+        for token in lex:
+            if token and set(token) <= set(";&|"):
+                segments.append([])
+            else:
+                segments[-1].append(token)
+    except ValueError:
+        return None
+    commands = []
+    for words in segments:
+        if words:  # a subshell's parentheses
+            words = [w for w in [words[0].lstrip("("), *words[1:-1], words[-1].rstrip(")")][: len(words)] if w]
+        while words and words[0] in _KEYWORDS:
+            words = words[1:]
+        if words and words[0] != "for" and words[0] not in _CLOSERS:  # `for X in ...` is a header; a closer's
+            commands.append(words)  # redirect is in the command text, which _writes reads
+    return commands
+
+
+def _segment_writes(words: list[str]) -> bool:
+    """Whether a read-only command's own options make it write a file."""
+    program, args = words[0], words[1:]
+    if program == "sed":
+        return any(re.match(r"-[a-zA-Z]*i|--in-place", w) or _SED_WRITE.search(w) for w in args)
+    if program == "awk":
+        return any(w == "-i" or re.search(r">|\||system\s*\(", w) for w in args)
+    if program == "find":
+        return any(w in _FIND_WRITES for w in args)
+    if program == "sort":
+        return any(re.match(r"-[a-zA-Z]*o|--output", w) for w in args)
+    if program == "uniq":
+        return len([w for w in args if not w.startswith("-")]) >= 2  # uniq INPUT OUTPUT
+    if program == "tree":
+        return any(w == "-o" or w.startswith("-o") for w in args)
+    if program == "git":
+        rest = list(args)
+        while rest and rest[0].startswith("-"):  # git's own options; -C and -c take a value
+            rest = rest[2:] if rest[0] in ("-C", "-c") else rest[1:]
+        sub, options = (rest[0], rest[1:]) if rest else ("", [])
+        if any(w.startswith("--output") for w in options):
+            return True
+        if sub in GIT_LISTING:  # `git stash` alone stashes; the others alone list
+            return not set(options) <= GIT_LISTING[sub] or (sub == "stash" and not options)
+        return sub not in GIT_READ
+    return False
+
+
+def _writes(cmd: str, segments: list[list[str]]) -> bool:
+    if re.search(r"\$\(|`", cmd) or re.search(r"\btee\b", _QUOTED.sub("''", cmd)) or "<<" in _QUOTED.sub("''", cmd):
+        return True
+    for match in _REDIRECT.finditer(_QUOTED.sub("''", cmd)):
+        target = match.group(1)
+        if not target or (not target.startswith("&") and target not in _HARMLESS_TARGETS):
+            return True
+    return any(_segment_writes(words) for words in segments)
 
 
 def _only(cmd: str, words: set[str], also: re.Pattern | None = None) -> bool:
     """Every command of the shell list/pipeline starts with one of ``words`` (or matches ``also``); no file writes."""
-    cmd = re.sub(r"\d*>&\d|&?\d*>\s*/dev/null", " ", cmd).replace("\n", ";")
-    try:
-        lex = shlex.shlex(cmd, posix=True, punctuation_chars=";&|")
-        lex.whitespace_split = True
-        segments = [s.split() for s in " ".join("\n" if set(t) <= set(";&|") else t for t in lex).split("\n")]
-    except ValueError:
+    segments = _segments(cmd)
+    if not cmd.strip() or segments is None:
         return False
-    segments = [s for s in segments if s and not (also and also.match(" ".join(s)))]
-    git_ok = all(s[0] != "git" or next((w for w in s[1:] if w[0] != "-"), "") in GIT_READ for s in segments)
-    writes = _WRITES.search(_QUOTED.sub("''", cmd)) or re.search(r"\$\(|`", cmd)
-    return bool(cmd.strip()) and not writes and git_ok and all(s[0] in words for s in segments)
+    kept = [s for s in segments if not (also and also.match(" ".join(s)))]
+    return all(s[0] in words for s in kept) and not _writes(cmd, kept)
+
+
+def _cd_command(cmd: str) -> str | None:
+    """The ``cd`` commands of a shell list, joined, to keep the shell's directory when the rest is skipped. None when
+    there are none, or when the command has a subshell, whose ``cd`` does not last."""
+    if "(" in _QUOTED.sub("''", cmd):
+        return None
+    cds = [" ".join(shlex.quote(w) for w in s) for s in _segments(cmd) or [] if s[0] == "cd"]
+    return " && ".join(cds) or None
 
 
 def _norm(text: str) -> str:
@@ -129,7 +306,11 @@ def _norm(text: str) -> str:
         text = json.loads(text).get("output", text)  # mini-SWE / Hermes JSON
     except (ValueError, AttributeError):
         pass
-    text = re.sub(r"(?s)<system-reminder>.*?</system-reminder>|\n?Shell cwd was reset to \S+", "", str(text))
+    text = re.sub(  # Claude Code's notes, and this module's own note for a shell directory reset
+        r"(?s)<system-reminder>.*?</system-reminder>|\n?Shell cwd was reset to \S+|\n?\[shell directory reset to \S+\]",
+        "",
+        str(text),
+    )
     lines = (re.sub(r"^\s*\d+(?:\t|: |→)", "", line).rstrip() for line in text.splitlines())
     drop = r"</?(path|type|content)>|\(End of file|\((Bash completed with )?no output\)$|Warning: truncated output|Total output lines"
     return "\n".join(line for line in lines if line and not re.match(drop, line))
@@ -142,78 +323,204 @@ def _same(recorded: str, replayed: str) -> bool:
     return sorted(a.splitlines()) == sorted(b.splitlines())  # same lines, other order (grep -R, find)
 
 
-def _outcome(text: str, status: str, shell: bool) -> str | None:
-    """ok / fail from an exit code in the text, else (non-shell tools) from error wording; None when unknown."""
-    code = _CODE.search(text[:400]) or _CODE.search(text[-400:])
-    if status != "ok" or code:
-        return "ok" if status == "ok" and code.group(1) == "0" else "fail"
-    return None if shell else ("fail" if _ERROR.search(text[:300]) else "ok")
+def _code(code: int) -> str:
+    return "ok" if code == 0 else "fail"
 
 
-class _CwdWorkspace(Workspace):
-    """Claude Code keeps the shell's directory between Bash calls while it stays inside the project."""
+def shell_status(profile: str, output: str | None) -> str | None:
+    """What A's recorded output of a shell call says: ``ok``, ``fail``, ``timeout`` (the command did not finish),
+    ``running`` (Codex: still running when the call returned) or None (the text does not say)."""
+    if output is None:
+        return None
+    if profile == "claude_code":
+        if output.lstrip().startswith("<tool_use_error>"):
+            return "fail"  # rejected before running
+        if output.startswith("Command running in background with ID"):
+            return "running"
+        match = _CC_EXIT.match(output)
+        if match and match.group(1) == "143" and output[match.end() :].startswith("Command timed out after"):
+            return "timeout"
+        return _code(int(match.group(1))) if match else "ok"
+    if profile == "codex":
+        if not output.startswith(("Chunk ID:", "Wall time:")):
+            return "fail"  # Codex's own error, nothing ran
+        header = output.split("\nOutput:\n", 1)[0]
+        match = _CODEX_EXIT.search(header)
+        return _code(int(match.group(1))) if match else "running" if _CODEX_RUNNING.search(header) else None
+    if profile in ("opencode", "kilocode"):
+        if _OC_TIMEOUT.search(output[-600:]):
+            return "timeout"
+        return "fail" if output.startswith("The bash tool was called with invalid arguments") else None
+    if profile == "pi":
+        match = _PI_STATUS.search(output[-200:])
+        return "ok" if match is None else "timeout" if match.group(2) else _code(int(match.group(1)))
+    try:
+        data = json.loads(output)
+    except ValueError:
+        return "fail" if output.startswith("Tool call error") else None
+    if not isinstance(data, dict):
+        return None
+    if profile == "mini_swe":
+        code = data.get("returncode")
+        return None if not isinstance(code, int) else "timeout" if code == -1 else _code(code)
+    if profile == "hermes":
+        code, text = data.get("exit_code"), str(data.get("output") or "")
+        if not isinstance(code, int) or data.get("error"):
+            return "fail"  # nothing ran (bad arguments, a working directory that is gone)
+        if (code == 124 and "[Command timed out after" in text) or (code == 130 and "[Command interrupted]" in text):
+            return "timeout"
+        return _code(code)
+    return None
 
-    cwd: str | None = None
 
-    async def shell(self, command: str, *, cwd: str | None = None, timeout_s: float | None = None) -> ExecOutcome:
-        mark = "\n__REPLAY_CWD__"
-        out = await super().shell(f"{command}\n__rc=$?\nprintf '{mark}%s' \"$PWD\"\nexit $__rc", cwd=cwd or self.cwd,
-                                  timeout_s=timeout_s)  # fmt: skip
-        stdout, found, new = out.stdout.rpartition(mark)
-        if found:
-            self.cwd = new if (new + "/").startswith(self.workdir.rstrip("/") + "/") else None
-        return ExecOutcome(stdout if found else out.stdout, out.stderr, out.return_code, out.error_type)
+def tool_status(profile: str, name: str, output: str | None, *, patch: bool = False) -> str | None:
+    """``ok`` / ``fail`` of a recorded file-tool call, from the harness's success or error text; None if unknown."""
+    if output is None:
+        return None
+    if patch:
+        return "ok" if "Success. Updated the following files" in output else "fail"
+    if profile == "claude_code":
+        failed = output.lstrip().startswith(("<tool_use_error>", "File does not exist"))
+        return "fail" if failed else "ok"
+    success = _TOOL_SUCCESS.get((profile, name))
+    return None if success is None else "ok" if output.startswith(success) else "fail"
+
+
+def _json_object(arguments: str) -> dict[str, Any] | None:
+    try:
+        args = json.loads(arguments or "{}")
+    except (TypeError, ValueError):
+        return None
+    return args if isinstance(args, dict) else None
+
+
+def _unknown_reply(profile: HarnessProfile, name: str, output: str | None) -> bool:
+    """A's harness answered the call as an unknown tool, so it ran nothing."""
+    reply = profile.unknown_tool(name, [])
+    head = reply[: reply.index(name) + len(name)] if name and name in reply else reply
+    return bool(output) and head in (output or "")
+
+
+def _codex_sessions(calls: list[RecordedCall]) -> tuple[dict[int, int | None], set[int]]:
+    """Codex commands still running when exec_command returned: the exit code a later write_stdin reported (None if
+    none did), and the commands that write_stdin sent input to."""
+    owner, final, fed = {}, {}, set()
+    for index, call in enumerate(calls):
+        header = (call.output or "").split("\nOutput:\n", 1)[0]
+        args = _json_object(call.arguments) or {}
+        if call.name == "exec_command" and (running := _CODEX_RUNNING.search(header)):
+            owner[running.group(1)], final[index] = index, None
+        elif call.name == "write_stdin" and str(args.get("session_id")) in owner:
+            started = owner[str(args.get("session_id"))]
+            if args.get("chars"):
+                fed.add(started)
+            if exited := _CODEX_EXIT.search(header):
+                final[started] = int(exited.group(1))
+    return final, fed
 
 
 async def replay(
     ops: SandboxOps, profile_a: str, a_calls: list[RecordedCall] | list[dict[str, Any]], workdir: str, *,
     timeout_s: float = 300.0, checks: bool = True, skip_tests: bool = False,
 ) -> ReplayResult:  # fmt: skip
-    """Replay ``a_calls`` (RecordedCall list, or A's Responses items / chat messages) in ``workdir``; see module doc."""
+    """Replay ``a_calls`` (RecordedCall list, or A's Responses items / chat messages) in ``workdir``; see module doc.
+    Never raises for the history's content: what replay cannot reproduce is a mismatch."""
     calls = a_calls if all(isinstance(c, RecordedCall) for c in a_calls) else calls_from_items(a_calls)
-    started, changed, dirty = time.monotonic(), None, False
-    ws = (_CwdWorkspace if profile_a == "claude_code" else Workspace)(ops, workdir, command_timeout_s=timeout_s)
-    offered, result = sorted({c.name for c in calls}), ReplayResult(n_calls=len(calls))
+    started, result = time.monotonic(), ReplayResult(n_calls=len(calls))
+    if profile_a not in PROFILES:
+        result.add(-1, RecordedCall(profile_a, "{}", None), "unknown_profile")
+        result.ok = False
+        return result
+    profile, (shell_name, shell_arg) = PROFILES[profile_a], SHELL[profile_a]
+    ws = Workspace(ops, workdir, command_timeout_s=timeout_s)
+    offered = sorted({c.name for c in calls})
+    final, fed = _codex_sessions(calls) if profile_a == "codex" else ({}, set())
+    changed, dirty = None, False
     for index, call in enumerate(calls):
-        args = json.loads(call.arguments or "{}")
-        cmd = args.get(SHELL_ARG.get(call.name, "")) or ""
+        args = _json_object(call.arguments)
+        if call.problem or args is None:
+            result.add(index, call, call.problem or "bad_arguments")
+            continue
+        name = call.name
+        known = name in profile.handlers or name in NO_STATE[profile_a]
+        if not known and _unknown_reply(profile, name, call.output):
+            continue  # A's harness ran nothing
+        cmd = args.get(shell_arg) if name == shell_name else None
+        if name == shell_name and not isinstance(cmd, str):
+            result.add(index, call, "bad_arguments")
+            continue
+        patch = name == "exec_command" and _heredoc_patch(cmd) is not None  # what Codex intercepts
+        shell = cmd is not None and not patch
         path = next((args[k] for k in ("file_path", "filePath", "path") if isinstance(args.get(k), str)), "")
-        patch = call.name == "exec_command" and _heredoc_patch(cmd) is not None  # what Codex intercepts
-        read = checks and (call.name in ("Read", "read") or _only(cmd, CHECK))
+        read = checks and (name in ("Read", "read") or (shell and _only(cmd, CHECK)))
         if dirty and read:  # the files changed so far, from git, refreshed once per run of changing calls
-            out = await Workspace.shell(ws, "git status --porcelain --untracked-files=all", timeout_s=60)
+            out = await ws.shell("git status --porcelain --untracked-files=all", timeout_s=60)
             changed, dirty = {ws.path(ln[3:].split(" -> ")[-1]) for ln in out.stdout.splitlines()}, False
         check = bool(changed and read) and (
-            ws.path(path) in changed if not cmd else
+            ws.path(path) in changed if not shell else
             bool(re.search(r"\bgit diff\b", cmd)) or any(posixpath.basename(p) in cmd for p in changed)
         )  # fmt: skip
-        quiet = call.name in NO_STATE or _only(cmd, READ_ONLY) and not (profile_a == "claude_code" and "cd " in cmd)
-        quiet |= skip_tests and bool(TESTS.search(cmd)) and _only(cmd, READ_ONLY, TESTS)
-        quiet |= call.name == "write_stdin"  # every replayed command ran to the end: no session to write to
-        quiet |= args.get("action") in ("poll", "log", "wait")
-        if quiet and not check:
+        want = (
+            shell_status(profile_a, call.output) if shell else tool_status(profile_a, name, call.output, patch=patch)
+        )
+        cd_only = None
+        if shell:
+            effect = "read" if _only(cmd, READ_ONLY) else "write"
+            if effect == "write" and TESTS.search(cmd) and _only(cmd, READ_ONLY, TESTS):
+                effect = "test"
+            quiet = effect == "read" or (skip_tests and effect == "test")
+            if quiet and profile_a in KEEPS_CWD and not args.get("workdir"):
+                cd_only = _cd_command(cmd)
+            if not quiet and (args.get("run_in_background") or args.get("background")):
+                result.add(index, call, "background")
+                continue
+            if not quiet and want == "running":  # Codex: the command was still running when exec_command returned
+                kind = "interactive" if index in fed else "unfinished" if final.get(index) is None else None
+                if kind:  # input A typed, or a run whose end A never saw
+                    result.add(index, call, kind)
+                    continue
+                want = _code(final[index])
+            if not quiet and want == "timeout":  # A's command was cut off: what it left is not known
+                result.add(index, call, "timeout")
+                continue
+        else:
+            quiet = name in NO_STATE[profile_a] or name == "write_stdin"  # every replayed command ran to the end
+            quiet |= name in ("process", "process_manage") and args.get("action") in PROCESS_READS
+        if quiet and not check and not cd_only:
             continue
-        if call.name == "exec_command":
-            args["yield_time_ms"] = timeout_s * 1000  # run to completion, not to Codex's yield time
+        run_args = dict(args)
+        if shell and quiet and not check:
+            run_args[shell_arg] = cd_only
+        if shell and profile_a in TIMEOUT_ARG:
+            key, per_second = TIMEOUT_ARG[profile_a]
+            run_args[key] = timeout_s * per_second
+        ws.last_exec = None
         step_started = time.monotonic()
         try:
-            run = PROFILES[profile_a].call(ws, call.name, json.dumps(args), offered)
+            run = profile.call(ws, name, json.dumps(run_args), offered)
             text, status = await asyncio.wait_for(run, timeout_s + 60)
         except Exception as error:  # noqa: BLE001 - a sandbox failure fails this replay, reported per call
             text, status = f"{type(error).__name__}: {error}", "error"
-        result.steps.append((index, "check" if check else "run", round(time.monotonic() - step_started, 2)))
-        result.n_replayed, result.n_checks = result.n_replayed + (not quiet), result.n_checks + check
-        shell = bool(cmd) and not patch
-        want, got = _outcome(call.output, "ok", shell), _outcome(text, status, shell)
-        problem = "unsupported" if status == "unsupported" else "check" if check and not _same(call.output, text) else (
-            "status" if not check and want and got and want != got else None
-        )  # fmt: skip
-        dirty |= not quiet
-        if problem:
-            item = {"index": index, "name": call.name, "kind": problem}
-            if len(result.mismatches) < 5:
-                item |= {"args": call.arguments[:300], "recorded": call.output[:400], "replayed": text[:400]}
-            result.n_mismatch, result.first_mismatch = result.n_mismatch + 1, result.first_mismatch or item
-            result.mismatches.append(item)
+        step = "check" if check else "cd" if quiet else "run"
+        result.steps.append((index, step, round(time.monotonic() - step_started, 2)))
+        result.n_replayed, result.n_checks = result.n_replayed + (step == "run"), result.n_checks + check
+        dirty |= step == "run"
+        if shell:
+            last = ws.last_exec
+            got = "ok" if last is not None and last.return_code == 0 and last.error_type is None else "fail"
+        else:
+            got = "ok" if status == "ok" else "fail"
+        if status in ("unsupported", "unknown_tool"):
+            result.add(index, call, "unsupported", text)
+        elif check:
+            if not _same(call.output or "", text):
+                result.add(index, call, "check", text)
+        elif step == "cd":
+            if got != "ok":
+                result.add(index, call, "cd", text)
+        elif want is not None and want != got:
+            result.add(index, call, "status", text)
+        elif want is None and got == "fail" and not (_norm(text) and _same(call.output or "", text)):
+            result.add(index, call, "status_unknown", text)  # failed, and A's harness did not say it had
     result.ok, result.seconds = result.n_mismatch == 0, round(time.monotonic() - started, 2)
     return result

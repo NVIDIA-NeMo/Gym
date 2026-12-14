@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 import asyncio
 import json
+import re
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -9,8 +11,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 from nemo_gym.client import SESSION_ID_KEY, ServerClient
-from nemo_gym.server_runtime import ResourcesSessionLostError
+from nemo_gym.server_runtime import TOOL_ERROR_HEADER, ResourcesSessionLostError
 from resources_servers.r2e_gym.app import R2EGymResourcesServer, R2EGymVerifyResponse
+from resources_servers.swe_toolswap import app as toolswap_app
 from resources_servers.swe_toolswap.app import (
     REPLAY_MISMATCH,
     AsyncSandboxOps,
@@ -18,6 +21,7 @@ from resources_servers.swe_toolswap.app import (
     SweToolswapMixin,
     unoffered_tool_calls,
 )
+from resources_servers.swe_toolswap.harness_tools import MAX_FILE_BYTES, ToolError
 from resources_servers.swe_toolswap.r2e_gym import SweToolswapR2EGymConfig, SweToolswapR2EGymResourcesServer
 from resources_servers.swe_toolswap.swemer_v1 import SweToolswapSwemerV1Config, SweToolswapSwemerV1ResourcesServer
 from resources_servers.swemer_v1 import app as swemer_v1_app
@@ -118,37 +122,112 @@ def seeded(server: Server, row: dict = ROW) -> Server:
 def test_seed_keeps_b_tools_and_replays_nothing_for_a_read_only_history():
     server = seeded(Server())
     session = server._toolswap_sessions["s1"]
-    assert (session.profile_b, session.offered, session.replay_ok) == ("claude_code", ["Bash", "Read", "Glob"], True)
+    assert (session.profile_b, session.offered, session.mask_reason) == ("claude_code", ["Bash", "Read", "Glob"], None)
     assert server._session_id_to_sandbox["s1"].commands == []
 
 
-def test_seed_refuses_an_unknown_profile_before_starting_a_sandbox():
+@pytest.mark.parametrize(
+    ("metadata", "reason"),
+    [
+        (toolswap(profile_a="codex", profile_b="vim"), "metadata.toolswap.profile_b 'vim' is unknown"),
+        (
+            toolswap(profile_a="vim", profile_b="claude_code", replay=True),
+            "metadata.toolswap.profile_a 'vim' is unknown",
+        ),
+        ({"toolswap": "{not json"}, "metadata.toolswap is not a JSON object"),
+        ({"toolswap": "[1, 2]"}, "metadata.toolswap is not a JSON object"),
+        ({}, "metadata.toolswap.profile_b None is unknown"),
+    ],
+)
+def test_seed_masks_a_row_whose_toolswap_fields_cannot_be_used(metadata, reason):
+    """Bad row data never fails the seed (that would fail the /run and the trainer's batch): the rollout is masked."""
+    server = seeded(Server(reward=1.0), ROW | {"metadata": metadata})
+    session = server._toolswap_sessions["s1"]
+    assert session.mask_reason == reason and server._session_id_to_sandbox["s1"].commands == []
+    if session.profile_b is None:  # no harness to answer with: every call gets a plain error and runs nothing
+        reply = asyncio.run(server.run_tool("Bash", FakeRequest("s1", {"command": "ls"})))
+        assert reply.headers[TOOL_ERROR_HEADER] == "true" and server._session_id_to_sandbox["s1"].commands == []
+    result = verify(server, ["Bash"])
+    assert (result.reward, result.mask_sample, result.failure_kind, result.failure_reason) == (
+        1.0, True, REPLAY_MISMATCH, reason,
+    )  # fmt: skip
+
+
+def test_seed_without_the_row_refuses_before_starting_a_sandbox():
     server = Server()
-    with pytest.raises(ValueError, match="profile_b"):
-        seeded(server, ROW | {"metadata": toolswap(profile_a="codex", profile_b="vim")})
     with pytest.raises(ValueError, match="responses_create_params"):
         asyncio.run(server._start_task_sandbox("s1", SimpleNamespace()))
     assert server._session_id_to_sandbox == {}
 
 
+def history_row(arguments: str, recorded: str = "") -> dict:
+    return ROW | {
+        "input": ROW["input"][:2]
+        + [
+            {"type": "function_call", "name": "bash", "arguments": arguments, "call_id": "h1"},
+            {"type": "function_call_output", "call_id": "h1", "output": recorded},
+        ],
+        "metadata": toolswap(profile_a="mini_swe", profile_b="claude_code", replay=True),
+    }
+
+
+@pytest.mark.parametrize("arguments", ['{"command": "touch x', '["touch", "x"]', '{"command": ["touch", "x"]}'])
+def test_seed_masks_a_history_with_bad_arguments(arguments):
+    server = seeded(Server(reward=1.0), history_row(arguments))
+    assert "bad_arguments" in server._toolswap_sessions["s1"].mask_reason
+    assert not any("touch" in c for c in server._session_id_to_sandbox["s1"].commands)
+    assert verify(server, ["Bash"]).failure_kind == REPLAY_MISMATCH
+
+
+def test_seed_masks_when_the_replay_itself_raises(monkeypatch):
+    async def broken(*args, **kwargs):
+        raise ConnectionError("sandbox gone")
+
+    monkeypatch.setattr(toolswap_app, "replay", broken)
+    server = seeded(Server(reward=0.0), replay_row(0))
+    assert server._toolswap_sessions["s1"].mask_reason == "replaying harness A's calls failed: ConnectionError"
+    assert verify(server, ["Bash"]).mask_sample
+
+
 def test_seed_replays_a_shell_write_and_records_a_mismatch():
     matched = seeded(Server(), replay_row(0))
-    assert matched._toolswap_sessions["s1"].replay_ok
+    assert matched._toolswap_sessions["s1"].mask_reason is None
     assert any("touch made.txt" in command for command in matched._session_id_to_sandbox["s1"].commands)
-    assert not seeded(Server(), replay_row(1))._toolswap_sessions["s1"].replay_ok  # the sandbox's touch exited 0
+    mismatched = seeded(Server(), replay_row(1))._toolswap_sessions["s1"]  # the sandbox's touch exited 0
+    assert mismatched.mask_reason == (
+        "replaying harness A's calls did not reproduce their recorded results: 1 mismatches, first at call 0 "
+        "(bash: status)"
+    )
 
 
 def test_tool_route_answers_an_unoffered_name_with_b_error_and_runs_an_offered_one():
     server = seeded(Server())
     unoffered = asyncio.run(server.run_tool("exec_command", FakeRequest("s1", {"cmd": "ls"})))
     assert unoffered.body.decode() == "<tool_use_error>Error: No such tool available: exec_command</tool_use_error>"
+    assert unoffered.headers[TOOL_ERROR_HEADER] == "true"
     assert server._session_id_to_sandbox["s1"].commands == []
     extra = asyncio.run(server.run_tool("Bash", FakeRequest("s1", {"command": "ls", "workdir": "/x"})))
-    assert "workdir" in extra.body.decode() and server._session_id_to_sandbox["s1"].commands == []
+    assert extra.body.decode() == "<tool_use_error>unexpected parameter 'workdir'</tool_use_error>"
+    assert server._session_id_to_sandbox["s1"].commands == []
+    bad_type = asyncio.run(server.run_tool("Read", FakeRequest("s1", {"file_path": "a.py", "offset": "abc"})))
+    assert bad_type.body.decode() == "<tool_use_error>parameter 'offset' must be integer, got string</tool_use_error>"
     ok = asyncio.run(server.run_tool("Bash", FakeRequest("s1", {"command": "echo hello"})))
     assert "hello" in ok.body.decode() and any("echo hello" in c for c in server._session_id_to_sandbox["s1"].commands)
+    assert TOOL_ERROR_HEADER not in ok.headers
     with pytest.raises(ResourcesSessionLostError):
         asyncio.run(server.run_tool("Bash", FakeRequest("other", {"command": "ls"})))
+
+
+def test_tool_route_answers_a_sandbox_failure_as_the_tools_error():
+    server = seeded(Server())
+
+    async def gone(command, *, cwd=None, timeout_s=None):
+        raise ConnectionError("sandbox gone")
+
+    server._session_id_to_sandbox["s1"].exec = gone
+    reply = asyncio.run(server.run_tool("Bash", FakeRequest("s1", {"command": "ls"})))
+    assert reply.status_code == 200 and reply.headers[TOOL_ERROR_HEADER] == "true"
+    assert reply.body.decode() == "<tool_use_error>tool execution failed (ConnectionError)</tool_use_error>"
 
 
 def verify(server: Server, names: list[str]):
@@ -168,6 +247,7 @@ def test_verify_keeps_the_task_reward_when_calls_are_unoffered():
 def test_failed_replay_masks_the_rollout_and_keeps_the_grade():
     result = verify(seeded(Server(reward=1.0), replay_row(1)), ["Bash"])
     assert (result.reward, result.mask_sample, result.failure_kind) == (1.0, True, REPLAY_MISMATCH)
+    assert result.failure_reason.startswith("replaying harness A's calls did not reproduce")
     already_masked = verify(seeded(Server(reward=0.0, mask=True), replay_row(1)), ["Bash"])
     assert already_masked.failure_kind is None  # the grade's own mask and reason are kept
 
@@ -324,23 +404,25 @@ def test_entry_verify_route_returns_the_grade_and_the_unoffered_tool_calls(monke
 
 
 class ModeSandbox:
-    """stat answers the file's mode (exit 1 for a missing file); uploads are recorded."""
+    """stat answers a file's mode (nothing for a missing file) or size; uploads and downloads are recorded."""
 
-    def __init__(self, modes: dict[str, str]) -> None:
-        self.modes, self.commands, self.uploads = modes, [], []
+    def __init__(self, modes: dict[str, str], sizes: dict[str, int] | None = None) -> None:
+        self.modes, self.sizes, self.commands, self.uploads = modes, sizes or {}, [], []
 
     async def exec(self, command, *, cwd=None, timeout_s=None):
         self.commands.append(command)
-        path = command.rsplit(" ", 1)[-1]
-        if "stat -c %a" in command:
-            found = path in self.modes
-            return SimpleNamespace(
-                stdout=self.modes.get(path, ""), stderr="", return_code=0 if found else 1, error_type=None
-            )
-        return SimpleNamespace(stdout="", stderr="", return_code=0, error_type=None)
+        mode, size = re.search(r"stat -c %a ([^\s;]+)", command), re.search(r"stat -c %s ([^\s;]+)", command)
+        if mode:
+            out = self.modes.get(mode.group(1), "")
+        else:
+            out = str(self.sizes[size.group(1)]) if size and size.group(1) in self.sizes else ""
+        return SimpleNamespace(stdout=out, stderr="", return_code=0, error_type=None)
 
     async def upload(self, local, remote):
         self.uploads.append(remote)
+
+    async def download(self, remote, local):
+        Path(local).write_bytes(b"x" * self.sizes[remote])
 
 
 def test_write_keeps_the_file_mode_and_new_files_get_0644():
@@ -353,3 +435,38 @@ def test_write_keeps_the_file_mode_and_new_files_get_0644():
         "chmod 755 /repo/run.sh",
         "chmod 644 /repo/new.py",
     ]
+
+
+def test_run_drops_the_runtimes_exit_status_note_but_keeps_the_commands_own_stderr():
+    sandbox = ModeSandbox({})
+    outcomes = iter([("exit status 2", 2), ("boom\nexit status 2", 2), ("exit status 2", 0)])
+
+    async def exec_(command, *, cwd=None, timeout_s=None):
+        stderr, code = next(outcomes)
+        return SimpleNamespace(stdout="out\n", stderr=stderr, return_code=code, error_type=None)
+
+    sandbox.exec = exec_
+    ops = AsyncSandboxOps(sandbox)
+    assert [asyncio.run(ops.run("x", cwd=None, timeout_s=1)).stderr for _ in range(3)] == [
+        "",
+        "boom\nexit status 2",
+        "exit status 2",
+    ]
+
+
+def test_read_refuses_a_large_file_before_downloading_it_and_reports_sandbox_failures():
+    sandbox = ModeSandbox({}, sizes={"/repo/small.txt": 3, "/repo/big.bin": MAX_FILE_BYTES + 1})
+    ops = AsyncSandboxOps(sandbox)
+    assert asyncio.run(ops.read_bytes("/repo/small.txt")) == b"xxx"
+    assert asyncio.run(ops.read_bytes("/repo/none.txt")) is None
+    with pytest.raises(ToolError, match="over the"):
+        asyncio.run(ops.read_bytes("/repo/big.bin"))
+
+    async def timed_out(command, *, cwd=None, timeout_s=None):
+        return SimpleNamespace(stdout="", stderr="", return_code=-1, error_type="timeout")
+
+    sandbox.exec = timed_out
+    with pytest.raises(ToolError, match="cannot read /repo/small.txt: timeout"):
+        asyncio.run(ops.read_bytes("/repo/small.txt"))
+    with pytest.raises(ToolError, match="cannot write /repo/small.txt: timeout"):
+        asyncio.run(ops.write_bytes("/repo/small.txt", b"y"))

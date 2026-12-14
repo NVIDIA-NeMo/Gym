@@ -11,7 +11,16 @@ from pathlib import Path
 import pytest
 
 from resources_servers.swe_toolswap.harness_tools import ExecOutcome
-from resources_servers.swe_toolswap.replay import READ_ONLY, RecordedCall, _only, calls_from_items, replay
+from resources_servers.swe_toolswap.replay import (
+    NO_STATE,
+    READ_ONLY,
+    TESTS,
+    RecordedCall,
+    _cd_command,
+    _only,
+    calls_from_items,
+    replay,
+)
 
 
 pytestmark = pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
@@ -59,6 +68,7 @@ FIXED = "def add(a, b):\n    return a + b\n"
 
 
 def test_claude_code_edit_write_read_check_and_cwd(repo):
+    """A's recorded outputs are Claude Code's own text, which replay still reads as A's results."""
     calc = f"{repo}/src/calc.py"
     calls = [
         call("Read", {"file_path": calc}, "WRONG BUT NOT CHECKED: before any edit"),
@@ -73,7 +83,74 @@ def test_claude_code_edit_write_read_check_and_cwd(repo):
     report, _ = run(calls, "claude_code", repo)
     assert report.ok, report.mismatches
     assert (repo / "src" / "calc.py").read_text() == FIXED and (repo / "src" / "note.txt").read_text() == "hi\n"
-    assert (report.n_replayed, report.n_checks) == (5, 2)
+    assert (report.n_replayed, report.n_checks) == (4, 2)
+    assert [step[1] for step in report.steps] == ["cd", "run", "run", "run", "check", "check", "run"]
+    # the exit status is compared: the same failing command recorded as a success mismatches
+    for recorded in ("(Bash completed with no output)", "done"):
+        other = calls[:-1] + [call("Bash", {"command": "python3 -c 'import sys; sys.exit(3)'"}, recorded)]
+        subprocess.run("git checkout -q -- . && git clean -qfd", shell=True, cwd=repo, check=True)
+        report, _ = run(other, "claude_code", repo)
+        assert [m["kind"] for m in report.mismatches] == ["status"], recorded
+
+
+@pytest.mark.parametrize(
+    ("profile", "tool", "recorded"),
+    [
+        ("claude_code", "Bash", "(Bash completed with no output)"),
+        ("claude_code", "Bash", ""),
+        ("pi", "bash", "(no output)"),
+        ("pi", "bash", "edited"),
+        ("mini_swe", "bash", json.dumps({"returncode": 0, "output": ""}, indent=2)),
+        ("hermes", "terminal", json.dumps({"output": "", "exit_code": 0, "error": None})),
+        (
+            "codex",
+            "exec_command",
+            "Chunk ID: 1\nWall time: 0.1 seconds\nProcess exited with code 0\nOriginal token count: 1\nOutput:\n",
+        ),
+    ],
+)
+def test_a_recorded_success_whose_replay_fails_is_a_mismatch(repo, profile, tool, recorded):
+    """The review's probe: A's `sed -i` on a file the sandbox does not have succeeded for A (no exit code printed for
+    Claude Code and Pi), but fails here."""
+    arg = "cmd" if tool == "exec_command" else "command"
+    report, _ = run([call(tool, {arg: "sed -i 's/a/b/' missing.txt"}, recorded)], profile, repo)
+    assert [m["kind"] for m in report.mismatches] == ["status"]
+    failed = {
+        "claude_code": "Exit code 2\nsed: can't read missing.txt: No such file or directory",
+        "pi": "sed: can't read missing.txt: No such file or directory\n\n\nCommand exited with code 2",
+        "mini_swe": json.dumps({"returncode": 2, "output": "sed: can't read missing.txt"}),
+        "hermes": json.dumps({"output": "sed: can't read missing.txt", "exit_code": 2, "error": None}),
+        "codex": "Chunk ID: 1\nWall time: 0.1 seconds\nProcess exited with code 2\nOriginal token count: 1\nOutput:\n",
+    }[profile]
+    report, _ = run([call(tool, {arg: "sed -i 's/a/b/' missing.txt"}, failed)], profile, repo)
+    assert report.ok, report.mismatches  # recorded as a failure, fails here too
+
+
+def test_opencode_shell_status_without_an_exit_code(repo):
+    """OpenCode prints no exit code: a replay failure matches only when it prints what A recorded."""
+    write = "sed -i 's/a/b/' missing.txt"
+    error = "sed: can't read missing.txt: No such file or directory\n"
+    for recorded, kinds in [("", ["status_unknown"]), ("done", ["status_unknown"]), (error, [])]:
+        report, _ = run([call("bash", {"command": write}, recorded)], "kilocode", repo)
+        assert [m["kind"] for m in report.mismatches] == kinds, recorded
+    report, _ = run([call("bash", {"command": "touch made.txt"}, "anything")], "opencode", repo)
+    assert report.ok and (repo / "made.txt").exists()  # a success is taken as A's
+
+
+@pytest.mark.parametrize(
+    ("profile", "tool", "recorded"),
+    [
+        ("claude_code", "Bash", "Exit code 143\nCommand timed out after 2m 0s"),
+        ("pi", "bash", "partial\n\nCommand timed out after 120 seconds"),
+        ("kilocode", "bash", "(no output)\n\n<shell_metadata>\nshell tool terminated command after exceeding timeout 120000 ms. If this command is expected to take longer and is not waiting for interactive input, retry with a larger timeout value in milliseconds.\n</shell_metadata>"),
+        ("mini_swe", "bash", json.dumps({"returncode": -1, "output": "timed out after 600 seconds"})),
+        ("hermes", "terminal", json.dumps({"output": "x\n[Command timed out after 180s]", "exit_code": 124, "error": None})),
+    ],
+)  # fmt: skip
+def test_a_command_that_timed_out_for_a_is_a_mismatch_and_does_not_run(repo, profile, tool, recorded):
+    report, sandbox = run([call(tool, {"command": "touch made.txt"}, recorded)], profile, repo)
+    assert [m["kind"] for m in report.mismatches] == ["timeout"] and sandbox.commands == []
+    assert not (repo / "made.txt").exists()
 
 
 def test_codex_apply_patch_heredoc_workdir_and_unintercepted_patch(repo):
@@ -103,16 +180,38 @@ def test_codex_apply_patch_heredoc_workdir_and_unintercepted_patch(repo):
 
 
 def test_codex_write_stdin_is_not_replayed(repo):
-    """Every replayed command ran to the end, so A's writes to a running session have nothing to reach."""
-    frame = "Chunk ID: 1\nWall time: 0.1 seconds\nProcess exited with code {}\nOriginal token count: 1\nOutput:\n{}"
+    """Every replayed command ran to the end, so A's polls of a running session have nothing to reach."""
+    frame = "Chunk ID: 1\nWall time: 0.1 seconds\nProcess {}\nOriginal token count: 1\nOutput:\n{}"
     calls = [
-        call("exec_command", {"cmd": "touch made.txt", "workdir": str(repo)}, frame.format(0, "")),
-        call("write_stdin", {"session_id": 3, "chars": "y\n"}, frame.format(0, "answered")),
-        call("write_stdin", {"session_id": 3, "chars": ""}, frame.format(0, "")),
+        call("exec_command", {"cmd": "touch made.txt", "workdir": str(repo)}, frame.format("exited with code 0", "")),
+        call(
+            "exec_command",
+            {"cmd": "touch later.txt", "workdir": str(repo)},
+            frame.format("running with session ID 3", ""),
+        ),
+        call("write_stdin", {"session_id": 3, "chars": ""}, frame.format("running with session ID 3", "")),
+        call("write_stdin", {"session_id": 3, "chars": ""}, frame.format("exited with code 0", "answered")),
     ]
     report, sandbox = run(calls, "codex", repo)
     assert report.ok, report.mismatches
-    assert (repo / "made.txt").exists() and report.n_replayed == 1 and len(sandbox.commands) == 1
+    assert (repo / "made.txt").exists() and (repo / "later.txt").exists()
+    assert report.n_replayed == 2 and len(sandbox.commands) == 2
+
+
+def test_codex_session_fed_input_or_never_finished_is_a_mismatch(repo):
+    frame = "Chunk ID: 1\nWall time: 0.1 seconds\nProcess {}\nOriginal token count: 1\nOutput:\n"
+    running = frame.format("running with session ID 7")
+    fed = [
+        call("exec_command", {"cmd": "python3 setup.py"}, running),
+        call("write_stdin", {"session_id": 7, "chars": "y\n"}, frame.format("exited with code 0")),
+    ]
+    report, sandbox = run(fed, "codex", repo)
+    assert [m["kind"] for m in report.mismatches] == ["interactive"] and sandbox.commands == []
+    report, sandbox = run(fed[:1], "codex", repo)
+    assert [m["kind"] for m in report.mismatches] == ["unfinished"] and sandbox.commands == []
+    # a read-only command interrupted with Ctrl-C was skipped anyway
+    report, _ = run([call("exec_command", {"cmd": "rg -n x ."}, running), call("write_stdin", {"session_id": 7, "chars": "\u0003"}, frame.format("exited with code 130"))], "codex", repo)  # fmt: skip
+    assert report.ok
 
 
 def test_opencode_edit_write_and_read_check(repo):
@@ -138,7 +237,7 @@ def test_pi_edits_and_write_with_cat_check(repo):
         call("edit", {"path": "src/calc.py", "edits": [{"oldText": "a - b", "newText": "a + b"}]}, "Successfully replaced 1 block(s) in src/calc.py."),
         call("write", {"path": "tests/test_calc.py", "content": "from src.calc import add\n"}, "Successfully wrote 25 bytes to tests/test_calc.py"),
         call("bash", {"command": "cat src/calc.py && head -1 tests/test_calc.py"}, FIXED + "from src.calc import add\n"),
-        call("bash", {"command": "false"}, "\n\nCommand exited with code 1"),
+        call("bash", {"command": "touch /nonexistent/x"}, "touch: cannot touch\n\nCommand exited with code 1"),
     ]  # fmt: skip
     report, _ = run(calls, "pi", repo)
     assert report.ok, report.mismatches
@@ -204,19 +303,85 @@ def test_items_input_skip_tests_and_status_only(repo):
          "arguments": json.dumps({"file_path": calc, "old_string": "a - b", "new_string": "a + b"})},
         {"type": "function_call_output", "call_id": "c1", "output": f"The file {calc} has been updated successfully."},
         {"type": "function_call", "name": "Bash", "call_id": "c2",
-         "arguments": json.dumps({"command": "cd /nowhere && python -m pytest -q tests 2>&1 | tail -3"})},
-        {"type": "function_call_output", "call_id": "c2", "output": "1 passed"},
+         "arguments": json.dumps({"command": "cd /tmp && python -m pytest -q tests 2>&1 | tail -3"})},
+        {"type": "function_call_output", "call_id": "c2", "output": "1 passed\nShell cwd was reset to /repo"},
         {"type": "function_call", "name": "Bash", "call_id": "c4", "arguments": json.dumps({"command": "touch made"})},
         {"type": "function_call_output", "call_id": "c4", "output": "(Bash completed with no output)"},
         {"type": "function_call", "name": "Bash", "call_id": "c3", "arguments": json.dumps({"command": "cat src/calc.py"})},
         {"type": "function_call_output", "call_id": "c3", "output": "stale text A never saw"},
     ]  # fmt: skip
     full, sandbox = run(items, "claude_code", repo, skip_tests=True)
-    assert not any("pytest" in c for c in sandbox.commands) and (repo / "made").exists()
+    assert not any("-m pytest" in c for c in sandbox.commands) and (repo / "made").exists()
     assert full.n_replayed == 2 and full.n_checks == 1 and [m["kind"] for m in full.mismatches] == ["check"]
     status_only, _ = run(items[:2] + items[2:4], "claude_code", repo, checks=False)  # edit again: old text gone now
     assert status_only.n_checks == 0 and status_only.first_mismatch["kind"] == "status"
-    assert [step[1] for step in full.steps] == ["run", "run", "check"]
+    assert [step[1] for step in full.steps] == ["run", "cd", "run", "check"]
+
+
+def test_a_skipped_test_command_keeps_its_cd_where_the_shell_keeps_its_directory(repo):
+    """`cd src && pytest` is skipped, but the shell stays in src/, so A's next relative write lands there."""
+    for profile, tool in (("claude_code", "Bash"), ("hermes", "terminal")):
+        calls = [
+            call(tool, {"command": "cd src && python -m pytest -q"}, "1 passed"),
+            call(tool, {"command": "touch here.txt"}, "(Bash completed with no output)" if profile == "claude_code"
+                 else json.dumps({"output": "", "exit_code": 0, "error": None})),
+        ]  # fmt: skip
+        report, sandbox = run(calls, profile, repo, skip_tests=True)
+        assert report.ok, report.mismatches
+        assert (repo / "src" / "here.txt").exists() and not any("-m pytest" in c for c in sandbox.commands), profile
+        (repo / "src" / "here.txt").unlink()
+    # where each call starts in the workdir (pi), the cd is not run and the write lands in the workdir
+    report, sandbox = run([call("bash", {"command": "cd src && pytest"}, "ok"), call("bash", {"command": "touch here.txt"}, "")], "pi", repo, skip_tests=True)  # fmt: skip
+    assert report.ok and (repo / "here.txt").exists() and len(sandbox.commands) == 1
+
+
+@pytest.mark.parametrize(
+    ("profile", "name", "arguments", "kind"),
+    [
+        ("claude_code", "Bash", '{"command": "touch x', "bad_arguments"),  # truncated JSON
+        ("claude_code", "Bash", '["touch", "x"]', "bad_arguments"),  # a list, not an object
+        ("claude_code", "Bash", '{"command": ["touch", "x"]}', "bad_arguments"),  # command as a list
+        ("codex", "exec_command", '{"cmd": 5}', "bad_arguments"),
+        ("claude_code", "WebFetchLater", '{"url": "x"}', "unsupported"),  # a tool A's profile cannot run
+        ("hermes", "process", '{"action": "kill", "session_id": "p1"}', "unsupported"),
+        ("claude_code", "Bash", '{"command": "touch x", "run_in_background": true}', "background"),
+        ("hermes", "terminal", '{"command": "touch x", "background": true}', "background"),
+    ],
+)
+def test_history_replay_cannot_reproduce_is_a_mismatch_that_runs_nothing(repo, profile, name, arguments, kind):
+    report, sandbox = run([RecordedCall(name, arguments, "done")], profile, repo)
+    assert [m["kind"] for m in report.mismatches] == [kind] and not (repo / "x").exists()
+    assert sandbox.commands == [] or kind == "unsupported"
+
+
+def test_items_replay_cannot_read_are_mismatches(repo):
+    items = [
+        {"type": "custom_tool_call", "name": "apply_patch", "call_id": "p1", "input": "*** Begin Patch"},
+        {"type": "custom_tool_call_output", "call_id": "p1", "output": "Success."},
+        {"type": "function_call", "name": "Bash", "call_id": "c1", "arguments": {"command": "touch y"}},
+        {"type": "function_call_output", "call_id": "c1", "output": ""},
+        {"type": "function_call", "name": "Bash", "call_id": "c2", "arguments": 7},
+        {"type": "function_call_output", "call_id": "c2", "output": ""},
+        {"role": "assistant", "tool_calls": ["not a call"]},
+    ]
+    report, _ = run(items, "claude_code", repo)
+    assert [m["kind"] for m in report.mismatches] == ["unsupported_item", "bad_arguments", "bad_item"]
+    assert (repo / "y").exists()  # an object instead of a JSON string is still the call's arguments
+    unknown, _ = run([RecordedCall("Bash", "{}", "")], "vim", repo)
+    assert [m["kind"] for m in unknown.mismatches] == ["unknown_profile"]
+
+
+def test_tools_that_change_nothing_are_skipped_for_every_profile(repo):
+    for profile, names in NO_STATE.items():
+        report, sandbox = run(
+            [RecordedCall(name, '{"todos": [], "path": "x"}', "done") for name in sorted(names)], profile, repo
+        )
+        assert report.ok and sandbox.commands == [], (profile, report.mismatches)
+    report, _ = run([RecordedCall("process", '{"action": "poll"}', "{}"), RecordedCall("process_manage", '{"action": "list"}', "{}")], "hermes", repo)  # fmt: skip
+    assert report.ok
+    # A's harness answered a tool it does not have: nothing ran, so nothing replays
+    unknown = "<tool_use_error>Error: No such tool available: apply_patch</tool_use_error>"
+    assert run([RecordedCall("apply_patch", '{"input": "x"}', unknown)], "claude_code", repo)[0].ok
 
 
 @pytest.mark.parametrize(
@@ -233,10 +398,58 @@ def test_items_input_skip_tests_and_status_only(repo):
         ("python x.py", False),
         ("git checkout -b fix", False),
         ("find . -name '*.pyc' -delete", False),
+        ("awk '{print > \"out.txt\"}' a", False),
+        ("awk '{print $1}' a | sort | uniq -c", True),
+        ("cat a 1> f", False),
+        ("cat a &> f", False),
+        ("cat a 2>/dev/null >/dev/null", True),
+        ("sort -o out.txt a", False),
+        ("uniq in.txt out.txt", False),
+        ("sed -n '1w out.txt' a", False),
+        ("sed -n '/while/p' a", True),
+        ("sed -ni 's/a/b/' f", False),
+        ("find . -name x -fprint out.txt", False),
+        ("git diff --output=p.diff", False),
+        ("tree -o t.txt", False),
+        ("cat a | grep -c b", True),
+        ("git status --short && git branch --show-current && rg -n x web", True),
+        ("git -C repo status", True),
+        ("git branch -D old", False),
+        ("git stash list", True),
+        ("git stash", False),
+        ("for f in a b; do echo $f; rg -n x $f; done", True),
+        ("for f in *.py; do sed -i 's/a/b/' $f; done", False),
+        ("while read l; do echo $l; done < f", True),
+        ("while read l; do echo $l >> out; done < f", False),
+        ("if [ -f x ]; then cat x; fi", True),
+        ("(cd sub && cat x)", True),
+        ("for f in $(ls); do cat $f; done", False),
     ],
 )
 def test_read_only_classifier(command, read_only):
     assert _only(command, READ_ONLY) is read_only
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "python -m pytest -q tests/x.py",
+        "yarn unit-tests src/a.spec.tsx --runInBand",
+        "./gradlew :core:test --tests 'a.B'",
+        "./mvnw -q -pl core test",
+        "npx jest src",
+        "cd build && ctest --output-on-failure",
+        "PYTHONPATH=src pytest -x 2>&1 | tail -20",
+    ],
+)
+def test_test_and_build_commands_are_recognised(command):
+    assert TESTS.search(command) and _only(command, READ_ONLY, TESTS) is not _only(command, READ_ONLY)
+
+
+def test_the_cd_of_a_skipped_command_but_not_of_a_subshell():
+    assert _cd_command("cd src && python -m pytest -q") == "cd src"
+    assert _cd_command("cd 'my dir' && ls; cd sub") == "cd 'my dir' && cd sub"
+    assert _cd_command("(cd src && pytest)") is None and _cd_command("pytest -q") is None
 
 
 def test_recorded_wording_and_codex_truncation_header(repo):

@@ -8,7 +8,7 @@ import shutil
 
 import pytest
 
-from resources_servers.swe_toolswap.harness_tools import MAX_OUTPUT_CHARS, PROFILES, Workspace
+from resources_servers.swe_toolswap.harness_tools import PROFILES, ExecOutcome, Workspace, undeclared_arguments
 from resources_servers.swe_toolswap.tests.test_replay import LocalSandbox
 
 
@@ -28,29 +28,100 @@ def run(ws: Workspace, profile: str, name: str, args: dict, offered: list[str] |
 
 
 def test_claude_code_tools(ws, tmp_path):
+    """Claude Code's tool names and its error wrapper; the success text is this module's own wording."""
     assert run(ws, "claude_code", "Read", {"file_path": "src/calc.py"}) == (
         "1\tdef add(a, b):\n2\t    return a - b",
         "ok",
     )
     edit = {"file_path": "src/calc.py", "old_string": "a - b", "new_string": "a + b"}
-    assert run(ws, "claude_code", "Edit", edit)[0] == f"The file {tmp_path}/src/calc.py has been updated successfully."
+    assert run(ws, "claude_code", "Edit", edit) == (f"Updated {tmp_path}/src/calc.py.", "ok")
     assert run(ws, "claude_code", "Edit", edit) == (
-        f"<tool_use_error>old string not found in {tmp_path}/src/calc.py</tool_use_error>",
+        f"<tool_use_error>old_string not found in {tmp_path}/src/calc.py</tool_use_error>",
         "error",
     )
-    assert run(ws, "claude_code", "Write", {"file_path": "notes.txt", "content": "x\n"})[0].startswith(
-        "File created successfully at:"
+    assert run(ws, "claude_code", "Write", {"file_path": "notes.txt", "content": "x\n"}) == (
+        f"Wrote {tmp_path}/notes.txt.",
+        "ok",
     )
     assert (tmp_path / "notes.txt").read_text() == "x\n" and "a + b" in (tmp_path / "src" / "calc.py").read_text()
     assert run(ws, "claude_code", "Glob", {"pattern": "**/*.py"})[0] == f"{tmp_path}/src/calc.py"
     assert run(ws, "claude_code", "Grep", {"pattern": "a \\+ b"})[0] == f"Found 1 files\n{tmp_path}/src/calc.py"
     content = run(ws, "claude_code", "Grep", {"pattern": "return", "output_mode": "content"})[0]
     assert content == f"{tmp_path}/src/calc.py:2:    return a + b"
-    assert run(ws, "claude_code", "Bash", {"command": "true"})[0] == "(Bash completed with no output)"
+    assert run(ws, "claude_code", "Bash", {"command": "true"})[0] == "(no output)"
     assert run(ws, "claude_code", "Bash", {"command": "echo out; exit 3"})[0] == "Exit code 3\nout\n"
+    assert run(ws, "claude_code", "Bash", {"command": 1})[0] == (
+        "<tool_use_error>parameter 'command' must be string, got integer</tool_use_error>"
+    )
+
+
+def test_claude_code_edit_duplicates_replace_all_and_no_change(ws, tmp_path):
+    (tmp_path / "dup.py").write_text("x = 1\nx = 1\n")
+    dup = {"file_path": "dup.py", "old_string": "x = 1", "new_string": "x = 2"}
+    assert run(ws, "claude_code", "Edit", dup) == (
+        f"<tool_use_error>old_string matches 2 times in {tmp_path}/dup.py; give more context or set replace_all"
+        "</tool_use_error>",
+        "error",
+    )
+    assert (tmp_path / "dup.py").read_text() == "x = 1\nx = 1\n"
+    assert run(ws, "claude_code", "Edit", dup | {"replace_all": True})[1] == "ok"
+    assert (tmp_path / "dup.py").read_text() == "x = 2\nx = 2\n"
+    same = run(ws, "claude_code", "Edit", dup | {"new_string": "x = 1"})[0]
+    assert same == "<tool_use_error>old_string and new_string are the same</tool_use_error>"
+
+
+def test_claude_code_bash_keeps_its_directory_inside_the_project_and_resets_outside(ws, tmp_path):
+    assert run(ws, "claude_code", "Bash", {"command": "cd src"})[0] == "(no output)"
+    assert run(ws, "claude_code", "Bash", {"command": "pwd"})[0] == f"{tmp_path}/src\n"
+    assert run(ws, "claude_code", "Bash", {"command": "cd / && pwd"})[0] == f"/\n[shell directory reset to {tmp_path}]"
+    assert run(ws, "claude_code", "Bash", {"command": "pwd"})[0] == f"{tmp_path}\n"
+    (tmp_path / "gone").mkdir()
+    run(ws, "claude_code", "Bash", {"command": "cd gone"})
+    (tmp_path / "gone").rmdir()  # the shell's directory disappears: the next call starts over in the project
     assert (
-        run(ws, "claude_code", "Bash", {"command": 1})[0]
-        == "<tool_use_error>parameter 'command' must be str</tool_use_error>"
+        run(ws, "claude_code", "Bash", {"command": "pwd"})[0] == f"{tmp_path}\n[shell directory reset to {tmp_path}]"
+    )
+
+
+def test_claude_code_read_limits_lines_instead_of_cutting_the_middle(ws, tmp_path):
+    (tmp_path / "long.py").write_text("".join(f"line {i} " + "x" * 2100 + "\n" for i in range(1, 3001)))
+    text, status = run(ws, "claude_code", "Read", {"file_path": "long.py", "offset": 2990})
+    assert status == "ok" and text.splitlines()[0].startswith("2990\tline 2990 ") and text.count("\n") == 10
+    assert max(len(line) for line in text.splitlines()) <= len("3000\t") + 2000 and "truncated" not in text
+    too_big = run(ws, "claude_code", "Read", {"file_path": "long.py"})
+    assert too_big[1] == "error" and "read part of the file with offset and limit" in too_big[0]
+    assert run(ws, "claude_code", "Read", {"file_path": "long.py", "offset": 4000})[0] == (
+        "<tool_use_error>offset 4000 is past the end of the file (3000 lines)</tool_use_error>"
+    )
+
+
+def test_claude_code_grep_on_one_file_and_its_options(ws, tmp_path):
+    (tmp_path / "src" / "other.ts").write_text("const A = 1;\nconst a = 2;\n")
+    calc = f"{tmp_path}/src/calc.py"
+    assert run(ws, "claude_code", "Grep", {"pattern": "return", "path": calc})[0] == f"Found 1 files\n{calc}"
+    content = run(ws, "claude_code", "Grep", {"pattern": "return", "path": calc, "output_mode": "content", "-B": 1})
+    assert content[0] == f"{calc}-1-def add(a, b):\n{calc}:2:    return a - b"
+    insensitive = {"pattern": "const a", "output_mode": "count", "-i": True, "type": "ts"}
+    assert run(ws, "claude_code", "Grep", insensitive)[0] == f"{tmp_path}/src/other.ts:2"
+    assert run(ws, "claude_code", "Grep", {"pattern": "const", "glob": "*.{py,js}"})[0] == "No files found"
+    limited = run(ws, "claude_code", "Grep", {"pattern": "a", "output_mode": "content", "head_limit": 1})[0]
+    assert len(limited.splitlines()) == 1
+    assert run(ws, "claude_code", "Grep", {"pattern": "x", "type": "nope"})[0] == (
+        "<tool_use_error>unrecognized file type: nope</tool_use_error>"
+    )
+    assert "Unmatched" in run(ws, "claude_code", "Grep", {"pattern": "a(b"})[0]
+
+
+def test_glob_star_stays_in_one_directory_except_ripgrep_globs(ws, tmp_path):
+    (tmp_path / "top.py").write_text("")
+    assert run(ws, "claude_code", "Glob", {"pattern": "*.py"})[0] == f"{tmp_path}/top.py"
+    assert run(ws, "claude_code", "Glob", {"pattern": "src/*.py"})[0] == f"{tmp_path}/src/calc.py"
+    assert run(ws, "claude_code", "Glob", {"pattern": "*.{py,md}", "path": "src"})[0] == f"{tmp_path}/src/calc.py"
+    # OpenCode's glob is ripgrep's --glob: a pattern without a slash matches a file name at any depth
+    assert run(ws, "opencode", "glob", {"pattern": "*.py"})[0] == f"{tmp_path}/src/calc.py\n{tmp_path}/top.py"
+    assert run(ws, "opencode", "glob", {"pattern": "src/*.py"})[0] == f"{tmp_path}/src/calc.py"
+    assert run(ws, "opencode", "glob", {"pattern": "*", "path": "top.py"})[0] == (
+        f"glob path must be a directory: {tmp_path}/top.py"
     )
 
 
@@ -61,32 +132,77 @@ def test_opencode_and_kilocode_tools(ws, tmp_path):
             f"<path>{tmp_path}/src/calc.py</path>\n<type>file</type>\n<content>\n1: def add(a, b):\n"
             "2:     return a - b\n\n(End of file - total 2 lines)\n</content>"
         )
+        assert run(ws, profile, "read", {"filePath": "src/calc.py", "limit": 1})[0].endswith(
+            "1: def add(a, b):\n\n(Showing lines 1-1 of 2. Use offset=2 to continue.)\n</content>"
+        )
         edit = {"filePath": "src/calc.py", "oldString": "a - b", "newString": "a + b"}
         assert run(ws, profile, "edit", edit)[0] == "Edit applied successfully."
+        assert run(ws, profile, "edit", edit)[0].startswith("Could not find oldString in the file.")
         assert run(ws, profile, "write", {"filePath": "t.py", "content": "y = 1\n"})[0] == "Wrote file successfully."
         grep = run(ws, profile, "grep", {"pattern": "a \\+ b", "include": "*.py"})[0]
-        assert grep == f"Found 1 matches\n\n{tmp_path}/src/calc.py:\n  Line 2:     return a + b"
+        assert grep == f"Found 1 matches\n{tmp_path}/src/calc.py:\n  Line 2:     return a + b\n"
+        # a path that is a file searches its directory, as OpenCode does
+        assert run(ws, profile, "grep", {"pattern": "y = 1", "path": "src/calc.py"})[0] == "No files found"
         assert run(ws, profile, "glob", {"pattern": "*.md"})[0] == "No files found"
         assert run(ws, profile, "todowrite", {"todos": [{"content": "fix"}]})[0] == json.dumps(
             [{"content": "fix"}], indent=2
         )
         assert run(ws, profile, "bash", {"command": "pwd", "workdir": "src"})[0] == f"{tmp_path}/src\n"
-        assert (
-            run(ws, profile, "edit", {"filePath": "src/calc.py"})[0] == "Error: missing required parameter 'oldString'"
+        assert run(ws, profile, "bash", {"command": "true"})[0] == "(no output)"
+        assert run(ws, profile, "edit", {"filePath": "src/calc.py"})[0] == (
+            'The edit tool was called with invalid arguments: SchemaError(Missing key\n  at ["oldString"]).\n'
+            "Please rewrite the input so it satisfies the expected schema."
         )
 
 
 def test_pi_tools(ws, tmp_path):
     assert run(ws, "pi", "read", {"path": "src/calc.py", "offset": 2})[0] == "    return a - b\n"
+    assert run(ws, "pi", "read", {"path": "src/calc.py", "limit": 1})[0] == (
+        "def add(a, b):\n\n[2 more lines in file. Use offset=2 to continue.]"
+    )
+    assert (
+        run(ws, "pi", "read", {"path": "src/calc.py", "offset": 9})[0]
+        == "Offset 9 is beyond end of file (3 lines total)"
+    )
     edits = {
         "path": "src/calc.py",
         "edits": [{"oldText": "a - b", "newText": "a + b"}, {"oldText": "add", "newText": "plus"}],
     }
     assert run(ws, "pi", "edit", edits)[0] == "Successfully replaced 2 block(s) in src/calc.py."
     assert (tmp_path / "src" / "calc.py").read_text() == "def plus(a, b):\n    return a + b\n"
-    assert run(ws, "pi", "write", {"path": "é.txt", "content": "é\n"})[0] == "Successfully wrote 3 bytes to é.txt"
+    assert (
+        run(ws, "pi", "write", {"path": "\u00e9.txt", "content": "\u00e9\n"})[0]
+        == "Successfully wrote 3 bytes to \u00e9.txt"
+    )
     assert run(ws, "pi", "bash", {"command": "echo hi; exit 2"})[0] == "hi\n\n\nCommand exited with code 2"
+    assert run(ws, "pi", "bash", {"command": "exit 2"})[0] == "(no output)\n\nCommand exited with code 2"
     assert run(ws, "pi", "bash", {"command": "true"})[0] == "(no output)"
+
+
+def test_pi_edits_are_all_or_nothing_and_match_the_original_text(ws, tmp_path):
+    calc = tmp_path / "src" / "calc.py"
+    before = calc.read_text()
+    second_missing = {"path": "src/calc.py", "edits": [{"oldText": "a - b", "newText": "a + b"}, {"oldText": "zzz", "newText": "y"}]}  # fmt: skip
+    assert run(ws, "pi", "edit", second_missing) == (
+        "Could not find edits[1] in src/calc.py. The oldText must match exactly including all whitespace and newlines.",
+        "error",
+    )
+    assert calc.read_text() == before  # the first edit was not written
+    overlap = {"path": "src/calc.py", "edits": [{"oldText": "return a", "newText": "x"}, {"oldText": "a - b", "newText": "y"}]}  # fmt: skip
+    assert run(ws, "pi", "edit", overlap)[0].startswith("edits[0] and edits[1] overlap in src/calc.py.")
+    # matched in the original text: the second edit's old text only exists before the first edit is applied
+    chained = {"path": "src/calc.py", "edits": [{"oldText": "a - b", "newText": "c"}, {"oldText": "def add", "newText": "def sub"}]}  # fmt: skip
+    assert run(ws, "pi", "edit", chained)[1] == "ok" and calc.read_text() == "def sub(a, b):\n    return c\n"
+    # trailing spaces and typographic quotes match loosely; untouched lines keep their bytes
+    calc.write_text("keep  \ns = \u201chi\u201d  \n")
+    assert (
+        run(ws, "pi", "edit", {"path": "src/calc.py", "edits": [{"oldText": 's = "hi"', "newText": "s = 1"}]})[1]
+        == "ok"
+    )
+    assert calc.read_text() == "keep  \ns = 1\n"
+    calc.write_text("a\r\nb\r\n")
+    assert run(ws, "pi", "edit", {"path": "src/calc.py", "edits": [{"oldText": "a\nb", "newText": "c\nd"}]})[1] == "ok"
+    assert calc.read_bytes() == b"c\r\nd\r\n"
 
 
 def test_mini_swe_and_hermes_shells(ws, tmp_path):
@@ -95,7 +211,42 @@ def test_mini_swe_and_hermes_shells(ws, tmp_path):
         "output": "hi\n",
     }
     hermes = json.loads(run(ws, "hermes", "terminal", {"command": "pwd", "workdir": "src"})[0])
-    assert hermes == {"output": f"{tmp_path}/src\n", "exit_code": 0, "error": None}
+    assert hermes == {"output": f"{tmp_path}/src", "exit_code": 0, "error": None}
+
+
+def test_hermes_keeps_the_directory_unless_a_call_names_its_workdir(ws, tmp_path):
+    def terminal(args: dict) -> dict:
+        return json.loads(run(ws, "hermes", "terminal", args)[0])
+
+    assert terminal({"command": "cd src"}) == {"output": "", "exit_code": 0, "error": None, "cwd": f"{tmp_path}/src"}
+    assert terminal({"command": "pwd"})["output"] == f"{tmp_path}/src"
+    assert terminal({"command": "cd ..", "workdir": "src"})["output"] == ""  # a cd under workdir is not kept
+    assert terminal({"command": "pwd"})["output"] == f"{tmp_path}/src"
+    (tmp_path / "src" / "calc.py").unlink()
+    (tmp_path / "src").rmdir()
+    assert terminal({"command": "pwd"}) == {
+        "output": "",
+        "exit_code": -1,
+        "error": f"Command execution failed: FileNotFoundError: [Errno 2] No such file or directory: '{tmp_path}/src'",
+    }
+
+
+def test_long_output_keeps_each_harness_format(ws):
+    big = "head -c 60000 /dev/zero | tr '\\0' a"
+    mini = json.loads(run(ws, "mini_swe", "bash", {"command": big})[0])
+    assert mini == {
+        "returncode": 0,
+        "output_head": "a" * 5000,
+        "output_tail": "a" * 5000,
+        "elided_chars": 50_000,
+        "warning": "The output of your last command was too long.",
+    }
+    hermes = json.loads(run(ws, "hermes", "terminal", {"command": big})[0])
+    assert (
+        hermes["exit_code"] == 0
+        and "[OUTPUT TRUNCATED - 10,000 chars omitted out of 60,000 total]" in hermes["output"]
+    )
+    assert "characters truncated" in run(ws, "claude_code", "Bash", {"command": big})[0]
 
 
 def test_codex_patch_adds_moves_and_deletes_files(ws, tmp_path):
@@ -109,16 +260,138 @@ def test_codex_patch_adds_moves_and_deletes_files(ws, tmp_path):
     delete = "*** Begin Patch\n*** Delete File: docs/new.md\n*** End Patch"
     assert "D docs/new.md" in run(ws, "codex", "exec_command", {"cmd": f"apply_patch <<'EOF'\n{delete}\nEOF"})[0]
     missing = "*** Begin Patch\n*** Update File: src/math.py\n@@\n-nothing like this\n+x\n*** End Patch"
-    assert run(ws, "codex", "exec_command", {"cmd": f"apply_patch <<'EOF'\n{missing}\nEOF"})[0].startswith(
-        "Failed to find expected lines in src/math.py"
+    assert run(ws, "codex", "exec_command", {"cmd": f"apply_patch <<'EOF'\n{missing}\nEOF"}) == (
+        f"apply_patch verification failed: Failed to find expected lines in {tmp_path}/src/math.py:\nnothing like this",
+        "error",
     )
     assert run(ws, "codex", "update_plan", {"plan": [{"step": "fix", "status": "completed"}]})[0] == "Plan updated"
 
 
-def test_offered_tool_without_an_executor_and_long_output(ws):
+TWO_FUNCTIONS = "def first():\n    x = 1\n    return x\n\n\ndef second():\n    x = 1\n    return x\n"
+
+
+def codex_patch(ws: Workspace, body: str) -> tuple[str, str]:
+    return run(ws, "codex", "exec_command", {"cmd": f"apply_patch <<'EOF'\n*** Begin Patch\n{body}*** End Patch\nEOF"})
+
+
+def test_codex_patch_locates_a_hunk_after_its_context_line(ws, tmp_path):
+    (tmp_path / "two.py").write_text(TWO_FUNCTIONS)
+    text, status = codex_patch(ws, "*** Update File: two.py\n@@ def second():\n-    x = 1\n+    x = 2\n")
+    assert status == "ok", text
+    assert (tmp_path / "two.py").read_text() == TWO_FUNCTIONS.replace("second():\n    x = 1", "second():\n    x = 2")
+    # hunks are searched forward only: a second hunk cannot go back above the first one
+    (tmp_path / "two.py").write_text(TWO_FUNCTIONS)
+    backwards = "*** Update File: two.py\n@@ def second():\n-    x = 1\n+    x = 2\n@@\n-def first():\n+def one():\n"
+    text, status = codex_patch(ws, backwards)
+    assert status == "error" and text.startswith("apply_patch verification failed: Failed to find expected lines")
+    missing_context = "*** Update File: two.py\n@@ def third():\n-    x = 1\n+    x = 2\n"
+    assert codex_patch(ws, missing_context)[0] == (
+        f"apply_patch verification failed: Failed to find context 'def third():' in {tmp_path}/two.py"
+    )
+    # context lines keep the file's own text when the match needed loose whitespace
+    (tmp_path / "pad.py").write_text("a = 1   \nb = 2\n")
+    assert codex_patch(ws, "*** Update File: pad.py\n@@\n a = 1\n-b = 2\n+b = 3\n")[1] == "ok"
+    assert (tmp_path / "pad.py").read_text() == "a = 1   \nb = 3\n"
+    (tmp_path / "crlf.py").write_bytes(b"a = 1\r\nb = 2")
+    assert codex_patch(ws, "*** Update File: crlf.py\n@@\n-b = 2\n+b = 3\n")[1] == "ok"
+    assert (tmp_path / "crlf.py").read_bytes() == b"a = 1\r\nb = 3\r\n"
+
+
+def test_codex_patch_changes_nothing_when_any_hunk_fails(ws, tmp_path):
+    (tmp_path / "two.py").write_text(TWO_FUNCTIONS)
+    calc = (tmp_path / "src" / "calc.py").read_text()
+    body = (
+        "*** Add File: added.txt\n+new\n*** Update File: src/calc.py\n@@\n-    return a - b\n+    return a + b\n"
+        "*** Update File: two.py\n@@\n-no such line\n+x\n"
+    )
+    text, status = codex_patch(ws, body)
+    assert status == "error" and "Failed to find expected lines in" in text
+    assert not (tmp_path / "added.txt").exists() and (tmp_path / "src" / "calc.py").read_text() == calc
+    assert codex_patch(ws, "*** Update File: two.py\n*** Update File: two.py\n@@\n-x\n+y\n")[0].startswith(
+        "apply_patch verification failed: invalid hunk at line 2, Update file hunk for path 'two.py' is empty"
+    )
+    assert codex_patch(ws, "*** Delete File: no.txt\n")[0].startswith(
+        "apply_patch verification failed: Failed to read"
+    )
+    assert codex_patch(ws, "garbage\n")[0] == (
+        "apply_patch verification failed: invalid hunk at line 2, 'garbage' is not a valid hunk header. Valid hunk "
+        "headers: '*** Add File: {path}', '*** Delete File: {path}', '*** Update File: {path}'"
+    )
+
+
+@pytest.mark.parametrize(
+    ("profile", "name", "args", "error"),
+    [
+        ("claude_code", "Read", {"file_path": "src/calc.py", "offset": "abc"}, "'offset' must be integer, got string"),
+        ("claude_code", "Bash", {"command": "ls", "timeout": True}, "'timeout' must be number, got boolean"),
+        ("claude_code", "Read", {"file_path": 5}, "<tool_use_error>parameter 'file_path' must be string"),
+        ("opencode", "bash", {"command": "ls", "workdir": 5}, 'Expected string, got integer\n  at ["workdir"]'),
+        ("opencode", "read", {"filePath": "src/calc.py", "limit": [1]}, "Expected integer, got array"),
+        ("pi", "bash", {"command": "ls", "timeout": "abc"}, "parameter 'timeout' must be number, got string"),
+        ("hermes", "terminal", {"command": "ls", "timeout": "abc"}, "parameter 'timeout' must be number"),
+        ("hermes", "terminal", {"command": "ls", "workdir": 5}, "parameter 'workdir' must be string"),
+        ("codex", "exec_command", {"cmd": ["ls"]}, "parameter 'cmd' must be string, got array"),
+        ("mini_swe", "bash", {"command": None}, "Tool call error:\n\n<error>\nparameter 'command' must be string"),
+    ],
+)
+def test_bad_argument_types_get_the_harness_error_and_run_nothing(ws, profile, name, args, error):
+    text, status = run(ws, profile, name, args)
+    assert status == "error" and error in text and "Traceback" not in text
+    assert ws.sandbox.commands == []
+
+
+def test_a_failing_sandbox_operation_is_a_tool_error_not_an_exception(ws):
+    class Broken(LocalSandbox):
+        async def run(self, command, *, cwd, timeout_s):
+            raise ConnectionError("sandbox gone")
+
+    broken = Workspace(Broken(), ws.workdir)
+    for profile, name, args in [("claude_code", "Bash", {"command": "ls"}), ("hermes", "terminal", {"command": "ls"})]:
+        text, status = run(broken, profile, name, args)
+        assert status == "error" and "tool execution failed (ConnectionError)" in text
+
+
+def test_model_timeouts_are_clamped_to_the_tool_ceiling(tmp_path):
+    seen = []
+
+    class Recording(LocalSandbox):
+        async def run(self, command, *, cwd, timeout_s):
+            seen.append(timeout_s)
+            return ExecOutcome("", "", 0)
+
+    ws = Workspace(Recording(), str(tmp_path), command_timeout_s=30)
+    for profile, name, args in [
+        ("claude_code", "Bash", {"command": "ls", "timeout": 10**9}),
+        ("claude_code", "Bash", {"command": "ls", "timeout": 0}),
+        ("opencode", "bash", {"command": "ls", "timeout": 10**9}),
+        ("pi", "bash", {"command": "ls", "timeout": 10**9}),
+        ("hermes", "terminal", {"command": "ls", "timeout": 10**9}),
+        ("codex", "exec_command", {"cmd": "ls"}),
+    ]:
+        assert run(ws, profile, name, args)[1] == "ok"
+    assert seen == [30, 30, 30, 30, 30, 30]
+    assert run(ws, "claude_code", "Bash", {"command": "ls", "timeout": 5000})[1] == "ok" and seen[-1] == 5
+    assert (
+        run(ws, "pi", "bash", {"command": "ls", "timeout": -1})[0]
+        == "Invalid timeout: must be a finite number of seconds"
+    )
+    assert run(ws, "opencode", "bash", {"command": "ls", "timeout": -1})[0].startswith("Invalid timeout value: -1.")
+
+
+def test_undeclared_arguments_match_between_report_and_executor(ws):
+    no_properties = {"type": "object", "properties": {}, "additionalProperties": False}
+    assert undeclared_arguments({"x": 1}, no_properties) == ["x"] and undeclared_arguments({"x": 1}, {}) == []
+    text, status = asyncio.run(
+        PROFILES["codex"].call(ws, "update_plan", '{"x": 1}', ["update_plan"], {"update_plan": no_properties})
+    )
+    assert status == "error" and text == "unexpected parameter 'x'"
+
+
+def test_offered_tool_without_an_executor(ws):
     assert run(ws, "claude_code", "WebFetch", {"url": "x"}, offered=["WebFetch"]) == (
         "<tool_use_error>tool 'WebFetch' is not available in this environment</tool_use_error>",
         "unsupported",
     )
-    long = run(ws, "mini_swe", "bash", {"command": f"head -c {MAX_OUTPUT_CHARS + 5000} /dev/zero | tr '\\\\0' a"})[0]
-    assert len(long) < MAX_OUTPUT_CHARS + 200 and "characters truncated" in long
+    assert run(ws, "claude_code", "Bash", {"command": "sleep 100", "run_in_background": True})[0] == (
+        "<tool_use_error>run_in_background is not available in this environment</tool_use_error>"
+    )

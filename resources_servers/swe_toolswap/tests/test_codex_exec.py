@@ -42,7 +42,7 @@ def codex(ws: Workspace, name: str, args: dict) -> str:
 def test_whole_command_heredoc_is_applied_without_a_shell():
     shell = FakeShell()
     text = codex(Workspace(shell, "/repo"), "exec_command", {"cmd": HEREDOC + "\n"})
-    assert "Process exited with code 0" in text and "Success. Updated the following files:\nM calc.py" in text
+    assert "Exit code: 0" in text and "Success. Updated the following files:\nM calc.py" in text
     assert shell.files["/repo/calc.py"] == b"def add(a, b):\n    return a + b\n" and shell.runs == []
 
 
@@ -66,3 +66,13 @@ def test_exec_runs_to_completion_and_write_stdin_finds_no_session():
     assert codex(ws, "write_stdin", {"session_id": 7, "chars": "y\n"}) == "write_stdin failed: Unknown process id 7"
     shell_tool, status = asyncio.run(PROFILES["codex"].call(ws, "shell", '{"command": ["ls"]}', ["shell"]))
     assert status == "unsupported" and "not available" in shell_tool and len(shell.runs) == 1
+
+
+def test_a_heredoc_after_one_cd_is_intercepted_in_that_directory():
+    shell = FakeShell()
+    shell.files = {"/repo/src/calc.py": b"def add(a, b):\n    return a - b\n"}
+    for cmd in ("cd src && " + HEREDOC, "cd 'src' && " + HEREDOC.replace("apply_patch", "applypatch")):
+        shell.files["/repo/src/calc.py"] = b"def add(a, b):\n    return a - b\n"
+        text = codex(Workspace(shell, "/repo"), "exec_command", {"cmd": cmd})
+        assert "Success. Updated the following files:\nM calc.py" in text, cmd
+        assert shell.files["/repo/src/calc.py"] == b"def add(a, b):\n    return a + b\n" and shell.runs == []
