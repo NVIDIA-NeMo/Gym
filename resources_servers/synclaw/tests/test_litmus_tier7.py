@@ -26,7 +26,6 @@ def _source():
         "expected_answer": "CCO",
         "output_regex": None,
         "property": "retrosynthesis",
-        "agent_ref": {"name": "ignored"},
         "responses_create_params": {
             "input": [
                 {"type": "message", "role": "system", "content": DEFAULT_SYSTEM_PROMPT},

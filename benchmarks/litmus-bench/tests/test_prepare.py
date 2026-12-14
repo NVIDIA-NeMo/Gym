@@ -7,7 +7,6 @@ from __future__ import annotations
 import hashlib
 import importlib
 import json
-from copy import deepcopy
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -40,7 +39,6 @@ def _source_row(*, uuid: str = "litmus-1", answer: float | str = 1.9231974) -> d
         "method": "direct",
         "uuid": uuid,
         "metadata": {"sources": [{"dataset": "biogen", "row_id": "Mol2465"}]},
-        "agent_ref": {"name": "litmus_agent_agent"},
     }
 
 
@@ -93,9 +91,7 @@ def test_prepare_downloads_release_and_preserves_scoring_and_provenance(monkeypa
     )
     prepared = [json.loads(line) for line in first_content.splitlines()]
     for source, result in zip(rows, prepared):
-        expected = deepcopy(source)
-        expected.pop("agent_ref")
-        expected["task_id"] = source["uuid"]
+        expected = source | {"task_id": source["uuid"]}
         assert result == expected
     assert prepared[0]["expected_answer"] == 1.9231974
     assert "match" not in prepared[1]
@@ -297,9 +293,7 @@ def test_subset_filters_by_family_and_preserves_rows_without_match(monkeypatch, 
     )
     for subset, source in [("direct", direct), ("comparison", comparison)]:
         output = prepare_module.prepare(subset=subset)
-        expected = deepcopy(source)
-        expected.pop("agent_ref")
-        expected["task_id"] = source["uuid"]
+        expected = source | {"task_id": source["uuid"]}
         assert json.loads(output.read_text()) == expected
         assert prepare_module.is_prepared_data_current(output)
 

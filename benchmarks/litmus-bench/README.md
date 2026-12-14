@@ -16,7 +16,7 @@ Select both benchmarks to evaluate the full release. For training data, see
 | Tier 5 ADME comparison | `tier5_admet_comparison` | 100 | `config_adme_comparison.yaml` |
 | Tier 7 | `tier7_synclaw` | 1,000 | `config_tier7.yaml` |
 
-Preparation copies each top-level `uuid` to `task_id` and removes `agent_ref`.
+Preparation copies each top-level `uuid` to `task_id`.
 Gym routes each prepared dataset to its configured agent. Direct questions keep
 their answer extraction and matching rules. For Tier 7, preparation checks the
 published messages against the target and budgets in `metadata.synclaw` and

@@ -26,12 +26,12 @@ HF_DATASET = "nvidia/Nemotron-RL-litmus-bench-v0.3"
 RELEASE_FILE = (
     "validation.jsonl",
     3056,
-    "6e9711f2ddf37550207182529f7d002c7879cb091dfc0154eaa6bc6d27ef0726",  # pragma: allowlist secret
+    "d4c60c2e4dd1513af65ae3c47d42117d3ffa3d4ea8e62cc79441df9913cdd210",  # pragma: allowlist secret
 )
 TRAIN_FILE = (
     "train.jsonl",
     94335,
-    "3a6edea06001a70a813d7891d72d4de4c3d85edbde168a9ac7eb09a9e67de9e1",  # pragma: allowlist secret
+    "44ecddf5dc765119683eb46e795fd21ba699e9fa781e028d9ca5f86bedefc25c",  # pragma: allowlist secret
 )
 TIER7 = "tier7_synclaw"
 TRAIN_COUNTS = {
@@ -175,6 +175,7 @@ def _synclaw_task(row: dict[str, Any]) -> dict[str, Any]:
     # integer or "inf". Keep it in agent_context and metadata, where it is consumed.
     for field in TASK_BUDGET_FIELDS:
         del prepared[field]
+    # dataset_row adds a standalone agent binding. The benchmark config selects the agent.
     prepared.pop("agent_ref")
     return row | prepared
 
@@ -199,7 +200,6 @@ def _validated_rows(
         family = row["question_family"]
         counts[family] += 1
         # Gym routes by the declaring dataset. Never trust a published agent name.
-        row.pop("agent_ref", None)
         row["task_id"] = uuid
         yield row
     if counts.total() != expected_rows:
