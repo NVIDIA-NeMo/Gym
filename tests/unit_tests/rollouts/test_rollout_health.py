@@ -27,6 +27,7 @@ from nemo_gym.metrics.reward_profile import compute_aggregate_metrics
 from nemo_gym.models.capture_format import opening_key
 from nemo_gym.models.chat_completions_converter import ChatCompletionsConverter
 from nemo_gym.rollouts import trajectory_builder
+from nemo_gym.rollouts.health.types import RolloutDigest
 from nemo_gym.rollouts.rollout_collection import RolloutCollectionConfig, RolloutCollectionHelper, _CompletedRollout
 from nemo_gym.rollouts.rollout_health import CHECK_REGISTRY, RolloutStore, run_health_checks
 from nemo_gym.rollouts.rollout_recovery import RunManifest
@@ -4667,6 +4668,27 @@ def test_a_run_without_agent_outcomes_lists_every_limit_kind_as_zero(tmp_path: P
         "ended_on_limit": 0,
         "by_failure_kind": {"agent_limit": 0, "agent_timeout": 0, "model_context_limit": 0, "model_output_limit": 0},
     }
+
+
+@pytest.mark.parametrize(
+    ("kind", "accepted"),
+    [("agent_timeout", True), ("unknown", True), (None, True), ("not_a_registered_kind", False)],
+)
+def test_a_digest_keeps_only_a_registered_agent_outcome_kind(kind: str | None, accepted: bool) -> None:
+    fields = {
+        "task_index": 0,
+        "rollout_index": 0,
+        "rollout_id": "0-0",
+        "verdict": "healthy",
+        "findings": [],
+        "unobserved": [],
+        "capture_observed": False,
+    }
+    if accepted:
+        assert RolloutDigest(**fields, agent_outcome_kind=kind).agent_outcome_kind == kind
+    else:
+        with pytest.raises(ValueError, match="Unregistered failure kind"):
+            RolloutDigest(**fields, agent_outcome_kind=kind)
 
 
 @pytest.mark.parametrize(
