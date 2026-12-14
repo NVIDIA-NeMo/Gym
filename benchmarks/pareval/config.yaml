@@ -1,0 +1,24 @@
+config_paths:
+  - resources_servers/pareval/configs/pareval.yaml
+  - nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml
+
+pareval_benchmark_simple_agent:
+  _inherit_from: pareval_simple_agent
+  responses_api_agents:
+    simple_agent:
+      datasets:
+        - name: pareval
+          type: benchmark
+          jsonl_fpath: benchmarks/pareval/data/pareval_benchmark.jsonl
+          prepare_script: benchmarks/pareval/prepare.py
+          prompt_config: null
+          num_repeats: 1
+          license: MIT
+
+pareval_benchmark_environment_server:
+  environment_servers:
+    legacy_agent:
+      entrypoint: app.py
+      agent_server:
+        type: responses_api_agents
+        name: pareval_benchmark_simple_agent
