@@ -441,7 +441,18 @@ def test_default_screen_requires_independent_sources_across_checkpoints(tmp_path
     message = str(exc.value)
     assert str(aggregate_metrics_path_for(Path(shared))) in message
     assert "selection assumes independent checkpoint scores" in message
+    assert "overlap is only between candidate checkpoints" in message
     assert "separate comparison against the baseline for each checkpoint" in message
+
+    within_group = ComparisonConfig(
+        baseline_rollouts_jsonl_fpath=base,
+        candidate_rollouts_jsonl_fpaths=[left, [shared, shared]],
+        all_candidates=True,
+    )
+    with pytest.raises(ConfigError, match=r"reused by candidate\[1\] and candidate\[2\]") as exc:
+        build_comparison_result(within_group, "gym eval compare")
+    assert str(aggregate_metrics_path_for(Path(shared))) in str(exc.value)
+    assert "Remove duplicate sources within a pooled run" in str(exc.value)
 
 
 def test_disjoint_metrics_in_one_pair_preserve_other_candidate_comparisons(tmp_path):
