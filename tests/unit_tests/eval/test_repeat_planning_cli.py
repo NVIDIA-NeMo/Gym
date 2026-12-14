@@ -18,6 +18,7 @@ import json
 import math
 from pathlib import Path
 
+import numpy as np
 import pytest
 import yaml
 from hydra.core.override_parser.overrides_parser import OverridesParser
@@ -113,6 +114,8 @@ def test_manifest_defaults_preserve_one_fixed_aggregate() -> None:
         ({"cells": []}, "at least 1 item"),
         ({"candidate_experiments": True}, "valid integer"),
         ({"candidate_experiments": 0}, "greater than or equal to 1"),
+        ({"candidate_experiments": 1, "confirmation": True}, "candidate_experiments"),
+        ({"candidate_experiments": 2, "confirmation": "false"}, "valid boolean"),
         ({"validation_trials": -1}, "greater than or equal to 0"),
         ({"margin_points": 0}, "greater than 0"),
         ({"target_power": 1}, "less than 1"),
@@ -243,6 +246,218 @@ def test_real_cli_reuses_existing_baseline_and_counts_candidate_experiments(tmp_
     assert result.totals.total_additional_passes == 4 * cell.candidate_repeats_per_experiment
     assert result.totals.total_cost == 7 * result.totals.total_additional_passes
     assert not (tmp_path / "reports" / "repeat_planning_report.md").exists()
+
+
+@pytest.mark.parametrize("confirm", [False, True])
+def test_selection_bias_and_fresh_confirmation_budget(tmp_path: Path, monkeypatch, capsys, confirm: bool) -> None:
+    options = {"confirmation": True} if confirm else {}
+    plan = _write_plan(
+        tmp_path / "screen.yaml",
+        _manifest(
+            candidate_experiments=48,
+            cells=[{"model": "m", "benchmark": "b", "baseline_std_points": 1.0}],
+            validation_trials=25,
+            **options,
+        ),
+    )
+    output = tmp_path / "reports"
+    result = _run_cli(plan, output, monkeypatch)
+    assert result.allocation.baseline_counts == (30,)
+    assert result.allocation.candidate_counts == (9,)
+    assert result.allocation.total_cost == 462
+    # The independent normal maximum density is 48 * phi(x) * Phi(x)**47; the screening SE is 1/3.
+    assert result.expected_selection_bias_points == pytest.approx(0.7443736269486, abs=1e-10)
+    total = 489 if confirm else 462
+    assert result.totals.total_additional_passes == result.totals.total_cost == total
+    markdown = (output / "repeat_planning_report.md").read_text()
+    terminal = capsys.readouterr().out.splitlines()
+    bias_line = "Expected bias if the highest score is selected: +0.7444 points"
+    assert bias_line in markdown.splitlines() and bias_line in terminal
+    assert f"Total new passes: **{total}**. Total new cost: **{total}.0**." in markdown
+    assert result.totals.candidate_passes_per_experiment == 9
+    assert result.cells[0].new_repeat_cost == 462
+    assert ("candidate experiments: 48. Fresh confirmation enabled." in markdown) == confirm
+    if confirm:
+        fresh = result.confirmation
+        assert fresh.allocation.baseline_counts == (15,)
+        assert fresh.allocation.candidate_counts == (12,)
+        assert fresh.allocation.total_additional_passes == fresh.allocation.total_cost == 27
+        assert fresh.allocation.statistics.power >= result.settings.target_power
+        assert fresh.simulation.trials == result.simulation.trials == 25
+        assert fresh.simulation.seed != result.simulation.seed
+        assert result.totals.new_baseline_passes == 45
+        assert result.totals.candidate_passes_all_experiments == 444
+        assert (
+            "Screening: 462 new passes; cost: 462.0; existing baseline: 0; new baseline: 30; "
+            f"9 passes per candidate; allocation method: {result.allocation.method}"
+        ) in terminal
+        assert (
+            "Confirmation: 15 fresh baseline passes and 12 fresh selected-checkpoint passes; "
+            f"cost: 27.00; allocation method: {fresh.allocation.method}"
+        ) in terminal
+        assert "Total new passes: 489; cost: 489.0" in terminal
+        assert "| m | b | 0 | 30 | 9 |" in markdown and "| m | b | 15 | 12 |" in markdown
+        assert "| Screening | 462 | 462.0 |" in markdown and "| Confirmation | 27 | 27.00 |" in markdown
+        assert (
+            "| Stage | Approximate planning power | Variance | Standard error | Effective df | Critical value | Half-width |"
+            in markdown
+        )
+        assert "| Screening | 0.8017 | 0.1444 | 0.3801 | 13.19 | 1.769 | 0.6723 |" in markdown
+        assert "| Confirmation | 0.8058 | 0.1500 | 0.3873 | 23.71 | 1.712 | 0.6629 |" in markdown
+        assert f"Confirmation validation seed: {fresh.simulation.seed}." in markdown
+        for stage, simulation in (("Screening", result.simulation), ("Confirmation", fresh.simulation)):
+            power = simulation.power
+            assert f"| {stage} | Welch decision power | {power.successes} | 25 | {power.estimate:#.4g} |" in markdown
+    else:
+        assert result.confirmation is None
+        assert result.totals.new_baseline_passes == 30
+        assert result.totals.candidate_passes_all_experiments == 432
+        assert f"Total new passes: 462; cost: 462.0; allocation method: {result.allocation.method}" in terminal
+        assert "## Confirmation repeat allocation" not in markdown
+
+
+def test_suite_confirmation_collects_fresh_baseline_and_charges_each_cell_its_own_cost(
+    tmp_path: Path, monkeypatch
+) -> None:
+    plan = _write_plan(
+        tmp_path / "suite.yaml",
+        _manifest(
+            aggregation_level="suite",
+            baseline={"mode": "existing"},
+            candidate_experiments=2,
+            confirmation=True,
+            max_repeats=80,
+            cells=[
+                {
+                    "model": "m",
+                    "benchmark": "a",
+                    "baseline_std_points": 1.5,
+                    "candidate_std_points": 2.0,
+                    "repeat_step": 2,
+                    "repeat_cost": 3.0,
+                    "existing_baseline_repeats": 101,
+                },
+                {
+                    "model": "m",
+                    "benchmark": "b",
+                    "baseline_std_points": 2.0,
+                    "candidate_std_points": 1.0,
+                    "repeat_step": 3,
+                    "repeat_cost": 0.5,
+                    "existing_baseline_repeats": 103,
+                },
+            ],
+        ),
+    )
+    result = _run_cli(plan, tmp_path / "reports", monkeypatch)
+    screen = result.allocation
+    assert screen.additional_baseline_counts == (0, 0)
+    # E[max(Z1,Z2)] = 1/sqrt(pi). Only the candidate's weighted mean variance enters this expression.
+    candidate_variance = (4 / screen.candidate_counts[0] + 1 / screen.candidate_counts[1]) / 4
+    assert result.expected_selection_bias_points == pytest.approx(math.sqrt(candidate_variance / math.pi))
+    fresh = result.confirmation.allocation
+    assert result.confirmation.simulation is None
+    assert fresh.baseline_counts == fresh.additional_baseline_counts
+    assert all(2 <= n <= 80 and n % 2 == 0 for n in (fresh.baseline_counts[0], fresh.candidate_counts[0]))
+    assert all(3 <= n <= 80 and n % 3 == 0 for n in (fresh.baseline_counts[1], fresh.candidate_counts[1]))
+    screening_cell_costs = [2 * 3 * screen.candidate_counts[0], 2 * 0.5 * screen.candidate_counts[1]]
+    assert [cell.new_repeat_cost for cell in result.cells] == screening_cell_costs
+    screening_cost = sum(screening_cell_costs)
+    confirmation_cost = 3 * (fresh.baseline_counts[0] + fresh.candidate_counts[0]) + 0.5 * (
+        fresh.baseline_counts[1] + fresh.candidate_counts[1]
+    )
+    assert screen.total_cost == screening_cost
+    assert fresh.total_cost == confirmation_cost
+    assert result.totals.total_cost == screening_cost + confirmation_cost
+    assert result.totals.existing_baseline_passes == 204
+    assert result.totals.new_baseline_passes == sum(fresh.baseline_counts)
+    assert fresh.statistics.power >= result.settings.target_power
+
+
+def test_reported_bias_predicts_screening_gain_and_fresh_confirmation_centers_on_zero(
+    tmp_path: Path, monkeypatch
+) -> None:
+    plan = _write_plan(tmp_path / "plan.yaml", _manifest(candidate_experiments=5, confirmation=True))
+    result = _run_cli(plan, tmp_path / "reports", monkeypatch)
+    trials = 20_000
+    rng = np.random.default_rng(7398)
+    # The winner is picked in screening and held fixed for independent confirmation draws.
+    screening, fresh = result.allocation, result.confirmation.allocation
+    candidates = rng.normal(0, 2 / math.sqrt(screening.candidate_counts[0]), size=(trials, 5))
+    winners = candidates.argmax(axis=1)
+    baseline = rng.normal(0, 2 / math.sqrt(screening.baseline_counts[0]), size=trials)
+    screening_deltas = candidates[np.arange(trials), winners] - baseline
+    fresh_candidates = rng.normal(0, 2 / math.sqrt(fresh.candidate_counts[0]), size=(trials, 5))
+    fresh_baseline = rng.normal(0, 2 / math.sqrt(fresh.baseline_counts[0]), size=trials)
+    fresh_deltas = fresh_candidates[np.arange(trials), winners] - fresh_baseline
+    # For normal deltas, the sample SD's Monte Carlo error is approximately SD / sqrt(2*(trials-1)).
+    actual_sd = fresh_deltas.std(ddof=1)
+    assert actual_sd == pytest.approx(fresh.statistics.standard_error, rel=5 / math.sqrt(2 * (trials - 1)))
+    for deltas, expected_mean in ((screening_deltas, result.expected_selection_bias_points), (fresh_deltas, 0.0)):
+        monte_carlo_se = deltas.std(ddof=1) / math.sqrt(trials)
+        assert deltas.mean() == pytest.approx(expected_mean, abs=5 * monte_carlo_se)
+
+
+@pytest.mark.parametrize(("existing_count", "stage"), [(100, "confirmation"), (2, "screening"), (2, None)])
+def test_infeasible_stage_is_named_only_with_confirmation(
+    tmp_path: Path, monkeypatch, capsys, existing_count: int, stage: str | None
+) -> None:
+    plan = _write_plan(
+        tmp_path / "constrained.yaml",
+        _manifest(
+            candidate_experiments=2,
+            baseline={"mode": "existing"},
+            confirmation=stage is not None,
+            max_repeats=10,
+            cells=[
+                {"model": "m", "benchmark": "b", "baseline_std_points": 1, "existing_baseline_repeats": existing_count}
+            ],
+        ),
+    )
+    output = tmp_path / "reports"
+    with pytest.raises(SystemExit) as exc:
+        _run_cli(plan, output, monkeypatch)
+    assert exc.value.code == 1
+    message = " ".join(capsys.readouterr().out.split()).lower()
+    assert "max_repeats=10" in message
+    if stage is None:
+        assert "screening stage" not in message and "confirmation stage" not in message
+    else:
+        assert f"{stage} stage" in message
+    assert not output.exists()
+
+
+def test_invalid_expected_delta_does_not_name_a_stage(tmp_path: Path, monkeypatch, capsys) -> None:
+    plan = _write_plan(
+        tmp_path / "shared.yaml",
+        _manifest(candidate_experiments=2, confirmation=True, margin_points=1.0, expected_delta_points=-1.0),
+    )
+    with pytest.raises(SystemExit) as exc:
+        _run_cli(plan, tmp_path / "reports", monkeypatch)
+    assert exc.value.code == 1
+    message = " ".join(capsys.readouterr().out.split()).lower()
+    assert "negative non-inferiority margin" in message
+    assert "screening stage" not in message and "confirmation stage" not in message
+
+
+def test_cli_rejects_nonfinite_combined_cost_for_two_individually_affordable_stages(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    # Each stage cost fits in a float (39 and 27 passes); the combined 66 passes overflow.
+    plan = _write_plan(
+        tmp_path / "cost.yaml",
+        _manifest(
+            candidate_experiments=2,
+            confirmation=True,
+            cells=[{"model": "m", "benchmark": "b", "baseline_std_points": 1.0, "repeat_cost": 3e306}],
+        ),
+    )
+    output = tmp_path / "reports"
+    with pytest.raises(SystemExit) as exc:
+        _run_cli(plan, output, monkeypatch)
+    assert exc.value.code == 1
+    assert "combined screening and confirmation cost" in " ".join(capsys.readouterr().out.split()).lower()
+    assert not output.exists()
 
 
 def test_cli_measured_score_sds_match_gym_on_orthogonal_metric_observations(tmp_path: Path, monkeypatch) -> None:
@@ -487,6 +702,17 @@ def test_checked_in_examples_reproduce_documented_allocations(
     assert result.simulation is not None
     assert result.simulation.trials == 10000
     if name == "benchmark":
+        payload = json.loads((tmp_path / "reports" / "repeat_planning_report.json").read_text())
+        assert "confirmation" not in payload and "confirmation" not in payload["settings"]
+        assert "expected_selection_bias_points" not in payload
+        assert set(payload["allocation"]["statistics"]) == {
+            "variance",
+            "standard_error",
+            "degrees_of_freedom",
+            "critical_value",
+            "half_width",
+            "power",
+        }
         rate = result.simulation.power
         assert rate.successes == 8066
         assert (round(rate.ci_low, 4), round(rate.ci_high, 4)) == (0.7987, 0.8142)
