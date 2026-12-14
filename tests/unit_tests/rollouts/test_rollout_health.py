@@ -4619,6 +4619,56 @@ def test_rows_are_counted_by_their_own_context_window_step_status(tmp_path: Path
     assert stats["context_window_exceeded"] == {"true": 1, "false": 1, "absent": 2}
 
 
+def test_rollouts_are_counted_by_the_failure_kind_in_their_agent_outcome(tmp_path: Path) -> None:
+    endings = [
+        {"status": "incomplete", "metadata": _agent_outcome("agent_timeout")},
+        {"status": "failed", "metadata": _agent_outcome("agent_timeout")},
+        {"status": "failed", "metadata": _agent_outcome("agent_limit")},
+        {"status": "incomplete", "metadata": _agent_outcome("model_context_limit")},
+        {"status": "failed", "metadata": _agent_outcome("model_output_limit")},
+        {"status": "failed", "metadata": _agent_outcome("model_request_error", status_code=500)},
+        {"status": "completed"},
+        # The response's status alone is no outcome: an incomplete response that names nothing is not counted.
+        {"status": "incomplete"},
+        {"status": "incomplete", "metadata": {"ng_agent_outcome": "{not json"}},
+        # Neither a malformed outcome nor an unregistered kind is counted as a kind.
+        {"status": "failed", "metadata": _agent_outcome("agent_timeout", status_code=500)},
+        {"status": "failed", "metadata": _agent_outcome("not_a_registered_kind")},
+    ]
+    rows = [
+        (_ended(_record(t, 0, refs=[{"model_call_id": f"c{t}"}]), ending), [_call(model_call_id=f"c{t}")])
+        for t, ending in enumerate(endings)
+    ]
+
+    result = run_health_checks(_write_fixture(tmp_path, rows), output_dir=tmp_path / "report", workers=1)
+
+    assert json.loads(result.summary_path.read_text())["run"]["stats"]["agent_outcomes"] == {
+        "rollouts": 11,
+        "reported": 6,
+        "ended_on_limit": 5,
+        "by_failure_kind": {
+            "agent_limit": 1,
+            "agent_timeout": 2,
+            "model_context_limit": 1,
+            "model_output_limit": 1,
+            "model_request_error": 1,
+        },
+    }
+
+
+def test_a_run_without_agent_outcomes_lists_every_limit_kind_as_zero(tmp_path: Path) -> None:
+    rows = [(_record(0, 0), [_call()])]
+
+    result = run_health_checks(_write_fixture(tmp_path, rows), output_dir=tmp_path / "report", workers=1)
+
+    assert json.loads(result.summary_path.read_text())["run"]["stats"]["agent_outcomes"] == {
+        "rollouts": 1,
+        "reported": 0,
+        "ended_on_limit": 0,
+        "by_failure_kind": {"agent_limit": 0, "agent_timeout": 0, "model_context_limit": 0, "model_output_limit": 0},
+    }
+
+
 @pytest.mark.parametrize(
     ("names", "configured"),
     [
