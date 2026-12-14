@@ -425,6 +425,8 @@ Scope of this section:
 - Coverage is partial. Only the components listed below record timeout evidence. A rollout stopped by any other
   limit, or by a component that records none of these fields, is counted in `failed_without_signal` if it failed, and
   not at all if it landed.
+- It does not read the agent outcome. A run that its agent ended at its own time limit and reported as
+  `agent_timeout` is counted in `run.stats.agent_outcomes`, and here only when one of the fields below is also set.
 - It counts final outcomes. A rollout that timed out and then landed on a retry counts by its landed row, so the
   earlier timed-out attempt is not counted.
 - Saved observability that keeps every failure event of a rollout, including attempts followed by a successful retry,
