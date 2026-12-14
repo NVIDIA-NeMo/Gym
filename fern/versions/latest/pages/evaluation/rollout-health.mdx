@@ -364,7 +364,7 @@ as a number of calls.
 ### Agent Outcomes
 
 `run.stats.agent_outcomes` counts the rollouts by the failure kind in their agent outcome, the JSON an agent writes
-to `response.metadata.ng_agent_outcome` to name the limit that ended an incomplete run or the cause of a failed one.
+to `response.metadata.ng_agent_outcome` to name the limit that ended a run or the cause of its failure.
 The agent outcome is the only evidence read: the response's status, how long a rollout took, its model calls and
 its other row fields never count. It is a report only and changes no score or verdict.
 
@@ -384,8 +384,8 @@ its other row fields never count. It is a report only and changes no score or ve
 ```
 
 - `rollouts`: rollouts with a saved row. A rollout that failed without a row has no response and is not counted here.
-- `reported`: rollouts whose response states a readable agent outcome. A completed run states none, so this is the
-  number of rollouts whose agent reported anything other than success.
+- `reported`: rollouts whose response states a readable agent outcome. A run that ended normally states none, so this
+  is the number of rollouts whose agent reported anything other than success.
 - `ended_on_limit`: rollouts whose agent outcome names a limit, the sum of the four limit kinds below.
 - `by_failure_kind`: the reported rollouts by the outcome's failure kind. The four kinds that name a limit are always
   listed, so a run that hit none of them reports zeros: `agent_timeout` (the run's time limit), `agent_limit` (the
