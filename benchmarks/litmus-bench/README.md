@@ -11,9 +11,9 @@ Select both benchmarks to evaluate the full release. For training data, see
 | Subset | Question families | Questions | Config |
 | --- | --- | ---: | --- |
 | Tier 1/2 | `tier1_rdkit`, `tier2_rdkit` | 1,000 | `config_tier12.yaml` |
-| ADME direct | `tier5_admet_direct` | 598 | `config_adme_direct.yaml` |
-| ADME analogue | `tier5_admet_analog` | 358 | `config_adme_analogue.yaml` |
-| ADME comparison | `tier5_admet_comparison` | 100 | `config_adme_comparison.yaml` |
+| Tier 5 ADME direct | `tier5_admet_direct` | 598 | `config_adme_direct.yaml` |
+| Tier 5 ADME analogue | `tier5_admet_analog` | 358 | `config_adme_analogue.yaml` |
+| Tier 5 ADME comparison | `tier5_admet_comparison` | 100 | `config_adme_comparison.yaml` |
 | Tier 7 | `tier7_synclaw` | 1,000 | `config_tier7.yaml` |
 
 Preparation copies each top-level `uuid` to `task_id` and removes `agent_ref`.
