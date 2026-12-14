@@ -266,7 +266,9 @@ def select_checkpoint(
     except ConfigError as exc:
         raise ConfigError(
             f"{exc} Checkpoint selection assumes independent checkpoint scores. "
-            "If checkpoints share a source, run a separate comparison against the baseline for each checkpoint."
+            "Remove duplicate sources within a pooled run or shared by the baseline and a candidate. "
+            "If the overlap is only between candidate checkpoints, run a separate comparison "
+            "against the baseline for each checkpoint."
         ) from exc
     extreme = max if direction == "maximize" else min
     best = extreme(record.score for record in competed)
