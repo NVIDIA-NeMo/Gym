@@ -194,6 +194,19 @@ def body(**overrides) -> NeMoGymResponseCreateParamsNonStreaming:
             {"tool_accesses": [DirectHTTPToolAccess(name="tools", required=True, base_url="http://r:1")]},
             "supports only MCP tool grants",
         ),
+        # SandboxAccess.env entries that no bash command can be given. The refusal names them without their values.
+        (
+            {"sandbox_access": SANDBOX_ACCESS | {"env": {"NEMO_GYM_SUPERVISOR": "supervisor-value"}}},
+            "entries: names with a reserved prefix (NEMO_GYM_*): ['NEMO_GYM_SUPERVISOR']",
+        ),
+        (
+            {"sandbox_access": SANDBOX_ACCESS | {"env": {"CIRCLE_NODE_TOTAL": "3", "BAD-NAME": "task-value"}}},
+            "entries: names that are not shell variable names: ['BAD-NAME']",
+        ),
+        (
+            {"sandbox_access": SANDBOX_ACCESS | {"env": {"TASK_TOKEN": "secret\0token"}}},
+            "entries: names whose value holds a NUL character: ['TASK_TOKEN']",
+        ),
     ],
 )
 def test_unsupported_seeds_are_final_refusals(agent, sandbox, overrides, reason) -> None:

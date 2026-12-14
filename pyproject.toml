@@ -488,6 +488,8 @@ build-backend = "setuptools.build_meta"
 [tool.uv]
 managed = true
 required-version = ">=0.13.4"
+# Keep editable installs on sys.path so an earlier checkout takes precedence.
+config-settings-package = { nemo-gym = { editable_mode = "compat" } }
 # grpcio and msgpack are transitive dependencies of ray. Pin the lower bounds here to
 # ensure uv selects a CVE-safe version across all resolver paths.
 # Updated Sun Jun 22, 2026 (CVE remediation)
