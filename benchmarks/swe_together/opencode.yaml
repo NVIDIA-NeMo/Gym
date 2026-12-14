@@ -36,6 +36,7 @@ swe_together:
       runtime_manifest_path: ${swe_together_runtime_manifest}
       protocol_profile: reference
       scoring_profile: reference
+      accept_judge_refusals: true
       user_context_chars: 3000
       max_resumes: 15
       sandbox_config:
@@ -68,6 +69,8 @@ swe_together_candidate:
       context_window: 1048576
       max_output_tokens: 128000
       timeout: 1800
+      # The environment scores provider-confirmed candidate sandbox OOM kills as zero.
+      report_agent_sandbox_oom: true
       session_close_timeout_seconds: 300
       opencode_config:
         tools:

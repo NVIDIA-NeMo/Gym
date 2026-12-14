@@ -41,6 +41,7 @@ if TYPE_CHECKING:
         TaskId,
         is_materialized_task_row,
     )
+    from nemo_gym.core.evaluation_exclusion import EvaluationExclusion, accepted_evaluation_exclusion
     from nemo_gym.core.failure_kinds import (
         AGENT_COMMAND_NOT_ALLOWED,
         AGENT_INVALID_OUTPUT,
@@ -58,6 +59,7 @@ if TYPE_CHECKING:
         JUDGE_NO_VERDICT,
         JUDGE_UNPARSEABLE,
         MODEL_CONTEXT_LIMIT,
+        MODEL_OUTPUT_LIMIT,
         MODEL_POLICY_RESPONSE_TIMEOUT,
         MODEL_REQUEST_ERROR,
         MODEL_REQUEST_REJECTED,
@@ -194,6 +196,8 @@ if TYPE_CHECKING:
 # What code outside the library, such as servers, imports from this package. Each name's submodule loads
 # on first use. Code inside nemo_gym imports the submodules directly.
 _PUBLIC_API = {
+    "EvaluationExclusion": "evaluation_exclusion",
+    "accepted_evaluation_exclusion": "evaluation_exclusion",
     "AGENT_COMMAND_NOT_ALLOWED": "failure_kinds",
     "MediaFile": "media",
     "UnsupportedContentError": "media",
@@ -239,6 +243,7 @@ _PUBLIC_API = {
     "JUDGE_NO_VERDICT": "failure_kinds",
     "JUDGE_UNPARSEABLE": "failure_kinds",
     "MODEL_CONTEXT_LIMIT": "failure_kinds",
+    "MODEL_OUTPUT_LIMIT": "failure_kinds",
     "MODEL_POLICY_RESPONSE_TIMEOUT": "failure_kinds",
     "MODEL_SERVER_QUEUE_TIMEOUT": "failure_kinds",
     "MODEL_REQUEST_ERROR": "failure_kinds",
