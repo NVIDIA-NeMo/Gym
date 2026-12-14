@@ -145,8 +145,11 @@ gdpval_resources_server:
       # default. Each member routes through its own fixed-model proxy.
       # The per-member transport fields (media_mode, max_native_pdf_*, image and
       # request byte caps, raster_dpi_tiers, max_video_files) apply to comparison
-      # mode only. Rubric mode sends every member the server-level
-      # judge_media_mode (native_pdf by default) with no per-member preflight.
+      # mode and to visual rubric mode. Rubric mode preflights the sampled member:
+      # a request over its caps is re-rendered down its raster_dpi_tiers, then
+      # page-cut (marked "[truncated: rendered N of M pages]"), and a member that
+      # still cannot take it is replaced by another sampled from the panel. The
+      # judge_response records this under judge_transport.
       # To fall back to a single judge, override
       # ++gdpval_resources_server.resources_servers.gdpval.judge_panel=null
       # (the lone judge then comes from judge_model_server above).

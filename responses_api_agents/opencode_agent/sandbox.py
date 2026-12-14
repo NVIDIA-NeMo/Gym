@@ -21,6 +21,7 @@ from nemo_gym.agents import (
     HARNESS_RUNNER_FAILED,
     HARNESS_RUNNER_FILE,
     HARNESS_RUNNER_SCRIPT,
+    REQUEST_GZIP_SCRIPT,
     AgentSessionState,
     NothingCapturedError,
     RestoredLaunch,
@@ -530,6 +531,11 @@ class OpenCodeSandboxSession(AgentSessionState):
                 TASK_ENVIRONMENT_PLUGIN_SOURCE, f"{self.session.session_dir}/{TASK_ENVIRONMENT_PLUGIN_FILE}"
             )
         directory = self.session.session_dir
+        if payload.get("gzip_requests_enabled"):
+            await self.session.sandbox.upload(REQUEST_GZIP_SCRIPT, f"{directory}/request_gzip.mjs")
+            await self.session.sandbox.upload(
+                Path(__file__).with_name("request_gzip_plugin.mjs"), f"{directory}/request_gzip_plugin.mjs"
+            )
         if payload.get("mcp_grants") is not None:
             if not self.opencode2:
                 await self.session.sandbox.upload(
@@ -563,17 +569,10 @@ class OpenCodeSandboxSession(AgentSessionState):
             "setup": runner_setup(directory, [env[key] for key in _TASK_DIRECTORY_KEYS]),
         }
         access = self.request.sandbox_access
-        # SandboxAccess.env, except OPENCODE_* and OPENAI_* variables, which could redirect OpenCode's configuration
-        # or model calls, and NEMO_GYM_* variables, which Gym sets for the harness itself.
-        access_env = {
-            key: value
-            for key, value in (access.env if access else {}).items()
-            if not key.startswith(("OPENCODE_", "OPENAI_", "NEMO_GYM_"))
-        }
+        # SandboxAccess.env, which the seed has checked with check_sandbox_access_env. A copy, because the PATH entry
+        # is changed below.
+        access_env = dict(access.env) if access else {}
         if access_env:
-            # shell_assignments rejects an entry whose name is not a shell variable name. env(1), which sets the
-            # entries below, could take such a name for an option or for an assignment to another variable.
-            shell_assignments({"access_env": access_env})
             if payload.get("path_prefix") and "PATH" in access_env:
                 # As below: preinstalled runtime tools come first.
                 access_env["PATH"] = ":".join([*payload["path_prefix"], access_env["PATH"]])

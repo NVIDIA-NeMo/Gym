@@ -37,6 +37,7 @@ from nemo_gym.agents import (
     SandboxSession,
     SimpleResponsesAPIAgent,
     assert_model_url_reachable_from_sandbox,
+    check_sandbox_access_env,
     resolve_agent_timeout,
     restrict_sandbox_network,
 )
@@ -296,6 +297,7 @@ class CrewAIAgent(SimpleResponsesAPIAgent):
                 raise AgentSeedRejectedError(
                     "CrewAI network_access applies only to a sandbox it starts, not a lent one"
                 )
+            check_sandbox_access_env(access, harness="CrewAI")
             provider_ref, workdir = access.connection.provider_config_ref, access.workdir
         elif self.config.sandbox_provider is not None:
             try:

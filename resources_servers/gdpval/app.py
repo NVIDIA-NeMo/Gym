@@ -95,9 +95,10 @@ from resources_servers.gdpval.judge_panel import (
     panel_summary,
 )
 from resources_servers.gdpval.judge_telemetry import JudgeTelemetrySink, classify_judge_error
+from resources_servers.gdpval.judge_usage import empty_usage, estimated_cost_usd, merge_usage
 from resources_servers.gdpval.reference_files import download_reference_files
 from resources_servers.gdpval.s3_references import S3ReferenceCache, is_s3_uri
-from resources_servers.gdpval.scoring import SCORING_ERROR_KEY, is_permanent_judge_error
+from resources_servers.gdpval.scoring import SCORING_ERROR_KEY, RubricRender, is_permanent_judge_error
 from resources_servers.gdpval.task_data import TaskData
 from resources_servers.gdpval.task_sandbox import (
     DEFAULT_RENDER_BUDGET_S,
@@ -219,8 +220,8 @@ class JudgePanelMember(BaseModel):
     handles_video: bool = False
     # Representation and request limits are provider-specific. Keeping them on
     # the panel member prevents one global knob from breaking a different API.
-    # They apply to comparison mode only: rubric mode sends every member the
-    # server-level ``judge_media_mode`` and does not run the transport preflight.
+    # They apply to comparison mode and to visual rubric mode (which preflights the
+    # sampled member, steps its DPI down, cuts pages, then re-samples).
     media_mode: Optional[Literal["native_pdf", "images_and_text", "native_pdf_overflow_images"]] = None
     max_native_pdf_pages: Optional[int] = None
     max_native_pdf_documents: Optional[int] = None
@@ -236,6 +237,11 @@ class JudgePanelMember(BaseModel):
     # max_serialized_request_bytes wins; otherwise this member is excluded.
     raster_dpi_tiers: Tuple[int, ...] = ()
     max_serialized_request_bytes: Optional[int] = None
+    # USD per million tokens. With input and output set, each verify response and the aggregate metrics
+    # carry an estimated judge cost next to the token counts (see judge_usage.py). Comparison mode only.
+    input_usd_per_mtok: Optional[float] = Field(default=None, ge=0)
+    cached_input_usd_per_mtok: Optional[float] = Field(default=None, ge=0)
+    output_usd_per_mtok: Optional[float] = Field(default=None, ge=0)
 
     @model_validator(mode="before")
     @classmethod
@@ -1135,6 +1141,9 @@ class GDPValResourcesServer(SimpleResourcesServer):
                     max_video_files=member.max_video_files,
                     raster_dpi_tiers=tuple(member.raster_dpi_tiers),
                     max_serialized_request_bytes=member.max_serialized_request_bytes,
+                    input_usd_per_mtok=member.input_usd_per_mtok,
+                    cached_input_usd_per_mtok=member.cached_input_usd_per_mtok,
+                    output_usd_per_mtok=member.output_usd_per_mtok,
                 )
             )
         # Transport routing (needed/sections_by_judge, per-judge receipts, and
@@ -1149,6 +1158,33 @@ class GDPValResourcesServer(SimpleResourcesServer):
                 f"'name' on members sharing a model): duplicates={duplicates}"
             )
         return judges
+
+    @staticmethod
+    def _judge_usage_summary(
+        per_judge_usage: Dict[str, Dict[str, Any]], resolved_judges: List[ResolvedJudge]
+    ) -> Dict[str, Any]:
+        prices = {judge.name: judge for judge in resolved_judges}
+        total = empty_usage()
+        estimates: List[Optional[float]] = []
+        per_judge: Dict[str, Dict[str, Any]] = {}
+        for name, usage in per_judge_usage.items():
+            merge_usage(total, usage)
+            judge = prices.get(name)
+            estimate = (
+                estimated_cost_usd(
+                    usage,
+                    input_usd_per_mtok=judge.input_usd_per_mtok,
+                    cached_input_usd_per_mtok=judge.cached_input_usd_per_mtok,
+                    output_usd_per_mtok=judge.output_usd_per_mtok,
+                )
+                if judge is not None
+                else None
+            )
+            estimates.append(estimate)
+            per_judge[name] = {**usage, **({"estimated_cost_usd": estimate} if estimate is not None else {})}
+        if estimates and all(estimate is not None for estimate in estimates):
+            total["estimated_cost_usd"] = sum(estimates)
+        return {"per_judge": per_judge, "total": total}
 
     def _route_media_judges(
         self, judges: List[ResolvedJudge], *, task_id: str, modalities: Set[str], label: str
@@ -1292,6 +1328,7 @@ class GDPValResourcesServer(SimpleResourcesServer):
 
         deliverable_text = _safe_output_text(body.response)
         deliverable_content_blocks: Optional[List[Dict[str, Any]]] = None
+        render: Optional[RubricRender] = None
 
         if body.deliverables_dir and Path(body.deliverables_dir).is_dir():
             from resources_servers.gdpval.file_reader import (
@@ -1309,17 +1346,28 @@ class GDPValResourcesServer(SimpleResourcesServer):
                 # Submitted files with no extractable text (a blank workbook, a scanned PDF): the judge sees the
                 # files' renders, if any, and this note, not the agent's description of the files.
                 deliverable_text = _NO_READABLE_SUBMISSION_TEXT
-            blocks = await asyncio.to_thread(
-                convert_deliverables_to_content_blocks,
-                body.deliverables_dir,
+
+            def build_blocks(media_mode: str, render_dpi: int, max_pages: int) -> List[Dict[str, Any]]:
+                return convert_deliverables_to_content_blocks(
+                    body.deliverables_dir,
+                    media_mode=media_mode,
+                    render_dpi=render_dpi,
+                    max_pages=max_pages,
+                    include_text=self.config.judge_pdf_include_text,
+                    audio_capable=audio_capable,
+                    video_capable=video_capable,
+                    libreoffice_command=self.config.libreoffice_command,
+                )
+
+            render = RubricRender(
+                build=build_blocks,
                 media_mode=self.config.judge_media_mode,
                 render_dpi=self.config.judge_pdf_render_dpi,
                 max_pages=self.config.judge_pdf_max_pages,
                 include_text=self.config.judge_pdf_include_text,
-                audio_capable=audio_capable,
-                video_capable=video_capable,
-                libreoffice_command=self.config.libreoffice_command,
+                max_images=self.config.judge_max_images_per_request,
             )
+            blocks = await asyncio.to_thread(build_blocks, render.media_mode, render.render_dpi, render.max_pages)
             if blocks:
                 deliverable_content_blocks = blocks
 
@@ -1349,6 +1397,9 @@ class GDPValResourcesServer(SimpleResourcesServer):
             from resources_servers.gdpval.scoring import score_with_rubric_visual
 
             reward, judge_result = await score_with_rubric_visual(
+                render=render,
+                telemetry=self._judge_telemetry,
+                telemetry_context={"task_id": body.task_id, "stage_index": body.stage_index},
                 deliverable_content_blocks=deliverable_content_blocks,
                 rubric_json=body.rubric_json,
                 rubric_pretty=rubric_pretty,
@@ -1449,6 +1500,7 @@ class GDPValResourcesServer(SimpleResourcesServer):
             build_file_section,
             clean_up_paths,
             filter_media_eligible_judges,
+            native_pdf_stats,
             plan_native_pdf_overflow,
             preflight_judge_transport,
             preview_trial_judges,
@@ -1631,6 +1683,7 @@ class GDPValResourcesServer(SimpleResourcesServer):
         per_ref_results: List[Dict[str, Any]] = []
         # eval-perspective per-judge tally pooled across every reference × repeat.
         per_judge_totals: Dict[str, Dict[str, int]] = {}
+        per_judge_usage: Dict[str, Dict[str, Any]] = {}
         # Per-reference judge failures (timeouts, upstream 5xx, oversize/context
         # payloads). With multiple references a single failed matchup must NOT
         # discard the whole rollout — we skip just that (ref × repeat) and keep
@@ -1680,26 +1733,6 @@ class GDPValResourcesServer(SimpleResourcesServer):
                 and str((block.get("image_url") or {}).get("url", "")).startswith("data:image/")
             )
 
-        def _native_pdf_stats(*sections: List[dict]) -> Dict[str, int]:
-            import base64
-
-            from resources_servers.gdpval.media_conversion import pdf_page_count
-
-            pages = documents = byte_count = 0
-            prefix = "data:application/pdf;base64,"
-            for section in sections:
-                for block in section:
-                    if block.get("type") != "image_url":
-                        continue
-                    url = str((block.get("image_url") or {}).get("url", ""))
-                    if not url.startswith(prefix):
-                        continue
-                    payload = base64.b64decode(url[len(prefix) :], validate=True)
-                    documents += 1
-                    byte_count += len(payload)
-                    pages += pdf_page_count(payload)
-            return {"pages": pages, "documents": documents, "bytes": byte_count}
-
         try:
             # Judge the eval submission against every reference model, and within
             # each model against every available reference repeat. Raw vote
@@ -1735,7 +1768,7 @@ class GDPValResourcesServer(SimpleResourcesServer):
                             "submission_a": await _section(ref_dir, "native_pdf", render_dpi),
                             "submission_b": await _section(eval_task_dir, "native_pdf", render_dpi),
                         }
-                        native_stats = await asyncio.to_thread(_native_pdf_stats, *native.values())
+                        native_stats = await asyncio.to_thread(native_pdf_stats, *native.values())
                         estimated_images = native_stats["pages"] + _image_count(*native.values())
                         overflow_judges = [
                             judge for judge in matchup_judges if judge.media_mode == "native_pdf_overflow_images"
@@ -1906,6 +1939,8 @@ class GDPValResourcesServer(SimpleResourcesServer):
                             telemetry=self._judge_telemetry,
                             telemetry_context=telemetry_context,
                             transport_by_judge=transport_receipts,
+                            # Filled as responses come back, so a matchup that fails keeps what it was billed.
+                            usage_by_judge=per_judge_usage,
                         )
                         result["transport_by_judge"] = transport_receipts
                         if media_exclusions:
@@ -1993,7 +2028,14 @@ class GDPValResourcesServer(SimpleResourcesServer):
             if transport_ineligible_matchups + permanent_error_matchups == attempted_matchups:
                 # Every error is one the same payload will hit again, so a retry cannot succeed.
                 return _permanent_judge_failure(
-                    body, "comparison", {"error": "permanent_judge_error", "ref_errors": ref_errors}
+                    body,
+                    "comparison",
+                    {
+                        "error": "permanent_judge_error",
+                        "ref_errors": ref_errors,
+                        # Responses that came back before the errors were billed.
+                        "judge_usage": self._judge_usage_summary(per_judge_usage, resolved_judges),
+                    },
                 )
             # The judge could not grade this deliverable, which says nothing about the model. Raised as a judge
             # failure, it leaves the score as a masked row that keeps the saved answer, and recovery grades that
@@ -2042,6 +2084,8 @@ class GDPValResourcesServer(SimpleResourcesServer):
                 # per-member vote tally (eval-perspective).
                 "judge_panel": panel_summary(judges),
                 "per_judge": per_judge_totals,
+                # Token usage and cost of this rollout's judge calls, per judge and in total.
+                "judge_usage": self._judge_usage_summary(per_judge_usage, resolved_judges),
                 # True when this task's audio/video content forced routing to the
                 # AV-capable judge subset (``judge_panel`` above reflects it).
                 "av_routed": av_routed,
@@ -2354,6 +2398,8 @@ class GDPValResourcesServer(SimpleResourcesServer):
                 extra["comparison/reference_elo"] = self.config.reference_elo
                 extra["comparison/num_references"] = 1
 
+        extra.update(_judge_usage_metrics(body.verify_responses))
+
         merged_agent = {**base.agent_metrics, **extra}
         merged_key = {**base.key_metrics, **extra}
         return AggregateMetrics(
@@ -2362,6 +2408,38 @@ class GDPValResourcesServer(SimpleResourcesServer):
             key_metrics=merged_key,
             repeat_level_metrics=base.repeat_level_metrics,
         )
+
+
+def _judge_usage_metrics(verify_responses: List[Dict[str, Any]]) -> Dict[str, float]:
+    """Sum the judge usage of every rollout into ``comparison/judge_usage/...`` metrics.
+
+    Each judge is under ``per_judge/<name>/`` and their sum under ``total/``, so no judge name can
+    collide with the total. An estimated cost is reported only when every rollout that used the judge
+    carried one, so a partial sum never passes for the whole.
+    """
+    per_judge: Dict[str, Dict[str, Any]] = {}
+    estimates: Dict[str, List[Optional[float]]] = {}
+    for vr in verify_responses:
+        summary = (vr.get("judge_response") or {}).get("judge_usage") or {}
+        for name, usage in (summary.get("per_judge") or {}).items():
+            merge_usage(per_judge.setdefault(name, empty_usage()), usage)
+            estimates.setdefault(name, []).append(usage.get("estimated_cost_usd"))
+    if not per_judge:
+        return {}
+    total = empty_usage()
+    metrics: Dict[str, float] = {}
+    for name, usage in per_judge.items():
+        merge_usage(total, usage)
+        for field, value in usage.items():
+            metrics[f"comparison/judge_usage/per_judge/{name}/{field}"] = value
+        if all(estimate is not None for estimate in estimates[name]):
+            metrics[f"comparison/judge_usage/per_judge/{name}/estimated_cost_usd"] = sum(estimates[name])
+    for field, value in total.items():
+        metrics[f"comparison/judge_usage/total/{field}"] = value
+    every_estimate = [estimate for values in estimates.values() for estimate in values]
+    if all(estimate is not None for estimate in every_estimate):
+        metrics["comparison/judge_usage/total/estimated_cost_usd"] = sum(every_estimate)
+    return metrics
 
 
 if __name__ == "__main__":

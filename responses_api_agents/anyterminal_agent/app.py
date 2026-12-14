@@ -14,6 +14,7 @@
 import asyncio
 import hashlib
 import json
+import os
 import shlex
 import shutil
 import sys
@@ -35,6 +36,7 @@ from nemo_gym import PARENT_DIR
 from nemo_gym.agents import BaseResponsesAPIAgentConfig, Body, SimpleResponsesAPIAgent
 from nemo_gym.client import apply_rollout_prefix
 from nemo_gym.config import ModelServerRef, get_first_server_config_dict
+from nemo_gym.config.harness_version import agent_bundle_pin, agent_launch_settings
 from nemo_gym.core import (
     AGENT_TIMEOUT,
     PROVIDER_UNAVAILABLE,
@@ -246,6 +248,8 @@ except ModuleNotFoundError as exc:
     from nemo_gym.config_types import ModelServerRef, ResourcesServerRef  # path before nemo_gym 0.8.0
     from nemo_gym.server_utils import ServerClient  # path before nemo_gym 0.8.0
 from {agent_module} import {agent_class}, {agent_cfg_class}
+if AGENT_KWARGS.get("hermes_version") is not None and "hermes_version" not in {agent_cfg_class}.model_fields:
+    raise ValueError("The Gym adapter installed in this sandbox does not support hermes_version")
 
 _mock_client = ServerClient.model_construct(global_config_dict={{}})
 _mock_client._build_server_base_url = lambda cfg: MODEL_URL
@@ -304,9 +308,12 @@ class GymAgentHarnessProcessor(BaseModel):
     def setup(self) -> Path:
         """Install agent deps into a portable prefix (idempotent, hash-keyed)."""
         agent_dir = PARENT_DIR / "responses_api_agents" / self._agent_key
-        deps_dir = self._parent / "deps" / f"anyterminal_{self._agent_key}_deps"
+        suffix, install_env = agent_bundle_pin(self._agent_key, self.config.agent_kwargs)
+        deps_dir = self._parent / "deps" / f"anyterminal_{self._agent_key}{suffix}_deps"
         sentinel = deps_dir / ".installed"
         script = agent_dir / "scripts" / f"{self._agent_key}_deps.sh"
+        if self._agent_key in {"pi_agent", "opencode_agent"} and not script.exists():
+            script = PARENT_DIR / "responses_api_agents" / "anyswe_agent" / "setup_scripts" / script.name
         shared = self._parent / "setup_scripts" / "_portable_python.sh"
         sources = (
             script,
@@ -337,8 +344,14 @@ class GymAgentHarnessProcessor(BaseModel):
 
             deps_dir.mkdir(parents=True, exist_ok=True)
             proc = Popen(
-                f"PORTABLE_PYTHON_SH={shared} DEPS_DIR={deps_dir} NEMO_GYM_ROOT={PARENT_DIR} bash {script}",
-                shell=True,
+                ["bash", str(script)],
+                env={
+                    **os.environ,
+                    "PORTABLE_PYTHON_SH": str(shared),
+                    "DEPS_DIR": str(deps_dir),
+                    "NEMO_GYM_ROOT": str(PARENT_DIR),
+                    **install_env,
+                },
             )
             assert proc.wait() == 0, f"Agent deps setup failed ({script})"
             sentinel.write_text(recipe)
@@ -650,9 +663,16 @@ class RunTerminalAgent(BaseModel):
             if getattr(cfg.body, k, None) is not None
         }
         model_name = cfg.agent_kwargs.get("model") or cfg.body.model or "model"
+        kwargs, launch_env = agent_launch_settings(
+            cfg.agent_server_module,
+            cfg.agent_kwargs,
+            runtime_dir="/agent_deps_mount",
+            runtime_source=cfg.agent_runtime_source,
+        )
         env = {
+            **launch_env,
             "NGTB_MODEL_NAME": model_name,
-            "NGTB_AGENT_KWARGS": json.dumps(cfg.agent_kwargs),
+            "NGTB_AGENT_KWARGS": json.dumps(kwargs),
             "NGTB_SAMPLING": json.dumps(sampling),
         }
         if cfg.model_server_url:
