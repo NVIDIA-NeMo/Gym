@@ -42,28 +42,28 @@ from nooa_bench.gym import CompactionRecord, GymEpisode, ModelCallRecord, ToolCa
 from nooa_bench.gym_worker import run_payload
 from pydantic import BaseModel, Field, model_validator
 
-from nemo_gym.agent_utils.sandbox_session import SandboxCommand, SandboxSession
-from nemo_gym.agent_utils.task_timeout import resolve_agent_timeout
-from nemo_gym.agents.agent_outcome import AGENT_OUTCOME_METADATA_KEY, AgentOutcome
-from nemo_gym.agents.utils.sandbox_python import SandboxPythonRuntime
-from nemo_gym.base_responses_api_agent import (
+from nemo_gym.agents import (
+    AGENT_OUTCOME_METADATA_KEY,
     AgentCloseSessionResponse,
+    AgentOutcome,
     AgentSeedRejectedError,
     AgentSeedSessionRequest,
+    AgentSessionConflictError,
     AgentSessionSetupError,
     AgentSessionState,
     BaseResponsesAPIAgentConfig,
+    SandboxCommand,
+    SandboxPythonRuntime,
+    SandboxSession,
     SimpleResponsesAPIAgent,
     assert_model_url_reachable_from_sandbox,
+    resolve_agent_timeout,
 )
 from nemo_gym.client import trace_context_path_segment
-from nemo_gym.config_types import ModelServerRef, ResourcesServerRef
-from nemo_gym.core.correlation import TOKEN_CAPTURE_PATH_SEGMENT
-from nemo_gym.core.failure_kinds import MODEL_REQUEST_ERROR
-from nemo_gym.core.media import MediaFile, UnsupportedContentError, split_text_and_media
-from nemo_gym.global_config import get_global_config_dict
-from nemo_gym.models.token_capture.records import TOKEN_FIELDS
-from nemo_gym.openai_utils import (
+from nemo_gym.config import ModelServerRef, ResourcesServerRef, get_global_config_dict
+from nemo_gym.core import (
+    MODEL_REQUEST_ERROR,
+    MediaFile,
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
     NeMoGymResponseInputTokensDetails,
@@ -71,8 +71,23 @@ from nemo_gym.openai_utils import (
     NeMoGymResponseOutputText,
     NeMoGymResponseOutputTokensDetails,
     NeMoGymResponseUsage,
+    UnsupportedContentError,
+    split_text_and_media,
 )
-from nemo_gym.rollout_observability import (
+from nemo_gym.core.correlation import TOKEN_CAPTURE_PATH_SEGMENT
+from nemo_gym.models.token_capture import TOKEN_FIELDS
+from nemo_gym.sandbox import (
+    AsyncSandbox,
+    DirectSandboxConnection,
+    SandboxSpec,
+    create_provider,
+    read_text,
+    stage_media,
+    upload_text,
+)
+from nemo_gym.sandbox.config import resolve_provider_config
+from nemo_gym.server_runtime import DirectHTTPToolAccess, MCPToolAccess
+from nemo_gym.trajectory import (
     AgentInvocation,
     AgentObservationBundle,
     ContextCompactionObservation,
@@ -80,11 +95,6 @@ from nemo_gym.rollout_observability import (
     ObservationGap,
     ToolCallObservation,
 )
-from nemo_gym.sandbox import AsyncSandbox, SandboxSpec, create_provider
-from nemo_gym.sandbox.access import DirectSandboxConnection
-from nemo_gym.sandbox.config import resolve_provider_config
-from nemo_gym.sandbox.utils import read_text, stage_media, upload_text
-from nemo_gym.tool_access import DirectHTTPToolAccess, MCPToolAccess
 
 
 _COMMIT = r"^[0-9a-f]{40}$"
@@ -617,11 +627,11 @@ class NOOAThinAgent(SimpleResponsesAPIAgent):
     ) -> NeMoGymResponse:
         session_id = self._agent_session_id_from_request(request)
         if session_id is None:
-            raise HTTPException(409, "NOOA requires an agent session")
+            raise AgentSessionConflictError("NOOA requires an agent session")
         state = self._require_agent_session(session_id)
         assert isinstance(state, NOOAThinSession)
         if request.path_params.get("rollout_id") != state.request.episode_id.capture_key:
-            raise HTTPException(409, "Agent session does not match the rollout route")
+            raise AgentSessionConflictError("Agent session does not match the rollout route")
         if body.tools and state.tool_access is None:
             raise HTTPException(422, "Resource tools require a direct HTTP grant")
         # A request NOOA cannot run is a terminal 422, never a cached activation.
@@ -630,10 +640,10 @@ class NOOAThinAgent(SimpleResponsesAPIAgent):
         route = self.url_path_for_request("/v1/responses", request)
         async with state.lock:
             if state.closing:
-                raise HTTPException(409, "Agent session is closing")
+                raise AgentSessionConflictError("Agent session is closing")
             key = (body.model_copy(deep=True), route)
             if state.activation_key is not None and state.activation_key != key:
-                raise HTTPException(409, "Session already has another activation")
+                raise AgentSessionConflictError("Session already has another activation")
             if state.execution is None:
                 state.activation_key = key
                 state.task_media = media

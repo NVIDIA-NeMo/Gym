@@ -3,9 +3,9 @@
 """The Terminal-Bench rows for the thin agent carry each task's canonical budgets as metadata."""
 
 from benchmarks.terminal_bench_2_1.prepare_nooa_thin import task_row
-from nemo_gym.agent_utils.task_timeout import resolve_agent_timeout
-from nemo_gym.openai_utils import NeMoGymResponseCreateParamsNonStreaming
-from nemo_gym.task_materialization import materialize_task
+from nemo_gym.agents import resolve_agent_timeout
+from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
+from nemo_gym.data import materialize_task
 
 
 def test_task_row_carries_canonical_budgets_as_request_metadata(tmp_path):

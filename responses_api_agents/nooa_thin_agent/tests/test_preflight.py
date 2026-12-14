@@ -19,8 +19,8 @@ import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
-from nemo_gym.openai_utils import NeMoGymResponseCreateParamsNonStreaming
-from nemo_gym.responses_converter import ResponsesConverter
+from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
+from nemo_gym.models import ChatCompletionsConverter as ResponsesConverter
 
 
 nooa_gym = pytest.importorskip("nooa_bench.gym", reason="NOOA harness not installed in this venv")

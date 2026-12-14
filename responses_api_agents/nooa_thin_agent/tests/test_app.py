@@ -12,9 +12,9 @@ import pytest
 from fastapi import HTTPException
 from nooa_bench.gym import CompactionRecord, GymEpisode, ModelCallRecord, ToolCallRecord
 
-from nemo_gym.base_responses_api_agent import AgentSeedSessionRequest, AgentSessionSetupError
-from nemo_gym.config_types import ModelServerRef
-from nemo_gym.openai_utils import NeMoGymResponseCreateParamsNonStreaming
+from nemo_gym.agents import AgentSeedSessionRequest, AgentSessionSetupError
+from nemo_gym.config import ModelServerRef
+from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
 from responses_api_agents.nooa_thin_agent import app as app_module
 from responses_api_agents.nooa_thin_agent.app import (
     NOOAThinAgent,
@@ -492,7 +492,7 @@ def test_seed_stages_the_runtime_and_opens_a_session(seeding):
 
 
 def _mcp_access(name: str, *, required: bool = True, url: str = "http://tools.internal:8000/mcp"):
-    from nemo_gym.tool_access import MCPStreamableHTTPConnection, MCPToolAccess
+    from nemo_gym.server_runtime import MCPStreamableHTTPConnection, MCPToolAccess
 
     return MCPToolAccess(
         name=name, required=required, connection=MCPStreamableHTTPConnection(url=url, headers={"X-Key": "k"})

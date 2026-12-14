@@ -17,7 +17,7 @@ from fastapi import HTTPException
 from nooa_bench.gym import GymEpisode
 from pydantic import ValidationError
 
-from nemo_gym.config_types import ModelServerRef
+from nemo_gym.config import ModelServerRef
 from responses_api_agents.nooa_thin_agent import app as app_module
 from responses_api_agents.nooa_thin_agent.app import (
     AgentSource,

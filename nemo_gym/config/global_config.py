@@ -288,6 +288,7 @@ AGENT_SESSION_AGENT_TYPES = frozenset(
         "mini_swe_agent",
         "miniswe_sandboxed_agent",
         "nooa_agent",
+        "nooa_thin_agent",
         "openclaw_agent",
         "opencode_agent",
         "openhands_agent",
