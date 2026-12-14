@@ -1976,10 +1976,13 @@ def test_partial_output_survives_model_failure_and_timeout(setup, kind, tmp_path
                 {"reason": "max_output_tokens"} if kind == "length" else None
             )
             assert result.json()["output"][-1]["content"][0]["text"] == "Fixed"
-            # An incomplete reply names the limit that ended it.
-            assert json.loads(result.json()["metadata"]["ng_agent_outcome"]) == {
-                "failure_kind": "model_output_limit" if kind == "length" else "agent_timeout"
-            }
+            # An incomplete reply names the limit that ended it; an expired checkpoint pause is no limit of the run.
+            if kind == "timeout_pause_expired":
+                assert "ng_agent_outcome" not in result.json()["metadata"]
+            else:
+                assert json.loads(result.json()["metadata"]["ng_agent_outcome"]) == {
+                    "failure_kind": "model_output_limit" if kind == "length" else "agent_timeout"
+                }
         closed = client.post("/v1/agent_sessions/close", json=close_body(session_id))
         assert closed.status_code == 200
         invocation = next(
