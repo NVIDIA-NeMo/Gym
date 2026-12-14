@@ -9,7 +9,7 @@ import logging
 import tarfile
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from shlex import quote
 from typing import Any
@@ -125,6 +125,8 @@ class ClaudeCodeSandboxSession(AgentSessionState):
     runtime_info: HarnessProcessInfo | None = None
     observations: AgentObservationBundle | None = None
     stderr: str = ""
+    # The MCP servers the task itself declares, as `mcpServers` entries, read once at seed from a borrowed sandbox.
+    task_mcp_servers: dict[str, dict[str, JsonValue]] = field(default_factory=dict)
 
     async def upload_json(self, name: str, payload: JsonValue) -> None:
         """Stage runner input using the shared file-transfer utility."""

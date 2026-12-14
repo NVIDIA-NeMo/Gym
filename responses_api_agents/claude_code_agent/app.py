@@ -59,6 +59,7 @@ from nemo_gym.client import apply_rollout_prefix, get_response_json, raise_for_s
 from nemo_gym.config import SKILLS_REF_KEY_NAME, ModelServerRef, ResourcesServerRef, get_first_server_config_dict
 from nemo_gym.core import (
     AGENT_LIMIT,
+    AGENT_ROUTE_FAILED,
     AGENT_TIMEOUT,
     MODEL_CONTEXT_LIMIT,
     MODEL_OUTPUT_LIMIT,
@@ -72,6 +73,7 @@ from nemo_gym.core import (
     NeMoGymResponseOutputText,
     NeMoGymResponseOutputTokensDetails,
     NeMoGymResponseUsage,
+    NgFailureEvent,
 )
 from nemo_gym.models import CaptureStore
 from nemo_gym.rollouts import (
@@ -109,6 +111,11 @@ from responses_api_agents.claude_code_agent.sandbox import (
 )
 from responses_api_agents.claude_code_agent.setup_claude_code import ensure_claude_code
 from responses_api_agents.claude_code_agent.system_dependencies import system_dependencies_command
+from responses_api_agents.claude_code_agent.task_context import (
+    read_task_context,
+    task_mcp_servers,
+    unconnected_servers,
+)
 
 
 LOG = logging.getLogger(__name__)
@@ -280,6 +287,10 @@ class ClaudeCodeAgentVerifyResponse(BaseVerifyResponse):
 
 
 class ClaudeCodeAgent(SimpleResponsesAPIAgent):
+    def supports_task_tool_context(self) -> bool:
+        """A sandbox session reads the task's MCP servers from ``task.json`` at seed and passes them to the CLI."""
+        return True
+
     def classify_outcome(self, native_result: Mapping[str, Any]) -> AgentOutcome:
         """Read what ended the turn from Claude Code 2.1.312's ``result`` event.
 
@@ -641,6 +652,14 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
             self._static_mcp_config = self._load_static_mcp_config()
         return self._static_mcp_config
 
+    def _sandbox_mcp_config(self, state: ClaudeCodeSandboxSession) -> dict[str, Any] | None:
+        """The ``--mcp-config`` contents for a sandbox session: the configured servers, then the task's own."""
+        if not self.config.mcp_config and not state.task_mcp_servers:
+            return None
+        config = copy.deepcopy(self._get_static_mcp_config())
+        config.setdefault("mcpServers", {}).update(copy.deepcopy(state.task_mcp_servers))
+        return config
+
     def _write_rollout_mcp_config(self, seed_response_json: dict[str, Any], output_dir: Path) -> Optional[str]:
         metadata = seed_response_json.get(NEMO_GYM_MCP_METADATA_KEY)
         if not isinstance(metadata, dict):
@@ -872,6 +891,14 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
                     timeout_s=self.config.sandbox_install_timeout_seconds,
                 )
                 self._check_sandbox_setup(result)
+                if not owns_sandbox:
+                    # Before the runtime upload, so a task Claude Code cannot run is refused without one.
+                    state.task_mcp_servers = task_mcp_servers(await read_task_context(sandbox))
+                    configured = set(self._get_static_mcp_config().get("mcpServers", {}))
+                    if colliding := sorted(configured & set(state.task_mcp_servers)):
+                        raise AgentSeedRejectedError(
+                            "The task's MCP servers collide with the configured mcp_config: " + ", ".join(colliding)
+                        )
                 await sandbox.upload(HARNESS_RUNNER_SCRIPT, f"{directory}/{HARNESS_RUNNER_FILE}")
                 installer = "install_claude_runtime.sh"
                 await sandbox.upload(Path(__file__).with_name(installer), f"{directory}/{installer}")
@@ -996,7 +1023,8 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
         try:
             # Close can fence the staging phase just as it fences the execution phase.
             async with self.sem:
-                mcp_config = directory + "/mcp.json" if self.config.mcp_config else None
+                mcp_servers = self._sandbox_mcp_config(state)
+                mcp_config = directory + "/mcp.json" if mcp_servers else None
                 skills_path = self._configured_skills_path()
                 stdin = self.config.instruction_on_stdin
                 command = self._build_command(
@@ -1009,7 +1037,7 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
                         "cwd": state.session.workdir,
                         "env": env,
                         "settings": self._build_settings(),
-                        "mcp_config": self._get_static_mcp_config() if mcp_config else None,
+                        "mcp_config": mcp_servers,
                         "skills_path": skills_path,
                         **({"prompt": prompt} if stdin else {}),
                     },
@@ -1019,6 +1047,16 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
         except BaseException as error:
             failure = error
             artifacts = state.session.artifacts
+        if artifacts is not None and failure is None and state.task_mcp_servers:
+            if unconnected := unconnected_servers(artifacts.events, list(state.task_mcp_servers)):
+                # The run went without the task's tools: a harness failure, ungraded and retryable, not a zero.
+                raise NgFailureEvent(
+                    boundary="harness",
+                    failure_kind=AGENT_ROUTE_FAILED,
+                    operation="claude_code.mcp_startup",
+                    stage="agent",
+                    failure_reason="Claude Code did not connect the task's MCP servers: " + ", ".join(unconnected),
+                )
         items, run_metadata = ([], {})
         transcripts = None
         if artifacts is not None:
