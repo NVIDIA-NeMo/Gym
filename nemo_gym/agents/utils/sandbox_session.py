@@ -118,6 +118,8 @@ class SandboxCommand:
     """Harness argv, run under the bash process supervisor."""
 
     argv: list[str]
+    # Linux Python interpreter used to adopt and reap even descendants in their own process groups.
+    subreaper_python: str | None = None
 
 
 def shell_assignments(values: Mapping[str, str | Sequence[str] | Mapping[str, str]]) -> str:
@@ -491,6 +493,7 @@ class SandboxSession[Artifacts]:
             command_line = supervised_launch_command(
                 session_dir=self.session_dir,
                 command=command.argv,
+                subreaper_python=command.subreaper_python,
                 timeout=remaining,
                 cleanup_timeout=cleanup_timeout,
                 pausable=self.pausable,
@@ -996,7 +999,11 @@ class SandboxSession[Artifacts]:
         except TimeoutError as error:
             raise RuntimeError(f"{self.harness} launch outcome is unknown; termination deadline exceeded") from error
         except NgFailureEvent as error:
-            if is_harness_termination_failure(error):
+            if _provider_oom_killed(error) and self.execution_oom is None:
+                # The launch can return when the sandbox dies, so the stop may be the first exec the provider
+                # answers with the OOM confirmation. The harness was running then, so it is the execution's OOM.
+                self.execution_oom = error
+            elif is_harness_termination_failure(error):
                 self.termination_error = error
             raise
 

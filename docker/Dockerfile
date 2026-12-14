@@ -213,6 +213,8 @@ COPY --from=nemo-gym --chown=${RUNTIME_UID}:${RUNTIME_GID} \
 # Install the nemo-gym project itself along with the vllm and telemetry extras. The
 # worktree was created for the runtime UID in the base stage, so restore build ownership
 # before setuptools invokes Git.
+# pyproject.toml selects editable_mode=compat for nemo-gym in both this environment
+# and the seed below, so a checkout earlier on sys.path takes precedence.
 RUN chown root:root /opt/nemo-gym && \
     UV_LINK_MODE=symlink uv sync --locked --extra vllm --extra telemetry --extra dev --extra ray
 
@@ -331,6 +333,7 @@ RUN export HOME=/home/nemo-runtime \
         /opt/nemo-gym/results/.nonroot-write-probe \
         "${venv_site_packages}/.nonroot-write-probe" && \
     gym --help >/dev/null && \
+    python docker/check_import_precedence.py && \
     uv venv /opt/nemo-gym/cache/container-smoke && \
     /opt/nemo-gym/cache/container-smoke/bin/python -c \
         "import sys; assert sys.version_info[:2] == (3, 13)" && \

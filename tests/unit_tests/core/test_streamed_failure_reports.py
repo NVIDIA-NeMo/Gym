@@ -14,8 +14,8 @@ from nemo_gym.client.server_client import ServerClient
 from nemo_gym.core.failure_records import FailureBoundary
 from nemo_gym.core.failure_transport import FailureHeader, observe_failure
 from nemo_gym.core.typed_exceptions import NgFailureEvent
-from nemo_gym.models.anthropic_converter import ANTHROPIC_PING_SSE
 from nemo_gym.models.base_responses_api_model import BaseResponsesAPIModelConfig
+from nemo_gym.models.streaming import is_keepalive_chunk
 from tests.unit_tests.models.test_chat_completions_streaming import _EchoChatModel
 from tests.unit_tests.models.test_responses_api_model_streaming import _EchoModel
 
@@ -89,11 +89,7 @@ def _keepalive_client(server, app) -> TestClient:
             # Release only after the real stream has sent its first keepalive.
             if message["type"] == "http.response.body":
                 body = message.get("body", b"")
-                if (
-                    b"response.in_progress" in body
-                    or body.startswith(b": keep-alive")
-                    or body == ANTHROPIC_PING_SSE.encode()
-                ):
+                if is_keepalive_chunk(body):
                     keepalive_sent.set()
 
         await app(scope, receive, send_and_release)

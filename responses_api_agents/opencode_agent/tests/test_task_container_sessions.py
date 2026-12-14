@@ -92,6 +92,61 @@ def test_request_settings_reach_the_session_provider(setup):
     assert sandbox.files[plugin] == (PACKAGE / REMAINING_CONTEXT_PLUGIN).read_text()
 
 
+def _model_options(agent, sandbox, request):
+    response, payload, _ = run_session(agent, sandbox, request=request)
+    assert response.status_code == 200, response.text
+    config = json.loads(payload["env"]["OPENCODE_CONFIG_CONTENT"])
+    return config["provider"]["nemo_gym"]["models"]["deepseek-flash"].get("options")
+
+
+def _effort_request(kwargs):
+    return {"input": "Fix the code", "metadata": {"chat_template_kwargs": json.dumps(kwargs)}}
+
+
+def test_a_task_s_reasoning_effort_overrides_the_configured_one(setup):
+    agent, sandbox = setup
+    configure_task_container(agent, reasoning_effort="high")
+    # Sent as chat reasoning_effort on every model call of the session, as the configured effort is.
+    assert _model_options(agent, sandbox, _effort_request({"reasoning_effort": "low"})) == {"reasoningEffort": "low"}
+
+
+@pytest.mark.parametrize("request_body", [{"input": "Fix the code"}, _effort_request({})])
+def test_a_task_without_an_effort_keeps_the_configured_one(setup, request_body):
+    agent, sandbox = setup
+    configure_task_container(agent, reasoning_effort="high")
+    assert _model_options(agent, sandbox, request_body) == {"reasoningEffort": "high"}
+
+
+def test_a_task_s_reasoning_effort_applies_without_a_configured_one(setup):
+    agent, sandbox = setup
+    configure_task_container(agent)
+    assert _model_options(agent, sandbox, _effort_request({"reasoning_effort": "max"})) == {"reasoningEffort": "max"}
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "not json",
+        json.dumps(["high"]),
+        json.dumps({"reasoning_effort": "low", "enable_thinking": False}),
+        json.dumps({"reasoning_effort": ""}),
+        json.dumps({"reasoning_effort": 3}),
+    ],
+)
+def test_other_task_chat_template_kwargs_are_refused(setup, value):
+    agent, sandbox = setup
+    configure_task_container(agent)
+    body = seed()
+    with TestClient(agent.setup_webserver()) as client:
+        created = client.post("/v1/agent_sessions", json=body.model_dump(mode="json"))
+        assert created.status_code == 200, created.text
+        response = client.post(ROLLOUT, json={"input": "Fix the code", "metadata": {"chat_template_kwargs": value}})
+        assert response.status_code == 422, response.text
+        assert "chat_template_kwargs" in response.text
+        client.post("/v1/agent_sessions/close", json=close_body(body.agent_session_id))
+    sandbox.launch.assert_not_awaited()
+
+
 def test_default_request_settings_keep_the_declared_limits(setup):
     agent, sandbox = setup
     response, payload, _ = run_session(agent, sandbox)

@@ -10,6 +10,7 @@ from dataclasses import dataclass
 
 from jsonschema import Draft202012Validator
 
+from nemo_gym.trajectory.row_media import require_inline_media
 from nemo_gym.trajectory.trajectory_record import NG_AGENT_OBSERVATIONS_KEY
 
 from .checks import SchemaCheck, SemanticCheck
@@ -1343,8 +1344,9 @@ def inspect_record(record: dict | None, *, source: str = "record", scope: Eviden
     """Validate designated fields; absent required input fails applicable checks.
 
     A row that keeps model-call requests by reference is refused with ``PayloadsUnresolved``: its empty requests
-    would read as failed request, media and previous-response checks. ``inspect_bundle`` resolves such rows from the
-    run's capture dir first.
+    would read as failed request, media and previous-response checks. ``content.media`` validates image data, so a
+    row that stores its images by reference (``row_media: reference``) is refused with ``RowMediaUnavailable``.
+    ``inspect_bundle`` resolves and restores such rows from the run first.
     """
     unresolved = unresolved_payload_refs(record)
     if unresolved:
@@ -1354,6 +1356,7 @@ def inspect_record(record: dict | None, *, source: str = "record", scope: Eviden
             "with the run's model_call_capture_dir, or resolve the rows first with "
             "nemo_gym.rollouts.resolve_model_call_payloads"
         )
+    require_inline_media(record, reader="Harness conformance (content.media)")
     inspector = Inspector(record, scope)
     inspector.model_calls()
     inspector.structure()
