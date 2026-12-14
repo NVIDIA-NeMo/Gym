@@ -255,15 +255,12 @@ def test_benchmark_config_is_discoverable_and_isolated() -> None:
 
 
 @pytest.mark.parametrize("config_name", ["litmus_agent", "litmus_agent_apptainer"])
-def test_training_sources_use_release_layout_and_combined_license(config_name: str) -> None:
+def test_standalone_verifier_registers_only_examples(config_name: str) -> None:
     config = OmegaConf.load(BENCHMARK_DIR.parents[1] / f"resources_servers/litmus_agent/configs/{config_name}.yaml")
-    dataset = DatasetConfig.model_validate(
-        OmegaConf.to_container(config.litmus_agent_agent.responses_api_agents.simple_agent.datasets[0])
-    )
-    assert dataset.source.repo_id == "nvidia/Nemotron-RL-litmus-bench-v0.2"
-    assert dataset.source.artifact_fpath == "train.jsonl"
-    assert dataset.jsonl_fpath == "resources_servers/litmus_agent/data/litmus-bench/train.jsonl"
-    assert dataset.license == "CC-BY-SA-4.0 AND LicenseRef-OpenMDW-1.1"
+    [data] = config.litmus_agent_agent.responses_api_agents.simple_agent.datasets
+    dataset = DatasetConfig.model_validate(OmegaConf.to_container(data))
+    assert dataset.type == "example"
+    assert dataset.jsonl_fpath == "resources_servers/litmus_agent/data/example.jsonl"
 
 
 SUBSET_PREPARERS = {
@@ -417,4 +414,6 @@ def test_training_config_binds_each_dataset_to_its_own_agent():
         [data] = resolved[agent].responses_api_agents[kind].datasets
         dataset = DatasetConfig.model_validate(OmegaConf.to_container(data))
         assert dataset.type == "train"
+        if name == "litmus-direct":
+            assert dataset.license == "CC-BY-SA-4.0 AND LicenseRef-OpenMDW-1.1"
         assert dataset.jsonl_fpath == f"benchmarks/litmus-bench/data/{name}_train.jsonl"
