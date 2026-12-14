@@ -154,7 +154,7 @@ A positive count starts a screen even with a single supplied checkpoint. The def
 
 ### Confirm the selected checkpoint
 
-How much of C’s observed gain repeats? Keep C fixed and collect fresh repeats for both C and the same baseline. Pass those runs and the screening JSON to `compare`. The report reads the selection metric from the JSON. If a fresh run contains several agents, choose the recorded agent name with `--baseline-agent` or `--candidate-agents`.
+How much of C’s observed gain repeats? Keep C fixed and collect fresh repeats for both C and the same baseline. Pass those runs and the screening JSON to `compare`. The report reads the selection metric from the JSON. If a fresh run contains several agents, choose that run’s agent name with `--baseline-agent` or `--candidate-agents`.
 
 ```bash
 gym eval compare \
@@ -166,7 +166,7 @@ gym eval compare \
 
 Both deltas are candidate minus baseline. **Drop** is screening delta minus confirmation delta. If C’s reward gain falls from **+2.9** to **+1.0 points**, the drop is **+1.9 points**. For a metric you minimize, a smaller advantage gives a negative drop. For example, a reduction of 12 tokens at screening and 5 tokens at confirmation gives **−12 − (−5) = −7 tokens**.
 
-The JSON stores these values in `confirmation.screening_delta`, `confirmation.confirmation_delta` and `confirmation.drop`. NeMo Gym checks resolved paths for reused screening inputs. Copying a run to another path still reuses its repeats.
+The JSON stores these values in `confirmation.screening_delta`, `confirmation.confirmation_delta` and `confirmation.drop`. NeMo Gym checks resolved paths for reused screening inputs. A copy at a different path can pass this check while reusing the same repeats.
 
 ## Read the Report
 
