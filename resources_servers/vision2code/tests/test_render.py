@@ -379,6 +379,7 @@ def remote_sandbox(monkeypatch):
     class RemoteSandbox:
         snapshot = "/tmp/vision2code-output-abc_123/output.png"
         chown_code = 0
+        output = None
 
         def __init__(self, provider, spec):
             self.provider, self.spec = provider, spec
@@ -398,7 +399,7 @@ def remote_sandbox(monkeypatch):
             if "launcher.py" in command:
                 return SandboxExecResult("rendered", "", 0)
             info = {"exists": True, "regular": True, "readable": True, "bytes": 100, "path": self.snapshot}
-            return SandboxExecResult(json.dumps(info), "", 0)
+            return SandboxExecResult(json.dumps(self.output or info), "", 0)
 
         async def download(self, remote_path, local_path):
             self.downloads.append(remote_path)
@@ -499,10 +500,21 @@ def test_snapshot_copies_a_regular_output_into_a_private_directory(tmp_path):
         (lambda path: None, {"exists": False, "path": None}),
         (lambda path: path.symlink_to("/etc/hostname"), {"exists": True, "readable": False, "path": None}),
         (lambda path: os.mkfifo(path), {"exists": True, "regular": False, "path": None}),
+        (lambda path: path.mkdir(), {"exists": True, "regular": False, "path": None}),
         (lambda path: path.write_bytes(b"x" * 11), {"exists": True, "regular": True, "bytes": 11, "path": None}),
     ],
-    ids=["missing", "symlink", "fifo", "oversized"],
+    ids=["missing", "symlink", "fifo", "directory", "oversized"],
 )
 def test_snapshot_refuses_what_it_must_not_copy(tmp_path, make, expected):
     info = _snapshot(tmp_path, make, limit=10)
     assert {key: info[key] for key in expected} == expected
+
+
+@pytest.mark.asyncio
+async def test_remote_render_scores_a_directory_output_as_invalid(remote_sandbox, tmp_path):
+    # The program's own output, not the infrastructure, so verify() scores it and does not mask it.
+    cls, instances = remote_sandbox
+    cls.output = {"exists": True, "regular": False, "readable": True, "bytes": 0, "path": None}
+    result = await remote_attempt(tmp_path)
+    assert result.status == "invalid_output"
+    assert instances[0].downloads == []

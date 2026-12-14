@@ -51,16 +51,19 @@ except OSError:
     info["exists"] = True
 else:
     info.update(exists=True, readable=True)
-    with os.fdopen(fd, "rb") as source:
-        info["regular"] = stat.S_ISREG(os.fstat(source.fileno()).st_mode)
-        if info["regular"]:
+    # Check the type before os.fdopen(), which raises IsADirectoryError for a directory.
+    info["regular"] = stat.S_ISREG(os.fstat(fd).st_mode)
+    if not info["regular"]:
+        os.close(fd)
+    else:
+        with os.fdopen(fd, "rb") as source:
             data = source.read(limit + 1)
-            info["bytes"] = len(data)
-            if len(data) <= limit:
-                path = os.path.join(tempfile.mkdtemp(prefix="vision2code-output-", dir="/tmp"), "output.png")
-                with open(path, "xb") as target:
-                    target.write(data)
-                info["path"] = path
+        info["bytes"] = len(data)
+        if len(data) <= limit:
+            path = os.path.join(tempfile.mkdtemp(prefix="vision2code-output-", dir="/tmp"), "output.png")
+            with open(path, "xb") as target:
+                target.write(data)
+            info["path"] = path
 print(json.dumps(info))
 """
 SNAPSHOT_PATH = re.compile(r"/tmp/vision2code-output-[A-Za-z0-9_]+/output\.png")

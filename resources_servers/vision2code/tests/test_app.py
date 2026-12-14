@@ -490,6 +490,11 @@ def test_opensandbox_renderer_takes_a_registry_image(setup):
         ({"docker": {}}, "registry.example/render:1", "Enroot or OpenSandbox"),
         ({"enroot": {}}, "registry.example/render:1", "absolute local .sqsh"),
         ({"enroot": {"exec": {"default_mounts": ["/:/host"]}}}, "/image.sqsh", "Enroot create"),
+        (
+            {"opensandbox": {"networking": {"enforces_network_policy": False}}},
+            "registry.example/render:1",
+            "enforces_network_policy",
+        ),
     ],
 )
 def test_named_renderer_block_gets_the_inline_checks(setup, block, image, error):
@@ -503,6 +508,28 @@ def test_named_renderer_block_gets_the_inline_checks(setup, block, image, error)
     else:
         with pytest.raises(ValueError, match=error):
             server._renderer()
+
+
+def test_inline_opensandbox_renderer_takes_default_metadata(setup):
+    server, *_ = setup
+    values = server.config.model_dump()
+    values.update(
+        sandbox_provider={"opensandbox": {"connection": {}}, "default_metadata": {"team": "rl"}},
+        sandbox_image="registry.example/render:1",
+    )
+    server.config = app.Vision2CodeConfig.model_validate(values)
+    assert server._renderer() == ({"opensandbox": {"connection": {}}}, {"team": "rl"})
+
+
+def test_inline_opensandbox_renderer_needs_network_policy_enforcement(setup):
+    server, *_ = setup
+    values = server.config.model_dump()
+    values.update(
+        sandbox_provider={"opensandbox": {"networking": {"enforces_network_policy": False}}},
+        sandbox_image="registry.example/render:1",
+    )
+    with pytest.raises(ValidationError, match="enforces_network_policy"):
+        app.Vision2CodeConfig.model_validate(values)
 
 
 def test_inline_enroot_renderer_keeps_no_metadata(setup):

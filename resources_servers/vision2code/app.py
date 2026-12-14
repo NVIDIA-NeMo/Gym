@@ -96,7 +96,8 @@ class Vision2CodeConfig(BaseResourcesServerConfig):
         if self.reference_root is not None and not Path(self.reference_root).is_absolute():
             raise ValueError("reference_root must be an absolute directory")
         if isinstance(self.sandbox_provider, dict):
-            validate_renderer_provider(self.sandbox_provider, self.sandbox_image)
+            # Check the provider block without its reserved keys, such as ``default_metadata``, as a named block is.
+            validate_renderer_provider(resolve_provider_config(self.sandbox_provider), self.sandbox_image)
         elif not self.sandbox_image:
             raise ValueError("sandbox_image must name the renderer image")
         return self
@@ -105,7 +106,13 @@ class Vision2CodeConfig(BaseResourcesServerConfig):
 def validate_renderer_provider(provider: dict[str, dict], image: str) -> None:
     """Refuse a renderer that would run submitted code without isolation and without network access denied."""
     if set(provider) == {"opensandbox"}:
-        # render() runs the program as an unprivileged user with a deny-all egress policy of its own.
+        # render() runs the program as an unprivileged user with a deny-all egress policy of its own. Only a deployment
+        # that declares packet-level enforcement applies that policy.
+        from nemo_gym.sandbox.providers.opensandbox.provider import OpenSandboxProvider
+
+        capabilities = OpenSandboxProvider.capabilities_for_config(provider["opensandbox"] or {})
+        if "no_network" not in capabilities.network_rules:
+            raise ValueError("vision2code renders in OpenSandbox only with networking.enforces_network_policy: true")
         if not image:
             raise ValueError("sandbox_image must name the renderer image")
         return
