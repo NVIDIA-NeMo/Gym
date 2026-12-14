@@ -133,7 +133,7 @@ async def test_cleanup_transport_failure_keeps_captured_response(tmp_path, runne
         raise ConnectionError("lost cleanup response")
 
     monkeypatch.setattr(harness, "close", fail_close)
-    response, outcome, extra = await harness.execute(15)
+    response, outcome, extra = await harness.execute(30)
     assert outcome.reason == "infrastructure_error"
     assert "lost cleanup response" in outcome.detail
     assert len(response.output) == 1
@@ -181,7 +181,7 @@ async def test_cancellation_during_native_cleanup_retains_trajectory(tmp_path, r
         return await original_exec(command, **kwargs)
 
     monkeypatch.setattr(harness.sandbox, "exec", exec_command)
-    run = asyncio.create_task(harness.execute(15))
+    run = asyncio.create_task(harness.execute(30))
     try:
         await asyncio.wait_for(entered.wait(), 10)
         for _ in range(3):

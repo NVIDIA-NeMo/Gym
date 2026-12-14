@@ -59,8 +59,7 @@ jobs:
     needs: select
     if: needs.select.outputs.harnesses != '' && needs.select.outputs.harnesses != '[]'
     runs-on: ubuntu-latest
-    # Covers the step limits below: 12 for installation, 10 for tests, 15 for the scenario suite.
-    timeout-minutes: 40
+    timeout-minutes: 35
     container: ${{ matrix.container }}
     strategy:
       fail-fast: false
@@ -116,12 +115,12 @@ jobs:
           } 2>&1 | tee "$RESULTS/setup.log"
           echo "$NPM_CONFIG_PREFIX/bin" >> "$GITHUB_PATH"
       - name: Validate probes, checker, and adapter
-        # The largest harness test suites take more than five minutes on a hosted runner.
-        timeout-minutes: 10
+        timeout-minutes: 5
         env:
           HARNESS: ${{ matrix.harness }}
         run: |
-          .venv/bin/python -m pytest -o addopts= --import-mode=importlib -q \
+          # The largest adapter suites take more than five minutes on one worker.
+          .venv/bin/python -m pytest -o addopts= --import-mode=importlib -q -n 4 \
             scripts/harness_conformance/tests tests/unit_tests/tooling/test_check_suite_artifacts.py \
             tests/unit_tests/rollouts/harness_capabilities \
             "responses_api_agents/${HARNESS}_agent/tests" 2>&1 | tee "$RESULTS/tests.log"
