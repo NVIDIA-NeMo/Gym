@@ -18,7 +18,6 @@ litmus = importlib.import_module("benchmarks.litmus-bench.prepare")
 def _source():
     return {
         "uuid": "example",
-        "dataset": "litmus_bench_v0.3",
         "question_family": "tier7_synclaw",
         "question_license": "CC-BY-SA-4.0",
         "method": "agentic",

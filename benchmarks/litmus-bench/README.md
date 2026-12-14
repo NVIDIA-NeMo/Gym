@@ -16,8 +16,8 @@ Select both benchmarks to evaluate the full release. For training data, see
 | Tier 5 ADME comparison | `tier5_admet_comparison` | 100 | `config_adme_comparison.yaml` |
 | Tier 7 | `tier7_synclaw` | 1,000 | `config_tier7.yaml` |
 
-Gym uses each question's `uuid` as its `task_id` and routes it to the configured
-agent. For direct answers, Gym reads `output_regex` and the optional `match`
+Gym sets `dataset` to `litmus_bench_v0.3` and copies each question's `uuid` to
+`task_id` during preparation. For direct answers, Gym reads `output_regex` and the optional `match`
 rule from `task_config`. For Tier 7, it uses the target, tool exclusions and
 budgets in `task_config` to build the agent context and check the published
 messages. `metadata` records provenance.

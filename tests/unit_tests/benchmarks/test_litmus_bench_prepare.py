@@ -11,7 +11,6 @@ prepare = importlib.import_module("benchmarks.litmus-bench.prepare")
 def test_prepared_rows_carry_the_source_uuid_as_task_id() -> None:
     source = [
         {
-            "dataset": "litmus_bench",
             "question_family": "tier5_admet_direct",
             "question_license": "OpenMDW-1.1",
             "responses_create_params": {"input": [{"role": "user", "content": "Answer: number"}]},

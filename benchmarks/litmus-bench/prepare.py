@@ -26,12 +26,12 @@ HF_DATASET = "nvidia/Nemotron-RL-litmus-bench-v0.3"
 RELEASE_FILE = (
     "validation.jsonl",
     3056,
-    "245d77151e003b87eee02851bc242e4528590407b1fac6ef440edf75e39e452f",  # pragma: allowlist secret
+    "4b7e088d624ef1da72ca0603cd0746e732209cc507678fd6959ec86d01d705e6",  # pragma: allowlist secret
 )
 TRAIN_FILE = (
     "train.jsonl",
     94335,
-    "db68489bc6b295476f68aa799dbda1948374833db85e5ff108be60fd592cfdb6",  # pragma: allowlist secret
+    "7da1ed4ae78a5e134f15b9fd0591ea20c1acd247fd7e99ae82ff0b298e3b2f7b",  # pragma: allowlist secret
 )
 TIER7 = "tier7_synclaw"
 TRAIN_COUNTS = {
@@ -51,7 +51,6 @@ SUBSET_FAMILIES = {
 }
 REQUIRED_FIELDS = frozenset(
     {
-        "dataset",
         "question_license",
         "responses_create_params",
         "expected_answer",
@@ -141,7 +140,7 @@ def _validate_row(row: Mapping[str, Any], row_number: int) -> None:
     if row["answer_type"] == "bool" and expected_answer not in {0, 1}:
         raise _row_error(row_number, "bool expected_answer must be 0 or 1")
 
-    for field in ("dataset", "question_license", "property", "question_family"):
+    for field in ("question_license", "property", "question_family"):
         if not isinstance(row[field], str) or not row[field]:
             raise _row_error(row_number, f"{field} must be a non-empty string")
     if not isinstance(config.get("output_regex"), str) or not config["output_regex"]:
@@ -203,6 +202,7 @@ def _validated_rows(
         seen_uuids.add(uuid)
         family = row["question_family"]
         counts[family] += 1
+        row["dataset"] = "litmus_bench_v0.3"
         row["task_id"] = uuid
         yield row
     if counts.total() != expected_rows:

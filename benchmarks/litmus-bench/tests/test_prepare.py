@@ -27,7 +27,6 @@ CONFIG_FPATH = BENCHMARK_DIR / "config.yaml"
 
 def _source_row(*, uuid: str = "litmus-1", answer: float | str = 1.9231974) -> dict:
     return {
-        "dataset": "litmus_bench",
         "question_family": "tier5_admet_direct",
         "question_license": "OpenMDW-1.1",
         "responses_create_params": {"input": [{"role": "user", "content": "Predict the property. Answer: number"}]},
@@ -94,7 +93,7 @@ def test_prepare_downloads_release_and_preserves_scoring_and_provenance(monkeypa
     )
     prepared = [json.loads(line) for line in first_content.splitlines()]
     for source, result in zip(rows, prepared):
-        expected = source | source["task_config"] | {"task_id": source["uuid"]}
+        expected = source | source["task_config"] | {"task_id": source["uuid"], "dataset": "litmus_bench_v0.3"}
         assert result == expected
     assert prepared[0]["expected_answer"] == 1.9231974
     assert "match" not in prepared[1]
@@ -298,7 +297,7 @@ def test_subset_filters_by_family_and_preserves_rows_without_match(monkeypatch, 
     )
     for subset, source in [("direct", direct), ("comparison", comparison)]:
         output = prepare_module.prepare(subset=subset)
-        expected = source | source["task_config"] | {"task_id": source["uuid"]}
+        expected = source | source["task_config"] | {"task_id": source["uuid"], "dataset": "litmus_bench_v0.3"}
         assert json.loads(output.read_text()) == expected
         assert prepare_module.is_prepared_data_current(output)
 
