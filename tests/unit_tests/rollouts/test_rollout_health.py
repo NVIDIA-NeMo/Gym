@@ -4746,6 +4746,8 @@ def test_rollouts_are_counted_by_the_failure_kind_in_their_agent_outcome(tmp_pat
         # Neither a malformed outcome nor an unregistered kind is counted as a kind.
         {"status": "failed", "metadata": _agent_outcome("agent_timeout", status_code=500)},
         {"status": "failed", "metadata": _agent_outcome("not_a_registered_kind")},
+        # An agent that cannot determine the cause states `unknown`, which is counted like a registered kind.
+        {"status": "failed", "metadata": _agent_outcome("unknown")},
     ]
     rows = [
         (_ended(_record(t, 0, refs=[{"model_call_id": f"c{t}"}]), ending), [_call(model_call_id=f"c{t}")])
@@ -4755,8 +4757,8 @@ def test_rollouts_are_counted_by_the_failure_kind_in_their_agent_outcome(tmp_pat
     result = run_health_checks(_write_fixture(tmp_path, rows), output_dir=tmp_path / "report", workers=1)
 
     assert json.loads(result.summary_path.read_text())["run"]["stats"]["agent_outcomes"] == {
-        "rollouts": 11,
-        "reported": 6,
+        "rollouts": 12,
+        "reported": 7,
         "ended_on_limit": {
             "total": 5,
             "agent_limit": 1,
@@ -4764,7 +4766,7 @@ def test_rollouts_are_counted_by_the_failure_kind_in_their_agent_outcome(tmp_pat
             "model_context_limit": 1,
             "model_output_limit": 1,
         },
-        "other_failure_kinds": {"model_request_error": 1},
+        "other_failure_kinds": {"model_request_error": 1, "unknown": 1},
     }
 
 
