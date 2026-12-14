@@ -43,10 +43,13 @@ directly::
 import argparse
 import json
 import logging
+import os
+from collections import deque
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import nullcontext
 from multiprocessing import current_process, get_context
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Any
 
 import tiktoken
 from datasets import load_dataset
@@ -58,9 +61,25 @@ DATA_DIR = BENCHMARK_DIR / "data"
 DEFAULT_OUTPUT_FPATH = DATA_DIR / "mrcr_benchmark.jsonl"
 
 DEFAULT_TOKENIZER_NAME = "o200k_base"
-DEFAULT_MAX_CONTEXT_TOKENS: Optional[int] = None  # no filter by default
-_worker_token_counter: Optional[Callable[[str], int]] = None
-_worker_tokenizer_name: Optional[str] = None
+DEFAULT_MAX_CONTEXT_TOKENS: int | None = None  # no filter by default
+# Each spawned worker loads its own tokenizer, so bound the default to stay within
+# modest memory budgets (e.g. login nodes) on high-core hosts.
+MAX_DEFAULT_NUM_WORKERS = 8
+_worker_token_counter: Callable[[str], int] | None = None
+_worker_tokenizer_name: str | None = None
+_worker_max_context_tokens: int | None = None
+
+
+def default_num_workers() -> int:
+    """Return a bounded default worker count respecting CPU affinity and host memory."""
+    available: int | None = None
+    if hasattr(os, "process_cpu_count"):
+        available = os.process_cpu_count()
+    if available is None and hasattr(os, "sched_getaffinity"):
+        available = len(os.sched_getaffinity(0))
+    if available is None:
+        available = os.cpu_count()
+    return max(1, min(available or 1, MAX_DEFAULT_NUM_WORKERS))
 
 
 def _build_token_counter(tokenizer_name: str) -> Callable[[str], int]:
@@ -79,22 +98,36 @@ def _build_token_counter(tokenizer_name: str) -> Callable[[str], int]:
         return lambda text: len(hf_tokenizer.encode(text, add_special_tokens=False))
 
 
-def _count_message_tokens(messages: list[dict], count_one: Callable[[str], int]) -> int:
+def _count_message_tokens(
+    messages: list[dict],
+    count_one: Callable[[str], int],
+    *,
+    max_tokens: int | None = None,
+) -> int:
     """Sum tokens across every message's ``content`` field.
 
     Matches the per-message summing used by ``nemo_skills/dataset/mrcr/prepare.py``
-    and the official openai/mrcr grading setup.
+    and the official openai/mrcr grading setup. When ``max_tokens`` is set, stops
+    once the running sum exceeds the limit so over-cap rows skip remaining turns.
     """
-    return sum(count_one(m["content"]) for m in messages)
+    total = 0
+    for message in messages:
+        total += count_one(message["content"])
+        if max_tokens is not None and total > max_tokens:
+            break
+    return total
 
 
-def _initialize_worker(tokenizer_name: str) -> None:
-    global _worker_token_counter, _worker_tokenizer_name
+def _initialize_worker(tokenizer_name: str, max_context_tokens: int | None = None) -> None:
+    global _worker_token_counter, _worker_tokenizer_name, _worker_max_context_tokens
+    # Avoid Rust tokenizer thread pools oversubscribing CPUs across worker processes.
+    os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
     _worker_token_counter = None
     _worker_tokenizer_name = tokenizer_name
+    _worker_max_context_tokens = max_context_tokens
 
 
-def _prepare_entry(entry: dict) -> dict:
+def _prepare_entry(entry: dict) -> dict | None:
     global _worker_token_counter
     if _worker_token_counter is None:
         if _worker_tokenizer_name is None:
@@ -103,23 +136,49 @@ def _prepare_entry(entry: dict) -> dict:
         # repeatedly killing and respawning pool initializers.
         _worker_token_counter = _build_token_counter(_worker_tokenizer_name)
     messages = json.loads(entry["prompt"])
+    n_tokens = _count_message_tokens(messages, _worker_token_counter, max_tokens=_worker_max_context_tokens)
+    if _worker_max_context_tokens is not None and n_tokens > _worker_max_context_tokens:
+        return None
     return {
         "responses_create_params": {"input": messages},
         "expected_answer": entry["answer"],
         "random_string_to_prepend": entry["random_string_to_prepend"],
         "n_needles": entry["n_needles"],
-        "n_tokens": _count_message_tokens(messages, _worker_token_counter),
+        "n_tokens": n_tokens,
     }
+
+
+def _iter_prepared_entries(pool: Any, dataset: Iterable[dict], max_in_flight: int) -> Iterator[dict | None]:
+    """Submit at most ``max_in_flight`` rows at a time while preserving source order."""
+    pending: deque[Any] = deque()
+    entries = iter(dataset)
+    for _ in range(max_in_flight):
+        try:
+            entry = next(entries)
+        except StopIteration:
+            break
+        pending.append(pool.apply_async(_prepare_entry, (entry,)))
+    while pending:
+        result = pending.popleft().get()
+        try:
+            entry = next(entries)
+        except StopIteration:
+            pass
+        else:
+            pending.append(pool.apply_async(_prepare_entry, (entry,)))
+        yield result
 
 
 def prepare(
     tokenizer_name: str = DEFAULT_TOKENIZER_NAME,
-    max_context_tokens: Optional[int] = DEFAULT_MAX_CONTEXT_TOKENS,
+    max_context_tokens: int | None = DEFAULT_MAX_CONTEXT_TOKENS,
     output_fpath: Path = DEFAULT_OUTPUT_FPATH,
     *,
-    num_workers: int = 1,
+    num_workers: int | None = None,
 ) -> Path:
     """Prepare rows in source order with one tokenizer per worker process."""
+    if num_workers is None:
+        num_workers = default_num_workers()
     if type(num_workers) is not int or num_workers < 1:
         raise ValueError("num_workers must be a positive integer")
     if num_workers > 1 and current_process().daemon:
@@ -132,21 +191,31 @@ def prepare(
     output_fpath.parent.mkdir(parents=True, exist_ok=True)
 
     dataset = load_dataset("openai/mrcr", split="train")
-    if num_workers == 1:
-        _initialize_worker(tokenizer_name)
+    total_rows = len(dataset)
+    effective_workers = min(num_workers, total_rows) if total_rows > 0 else 1
+    if effective_workers == 1:
+        _initialize_worker(tokenizer_name, max_context_tokens)
     # Spawn avoids inheriting initialized tokenizer thread pools from a caller.
     workers = (
-        get_context("spawn").Pool(num_workers, initializer=_initialize_worker, initargs=(tokenizer_name,))
-        if num_workers > 1
+        get_context("spawn").Pool(
+            effective_workers,
+            initializer=_initialize_worker,
+            initargs=(tokenizer_name, max_context_tokens),
+        )
+        if effective_workers > 1
         else nullcontext()
     )
 
     kept = 0
     skipped_tokens = 0
     with workers as pool, output_fpath.open("w", encoding="utf-8") as fout:
-        samples = pool.imap(_prepare_entry, dataset, chunksize=1) if pool else map(_prepare_entry, dataset)
-        for sample in tqdm(samples, total=len(dataset), desc="Preparing MRCR"):
-            if max_context_tokens is not None and sample["n_tokens"] > max_context_tokens:
+        samples = (
+            _iter_prepared_entries(pool, dataset, max_in_flight=effective_workers * 2)
+            if pool
+            else map(_prepare_entry, dataset)
+        )
+        for sample in tqdm(samples, total=total_rows, desc="Preparing MRCR"):
+            if sample is None:
                 skipped_tokens += 1
                 continue
 
@@ -161,7 +230,7 @@ def prepare(
     return output_fpath
 
 
-def _parse_args() -> argparse.Namespace:
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--tokenizer_name",
@@ -185,9 +254,14 @@ def _parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--num_workers",
+        "--num-workers",
+        dest="num_workers",
         type=int,
-        default=1,
-        help="Tokenizer worker processes; output retains source order. Default: 1",
+        default=None,
+        help=(
+            "Tokenizer worker processes; output retains source order. "
+            f"Default: min(available CPUs, {MAX_DEFAULT_NUM_WORKERS})"
+        ),
     )
     parser.add_argument(
         "--output_fpath",
@@ -195,7 +269,7 @@ def _parse_args() -> argparse.Namespace:
         default=DEFAULT_OUTPUT_FPATH,
         help=f"Output JSONL path. Default: {DEFAULT_OUTPUT_FPATH}",
     )
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
 if __name__ == "__main__":
