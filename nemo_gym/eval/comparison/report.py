@@ -205,9 +205,12 @@ def _selection_lines(result: ComparisonResult, *, markdown: bool = False) -> lis
         for index in selection.excluded_indices:
             reason = selection.candidates[index].exclusion_reason or f"No finite {selection.metric} score."
             lines.append(f"Excluded {checkpoint(index)}: {reason}")
-    if value.expected_selection_bias is None and selection.missing_standard_error_indices:
-        missing = ", ".join(checkpoint(index) for index in selection.missing_standard_error_indices)
-        lines.append(f"Bias unavailable. Missing standard error for {selection.metric}: {missing}.")
+    if value.expected_selection_bias is None:
+        if selection.missing_standard_error_indices:
+            missing = ", ".join(checkpoint(index) for index in selection.missing_standard_error_indices)
+            lines.append(f"Bias unavailable. Missing standard error for {selection.metric}: {missing}.")
+        else:
+            lines.append("Bias unavailable. The estimate exceeds the floating-point range in this metric's units.")
     lines.append(
         "The bias estimates the selected checkpoint’s average error across screens assuming equal true scores "
         "and independent normal errors. The Welch interval treats the winner as fixed. Confirm the observed delta "

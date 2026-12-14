@@ -1058,11 +1058,6 @@ class TestComparisonConfig:
             ({"maximize": "reward", "minimize": "latency"}, "only one of --maximize or --minimize"),
             ({"maximize": "reward", "candidate_rollouts_jsonl_fpaths": [[]]}, "candidate_rollouts_jsonl_fpaths"),
             ({"maximize": " "}, "maximize"),
-            ({"selection_simulation_seed": 7}, "require multiple screened checkpoints"),
-            ({"all_candidates": True, "selection_simulation_trials": 500}, "require multiple screened checkpoints"),
-            ({"minimize": "latency", "selection_simulation_seed": 2**64}, "selection_simulation_seed"),
-            ({"minimize": "latency", "selection_simulation_trials": 0}, "selection_simulation_trials"),
-            ({"minimize": "latency", "selection_simulation_trials": True}, "selection_simulation_trials"),
             (
                 {"maximize": "r", "pooled_candidate_rollouts_jsonl_fpaths": ["c1", "c2"]},
                 "exactly one of --candidates or --candidate-runs",
@@ -1127,10 +1122,6 @@ class TestCliFlagTranslation:
                 "ambiguous_entry",
                 "--maximize",
                 "pass@1[avg-of-2]/accuracy",
-                "--selection-simulation-seed",
-                "0",
-                "--selection-simulation-trials",
-                "1000",
             ]
         )
         assert config.baseline_rollouts_jsonl_fpaths == ["base one", "001"]
@@ -1138,15 +1129,13 @@ class TestCliFlagTranslation:
         assert config.candidate_aggregate_metrics_fpaths == ["a.json", "b1.json", "b2.json", "c.json"]
         assert config.candidate_agent_names == ["ambiguous_entry"]
         assert config.maximize == "pass@1[avg-of-2]/accuracy"
-        assert (config.selection_simulation_seed, config.selection_simulation_trials) == (0, 1000)
 
-    def test_flat_candidates_and_simulation_defaults(self):
+    def test_minimize_metric_for_flat_candidates(self):
         config = self._config(
             ["eval", "compare", "--baseline", "b", "--candidates", "x,y", "--minimize", "latency_ms"]
         )
         assert config.candidate_groups == ["x", "y"]
         assert (config.selection_direction, config.selection_metric) == ("minimize", "latency_ms")
-        assert (config.selection_simulation_seed, config.selection_simulation_trials) == (7398, 100_000)
 
     @pytest.mark.parametrize("count", ["-1", "1.5", "true", str(2**64)])
     def test_candidates_without_runs_requires_nonnegative_integer(self, count):
@@ -1278,12 +1267,9 @@ class TestCliFlagTranslation:
         [("b.jsonl, c.jsonl", ["b.jsonl", "c.jsonl"]), ("[b,[c1,c2]]", ["b", ["c1", "c2"]])],
     )
     def test_multiple_candidates_default_to_highest_reward(self, paths, groups):
-        config = self._config(
-            ["eval", "compare", "--baseline", "a.jsonl", "--candidates", paths, "--selection-simulation-trials", "500"]
-        )
+        config = self._config(["eval", "compare", "--baseline", "a.jsonl", "--candidates", paths])
         assert config.candidate_groups == groups
         assert (config.selection_direction, config.selection_metric) == ("maximize", "mean/reward")
-        assert config.selection_simulation_trials == 500
 
     def test_report_format_and_agent_flags_translate(self):
         overrides = self._overrides(
@@ -2176,14 +2162,14 @@ def test_selection_cli_reports_one_metric_for_the_winner(
     assert selection["tied_indices"] == ([0, 1] if flag == "--maximize" else [])
     assert [entry["score"] for entry in selection["candidates"]] == [5, 5, 1.03125, None]
     assert selection["candidates"][0]["agents"] == ["first collection", "second collection"]
-    assert selection["simulation_seed"] == 7398
-    assert selection["simulation_trials"] == 100_000
+    assert "simulation_seed" not in selection
+    assert "simulation_trials" not in selection
 
     metrics = {row["metric"]: row["candidates"][0] for row in report["comparisons"][0]["metrics"]}
     assert metrics["score"]["delta"] == expected_delta
     # For three centered normal draws with SEs sqrt(2), 2 and 1, the expected maximum is half the expected range.
     expected_bias = (sqrt(6) + sqrt(3) + sqrt(5)) / (2 * sqrt(2 * pi))
-    assert metrics["score"]["expected_selection_bias"] == pytest.approx(sign * expected_bias, abs=0.015)
+    assert metrics["score"]["expected_selection_bias"] == pytest.approx(sign * expected_bias, rel=1e-10)
     assert "expected_selection_bias" not in metrics["other"]
     terminal = capsys.readouterr().out
     markdown = (output / "compare_report.md").read_text()

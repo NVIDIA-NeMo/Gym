@@ -13,14 +13,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from math import exp, expm1, pi, sqrt
+from math import exp, hypot, inf, pi, sqrt
 from pathlib import Path
-from statistics import fmean
 
-import numpy as np
 import pytest
 from scipy.integrate import quad
-from scipy.special import log_ndtr
+from scipy.special import ndtr, ndtri_exp
 
 from nemo_gym.config.config_types import ConfigError
 from nemo_gym.eval.comparison.report import render_key_metrics_tables, render_markdown
@@ -32,81 +30,41 @@ from tests.unit_tests.eval.test_comparison_pooling import METRIC, _entry, _write
 
 
 @pytest.mark.parametrize(("direction", "sign"), [("maximize", 1), ("minimize", -1)])
-def test_two_unequal_standard_errors_match_exact_normal_order_statistic(direction, sign):
-    # max(X,Y) = (X+Y+|X-Y|)/2, with X-Y normal of variance 3²+4².
-    estimate = expected_selection_bias([3, 4], direction=direction, seed=1901, trials=200_000)
-    assert estimate == pytest.approx(sign * 5 / sqrt(2 * pi), abs=0.025)
+@pytest.mark.parametrize("scale", [1e-200, 1.0, 1e200])
+def test_two_unequal_standard_errors_match_exact_normal_order_statistic(direction, sign, scale):
+    # max(X,Y) = (X+Y+|X-Y|)/2, with (X-Y)/scale normal of variance 3²+4².
+    estimate = expected_selection_bias([3 * scale, 4 * scale], direction=direction)
+    assert estimate / scale == pytest.approx(sign * 5 / sqrt(2 * pi), abs=1e-11)
 
 
-@pytest.mark.parametrize(("direction", "extreme"), [("maximize", np.max), ("minimize", np.min)])
-@pytest.mark.parametrize("without_runs", [0, 7])
-def test_small_screens_preserve_individual_seeded_draws(direction, extreme, without_runs):
-    observed = [1.0, 3.0]
-    scales = observed + [2.0] * without_runs
-    seed, trials = 7398, 1000
-    individual_errors = np.random.default_rng(seed).standard_normal((trials, len(scales))) * scales
-    expected = float(extreme(individual_errors, axis=1).sum()) / trials
-    assert (
-        expected_selection_bias(
-            observed,
-            direction=direction,
-            seed=seed,
-            trials=trials,
-            candidates_without_runs=without_runs,
-            imputed_standard_error=2.0 if without_runs else None,
-        )
-        == expected
-    )
+@pytest.mark.parametrize("small", [1e-300, 1e-5, 0.2])
+def test_three_unequal_standard_errors_resolve_the_narrow_pair(small):
+    # For three centered normal errors, E[max] is the sum of the three expected pairwise distances / 4.
+    expected = (sqrt(2) * small + 2 * hypot(1, small)) / (2 * sqrt(2 * pi))
+    assert expected_selection_bias([small, small, 1.0], direction="maximize") == pytest.approx(expected, abs=1e-11)
 
 
-@pytest.mark.parametrize(("direction", "sign"), [("maximize", 1), ("minimize", -1)])
-def test_large_screen_matches_integral_of_maximum_distribution(direction, sign):
-    # The high-variance observed competitor can beat the maximum of the imputed group.
-    scales = [1.0, 2.0, 20.0]
+@pytest.mark.parametrize(("scales", "expected"), [([7.0], 0.0), ([0.0, 0.0], 0.0), ([0.0, 3.0], 3 / sqrt(2 * pi))])
+def test_fixed_competitors_and_zero_standard_errors(scales, expected):
+    # With one random and one constant-zero error, only the positive half of the normal contributes.
+    assert expected_selection_bias(scales, direction="maximize") == pytest.approx(expected, abs=1e-11)
+
+
+def test_large_imputed_group_matches_its_maximum_quantile():
+    # For N imputed errors of SE 2 the maximum is G = 2 Φ⁻¹(exp(-T/N)), where T is Exp(1).
+    # Conditional on G=g, the maximum with an independent N(0,20²) has mean g Φ(g/20) + 20 φ(g/20).
     without_runs = 2**64 - 1
 
-    def log_cdf(x):
-        return sum(log_ndtr(x / scale) for scale in scales) + without_runs * log_ndtr(x / 2.0)
+    def conditional_mean(t):
+        g = 2 * ndtri_exp(-t / without_runs)
+        z = g / 20
+        return exp(-t) * (g * ndtr(z) + 20 * exp(-z * z / 2) / sqrt(2 * pi))
 
-    # E[M] = integral_0^infinity (P(M > x) - P(M < -x)) dx, with sign reversed for the minimum.
-    expected, _ = quad(lambda x: -expm1(log_cdf(x)) - exp(log_cdf(-x)), 0, np.inf)
-    estimate = expected_selection_bias(
-        scales,
-        direction=direction,
-        seed=7398,
-        trials=100_000,
-        candidates_without_runs=without_runs,
-        imputed_standard_error=2.0,
+    expected, _ = quad(conditional_mean, 0, inf, epsabs=1e-12, epsrel=1e-12)
+    actual = expected_selection_bias(
+        [20.0], direction="maximize", candidates_without_runs=without_runs, imputed_standard_error=2.0
     )
-    assert estimate == pytest.approx(sign * expected, abs=0.1)
-
-
-@pytest.mark.parametrize(("direction", "sign", "extreme"), [("maximize", 1, max), ("minimize", -1, min)])
-def test_unit_standard_errors_and_simulation_settings(tmp_path, direction, sign, extreme):
-    # For two repeat values 0 and 2, the mean has SE=1. The tied two-candidate bias is ±1/√π.
-    base, first, second = [_write_run(tmp_path, name, [_entry([0, 2])]) for name in ("b", "first", "second")]
-
-    def reported_bias(**settings):
-        config = ComparisonConfig(
-            baseline_rollouts_jsonl_fpath=base,
-            candidate_rollouts_jsonl_fpaths=[first, second],
-            **{direction: METRIC},
-            **settings,
-        )
-        result = build_comparison_result(config, "gym eval compare")
-        row = next(row for row in result.comparisons[0].metrics if row.metric == METRIC)
-        return row.candidates[0].expected_selection_bias
-
-    default = reported_bias()
-    assert default == pytest.approx(sign / sqrt(pi), abs=0.01)
-    assert default == reported_bias(selection_simulation_seed=7398)
-    # Calculate individual screens directly to check that both overrides reach the estimator.
-    for seed, trials in ((0, 7), (0, 13), (31, 13)):
-        rng = np.random.default_rng(seed)
-        expected = fmean(extreme(rng.normal(), rng.normal()) for _ in range(trials))
-        assert reported_bias(selection_simulation_seed=seed, selection_simulation_trials=trials) == pytest.approx(
-            expected
-        )
+    assert actual == pytest.approx(expected, rel=1e-11)
 
 
 def test_pooled_candidate_uses_all_repeats_and_skips_incomplete_metrics(tmp_path):
@@ -419,7 +377,7 @@ def test_all_candidates_report_bias_only_for_the_best_metric_and_keep_excluded_c
     assert metrics[0][METRIC].delta == 2
     assert metrics[0][METRIC].expected_selection_bias is None
     assert metrics[1][METRIC].delta == -1
-    assert metrics[1][METRIC].expected_selection_bias == pytest.approx(-1 / sqrt(pi), abs=0.01)
+    assert metrics[1][METRIC].expected_selection_bias == pytest.approx(-1 / sqrt(pi), abs=1e-11)
     assert metrics[2][METRIC] is None
     markdown = render_markdown(result)
     assert "## Candidate 3 (third) vs baseline (excluded from selection)" in markdown
@@ -496,16 +454,16 @@ def test_disjoint_metrics_in_one_pair_preserve_other_candidate_comparisons(tmp_p
 
 
 @pytest.mark.parametrize(
-    ("scores_and_ses", "expected_scales"),
+    ("scores_and_ses", "imputed_se", "expected_max"),
     [
-        pytest.param([(2, 5)], [5] * 8, id="only-winner"),
-        pytest.param([(6, 1), (2, 5)], [1, 5] + [3] * 6, id="two-supplied"),
-        pytest.param([(2, 1), (6, 9), (4, 2), (None, 100)], [1, 9, 2] + [2] * 5, id="three-with-scores"),
+        pytest.param([(2, 5)], 5, 7.11800153022639, id="only-winner"),
+        pytest.param([(6, 1), (2, 5)], 3, 4.56636428238014, id="two-supplied"),
+        pytest.param([(2, 1), (6, 9), (4, 2), (None, 100)], 2, 5.05322839877358, id="three-with-scores"),
     ],
 )
 @pytest.mark.parametrize(("direction", "extreme"), [("maximize", max), ("minimize", min)])
 def test_additional_candidates_use_median_competing_se_without_entering_the_ranking(
-    tmp_path, scores_and_ses, expected_scales, direction, extreme
+    tmp_path, scores_and_ses, imputed_se, expected_max, direction, extreme
 ):
     base = _write_run(tmp_path, "baseline", [_entry([0, 0])])
     paths = []
@@ -518,14 +476,11 @@ def test_additional_candidates_use_median_competing_se_without_entering_the_rank
         paths.append(_write_run(tmp_path, f"checkpoint{i}", [entry]))
     scores = [score for score, _ in scores_and_ses]
     eligible_scores = [score for score in scores if score is not None]
-    seed, trials = 817, 37
-    without_runs = len(expected_scales) - len(eligible_scores)
+    without_runs = 8 - len(eligible_scores)
     config = ComparisonConfig(
         baseline_rollouts_jsonl_fpath=base,
         candidate_rollouts_jsonl_fpaths=paths,
         candidates_without_runs=without_runs,
-        selection_simulation_seed=seed,
-        selection_simulation_trials=trials,
         **{direction: METRIC},
     )
     result = build_comparison_result(config, "gym eval compare")
@@ -535,14 +490,49 @@ def test_additional_candidates_use_median_competing_se_without_entering_the_rank
     assert selection.competed == len(eligible_scores)
     assert selection.excluded_indices == [i for i, score in enumerate(scores) if score is None]
     assert selection.candidates_without_runs == without_runs
-    assert selection.imputed_standard_error == expected_scales[-1]
-    # Draw each trial directly with its observed and substituted scales.
-    rng = np.random.default_rng(seed)
-    expected_bias = fmean(extreme(rng.normal(scale=expected_scales)) for _ in range(trials))
+    assert selection.imputed_standard_error == imputed_se
+    # Independent reference: integrate x against the maximum density, Σᵢ fᵢ(x) ∏ⱼ≠ᵢ Fⱼ(x),
+    # for the eight scales in each screen (five 2s are added for the last case).
+    expected_bias = expected_max if direction == "maximize" else -expected_max
     (candidate,) = result.candidates
     assert candidate.rollouts_jsonl_fpath == Path(paths[selection.winner_index])
     row = next(row for row in result.comparisons[0].metrics if row.metric == METRIC)
-    assert row.candidates[0].expected_selection_bias == pytest.approx(expected_bias)
+    assert row.candidates[0].expected_selection_bias == pytest.approx(expected_bias, abs=1e-10)
+
+
+@pytest.mark.parametrize(("without_runs", "expected"), [(1, 3 / (2 * sqrt(pi))), (30, None)])
+def test_extreme_finite_ses_preserve_winner_and_representable_bias(tmp_path, without_runs, expected):
+    # The median is 1e308, even though summing its two central values would overflow.
+    scale = 1e308
+
+    def write(name, score):
+        entry = {
+            "agent_ref": {"name": name},
+            "agent_metrics": {METRIC: score, f"se_across_repeats/{METRIC}": scale},
+            "repeat_level_metrics": [],
+        }
+        return _write_run(tmp_path, name, [entry])
+
+    base = write("baseline", 0.0)
+    paths = [write("low", 1.0), write("high", 2.0)]
+    result = build_comparison_result(
+        ComparisonConfig(
+            baseline_rollouts_jsonl_fpath=base,
+            candidate_rollouts_jsonl_fpaths=paths,
+            candidates_without_runs=without_runs,
+            maximize=METRIC,
+        ),
+        "gym eval compare",
+    )
+    assert result.selection.winner_index == 1
+    assert result.selection.imputed_standard_error == scale
+    metric = next(row for row in result.comparisons[0].metrics if row.metric == METRIC).candidates[0]
+    assert metric.delta == 2.0
+    if expected is None:
+        assert "expected_selection_bias" not in metric.model_dump()
+        assert "estimate exceeds the floating-point range" in render_markdown(result)
+    else:
+        assert metric.expected_selection_bias / scale == pytest.approx(expected, abs=1e-11)
 
 
 def test_no_default_score_explains_metric_override_and_can_show_all_pairs(tmp_path):

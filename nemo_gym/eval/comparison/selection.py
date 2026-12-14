@@ -14,14 +14,16 @@
 # limitations under the License.
 """Select a checkpoint by one metric and estimate the error introduced by that choice."""
 
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
-from math import isqrt
-from statistics import median
+from math import exp, expm1, isfinite, log, sqrt
+from statistics import mean
 from typing import Literal
 
 import numpy as np
-from scipy.special import ndtri_exp
+from scipy.integrate import quad
+from scipy.special import log_ndtr
 
 from nemo_gym.config.config_types import ConfigError
 from nemo_gym.config.global_config import ENVIRONMENT_SERVER_STAMP_KEY_NAME
@@ -34,9 +36,6 @@ from nemo_gym.eval.comparison.loading import (
 )
 from nemo_gym.eval.comparison.pooling import pool_loaded_runs
 from nemo_gym.eval.comparison.schema import CheckpointSelection, ComparisonConfig, RunFile, SelectionCandidate
-
-
-_MAX_NORMAL_DRAWS_PER_BATCH = 100_000
 
 
 def _checkpoint_agent(file: RunFile, selector: str | None, *, flags: str) -> str:
@@ -98,54 +97,54 @@ def expected_selection_bias(
     standard_errors: Sequence[float],
     *,
     direction: Literal["maximize", "minimize"],
-    seed: int,
-    trials: int,
     candidates_without_runs: int = 0,
     imputed_standard_error: float | None = None,
-) -> float:
-    """Estimate E[max_i s_i Z_i] (or E[min_i s_i Z_i]) in the selection metric's units.
+) -> float | None:
+    """Integrate the expected signed error of the checkpoint selected by this metric.
 
-    Each s_i is a checkpoint mean's estimated standard error, treated as fixed. In each trial
-    the Z_i are independent standard normal draws, representing a screen with equal true means.
-    The `candidates_without_runs` additional checkpoints share `imputed_standard_error`.
-    For a large group of N such checkpoints, sample their maximum directly. The maximum of N
-    independent standard normals has CDF Φ(x)^N, so its quantile at U is Φ⁻¹(exp(log(U)/N)).
-    Draw U uniformly on (0, 1) and multiply the result by the group's common standard error.
-    By symmetry the minimum has the distribution of the negative maximum. The returned average
-    is signed and subject to Monte Carlo error.
+    Under equal true scores, independent checkpoint errors are s_i Z_i, with estimated
+    standard errors s_i held fixed and standard normal Z_i. Their maximum M has CDF
+    F(x) = product_i Φ(x/s_i). Its expectation is the integral from zero to infinity of
+    1 - F(x) - F(-x). By symmetry the expected minimum is its negative. Both use the
+    selection metric's units. Return None if the result exceeds the finite float range.
+    A zero SE is a constant zero error.
+
+    Each additional checkpoint without runs contributes the same imputed SE to the product.
     """
     if len(standard_errors) + candidates_without_runs == 1:
         return 0.0
-    group_extreme_se = None
+    # In log probabilities, a group of n equal SEs needs one CDF multiplied by n.
+    counts = Counter(standard_errors)
     if candidates_without_runs:
         if imputed_standard_error is None:
             raise ValueError("An imputed standard error is required for checkpoints without runs.")
-        # With this width a square block of trials and checkpoints fits within the batch budget.
-        # Preserve the individual seeded draws for small screens. Sample larger groups as one extreme.
-        if len(standard_errors) + candidates_without_runs <= isqrt(_MAX_NORMAL_DRAWS_PER_BATCH):
-            standard_errors = tuple(standard_errors) + (imputed_standard_error,) * candidates_without_runs
-        else:
-            group_extreme_se = imputed_standard_error
-    rng = np.random.default_rng(seed)
-    extreme = np.max if direction == "maximize" else np.min
-    # Keep temporary storage bounded even for large trial counts.
-    batch_size = max(1, _MAX_NORMAL_DRAWS_PER_BATCH // len(standard_errors))
-    total = 0.0
-    for start in range(0, trials, batch_size):
-        count = min(batch_size, trials - start)
-        errors = rng.standard_normal((count, len(standard_errors)))
-        errors *= standard_errors
-        winners = extreme(errors, axis=1)
-        if group_extreme_se is not None:
-            # Keep log(U)/N before inversion: exp(log(U)/N) rounds to 1 for very large N.
-            uniform = np.maximum(rng.random(count), np.finfo(float).tiny)
-            missing_max = group_extreme_se * ndtri_exp(np.log(uniform) / candidates_without_runs)
-            if direction == "maximize":
-                winners = np.maximum(winners, missing_max)
-            else:
-                winners = np.minimum(winners, -missing_max)
-        total += float(winners.sum())
-    return total / trials
+        counts[imputed_standard_error] += candidates_without_runs
+    scale = max(counts)
+    if scale == 0:
+        return 0.0
+
+    # Work in units of the largest SE. For a zero SE, x / 0 = +∞ at every positive threshold:
+    # its upper CDF factor is one and its lower CDF factor is zero.
+    scales = np.asarray(list(counts), dtype=float) / scale
+    multiplicities = np.asarray(list(counts.values()), dtype=float)
+
+    def tail_area(log_x: float) -> float:
+        x = exp(log_x)
+        z = x / scales
+        above = -expm1(multiplicities @ log_ndtr(z))
+        below = exp(multiplicities @ log_ndtr(-z))
+        return x * (above - below)
+
+    # Integrate in log(x) so narrow transitions from smaller SEs are sampled too. Below ε
+    # the discarded area is at most ε; above the limit even K standard-normal tails sum to < ε area.
+    epsilon = np.finfo(float).eps
+    upper = sqrt(2 * log(sum(counts.values()) / epsilon))
+    with np.errstate(divide="ignore", over="ignore"):
+        area, _ = quad(tail_area, log(epsilon), log(upper), epsabs=1e-11, epsrel=1e-11)
+    bias = scale * area
+    if not isfinite(bias):
+        return None
+    return bias if direction == "maximize" else -bias
 
 
 @dataclass(frozen=True)
@@ -280,8 +279,6 @@ def select_checkpoint(
         candidates=records,
         winner_index=winner,
         tied_indices=tied if len(tied) > 1 else [],
-        simulation_seed=config.selection_simulation_seed,
-        simulation_trials=config.selection_simulation_trials,
         candidates_without_runs=config.candidates_without_runs,
     )
     if len(competed) + selection.candidates_without_runs == 1:
@@ -292,12 +289,13 @@ def select_checkpoint(
     # Only the missing checkpoints borrow an SE. Every observed competitor keeps its own.
     standard_errors = [record.standard_error for record in competed if record.standard_error is not None]
     if selection.candidates_without_runs:
-        selection.imputed_standard_error = median(standard_errors)
+        # mean() averages the one or two central values without overflowing on large finite SEs.
+        standard_errors.sort()
+        n = len(standard_errors)
+        selection.imputed_standard_error = mean(standard_errors[(n - 1) // 2 : n // 2 + 1])
     bias = expected_selection_bias(
         standard_errors,
         direction=direction,
-        seed=selection.simulation_seed,
-        trials=selection.simulation_trials,
         candidates_without_runs=selection.candidates_without_runs,
         imputed_standard_error=selection.imputed_standard_error,
     )

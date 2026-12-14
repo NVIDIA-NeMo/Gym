@@ -34,9 +34,6 @@ from nemo_gym.config.config_types import BaseNeMoGymCLIConfig
 ReportFormat = Literal["md", "json", "both"]
 _Nonblank = Annotated[str, Field(pattern=r"\S")]
 _RunGroup = Annotated[list[_Nonblank], Field(min_length=1)]
-_SimulationSeed = Annotated[int, Field(ge=0, le=2**64 - 1, strict=True)]
-_DEFAULT_SELECTION_SEED = 7398
-_DEFAULT_SELECTION_TRIALS = 100_000
 
 # An ordinary comparison has one candidate side. Additional checkpoints trigger selection.
 MAX_CANDIDATES = 1
@@ -132,18 +129,6 @@ class ComparisonConfig(BaseNeMoGymCLIConfig):
         default=None, description="Select the checkpoint with the highest metric value."
     )
     minimize: _Nonblank | None = Field(default=None, description="Select the checkpoint with the lowest metric value.")
-    selection_simulation_seed: _SimulationSeed = Field(
-        default=_DEFAULT_SELECTION_SEED,
-        exclude_if=lambda value: value == _DEFAULT_SELECTION_SEED,
-        description="Seed for the selection simulation.",
-    )
-    selection_simulation_trials: int = Field(
-        default=_DEFAULT_SELECTION_TRIALS,
-        gt=0,
-        strict=True,
-        exclude_if=lambda value: value == _DEFAULT_SELECTION_TRIALS,
-        description="Number of simulation trials used to estimate selection bias.",
-    )
 
     agent_name: Optional[str] = Field(
         default=None,
@@ -238,14 +223,6 @@ class ComparisonConfig(BaseNeMoGymCLIConfig):
     def _check_candidate_parallel_lists(self) -> "ComparisonConfig":
         if self.maximize is not None and self.minimize is not None:
             raise ValueError("Give only one of --maximize or --minimize.")
-        if self.selection_metric is None and self.model_fields_set & {
-            "selection_simulation_seed",
-            "selection_simulation_trials",
-        }:
-            raise ValueError(
-                "Selection simulation options require multiple screened checkpoints or an explicit "
-                "--maximize or --minimize metric."
-            )
         if (self.baseline_rollouts_jsonl_fpath is not None) == (self.baseline_rollouts_jsonl_fpaths is not None):
             raise ValueError("Give exactly one of --baseline or --baseline-runs.")
         if bool(self.candidate_rollouts_jsonl_fpaths) == (self.pooled_candidate_rollouts_jsonl_fpaths is not None):
@@ -447,8 +424,6 @@ class CheckpointSelection(BaseModel):
     candidates: list[SelectionCandidate]
     winner_index: int
     tied_indices: list[int]
-    simulation_seed: _SimulationSeed
-    simulation_trials: int = Field(gt=0)
 
     candidates_without_runs: int = Field(default=0, ge=0, exclude_if=lambda value: value == 0)
     imputed_standard_error: float | None = Field(
@@ -470,7 +445,7 @@ class CheckpointSelection(BaseModel):
     @computed_field
     @property
     def missing_standard_error_indices(self) -> list[int]:
-        """Competing checkpoints lacking the uncertainty needed for simulation."""
+        """Supplied competitors without an estimated standard error for their score."""
         return [
             i
             for i, candidate in enumerate(self.candidates)
