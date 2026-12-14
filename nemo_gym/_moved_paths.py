@@ -545,6 +545,19 @@ MOVED_NAMES: dict[str, dict[str, MovedPath]] = {
     },
     "nemo_gym.rollout_collection": {
         **_names("nemo_gym.artifacts.rollout_rows", "0.8.0", "_MODEL_CALL_PAYLOAD_KEYS _strip_capture_payloads"),
+        # rollout_collection imported these for routing code that moved to global_config.
+        **_names(
+            "nemo_gym.config.config_types",
+            "0.8.0",
+            "AgentWithoutEnvironmentServerError AmbiguousEnvironmentServerError",
+        ),
+        # Moved to global_config, and lost their leading underscore because other modules call them now.
+        "_environment_servers_by_agent": MovedPath(
+            new="nemo_gym.config.global_config:environment_servers_by_agent", since="0.8.0"
+        ),
+        "_environment_server_for_agent": MovedPath(
+            new="nemo_gym.config.global_config:environment_server_for_agent", since="0.8.0"
+        ),
         # Moved, and still imported by rollout_collection for its own use.
         **_names(
             "nemo_gym.artifacts.rollout_rows",
@@ -647,6 +660,11 @@ MOVED_NAMES: dict[str, dict[str, MovedPath]] = {
     "nemo_gym.chat_streaming": {
         # Split out of chat_streaming.
         **_names("nemo_gym.core.responses_api_types", "0.8.0", "SSE_KEEPALIVE"),
+    },
+    "nemo_gym._checkpoint.model": {
+        # _checkpoint.model imported these for code that moved out of it.
+        **_names("nemo_gym.core.responses_api_types", "0.8.0", "SSE_KEEPALIVE"),
+        **_names("nemo_gym.models.responses_streaming", "0.8.0", "is_responses_lifecycle_chunk"),
     },
     "nemo_gym.tasks.harbor.cli": {
         # Split out of cli.

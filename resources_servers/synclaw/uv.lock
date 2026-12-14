@@ -1057,7 +1057,7 @@ telemetry = [
 requires-dist = [
     { name = "nemo-gym", extras = ["dev"], editable = "../../" },
     { name = "nemo-gym", extras = ["telemetry"], marker = "extra == 'telemetry'", editable = "../../" },
-    { name = "synclaw", git = "https://github.com/NVIDIA-BioNeMo/SynClaw.git?rev=ca2efb6ca74be3b6288459b61964047c7f08f0e2" },
+    { name = "synclaw", git = "https://github.com/NVIDIA-BioNeMo/SynClaw.git?rev=94305897e50e05143842b01d10d1942b277b1f82" },
 ]
 provides-extras = ["telemetry"]
 
@@ -1817,7 +1817,7 @@ requires-dist = [
     { name = "devtools" },
     { name = "e2b", marker = "extra == 'sandbox'", specifier = ">=2.46.0,<2.51.0" },
     { name = "fastapi", specifier = "!=0.142.*" },
-    { name = "flashinfer-python", marker = "extra == 'vllm'", specifier = "==0.6.18" },
+    { name = "flashinfer-python", marker = "extra == 'vllm'", specifier = "==0.7.2.post1" },
     { name = "fonttools", specifier = ">=4.60.2" },
     { name = "gitpython", marker = "extra == 'wandb'", specifier = ">=3.2.1" },
     { name = "httptools" },
@@ -1867,7 +1867,7 @@ requires-dist = [
     { name = "urllib3", specifier = ">=2.8.0" },
     { name = "uvicorn" },
     { name = "uvloop" },
-    { name = "vllm", marker = "extra == 'vllm'", specifier = "==0.29.0" },
+    { name = "vllm", marker = "extra == 'vllm'", specifier = "==0.33.0" },
     { name = "wandb", marker = "extra == 'wandb'", specifier = ">=0.30.0" },
     { name = "yappi", specifier = ">=1.7.6" },
 ]
@@ -3250,8 +3250,8 @@ wheels = [
 
 [[package]]
 name = "synclaw"
-version = "0.1.0"
-source = { git = "https://github.com/NVIDIA-BioNeMo/SynClaw.git?rev=ca2efb6ca74be3b6288459b61964047c7f08f0e2#ca2efb6ca74be3b6288459b61964047c7f08f0e2" }
+version = "0.1.1"
+source = { git = "https://github.com/NVIDIA-BioNeMo/SynClaw.git?rev=94305897e50e05143842b01d10d1942b277b1f82#94305897e50e05143842b01d10d1942b277b1f82" }
 dependencies = [
     { name = "numpy" },
     { name = "rdkit" },

@@ -24,7 +24,8 @@ from nemo_gym.rollouts.health.types import (
     _AgentStep,
     _CallBindings,
 )
-from nemo_gym.trajectory.trajectory_record import TrajectoryRecord
+from nemo_gym.trajectory.row_media import row_media_stand_ins
+from nemo_gym.trajectory.trajectory_record import NG_TRAJECTORY_KEY, TrajectoryRecord
 
 
 CHECK_REGISTRY: tuple[CheckSpec, ...] = (
@@ -262,7 +263,9 @@ def _item_has_tool_call(item: Any) -> bool:
 
 
 def _canonical_trajectory(record: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
-    raw = record.get("ng_trajectory")
+    # Media a row references (row_media: reference) is compared by its digest, as inline media is by its URL: two
+    # different images are never the same conversation opening because both are null.
+    raw = row_media_stand_ins(record, (NG_TRAJECTORY_KEY,)).get(NG_TRAJECTORY_KEY)
     if raw is None:
         return None, None
     try:

@@ -308,7 +308,7 @@ Convert from source format to Gym JSONL using a conversion script. See [Data Con
 
 For single-turn benchmarks (model generates once, verify). Just reference `simple_agent` in YAML config.
 
-### Multi-turn correction agent (e.g. `proof_refinement_agent`)
+### Multi-turn correction agent
 
 For benchmarks where the model gets error feedback and retries:
 

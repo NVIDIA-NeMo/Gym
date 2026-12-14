@@ -67,7 +67,9 @@ Native episode failures preserve the producer's `failure_kind`, including an uns
 The terminal flag, stage, and partial-response diagnostics are retained. Nonterminal failures can retry the whole episode.
 Judge-only recovery re-judges a saved answer without regenerating it: at the end of a run, before the policy work of a resumed run and again at its end, and
 through `gym eval resubmit --recover` when only judge failures remain (a judge-only CPU job for a run that served its own
-model).
+model). The judge-only job settles the new grades into the run first and then recomputes the run's aggregate metrics from
+its rows. It does not aggregate its own re-verified output, so a resources server that aggregates only a complete set of
+rows cannot fail the job before it settles.
 Saved judge failures with complete responses support judge-only recovery through `--settle-into-source`.
 Built-in `judge_failsafe` results retain their saved answers without a reward;
 the collector accepts their two known legacy judge markers while rejecting other reserved result keys.

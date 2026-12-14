@@ -215,7 +215,7 @@ def host(monkeypatch, tmp_path):
         target.mkdir(parents=True)
         (target / "run_agent.py").write_text("")
 
-    monkeypatch.setattr(sandbox_python, "_run", run)
+    monkeypatch.setattr(sandbox_python, "_run_uv_install", run)
     return host
 
 
@@ -623,7 +623,7 @@ async def test_a_runtime_that_fails_its_check_is_replaced(task) -> None:
 async def test_a_runtime_that_fails_its_check_is_never_published(task) -> None:
     runtime = _runtime(task, import_check="import fake_harness, missing_dependency")
 
-    with pytest.raises(RuntimeError, match="No module named 'missing_dependency'"):
+    with pytest.raises(sandbox_python.SandboxPythonRequirementsError, match="No module named 'missing_dependency'"):
         await runtime.install(task.sandbox, timeout_s=60)
 
     assert os.listdir(runtime.directory) == ["home"]

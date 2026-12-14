@@ -35,7 +35,6 @@ from pydantic import TypeAdapter, ValidationError
 
 from nemo_gym.client.server_client import ServerClient
 from nemo_gym.core.responses_api_types import (
-    SSE_KEEPALIVE,
     NeMoGymChatCompletion,
     NeMoGymChatCompletionCreateParamsNonStreaming,
     NeMoGymResponse,
@@ -44,7 +43,6 @@ from nemo_gym.core.responses_api_types import (
     NeMoGymResponseReasoningInputItemForTraining,
     NeMoGymResponseReasoningItemForTraining,
 )
-from nemo_gym.models.anthropic_converter import ANTHROPIC_PING_SSE
 from nemo_gym.models.base_responses_api_model import (
     CONTEXT_LENGTH_EXCEEDED_ERROR_CODE,
     PROPAGATED_REFUSAL_CODE_ATTRIBUTE,
@@ -62,6 +60,7 @@ from nemo_gym.models.responses_streaming import (
     synthesize_responses_sse,
     validate_streaming_responses_params,
 )
+from nemo_gym.models.streaming import is_keepalive_chunk
 
 
 def _build_response(output: list) -> NeMoGymResponse:
@@ -1794,7 +1793,7 @@ class TestResponsesStreamKeepalive:
                 await asyncio.Event().wait()
             elif phase == "after_keepalive" and message["type"] == "http.response.body":
                 chunk = message.get("body", b"")
-                if chunk in (SSE_KEEPALIVE, ANTHROPIC_PING_SSE.encode()) or b"event: response.in_progress\n" in chunk:
+                if is_keepalive_chunk(chunk):
                     phase_reached.set()
 
         scope = {

@@ -98,7 +98,7 @@ from resources_servers.gdpval.judge_telemetry import JudgeTelemetrySink, classif
 from resources_servers.gdpval.judge_usage import empty_usage, estimated_cost_usd, merge_usage
 from resources_servers.gdpval.reference_files import download_reference_files
 from resources_servers.gdpval.s3_references import S3ReferenceCache, is_s3_uri
-from resources_servers.gdpval.scoring import SCORING_ERROR_KEY, is_permanent_judge_error
+from resources_servers.gdpval.scoring import SCORING_ERROR_KEY, RubricRender, is_permanent_judge_error
 from resources_servers.gdpval.task_data import TaskData
 from resources_servers.gdpval.task_sandbox import (
     DEFAULT_RENDER_BUDGET_S,
@@ -220,8 +220,8 @@ class JudgePanelMember(BaseModel):
     handles_video: bool = False
     # Representation and request limits are provider-specific. Keeping them on
     # the panel member prevents one global knob from breaking a different API.
-    # They apply to comparison mode only: rubric mode sends every member the
-    # server-level ``judge_media_mode`` and does not run the transport preflight.
+    # They apply to comparison mode and to visual rubric mode (which preflights the
+    # sampled member, steps its DPI down, cuts pages, then re-samples).
     media_mode: Optional[Literal["native_pdf", "images_and_text", "native_pdf_overflow_images"]] = None
     max_native_pdf_pages: Optional[int] = None
     max_native_pdf_documents: Optional[int] = None
@@ -1328,6 +1328,7 @@ class GDPValResourcesServer(SimpleResourcesServer):
 
         deliverable_text = _safe_output_text(body.response)
         deliverable_content_blocks: Optional[List[Dict[str, Any]]] = None
+        render: Optional[RubricRender] = None
 
         if body.deliverables_dir and Path(body.deliverables_dir).is_dir():
             from resources_servers.gdpval.file_reader import (
@@ -1345,17 +1346,28 @@ class GDPValResourcesServer(SimpleResourcesServer):
                 # Submitted files with no extractable text (a blank workbook, a scanned PDF): the judge sees the
                 # files' renders, if any, and this note, not the agent's description of the files.
                 deliverable_text = _NO_READABLE_SUBMISSION_TEXT
-            blocks = await asyncio.to_thread(
-                convert_deliverables_to_content_blocks,
-                body.deliverables_dir,
+
+            def build_blocks(media_mode: str, render_dpi: int, max_pages: int) -> List[Dict[str, Any]]:
+                return convert_deliverables_to_content_blocks(
+                    body.deliverables_dir,
+                    media_mode=media_mode,
+                    render_dpi=render_dpi,
+                    max_pages=max_pages,
+                    include_text=self.config.judge_pdf_include_text,
+                    audio_capable=audio_capable,
+                    video_capable=video_capable,
+                    libreoffice_command=self.config.libreoffice_command,
+                )
+
+            render = RubricRender(
+                build=build_blocks,
                 media_mode=self.config.judge_media_mode,
                 render_dpi=self.config.judge_pdf_render_dpi,
                 max_pages=self.config.judge_pdf_max_pages,
                 include_text=self.config.judge_pdf_include_text,
-                audio_capable=audio_capable,
-                video_capable=video_capable,
-                libreoffice_command=self.config.libreoffice_command,
+                max_images=self.config.judge_max_images_per_request,
             )
+            blocks = await asyncio.to_thread(build_blocks, render.media_mode, render.render_dpi, render.max_pages)
             if blocks:
                 deliverable_content_blocks = blocks
 
@@ -1385,6 +1397,9 @@ class GDPValResourcesServer(SimpleResourcesServer):
             from resources_servers.gdpval.scoring import score_with_rubric_visual
 
             reward, judge_result = await score_with_rubric_visual(
+                render=render,
+                telemetry=self._judge_telemetry,
+                telemetry_context={"task_id": body.task_id, "stage_index": body.stage_index},
                 deliverable_content_blocks=deliverable_content_blocks,
                 rubric_json=body.rubric_json,
                 rubric_pretty=rubric_pretty,
@@ -1485,6 +1500,7 @@ class GDPValResourcesServer(SimpleResourcesServer):
             build_file_section,
             clean_up_paths,
             filter_media_eligible_judges,
+            native_pdf_stats,
             plan_native_pdf_overflow,
             preflight_judge_transport,
             preview_trial_judges,
@@ -1717,26 +1733,6 @@ class GDPValResourcesServer(SimpleResourcesServer):
                 and str((block.get("image_url") or {}).get("url", "")).startswith("data:image/")
             )
 
-        def _native_pdf_stats(*sections: List[dict]) -> Dict[str, int]:
-            import base64
-
-            from resources_servers.gdpval.media_conversion import pdf_page_count
-
-            pages = documents = byte_count = 0
-            prefix = "data:application/pdf;base64,"
-            for section in sections:
-                for block in section:
-                    if block.get("type") != "image_url":
-                        continue
-                    url = str((block.get("image_url") or {}).get("url", ""))
-                    if not url.startswith(prefix):
-                        continue
-                    payload = base64.b64decode(url[len(prefix) :], validate=True)
-                    documents += 1
-                    byte_count += len(payload)
-                    pages += pdf_page_count(payload)
-            return {"pages": pages, "documents": documents, "bytes": byte_count}
-
         try:
             # Judge the eval submission against every reference model, and within
             # each model against every available reference repeat. Raw vote
@@ -1772,7 +1768,7 @@ class GDPValResourcesServer(SimpleResourcesServer):
                             "submission_a": await _section(ref_dir, "native_pdf", render_dpi),
                             "submission_b": await _section(eval_task_dir, "native_pdf", render_dpi),
                         }
-                        native_stats = await asyncio.to_thread(_native_pdf_stats, *native.values())
+                        native_stats = await asyncio.to_thread(native_pdf_stats, *native.values())
                         estimated_images = native_stats["pages"] + _image_count(*native.values())
                         overflow_judges = [
                             judge for judge in matchup_judges if judge.media_mode == "native_pdf_overflow_images"

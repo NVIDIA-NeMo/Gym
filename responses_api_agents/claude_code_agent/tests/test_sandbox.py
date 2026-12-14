@@ -254,8 +254,19 @@ async def test_unusable_network_access_is_rejected_before_connecting(monkeypatch
     constructor.connect.assert_not_awaited()
 
 
-@pytest.mark.parametrize(("name", "value"), [("BAD-NAME", "secret"), ("-i", "secret"), ("TASK_TOKEN", "secret\0")])
-def test_invalid_sandbox_access_env_entry_is_a_terminal_seed_refusal(monkeypatch, name, value):
+@pytest.mark.parametrize(
+    ("env", "rejected"),
+    [
+        ({"HOME": "/task-home", "ANTHROPIC_BASE_URL": "http://secret.invalid"}, ["ANTHROPIC_BASE_URL"]),
+        ({"CLAUDE_CODE_USE_BEDROCK": "secret"}, ["CLAUDE_CODE_USE_BEDROCK"]),
+        ({"NEMO_GYM_SUPERVISOR": "secret"}, ["NEMO_GYM_SUPERVISOR"]),
+        ({"HOME": "/task-home", "BAD-NAME": "secret"}, ["BAD-NAME"]),
+        ({"-i": "secret"}, ["-i"]),
+        ({"TASK_TOKEN": "secret\0"}, ["TASK_TOKEN"]),
+    ],
+    ids=["allowed_and_reserved", "claude_code", "nemo_gym", "invalid_name", "option_like_name", "nul_value"],
+)
+def test_invalid_sandbox_access_env_entry_is_a_terminal_seed_refusal(monkeypatch, env, rejected):
     # The sandbox would accept the runtime setup, so a seed that is not refused answers HTTP 200.
     remote = SimpleNamespace(sandbox_id="sandbox-actual", exec=AsyncMock(return_value=result()), upload=AsyncMock())
     constructor = MagicMock()
@@ -266,15 +277,14 @@ def test_invalid_sandbox_access_env_entry_is_a_terminal_seed_refusal(monkeypatch
     monkeypatch.setattr(app, "install_sandbox_runtime", AsyncMock())
     instance = agent()
     body = seed()
-    # Claude Code does not receive the second entry, so the seed does not check it.
-    body.sandbox_access.env = {name: value, "ANTHROPIC_BAD-NAME": "secret"}
+    body.sandbox_access.env = env
     with TestClient(instance.setup_webserver()) as client:
         refused = client.post("/v1/agent_sessions", json=body.model_dump(mode="json"))
     # An input another attempt cannot fix: HTTP 422 fails the episode once instead of a retried 500 at activation.
     assert refused.status_code == 422, refused.text
     # The refusal lists names only: a value can be a credential.
     detail = refused.json()["detail"]
-    assert detail.endswith(f": {[name]}")
+    assert detail.endswith(f": {rejected}")
     assert "secret" not in detail
     create_provider.assert_not_called()
     constructor.connect.assert_not_awaited()
@@ -370,6 +380,7 @@ async def test_native_events_outcome_and_shared_command_options(monkeypatch, tim
             workdir="/app",
             cleanup={"timed_out": timed_out, "return_code": code, "cleanup_confirmed": True},
             artifacts=None,
+            expired=False,
         ),
     )
     execute = AsyncMock(return_value=adapter.ClaudeCodeArtifacts(raw))
@@ -395,6 +406,8 @@ async def test_native_events_outcome_and_shared_command_options(monkeypatch, tim
         "harness_execution": "sandbox",
         "claude_code_version": "2.1.108",
         "agent_timeout_sec": str(float(instance.config.timeout)),
+        # Only the run its deadline stopped names a limit.
+        **({AGENT_OUTCOME_METADATA_KEY: '{"failure_kind":"agent_timeout"}'} if timed_out else {}),
     }
     assert "model_call_ownership_unavailable" in [gap.code for gap in state.observations.gaps]
 
@@ -684,6 +697,7 @@ async def test_cancelled_activation_reports_sandbox_outcome(monkeypatch, timed_o
             workdir="/app",
             artifacts=adapter.ClaudeCodeArtifacts(""),
             cleanup={"timed_out": timed_out, "return_code": 143},
+            expired=False,
         ),
     )
     monkeypatch.setattr(adapter.ClaudeCodeSandboxSession, "execute", AsyncMock(side_effect=asyncio.CancelledError()))
