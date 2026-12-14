@@ -234,6 +234,42 @@ def test_unsupported_seeds_are_final_refusals(server, request_seed, reason):
     assert not prime._session_records
 
 
+@pytest.mark.parametrize(
+    ("env", "rejected"),
+    [
+        ({"HOME": "/task-home", "OPENAI_BASE_URL": "http://model.invalid"}, ["OPENAI_BASE_URL"]),
+        ({"PRIME_AGENT_CODING_AGENT_DIR": "/agent-dir-value"}, ["PRIME_AGENT_CODING_AGENT_DIR"]),
+        ({"PI_SKIP_VERSION_CHECK": "0"}, ["PI_SKIP_VERSION_CHECK"]),
+        ({"NEMO_GYM_SUPERVISOR": "supervisor-value"}, ["NEMO_GYM_SUPERVISOR"]),
+        ({"HOME": "/task-home", "BAD-NAME": "task-value"}, ["BAD-NAME"]),
+        ({"TASK_TOKEN": "secret\0token"}, ["TASK_TOKEN"]),
+    ],
+    ids=["allowed_and_reserved", "prime_agent", "pi", "nemo_gym", "invalid_name", "nul_value"],
+)
+def test_sandbox_access_env_that_prime_agent_cannot_take_is_rejected_before_connecting(monkeypatch, env, rejected):
+    import responses_api_agents.prime_agent.app as module
+
+    # The sandbox would accept the setup, so a seed that is not refused answers HTTP 200.
+    create_provider = MagicMock()
+    connect = AsyncMock(return_value=MagicMock(sandbox_id="task"))
+    monkeypatch.setattr(module, "create_provider", create_provider)
+    monkeypatch.setattr(module, "AsyncSandbox", MagicMock(connect=connect))
+    monkeypatch.setattr(module, "resolve_provider_config", lambda *args: {})
+    monkeypatch.setattr(module, "get_global_config_dict", lambda: {})
+    monkeypatch.setattr(PrimeSession, "install", AsyncMock())
+    prime = agent()
+    request = seed()
+    request.sandbox_access.env = env
+    detail = check_agent_seed_rejected(prime.setup_webserver(), request)
+    # The refusal names only the rejected entries, and no part of a value.
+    assert detail.startswith("Prime Agent does not accept these SandboxAccess.env entries: ")
+    assert detail.endswith(f": {rejected}")
+    assert not any(part in detail for value in env.values() for part in value.split("\0"))
+    create_provider.assert_not_called()
+    connect.assert_not_awaited()
+    assert not prime._session_records
+
+
 def test_session_request_mapping_and_refusals():
     prime = agent(system_prompt="Be brief.")
     assert prime._session_conversation(body(instructions="Answer in English.")) == (
@@ -268,7 +304,6 @@ async def activate(tmp_path: Path, mode: str, *, timeout: float = 20, expire: bo
         "TEST_MODE": mode,
         "TASK_TEST": "task-value",
         "HOME": str(tmp_path / "task-home"),
-        "PRIME_AGENT_CODING_AGENT_DIR": "must-not-inherit",
     }
     sandbox = LocalSandbox()
     state = PrimeSession(
@@ -345,6 +380,8 @@ async def test_real_session_run_maps_output_and_keeps_the_task_environment(tmp_p
     assert seen["models"]["providers"]["nemo"]["baseUrl"] == "http://model.invalid/ng-rollout/rollout-1/v1"
     assert seen["env"]["PRIME_AGENT_CODING_AGENT_DIR"] == state.agent_dir
     assert seen["env"]["PRIME_AGENT_KERNEL_PYTHON"] == f"{state.runtime}/kernel/bin/python3"
+    # Staging leaves the entries of the session's request as the seed accepted them.
+    assert sorted(state.request.sandbox_access.env) == ["HOME", "TASK_TEST", "TEST_MODE"]
     assert (Path(state.session.workdir) / "proof.txt").read_text().splitlines() == [
         str(tmp_path / "task-home"),
         "task-value",
