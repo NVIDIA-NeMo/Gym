@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Prepare Tier 7, so it needs no prepare_script_args shared with other benchmarks in the run."""
+"""Prepare the Litmus-Bench Tier 7 subset."""
 
 from pathlib import Path
 
@@ -9,10 +9,10 @@ from .prepare import prepare as prepare_subset
 
 
 def prepare(*, subset: str | None = None, source_dir: str | None = None) -> Path:
-    """Prepare Tier 7 whatever ``subset`` says.
+    """Always prepare Tier 7.
 
-    Gym passes a run's top-level ``prepare_script_args`` to every benchmark it prepares, so the ``subset`` of
-    another Litmus-Bench config prepared in the same run arrives here too.
+    Gym shares ``prepare_script_args`` across benchmarks in a run. Each Litmus subset has its own
+    preparation script, so this one ignores any ``subset`` supplied by another benchmark.
     """
     del subset
     return prepare_subset(subset="tier7", source_dir=source_dir)
