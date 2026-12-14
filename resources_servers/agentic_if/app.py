@@ -700,8 +700,10 @@ class AgenticIFResourcesServer(SimpleResourcesServer):
 
     def _graded(self, task: asyncio.Task[IFResult]) -> None:
         self._grade_jobs.discard(task)
-        if not task.cancelled() and task.exception() is not None:
-            LOG.error("IF grading job failed", exc_info=task.exception())
+        error = None if task.cancelled() else task.exception()
+        # A spent judge key ends the grade on purpose: judge_failsafe reports it on the row.
+        if error is not None and not is_judge_provider_stop(error):
+            LOG.error("IF grading job failed", exc_info=error)
 
     # ------------------------------------------------------------------------------------------------------ metrics
 

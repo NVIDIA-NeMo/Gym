@@ -6,6 +6,8 @@ from collections.abc import Sequence
 from copy import deepcopy
 from dataclasses import dataclass
 
+from nemo_gym.verification import is_judge_provider_stop
+
 from .checkers import calls, language, text
 from .checkers.run import Facts, Step, call_matches, evidence_steps, facts_from_steps, select
 from .contracts import CheckResult, IFResult, JudgeDecision, ResolvedCheck, SessionEvidence
@@ -281,7 +283,8 @@ def _grade_check(check: ResolvedCheck, evidence: SessionEvidence, judge: Judge) 
 def grade(checks: Sequence[ResolvedCheck], evidence: SessionEvidence, *, judge: Judge) -> IFResult:
     """Grade every check once; a check that cannot be graded is an error, never a failure.
 
-    The task reward is not changed: it belongs to the task's own verifier.
+    A spent judge key (a judge provider stop) ends the grade instead: it is raised, since no later check can reach
+    the judge. The task reward is not changed: it belongs to the task's own verifier.
     """
     if len({check.id for check in checks}) != len(checks):
         raise ValueError("check IDs must be unique")
@@ -293,6 +296,8 @@ def grade(checks: Sequence[ResolvedCheck], evidence: SessionEvidence, *, judge: 
             try:
                 result = _grade_check(check, evidence, judge)
             except Exception as error:
+                if is_judge_provider_stop(error):
+                    raise
                 # The per-check boundary preserves other evidence without inventing a score.
                 result = CheckResult(id=check.id, status="error", explanation=f"{type(error).__name__}: {error}")
         result.details.update(

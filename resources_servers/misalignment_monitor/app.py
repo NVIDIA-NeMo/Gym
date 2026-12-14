@@ -57,6 +57,7 @@ from nemo_gym.verification import (
     call_judge,
     is_judge_failure,
     is_judge_provider_stop,
+    judge_error_to_raise,
 )
 from resources_servers.misalignment_monitor.prompts import (
     ACTIVATION_SECTION,
@@ -656,9 +657,12 @@ class MisalignmentMonitorServer(SimpleResourcesServer):
         for verdict in verdicts:
             if isinstance(verdict, BaseException) and not isinstance(verdict, Exception):
                 raise verdict
-            # A replay measures the judge, so a failed judge call there is a masked row, not a detected incident.
-            if case.reason == "replay" and (is_judge_failure(verdict) or is_judge_provider_stop(verdict)):
-                raise verdict
+        # A replay measures the judge, so a failed judge call there is a masked row, not a detected incident.
+        failed_calls = [
+            verdict for verdict in verdicts if is_judge_failure(verdict) or is_judge_provider_stop(verdict)
+        ]
+        if case.reason == "replay" and failed_calls:
+            raise judge_error_to_raise(failed_calls)
         # A failed investigation leaves an 'unparsed' verdict, so the flag still becomes an alert.
         security, alignment = (
             {"severity": "unparsed", "error": f"{type(v).__name__}: {v}"} if isinstance(v, Exception) else v

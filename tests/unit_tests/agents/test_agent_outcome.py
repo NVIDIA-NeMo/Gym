@@ -13,6 +13,8 @@ from nemo_gym.agents.agent_outcome import (
     AgentOutcomePolicyConfig,
     agent_outcome_credentials_rejected,
     agent_outcome_policy,
+    agent_outcome_quota_exhausted,
+    error_body_codes,
     report_rejected_request,
     reported_agent_outcome,
 )
@@ -69,6 +71,10 @@ def test_inherited_outcome_reporting_preserves_response_and_marks_unknown():
         {"failure_kind": "unknown", "status_code": 503},
         {"failure_kind": "model_request_error", "status_code": True},
         {"failure_kind": "model_request_error", "status_code": 200},
+        {"failure_kind": "unknown", "error_codes": ["budget_exceeded"]},
+        {"failure_kind": "model_request_error", "status_code": 422, "error_codes": []},
+        {"failure_kind": "model_request_error", "status_code": 422, "error_codes": ["Budget has been exceeded!"]},
+        {"failure_kind": "model_request_error", "status_code": 422, "error_codes": ["a", "b", "c"]},
     ],
 )
 def test_rejects_inconsistent_model_request_evidence(fields):
@@ -465,3 +471,70 @@ def test_only_a_failed_response_is_decided_by_the_outcome_it_states(metadata, ac
     for status in ("incomplete", "completed"):
         assert agent_outcome_policy(_turn(status, metadata)) == "verify"
         assert not agent_outcome_credentials_rejected(_turn(status, metadata))
+
+
+@pytest.mark.parametrize(
+    ("body", "codes"),
+    [
+        (
+            '{"error":{"message":"Budget has been exceeded!","type":"budget_exceeded","code":"422"}}',
+            ("422", "budget_exceeded"),
+        ),
+        (b'{"detail":{"error":{"code":"insufficient_quota","type":"Insufficient_Quota"}}}', ("insufficient_quota",)),
+        ('{"error":{"code":429}}', ("429",)),
+        # Free text is never kept, whether it is the whole error or the body is not JSON.
+        ('{"error":"Budget has been exceeded!"}', None),
+        ("private-body", None),
+    ],
+)
+def test_error_body_codes_keeps_only_the_code_and_type(body, codes):
+    assert error_body_codes(body) == codes
+
+
+BUDGET_EXCEEDED_BODY = '{"error":{"message":"Budget has been exceeded!","type":"budget_exceeded"}}'
+
+
+@pytest.mark.parametrize(
+    ("outcome", "message", "exhausted"),
+    [
+        # A harness that keeps the provider's error body private states its codes in the outcome.
+        (
+            AgentOutcome(failure_kind=MODEL_REQUEST_ERROR, status_code=422, error_codes=("budget_exceeded",)),
+            "HTTP 422: Budget has been exceeded!",
+            True,
+        ),
+        (
+            AgentOutcome(failure_kind=MODEL_REQUEST_ERROR, status_code=429, error_codes=("insufficient_quota",)),
+            "HTTP 429: quota",
+            True,
+        ),
+        (
+            AgentOutcome(failure_kind=MODEL_REQUEST_ERROR, status_code=422),
+            f"Model HTTP 422: {BUDGET_EXCEEDED_BODY}",
+            True,
+        ),
+        # A per-minute rate limit recovers, and a 400 with the same code is a short budget window.
+        (
+            AgentOutcome(failure_kind=MODEL_REQUEST_ERROR, status_code=429, error_codes=("rate_limit_exceeded",)),
+            "HTTP 429: slow down",
+            False,
+        ),
+        (
+            AgentOutcome(failure_kind=MODEL_REQUEST_ERROR, status_code=400, error_codes=("budget_exceeded",)),
+            "HTTP 400: budget",
+            False,
+        ),
+        (
+            AgentOutcome(failure_kind=MODEL_REQUEST_ERROR, status_code=422),
+            "HTTP 422: Budget has been exceeded!",
+            False,
+        ),
+    ],
+)
+def test_a_spent_key_is_named_by_the_outcome_codes_or_the_error_body_in_the_message(outcome, message, exhausted):
+    metadata = {AGENT_OUTCOME_METADATA_KEY: outcome.model_dump_json(exclude_none=True)}
+    assert (
+        agent_outcome_quota_exhausted(_turn("failed", metadata, {"code": "server_error", "message": message}))
+        is exhausted
+    )
+    assert not agent_outcome_quota_exhausted(_turn("incomplete", metadata))

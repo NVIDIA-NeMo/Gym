@@ -68,7 +68,7 @@ from nemo_gym.server_runtime import (
     observe_llm_judge_grading,
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
-from nemo_gym.verification import call_judge, record_parsed_judge_verdict
+from nemo_gym.verification import call_judge, judge_error_to_raise, record_parsed_judge_verdict
 
 
 logger = logging.getLogger(__name__)
@@ -228,9 +228,9 @@ class ArenaJudgeServer(SimpleResourcesServer):
                 self._judge_once(category, question, baseline_answer, candidate_answer),
                 return_exceptions=True,
             )
-            for outcome in outcomes:
-                if isinstance(outcome, BaseException):
-                    raise outcome
+            failures = [outcome for outcome in outcomes if isinstance(outcome, BaseException)]
+            if failures:
+                raise judge_error_to_raise(failures)
             (gen_base_text, gen_base_verdict), (base_gen_text, base_gen_verdict) = outcomes
 
             # ``body.model_dump()`` already carries ``category`` (declared

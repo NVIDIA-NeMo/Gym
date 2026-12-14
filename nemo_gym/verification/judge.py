@@ -42,6 +42,7 @@ import functools
 import random
 import re
 import uuid
+from collections.abc import Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Type, TypeVar
@@ -201,6 +202,15 @@ def is_judge_failure(error: BaseException) -> bool:
         and error.boundary == FailureBoundary.RESOURCES_SERVER
         and error.failure_kind in (JUDGE_FAILED, JUDGE_UNPARSEABLE)
     )
+
+
+def judge_error_to_raise(errors: Sequence[BaseException]) -> BaseException:
+    """Which of the errors of a row's judge calls the row raises.
+
+    A cancellation goes first. A judge provider stop comes next: ``judge_failsafe`` stops the run on it, so another
+    call's judge failure must not hide it. Otherwise the first error.
+    """
+    return min(errors, key=lambda error: (isinstance(error, Exception), not is_judge_provider_stop(error)))
 
 
 JUDGE_FAILURES = (JudgeError, NgFailureEvent)

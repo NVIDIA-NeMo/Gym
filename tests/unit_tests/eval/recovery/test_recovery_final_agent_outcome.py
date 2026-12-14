@@ -90,6 +90,10 @@ def _failure(case):
         row["_ng_failure_events"]["model-error"]["http_status"] = 429
     elif case == "malformed":
         response["metadata"][AGENT_OUTCOME_METADATA_KEY] = '{"failure_kind":"model_request_error","status_code":true}'
+    elif case == "error_codes":
+        response["metadata"][AGENT_OUTCOME_METADATA_KEY] = AgentOutcome(
+            failure_kind="model_request_error", status_code=503, error_codes=("server_error",)
+        ).model_dump_json(exclude_none=True)
     elif case == "extra_metadata":
         response["metadata"][AGENT_OUTCOME_METADATA_KEY] = (
             '{"failure_kind":"model_request_error","status_code":503,"private":"must not leave host"}'
@@ -113,6 +117,7 @@ def _failure(case):
     "case",
     [
         "503",
+        "error_codes",
         "exhausted",
         "timeout",
         "recovered_only",
@@ -169,12 +174,13 @@ def test_final_agent_outcome_through_store_and_stdlib_collector(tmp_path, case):
     collected = select_managed_evidence(CollectedEvidence.model_validate_json(raw), tmp_path)
     assert collected.managed_reader_error is None
     decision = decide_from_collected(collected, max_infra_retries=2, max_walltime_s=None, live_job=False)
-    assert decision.action.value == ("resubmit" if case == "503" else "stop")
+    retryable = case in ("503", "error_codes")  # the outcome's error codes do not change its classification
+    assert decision.action.value == ("resubmit" if retryable else "stop")
     assert decision.evidence[0].attempts == (3 if case == "exhausted" else 0 if case == "terminal" else 1)
     assert decision.evidence[0].failure_id is None or case == "invalid_selected"
     assert decision.evidence[0].state.value == (
         "retryable"
-        if case == "503"
+        if retryable
         else "exhausted"
         if case == "exhausted"
         else "terminal"

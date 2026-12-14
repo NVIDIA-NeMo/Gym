@@ -25,7 +25,9 @@ from nemo_gym.verification.judge import (
     JudgeError,
     _judge_retry_wait_s,
     call_judge,
+    judge_error_to_raise,
     judge_failsafe,
+    judge_provider_stopped,
     normalize_math_judge_verdict,
     reraise_judge_errors,
 )
@@ -564,3 +566,21 @@ def test_the_backoff_is_full_jitter_exponential_and_capped(monkeypatch):
         (0, 30.0),
         (0, 30.0),
     ]
+
+
+def test_a_row_raises_a_cancellation_then_a_judge_provider_stop_then_its_first_error():
+    import asyncio
+
+    from nemo_gym.core.failure_kinds import JUDGE_FAILED, PROVIDER_QUOTA_EXHAUSTED
+    from nemo_gym.core.failure_records import FailureBoundary
+
+    failed = NgFailureEvent(
+        boundary=FailureBoundary.RESOURCES_SERVER, failure_kind=JUDGE_FAILED, failure_reason="judge failed"
+    )
+    stop = judge_provider_stopped("budget exceeded", failure_kind=PROVIDER_QUOTA_EXHAUSTED, operation="judge.request")
+    bug = ValueError("bug")
+    cancelled = asyncio.CancelledError()
+    assert judge_error_to_raise([failed, stop]) is stop
+    assert judge_error_to_raise([stop, failed]) is stop
+    assert judge_error_to_raise([failed, stop, cancelled]) is cancelled
+    assert judge_error_to_raise([bug, failed]) is bug

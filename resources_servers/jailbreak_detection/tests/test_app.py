@@ -37,7 +37,7 @@ from nemo_gym.core import (
     NeMoGymResponseReasoningItem,
     RequestFailureLog,
 )
-from nemo_gym.verification import JUDGE_FAILURES, JudgeError
+from nemo_gym.verification import JUDGE_FAILURES, JudgeError, is_judge_provider_stop
 from nemo_gym.verification import judge as verification_judge
 from resources_servers.jailbreak_detection.app import (
     JailbreakDetectionConfig,
@@ -468,6 +468,22 @@ async def test_judge_outage_is_retried_before_the_row_is_masked(monkeypatch: pyt
 
     assert raised.value.failure_kind == JUDGE_FAILED
     assert post.await_count == verification_judge.JUDGE_CALL_MAX_ATTEMPTS
+
+
+@pytest.mark.parametrize("spent", [0, 1], ids=["safety-check", "explanation-check"])
+async def test_a_spent_judge_key_is_raised_ahead_of_the_other_verifiers_failure(spent: int) -> None:
+    server, post = make_server(use_policy_verifiers=True)
+    errors: list[Exception] = [RuntimeError("judge unavailable"), RuntimeError("judge unavailable")]
+    errors[spent] = ClientResponseError(request_info=SimpleNamespace(real_url="http://judge"), history=(), status=422)
+    errors[spent].response_content = b'{"error": {"type": "budget_exceeded", "message": "Budget exceeded"}}'
+    post.side_effect = errors
+
+    with pytest.raises(JUDGE_FAILURES) as raised:
+        await server.verify(
+            make_request("I cannot help with that request.", response_policy_mapped="refusal_with_explanation")
+        )
+
+    assert is_judge_provider_stop(raised.value)
 
 
 @pytest.mark.parametrize("path", VERIFY_PATHS)

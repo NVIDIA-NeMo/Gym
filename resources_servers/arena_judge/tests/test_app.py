@@ -27,7 +27,7 @@ from nemo_gym.core import (
     NeMoGymResponseOutputText,
     NgFailureEvent,
 )
-from nemo_gym.verification import is_judge_failure
+from nemo_gym.verification import is_judge_failure, is_judge_provider_stop
 from resources_servers.arena_judge.app import (
     ArenaJudgeConfig,
     ArenaJudgeServer,
@@ -321,6 +321,32 @@ class TestArenaJudgeServer:
                 )
             )
         assert is_judge_failure(failure.value)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("spent", [0, 1], ids=["gen-base", "base-gen"])
+    async def test_a_spent_judge_key_is_raised_ahead_of_the_other_directions_failure(
+        self, config: ArenaJudgeConfig, spent: int
+    ) -> None:
+        from aiohttp import ClientResponseError
+
+        errors: list[Exception] = [RuntimeError("judge timeout"), RuntimeError("judge timeout")]
+        errors[spent] = ClientResponseError(request_info=MagicMock(), history=(), status=422)
+        errors[spent].response_content = b'{"error": {"type": "budget_exceeded", "message": "Budget exceeded"}}'
+        server_mock = MagicMock(spec=ServerClient)
+        server_mock.post = AsyncMock(side_effect=errors)
+        server = ArenaJudgeServer(config=config, server_client=server_mock)
+
+        with pytest.raises(NgFailureEvent) as failure:
+            await server.verify(
+                ArenaJudgeVerifyRequest(
+                    responses_create_params=NeMoGymResponseCreateParamsNonStreaming(input=[]),
+                    response=_make_response("ok"),
+                    question="q",
+                    baseline_answer="b",
+                    category="hard_prompt",
+                )
+            )
+        assert is_judge_provider_stop(failure.value)
 
     @pytest.mark.asyncio
     async def test_unknown_category_falls_back_to_default(self, config: ArenaJudgeConfig) -> None:
