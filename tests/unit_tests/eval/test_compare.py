@@ -2175,12 +2175,13 @@ def test_selection_cli_reports_one_metric_for_the_winner(
     markdown = (output / "compare_report.md").read_text()
     bias = metrics["score"]["expected_selection_bias"]
     assert (
-        f"score · Screening delta (candidate − baseline): {expected_delta:+.4f}. Estimated selection bias: {bias:+.4g}."
+        f"score · Screening delta (candidate − baseline): {expected_delta:+.4f}. Worst-case expected bias: {bias:+.4g}."
         in terminal
     )
-    assert "| Selection metric | Screening delta (candidate − baseline) | Estimated selection bias |" in markdown
+    assert "| Selection metric | Screening delta (candidate − baseline) | Worst-case expected bias |" in markdown
     assert f"| `score` | {expected_delta:+.4f} | {bias:+.4g} |" in markdown
     for rendered in (terminal, markdown):
+        assert "largest in magnitude when the checkpoints have equal true scores" in rendered
         assert "Checkpoints with scores: 3 of 4" in rendered
         assert "Scores in checkpoint input order: #1: 5, #2: 5, #3: 1.031." in rendered
         assert f"checkpoint 4 ({excluded})" in rendered
@@ -2212,7 +2213,7 @@ def test_ranked_checkpoint_without_precision_is_named_in_both_reports(tmp_path: 
     assert row["candidates"][0]["delta"] == 2.0
     assert "expected_selection_bias" not in row["candidates"][0]
     terminal, markdown = "\n".join(summary_lines(result, written)), render_markdown(result)
-    assert "Estimated selection bias: —." in terminal
+    assert "Worst-case expected bias: —." in terminal
     assert "| `score` | +2.0000 | — |" in markdown
     for rendered in (terminal, markdown):
         assert "Bias unavailable" in rendered

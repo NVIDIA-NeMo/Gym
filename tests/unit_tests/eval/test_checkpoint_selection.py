@@ -15,15 +15,84 @@
 
 from math import pi, sqrt
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 
-from nemo_gym.config.config_types import ConfigError
+from nemo_gym.client.server_client import ServerClient
+from nemo_gym.config.config_types import AggregateMetricsRequest, ConfigError
+from nemo_gym.eval.comparison.diff import selection_score_and_standard_error
+from nemo_gym.eval.comparison.loading import LoadedRun
 from nemo_gym.eval.comparison.report import render_key_metrics_tables, render_markdown
 from nemo_gym.eval.comparison.runner import build_comparison_result
 from nemo_gym.eval.comparison.schema import ComparisonConfig
 from nemo_gym.utils.path_utils import aggregate_metrics_path_for
+from resources_servers.mcqa.app import MCQAResourcesServer, MCQAResourcesServerConfig
 from tests.unit_tests.eval.test_comparison_pooling import METRIC, _entry, _write_run
+
+
+async def test_pass_at_one_accuracy_selection_uses_mcqa_aggregate_standard_errors(tmp_path: Path) -> None:
+    metric = "pass@1[avg-of-2]/accuracy"
+    server = MCQAResourcesServer(
+        config=MCQAResourcesServerConfig(host="127.0.0.1", port=12345, entrypoint="app.py", name="mcqa"),
+        server_client=MagicMock(spec=ServerClient),
+    )
+
+    async def write_checkpoint(name: str, task_rewards: list[list[int]]) -> str:
+        responses = [
+            {
+                "_ng_task_index": task,
+                "_ng_rollout_index": repeat,
+                "reward": reward,
+                "extracted_answer": "A" if reward else "B",
+            }
+            for task, rewards in enumerate(task_rewards)
+            for repeat, reward in enumerate(rewards)
+        ]
+        aggregate = await server.aggregate_metrics(AggregateMetricsRequest(verify_responses=responses))
+        return _write_run(tmp_path, name, [{"agent_ref": {"name": name}, **aggregate.model_dump()}])
+
+    baseline = await write_checkpoint("baseline", [[1, 0], [1, 0]])
+    stable = await write_checkpoint("stable", [[1, 1], [0, 0]])
+    best = await write_checkpoint("best", [[1, 1], [1, 0]])
+    result = build_comparison_result(
+        ComparisonConfig(
+            baseline_rollouts_jsonl_fpath=baseline, candidate_rollouts_jsonl_fpaths=[stable, best], maximize=metric
+        ),
+        "gym eval compare",
+    )
+
+    # Repeat accuracies in percentage points are (50, 50) and (100, 50).
+    assert result.selection.winner_index == 1
+    assert [candidate.standard_error for candidate in result.selection.candidates] == pytest.approx([0.0, 25.0])
+    value = next(row for row in result.comparisons[0].metrics if row.metric == metric).candidates[0]
+    assert value.delta == pytest.approx(25.0)
+    assert value.expected_selection_bias == pytest.approx(25.0 / sqrt(2 * pi))
+    assert value.delta_ci_low is None and value.delta_ci_high is None
+
+
+@pytest.mark.parametrize(
+    ("whole_run_se", "repeat_mean", "repeat_scores", "expected"),
+    [
+        (5.0, None, [72.0, 78.0], (75.0, 5.0)),
+        (5.0, 80.0, [], (80.0, None)),
+        (5.0, 80.0, [73.0, 87.0], (80.0, 7.0)),
+        (-5.0, None, [], (75.0, None)),
+        (float("inf"), None, [], (75.0, None)),
+    ],
+)
+def test_whole_run_standard_error_matches_the_selected_score(whole_run_se, repeat_mean, repeat_scores, expected):
+    metrics = {"score": 75.0, "score/std_err_across_runs": whole_run_se}
+    if repeat_mean is not None:
+        metrics["mean_across_repeats/score"] = repeat_mean
+    run = LoadedRun(
+        agent_name="agent",
+        agent_metrics=metrics,
+        key_metrics={},
+        group_level_metrics=[],
+        repeat_level_metrics=[{"score": value} for value in repeat_scores],
+    )
+    assert selection_score_and_standard_error(run, "score") == pytest.approx(expected)
 
 
 def test_pooled_candidate_uses_all_repeats_and_skips_incomplete_metrics(tmp_path):

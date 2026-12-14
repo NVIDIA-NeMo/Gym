@@ -30,6 +30,14 @@ def test_two_unequal_standard_errors_match_exact_normal_order_statistic(directio
     assert estimate / scale == pytest.approx(sign * 5 / sqrt(2 * pi), abs=1e-11)
 
 
+@pytest.mark.parametrize(("direction", "sign"), [("maximize", 1), ("minimize", -1)])
+@pytest.mark.parametrize(("count", "expected_max"), [(3, 3 / (2 * sqrt(pi))), (5, 1.16296447364052)])
+def test_equal_standard_errors_match_standard_normal_extremes(count, expected_max, direction, sign):
+    # For five draws the maximum has density 5 φ(x) Φ(x)⁴, whose mean rounds to 1.16 in issue #7398.
+    bias = expected_selection_bias([1.0] * count, direction=direction)
+    assert bias == pytest.approx(sign * expected_max, abs=1e-11)
+
+
 @pytest.mark.parametrize("small", [1e-300, 1e-5, 0.2])
 def test_three_unequal_standard_errors_resolve_the_narrow_pair(small):
     # For three centered normal errors, E[max] is the sum of the three expected pairwise distances / 4.

@@ -165,6 +165,10 @@ def selection_score_and_standard_error(run: LoadedRun, name: str) -> tuple[float
     score = _comparison_value(metric)
     if not math.isfinite(score):
         return None, None
+    # This companion belongs to the whole-run score and is emitted only for two or more run averages.
+    across_runs = metric.std_err_across_runs
+    if metric.mean_across_repeats is None and across_runs is not None and 0 <= across_runs < math.inf:
+        return score, across_runs
     stored = metric.se_across_repeats
     if stored is not None and math.isfinite(stored) and stored > 0:
         return score, stored
