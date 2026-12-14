@@ -52,6 +52,12 @@ verifier/judge configuration. Successful grades are preserved. This applies to
 new sidecar-tagged failures; older in-band `JUDGE_ERROR` rows require migration
 before using it. A run with pending grades is incomplete.
 
+Set `mask_unresolved_judgments: true` to mask judge replies containing both verdict
+labels, or a reply that reports an unfinished or failed status even though it contains
+a label. The verifier records these as `judge_unparseable` for rejudging. Repeating
+the same label still yields a usable verdict. The option defaults to `false`, which
+keeps the last matching label when the judge gives conflicting verdicts.
+
 ### Input schema
 Accepts the same outer request structure as other resources servers:
 - `responses_create_params`: the original model query (used here to extract a question/context string from user messages for the judge prompt).

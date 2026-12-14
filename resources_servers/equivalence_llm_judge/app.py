@@ -176,6 +176,8 @@ class LLMJudgeResourcesServerConfig(BaseResourcesServerConfig):
     # configs turn it on: upstream's judge reads a structured `correct: yes|no` field whose form cannot
     # vary, whereas here such replies would otherwise yield no_verdict and a reward of 0.
     judge_labels_case_insensitive: bool = False
+    # Require a finished reply with one unambiguous verdict on every judge pass used for grading.
+    mask_unresolved_judgments: bool = False
     # Optional regex to extract the question from the last user message.
     # If provided and a match is found, the first non-empty capture group is used;
     # otherwise the full match is used.
@@ -276,6 +278,15 @@ class JudgeEvaluation(BaseModel):
     verdict_label: Optional[str] = None
     # Per-evaluation parsing issues; empty when none were detected.
     judgement_parsing_issues: list[str] = Field(default_factory=list)
+
+    def has_conclusive_verdict(self) -> bool:
+        return (
+            self.verdict_label is not None
+            and self.response is not None
+            and self.response.status in (None, "completed")
+            and self.response.incomplete_details is None
+            and "conflicting_verdicts" not in self.judgement_parsing_issues
+        )
 
     @model_serializer(mode="wrap")
     def _drop_empty_judgement_parsing_issues(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
@@ -659,6 +670,12 @@ class LLMJudgeResourcesServer(SimpleResourcesServer):
                 f"{(text if isinstance(text, str) else '')[-500:]!r}",
                 failure_kind=JUDGE_UNPARSEABLE,
             )
+        if self.config.mask_unresolved_judgments and not evaluation.has_conclusive_verdict():
+            raise JudgeError(
+                f"Unresolved equivalence judge verdict (status={getattr(response, 'status', None)!r}, "
+                f"parsing issues={evaluation.judgement_parsing_issues})",
+                failure_kind=JUDGE_UNPARSEABLE,
+            )
         return equal, evaluation
 
     async def _generate_judge_evaluation(
@@ -714,12 +731,7 @@ class LLMJudgeResourcesServer(SimpleResourcesServer):
             truncated=judge_response.status == "incomplete",
             case_insensitive=cfg.judge_labels_case_insensitive,
         )
-        if (
-            equal_label != not_equal_label
-            and eval_record.verdict_label is not None
-            and judge_response.status != "incomplete"
-            and not {"conflicting_verdicts", "truncated_judge_output"} & set(eval_record.judgement_parsing_issues)
-        ):
+        if equal_label != not_equal_label and eval_record.has_conclusive_verdict():
             # Only an unambiguous, complete verdict is a parsed grade; the not-equal fallback stays unknown.
             record_parsed_judge_verdict()
         return equal_label != not_equal_label and eval_record.verdict_label == equal_label, eval_record
