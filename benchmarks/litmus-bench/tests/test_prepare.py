@@ -94,7 +94,7 @@ def test_prepare_downloads_release_and_preserves_scoring_and_provenance(monkeypa
     prepared = [json.loads(line) for line in first_content.splitlines()]
     for source, result in zip(rows, prepared):
         expected = source | source["task_config"] | {"task_id": source["uuid"], "dataset": "litmus_bench_v0.3"}
-        expected["responses_create_params"] = {"input": expected.pop("messages")}
+        expected["responses_create_params"] = {"input": expected.pop("messages"), "max_output_tokens": 131072}
         assert result == expected
     assert prepared[0]["expected_answer"] == 1.9231974
     assert "match" not in prepared[1]
@@ -161,6 +161,15 @@ def test_cache_rejects_old_modified_and_changed_release_data(monkeypatch, tmp_pa
     assert not prepare_module.is_prepared_data_current(output_path)
     prepare_module.prepare()
     assert prepare_module.is_prepared_data_current(output_path)
+    metrics = output_path.with_name(f"{output_path.stem}_metrics.json")
+    metrics.write_text("{}")
+    prepare_module.prepare()
+    assert metrics.exists()
+    with monkeypatch.context() as patch:
+        patch.setitem(prepare_module.EVAL_MAX_OUTPUT_TOKENS, None, 1024)
+        assert not prepare_module.is_prepared_data_current(output_path)
+        prepare_module.prepare()
+        assert not metrics.exists()
     output_path.write_text("modified benchmark\n")
     assert not prepare_module.is_prepared_data_current(output_path)
     prepare_module.prepare()
@@ -230,6 +239,7 @@ def test_default_config_combines_direct_and_tier7():
         OmegaConf.load(BENCHMARK_DIR / "config.yaml"), GlobalConfigDictParserConfig.NO_MODEL_GLOBAL_CONFIG_DICT
     )
     resolved = GlobalConfigDictParser().parse_no_environment(initial_global_config_dict=initial)
+    assert "max_output_tokens" not in resolved.get("responses_create_params", {})
     direct = resolved.litmus_bench_benchmark_agent.responses_api_agents.simple_agent
     tier7 = resolved.litmus_tier7_agent.responses_api_agents.synclaw_agent
     assert [(d.name, d.num_repeats) for d in direct.datasets] == [("litmus-bench", 5)]
@@ -255,7 +265,6 @@ def test_direct_config_is_discoverable_and_isolated() -> None:
     assert "litmus_tier7_agent" not in resolved
     assert "litmus_agent" not in resolved
     assert "litmus_agent_agent" not in resolved
-    assert resolved.responses_create_params.max_output_tokens == 131072
     resource = resolved.litmus_bench_benchmark_resources_server.resources_servers.litmus_agent
     agent = resolved.litmus_bench_benchmark_agent.responses_api_agents.simple_agent
     assert resource.verified is False
@@ -320,7 +329,7 @@ def test_subset_filters_by_family_and_preserves_rows_without_match(monkeypatch, 
     for subset, source in [("direct", direct), ("comparison", comparison)]:
         output = prepare_module.prepare(subset=subset)
         expected = source | source["task_config"] | {"task_id": source["uuid"], "dataset": "litmus_bench_v0.3"}
-        expected["responses_create_params"] = {"input": expected.pop("messages")}
+        expected["responses_create_params"] = {"input": expected.pop("messages"), "max_output_tokens": 8192}
         assert json.loads(output.read_text()) == expected
         assert prepare_module.is_prepared_data_current(output)
 
@@ -414,6 +423,15 @@ def test_direct_preparation_checks_but_never_dispatches_tier7(monkeypatch, tmp_p
     del tier7["task_config"]["target_smiles"]
     with pytest.raises(ValueError, match="target_smiles"):
         prepare_module._render_rows([tier7], expected_rows=1)
+
+
+def test_direct_training_omits_direct_output_limit(monkeypatch, tmp_path):
+    _patch_release(monkeypatch, tmp_path, [_source_row()])
+    monkeypatch.setattr(prepare_module, "TRAIN_FILE", prepare_module.RELEASE_FILE)
+    monkeypatch.setattr(prepare_module, "TRAIN_COUNTS", {"tier5_admet_direct": 1})
+    prepare_module.prepare_train()
+    row = json.loads((prepare_module.DATA_DIR / "litmus-direct_train.jsonl").read_text())
+    assert "max_output_tokens" not in row["responses_create_params"]
 
 
 def test_training_config_binds_each_dataset_to_its_own_agent():

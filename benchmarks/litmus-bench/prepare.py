@@ -51,6 +51,8 @@ SUBSET_FAMILIES = {
     "analogue": {"tier5_admet_analog": 358},
     "comparison": {"tier5_admet_comparison": 100},
 }
+# Set limits per evaluation subset so a combined run leaves Tier 7 budgets alone.
+EVAL_MAX_OUTPUT_TOKENS = {None: 131072, "tier12": 131072, "direct": 8192, "analogue": 8192, "comparison": 8192}
 REQUIRED_FIELDS = frozenset(
     {
         "question_license",
@@ -217,10 +219,12 @@ def _validated_rows(
         raise ValueError(f"Litmus-Bench question family counts are {dict(counts)}; expected {families}")
 
 
-def _render_row(row: dict[str, Any]) -> str:
+def _render_row(row: dict[str, Any], *, max_output_tokens: int | None = None) -> str:
     if row["question_family"] == TIER7:
         row = _synclaw_task(row)
     else:
+        if max_output_tokens is not None:
+            row["responses_create_params"]["max_output_tokens"] = max_output_tokens
         config = row["task_config"]
         row["output_regex"] = config["output_regex"]
         if "match" in config:
@@ -234,9 +238,14 @@ def _render_rows(
     expected_rows: int,
     families: dict[str, int] | None = None,
     selected: dict[str, int] | None = None,
+    max_output_tokens: int | None = None,
 ) -> str:
     rows = _validated_rows(dataset, expected_rows=expected_rows, families=families)
-    return "".join(_render_row(row) for row in rows if selected is None or row["question_family"] in selected)
+    return "".join(
+        _render_row(row, max_output_tokens=max_output_tokens)
+        for row in rows
+        if selected is None or row["question_family"] in selected
+    )
 
 
 def _atomic_write(output_path: Path, content: str) -> None:
@@ -265,6 +274,8 @@ def _source_fingerprint(subset: str | None) -> str:
     source = [HF_DATASET, RELEASE_FILE, _selected_families(subset), "task_id=uuid"]
     if subset == "tier7":
         source.append(_synclaw_version())
+    else:
+        source.append(EVAL_MAX_OUTPUT_TOKENS[subset])
     return hashlib.sha256(json.dumps(source, sort_keys=True).encode()).hexdigest()
 
 
@@ -315,9 +326,17 @@ def prepare(*, subset: str | None = None, source_dir: str | None = None) -> Path
     families = _selected_families(None)
     selected = _selected_families(subset) if subset is not None else {k: v for k, v in families.items() if k != TIER7}
     content = _render_rows(
-        _read_release(RELEASE_FILE, source_dir), expected_rows=RELEASE_FILE[1], families=families, selected=selected
+        _read_release(RELEASE_FILE, source_dir),
+        expected_rows=RELEASE_FILE[1],
+        families=families,
+        selected=selected,
+        max_output_tokens=EVAL_MAX_OUTPUT_TOKENS.get(subset),
     )
     output_path = DATA_DIR / _output_filename(subset)
+    # Gym checks cached word counts during collation, including the serialized output limit.
+    metrics = output_path.with_name(f"{output_path.stem}_metrics.json")
+    if metrics.exists() and (not output_path.exists() or output_path.read_bytes() != content.encode()):
+        metrics.unlink(missing_ok=True)
     _atomic_write(output_path, content)
     _atomic_write(
         output_path.with_suffix(".source.json"),
