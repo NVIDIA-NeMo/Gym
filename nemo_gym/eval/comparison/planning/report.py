@@ -80,11 +80,11 @@ def render_repeat_planning_summary(result: RepeatPlanningResult) -> str:
     if result.settings.candidate_experiments > 1:
         lines.append(_screening_forecast(result, markdown=False))
     if confirmation:
-        fresh = confirmation.allocation
+        allocation = confirmation.allocation
         lines.append(
-            f"Confirmation: {sum(fresh.baseline_counts)} fresh baseline passes and "
-            f"{sum(fresh.candidate_counts)} fresh selected-checkpoint passes; cost: {_number(fresh.total_cost)}; "
-            f"allocation method: {fresh.method}"
+            f"Confirmation: {sum(allocation.baseline_counts)} reused screening baseline passes and "
+            f"{sum(allocation.candidate_counts)} fresh selected-checkpoint passes; "
+            f"cost: {_number(allocation.total_cost)}; allocation method: {allocation.method}"
         )
     lines.append(total_line)
     for stage, allocation, simulation in _planning_stages(result):
@@ -113,7 +113,7 @@ def render_repeat_planning_markdown(result: RepeatPlanningResult) -> str:
     confirmation = result.confirmation
     stages = _planning_stages(result)
     screening_prefix = "screening " if confirmation else ""
-    confirmation_setting = " Fresh confirmation enabled." if confirmation else ""
+    confirmation_setting = " Confirmation enabled." if confirmation else ""
     lines = [
         "# gym eval plan-repeats",
         "",
@@ -177,21 +177,25 @@ def render_repeat_planning_markdown(result: RepeatPlanningResult) -> str:
             ]
         )
     if confirmation:
-        fresh = confirmation.allocation
+        allocation = confirmation.allocation
         lines.extend(
             [
                 "",
                 "## Confirmation repeat allocation",
                 "",
-                "Collect these fresh passes after selecting one checkpoint.",
+                "Reuse all screening baseline passes and collect fresh passes for the selected checkpoint. "
+                "This plan assumes you decide to confirm before seeing the screening gain. "
+                "If confirmation depends on that gain, a low screening baseline can inflate the confirmation delta.",
                 "",
-                "| Model | Benchmark | Fresh baseline | Fresh selected checkpoint |",
+                "| Model | Benchmark | Reused screening baseline | Fresh selected checkpoint |",
                 "| --- | --- | ---: | ---: |",
             ]
         )
-        for cell, baseline, selected in zip(result.cells, fresh.baseline_counts, fresh.candidate_counts, strict=True):
+        for cell, baseline, selected in zip(
+            result.cells, allocation.baseline_counts, allocation.candidate_counts, strict=True
+        ):
             lines.append(f"| {_text(cell.model)} | {_text(cell.benchmark)} | {baseline} | {selected} |")
-        lines.extend(["", f"Confirmation allocation method: {_text(fresh.method)}."])
+        lines.extend(["", f"Confirmation allocation method: {_text(allocation.method)}."])
         if confirmation.simulation is not None:
             lines.append(f"Confirmation validation seed: {confirmation.simulation.seed}.")
     lines.extend(

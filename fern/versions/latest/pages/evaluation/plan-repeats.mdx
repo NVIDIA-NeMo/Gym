@@ -89,13 +89,15 @@ For two or more candidates, the report shows **Expected true delta used for powe
 
 If every candidate truly has the planned delta, the selected candidate's screening delta averages **the planned delta plus the displayed bias**. A shared baseline shifts all screening deltas by the same amount. The bias estimate uses the candidate SD forecast and planned candidate screening repeats in each cell. In a multi-model suite, **Planned checkpoints** counts candidate experiments, and **Screening passes per checkpoint** sums one experiment's passes across all included model × benchmark cells. For a worked example of the winner's curse, see [Select the best checkpoint](/main/evaluation/compare-results#select-the-best-checkpoint).
 
-To budget for a fresh measurement of the selected checkpoint's gain, set `confirmation` at the top level of the planning YAML.
+When screening two or more candidates, set `confirmation` at the top level of the planning YAML to budget fresh repeats for the selected checkpoint.
 
 ```yaml
 confirmation: true
 ```
 
-Confirmation is optional and requires at least two candidates. The planner sizes one fresh comparison of the selected checkpoint and baseline using the same margin, power target, and SD forecasts. Even with `baseline.mode: existing` during screening, collect fresh repeats on both sides for confirmation. This keeps the confirmation measurement independent of the screening data, even if the screening delta influenced the decision to proceed. Omitting `confirmation` budgets for screening alone and still reports the expected selection bias.
+Confirmation reuses every screening baseline repeat in each cell, whether collected earlier or during screening. Its power calculation includes the baseline's sampling uncertainty and uses the same margin, target power, and SD forecasts as screening. Only the selected checkpoint needs new repeats. Omitting `confirmation` budgets for screening alone and still reports the expected selection bias for two or more candidates.
+
+Plan to confirm whichever checkpoint wins, regardless of its screening gain. With independent runs, the shared baseline has no influence on which candidate scores highest. If you proceed only when the observed gain clears a threshold, a low baseline score makes confirmation more likely. In that design, budget fresh repeats on both sides with a separate one-candidate plan. Set `candidate_experiments: 1` and `baseline.mode: optimize`, and omit `confirmation` and any per-cell `existing_baseline_repeats`.
 
 ## Prepare one score from several metrics
 

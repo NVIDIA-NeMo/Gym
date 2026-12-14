@@ -116,13 +116,20 @@ def build_repeat_planning_result(config: RepeatPlanningCLIConfig, command: str) 
                 imputed_standard_error=candidate_se,
             )
 
-        # Only the selected checkpoint and a freshly collected baseline enter the second comparison.
         confirmation = None
         if manifest.confirmation:
             stage = "confirmation"
+            # For one cell, screening already found the minimum candidate count for this baseline.
+            # Suites can trade repeats across cells.
+            confirmation_cap = allocation.candidate_counts[0] if len(planning_cells) == 1 else parameters.max_repeats
             confirmation = _plan_stage(
-                [replace(cell, existing_baseline_repeats=None) for cell in planning_cells],
-                parameters=replace(parameters, baseline_mode="optimize", candidate_experiments=1),
+                [
+                    replace(cell, existing_baseline_repeats=count)
+                    for cell, count in zip(planning_cells, allocation.baseline_counts, strict=True)
+                ],
+                parameters=replace(
+                    parameters, baseline_mode="existing", candidate_experiments=1, max_repeats=confirmation_cap
+                ),
                 validation_trials=manifest.validation_trials,
                 seed=manifest.seed ^ 1,  # Use a distinct reproducible seed without increasing the required bit width.
             )
@@ -164,11 +171,9 @@ def build_repeat_planning_result(config: RepeatPlanningCLIConfig, command: str) 
         total_cost=allocation.total_cost,
     )
     if confirmation is not None:
-        fresh = confirmation.allocation
-        totals.new_baseline_passes += sum(fresh.baseline_counts)
-        totals.candidate_passes_all_experiments += sum(fresh.candidate_counts)
-        totals.total_additional_passes += fresh.total_additional_passes
-        totals.total_cost += fresh.total_cost
+        totals.candidate_passes_all_experiments += sum(confirmation.allocation.candidate_counts)
+        totals.total_additional_passes += confirmation.allocation.total_additional_passes
+        totals.total_cost += confirmation.allocation.total_cost
         if not isfinite(totals.total_cost):
             raise ConfigError(
                 f"Cannot plan repeats for '{plan_path}': combined screening and confirmation cost is nonfinite."

@@ -14,24 +14,61 @@
 # limitations under the License.
 """Compare a recorded screening delta with a fresh measurement of the selected checkpoint."""
 
-from math import isfinite
+from math import isclose, isfinite
 from pathlib import Path
 
 from pydantic import ValidationError
 
 from nemo_gym import _resolve_under_cwd_or_install
 from nemo_gym.config.config_types import ConfigError
-from nemo_gym.eval.comparison.schema import AgentComparison, CheckpointConfirmation, ComparisonResult
+from nemo_gym.eval.comparison.diff import _comparison_value
+from nemo_gym.eval.comparison.schema import (
+    AgentComparison,
+    CheckpointConfirmation,
+    ComparisonResult,
+    MetricValue,
+    RunFile,
+)
 
 
-def _metric_delta_and_bias(comparison: AgentComparison, metric: str, *, stage: str) -> tuple[float, float | None]:
+def _metric_measurement(
+    comparison: AgentComparison, metric: str, *, stage: str
+) -> tuple[float, float | None, MetricValue | None]:
     rows = [row for row in comparison.metrics if row.metric == metric]
     if len(rows) == 1 and len(rows[0].candidates) == 1:
         value = rows[0].candidates[0]
         if value is not None and value.delta is not None and isfinite(value.delta):
             bias = value.expected_selection_bias
-            return value.delta, bias if bias is not None and isfinite(bias) else None
+            return value.delta, bias if bias is not None and isfinite(bias) else None, rows[0].baseline
     raise ConfigError(f"The {stage} comparison needs one finite candidate-minus-baseline delta for metric {metric!r}.")
+
+
+def _baseline_sources(baseline: RunFile, agent: str) -> set[tuple[Path, Path, tuple[str, ...]]]:
+    """Identify baseline observations by both artifacts and their selected entries, regardless of pool order."""
+    if baseline.sources:
+        return {
+            (
+                source.rollouts_jsonl_fpath.resolve(),
+                source.aggregate_metrics_fpath.resolve(),
+                tuple(source.selected_agents),
+            )
+            for source in baseline.sources
+        }
+    return {(baseline.rollouts_jsonl_fpath.resolve(), baseline.aggregate_metrics_fpath.resolve(), (agent,))}
+
+
+def _matches_recorded_metric(recorded: MetricValue | None, current: MetricValue | None) -> bool:
+    if recorded is None or current is None:
+        return recorded is None
+    # Only compare uncertainty estimates present in the screening report.
+    return all(
+        saved is None or (observed is not None and isclose(saved, observed, rel_tol=1e-12, abs_tol=1e-12))
+        for saved, observed in (
+            (_comparison_value(recorded), _comparison_value(current)),
+            (recorded.se_across_repeats, current.se_across_repeats),
+            (recorded.std_err_across_runs, current.std_err_across_runs),
+        )
+    )
 
 
 def apply_confirmation(fresh: ComparisonResult, *, screening_report: Path) -> None:
@@ -64,13 +101,32 @@ def apply_confirmation(fresh: ComparisonResult, *, screening_report: Path) -> No
 
     screening_inputs = screen.input_paths()
     fresh_inputs = fresh.input_paths()
-    overlap = screening_inputs & fresh_inputs
-    if overlap:
+    if overlap := screening_inputs & fresh.candidates[0].input_paths():
         raise ConfigError(
-            f"Confirmation reuses screening input '{min(overlap)}'. Supply fresh candidate and baseline runs."
+            f"Confirmation reuses screening input '{min(overlap)}' for the selected checkpoint. Supply fresh repeats."
         )
-    screening_delta, expected_bias = _metric_delta_and_bias(winners[0], selection.metric, stage="screening")
-    confirmation_delta, _ = _metric_delta_and_bias(fresh.comparisons[0], selection.metric, stage="confirmation")
+    screened, confirmed = winners[0], fresh.comparisons[0]
+    reuses_baseline = bool(screening_inputs & fresh.baseline.input_paths())
+    if reuses_baseline and _baseline_sources(screen.baseline, screened.baseline_agent) != _baseline_sources(
+        fresh.baseline, confirmed.baseline_agent
+    ):
+        raise ConfigError(
+            "Confirmation baseline overlaps screening inputs. Reuse the complete screening baseline with the same "
+            "rollout files, aggregate-metrics files and selected agents, or supply fresh baseline runs."
+        )
+    screening_delta, expected_bias, recorded_baseline = _metric_measurement(
+        screened, selection.metric, stage="screening"
+    )
+    confirmation_delta, _, current_baseline = _metric_measurement(confirmed, selection.metric, stage="confirmation")
+    if reuses_baseline and (
+        screened.baseline_task_count != confirmed.baseline_task_count
+        or screened.baseline_repeat_count not in (None, confirmed.baseline_repeat_count)
+        or not _matches_recorded_metric(recorded_baseline, current_baseline)
+    ):
+        raise ConfigError(
+            f"The reused baseline's counts or measurement for {selection.metric!r} have changed since screening. "
+            "Restore the screening baseline or supply fresh baseline runs."
+        )
     drop = screening_delta - confirmation_delta
     if not isfinite(drop):
         raise ConfigError(f"The drop for metric {selection.metric!r} exceeds the finite numeric range.")

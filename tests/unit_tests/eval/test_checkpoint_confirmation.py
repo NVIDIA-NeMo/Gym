@@ -18,6 +18,7 @@ from pathlib import Path
 
 import orjson
 import pytest
+from scipy.stats import ttest_ind
 
 from nemo_gym.config.config_types import ConfigError
 from nemo_gym.eval.comparison.runner import run_comparison
@@ -27,11 +28,23 @@ from tests.unit_tests.eval.test_compare import _entry, _selection_entry, _write_
 
 
 def _score_run(root: Path, name: str, score: float, *, agent: str = "fresh") -> str:
-    return str(_write_run(root, name, [_selection_entry(agent, (score - 1, score + 1))]))
+    entry = _selection_entry(agent, (score - 1, score + 1))
+    entry["agent_metrics"]["se_across_repeats/score"] = 1.0
+    return str(_write_run(root, name, [entry]))
 
 
-def _screen(tmp_path: Path, *, direction: str = "minimize", all_candidates: bool = False) -> Path:
-    base = _score_run(tmp_path, "screen-base", 20, agent="original")
+def _screen(
+    tmp_path: Path,
+    *,
+    direction: str = "minimize",
+    all_candidates: bool = False,
+    baseline_runs: list[str] | None = None,
+) -> Path:
+    baseline = (
+        {"baseline_rollouts_jsonl_fpaths": baseline_runs}
+        if baseline_runs is not None
+        else {"baseline_rollouts_jsonl_fpath": _score_run(tmp_path, "screen-base", 20, agent="original")}
+    )
     other = _score_run(tmp_path, "screen-other", 20, agent="other")
     offset = 12 + 1 / 256  # Displays as 12.00, but the drop must retain the full precision.
     selected = _score_run(
@@ -39,7 +52,8 @@ def _screen(tmp_path: Path, *, direction: str = "minimize", all_candidates: bool
     )
     output = tmp_path / "screen"
     config = ComparisonConfig(
-        baseline_rollouts_jsonl_fpath=base,
+        **baseline,
+        baseline_agent_name="original",
         candidate_rollouts_jsonl_fpaths=[other, selected],
         output_dirpath=str(output),
         all_candidates=all_candidates,
@@ -235,6 +249,111 @@ def test_confirmation_rejects_reuse_of_unreported_competitor_aggregate(tmp_path:
     )
     with pytest.raises(ConfigError, match="Confirmation reuses screening input"):
         run_comparison(config, "gym eval compare")
+
+
+@pytest.mark.parametrize("pooled", [False, True])
+def test_confirmation_reuses_the_complete_baseline_and_its_repeat_uncertainty(tmp_path, pooled):
+    if pooled:
+        bases = [_score_run(tmp_path, f"base-{value}", value, agent="original") for value in (16, 24)]
+        screen = _screen(tmp_path, baseline_runs=bases)
+        baseline = {"baseline_rollouts_jsonl_fpaths": list(reversed(bases))}
+    else:
+        screen = _screen(tmp_path)
+        baseline = {"baseline_rollouts_jsonl_fpath": str(tmp_path / "screen-base" / "rollouts.jsonl")}
+    config = ComparisonConfig(
+        **baseline,
+        candidate_rollouts_jsonl_fpaths=[_score_run(tmp_path, "fresh", 18)],
+        screening_report=screen,
+    )
+    report, _ = run_comparison(config, "gym eval compare")
+    assert report.confirmation.confirmation_delta == -2.0
+    assert report.confirmation.drop == -(10 + 1 / 256)
+    comparison = report.comparisons[0]
+    row = next(row for row in comparison.metrics if row.metric == "score")
+    baseline_scores = [15, 17, 23, 25] if pooled else [19, 21]
+    assert comparison.baseline_repeat_count == len(baseline_scores)
+    interval = ttest_ind([17, 19], baseline_scores, equal_var=False).confidence_interval()
+    assert (row.candidates[0].delta_ci_low, row.candidates[0].delta_ci_high) == pytest.approx(interval)
+
+
+@pytest.mark.parametrize(
+    ("names", "aggregates", "agent"),
+    [
+        (["first"], None, "original"),
+        (["first", "second", "extra"], None, "original"),
+        (["first", "second"], ["second", "first"], "original"),
+        (["first", "second"], None, "another"),
+        (["screen-other"], None, "other"),
+    ],
+    ids=["subset", "superset", "swapped-aggregates", "different-agent", "screened-candidate"],
+)
+def test_confirmation_rejects_incomplete_or_different_screening_baseline(tmp_path, names, aggregates, agent):
+    entries = [_selection_entry("original", (19, 21)), _selection_entry("another", (29, 31))]
+    paths = {name: _write_run(tmp_path, name, entries) for name in ("first", "second", "extra")}
+    screen = _screen(tmp_path, baseline_runs=[str(paths["first"]), str(paths["second"])])
+    paths["screen-other"] = tmp_path / "screen-other" / "rollouts.jsonl"
+    comparison = ComparisonConfig(
+        baseline_rollouts_jsonl_fpaths=[str(paths[name]) for name in names],
+        baseline_aggregate_metrics_fpaths=[str(aggregate_metrics_path_for(paths[name])) for name in aggregates]
+        if aggregates
+        else None,
+        baseline_agent_name=agent,
+        candidate_rollouts_jsonl_fpaths=[_score_run(tmp_path, "fresh", 18)],
+        screening_report=screen,
+    )
+    with pytest.raises(ConfigError, match="complete screening baseline"):
+        run_comparison(comparison, "gym eval compare")
+
+
+@pytest.mark.parametrize("change", ["score", "se", "repeats", "tasks", "agent", "aggregate"])
+def test_confirmation_rejects_changed_single_file_baseline(tmp_path, change):
+    screen = _screen(tmp_path)
+    baseline = tmp_path / "screen-base" / "rollouts.jsonl"
+    aggregate = aggregate_metrics_path_for(baseline)
+    entries = orjson.loads(aggregate.read_bytes())
+    entry = entries[0]
+    options = {}
+    if change == "score":
+        entry["agent_metrics"]["mean_across_repeats/score"] += 1
+    elif change == "se":
+        entry["agent_metrics"]["se_across_repeats/score"] = 2
+    elif change == "repeats":
+        entry["repeat_level_metrics"].append({"_ng_rollout_index": 2, "score": 20, "other": 1.0})
+    elif change == "tasks":
+        entry["group_level_metrics"].append({"_ng_task_index": 0})
+    elif change == "agent":
+        entries.append(_selection_entry("other-agent", (19, 21)))
+        options["baseline_agent_name"] = "other-agent"
+    else:
+        aggregate = tmp_path / "override.json"
+        options["baseline_aggregate_metrics_fpath"] = str(aggregate)
+    aggregate.write_bytes(orjson.dumps(entries))
+    config = ComparisonConfig(
+        baseline_rollouts_jsonl_fpath=str(baseline),
+        candidate_rollouts_jsonl_fpaths=[_score_run(tmp_path, "fresh", 18)],
+        screening_report=screen,
+        **options,
+    )
+    error = "complete screening baseline" if change in ("agent", "aggregate") else "changed since screening"
+    with pytest.raises(ConfigError, match=error):
+        run_comparison(config, "gym eval compare")
+
+
+def test_confirmation_accepts_a_screening_report_without_recorded_baseline_precision(tmp_path):
+    screen = _screen(tmp_path)
+    snapshot = orjson.loads(screen.read_bytes())
+    selected = snapshot["comparisons"][0]
+    del selected["baseline_repeat_count"]
+    row = next(row for row in selected["metrics"] if row["metric"] == "score")
+    del row["baseline"]["se_across_repeats"]
+    screen.write_bytes(orjson.dumps(snapshot))
+    config = ComparisonConfig(
+        baseline_rollouts_jsonl_fpath=str(tmp_path / "screen-base" / "rollouts.jsonl"),
+        candidate_rollouts_jsonl_fpaths=[_score_run(tmp_path, "fresh", 18)],
+        screening_report=screen,
+    )
+    report, _ = run_comparison(config, "gym eval compare")
+    assert report.confirmation.confirmation_delta == -2.0
 
 
 def test_confirmation_rejects_same_fresh_run_on_both_sides(tmp_path):

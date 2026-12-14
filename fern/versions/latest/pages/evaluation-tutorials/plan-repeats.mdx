@@ -109,19 +109,19 @@ gym eval plan-repeats \
 
 The larger baseline investment reduces each candidate's planned repeat count. The count of 48 changes the total cost objective; it does not turn 48 checkpoints into repeat observations for one comparison. Power remains marginal for one candidate-versus-baseline decision, rather than a guarantee that all 48 decisions succeed.
 
-### Budget for a fresh comparison of the selected checkpoint
+### Budget for confirmation of the selected checkpoint
 
 Each candidate here has a complete-pass SD of 1 point. With 9 screening passes per candidate, its mean has a standard error of `1 / √9 = 0.3333` points. If all 48 checkpoints have equal true scores and independent normal errors, choosing the highest measured score overstates that checkpoint's gain by **0.7444 points on average**. This forecast appears with or without confirmation.
 
-To measure the selected checkpoint's gain on fresh data, add `confirmation: true` next to `candidate_experiments: 48` in the YAML, then rerun the same command. With unit cost per pass, confirmation increases the budget from 462 to 489.
+To confirm whichever checkpoint wins, add `confirmation: true` next to `candidate_experiments: 48` before screening, then rerun the same planning command. Reusing the 30 screening baseline passes gives the planner 80.17% approximate power with 9 fresh passes of the selected checkpoint.
 
-| Stage | Baseline passes | Candidate passes | New cost |
+| Stage | New baseline passes | New candidate passes | New cost |
 | --- | ---: | ---: | ---: |
 | Screening | 30 | 9 × 48 | 462 |
-| Confirmation | 15 fresh | 12 fresh for the selected checkpoint | 27 |
-| Total | 45 | 444 | **489** |
+| Confirmation | 0 | 9 for the selected checkpoint | 9 |
+| Total | 30 | 441 | **471** |
 
-After screening, keep the selected checkpoint fixed. Use only its 12 fresh passes and the baseline's 15 fresh passes to measure the confirmation delta. See the [winner's curse example in Compare Results](/main/evaluation/compare-results#select-the-best-checkpoint).
+After screening, compare the selected checkpoint's 9 fresh passes with the original 30 baseline passes. Each of the 48 candidates was compared with that same baseline, so the baseline score could not change which checkpoint finished first. See the [winner's curse example in Compare Results](/main/evaluation/compare-results#select-the-best-checkpoint).
 
 ## 4. Plan a suite against an existing baseline
 
@@ -198,7 +198,7 @@ The minimum allowed new counts already meet the target: **eight GPQA passes and 
 
 ## 6. Collect the planned passes and compare once
 
-Keep the input YAML and report with the experiment. Collect the reported baseline and per-candidate counts using the evaluation workflow appropriate to your benchmark, keeping tasks, scoring, sampling, and other comparison settings fixed. The commands above only plan the budget. If you enabled confirmation, select the checkpoint on the screening runs and use the fresh baseline and selected-checkpoint runs in the final comparison below.
+Keep the input YAML and report with the experiment. Collect the reported baseline and per-candidate counts using the evaluation workflow appropriate to your benchmark, keeping tasks, scoring, sampling, and other comparison settings fixed. The commands above only plan the budget. If you enabled confirmation, use the full screening baseline and fresh repeats of the selected checkpoint in the final comparison below.
 
 If your benchmark uses a single higher-is-better reward metric on a 0–1 scale, use the same decision level:
 

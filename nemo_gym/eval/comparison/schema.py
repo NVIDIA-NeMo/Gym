@@ -130,7 +130,7 @@ class ComparisonConfig(BaseNeMoGymCLIConfig):
     )
     minimize: _Nonblank | None = Field(default=None, description="Select the checkpoint with the lowest metric value.")
     screening_report: Path | None = Field(
-        default=None, description="Screening comparison JSON to confirm on fresh runs."
+        default=None, description="Screening comparison JSON to confirm with fresh repeats of the selected checkpoint."
     )
 
     agent_name: Optional[str] = Field(
@@ -383,6 +383,14 @@ class RunFile(BaseModel):
     # The run's task selection record (`rollouts_task_selection.json`) when it ran a subset of the tasks by id.
     task_selection: Optional[Dict[str, Any]] = None
 
+    def input_paths(self) -> set[Path]:
+        """Resolved rollout and aggregate paths from all contributing sources."""
+        return {
+            path.resolve()
+            for source in (self.sources or [self])
+            for path in (source.rollouts_jsonl_fpath, source.aggregate_metrics_fpath)
+        }
+
     @computed_field
     @property
     def label(self) -> str:
@@ -508,12 +516,7 @@ class ComparisonResult(BaseModel):
         """Return the resolved input paths, resolving the saved paths if the report did not record them."""
         if self.resolved_input_paths is not None:
             return set(self.resolved_input_paths)
-        paths = {
-            path.resolve()
-            for run in (self.baseline, *self.candidates)
-            for source in (run.sources or [run])
-            for path in (source.rollouts_jsonl_fpath, source.aggregate_metrics_fpath)
-        }
+        paths = {path for run in (self.baseline, *self.candidates) for path in run.input_paths()}
         if self.selection is not None:
             for candidate in self.selection.candidates:
                 paths.update(path.resolve() for path in (*candidate.run_paths, *candidate.aggregate_metrics_paths))

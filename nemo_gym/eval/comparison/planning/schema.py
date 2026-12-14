@@ -134,6 +134,7 @@ class RepeatPlanningTotals(_PlanningModel):
 
     The per-experiment candidate count excludes confirmation. The all-experiments
     count includes fresh repeats of the selected checkpoint when confirmation is enabled.
+    The shared baseline is counted once across the two stages.
     """
 
     existing_baseline_passes: int
@@ -152,7 +153,7 @@ class RepeatPlanningStage(_PlanningModel):
 
 
 class RepeatPlanningResult(_PlanningModel):
-    """Resolved inputs, planned comparisons, and optional fresh confirmation.
+    """Resolved inputs, planned comparisons, and optional confirmation with the screening baseline.
 
     The top-level cells, allocation, and simulation describe the initial comparison
     plan. For multiple candidates they describe screening, and expected_selection_bias_points

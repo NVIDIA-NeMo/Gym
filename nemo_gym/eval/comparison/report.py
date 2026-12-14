@@ -269,8 +269,9 @@ def _selection_lines(result: ComparisonResult, *, markdown: bool = False) -> lis
             )
     if total > 1:
         lines.append(
-            "Any Welch interval treats the winner as fixed. Use fresh repeats of the winner and baseline "
-            "to estimate its gain."
+            "Any Welch interval treats the winner as fixed. Use fresh repeats of the winner to estimate its gain. "
+            "Reuse the shared baseline if you planned to confirm regardless of the screening gain. "
+            "If that gain determined whether to confirm, collect fresh baseline repeats too."
         )
     return lines
 
