@@ -2220,6 +2220,14 @@ OTHER_ENDINGS = {
         "metadata": {"ng_agent_outcome": '"agent_timeout"'},
     },
     "metadata_that_is_no_object": {"status": "failed", "metadata": "agent_timeout"},
+    "failed_with_a_kind_that_is_a_list": {
+        "status": "failed",
+        "metadata": {"ng_agent_outcome": '{"failure_kind": ["agent_timeout"]}'},
+    },
+    "failed_with_a_kind_that_is_an_object": {
+        "status": "failed",
+        "metadata": {"ng_agent_outcome": '{"failure_kind": {"agent_timeout": true}}'},
+    },
 }
 _CANCELLED = {"tokens_in": None, "tokens_out": None, **FAILED_ATTEMPTS["cancelled"]}
 
@@ -2323,6 +2331,84 @@ def test_another_models_answer_does_not_excuse_a_call_the_limit_cut(tmp_path):
     assert "rollout_ended_on_failed_model_call" in {finding.check for finding in digest.findings}
 
 
+_SIMULATOR_REF = {"type": "responses_api_models", "name": "user_simulator"}
+_JUDGE_REF = {"type": "responses_api_models", "name": "judge_model"}
+
+
+def _models_flagged_for_a_failed_ending(tmp_path: Path, calls: list[dict]) -> list[str]:
+    """The models that `rollout_ended_on_failed_model_call` flags in a rollout whose agent names its time limit."""
+    numbered = [{**call, "model_call_id": f"c{index}", "response_id": f"r{index}"} for index, call in enumerate(calls)]
+    record = _ended(_unreferenced_failure_record([]), AGENT_LIMIT_ENDINGS["incomplete_naming_the_time_limit"])
+    [digest] = run_health_checks(_write_fixture(tmp_path, [(record, numbered)]), workers=1).rollouts
+    return sorted(
+        finding.detail["model_ref"]
+        for finding in digest.findings
+        if finding.check == "rollout_ended_on_failed_model_call"
+    )
+
+
+def test_a_call_of_another_model_cancelled_before_the_limit_still_flags(tmp_path):
+    """Only the run's last call, across every model, was in flight at the limit. A simulator call that was
+    cancelled while the policy went on is a failure of its own, whatever ended the run later."""
+    calls = [
+        _call(started_at=1.0, model_ref=_SIMULATOR_REF),
+        _call(started_at=2.0, model_ref=_POLICY_REF),
+        _call(started_at=3.0, model_ref=_SIMULATOR_REF, **_CANCELLED),
+        _call(started_at=4.0, model_ref=_POLICY_REF),
+        _call(started_at=5.0, model_ref=_POLICY_REF, **_CANCELLED),
+    ]
+
+    assert _models_flagged_for_a_failed_ending(tmp_path, calls) == ["responses_api_models/user_simulator"]
+
+
+def test_a_cancelled_call_is_not_cut_by_the_limit_when_another_model_of_the_run_went_on(tmp_path):
+    """The policy's last call was cancelled, then the simulator, already in use, was called again: the cancelled
+    call was not the one in flight when the limit ended the run."""
+    calls = [
+        _call(started_at=1.0, model_ref=_POLICY_REF),
+        _call(started_at=2.0, model_ref=_SIMULATOR_REF),
+        _call(started_at=3.0, model_ref=_POLICY_REF, **_CANCELLED),
+        _call(started_at=4.0, model_ref=_SIMULATOR_REF),
+    ]
+
+    assert _models_flagged_for_a_failed_ending(tmp_path, calls) == ["responses_api_models/policy_model"]
+
+
+def test_a_model_first_called_after_the_cut_call_does_not_make_it_a_failed_ending(tmp_path):
+    """A judge that scores the finished run is called only after the limit ended it, so its calls say nothing of
+    which call was in flight at the limit."""
+    calls = [
+        _call(started_at=1.0, model_ref=_POLICY_REF),
+        _call(started_at=2.0, model_ref=_POLICY_REF, **_CANCELLED),
+        _call(started_at=3.0, model_ref=_JUDGE_REF),
+    ]
+
+    assert _models_flagged_for_a_failed_ending(tmp_path, calls) == []
+
+
+def test_only_one_call_is_cut_by_the_limit(tmp_path):
+    """The judge's own cancelled last call came after the call the limit cut, so it is a failed call."""
+    calls = [
+        _call(started_at=1.0, model_ref=_POLICY_REF),
+        _call(started_at=2.0, model_ref=_POLICY_REF, **_CANCELLED),
+        _call(started_at=3.0, model_ref=_JUDGE_REF),
+        _call(started_at=4.0, model_ref=_JUDGE_REF, **_CANCELLED),
+    ]
+
+    assert _models_flagged_for_a_failed_ending(tmp_path, calls) == ["responses_api_models/judge_model"]
+
+
+def test_no_call_is_cut_by_the_limit_when_another_models_calls_cannot_be_ordered(tmp_path):
+    """A call without a timestamp cannot be placed before or after the cancelled call."""
+    calls = [
+        _call(started_at=1.0, model_ref=_POLICY_REF),
+        _call(started_at=2.0, model_ref=_POLICY_REF, **_CANCELLED),
+        _call(model_ref=_SIMULATOR_REF),
+    ]
+
+    assert _models_flagged_for_a_failed_ending(tmp_path, calls) == ["responses_api_models/policy_model"]
+
+
 def _turn(turn_no: int, answer: str | None, call_id: str) -> dict:
     return {
         "invocation_id": "root",
@@ -2386,6 +2472,31 @@ def test_the_empty_turn_of_a_call_cancelled_before_the_limit_is_still_hollow(tmp
     [digest] = run_health_checks(rollout_path, workers=1).rollouts
 
     assert [(finding.check, finding.locator) for finding in digest.findings] == [("agent_turn_hollow", {"turn": 2})]
+
+
+def test_an_unanswered_overflow_stays_hollow_when_the_limit_cut_another_conversation(tmp_path):
+    """The call the limit cut excuses its own turn only. Once the rollout check no longer flags the model's chain,
+    no check accounts for an overflow in a conversation that never answered, so its empty turn stays hollow."""
+    overflow = _call(
+        model_call_id="c1",
+        started_at=1.0,
+        tokens_in=None,
+        tokens_out=0,
+        request={"input": "conversation a"},
+        **CONTEXT_OVERFLOWS["propagated"],
+    )
+    answered = _call(model_call_id="c2", started_at=2.0, request={"input": "conversation b"})
+    cut = _call(model_call_id="c3", started_at=3.0, request={"input": "conversation b"}, **_CANCELLED)
+    record = _turns_record(
+        _turn(1, None, "c1"),
+        _turn(2, "ok", "c2"),
+        _turn(3, None, "c3"),
+        ending=AGENT_LIMIT_ENDINGS["incomplete_naming_the_time_limit"],
+    )
+
+    [digest] = run_health_checks(_write_fixture(tmp_path, [(record, [overflow, answered, cut])]), workers=1).rollouts
+
+    assert [(finding.check, finding.locator) for finding in digest.findings] == [("agent_turn_hollow", {"turn": 1})]
 
 
 def test_an_empty_turn_is_hollow_when_its_cancelled_call_cannot_be_ordered(tmp_path):
