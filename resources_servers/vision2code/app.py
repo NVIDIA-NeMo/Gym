@@ -23,7 +23,14 @@ from pydantic import ConfigDict, Field, JsonValue, PrivateAttr, model_validator
 
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming, NgFailureEvent
-from nemo_gym.sandbox import AsyncSandbox, SandboxResources, resolve_provider_config, resolve_provider_metadata
+from nemo_gym.sandbox import (
+    AsyncSandbox,
+    SandboxResources,
+    get_provider_class,
+    provider_capabilities,
+    resolve_provider_config,
+    resolve_provider_metadata,
+)
 from nemo_gym.server_runtime import (
     BaseResourcesServerConfig,
     BaseVerifyRequest,
@@ -108,9 +115,7 @@ def validate_renderer_provider(provider: dict[str, dict], image: str) -> None:
     if set(provider) == {"opensandbox"}:
         # render() runs the program as an unprivileged user with a deny-all egress policy of its own. Only a deployment
         # that declares packet-level enforcement applies that policy.
-        from nemo_gym.sandbox.providers.opensandbox.provider import OpenSandboxProvider
-
-        capabilities = OpenSandboxProvider.capabilities_for_config(provider["opensandbox"] or {})
+        capabilities = provider_capabilities(get_provider_class("opensandbox"), config=provider["opensandbox"] or {})
         if "no_network" not in capabilities.network_rules:
             raise ValueError("vision2code renders in OpenSandbox only with networking.enforces_network_policy: true")
         if not image:
