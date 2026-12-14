@@ -5,13 +5,14 @@
 
 from __future__ import annotations
 
-import json
 from collections import defaultdict
 from collections.abc import Callable, Sequence
 from contextvars import ContextVar
 from typing import Any
 
-from nemo_gym.agents.agent_outcome import AGENT_OUTCOME_METADATA_KEY
+from pydantic import ValidationError
+
+from nemo_gym.agents.agent_outcome import AGENT_OUTCOME_METADATA_KEY, AgentOutcome
 from nemo_gym.core.failure_kinds import AGENT_LIMIT, AGENT_TIMEOUT, VERIFIER_ERROR
 from nemo_gym.core.failure_transport import SCORED_DESPITE_FAILURE_OPERATION
 from nemo_gym.models.capture_format import opening_key
@@ -428,22 +429,28 @@ def _is_context_overflow_rejection(call: dict[str, Any]) -> bool:
 _AGENT_LIMIT_OUTCOMES = frozenset({AGENT_TIMEOUT, AGENT_LIMIT})
 
 
+def _agent_outcome_kind(record: dict[str, Any]) -> str | None:
+    """The failure kind in the rollout's agent outcome, or None when the response states none or a malformed one.
+
+    An agent states its outcome as JSON under ``ng_agent_outcome`` in the response's metadata.
+    """
+    response = record.get("response")
+    metadata = response.get("metadata") if isinstance(response, dict) else None
+    raw_outcome = metadata.get(AGENT_OUTCOME_METADATA_KEY) if isinstance(metadata, dict) else None
+    if not isinstance(raw_outcome, str):
+        return None
+    try:
+        return AgentOutcome.model_validate_json(raw_outcome).failure_kind
+    except ValidationError:
+        return None
+
+
 def _ended_at_agent_limit(record: dict[str, Any]) -> bool:
     """Whether the agent outcome says that a limit of the agent's own ended the run.
 
-    An agent names the limit in its agent outcome (``ng_agent_outcome`` in the response metadata). Only that
-    outcome counts: neither the response's status nor how long the rollout took does.
+    Only that outcome counts: neither the response's status nor how long the rollout took does.
     """
-    response = record.get("response")
-    if not isinstance(response, dict):
-        return False
-    metadata = response.get("metadata")
-    raw_outcome = metadata.get(AGENT_OUTCOME_METADATA_KEY) if isinstance(metadata, dict) else None
-    try:
-        outcome = json.loads(raw_outcome) if isinstance(raw_outcome, str) else None
-    except ValueError:
-        return False
-    return isinstance(outcome, dict) and outcome.get("failure_kind") in _AGENT_LIMIT_OUTCOMES
+    return _agent_outcome_kind(record) in _AGENT_LIMIT_OUTCOMES
 
 
 def _is_cancelled(call: dict[str, Any]) -> bool:

@@ -362,6 +362,43 @@ as a number of calls.
 
 `expected`, `missing` and `healthy` are null without an inventory, and `state` is `unavailable`. After collection starts, the summary is also written when collection fails or Slurm stops the job with SIGTERM. When the check is disabled, the summary still exists: it has the `state` and `state_reason`, null counts and a null `healthy`, and no `rollout_verdicts.jsonl`. A check that cannot run (for example, a history with superseded outcomes and no merged projection, or a check that raises) writes no summary; read a missing summary as unavailable. The built-in collector retains its run lock through reporting. A refused resume does not remove or replace reports from the saved run.
 
+### Agent Outcomes
+
+`run.stats.agent_outcomes` counts the rollouts by the failure kind in their agent outcome, the JSON an agent writes
+to `response.metadata.ng_agent_outcome` to name the limit that ended an incomplete run or the cause of a failed one.
+The agent outcome is the only evidence read: the response's status, how long a rollout took, its model calls and
+its other row fields never count. It is a report only and changes no score or verdict.
+
+```json
+{
+  "rollouts": 100,
+  "reported": 10,
+  "ended_on_limit": 9,
+  "by_failure_kind": {
+    "agent_limit": 0,
+    "agent_timeout": 6,
+    "model_context_limit": 2,
+    "model_output_limit": 1,
+    "model_request_error": 1
+  }
+}
+```
+
+- `rollouts`: rollouts with a saved row. A rollout that failed without a row has no response and is not counted here.
+- `reported`: rollouts whose response states a readable agent outcome. A completed run states none, so this is the
+  number of rollouts whose agent reported anything other than success.
+- `ended_on_limit`: rollouts whose agent outcome names a limit, the sum of the four limit kinds below.
+- `by_failure_kind`: the reported rollouts by the outcome's failure kind. The four kinds that name a limit are always
+  listed, so a run that hit none of them reports zeros: `agent_timeout` (the run's time limit), `agent_limit` (the
+  harness's own cap on steps or turns), `model_output_limit` (a model reply stopped at its output-token limit) and
+  `model_context_limit` (the model's context window was full). Any other kind, such as `model_request_error`, is listed
+  once a rollout reports it.
+
+A malformed outcome, or one with a kind that is not registered in `nemo_gym/core/failure_kinds.py`, is not counted. Nor
+is a run that a limit ended when its agent names no limit: an `incomplete` response alone is not an agent outcome. A
+limit that a component other than the agent enforces, such as an environment server's episode deadline or a
+verifier's time limit, is not an agent outcome and is not counted here; see `run.stats.timeouts`.
+
 ### Timeouts
 
 `run.stats.timeouts` counts the rollouts that ran out of time. It reads each rollout's final record: its row in the

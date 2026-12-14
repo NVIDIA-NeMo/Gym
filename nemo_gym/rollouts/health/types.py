@@ -177,6 +177,8 @@ class RolloutDigest(BaseModel):
     # Whether a sub-step of the row's `step_usage` (scicode_agent) has status `context_window_exceeded`, a
     # signal, not proof of input clipping; None when the row has no well-formed `step_usage`.
     context_window_exceeded: bool | None = None
+    # The failure kind in the rollout's agent outcome; None when its response states none or a malformed one.
+    agent_outcome_kind: str | None = None
     duplicated_calls: int = 0
     transcript_prompt_tokens: int = 0
     transcript_completion_tokens: int = 0
