@@ -249,7 +249,7 @@ def test_real_cli_reuses_existing_baseline_and_counts_candidate_experiments(tmp_
 
 
 @pytest.mark.parametrize("confirm", [False, True])
-def test_screening_bias_and_fresh_confirmation_budget(tmp_path: Path, monkeypatch, capsys, confirm: bool) -> None:
+def test_selection_bias_and_fresh_confirmation_budget(tmp_path: Path, monkeypatch, capsys, confirm: bool) -> None:
     options = {"confirmation": True} if confirm else {}
     plan = _write_plan(
         tmp_path / "screen.yaml",
@@ -276,6 +276,7 @@ def test_screening_bias_and_fresh_confirmation_budget(tmp_path: Path, monkeypatc
     assert f"Total new passes: **{total}**. Total new cost: **{total}.0**." in markdown
     assert result.totals.candidate_passes_per_experiment == 9
     assert result.cells[0].new_repeat_cost == 462
+    assert ("candidate experiments: 48. Fresh confirmation enabled." in markdown) == confirm
     if confirm:
         fresh = result.confirmation
         assert fresh.allocation.baseline_counts == (15,)
@@ -397,16 +398,16 @@ def test_reported_bias_predicts_screening_gain_and_fresh_confirmation_centers_on
         assert deltas.mean() == pytest.approx(expected_mean, abs=5 * monte_carlo_se)
 
 
-@pytest.mark.parametrize(("existing_count", "stage"), [(100, "confirmation"), (2, "screening")])
+@pytest.mark.parametrize(("existing_count", "stage"), [(100, "confirmation"), (2, "screening"), (2, None)])
 def test_requested_stage_that_cannot_reach_target_is_identified(
-    tmp_path: Path, monkeypatch, capsys, existing_count: int, stage: str
+    tmp_path: Path, monkeypatch, capsys, existing_count: int, stage: str | None
 ) -> None:
     plan = _write_plan(
         tmp_path / "constrained.yaml",
         _manifest(
             candidate_experiments=2,
             baseline={"mode": "existing"},
-            confirmation=True,
+            confirmation=stage is not None,
             max_repeats=10,
             cells=[
                 {"model": "m", "benchmark": "b", "baseline_std_points": 1, "existing_baseline_repeats": existing_count}
@@ -418,8 +419,24 @@ def test_requested_stage_that_cannot_reach_target_is_identified(
         _run_cli(plan, output, monkeypatch)
     assert exc.value.code == 1
     message = " ".join(capsys.readouterr().out.split()).lower()
-    assert f"{stage} stage" in message and "max_repeats=10" in message
+    assert "max_repeats=10" in message
+    if stage is None:
+        assert "screening stage" not in message and "confirmation stage" not in message
+    else:
+        assert f"{stage} stage" in message
     assert not output.exists()
+
+
+def test_invalid_shared_power_target_does_not_name_a_stage(tmp_path: Path, monkeypatch, capsys) -> None:
+    plan = _write_plan(
+        tmp_path / "shared.yaml", _manifest(candidate_experiments=2, confirmation=True, expected_delta_points=-1.0)
+    )
+    with pytest.raises(SystemExit) as exc:
+        _run_cli(plan, tmp_path / "reports", monkeypatch)
+    assert exc.value.code == 1
+    message = " ".join(capsys.readouterr().out.split()).lower()
+    assert "negative non-inferiority margin" in message
+    assert "screening stage" not in message and "confirmation stage" not in message
 
 
 def test_cli_rejects_nonfinite_combined_cost_for_two_individually_affordable_stages(
