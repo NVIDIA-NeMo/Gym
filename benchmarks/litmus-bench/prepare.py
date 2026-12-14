@@ -26,12 +26,12 @@ HF_DATASET = "nvidia/Nemotron-RL-litmus-bench-v0.3"
 RELEASE_FILE = (
     "validation.jsonl",
     3056,
-    "4b7e088d624ef1da72ca0603cd0746e732209cc507678fd6959ec86d01d705e6",  # pragma: allowlist secret
+    "6b5df7e331a749921530a87c9e7e47ca94fe01fac3e684751ec4eab11ad52326",  # pragma: allowlist secret
 )
 TRAIN_FILE = (
     "train.jsonl",
     94335,
-    "7da1ed4ae78a5e134f15b9fd0591ea20c1acd247fd7e99ae82ff0b298e3b2f7b",  # pragma: allowlist secret
+    "8e873c13d90c64c7b446b2cc8ccf070844e1862e3acacd5dc8bee09690a5bf30",  # pragma: allowlist secret
 )
 TIER7 = "tier7_synclaw"
 TRAIN_COUNTS = {
@@ -52,7 +52,7 @@ SUBSET_FAMILIES = {
 REQUIRED_FIELDS = frozenset(
     {
         "question_license",
-        "responses_create_params",
+        "messages",
         "expected_answer",
         "answer_type",
         "task_config",
@@ -72,15 +72,12 @@ def _validate_row(row: Mapping[str, Any], row_number: int) -> None:
     missing = sorted(REQUIRED_FIELDS - row.keys())
     if missing:
         raise _row_error(row_number, f"missing required fields: {missing}")
-    params = row["responses_create_params"]
-    if not isinstance(params, Mapping):
-        raise _row_error(row_number, "responses_create_params must be an object")
-    messages = params.get("input")
+    messages = row["messages"]
     if not isinstance(messages, list) or not messages:
-        raise _row_error(row_number, "responses_create_params.input must be a non-empty list")
+        raise _row_error(row_number, "messages must be a non-empty list")
     for message in messages:
-        if not isinstance(message, Mapping):
-            raise _row_error(row_number, "input messages must be objects")
+        if not isinstance(message, Mapping) or set(message) != {"role", "content"}:
+            raise _row_error(row_number, "messages must contain only role and content")
         if not isinstance(message.get("role"), str) or not isinstance(message.get("content"), str):
             raise _row_error(row_number, "input messages must have string role and content")
     config = row["task_config"]
@@ -106,6 +103,8 @@ def _validate_row(row: Mapping[str, Any], row_number: int) -> None:
             raise _row_error(row_number, "expected metadata.synclaw for v0.1.1")
         if settings.get("stock") != "eMolecules 2026-12-01 and common reagents":
             raise _row_error(row_number, "unexpected SynClaw stock")
+        if not isinstance(settings.get("subset"), str) or not settings["subset"]:
+            raise _row_error(row_number, "missing metadata.synclaw.subset")
         if not settings.get("prompt_fingerprint"):
             raise _row_error(row_number, "missing metadata.synclaw.prompt_fingerprint")
         for key in (
@@ -119,9 +118,6 @@ def _validate_row(row: Mapping[str, Any], row_number: int) -> None:
             if config.get(key) is None:
                 raise _row_error(row_number, f"missing task_config.{key}")
         return
-
-    if "tools" in params and (not isinstance(params["tools"], list) or params["tools"]):
-        raise _row_error(row_number, "direct-answer rows must not expose tools")
 
     if row["method"] != "direct":
         raise _row_error(row_number, f"method must be 'direct', got {row['method']!r}")
@@ -204,6 +200,10 @@ def _validated_rows(
         counts[family] += 1
         row["dataset"] = "litmus_bench_v0.3"
         row["task_id"] = uuid
+        messages = row.pop("messages")
+        if family == TIER7:
+            messages = [{"type": "message", **message} for message in messages]
+        row["responses_create_params"] = {"input": messages}
         yield row
     if counts.total() != expected_rows:
         raise ValueError(f"Litmus-Bench data has {counts.total()} rows; expected {expected_rows}")

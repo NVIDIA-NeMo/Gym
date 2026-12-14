@@ -29,15 +29,14 @@ def _source():
             **dict.fromkeys(TASK_BUDGET_FIELDS, "inf"),
         },
         "property": "retrosynthesis",
-        "responses_create_params": {
-            "input": [
-                {"type": "message", "role": "system", "content": DEFAULT_SYSTEM_PROMPT},
-                {"type": "message", "role": "user", "content": "Target molecule: OCC"},
-            ]
-        },
+        "messages": [
+            {"role": "system", "content": DEFAULT_SYSTEM_PROMPT},
+            {"role": "user", "content": "Target molecule: OCC"},
+        ],
         "metadata": {
             "sources": [{"dataset": "fixture"}],
             "synclaw": {
+                "subset": "steps1to5",
                 "prompt_fingerprint": PROMPT_FINGERPRINT,
                 "stock": "eMolecules 2026-12-01 and common reagents",
                 "synclaw_version": "v0.1.1",
@@ -49,12 +48,18 @@ def _source():
 def test_tier7_examples_reproduce_prepared_tasks():
     path = litmus.DATA_DIR / "examples/litmus-tier7_example.jsonl"
     rows = [json.loads(line) for line in path.read_text().splitlines()]
+    source = []
     for row in rows:
         assert row["dataset"] == "litmus_bench_v0.3"
         task = TaskData.model_validate(row)
         context = SynClawAgentContext.model_validate(row["agent_context"]["agent"]["values"])
         assert task.task_id == context.task_id == row["uuid"]
-    source = [{key: row[key] for key in litmus.REQUIRED_FIELDS | {"uuid"}} for row in rows]
+        assert row["metadata"]["synclaw"]["subset"] == "chembl-1k"
+        item = {key: row[key] for key in (litmus.REQUIRED_FIELDS - {"messages"}) | {"uuid"}}
+        item["messages"] = [
+            {"role": m["role"], "content": m["content"]} for m in row["responses_create_params"]["input"]
+        ]
+        source.append(item)
     rendered = litmus._render_rows(source, expected_rows=5, families={litmus.TIER7: 5})
     assert [json.loads(line) for line in rendered.splitlines()] == rows
 
@@ -83,7 +88,8 @@ def test_training_routes_and_reproduces_synclaw_context(tmp_path, monkeypatch):
     assert context.target_smiles == task.target_smiles == "OCC"
     assert task.canonical_target_smiles == "CCO"
     assert context.excluded_tools == ["similarity"]
-    assert prepared["responses_create_params"] == row["responses_create_params"]
+    assert prepared["responses_create_params"]["input"] == [{"type": "message", **m} for m in row["messages"]]
+    assert "messages" not in prepared
     assert "output_regex" not in prepared
     assert "agent_ref" not in prepared
     for key in TASK_BUDGET_FIELDS:

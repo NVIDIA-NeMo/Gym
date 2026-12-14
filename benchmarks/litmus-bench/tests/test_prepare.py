@@ -29,7 +29,7 @@ def _source_row(*, uuid: str = "litmus-1", answer: float | str = 1.9231974) -> d
     return {
         "question_family": "tier5_admet_direct",
         "question_license": "OpenMDW-1.1",
-        "responses_create_params": {"input": [{"role": "user", "content": "Predict the property. Answer: number"}]},
+        "messages": [{"role": "user", "content": "Predict the property. Answer: number"}],
         "expected_answer": answer,
         "answer_type": "float",
         "task_config": {
@@ -94,6 +94,7 @@ def test_prepare_downloads_release_and_preserves_scoring_and_provenance(monkeypa
     prepared = [json.loads(line) for line in first_content.splitlines()]
     for source, result in zip(rows, prepared):
         expected = source | source["task_config"] | {"task_id": source["uuid"], "dataset": "litmus_bench_v0.3"}
+        expected["responses_create_params"] = {"input": expected.pop("messages")}
         assert result == expected
     assert prepared[0]["expected_answer"] == 1.9231974
     assert "match" not in prepared[1]
@@ -107,7 +108,8 @@ def test_prepare_downloads_release_and_preserves_scoring_and_provenance(monkeypa
         (lambda row: row.update(task_config=None), "task_config must be an object"),
         (lambda row: row["task_config"].pop("output_regex"), "task_config.output_regex"),
         (lambda row: row.update(method="mcp-python"), "method must be 'direct'"),
-        (lambda row: row["responses_create_params"].update(tools=[{"type": "function"}]), "must not expose tools"),
+        (lambda row: row.update(messages=[]), "non-empty list"),
+        (lambda row: row["messages"][0].update(type="message"), "only role and content"),
         (lambda row: row.update(expected_answer=float("nan")), "finite and numeric"),
         (lambda row: row.update(expected_answer=True), "finite and numeric"),
         (lambda row: row.update(answer_type="unsupported"), "unsupported answer_type"),
@@ -298,6 +300,7 @@ def test_subset_filters_by_family_and_preserves_rows_without_match(monkeypatch, 
     for subset, source in [("direct", direct), ("comparison", comparison)]:
         output = prepare_module.prepare(subset=subset)
         expected = source | source["task_config"] | {"task_id": source["uuid"], "dataset": "litmus_bench_v0.3"}
+        expected["responses_create_params"] = {"input": expected.pop("messages")}
         assert json.loads(output.read_text()) == expected
         assert prepare_module.is_prepared_data_current(output)
 
@@ -319,8 +322,13 @@ def test_examples_follow_release_schema_and_subset(subset: str) -> None:
         assert row["dataset"] == "litmus_bench_v0.3"
         assert row["task_id"] == row["uuid"]
         assert "uuid" not in row["metadata"]
-    rendered = prepare_module._render_rows(rows, expected_rows=10)
-    assert len(rendered.splitlines()) == 10
+    source = []
+    for row in rows:
+        item = {key: row[key] for key in (prepare_module.REQUIRED_FIELDS - {"messages"}) | {"uuid"}}
+        item["messages"] = row["responses_create_params"]["input"]
+        source.append(item)
+    rendered = prepare_module._render_rows(source, expected_rows=10)
+    assert [json.loads(line) for line in rendered.splitlines()] == rows
     assert all(row["question_family"] in prepare_module.SUBSET_FAMILIES[subset] for row in rows)
     assert all("agent_ref" not in row for row in rows)
     if subset == "tier12":
@@ -350,6 +358,7 @@ def test_direct_preparation_checks_but_never_dispatches_tier7(monkeypatch, tmp_p
     tier7 = _source_row(uuid="route", answer="CCO")
     tier7.update(question_family="tier7_synclaw", method="agentic", answer_type="string")
     tier7["metadata"]["synclaw"] = {"synclaw_version": "v0.1.1", "stock": "eMolecules 2026-12-01 and common reagents"}
+    tier7["metadata"]["synclaw"]["subset"] = "chembl-1k"
     tier7["metadata"]["synclaw"]["prompt_fingerprint"] = "fixture"
     tier7["task_config"] = dict(
         target_smiles="CCO",
@@ -359,7 +368,7 @@ def test_direct_preparation_checks_but_never_dispatches_tier7(monkeypatch, tmp_p
         max_model_len=8192,
         max_tokens=100,
     )
-    tier7["responses_create_params"]["input"].insert(0, {"role": "system", "content": "Plan"})
+    tier7["messages"].insert(0, {"role": "system", "content": "Plan"})
     _patch_release(monkeypatch, tmp_path, [direct, tier7])
     monkeypatch.setattr(
         prepare_module, "SUBSET_FAMILIES", {"direct": {"tier5_admet_direct": 1}, "tier7": {"tier7_synclaw": 1}}

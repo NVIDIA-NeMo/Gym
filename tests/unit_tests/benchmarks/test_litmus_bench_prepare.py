@@ -13,7 +13,7 @@ def test_prepared_rows_carry_the_source_uuid_as_task_id() -> None:
         {
             "question_family": "tier5_admet_direct",
             "question_license": "OpenMDW-1.1",
-            "responses_create_params": {"input": [{"role": "user", "content": "Answer: number"}]},
+            "messages": [{"role": "user", "content": "Answer: number"}],
             "expected_answer": 1.5,
             "answer_type": "float",
             "task_config": {
