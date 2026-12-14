@@ -399,7 +399,7 @@ def test_reported_bias_predicts_screening_gain_and_fresh_confirmation_centers_on
 
 
 @pytest.mark.parametrize(("existing_count", "stage"), [(100, "confirmation"), (2, "screening"), (2, None)])
-def test_requested_stage_that_cannot_reach_target_is_identified(
+def test_infeasible_stage_is_named_only_with_confirmation(
     tmp_path: Path, monkeypatch, capsys, existing_count: int, stage: str | None
 ) -> None:
     plan = _write_plan(
@@ -427,9 +427,10 @@ def test_requested_stage_that_cannot_reach_target_is_identified(
     assert not output.exists()
 
 
-def test_invalid_shared_power_target_does_not_name_a_stage(tmp_path: Path, monkeypatch, capsys) -> None:
+def test_invalid_expected_delta_does_not_name_a_stage(tmp_path: Path, monkeypatch, capsys) -> None:
     plan = _write_plan(
-        tmp_path / "shared.yaml", _manifest(candidate_experiments=2, confirmation=True, expected_delta_points=-1.0)
+        tmp_path / "shared.yaml",
+        _manifest(candidate_experiments=2, confirmation=True, margin_points=1.0, expected_delta_points=-1.0),
     )
     with pytest.raises(SystemExit) as exc:
         _run_cli(plan, tmp_path / "reports", monkeypatch)
