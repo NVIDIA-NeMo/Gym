@@ -188,12 +188,6 @@ def _selection_lines(result: ComparisonResult, *, markdown: bool = False) -> lis
     total = selection.competed + selection.candidates_without_runs
     if total == 1:
         lines.append("Only one checkpoint competed, so selection bias is zero.")
-    elif value.expected_selection_bias is not None:
-        lines.append(
-            "With independent normal errors and these estimated standard errors, expected selection bias is largest "
-            "in magnitude when the checkpoints have equal true scores. True differences can reduce the average bias. "
-            "The error in one screen can be larger or smaller, so leave the screening delta unadjusted."
-        )
     if selection.candidates_without_runs:
         lines.append(
             f"Screen size for the bias estimate: {selection.competed} with scores + "
@@ -219,6 +213,25 @@ def _selection_lines(result: ComparisonResult, *, markdown: bool = False) -> lis
             lines.append(f"Bias unavailable. Missing standard error for {selection.metric}: {missing}.")
         else:
             lines.append("Bias unavailable. The estimate exceeds the floating-point range in this metric's units.")
+    if total > 1 and value.expected_selection_bias is not None:
+        lines.append("#### Worst-case expected bias" if markdown else "Worst-case expected bias")
+        lines.append(
+            f"{bias} is the estimated average error in the selected score when all checkpoints have the same true score. "
+            "Imagine repeating the screen many times. Each time, subtract the selected checkpoint’s true score "
+            "from its measured score."
+        )
+        if value.expected_selection_bias == 0:
+            lines.append("With these estimated standard errors, the model predicts no average selection error.")
+        else:
+            lines.append(
+                "When the true scores are equal, chance alone decides which checkpoint looks best. With independent "
+                "normal errors and the estimated standard errors held fixed, this gives the largest average bias "
+                "in magnitude. True score differences can reduce it."
+            )
+            lines.append(
+                "The screening delta records the measured difference from the baseline. Subtracting the estimated "
+                "bias would use the average error across those screens in place of the unknown error in this one."
+            )
     if total > 1:
         lines.append(
             "Any Welch interval treats the winner as fixed. Use fresh repeats of the winner and baseline "
@@ -395,13 +408,13 @@ def render_markdown(result: ComparisonResult) -> str:
         f"Command: `{result.command}`",
         "",
     ]
+    if any(comparison.candidate_index is not None for comparison in result.comparisons):
+        lines += provenance
     if selection_lines := _selection_lines(result, markdown=True):
         lines += ["### Checkpoint selection", "", "\n\n".join(selection_lines), ""]
     lines += _pooled_source_tables(result)
     if result.baseline.sources or any(run.sources for run in result.candidates):
         lines.append("")
-    if any(comparison.candidate_index is not None for comparison in result.comparisons):
-        lines += provenance
     if len(result.candidates) == 1:
         lines += [f"## {_pair_title(result, None)}", ""]
 

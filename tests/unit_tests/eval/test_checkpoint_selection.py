@@ -314,6 +314,12 @@ def test_stored_zero_se_needs_evidence_specific_to_selected_metric(tmp_path, has
     assert winner.standard_error == expected_se
     row = next(row for row in result.comparisons[0].metrics if row.metric == METRIC)
     assert row.candidates[0].expected_selection_bias == expected_se
+    if has_interval:
+        markdown = render_markdown(result)
+        assert "+0 is the estimated average error in the selected score" in markdown
+        assert "With these estimated standard errors, the model predicts no average selection error." in markdown
+        assert "chance alone decides" not in markdown
+        assert "Subtracting the estimated bias" not in markdown
 
 
 def test_all_candidates_compare_independently_with_pooled_sources_and_overrides(tmp_path):

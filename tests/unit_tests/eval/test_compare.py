@@ -2180,8 +2180,16 @@ def test_selection_cli_reports_one_metric_for_the_winner(
     )
     assert "| Selection metric | Screening delta (candidate − baseline) | Worst-case expected bias |" in markdown
     assert f"| `score` | {expected_delta:+.4f} | {bias:+.4g} |" in markdown
-    for rendered in (terminal, markdown):
-        assert "largest in magnitude when the checkpoints have equal true scores" in rendered
+    for rendered, heading in ((terminal, "Worst-case expected bias"), (markdown, "#### Worst-case expected bias")):
+        explanation = rendered.partition(f"\n{heading}\n")[2].lstrip()
+        assert explanation.startswith(
+            f"{bias:+.4g} is the estimated average error in the selected score "
+            "when all checkpoints have the same true score."
+        )
+        assert explanation.index("largest average bias in magnitude") < explanation.index(
+            "Subtracting the estimated bias"
+        )
+        assert "in place of the unknown error in this one" in explanation
         assert "Use fresh repeats of the winner and baseline" in rendered
         assert "Checkpoints with scores: 3 of 4" in rendered
         assert "Scores in checkpoint input order: #1: 5, #2: 5, #3: 1.031." in rendered
@@ -2216,9 +2224,10 @@ def test_ranked_checkpoint_without_precision_is_named_in_both_reports(tmp_path: 
     terminal, markdown = "\n".join(summary_lines(result, written)), render_markdown(result)
     assert "Worst-case expected bias: —." in terminal
     assert "| `score` | +2.0000 | — |" in markdown
-    for rendered in (terminal, markdown):
+    for rendered, heading in ((terminal, "Worst-case expected bias"), (markdown, "#### Worst-case expected bias")):
         assert "Bias unavailable" in rendered
-        assert "largest in magnitude" not in rendered
+        assert heading not in rendered.splitlines()
+        assert "estimated average error in the selected score" not in rendered
         assert f"checkpoint 1 ({partial})" in rendered
         assert "Scores in checkpoint input order: #1: 4, #2: 4. Ranking uses unrounded scores." in rendered
 
@@ -2304,6 +2313,7 @@ def test_all_candidates_cli_displays_each_delta_under_its_checkpoint(
     assert markdown.count("Command:") == 1
     if rank:
         assert report["selection"]["winner_index"] == 1
+        assert markdown.index("Command:") < markdown.index("#### Worst-case expected bias")
         assert "| `score` | +3.0000 | +" in markdown
         assert "Screening delta (candidate − baseline): +3.0000." in terminal
     else:
@@ -2327,13 +2337,17 @@ def test_all_candidates_preserves_single_checkpoint_report(tmp_path: Path, selec
     flagged = build_comparison_result(config.model_copy(update={"all_candidates": True}), "gym eval compare")
     flagged.generated_at = ordinary.generated_at
     assert flagged.model_dump_json() == ordinary.model_dump_json()
-    assert render_markdown(flagged) == render_markdown(ordinary)
-    assert summary_lines(flagged, []) == summary_lines(ordinary, [])
+    markdown = render_markdown(flagged)
+    terminal = summary_lines(flagged, [])
+    assert markdown == render_markdown(ordinary)
+    assert terminal == summary_lines(ordinary, [])
+    assert "#### Worst-case expected bias" not in markdown.splitlines()
+    assert "Worst-case expected bias" not in terminal
     assert "candidate_index" not in flagged.comparisons[0].model_dump()
     heading = "## Candidate 1 (candidate) vs baseline" + (" (selected)" if select else "")
-    assert heading in render_markdown(flagged).splitlines()
-    assert ("Only one checkpoint competed, so selection bias is zero." in render_markdown(flagged)) == select
-    assert "Use fresh repeats of the winner and baseline" not in render_markdown(flagged)
+    assert heading in markdown.splitlines()
+    assert ("Only one checkpoint competed, so selection bias is zero." in markdown) == select
+    assert "Use fresh repeats of the winner and baseline" not in markdown
 
 
 @pytest.mark.parametrize("show_all", [False, True])
