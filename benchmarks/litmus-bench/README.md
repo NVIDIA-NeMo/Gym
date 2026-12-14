@@ -1,11 +1,11 @@
 # Litmus-Bench
 
 [Litmus-Bench](https://huggingface.co/datasets/nvidia/Nemotron-RL-litmus-bench-v0.3)
-contains 3,056 benchmark questions. The `litmus-bench` benchmark keeps the 2,056
-direct-answer questions on the [Litmus verifier](../../resources_servers/litmus_agent/README.md).
-`litmus-bench/config_tier7` runs 1,000 retrosynthesis questions with the
+contains 3,056 benchmark questions. By default, `litmus-bench` runs 2,056
+direct-answer questions on the [Litmus verifier](../../resources_servers/litmus_agent/README.md)
+and 1,000 retrosynthesis questions with the
 [BioNeMo-SynClaw agent](../../responses_api_agents/synclaw_agent/README.md) and BioNeMo-SynClaw resources server.
-Select both benchmarks to evaluate the full release. For training data, see
+For training data, see
 [the preparation commands in the training config](config_train.yaml).
 
 | Subset | Question families | Questions | Config |
@@ -25,8 +25,18 @@ messages. `metadata.synclaw.subset` identifies the Tier 7 source subset.
 ## Prepare
 
 ```bash
-# To include direct questions only, omit the second benchmark.
-gym eval prepare --benchmark litmus-bench --benchmark litmus-bench/config_tier7
+# Full benchmark (Tiers 1, 2, 5 and 7)
+gym eval prepare --benchmark litmus-bench
+```
+
+To prepare only selected tiers, use one of these alternatives.
+
+```bash
+# Direct questions only (Tiers 1, 2 and 5)
+gym eval prepare --benchmark litmus-bench/config_direct
+
+# Tier 7 only
+gym eval prepare --benchmark litmus-bench/config_tier7
 
 # Optional individual subsets, in one run or separately:
 gym eval prepare --benchmark litmus-bench/config_tier12 \
@@ -51,13 +61,12 @@ For Tier 7, [build the BioNeMo-SynClaw database](../../environments/synclaw/READ
 with `python resources_servers/synclaw/prepare_db.py`. Direct-only runs need no
 BioNeMo-SynClaw installation or database.
 
-To run both benchmarks, supply both selectors. For Tier 7 alone, omit
-`--benchmark litmus-bench`.
+Use the same benchmark selector for preparation and evaluation. This example
+runs all four tiers.
 
 ```bash
 gym eval run \
   --benchmark litmus-bench \
-  --benchmark litmus-bench/config_tier7 \
   --model-type vllm_model \
   --model "$MODEL" \
   --model-url "$MODEL_URL" \

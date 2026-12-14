@@ -4,8 +4,7 @@ experimental: true
 kind: benchmark
 integration_profile: custom-gym-verifier
 domain: knowledge
-description: Litmus-Bench held-out molecular-property and ADME questions, scored
-  with per-question answer extraction and comparison rules.
+description: Litmus-Bench molecular-property and ADME questions scored by the Litmus verifier and retrosynthesis tasks evaluated with BioNeMo-SynClaw.
 modality:
 - text
 licensing: CC-BY-SA-4.0 AND LicenseRef-OpenMDW-1.1
@@ -37,6 +36,8 @@ reward:
 determinism: unknown
 resources_server: litmus_agent
 agent_server: simple_agent
+# The catalog validates one agent per manifest. Tier 7 has its own manifest.
+dataset_owner: litmus_bench_benchmark_agent
 datasets:
 - name: litmus-bench
   type: benchmark

@@ -22,7 +22,7 @@ from resources_servers.litmus_agent.app import LitmusAgentConfig, LitmusAgentRes
 
 prepare_module = importlib.import_module("benchmarks.litmus-bench.prepare")
 BENCHMARK_DIR = Path(__file__).resolve().parents[1]
-CONFIG_FPATH = BENCHMARK_DIR / "config.yaml"
+DIRECT_CONFIG = BENCHMARK_DIR / "config_direct.yaml"
 
 
 def _source_row(*, uuid: str = "litmus-1", answer: float | str = 1.9231974) -> dict:
@@ -225,8 +225,21 @@ async def test_prepared_rows_keep_verifier_semantics(answer_type, expected, matc
         assert (await server.verify(request)).reward == expected_reward
 
 
-def test_benchmark_config_is_discoverable_and_isolated() -> None:
-    benchmark = BenchmarkConfig.from_config_path(CONFIG_FPATH, strict=False)
+def test_default_config_combines_direct_and_tier7():
+    initial = OmegaConf.merge(
+        OmegaConf.load(BENCHMARK_DIR / "config.yaml"), GlobalConfigDictParserConfig.NO_MODEL_GLOBAL_CONFIG_DICT
+    )
+    resolved = GlobalConfigDictParser().parse_no_environment(initial_global_config_dict=initial)
+    direct = resolved.litmus_bench_benchmark_agent.responses_api_agents.simple_agent
+    tier7 = resolved.litmus_tier7_agent.responses_api_agents.synclaw_agent
+    assert [(d.name, d.num_repeats) for d in direct.datasets] == [("litmus-bench", 5)]
+    assert [(d.name, d.num_repeats) for d in tier7.datasets] == [("litmus-tier7", 1)]
+    assert direct.resources_server.name == "litmus_bench_benchmark_resources_server"
+    assert tier7.resources_server.name == "litmus_tier7_resources_server"
+
+
+def test_direct_config_is_discoverable_and_isolated() -> None:
+    benchmark = BenchmarkConfig.from_config_path(DIRECT_CONFIG, strict=False)
     assert benchmark is not None
     assert benchmark.name == "litmus-bench"
     assert benchmark.agent_name == "litmus_bench_benchmark_agent"
@@ -236,9 +249,10 @@ def test_benchmark_config_is_discoverable_and_isolated() -> None:
     assert benchmark.dataset.prepare_script == Path("benchmarks/litmus-bench/prepare.py")
 
     initial_config = OmegaConf.merge(
-        OmegaConf.load(CONFIG_FPATH), GlobalConfigDictParserConfig.NO_MODEL_GLOBAL_CONFIG_DICT
+        OmegaConf.load(DIRECT_CONFIG), GlobalConfigDictParserConfig.NO_MODEL_GLOBAL_CONFIG_DICT
     )
     resolved = GlobalConfigDictParser().parse_no_environment(initial_global_config_dict=initial_config)
+    assert "litmus_tier7_agent" not in resolved
     assert "litmus_agent" not in resolved
     assert "litmus_agent_agent" not in resolved
     assert resolved.responses_create_params.max_output_tokens == 131072
@@ -249,7 +263,7 @@ def test_benchmark_config_is_discoverable_and_isolated() -> None:
     assert len(agent.datasets) == 1
     assert agent.datasets[0].license == "CC-BY-SA-4.0 AND LicenseRef-OpenMDW-1.1"
     manifest = EnvironmentManifest.model_validate(
-        OmegaConf.to_container(OmegaConf.load(BENCHMARK_DIR / "manifest.yaml"))
+        OmegaConf.to_container(OmegaConf.load(BENCHMARK_DIR / "config_direct/manifest.yaml"))
     )
     assert manifest.licensing == agent.datasets[0].license
 
@@ -371,10 +385,10 @@ def test_subset_preparer_ignores_subset_of_another_benchmark(monkeypatch, subset
     assert module.is_prepared_data_current is prepare_module.is_prepared_data_current
 
 
-def test_only_default_config_uses_shared_preparation() -> None:
+def test_only_direct_config_uses_shared_preparation() -> None:
     configs = sorted(BENCHMARK_DIR.glob("config*.yaml"))
     shared = [path.name for path in configs if "litmus-bench/prepare.py" in path.read_text()]
-    assert shared == ["config.yaml"]
+    assert shared == ["config_direct.yaml"]
     assert not [path.name for path in configs if "prepare_script_args" in path.read_text()]
 
 
