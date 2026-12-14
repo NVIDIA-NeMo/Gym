@@ -79,7 +79,7 @@ Swap it in once, in `model_post_init()`: `self._client._http_client = AIOHTTPAda
 
 ## Preparation and prompts
 
-Preparation lives in `benchmarks/NAME/prepare.py`. A synchronous `prepare()` returns the declared output `Path`; `prepare_script_args` supplies its parameters. Pin the source, and validate the download before replacing the output, so an authentication error page can never become task data. Use `prompt.yaml` for templates; complete Responses inputs use `prompt_source: prepared` and omit the template fields. Next-action tasks keep history order, call IDs, call and output pairing, and conversation isolation. The current turn's target belongs only in verifier metadata. Stable task IDs name tasks, not rollout attempts.
+Preparation lives in `benchmarks/NAME/prepare.py`. A synchronous `prepare()` returns the declared output `Path`; `prepare_script_args` supplies its parameters. Pin the source, and validate the download before replacing the output, so an authentication error page can never become task data. Use `prompt.yaml` for templates; complete Responses inputs use `prompt_source: prepared` and omit the template fields. Next-action tasks keep history order, call IDs, call and output pairing, and conversation isolation. Keep the current turn's target out of the model-visible history. Stable task IDs name tasks, not rollout attempts.
 
 ## Dataset sources
 

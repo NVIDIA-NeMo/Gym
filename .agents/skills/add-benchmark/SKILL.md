@@ -69,7 +69,8 @@ Never change the benchmark's data, prompt or scorer to fit a harness.
 ## Step 2: Prepare the data from the pinned source
 
 - `benchmarks/my_benchmark/prepare.py` holds a synchronous `prepare()`. It downloads the pinned upstream revision, converts it to Gym rows, writes the dataset declared in `config.yaml` and returns its `Path`. Pass parameters through `prepare_script_args`, and declare extra preparation packages in `prepare_dependencies`.
-- Keep the upstream task IDs and filtering. Put reference answers in `verifier_metadata` only, never in model-visible input.
+- Keep the upstream task IDs and filtering.
+- Store each reference answer in the field your verifier reads, never in model-visible input. The scaffold's verifier reads a top-level `expected_answer`. Add a test that sends one prepared row through `verify()`. It catches an answer the verifier cannot find, which would zero or mask every rollout.
 - Reproduce the upstream prompt word for word. Use `prompt_source: template` with `prompt.yaml` for templated rows, `prepared` when the rows already hold `responses_create_params.input`, and `agent` when the harness builds the prompt.
 - Commit only small representative examples, never the full data. A registry upload is not part of onboarding; see [Dataset sources](references/patterns.md#dataset-sources).
 
@@ -179,7 +180,7 @@ To run the finished benchmark as a submitted evaluation on a cluster (submit, re
 
 ```bash
 gym env publish my_benchmark
-pre-commit run --files benchmarks/my_benchmark/**/* resources_servers/my_benchmark/**/*
+pre-commit run --all-files
 ```
 
 `gym env publish` reruns validation and the fixture, rejects unfinished metadata, and checks catalog discovery. It uploads nothing and pushes nothing, and it cannot run yet with `resources_server: null` (Step 4). Hooks may edit files on the first run: review the edits, stage them and run again. Discard hook edits outside your benchmark.
