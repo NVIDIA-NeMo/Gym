@@ -12,10 +12,11 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from math import fsum, isclose, isfinite, sqrt
 from numbers import Integral, Real
-from typing import Literal
+from typing import Annotated, Literal
 
 import numpy as np
 from numpy.typing import NDArray
+from pydantic import Field
 from scipy.stats import nct, norm, t
 
 from nemo_gym.eval.comparison.statistics.unpaired_welch_fixed_suite import (
@@ -112,6 +113,7 @@ class PlanningStatistics:
     critical_value: float
     half_width: float
     power: float
+    candidate_standard_error: Annotated[float | None, Field(exclude_if=lambda value: value is None)] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -249,6 +251,12 @@ def power_for_counts(
     power = float(nct.sf(critical_value, welch_statistics.degrees_of_freedom, noncentrality))
     if not isfinite(power):
         raise ValueError("Noncentral-t power is nonfinite for the supplied variances and counts.")
+    # A shared baseline drops out of checkpoint ranking. Retain only the candidate contributions for its SE.
+    candidate_standard_error = (
+        sqrt(fsum(part.candidate for part in welch_statistics.contributions))
+        if parameters.candidate_experiments > 1
+        else None
+    )
     return PlanningStatistics(
         variance=welch_statistics.variance,
         standard_error=welch_statistics.standard_error,
@@ -256,6 +264,7 @@ def power_for_counts(
         critical_value=critical_value,
         half_width=welch_statistics.ci_high,
         power=power,
+        candidate_standard_error=candidate_standard_error,
     )
 
 
