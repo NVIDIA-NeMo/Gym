@@ -112,7 +112,7 @@ class RepeatPlanningManifest(_PlanningModel):
 
 
 class RepeatPlanningCellResult(_PlanningModel):
-    """Inputs, screening repeat counts, and screening cost for one benchmark cell."""
+    """Inputs, repeat counts, and cost for one benchmark cell before any confirmation."""
 
     model: str
     benchmark: str
@@ -130,10 +130,10 @@ class RepeatPlanningCellResult(_PlanningModel):
 
 
 class RepeatPlanningTotals(_PlanningModel):
-    """Counts and new cost across screening and any confirmation.
+    """Total counts and new cost, including confirmation when enabled.
 
-    The per-experiment candidate count covers one screening checkpoint. The
-    all-experiments count also includes fresh repeats of the selected checkpoint.
+    The per-experiment candidate count excludes confirmation. The all-experiments
+    count includes fresh repeats of the selected checkpoint when requested.
     """
 
     existing_baseline_passes: int
@@ -152,10 +152,11 @@ class RepeatPlanningStage(_PlanningModel):
 
 
 class RepeatPlanningResult(_PlanningModel):
-    """Resolved inputs, screening results, and optional fresh confirmation.
+    """Resolved inputs, planned comparisons, and optional fresh confirmation.
 
-    The top-level cells, allocation, simulation, and expected selection bias
-    describe screening. Totals include the cost and passes of both stages.
+    The top-level cells, allocation, and simulation describe the initial comparison
+    plan. For multiple candidates they describe screening and include a selection
+    bias forecast. Totals add fresh passes and costs when confirmation is enabled.
     """
 
     schema_version: Literal["1"] = "1"
