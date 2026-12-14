@@ -63,7 +63,7 @@ Without `--output-dir`, reports are written beside the candidate's rollout file.
 
 ### Compare every candidate with the baseline
 
-Use `--all-candidates` to see a separate comparison for each checkpoint, in the order you supply them.
+When you supply multiple checkpoints, `gym eval compare` compares only the selected checkpoint with the baseline by default. Add `--all-candidates` to see a separate baseline comparison for every checkpoint in input order.
 
 ```bash
 gym eval compare \
