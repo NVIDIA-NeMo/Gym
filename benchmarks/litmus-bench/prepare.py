@@ -350,13 +350,16 @@ def prepare(*, subset: str | None = None, source_dir: str | None = None) -> Path
     return output_path
 
 
-def prepare_train(source_dir: str | None = None) -> None:
-    """Split the shared release into the two datasets declared in config_train.yaml."""
-    outputs: dict[str, list[str]] = {"litmus-direct": [], "litmus-tier7": []}
+def prepare_train(source_dir: str | None = None, *, direct_only: bool = False) -> None:
+    """Validate the entire training split and render only the requested datasets."""
+    outputs: dict[str, list[str]] = {"litmus-direct": []}
+    if not direct_only:
+        outputs["litmus-tier7"] = []
     rows = _validated_rows(_read_release(TRAIN_FILE, source_dir), expected_rows=TRAIN_FILE[1], families=TRAIN_COUNTS)
     for row in rows:
         name = "litmus-tier7" if row["question_family"] == TIER7 else "litmus-direct"
-        outputs[name].append(_render_row(row))
+        if name in outputs:
+            outputs[name].append(_render_row(row))
     for name, lines in outputs.items():
         _atomic_write(DATA_DIR / f"{name}_train.jsonl", "".join(lines))
 
@@ -366,9 +369,12 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--train", action="store_true")
+    parser.add_argument("--direct-only", action="store_true", help="With --train, prepare only Tiers 1, 2 and 5.")
     parser.add_argument("--source-dir")
     args = parser.parse_args()
+    if args.direct_only and not args.train:
+        parser.error("--direct-only requires --train")
     if args.train:
-        prepare_train(args.source_dir)
+        prepare_train(args.source_dir, direct_only=args.direct_only)
     else:
         prepare(source_dir=args.source_dir)

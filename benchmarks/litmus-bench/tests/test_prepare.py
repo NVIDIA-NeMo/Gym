@@ -420,6 +420,13 @@ def test_direct_preparation_checks_but_never_dispatches_tier7(monkeypatch, tmp_p
         prepare_module, "SUBSET_FAMILIES", {"direct": {"tier5_admet_direct": 1}, "tier7": {"tier7_synclaw": 1}}
     )
     assert json.loads(prepare_module.prepare().read_text())["task_id"] == direct["uuid"]
+    monkeypatch.setattr(prepare_module, "TRAIN_FILE", prepare_module.RELEASE_FILE)
+    monkeypatch.setattr(prepare_module, "TRAIN_COUNTS", {"tier5_admet_direct": 1, "tier7_synclaw": 1})
+    prepare_module.prepare_train(direct_only=True)
+    output = prepare_module.DATA_DIR / "litmus-direct_train.jsonl"
+    assert json.loads(output.read_text())["task_id"] == direct["uuid"]
+    assert not (prepare_module.DATA_DIR / "litmus-tier7_train.jsonl").exists()
+
     del tier7["task_config"]["target_smiles"]
     with pytest.raises(ValueError, match="target_smiles"):
         prepare_module._render_rows([tier7], expected_rows=1)
