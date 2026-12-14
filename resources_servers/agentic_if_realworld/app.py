@@ -59,7 +59,7 @@ class ResourcesConfig(BaseResourcesServerConfig):
     split_registry_path: str = ""
     ground_truth_path: str = ""
     response_source: Literal["raw_receipt", "gym_response"] = "raw_receipt"
-    output_permissions: Literal["private", "umask"] = "private"
+    output_permissions: Literal["private", "umask", "reports_umask"] = "private"
     policy_output_token_limit: PositiveInt | None = None
 
 
