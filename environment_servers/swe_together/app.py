@@ -58,6 +58,7 @@ from nemo_gym.config import (
 )
 from nemo_gym.core import (
     JUDGE_FAILED,
+    EvaluationExclusion,
     FailureBoundary,
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
@@ -106,6 +107,7 @@ class SWETConfig(BaseEnvironmentServerConfig):
     user_context_chars: int = Field(default=3000, gt=0)
     max_resumes: int = Field(default=15, ge=0, le=15)
     scoring_profile: Literal["reference", "judge_all"] = "reference"
+    accept_judge_refusals: bool = False
     protocol_profile: Literal["reference", "smoke"] = "reference"
     setup_timeout_seconds: float = Field(default=1800, gt=0, allow_inf_nan=False)
     activation_timeout_seconds: float = Field(default=1800, gt=0, allow_inf_nan=False)
@@ -179,7 +181,16 @@ class SWETEnvironmentServer(BaseEnvironmentServer[SWETRequest, SWETResponse]):
         result.agent_metrics.update(benchmark)
         result.key_metrics = {
             name: benchmark[name]
-            for name in ("MeanJudge", "pass@1", "stable_solve_rate", "pass2", "graded", "masked", "missing")
+            for name in (
+                "MeanJudge",
+                "pass@1",
+                "stable_solve_rate",
+                "pass2",
+                "graded",
+                "masked",
+                "excluded",
+                "missing",
+            )
         }
         return result
 
@@ -835,6 +846,37 @@ class SWETEnvironmentServer(BaseEnvironmentServer[SWETRequest, SWETResponse]):
                 )
         except TimeoutError:
             result["interaction_metrics_error"] = "Grading deadline exhausted"
+        if self.config.accept_judge_refusals and result.get("judge_failure_cause") == "judge_refused":
+            try:
+                async with asyncio.timeout(self.config.grading_timeout_seconds):
+                    result["retained_submission"] = await state.runtime.retain_submission(
+                        state.session_id, state.directory / "submission"
+                    )
+                (state.directory / "regrade-task.json").write_text(
+                    json.dumps(
+                        {
+                            "source_revision": SOURCE_REVISION,
+                            "task": state.task.model_dump(mode="json"),
+                            "scoring_profile": self.config.scoring_profile,
+                            "protocol_profile": self.config.protocol_profile,
+                            "submission": result["retained_submission"],
+                        },
+                        indent=2,
+                    )
+                )
+            except Exception as error:
+                LOGGER.exception("SWE-Together could not retain the refused submission")
+                result.update(
+                    judge_failure_cause="submission_retention_failed",
+                    refusal_retention_error=f"{type(error).__name__}: {error}",
+                )
+            else:
+                result["evaluation_exclusion"] = EvaluationExclusion(
+                    reason="judge_refused", policy="swe_together.accept_judge_refusals"
+                ).model_dump()
+                result["failure_kind"] = None
+                result.pop("_ng_failure_class")
+                result.pop("_ng_failure_judge_error")
         (state.directory / "auxiliary-model-calls.json").write_text(
             json.dumps({"simulator": state.simulator_model.calls, "interaction": auxiliary.calls}, indent=2)
         )
