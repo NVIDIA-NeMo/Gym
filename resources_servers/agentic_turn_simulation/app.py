@@ -52,7 +52,7 @@ from nemo_gym.server_runtime import (
     observe_llm_judge_grading,
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
-from nemo_gym.verification import call_judge, is_judge_failure, record_parsed_judge_verdict
+from nemo_gym.verification import call_judge, is_judge_failure, judge_error_to_raise, record_parsed_judge_verdict
 from nemo_gym.verification.judge import _is_retryable_judge_error
 from resources_servers.agentic_turn_simulation.foreign_script import foreign_script_letters
 from resources_servers.agentic_turn_simulation.harnesses import HARNESSES, Harness, select_harness
@@ -661,9 +661,9 @@ class AgenticTurnSimulationResourcesServer(SimpleResourcesServer):
         results = await asyncio.gather(
             *(self._call_judge(j, system, conversation) for j in self.config.judges), return_exceptions=True
         )
-        for result in results:  # a judge lost to a failed call fails the row, whatever the others voted
-            if isinstance(result, BaseException):
-                raise result
+        failures = [result for result in results if isinstance(result, BaseException)]
+        if failures:  # a judge lost to a failed call fails the row, whatever the others voted
+            raise judge_error_to_raise(failures)
         return list(results)
 
     # --- verify ---------------------------------------------------------------------------------------------

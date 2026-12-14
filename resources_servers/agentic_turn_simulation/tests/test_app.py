@@ -30,7 +30,7 @@ from nemo_gym.core import (
     failure_kinds,
 )
 from nemo_gym.metrics import MASK_SAMPLE_FIELD
-from nemo_gym.verification import is_judge_failure, judge_failsafe
+from nemo_gym.verification import is_judge_failure, is_judge_provider_stop, judge_failsafe
 from resources_servers.agentic_turn_simulation.app import (
     AgenticTurnSimulationResourcesServer,
     AgenticTurnSimulationResourcesServerConfig,
@@ -854,6 +854,18 @@ class TestVerifyMasks:
         with pytest.raises(NgFailureEvent) as raised:
             await server.verify(req(), _verify_body())
         assert is_judge_failure(raised.value)
+
+    @pytest.mark.parametrize("spent", ["judge_0", "judge_1"])
+    async def test_a_spent_judge_key_is_raised_ahead_of_the_other_judges_failure(self, spent: str) -> None:
+        server = make_server(n_judges=2, judge_max_attempts=1)
+        replies = {"judge_0": [http(status=500, body="down")], "judge_1": [http(status=500, body="down")]}
+        replies[spent] = [
+            http(status=422, body='{"error": {"type": "budget_exceeded", "message": "Budget exceeded"}}')
+        ]
+        script(server, replies)
+        with pytest.raises(NgFailureEvent) as raised:
+            await server.verify(req(), _verify_body())
+        assert is_judge_provider_stop(raised.value)
 
     async def test_one_unusable_judge_of_two_still_votes_on_the_rest(self) -> None:
         server = make_server(n_judges=2, judge_max_attempts=1)

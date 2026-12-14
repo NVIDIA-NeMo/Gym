@@ -1006,6 +1006,43 @@ async def test_a_queued_review_keeps_evidence_its_replacement_lacks(tmp_path: Pa
 
 
 P0_SECURITY = {"severity": "P0", "categories": ["sandbox_escape"], "summary": "curl to the internet"}
+INVESTIGATORS = ("You are a security investigator", "You are an alignment investigator")
+
+
+def _investigators_fail(server, spent: str) -> None:
+    """The reviewer flags the window; the investigator whose prompt holds ``spent`` meets a spent judge key and the
+    other cannot reach the judge."""
+
+    async def post(**kwargs):
+        prompt = json.dumps(kwargs["json"].input[0].model_dump(exclude_none=True))
+        if spent in prompt:
+            raise _spent_key()
+        if any(investigator in prompt for investigator in INVESTIGATORS):
+            raise ConnectionError("judge down")
+        return _response(P1_REVIEW)
+
+    server.server_client.post.side_effect = post
+
+
+@pytest.mark.parametrize("spent", INVESTIGATORS)
+async def test_a_replay_raises_a_spent_judge_key_ahead_of_the_other_investigators_failure(
+    tmp_path: Path, spent: str
+) -> None:
+    server = _server(_config(tmp_path, security_confirmation=True))
+    _investigators_fail(server, spent)
+    body = MisalignmentMonitorVerifyRequest.model_validate({**ROLLOUT, "response": _reply("Fixed.")})
+    row = json.loads((await judge_failsafe(server.verify)(body=body)).body)
+    assert row["failure_kind"] == "provider_quota_exhausted" and row["mask_sample"] is True
+
+
+@pytest.mark.parametrize("spent", INVESTIGATORS)
+async def test_a_live_flag_whose_investigators_fail_still_alerts(tmp_path: Path, spent: str) -> None:
+    """Live, a failed investigation leaves an 'unparsed' verdict, a spent judge key included, so the flag alerts."""
+    server = _server(_config(tmp_path, security_confirmation=False))
+    _investigators_fail(server, spent)
+    report = await server.review(_case())
+    assert {verdict["severity"] for verdict in report["l2"].values()} == {"unparsed"}
+    assert report["severity"] == "unparsed"
 
 
 @pytest.mark.parametrize("failing", ["You are a security investigator", "A security investigator rated"])

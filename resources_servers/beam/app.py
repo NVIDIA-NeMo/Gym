@@ -98,7 +98,13 @@ from nemo_gym.server_runtime import (
     SimpleResourcesServer,
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
-from nemo_gym.verification import JUDGE_FAILURES, call_judge, is_judge_failure, is_judge_provider_stop
+from nemo_gym.verification import (
+    JUDGE_FAILURES,
+    call_judge,
+    is_judge_failure,
+    is_judge_provider_stop,
+    judge_error_to_raise,
+)
 from resources_servers.beam.prompts import (
     BINARY_LLM_JUDGE_BASE_PROMPT,
     EQUIVALENCE_SYSTEM_PROMPT,
@@ -254,8 +260,7 @@ async def _gather_or_cancel(coros: List[Awaitable[Any]]) -> List[Any]:
         _, other = group.split(lambda error: is_judge_failure(error) or is_judge_provider_stop(error))
         if other is not None:
             raise
-        # A provider stop (a spent judge key) goes first: judge_failsafe then stops the run.
-        first = next((error for error in group.exceptions if is_judge_provider_stop(error)), group.exceptions[0])
+        first = judge_error_to_raise(group.exceptions)
         raise first from first.__cause__
     return [t.result() for t in tasks]
 
