@@ -19,8 +19,7 @@ Preparation copies each top-level `uuid` to `task_id` and removes `agent_ref`.
 Gym routes each prepared dataset to its configured agent. Direct questions keep
 their answer extraction and matching rules. For Tier 7, preparation checks the
 published messages against the target and budgets in `metadata.synclaw` and
-builds the agent context. The verifier scores submitted pathways against the
-target. The canonical SMILES in `expected_answer` is a reference, not a text answer.
+builds the agent context. The verifier scores submitted pathways against the target.
 
 ## Prepare
 
@@ -47,10 +46,9 @@ apply. Source selection and content pins live in `prepare.py`.
 
 ## Evaluate
 
-For Tier 7, first run `python resources_servers/synclaw/prepare_db.py` to build
-the eMolecules 2026-12-01 and common-reagent stock. Use a tool-capable model
-with a 262,144-token context. See the [SynClaw setup](../synclaw_chembl_1k/README.md)
-for model endpoint settings. Direct-only runs need no SynClaw installation or database.
+For Tier 7, [build the SynClaw database](../../environments/synclaw/README.md#building-the-bionemo-synclaw-database)
+with `python resources_servers/synclaw/prepare_db.py`. Direct-only runs need no
+SynClaw installation or database.
 
 To run both benchmarks, supply both selectors. For Tier 7 alone, omit
 `--benchmark litmus-bench`.
@@ -60,6 +58,7 @@ gym eval run \
   --benchmark litmus-bench \
   --benchmark litmus-bench/config_tier7 \
   --model-type vllm_model \
+  --model "$MODEL" --model-url "$MODEL_URL" \
   --split benchmark \
   --output results/litmus-bench.jsonl \
   ++policy_model.responses_api_models.vllm_model.propagate_context_overflow_errors=true
@@ -69,6 +68,25 @@ Direct-answer benchmarks default to five attempts per question and report
 accuracy. Tier 7 defaults to one attempt and reports mean reward. Report
 these separately. The direct-answer config allows 131,072 output tokens
 and individual ADME configs allow 8,192. Tier 7 enforces each task's own budgets.
+
+### Tier 7 retrosynthesis
+
+`--benchmark litmus-bench/config_tier7` replaces `--benchmark synclaw_chembl_1k`.
+It uses the same 1,000 [SynFormer](https://github.com/wenhao-gao/synformer)
+ChEMBL targets (`chembl_filtered_1k.txt`) with new IDs and ordering. The release
+strips isotope labels from three radiotracers because the stock lacks labelled
+building blocks. Match historical results by `canonical_target_smiles`.
+
+For comparable scores, use SynClaw v0.1.1, the 2026-12-01 eMolecules stock
+plus 37 common reagents, and a tool-capable endpoint with a 262,144-token
+context. Keep the vLLM overflow flag above so a context refusal ends the
+rollout with its best route. See [endpoint setup](../../environments/synclaw/README.md#hosted-model-endpoint)
+and [replica routing](../../environments/synclaw/README.md#vllm-replicas-recommended-for-throughput).
+
+Report the fraction of rows with `exact_reconstruction=true` alongside mean
+reward. The [verifier](../../environments/synclaw/README.md#verification-logic)
+awards 1 for an exact reconstruction, 0.5 × similarity for an accepted analogue,
+and 0 without an accepted pathway.
 
 ## Training
 
@@ -135,7 +153,8 @@ gym eval profile \
 
 ## License
 
-Tier 1/2 and Tier 7 rows declare `CC-BY-SA-4.0`; ADME rows declare `OpenMDW-1.1`.
+Tier 1/2 and Tier 7 rows declare `CC-BY-SA-4.0`. The original Tier 7 validation
+structures come from ChEMBL (CC BY-SA 3.0) via SynFormer. ADME rows declare `OpenMDW-1.1`.
 The direct-answer benchmark and training configs record both as
 `CC-BY-SA-4.0 AND LicenseRef-OpenMDW-1.1`. The `LicenseRef` spelling represents
 the dataset's OpenMDW license in Gym's SPDX-expression field; each source row's
