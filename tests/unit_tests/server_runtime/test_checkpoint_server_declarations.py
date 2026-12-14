@@ -22,6 +22,7 @@ DECLARED = {
     "math_with_judge": "LibraryJudgeMathResourcesServer",
     "abstention": "AbstentionServer",
     "calendar": "CalendarResourcesServer",
+    "citation_if": "CitationIfResourcesServer",
     "equivalence_rule": "EquivalenceRuleResourcesServer",
     "ether0": "Ether0ResourcesServer",
     "format_verification": "FormatVerificationResourcesServer",
@@ -29,6 +30,7 @@ DECLARED = {
     "instruction_following": "InstructionFollowingResourcesServer",
     "inverse_if": "InverseIFServer",
     "jailbreak_detection": "JailbreakDetectionResourcesServer",
+    "lc_niah": "LCNIAHResourcesServer",
     "mcqa": "MCQAResourcesServer",
     "multichallenge": "MultiChallengeServer",
     "nvarc": "NVARCResourcesServer",
@@ -37,6 +39,8 @@ DECLARED = {
     "structured_outputs": "StructuredOutputsResourcesServer",
     "terminus_judge": "TerminusJudgeResourcesServer",
     "string_match": "StringMatchResourcesServer",
+    "video_caption": "VideoCaptionResourcesServer",
+    "vstar_spatiotemporal": "VstarResourcesServer",
     "partner_if": "PartnerIFResourcesServer",
 }
 

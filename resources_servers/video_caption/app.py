@@ -120,6 +120,10 @@ class VideoCaptionVerifyResponse(VideoCaptionVerifyRequest, BaseVerifyResponse):
 
 
 class VideoCaptionResourcesServer(SimpleResourcesServer):
+    # Each verification judges the caption against the request's reference events or caption: there is no session
+    # state to export, and a checkpoint can re-run a verification after a crash instead of waiting for it.
+    checkpoint_mode = "stateless"
+    checkpoint_verify = "replay"
     config: VideoCaptionResourcesServerConfig
     _tokenizer: Tokenizer = PrivateAttr()
     _judge_prompt: str = PrivateAttr()

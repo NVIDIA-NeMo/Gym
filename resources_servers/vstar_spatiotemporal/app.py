@@ -550,6 +550,11 @@ class VstarVerifier:
 
 
 class VstarResourcesServer(VstarVerifier, SimpleResourcesServer):
+    # Each verification scores the reply against the request's targets, calling the judge only for a VQA answer:
+    # there is no session state to export, and a checkpoint can re-run a verification after a crash instead of
+    # waiting for it.
+    checkpoint_mode = "stateless"
+    checkpoint_verify = "replay"
     config: VstarResourcesServerConfig
 
     async def rate_answer(self, question: str, reference: str, candidate: str) -> str:
