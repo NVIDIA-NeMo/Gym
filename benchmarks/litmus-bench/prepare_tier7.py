@@ -8,5 +8,11 @@ from .prepare import is_prepared_data_current as is_prepared_data_current
 from .prepare import prepare as prepare_subset
 
 
-def prepare(*, source_dir: str | None = None) -> Path:
+def prepare(*, subset: str | None = None, source_dir: str | None = None) -> Path:
+    """Prepare Tier 7 whatever ``subset`` says.
+
+    Gym passes a run's top-level ``prepare_script_args`` to every benchmark it prepares, so the ``subset`` of
+    another Litmus-Bench config prepared in the same run arrives here too.
+    """
+    del subset
     return prepare_subset(subset="tier7", source_dir=source_dir)

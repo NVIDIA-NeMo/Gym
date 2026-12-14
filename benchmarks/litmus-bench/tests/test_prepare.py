@@ -353,6 +353,19 @@ def test_tier7_uses_synclaw_project_and_agent():
     assert manifest.resources_server == "synclaw"
 
 
+@pytest.mark.parametrize("other_config", ["config_tier12.yaml", "config_adme_direct.yaml"])
+def test_tier7_prepares_with_args_of_another_subset_config(monkeypatch, other_config: str) -> None:
+    # One run that prepares Tier 7 and another subset passes the other config's prepare_script_args to both.
+    tier7_module = importlib.import_module("benchmarks.litmus-bench.prepare_tier7")
+    calls = []
+    monkeypatch.setattr(tier7_module, "prepare_subset", lambda **kwargs: calls.append(kwargs) or Path("out.jsonl"))
+    args = OmegaConf.to_container(OmegaConf.load(BENCHMARK_DIR / other_config).prepare_script_args)
+    assert args["subset"] != "tier7"
+
+    assert tier7_module.prepare(**args, source_dir="/src") == Path("out.jsonl")
+    assert calls == [{"subset": "tier7", "source_dir": "/src"}]
+
+
 def test_direct_preparation_checks_but_never_dispatches_tier7(monkeypatch, tmp_path):
     direct = _source_row()
     tier7 = _source_row(uuid="route", answer="CCO")
