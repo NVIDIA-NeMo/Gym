@@ -16,7 +16,9 @@
 
 import shlex
 import sys
+from dataclasses import replace
 from datetime import datetime, timezone
+from math import isfinite
 from pathlib import Path
 
 import yaml
@@ -29,6 +31,7 @@ from nemo_gym.eval.comparison.planning.schema import (
     RepeatPlanningCLIConfig,
     RepeatPlanningManifest,
     RepeatPlanningResult,
+    RepeatPlanningStage,
     RepeatPlanningTotals,
 )
 from nemo_gym.eval.comparison.statistics.repeat_planning import (
@@ -37,6 +40,7 @@ from nemo_gym.eval.comparison.statistics.repeat_planning import (
     plan_repeats,
     simulate_plan,
 )
+from nemo_gym.eval.comparison.statistics.selection_bias import expected_selection_bias
 from nemo_gym.package_info import __version__
 
 
@@ -53,10 +57,23 @@ def load_repeat_planning_manifest(path: Path) -> RepeatPlanningManifest:
         raise ConfigError(f"Cannot load repeat planning manifest '{path}': {error}") from error
 
 
+def _plan_stage(
+    cells: list[PlanningCell], *, parameters: PlanningParameters, validation_trials: int, seed: int
+) -> RepeatPlanningStage:
+    allocation = plan_repeats(cells, parameters=parameters)
+    simulation = (
+        simulate_plan(cells, allocation, parameters=parameters, trials=validation_trials, seed=seed)
+        if validation_trials
+        else None
+    )
+    return RepeatPlanningStage(allocation=allocation, simulation=simulation)
+
+
 def build_repeat_planning_result(config: RepeatPlanningCLIConfig, command: str) -> RepeatPlanningResult:
     """Plan one aggregate and validate its fixed counts against simulated Welch decisions."""
     plan_path = Path(config.repeat_plan_fpath).resolve()
     manifest = load_repeat_planning_manifest(plan_path)
+    stage = "screening" if manifest.candidate_experiments > 1 else None
     try:
         parameters = PlanningParameters(
             baseline_mode=manifest.baseline.mode,
@@ -82,20 +99,35 @@ def build_repeat_planning_result(config: RepeatPlanningCLIConfig, command: str) 
             )
             for cell in manifest.cells
         ]
-        allocation = plan_repeats(planning_cells, parameters=parameters)
-        simulation = (
-            simulate_plan(
-                planning_cells,
-                allocation,
-                parameters=parameters,
-                trials=manifest.validation_trials,
-                seed=manifest.seed,
-            )
-            if manifest.validation_trials
-            else None
+        screening = _plan_stage(
+            planning_cells, parameters=parameters, validation_trials=manifest.validation_trials, seed=manifest.seed
         )
+        allocation = screening.allocation
+
+        # All planned checkpoints share the same forecast SE. Pass its multiplicity to the existing integral.
+        bias = None
+        candidate_se = allocation.statistics.candidate_standard_error
+        if candidate_se is not None:
+            bias = expected_selection_bias(
+                (),
+                direction="maximize",
+                candidates_without_runs=manifest.candidate_experiments,
+                imputed_standard_error=candidate_se,
+            )
+
+        # Only the selected checkpoint and a freshly collected baseline enter the second comparison.
+        confirmation = None
+        if manifest.confirmation:
+            stage = "confirmation"
+            confirmation = _plan_stage(
+                [replace(cell, existing_baseline_repeats=None) for cell in planning_cells],
+                parameters=replace(parameters, baseline_mode="optimize", candidate_experiments=1),
+                validation_trials=manifest.validation_trials,
+                seed=manifest.seed ^ 1,  # Distinct diagnostic stream, including at the largest JSON integer seed.
+            )
     except (ValueError, OverflowError) as error:
-        raise ConfigError(f"Cannot plan repeats for '{plan_path}': {error}") from error
+        context = f"{stage} stage: " if stage is not None else ""
+        raise ConfigError(f"Cannot plan repeats for '{plan_path}': {context}{error}") from error
 
     cell_results = []
     for index, cell in enumerate(manifest.cells):
@@ -130,6 +162,17 @@ def build_repeat_planning_result(config: RepeatPlanningCLIConfig, command: str) 
         total_additional_passes=allocation.total_additional_passes,
         total_cost=allocation.total_cost,
     )
+    if confirmation is not None:
+        fresh = confirmation.allocation
+        totals.new_baseline_passes += sum(fresh.baseline_counts)
+        totals.candidate_passes_all_experiments += sum(fresh.candidate_counts)
+        totals.total_additional_passes += fresh.total_additional_passes
+        totals.total_cost += fresh.total_cost
+        if not isfinite(totals.total_cost):
+            raise ConfigError(
+                f"Cannot plan repeats for '{plan_path}': combined screening and confirmation cost is nonfinite."
+            )
+
     return RepeatPlanningResult(
         generated_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
         nemo_gym_version=__version__,
@@ -138,6 +181,8 @@ def build_repeat_planning_result(config: RepeatPlanningCLIConfig, command: str) 
         settings=manifest,
         cells=cell_results,
         allocation=allocation,
-        simulation=simulation,
+        simulation=screening.simulation,
         totals=totals,
+        expected_screening_bias_points=bias,
+        confirmation=confirmation,
     )

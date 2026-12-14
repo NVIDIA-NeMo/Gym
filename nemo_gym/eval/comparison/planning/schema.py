@@ -75,6 +75,7 @@ class RepeatPlanningManifest(_PlanningModel):
     aggregation_level: Literal["benchmark", "model", "suite"]
     baseline: RepeatPlanningBaseline = Field(default_factory=RepeatPlanningBaseline)
     candidate_experiments: int = Field(default=1, strict=True, ge=1)
+    confirmation: bool = Field(default=False, strict=True, exclude_if=lambda value: not value)
     margin_points: float = Field(default=1.0, strict=True, gt=0, allow_inf_nan=False)
     target_power: float = Field(default=0.8, strict=True, gt=0, lt=1, allow_inf_nan=False)
     alpha: float = Field(default=0.05, strict=True, gt=0, lt=0.5, allow_inf_nan=False)
@@ -93,6 +94,8 @@ class RepeatPlanningManifest(_PlanningModel):
 
     @model_validator(mode="after")
     def validate_cells(self) -> "RepeatPlanningManifest":
+        if self.confirmation and self.candidate_experiments == 1:
+            raise ValueError("confirmation requires at least two candidate_experiments.")
         identities = {(cell.model, cell.benchmark) for cell in self.cells}
         if len(identities) != len(self.cells):
             raise ValueError("Each model/benchmark cell must be unique.")
@@ -133,6 +136,13 @@ class RepeatPlanningTotals(_PlanningModel):
     total_cost: float
 
 
+class RepeatPlanningStage(_PlanningModel):
+    """Fixed counts and optional Welch validation for one stage."""
+
+    allocation: RepeatAllocation
+    simulation: SimulationResult | None
+
+
 class RepeatPlanningResult(_PlanningModel):
     """Completed numerical results and resolved inputs for JSON and Markdown reports."""
 
@@ -146,3 +156,5 @@ class RepeatPlanningResult(_PlanningModel):
     allocation: RepeatAllocation
     simulation: SimulationResult | None
     totals: RepeatPlanningTotals
+    expected_screening_bias_points: float | None = Field(default=None, exclude_if=lambda value: value is None)
+    confirmation: RepeatPlanningStage | None = Field(default=None, exclude_if=lambda value: value is None)

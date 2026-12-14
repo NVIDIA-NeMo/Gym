@@ -21,6 +21,7 @@ import orjson
 from nemo_gym.config.config_types import ConfigError
 from nemo_gym.eval.comparison.planning.schema import RepeatPlanningResult
 from nemo_gym.eval.comparison.schema import ReportFormat
+from nemo_gym.eval.comparison.statistics.repeat_planning import RepeatAllocation, SimulationResult
 
 
 def _number(value: float) -> str:
@@ -31,31 +32,70 @@ def _text(value: object) -> str:
     return str(value).replace("\n", " ").replace("|", "\\|").replace("`", "\\`")
 
 
+def _screening_bias(result: RepeatPlanningResult) -> str:
+    bias = result.expected_screening_bias_points
+    value = f"{bias:+.4g} points" if bias is not None else "unavailable"
+    return f"Expected bias if the highest score is selected: {value}"
+
+
 def render_repeat_planning_summary(result: RepeatPlanningResult) -> str:
     """Render the fixed allocation and validation result for the terminal."""
     totals = result.totals
+    confirmation = result.confirmation
     lines = [
-        f"Repeat planning ({result.settings.aggregation_level}; {result.settings.candidate_experiments} candidate experiments)",
-        f"Existing baseline passes: {totals.existing_baseline_passes}; new baseline passes: {totals.new_baseline_passes}; "
-        f"candidate passes per experiment: {totals.candidate_passes_per_experiment}",
-        f"Total new passes: {totals.total_additional_passes}; cost: {_number(totals.total_cost)}; "
-        f"allocation method: {result.allocation.method}",
-        f"Approximate planning power: {_number(result.allocation.statistics.power)}",
+        f"Repeat planning ({result.settings.aggregation_level}; "
+        f"{result.settings.candidate_experiments} candidate experiments)",
     ]
-    if result.simulation is not None:
+    if confirmation is None:
         lines.append(
-            f"Simulated Welch decision power: {_number(result.simulation.power.estimate)} "
-            f"(Wilson 95% CI [{_number(result.simulation.power.ci_low)}, {_number(result.simulation.power.ci_high)}])"
+            f"Existing baseline passes: {totals.existing_baseline_passes}; "
+            f"new baseline passes: {totals.new_baseline_passes}; "
+            f"candidate passes per experiment: {totals.candidate_passes_per_experiment}"
         )
     else:
+        lines.extend(
+            [
+                f"Screening: {result.allocation.total_additional_passes} new passes; "
+                f"cost: {_number(result.allocation.total_cost)}; "
+                f"{totals.candidate_passes_per_experiment} passes per candidate",
+                f"Confirmation: {sum(confirmation.allocation.baseline_counts)} fresh baseline passes and "
+                f"{sum(confirmation.allocation.candidate_counts)} fresh selected-checkpoint passes; "
+                f"cost: {_number(confirmation.allocation.total_cost)}",
+            ]
+        )
+    if result.settings.candidate_experiments > 1:
+        lines.append(_screening_bias(result))
+    method_label = "screening allocation method" if confirmation else "allocation method"
+    lines.append(
+        f"Total new passes: {totals.total_additional_passes}; cost: {_number(totals.total_cost)}; "
+        f"{method_label}: {result.allocation.method}"
+    )
+    for stage, allocation, simulation in _planning_stages(result):
+        prefix = f"{stage} — " if confirmation else ""
+        lines.append(f"{prefix}Approximate planning power: {_number(allocation.statistics.power)}")
+        if simulation is not None:
+            lines.append(
+                f"{prefix}Simulated Welch decision power: {_number(simulation.power.estimate)} "
+                f"(Wilson 95% CI [{_number(simulation.power.ci_low)}, {_number(simulation.power.ci_high)}])"
+            )
+    if result.simulation is None:
         lines.append("Simulation validation: disabled (validation_trials=0).")
     return "\n".join(lines)
+
+
+def _planning_stages(result: RepeatPlanningResult) -> list[tuple[str, RepeatAllocation, SimulationResult | None]]:
+    stages = [("Screening", result.allocation, result.simulation)]
+    if confirmation := result.confirmation:
+        stages.append(("Confirmation", confirmation.allocation, confirmation.simulation))
+    return stages
 
 
 def render_repeat_planning_markdown(result: RepeatPlanningResult) -> str:
     """Render benchmark score inputs, weights, allocation, and validation statistics."""
     settings = result.settings
-    statistics = result.allocation.statistics
+    confirmation = result.confirmation
+    stages = _planning_stages(result)
+    screening_prefix = "screening " if confirmation else ""
     lines = [
         "# gym eval plan-repeats",
         "",
@@ -70,8 +110,9 @@ def render_repeat_planning_markdown(result: RepeatPlanningResult) -> str:
         f"- Margin: {_number(settings.margin_points)} score points; expected candidate-minus-baseline delta: "
         f"{_number(settings.expected_delta_points)} score points.",
         f"- Target power: {_number(settings.target_power)}; alpha: {_number(settings.alpha)}.",
-        f"- Maximum repeats per arm and cell: {settings.max_repeats}; allocation method: {_text(result.allocation.method)}.",
-        f"- Validation trials: {settings.validation_trials}; seed: {settings.seed}.",
+        f"- Maximum repeats per arm and cell: {settings.max_repeats}; {screening_prefix}allocation method: "
+        f"{_text(result.allocation.method)}.",
+        f"- Validation trials: {settings.validation_trials}; {screening_prefix}seed: {settings.seed}.",
         "",
         "SD inputs use normalized 0–100 scores with higher values indicating better performance.",
         "Success means the one-sided Welch lower bound exceeds the negative margin. "
@@ -93,10 +134,20 @@ def render_repeat_planning_markdown(result: RepeatPlanningResult) -> str:
         )
     if any(cell.candidate_std_points is None for cell in settings.cells):
         lines.extend(["", "Omitted candidate SDs default to the corresponding baseline SDs."])
+    if settings.candidate_experiments > 1:
+        lines.extend(
+            [
+                "",
+                _screening_bias(result),
+                "",
+                "This forecast assumes equal true checkpoint scores and independent normal screening errors. "
+                "It uses each candidate’s planned repeats and the supplied variability forecasts.",
+            ]
+        )
     lines.extend(
         [
             "",
-            "## Fixed repeat allocation",
+            "## Screening repeat allocation" if confirmation else "## Fixed repeat allocation",
             "",
             "| Model | Benchmark | Existing baseline | New baseline | Candidate per experiment |",
             "| --- | --- | ---: | ---: | ---: |",
@@ -107,12 +158,32 @@ def render_repeat_planning_markdown(result: RepeatPlanningResult) -> str:
             f"| {_text(cell.model)} | {_text(cell.benchmark)} | {cell.existing_baseline_repeats} "
             f"| {cell.new_baseline_repeats} | {cell.candidate_repeats_per_experiment} |"
         )
+    if confirmation:
+        fresh = confirmation.allocation
+        lines.extend(
+            [
+                "",
+                "## Confirmation repeat allocation",
+                "",
+                "Collect these fresh passes after selecting one checkpoint.",
+                "",
+                "| Model | Benchmark | Fresh baseline | Fresh selected checkpoint |",
+                "| --- | --- | ---: | ---: |",
+            ]
+        )
+        for cell, baseline, selected in zip(result.cells, fresh.baseline_counts, fresh.candidate_counts, strict=True):
+            lines.append(f"| {_text(cell.model)} | {_text(cell.benchmark)} | {baseline} | {selected} |")
+        lines.extend(["", f"Confirmation allocation method: {_text(fresh.method)}."])
+        if confirmation.simulation is not None:
+            lines.append(f"Confirmation validation seed: {confirmation.simulation.seed}.")
     lines.extend(
         [
             "",
             "## Costs",
             "",
-            "| Model | Benchmark | Repeat step | Cost per repeat | New cost |",
+            "| Model | Benchmark | Repeat step | Cost per repeat | Screening cost |"
+            if confirmation
+            else "| Model | Benchmark | Repeat step | Cost per repeat | New cost |",
             "| --- | --- | ---: | ---: | ---: |",
         ]
     )
@@ -122,24 +193,43 @@ def render_repeat_planning_markdown(result: RepeatPlanningResult) -> str:
             f"| {_number(cell.repeat_cost)} | {_number(cell.new_repeat_cost)} |"
         )
     totals = result.totals
-    lines.extend(
-        [
-            "",
+    lines.append("")
+    if confirmation:
+        lines.extend(["| Stage | New passes | New cost |", "| --- | ---: | ---: |"])
+        for stage, allocation, _ in stages:
+            lines.append(f"| {stage} | {allocation.total_additional_passes} | {_number(allocation.total_cost)} |")
+    else:
+        lines.append(
             f"Existing baseline passes: **{totals.existing_baseline_passes}**. "
             f"New baseline passes: **{totals.new_baseline_passes}**. "
             f"Candidate passes: **{totals.candidate_passes_per_experiment} per experiment**, "
-            f"**{totals.candidate_passes_all_experiments} across all experiments**.",
+            f"**{totals.candidate_passes_all_experiments} across all experiments**."
+        )
+    stage_header = " Stage |" if confirmation else ""
+    stage_separator = " --- |" if confirmation else ""
+    lines.extend(
+        [
             "",
             f"Total new passes: **{totals.total_additional_passes}**. Total new cost: **{_number(totals.total_cost)}**. "
             "Existing baseline measurements are excluded from new cost.",
             "",
             "## Planning statistics",
             "",
-            "| Approximate planning power | Variance | Standard error | Effective df | Critical value | Half-width |",
-            "| ---: | ---: | ---: | ---: | ---: | ---: |",
-            f"| {_number(statistics.power)} | {_number(statistics.variance)} | {_number(statistics.standard_error)} "
-            f"| {_number(statistics.degrees_of_freedom)} | {_number(statistics.critical_value)} "
-            f"| {_number(statistics.half_width)} |",
+            f"|{stage_header} Approximate planning power | Variance | Standard error | Effective df | "
+            "Critical value | Half-width |",
+            f"|{stage_separator} ---: | ---: | ---: | ---: | ---: | ---: |",
+        ]
+    )
+    for stage, allocation, _ in stages:
+        statistics = allocation.statistics
+        prefix = f" {stage} |" if confirmation else ""
+        lines.append(
+            f"|{prefix} {_number(statistics.power)} | {_number(statistics.variance)} | "
+            f"{_number(statistics.standard_error)} | {_number(statistics.degrees_of_freedom)} | "
+            f"{_number(statistics.critical_value)} | {_number(statistics.half_width)} |"
+        )
+    lines.extend(
+        [
             "",
             "Approximate planning power uses the supplied SDs. Simulated power below evaluates actual Welch decisions; "
             "it can differ from the planning approximation.",
@@ -157,19 +247,23 @@ def render_repeat_planning_markdown(result: RepeatPlanningResult) -> str:
     else:
         lines.extend(
             [
-                "| Measurement | Successes | Trials | Estimate | Wilson 95% CI |",
-                "| --- | ---: | ---: | ---: | --- |",
+                f"|{stage_header} Measurement | Successes | Trials | Estimate | Wilson 95% CI |",
+                f"|{stage_separator} --- | ---: | ---: | ---: | --- |",
             ]
         )
-        for label, rate in (
-            ("Welch decision power", result.simulation.power),
-            ("Boundary false-positive rate", result.simulation.false_positive),
-            ("One-sided lower-bound coverage", result.simulation.coverage),
-        ):
-            lines.append(
-                f"| {label} | {rate.successes} | {rate.trials} | {_number(rate.estimate)} "
-                f"| [{_number(rate.ci_low)}, {_number(rate.ci_high)}] |"
-            )
+        for stage, _, simulation in stages:
+            if simulation is None:
+                continue
+            prefix = f" {stage} |" if confirmation else ""
+            for label, rate in (
+                ("Welch decision power", simulation.power),
+                ("Boundary false-positive rate", simulation.false_positive),
+                ("One-sided lower-bound coverage", simulation.coverage),
+            ):
+                lines.append(
+                    f"|{prefix} {label} | {rate.successes} | {rate.trials} | {_number(rate.estimate)} | "
+                    f"[{_number(rate.ci_low)}, {_number(rate.ci_high)}] |"
+                )
         lines.extend(
             [
                 "",
