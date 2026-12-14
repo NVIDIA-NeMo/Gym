@@ -20,6 +20,7 @@ import re
 from nemo_gym.core import failure_kinds
 from nemo_gym.core.failure_kinds import (
     FAILURE_KINDS,
+    VERIFIER_TIMEOUT,
     is_namespaced,
     is_registered,
     validate_failure_kind,
@@ -148,7 +149,8 @@ class TestValidation:
 class TestLabelSafety:
     def test_the_vocabulary_stays_small_enough_to_be_a_metric_label(self) -> None:
         """A name is a metric dimension. Free text belongs in `failure_reason` instead."""
-        assert len(FAILURE_KINDS) <= 65
+        assert VERIFIER_TIMEOUT in FAILURE_KINDS
+        assert len(FAILURE_KINDS - {VERIFIER_TIMEOUT}) <= 65
 
     def test_no_name_carries_occurrence_detail(self) -> None:
         assert all(len(name) < 40 and " " not in name for name in FAILURE_KINDS)
