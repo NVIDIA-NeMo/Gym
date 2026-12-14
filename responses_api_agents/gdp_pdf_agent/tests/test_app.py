@@ -1119,20 +1119,14 @@ class TestVerifyTransportRetry:
         assert result.failure_reason == "Agent operation verify failed: ClientPayloadError"
 
 
-def _write_noise_manifest(base_dir: Path, *, pages: int, size: tuple[int, int] = (640, 820)) -> str:
-    """A manifest of ``pages`` noise screenshots under ``base_dir``; returns its path relative to it.
-
-    Noise does not compress, so each page costs about as much to decode and re-encode as a dense scan.
-    """
-    document_dir = base_dir / "documents" / "large"
+def _write_one_page_manifest(base_dir: Path) -> str:
+    """A manifest of one small page screenshot under ``base_dir``; returns its path relative to it."""
+    document_dir = base_dir / "documents" / "small"
     document_dir.mkdir(parents=True)
-    rng = random.Random(0)
-    entries = []
-    for number in range(1, pages + 1):
-        Image.frombytes("RGB", size, rng.randbytes(size[0] * size[1] * 3)).save(document_dir / f"page_{number}.png")
-        entries.append({"page_number": number, "text": f"Page {number} text.", "image": f"page_{number}.png"})
+    Image.new("RGB", (60, 80), "white").save(document_dir / "page_1.png")
+    entries = [{"page_number": 1, "text": "Page 1 text.", "image": "page_1.png"}]
     (document_dir / "manifest.json").write_text(json.dumps({"source_dpi": 150, "pages": entries}), encoding="utf-8")
-    return "documents/large/manifest.json"
+    return "documents/small/manifest.json"
 
 
 async def _max_loop_lag(stop: asyncio.Event, interval_s: float = 0.01) -> float:
@@ -1170,35 +1164,34 @@ class TestRenderingKeepsTheEventLoopResponsive:
     Page images were rendered on the agent's event loop, so while a large document rendered, every other
     rollout's pending connect waited past its 60 s handshake timeout."""
 
-    async def test_concurrent_large_documents_do_not_stall_the_loop(self, tmp_path: Path) -> None:
-        manifest = _write_noise_manifest(tmp_path, pages=24)
+    async def test_slow_renders_do_not_stall_the_loop(self, tmp_path: Path) -> None:
+        manifest = _write_one_page_manifest(tmp_path)
         agent = _agent(documents_base_dir=str(tmp_path))
         agent.server_client.post = AsyncMock(
             side_effect=lambda **kw: SimpleNamespace(cookies={}, data=kw["json"] | {"reward": 0.0})
         )
+        # A large document's render holds its thread for seconds to minutes. A fixed sleep stands in for it, so the
+        # test does not depend on how fast the machine renders.
+        render_s = 1.0
+        render = _render_manifest_images
 
-        # How long one document takes to render on this machine, so the bound below holds on fast and slow hosts.
-        loaded = _load_manifest(tmp_path / manifest)
-        started = time.perf_counter()
-        _render_manifest_images(
-            loaded, (tmp_path / manifest).parent, delivery=DocumentDelivery(150, None), max_pages=None, source_dpi=150
-        )
-        render_s = time.perf_counter() - started
-        assert render_s > 0.2, f"the test document renders in {render_s:.3f} s, too fast to detect a stall"
+        def slow_render(*args, **kwargs):
+            time.sleep(render_s)
+            return render(*args, **kwargs)
 
         stop = asyncio.Event()
         lag = asyncio.create_task(_max_loop_lag(stop))
-        results = await _run_concurrently(agent, manifest, rollouts=4)
+        with patch.object(gdp_pdf_agent_app, "_render_manifest_images", side_effect=slow_render):
+            results = await _run_concurrently(agent, manifest, rollouts=4)
         stop.set()
         worst_lag_s = await lag
 
         assert all(len(r.document_delivery) for r in results)
-        # Rendering on the loop stalls it for a whole render (or several). Off the loop, it only waits for the GIL
-        # in short Python steps between PIL calls.
+        # A render on the loop stalls it for the whole render, or for several renders in a row.
         assert worst_lag_s < render_s / 4, f"loop stalled {worst_lag_s:.3f} s; one render takes {render_s:.3f} s"
 
     async def test_concurrent_renders_are_capped(self, tmp_path: Path) -> None:
-        manifest = _write_noise_manifest(tmp_path, pages=1, size=(60, 80))
+        manifest = _write_one_page_manifest(tmp_path)
         agent = _agent(documents_base_dir=str(tmp_path), max_concurrent_renders=2)
         agent.server_client.post = AsyncMock(
             side_effect=lambda **kw: SimpleNamespace(cookies={}, data=kw["json"] | {"reward": 0.0})
@@ -1227,7 +1220,7 @@ class TestRenderingKeepsTheEventLoopResponsive:
     async def test_a_cancelled_request_keeps_its_slot_until_its_render_ends(self, tmp_path: Path) -> None:
         # A client disconnect cancels the request, but its worker thread renders on. A replacement request must
         # wait for that thread, or the renders in flight exceed max_concurrent_renders.
-        manifest = _write_noise_manifest(tmp_path, pages=1, size=(60, 80))
+        manifest = _write_one_page_manifest(tmp_path)
         agent = _agent(documents_base_dir=str(tmp_path), max_concurrent_renders=1)
         agent.server_client.post = AsyncMock(
             side_effect=lambda **kw: SimpleNamespace(cookies={}, data=kw["json"] | {"reward": 0.0})
