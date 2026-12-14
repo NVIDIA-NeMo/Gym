@@ -5,7 +5,8 @@ contains 3,056 held-out questions. The `litmus-bench` benchmark keeps the 2,056
 direct-answer questions on the [Litmus verifier](../../resources_servers/litmus_agent/README.md).
 `litmus-bench/config_tier7` runs 1,000 retrosynthesis questions with the
 [BioNeMo-SynClaw agent](../../responses_api_agents/synclaw_agent/README.md) and BioNeMo-SynClaw resources server.
-Select both benchmarks to evaluate the full release.
+Select both benchmarks to evaluate the full release. For training data, see
+[the preparation commands in the training config](config_train.yaml).
 
 | Subset | Question families | Questions | Config |
 | --- | --- | ---: | --- |
@@ -88,31 +89,15 @@ reward. The [verifier](../../environments/synclaw/README.md#verification-logic)
 awards 1 for an exact reconstruction, 0.5 × similarity for an accepted analogue,
 and 0 without an accepted pathway.
 
-## Training
-
-Use the BioNeMo-SynClaw resources server project to prepare the unified `train.jsonl`.
-The training config routes 47,118 direct questions and 47,217 Tier 7 questions
-to their respective agents. The standalone Litmus verifier configs still
-reference the v0.2 direct-only training data.
-
-```bash
-uv run --locked --project resources_servers/synclaw python -m benchmarks.litmus-bench.prepare --train
-gym dataset collate --config benchmarks/litmus-bench/config_train.yaml \
-  --mode train_preparation --output-dir data/litmus-bench
-```
-
-For an exact local export, append `--source-dir /path/to/release` to the preparation command.
-
 ## Examples
 
-Ten-question samples from the public v0.2 held-out data are committed under
-`data/examples/`: five Tier 1 plus five Tier 2 questions, and ten per ADME
-category, taking the first rows in source order. All examples are direct-answer
-questions. The resource server's
-`data/example.jsonl` contains one question from each of the five families.
+[Bundled examples](data/examples/) use Gym's prepared v0.3 format and run
+without downloading the full dataset. The direct-answer files contain five
+questions each from Tiers 1 and 2 and ten per ADME category.
 
-Start the resource server and model bridge, then pass a bundled example as
-explicit input with `--no-serve`. For NVIDIA's inference gateway:
+### Direct answers
+
+Start the Litmus resources server and model bridge. For NVIDIA's inference gateway:
 
 ```bash
 : "${NVIDIA_API_KEY:?Set NVIDIA_API_KEY first}"
@@ -149,6 +134,21 @@ Reward profiling consumes the materialized inputs written beside the rollout:
 gym eval profile \
   --inputs results/litmus-tier12-example_materialized_inputs.jsonl \
   --rollouts results/litmus-tier12-example.jsonl
+```
+
+### Tier 7
+
+The [Tier 7 examples](data/examples/litmus-tier7_example.jsonl) use the five
+public BioNeMo-SynClaw targets with example-specific UUIDs. After building the
+database, [start the BioNeMo-SynClaw servers](../../environments/synclaw/README.md#running-servers)
+and run this in another terminal.
+
+```bash
+gym eval run --no-serve \
+  --agent synclaw_agent \
+  --input benchmarks/litmus-bench/data/examples/litmus-tier7_example.jsonl \
+  --output results/litmus-tier7-example.jsonl \
+  --num-repeats 1
 ```
 
 ## License

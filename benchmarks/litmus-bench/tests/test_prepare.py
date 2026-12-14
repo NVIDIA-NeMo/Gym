@@ -317,9 +317,10 @@ def test_examples_follow_release_schema_and_subset(subset: str) -> None:
     name = "litmus-tier12" if subset == "tier12" else f"adme-tier5-{subset}"
     path = BENCHMARK_DIR / "data/examples" / f"{name}_example.jsonl"
     rows = [json.loads(line) for line in path.read_text().splitlines()]
-    # The committed examples are public v0.2 rows.
     for row in rows:
-        row["uuid"] = row["metadata"].pop("uuid")
+        assert row["dataset"] == "litmus_bench_v0.3"
+        assert row["task_id"] == row["uuid"]
+        assert "uuid" not in row["metadata"]
     rendered = prepare_module._render_rows(rows, expected_rows=10)
     assert len(rendered.splitlines()) == 10
     assert all(row["question_family"] in prepare_module.SUBSET_FAMILIES[subset] for row in rows)

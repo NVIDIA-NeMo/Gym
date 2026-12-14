@@ -1,4 +1,7 @@
-# Prepare both training datasets before collation (see README).
+# Prepare the unified v0.3 train.jsonl, then collate both agents' datasets.
+# For a local export, append --source-dir /path/to/release to the first command.
+# uv run --locked --project resources_servers/synclaw python -m benchmarks.litmus-bench.prepare --train
+# gym dataset collate --config benchmarks/litmus-bench/config_train.yaml --mode train_preparation --output-dir data/litmus-bench
 config_paths:
   - resources_servers/litmus_agent/configs/litmus_agent.yaml
   - resources_servers/synclaw/configs/synclaw.yaml

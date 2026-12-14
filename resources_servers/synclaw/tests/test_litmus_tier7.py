@@ -47,6 +47,19 @@ def _source():
     }
 
 
+def test_tier7_examples_reproduce_prepared_tasks():
+    path = litmus.DATA_DIR / "examples/litmus-tier7_example.jsonl"
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    for row in rows:
+        assert row["dataset"] == "litmus_bench_v0.3"
+        task = TaskData.model_validate(row)
+        context = SynClawAgentContext.model_validate(row["agent_context"]["agent"]["values"])
+        assert task.task_id == context.task_id == row["uuid"]
+    source = [{key: row[key] for key in litmus.REQUIRED_FIELDS | {"uuid"}} for row in rows]
+    rendered = litmus._render_rows(source, expected_rows=5, families={litmus.TIER7: 5})
+    assert [json.loads(line) for line in rendered.splitlines()] == rows
+
+
 def test_training_routes_and_reproduces_synclaw_context(tmp_path, monkeypatch):
     row = _source()
     direct = dict(
