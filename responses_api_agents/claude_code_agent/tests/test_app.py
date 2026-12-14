@@ -1445,6 +1445,7 @@ class TestCapturedUsage:
                 workdir="/app",
                 artifacts=artifacts,
                 cleanup={"timed_out": killed, "return_code": 137 if killed else 0, "cleanup_confirmed": True},
+                expired=False,
             ),
         )
         monkeypatch.setattr(adapter.ClaudeCodeSandboxSession, "execute", AsyncMock(return_value=artifacts))
@@ -1475,6 +1476,7 @@ class TestCapturedUsage:
                 workdir="/app",
                 artifacts=artifacts,
                 cleanup={"timed_out": True, "return_code": 137, "cleanup_confirmed": True},
+                expired=False,
             ),
         )
         monkeypatch.setattr(adapter.ClaudeCodeSandboxSession, "execute", AsyncMock(return_value=artifacts))
