@@ -481,9 +481,6 @@ class NOOAThinAgent(SimpleResponsesAPIAgent):
     # In sandboxed mode the worker inside the task container calls the model server itself.
     calls_model_from_sandbox: ClassVar[bool] = True
 
-    async def run(self, body: object) -> None:
-        raise NotImplementedError("Use the single_agent_turn Environment Server")
-
     def supports_task_tool_context(self) -> bool:
         """Whether a Harbor task's own MCP servers and skills folder reach the agent.
 
