@@ -73,7 +73,7 @@ def build_repeat_planning_result(config: RepeatPlanningCLIConfig, command: str) 
     """Plan one aggregate and validate its fixed counts against simulated Welch decisions."""
     plan_path = Path(config.repeat_plan_fpath).resolve()
     manifest = load_repeat_planning_manifest(plan_path)
-    stage = "screening" if manifest.candidate_experiments > 1 else None
+    stage = None
     try:
         parameters = PlanningParameters(
             baseline_mode=manifest.baseline.mode,
@@ -99,6 +99,7 @@ def build_repeat_planning_result(config: RepeatPlanningCLIConfig, command: str) 
             )
             for cell in manifest.cells
         ]
+        stage = "screening" if manifest.confirmation else None
         screening = _plan_stage(
             planning_cells, parameters=parameters, validation_trials=manifest.validation_trials, seed=manifest.seed
         )
@@ -123,7 +124,7 @@ def build_repeat_planning_result(config: RepeatPlanningCLIConfig, command: str) 
                 [replace(cell, existing_baseline_repeats=None) for cell in planning_cells],
                 parameters=replace(parameters, baseline_mode="optimize", candidate_experiments=1),
                 validation_trials=manifest.validation_trials,
-                seed=manifest.seed ^ 1,  # Distinct diagnostic stream, including at the largest JSON integer seed.
+                seed=manifest.seed ^ 1,  # Use a distinct reproducible seed without increasing the required bit width.
             )
     except (ValueError, OverflowError) as error:
         context = f"{stage} stage: " if stage is not None else ""
@@ -183,6 +184,6 @@ def build_repeat_planning_result(config: RepeatPlanningCLIConfig, command: str) 
         allocation=allocation,
         simulation=screening.simulation,
         totals=totals,
-        expected_screening_bias_points=bias,
+        expected_selection_bias_points=bias,
         confirmation=confirmation,
     )
