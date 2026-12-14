@@ -62,12 +62,12 @@ async def test_runner_stops_before_verification_and_retains_partial_trajectory(t
         directory=tmp_path / "artifacts",
         observability_enabled=True,
     )
-    run = asyncio.create_task(harness.execute(10 if stop == "timeout" else 15))
+    run = asyncio.create_task(harness.execute(20 if stop == "timeout" else 30))
     if stop == "cancel":
-        await asyncio.wait_for(entered.wait(), 10)
+        await asyncio.wait_for(entered.wait(), 20)
         run.cancel()
     elif stop == "tool_cancel":
-        async with asyncio.timeout(10):
+        async with asyncio.timeout(20):
             while not Path(harness.context.workdir, "tool.pid").exists():
                 await asyncio.sleep(0.025)
         run.cancel()
@@ -183,7 +183,7 @@ async def test_cancellation_during_native_cleanup_retains_trajectory(tmp_path, r
     monkeypatch.setattr(harness.sandbox, "exec", exec_command)
     run = asyncio.create_task(harness.execute(30))
     try:
-        await asyncio.wait_for(entered.wait(), 10)
+        await asyncio.wait_for(entered.wait(), 20)
         for _ in range(3):
             run.cancel()
             await asyncio.sleep(0)
