@@ -17,6 +17,12 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 
+# Pool's remote sinks and provider overrides. The runner removes such a variable of the task image, and the agent's
+# seed refuses a SandboxAccess.env entry with such a name.
+RESERVED_ENV_PREFIXES = ("POOL_", "POOLSIDE_")
+RESERVED_ENV_NAMES = ("OPENAI_API_KEY", "OPENAI_BASE_URL")
+
+
 def strip_cache_hints(body: dict[str, object]) -> None:
     """Remove Pool's provider hints, preserving tool schemas, arguments and message text."""
     for message in body.get("messages", []):
@@ -93,7 +99,7 @@ def run(directory: Path, workdir: str) -> int:
         env.update(json.loads(task_env_path.read_text()))
     # Do not inherit Pool remote sinks or provider overrides from the task image.
     for key in list(env):
-        if key.startswith(("POOL_", "POOLSIDE_")) or key in ("OPENAI_API_KEY", "OPENAI_BASE_URL"):
+        if key.startswith(RESERVED_ENV_PREFIXES) or key in RESERVED_ENV_NAMES:
             env.pop(key)
     task_home = env.get("HOME") or str(Path.home())
     task_directories = {"HOME": task_home}

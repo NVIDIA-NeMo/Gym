@@ -42,12 +42,13 @@ abbreviated SHA, or no ref) still needs the network, because `uv` must fetch to 
 
 ## Shared server-test data
 
-IFBench source, NLTK resources, and the FLORES-200 SentencePiece tokenizer live under
+IFBench source, NLTK resources (IFBench's packages and WordNet), and the FLORES-200 SentencePiece
+tokenizer live under
 `s3://nemo-ci-storage-31ff58e3-a555-4c8b-ad91-c453ce311bbd/nemo-fw/TestData/nemo_gym/v1/`.
 GitHub test jobs use the existing `nemo-ci-aws-cpu-4-16` ARC runner pool, which already mounts
 that bucket read-only at `/mnt/s3-data-ro`. Jobs set `NEMO_GYM_TEST_DATA_ROOT` to
 `/mnt/s3-data-ro/nemo-fw/TestData/nemo_gym/v1`, set `NLTK_DATA` to its `nltk_data` child, and
-run `scripts/ci/check_test_data.py`. The preflight requires 15 nonempty files, the pinned
+run `scripts/ci/check_test_data.py`. The preflight requires 26 nonempty files, the pinned
 IFBench revision, and the tokenizer's pinned SHA-256 before tests start.
 Its `--nltk-cache` option copies the NLTK resources into a
 private cache and exports that path for the job: NLTK 3.10 refuses foreign-UID or writable shared
@@ -83,7 +84,8 @@ future incompatible bundles and update consumers together.
 The tokenizer must have SHA-256
 `14bb8dfb35c0ffdea7bc01e56cea38b9e3d5efcdcb9c251d6b40538e1aab555a`.
 Seeding rejects a different file before preparing the bundle. When extending an existing v1
-bundle, publish the model and its manifest entry before rolling out the stricter inventory.
+bundle, as for WordNet, publish the added files and their `SHA256SUMS` entries before rolling out
+the stricter inventory.
 
 For a supplied filesystem tree, set `NEMO_GYM_TEST_DATA_ROOT` to the versioned root and `NLTK_DATA`
 to its `nltk_data` child. IFBench copies mounted source into its private `.ifbench` cache before

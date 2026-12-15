@@ -79,6 +79,7 @@ from nemo_gym.orchestration.executors.connection import (
 )
 from nemo_gym.orchestration.executors.git_ref import validate_gym_install_ref
 from nemo_gym.orchestration.executors.otel import (
+    COLLECTOR_PORTS_MARKER,
     collector_config_path,
     otel_active,
     render_collector_config,
@@ -725,13 +726,18 @@ class ChainRecovery:
             if otel_active(config):
                 collector_path = shlex.quote(str(collector_config_path(job_dir)))
 
-                def write_collector_config(node_local: bool) -> str:
-                    collector_yaml = render_collector_config(config, benchmark, job_dir, node_local=node_local)
+                def write_collector_config(node_local: bool, job_ports: bool = False) -> str:
+                    collector_yaml = render_collector_config(
+                        config, benchmark, job_dir, node_local=node_local, job_ports=job_ports
+                    )
                     return f"printf %s {shlex.quote(collector_yaml)} > {collector_path} || fail 'cannot update collector config'"
 
-                # An older job.sh never copies node-local jsonl into the job dir, so its collector writes there.
+                # An older job.sh never copies node-local jsonl into the job dir, so its collector writes there; one
+                # that does but predates the per-job ports sends to the fixed ones.
                 collector_update = [
-                    f"if grep -qF -- {shlex.quote(COLLECTOR_LOCAL_DIR_MARKER)} job.sh; "
+                    f"if grep -qF -- {shlex.quote(COLLECTOR_PORTS_MARKER)} job.sh; "
+                    f"then {write_collector_config(True, job_ports=True)}; "
+                    f"elif grep -qF -- {shlex.quote(COLLECTOR_LOCAL_DIR_MARKER)} job.sh; "
                     f"then {write_collector_config(True)}; else {write_collector_config(False)}; fi"
                 ]
             snapshot_check = []

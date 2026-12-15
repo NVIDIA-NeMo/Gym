@@ -61,6 +61,27 @@ gym eval run --benchmark chartography_opencode --model-type vllm_model \
 
 Add `--limit 5 --num-repeats 1` for a smoke run.
 
+## Run another harness
+
+`benchmarks/chartography_opencode/pi.yaml` runs [Pi](../../responses_api_agents/pi_agent/README.md) in place of
+OpenCode, with the rows, repeats, resources server, judge and Environment Server of `config.yaml`:
+
+```bash
+gym eval run --benchmark chartography_opencode/pi --model-type vllm_model \
+  --split benchmark --output results/chartography_opencode_pi/rollouts.jsonl \
+  ++chartography_pi_agent.responses_api_agents.pi_agent.sandbox_runtime_dir=<>
+```
+
+- The rows are the file that `gym eval prepare --benchmark chartography_opencode` writes, so prepare with that
+  command. They carry no instruction: the model gets Pi's own system prompt and the note that Gym's sandbox guard
+  appends to it (`sandbox_runtime_guards`: where to search, and the limit on each bash command, 900 s by default).
+- The lent sandbox reaches only the policy model, so it cannot download Pi. Use a sandbox image that also holds the
+  Pi runtime, laid out with `responses_api_agents/pi_agent/install_pi_runtime.sh`, and set `sandbox_runtime_dir` to
+  it. The config leaves the value unset (`???`), so a launch without it stops at start-up.
+- Pi runs under OpenCode's limits: 1800 s per task, a 131072-token context, 32768 output tokens per model call and no
+  compaction. The Pi agent writes the chart into the sandbox and attaches it, as the OpenCode agent does.
+- OpenCode and Pi are two harnesses on one benchmark; report their scores as separate measurements.
+
 ## Status
 
 Experimental (`experimental: true` in `manifest.yaml`). No baseline yet.

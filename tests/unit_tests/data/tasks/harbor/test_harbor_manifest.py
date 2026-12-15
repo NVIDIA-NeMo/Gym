@@ -1396,3 +1396,9 @@ def test_a_task_folder_shipped_inside_another_task_is_held_to_nothing(tmp_path):
     assert check_task_manifest(inner) is None
     assert check_manifest(folder / "a" / "tests" / "fixtures").source == "local"
     assert check_task_manifest(folder / "b") is not None
+
+
+@pytest.mark.parametrize("name", ["", " ", " ds", "ds "])
+def test_dataset_identity_rejects_empty_or_padded_names(name):
+    with pytest.raises(ValueError):
+        GymDatasetConfig(name=name)
