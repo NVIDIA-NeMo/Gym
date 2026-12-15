@@ -226,7 +226,12 @@ Collation checks each row against the owning server's `task_data.py` schema when
 For flat rows, it writes the declaring instance into `task_source` and strips any deprecated
 `agent_ref`. The run configuration selects the agent. When the dataset declares a `taskset` that
 `environment_server_routes` does not list, each flat row also gets `_ng_taskset`, which rollout
-collection copies onto its result, beside the task's ID in `_ng_task_id`. See [Routing prepared rows](/main/data/jsonl#routing-prepared-rows).
+collection copies onto its result, beside the task's ID in `_ng_task_id`. Collation writes that ID on the
+row too: the row's own `task_id`, `problem_id` or `instance_id`, else its line in its own file, counted from 0
+before repeats. Other datasets in the run do not change it; reordering the file does. Two files of one taskset
+without IDs of their own share line numbers, so collation warns when two different rows of a taskset share an
+ID, naming the file and line of each, and collates them all the same. Give those rows a `task_id`. See
+[Routing prepared rows](/main/data/jsonl#routing-prepared-rows).
 
 ---
 

@@ -17,7 +17,12 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue
 from nemo_gym._moved_paths import moved_names_getattr
 from nemo_gym.config.config_types import ConfigError
 from nemo_gym.core.episode_types import TaskId, is_materialized_task_row
-from nemo_gym.data.task_materialization import TASK_ID_FIELDS, materialize_task, require_row_in_taskset
+from nemo_gym.data.task_materialization import (
+    TASK_ID_FIELDS,
+    canonical_json,
+    materialize_task,
+    require_row_in_taskset,
+)
 from nemo_gym.data.task_selection import row_task_id
 
 
@@ -63,10 +68,6 @@ class EvalPlan(BaseModel):
         default=None, description="The requested subset of task ids, or None when the plan covers every task."
     )
     tasks: list[PlanTask]
-
-
-def canonical_json(value: JsonValue) -> bytes:
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
 
 
 def _task_of_row(

@@ -520,6 +520,10 @@ TASK_SOURCE_KEY_NAME = "task_source"
 # `environment_server_routes` entry, and rollout collection copies the taskset onto every record, so each result names
 # its taskset whether it ran as a flat row or as an episode request (which carries it in `task_id.taskset`).
 TASKSET_STAMP_KEY_NAME = "_ng_taskset"
+# The task a flat row of a taskset names, in the shape of an episode request's `task_id`: {"taskset", "task_id"}.
+# Collation stamps it on each flat row of a dataset that declares a taskset, and rollout collection copies it onto
+# the row's record, so every reader names the task by the ID collation gave it.
+TASK_ID_STAMP_KEY_NAME = "_ng_task_id"
 SKILLS_REF_KEY_NAME = "skills_ref"
 REWARD_KEY_NAME = "reward"
 
