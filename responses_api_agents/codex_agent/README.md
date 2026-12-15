@@ -104,15 +104,18 @@ The pinned Node 22.19.0 build has no arm64 musl binary.
 Older Alpine images use a checksum-verified private C++ library for Node. Runtime files live
 under `/tmp/nemo-gym-codex-node-*`, and private `CODEX_HOME` configuration lives under
 `/tmp/nemo-gym-codex-sessions/*`. Task HOME, XDG directories, Python, Node, libraries,
-and PATH are preserved.
+and PATH are preserved. The installer makes `apply_patch` available to the shell so a single command
+can apply a patch and run tests. Rebuild preinstalled runtimes that lack this helper with the same installer.
 By default Codex gets only `PATH`, `LANG`, `LC_ALL`, `HOME` and the XDG directories from the
 sandbox. `inherit_sandbox_environment: true` instead passes the sandbox's whole environment,
 as a harness started in the task container sees it (task variables such as `VIRTUAL_ENV` or
 `OMP_NUM_THREADS`), keeping only `CODEX_HOME` private. Use it only with remote providers,
 where that environment is the task's own.
-In both cases `SandboxAccess.env` is forwarded over the sandbox's values. A seed whose
-`SandboxAccess.env` holds a `CODEX_*`, `OPENAI_*` or `NEMO_GYM_*` variable is rejected with
-HTTP 422, and the error lists those names without their values.
+In both cases `SandboxAccess.env` is forwarded over the sandbox's values. A seed is rejected
+with HTTP 422, before the agent connects to the sandbox, when an entry's name begins with
+`CODEX_`, `OPENAI_` or `NEMO_GYM_` or is not a shell variable name, or when its value holds a
+NUL character: see
+[Check the environment variables of a borrowed sandbox](../../fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx#check-the-environment-variables-of-a-borrowed-sandbox).
 Installation errors retain the command, exit status, stdout, and stderr. Runtime compatibility
 must still be checked on actual task images; a mocked installer test is not image validation.
 
@@ -483,6 +486,7 @@ codex_agent:
 - `timeout`: per-request wall-clock seconds
 - `model_context_window`: optional served context window for Codex's context accounting
 - `model_auto_compact_token_limit`: optional compaction threshold, at most 90% of an explicit context window
+- `tool_output_token_limit` sets the token budget for each tool result in Codex history, including sandbox sessions. Omit it to keep the Codex default. Individual tool calls can still request less.
 - `system_prompt`: inserted as a `developer` role message via Codex's `developer_instructions` config. The data's system message (if any) is appended after this
 - `reasoning_effort`: passed as `model_reasoning_effort` (e.g. `low`, `medium`, `high`)
 - `codex_version`: **required** — npm version pinned on auto-install. Every config must pin an explicit version so runs are reproducible and cannot silently drift as new Codex releases land; version bumps become explicit, tested changes

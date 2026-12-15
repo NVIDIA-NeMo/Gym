@@ -1604,6 +1604,22 @@ def test_inspection_names_a_chain_stopped_on_an_exhausted_grading_quota(tmp_path
     assert "gym eval resubmit --recover" in decision.reason
 
 
+def test_inspection_names_a_chain_stopped_on_a_deployment_that_records_no_creates(tmp_path):
+    from nemo_gym.eval.recovery.planner import decide_from_collected
+    from nemo_gym.orchestration.executors.slurm.resume_script import CREATE_UNRECORDED_REASON
+    from tests.helpers.recovery_evidence import collect, ident, write_job_dir
+
+    job = write_job_dir(tmp_path / "job", n=2, results=[ident(0, reward=1.0)], failures=[])
+    line = f"Previous job 100 ended FAILED: {CREATE_UNRECORDED_REASON}"
+    (job / INCOMPLETE_MARKER_NAME).write_text(line + chr(10))
+    collected = collect(job)
+    decision = decide_from_collected(collected, max_infra_retries=3, max_walltime_s=None, live_job=False)
+
+    assert collected.chain_continuation_note == line
+    assert "the chain recorded: Previous job 100 ended FAILED: provider_create_unrecorded" in decision.reason
+    assert decision.chain_stop_kind == "provider_create_unrecorded"
+
+
 # ---------------------------------------------------------------------------
 # A complete, exported run ends the chain before any retry or budget decision
 # ---------------------------------------------------------------------------

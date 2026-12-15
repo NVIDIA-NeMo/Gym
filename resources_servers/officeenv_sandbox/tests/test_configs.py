@@ -22,20 +22,16 @@ from resources_servers.officeenv_sandbox.app import OfficeEnvSandboxConfig
 
 CONFIGS = "resources_servers/officeenv_sandbox/configs"
 DOCKER = "nemo_gym/sandbox/providers/docker/configs/docker.yaml"
-# The configs of the harnesses that run at most `concurrency` episodes at once, with the provider each runs on
-# (officeenv_opensandbox.yaml is Pi's on OpenSandbox), the harness their instances are named after and its agent type.
-# Terminus 2 runs every episode it is given.
-CAPPED = {
+# Every sandboxed harness config, with the provider it runs on (officeenv_opensandbox.yaml is Pi's on OpenSandbox), the
+# harness its instances are named after and its agent type.
+SANDBOXED = {
     "pi": ([f"{CONFIGS}/officeenv_sandbox.yaml", DOCKER], "pi", "pi_agent"),
     "pi-opensandbox": ([f"{CONFIGS}/officeenv_opensandbox.yaml"], "pi", "pi_agent"),
     "codex": ([f"{CONFIGS}/officeenv_sandbox_codex.yaml", DOCKER], "codex", "codex_agent"),
     "opencode": ([f"{CONFIGS}/officeenv_sandbox_opencode.yaml", DOCKER], "opencode", "opencode_agent"),
     "openclaw": ([f"{CONFIGS}/officeenv_sandbox_openclaw.yaml", DOCKER], "openclaw", "openclaw_agent"),
     "stirrup": ([f"{CONFIGS}/officeenv_sandbox_stirrup.yaml", DOCKER], "stirrup", "stirrup_agent"),
-}
-# Every sandboxed harness config, by the harness it runs
-SANDBOXED = {name: paths for name, (paths, _, _) in CAPPED.items()} | {
-    "terminus-2": [f"{CONFIGS}/officeenv_sandbox_terminus_2.yaml", DOCKER],
+    "terminus-2": ([f"{CONFIGS}/officeenv_sandbox_terminus_2.yaml", DOCKER], "terminus_2", "terminus_2_agent"),
 }
 
 
@@ -67,7 +63,7 @@ def _environment(config: dict, harness: str) -> dict:
     return servers["single_agent_turn_legacy"]
 
 
-@pytest.mark.parametrize("config_paths,harness,agent_type", CAPPED.values(), ids=CAPPED)
+@pytest.mark.parametrize("config_paths,harness,agent_type", SANDBOXED.values(), ids=SANDBOXED)
 def test_the_server_admits_no_more_episodes_than_the_harness_runs(
     monkeypatch, config_paths: list, harness: str, agent_type: str
 ) -> None:
@@ -87,7 +83,7 @@ def test_the_server_admits_no_more_episodes_than_the_harness_runs(
     SingleAgentTurnLegacyEnvironmentServerConfig.model_validate(environment | {"name": f"{harness} environment"})
 
 
-@pytest.mark.parametrize("config_paths", SANDBOXED.values(), ids=SANDBOXED)
+@pytest.mark.parametrize("config_paths", [paths for paths, _, _ in SANDBOXED.values()], ids=SANDBOXED)
 def test_a_runs_end_leaves_the_server_time_to_stop_its_sandboxes(monkeypatch, config_paths: list) -> None:
     # Gym's run command kills the servers still running this long after signalling them to stop (1 s by default):
     # the OfficeEnv server stops the sandboxes it lent within it, and a sandbox left running stays on the cell until
@@ -100,15 +96,16 @@ def test_a_runs_end_leaves_the_server_time_to_stop_its_sandboxes(monkeypatch, co
 @pytest.mark.parametrize("concurrency", [None, 64])
 def test_the_admitted_episodes_follow_pis_concurrency(monkeypatch, concurrency: int | None) -> None:
     pi = {"officeenv_sandbox_pi_agent": {"responses_api_agents": {"pi_agent": {"concurrency": concurrency}}}}
-    config = _compose(monkeypatch, CAPPED["pi-opensandbox"][0], pi if concurrency else None)
+    config = _compose(monkeypatch, SANDBOXED["pi-opensandbox"][0], pi if concurrency else None)
     assert _environment(config, "pi")["max_concurrent_episodes"] == (concurrency or 8)  # 8: Pi's default
 
 
-@pytest.mark.parametrize("harness", ["pi", "pi-opensandbox", "stirrup"])
-def test_pi_and_stirrup_runs_end_once_their_task_has_ended(monkeypatch, harness: str) -> None:
+@pytest.mark.parametrize("harness", [harness for harness in SANDBOXED if harness != "openclaw"])
+def test_every_run_but_openclaws_ends_once_its_task_has_ended(monkeypatch, harness: str) -> None:
     # The environment server stops the run (POST /rollouts/{rollout_id}/stop, as completed) once complete_task has
-    # ended the episode's task, so no model call follows it; it starts only for an agent type whose run it can stop.
-    config_paths, name, agent_type = CAPPED[harness]
+    # ended the episode's task, so no model call follows it; it starts only for an agent type whose run it can stop,
+    # which OpenClaw's is not yet.
+    config_paths, name, agent_type = SANDBOXED[harness]
     assert _environment(_compose(monkeypatch, config_paths), name)["end_on_task_state"] is True
     assert agent_type in ROLLOUT_STOP_AGENT_TYPES
 
@@ -118,7 +115,7 @@ def test_a_sandbox_create_outlasts_its_request_and_readiness_wait(monkeypatch, c
     # readiness wait that starts once the request returns: a budget below both gives up on a sandbox the cell is still
     # starting within its bounds, deletes it and starts again, and the provider warns. The seed's own limit on the
     # start lets such an attempt end.
-    config = _compose(monkeypatch, CAPPED["pi-opensandbox"][0])
+    config = _compose(monkeypatch, SANDBOXED["pi-opensandbox"][0])
     monkeypatch.setattr(opensandbox_provider, "_BUDGET_WARNINGS", set())
     server = config["officeenv_sandbox_pi_resources_server"]["resources_servers"]["officeenv_sandbox"]
     sandbox = OfficeEnvSandboxConfig(**server["sandbox_config"])

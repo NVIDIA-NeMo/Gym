@@ -504,11 +504,15 @@ def test_the_runtime_holds_every_distribution_the_loop_imports() -> None:
 
     assert not imported & {"numpy", "pandas", "scipy", "pyarrow"}
     covered: set[str] = set()
-    pending = [Requirement(line).name.lower() for line in sandbox_module.RUNTIME_REQUIREMENTS]
+    visited: set[tuple[str, frozenset[str]]] = set()
+    pending = [Requirement(line) for line in sandbox_module.RUNTIME_REQUIREMENTS]
     while pending:
-        name = pending.pop()
-        if name in covered:
+        requested = pending.pop()
+        name = requested.name.lower().replace("_", "-")
+        key = (name, frozenset(requested.extras))
+        if key in visited:
             continue
+        visited.add(key)
         covered.add(name)
         try:
             requirements = importlib.metadata.requires(name) or []
@@ -516,8 +520,10 @@ def test_the_runtime_holds_every_distribution_the_loop_imports() -> None:
             continue
         for line in requirements:
             requirement = Requirement(line)
-            if requirement.marker is None or requirement.marker.evaluate({"extra": ""}):
-                pending.append(requirement.name.lower().replace("_", "-"))
+            if requirement.marker is None or any(
+                requirement.marker.evaluate({"extra": extra}) for extra in requested.extras or {""}
+            ):
+                pending.append(requirement)
     assert imported <= covered, sorted(imported - covered)
 
 
@@ -562,6 +568,43 @@ async def test_a_missing_provider_sdk_rejects_the_seed(monkeypatch) -> None:
     agent = SimpleAgent(config=_config(), server_client=_client(1))
     with pytest.raises(AgentSeedRejectedError, match="cannot borrow the lent sandbox: SDK unavailable"):
         await agent._seed_agent_session_state(_seed(sandbox_access=ACCESS))
+
+
+@pytest.mark.parametrize(
+    ("env", "rejected"),
+    [
+        ({"NEMO_GYM_SUPERVISOR": "supervisor-value"}, ["NEMO_GYM_SUPERVISOR"]),
+        ({"HOME": "/task-home", "BAD-NAME": "task-value"}, ["BAD-NAME"]),
+        ({"TASK_TOKEN": "secret\0token"}, ["TASK_TOKEN"]),
+    ],
+    ids=["nemo_gym", "invalid_name", "nul_value"],
+)
+def test_a_sandbox_access_env_entry_that_no_command_can_be_given_is_refused_before_borrowing(
+    monkeypatch, env: dict[str, str], rejected: list[str]
+) -> None:
+    borrowed: list[SandboxAccess] = []
+
+    # No provider SDK is available here, so a seed that passes the check of the entries is refused for that reason.
+    async def borrow(access: SandboxAccess) -> None:
+        borrowed.append(access)
+        raise ModuleNotFoundError("SDK unavailable")
+
+    monkeypatch.setattr("responses_api_agents.simple_agent.app.borrow", borrow)
+    monkeypatch.setattr(
+        "responses_api_agents.simple_agent.app.sandbox_server_url",
+        lambda name, require_reachable: "http://10.0.0.5:8000",
+    )
+    agent = SimpleAgent(config=_config(), server_client=_client(1))
+
+    detail = check_agent_seed_rejected(
+        agent.setup_webserver(), _seed(sandbox_access=ACCESS.model_copy(update={"env": env}))
+    )
+
+    # The refusal names only the rejected entries, and no part of a value.
+    assert detail.startswith("Simple Agent does not accept these SandboxAccess.env entries: ")
+    assert detail.endswith(f": {rejected}")
+    assert not any(part in detail for value in env.values() for part in value.split("\0"))
+    assert borrowed == []
 
 
 async def test_an_agent_whose_model_server_the_sandbox_cannot_reach_is_refused(monkeypatch) -> None:

@@ -17,10 +17,18 @@ from environment_servers.swe_together.app import Episode, SWETConfig, SWETEnviro
 from environment_servers.swe_together.schemas import CandidateTurn, SWETRequest, UserTurn, episode_response
 from environment_servers.swe_together.simulator import UserAgent
 from environment_servers.swe_together.task import TaskData
-from nemo_gym.core import NeMoGymResponse, NeMoGymResponseUsage, current_verifier_invocation_id
+from nemo_gym.core import (
+    FailureBoundary,
+    FailureEvent,
+    FailureReport,
+    NeMoGymResponse,
+    NeMoGymResponseCreateParamsNonStreaming,
+    NeMoGymResponseUsage,
+    current_verifier_invocation_id,
+)
 from nemo_gym.rollouts.rollout_collection import _episode_record
 from nemo_gym.sandbox import PLACEMENT_GROUP_KEY
-from nemo_gym.trajectory import TrajectoryRecord
+from nemo_gym.trajectory import NG_AGENT_SANDBOX_OBSERVATION_KEY, SandboxObservation, TrajectoryRecord
 from tests.helpers.event_loop_clock import run_on_clock_ahead_loop
 
 
@@ -1086,3 +1094,92 @@ async def test_wrapped_simulator_failure_keeps_upstream_status_in_failure(tmp_pa
     assert saved == result.failure.dependency_error
     assert saved["status_code"] == 408 and "Timeout passed=360.0" in saved["body"]
     assert saved["cause"].startswith("ClientResponseError: 408")
+
+
+@pytest.mark.parametrize("activation_number", [1, 2])
+@pytest.mark.parametrize("case", ["confirmed", "exit137", "verifier", "seed", "cleanup"])
+async def test_only_confirmed_candidate_oom_completes_with_zero(tmp_path, monkeypatch, activation_number, case):
+    environment = server(tmp_path)
+    calls = []
+    event = FailureEvent(boundary=FailureBoundary.SANDBOX, failure_kind="provider_oom_killed", stage="agent")
+    observation = SandboxObservation(
+        role="verifier" if case == "verifier" else "agent",
+        outcome="oom",
+        failure_id=event.event_id,
+        stage="seed" if case == "seed" else "agent",
+    )
+    oom = activation().response.model_copy(
+        update={
+            "status": "failed",
+            "metadata": {
+                "ng_agent_outcome": json.dumps(
+                    {"failure_kind": "unknown" if case == "exit137" else "provider_oom_killed"}
+                ),
+                NG_AGENT_SANDBOX_OBSERVATION_KEY: observation.model_dump_json(),
+            },
+            "failure_report": FailureReport(events={event.event_id: event}).model_dump(mode="json"),
+        }
+    )
+    if case == "exit137":
+        oom.metadata = {"exit_code": "137", "ng_agent_outcome": '{"failure_kind":"unknown"}'}
+
+    async def prepare(self, state):
+        state.sandbox = SimpleNamespace(serialize=AsyncMock(return_value={}))
+        state.task_metadata = {"agent_kwargs": {}}
+        state.prompt = "instruction"
+
+    async def stop(self, state, role):
+        state.cleanup_receipts[role + "_sandbox"] = {"cleanup_confirmed": True}
+
+    async def post(name, path, *, json, cookies, **kwargs):
+        calls.append(path)
+        if path == "/v1/agent_sessions":
+            data = {
+                "agent_session_id": json.agent_session_id,
+                "capabilities": {"mode": "resume_harness_session", "observations": ["trajectory", "timing"]},
+            }
+        elif path == "/v1/agent_sessions/close":
+            data = {"agent_session_id": json.agent_session_id, "cleanup_confirmed": case != "cleanup"}
+        else:
+            data = (oom if calls.count(path) == activation_number else activation().response).model_dump(mode="json")
+        return SimpleNamespace(cookies={"agent_session_id": SimpleNamespace(value="cookie")}, payload=data)
+
+    verify = AsyncMock(side_effect=AssertionError("A dead candidate sandbox must not be sent to the judge"))
+    simulator = AsyncMock(
+        return_value=UserTurn(
+            activation_id=1, kind="continue", responses_create_params=NeMoGymResponseCreateParamsNonStreaming(input=[])
+        )
+    )
+    monkeypatch.setattr(SWETEnvironmentServer, "_prepare", prepare)
+    monkeypatch.setattr(SWETEnvironmentServer, "_stop_owned_sandbox", stop)
+    monkeypatch.setattr(SWETEnvironmentServer, "_activation_path", lambda self, req: "/v1/responses")
+    monkeypatch.setattr(SWETEnvironmentServer, "_verify", verify)
+    monkeypatch.setattr(SWETEnvironmentServer, "_next_user_turn", simulator)
+    monkeypatch.setattr(app, "raise_for_status", AsyncMock())
+    monkeypatch.setattr(app, "get_response_json", AsyncMock(side_effect=lambda response: response.payload))
+    environment.server_client = SimpleNamespace(post=post, global_config_dict={})
+
+    result = await environment.run_request(request())
+
+    verify.assert_not_awaited()
+    assert simulator.await_count == activation_number - 1
+    assert calls.count("/v1/responses") == activation_number
+    assert "/v1/agent_sessions/close" in calls
+    if case == "confirmed":
+        row = _episode_record(result.model_dump(mode="json"))
+        assert row["reward"] == 0.0 and row["evaluation_completed"] is True and row["mask_sample"] is False
+        assert row["failure_kind"] == "provider_oom_killed"
+        assert row["failure_outcome_action"] == "count_as_zero"
+        assert row["failure_outcome_attribution"] == "model"
+        assert len(result.result.ng_activations) == activation_number
+        retained = result.result.ng_activations[-1].response
+        assert (
+            retained.model_extra["failure_report"]["events"][event.event_id]["failure_kind"] == "provider_oom_killed"
+        )
+        assert (
+            json.loads((tmp_path / "one" / "verification.json").read_text())["failure_outcome_action"]
+            == "count_as_zero"
+        )
+    else:
+        assert result.result is None and result.failure.terminal
+        assert not (tmp_path / "one" / "verification.json").exists()

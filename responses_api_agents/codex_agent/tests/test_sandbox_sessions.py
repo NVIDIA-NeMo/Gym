@@ -445,9 +445,12 @@ def test_recovered_stream_error_keeps_success_and_available_usage_with_coverage_
 
 def test_sandbox_custom_model_context_budget_reaches_sandbox_config(setup) -> None:
     agent, sandbox = setup
-    agent.config = CodexAgentConfig(
-        **(agent.config.model_dump() | {"model_context_window": 40960, "model_auto_compact_token_limit": 32768})
-    )
+    settings = {
+        "model_context_window": 40960,
+        "model_auto_compact_token_limit": 32768,
+        "tool_output_token_limit": 8192,
+    }
+    agent.config = CodexAgentConfig(**(agent.config.model_dump() | settings))
     with TestClient(agent.setup_webserver()) as client:
         session_id = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json")).json()["agent_session_id"]
         result = client.post("/ng-rollout/codex-smoke-a2/v1/responses", json={"input": "Fix multiply"})
@@ -455,6 +458,7 @@ def test_sandbox_custom_model_context_budget_reaches_sandbox_config(setup) -> No
         config = tomllib.loads(sandbox.files[f"{sandbox.directory}/home/.codex/config.toml"])
         assert config["model_context_window"] == 40960
         assert config["model_auto_compact_token_limit"] == 32768
+        assert config["tool_output_token_limit"] == 8192
         assert config["model"] == "test-model"
         assert config["model_providers"]["gym"]["base_url"] == "http://model.example:9000/ng-rollout/codex-smoke-a2/v1"
         assert config["features"] == {"multi_agent": False, "code_mode": False}
@@ -3800,10 +3804,10 @@ def test_sandbox_access_env_reaches_codex(setup) -> None:
 @pytest.mark.parametrize(
     ("env", "rejected"),
     [
-        ({"HOME": "/task-home", "OPENAI_BASE_URL": "http://model.invalid"}, "OPENAI_BASE_URL"),
-        ({"CODEX_HOME": "/codex-home-value"}, "CODEX_HOME"),
-        ({"OPENAI_API_KEY": "openai-key-value"}, "OPENAI_API_KEY"),  # pragma: allowlist secret
-        ({"NEMO_GYM_SUPERVISOR": "supervisor-value"}, "NEMO_GYM_SUPERVISOR"),
+        ({"HOME": "/task-home", "OPENAI_BASE_URL": "http://model.invalid"}, ["OPENAI_BASE_URL"]),
+        ({"CODEX_HOME": "/codex-home-value"}, ["CODEX_HOME"]),
+        ({"OPENAI_API_KEY": "openai-key-value"}, ["OPENAI_API_KEY"]),  # pragma: allowlist secret
+        ({"NEMO_GYM_SUPERVISOR": "supervisor-value"}, ["NEMO_GYM_SUPERVISOR"]),
         (
             {
                 "OPENAI_BASE_URL": "http://model.invalid",
@@ -3811,25 +3815,30 @@ def test_sandbox_access_env_reaches_codex(setup) -> None:
                 "NEMO_GYM_SUPERVISOR": "supervisor-value",
                 "CODEX_OTHER": "codex-other-value",
             },
-            "CODEX_OTHER, NEMO_GYM_SUPERVISOR, OPENAI_BASE_URL",
+            ["CODEX_OTHER", "NEMO_GYM_SUPERVISOR", "OPENAI_BASE_URL"],
         ),
+        ({"HOME": "/task-home", "BAD-NAME": "task-value"}, ["BAD-NAME"]),
+        ({"TASK_TOKEN": "secret\0token"}, ["TASK_TOKEN"]),
     ],
-    ids=["allowed_and_reserved", "codex", "openai", "nemo_gym", "several_sorted"],
+    ids=["allowed_and_reserved", "codex", "openai", "nemo_gym", "several_sorted", "invalid_name", "nul_value"],
 )
-def test_sandbox_access_env_with_reserved_names_is_rejected_before_connecting(setup, env, rejected) -> None:
+def test_sandbox_access_env_that_codex_cannot_take_is_rejected_before_connecting(setup, env, rejected) -> None:
     agent, sandbox = setup
     request = seed()
     request.sandbox_access.env = env
     with (
+        patch("responses_api_agents.codex_agent.app.create_provider") as create_provider,
         patch("responses_api_agents.codex_agent.app.AsyncSandbox") as factory,
         TestClient(agent.setup_webserver()) as client,
     ):
         factory.connect = AsyncMock(return_value=sandbox)
         refused = client.post("/v1/agent_sessions", json=request.model_dump(mode="json"))
     assert refused.status_code == 422, refused.text
-    # The refusal names only the reserved variables, in sorted order, and none of the values.
-    assert refused.json()["detail"].endswith(f": {rejected}")
-    assert not any(value in refused.text for value in env.values())
+    # The refusal names only the rejected entries, in sorted order, and no part of a value.
+    detail = refused.json()["detail"]
+    assert detail.endswith(f": {rejected}")
+    assert not any(part in detail for value in env.values() for part in value.split("\0"))
+    create_provider.assert_not_called()
     factory.connect.assert_not_awaited()
     sandbox.exec.assert_not_awaited()
     assert request.agent_session_id not in agent._session_records

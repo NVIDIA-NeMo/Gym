@@ -111,6 +111,7 @@ from nemo_gym.core.episode_context import (
     skips_token_capture,
 )
 from nemo_gym.core.episode_types import EpisodeId, TaskId, is_materialized_task_row
+from nemo_gym.core.evaluation_exclusion import accepted_evaluation_exclusion
 from nemo_gym.core.failure_kinds import (
     AGENT_ROUTE_FAILED,
     CANCELLED,
@@ -119,6 +120,7 @@ from nemo_gym.core.failure_kinds import (
     ENVIRONMENT_SERVER_FAILED,
     JUDGE_FAILED,
     JUDGE_FAILURE_KINDS,
+    PROVIDER_CREATE_UNRECORDED,
     PROVIDER_CREDENTIALS_REJECTED,
     PROVIDER_QUOTA_EXHAUSTED,
     TRANSPORT_PEER_DROP,
@@ -797,6 +799,7 @@ def _episode_record(response: Dict[str, Any]) -> Dict[str, Any]:
         raise ValueError(
             f"environment server result for task {task_id!r} uses keys reserved for rollout collection: {reserved}"
         )
+    accepted_evaluation_exclusion(result)
     record = dict(result)
     record[NG_TASK_ID_KEY] = task_id
     reply_report = _reply_failure_report(response)
@@ -866,6 +869,8 @@ class _CompletedRollout:
     # A failed `/run` with route_failures_to_sidecar off: the writer keeps evidence of it, then raises this error.
     run_error: Optional[BaseException] = None
     is_looping: bool | None = None
+    # The failure a failed `/run` reply selected in the report it forwarded; Collection's own failure is the saved one.
+    reply_failure_id: str | None = None
 
 
 def _collection_failure_report(exc: BaseException, failure_class: str, headers: Any) -> FailureReport:
@@ -2072,6 +2077,42 @@ def _credentials_rejected_stop(failures: Iterable[Mapping[str, Any]]) -> Incompl
         retryable=False,
         failure_kind=PROVIDER_CREDENTIALS_REJECTED,
     )
+
+
+def _sandbox_creates_unrecorded(row: Mapping[str, Any], reply_failure_id: str | None = None) -> bool:
+    """Whether this result failed because its sandbox deployment takes no create requests up: an event of that kind on
+    the explicit cause chain of the row's failure, or of the failure a failed `/run` reply selected. Other saved events
+    are observations a later attempt may have recovered from, so they never count."""
+    report = FailureReportRow.report(row)
+    for failure_id in (report.failure_id, reply_failure_id):
+        event = report.events.get(failure_id) if failure_id is not None else None
+        while event is not None:
+            if event.boundary == FailureBoundary.SANDBOX and event.failure_kind == PROVIDER_CREATE_UNRECORDED:
+                return True
+            event = report.events.get(event.cause_id) if event.cause_id is not None else None
+    return False
+
+
+def _sandbox_creates_unrecorded_stop() -> IncompleteEvaluationError:
+    """The end of a run whose sandbox deployment takes no create requests up: every later task would fail to start."""
+    return IncompleteEvaluationError(
+        f"EVAL STOPPED: the sandbox deployment recorded no sandbox for its recent create requests "
+        f"({PROVIDER_CREATE_UNRECORDED}), so every later task would fail to start too. Fix the deployment, then "
+        "continue with gym eval resubmit --recover, which runs those tasks again.",
+        retryable=False,
+        failure_kind=PROVIDER_CREATE_UNRECORDED,
+    )
+
+
+def _holds_outcome(future: Future) -> bool:
+    """Whether a rollout drained at a stop has an outcome to record. One that raised is logged and left out, so the run
+    still ends with its typed stop."""
+    if future.cancelled():
+        return False
+    if (error := future.exception()) is not None:
+        logger.warning("A rollout drained at the run's stop raised; it has no result", exc_info=error)
+        return False
+    return True
 
 
 def _protocol_violation_stop(server: str, answered: int) -> IncompleteEvaluationError:
@@ -5240,7 +5281,9 @@ executions → not run again (left to recovery)
                 output_files.push_async_callback(dispatches.aclose)
             elif hasattr(dispatches, "close"):
                 output_files.callback(dispatches.close)
-            for future in dispatches:
+            pending_results = iter(dispatches)
+            unrecorded_stop: IncompleteEvaluationError | None = None
+            while (future := next(pending_results, None)) is not None:
                 completed = await future
                 row, result, rollout_latency_ms = completed.row, completed.result, completed.rollout_latency_ms
                 if _materialized_taskset(row) is not None and _is_episode_response(result):
@@ -5375,6 +5418,10 @@ executions → not run again (left to recovery)
                         f"of {len(input_rows)} dispatched rollouts have no result; saved evidence governs resume admission.",
                         flush=True,
                     )
+                    if unrecorded_stop is not None:
+                        continue
+                    if _sandbox_creates_unrecorded(result, completed.reply_failure_id):
+                        raise _sandbox_creates_unrecorded_stop() from completed.run_error
                     raise completed.run_error
                 if not sources_dropped:
                     # The rows this run adds are not the merged ones an aggregation's shard list names. Every outcome
@@ -5456,11 +5503,17 @@ executions → not run again (left to recovery)
                 server_violations[dispatch_name] += failure_class == ENVIRONMENT_PROTOCOL_VIOLATION
                 stop_after = min(config.environment_protocol_violation_stop_after, server_requests[dispatch_name])
                 if (
-                    stop_after
+                    unrecorded_stop is None
+                    and stop_after
                     and server_answers[dispatch_name] >= stop_after
                     and server_violations[dispatch_name] == server_answers[dispatch_name]
                 ):
                     raise _protocol_violation_stop(dispatch_name, server_answers[dispatch_name])
+                if unrecorded_stop is None and _sandbox_creates_unrecorded(result, completed.reply_failure_id):
+                    unrecorded_stop = _sandbox_creates_unrecorded_stop()
+                    # Stop admission and keep the outcomes already completed, through the same bookkeeping as the rest.
+                    drained = await dispatches.aclose_and_drain() if hasattr(dispatches, "aclose_and_drain") else ()
+                    pending_results = (task for task in drained if _holds_outcome(task))
 
                 if batch_tracker is not None and getattr(batch_tracker, "enabled", True):
                     batch_tracker.write_status(batch_completed_rows, batch_failure_rows)
@@ -5551,6 +5604,9 @@ executions → not run again (left to recovery)
                     )
                 if health_metrics_enabled or health_span_context is not None:
                     await asyncio.to_thread(record_tool_telemetry, result, health_span_context)
+
+            if unrecorded_stop is not None:
+                raise unrecorded_stop
 
             # Completion files are written before the run-wide aggregate, which they must not race.
             if agent_complete_tasks:
@@ -6737,6 +6793,10 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
                             getattr(e, "headers", None) or getattr(res, "headers", None),
                         ),
                         run_error=None if route_failures_to_sidecar else e,
+                        reply_failure_id=(
+                            FailureHeader.decode(getattr(e, "headers", None) or getattr(res, "headers", None))
+                            or FailureReport()
+                        ).failure_id,
                     )
                 finally:
                     # Failed and timed-out tasks inform the adaptive margin too, but only by

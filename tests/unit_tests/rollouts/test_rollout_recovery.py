@@ -28,6 +28,7 @@ import nemo_gym.rollouts.rollout_collection as collection
 from nemo_gym.config.config_types import ConfigError
 from nemo_gym.core.episode_types import EpisodeId
 from nemo_gym.core.failure_records import EpisodeFailure
+from nemo_gym.core.typed_exceptions import NgFailureEvent
 from nemo_gym.rollouts.rollout_collection import RolloutCollectionConfig, RolloutCollectionHelper, _CompletedRollout
 from nemo_gym.rollouts.rollout_outcomes import RolloutFailureRecord
 from nemo_gym.rollouts.rollout_records import (
@@ -2555,6 +2556,210 @@ async def test_a_resume_after_the_credentials_are_fixed_retries_the_rejected_rol
     runner_config.resume_from_cache = True
     await RolloutCollectionHelper().run_from_config(runner_config)
     assert RolloutStore.read(Path(runner_config.output_jsonl_fpath)).coverage()["complete"]
+
+
+def _seed_failure(sandbox_kind: str | None) -> NgFailureEvent:
+    """An environment server's retryable seed failure, as Harbor raises it: the sandbox failure that caused it sits
+    below the foreign HTTP error Harbor reports. ``provider_create_unrecorded`` wraps the create's own timeout, as the
+    OpenSandbox provider raises it."""
+    from nemo_gym.core.failure_records import FailureBoundary
+    from nemo_gym.sandbox.failures import sandbox_failure
+
+    seed = NgFailureEvent(
+        boundary=FailureBoundary.ENVIRONMENT,
+        failure_kind="environment_episode_failed",
+        failure_reason="Sandbox setup failed",
+        operation="sandbox.setup",
+        stage="seed",
+    )
+    if sandbox_kind is not None:
+        failure = sandbox_failure(operation="create", failure_kind="provider_create_timeout", reason="timed out")
+        if sandbox_kind != "provider_create_timeout":
+            failure = sandbox_failure(operation="create", failure_kind=sandbox_kind, cause=failure, reason="stopped")
+        foreign = RuntimeError("503: Could not set up sandbox")
+        foreign.__cause__ = failure
+        seed.__cause__ = foreign
+    return seed
+
+
+@pytest.mark.parametrize(
+    ("replies", "dispatched", "stopped"),
+    [
+        pytest.param("uoooo", 1, True, id="the-first-unrecorded-create-stops-the-run"),
+        pytest.param("tpou", 4, True, id="after-other-create-failures"),
+        pytest.param("ttppttpp", 8, False, id="create-timeouts-and-pending-sandboxes-never-stop-it"),
+    ],
+)
+async def test_a_deployment_that_records_no_creates_stops_the_run(tmp_path, monkeypatch, replies, dispatched, stopped):
+    """The provider reports provider_create_unrecorded once its deployment takes no create requests up, so every
+    later seed would fail the same way: collection stops the run. A create that timed out or waited Pending (a full
+    cluster can keep sandboxes Pending past a seed deadline) stays a task failure."""
+    from nemo_gym.core.typed_exceptions import failure_report_for
+    from nemo_gym.rollouts.rollout_recovery import IncompleteEvaluationError
+    from nemo_gym.rollouts.rollout_store import RolloutStore
+
+    source = tmp_path / "tasks.jsonl"
+    tasks = [{"task_id": {"taskset": "tasks", "task_id": str(i)}, "task_input": {}} for i in range(len(replies))]
+    source.write_text("".join(json.dumps(row) + "\n" for row in tasks))
+    calls = []
+    kinds = {"u": "provider_create_unrecorded", "t": "provider_create_timeout", "p": "provider_create_pending"}
+
+    async def post(**kwargs):
+        request = kwargs["json"]
+        calls.append(request)
+        identity = {"episode_id": request["episode_id"], "task_id": request["task"]["task_id"]}
+        reply = replies[len(calls) - 1] if len(calls) <= len(replies) else "o"
+        if reply == "o":
+            return FakeResponse(200, identity | {"result": {"reward": 1.0}})
+        failure = {"failure_reason": "Could not set up sandbox", "terminal": False, "stage": "seed"}
+        report = failure_report_for(_seed_failure(kinds[reply])).model_dump(mode="json")
+        return FakeResponse(200, identity | {"failure": failure, "failure_report": report})
+
+    client = install_fake_server_client(monkeypatch, AsyncMock(side_effect=post))
+    client.global_config_dict = OmegaConf.create({"environment": {"environment_servers": {"harbor": {}}}})
+    config = RolloutCollectionConfig(
+        input_jsonl_fpath=str(source),
+        output_jsonl_fpath=str(tmp_path / "out.jsonl"),
+        environment_server_routes={"tasks": "environment"},
+        route_failures_to_sidecar=True,
+        max_resident_rollout_tasks=1,
+        disable_aggregation=True,
+        disable_health_check=True,
+        dispatch_reservation_interval_s=0.0,
+    )
+    try:
+        await RolloutCollectionHelper().run_from_config(config)
+        error = None
+    except IncompleteEvaluationError as raised:
+        error = raised
+
+    assert len(calls) == dispatched
+    if not stopped:
+        assert error is None or "provider_create_unrecorded" not in str(error)
+        return
+    assert error is not None and error.failure_kind == "provider_create_unrecorded" and error.exit_code == 76
+    assert "recorded no sandbox for its recent create requests" in str(error)
+    assert "gym eval resubmit --recover" in str(error)
+    # The stopped tasks stay retryable: once the deployment is fixed, a resume runs them again and completes.
+    saved = list(read_records(collection.failures_path_for(Path(config.output_jsonl_fpath))))
+    assert saved and not any(row.get("_ng_failure_terminal") for row in saved)
+    replies = "o" * len(replies)
+    config.resume_from_cache = True
+    await RolloutCollectionHelper().run_from_config(config)
+    assert RolloutStore.read(Path(config.output_jsonl_fpath)).coverage()["complete"]
+
+
+def test_an_unrecorded_create_counts_only_on_the_failures_explicit_causes():
+    """A create a later attempt recovered from is an observation in the saved report, not why the row failed."""
+    from nemo_gym.core.failure_records import FailureBoundary
+    from nemo_gym.core.failure_transport import FailureReportRow
+    from nemo_gym.core.typed_exceptions import failure_report_for
+
+    unrecorded = FailureReportRow.fields(failure_report_for(_seed_failure("provider_create_unrecorded")))
+    assert collection._sandbox_creates_unrecorded(unrecorded)
+    for kind in ("provider_create_timeout", "provider_create_pending", None):
+        assert not collection._sandbox_creates_unrecorded(
+            FailureReportRow.fields(failure_report_for(_seed_failure(kind)))
+        )
+    assert not collection._sandbox_creates_unrecorded({"reward": 1.0})
+
+    agent = NgFailureEvent(
+        boundary=FailureBoundary.AGENT, failure_kind="agent_run_error", failure_reason="the harness exited"
+    )
+    row = FailureReportRow.merged_into(
+        FailureReportRow.fields(failure_report_for(agent)), FailureReportRow.report(unrecorded)
+    )
+    assert FailureReportRow.report(unrecorded).events.keys() < FailureReportRow.report(row).events.keys()
+    assert not collection._sandbox_creates_unrecorded(row)
+
+
+async def test_a_failed_run_caused_by_unrecorded_creates_stops_the_run_with_routing_off(runner_config, monkeypatch):
+    """With route_failures_to_sidecar off a failed /run ends the run. When the failure its reply selected was caused by
+    a deployment that takes no create requests up, the run ends with that typed stop (exit 76), not the bare error."""
+    from types import SimpleNamespace
+
+    from aiohttp import ClientResponseError
+
+    from nemo_gym.core.failure_transport import FailureHeader
+    from nemo_gym.core.typed_exceptions import failure_report_for
+    from nemo_gym.rollouts.rollout_recovery import IncompleteEvaluationError
+
+    runner_config.route_failures_to_sidecar = False
+    error = ClientResponseError(
+        SimpleNamespace(method="POST", url="http://agent/run", real_url="http://agent/run"),
+        (),
+        status=500,
+        message="Internal Server Error",
+        headers=FailureHeader.encode(failure_report_for(_seed_failure("provider_create_unrecorded"))),
+    )
+    install_fake_server_client(monkeypatch, AsyncMock(side_effect=error))
+
+    with pytest.raises(IncompleteEvaluationError) as raised:
+        await RolloutCollectionHelper().run_from_config(runner_config)
+
+    assert raised.value.failure_kind == "provider_create_unrecorded" and raised.value.exit_code == 76
+    assert raised.value.__cause__ is error
+    # The failed /run is still recorded first, as for any failed /run with routing off.
+    [saved] = list(read_records(collection.failures_path_for(Path(runner_config.output_jsonl_fpath))))
+    assert saved["_ng_unrouted_run_error"] is True
+
+
+@pytest.mark.parametrize("task_1", ["replies", "raises"])
+async def test_the_unrecorded_create_stop_keeps_the_outcomes_already_completed(tmp_path, monkeypatch, task_1):
+    """Rollouts that finished while the stop's result was collected are saved, not dropped with it; only unfinished
+    ones are cancelled. One that finished by raising leaves the typed stop in place. A resume then runs the stopped,
+    raised and cancelled tasks."""
+    from nemo_gym.core.typed_exceptions import failure_report_for
+    from nemo_gym.rollouts.rollout_recovery import IncompleteEvaluationError
+    from nemo_gym.rollouts.rollout_store import RolloutStore
+
+    source = tmp_path / "tasks.jsonl"
+    tasks = [{"task_id": {"taskset": "tasks", "task_id": str(i)}, "task_input": {}} for i in range(4)]
+    source.write_text("".join(json.dumps(row) + "\n" for row in tasks))
+    released = asyncio.Event()
+    stopped = {"stop": True}
+
+    async def post(**kwargs):
+        request = kwargs["json"]
+        task = request["task"]["task_id"]["task_id"]
+        identity = {"episode_id": request["episode_id"], "task_id": request["task"]["task_id"]}
+        if stopped["stop"] and task == "2":
+            released.set()  # tasks 0 and 1 finish right after this reply, before collection reads it
+            failure = {"failure_reason": "Could not set up sandbox", "terminal": False, "stage": "seed"}
+            report = failure_report_for(_seed_failure("provider_create_unrecorded")).model_dump(mode="json")
+            return FakeResponse(200, identity | {"failure": failure, "failure_report": report})
+        if stopped["stop"] and task == "3":
+            await asyncio.Event().wait()  # still running at the stop
+        if stopped["stop"]:
+            await released.wait()
+            if task_1 == "raises" and task == "1":
+                raise RuntimeError("the client failed while the stop was collected")
+        return FakeResponse(200, identity | {"result": {"reward": 1.0}})
+
+    client = install_fake_server_client(monkeypatch, AsyncMock(side_effect=post))
+    client.global_config_dict = OmegaConf.create({"environment": {"environment_servers": {"harbor": {}}}})
+    config = RolloutCollectionConfig(
+        input_jsonl_fpath=str(source),
+        output_jsonl_fpath=str(tmp_path / "out.jsonl"),
+        environment_server_routes={"tasks": "environment"},
+        route_failures_to_sidecar=True,
+        disable_aggregation=True,
+        disable_health_check=True,
+        dispatch_reservation_interval_s=0.0,
+    )
+    with pytest.raises(IncompleteEvaluationError) as raised:
+        await RolloutCollectionHelper().run_from_config(config)
+
+    assert raised.value.failure_kind == "provider_create_unrecorded"
+    store = RolloutStore.read(Path(config.output_jsonl_fpath))
+    assert sorted(row["_ng_task_index"] for row in store.selected("success")) == (
+        [0, 1] if task_1 == "replies" else [0]
+    )
+
+    stopped["stop"] = False
+    config.resume_from_cache = True
+    await RolloutCollectionHelper().run_from_config(config)
+    assert RolloutStore.read(Path(config.output_jsonl_fpath)).coverage()["complete"]
 
 
 def test_run_outcomes_forwards_the_connection_bounds_and_is_unbounded_without_them(monkeypatch):
