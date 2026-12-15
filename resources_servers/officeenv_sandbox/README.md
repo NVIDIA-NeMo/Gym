@@ -44,11 +44,10 @@ with no MCP tools. Each episode also:
    `sandbox_provider`, and lends it to the harness as `SandboxAccess`. Seeding the episode again
    lends the same sandbox;
    verification stops it (or `/close_session`, when verification did not), and so does shutting
-   the server down. The sandbox's TTL runs from the seed, so where the harness caps the episodes
-   it runs at once (`concurrency`: Pi, Codex, OpenCode, OpenClaw, Stirrup), its config has the Environment
-   Server admit no more (`max_concurrent_episodes` follows it), and the rest wait there, before
-   their seed, for up to a day (`queue_timeout_seconds`). Terminus 2 runs every episode it is
-   given;
+   the server down. The sandbox's TTL runs from the seed, and each harness caps the episodes it
+   runs at once (`concurrency`), so its config has the Environment Server admit no more
+   (`max_concurrent_episodes` follows it), and the rest wait there, before their seed, for up to
+   a day (`queue_timeout_seconds`);
 2. moves file content between the workspace and the file apps (those of the episode's apps that
    OfficeEnv gives a file API: Google Drive, Box, SharePoint, OneDrive) without passing it through
    the model: the sandbox gets `COMPANY_API_URL` and `COMPANY_API_TOKEN`, in its environment and in
@@ -93,14 +92,17 @@ with no MCP tools. Each episode also:
    Episodes without a sandbox are unchanged. A model that pulls a workbook through the tool reads
    its bytes as base64 on every later request, and one that copies file content by hand gets it
    wrong: in earlier pilots, models did both;
-4. ends once its task has ended: the environment server (`end_on_task_state`) watches the episode's
-   task state, stops Pi's run when a call completes the task (`POST /rollouts/{rollout_id}/stop`, as
-   completed), and this server answers that call only after the run has stopped, so no model call
-   follows it, on every exposure. Otherwise the run ends at Pi's timeout or when the model stops.
-   A harness whose type cannot stop a run in flight (not in `ROLLOUT_STOP_AGENT_TYPES`: today
-   OpenCode, OpenClaw and Terminus 2) runs until it stops by itself
-   (`close_tools_on_task_end`, which `configs/officeenv_sandbox_episodes.yaml` sets for every
-   harness, refuses its later tool and file API calls, so they cannot change the grade). `/verify` first closes the episode's tools and file API and stops its sandbox, then
+4. ends once its task has ended: the environment server (`end_on_task_state`, set in every
+   harness config but OpenClaw's) watches the episode's task state, stops the harness's run when a
+   call completes the task (`POST /rollouts/{rollout_id}/stop`, as completed), and this server
+   answers that call only after the run has stopped, so no model call follows it, on every
+   exposure. Otherwise the run ends at the harness's timeout or when the model stops. The
+   environment server refuses at startup to stop a harness whose type cannot stop a run in flight
+   (not in `ROLLOUT_STOP_AGENT_TYPES`); OpenClaw's cannot yet, so its config does not set
+   `end_on_task_state` and its run goes on until it stops by itself. Once the task has ended, this
+   server also refuses every tool and file API call (`close_tools_on_task_end`, set in
+   `configs/officeenv_sandbox_episodes.yaml`), so what OpenClaw, or a process a harness left
+   running, still calls cannot change the grade. `/verify` first closes the episode's tools and file API and stops its sandbox, then
    grades the world as for any row: a process the harness left running in the background can act
    until verification starts, but not while the world is graded. A failed stop is logged and
    grading goes on; `/close_session` stops the sandbox then.
@@ -210,9 +212,10 @@ sandbox_config:
 
 A cell whose sandboxes have no internet pulls the image from a registry, pinned by digest: its
 tools cannot be installed at sandbox start, as the OpenSandbox config installs pandas and openpyxl.
-The harnesses that run in the sandbox install their runtime there at session start too (Pi,
-Codex, OpenClaw and OpenCode from nodejs.org, npm or GitHub, and Terminus 2 installs tmux where
-it is missing), so their sandboxes need the internet.
+Pi, Codex, OpenClaw and OpenCode install their runtime in the sandbox at session start too, from
+nodejs.org, npm or GitHub, so their sandboxes need the internet. Gym's agent server uploads
+Stirrup's runtime (a Python it builds on its own host) and Terminus 2's instead, and Terminus 2
+installs tmux, with the image's package manager, where the image lacks it.
 
 ### Tools, commands or endpoints
 
@@ -266,17 +269,19 @@ gym eval run --no-serve <the same --config and arguments> --agent officeenv_sand
 
 OpenCode, OpenClaw, Stirrup and Terminus 2 run the same way with their configs and
 `--agent officeenv_sandbox_opencode_agent`, `officeenv_sandbox_openclaw_agent`, `officeenv_sandbox_stirrup_agent` or
-`officeenv_sandbox_terminus_2_agent`. As for Pi, the environment server stops Stirrup's run once the task has ended
-(`end_on_task_state`). Stirrup cannot run without a finish tool, so with its default finish tool most runs end when
-the model calls `finish`. The stop ends a run that calls `user complete-task`, before its next model call. Pi's
-config sets `finish_tool_names: []`, so for Pi the stop is the normal end. Pi runs these rows
+`officeenv_sandbox_terminus_2_agent`. As for Pi, the environment server stops each of these runs but OpenClaw's once
+the task has ended (`end_on_task_state`, above). Stirrup cannot run without a finish tool, so with its default finish
+tool most of its runs end when the model calls `finish`; the stop ends a run that calls `user complete-task`, before
+its next model call. Pi's config sets `finish_tool_names: []`, so for Pi the stop is the normal end. Pi runs these rows
 with `configs/officeenv_sandbox.yaml` and
 `++officeenv_sandbox_pi_environment_server.environment_servers.single_agent_turn_legacy.resources_tool_transports=[]`,
 or as it is (a `cli` episode's seed grants no MCP tools), and `api_search` rows with its MCP transport as
-it is; on every exposure the environment server ends Pi's run once the task has ended. Any of Gym's harnesses that borrow an episode's sandbox and run a shell can
-be paired the same way (an agent that inherits the harness's instance, an environment server that
-binds it to the episodes, no MCP transports, named as in Instance names); what each needs in the
-sandbox image (its own runtime, when sandboxes have no internet) is the harness's.
+it is; on every exposure the environment server ends the harness's run once the task has ended. Any of Gym's
+harnesses that borrow an episode's sandbox, run a shell and can be stopped in flight (`ROLLOUT_STOP_AGENT_TYPES`)
+can be paired the same way (an agent that inherits the harness's instance, pinned to `127.0.0.1` with its
+environment server; an environment server that binds it to the episodes with `end_on_task_state`; no MCP
+transports; named as in Instance names); what each needs in the sandbox image (its own runtime, when sandboxes
+have no internet) is the harness's.
 
 What a sandbox reads of this server names a company's API, never the environment behind it or
 Gym: the variables above, the `/v1/...` routes, the workspace's `README.md`, the answers and
@@ -365,9 +370,10 @@ command.
 Known limits: Pi installs Node and its own package in every sandbox at session start (network
 access to nodejs.org and npm); token-ID capture through Pi needs a vLLM model server and is not
 validated here. Pi, Codex, OpenCode, OpenClaw and Hermes take MCP tool grants in sandbox sessions;
-Claude Code refuses them, so it runs only the commands' rows. Codex installs Node and its package
-in each sandbox at session start. What a sandbox still reads of
-Gym:
+Claude Code, Stirrup and Terminus 2 refuse them, so they run only the commands' rows. Gym's Stirrup
+gives the model no tool that shows it an image, so a row the model must look at an image for is not
+one for Stirrup. Codex installs Node and its package in each sandbox at session start. What a
+sandbox still reads of Gym:
 
 - the policy's URL, which Gym's agents hand the harness with Gym's own path names:
   `/ng-rollout/<id>` from rollout correlation (`ROLLOUT_PATH_PREFIX`), `/training-token-capture`
@@ -380,10 +386,11 @@ Gym:
   states the sandbox clock's date. Changing those is Pi agent work;
 - the other harnesses' own names, which their Gym adapters fix: the session and runtime folders of Codex (`/tmp/nemo-gym-codex-sessions/<id>`,
   `/tmp/nemo-gym-codex-node-22.19.0-<version>`), OpenClaw (`/tmp/nemo-gym-openclaw-sessions/<id>`,
-  `/tmp/nemo-gym-openclaw-node-22.19.0-<version>`) and OpenCode
+  `/tmp/nemo-gym-openclaw-node-22.19.0-<version>`), OpenCode
   (`/tmp/nemo-gym-opencode-sessions/<id>`, `/tmp/nemo-gym-opencode-runtime-<version>` and its
-  `.lock`). The adapters take no other folder, so changing those is adapter
-  work;
+  `.lock`), Stirrup (`/tmp/nemo-gym-stirrup-sessions/<id>`, `/tmp/nemo-gym-stirrup-runtime-<key>`)
+  and Terminus 2 (`/tmp/nemo-gym-terminus-2-sessions/<id>`, `/tmp/nemo-gym-terminus-2-runtime-<key>`).
+  The adapters take no other folder, so changing those is adapter work;
 - the system prompts the harnesses send with every model call, which name those folders: Pi's
   points to its documentation (three paths in its runtime folder), Codex's to its skills (five
   paths in its session folder), OpenClaw's to its documentation, and OpenCode's to its

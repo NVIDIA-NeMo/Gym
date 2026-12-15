@@ -9,10 +9,6 @@
 config_paths:
   - resources_servers/litmus_agent/configs/litmus_agent.yaml
 
-# A practical baseline for hosted frontier models. Override per run if needed.
-responses_create_params:
-  max_output_tokens: 8192
-
 # Keep the generic environment isolated from this fixed benchmark configuration.
 adme_tier5_resources_server:
   _inherit_from: litmus_agent

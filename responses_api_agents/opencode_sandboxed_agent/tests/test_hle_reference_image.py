@@ -16,7 +16,10 @@
 
 import hashlib
 import re
+import shlex
 from pathlib import Path
+
+import pytest
 
 
 AGENT_DIR = Path(__file__).parents[1]
@@ -94,3 +97,24 @@ def test_opencode_is_installed_exactly_as_the_science_image_installs_it():
         assert (REFERENCE_IMAGE / "opencode" / name).read_bytes() == (SCIENCE_IMAGE / "opencode" / name).read_bytes()
     assert "npm ci --ignore-scripts --omit=dev --no-audit --no-fund" in reference
     assert "test \"$(opencode --version)\" = '1.17.11'" in reference
+
+
+@pytest.mark.parametrize("image", [REFERENCE_IMAGE, SCIENCE_IMAGE], ids=["reference", "science"])
+def test_every_local_copy_input_is_in_the_build_context(image: Path) -> None:
+    patterns = [
+        line.strip()
+        for line in (image / ".dockerignore").read_text().splitlines()
+        if line.strip() and not line.startswith("#")
+    ]
+    # Both image directories use an explicit allowlist, including parent directories.
+    assert patterns[0] == "*" and all(pattern.startswith("!") for pattern in patterns[1:])
+    included = {pattern[1:] for pattern in patterns[1:]}
+    for line in (image / "Dockerfile").read_text().splitlines():
+        if not line.startswith("COPY ") or "--from=" in line:
+            continue
+        for source in shlex.split(line)[1:-1]:
+            assert (image / source).is_file(), f"{source} does not exist"
+            assert source in included, f"{source} is excluded from the build context"
+            for parent in Path(source).parents:
+                if parent != Path("."):
+                    assert f"{parent}/" in included, f"{parent} is excluded from the build context"
