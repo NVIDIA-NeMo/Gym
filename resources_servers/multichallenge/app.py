@@ -51,7 +51,7 @@ from nemo_gym.server_runtime import (
     SimpleResourcesServer,
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
-from nemo_gym.verification import JudgeError, call_judge
+from nemo_gym.verification import JudgeError, call_judge, judge_error_to_raise
 
 
 class AggregationMode(str, Enum):
@@ -311,9 +311,14 @@ class MultiChallengeServer(SimpleResourcesServer):
         if self.config.parallel_evaluation and len(rubric) > 1:
             import asyncio
 
-            return list(
-                await asyncio.gather(*[self._evaluate_rubric_item(item, context, response) for item in rubric])
+            outcomes = await asyncio.gather(
+                *[self._evaluate_rubric_item(item, context, response) for item in rubric], return_exceptions=True
             )
+            failures = [outcome for outcome in outcomes if isinstance(outcome, BaseException)]
+            if failures:
+                # A spent judge key goes ahead of another item's judge failure: judge_failsafe then stops the run.
+                raise judge_error_to_raise(failures)
+            return list(outcomes)
         return [await self._evaluate_rubric_item(item, context, response) for item in rubric]
 
     async def _evaluate_rubric_item(self, item: dict, context: str, response: str) -> RubricEvaluation:
