@@ -1,347 +1,916 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+"""Response and observation projection of the thin NOOA agent, without servers."""
+
+from __future__ import annotations
 
 import asyncio
-from unittest.mock import AsyncMock, MagicMock
+import json
+from dataclasses import dataclass, field
 
-import aiohttp
 import pytest
 from fastapi import HTTPException
-from fastapi.testclient import TestClient
-from starlette.requests import Request
+from nooa_bench.gym import CompactionRecord, GymEpisode, ModelCallRecord, ToolCallRecord
 
-from nemo_gym.agents import AGENT_SESSION_COOKIE_KEY, AgentCloseSessionRequest, AgentSeedSessionRequest
-from nemo_gym.client import ServerClient
-from nemo_gym.core import (
-    NeMoGymResponse,
-    NeMoGymResponseCreateParamsNonStreaming,
-    NeMoGymResponseOutputMessage,
-    NeMoGymResponseOutputText,
-    current_rollout_id,
-)
-from nemo_gym.trajectory import AgentEpisode, AgentObservationBundle, TrajectoryRecord
+from nemo_gym.agents import AgentSeedSessionRequest, AgentSessionSetupError
+from nemo_gym.config import ModelServerRef
+from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
 from responses_api_agents.nooa_agent import app as app_module
-from responses_api_agents.nooa_agent.app import NOOAAgent
-from responses_api_agents.nooa_agent.runner import InProcessNOOARunner, NOOARunFailure, NOOARunResult
-from responses_api_agents.nooa_agent.termination import NOOATerminationReason
-from responses_api_agents.nooa_agent.tests.test_config import agent_config
-from responses_api_agents.nooa_agent.tests.test_gym_llm import model_response
+from responses_api_agents.nooa_agent.app import (
+    NOOAAgent,
+    NOOAAgentConfig,
+    NOOASession,
+    _task,
+)
 
 
-def request(*, session_id: str | None = None, capture: bool = False, rollout_id: str = "rollout-a2") -> Request:
-    prefix = "/training-token-capture" if capture else ""
-    return Request(
-        {
-            "type": "http",
-            "method": "POST",
-            "headers": [],
-            "path": f"/ng-rollout/{rollout_id}{prefix}/v1/responses",
-            "path_params": {"rollout_id": rollout_id},
-            "session": {"agent_session_id": session_id} if session_id else {},
-        }
+# The policy model every run has to declare; the agent has no defaults for these.
+POLICY_MODEL = {
+    "context_window": 262144,
+    "max_output_tokens": 8192,
+    "temperature": 1.0,
+    "top_p": 1.0,
+    "reasoning_effort": "none",
+    "media_inputs": (),
+}
+
+
+TRAIN = {"prompt_token_ids": [1], "generation_token_ids": [2], "generation_log_probs": [-0.1]}
+MESSAGE = {
+    "type": "message",
+    "id": "m",
+    "role": "assistant",
+    "status": "completed",
+    "content": [{"type": "output_text", "text": "DONE", "annotations": []}],
+    **TRAIN,
+}
+CALL = {
+    "type": "function_call",
+    "id": "f",
+    "call_id": "c1",
+    "name": "shell",
+    "arguments": "{}",
+    "status": "completed",
+    **TRAIN,
+}
+USAGE = {
+    "input_tokens": 10,
+    "output_tokens": 2,
+    "total_tokens": 12,
+    "input_tokens_details": {"cached_tokens": 4},
+    "output_tokens_details": {"reasoning_tokens": 1},
+}
+
+
+def _agent() -> NOOAAgent:
+    config = NOOAAgentConfig(
+        **POLICY_MODEL,
+        host="127.0.0.1",
+        port=1,
+        entrypoint="app.py",
+        name="nooa_agent",
+        model_server=ModelServerRef(type="responses_api_models", name="policy_model"),
+    )
+    return NOOAAgent.model_construct(config=config)
+
+
+def _episode(stop_reason="completed", calls=2, error=None) -> GymEpisode:
+    records = [
+        ModelCallRecord(
+            "inv",
+            {"input": []},
+            {"id": f"r{i}", "output": [CALL if i < calls - 1 else MESSAGE], "usage": USAGE},
+            200,
+            1.0,
+            2.0,
+        )
+        for i in range(calls)
+    ]
+    return GymEpisode(
+        output_items=[CALL, {"type": "function_call_output", "call_id": "c1", "output": "ok"}, MESSAGE]
+        if calls
+        else [],
+        conversation=[{"role": "user", "content": "task"}, CALL, MESSAGE],
+        model_calls=records,
+        tool_calls=[ToolCallRecord("inv", "c1", "shell", {"command": "ls"}, "ok", 1.0, 1.5, "completed")],
+        return_value="DONE",
+        stop_reason=stop_reason,
+        error=error,
     )
 
 
-def seed(**overrides) -> AgentSeedSessionRequest:
-    return AgentSeedSessionRequest.model_validate(
-        {
-            "agent_session_id": "session",
-            "episode_id": {"rollout_id": "rollout", "attempt": 2},
-            "task_id": {"taskset": "tests", "task_id": "task"},
-            **overrides,
-        }
-    )
+def _body() -> NeMoGymResponseCreateParamsNonStreaming:
+    return NeMoGymResponseCreateParamsNonStreaming(input=[{"role": "user", "content": "task"}])
 
 
-def result(*, reason: NOOATerminationReason | None = None) -> NOOARunResult:
-    return NOOARunResult(
-        episode=AgentEpisode(
-            response=NeMoGymResponse.model_validate(model_response()),
-            observations=AgentObservationBundle(source="nooa"),
-        ),
-        return_value="answer",
-        model_cookies={"session": "model-cookie"},
-        resource_cookies={"session": "resource-cookie"},
-        termination_reason=reason,
-        trajectory=TrajectoryRecord(task_id="task", rollout_id="rollout-a2"),
-    )
+def test_response_drops_token_ids_when_the_model_server_captures_them():
+    # Token ids on the output would make Gym keep it as it is, covering one call, instead of rebuilding
+    # the whole chain of calls from the model server's records.
+    response = _agent()._response(_episode(), _body(), "r-0", captured=True)
+    assert [item.type for item in response.output] == ["function_call", "function_call_output", "message"]
+    assert all(getattr(item, "generation_token_ids", None) is None for item in response.output)
 
 
-def agent(monkeypatch: pytest.MonkeyPatch) -> tuple[NOOAAgent, AsyncMock]:
-    run = AsyncMock(return_value=result())
-    monkeypatch.setattr(InProcessNOOARunner, "run", run)
-    instance = NOOAAgent(config=agent_config(), server_client=MagicMock(spec=ServerClient))
-    return instance, run
+def test_model_url_keeps_the_prefix_segments_in_the_order_the_model_server_reads(monkeypatch):
+    from nemo_gym.core.correlation import parse_path
+    from responses_api_agents.nooa_agent import app as app_module
+
+    agent = _agent()
+    asked = {}
+
+    def resolve(name, **kwargs):
+        asked.update(kwargs)
+        return "http://model:8000/v1"
+
+    object.__setattr__(agent, "resolve_model_base_url", resolve)
+    trace = "00-" + "a" * 32 + "-" + "b" * 16 + "-01"
+    monkeypatch.setattr(app_module, "trace_context_path_segment", lambda: f"/ng-trace/{trace}")
+    url = agent._model_url("/ng-rollout/3-0/training-token-capture/ng-sampling/abc/v1/responses")
+    # The base must carry no segment of its own: the route already has this rollout's.
+    assert asked == {"trace_context": False}
+    context, rest = parse_path(url.removeprefix("http://model:8000"))
+    assert (context.capture_key, context.token_capture, context.model_sampling) == ("3-0", True, "abc")
+    assert context.trace_parent == trace and rest == "/v1"
+    assert agent._model_url("/v1/responses").startswith("http://model:8000/ng-trace/")
 
 
-async def open_session(instance: NOOAAgent, **overrides) -> Request:
-    req = request()
-    await instance.seed_agent_session(req, seed(**overrides))
-    return req
+def test_response_passes_training_fields_and_sums_usage():
+    response = _agent()._response(_episode(), _body(), "r-0")
+    assert response.status == "completed" and response.error is None
+    assert [item.type for item in response.output] == ["function_call", "function_call_output", "message"]
+    assert response.output[0].generation_token_ids == [2]
+    assert response.usage.input_tokens == 20 and response.usage.input_tokens_details.cached_tokens == 8
 
 
-async def close(instance: NOOAAgent):
-    return await instance.close_agent_session(
-        request(session_id="session"),
-        AgentCloseSessionRequest(
-            agent_session_id="session",
-            episode_id=seed().episode_id,
-        ),
-    )
+def test_policy_limits_are_incomplete_not_failed():
+    response = _agent()._response(_episode(stop_reason="policy_budget_exceeded"), _body(), "r-0")
+    assert response.status == "incomplete" and response.error is None
 
 
-async def test_several_workers_seed_sessions(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Session routing sends a session's later requests to the worker that seeded it."""
-    monkeypatch.setattr(InProcessNOOARunner, "run", AsyncMock(return_value=result()))
-    instance = NOOAAgent(config=agent_config(num_workers=2), server_client=MagicMock(spec=ServerClient))
-    req = await open_session(instance)
-
-    assert isinstance(instance._require_agent_session("session").runner, InProcessNOOARunner)
-    assert req.session[AGENT_SESSION_COOKIE_KEY] == "session"
+def test_errors_fail_with_zero_usage_when_nothing_finished():
+    response = _agent()._response(_episode(stop_reason="error", calls=0, error="boom"), _body(), "r-0")
+    assert response.status == "failed" and response.error.message == "boom"
+    assert response.usage.total_tokens == 0
+    # The verifier still sees the return value as a final message.
+    assert response.output[-1].type == "message"
 
 
-async def test_embedded_runners_are_created_per_session_at_seed(monkeypatch: pytest.MonkeyPatch) -> None:
-    constructor = MagicMock(wraps=InProcessNOOARunner)
-    monkeypatch.setattr(app_module, "InProcessNOOARunner", constructor)
-    instance = NOOAAgent(config=agent_config(), server_client=MagicMock(spec=ServerClient))
-    constructor.assert_not_called()
-    assert not hasattr(instance, "runner")
-
-    first_request = await open_session(instance)
-    first = instance._require_agent_session("session")
-    constructor.assert_called_once()
-    assert isinstance(first.runner, InProcessNOOARunner)
-    await instance.seed_agent_session(first_request, seed())
-    constructor.assert_called_once()
-    assert instance._require_agent_session("session") is first
-
-    second_request = await open_session(instance, agent_session_id="second")
-    second = instance._require_agent_session("second")
-    assert constructor.call_count == 2
-    assert isinstance(second.runner, InProcessNOOARunner)
-    assert first.runner is not second.runner
-    await close(instance)
-    assert not second.closing
-    await instance.close_agent_session(
-        second_request, AgentCloseSessionRequest(agent_session_id="second", episode_id=seed().episode_id)
-    )
-
-
-async def test_agent_session_activation_and_close_preserve_identity_cookies_and_evidence(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    instance, runner_run = agent(monkeypatch)
-    req = await open_session(
-        instance,
-        tool_accesses=[
+def test_evidence_has_one_invocation_per_id_and_no_model_call_refs():
+    state = NOOASession(
+        request=AgentSeedSessionRequest.model_validate(
             {
-                "kind": "direct_http",
-                "name": "tools",
-                "required": True,
-                "base_url": "http://resources:8000",
-                "cookies": {"session": "seed-cookie"},
+                "agent_session_id": "s",
+                "episode_id": {"rollout_id": "r-0"},
+                "task_id": {"task_id": "t", "taskset": "probe"},
             }
+        )
+    )
+    state.episode = _episode()
+    bundle = _agent()._evidence(state)
+    invocations = [r for r in bundle.records if r.kind == "agent_invocation"]
+    tools = [r for r in bundle.records if r.kind == "tool_call"]
+    assert [i.invocation_id for i in invocations] == ["inv"]
+    assert invocations[0].model_calls == []  # Gym joins the capture by x-session-id
+    assert invocations[0].conversation[0].role == "user"
+    assert [(t.tool_name, t.status) for t in tools] == [("shell", "completed")]
+    assert bundle.gaps == []
+
+
+def test_a_summary_that_was_not_applied_is_failed_or_aborted_by_what_came_after():
+    """A summary the agent went on without is failed; one the end of the run overtook is aborted."""
+    state = NOOASession(
+        request=AgentSeedSessionRequest.model_validate(
+            {
+                "agent_session_id": "s",
+                "episode_id": {"rollout_id": "r-0"},
+                "task_id": {"task_id": "t", "taskset": "probe"},
+            }
+        )
+    )
+
+    def summary(response_id: str, started: float, completed: float) -> ModelCallRecord:
+        answer = {"id": response_id, "output": [MESSAGE], "usage": USAGE}
+        return ModelCallRecord("inv", {"input": []}, answer, 200, started, completed, purpose="compaction")
+
+    episode = _episode()  # two policy calls, each started at 1.0
+    episode.model_calls[1].started_at, episode.model_calls[1].completed_at = 5.0, 6.0
+    episode.model_calls += [summary("early", 2.0, 4.0), summary("late", 6.5, 9.0)]
+    state.episode = episode
+    outcomes = {
+        r.model_calls[0].response_id: r.outcome
+        for r in _agent()._evidence(state).records
+        if r.kind == "context_compaction"
+    }
+    assert outcomes == {"early": "failed", "late": "aborted"}
+
+
+def test_a_retried_summary_is_one_event_that_lists_both_helper_calls():
+    """The answer a summarizer could not use and its retry are one applied summary, not a failed one too."""
+    state = NOOASession(
+        request=AgentSeedSessionRequest.model_validate(
+            {
+                "agent_session_id": "s",
+                "episode_id": {"rollout_id": "r-0"},
+                "task_id": {"task_id": "t", "taskset": "probe"},
+            }
+        )
+    )
+    episode = _episode()
+    episode.model_calls[1].started_at, episode.model_calls[1].completed_at = 8.0, 9.0
+    for response_id, started in (("first", 2.0), ("retry", 4.0)):
+        answer = {"id": response_id, "output": [MESSAGE], "usage": USAGE}
+        episode.model_calls.append(
+            ModelCallRecord("inv", {"input": []}, answer, 200, started, started + 1.5, purpose="compaction")
+        )
+    episode.compactions = [CompactionRecord("inv", "automatic", "the summary", [], 6.0, helper_response_id="retry")]
+    state.episode = episode
+    events = [r for r in _agent()._evidence(state).records if r.kind == "context_compaction"]
+    assert [(e.outcome, [m.response_id for m in e.model_calls]) for e in events] == [("completed", ["first", "retry"])]
+
+
+def test_evidence_without_an_episode_records_a_gap():
+    state = NOOASession(
+        request=AgentSeedSessionRequest.model_validate(
+            {
+                "agent_session_id": "s",
+                "episode_id": {"rollout_id": "r-0"},
+                "task_id": {"task_id": "t", "taskset": "probe"},
+            }
+        )
+    )
+    state.failure = "timeout_exceeded"
+    bundle = _agent()._evidence(state)
+    assert [g.code for g in bundle.gaps] == ["observation_capture_failed"]
+
+
+def test_response_leaves_usage_unknown_when_the_provider_omitted_it():
+    episode = _episode()
+    del episode.model_calls[0].response["usage"]
+    assert _agent()._response(episode, _body(), "r-0").usage is None
+
+
+# -- task text ------------------------------------------------------------------------------------
+
+
+def _params(**kwargs) -> NeMoGymResponseCreateParamsNonStreaming:
+    return NeMoGymResponseCreateParamsNonStreaming(**kwargs)
+
+
+def test_task_text_keeps_instructions_and_preamble_in_order():
+    body = _params(
+        instructions="Be brief.",
+        input=[
+            {"role": "system", "content": "You fix bugs."},
+            {"role": "developer", "content": [{"type": "input_text", "text": "Use pytest."}]},
+            {"role": "user", "content": "Fix the failing test."},
+            {"role": "user", "content": [{"type": "input_text", "text": "Then stop."}]},
         ],
     )
-    body = NeMoGymResponseCreateParamsNonStreaming(input="task", metadata={"agent_timeout_sec": "45"})
-    response = await instance.responses(req, body)
-    run_request = runner_run.call_args.args[0]
-    assert run_request.responses_create_params.metadata == {"agent_timeout_sec": "45"}
-    assert run_request.task_id == "task"
-    assert run_request.rollout_id == "rollout-a2"
-    assert run_request.model_url_path == "/ng-rollout/rollout-a2/v1/responses"
-    assert run_request.model_cookies == {}
-    assert run_request.resource_cookies == {"session": "seed-cookie"}
-    assert str(run_request.tool_access.base_url) == "http://resources:8000/"
-    assert response.output == runner_run.return_value.episode.response.output
-    assert response.id == runner_run.return_value.episode.response.id
-    receipt = await close(instance)
-    assert receipt.agent_observations.source == "nooa"
-    assert receipt.resources_cookies == {"session": "resource-cookie"}
-    assert await close(instance) == receipt
-    instance.server_client.post.assert_not_called()
+    assert _task(body) == ("Be brief.\n\nYou fix bugs.\n\nUse pytest.\n\nFix the failing test.\n\nThen stop.", [])
+    assert _task(_params(input="plain")) == ("plain", [])
 
 
-async def test_retries_share_one_execution_and_waiter_cancellation_does_not_stop_it(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    instance, runner_run = agent(monkeypatch)
-    req = await open_session(instance)
-    started, finish = asyncio.Event(), asyncio.Event()
-
-    async def run(_):
-        assert current_rollout_id() == "rollout-a2"
-        started.set()
-        await finish.wait()
-        return result()
-
-    runner_run.side_effect = run
-    body = NeMoGymResponseCreateParamsNonStreaming(input="task")
-    waiter = asyncio.create_task(instance.responses(req, body))
-    await started.wait()
-    waiter.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await waiter
-    state = instance._require_agent_session("session")
-    assert not state.execution.done()
-    finish.set()
-    first = await instance.responses(req, body)
-    assert await instance.responses(req, body) == first
-    assert runner_run.call_count == 1
-    with pytest.raises(HTTPException, match="another activation"):
-        await instance.responses(req, body.model_copy(update={"temperature": 0.2}))
-    with pytest.raises(HTTPException, match="another activation"):
-        await instance.responses(request(session_id="session", capture=True), body)
-    await close(instance)
+_PNG = bytes.fromhex(
+    "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
+    "0000000d49444154789c6360f8cfc0f01f00050001ff8d4d9d0000000049454e44ae426082"
+)
 
 
-async def test_close_cancels_execution_and_keeps_partial_evidence(monkeypatch: pytest.MonkeyPatch) -> None:
-    instance, runner_run = agent(monkeypatch)
-    req = await open_session(instance)
-    started = asyncio.Event()
+def _image_part(data: bytes = _PNG, label: str = "image/png") -> dict:
+    import base64
 
-    async def run(_):
-        started.set()
-        try:
-            await asyncio.Event().wait()
-        except asyncio.CancelledError as error:
-            error.nooa_result = result()
-            raise
-
-    runner_run.side_effect = run
-    waiter = asyncio.create_task(instance.responses(req, NeMoGymResponseCreateParamsNonStreaming(input="task")))
-    await started.wait()
-    receipt = await close(instance)
-    with pytest.raises(HTTPException) as interrupted:
-        await waiter
-    assert interrupted.value.status_code == 409
-    assert NOOATerminationReason.CANCELLED in {gap.code for gap in receipt.agent_observations.gaps}
-    assert receipt.agent_observations.source == "nooa"
-    with pytest.raises(HTTPException):
-        await instance.responses(req, NeMoGymResponseCreateParamsNonStreaming(input="task"))
+    return {
+        "type": "input_image",
+        "image_url": f"data:{label};base64,{base64.b64encode(data).decode()}",
+        "detail": "auto",
+    }
 
 
-@pytest.mark.parametrize("transient", [False, True])
-async def test_failed_activation_replays_error_and_returns_evidence_on_close(
-    monkeypatch: pytest.MonkeyPatch, transient: bool
-) -> None:
-    instance, runner_run = agent(monkeypatch)
-    req = await open_session(instance)
-    cause = aiohttp.ClientConnectionError("connection failed") if transient else ValueError("adapter defect")
-    failure = NOOARunFailure(cause, result())
-    failure.__cause__ = cause
-    runner_run.side_effect = failure
-    for _ in range(2):
-        with pytest.raises(HTTPException if transient else NOOARunFailure) as caught:
-            await instance.responses(req, NeMoGymResponseCreateParamsNonStreaming(input="task"))
-        if transient:
-            assert caught.value.status_code == 503
-    assert runner_run.call_count == 1
-    receipt = await close(instance)
-    assert NOOATerminationReason.INFRASTRUCTURE_ERROR in {gap.code for gap in receipt.agent_observations.gaps}
+def test_task_keeps_the_user_turns_images_in_order():
+    body = _params(
+        input=[
+            {
+                "role": "user",
+                "content": [{"type": "input_text", "text": "Fix what the screenshot shows."}, _image_part()],
+            },
+            {"role": "user", "content": [_image_part(), {"type": "input_text", "text": "And this one."}]},
+        ]
+    )
+    text, media = _task(body)
+    assert text == "Fix what the screenshot shows.\n\nAnd this one."
+    assert [(file.media_type, file.data) for file in media] == [("image/png", _PNG), ("image/png", _PNG)]
 
 
 @pytest.mark.parametrize(
-    "reason",
+    ("input", "reason"),
     [
-        NOOATerminationReason.POLICY_BUDGET_EXCEEDED,
-        NOOATerminationReason.MAX_ITERATIONS_EXCEEDED,
-        NOOATerminationReason.MAX_OUTPUT_TOKENS_EXCEEDED,
-        NOOATerminationReason.LOOP_DETECTED,
-        NOOATerminationReason.INVALID_POLICY_OUTPUT,
+        # An image the sandbox would have to fetch: there is no network to fetch it with.
+        (
+            [
+                {
+                    "role": "user",
+                    "content": [{"type": "input_image", "image_url": "https://example.com/a.png", "detail": "auto"}],
+                }
+            ],
+            "base64 data URI",
+        ),
+        # Media outside the user turn.
+        ([{"role": "system", "content": [_image_part()]}, {"role": "user", "content": "go"}], "only in user messages"),
+        # Data that is not an image the agent can be shown.
+        ([{"role": "user", "content": [_image_part(b"not an image")]}], "supported media type"),
+    ],
+    ids=["remote-url", "system-message", "not-an-image"],
+)
+def test_task_refuses_media_it_cannot_hand_to_the_agent(input, reason):
+    with pytest.raises(HTTPException) as info:
+        _task(_params(input=input))
+    assert info.value.status_code == 422 and reason in info.value.detail
+
+
+def test_a_task_with_images_is_refused_for_a_run_that_declares_no_image_input():
+    agent = _agent()
+    _, media = _task(
+        _params(input=[{"role": "user", "content": [{"type": "input_text", "text": "look"}, _image_part()]}])
+    )
+    with pytest.raises(HTTPException) as info:
+        agent._check_media(media)
+    assert info.value.status_code == 422 and "media_inputs" in info.value.detail
+    agent.config.media_inputs = ("image",)
+    agent._check_media(media)  # declared: accepted
+    _agent()._check_media([])  # no media: nothing to declare
+
+
+@pytest.mark.parametrize(
+    "input",
+    [
+        [{"role": "user", "content": "a"}, {"role": "assistant", "content": [{"type": "output_text", "text": "b"}]}],
+        [{"type": "function_call_output", "call_id": "c", "output": "x"}],
+        [{"role": "system", "content": "only a preamble"}],
+        [{"role": "user", "content": "a"}, {"role": "system", "content": "late"}],
     ],
 )
-async def test_policy_termination_remains_a_gradable_response(
-    monkeypatch: pytest.MonkeyPatch, reason: NOOATerminationReason
-) -> None:
-    instance, runner_run = agent(monkeypatch)
-    partial = result(reason=reason)
-    partial.return_value = None
-    partial.episode.response.output = [
-        NeMoGymResponseOutputMessage(
-            id="partial-answer",
-            content=[NeMoGymResponseOutputText(text="Work completed before the limit", annotations=[])],
-        )
-    ]
-    runner_run.return_value = partial
-    req = await open_session(instance)
-    response = await instance.responses(req, NeMoGymResponseCreateParamsNonStreaming(input="task"))
-    assert response.status == "incomplete"
-    assert response.error is None
-    assert response.output == partial.episode.response.output
-    assert "_ng_failure_class" not in response.model_dump(mode="json")
-    assert reason in {gap.code for gap in (await close(instance)).agent_observations.gaps}
-    runner_run.assert_awaited_once()
-    instance.server_client.post.assert_not_called()
+def test_task_text_refuses_what_nooa_cannot_replay(input):
+    with pytest.raises(HTTPException) as info:
+        _task(_params(input=input))
+    assert info.value.status_code == 422
 
 
-async def test_sessions_and_required_grants_are_validated_before_execution(monkeypatch: pytest.MonkeyPatch) -> None:
-    instance, runner_run = agent(monkeypatch)
-    body = NeMoGymResponseCreateParamsNonStreaming(input="task")
-    with pytest.raises(HTTPException, match="requires an agent session"):
-        await instance.responses(request(), body)
-    req = await open_session(instance)
-    with pytest.raises(HTTPException, match="rollout route"):
-        await instance.responses(request(session_id="session", rollout_id="other"), body)
-    with pytest.raises(HTTPException, match="Resource tools require a direct HTTP grant"):
-        await instance.responses(req, body.model_copy(update={"tools": [{"type": "function", "name": "tool"}]}))
-    runner_run.assert_not_called()
-    await close(instance)
+# -- seed cleanup ---------------------------------------------------------------------------------
 
 
-def test_legacy_run_route_is_not_supported(monkeypatch: pytest.MonkeyPatch) -> None:
-    instance, _ = agent(monkeypatch)
-    app = instance.setup_webserver()
-    response = TestClient(app).post("/run", json={"responses_create_params": {"input": []}})
-    assert response.status_code == 422
-    assert f"{type(instance).__name__} does not implement /run" in response.json()["detail"]
-    paths = app.openapi()["paths"]
-    assert "/v1/agent_sessions" in paths
-    assert "/v1/agent_sessions/close" in paths
-    assert "/v1/agent_sessions/finish" not in paths
+@dataclass
+class _Provider:
+    name: str = "opensandbox"
+    closed: bool = False
+
+    async def aclose(self):
+        self.closed = True
 
 
-async def test_no_tool_grant_preserves_resources_cookie_jar(monkeypatch: pytest.MonkeyPatch) -> None:
-    instance, runner_run = agent(monkeypatch)
-    req = await open_session(instance)
-    await instance.responses(req, NeMoGymResponseCreateParamsNonStreaming(input="task"))
-    receipt = await close(instance)
-    # SWE-bench Pro has no resource tools; only Resources knows its session cookie.
-    assert receipt.resources_cookies is None
+@dataclass
+class _Sandbox:
+    disconnected: bool = False
+    stopped: bool = False
+    fail_disconnect: bool = False
+    commands: list[str] = field(default_factory=list)
+
+    async def exec(self, command, *, cwd=None, timeout_s=None):
+        self.commands.append(command)
+        return type("R", (), {"return_code": 0, "stdout": "", "stderr": "", "error_type": None})()
+
+    async def disconnect(self):
+        if self.fail_disconnect:
+            raise ConnectionError("provider gone")
+        self.disconnected = True
+
+    async def stop(self):
+        self.stopped = True
 
 
-@pytest.mark.parametrize("required", [True, False])
-async def test_mcp_grants_do_not_enable_mcp_execution(monkeypatch, required):
-    instance, run = agent(monkeypatch)
-    grants = [
-        {
-            "kind": "mcp",
-            "name": "tools",
-            "required": required,
-            "connection": {"transport": "streamable_http", "url": "http://resources/mcp"},
+def _seed_request(borrowed: bool = True) -> AgentSeedSessionRequest:
+    data = {"agent_session_id": "s", "episode_id": {"rollout_id": "r-0"}, "task_id": {"task_id": "t", "taskset": "p"}}
+    if borrowed:
+        data["sandbox_access"] = {
+            "connection": {"provider_config_ref": "opensandbox", "descriptor": {"id": "sb-1"}},
+            "workdir": "/app",
+        }
+    return AgentSeedSessionRequest.model_validate(data)
+
+
+@pytest.fixture
+def seeding(monkeypatch, tmp_path):
+    """A sandboxed-mode agent whose provider, sandbox and model URL are fakes."""
+    config = NOOAAgentConfig(
+        **POLICY_MODEL,
+        host="127.0.0.1",
+        port=1,
+        entrypoint="app.py",
+        name="nooa_agent",
+        model_server=ModelServerRef(type="responses_api_models", name="policy_model"),
+        sandbox_provider="opensandbox",
+    )
+    agent = NOOAAgent.model_construct(config=config)
+    provider, sandbox = _Provider(), _Sandbox()
+    urls = {"model": "http://10.1.2.3:8000/v1"}
+
+    class _FakeAsyncSandbox:
+        def __init__(self, provider):
+            self.provider = provider
+
+        async def start(self, spec):
+            if urls.get("start_fails"):
+                raise RuntimeError("no capacity")
+            return sandbox
+
+        @classmethod
+        async def connect(cls, descriptor, *, provider):
+            return sandbox
+
+    monkeypatch.setattr(app_module, "resolve_provider_config", lambda ref, cfg: {provider.name: {}})
+    monkeypatch.setattr(app_module, "get_global_config_dict", lambda: {})
+    monkeypatch.setattr(app_module, "create_provider", lambda cfg: provider)
+    monkeypatch.setattr(app_module, "AsyncSandbox", _FakeAsyncSandbox)
+    monkeypatch.setattr(
+        NOOAAgent, "resolve_model_base_url", lambda self, name, rollout_id=None, **kwargs: urls["model"]
+    )
+    monkeypatch.setattr(NOOAAgent, "effective_tool_accesses", lambda self, body: [])
+    return agent, provider, sandbox, urls, monkeypatch
+
+
+def test_seed_releases_a_borrowed_sandbox_when_staging_fails(seeding):
+    agent, provider, sandbox, _, monkeypatch = seeding
+
+    async def failing_stage(*args, **kwargs):
+        raise RuntimeError("sandbox image uses musl libc")
+
+    monkeypatch.setattr(app_module, "stage_runtime", failing_stage)
+    with pytest.raises(RuntimeError, match="musl"):
+        asyncio.run(agent._seed_agent_session_state(_seed_request()))
+    assert sandbox.disconnected and not sandbox.stopped
+
+
+def test_seed_hands_unreleasable_state_to_the_base_server(seeding):
+    agent, provider, sandbox, _, monkeypatch = seeding
+    sandbox.fail_disconnect = True
+
+    async def failing_stage(*args, **kwargs):
+        raise RuntimeError("tar: not found")
+
+    monkeypatch.setattr(app_module, "stage_runtime", failing_stage)
+    with pytest.raises(AgentSessionSetupError) as info:
+        asyncio.run(agent._seed_agent_session_state(_seed_request()))
+    assert isinstance(info.value.error, RuntimeError) and isinstance(info.value.state, NOOASession)
+
+
+def test_seed_closes_the_provider_when_an_owned_sandbox_fails_to_start(seeding):
+    agent, provider, sandbox, urls, _ = seeding
+    urls["start_fails"] = True
+    with pytest.raises(RuntimeError, match="no capacity"):
+        asyncio.run(agent._seed_agent_session_state(_seed_request(borrowed=False)))
+    assert provider.closed
+
+
+def test_seed_refuses_a_loopback_model_url_before_touching_the_sandbox(seeding):
+    agent, provider, sandbox, urls, _ = seeding
+    urls["model"] = "http://127.0.0.1:8000/v1"
+    with pytest.raises(HTTPException) as info:
+        asyncio.run(agent._seed_agent_session_state(_seed_request()))
+    assert info.value.status_code == 422 and "loopback" in info.value.detail
+    assert sandbox.commands == [] and not sandbox.disconnected
+
+
+def test_seed_stages_the_runtime_and_opens_a_session(seeding):
+    agent, provider, sandbox, _, monkeypatch = seeding
+
+    async def staged(*args, **kwargs):
+        return "/tmp/nemo-gym-nooa-runtime/abcd/python/bin/python3"
+
+    monkeypatch.setattr(app_module, "stage_runtime", staged)
+    state = asyncio.run(agent._seed_agent_session_state(_seed_request()))
+    assert state.runtime_python == "/tmp/nemo-gym-nooa-runtime/abcd/python/bin/python3"
+    assert state.session is not None and state.session.session_dir.startswith("/tmp/nemo-gym-nooa/")
+
+
+def _mcp_access(name: str, *, required: bool = True, url: str = "http://tools.internal:8000/mcp"):
+    from nemo_gym.server_runtime import MCPStreamableHTTPConnection, MCPToolAccess
+
+    return MCPToolAccess(
+        name=name, required=required, connection=MCPStreamableHTTPConnection(url=url, headers={"X-Key": "k"})
+    )
+
+
+def test_seed_keeps_granted_mcp_servers_under_their_own_names(seeding):
+    agent, provider, sandbox, _, monkeypatch = seeding
+
+    async def staged(*args, **kwargs):
+        return "/tmp/nemo-gym-nooa-runtime/abcd/python/bin/python3"
+
+    monkeypatch.setattr(app_module, "stage_runtime", staged)
+    grants = [_mcp_access("docs"), _mcp_access("issue-tracker", required=False)]
+    monkeypatch.setattr(NOOAAgent, "effective_tool_accesses", lambda self, body: grants)
+    state = asyncio.run(agent._seed_agent_session_state(_seed_request()))
+    # The worker's format: NOOA's transport name, and the grant's own name as the key.
+    assert state.mcp_servers == {
+        "docs": {
+            "url": "http://tools.internal:8000/mcp",
+            "transport": "streamable-http",
+            "headers": {"X-Key": "k"},
+            "required": True,
         },
-        {"kind": "direct_http", "name": "tools.direct_http", "required": False, "base_url": "http://resources/"},
+        "issue-tracker": {
+            "url": "http://tools.internal:8000/mcp",
+            "transport": "streamable-http",
+            "headers": {"X-Key": "k"},
+            "required": False,
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    ("names", "message"),
+    [
+        (["docs.v2"], "cannot be an attribute"),
+        (["2fa"], "cannot be an attribute"),
+        (["class"], "cannot be an attribute"),
+        (["a__b"], "cannot be an attribute"),
+        (["a-b", "a_b"], "would both be self.a_b"),
+    ],
+)
+def test_seed_refuses_mcp_servers_the_agent_could_not_name(seeding, names, message):
+    agent, provider, sandbox, _, monkeypatch = seeding
+    # Optional grants are refused too: a server under an invented name would mislead the task.
+    grants = [_mcp_access(name, required=False) for name in names]
+    monkeypatch.setattr(NOOAAgent, "effective_tool_accesses", lambda self, body: grants)
+    with pytest.raises(HTTPException) as info:
+        asyncio.run(agent._seed_agent_session_state(_seed_request()))
+    assert info.value.status_code == 422 and message in info.value.detail
+    assert sandbox.commands == [] and not sandbox.disconnected  # refused before the sandbox is touched
+
+
+# -- activation outcome and close -----------------------------------------------------------------
+
+
+@dataclass
+class _Session:
+    """Stands in for SandboxSession: runs stage then collect and exposes the supervisor's receipt.
+
+    It propagates collect()'s exception directly. The real session records it as capture_error and
+    re-raises it from execute() (the supervisor exits 0 on a timed-out worker), so these tests cover
+    how collect() classifies a missing result, not SandboxSession's propagation.
+    """
+
+    sandbox: object
+    session_dir: str = "/tmp/nemo-gym-nooa/x"
+    timed_out: bool = False
+    cleanup_confirmed: bool = True
+    artifacts: object = None
+    closed: bool = False
+    log: str = "Traceback: ModuleNotFoundError: nooa_atom"
+
+    @property
+    def cleanup(self):
+        return {"cleanup_confirmed": True, "return_code": None, "error": None, "timed_out": self.timed_out}
+
+    async def read_output_log(self):
+        return self.log
+
+    async def execute(self, *, stage_activation, collect, timeout, close_timeout):
+        await stage_activation()
+        return await collect()
+
+    async def close(self, *, timeout):
+        self.closed = True
+
+
+def _sandboxed_state(session: _Session) -> NOOASession:
+    state = NOOASession(
+        request=_seed_request(), sandbox=session.sandbox, workdir="/app", runtime_python="/runtime/python3"
+    )
+    state.session = session
+    return state
+
+
+@pytest.fixture
+def worker_without_result(monkeypatch):
+    async def upload_text(sandbox, *, path, text):
+        pass
+
+    async def read_text(sandbox, *, path):
+        raise FileNotFoundError(path)
+
+    monkeypatch.setattr(app_module, "upload_text", upload_text)
+    monkeypatch.setattr(app_module, "read_text", read_text)
+    monkeypatch.setattr(
+        NOOAAgent, "resolve_model_base_url", lambda self, name, rollout_id=None, **kwargs: "http://h:1/v1"
+    )
+
+
+def test_a_timed_out_worker_is_a_504_with_the_log_tail(worker_without_result):
+    state = _sandboxed_state(_Session(_Sandbox(), timed_out=True))
+    with pytest.raises(HTTPException) as info:
+        asyncio.run(_agent()._execute(state, "task", _body(), "/ng-rollout/r-0/v1/responses"))
+    assert info.value.status_code == 504 and "ModuleNotFoundError" in info.value.detail
+    assert state.failure == "timeout_exceeded"
+
+
+def test_a_timed_out_worker_that_checkpointed_is_graded_as_incomplete(monkeypatch):
+    """The supervisor's TERM grace lets the worker write its partial episode; Gym then verifies
+    the sandbox instead of failing the rollout (Terminal-Bench grades after an agent timeout)."""
+    checkpoint = _episode(stop_reason="timeout_exceeded", calls=1, error="the agent was stopped before it finished")
+
+    async def upload_text(sandbox, *, path, text):
+        pass
+
+    async def read_text(sandbox, *, path):
+        return checkpoint.to_json()
+
+    monkeypatch.setattr(app_module, "upload_text", upload_text)
+    monkeypatch.setattr(app_module, "read_text", read_text)
+    monkeypatch.setattr(
+        NOOAAgent, "resolve_model_base_url", lambda self, name, rollout_id=None, **kwargs: "http://h:1/v1"
+    )
+    state = _sandboxed_state(_Session(_Sandbox(), timed_out=True))
+    response = asyncio.run(_agent()._execute(state, "task", _body(), "/ng-rollout/r-0/v1/responses"))
+    assert response.status == "incomplete" and response.error is None
+    assert state.failure is None
+    evidence = _agent()._evidence(state)
+    assert {r.status for r in evidence.records if hasattr(r, "stop_reason")} == {"incomplete"}
+    assert evidence.gaps[0].code == "timeout_exceeded"
+    # The invocation names the stop as a timeout, which rollout health reads.
+    invocations = [record for record in evidence.records if record.kind == "agent_invocation"]
+    assert invocations and all(i.status == "incomplete" and i.error_type == "timeout" for i in invocations)
+
+
+def test_a_crashed_worker_surfaces_its_log_and_is_recorded_as_the_failure(worker_without_result):
+    state = _sandboxed_state(_Session(_Sandbox(), timed_out=False))
+    with pytest.raises(RuntimeError, match="without a result.*ModuleNotFoundError"):
+        asyncio.run(_agent()._execute(state, "task", _body(), "/ng-rollout/r-0/v1/responses"))
+    assert state.failure.startswith("RuntimeError: NOOA worker exited without a result")
+    assert _agent()._evidence(state).gaps[0].detail == state.failure
+
+
+def test_close_reports_the_supervisors_confirmation():
+    session = _Session(_Sandbox(), cleanup_confirmed=False)
+    state = _sandboxed_state(session)
+    response = asyncio.run(_agent()._close_agent_session_state(state))
+    assert response.cleanup_confirmed is False and session.closed and state.closing
+
+
+def test_embedded_close_reports_no_confirmation():
+    sandbox = _Sandbox()
+    state = NOOASession(request=_seed_request(), sandbox=sandbox, workdir="/app")
+    response = asyncio.run(_agent()._close_agent_session_state(state))
+    assert response.cleanup_confirmed is None and sandbox.disconnected
+
+
+def test_responses_fences_closing_sessions_and_foreign_retries(monkeypatch):
+    agent = _agent()
+    state = _sandboxed_state(_Session(_Sandbox()))
+    monkeypatch.setattr(NOOAAgent, "_agent_session_id_from_request", lambda self, request: "s")
+    monkeypatch.setattr(NOOAAgent, "_require_agent_session", lambda self, session_id: state)
+    monkeypatch.setattr(
+        NOOAAgent, "url_path_for_request", lambda self, path, request: "/ng-rollout/r-0/v1/responses"
+    )
+    request = type("Req", (), {"path_params": {"rollout_id": "r-0"}})()
+
+    async def never(*args, **kwargs):
+        await asyncio.sleep(3600)
+
+    monkeypatch.setattr(NOOAAgent, "_execute", never)
+
+    async def scenario():
+        first = asyncio.create_task(agent.responses(request, _body()))
+        await asyncio.sleep(0)
+        with pytest.raises(HTTPException) as info:
+            await agent.responses(request, _params(input="a different task"))
+        assert info.value.status_code == 409 and "another activation" in info.value.detail
+        async with state.lock:
+            state.closing = True
+        with pytest.raises(HTTPException) as info:
+            await agent.responses(request, _body())
+        assert info.value.status_code == 409 and "closing" in info.value.detail
+        first.cancel()
+        await asyncio.gather(first, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
+def test_media_inputs_config_is_validated():
+    base = {
+        "host": "127.0.0.1",
+        "port": 1,
+        "entrypoint": "app.py",
+        "name": "nooa_agent",
+        "model_server": {"type": "responses_api_models", "name": "policy_model"},
+    }
+    base = {**base, **POLICY_MODEL}
+    assert app_module.NOOAAgentConfig.model_validate(base).media_inputs == ()
+    assert app_module.NOOAAgentConfig.model_validate({**base, "media_inputs": ["image"]}).media_inputs == (
+        "image",
+    )
+    with pytest.raises(Exception, match="gif"):
+        app_module.NOOAAgentConfig.model_validate({**base, "media_inputs": ["gif"]})
+
+
+@pytest.mark.parametrize("missing", sorted(POLICY_MODEL))
+def test_every_policy_model_setting_is_required(missing):
+    """A run describes its model in full: there is no default to fall back on, for any of the six."""
+    base = {
+        "host": "127.0.0.1",
+        "port": 1,
+        "entrypoint": "app.py",
+        "name": "nooa_agent",
+        "model_server": {"type": "responses_api_models", "name": "policy_model"},
+        **{key: value for key, value in POLICY_MODEL.items() if key != missing},
+    }
+    with pytest.raises(Exception, match=missing):
+        app_module.NOOAAgentConfig.model_validate(base)
+
+
+def test_declared_sampling_is_sent_unless_the_request_sets_its_own():
+    agent = _agent()
+    plain = NeMoGymResponseCreateParamsNonStreaming.model_validate({"input": "task"})
+    assert agent._sampling(plain) == {"temperature": 1.0, "top_p": 1.0, "max_output_tokens": 8192}
+    own = NeMoGymResponseCreateParamsNonStreaming.model_validate(
+        {"input": "task", "temperature": 0.2, "max_output_tokens": 512, "reasoning": {"effort": "low"}}
+    )
+    assert agent._sampling(own) == {
+        "temperature": 0.2,
+        "top_p": 1.0,
+        "max_output_tokens": 512,
+        "reasoning": {"effort": "low"},
+    }
+    agent.config.reasoning_effort = "high"
+    assert agent._sampling(plain)["reasoning"] == {"effort": "high"}
+
+
+def test_a_timeout_result_the_supervisor_does_not_vouch_for_is_a_failure(monkeypatch):
+    """A `timeout_exceeded` result without a timed-out receipt is a stop nobody asked for (or a forged
+    file), not a gradable budget stop."""
+    forged = _episode(stop_reason="timeout_exceeded", calls=1, error="the agent was stopped before it finished")
+
+    async def upload_text(sandbox, *, path, text):
+        pass
+
+    async def read_text(sandbox, *, path):
+        return forged.to_json()
+
+    monkeypatch.setattr(app_module, "upload_text", upload_text)
+    monkeypatch.setattr(app_module, "read_text", read_text)
+    monkeypatch.setattr(
+        NOOAAgent, "resolve_model_base_url", lambda self, name, rollout_id=None, **kwargs: "http://h:1/v1"
+    )
+    state = _sandboxed_state(_Session(_Sandbox(), timed_out=False))
+    with pytest.raises(RuntimeError, match="supervisor did not stop it at the budget"):
+        asyncio.run(_agent()._execute(state, "task", _body(), "/ng-rollout/r-0/v1/responses"))
+    assert state.failure.startswith("RuntimeError: NOOA worker reported a budget stop")
+    assert _agent()._evidence(state).gaps[0].code == "observation_capture_failed"
+
+
+# -- trace artifacts ------------------------------------------------------------------------------
+
+
+def _artifact_agent(tmp_path) -> NOOAAgent:
+    config = NOOAAgentConfig(
+        **POLICY_MODEL,
+        host="127.0.0.1",
+        port=1,
+        entrypoint="app.py",
+        name="nooa_agent",
+        model_server=ModelServerRef(type="responses_api_models", name="policy_model"),
+        artifacts_dir=tmp_path / "artifacts",
+    )
+    return NOOAAgent.model_construct(config=config)
+
+
+def test_trace_artifacts_are_copied_out_under_the_rollout_id(tmp_path):
+    import io
+    import tarfile
+
+    class Sandbox(_Sandbox):
+        async def download(self, remote_path, local_path):
+            with tarfile.open(local_path, "w:gz") as bundle:
+                data = b'{"span": 1}\n'
+                member = tarfile.TarInfo("traces/run.jsonl")
+                member.size = len(data)
+                bundle.addfile(member, io.BytesIO(data))
+
+    state = NOOASession(request=_seed_request(), sandbox=Sandbox(), workdir="/app")
+    asyncio.run(_artifact_agent(tmp_path)._collect_artifacts(state, "/tmp/session/artifacts"))
+    assert state.artifact_failure is None
+    assert (tmp_path / "artifacts" / "r-0" / "traces" / "run.jsonl").read_text() == '{"span": 1}\n'
+
+
+def test_a_failed_trace_copy_is_a_gap_not_a_failed_run(tmp_path):
+    class Sandbox(_Sandbox):
+        async def download(self, remote_path, local_path):
+            raise ConnectionError("provider gone")
+
+    agent = _artifact_agent(tmp_path)
+    state = NOOASession(request=_seed_request(), sandbox=Sandbox(), workdir="/app")
+    asyncio.run(agent._collect_artifacts(state, "/tmp/session/artifacts"))
+    assert state.artifact_failure == "ConnectionError: provider gone"
+    state.episode = _episode()
+    gaps = agent._evidence(state).gaps
+    assert [(gap.code, gap.detail) for gap in gaps] == [
+        ("trace_artifacts_unavailable", "ConnectionError: provider gone")
     ]
-    if required:
-        with pytest.raises(HTTPException, match="direct HTTP tool grants only"):
-            await open_session(instance, tool_accesses=grants)
-        run.assert_not_awaited()
-    else:
-        await open_session(instance, tool_accesses=grants)
-        state = instance._require_agent_session("session")
-        assert state.tool_access.name == "tools.direct_http"
-        assert not hasattr(state, "mcp_servers")
-        await instance.responses(request(session_id="session"), NeMoGymResponseCreateParamsNonStreaming(input="task"))
-        assert run.await_args.args[0].tool_access == state.tool_access
-        await close(instance)
 
 
-def test_configured_mcp_servers_are_not_an_alternative_to_grants():
-    from responses_api_agents.nooa_agent.invocation import NOOAInvocationConfig
+def test_the_response_id_is_the_root_agents_last_model_response():
+    episode = _episode()
+    episode.terminal_response_id = "resp_root_final"
+    assert _agent()._response(episode, _body(), "r-0").id == "resp_root_final"
+    # A rollout with no finished model response still has an id.
+    assert _agent()._response(_episode(calls=0, stop_reason="error", error="boom"), _body(), "r-0").id == "nooa-r-0"
 
-    with pytest.raises(ValueError, match="MCP servers are not supported"):
-        NOOAInvocationConfig(
-            agent_class="nooa_atom.gym:AtomHarness",
-            invocation_adapter="responses_api_agents.nooa_agent.atom_adapter:invoke_atom",
-            init_kwargs={"mcp_servers": {"tools": {"url": "http://resources/mcp"}}},
-        )
+
+def test_the_runtime_cache_key_follows_a_local_nooa_checkout(tmp_path, monkeypatch):
+    import subprocess
+
+    from responses_api_agents.nooa_agent import app as app_module
+
+    def git(*arguments):
+        subprocess.run(["git", "-C", str(tmp_path), *arguments], check=True, capture_output=True)
+
+    git("init", "-q")
+    (tmp_path / "module.py").write_text("VALUE = 1\n")
+    git("add", "module.py")
+    git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "one")
+
+    class Local:
+        def read_text(self, name):
+            return json.dumps({"url": tmp_path.as_uri(), "dir_info": {"editable": True}})
+
+    class Pinned:
+        def read_text(self, name):
+            return json.dumps({"url": "https://example.com/nooa.tar.gz", "archive_info": {}})
+
+    monkeypatch.setattr(app_module, "_NOOA_PACKAGES", ("nooa",))
+    monkeypatch.setattr(app_module.importlib.metadata, "distribution", lambda package: Local())
+    clean = app_module._local_source_state()
+    assert clean is not None and clean == app_module._local_source_state()
+    # An uncommitted edit is a different runtime: the cached one would run the old code.
+    (tmp_path / "module.py").write_text("VALUE = 2\n")
+    assert app_module._local_source_state() != clean
+    # A NOOA pinned to a commit or an archive needs no such key: the requirement already names the code.
+    monkeypatch.setattr(app_module.importlib.metadata, "distribution", lambda package: Pinned())
+    assert app_module._local_source_state() is None
+
+
+def test_the_final_text_is_the_agents_report_not_a_dump_of_its_result():
+    """A verifier that grades the last assistant text (an answer tag, a number) must find the answer there."""
+    from responses_api_agents.nooa_agent.app import _final_text
+
+    result = {
+        "solution_description": "Read the filings and added the two figures.",
+        "evidence": "Both tables agree.",
+        "how_to_verify": "Recompute from table 3.",
+        "report": "<REASONING>12 + 30</REASONING><FINAL_ANSWER>42</FINAL_ANSWER>",
+    }
+    assert _final_text(result) == "<REASONING>12 + 30</REASONING><FINAL_ANSWER>42</FINAL_ANSWER>"
+    # The exact output the task asked for wins over the report written around it.
+    assert _final_text({**result, "value": "<FINAL_ANSWER>42</FINAL_ANSWER>"}) == "<FINAL_ANSWER>42</FINAL_ANSWER>"
+    assert _final_text({**result, "value": ""}) == result["report"]
+    assert _final_text(type("Result", (), {"report": "done: 42"})()) == "done: 42"
+    # Anything without a report is given as it is: a plain agent's text answer, or another structure.
+    assert _final_text("DONE") == "DONE"
+    assert _final_text({"answer": 42}) == "{'answer': 42}"
+    assert _final_text({"report": "  "}) == "{'report': '  '}"
+
+
+@pytest.mark.parametrize(
+    "timed_out, stop_reason, said",
+    [(True, "timeout_exceeded", "killed at its budget"), (False, "error", "ended without a final result")],
+)
+def test_a_checkpoint_left_behind_is_settled_by_how_the_supervisor_saw_the_worker_end(timed_out, stop_reason, said):
+    from responses_api_agents.nooa_agent.app import _settle_checkpoint
+
+    episode = _episode(stop_reason="checkpoint", calls=2)
+    settled = _settle_checkpoint(episode, timed_out=timed_out)
+    assert settled.stop_reason == stop_reason and said in settled.error
+    assert "2 model call(s)" in settled.error and len(settled.model_calls) == 2  # the records are kept
+    # A finished result is left as it is.
+    done = _episode(stop_reason="completed")
+    assert _settle_checkpoint(done, timed_out=timed_out).stop_reason == "completed"
+
+
+def test_a_result_of_another_payload_version_is_refused():
+    from responses_api_agents.nooa_agent.app import PAYLOAD_VERSION, _check_payload_version
+
+    episode = _episode()
+    _check_payload_version(episode)  # a worker from before versions wrote none
+    episode.runtime["payload_version"] = str(PAYLOAD_VERSION)
+    _check_payload_version(episode)
+    episode.runtime["payload_version"] = "2"
+    with pytest.raises(RuntimeError, match="do not match"):
+        _check_payload_version(episode)
+
+
+def test_the_payload_names_its_version():
+    from responses_api_agents.nooa_agent.app import PAYLOAD_VERSION
+
+    agent = _agent()
+    state = NOOASession(request=_seed_request(), sandbox=_Sandbox(), workdir="/app")
+    payload = agent._payload(state, "task", "http://model/v1", _params(input="task"))
+    assert payload["payload_version"] == PAYLOAD_VERSION == 1

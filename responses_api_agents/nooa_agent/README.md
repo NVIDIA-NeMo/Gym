@@ -1,209 +1,277 @@
-# NOOA Agent
+# nooa_agent
 
-The NOOA agent adapter provides typed configuration for constructing NOOA agents and invoking them through
-asynchronous Python adapters that receive validated NeMo Gym Responses requests.
+A thin agent server that runs any NOOA agent in a NeMo Gym rollout. Gym owns the sandbox, the model server and its
+capture, the task data, verification and deadlines. NOOA owns the episode: the agent server writes one payload, NOOA's
+own worker (`nooa_bench.gym_worker`) runs the agent, and the agent server reads one result.
 
-## Default agent and installation
+This is a spike, built next to `nooa_agent` for comparison. It is not on Gym main.
 
-The reusable `configs/nooa_agent.yaml` configuration runs `nooa_bench.bench_agent:BenchAgent` with
-`responses_api_agents.nooa_agent.bench_agent_adapter:invoke_bench_agent`. The adapter passes the task prompt to
-BenchAgent and preserves its structured result. Set `nooa.agent_class` and `nooa.invocation_adapter` together
-when selecting another agent.
+## Choosing the agent
 
-Install the agent's requirements from its directory:
+The agent is configuration. `agent` is `module:Class` of a NOOA agent; `agent_kwargs` go to its constructor.
 
-```bash
-cd responses_api_agents/nooa_agent
-uv sync --locked
+```yaml
+agent: nooa_bench.gym:ShellAgent          # a plain NOOA agent with one shell tool
+agent: nooa_atom.gym:AtomHarness          # Atom, one session per rollout
+agent: nooa_bench.gym:BenchAgentHarness   # NOOA's BenchAgent
+agent_kwargs: {turn_method: handle_batch}
 ```
 
-The requirements pin all three NOOA packages: `nooa`, `nooa-cli`, and `nooa-bench`. The CLI supplies executor
-support, and the benchmark package supplies the default BenchAgent. Gym's server installation uses this same
-requirements file.
+An agent needs a constructor that takes `llm`, and an `async def solve(self, task: str)` method; to take a task's
+images as well, `solve(self, task: str, attachments=None)`. The constructor also
+receives `run_command` (a shell into the task workspace) and `workdir` when it names them.
 
-## Embedded CodeAct scope
+- **`AtomHarness`** runs under Atom's benchmark policy when `agent_kwargs` carries `benchmark_policy`,
+  `experimental_done_reflection` and `benchmark_allow_session_titles`. The policy receipt is written next to the
+  result.
 
-Embedded CodeAct persists for the duration of one invocation. `execute_python` is not computation-only: it can
-read and modify files, start processes, use the network, and change other node state. Embedded mode provides no
-sandbox protection. Only injected resource methods are Gym/verifier-observable and authoritative; direct CodeAct
-side effects belong to NOOA and are not reliably visible to verification or replay. The trajectory distinguishes
-the outer `execute_python` call from nested resource calls.
+- **The final text.** A NOOA task agent ends with a structured `TaskResult`, not a message. The rollout's last
+  assistant message is that result's `value` (the exact output the task asked for), or its `report` when `value`
+  is empty, so a verifier that grades the final text finds the answer. A plain agent's text answer is used as it is.
 
-## Atom
+### Choosing the NOOA version and the agent's repository
 
-Atom (`nooa_atom.gym:AtomHarness`, installed from the same NOOA revision) runs through this adapter in place of the
-bench agent. Three settings on the agent instance select it: the agent class, the invocation adapter
-(`atom_adapter.invoke_atom`, which hands the latest user message to Atom's session and returns its `TaskResult`), and
-Atom's root turn method, `handle_batch` (one agent, unattended) or `handle_orchestrate` (the root may delegate to child
-sessions). `configs/nooa_atom_agent.yaml` sets the three on an agent instance, and `benchmarks/<bench>/atom.yaml`
-(Terminal-Bench 2.1, SWE-bench Pro) applies them to that benchmark's NOOA binding, so a run is one config:
+By default the sandbox runs the NOOA this agent server has installed (the commit in `pyproject.toml`). A run can
+name another commit, and a second repository that holds the agent. Sandboxed mode only.
 
-```bash
-gym eval run --config benchmarks/terminal_bench_2_1/atom.yaml \
-  ++agent.responses_api_agents.nooa_agent.context_window=1048576 \
-  ++agent.responses_api_agents.nooa_agent.max_output_tokens=131072 \
-  ++agent.responses_api_agents.nooa_agent.temperature=1.0 \
-  ++agent.responses_api_agents.nooa_agent.top_p=0.95 \
-  ++agent.responses_api_agents.nooa_agent.reasoning_effort=none \
-  '++agent.responses_api_agents.nooa_agent.media_inputs=[]'
-  # optional: ++agent.responses_api_agents.nooa_agent.nooa.init_kwargs.render_config.live_context.kind=dynamic
+```yaml
+# 1. A NOOA commit, and an agent in it.
+nooa_source: {commit: 0123456789abcdef0123456789abcdef01234567}   # repository: defaults to NOOA's
+agent: nooa_atom.gym:AtomHarness
+agent_kwargs: {turn_method: handle_batch}
+
+# 2. A NOOA commit, a second repository at its own commit, and an agent in that repository.
+nooa_source: {commit: 0123456789abcdef0123456789abcdef01234567}
+agent_sources:
+  - repository: https://github.com/example/my-agents
+    commit: 89abcdef0123456789abcdef0123456789abcdef
+    packages: [""]              # folders with a pyproject.toml to install; "" is the repository root
+    import_paths: [experiments]  # folders put on the import path as they are (loose files)
+agent: my_agents.solver:Solver
 ```
 
-The six `++agent...` overrides describe the policy model (see [Policy model settings](#policy-model-settings)); the
-values shown are GLM 5.3's. The same three Atom settings as command-line overrides, on a binding whose agent instance
-is named `agent`:
-
-```bash
-gym eval run --config benchmarks/terminal_bench_2_1/nooa.yaml \
-  ++agent.responses_api_agents.nooa_agent.nooa.agent_class=nooa_atom.gym:AtomHarness \
-  ++agent.responses_api_agents.nooa_agent.nooa.invocation_adapter=responses_api_agents.nooa_agent.atom_adapter:invoke_atom \
-  ++agent.responses_api_agents.nooa_agent.nooa.init_kwargs.turn_method=handle_batch \
-  <the six policy model settings as above>
-  # optional: ++agent.responses_api_agents.nooa_agent.nooa.init_kwargs.render_config.live_context.kind=dynamic
-```
-
-Atom's session wraps a strategy failure in `TurnFailedError`; the adapter re-raises the wrapped error so the runner's
-termination policy sees the same CodeAct stops and model rejections it sees from any other NOOA agent. Gym resource
-tools are bound on the harness class, not on Atom's session agent.
-
-The response ID names the last served model response from the root agent. A later child or summary call does not
-replace it. Responses contain the captured model actions only. Atom's structured Python return is retained
-internally and is not appended as an assistant message. Text verifiers therefore receive model output, not the
-structured return value; a pairing that requires that return value is not supported by this adapter.
-
-NOOA at or above the pinned revision records live context (`<context>`: to-do list, locals, workspace state) as
-`LiveContextSnapshot` events in the message history when `RenderConfig.live_context` is `append` (NOOA's default:
-a snapshot every 5 turns, only when the content changed). Each model request is then a prefix-extension of the one
-before it, so token capture links consecutive calls without any bridge-side replay of earlier requests. The policy is
-set per run on the NOOA agent, for `AtomHarness` and `BenchAgent` alike:
-
-```bash
-++agent.responses_api_agents.nooa_agent.nooa.init_kwargs.render_config.live_context.kind=dynamic|off|append
-++agent.responses_api_agents.nooa_agent.nooa.init_kwargs.render_config.live_context.every_n_turns=5
-```
-
-`dynamic` regenerates the context block on every call (NOOA's behaviour before this pin; each request rewrites the
-prompt suffix), `off` sends none, and `append` records it in history as above. Evaluations that are compared with
-earlier `dynamic` runs set `dynamic` explicitly. Benchmark `instructions` and leading system/developer text precede
-NOOA's own prompt on every model request, including wrapper and child calls. Atom's `solve()` receives the user task
-separately. Non-text system/developer instructions are rejected explicitly.
-
-## Benchmark policy
-
-The Atom benchmark configs (`benchmarks/<bench>/atom.yaml`) run Atom under NOOA's benchmark policy
-`no_reflection_no_titles_v1`: their `init_kwargs` set `benchmark_policy: no_reflection_no_titles_v1`,
-`experimental_done_reflection: false` and `benchmark_allow_session_titles: false`. Atom's harness then binds a policy
-guard to Gym's model client (`GymResponsesLLM.bind_episode_policy`). The guard refuses done-reflection, session-title
-generation and session renames: a refused model call is never sent to the model server and is not charged to the
-policy-call budget, and the guard also checks each request just before it is sent.
-
-The runner owns the guard's receipt file: it writes a fresh JSON file per rollout,
-`<artifacts_dir>/embedded/<rollout_id>-<id>.atom-policy.json` for embedded runs, or a new temporary directory
-when there is no trace directory (sandboxed runs today). A configured `init_kwargs.benchmark_policy_path` is refused.
-After the invocation the runner reads the final receipt and logs its verdict and path at INFO. An embedded run keeps
-the receipt under `artifacts_dir`; a sandboxed run keeps it only until the sandbox closes and does not export the
-receipt to the agent server. A missing receipt or any verdict other than `pass` fails an otherwise successful rollout,
-naming the violation codes (for example `Atom benchmark policy verdict 'fail': reflection`). A rollout that already failed or
-stopped keeps its own cause.
-
-Workspace trust is on by default under the policy: the benchmark chose the workspace, and the home folder and `/`
-are never trusted. This default and the receipt's `inputs` field come from NOOA PR #716, included in the current pin.
+- A commit is the full 40-character id. A branch or tag is refused: two runs of one config must run the same code.
+- Gym builds the sandbox's Python environment for these commits on this host, once per set of commits, and
+  installs it in each sandbox. The sandbox needs no network; this host must be able to fetch the repositories
+  (for a private one, with this host's own Git credentials, never in the config).
+- The dependencies of a chosen commit may differ from this server's, so they are not held to this server's
+  versions. They are resolved when the environment is built. For a repeatable build give `runtime_constraints`
+  (requirement lines, for example a `uv pip compile` lock).
+- `import_paths` folders are fetched on this host and copied into the sandbox for each session. They go at the
+  end of the import path: a module in them never replaces one of Python's or NOOA's.
+- What must fit: the NOOA commit must hold NOOA's Gym worker (`nooa_bench.gym_worker`) and read payload version
+  1; the second repository must work with that NOOA. A class that does not import fails the rollout at its
+  start, with the worker's error in the failure, never as a score of 0.
+- This server reads the worker's result with its own NOOA. Fields a newer worker adds are ignored; a result
+  that lacks a field this server needs is refused with a message that says the versions do not fit.
 
 ## Policy model settings
 
-The agent server declares the policy model as NOOA must know it, and refuses to start without every value: a run
-evaluates a model it has described, never one the adapter guesses at. The shipped configs leave these keys mandatory
-(`???`), so a benchmark config, an Eval Factory fragment or `++agent.responses_api_agents.nooa_agent.<key>=<value>`
-overrides must set them before the config resolves. Every command that resolves the config needs them, not only
-`gym eval run`: `gym eval prepare` and `gym eval plan` refuse the same unset values, so a submitted job passes the
-six overrides to its prepare step as well.
+The agent refuses to start unless the run declares the policy model: a run evaluates a model it has described, never
+one the agent guesses at. The shipped config leaves all six keys mandatory (`???`), with the same names and meanings as
+`nooa_agent`. Set them in the run's config or as
+`++<instance>.responses_api_agents.nooa_agent.<key>=<value>` overrides; every command that resolves the config
+needs them, `gym eval prepare` included.
 
 | Key | Meaning | On every model call |
 | --- | --- | --- |
-| `context_window` | served context window in tokens | NOOA's context planner budget |
-| `max_output_tokens` | reply cap | `max_output_tokens`, unless the benchmark request caps the reply itself |
-| `temperature`, `top_p` | sampling | sent unless the benchmark request sets them |
-| `reasoning_effort` | `none`, `minimal`, `low`, `medium`, `high` or `max` | `reasoning.effort`, unless the request sets `reasoning`; `none` sends nothing |
-| `media_inputs` | media the model accepts: `image`, `audio`, `video`, `pdf`; `[]` is text only | media the model does not accept is replaced with NOOA's short note before the request is built |
+| `context_window` | served context window in tokens | NOOA's context planner budget; not sent |
+| `max_output_tokens` | reply cap | sent, unless the benchmark request caps the reply itself |
+| `temperature`, `top_p` | sampling | sent, unless the benchmark request sets them |
+| `reasoning_effort` | `none`, `minimal`, `low`, `medium`, `high` or `max` | sent as `reasoning.effort`, unless the request sets `reasoning`; `none` sends nothing |
+| `media_inputs` | media the model accepts: `image`, `pdf`; `[]` is text only | NOOA replaces other media with a short note |
 
-A benchmark's own `responses_create_params` (temperature, top_p, max_output_tokens, reasoning) win over the declared
-values, so Gym's run settings keep their meaning. For GLM 5.3 served by vLLM that is, for example,
-`context_window: 1048576`, `max_output_tokens: 131072`, `temperature: 1.0`, `top_p: 0.95`, `reasoning_effort: none`
-(thinking is set on the model server) and `media_inputs: []`.
+### Images
 
-## Sandboxed execution
+- **An image the agent looks at itself** (Atom's `show()`) reaches the model as an `input_image` part when
+  `media_inputs` lists `image`; otherwise NOOA replaces it with a short note.
+- **An image in the task's own user message** is decoded with Gym's shared helper
+  (`nemo_gym.core.split_text_and_media`), written into the sandbox (`stage_media`) and handed to NOOA's worker, which
+  passes it to the agent's entry point as an `attachments` argument. The model sees it in the first request, with
+  the task: the shell agent attaches it to its first message, Atom's harnesses place it just before the task.
+- **Refused with a 422, never dropped:** an image when the run does not declare `image` in `media_inputs`; a remote
+  URL or file id (only inline base64 data is taken, as for every Gym harness); media in a system or developer
+  message; data that is not PNG, JPEG, GIF or WebP. An agent class whose entry point has no `attachments`
+  parameter fails the rollout for a task with images.
+- Audio, video and documents in the task are not supported.
 
-`nooa.execution_mode: sandboxed` borrows the task sandbox supplied by Resources when present. Otherwise it creates a
-sandbox using `sandbox_provider` and `sandbox_config` (including the task image); absent either a borrowed sandbox or
-a configured provider, seeding fails before inference. NOOA closes its worker and disconnects from borrowed sandboxes;
-Resources owns their teardown. NOOA stops its own sandboxes, including after failed or cancelled runtime setup.
+## Execution modes
 
-`network_access` controls agent-owned sandboxes: `inherit` keeps provider defaults, `model_only` allows the model
-host, and `model_and_tools` also allows the tool hosts of direct HTTP grants. Restricted modes require an offline runtime bundle
-and a provider that enforces network policies. Required tool grants blocked by `model_only`, conflicting explicit
-network policies, unsupported providers and restricted settings on borrowed sandboxes are rejected before creation.
+| Mode | Where NOOA runs | Shell commands |
+|---|---|---|
+| `embedded` | In the agent server's process | Through Gym's sandbox `exec` |
+| `sandboxed` | In the task sandbox, as `python -m nooa_bench.gym_worker` on NOOA's private runtime | Locally in the sandbox |
 
-NOOA accepts at most one direct HTTP tool grant. Required MCP grants are rejected; optional MCP grants are
-ignored, so an optional direct HTTP alternative still works. Atom pairings that require MCP tools are unsupported.
-MCP support is deferred until both the generic NOOA and Atom paths can use NeMo Gym's shared aiohttp transport.
-No HTTPX transport exception is introduced. Existing MCP support in other NeMo Gym harnesses is unchanged.
+Embedded mode is for an agent that takes this server's shell (`ShellAgent`). An agent with a shell of its own
+(Atom, BenchAgent) would run the model's commands in this server's process, on this host, and never touch the
+sandbox. NOOA refuses that combination. `embedded_local_shell: true` lifts the refusal; set it only where this host
+is the place the task may act in, as in the conformance suite, whose sandbox is the host. Run Atom and BenchAgent in
+`sandboxed` mode, the default.
 
-When `runtime_wheelhouse` is supplied, its wheels, Python archive, source identity and platform define the worker
-runtime. The controller uses the bundle directly and needs neither Git nor a checkout. It validates the bundle's
-existing platform, glibc and artifact digests and keeps the source-plus-wheel identity in the runtime path. Supplying
-a bundle does not update its worker code from the controller: prepare a new bundle to adopt worker source changes.
+Both modes build the same payload and run the same NOOA code (`nooa_bench.gym_worker.run_payload`). Both need a
+sandbox for the task workspace; for a run on one machine, configure Gym's local provider with the workspace as its
+working directory.
 
-Without a supplied bundle, the runtime packages the launching Gym checkout with its unchanged root `pyproject.toml`
-and full core dependency set. Tracked package source and assets are copied with their current contents; untracked
-files, Git metadata and caches are excluded. This source-building path still requires Git and a checkout. Both paths
-install into NOOA's private Python, leaving the task's Python environment unchanged.
-Agent and resource sessions use Gym's existing `single_agent_turn` environment. Agent close returns the evidence and final
-Resources cookies before verification; Resources closes its sandbox afterward.
+Sampling settings (temperature, output limit, reasoning) are not agent settings on this path: they belong to the
+policy model server.
 
-`sandbox_runner_timeout_seconds` sets a finite worker ceiling (default: 21420 seconds). Request metadata
-`agent_timeout_sec` can shorten that ceiling. This is separate from the environment's episode timeout;
-a longer episode timeout does not extend the worker ceiling. The default worker ceiling is below the
-default 21600-second episode timeout. The episode budget covers seeding, runtime installation, agent execution,
-agent close, and verification, while the worker ceiling starts after seeding. The episode deadline can therefore
-fire first. Final cleanup runs after the episode deadline under its own `cleanup_timeout_seconds` budget per callback.
-`session_close_timeout_seconds` budgets each cleanup/capture phase and the remaining activation join
-(default: 30 seconds per phase). Both settings must be positive and finite.
+In sandboxed mode Gym's shared `SandboxPythonRuntime` builds the runtime on the agent server host for the sandbox's
+architecture and C library, and installs it at seed: a pinned CPython plus the NOOA packages this server runs. The
+sandbox needs no network and no Python of its own. Set `runtime_python` to use an interpreter that is already there.
+The build ignores uv workspace sources (`UV_NO_SOURCES=1`), so a NOOA installed from a local checkout is
+copied into the runtime and not linked back to the checkout, which a remote sandbox cannot see.
+The cache key of a runtime built from a local checkout includes the checkout's commit and uncommitted changes,
+so an edit to NOOA builds a new runtime.
+Built on an aarch64 host for x86_64 glibc and x86_64 musl in about 30 seconds each. aarch64 musl does not build:
+`tree-sitter-typescript`, which `nooa-cli[ast]` needs, publishes no wheel for it.
 
-See [NOOA sessions and SWE-bench Pro](../../fern/versions/latest/pages/evaluation-tutorials/nooa-swe-bench-pro.mdx)
-for setup, recipes, service lifecycle and observation limits.
+## Environment tools
 
-Borrowed mode requires a provider supporting `AsyncSandbox.connect`. The Gym model server address must be reachable from inside
-the task sandbox: configure `use_absolute_ip` / `default_host` for the deployment instead of a controller-only
-loopback address. Harbor runs (`gym eval run <target> --agent <name>`) set `use_absolute_ip` for the model server
-automatically, so this applies only outside Harbor. Runtime packaging runs in a thread so seeding does not block
-other agent requests.
+A resources server's tools reach the agent as direct HTTP tool grants. The worker turns them into one NOOA skill, a
+method per tool:
 
-Close raises if the worker stop is unconfirmed or the remaining activation cannot be joined within its budget;
-the session stays available for a close retry. The bounded join also applies to embedded mode. An activation
-interrupted by session close returns HTTP 409 to a caller whose request was not itself cancelled.
+- a tool-calling agent such as `ShellAgent` gets them as function tools;
+- a code-writing agent such as Atom calls them from its cells: `await self.task_tools.<tool>(...)`. The skill is
+  registered in Atom's Skills as `task_tools` and is active from the first turn. `agent_kwargs` chooses how the
+  model learns its API:
+  - `task_tools_presentation: prefix` (default): a `task_tools` context block lists each tool's signature and
+    description in every prompt.
+  - `task_tools_presentation: index`: one line in every prompt names the skill and its tools and says how to read
+    the API.
+  - `task_tools_presentation: skill`: the prompt only names `task_tools` among the active skills; the agent reads
+    the API with `self.skills.doc('task_tools')`.
+  - `task_tools_presentation: deferred`: the skill is not active and not named. The prompt says that the task
+    provides tools and that `self.skills.search(...)` finds them.
 
-### NOOA trace files
+The tool schemas come from the task row's `responses_create_params.tools`. The agent accepts at most one direct HTTP
+tool grant per rollout, so the tools must come from one resources server, and the environment server needs
+`resources_tool_transports: ["direct_http"]`.
 
-Every rollout keeps a NOOA trace: the worker routes NOOA's OpenTelemetry spans and message journal to one JSONL
-file per NOOA session (an Atom root and its children are separate sessions) and joins them into `traces.jsonl`
-beside `result.json` before the result is published. The runner copies that file to
-`<artifacts_dir>/<rollout_id>/traces.jsonl` on the agent server host (`artifacts_dir` defaults to
-`nooa-artifacts/`, gitignored). The journal records, for each model call, the exact messages sent and the reply
-received as content-addressed blocks, plus the Gym response id, so any call in the rollout record can be
-reconstructed from the trace of the rollout named by its `rollout_id`; `nooa import-traces` loads the file into
-NOOA's viewer as is. Gym's rollout record remains the evidence that grading, export and training use. A worker
-that dies before flushing leaves no file: the rollout is collected as usual and its observations carry a
-`trace_unavailable` gap. Embedded runs enable the same exporter once in the agent server process and write under
-`<artifacts_dir>/embedded/`.
+Under Atom's benchmark policy the receipt names the tools. A tool that cannot be bound is refused, never dropped.
 
+### MCP servers
 
-## Sandbox worker supervision
+An MCP server granted to the rollout (an `mcp` tool access, for example a Harbor task's
+`[[environment.mcp_servers]]` with `task_mcp_grants` on) reaches the agent under the server's own name, because a
+task's instructions refer to its servers by name:
 
-`sandbox_runner_timeout_seconds` bounds the worker execution budget; task metadata can shorten it. Exhausting that
-budget ends the rollout where it stands: the last checkpoint is returned as an `incomplete` response with termination
-reason `timeout_exceeded`, and the benchmark grades it (Terminal-Bench scores it as a miss). It is never retried as a
-model or provider outage. A worker that leaves no checkpoint at all raises a terminal `agent_timeout` failure instead,
-which Gym records without retrying.
-Partial checkpoints remain available for failure inspection; they never authorize grading. Transient artifact
-transfer failures receive one retry within the existing capture deadline. Worker startup and supervisor failures
-retain up to 2,000 characters of output-log diagnostics after artifact capture.
+- Atom connects it through its own MCP support and calls it as `await self.<server>.<tool>(...)`.
+- Any other NOOA agent gets it as `agent.<server>`, and a tool-calling agent such as `ShellAgent` also gets each
+  tool as the function `mcp__<server>__<tool>`, the name Claude Code and Codex give an MCP tool.
+
+A `-` in the name is read as `_`. A name that cannot be an attribute, two names that would be the same attribute,
+and a name the agent already uses are refused, not renamed. A required server that does not connect fails the
+rollout; an optional one is left out with a warning. Only streamable-HTTP servers can be granted, which is Gym's
+rule.
+
+### A Harbor task's own MCP servers and skills
+
+A Harbor task can declare `[[environment.mcp_servers]]` and `skills_dir`. The `harbor` environment server leaves
+them in `/tmp/.nemo-gym/task.json` in the sandbox. In sandboxed mode this agent declares
+`supports_task_tool_context`, reads that file at seed, and hands the task's servers to NOOA's worker with the
+grants, under the same naming rules:
+
+- a server given by address (`sse` or `streamable-http`) is connected from inside the sandbox;
+- a `stdio` server is started by the worker as the task's command, inside the sandbox;
+- every task server is required: one that does not connect or start fails the rollout;
+- a server the environment server also granted keeps its grant;
+- `skills_dir` is named at the end of the task text ("Task skills are in ... Read the relevant SKILL.md files."),
+  as `mini_swe_agent` does. NOOA has no loader for `SKILL.md` folders.
+
+A declaration NOOA cannot be given refuses the seed with HTTP 422: no name, a name that cannot be an attribute or
+that two servers would share, no address or command, an unknown transport, a `skills_dir` that is not an absolute
+path. A file that cannot be read fails the seed, rather than run the task without its tools. Embedded mode does
+not declare the capability: there NOOA runs in this server's process, and a task's command would run on this
+host.
+
+This needs a NOOA with labs-OO-Agents#774 in the sandbox: before it, NOOA's worker takes servers given by address
+only, and Atom takes `streamable-http` only. With an older NOOA such a task fails at the start of the rollout
+with the worker's refusal.
+
+## What Gym gets back
+
+- **Model calls:** every call goes to Gym's model server with the rollout's session header, so Gym's capture is the
+  record. The response carries the root agent's last completed response id.
+- **Tool calls:** one observation per tool call or code cell. A cell's output is the result the model was shown.
+- **Context compaction:** one `ContextCompactionObservation` per collapse of an agent's history: a summarizer's
+  (linked to its helper model call, which is not a policy turn), the agent's own `self.events.collapse()`, or a runtime
+  policy.
+- **Training tokens:** with `token_id_capture: true` on this agent and capture enabled for the run, every policy
+  call goes to the model server under the rollout's training prefix, and the agent returns its output without
+  token ids, so Gym rebuilds the verified chain of calls from its own records. Checked by
+  `tests/test_training_capture.py` against a fake engine behind the real `vllm_model` server: one chain,
+  delivered whole, in both modes.
+  - A model that thinks needs two settings, or every call becomes its own chain and the rollout is masked:
+    `replay_reasoning: true` on this agent, so NOOA sends earlier thinking back, and a chat template that keeps
+    it. Atom's cell outputs are user messages, and templates such as Nemotron 3.5's drop the thinking of every
+    assistant turn before the last user message; for that template set
+    `chat_template_kwargs: {truncate_history_thinking: false}` on the `vllm_model` server. Checked against a real
+    vLLM server: 0 of 40 links held without the two settings, 25 of 25 with them.
+  - A rollout that compacts its history is masked by Gym's local rebuild: after a collapse the next request no
+    longer continues the call before it. Training through a collapse needs the framework-owned
+    `source_history` mode.
+- **Failures:** a run that ends on a refused model request reports `model_request_error` with the upstream status.
+- **NOOA's own trace, for debugging:** with `artifacts_dir` set, a sandboxed rollout's trace files are copied to
+  `<artifacts_dir>/<rollout_id>/traces/` (OTLP JSONL; ATIF with `artifact_atif: true`). A failed copy is recorded as
+  the gap `trace_artifacts_unavailable` and does not fail the rollout.
+  Set it for any run you may need to examine afterwards: without it nothing of NOOA's own records leaves the
+  sandbox, and Gym destroys the sandbox when the task ends. One line in the run's config, under this agent:
+  `artifacts_dir: /path/on/this/host/artifacts`.
+- **Atom's session database:** `artifact_sessions: true` (with `artifacts_dir`, sandboxed mode) also keeps the
+  agent's session records, as `<artifacts_dir>/<rollout_id>/sessions/`. It is for an agent whose constructor takes
+  `sessions_dir`, as `nooa_atom.gym:AtomHarness` does. Without it Atom keeps the database in a temporary folder of
+  the sandbox and removes it when the task ends.
+
+## Setup
+
+- Python 3.13.14 or later, and uv 0.13.4 or later.
+- `uv sync --no-dev` in this directory builds the environment from `pyproject.toml` and `uv.lock`. The lock keeps
+  fastapi 0.165.0 with OpenTelemetry 1.45.2; fastapi 0.165.1 with OpenTelemetry 1.46 fails at request time.
+- A resources server that lives in another uv workspace needs its own `uv.toml`, because that workspace's
+  `exclude-newer` setting breaks Gym's install.
+- The worker this agent starts is NOOA's own (`nooa_bench.gym_worker`). The pin in `pyproject.toml` names the NOOA
+  commit that carries it; today that is the head of NVIDIA-NeMo/labs-OO-Agents#754 (checkpoints after every model call, and the payload version), which is not merged; the worker itself (#742) is on NOOA's main branch.
+- To develop against a local NOOA checkout, install all four NOOA packages from that one checkout over the pinned
+  ones, in `.venv-host` and in the environment Gym builds for the server (`.venv`): a runtime cannot mix a `nooa`
+  pinned to a commit with a local `nooa-bench`.
+
+  ```bash
+  uv pip install --python .venv-host/bin/python --no-deps -e <labs-OO-Agents> \
+      -e <labs-OO-Agents>/packages/nooa-cli -e <labs-OO-Agents>/packages/nooa-bench \
+      -e <labs-OO-Agents>/packages/nooa-atom
+  ```
+
+## Checks
+
+```bash
+# unit tests (test_budget_stop.py runs the worker under Gym's real process supervisor; Linux only, about 90 s)
+.venv-host/bin/python -m pytest responses_api_agents/nooa_agent/tests
+
+# conformance, from the repository root; use a new output directory each time
+.venv-host/bin/python -m scripts.run_harness_conformance --harness nooa_thin --gate-tier P1 --output <new dir>
+NOOA_THIN_CONFORMANCE_AGENT=atom        ...   # Atom
+NOOA_THIN_CONFORMANCE_AGENT=atom_tools  ...   # Atom with only the environment's HTTP tool
+NOOA_THIN_CONFORMANCE_MODE=sandboxed    ...   # NOOA's worker in the task sandbox, under Gym's supervisor
+```
+
+Each of the three agents passes all nine scenarios at gate P1 in both modes (690 checks per run). In the suite the
+sandbox is Gym's local provider, so sandboxed mode there uses the host's Python by default;
+`NOOA_THIN_CONFORMANCE_RUNTIME=staged` makes the agent build and install NOOA's runtime instead.
+
+## Not done yet
+
+- A Harbor task's own MCP servers and skills: unit-tested here and in NOOA (a real stdio server through the
+  worker and through Atom), not yet run on a Harbor task in a remote sandbox. A call the model's code makes to a
+  task server is recorded as part of the Python cell that made it, not as a tool call of its own.
+
+- Task images: 20 BabyVision tasks ran with Atom in remote sandboxes with the picture in every first model request
+  (`benchmarks/babyvision_opencode_question_only/nooa_thin.yaml`). That run used a plain Python sandbox image and a
+  hub model as judge, so its score is not comparable with the OpenCode pairing of that benchmark.
+- The comparison against `nooa_agent` is 20 rollouts per side on ten Terminal-Bench 2.1 tasks; the full
+  qualification has not been run.
+- On Gym main the OpenSandbox provider denies outbound network by default. The Terminal-Bench verifiers install
+  their tools from the network, so a run needs `sandbox.opensandbox.create.network_rule: inherit` or an allowed-hosts
+  list until the benchmark's config provides one.
+- The result file stores every request body, so it grows with the square of the rollout's length.
+- Training capture has run against one real model (Nemotron 3.5 Lightning 30B on vLLM 0.26). Each other
+  model's chat template has to be checked the same way before training on it.
