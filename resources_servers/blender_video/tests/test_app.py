@@ -14,7 +14,9 @@ import numpy as np
 import pytest
 from PIL import Image
 
+from nemo_gym.core import EpisodeId
 from nemo_gym.sandbox import create_provider
+from nemo_gym.server_runtime import BaseSeedSessionRequest, ResourcesCloseSessionRequest, ResourcesSessionLostError
 from resources_servers.blender_video import app as bv
 from resources_servers.blender_video.reward import frame_reward, rollout_reward
 from resources_servers.blender_video.task_data import TaskData
@@ -117,6 +119,7 @@ class FakeSandbox:
     setup_code = 0
     boxes: list = []
     started = stopped = failed_stops = 0
+    held = gate = None  # events: the candidate's run is reached, and is let through
 
     def __init__(self, provider, spec):
         self.spec, self.commands, self.downloads = spec, [], []
@@ -134,6 +137,9 @@ class FakeSandbox:
             return SimpleNamespace(return_code=0 if FakeSandbox.scene_saved else 1, error_type=None)
         if not command.startswith("timeout "):
             return SimpleNamespace(return_code=0, error_type=None, stdout="", stderr="")
+        if FakeSandbox.gate is not None:
+            FakeSandbox.held.set()
+            await FakeSandbox.gate.wait()
         code, err = FakeSandbox.plan.pop(0)
         return SimpleNamespace(return_code=code, error_type=err, stdout="KeyError: 'Specular'\nquit", stderr="")
 
@@ -167,6 +173,7 @@ def make_server(monkeypatch, tmp_path):
     monkeypatch.setattr(bv, "get_global_config_dict", lambda: {})
     monkeypatch.setattr(bv, "resolve_provider_config", lambda p, g: {"opensandbox": {}})
     monkeypatch.setattr(bv, "create_provider", lambda config: FakeProvider())
+    FakeSandbox.gate = None
     FakeSandbox.boxes, FakeSandbox.scene_saved, FakeSandbox.failed_stops = [], True, 0
     FakeSandbox.scene, FakeSandbox.setup_code = b"BLENDER-v405", 0
     monkeypatch.setattr(bv, "resolve_provider_metadata", lambda p, g: {})
@@ -243,8 +250,14 @@ def plain_grading(monkeypatch):
     monkeypatch.setattr(bv, "BlenderVideoResponse", FakeResponse)
 
 
-def request(session_id="s1"):
-    return SimpleNamespace(session={bv.SESSION_ID_KEY: session_id})
+def request(session_id="s1", call_id=None):
+    return SimpleNamespace(
+        session={bv.SESSION_ID_KEY: session_id}, headers={bv.TOOL_CALL_ID_HEADER: call_id} if call_id else {}
+    )
+
+
+def seed(server, session_id="s1"):
+    asyncio.run(server.seed_session(BaseSeedSessionRequest(), request=request(session_id)))
 
 
 def run(server, b):
@@ -403,6 +416,7 @@ def test_providers_without_a_no_network_rule_are_refused(monkeypatch, tmp_path):
 
 def test_run_script_tool_and_fallback_grade(monkeypatch, tmp_path):
     server, task = make_server(monkeypatch, tmp_path)
+    seed(server)
     FakeSandbox.started = FakeSandbox.stopped = 0
     call = lambda code: asyncio.run(server.run_script(request(), bv.RunScriptRequest(code=code)))
     FakeSandbox.plan = [(None, "timeout"), (3, None), (0, None), (0, None)]
@@ -418,12 +432,13 @@ def test_run_script_tool_and_fallback_grade(monkeypatch, tmp_path):
     b.response.output.insert(0, tool)
     FakeSandbox.plan = [(0, None), (0, None)]
     r = run(server, b)
-    assert r.reward == pytest.approx(1.0) and r.script == "import bpy" and server._runs == {}
+    assert r.reward == pytest.approx(1.0) and r.script == "import bpy" and server._runs == server._calls == {}
 
 
 def test_overlapping_run_script_calls_share_one_budget(monkeypatch, tmp_path):
     server, _ = make_server(monkeypatch, tmp_path)
     server.config.max_script_runs = 1
+    seed(server)
 
     async def five_calls():
         calls = [server.run_script(request(), bv.RunScriptRequest(code="import bpy")) for _ in range(5)]
@@ -432,6 +447,52 @@ def test_overlapping_run_script_calls_share_one_budget(monkeypatch, tmp_path):
     FakeSandbox.plan = [(0, None), (0, None)]
     statuses = asyncio.run(five_calls())
     assert sorted(statuses) == ["no_tries_left"] * 4 + ["rendered"] and len(FakeSandbox.boxes) == 2
+
+
+def test_a_resent_call_joins_the_first_without_using_a_try(monkeypatch, tmp_path):
+    """An agent resends a call whose connection dropped under the same tool call ID: during the run or after it, the
+    resend gets the first call's result without another run or try."""
+    server, _ = make_server(monkeypatch, tmp_path)
+    server.config.max_script_runs = 1
+    seed(server)
+
+    def calls(*ids):
+        async def together():
+            script = bv.RunScriptRequest(code="import bpy")
+            return await asyncio.gather(*(server.run_script(request(call_id=i), script) for i in ids))
+
+        return asyncio.run(together())
+
+    FakeSandbox.plan = [(0, None), (0, None)]
+    first, resent = calls("c1", "c1")
+    assert first.status == "rendered" and resent == first and calls("c1") == [first]
+    assert calls("c2")[0].status == "no_tries_left" and len(FakeSandbox.boxes) == 2
+
+
+def test_closing_the_session_stops_its_run_script(monkeypatch, tmp_path):
+    """A close during the build cancels the call: its sandbox stops, no second sandbox starts, the session's tries are
+    dropped, and its later calls and verify are refused as lost."""
+    server, task = make_server(monkeypatch, tmp_path)
+    FakeSandbox.started = FakeSandbox.stopped = 0
+    seed(server)
+    close = ResourcesCloseSessionRequest(resources_session_id="s1", episode_id=EpisodeId(rollout_id="r1"))
+
+    async def close_during_build():
+        FakeSandbox.held, FakeSandbox.gate = asyncio.Event(), asyncio.Event()
+        call = asyncio.create_task(server.run_script(request(), bv.RunScriptRequest(code="import bpy")))
+        await FakeSandbox.held.wait()
+        await server.close_resources_session(close)
+        with pytest.raises(ResourcesSessionLostError):
+            await call
+
+    FakeSandbox.plan = [(0, None), (0, None)]
+    asyncio.run(close_during_build())
+    assert len(FakeSandbox.boxes) == FakeSandbox.started == FakeSandbox.stopped == 1 and len(FakeSandbox.plan) == 2
+    assert server._calls == server._runs == {}
+    FakeSandbox.gate = None
+    with pytest.raises(ResourcesSessionLostError):
+        asyncio.run(server.run_script(request(), bv.RunScriptRequest(code="import bpy")))
+    assert run(server, body(task, "```python\nimport bpy\n```")).mask_sample
 
 
 def test_tool_episodes_restart_after_a_checkpoint_restore(monkeypatch, tmp_path):

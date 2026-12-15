@@ -14,6 +14,7 @@ import shlex
 import shutil
 import tempfile
 import time
+import uuid
 from pathlib import Path, PurePosixPath
 from typing import Any, ClassVar, Literal, NamedTuple
 
@@ -33,12 +34,16 @@ from nemo_gym.sandbox import (
     resolve_provider_metadata,
 )
 from nemo_gym.server_runtime import (
+    TOOL_CALL_ID_HEADER,
     BaseResourcesServerConfig,
+    BaseSeedSessionRequest,
     BaseVerifyRequest,
     BaseVerifyResponse,
     CheckpointMode,
+    ResourcesSessionLostError,
     ReverifyMode,
     SimpleResourcesServer,
+    lost_session_verification,
     observe_programmatic_grading,
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
@@ -201,6 +206,8 @@ class BlenderVideoServer(SimpleResourcesServer):
     checkpoint_verify = "replay"
     config: BlenderVideoConfig
     _slots: asyncio.Semaphore = PrivateAttr()
+    # Per seeded session: its run_script calls by tool call ID, and the tries they used.
+    _calls: dict[str, dict[str, asyncio.Task[RunScriptResponse]]] = PrivateAttr(default_factory=dict)
     _runs: dict[str, int] = PrivateAttr(default_factory=dict)
     # Sandboxes whose stop failed, stopped again at shutdown (their ttl_s reclaims any that still fail).
     _unstopped: list[AsyncSandbox] = PrivateAttr(default_factory=list)
@@ -224,18 +231,44 @@ class BlenderVideoServer(SimpleResourcesServer):
         app.post("/run_script")(self.run_script)
         return app
 
+    def has_session_state(self, session_id: str) -> bool:
+        return session_id in self._calls
+
+    async def initialize_session_state(self, session_id: str, body: BaseSeedSessionRequest) -> None:
+        self._calls[session_id], self._runs[session_id] = {}, 0
+
+    async def release_session_state(self, session_id: str) -> None:
+        """Forget the session's tries and cancel its running calls, whose sandboxes stop on the way out."""
+        calls = self._calls.pop(session_id, {})
+        self._runs.pop(session_id, None)
+        for call in calls.values():
+            call.cancel()
+        await asyncio.gather(*calls.values(), return_exceptions=True)
+
     async def run_script(self, request: Request, body: RunScriptRequest) -> RunScriptResponse:
         session_id = request.session.get(SESSION_ID_KEY) or ""
-        used = self._runs.get(session_id, 0)
-        if used >= self.config.max_script_runs:
-            return RunScriptResponse(status="no_tries_left")
-        self._runs[session_id] = used + 1  # taken before the first await, so overlapping calls cannot exceed it
+        calls = self._calls.get(session_id)
+        if calls is None:
+            raise ResourcesSessionLostError("run_script for a session this server does not hold")
+        # An agent resends a call whose connection dropped under the same tool call ID: it joins the first call.
+        call_id = request.headers.get(TOOL_CALL_ID_HEADER) or uuid.uuid4().hex
+        if call_id not in calls:
+            if self._runs[session_id] >= self.config.max_script_runs:
+                return RunScriptResponse(status="no_tries_left")
+            self._runs[session_id] += 1  # taken before the first await, so overlapping calls cannot exceed it
+            calls[call_id] = asyncio.create_task(self._run_script(session_id, body.code))
+        try:
+            return await asyncio.shield(calls[call_id])
+        except asyncio.CancelledError:
+            if calls[call_id].cancelled():  # the session closed while the script ran
+                raise ResourcesSessionLostError("The session closed while run_script ran") from None
+            raise
+
+    async def _run_script(self, session_id: str, code: str) -> RunScriptResponse:
         async with self._slots:
             with tempfile.TemporaryDirectory(prefix="blender-run-") as d:
                 try:
-                    outcome = await self._render(
-                        TOOL_FRAMES, TOOL_WIDTH, TOOL_HEIGHT, TOOL_SAMPLES, body.code, Path(d), {}
-                    )
+                    outcome = await self._render(TOOL_FRAMES, TOOL_WIDTH, TOOL_HEIGHT, TOOL_SAMPLES, code, Path(d), {})
                 except InconclusiveRender as error:
                     logger.warning("Inconclusive run_script: %s", error)
                     if session_id in self._runs:
@@ -405,6 +438,17 @@ class BlenderVideoServer(SimpleResourcesServer):
         return BoxOutcome(None, 0, "", receipt)
 
     async def verify(self, request: Request, body: BlenderVideoRequest) -> BlenderVideoResponse:
+        """Grade the final script. The grade reads only the request, so an unseeded verify and a retry are graded
+        too, and a verify after the session closed is masked."""
+        session_id = request.session.get(SESSION_ID_KEY) or ""
+        async with self.verifying(session_id, allow_missing=True) as verification:
+            if verification.is_lost:
+                lost = lost_session_verification("The episode's session already closed")
+                return BlenderVideoResponse(**(body.model_dump() | {"task_id": body.task.task_id} | lost))
+            verification.retain(None)
+            return await self._grade(body)
+
+    async def _grade(self, body: BlenderVideoRequest) -> BlenderVideoResponse:
         task = body.task
         result = BlenderVideoResponse(
             **(body.model_dump() | {"reward": 0.0, "task_id": task.task_id, "mask_sample": False})
@@ -412,7 +456,6 @@ class BlenderVideoServer(SimpleResourcesServer):
         # The final reply is the last assistant message (with the tool, earlier messages precede tool calls).
         messages = [item for item in body.response.output if item.type == "message" and item.role == "assistant"]
         text = "".join(c.text for c in (messages[-1].content if messages else []) if c.type == "output_text")
-        self._runs.pop(request.session.get(SESSION_ID_KEY) or "", None)
         try:
             if body.response.status == "incomplete":
                 raise ValueError("Generation exhausted its budget")

@@ -7,8 +7,8 @@
 <script src="fonts.js"></script><script src="excalidraw-utils.min.js"></script><script src="inkvis.js"></script><script src="scene.js"></script></head>
 <body><div id="status">PENDING</div><pre id="png" hidden></pre><pre id="txt" hidden></pre><canvas id="out"></canvas>
 <script>
-// Text elements measured for the text term, at most this many; the rest do not count.
-const MAX_TEXT = 150;
+// Words measured for the text term, at most this many; the rest do not count.
+const MAX_WORDS = 150;
 (async () => {
   const status = document.getElementById("status");
   try {
@@ -21,10 +21,11 @@ const MAX_TEXT = 150;
     // @excalidraw/utils 0.1.2 draws no text without a measured baseline, so a missing width, height or baseline gets
     // the value Excalidraw's editor would store.
     const FAMILY = { 1: "Virgil", 2: "Helvetica", 3: "Cascadia" };
+    const font = (e) => `${e.fontSize}px ${FAMILY[e.fontFamily] ? FAMILY[e.fontFamily] + ", " : ""}Segoe UI Emoji`;
     for (const e of s.elements) {
       if (!e || e.type !== "text" || ["width", "height", "baseline"].every((f) => Number.isFinite(e[f]))) continue;
       const line = document.createElement("div"), mark = document.createElement("span");
-      line.style.cssText = `position:absolute;white-space:pre;font:${e.fontSize}px ${FAMILY[e.fontFamily]}, Segoe UI Emoji`;
+      line.style.cssText = `position:absolute;white-space:pre;font:${font(e)}`;
       line.innerText = String(e.text ?? "").split("\n").map((t) => t || " ").join("\n");
       mark.style.cssText = "display:inline-block;overflow:hidden;width:1px;height:1px";
       line.appendChild(mark);
@@ -46,27 +47,52 @@ const MAX_TEXT = 150;
     const k = Math.min((W - 40) / src.width, (H - 40) / src.height);
     const w = src.width * k, h = src.height * k;
     g.drawImage(src, (W - w) / 2, (H - h) / 2, w, h);
-    // Visible text: text elements not deleted, opacity >= 10 and font >= 6 px after the fit, of which at least half
-    // the ink drawn alone shows in the scene (inkvis.js). All drawings share the scene bounds, so pixels line up.
+    // Visible words: a word of a text element (not deleted, opacity >= 10, font >= 6 px after the fit) counts when at
+    // least half its ink drawn alone shows in the scene (inkvis.js). A word is drawn alone by a copy of its element
+    // that holds only that word, moved along its line to where the word sits. Right-to-left text, whose words are not
+    // laid out in reading order, is measured a line at a time.
     const pixels = (canvas) => canvas.getContext("2d").getImageData(0, 0, canvas.width, canvas.height).data;
     const rgb = (v) => `rgb(${v.join(",")})`;
     const hex = (v) => { const m = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(v || ""); if (!m) return null;
       const x = m[1].length === 3 ? m[1].replace(/./g, "$&$&") : m[1]; return [0, 2, 4].map((i) => parseInt(x.substr(i, 2), 16)); };
-    const texts = [];
-    s.elements.forEach((e, i) => {
-      if (e && e.type === "text" && !e.isDeleted && (e.opacity ?? 100) >= 10 && (e.fontSize || 20) * k >= 6) texts.push(i);
+    const pieces = [];
+    s.elements.forEach((e, j) => {
+      if (!(e && e.type === "text" && !e.isDeleted && (e.opacity ?? 100) >= 10 && (e.fontSize || 20) * k >= 6)) return;
+      const ruler = document.createElement("canvas").getContext("2d");
+      ruler.font = font(e);
+      const advance = (t) => ruler.measureText(t).width;
+      const lines = String(e.text ?? "").replace(/\r\n?/g, "\n").split("\n");
+      const align = { center: 0.5, right: 1 }[e.textAlign] ?? 0, angle = e.angle || 0;
+      const rtl = /[\u0591-\u07FF\uFB1D-\uFDFD\uFE70-\uFEFC]/.test(lines.join(""));
+      lines.forEach((line, n) => {
+        for (const m of line.matchAll(rtl ? /.+/g : /\S+/g)) {
+          const shift = advance(line.slice(0, m.index)) + align * (advance(m[0]) - advance(line));
+          const text = lines.map((_, i) => (i === n ? m[0] : "")).join("\n");
+          pieces.push({ j, word: m[0], copy: { ...e, id: `${e.id}~${pieces.length}`, text,
+            x: (e.x ?? 0) + shift * Math.cos(angle), y: (e.y ?? 0) + shift * Math.sin(angle) } });
+        }
+      });
     });
-    texts.splice(MAX_TEXT);
-    const measured = new Set(texts), words = [];
-    if (texts.length) {
-      const X = src.width, Y = src.height, real = pixels(src);
-      const back = pixels(await draw(s.elements.map((e, i) => (measured.has(i) ? { ...e, opacity: 0 } : e))));
-      const blank = pixels(await draw(s.elements.map((e) => ({ ...e, opacity: 0 }))));
+    pieces.splice(MAX_WORDS);
+    const words = [];
+    if (pieces.length) {
+      // Every drawing holds all the copies, each right after its element, so z-order and the scene bounds (and with
+      // them the pixel grid) are the same in all of them. Copies are hidden unless drawn on purpose.
+      const hide = (e) => ({ ...e, opacity: 0 });
+      const copies = s.elements.map(() => []);
+      pieces.forEach((p, m) => copies[p.j].push(m));
+      const scene = (element, copy) => s.elements.flatMap((e, i) => [element(e, i), ...copies[i].map(copy)]);
+      const measured = (e, i) => (copies[i].length ? hide(e) : e);
+      const hidden = (m) => hide(pieces[m].copy);
+      const full = await draw(scene((e) => e, hidden));
+      const X = full.width, Y = full.height, real = pixels(full);
+      const back = pixels(await draw(scene(measured, hidden)));
+      const blank = pixels(await draw(scene(hide, hidden)));
       const soloColour = idColour(hex(bg));
       const solo = [], boxes = [], colours = [];
-      for (const j of texts) {
-        const alone = pixels(await draw(s.elements.map((e, i) =>
-          (i === j ? { ...e, opacity: 100, strokeColor: rgb(soloColour) } : { ...e, opacity: 0 }))));
+      for (let m = 0; m < pieces.length; m++) {
+        const alone = pixels(await draw(scene(hide, (o) =>
+          (o === m ? { ...pieces[o].copy, opacity: 100, strokeColor: rgb(soloColour) } : hidden(o)))));
         solo.push(inkCount(blank, alone, alone, X, soloColour, [], [0, 0, X, Y]));
         const box = [X, Y, 0, 0], mean = [0, 0, 0];
         let n = 0;
@@ -80,14 +106,13 @@ const MAX_TEXT = 150;
         boxes.push(box);
         colours.push(idColour(n ? mean.map((v) => v / n) : hex(bg)));
       }
-      const order = new Map(texts.map((j, m) => [j, m]));
-      const ink = pixels(await draw(s.elements.map((e, i) =>
-        (measured.has(i) ? { ...e, opacity: 100, strokeColor: rgb(colours[order.get(i)]) } : e))));
+      const ink = pixels(await draw(scene(measured, (m) =>
+        ({ ...pieces[m].copy, opacity: 100, strokeColor: rgb(colours[m]) }))));
       const hits = (u, v) => u[0] < v[2] && v[0] < u[2] && u[1] < v[3] && v[1] < u[3];
-      texts.forEach((j, m) => {
+      pieces.forEach((piece, m) => {
         if (solo[m] < 2) return;
         const others = colours.filter((_, o) => o !== m && hits(boxes[o], boxes[m]));
-        if (inkCount(back, ink, real, X, colours[m], others, boxes[m]) >= 0.5 * solo[m]) words.push(String(s.elements[j].text || ""));
+        if (inkCount(back, ink, real, X, colours[m], others, boxes[m]) >= 0.5 * solo[m]) words.push(piece.word);
       });
     }
     document.getElementById("txt").textContent = btoa(unescape(encodeURIComponent(JSON.stringify(words))));

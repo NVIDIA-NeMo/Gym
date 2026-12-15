@@ -117,7 +117,7 @@ def test_flat_painting_reference_matched_exactly_scores_one():
 
 
 class FakeSandbox:
-    """Stands in for the provider: each render pops (exit code, error type, stdout, image) from plan."""
+    """Stands in for the provider: each render pops (exit code, error type, stdout, image[, stderr]) from plan."""
 
     plan: list = []
     specs: list = []
@@ -137,8 +137,8 @@ class FakeSandbox:
     async def exec(self, command, cwd=None, timeout_s=None):
         if not command.startswith("timeout "):  # the archive install
             return SimpleNamespace(return_code=0, error_type=None, stdout="", stderr="")
-        code, err, stdout, FakeSandbox.image = FakeSandbox.plan.pop(0)
-        return SimpleNamespace(return_code=code, error_type=err, stdout=stdout, stderr="")
+        code, err, stdout, FakeSandbox.image, *stderr = FakeSandbox.plan.pop(0)
+        return SimpleNamespace(return_code=code, error_type=err, stdout=stdout, stderr="".join(stderr))
 
     async def download(self, remote, local):
         shutil.copy(FIX / FakeSandbox.image, local)
@@ -237,11 +237,15 @@ def test_verify_paths(monkeypatch, tmp_path):
     killed = verify(page, html, (137, None, "", None))
     assert killed.failure_kind == "web_recon:render_error" and not killed.mask_sample
 
+    # The browser reports on stderr, so the failure reason keeps it.
+    crashed = verify(page, html, (5, None, "", None, "Error: Page crashed!"))
+    assert crashed.failure_kind == "web_recon:render_error" and crashed.failure_reason == "Error: Page crashed!"
+
     # A sandbox that never reports an exit code is retried once, then the sample is masked, not scored.
     lost = verify(page, html, (None, "timeout", "", None), (None, "timeout", "", None))
     assert lost.mask_sample and lost.failure_kind == wr.VERIFIER_ERROR
 
-    assert FakeSandbox.started == FakeSandbox.stopped == 8
+    assert FakeSandbox.started == FakeSandbox.stopped == 9
     assert all(
         spec.provider_options == {"network_policy": {"rule": "no_network", "hosts": []}} for spec in FakeSandbox.specs
     )
@@ -410,10 +414,11 @@ def text_element(text: str, x: int, y: int, size: int = 28, colour: str = "#1e1e
 
 
 @pytest.mark.skipif(built_archive() is None, reason="needs docker, the Playwright image and a built web box archive")
-def test_excalidraw_counts_only_text_elements_whose_glyphs_show(tmp_path):
-    """A text element under an opaque rectangle, under background-coloured glyphs of another text element, or drawn
-    in the background's colour does not count. Text inside a filled shape does, and so does a text element without
-    its measured width, height and baseline, which the renderer measures as Excalidraw does."""
+def test_excalidraw_counts_only_words_whose_glyphs_show(tmp_path):
+    """A word under an opaque rectangle, under background-coloured glyphs of another text element, or drawn in the
+    background's colour does not count, also when other words of its element show. Text inside a filled shape does,
+    and so does a text element without its measured width, height and baseline, which the renderer measures as
+    Excalidraw does."""
     cover = {**text_element("x", 0, 0), "type": "rectangle", "id": "cover", "x": -10, "y": -10, "width": 220,
              "height": 60, "strokeColor": "#ffffff", "backgroundColor": "#ffffff"}  # fmt: skip
     shape = {**cover, "id": "shape", "y": 290, "strokeColor": "#1e1e1e", "backgroundColor": "#a5d8ff"}
@@ -424,6 +429,11 @@ def test_excalidraw_counts_only_text_elements_whose_glyphs_show(tmp_path):
         shape, text_element("inshape", 0, 300),
         text_element("plain", 0, 400),
         {k: v for k, v in text_element("unmeasured", 0, 480).items() if k not in ("width", "height", "baseline")},
+        # Each element shows more than half its ink, but its last word is covered.
+        {**text_element("shownlinelonger\nhid", 0, 560), "height": 70, "baseline": 60},
+        {**cover, "id": "line", "y": 592, "width": 400},
+        {**text_element("centredvisible        hid", 0, 680), "textAlign": "center"},
+        {**cover, "id": "word", "x": 300, "y": 670, "width": 150},
     ]  # fmt: skip
     (tmp_path / "scene.json").write_text(
         json.dumps({"elements": elements, "appState": {"viewBackgroundColor": "#ffffff"}})
@@ -439,7 +449,7 @@ def test_excalidraw_counts_only_text_elements_whose_glyphs_show(tmp_path):
         capture_output=True, text=True, timeout=300,
     )  # fmt: skip
     assert run.returncode == 0, run.stdout + run.stderr
-    assert wr.parse_text_line(run.stdout) == ["inshape", "plain", "unmeasured"]
+    assert wr.parse_text_line(run.stdout) == ["inshape", "plain", "unmeasured", "shownlinelonger", "centredvisible"]
 
 
 def test_a_failed_stop_keeps_the_grade_and_is_retried_at_shutdown(monkeypatch, tmp_path):

@@ -182,8 +182,9 @@ class WebReconServer(SimpleResourcesServer):
     async def _render(
         self, task: WebTask, answer: str, out: Path, timings: dict[str, float]
     ) -> tuple[str | None, str]:
-        """Render the answer to `out`. Returns (measured failure kind or None, render.sh output: the error tail on a
-        measured failure, else the full output, which carries the TEXT line). Raises InconclusiveRender."""
+        """Render the answer to `out`. Returns (measured failure kind or None, render.sh output: the end of its stdout
+        and stderr on a measured failure, else the full stdout, which carries the TEXT line).
+        Raises InconclusiveRender."""
         sandbox = self._sandbox(task, answer)
         try:
             t = time.monotonic()
@@ -206,7 +207,7 @@ class WebReconServer(SimpleResourcesServer):
                 raise InconclusiveRender(f"Exec had no exit code ({result.error_type})")
             if result.return_code != 0:
                 kind = MEASURED_FAILURES.get(result.return_code, "render_error")
-                return kind, (result.stdout or "")[-LOG_TAIL_CHARS:]
+                return kind, ((result.stdout or "") + (result.stderr or ""))[-LOG_TAIL_CHARS:]
             await sandbox.download("/workspace/out.png", out)
             return None, result.stdout or ""
         except InconclusiveRender:

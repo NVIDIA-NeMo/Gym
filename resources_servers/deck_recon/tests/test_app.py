@@ -14,7 +14,9 @@ import numpy as np
 import pytest
 from PIL import Image
 
+from nemo_gym.core import EpisodeId
 from nemo_gym.sandbox import create_provider
+from nemo_gym.server_runtime import BaseSeedSessionRequest, ResourcesCloseSessionRequest, ResourcesSessionLostError
 from resources_servers.deck_recon import app as dr
 from resources_servers.deck_recon.reward import SCORE, deck_reward, load_rgb, slide_reward
 from resources_servers.deck_recon.task_data import TaskData
@@ -102,6 +104,7 @@ class FakeSandbox:
     setup_code = 0
     boxes: list = []
     started = stopped = failed_stops = 0
+    held = gate = None  # events: the candidate's run is reached, and is let through
 
     def __init__(self, provider, spec):
         self.spec, self.commands, self.downloads = spec, [], []
@@ -121,6 +124,9 @@ class FakeSandbox:
         if "candidate.py" not in command and "soffice" not in command:  # archive setup
             code = FakeSandbox.setup_code if command == dr.BUILD_SETUP else 0
             return SimpleNamespace(return_code=code, error_type=None, stdout="", stderr="")
+        if FakeSandbox.gate is not None:
+            FakeSandbox.held.set()
+            await FakeSandbox.gate.wait()
         code, err = FakeSandbox.plan.pop(0)
         stdout = "\n".join(FakeSandbox.pages) if "soffice" in command and code == 0 else ""
         if "candidate.py" in command:
@@ -155,6 +161,7 @@ def make_server(monkeypatch, tmp_path):
     monkeypatch.setattr(dr, "resolve_provider_metadata", lambda p, g: {})
     monkeypatch.setattr(dr, "observe_programmatic_grading", lambda f: f())
     monkeypatch.setattr(dr, "DeckReconResponse", FakeResponse)
+    FakeSandbox.gate = None
     FakeSandbox.boxes, FakeSandbox.deck_saved, FakeSandbox.failed_stops, FakeSandbox.deck = [], True, 0, b"PK-deck"
     FakeSandbox.pages = ["slide-2.png", "slide-1.png"]
     FakeSandbox.started = FakeSandbox.stopped = FakeSandbox.setup_code = 0
@@ -188,8 +195,14 @@ class FakeResponse(SimpleNamespace):
         super().__init__(**{**defaults, **kw})
 
 
-def request(session_id="s1"):
-    return SimpleNamespace(session={dr.SESSION_ID_KEY: session_id})
+def request(session_id="s1", call_id=None):
+    return SimpleNamespace(
+        session={dr.SESSION_ID_KEY: session_id}, headers={dr.TOOL_CALL_ID_HEADER: call_id} if call_id else {}
+    )
+
+
+def seed(server, session_id="s1"):
+    asyncio.run(server.seed_session(BaseSeedSessionRequest(), request=request(session_id)))
 
 
 def body(task, text, output=()):
@@ -357,6 +370,7 @@ def test_providers_without_a_no_network_rule_are_refused(monkeypatch, tmp_path):
 
 def test_run_script_tool_and_fallback_grade(monkeypatch, tmp_path):
     server, task = make_server(monkeypatch, tmp_path)
+    seed(server)
     call = lambda code: asyncio.run(server.run_script(request(), dr.RunScriptRequest(code=code)))  # noqa: E731
     FakeSandbox.plan = [(None, "timeout"), (1, None), (0, None), (0, None)]
     assert call("x = 1").status == "sandbox_error"  # inconclusive: not counted
@@ -369,12 +383,13 @@ def test_run_script_tool_and_fallback_grade(monkeypatch, tmp_path):
     tool = SimpleNamespace(type="function_call", name="run_script", arguments='{"code": "x = 1"}')
     FakeSandbox.plan = [(0, None), (0, None)]
     r = run(server, body(task, "done", output=[tool]))
-    assert r.reward == pytest.approx(1.0) and r.script == "x = 1" and server._runs == {}
+    assert r.reward == pytest.approx(1.0) and r.script == "x = 1" and server._runs == server._calls == {}
 
 
 def test_overlapping_run_script_calls_share_one_budget(monkeypatch, tmp_path):
     server, _ = make_server(monkeypatch, tmp_path)
     server.config.max_script_runs = 1
+    seed(server)
 
     async def five_calls():
         calls = [server.run_script(request(), dr.RunScriptRequest(code="x = 1")) for _ in range(5)]
@@ -383,6 +398,52 @@ def test_overlapping_run_script_calls_share_one_budget(monkeypatch, tmp_path):
     FakeSandbox.plan = [(0, None), (0, None)]
     statuses = asyncio.run(five_calls())
     assert sorted(statuses) == ["no_tries_left"] * 4 + ["rendered"] and len(FakeSandbox.boxes) == 2
+
+
+def test_a_resent_call_joins_the_first_without_using_a_try(monkeypatch, tmp_path):
+    """An agent resends a call whose connection dropped under the same tool call ID: during the run or after it, the
+    resend gets the first call's result without another run or try."""
+    server, _ = make_server(monkeypatch, tmp_path)
+    server.config.max_script_runs = 1
+    seed(server)
+
+    def calls(*ids):
+        async def together():
+            script = dr.RunScriptRequest(code="x = 1")
+            return await asyncio.gather(*(server.run_script(request(call_id=i), script) for i in ids))
+
+        return asyncio.run(together())
+
+    FakeSandbox.plan = [(0, None), (0, None)]
+    first, resent = calls("c1", "c1")
+    assert first.status == "rendered" and resent == first and calls("c1") == [first]
+    assert calls("c2")[0].status == "no_tries_left" and len(FakeSandbox.boxes) == 2
+
+
+def test_closing_the_session_stops_its_run_script(monkeypatch, tmp_path):
+    """A close during the build cancels the call: its sandbox stops, no second sandbox starts, the session's tries are
+    dropped, and its later calls and verify are refused as lost."""
+    server, task = make_server(monkeypatch, tmp_path)
+    FakeSandbox.started = FakeSandbox.stopped = 0
+    seed(server)
+    close = ResourcesCloseSessionRequest(resources_session_id="s1", episode_id=EpisodeId(rollout_id="r1"))
+
+    async def close_during_build():
+        FakeSandbox.held, FakeSandbox.gate = asyncio.Event(), asyncio.Event()
+        call = asyncio.create_task(server.run_script(request(), dr.RunScriptRequest(code="x = 1")))
+        await FakeSandbox.held.wait()
+        await server.close_resources_session(close)
+        with pytest.raises(ResourcesSessionLostError):
+            await call
+
+    FakeSandbox.plan = [(0, None), (0, None)]
+    asyncio.run(close_during_build())
+    assert len(FakeSandbox.boxes) == FakeSandbox.started == FakeSandbox.stopped == 1 and len(FakeSandbox.plan) == 2
+    assert server._calls == server._runs == {}
+    FakeSandbox.gate = None
+    with pytest.raises(ResourcesSessionLostError):
+        asyncio.run(server.run_script(request(), dr.RunScriptRequest(code="x = 1")))
+    assert run(server, body(task, CODE)).mask_sample
 
 
 def test_tool_episodes_restart_after_a_checkpoint_restore(monkeypatch, tmp_path):
