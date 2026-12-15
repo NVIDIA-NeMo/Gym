@@ -87,6 +87,7 @@ from nemo_gym.config.global_config import (
     ROLLOUT_ID_KEY_NAME,
     ROLLOUT_INDEX_KEY_NAME,
     SKILLS_REF_KEY_NAME,
+    TASK_ID_STAMP_KEY_NAME,
     TASK_INDEX_KEY_NAME,
     TASK_SOURCE_KEY_NAME,
     TASKSET_STAMP_KEY_NAME,
@@ -387,7 +388,7 @@ ENVIRONMENT_SERVER_FAILURE_CLASS = ENVIRONMENT_SERVER_FAILED
 NG_ENVIRONMENT_SERVER_KEY = ENVIRONMENT_SERVER_STAMP_KEY_NAME
 # Implementation name under `environment_servers:`, so readers know which result type a record holds.
 NG_RESULT_TYPE_KEY = "_ng_result_type"
-NG_TASK_ID_KEY = "_ng_task_id"
+NG_TASK_ID_KEY = TASK_ID_STAMP_KEY_NAME
 # Provenance stamps preparation writes into a materialized row's task_data (the same strings as
 # nemo_gym.data.tasks.harbor.digest's DIGEST_KEY and DATASET_DIGEST_KEY, which this module does not import).
 # The collector copies only these from a row onto its record: task_data is dataset-controlled, and any
@@ -973,7 +974,11 @@ get_max_rollout_attempts = _get_max_rollout_attempts  # Public compatibility ali
 def _names_its_task(row: dict[str, Any]) -> bool:
     if isinstance(row.get("trajectory_identity"), dict):
         return True
-    return TASK_INDEX_KEY_NAME in row or any(row.get(key) is not None for key in TASK_ID_FIELDS)
+    if TASK_INDEX_KEY_NAME in row or any(row.get(key) is not None for key in TASK_ID_FIELDS):
+        return True
+    # A row whose only task ID is the one collation recorded names its task too. Its rollout ID must be explicit:
+    # without a task index the trajectory cannot build one.
+    return NG_TASK_ID_KEY in row and _record_task_id(row) is not None and row.get(ROLLOUT_ID_KEY_NAME) is not None
 
 
 async def enrich_run_result(

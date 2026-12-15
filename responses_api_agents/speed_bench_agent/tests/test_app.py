@@ -158,8 +158,17 @@ def test_multiturn_replay_preserves_metrics_and_owns_each_model_call(capture: bo
         assert all("headers" not in call for call in calls)
 
 
+# A row names its task by its own task_id, or by the `_ng_task_id` collation recorded on a taskset's row, which can
+# differ from the collector's `_ng_task_index`. The trajectory names the task as the collector's record does.
+@pytest.mark.parametrize(
+    ("identity", "task_id"),
+    [
+        ({"task_id": "source-task"}, "source-task"),
+        ({"_ng_task_index": 1, "_ng_task_id": {"taskset": "speed", "task_id": "2"}}, "2"),
+    ],
+)
 @pytest.mark.parametrize("failure_stage", [None, "model", "verify"])
-def test_run_preserves_evidence_through_self_dispatch(failure_stage: str | None) -> None:
+def test_run_preserves_evidence_through_self_dispatch(failure_stage: str | None, identity: dict, task_id: str) -> None:
     agent, transport = _agent()
     verify_payloads = []
     self_replies = []
@@ -193,7 +202,7 @@ def test_run_preserves_evidence_through_self_dispatch(failure_stage: str | None)
         reply = client.post(
             "/run",
             json={
-                "task_id": "source-task",
+                **identity,
                 "_ng_rollout_id": "task-0",
                 "responses_create_params": {
                     "input": [{"role": "user", "content": "first"}, {"role": "user", "content": "second"}]
@@ -220,9 +229,9 @@ def test_run_preserves_evidence_through_self_dispatch(failure_stage: str | None)
         assert [item.role for item in invocation.conversation] == ["user", "assistant"]
     else:
         trajectory = TrajectoryRecord.model_validate(result["ng_trajectory"])
-        assert trajectory.task_id == "source-task"
+        assert trajectory.task_id == task_id
         assert trajectory.rollout_id == "task-0"
-        assert [(turn.task_id, turn.rollout_id) for turn in trajectory.turns] == [("source-task", "task-0")] * 2
+        assert [(turn.task_id, turn.rollout_id) for turn in trajectory.turns] == [(task_id, "task-0")] * 2
         invocation = trajectory.invocations[0]
         assert invocation.status == "completed"
         assert [ref.response_id for ref in invocation.model_calls] == ["response-1", "response-2"]

@@ -217,6 +217,32 @@ async def _run_with_episodes(agent: GdpPdfAgent, manifest: str, episode) -> Simp
         return await agent.run(SimpleNamespace(cookies={}), _run_request(manifest))
 
 
+class TestTaskIdentity:
+    async def test_the_trajectory_names_the_task_id_collation_recorded(self, tmp_path: Path) -> None:
+        """A taskset's row names its task in the `_ng_task_id` collation recorded, here not its `_ng_task_index`. The
+        agent names its trajectory's task the same way, as the collector's record of the row does."""
+        agent, manifest = _text_only_agent(tmp_path)
+        agent.server_client.post = AsyncMock(
+            side_effect=lambda **kw: SimpleNamespace(
+                cookies={}, data=(kw["json"] | {"reward": 1.0}) if kw["url_path"] == "/verify" else {}
+            )
+        )
+        row = _run_request(manifest).model_dump() | {
+            "_ng_task_index": 1,
+            "_ng_task_id": {"taskset": "gdp_pdf", "task_id": "2"},
+        }
+        episode = AsyncMock(return_value=(_response(), None, {}, {}))
+        with (
+            patch.object(GdpPdfAgent, "_create_episode", new=episode),
+            patch.object(GdpPdfAgent, "_model_call_capture_enabled", return_value=False),
+            patch.object(gdp_pdf_agent_app, "raise_for_status", new=AsyncMock()),
+            patch.object(gdp_pdf_agent_app, "get_response_json", new=AsyncMock(side_effect=lambda r: r.data)),
+        ):
+            await agent.run(SimpleNamespace(cookies={}), SimpleAgentRunRequest.model_validate(row))
+
+        assert episode.await_args.kwargs["task_id"] == "2"
+
+
 class TestIncompleteOutputIsTheResult:
     """An incomplete answer means the model spent its output budget: that is the row's result, not a
     delivery problem to negotiate away. Regenerating it is opt-in (``regenerate_on_incomplete_output``)."""

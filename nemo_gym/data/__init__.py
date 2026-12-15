@@ -31,7 +31,7 @@ if TYPE_CHECKING:
         normalize_task_fields,
         validate_jsonl_rows,
     )
-    from nemo_gym.data.task_materialization import materialize_task
+    from nemo_gym.data.task_materialization import flat_row_task_id, materialize_task
     from nemo_gym.data.vision_input import build_image_input
 
 
@@ -45,6 +45,7 @@ _PUBLIC_API = {
     "build_image_input": "vision_input",
     "download_jsonl_dataset": "gitlab_utils",
     "fill_prompt": "prompt",
+    "flat_row_task_id": "task_materialization",
     "load_prompt_config": "prompt",
     "load_dataset_hooks": "dataset_hooks",
     "load_task_data_schema": "task_data",
