@@ -2230,6 +2230,39 @@ class TestCli:
         assert any("Skipping task bad" in r.getMessage() for r in caplog.records)
         assert len(prepared.rows_path.read_text().splitlines()) == 1
 
+    @pytest.mark.parametrize(
+        "headers",
+        [
+            '{ Authorization = "Bearer CANARY-abc123" }',
+            '{ Authorization = "Bearer ${TOKEN:-CANARY-abc123}" }',
+            # A refused sibling beside a valid credential reference.
+            '{ Authorization = "Bearer ${TOKEN}", "Bad Name" = "CANARY-abc123" }',
+            # A value of the wrong type is refused by its field too.
+            '{ Authorization = ["CANARY-abc123"] }',
+        ],
+    )
+    def test_a_refused_mcp_header_names_the_field_and_never_its_value(self, tmp_path, caplog, capsys, headers):
+        """A task that wrongly holds a credential in ``headers`` is refused by the field's path and the rule; the
+        value is in no error text, log line or ``skipped.json``, which are all shared more widely than the task."""
+        folder = tmp_path / "ds"
+        write_task(folder / "a")
+        server = f'[[environment.mcp_servers]]\nname = "search"\nurl = "http://mcp.example/mcp"\nheaders = {headers}\n'
+        write_task(folder / "bad", toml=HELLO_TOML.replace("mcp_servers = []\n", "") + server)
+
+        with pytest.raises(HarborTaskError, match=r"environment\.mcp_servers\.0\.headers") as error:
+            load_task(folder / "bad")
+        with caplog.at_level(logging.DEBUG):
+            prepared = prepare_target(str(folder), output_root=tmp_path / "out")
+
+        assert [t.task_id for t in prepared.tasks] == ["a"]
+        assert "environment.mcp_servers.0.headers" in prepared.skipped["bad"]
+        if "[" not in headers:
+            assert "MCP HTTP header" in str(error.value) and "MCP HTTP header" in prepared.skipped["bad"]
+        output = capsys.readouterr()
+        skipped_json = (prepared.output_dir / "skipped.json").read_text()
+        for text in (str(error.value), str(error.value.__cause__), caplog.text, output.out, output.err, skipped_json):
+            assert "CANARY" not in text
+
     def test_prepare_refuses_a_dataset_task_key_that_names_no_task(self, tmp_path):
         folder = tmp_path / "ds"
         write_task(folder / "nextjs-performance")

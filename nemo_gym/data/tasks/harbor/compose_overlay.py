@@ -85,7 +85,8 @@ class HarborComposeOverlay(BaseModel):
     under a running server is not seen until the server is started again.
     """
 
-    model_config = ConfigDict(extra="forbid")
+    # No input values in errors, as in ``HarborSettings``: an MCP server's `headers` can wrongly hold a credential.
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     files: list[Path] = Field(default_factory=list)
     mcp_servers: list[HarborMCPServer] = Field(default_factory=list)

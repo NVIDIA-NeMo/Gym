@@ -18,7 +18,9 @@ from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator,
 
 
 class HarborSettings(BaseModel):
-    model_config = ConfigDict(extra="ignore", allow_inf_nan=False)
+    # A validation error names the field and the rule, never the value: a task can wrongly hold a credential (an MCP
+    # header, an `env` entry), and the error text reaches logs and prepare's ``skipped.json``.
+    model_config = ConfigDict(extra="ignore", allow_inf_nan=False, hide_input_in_errors=True)
 
     # Keys a `before` validator reads and renames; they are accepted, not unknown.
     deprecated_keys: ClassVar[frozenset[str]] = frozenset()
