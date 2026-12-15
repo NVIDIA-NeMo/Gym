@@ -18,6 +18,9 @@ from pydantic import BaseModel, ConfigDict, Field
 class TaskData(BaseModel):
     model_config = ConfigDict(extra="allow")
 
+    task_id: str | None = Field(
+        default=None, description="Names the task in its taskset: the scenario and the seed of its scored run."
+    )
     dimension: str = Field(description="Teamwork dimension of the scenario; the score averages these equally.")
     scenario_path: str = Field(
         description="Scenario folder (relative to the release dir) whose test version is scored."
