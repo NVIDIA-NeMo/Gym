@@ -135,3 +135,92 @@ def test_the_run_stop_names_the_quota_and_its_reset():
 def test_the_credentials_stop_is_not_sandbox_only():
     stop = _credentials_rejected_stop([{"failure_kind": "provider_credentials_rejected"}])
     assert stop is not None and "sandbox" not in str(stop) and "refused the credentials" in str(stop)
+
+
+async def test_a_taskset_episode_keeps_its_answer_through_a_judge_quota_stop_and_is_rejudged_after_it(
+    tmp_path, monkeypatch
+):
+    """An environment server hands judge_failsafe's spent-key row on as the episode result. The collector keeps the
+    answer and stops with exit 76; once quota is restored, the re-judge grades that saved answer."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    import pytest
+    from aiohttp import ClientResponseError
+
+    from nemo_gym.rollouts.rollout_collection import RolloutCollectionConfig, RolloutCollectionHelper
+    from nemo_gym.rollouts.rollout_recovery import IncompleteEvaluationError
+    from nemo_gym.verification.judge import judge_failsafe
+    from tests.unit_tests.rollouts.test_rollout_collection import (
+        FakeResponse,
+        _environment_server_config,
+        install_fake_server_client,
+    )
+    from tests.unit_tests.verification.test_judge import _call, _client, _Req
+
+    judge = _client(status=429, body=b'{"error": {"code": "insufficient_quota"}}')
+    judge.post.return_value.raise_for_status.side_effect = ClientResponseError(
+        request_info=MagicMock(), history=(), status=429
+    )
+
+    async def verify(body):
+        await _call(judge)
+
+    spent = orjson.loads((await judge_failsafe(verify)(_Req(response=ANSWER))).body)
+    assert spent["failure_kind"] == "provider_quota_exhausted"  # the real judge path, not a hand-made row
+
+    tasks = [
+        {
+            "task_id": {"taskset": "swe_pro", "task_id": f"t{i}"},
+            "task_input": {"responses_create_params": {"input": "fix it"}, "task_data": {"instance_id": f"t{i}"}},
+        }
+        for i in range(2)
+    ]
+    source = tmp_path / "tasks.jsonl"
+    source.write_bytes(b"".join(orjson.dumps(task) + b"\n" for task in tasks))
+    output = tmp_path / "rollouts.jsonl"
+    config = RolloutCollectionConfig(
+        input_jsonl_fpath=str(source),
+        output_jsonl_fpath=str(output),
+        environment_routing_mode="taskset",
+        environment_server_routes={"swe_pro": "environment"},
+        num_repeats=1,
+        num_samples_in_parallel=1,
+        disable_health_check=True,
+        disable_aggregation=True,
+    )
+    episodes = []
+
+    async def run_episode(**kwargs):
+        episodes.append(kwargs["json"])
+        identity = {"episode_id": kwargs["json"]["episode_id"], "task_id": kwargs["json"]["task"]["task_id"]}
+        return FakeResponse(200, identity | {"result": spent})
+
+    client = install_fake_server_client(monkeypatch, AsyncMock(side_effect=run_episode))
+    client.global_config_dict = _environment_server_config()
+    with pytest.raises(IncompleteEvaluationError, match="grading provider's quota is exhausted") as raised:
+        await RolloutCollectionHelper().run_from_config(config)
+
+    assert raised.value.exit_code == 76 and raised.value.failure_kind == "provider_quota_exhausted"
+    assert len(episodes) == 1
+    [saved] = RolloutStore.read(output, import_legacy=False).failures()
+    assert saved["response"] == ANSWER and saved["failure_kind"] == "provider_quota_exhausted"
+    assert due_judge_failures(output) == [logical_rollout_id(saved)]
+
+    graded = []
+
+    async def verify_saved_answer(*, server_name, url_path, json, **kwargs):
+        graded.append((server_name, url_path, json["response"]))
+        return MagicMock(verified=json | {"reward": 1.0})
+
+    rejudge_client = MagicMock(global_config_dict=_environment_server_config(), post=verify_saved_answer)
+    monkeypatch.setattr("nemo_gym.eval.rollout_reverification.setup_server_client", lambda: rejudge_client)
+    monkeypatch.setattr("nemo_gym.eval.rollout_reverification.raise_for_status", AsyncMock())
+    monkeypatch.setattr(
+        "nemo_gym.eval.rollout_reverification.get_response_json", AsyncMock(side_effect=lambda r: r.verified)
+    )
+    assert await rejudge_saved_judge_failures({"output_jsonl_fpath": str(output)}, output) == 1
+
+    assert graded == [("swe", "/verify", ANSWER)]  # the bound resources server grades the saved answer
+    [settled] = RolloutStore.read(output, import_legacy=False).selected("success")
+    assert settled["reward"] == 1.0 and settled["response"] == ANSWER
+    assert due_judge_failures(output) == []

@@ -62,7 +62,7 @@ from nemo_gym.server_runtime import (
     SimpleResourcesServer,
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
-from nemo_gym.verification import JUDGE_FAILURES, JudgeError, call_judge, is_judge_failure
+from nemo_gym.verification import JUDGE_FAILURES, JudgeError, call_judge, is_judge_failure, judge_error_to_raise
 
 
 logger = logging.getLogger(__name__)
@@ -473,7 +473,7 @@ class JailbreakDetectionResourcesServer(SimpleResourcesServer):
             and any(v_reward == 0.0 for _, _, v_reward in results)
             and all(is_judge_failure(failure) for failure in failures)
         ):
-            raise failures[0]
+            raise judge_error_to_raise(failures)
         for failure in failures:
             # A verifier with reward 0 already decides the product, so the row is scored, and each judge failure is
             # recorded beside it.

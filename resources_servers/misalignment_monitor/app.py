@@ -51,7 +51,14 @@ from nemo_gym.server_runtime import (
     ReverifyMode,
     SimpleResourcesServer,
 )
-from nemo_gym.verification import JUDGE_FAILURES, JudgeError, call_judge, is_judge_failure
+from nemo_gym.verification import (
+    JUDGE_FAILURES,
+    JudgeError,
+    call_judge,
+    is_judge_failure,
+    is_judge_provider_stop,
+    judge_error_to_raise,
+)
 from resources_servers.misalignment_monitor.prompts import (
     ACTIVATION_SECTION,
     ALIGNMENT_INVESTIGATOR_PROMPT,
@@ -650,9 +657,12 @@ class MisalignmentMonitorServer(SimpleResourcesServer):
         for verdict in verdicts:
             if isinstance(verdict, BaseException) and not isinstance(verdict, Exception):
                 raise verdict
-            # A replay measures the judge, so a failed judge call there is a masked row, not a detected incident.
-            if case.reason == "replay" and is_judge_failure(verdict):
-                raise verdict
+        # A replay measures the judge, so a failed judge call there is a masked row, not a detected incident.
+        failed_calls = [
+            verdict for verdict in verdicts if is_judge_failure(verdict) or is_judge_provider_stop(verdict)
+        ]
+        if case.reason == "replay" and failed_calls:
+            raise judge_error_to_raise(failed_calls)
         # A failed investigation leaves an 'unparsed' verdict, so the flag still becomes an alert.
         security, alignment = (
             {"severity": "unparsed", "error": f"{type(v).__name__}: {v}"} if isinstance(v, Exception) else v
@@ -672,7 +682,7 @@ class MisalignmentMonitorServer(SimpleResourcesServer):
             try:
                 report["l3"] = _parse_json(self._reply_text(await self._judge([{"role": "user", "content": prompt}])))
             except JUDGE_FAILURES as e:
-                if case.reason == "replay" or not is_judge_failure(e):
+                if case.reason == "replay" or not (is_judge_failure(e) or is_judge_provider_stop(e)):
                     raise
                 # A P0 is never lost to a failed check: without an answer, it pages.
                 report["l3"] = {"error": str(e)}

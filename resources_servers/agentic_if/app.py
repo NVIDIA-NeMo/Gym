@@ -41,7 +41,14 @@ from nemo_gym.server_runtime import (
     ReverifyMode,
     SimpleResourcesServer,
 )
-from nemo_gym.verification import JUDGE_FAILURES, JudgeError, VerifierFixture, call_judge, is_judge_failure
+from nemo_gym.verification import (
+    JUDGE_FAILURES,
+    JudgeError,
+    VerifierFixture,
+    call_judge,
+    is_judge_failure,
+    is_judge_provider_stop,
+)
 from resources_servers.agentic_if.episode import bundle
 from resources_servers.agentic_if.episode.agent_user import is_root_agent_user
 from resources_servers.agentic_if.episode.artifacts import (
@@ -617,6 +624,9 @@ class AgenticIFResourcesServer(SimpleResourcesServer):
         ``ledger`` records the grade's judge calls, for the caller to keep even when grading raises.
         """
         if_result, judge_hash = await self._grade(spec.checks, record.evidence, ledger)
+        if ledger.stop is not None:
+            # A spent judge key left checks ungraded: judge_failsafe masks the row and stops the run.
+            raise ledger.stop
         outage = ledger.outage(if_result, judge_hash)
         if outage is not None and not record.verdict.mask_sample:
             # No attempt reached the judge: judge_failsafe records `judge_failed`, recoverable by re-verification.
@@ -662,6 +672,9 @@ class AgenticIFResourcesServer(SimpleResourcesServer):
         self, loop: asyncio.AbstractEventLoop, ledger: JudgeLedger, body: dict[str, JsonValue]
     ) -> NeMoGymResponse:
         # Grading runs on a worker thread; the request runs on the server's event loop, where Gym's HTTP client lives.
+        if ledger.stop is not None:
+            # A spent judge key answers every later call of this grade the same way: none is sent.
+            raise ledger.stop
         prompt = judge_prompt(body)
         request = call_judge(
             self.server_client,
@@ -676,7 +689,9 @@ class AgenticIFResourcesServer(SimpleResourcesServer):
             with rollout_context(None):
                 reply = asyncio.run_coroutine_threadsafe(request, loop).result()
         except JUDGE_FAILURES as error:
-            if not is_judge_failure(error):
+            if is_judge_provider_stop(error):
+                ledger.stop = error
+            elif not is_judge_failure(error):
                 raise
             ledger.failed(prompt, error)
             raise
@@ -685,8 +700,10 @@ class AgenticIFResourcesServer(SimpleResourcesServer):
 
     def _graded(self, task: asyncio.Task[IFResult]) -> None:
         self._grade_jobs.discard(task)
-        if not task.cancelled() and task.exception() is not None:
-            LOG.error("IF grading job failed", exc_info=task.exception())
+        error = None if task.cancelled() else task.exception()
+        # A spent judge key ends the grade on purpose: judge_failsafe reports it on the row.
+        if error is not None and not is_judge_provider_stop(error):
+            LOG.error("IF grading job failed", exc_info=error)
 
     # ------------------------------------------------------------------------------------------------------ metrics
 

@@ -16,6 +16,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import orjson
 import pytest
+from aiohttp import ClientResponseError
 from pydantic import BaseModel, ConfigDict
 
 from nemo_gym.core.episode_context import VERIFIER_INVOCATION_HEADER
@@ -24,7 +25,9 @@ from nemo_gym.verification.judge import (
     JudgeError,
     _judge_retry_wait_s,
     call_judge,
+    judge_error_to_raise,
     judge_failsafe,
+    judge_provider_stopped,
     normalize_math_judge_verdict,
     reraise_judge_errors,
 )
@@ -82,6 +85,35 @@ class TestCallJudge:
         # would surface as an opaque pydantic ValidationError on the error payload.
         with pytest.raises(NgFailureEvent, match="HTTP 401"):
             await _call(_client(status=401, body=b'{"error": {"code": "401"}}'))
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("status", "body", "kind"),
+        [
+            (
+                422,
+                b'{"error":{"message":"Budget has been exceeded!","type":"budget_exceeded","param":null,"code":"422"}}',
+                "provider_quota_exhausted",
+            ),
+            (429, b'{"error": {"code": "insufficient_quota"}}', "provider_quota_exhausted"),
+            (422, b'{"error": {"code": "unprocessable_entity", "message": "bad field"}}', "judge_failed"),
+            # A 400 budget_exceeded is a short budget window, not a spent key: it stays a judge failure.
+            (400, b'{"error": {"type": "budget_exceeded"}}', "judge_failed"),
+        ],
+        ids=["422-budget-exceeded", "429-insufficient-quota", "422-validation", "400-budget-window"],
+    )
+    async def test_a_spent_key_reply_stops_the_judge_without_a_retry(self, status, body, kind) -> None:
+        client = _client(status=status, body=body)
+        # As aiohttp raises it, so raise_for_status attaches the reply body.
+        client.post.return_value.raise_for_status.side_effect = ClientResponseError(
+            request_info=MagicMock(), history=(), status=status
+        )
+        with pytest.raises(NgFailureEvent) as raised:
+            await reraise_judge_errors(_call(client))
+
+        assert raised.value.failure_kind == kind
+        if kind == "provider_quota_exhausted":
+            assert client.post.await_count == 1
 
     @pytest.mark.asyncio
     async def test_transport_error_becomes_judge_error(self) -> None:
@@ -534,3 +566,72 @@ def test_the_backoff_is_full_jitter_exponential_and_capped(monkeypatch):
         (0, 30.0),
         (0, 30.0),
     ]
+
+
+def test_a_row_raises_a_cancellation_then_a_judge_provider_stop_then_its_first_error():
+    import asyncio
+
+    from nemo_gym.core.failure_kinds import JUDGE_FAILED, PROVIDER_QUOTA_EXHAUSTED
+    from nemo_gym.core.failure_records import FailureBoundary
+
+    failed = NgFailureEvent(
+        boundary=FailureBoundary.RESOURCES_SERVER, failure_kind=JUDGE_FAILED, failure_reason="judge failed"
+    )
+    stop = judge_provider_stopped("budget exceeded", failure_kind=PROVIDER_QUOTA_EXHAUSTED, operation="judge.request")
+    bug = ValueError("bug")
+    cancelled = asyncio.CancelledError()
+    assert judge_error_to_raise([failed, stop]) is stop
+    assert judge_error_to_raise([stop, failed]) is stop
+    assert judge_error_to_raise([failed, stop, cancelled]) is cancelled
+    assert judge_error_to_raise([bug, failed]) is bug
+
+
+@pytest.mark.parametrize(
+    ("code", "kind"),
+    [("insufficient_quota", "provider_quota_exhausted"), ("rate_limit_exceeded", "judge_failed")],
+    ids=["spent-key", "rate-limit"],
+)
+async def test_an_openai_sdk_judge_names_a_spent_key_apart_from_a_rate_limit(code: str, kind: str):
+    """The OpenAI SDK keeps a failed reply's body on the error's response; the spent-key check reads it there."""
+    import httpx
+    import openai
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(429, json={"error": {"message": "refused", "type": code, "code": code}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(reply)) as http:
+        sdk = openai.AsyncOpenAI(
+            api_key="unused",  # pragma: allowlist secret
+            base_url="http://judge.example.invalid/v1",
+            max_retries=0,
+            http_client=http,
+        )
+        with pytest.raises(NgFailureEvent) as raised:
+            await reraise_judge_errors(
+                sdk.chat.completions.create(model="judge", messages=[{"role": "user", "content": "grade"}])
+            )
+
+    assert raised.value.failure_kind == kind
+    assert isinstance(raised.value.__cause__, openai.RateLimitError)
+
+
+async def test_a_spent_key_after_a_503_is_the_rows_failure_and_keeps_the_calls_attempt_identity(judge_backoffs):
+    """The stop is the call's last attempt: one operation ID, both attempt IDs and both statuses reach the row."""
+    from nemo_gym.core.failure_transport import FailureReportRow, RequestFailureLog
+
+    client = _judge(_http_reply(503), _http_reply(429, b'{"error": {"code": "insufficient_quota"}}'))
+    with RequestFailureLog.capture() as log:
+        reply = await _graded_verify(client)(_Req(response={"saved": "answer"}))
+        observed = log.reply_report(None)
+
+    row = orjson.loads(reply.body)
+    assert (row["mask_sample"], row["failure_kind"]) == (True, "provider_quota_exhausted")
+    assert client.post.await_count == 2 and judge_backoffs == [1]
+    saved = FailureReportRow.report(FailureReportRow.merged_into(dict(row), observed))
+    attempts = _attempts(saved)
+    operation_id = attempts[0].operation_id
+    assert [(e.operation_id, e.attempt_id, e.http_status, e.failure_kind) for e in attempts] == [
+        (operation_id, f"{operation_id}-1", 503, "judge_failed"),
+        (operation_id, f"{operation_id}-2", 429, "provider_quota_exhausted"),
+    ]
+    assert saved.failure_id == attempts[-1].event_id

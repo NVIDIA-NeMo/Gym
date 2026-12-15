@@ -16,7 +16,7 @@ from aiohttp import ClientResponseError
 from pydantic import JsonValue
 
 from nemo_gym.core import NeMoGymResponse
-from nemo_gym.verification import JudgeError
+from nemo_gym.verification import JudgeError, is_judge_provider_stop
 
 from .configuration import config_hash, load_config, votes_for
 from .contracts import InstructionContext, JudgeDecision
@@ -61,8 +61,9 @@ class Judge:
     `send` posts one Responses request to the judge model server and returns its reply; the Resources Server sends
     it through Gym's `call_judge`, so the model server's retries and logging apply. Grading runs on a worker thread,
     so `send` blocks. Each vote that gets no verdict is asked again up to `model.attempts` times; a vote that still
-    has none is an `error` decision, never a failure. Verdicts are cached by question and vote for the grade, so a
-    unit asked twice gets the same answer; errors are not cached.
+    has none is an `error` decision, never a failure. A spent judge key (a judge provider stop) is raised at once
+    instead: no attempt can pass it. Verdicts are cached by question and vote for the grade, so a unit asked twice
+    gets the same answer; errors are not cached.
     """
 
     def __init__(self, send: JudgeRequest, *, config: dict | None = None) -> None:
@@ -142,6 +143,8 @@ class Judge:
                 try:
                     status, why = _verdict(self._request(prompt))
                 except Exception as error:
+                    if is_judge_provider_stop(error):
+                        raise  # a spent judge key answers every attempt the same way: the grade ends here
                     # Only the failure's kind is kept: a reply or an error body may quote the evidence.
                     reason = _failure(error)
                     LOG.warning("Judge vote %d: attempt %d of %d failed: %s", vote, attempt + 1, attempts, reason)

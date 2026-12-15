@@ -722,11 +722,12 @@ class RolloutRecords:
 
     def _payload(self, row: dict, record: RolloutRecord, *, legacy: bool = False, count_failure: bool = True) -> None:
         key = self.check_outcome(row, legacy=legacy, record=record)
+        terminal = is_terminal_failure(row)
         previous = self.payloads.get(key)
         if previous is not None and previous.failure_class is None and row.get("_ng_failure_class") is not None:
             # The judge failure that a re-judgment of the same attempt already settled: its debit stays and the
             # settled result stays selected.
-            if count_failure and not row.get("_ng_failure_terminal"):
+            if count_failure and not terminal:
                 self.attempt_counts[key[0]] += 1
             self.replay_blocked.add(key[0])
             return
@@ -751,7 +752,7 @@ class RolloutRecords:
             and key not in self.payloads
             and failure_class is not None
             and not interruption
-            and not row.get("_ng_failure_terminal")
+            and not terminal
         ):
             self.attempt_counts[key[0]] += 1
         if (
@@ -759,7 +760,7 @@ class RolloutRecords:
             and key not in self.payloads
             and failure_class is not None
             and not interruption
-            and row.get("_ng_failure_terminal")
+            and terminal
             and not is_terminal_failure(row, retry_terminal_timeouts=True)
         ):
             self.overridden_terminal_counts[key[0]] += 1
@@ -783,7 +784,7 @@ class RolloutRecords:
             record=replace(record, expected_identity=(row.get(RUN_ID_KEY), key[0], key[1])),
             failure_class=failure_class,
             legacy_failure_class=row.get("_ng_failure_legacy_class"),
-            terminal=bool(row.get("_ng_failure_terminal")),
+            terminal=terminal,
             masked=bool(row.get("mask_sample")),
             has_reward=type(row.get("reward")) in (int, float),
             elapsed_seconds=observed_elapsed(row),

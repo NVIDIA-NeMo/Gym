@@ -635,6 +635,37 @@ async def test_task_group_keeps_a_judge_failures_own_cause_and_cancels_siblings(
     assert report.failure_id == judge.event_id and model.event_id in report.events
 
 
+async def test_task_group_raises_a_judge_provider_stop_as_itself_and_cancels_siblings():
+    """A spent judge key leaves the task group as itself, ahead of a judge failure and not as an exception group, so
+    judge_failsafe stops the run; its siblings are cancelled."""
+    import asyncio
+
+    from nemo_gym.core import JUDGE_FAILED, PROVIDER_QUOTA_EXHAUSTED, FailureBoundary
+    from nemo_gym.verification import judge_provider_stopped
+
+    judge = NgFailureEvent(
+        boundary=FailureBoundary.RESOURCES_SERVER, failure_kind=JUDGE_FAILED, failure_reason="judge failed"
+    )
+    stop = judge_provider_stopped("budget exceeded", failure_kind=PROVIDER_QUOTA_EXHAUSTED, operation="judge.request")
+    sibling_cancelled = asyncio.Event()
+
+    async def fail(error):
+        raise error
+
+    async def sibling():
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            sibling_cancelled.set()
+            raise
+
+    with pytest.raises(NgFailureEvent) as caught:
+        await _gather_or_cancel([sibling(), fail(judge), fail(stop)])
+
+    assert caught.value is stop
+    assert sibling_cancelled.is_set()
+
+
 async def test_task_group_returns_results_in_order():
     async def value(v):
         return v

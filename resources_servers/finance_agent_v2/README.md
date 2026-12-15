@@ -491,7 +491,10 @@ reminder; a rubric the reply omits counts as not met.
   `failed_checks_by_judge`. If every judge fails, the sample is masked
   (`mask_sample: true`, `failure_kind: judge_failed`) and left out of all scores.
   A judge call is retried on a timeout, a lost connection or a 408, 429 or 5xx
-  reply; any other error reply (a rejected API key, say) drops the judge at once.
+  reply; any other error reply (a rejected API key, say) drops the judge at once,
+  and so does a reply that names a spent key (`insufficient_quota`,
+  `budget_exceeded`). If every judge's key is spent, the sample is masked as
+  `provider_quota_exhausted` instead, and the run stops until quota is restored.
   Watch `frontier_finance/failed_checks/<judge>` in the key metrics: a judge that
   fails on every query leaves the rest of the panel to grade without it.
 - **No answer:** if the agent stops without executing `submit_final_result`, the

@@ -44,7 +44,7 @@ from nemo_gym.core import (
     NeMoGymResponseCreateParamsNonStreaming,
 )
 from nemo_gym.server_runtime import BaseVerifyResponse
-from nemo_gym.verification import call_judge
+from nemo_gym.verification import call_judge, is_judge_provider_stop
 from resources_servers.finance_agent_v2.task_data import FrontierFinanceTaskFields
 
 
@@ -100,7 +100,8 @@ class FrontierFinanceGraderConfig(BaseModel):
     judge_max_retries: int = Field(
         default=2,
         ge=0,
-        description="Retries of a judge call that timed out, lost its connection or got a 408, 429 or 5xx reply.",
+        description="Retries of a judge call that timed out, lost its connection or got a 408, 429 or 5xx reply; "
+        "a reply that names a spent key is not retried.",
     )
     judge_thread_pool_size: int = Field(
         default=256, gt=0, description="Threads that run the blocking official grader across concurrent verifies."
@@ -261,10 +262,17 @@ class _GymJudge(Judge):
         self._judge = judge
         self._loop = loop
         self.replies: List[str] = []
+        self.provider_stop: Exception | None = None
 
     def complete(self, system: str, user: str) -> str:
         future = asyncio.run_coroutine_threadsafe(self._grader._judge_complete(self._judge, system, user), self._loop)
-        reply = future.result()
+        try:
+            reply = future.result()
+        except Exception as e:
+            # The official grader drops a judge whose call raised; keep a provider stop for the panel to raise.
+            if is_judge_provider_stop(e):
+                self.provider_stop = e
+            raise
         self.replies.append(reply[:_MAX_RECORDED_REPLY_CHARS])
         return reply
 
@@ -293,7 +301,7 @@ class FrontierFinanceGrader:
             try:
                 return await self._judge_call(judge, create_params)
             except Exception as e:  # noqa: BLE001
-                if not _is_retryable_judge_failure(e):
+                if is_judge_provider_stop(e) or not _is_retryable_judge_failure(e):
                     raise
                 logger.warning("Judge %s call failed (%s: %s); retrying", judge.name, type(e).__name__, e)
                 await asyncio.sleep(min(2**attempt, 8))
@@ -315,7 +323,7 @@ class FrontierFinanceGrader:
 
     async def _grade_with_judge(
         self, judge: FrontierFinanceJudgeConfig, item: EvalItem
-    ) -> tuple[ItemResult, List[str]]:
+    ) -> tuple[ItemResult, list[str], Exception | None]:
         adapter = _GymJudge(self, judge, asyncio.get_running_loop())
         grader = Grader(
             [adapter],
@@ -324,7 +332,7 @@ class FrontierFinanceGrader:
         )
         ctx = contextvars.copy_context()
         result = await asyncio.get_running_loop().run_in_executor(self._executor, ctx.run, grader.grade, item)
-        return result, adapter.replies
+        return result, adapter.replies, adapter.provider_stop
 
     async def verify(
         self, body: "FinanceAgentV2VerifyRequest", tool_usage: Optional[Dict[str, Any]] = None
@@ -365,12 +373,16 @@ class FrontierFinanceGrader:
             system_response=answer,
         )
         graded = await asyncio.gather(*(self._grade_with_judge(j, item) for j in self.config.judge_panel))
+        stops = [stop for _, _, stop in graded if stop is not None]
+        if len(stops) == len(graded):
+            # No judge can grade until its provider is restored: judge_failsafe masks the row as that stop.
+            raise stops[0]
 
         judge_labels: Dict[str, Optional[List[bool]]] = {}
         judge_replies: Dict[str, List[str]] = {}
         failed_checks: Dict[str, int] = {}
         per_model: List[List[bool]] = []
-        for judge, (result, replies) in zip(self.config.judge_panel, graded):
+        for judge, (result, replies, _) in zip(self.config.judge_panel, graded):
             judge_replies[judge.name] = replies
             for name, count in result.failed_checks_by_judge.items():
                 failed_checks[name] = failed_checks.get(name, 0) + count

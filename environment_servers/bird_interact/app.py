@@ -85,10 +85,16 @@ from environment_servers.bird_interact.simulator import (
 )
 from environment_servers.bird_interact.task_input import QUERY_CATEGORY, BirdInteractTask, FollowUp
 from nemo_gym import PARENT_DIR
-from nemo_gym.agents import AgentOutcomePolicyConfig, OutcomeAction, agent_outcome_policy
+from nemo_gym.agents import (
+    AgentOutcomePolicyConfig,
+    OutcomeAction,
+    agent_outcome_policy,
+    agent_outcome_quota_exhausted,
+)
 from nemo_gym.client import get_response_json, raise_for_status
 from nemo_gym.config import AgentServerRef, AggregateMetrics, AggregateMetricsRequest, ModelServerRef
 from nemo_gym.core import (
+    PROVIDER_QUOTA_EXHAUSTED,
     BaseEpisodeRequest,
     BaseEpisodeResponse,
     EpisodeFailure,
@@ -758,6 +764,16 @@ class BirdInteractEnvironmentServer(BaseEnvironmentServerWithTools[BirdInteractR
                     failure_reason=f"Agent turn {turn} timed out after {self.config.activation_timeout_seconds} seconds",
                     terminal=False,
                 ) from error
+            if agent_outcome_quota_exhausted(record.response):
+                # A spent model key fails every turn until quota is restored: a typed stop, not a graded answer.
+                error = record.response.error
+                raise handled_episode_failure(
+                    stage="agent",
+                    operation="episode",
+                    failure_kind=PROVIDER_QUOTA_EXHAUSTED,
+                    failure_reason=(error.message if error else f"Agent turn {turn} hit a spent model key")[:2000],
+                    terminal=False,
+                )
             action = agent_outcome_policy(record.response, config=self.config.agent_outcome_policy)
             if action != OutcomeAction.VERIFY:
                 error = record.response.error

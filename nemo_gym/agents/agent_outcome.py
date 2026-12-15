@@ -3,12 +3,19 @@
 
 """Agent-reported causes, independent of environment grading and retry policy."""
 
+import re
 from typing import TYPE_CHECKING, Annotated, ClassVar
 
 from aiohttp import ClientResponseError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
-from nemo_gym.client.openai_client import MODEL_RESPONSE_TIMEOUT_REASON
+from nemo_gym.client.openai_client import (
+    MODEL_RESPONSE_TIMEOUT_REASON,
+    PERMANENT_QUOTA_CODES,
+    QUOTA_EXHAUSTION_STATUS_CODES,
+    _error_body_is_permanent_quota,
+    _parsed_error_codes,
+)
 from nemo_gym.core.failure_kinds import (
     AGENT_INVALID_OUTPUT,
     AGENT_LIMIT,
@@ -55,6 +62,8 @@ AGENT_OUTCOME_METADATA_KEY = "ng_agent_outcome"
 # still offers the tools), so the mark says the limit was reached, not how the model answered. The environment decides
 # whether a marked answer is scored.
 HARNESS_STEP_LIMIT_METADATA_KEY = "harness_step_limit_reached"
+# An error code or type as AgentOutcome keeps it: a short lower-case token, never free text from the error body.
+_ERROR_CODE_PATTERN = r"^[a-z0-9_.:-]{1,64}$"
 
 
 # The kinds that name the limit which ended a run: the run's time limit, the harness's own cap on steps, and a model
@@ -75,6 +84,12 @@ class AgentOutcome(BaseModel):
 
     failure_kind: str
     status_code: int | None = Field(default=None, ge=400, le=599, strict=True)
+    # The error code and type of the failed upstream request (``error_body_codes``). A harness that keeps the
+    # provider's error body private still states with them that, for example, the key is spent. Left out of the JSON
+    # when unset, so an outcome without codes reads as before.
+    error_codes: tuple[Annotated[str, Field(pattern=_ERROR_CODE_PATTERN)], ...] | None = Field(
+        default=None, min_length=1, max_length=2, exclude_if=lambda value: value is None
+    )
 
     @field_validator("failure_kind")
     @classmethod
@@ -88,7 +103,19 @@ class AgentOutcome(BaseModel):
     def require_request_status(self) -> "AgentOutcome":
         if (self.failure_kind == MODEL_REQUEST_ERROR) != (self.status_code is not None):
             raise ValueError("Only model_request_error requires an upstream HTTP status")
+        if self.error_codes is not None and self.failure_kind != MODEL_REQUEST_ERROR:
+            raise ValueError("Only model_request_error carries upstream error codes")
         return self
+
+
+def error_body_codes(body: bytes | str) -> tuple[str, ...] | None:
+    """The error ``code`` and ``type`` of a model provider's JSON error body, for ``AgentOutcome.error_codes``.
+
+    They are lower-cased. A value that is not a short code, such as a sentence, is left out, so nothing else of the
+    body is kept. ``None`` when the body names no code.
+    """
+    codes = dict.fromkeys(code.lower() for code in _parsed_error_codes(body))
+    return tuple(code for code in codes if re.fullmatch(_ERROR_CODE_PATTERN, code)) or None
 
 
 def reject_configuration_refusal(outcome: AgentOutcome, *, error_message: str) -> AgentOutcome:
@@ -207,6 +234,28 @@ def agent_outcome_credentials_rejected(response: "NeMoGymResponse") -> bool:
     if response.status != "failed" or outcome is None:
         return False
     return outcome.failure_kind == MODEL_REQUEST_ERROR and outcome.status_code in CREDENTIAL_REJECTION_STATUS_CODES
+
+
+def agent_outcome_quota_exhausted(response: "NeMoGymResponse") -> bool:
+    """Whether a failed reply's outcome is a model endpoint whose key or budget is spent.
+
+    The outcome is a plain ``model_request_error`` with a 422 or 429 status, which the default policy grades (422)
+    or retries (429). No call can succeed until the budget is raised or resets, so the environment reports
+    ``PROVIDER_QUOTA_EXHAUSTED`` for it, the kind on which the collector stops the evaluation, instead of scoring
+    every remaining task as 0. The outcome's ``error_codes``, or the provider's JSON error body in the reply's error
+    message, must name ``budget_exceeded`` or ``insufficient_quota``.
+    """
+    outcome = reported_agent_outcome(response)
+    if response.status != "failed" or outcome is None:
+        return False
+    if outcome.failure_kind != MODEL_REQUEST_ERROR or outcome.status_code not in QUOTA_EXHAUSTION_STATUS_CODES:
+        return False
+    if any(code in PERMANENT_QUOTA_CODES for code in outcome.error_codes or ()):
+        return True
+    message = response.error.message if response.error else ""
+    # Agents prefix the provider's JSON error body ("Model HTTP 422: {...}"); classify the body itself.
+    start = message.find("{")
+    return start >= 0 and _error_body_is_permanent_quota(message[start:])
 
 
 def agent_outcome_policy(

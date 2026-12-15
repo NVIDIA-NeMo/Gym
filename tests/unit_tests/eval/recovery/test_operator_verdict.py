@@ -187,7 +187,7 @@ def test_a_quota_stop_waits_for_the_reset_then_recovers():
     assert verdict["state"] == "needs_action"
     assert verdict["reason"] == "6 of 10 saved answers wait on the grading provider quota"
     assert verdict["action"] == (
-        "wait until 2026-01-02 03:04 UTC, when the grading provider's quota resets, then run "
+        "wait until 2026-01-02 03:04 UTC, when the affected provider's quota resets, then run "
         "`gym eval resubmit GYM_JOB_ID BENCHMARK --recover`"
     )
 

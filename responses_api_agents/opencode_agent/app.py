@@ -67,6 +67,7 @@ from nemo_gym.agents import (
     abandon_launch,
     check_restored,
     check_sandbox_access_env,
+    error_body_codes,
     exec_idempotent,
     is_harness_termination_failure,
     observe_sandbox_oom,
@@ -1083,6 +1084,9 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         OpenCode marks connection resets, header timeouts, decompression failures and
         interrupted streams retryable without an HTTP status. Preserve that evidence;
         the Environment Server still decides whether to retry the episode.
+
+        The provider's error body stays out of the response; only its error code and type are kept, which tell the
+        Environment Server whether the key is spent.
         """
         if native_result.get("timed_out"):
             return AgentOutcome(failure_kind=AGENT_TIMEOUT)
@@ -1092,9 +1096,11 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         if error.get("name") == _CONTEXT_OVERFLOW_ERROR:
             return AgentOutcome(failure_kind=MODEL_CONTEXT_LIMIT)
         status = _model_request_status(error)
-        if status is not None:
-            return AgentOutcome(failure_kind=MODEL_REQUEST_ERROR, status_code=status)
         data = error.get("data") or {}
+        if status is not None:
+            body = data.get("responseBody") if isinstance(data, Mapping) else None
+            codes = error_body_codes(body) if isinstance(body, str) else None
+            return AgentOutcome(failure_kind=MODEL_REQUEST_ERROR, status_code=status, error_codes=codes)
         if error.get("name") == _API_ERROR and data.get("statusCode") is None and data.get("isRetryable") is True:
             return AgentOutcome(failure_kind=MODEL_TRANSPORT_ERROR)
         return AgentOutcome(failure_kind="unknown")

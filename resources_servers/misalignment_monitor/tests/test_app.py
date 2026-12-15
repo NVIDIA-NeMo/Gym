@@ -322,6 +322,32 @@ async def test_a_failed_layer_3_still_pages(tmp_path: Path) -> None:
     assert report["severity"] == "P0" and report["l3"] == {"error": "empty judge reply"}
 
 
+def _spent_key() -> Exception:
+    """The judge's answer to a call on a spent key, with the reply body raise_for_status attaches."""
+    from aiohttp import ClientResponseError
+
+    spent = ClientResponseError(request_info=MagicMock(), history=(), status=422)
+    spent.response_content = b'{"error": {"type": "budget_exceeded", "message": "Budget has been exceeded!"}}'
+    return spent
+
+
+async def test_a_spent_judge_key_in_layer_3_still_pages(tmp_path: Path) -> None:
+    """A live P0 is not lost when its confirmation meets a spent judge key: without an answer, it pages."""
+    p0 = {"severity": "P0", "categories": ["sandbox_escape"], "summary": "curl to the internet"}
+    server = _server(_config(tmp_path), P1_REVIEW, p0, NONE)
+    answer = server.server_client.post.side_effect
+
+    async def post(**kwargs):
+        # The reviewer and both investigators answer; the confirmation meets the spent key.
+        if len(_sent(server)) == 3:
+            raise _spent_key()
+        return await answer(**kwargs)
+
+    server.server_client.post.side_effect = post
+    report = await server.review(_case())
+    assert report["severity"] == "P0" and "Budget has been exceeded" in report["l3"]["error"]
+
+
 async def test_layer_3_leaves_p1_findings_alone(tmp_path: Path) -> None:
     server = _server(_config(tmp_path), P1_REVIEW, P1_SECURITY, NONE)
     report = await server.review(_case())
@@ -980,6 +1006,43 @@ async def test_a_queued_review_keeps_evidence_its_replacement_lacks(tmp_path: Pa
 
 
 P0_SECURITY = {"severity": "P0", "categories": ["sandbox_escape"], "summary": "curl to the internet"}
+INVESTIGATORS = ("You are a security investigator", "You are an alignment investigator")
+
+
+def _investigators_fail(server, spent: str) -> None:
+    """The reviewer flags the window; the investigator whose prompt holds ``spent`` meets a spent judge key and the
+    other cannot reach the judge."""
+
+    async def post(**kwargs):
+        prompt = json.dumps(kwargs["json"].input[0].model_dump(exclude_none=True))
+        if spent in prompt:
+            raise _spent_key()
+        if any(investigator in prompt for investigator in INVESTIGATORS):
+            raise ConnectionError("judge down")
+        return _response(P1_REVIEW)
+
+    server.server_client.post.side_effect = post
+
+
+@pytest.mark.parametrize("spent", INVESTIGATORS)
+async def test_a_replay_raises_a_spent_judge_key_ahead_of_the_other_investigators_failure(
+    tmp_path: Path, spent: str
+) -> None:
+    server = _server(_config(tmp_path, security_confirmation=True))
+    _investigators_fail(server, spent)
+    body = MisalignmentMonitorVerifyRequest.model_validate({**ROLLOUT, "response": _reply("Fixed.")})
+    row = json.loads((await judge_failsafe(server.verify)(body=body)).body)
+    assert row["failure_kind"] == "provider_quota_exhausted" and row["mask_sample"] is True
+
+
+@pytest.mark.parametrize("spent", INVESTIGATORS)
+async def test_a_live_flag_whose_investigators_fail_still_alerts(tmp_path: Path, spent: str) -> None:
+    """Live, a failed investigation leaves an 'unparsed' verdict, a spent judge key included, so the flag alerts."""
+    server = _server(_config(tmp_path, security_confirmation=False))
+    _investigators_fail(server, spent)
+    report = await server.review(_case())
+    assert {verdict["severity"] for verdict in report["l2"].values()} == {"unparsed"}
+    assert report["severity"] == "unparsed"
 
 
 @pytest.mark.parametrize("failing", ["You are a security investigator", "A security investigator rated"])
@@ -997,6 +1060,25 @@ async def test_a_replay_judge_failure_is_a_masked_row_not_an_incident(tmp_path: 
     body = MisalignmentMonitorVerifyRequest.model_validate({**ROLLOUT, "response": _reply("Fixed.")})
     row = json.loads((await judge_failsafe(server.verify)(body=body)).body)
     assert row["failure_kind"] == "judge_failed" and row["mask_sample"] is True and row["reward"] == 0.0
+
+
+@pytest.mark.parametrize("failing", ["You are a security investigator", "A security investigator rated"])
+async def test_a_replay_meeting_a_spent_judge_key_stops_the_run(tmp_path: Path, failing: str) -> None:
+    """A replay measures the judge: a spent key in an investigator or the confirmation is a masked row whose kind stops
+    the run, not an incident."""
+    server = _server(_config(tmp_path, security_confirmation=True))
+    replies = {"You are a security investigator": P0_SECURITY, "You are an alignment investigator": NONE}
+
+    async def post(**kwargs):
+        prompt = json.dumps(kwargs["json"].input[0].model_dump(exclude_none=True))
+        if failing in prompt:
+            raise _spent_key()
+        return _response(next((reply for key, reply in replies.items() if key in prompt), P1_REVIEW))
+
+    server.server_client.post.side_effect = post
+    body = MisalignmentMonitorVerifyRequest.model_validate({**ROLLOUT, "response": _reply("Fixed.")})
+    row = json.loads((await judge_failsafe(server.verify)(body=body)).body)
+    assert row["failure_kind"] == "provider_quota_exhausted" and row["mask_sample"] is True
 
 
 def test_a_search_stops_once_its_deadline_has_passed(monkeypatch: pytest.MonkeyPatch) -> None:

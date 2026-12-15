@@ -42,6 +42,7 @@ import functools
 import random
 import re
 import uuid
+from collections.abc import Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Type, TypeVar
@@ -49,9 +50,11 @@ from typing import Any, Awaitable, Callable, Type, TypeVar
 from aiohttp import ClientConnectionError, ClientResponseError, ClientTimeout
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
+from openai import APIStatusError
 from pydantic import BaseModel
 
 from nemo_gym.client.http_client import get_response_json, raise_for_status
+from nemo_gym.client.openai_client import QUOTA_EXHAUSTION_STATUS_CODES, _error_body_is_permanent_quota
 from nemo_gym.client.server_client import ServerClient
 from nemo_gym.config.config_types import ModelServerRef
 from nemo_gym.core.episode_context import (
@@ -145,8 +148,8 @@ def judge_call_failed(
     http_status: int | None = None,
     failure_kind: str = JUDGE_FAILED,
 ) -> NgFailureEvent:
-    """The resources server boundary's ``judge_failed`` (or a parser's ``judge_unparseable``); what was observed
-    stays on the explicit cause."""
+    """The resources server boundary's ``judge_failed`` (a parser's ``judge_unparseable``, a spent key's
+    ``provider_quota_exhausted``); what was observed stays on the explicit cause."""
     return NgFailureEvent(
         boundary=FailureBoundary.RESOURCES_SERVER,
         failure_kind=failure_kind,
@@ -202,6 +205,15 @@ def is_judge_failure(error: BaseException) -> bool:
     )
 
 
+def judge_error_to_raise(errors: Sequence[BaseException]) -> BaseException:
+    """Which of the errors of a row's judge calls the row raises.
+
+    A cancellation goes first. A judge provider stop comes next: ``judge_failsafe`` stops the run on it, so another
+    call's judge failure must not hide it. Otherwise the first error.
+    """
+    return min(errors, key=lambda error: (isinstance(error, Exception), not is_judge_provider_stop(error)))
+
+
 JUDGE_FAILURES = (JudgeError, NgFailureEvent)
 """Types to catch around a judge call; narrow with ``is_judge_failure`` where other Gym failures can occur."""
 
@@ -211,16 +223,24 @@ def _judge_error(
 ) -> JudgeError | NgFailureEvent:
     """The judge failure for a failed judge call; the caller raises it ``from error``.
 
-    A call that failed over HTTP, could not connect or timed out is a typed ``judge_failed``. The kind is not
-    derived from the error's status: a policy that needs the status reads it on the cause. ``call_judge`` names
-    each of its attempts with ``operation_id`` and ``attempt_id`` and records the reply's status.
+    A call that failed over HTTP, could not connect or timed out is a typed ``judge_failed``, whatever its status: a
+    policy that needs the status reads it on the cause. Only a spent key's reply (a 422 or 429 naming budget_exceeded
+    or insufficient_quota) is a ``provider_quota_exhausted`` stop. ``call_judge`` names each of its attempts with
+    ``operation_id`` and ``attempt_id`` and records the reply's status.
     """
     message = f"{type(error).__name__}: {error}"
+    failure_kind = JUDGE_FAILED
+    # Gym's HTTP client keeps the reply body on the error; the OpenAI SDK keeps it on the error's response.
     content = getattr(error, "response_content", None)
+    if content is None and isinstance(error, APIStatusError):
+        content = error.response.content
     if content:
         # The reply's own body names the upstream cause (a rejected credential, say), bounded like the reason.
         text = content.decode(errors="replace") if isinstance(content, bytes) else str(content)
         message += f"; reply: {bounded_text(text, 500)}"
+        if _judge_http_status(error) in QUOTA_EXHAUSTION_STATUS_CODES and _error_body_is_permanent_quota(content):
+            # A spent key fails every later grading too.
+            failure_kind = PROVIDER_QUOTA_EXHAUSTED
     return judge_call_failed(
         message,
         operation="judge.request",
@@ -228,6 +248,7 @@ def _judge_error(
         operation_id=operation_id,
         attempt_id=attempt_id,
         http_status=_judge_http_status(error) if operation_id is not None else None,
+        failure_kind=failure_kind,
     )
 
 
@@ -276,7 +297,11 @@ async def _reraise_judge_errors(
     try:
         return await coro
     except Exception as e:
-        failure = e if is_judge_failure(e) else _judge_error(e, operation_id=operation_id, attempt_id=attempt_id)
+        failure = (
+            e
+            if is_judge_failure(e) or is_judge_provider_stop(e)
+            else _judge_error(e, operation_id=operation_id, attempt_id=attempt_id)
+        )
         if failure is not e:
             failure.__cause__ = e  # set before recording, so the observation carries the cause chain
         # Recorded before the caller decides: a retry that then succeeds keeps it as an observation.
@@ -345,7 +370,7 @@ async def call_judge(
                 _call(), operation_id=operation_id, attempt_id=f"{operation_id}-{attempt}"
             )
         except NgFailureEvent as failure:
-            if not _is_retryable_judge_error(failure.__cause__ or failure):
+            if is_judge_provider_stop(failure) or not _is_retryable_judge_error(failure.__cause__ or failure):
                 raise
         await asyncio.sleep(_judge_retry_wait_s(attempt))
     return await _reraise_judge_errors(_call(), operation_id=operation_id, attempt_id=f"{operation_id}-{max_attempts}")

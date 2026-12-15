@@ -1596,6 +1596,54 @@ class TestAgentStage:
         assert response.failure is None, response.failure
         assert any("test.sh" in call["command"] for call in sandbox.execs)
 
+    @pytest.mark.parametrize("codes_in_outcome", [False, True], ids=["body-in-message", "codes-in-outcome"])
+    @pytest.mark.parametrize("status_code, exhausted", [(422, True), (404, False)])
+    async def test_a_model_endpoint_with_a_spent_key_fails_with_the_kind_that_stops_the_evaluation(
+        self, tmp_path, monkeypatch, status_code, exhausted, codes_in_outcome
+    ):
+        server, task, sandbox, _ = make_server(tmp_path, monkeypatch)
+        if codes_in_outcome:
+            # OpenCode keeps the provider's error body private and states its error codes in the outcome.
+            turn = self.failed_turn(
+                f'{{"failure_kind":"model_request_error","status_code":{status_code},"error_codes":["budget_exceeded"]}}'
+            )
+            turn["error"]["message"] = f"HTTP {status_code}: Budget has been exceeded!"
+        else:
+            turn = self.failed_turn(f'{{"failure_kind":"model_request_error","status_code":{status_code}}}')
+            budget_exceeded = '{"error":{"message":"Budget has been exceeded!","type":"budget_exceeded","code":"422"}}'
+            turn["error"]["message"] = f"Model HTTP {status_code}: {budget_exceeded}"
+        server.server_client.turn_response = turn
+
+        response = await run_episode(server, task)
+
+        assert response.failure.stage == "agent" and response.failure.terminal is not exhausted
+        assert (response.failure.failure_kind == "provider_quota_exhausted") is exhausted
+
+    async def test_a_spent_key_stops_the_evaluation_when_the_close_fails_once(self, tmp_path, monkeypatch):
+        """The quota stop does not depend on the agent close: a failed close is retried by the final unwind."""
+        server, task, sandbox, _ = make_server(tmp_path, monkeypatch)
+        turn = self.failed_turn('{"failure_kind":"model_request_error","status_code":422}')
+        budget_exceeded = '{"error":{"message":"Budget has been exceeded!","type":"budget_exceeded","code":"422"}}'
+        turn["error"]["message"] = f"Model HTTP 422: {budget_exceeded}"
+        server.server_client.turn_response = turn
+        request_info = RequestInfo(
+            URL("http://agent/v1/agent_sessions/close"), "POST", CIMultiDictProxy(CIMultiDict())
+        )
+        server.server_client.fail_with["/v1/agent_sessions/close"] = ClientResponseError(
+            request_info, (), status=500, message="close exploded"
+        )
+
+        response = await run_episode(server, task)
+
+        assert response.result is None
+        assert response.failure.stage == "agent" and response.failure.terminal is False
+        assert response.failure.failure_kind == "provider_quota_exhausted"
+        assert response.failure.partial_response.status == "failed"
+        assert not any("test.sh" in call["command"] for call in sandbox.execs)
+        # The final unwind retried the failed close, then stopped the sandbox.
+        assert server.server_client.paths().count("/v1/agent_sessions/close") == 2
+        assert sandbox.stopped and not server._sandboxes
+
     async def test_failed_close_is_a_cleanup_failure_with_the_turn_attached(self, tmp_path, monkeypatch):
         server, task, sandbox, _ = make_server(tmp_path, monkeypatch)
         request_info = RequestInfo(

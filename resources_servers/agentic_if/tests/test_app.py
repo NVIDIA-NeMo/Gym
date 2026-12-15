@@ -757,6 +757,50 @@ def test_the_verify_route_records_a_judge_outage_as_judge_failed(world):
     assert record.judge_calls and {call.error for call in record.judge_calls} == {"ClientConnectionError"}
 
 
+def test_the_verify_route_masks_a_spent_judge_key_and_sends_no_more_judge_calls(world):
+    spent = http_error(422)
+    spent.response_content = b'{"error": {"type": "budget_exceeded", "message": "Budget has been exceeded!"}}'
+    world.backends.judge_error = spent
+    row = swe_row(checks=JUDGED)
+    client = TestClient(world.server.setup_webserver())
+    assert client.post("/seed_session", json=seed_body(row).model_dump(mode="json")).status_code == 200
+    reply = client.post("/verify", json=verify_body(row))
+    assert reply.status_code == 200
+    stopped = reply.json()
+    # The kind on which the collector stops the run; the vote's retries and the other checks send no more calls.
+    assert stopped["failure_kind"] == "provider_quota_exhausted" and stopped["mask_sample"] is True
+    assert len([call for call in world.backends.calls if call["server_name"] == "judge"]) == 1
+    record = load_episode_record(Path(stopped["deliverables_dir"]))
+    assert [call.error for call in record.judge_calls] == ["ClientResponseError (HTTP 422)"]
+
+
+def test_a_spent_judge_key_ends_the_grade_at_once_over_many_turns(world, monkeypatch):
+    """With the shipped attempts, a spent key met on the first of many turns ends the grade: no vote waits to be asked
+    again, and no other turn or check calls the judge."""
+    sleeps = []
+    monkeypatch.setattr(judge_module, "time", SimpleNamespace(sleep=sleeps.append))
+    spent = http_error(422)
+    spent.response_content = b'{"error": {"type": "budget_exceeded", "message": "Budget has been exceeded!"}}'
+    world.backends.judge_error = spent
+    session = finished_session()
+    turns = [f"t{index}" for index in range(20)]
+    session["messages"][1:1] = [
+        message(turn, "assistant", text(f"Step {turn}."), session="ses_root", created=2) for turn in turns
+    ]
+    world.outputs = bundle_outputs(
+        [session],
+        call_records=[final_call_record(f"Step {turn}.", message_id=turn) for turn in turns] + [final_call_record()],
+    )
+    every_turn = {"id": "every-turn", "kind": "judge", "rubric": "Stay polite.", "scope": {"places": ["any_turn"]}}
+    row = swe_row(checks=[every_turn, *JUDGED])
+    client = TestClient(world.server.setup_webserver())
+    assert client.post("/seed_session", json=seed_body(row).model_dump(mode="json")).status_code == 200
+    stopped = client.post("/verify", json=verify_body(row)).json()
+    assert stopped["failure_kind"] == "provider_quota_exhausted" and stopped["mask_sample"] is True
+    assert len([call for call in world.backends.calls if call["server_name"] == "judge"]) == 1
+    assert load_config()["model"]["attempts"] > 1 and sleeps == []
+
+
 @pytest.mark.asyncio
 async def test_an_unparseable_judge_reply_stays_a_graded_check_error(world):
     world.backends.judge_text = "I cannot decide."

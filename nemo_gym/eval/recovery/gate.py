@@ -1451,7 +1451,7 @@ _TYPED_REMEDIES: dict[str, tuple[str, tuple[str, ...]]] = {
         "raise the server start-up limit above the recorded one with",
         ("--server-spinup-timeout-seconds N --spinup-timeout-reason TEXT",),
     ),
-    PROVIDER_QUOTA_EXHAUSTED: ("wait until the grading provider's quota resets, then run", ()),
+    PROVIDER_QUOTA_EXHAUSTED: ("restore the affected provider's quota, then run", ()),
 }
 
 
@@ -1606,7 +1606,7 @@ def _continue_with(
         return _PROTOCOL_VIOLATION_REMEDY
     fix, remedy = _TYPED_REMEDIES.get(kind or "", ("", ()))
     if kind == PROVIDER_QUOTA_EXHAUSTED and (resets := quota_reset_text(decision.reason)):
-        fix = f"wait until {resets}, when the grading provider's quota resets, then run"
+        fix = f"wait until {resets}, when the affected provider's quota resets, then run"
     if remedy and all(_flags(option) & set().union(*map(_flags, decision.requested)) for option in remedy):
         # The call already carries the fix (a raised start-up limit, say); the command repeats it.
         fix = ""

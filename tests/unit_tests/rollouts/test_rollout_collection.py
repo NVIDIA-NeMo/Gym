@@ -1261,6 +1261,95 @@ class TestRolloutCollection:
         assert (alpha["expected_rollouts"], alpha["completed_rollouts"]) == (2, 2)
         assert alpha["aggregate"]["key_metrics"]["mean/reward"] == 1.0
 
+    async def test_a_quota_stop_keeps_the_completion_file_of_an_agent_that_settled_before_it(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, empty_global_config: MagicMock
+    ) -> None:
+        """The stop waits for a settled agent's completion file, whose aggregation is still running."""
+        from nemo_gym.rollouts.rollout_recovery import IncompleteEvaluationError
+
+        config = RolloutCollectionConfig(
+            input_jsonl_fpath=str(self._write_agent_inputs(tmp_path, ("alpha", "beta"))),
+            output_jsonl_fpath=str(tmp_path / "rollouts.jsonl"),
+            disable_health_check=True,
+        )
+        alpha_aggregating = asyncio.Event()
+        beta_stopped = asyncio.Event()
+
+        async def post(server_name: str, url_path: str, json, **kwargs) -> FakeResponse:
+            if url_path == "/aggregate_metrics":
+                alpha_aggregating.set()
+                await beta_stopped.wait()
+                await asyncio.sleep(0.05)  # still aggregating when the collector reads beta's stop
+                return FakeResponse(
+                    200, compute_aggregate_metrics([dict(r) for r in json.verify_responses]).model_dump()
+                )
+            if server_name == "beta_environment_server":
+                await alpha_aggregating.wait()
+                beta_stopped.set()
+                return FakeResponse(
+                    200,
+                    {
+                        "_ng_failure_class": "provider_quota_exhausted",
+                        "_ng_failure_kind": "provider_quota_exhausted",
+                        "_ng_failure_stage": "agent",
+                    },
+                )
+            return FakeResponse(200, {"response": {}, "reward": 1.0})
+
+        install_fake_server_client(monkeypatch, AsyncMock(side_effect=post), agent_names=("alpha", "beta"))
+        with pytest.raises(IncompleteEvaluationError, match="quota is exhausted") as raised:
+            await asyncio.wait_for(RolloutCollectionHelper().run_from_config(config), timeout=30)
+
+        assert raised.value.failure_kind == "provider_quota_exhausted"
+        complete_dir = tmp_path / "rollouts_agent_complete"
+        assert [path.name for path in complete_dir.glob("*.json")] == ["alpha.json"]
+        alpha = orjson.loads((complete_dir / "alpha.json").read_bytes())
+        assert alpha["aggregate"]["key_metrics"]["mean/reward"] == 1.0
+
+    async def test_a_quota_stop_in_a_resumed_run_removes_the_aggregate_an_earlier_job_wrote(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, empty_global_config: MagicMock
+    ) -> None:
+        """The earlier aggregate scores fewer rows than the run now holds, so it leaves with the score."""
+        from nemo_gym.rollouts.rollout_recovery import IncompleteEvaluationError
+
+        output_fpath = tmp_path / "rollouts.jsonl"
+        config = RolloutCollectionConfig(
+            input_jsonl_fpath=str(self._write_agent_inputs(tmp_path, ("alpha", "alpha", "alpha"))),
+            output_jsonl_fpath=str(output_fpath),
+            disable_health_check=True,
+            resume_from_cache=True,
+            allow_unsafe_resume=True,
+        )
+        materialized_rows = RolloutCollectionHelper._preprocess_rows_from_config(None, config)
+        config.materialized_jsonl_fpath.write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in materialized_rows))
+        output_fpath.write_bytes(orjson.dumps({**materialized_rows[0], "reward": 1.0}) + b"\n")
+        aggregate = tmp_path / "rollouts_aggregate_metrics.json"
+        aggregate.write_text("[]")
+        runs = 0
+
+        async def post(server_name: str, url_path: str, json, **kwargs) -> FakeResponse:
+            nonlocal runs
+            runs += 1
+            if runs == 1:
+                return FakeResponse(200, {"response": {}, "reward": 0.0})
+            await asyncio.sleep(0.05)  # the first rollout is saved before the quota stop arrives
+            return FakeResponse(
+                200,
+                {
+                    "_ng_failure_class": "provider_quota_exhausted",
+                    "_ng_failure_kind": "provider_quota_exhausted",
+                    "_ng_failure_stage": "agent",
+                },
+            )
+
+        install_fake_server_client(monkeypatch, AsyncMock(side_effect=post), agent_names=("alpha",))
+        with pytest.raises(IncompleteEvaluationError, match="quota is exhausted"):
+            await asyncio.wait_for(RolloutCollectionHelper().run_from_config(config), timeout=30)
+
+        saved = sorted(orjson.loads(line)[TASK_INDEX_KEY_NAME] for line in output_fpath.read_bytes().splitlines())
+        assert len(saved) == 2 and saved[0] == 0  # the earlier job's rollout and this job's success
+        assert not aggregate.exists()
+
     @pytest.mark.parametrize(
         "agents, disable_aggregation",
         [(("alpha", "alpha"), False), (("alpha", "beta"), True)],

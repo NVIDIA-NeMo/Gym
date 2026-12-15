@@ -25,6 +25,7 @@ from nemo_gym.agents import (
     AGENT_OUTCOME_METADATA_KEY,
     AgentCloseSessionRequest,
     AgentSeedSessionRequest,
+    agent_outcome_quota_exhausted,
     is_harness_termination_failure,
     parse_cleanup_receipt,
     raises_agent_failure,
@@ -2971,6 +2972,38 @@ async def test_native_model_error_without_message_uses_safe_fallback(setup, mess
         "failure_kind": "model_request_error",
         "status_code": 503,
     }
+    await agent.close_agent_session(request, AgentCloseSessionRequest(**close_body(session_id)))
+
+
+@pytest.mark.parametrize(
+    ("status", "code", "exhausted"),
+    [(422, "budget_exceeded", True), (429, "insufficient_quota", True), (429, "rate_limit_exceeded", False)],
+)
+async def test_a_spent_key_named_only_in_the_private_error_body_reaches_the_environment(
+    setup, status, code, exhausted
+):
+    agent, sandbox = setup
+    export = json.loads(sandbox.events)
+    assistant = export["messages"][-1]["info"]
+    assistant.pop("finish")
+    body = json.dumps({"error": {"message": "private-account-detail", "type": code}})
+    assistant["error"] = {
+        "name": "APIError",
+        "data": {"statusCode": status, "message": "provider error", "responseBody": body},
+    }
+    sandbox.events = json.dumps(export)
+    sandbox.result["return_code"] = 1
+    request, session_id, task = await activate(agent, sandbox)
+    response = await task
+    # Only the error type leaves the private body, and the Environment Server's check reads it from the outcome.
+    assert response.error.message == f"HTTP {status}: provider error"
+    assert "private-account-detail" not in response.model_dump_json()
+    assert json.loads(response.metadata["ng_agent_outcome"]) == {
+        "failure_kind": "model_request_error",
+        "status_code": status,
+        "error_codes": [code],
+    }
+    assert agent_outcome_quota_exhausted(response) is exhausted
     await agent.close_agent_session(request, AgentCloseSessionRequest(**close_body(session_id)))
 
 

@@ -98,7 +98,13 @@ from nemo_gym.server_runtime import (
     SimpleResourcesServer,
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
-from nemo_gym.verification import JUDGE_FAILURES, call_judge, is_judge_failure
+from nemo_gym.verification import (
+    JUDGE_FAILURES,
+    call_judge,
+    is_judge_failure,
+    is_judge_provider_stop,
+    judge_error_to_raise,
+)
 from resources_servers.beam.prompts import (
     BINARY_LLM_JUDGE_BASE_PROMPT,
     EQUIVALENCE_SYSTEM_PROMPT,
@@ -246,15 +252,15 @@ def events_in_reference_order(reference: List[str], system_canon: List[str]) -> 
 
 
 async def _gather_or_cancel(coros: List[Awaitable[Any]]) -> List[Any]:
-    """Run ``coros`` concurrently; the first ``JudgeError`` cancels the rest and is re-raised as is."""
+    """Run ``coros`` concurrently; the first judge failure or provider stop cancels the rest and is re-raised as is."""
     try:
         async with asyncio.TaskGroup() as tg:
             tasks = [tg.create_task(c) for c in coros]
     except* JUDGE_FAILURES as group:
-        _, other = group.split(is_judge_failure)
+        _, other = group.split(lambda error: is_judge_failure(error) or is_judge_provider_stop(error))
         if other is not None:
             raise
-        first = group.exceptions[0]
+        first = judge_error_to_raise(group.exceptions)
         raise first from first.__cause__
     return [t.result() for t in tasks]
 

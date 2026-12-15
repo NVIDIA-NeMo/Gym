@@ -99,6 +99,7 @@ from nemo_gym.agents import (
     OutcomeAction,
     agent_outcome_credentials_rejected,
     agent_outcome_policy,
+    agent_outcome_quota_exhausted,
     reported_agent_outcome,
 )
 from nemo_gym.client import get_response_json, raise_boundary_failure, raise_for_status
@@ -114,6 +115,7 @@ from nemo_gym.config import (
 from nemo_gym.core import (
     EPISODE_FAILED,
     MODEL_REQUEST_REJECTED,
+    PROVIDER_QUOTA_EXHAUSTED,
     BaseEpisodeRequest,
     BaseEpisodeResponse,
     FailureBoundary,
@@ -1342,7 +1344,7 @@ class HarborEnvironmentServer(
     ) -> None:
         """Close the session so the harness lets go of the sandbox; its observations and trajectory land on the
         handle. A close that times out is tolerated (the final unwind retries it); any other failure is a staged
-        cleanup failure."""
+        cleanup failure, unless ``partial_response`` reports a spent key, whose quota stop the caller raises."""
         try:
             await handle.cleanup.close()
         except TimeoutError as error:
@@ -1354,11 +1356,17 @@ class HarborEnvironmentServer(
             # The episode is done with the session: the final unwind, not a second close here, retries it.
             handle.closed = True
         except Exception as error:
-            raise dependency_failure(
-                error,
-                stage="cleanup",
-                partial_response=partial_response,
-            ) from error
+            if partial_response is None or not agent_outcome_quota_exhausted(partial_response):
+                raise dependency_failure(
+                    error,
+                    stage="cleanup",
+                    partial_response=partial_response,
+                ) from error
+            # The caller's routing of the reply raises the quota stop, as after a clean close.
+            # The final unwind retries the close.
+            LOGGER.warning(
+                f"{task.task_id}: agent session close failed; the episode still fails on its spent key: {error}"
+            )
 
     async def _close_before_failure(
         self,
@@ -1396,22 +1404,26 @@ class HarborEnvironmentServer(
         so the run summary and the dropped-rollout line say why the episode was not graded; any other cause stays
         the environment-side failure it always was."""
         action = agent_outcome_policy(agent_response, config=self.config.agent_outcome_policy)
+        quota_exhausted = agent_outcome_quota_exhausted(agent_response)
+        if quota_exhausted:
+            action = OutcomeAction.RETRY
         if action != OutcomeAction.VERIFY:
             cause = _reported_cause(agent_response)
+            failure_kind = None
+            if quota_exhausted:
+                failure_kind = PROVIDER_QUOTA_EXHAUSTED
+            elif agent_outcome_credentials_rejected(agent_response):
+                failure_kind = failure_kinds.PROVIDER_CREDENTIALS_REJECTED
+            elif cause is not None and cause.failure_kind == MODEL_REQUEST_REJECTED:
+                failure_kind = MODEL_REQUEST_REJECTED
             raise self._failure(
                 stage="agent",
                 failure_reason=agent_response.error.message if agent_response.error else "Agent reported failure",
                 terminal=action == OutcomeAction.FAIL,
+                failure_kind=failure_kind,
                 partial_response=agent_response,
                 agent_observations=handle.observations,
                 trajectory=handle.trajectory,
-                failure_kind=(
-                    failure_kinds.PROVIDER_CREDENTIALS_REJECTED
-                    if agent_outcome_credentials_rejected(agent_response)
-                    else MODEL_REQUEST_REJECTED
-                    if cause is not None and cause.failure_kind == MODEL_REQUEST_REJECTED
-                    else None
-                ),
             )
 
     async def _require_turn_continuation(self) -> None:

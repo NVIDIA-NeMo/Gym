@@ -221,6 +221,40 @@ class TestJudgeRetryLadder:
         assert waits == [2.0, 4.0, 30.0] * 3 + [2.0, 4.0]
         assert sum(timeouts) + sum(waits) == pytest.approx(2094.0)
 
+    async def test_a_spent_judge_key_is_a_provider_stop_without_retries(self):
+        """A spent judge key is passed on to judge_failsafe at once, not retried and rewrapped as a judge failure."""
+        from aiohttp import ClientResponseError
+
+        from nemo_gym.core import NgFailureEvent
+
+        body = b'{"error":{"message":"Budget has been exceeded!","type":"budget_exceeded","code":"422"}}'
+        reply = MagicMock(ok=False, status=422)
+        reply.read = AsyncMock(return_value=body)
+        reply.content.read = AsyncMock(return_value=body)
+        reply.raise_for_status = MagicMock(
+            side_effect=ClientResponseError(request_info=MagicMock(), history=(), status=422)
+        )
+        server = SearchResourcesServer(
+            config=SearchResourcesServerConfig(
+                host="0.0.0.0",
+                port=0,
+                entrypoint="app.py",
+                name="opencode_search",
+                sandbox_provider="opensandbox",
+                sandbox_config={},
+                sandbox_image="image",
+                judge_model_server=ModelServerRef(type="responses_api_models", name="judge"),
+            ),
+            server_client=MagicMock(spec=ServerClient),
+        )
+        server.server_client.post = AsyncMock(return_value=reply)
+
+        with pytest.raises(NgFailureEvent) as raised:
+            await server._judge_answer(question="q", ground_truth="a", final_text="an answer")
+
+        assert raised.value.failure_kind == "provider_quota_exhausted"
+        assert server.server_client.post.await_count == 1
+
     def test_the_dead_judge_breaker_trips_after_25_rollouts_by_default(self):
         """By default verify answers 500 once 25 rollouts in a row are left without a verdict."""
         assert SearchResourcesServerConfig.model_fields["judge_max_consecutive_failures"].default == 25

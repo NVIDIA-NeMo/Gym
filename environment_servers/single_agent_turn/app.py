@@ -34,6 +34,7 @@ from nemo_gym.agents import (
     RolloutStopResponse,
     agent_outcome_credentials_rejected,
     agent_outcome_policy,
+    agent_outcome_quota_exhausted,
     confirmed_policy_response_timeout,
     reported_agent_outcome,
     verification_failure_fields,
@@ -61,6 +62,7 @@ from nemo_gym.core import (
     MODEL_POLICY_RESPONSE_TIMEOUT,
     MODEL_REQUEST_ERROR,
     PROVIDER_OOM_KILLED,
+    PROVIDER_QUOTA_EXHAUSTED,
     SAVED_FAILURE_REPORT_KEY,
     SESSION_LOST,
     FailureBoundary,
@@ -732,14 +734,22 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
                 try:
                     await agent_cleanup.close()
                     close = closed_agent[-1]
+                    observations = close.agent_observations
+                    trajectory = close.trajectory
                 except Exception as error:
-                    raise dependency_failure(
+                    if not agent_outcome_quota_exhausted(agent_response):
+                        raise dependency_failure(
+                            error,
+                            stage="cleanup",
+                            partial_response=agent_response,
+                        ) from error
+                    # The verify stage still raises the spent key's quota stop, as after a clean close.
+                    # The final unwind retries the close.
+                    LOGGER.warning(
+                        "Agent session %s close failed; the episode still fails on its spent key: %s",
+                        handles.agent_session_id,
                         error,
-                        stage="cleanup",
-                        partial_response=agent_response,
-                    ) from error
-            observations = close.agent_observations
-            trajectory = close.trajectory
+                    )
             stage = "verify"
 
         def dumped_observations() -> dict | None:
@@ -779,6 +789,9 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
                 elif cause is not None and cause.failure_kind == MODEL_REQUEST_ERROR and cause.http_status is None:
                     # An enclosing HTTP 500 is not a provider verdict or evidence of an unexecuted request.
                     action = action if self._model_request_not_sent(agent_response) else OutcomeAction.FAIL
+            quota_exhausted = agent_outcome_quota_exhausted(agent_response)
+            if quota_exhausted:
+                action = OutcomeAction.RETRY
             if action == OutcomeAction.COUNT_AS_ZERO:
                 # Explicit policy completion is not a verifier execution.
                 report = FailureReport.model_validate(agent_response.model_extra["failure_report"])
@@ -795,16 +808,17 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
                 )
                 stage = "return"
             elif action != OutcomeAction.VERIFY:
+                failure_kind = cause.failure_kind if cause else None
                 raise self._failure(
                     stage="agent",
                     failure_reason=agent_response.error.message if agent_response.error else "Agent reported failure",
                     terminal=action == OutcomeAction.FAIL,
                     failure_kind=(
-                        PROVIDER_CREDENTIALS_REJECTED
+                        PROVIDER_QUOTA_EXHAUSTED
+                        if quota_exhausted
+                        else PROVIDER_CREDENTIALS_REJECTED
                         if agent_outcome_credentials_rejected(agent_response)
-                        else cause.failure_kind
-                        if cause
-                        else None
+                        else failure_kind
                     ),
                     partial_response=agent_response,
                     agent_observations=observations,
