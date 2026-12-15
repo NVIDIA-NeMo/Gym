@@ -16,6 +16,7 @@
 
 import shlex
 import sys
+from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import List, Tuple
@@ -33,6 +34,8 @@ from nemo_gym.eval.comparison.loading import (
 )
 from nemo_gym.eval.comparison.pooling import pool_loaded_runs
 from nemo_gym.eval.comparison.report import write_reports
+from nemo_gym.eval.comparison.rollout_rows import read_entry_records
+from nemo_gym.eval.comparison.run_models import different_models_check, read_side_models
 from nemo_gym.eval.comparison.schema import ComparisonConfig, ComparisonResult
 from nemo_gym.eval.comparison.task_digests import (
     TaskPairCheck,
@@ -46,6 +49,12 @@ from nemo_gym.package_info import __version__
 def invoked_command() -> str:
     """The `gym eval compare` invocation, for provenance in the report."""
     return shlex.join(["gym", "eval", "compare", *hide_secrets_in_overrides(sys.argv[1:])])
+
+
+def _selection_name(baseline_agents: Sequence[str], candidate_agents: Sequence[str]) -> str:
+    """The agents one selection compares, as a warning names them: `a`, or `a` vs `b` when the sides' names differ."""
+    baseline, candidate = (", ".join(dict.fromkeys(agents)) for agents in (baseline_agents, candidate_agents))
+    return f"`{baseline}`" if baseline == candidate else f"`{baseline}` vs `{candidate}`"
 
 
 def build_comparison_result(config: ComparisonConfig, command: str) -> ComparisonResult:
@@ -134,26 +143,45 @@ def build_comparison_result(config: ComparisonConfig, command: str) -> Compariso
         if candidate_pooled
         else candidate_files
     )
-    # A task the comparison pairs by task index that is not one task on both sides compares different tasks; say so,
-    # never refuse. Each side's tasks are those its selected agents' aggregate entries record.
-    baseline_digests = [read_task_digests(baseline_files, selection.baseline_agents) for selection in selections]
+    # A task the comparison pairs by task index that is not one task on both sides compares different tasks, and a
+    # judge or user simulator that differs changes the score without the policy: say so, never refuse. Each side's
+    # tasks are those its selected agents' aggregate entries record, and its models those its provenance records
+    # besides the policy model its records name. Each rollouts file is read once, for every entry it holds.
+    baseline_records = [read_entry_records(source) for source in baseline_files]
+    candidate_records = [read_entry_records(source) for source in candidate_files]
+    baseline_reads = [
+        (
+            read_task_digests(baseline_files, selection.baseline_agents),
+            read_side_models(baseline_files, selection.baseline_agents, baseline_records),
+        )
+        for selection in selections
+    ]
     notes: list[str] = []
     positions = list(range(len(candidate_files)))
     candidate_sides = [positions] if candidate_pooled else [[position] for position in positions]
     for side, summary in zip(candidate_sides, candidate_summaries, strict=True):
+        labels = {"baseline_label": baseline_summary.label, "candidate_label": summary.label}
         check = TaskPairCheck()
-        for selection, baseline in zip(selections, baseline_digests, strict=True):
-            candidate = read_task_digests(
-                [candidate_files[position] for position in side],
-                [selection.candidate_agents[position] for position in side],
-            )
-            check |= check_task_pairs(baseline, candidate)
-        task_warnings, note = task_pair_messages(
-            check, baseline_label=baseline_summary.label, candidate_label=summary.label
-        )
+        # Each model warning, with the selections it applies to: one that applies to some only names their agents.
+        model_warnings: dict[str, list[str]] = {}
+        model_notes: list[str] = []
+        for selection, (baseline_digests, baseline_models) in zip(selections, baseline_reads, strict=True):
+            files = [candidate_files[position] for position in side]
+            agents = [selection.candidate_agents[position] for position in side]
+            check |= check_task_pairs(baseline_digests, read_task_digests(files, agents))
+            side_models = read_side_models(files, agents, [candidate_records[position] for position in side])
+            selection_warnings, note = different_models_check(baseline_models, side_models, **labels)
+            for warning in selection_warnings:
+                model_warnings.setdefault(warning, []).append(_selection_name(selection.baseline_agents, agents))
+            if note is not None and note not in model_notes:
+                model_notes.append(note)
+        task_warnings, note = task_pair_messages(check, **labels)
         warnings.extend(task_warnings)
         if note is not None:
             notes.append(note)
+        for warning, names in model_warnings.items():
+            warnings.append(warning if len(names) == len(selections) else f"For {', '.join(names)}: {warning}")
+        notes.extend(model_notes)
     return ComparisonResult(
         generated_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
         nemo_gym_version=__version__,

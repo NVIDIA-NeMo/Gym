@@ -1335,6 +1335,8 @@ See [Compare Results](/main/evaluation/compare-results) for the evaluation workf
 
 The command also checks that each task it pairs by task index is one task on both sides, from the task IDs and content digests (`_ng_task_id`, `_ng_digest`) each run's aggregate metrics record for the tasks the compared agents' metrics score. It warns when one task ID has more than one digest across the two sides, as when a task changed between the runs or a pooled side mixes runs of different dataset versions, and when a pair's task IDs and digests both differ; it notes pairs whose task IDs differ with one digest (renamed tasks). The **Warnings** and **Notes** sections of `compare_report.md` and the `warnings` and `notes` fields of `compare_report.json` count them and name up to three. It never refuses the comparison for them, and it skips tasks without a digest on either side.
 
+It also reads each run's `<stem>_provenance.json`, and the agent and policy model server each record of its rollouts JSONL names, and warns when the runs used different models besides the policy model, such as a judge or a user simulator, or when a pooled side mixes runs that did. The check covers model identities recorded in each run's provenance. A judge or user simulator that was not recorded can change without a warning. Check the scoring configuration before attributing a score difference to the policy model. If a run's provenance file is missing, unreadable, or marked `unavailable`, or records no model server's settings, the report's Notes explain why its models could not be checked.
+
 | Option | Description |
 | --- | --- |
 | `--baseline PATH` | Baseline run's rollouts JSONL. Its `*_aggregate_metrics.json` sibling is what gets read for the metrics. |

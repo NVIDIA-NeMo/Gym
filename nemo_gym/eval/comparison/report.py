@@ -26,6 +26,7 @@ import orjson
 
 from nemo_gym.config.config_types import ConfigError
 from nemo_gym.eval.comparison.diff import _comparison_value
+from nemo_gym.eval.comparison.run_models import comparison_provenance_path
 from nemo_gym.eval.comparison.schema import (
     MAX_FLIPS_SHOWN,
     AgentComparison,
@@ -375,11 +376,16 @@ def write_reports(result: ComparisonResult, output_dir: Path, report_format: str
     except OSError as e:
         raise ConfigError(f"Cannot write to --output-dir '{output_dir}': {e}") from e
 
+    sources = [source for run in (result.baseline, *result.candidates) for source in (run.sources or [run])]
     inputs = {
         path.resolve()
-        for run in (result.baseline, *result.candidates)
-        for source in (run.sources or [run])
-        for path in (source.rollouts_jsonl_fpath, source.aggregate_metrics_fpath)
+        for source in sources
+        for path in (
+            source.rollouts_jsonl_fpath,
+            source.aggregate_metrics_fpath,
+            comparison_provenance_path(source.rollouts_jsonl_fpath),
+        )
+        if path is not None
     }
     destinations = []
     if report_format in ("md", "both"):

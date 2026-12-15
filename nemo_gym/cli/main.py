@@ -2257,7 +2257,7 @@ COMMANDS = {
             _value_flag(
                 "baseline",
                 "baseline_rollouts_jsonl_fpath",
-                "Baseline run's rollouts JSONL (its *_aggregate_metrics.json sibling is what gets read today).",
+                "Baseline run's rollouts JSONL (its *_aggregate_metrics.json sibling is what gets read for the metrics).",
                 quote=True,
             ),
             _comma_list_flag(
