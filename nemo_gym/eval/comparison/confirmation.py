@@ -34,11 +34,12 @@ def _metric_delta_and_bias(comparison: AgentComparison, metric: str, *, stage: s
     raise ConfigError(f"The {stage} comparison needs one finite candidate-minus-baseline delta for metric {metric!r}.")
 
 
-def confirm_checkpoint(fresh: ComparisonResult, *, screening_report: Path) -> CheckpointConfirmation:
-    """Compare the fixed checkpoint's fresh delta with its observed delta on the metric used for selection."""
+def apply_confirmation(fresh: ComparisonResult, *, screening_report: Path) -> None:
+    """Attach the confirmation and protect every input used to compute it."""
     path = _resolve_under_cwd_or_install(screening_report)
     try:
-        screen = ComparisonResult.model_validate_json(path.read_bytes(), strict=True)
+        report_target = path.resolve()
+        screen = ComparisonResult.model_validate_json(report_target.read_bytes(), strict=True)
     except (OSError, ValidationError) as exc:
         raise ConfigError(f"Cannot read --screening-report '{path}' as a comparison JSON: {exc}") from exc
     selection = screen.selection
@@ -61,7 +62,9 @@ def confirm_checkpoint(fresh: ComparisonResult, *, screening_report: Path) -> Ch
             f"--screening-report '{path}' must contain one comparison for selected checkpoint #{winner + 1}."
         )
 
-    overlap = screen.input_paths() & fresh.input_paths()
+    screening_inputs = screen.input_paths()
+    fresh_inputs = fresh.input_paths()
+    overlap = screening_inputs & fresh_inputs
     if overlap:
         raise ConfigError(
             f"Confirmation reuses screening input '{min(overlap)}'. Supply fresh candidate and baseline runs."
@@ -71,7 +74,7 @@ def confirm_checkpoint(fresh: ComparisonResult, *, screening_report: Path) -> Ch
     drop = screening_delta - confirmation_delta
     if not isfinite(drop):
         raise ConfigError(f"The drop for metric {selection.metric!r} exceeds the finite numeric range.")
-    return CheckpointConfirmation(
+    fresh.confirmation = CheckpointConfirmation(
         screening_report=path,
         metric=selection.metric,
         screening_delta=screening_delta,
@@ -79,3 +82,4 @@ def confirm_checkpoint(fresh: ComparisonResult, *, screening_report: Path) -> Ch
         drop=drop,
         expected_selection_bias=expected_bias,
     )
+    fresh.resolved_input_paths = sorted(screening_inputs | fresh_inputs | {report_target})

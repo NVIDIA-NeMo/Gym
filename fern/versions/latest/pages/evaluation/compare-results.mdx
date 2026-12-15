@@ -168,7 +168,9 @@ Both deltas are candidate minus baseline. **Drop** is screening delta minus conf
 
 Beside the drop, **Worst-case expected bias** shows the signed estimate from the screening report for the selected checkpoint and metric. The drop comes from one confirmation run. It can differ in size and sign from the expected screening bias.
 
-The JSON stores these values in `confirmation.screening_delta`, `confirmation.confirmation_delta`, `confirmation.drop` and `confirmation.expected_selection_bias`. If the screening report has no estimate, the table shows a dash (—) and the JSON bias field is `null`. NeMo Gym checks resolved paths for reused screening inputs. A copy at a different path can pass this check while reusing the same repeats.
+The JSON stores these values in `confirmation.screening_delta`, `confirmation.confirmation_delta`, `confirmation.drop` and `confirmation.expected_selection_bias`. If the screening report has no estimate, the table shows a dash (—) and the JSON bias field is `null`.
+
+Screening records the rollout and aggregate paths after following symlinks. If you move a symlink such as `latest` from the screened runs to fresh runs, confirmation accepts the fresh runs and protects the screened files from reuse or overwrite. If the screening JSON lacks `resolved_input_paths`, point the symlink back to the screened runs and supply the fresh runs by their own paths. Otherwise, confirmation can reject the fresh runs and miss reuse or overwrite of the original files. A copy at a different path can also pass the check while reusing the same repeats.
 
 ## Read the Report
 

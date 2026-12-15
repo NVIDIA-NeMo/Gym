@@ -497,9 +497,17 @@ class ComparisonResult(BaseModel):
     selection: CheckpointSelection | None = Field(default=None, exclude_if=lambda value: value is None)
     selection_unavailable_reason: str | None = Field(default=None, exclude_if=lambda value: value is None)
     confirmation: CheckpointConfirmation | None = Field(default=None, exclude_if=lambda value: value is None)
+    resolved_input_paths: list[Path] | None = Field(
+        default=None,
+        min_length=1,
+        exclude_if=lambda value: value is None,
+        description="Resolved input paths, including the screening report and its inputs for confirmations.",
+    )
 
     def input_paths(self) -> set[Path]:
-        """Resolved input artifacts, including every screened checkpoint and pooled source."""
+        """Return the resolved input paths, resolving the saved paths if the report did not record them."""
+        if self.resolved_input_paths is not None:
+            return set(self.resolved_input_paths)
         paths = {
             path.resolve()
             for run in (self.baseline, *self.candidates)

@@ -145,10 +145,15 @@ def load_agg_metrics_file(
     rollouts_jsonl_fpath: str,
     role: RunRole,
     index: int = 0,
-    aggregate_metrics_fpath_override: Optional[str] = None,
+    aggregate_metrics_fpath_override: str | None = None,
+    *,
+    resolved_inputs: set[Path] | None = None,
 ) -> RunFile:
-    """Resolve and parse one run's `*_aggregate_metrics.json`."""
+    """Load one run, recording its resolved input paths for screening or confirmation when requested."""
+    rollouts = _resolve_under_cwd_or_install(rollouts_jsonl_fpath)
     metrics_path = resolve_aggregate_metrics_fpath(rollouts_jsonl_fpath, aggregate_metrics_fpath_override)
+    if resolved_inputs is not None:
+        resolved_inputs.update((rollouts.resolve(), metrics_path.resolve()))
 
     if not metrics_path.exists():
         raise ConfigPathNotFoundError(
@@ -168,7 +173,6 @@ def load_agg_metrics_file(
             name: entry if "repeat_level_metrics" in entry else _compute_repeat_metrics(entry)
             for name, entry in entries_by_agent.items()
         }
-    rollouts = _resolve_under_cwd_or_install(rollouts_jsonl_fpath)
     return RunFile(
         role=role,
         index=index,

@@ -124,8 +124,105 @@ def test_confirmation_compares_the_selected_metric_on_fresh_repeats(
         assert any(re.findall(r"[+-]\d+(?:\.\d+)?|—", line) == printed for line in rows)
 
 
-def test_confirmation_rejects_reuse_of_unreported_competitor_aggregate(tmp_path):
+@pytest.fixture
+def moved_latest(tmp_path: Path) -> tuple[ComparisonConfig, Path, Path]:
+    original = Path(_score_run(tmp_path, "original", 12))
+    fresh = Path(_score_run(tmp_path, "fresh", 14))
+    original_aggregate = aggregate_metrics_path_for(original).rename(original.with_name("custom.json"))
+    aggregate_metrics_path_for(fresh).rename(fresh.with_name("custom.json"))
+    latest = tmp_path / "latest"
+    latest.symlink_to(original.parent, target_is_directory=True)
+    inputs = {
+        "candidate_rollouts_jsonl_fpaths": [str(latest / original.name)],
+        "candidate_aggregate_metrics_fpaths": [str(latest / original_aggregate.name)],
+    }
+    screen_dir = tmp_path / "screen"
+    run_comparison(
+        ComparisonConfig(
+            baseline_rollouts_jsonl_fpath=_score_run(tmp_path, "screen-base", 10),
+            maximize="score",
+            output_dirpath=str(screen_dir),
+            **inputs,
+        ),
+        "gym eval compare",
+    )
+    latest.unlink()
+    latest.symlink_to(fresh.parent, target_is_directory=True)
+    screening_alias = tmp_path / "latest-screening"
+    screening_alias.symlink_to(screen_dir, target_is_directory=True)
+    confirmation = ComparisonConfig(
+        baseline_rollouts_jsonl_fpath=_score_run(tmp_path, "fresh-base", 10),
+        screening_report=screening_alias / "compare_report.json",
+        output_dirpath=str(tmp_path / "confirm"),
+        **inputs,
+    )
+    return confirmation, original, original_aggregate
+
+
+def test_confirmation_accepts_fresh_targets_of_moved_symlink(tmp_path: Path, moved_latest) -> None:
+    config, _, _ = moved_latest
+    result, _ = run_comparison(config, "gym eval compare")
+    assert result.confirmation.screening_delta == 2
+    assert result.confirmation.confirmation_delta == 4
+    screening_report = tmp_path / "latest-screening" / "compare_report.json"
+    assert result.confirmation.screening_report == screening_report
+    screening = orjson.loads(screening_report.read_bytes())
+    confirmation = orjson.loads((Path(config.output_dirpath) / "compare_report.json").read_bytes())
+    rollout = str(tmp_path / "latest" / "rollouts.jsonl")
+    aggregate = str(tmp_path / "latest" / "custom.json")
+    for report in (screening, confirmation):
+        candidate = report["candidates"][0]
+        assert candidate["label"] == "latest"
+        assert candidate["rollouts_jsonl_fpath"] == rollout
+        assert candidate["aggregate_metrics_fpath"] == aggregate
+    ranked = screening["selection"]["candidates"][0]
+    assert ranked["run_paths"] == [rollout]
+    assert ranked["aggregate_metrics_paths"] == [aggregate]
+
+
+@pytest.mark.parametrize("reuse_rollout", [True, False], ids=["rollout", "aggregate"])
+def test_confirmation_rejects_original_target_after_symlink_moves(
+    tmp_path: Path, moved_latest, reuse_rollout: bool
+) -> None:
+    config, original, original_aggregate = moved_latest
+    independent = Path(_score_run(tmp_path, "independent", 15))
+    rollout = original if reuse_rollout else independent
+    aggregate = aggregate_metrics_path_for(independent) if reuse_rollout else original_aggregate
+    config = config.model_copy(
+        update={
+            "candidate_rollouts_jsonl_fpaths": [str(rollout)],
+            "candidate_aggregate_metrics_fpaths": [str(aggregate)],
+        }
+    )
+    with pytest.raises(ConfigError, match="reuses screening input") as error:
+        run_comparison(config, "gym eval compare")
+    assert str(rollout if reuse_rollout else aggregate) in str(error.value)
+
+
+def test_confirmation_output_cannot_overwrite_original_screening_aggregate(tmp_path: Path, moved_latest) -> None:
+    config, _, target = moved_latest
+    output = Path(config.output_dirpath)
+    output.mkdir()
+    before = target.read_bytes()
+    (output / "compare_report.json").symlink_to(target)
+    # Use independent fresh inputs so the output guard is the only possible rejection.
+    independent = _score_run(tmp_path, "independent", 15)
+    config = config.model_copy(
+        update={"candidate_rollouts_jsonl_fpaths": [independent], "candidate_aggregate_metrics_fpaths": None}
+    )
+    with pytest.raises(ConfigError, match="overwrite"):
+        run_comparison(config, "gym eval compare")
+    assert target.read_bytes() == before
+    assert not (output / "compare_report.md").exists()
+
+
+@pytest.mark.parametrize("recorded_paths", [True, False], ids=["with-recorded-paths", "without-recorded-paths"])
+def test_confirmation_rejects_reuse_of_unreported_competitor_aggregate(tmp_path: Path, recorded_paths: bool) -> None:
     screen = _screen(tmp_path)
+    if not recorded_paths:
+        report = orjson.loads(screen.read_bytes())
+        del report["resolved_input_paths"]
+        screen.write_bytes(orjson.dumps(report))
     # Winner-only screening metadata retains the losing candidate even though its table is absent.
     alias = tmp_path / "alias.json"
     alias.symlink_to(aggregate_metrics_path_for(tmp_path / "screen-other" / "rollouts.jsonl"))
@@ -151,15 +248,11 @@ def test_confirmation_rejects_same_fresh_run_on_both_sides(tmp_path):
         run_comparison(config, "gym eval compare")
 
 
-def test_confirmation_protects_screening_report_from_overwrite(tmp_path):
-    screen = _screen(tmp_path)
+def test_confirmation_protects_screening_report_from_overwrite(tmp_path: Path, moved_latest) -> None:
+    config, _, _ = moved_latest
+    screen = tmp_path / "screen" / "compare_report.json"
     original = screen.read_bytes()
-    config = ComparisonConfig(
-        baseline_rollouts_jsonl_fpath=_score_run(tmp_path, "base", 10),
-        candidate_rollouts_jsonl_fpaths=[_score_run(tmp_path, "fresh", 9)],
-        output_dirpath=str(screen.parent),
-        screening_report=screen,
-    )
+    config = config.model_copy(update={"output_dirpath": str(screen.parent)})
     with pytest.raises(ConfigError, match="overwrite"):
         run_comparison(config, "gym eval compare")
     assert screen.read_bytes() == original
@@ -174,7 +267,9 @@ def test_confirmation_requires_a_selection_and_shared_metric(tmp_path, invalid):
         output = tmp_path / "ordinary"
         run_comparison(ComparisonConfig(**inputs, output_dirpath=str(output)), "gym eval compare")
         screen = output / "compare_report.json"
-        assert "confirmation" not in orjson.loads(screen.read_bytes())
+        ordinary_report = orjson.loads(screen.read_bytes())
+        assert "confirmation" not in ordinary_report
+        assert "resolved_input_paths" not in ordinary_report
         message = r"(?i)(selection|selected)"
     else:
         screen = _screen(tmp_path)
