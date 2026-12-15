@@ -30,8 +30,13 @@ def classify_opencode_run(
     session_id: str | None,
     stdout: str,
     continuation: bool,
+    rollout_stopped: bool = False,
 ) -> OpenCodeRunOutcome:
-    """Require an OpenCode terminal result or a confirmed interrupted checkpoint."""
+    """Require an OpenCode terminal result or a confirmed interrupted checkpoint.
+
+    ``rollout_stopped``: a rollout stop (POST /rollouts/{rollout_id}/stop) ended the run as at its time limit, so a
+    run it ended before OpenCode saved an assistant message is an empty timeout, not a failure.
+    """
     error = cleanup["error"] if cleanup is not None else None
     timed_out = bool(cleanup is not None and cleanup["timed_out"])
     if cleanup is not None and cleanup["return_code"] not in (0, None) and not timed_out:
@@ -51,7 +56,7 @@ def classify_opencode_run(
         and cleanup["cleanup_confirmed"]
         and error is None
     )
-    if not assistants and not resumable_checkpoint:
+    if not assistants and not resumable_checkpoint and not (rollout_stopped and timed_out):
         error = error or "OpenCode produced no assistant result"
     permission_denied = False
     incomplete = timed_out
