@@ -349,6 +349,8 @@ def test_a_rollout_without_its_transcript_leaves_tool_time_unknown() -> None:
             "automatic",
         ),
         ("embedded run auto-compaction start: runId=run reason=overflow", None, None),
+        ("[agent/embedded] auto-compaction succeeded for nemo/model; retrying prompt", None, "automatic"),
+        ("[agent/embedded] context overflow detected; attempting auto-compaction for nemo/model", None, None),
         (
             "embedded run auto-compaction complete: runId=run reason=overflow compactionCount=2 willRetry=true",
             None,
@@ -445,3 +447,24 @@ def test_compaction_joins_only_unique_owned_summary_calls(mutation):
         assert any(g.code == "model_call_usage_unavailable" for g in result.gaps)
         again, _ = reconcile_openclaw_calls(result, calls)
         assert len(_records(again, ContextCompactionObservation)[0].model_calls) == 1
+
+
+@pytest.mark.parametrize("exit_code,expected", [(0, "completed"), (7, "failed"), (None, "completed")])
+def test_exec_nonzero_exit_is_a_failed_tool(exit_code, expected):
+    conversation = [
+        NeMoGymResponseFunctionToolCall(arguments="{}", call_id="call", name="exec"),
+        NeMoGymFunctionCallOutput(call_id="call", output="output", status="completed"),
+    ]
+    events = [
+        {
+            "type": "message",
+            "message": {
+                "role": "toolResult",
+                "toolCallId": "call",
+                "isError": False,
+                "details": {"status": "completed", "exitCode": exit_code},
+            },
+        }
+    ]
+    bundle = build_openclaw_observations("session", conversation, events, transcript_available=True)
+    assert _records(bundle, ToolCallObservation)[0].status == expected

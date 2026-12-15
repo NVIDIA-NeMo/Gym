@@ -369,7 +369,11 @@ HARNESSES = {
         },
         scenario_settings={
             "context_compaction": lambda scenario: {
-                "harness_overrides": {"context_window": 131072, "max_output_tokens": 8192},
+                "harness_overrides": {
+                    "context_window": 131072,
+                    "max_output_tokens": 8192,
+                    "compaction_mode": "default",
+                },
                 "probe_overrides": {
                     "context_window": 131072,
                     "command_padding_chars": 12000,

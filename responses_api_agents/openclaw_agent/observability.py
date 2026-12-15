@@ -321,7 +321,7 @@ def build_openclaw_observations(
         )
 
     bundle.gaps = [gap for gap in bundle.gaps if gap.code != "context_compaction_unavailable"]
-    # Verified against OpenClaw 2026.6.11 (the adapter runtime pin). This is a
+    # Verified against OpenClaw 2026.6.11 and 2026.11.5. This is a
     # diagnostic log format, not a stable API; recheck it on runtime upgrades.
     # Unmatched logs leave the trigger unknown rather than assuming automatic.
     completed = re.findall(
@@ -335,6 +335,12 @@ def build_openclaw_observations(
         and len({run_id for run_id, _ in completed}) == 1
         and [int(count) for _, count in completed] == list(range(1, compaction_count + 1))
     )
+    # 2026.11.5 no longer prints the detailed completion event to stderr at the
+    # default log level. Its overflow-recovery completion still names success.
+    overflow_completed = re.findall(
+        r"auto-compaction succeeded for [^\n;]+; retrying prompt\s*$", runtime_log, re.MULTILINE
+    )
+    automatic = automatic or bool(overflow_completed) and len(overflow_completed) == compaction_count
     visible_tools = _model_visible_tool_calls(conversation)
     tool_counts = Counter(call_id for call_id, _ in visible_tools)
     tool_metadata = {call_id: tool_name for call_id, tool_name in visible_tools if tool_counts[call_id] == 1}
@@ -391,7 +397,11 @@ def build_openclaw_observations(
                 tool.timing_source = "artifact"
 
             native_status = details.get("status")
-            if message.get("isError") is True or native_status in {"error", "failed"}:
+            if (
+                message.get("isError") is True
+                or native_status in {"error", "failed"}
+                or (type(details.get("exitCode")) is int and details["exitCode"] != 0)
+            ):
                 tool.status = "failed"
             elif native_status in {"completed", "success", "ok"}:
                 tool.status = "completed"
