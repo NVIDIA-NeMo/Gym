@@ -159,6 +159,7 @@ if [[ -n "${FAKE_SBATCH_FAILS:-}" ]]; then echo "sbatch: error: Socket timed out
 if [[ -n "${FAKE_SBATCH_REFUSES:-}" ]]; then printf '%s\n' "$FAKE_SBATCH_REFUSES" >&2; exit 1; fi
 # Every queued job is 999 unless a test gives the sentinel its own id, to tell the two apart.
 _id=999
+if [[ "$*" == *".gym_admission."* ]]; then _id=${FAKE_CPU_ID:-997}; fi
 [[ -z "${GYM_FOLLOWUP_SENTINEL:-}" || -z "${FAKE_SENTINEL_ID:-}" ]] || _id=$FAKE_SENTINEL_ID
 # The queued follow-up waits on its dependency in this job dir, as squeue would list it. In a hidden partition
 # squeue lists it only with --all.
@@ -221,6 +222,7 @@ def _run_prologue(
     restart_count: str = "0",
     manual_resubmit: bool = False,
     admission_command: str | None = None,
+    cpu_admission: str = "",
     extra_env: dict[str, str] | None = None,
     driver: str | None = None,
     sentinel_id: str = "",
@@ -255,7 +257,10 @@ def _run_prologue(
             f"{resume.max_retries}, {_walltime_to_seconds(resume.max_walltime) if resume.max_walltime else None!r}, sys.argv[1], sys.argv[2], sys.argv[3]))"
         )
         admission_command = f'{shlex.quote(sys.executable)} -c {shlex.quote(code)} "$_gym_exit_code" "$_prev_slurm_job_id" "$_prev_state"'
-    body = render_resume_prologue(resume, admission_command=admission_command) + "\necho REACHED_WORK\n"
+    body = (
+        render_resume_prologue(resume, admission_command=admission_command, cpu_admission=cpu_admission)
+        + "\necho REACHED_WORK\n"
+    )
     if driver is not None:
         # The driver step, then the epilogue job.sh runs after it.
         body += f"{driver}\n" + render_resume_epilogue()

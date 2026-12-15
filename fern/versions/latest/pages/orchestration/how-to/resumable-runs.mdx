@@ -53,6 +53,54 @@ What the next job does with the previous job's state:
 
 Preemption and node failure count against `max_retries`; `max_retries: 0` admits no retry after either. Scheduler allocation timeouts retain the planned-segment behavior, bounded by `max_walltime`. Unknown elapsed time cannot grant a fresh allowance. A generic `FAILED` state can represent invalid configuration or an application failure; the chain never classifies it as infrastructure failure from its exit code or log text. Saved-evidence recovery remains subject to the checks below.
 
+## Read continuation evidence on CPUs
+
+For a managed rollout Store with large histories, opt into a CPU-only **continuation admission** job before
+Slurm can allocate the next GPU job. Choose a CPU partition and QoS that your account can use; Gym does not
+infer cluster defaults:
+
+```yaml
+driver:
+  benchmarks:
+    gpqa:
+      resumable:
+        max_retries: 3
+        max_walltime: "48:00:00"
+        cpu_admission:
+          partition: cpu
+          qos: cpu-normal
+          walltime: "08:00:00"
+          cpus: 1
+          memory: 8G
+          # account: optional-account-override
+          # constraint: optional-cpu-node-constraint
+```
+
+The dependency order is the previous job failing, the CPU admission job succeeding, then the GPU successor
+becoming eligible. CPU admission uses the driver's image, mounts and Gym installation, without starting model,
+agent or resources servers. It parses and selects the authoritative saved evidence under the rollout writer
+lock. Its private evidence file binds the selection to the predecessor, run directory, reader runtime and full
+source hashes. The GPU admission still verifies the full source bytes and refreshes accounting before making
+the existing recovery decision; it does not parse the rollout history or read the Store again. Full hash reads
+still incur I/O in the GPU allocation. This option removes parsing and Store selection there, not every startup
+read, and does not change scores or acceptance criteria.
+
+CPU admission has its own finite walltime and is outside the work allocation chain. It neither spends nor resets
+per-rollout attempts or infrastructure retries, and does not extend `max_walltime`. The GPU job accounts its
+predecessor and applies the remaining work budget as before. The CPU allocation's own time is separately bounded
+by `cpu_admission.walltime`; it is not charged to the work chain's walltime budget.
+
+A failed CPU job leaves the GPU successor ineligible; its sentinel also depends on successful CPU admission.
+Changed, missing or incompatible evidence stops GPU admission without falling back to parsing on GPUs. Inspect
+`logs/admission-<job ID>.err` and the saved evidence before operator recovery. The CPU job ID is recorded in
+`.gym_admission_queued.<previous job ID>`; include it when cancelling an unfinished chain. The driver's existing
+completion cleanup cancels it together with the queued successor and sentinel.
+
+This option requires a managed Store and a driver runtime containing this feature. It applies to generated
+automatic continuation chains, not the caller-side evidence read performed by `gym eval resubmit --recover`.
+Unset it to retain the existing submission behavior. Previously generated `job.sh` files are unchanged until
+explicitly re-rendered; use the existing supported recovery/repin workflow for that migration.
+
 ## What gets resumed
 
 Submit adds `resume_from_cache: true` to the benchmark's `run` overrides unless you set it yourself. On the first job there is no cache and it starts fresh; on later jobs `gym eval run` reuses what was already collected. All jobs of a chain share one benchmark directory, so rollouts accumulate in the same `artifacts/` files, and each job's logs are kept separately because their file names include the Slurm job ID.

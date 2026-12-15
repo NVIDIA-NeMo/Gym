@@ -492,6 +492,26 @@ ComputeConfig = Annotated[
 ]
 
 
+class CpuAdmissionConfig(_StrictModel):
+    """CPU-only Slurm allocation for a continuation's saved-evidence scan, before requesting GPU nodes."""
+
+    partition: str = Field(min_length=1)
+    qos: str = Field(min_length=1)
+    account: str | None = None
+    walltime: str = Field(default="08:00:00", pattern=r"^(?:[0-9]+-)?[0-9]+:[0-5][0-9]:[0-5][0-9]$")
+    cpus: int = Field(default=1, ge=1)
+    memory: str = Field(default="8G", pattern=r"^[1-9][0-9]*[KMGT]?$", description="Slurm --mem for this CPU job")
+    constraint: str | None = None
+
+    @field_validator("walltime")
+    @classmethod
+    def finite_walltime(cls, value: str) -> str:
+        """Slurm treats a zero time limit as unlimited; CPU preparation must be bounded."""
+        if not any(int(part) for part in value.replace("-", ":").split(":")):
+            raise ValueError("CPU admission walltime must be positive and finite")
+        return value
+
+
 class ResumeConfig(_StrictModel):
     # Infrastructure retries the chain admits, at most this many: preemption, node failure and boot failure, or a
     # retry the saved evidence names after another stop. A generic FAILED, an out-of-memory kill or a deadline stops
@@ -502,6 +522,9 @@ class ResumeConfig(_StrictModel):
     # duration string (e.g. "48:00:00"). None means resume until max_retries is
     # spent on infrastructure failures, or the job completes/is cancelled.
     max_walltime: str | None = None
+    # Opt-in: use an explicitly selected CPU partition/QoS for automatic continuation evidence collection.
+    # Existing scripts and manual recovery remain compatible when unset. Requires the managed rollout Store.
+    cpu_admission: CpuAdmissionConfig | None = None
     # Partial overrides of the recovery outcome policy (RecoveryOutcomePolicyConfig): `by_failure_kind`,
     # `by_status_code` and `default_action` choose which saved failures recovery retries, re-judges (verify) or
     # fails. Entries it does not name keep their defaults. It is validated as the Python API validates it, at
@@ -527,6 +550,8 @@ class ResumeConfig(_StrictModel):
         data = handler(self)
         if self.recovery_outcome_policy is None:
             data.pop("recovery_outcome_policy", None)
+        if self.cpu_admission is None:
+            data.pop("cpu_admission", None)
         return data
 
 

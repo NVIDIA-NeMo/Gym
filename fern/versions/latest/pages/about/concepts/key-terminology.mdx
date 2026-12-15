@@ -175,3 +175,9 @@ The saved `is_looping` field is `true` when severe repetition is detected and `f
 | **Preference pairs** | DPO data: same task, high-reward vs low-reward rollouts (preferred vs dispreferred). |
 
 Responses API and Chat Completions are listed in the mapping table above; see [Architecture](/about/architecture) and [Model Server](/model-server).
+
+### Continuation admission
+
+| Term | Definition | Not |
+| --- | --- | --- |
+| **Continuation admission** | The saved-evidence and remaining-budget checks a terminal allocation must pass before its run continues; optional CPU preparation moves history parsing before the GPU successor becomes eligible while preserving byte verification and the same decision. | cached retry permission, budget reset |
