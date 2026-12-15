@@ -5176,7 +5176,15 @@ executions → not run again (left to recovery)
             pending_results = iter(dispatches)
             quota_stop = None
             while (future := next(pending_results, None)) is not None:
-                completed = await future
+                try:
+                    completed = await future
+                except InvalidRolloutResult as error:
+                    # With sidecar routing off a malformed reply raises here; once a quota stop drains its siblings
+                    # it must not cost their saved results or the stop itself.
+                    if quota_stop is None:
+                        raise
+                    logger.warning("Invalid rollout result while draining after a quota stop: %s", error)
+                    continue
                 row, result, rollout_latency_ms = completed.row, completed.result, completed.rollout_latency_ms
                 if _materialized_taskset(row) is not None and _is_episode_response(result):
                     result = _native_episode_record(row, result)

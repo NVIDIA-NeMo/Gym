@@ -2575,6 +2575,54 @@ async def test_quota_stop_persists_settled_siblings(runner_config, monkeypatch, 
     assert [(row[collection.TASK_INDEX_KEY_NAME], row["reward"]) for row in saved] == [(1, 1.0)]
 
 
+@pytest.mark.parametrize("resident_limit", [3, None], ids=["bounded", "eager"])
+async def test_a_malformed_sibling_reply_during_the_quota_drain_keeps_the_score_and_the_stop(
+    runner_config, monkeypatch, resident_limit
+):
+    """Sidecar routing off: while task 0's quota stop drains its siblings, task 1 replies with a malformed result and
+    task 2 with a score. The drain logs task 1 and goes on, so task 2's score is saved and the run exits 76."""
+    from nemo_gym.rollouts.rollout_recovery import IncompleteEvaluationError
+
+    runner_config.route_failures_to_sidecar = False
+    runner_config.num_samples_in_parallel = 3
+    runner_config.max_resident_rollout_tasks = resident_limit
+    release_siblings = asyncio.Event()
+    siblings_returned = []
+
+    async def post(**kwargs):
+        task = kwargs["json"][collection.TASK_INDEX_KEY_NAME]
+        if task == 0:
+            return FakeResponse(
+                200,
+                {
+                    "_ng_failure_class": "provider_quota_exhausted",
+                    "_ng_failure_kind": "provider_quota_exhausted",
+                    "_ng_failure_stage": "agent",
+                },
+            )
+        await release_siblings.wait()
+        siblings_returned.append(task)
+        return FakeResponse(200, {} if task == 1 else {"reward": 1.0, "response": {}})
+
+    enrich = collection.enrich_run_result
+
+    async def enrich_and_release(row, result, **kwargs):
+        await enrich(row, result, **kwargs)
+        if row[collection.TASK_INDEX_KEY_NAME] == 0:
+            release_siblings.set()
+            while len(siblings_returned) < 2:
+                await asyncio.sleep(0)
+
+    install_fake_server_client(monkeypatch, AsyncMock(side_effect=post))
+    monkeypatch.setattr(collection, "enrich_run_result", enrich_and_release)
+    with pytest.raises(IncompleteEvaluationError, match="quota is exhausted") as raised:
+        await asyncio.wait_for(RolloutCollectionHelper().run_from_config(runner_config), timeout=10)
+
+    assert raised.value.exit_code == 76 and raised.value.failure_kind == "provider_quota_exhausted"
+    saved = list(read_records(Path(runner_config.output_jsonl_fpath)))
+    assert [(row[collection.TASK_INDEX_KEY_NAME], row["reward"]) for row in saved] == [(2, 1.0)]
+
+
 @pytest.mark.parametrize(
     ("failure_class", "kind"),
     [
