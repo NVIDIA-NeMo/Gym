@@ -568,7 +568,9 @@ collation keeps the rows flat, they route as they would without a taskset, and e
 row and its result record the name in `_ng_taskset`. Results of episode requests
 record it there too. Every result also names its task in `_ng_task_id` as
 `{taskset, task_id}`, as an episode result does: the row's own `task_id`,
-`problem_id` or `instance_id`, else its line in its own file. With `taskset`, collation also
+`problem_id` or `instance_id`, else its line in its own file; beside it, `_ng_digest`
+records the digest of the task's content, which collation computes for flat rows (an
+episode request supplied as input keeps the digest it carries, if any). With `taskset`, collation also
 accepts already materialized rows whose `task_id.taskset` matches the dataset's
 declaration and preserves their task input. Rows prepared under a taskset that was
 since renamed (`nemo_gym/data/taskset_renames.py`) are accepted when the dataset's

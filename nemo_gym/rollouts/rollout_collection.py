@@ -87,6 +87,8 @@ from nemo_gym.config.global_config import (
     ROLLOUT_ID_KEY_NAME,
     ROLLOUT_INDEX_KEY_NAME,
     SKILLS_REF_KEY_NAME,
+    TASK_DIGEST_KEY_NAME,
+    TASK_DIGESTS_KEY_NAME,
     TASK_ID_STAMP_KEY_NAME,
     TASK_INDEX_KEY_NAME,
     TASK_SOURCE_KEY_NAME,
@@ -170,6 +172,7 @@ from nemo_gym.rollouts.rollout_records import (
     logical_rollout_id,
     read_records,
     resolve_rollout_path,
+    task_digest_entries,
 )
 from nemo_gym.rollouts.rollout_recovery import (
     _DEFAULT_MAX_ROLLOUT_ATTEMPTS as _DEFAULT_MAX_ROLLOUT_ATTEMPTS,
@@ -393,7 +396,8 @@ NG_TASK_ID_KEY = TASK_ID_STAMP_KEY_NAME
 # nemo_gym.data.tasks.harbor.digest's DIGEST_KEY and DATASET_DIGEST_KEY, which this module does not import).
 # The collector copies only these from a row onto its record: task_data is dataset-controlled, and any
 # other `_ng_*` key there (`_ng_no_persist`, `_ng_failure_class`, ...) would steer the collector.
-NG_DIGEST_KEY = "_ng_digest"
+# Collation also stamps the task digest on a row of a taskset itself, which the collector copies too.
+NG_DIGEST_KEY = TASK_DIGEST_KEY_NAME
 NG_DATASET_DIGEST_KEY = "_ng_dataset_digest"
 PROVENANCE_KEYS = (NG_DIGEST_KEY, NG_DATASET_DIGEST_KEY)
 _NO_RESULT_FAILURE_CLASSES = frozenset(
@@ -676,21 +680,30 @@ def _sanitize_legacy_result(result: Dict) -> None:
 
 
 def _task_data_provenance(row: Mapping[str, Any]) -> Dict[str, Any]:
-    """The :data:`PROVENANCE_KEYS` of a materialized row's ``task_data``: provenance stamps for the record.
+    """The :data:`PROVENANCE_KEYS` of a materialized row's task fields: provenance stamps for the record.
 
     Preparation writes them (a Harbor row carries the task folder digest as ``_ng_digest`` and the
     dataset digest as ``_ng_dataset_digest``) so that every results row names the inputs it ran, without
-    the materialized-inputs sidecar. An Environment Server never returns them (``_ng_*`` is the
-    collector's namespace), so the collector copies them from the row onto the record. Only the
-    allowlisted keys are copied: ``task_data`` comes from the dataset, and the collector reads other
+    the materialized-inputs sidecar. The task fields are ``task_input.task_data`` and the flat fields beside it
+    in ``task_input``, which the Environment Server folds into one (a field in both must hold one value), so a
+    key is read from ``task_data`` first, then from ``task_input``. An Environment Server never returns them
+    (``_ng_*`` is the collector's namespace), so the collector copies them from the row onto the record. Only the
+    allowlisted keys are copied: the task fields come from the dataset, and the collector reads other
     ``_ng_*`` keys (``_ng_no_persist``, ``_ng_failure_class``, ``_ng_result_type``, ...) that a success
     record does not carry, so a dataset could otherwise drop, reroute or relabel its own results.
     """
     task_input = row.get("task_input")
-    task_data = task_input.get("task_data") if isinstance(task_input, Mapping) else None
-    if not isinstance(task_data, Mapping):
+    if not isinstance(task_input, Mapping):
         return {}
-    return {key: task_data[key] for key in PROVENANCE_KEYS if key in task_data}
+    task_data = task_input.get("task_data")
+    sources = (task_data, task_input) if isinstance(task_data, Mapping) else (task_input,)
+    provenance: Dict[str, Any] = {}
+    for key in PROVENANCE_KEYS:
+        for source in sources:
+            if key in source:
+                provenance[key] = source[key]
+                break
+    return provenance
 
 
 def _reply_failure_report(response: Mapping[str, Any]) -> tuple[FailureReport, ...]:
@@ -1258,17 +1271,36 @@ def _stamp_collector_fields(completed: "_CompletedRollout", result: dict[str, An
         result[NG_ENVIRONMENT_SERVER_KEY] = row[NG_ENVIRONMENT_SERVER_KEY]
     if completed.environment_server_type is not None:
         result[NG_RESULT_TYPE_KEY] = completed.environment_server_type
+    _stamp_task_fields(row, result)
+
+
+def _stamp_task_fields(row: Mapping[str, Any], result: dict[str, Any]) -> None:
+    """Stamp the task ``row`` ran onto ``result``: its taskset, task ID and content digest.
+
+    A result, a failure and a missing rollout counted as zero all carry them, so the aggregate records every task the
+    score counts.
+    """
+    if _materialized_taskset(row) is not None:
+        # The record names the inputs it ran (task and dataset digests).
+        for key, value in _task_data_provenance(row).items():
+            result.setdefault(key, value)
     # Every record of a dataset that declares a taskset names it: an episode request in task_id, a flat row in the
     # stamp collation wrote.
     taskset = _materialized_taskset(row) or row.get(TASKSET_STAMP_KEY_NAME)
-    if taskset is not None:
-        result[TASKSET_STAMP_KEY_NAME] = taskset
-        # And its task, in the shape an episode result carries, so a reader joins runs on one key whichever path
-        # ran them. An episode result already names the task its Environment Server answered for.
-        if NG_TASK_ID_KEY not in result:
-            task_id = _record_task_id(row)
-            if task_id is not None:
-                result[NG_TASK_ID_KEY] = {"taskset": taskset, "task_id": task_id}
+    if taskset is None:
+        return
+    result[TASKSET_STAMP_KEY_NAME] = taskset
+    # And its task, in the shape an episode result carries, so a reader joins runs on one key whichever path ran them.
+    # An episode result already names the task its Environment Server answered for.
+    if NG_TASK_ID_KEY not in result:
+        task_id = _record_task_id(row)
+        if task_id is not None:
+            result[NG_TASK_ID_KEY] = {"taskset": taskset, "task_id": task_id}
+    # Beside it, the digest of the task's content collation recorded on the row, so a reader can tell when one task ID
+    # names other content in another run. A Harbor row's digest is the one its task_data records, which its request
+    # was checked against, and no stamp beside it replaces that.
+    if NG_DIGEST_KEY in row and NG_DIGEST_KEY not in _task_data_provenance(row):
+        result[NG_DIGEST_KEY] = row[NG_DIGEST_KEY]
 
 
 def _record_task_id(row: Mapping[str, Any]) -> str | None:
@@ -1342,10 +1374,6 @@ def _collected_outcome(
         if diagnostics.get("error"):
             compatibility.pop("error")
         result = diagnostics | compatibility
-    if _materialized_taskset(row) is not None and isinstance(result, dict):
-        # Result or failure, the record names the inputs it ran (task and dataset digests).
-        for key, value in _task_data_provenance(row).items():
-            result.setdefault(key, value)
     _stamp_collector_fields(completed, result)
     if completed.failure_report is not None:
         result = FailureReportRow.merged_into(result, completed.failure_report)
@@ -3546,10 +3574,10 @@ def _missing_rollout_rows_counted_as_zero(
     into a no-op.
 
     The zero carries the rollout's identity: its agent, and its environment server stamp when the
-    row has one, which a materialized taskset row needs because it names no agent. `_fill_task_fields`
-    adds the task's dataset fields. A row that names neither cannot reach any server's metrics, so
-    it is warned about rather than counted. The score enters the metric input and nothing else, the
-    same way a counted failure row does.
+    row has one, which a materialized taskset row needs because it names no agent, and its task's
+    stamps (`_stamp_task_fields`). `_fill_task_fields` adds the task's dataset fields. A row that
+    names neither cannot reach any server's metrics, so it is warned about rather than counted. The
+    score enters the metric input and nothing else, the same way a counted failure row does.
     """
     recorded_failures = set(_latest_failure_rows(failures_fpaths)) if history is None else set()
     counted = []
@@ -3589,6 +3617,8 @@ def _missing_rollout_rows_counted_as_zero(
                 }
                 if NG_ENVIRONMENT_SERVER_KEY in row:
                     zero[NG_ENVIRONMENT_SERVER_KEY] = row[NG_ENVIRONMENT_SERVER_KEY]
+                # Its task too, so the aggregate records the task this zero counts against.
+                _stamp_task_fields(row, zero)
                 counted.append(zero)
     if unroutable:
         print(
@@ -5912,6 +5942,10 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
             }
             if agg_result.perf_summary is not None:
                 agent_entry["perf_summary"] = agg_result.perf_summary
+            # The tasks these results ran, so a comparison checks the tasks the metrics were computed from.
+            tasks = task_digest_entries(agent_result_list)
+            if tasks:
+                agent_entry[TASK_DIGESTS_KEY_NAME] = tasks
             return agent_entry
 
         all_agent_metrics: List[Dict] = []

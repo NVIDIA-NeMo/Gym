@@ -18,6 +18,7 @@ The renderers are pure functions of the result object, so what the statistics la
 adds to the schema is the only thing that changes what they print.
 """
 
+import re
 from decimal import Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING, List, Optional, Sequence, Tuple
@@ -138,6 +139,13 @@ def _fmt_rewards(rewards: Optional[Sequence[float]]) -> str:
     if not rewards:
         return MISSING
     return ", ".join(f"{reward:g}" for reward in rewards)
+
+
+def _markdown_text(text: str) -> str:
+    """``text`` as literal Markdown text in a table cell or a list item: Markdown's punctuation, the cell separator and
+    line breaks escaped, so text from a dataset, such as a task ID, cannot become a link, an image or markup."""
+    escaped = re.sub(r"([\\`*_{}\[\]<>()#+\-.!|~])", r"\\\1", text)
+    return escaped.replace("\r", " ").replace("\n", " ")
 
 
 def _table(header: Sequence[str], alignments: Sequence[str], rows: Sequence[Sequence[str]]) -> List[str]:
@@ -369,7 +377,7 @@ def _metric_table(rows: Sequence[MetricRow], candidate_labels: Sequence[str], *,
 def _flip_section(summary: FlipSummary, label: str) -> List[str]:
     lines = [f"### Sample flips{label}", ""]
     if summary.mode == "unavailable":
-        lines += [f"Not available: {summary.reason}", ""]
+        lines += [f"Not available: {_markdown_text(summary.reason or '')}", ""]
         return lines
 
     if summary.mode == "binary":
@@ -392,13 +400,24 @@ def _flip_section(summary: FlipSummary, label: str) -> List[str]:
         ]
 
     shown = _select_shown_flips(summary)
+    by_task_id = summary.matched_by == "task_id"
     if shown:
         lines += _table(
-            ["Task", "Direction", "Baseline", "Candidate", "Δ", "Baseline per-repeat", "Candidate per-repeat"],
-            ["---:", "---", "---:", "---:", "---:", "---", "---"],
+            ["Task", *(["Task ID"] if by_task_id else []), "Direction", "Baseline", "Candidate", "Δ"]
+            + ["Baseline per-repeat", "Candidate per-repeat"],
+            ["---:", *(["---"] if by_task_id else []), "---", "---:", "---:", "---:", "---", "---"],
             [
                 [
                     str(flip.task_index),
+                    *(
+                        [
+                            _markdown_text(f"{flip.task_id.task_id} ({flip.task_id.taskset})")
+                            if flip.task_id
+                            else MISSING
+                        ]
+                        if by_task_id
+                        else []
+                    ),
                     flip.direction.replace("_to_", "→"),
                     _fmt(flip.baseline_score),
                     _fmt(flip.candidate_score),
@@ -414,12 +433,19 @@ def _flip_section(summary: FlipSummary, label: str) -> List[str]:
             lines += ["", f"… and {remaining} more (full list in `compare_report.json`)."]
         lines.append("")
 
-    lines += [
-        "Tasks are joined on `_ng_task_index`. `*_aggregate_metrics.json` carries no task identity, so flips "
-        "are reported by index only — this assumes both runs used the same dataset, split, `--limit` and "
-        "ordering.",
-        "",
-    ]
+    if by_task_id:
+        caveat = (
+            "Tasks are matched by task ID (`_ng_task_id`, shown with its taskset), so the runs may order them "
+            "differently; a task renamed between the runs is matched by its content digest (`_ng_digest`). **Task** "
+            "is the baseline's `_ng_task_index`."
+        )
+    else:
+        reason = summary.index_matching_reason or "a run records no task IDs"
+        caveat = (
+            f"Tasks are matched by `_ng_task_index`, because {reason}; this assumes both runs used the same dataset, "
+            "split, `--limit` and ordering."
+        )
+    lines += [caveat, ""]
     return lines
 
 
@@ -530,8 +556,11 @@ def render_markdown(result: ComparisonResult) -> str:
         if comparison.notes:
             lines += ["### Notes", "", *(f"- {note}" for note in comparison.notes), ""]
 
+    # Warnings and notes can quote task IDs from the datasets: they render as literal text.
     if result.warnings:
-        lines += ["## Warnings", "", *(f"- {warning}" for warning in result.warnings), ""]
+        lines += ["## Warnings", "", *(f"- {_markdown_text(warning)}" for warning in result.warnings), ""]
+    if result.notes:
+        lines += ["## Notes", "", *(f"- {_markdown_text(note)}" for note in result.notes), ""]
 
     lines += [
         "---",
@@ -648,14 +677,19 @@ def summary_lines(result: ComparisonResult, written: Sequence[Path]) -> Tuple[st
         if comparison.candidate_index is not None and comparison.flips:
             lines.append(_pair_title(result, comparison.candidate_index))
         for summary in comparison.flips:
+            # Tasks matched by position may pair different tasks, so the summary says when they were.
+            by_index = (
+                f" (matched by task index: {summary.index_matching_reason})" if summary.index_matching_reason else ""
+            )
             if summary.mode == "binary":
                 lines.append(
                     f"Sample flips: {summary.fail_to_pass_count} fail→pass, "
-                    f"{summary.pass_to_fail_count} pass→fail over {summary.common_task_count} common tasks"
+                    f"{summary.pass_to_fail_count} pass→fail over {summary.common_task_count} common tasks{by_index}"
                 )
             elif summary.mode == "continuous":
                 lines.append(
                     f"Per-task changes: {len(summary.flips)} of {summary.common_task_count} common tasks moved"
+                    f"{by_index}"
                 )
             else:
                 lines.append(f"Sample flips unavailable: {summary.reason}")

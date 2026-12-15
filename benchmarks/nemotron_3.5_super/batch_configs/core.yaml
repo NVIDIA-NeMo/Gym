@@ -87,12 +87,15 @@ omniscience_omniscience_resources_server:
     omniscience:
       judge_responses_create_params:
         max_output_tokens: 2048
+# Each list that replaces a member's datasets keeps the member's taskset, so its results record task IDs and
+# digests (`gym eval compare` pairs and checks tasks by them).
 omniscience_omniscience_simple_agent:
   responses_api_agents:
     simple_agent:
       datasets:
         - name: omniscience
           type: benchmark
+          taskset: omniscience
           jsonl_fpath: benchmarks/omniscience/data/omniscience_benchmark.jsonl
           prompt_config: benchmarks/omniscience/prompts/generation.yaml
           prepare_script: benchmarks/omniscience/prepare.py
@@ -106,6 +109,7 @@ apex_shortlist_math_with_judge_simple_agent:
       datasets:
         - name: apex_shortlist
           type: benchmark
+          taskset: apex_shortlist
           jsonl_fpath: benchmarks/apex_shortlist/data/apex_shortlist_benchmark.jsonl
           prompt_config: benchmarks/prompts/generic/math.yaml
           prepare_script: benchmarks/apex_shortlist/prepare.py
@@ -116,6 +120,7 @@ lmarena_v2_benchmark_agent:
       datasets:
         - name: lmarena_v2
           type: benchmark
+          taskset: lmarena_v2
           jsonl_fpath: benchmarks/lmarena_v2/data/lmarena_v2_validation.jsonl
           prompt_config: null
           prepare_script: benchmarks/lmarena_v2/prepare.py
@@ -129,6 +134,7 @@ ifbench_benchmark_simple_agent:
       datasets:
         - name: ifbench
           type: benchmark
+          taskset: ifbench
           jsonl_fpath: benchmarks/ifbench/data/ifbench_benchmark.jsonl
           prompt_config: benchmarks/ifbench/prompts/default.yaml
           prepare_script: benchmarks/ifbench/prepare.py
