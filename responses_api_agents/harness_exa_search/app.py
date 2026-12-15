@@ -16,6 +16,7 @@ from pydantic import ConfigDict, Field, SecretStr
 from nemo_gym.agents import BaseResponsesAPIAgentConfig, SimpleResponsesAPIAgent
 from nemo_gym.client import get_response_json, raise_for_status, trace_context_path_segment
 from nemo_gym.config import ModelServerRef, ResourcesServerRef, get_first_server_config_dict
+from nemo_gym.config.harness_version import hermes_source_spec
 from nemo_gym.core import NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming
 from nemo_gym.sandbox import (
     AsyncSandbox,
@@ -158,6 +159,10 @@ class HarnessExaSearchConfig(BaseResponsesAPIAgentConfig):
     sandbox_spec: dict[str, Any] = Field(default_factory=dict)
     sandbox_model_base_url: str | None = None
     exa_api_key: SecretStr | None = None
+    # Time limit, in seconds, passed to the sandbox provider for the harness command. A harness that runs past it ends
+    # the rollout as a failed sandboxed harness. None (default) keeps the provider's own timeout behavior; it does not
+    # disable a provider default.
+    runner_timeout_seconds: float | None = Field(default=None, gt=0)
 
 
 class HarnessExaSearchRunRequest(BaseRunRequest):
@@ -236,6 +241,8 @@ class HarnessExaSearchAgent(SimpleResponsesAPIAgent):
             "exa_api_key": self.config.exa_api_key.get_secret_value() if self.config.exa_api_key else None,
             "pi_extension_path": pi_extension_path,
         }
+        if self.config.agent == "hermes" and (source := hermes_source_spec(agent_kwargs)):
+            runner_config["hermes_source"] = source
         sandbox = AsyncSandbox(provider, spec)
         try:
             await sandbox.start()
@@ -269,7 +276,7 @@ class HarnessExaSearchAgent(SimpleResponsesAPIAgent):
                         raise RuntimeError(
                             f"sandbox dependency setup failed: {(setup.stderr or setup.stdout or '')[-2000:]}"
                         )
-                runner = asyncio.create_task(sandbox.exec(command, timeout_s=None))
+                runner = asyncio.create_task(sandbox.exec(command, timeout_s=self.config.runner_timeout_seconds))
                 relay = None
                 if use_model_relay:
                     endpoint = await sandbox.endpoint(_MODEL_RELAY_PORT)

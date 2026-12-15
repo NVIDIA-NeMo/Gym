@@ -54,6 +54,7 @@ The staged tree is given mode 0755 so other users can read the run directory, fo
 #!/bin/bash
 <#SBATCH directives>
 
+<env file read>          only when compute.env_file is set
 <resume prologue>        only when resumable
 <node and Ray setup>     only when the job needs it
 <service steps>

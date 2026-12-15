@@ -34,6 +34,11 @@
       "pyonmttok"
     ]
   },
+  "resources_servers/finance_agent_v2": {
+    "override-dependencies": [
+      "model-library==0.1.25"
+    ]
+  },
   "resources_servers/gdpval": {
     "include-dependencies": [
       "cryptography"
@@ -87,6 +92,12 @@
   "resources_servers/toolsandbox": {
     "override-dependencies": [
       "pycountry"
+    ]
+  },
+  "resources_servers/visgym": {
+    "override-dependencies": [
+      "opencv-python-headless>=4.11",
+      "gprof2dot>=2025.4.14"
     ]
   },
   "resources_servers/vlm_eval_kit": {
@@ -192,7 +203,8 @@
       "prometheus-fastapi-instrumentator>=8.0.2"
     ],
     "override-dependencies": [
-      "pathspec"
+      "pathspec",
+      "torchvision==0.29.0; sys_platform != 'darwin'"
     ]
   },
   "responses_api_models/local_vllm_model": {
@@ -200,7 +212,8 @@
       "prometheus-fastapi-instrumentator>=8.0.2"
     ],
     "override-dependencies": [
-      "pathspec"
+      "pathspec",
+      "torchvision==0.29.0; sys_platform != 'darwin'"
     ]
   },
   "responses_api_models/switchyard_model": {

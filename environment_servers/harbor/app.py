@@ -39,9 +39,9 @@ score, which is their sum, and the result names them as ``reward_components`` (k
 failed agent response whose harness classified the cause (``ng_agent_outcome``) goes through
 ``agent_outcome_policy`` before verification, as on ``single_agent_turn``: by default a
 transport or unknown cause is returned ungraded as a retryable failure instead of scoring 0, and the server does not
-run it again. A task that cannot be set up is a handled episode failure:
-terminal when the task itself is at fault (unknown task, changed folder, unsupported
-settings), retryable when the sandbox provider failed.
+run it again; a request the endpoint refused for invalid run settings fails as ``model_request_rejected``. A task
+that cannot be set up is a handled episode failure: terminal when the task itself is at fault (unknown task,
+changed folder, unsupported settings), retryable when the sandbox provider failed.
 """
 
 import asyncio
@@ -93,12 +93,15 @@ from nemo_gym.agents import (
     AgentCloseSessionRequest,
     AgentCloseSessionResponse,
     AgentContinuationRequirements,
+    AgentOutcome,
     AgentOutcomePolicyConfig,
     AgentSeedSessionRequest,
     AgentSeedSessionResponse,
     AgentSessionCapabilitiesResponse,
     OutcomeAction,
+    agent_outcome_credentials_rejected,
     agent_outcome_policy,
+    reported_agent_outcome,
 )
 from nemo_gym.client import get_response_json, raise_boundary_failure, raise_for_status
 from nemo_gym.config import (
@@ -112,9 +115,11 @@ from nemo_gym.config import (
 )
 from nemo_gym.core import (
     EPISODE_FAILED,
+    MODEL_REQUEST_REJECTED,
     BaseEpisodeRequest,
     BaseEpisodeResponse,
     FailureBoundary,
+    ModelCallSampling,
     NeMoGymResponse,
     NgFailureEvent,
     TaskId,
@@ -145,7 +150,13 @@ from nemo_gym.data.tasks.harbor import (
     wrap_first_instruction,
 )
 from nemo_gym.metrics import AggregateMetricsMixin, compute_aggregate_metrics
-from nemo_gym.sandbox import AsyncSandbox, AsyncSandboxCompose, SandboxAccess, sandbox_credentials_rejected
+from nemo_gym.sandbox import (
+    AsyncSandbox,
+    AsyncSandboxCompose,
+    SandboxAccess,
+    sandbox_credentials_rejected,
+    sandbox_request_rejected,
+)
 from nemo_gym.server_runtime import (
     BaseEnvironmentServer,
     BaseEnvironmentServerConfig,
@@ -389,8 +400,8 @@ class HarborEnvironmentServerConfig(BaseEnvironmentServerConfig):
     # How many times a seed that failed for a reason a retry can fix (a sandbox or Compose group that did not start
     # or become healthy, a provider error, a solution upload or `serialize` that failed) runs again on a fresh
     # sandbox before the episode fails at stage seed. No model call has been made at that point. A refusal of the
-    # task, row or configuration (4xx) is not retried, and neither are rejected provider credentials. The retries
-    # count toward a multi-step task's episode bound.
+    # task, row or configuration (4xx) is not retried, and neither are rejected provider credentials or a sandbox
+    # request the provider refused. The retries count toward a multi-step task's episode bound.
     seed_retries: int = Field(default=0, ge=0)
     # Verify tasks that declare `artifacts` in a fresh sandbox even when `task.toml` keeps Harbor's shared
     # mode: the agent cannot tamper with the grader. Tasks without artifacts keep their declared mode.
@@ -404,6 +415,13 @@ class HarborEnvironmentServerConfig(BaseEnvironmentServerConfig):
     # of it, so the agent keeps its conversation across steps (Harbor's `--resume-trajectory`); refused before any
     # sandbox for a harness without multi-turn continuation, as Harbor refuses an agent without SUPPORTS_RESUME.
     turn_sessions: Literal["fresh", "continue"] = "fresh"
+    # For a training framework that writes its sampling values into each row's request instead of sending them with
+    # the rollout (`_ng_model_sampling`). On: a turn's `temperature`, `top_p` and `max_output_tokens` leave the
+    # request the harness receives and become the sampling values of the turn's model calls, exactly as values the
+    # episode carries do. Sandbox harnesses refuse those request fields, because a harness cannot put them on every
+    # model call it makes; the model server can. An episode that carries sampling values keeps them, and its
+    # requests are sent as they are. Off: requests are sent as they are.
+    request_sampling_to_model_calls: bool = False
     # Values for the `${NAME}` references a task's Compose file leaves to the deployment, such as a sidecar's
     # model endpoint and key. Resolved at seed; the task and Harbor's own variables take precedence.
     compose_variables: dict[str, ComposeVariable] = Field(default_factory=dict)
@@ -899,9 +917,14 @@ class HarborEnvironmentServer(
         try:
             session, access = await self._seed_with_retries(request, episode_key)
         except HTTPException as error:
-            # 4xx: the task or row is at fault and a retry would fail the same way. 5xx: the provider failed.
+            # 4xx: the task or row is at fault and a retry would fail the same way. 5xx: the provider failed, unless
+            # it refused the sandbox request itself, which it refuses again.
+            rejected = sandbox_request_rejected(error.__cause__) if error.__cause__ is not None else None
             raise self._failure(
-                stage="seed", failure_reason=str(error.detail), terminal=error.status_code < 500
+                stage="seed",
+                failure_reason=str(error.detail),
+                terminal=error.status_code < 500 or rejected is not None,
+                failure_kind=rejected.failure_kind if rejected is not None else None,
             ) from error
         except Exception as error:
             # The sandbox exists but cannot be described to the harness (serialize failed): a provider-side
@@ -918,6 +941,7 @@ class HarborEnvironmentServer(
         # when the harness did not honour the `[agent].timeout_sec` it was handed.
         budget = self._post_seed_budget_s(session.task) if self.config.enforce_task_timeouts else None
         task_deadline = asyncio.timeout(budget) if budget is not None else None
+        session.deadline = task_deadline.when() if task_deadline is not None else None
         progress = _TurnProgress()
         try:
             async with task_deadline if task_deadline is not None else nullcontext():
@@ -1277,11 +1301,21 @@ class HarborEnvironmentServer(
         of a continuation session, named in the header the agent-session contract requires. A failed activation
         closes the session for its evidence and raises the staged episode failure."""
         progress.stage, progress.response = "agent", None
+        turn_sampling = None
+        if self.config.request_sampling_to_model_calls and request.model_sampling is None:
+            try:
+                responses_create_params, turn_sampling = _split_request_sampling(responses_create_params)
+            except ValueError as error:
+                raise self._failure(
+                    stage="agent",
+                    failure_reason=f"The request's sampling values cannot be carried on model calls: {error}",
+                    terminal=True,
+                ) from error
         headers = {AGENT_ACTIVATION_HEADER: str(activation)} if activation is not None else None
         try:
             agent_http_response = await self.server_client.post(
                 server_name=self.config.agent_server.name,
-                url_path=self._agent_responses_path(request),
+                url_path=self._agent_responses_path(request, turn_sampling),
                 json=_harness_params(responses_create_params),
                 cookies=handle.cookies,
                 **({"headers": headers} if headers else {}),
@@ -1365,9 +1399,14 @@ class HarborEnvironmentServer(
         grading: a transport or unknown cause is returned ungraded as a retryable failure, which the server does not
         run again, as on ``single_agent_turn``, instead of handing test.sh a half-finished sandbox and recording a
         real 0. In a multi-step task this ends the episode at the turn that failed; a verify cause is graded as
-        before."""
+        before.
+
+        A request the endpoint refused for invalid run settings names ``model_request_rejected`` as its failure kind,
+        so the run summary and the dropped-rollout line say why the episode was not graded; any other cause stays
+        the environment-side failure it always was."""
         action = agent_outcome_policy(agent_response, config=self.config.agent_outcome_policy)
         if action != OutcomeAction.VERIFY:
+            cause = _reported_cause(agent_response)
             raise self._failure(
                 stage="agent",
                 failure_reason=agent_response.error.message if agent_response.error else "Agent reported failure",
@@ -1375,6 +1414,13 @@ class HarborEnvironmentServer(
                 partial_response=agent_response,
                 agent_observations=handle.observations,
                 trajectory=handle.trajectory,
+                failure_kind=(
+                    failure_kinds.PROVIDER_CREDENTIALS_REJECTED
+                    if agent_outcome_credentials_rejected(agent_response)
+                    else MODEL_REQUEST_REJECTED
+                    if cause is not None and cause.failure_kind == MODEL_REQUEST_REJECTED
+                    else None
+                ),
             )
 
     async def _require_turn_continuation(self) -> None:
@@ -1792,11 +1838,11 @@ class HarborEnvironmentServer(
         sandbox up to ``seed_retries`` times, after the jittered backoff image pull retries use.
 
         No agent session is open yet, so no model call is lost or captured twice. A refusal (4xx), rejected
-        provider credentials and a server that is shutting down end the retries: another seed would be refused or
-        fail the same way. Nothing is stopped here: ``_seed`` stops what it started when it fails, and the next
-        ``_seed`` stops a sandbox a failed solution upload or ``serialize`` left owned before it starts another,
-        refusing with a 503 that names the failed seed's error while that stop fails. Cancellation (the episode
-        deadline) is not an ``Exception`` and ends the seed.
+        provider credentials, a sandbox request the provider refused and a server that is shutting down end the
+        retries: another seed would be refused or fail the same way. Nothing is stopped here: ``_seed`` stops what
+        it started when it fails, and the next ``_seed`` stops a sandbox a failed solution upload or ``serialize``
+        left owned before it starts another, refusing with a 503 that names the failed seed's error while that stop
+        fails. Cancellation (the episode deadline) is not an ``Exception`` and ends the seed.
         """
         attempts = self.config.seed_retries + 1
         # The error of the seed that left the episode's sandbox owned: a later seed that cannot stop that sandbox
@@ -1820,7 +1866,9 @@ class HarborEnvironmentServer(
                     and error.failure_kind == failure_kinds.PROVIDER_CREDENTIALS_REJECTED
                     for error in explicit_causes(exc)
                 )
-                if attempt >= attempts or refused or credentials_rejected or self._shutting_down:
+                # The provider refuses the same sandbox request again, so `run()` reports it as terminal.
+                request_rejected = any(sandbox_request_rejected(error) is not None for error in explicit_causes(exc))
+                if attempt >= attempts or refused or credentials_rejected or request_rejected or self._shutting_down:
                     raise
                 LOGGER.warning(
                     f"{request.task.task_id.task_id}: seed failed (attempt {attempt}/{attempts}), "
@@ -2122,25 +2170,32 @@ class HarborEnvironmentServer(
             except Exception:
                 LOGGER.exception("Failed to stop Harbor sandbox after failed seed")
             LOGGER.exception("Sandbox setup failed for %s", task.task_id)
-            setup_failure = sandbox_credentials_rejected(
-                exc,
-                operation="sandbox.setup",
-                stage="seed",
-                sdk_message=_opensandbox_message(exc),
-            ) or NgFailureEvent(
-                boundary=FailureBoundary.ENVIRONMENT,
-                failure_kind=EPISODE_FAILED,
-                failure_reason="Sandbox setup failed",
-                operation="sandbox.setup",
-                stage="seed",
-                foreign_error=sdk_error_details(exc, message=_opensandbox_message(exc)),
-            )
-            setup_failure.__cause__ = exc
+            # A provider's typed refusal of the request is already the failure event; it is its own cause.
+            setup_failure = sandbox_request_rejected(exc)
+            if setup_failure is None:
+                setup_failure = sandbox_credentials_rejected(
+                    exc,
+                    operation="sandbox.setup",
+                    stage="seed",
+                    sdk_message=_opensandbox_message(exc),
+                ) or NgFailureEvent(
+                    boundary=FailureBoundary.ENVIRONMENT,
+                    failure_kind=EPISODE_FAILED,
+                    failure_reason="Sandbox setup failed",
+                    operation="sandbox.setup",
+                    stage="seed",
+                    foreign_error=sdk_error_details(exc, message=_opensandbox_message(exc)),
+                )
+                setup_failure.__cause__ = exc
             raise HTTPException(503, f"Could not set up sandbox for {task.task_id!r}: {exc}") from setup_failure
         self._sessions[episode_key] = session
         return session
 
-    def _agent_responses_path(self, request: HarborEpisodeRequest) -> str:
+    def _agent_responses_path(
+        self, request: HarborEpisodeRequest, turn_sampling: ModelCallSampling | None = None
+    ) -> str:
+        """The agent's activation path for one turn. ``turn_sampling`` is the sampling values taken from the turn's
+        request (``request_sampling_to_model_calls``), used when the episode carries none."""
         block = self.server_client.global_config_dict.get(TOKEN_CAPTURE_BLOCK) or {}
         agent_config = get_first_server_config_dict(
             self.server_client.global_config_dict,
@@ -2154,6 +2209,8 @@ class HarborEnvironmentServer(
         )
         capture_segment = f"/{TOKEN_CAPTURE_PATH_SEGMENT}" if token_capture else ""
         # The agent is the one the training framework trains, so its model calls carry the episode's values.
+        if request.model_sampling is None and turn_sampling is not None:
+            request = request.model_copy(update={"model_sampling": turn_sampling})
         sampling_segment = model_sampling_path_segment(self.model_sampling_segment(request, trained=True))
         return f"/ng-rollout/{request.episode_id.capture_key}{capture_segment}{sampling_segment}/v1/responses"
 
@@ -2185,6 +2242,13 @@ class HarborEnvironmentServer(
         )
 
 
+def _reported_cause(response: NeMoGymResponse) -> AgentOutcome | None:
+    """The registered cause a failed response's harness reported (``ng_agent_outcome``), or ``None`` when it
+    reported none, an ``unknown`` one, or malformed metadata."""
+    outcome = reported_agent_outcome(response)
+    return outcome if outcome is not None and failure_kinds.is_registered(outcome.failure_kind) else None
+
+
 def _opensandbox_message(exc: Exception) -> str | None:
     """The message an OpenSandbox SDK error was constructed with, or ``None`` to use the SDK's ``message``.
 
@@ -2201,6 +2265,39 @@ def _turns_verifier_mode(turns: list[HarborTurnResult]) -> Literal["shared", "se
     if not modes:
         return None
     return next(iter(modes)) if len(modes) == 1 else "mixed"
+
+
+# The request fields a training framework's sampling values cover (``ModelCallSampling``).
+_REQUEST_SAMPLING_FIELDS = ("temperature", "top_p", "max_output_tokens")
+
+
+def _split_request_sampling(responses_create_params: Any) -> tuple[Any, ModelCallSampling | None]:
+    """A turn's request without its sampling fields, and those fields as the sampling values of its model calls.
+
+    Returns the request unchanged and ``None`` when it sets none of them. The row's request is not modified: the
+    result records it as the row gave it. Raises ``ValueError`` for values a model call cannot carry.
+    """
+    is_mapping = isinstance(responses_create_params, dict)
+    found = {
+        name: value
+        for name in _REQUEST_SAMPLING_FIELDS
+        if (value := responses_create_params.get(name) if is_mapping else getattr(responses_create_params, name, None))
+        is not None
+    }
+    if not found:
+        return responses_create_params, None
+    # ModelCallSampling is strict; a row written from YAML or JSON may give a whole number for a float field.
+    for name in ("temperature", "top_p"):
+        if isinstance(found.get(name), int) and not isinstance(found[name], bool):
+            found[name] = float(found[name])
+    sampling = ModelCallSampling.model_validate(found)
+    if is_mapping:
+        stripped = {key: value for key, value in responses_create_params.items() if key not in found}
+    else:
+        stripped = responses_create_params.model_copy(update=dict.fromkeys(found))
+        # Unset, not null: the request is serialized with only the fields the row set.
+        stripped.model_fields_set.difference_update(found)
+    return stripped, sampling
 
 
 def _harness_params(responses_create_params: Any) -> Any:

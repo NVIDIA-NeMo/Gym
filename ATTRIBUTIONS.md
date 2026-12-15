@@ -19,6 +19,25 @@ revision `0c6551f798f8028bdfdd065f10d8d6b048a7fd06`, under MIT.
 The benchmark license and notice are in `benchmarks/wildclawbench/third-party-notices.md`.
 Native task execution is an external dependency, not vendored here.
 
+## MedHELM ACI-Bench prompts
+
+`resources_servers/aci_bench/prompts/jury.txt` copies `PROMPT_TEMPLATE` unchanged from
+`src/helm/benchmark/annotation/aci_bench_annotator.py` in [stanford-crfm/helm](https://github.com/stanford-crfm/helm),
+revision `63754d05db6f874e41a395880fb573890a13e791`, under Apache-2.0.
+`benchmarks/aci_bench/prompt.yaml` retains the instruction text of `get_aci_bench_run_spec` in
+`src/helm/benchmark/run_specs/medhelm_run_specs.py` and the input heading of
+`src/helm/benchmark/scenarios/aci_bench_scenario.py` at the same revision, laid out as HELM's generation adapter
+assembles them; `resources_servers/aci_bench/verification.py` uses the same heading in the jury prompt.
+The notice is in `resources_servers/aci_bench/prompts/NOTICE`.
+
+## PerceptionBench judge prompt
+
+`resources_servers/perceptionbench/prompt_templates/judge_prompt.txt` copies `eval/judge_prompt.txt`
+unchanged from [MoonshotAI/PerceptionBench](https://github.com/MoonshotAI/PerceptionBench),
+revision `ba032c06e9b6ee3679171ff6ba643b7a0cfebe2e`, under Apache-2.0.
+`resources_servers/perceptionbench/app.py` and `benchmarks/perceptionbench/prepare.py`
+adapt the prompt construction and answer-judging protocol from `eval/eval.py` at the same revision.
+
 ## MM-Lifelong grader prompt and agentic runner note
 
 `benchmarks/mm_lifelong_v1_1/grading.yaml` retains the grader's system prompt and user template from
@@ -78,6 +97,70 @@ one, looking helpers up on `ether0.rewards` at call time, and comment formatting
 `get_largest_mol` in the same file are independent implementations that replace the upstream
 functions of the same name. The ether0 package itself is not vendored: `setup_ether0.py` clones
 it into an ignored local directory at runtime.
+
+## MCP-Atlas
+
+The MCP-Atlas integration adapts material from
+[scaleapi/mcp-atlas](https://github.com/scaleapi/mcp-atlas/tree/5c11ac44e96d31b91b92a0affad5f2648255907a),
+revision `5c11ac44e96d31b91b92a0affad5f2648255907a`:
+
+| Upstream file | Gym file | Adapted material |
+|---|---|---|
+| `services/scoring/score_claims.py` | `benchmarks/mcp_atlas/prepare.py` | Claim normalization and extraction rules. |
+| `services/scoring/score_claims.py` | `resources_servers/mcp_atlas/verifier.py` | Claim prompt, structured verdict schema, response truncation and coverage rules. |
+| `services/agent-environment/src/agent_environment/mcp_server_template.json` | `resources_servers/mcp_atlas/credentials.py` | Server-to-credential variable-name registry. |
+
+The upstream material is MIT licensed, Copyright (c) 2026 Scale. The full upstream permission and warranty
+notice is retained in all three affected files. NVIDIA modifications are licensed under Apache-2.0: NeMo Gym
+dataset download, row preparation, catalog validation, response extraction, judge requests, verdict validation,
+credential validation, task scoping and dataset preflight.
+
+The dataset and example rows originate from
+[ScaleAI/MCP-Atlas](https://huggingface.co/datasets/ScaleAI/MCP-Atlas/tree/8c563b55d7c967755f474299848049834d624617),
+revision `8c563b55d7c967755f474299848049834d624617`, by Scale AI, under
+[CC-BY-4.0](https://creativecommons.org/licenses/by/4.0/). NeMo Gym reformats the rows, normalizes claims,
+and selects the image-supported tool schemas. The external `ghcr.io/scaleapi/mcp-atlas:1.2.7` runtime image
+is not vendored; `resources_servers/mcp_atlas/tool_catalog.json` contains its exported MCP tool schemas.
+Its 5 `slack_*` schemas are copied from the upstream list-tools export
+(https://gist.githubusercontent.com/geobio/d0272d41ea395376233f1617a3988860/raw/4444343be47c0874fd19631b20caf2738b0168a4/list-tools.json,
+Gist revision `3c562bd9468516a1d80dfadfc8a4dc1e24ed967a`). They are the tool definitions of
+[korotovsky/slack-mcp-server](https://github.com/korotovsky/slack-mcp-server/tree/21eaf72a3be33e7f3fd44c61a07645bedc376ff4)
+`1.1.23` (revision `21eaf72a3be33e7f3fd44c61a07645bedc376ff4`), MIT licensed, Copyright (c) 2025 Dmitrii
+Korotovskii. The catalog header retains the exact source revision and full
+[MIT notice](https://github.com/korotovsky/slack-mcp-server/blob/21eaf72a3be33e7f3fd44c61a07645bedc376ff4/LICENSE);
+these static schemas do not establish authenticated runtime access.
+
+## VisGym external source dependency
+
+`resources_servers/visgym/` installs the
+[VisGym packaging fork](https://github.com/aroshanghias-nvd/VisGym/commit/33f996cda320db5f127b1e2a858c5653bebc90fc)
+at `33f996cda320db5f127b1e2a858c5653bebc90fc`, based on upstream revision
+`927271d107ad0196ad6aa597095ca57d01c6ddbb`. No provider source or wheel is vendored
+in Gym. The fork removes only three duplicate optional-dependency aliases;
+provider Python code and assets are unchanged.
+
+The upstream Apache-2.0 LICENSE and NOTICE (Copyright 2026, The VisGym Authors)
+remain unchanged in the external repository. Upstream package metadata still
+says MIT; that discrepancy is recorded without assigning new license terms.
+The original MIT notice from
+[Gymnasium v1.1.1](https://github.com/Farama-Foundation/Gymnasium/blob/17eff00220d210beda933f78b0e52850022b0690/LICENSE)
+is retained in `resources_servers/visgym/vendor_licenses/gymnasium-v1.1.1-LICENSE`
+for the inherited Gymnasium code. The source pin and installation checks prevent
+confusing the fork with the similarly named stock Gymnasium distribution.
+
+## Synthetic Hospital summarization
+
+`benchmarks/synthetic_hospital_summarization/` and `resources_servers/synthetic_hospital_summarization/` adapt the
+whole-patient summarization task of [sparkcpark/synthetic_hospital](https://github.com/sparkcpark/synthetic_hospital),
+revision `911f34c4ac65a508543c4b3b90c373a0cd16534d`, under MIT (Copyright (c) 2026 sparkcpark); the license text is in
+[SOURCE_LICENSE](resources_servers/synthetic_hospital_summarization/SOURCE_LICENSE).
+`prompt.yaml` copies `SUMMARIZATION_SYSTEM` and `SUMMARIZATION_STRUCTURED` of `eval/prompts.py` without change.
+`matcher.py` is `eval/semantic_match.py` without its pairwise similarity functions. `verification.py` adapts the
+whole-patient metrics of `eval/scoring.py`, `parse_output` of `eval/tasks/summarization.py` and `_strip_markdown` of
+`eval/tasks/diagnosis.py`. `task_data.py` adapts `_finding_names` of `eval/scoring.py`. `prepare.py` adapts the
+loader and the hint block (`eval/tasks/summarization.py`, `eval/tasks/diagnosis.py`, `eval/hints.py`) to the released
+SQLite database. Each file names its source and its changes. The database itself is downloaded at preparation time
+and is not included in this repository.
 
 ## Python Package Dependencies
 
@@ -282,26 +365,34 @@ upstream copyright header and adds an NVIDIA modifications block.
 
 | Component | License | Vendored at | Upstream |
 |-----------|---------|-------------|---------|
+| VIALS | MIT (original); Apache-2.0 (NVIDIA integration modifications) | `benchmarks/vials/harbor/task-template/tests/upstream.py`; adapted preparation and task prompts in `benchmarks/vials/` | https://github.com/Handshake-AI-Research/VIALS |
 | VisualWebArena reference evaluator | Apache-2.0 (original and NVIDIA modifications) | `resources_servers/webarena_browser/reference_evaluation/visualwebarena_evaluation.py`; original root license and notices in [SOURCE_LICENSE](resources_servers/webarena_browser/reference_evaluation/SOURCE_LICENSE), pinned revision, hash, file mapping and modifications in [PROVENANCE.md](resources_servers/webarena_browser/reference_evaluation/PROVENANCE.md) | [Immutable original-source provenance](https://github.com/NVIDIA-NeMo/Gym/blob/d46f2f60d2f6eda11e94deb48e6a16b21b5389fc/resources_servers/webarena_browser/reference_evaluation/PROVENANCE.md#source-url-license-and-original-notices) |
 | Vision2Code | Apache-2.0 | `resources_servers/vision2code/` (adapted scoring, prompts, and image metrics; see [NOTICE](resources_servers/vision2code/NOTICE)) | https://github.com/image2code/vision2code |
 | ToolSandbox | Apple MIT License (original); Apache-2.0 (NVIDIA modifications) | `resources_servers/toolsandbox/tool_sandbox/` | https://github.com/apple/ToolSandbox |
 | Harvey Legal Agent Benchmark (LAB) | MIT (original); Apache-2.0 (NVIDIA modifications) | `resources_servers/legal_agent_bench/` (runtime adaptation; license and attribution under `vendor/harvey_labs/`) | https://github.com/harveyai/harvey-labs |
+| Synthetic Hospital | MIT (original); Apache-2.0 (NVIDIA modifications) | `resources_servers/synthetic_hospital_summarization/` (`matcher.py`, `verification.py`, `task_data.py`; license in `SOURCE_LICENSE`) and `benchmarks/synthetic_hospital_summarization/` (`prepare.py`, `prompt.yaml`) | https://github.com/sparkcpark/synthetic_hospital |
 | tau2-bench | MIT (original); Apache-2.0 (NVIDIA modifications) | `resources_servers/indian_banking/core/` (`action_compare.py`, `state_normalize.py`; adapted judge prompt shape in `judge.py`, edited user-simulator guidelines in `prompts/user-sim-guidelines.md`) | https://github.com/sierra-research/tau2-bench |
 | AssayBench reference harness | MIT (original); Apache-2.0 (NVIDIA modifications) | `resources_servers/assaybench/gene_parsing.py` (`parse_genes_from_output`, `extract_genes_from_raw_response` from `benchmarking/predictions_generation/collect_llm_predictions.py`; formatting and type hints only) | https://github.com/Genentech/AssayBench |
 | Open ASR Leaderboard English normalizer | Apache-2.0 (original and NVIDIA modifications) | `resources_servers/asr_with_pc/open_asr_normalizer.py` (replacements, name, spelling and compound tables and acronym rule from `normalizer/normalizer.py` and `normalizer/english_abbreviations.py`), at commit `8d338ca0115a18f90d74e67b29efb480210bbd96` | https://github.com/huggingface/open_asr_leaderboard |
 | Open ASR Leaderboard multilingual scoring helpers | Apache-2.0 (original and NVIDIA modifications) | `resources_servers/asr_with_pc/speech_metrics.py` (`normalize_compound_pairs` from `normalizer/eval_utils.py`; `MultilingualTextNormalizer._normalize_numbers` from `normalizer/data_utils.py`; `MultilingualTextNormalizer.__call__` after `BasicMultilingualTextNormalizer` in `normalizer/normalizer.py`), at commit `8d338ca0115a18f90d74e67b29efb480210bbd96` | https://github.com/huggingface/open_asr_leaderboard |
 | ReactionMechanismReasoning (FukuyamaBench) | Apache-2.0 (original and NVIDIA modifications) | `resources_servers/fukuyamabench/` (pathway scorer ported into `metrics.py` from upstream `eval/eval_infer_pathway.py`; system prompt and user template copied into `scripts/prepare_fukuyamabench.py` from upstream `eval/prompts/infer_pathway_prompts.yaml` — the user template byte-identical, the system prompt content-preserving with trailing whitespace stripped) | https://github.com/HaCTang/ReactionMechanismReasoning |
 | ChemReason-Bench | Apache-2.0 (original and NVIDIA modifications) | `resources_servers/chemreason_bench/` (primary metrics ported into `metrics.py` from upstream `eval/eval.py`; `canonicalize_slots`, the post-processors and the lm probability rules ported into `slot_canonicalization.py` and `response_parsing.py` from `predict/predict.py`) | https://github.com/Khadaz/ChemReason-Bench |
+| NeMo Skills audio evaluators | Apache-2.0 (original and NVIDIA modifications) | `resources_servers/audio_eval/_scoring/evaluation/evaluator/` (`audio.py`, `base.py`) and `.../metrics/` (`audio_metrics.py`, `base.py`), adapted from `nemo_skills/evaluation/`, at commit `da85a881d972e6fec847b90cf553a0bf9bf10638` | https://github.com/NVIDIA-NeMo/Skills |
+| NeMo cpWER | Apache-2.0 (original and NVIDIA modifications) | `resources_servers/audio_eval/_scoring/evaluation/metrics/cpwer_utils.py` (adapted from `nemo/collections/asr/metrics/cpwer.py` at commit `ffc18a65e4247e32720e4c59aaccda162fd00346`, the first revision that uses kaldialign as this file does; the three adapted functions are unchanged in the latest revision, `1f73a910bc0f5ab774d100706329730b81457591`) | https://github.com/NVIDIA-NeMo/NeMo |
+| chime-utils text normalizer | MIT (original); Apache-2.0 (NVIDIA modifications); derived from the OpenAI Whisper English normalizer, MIT | `resources_servers/audio_eval/_scoring/chime8_normalizer.py` (adapted from `chime_utils/text_norm/whisper_like/english.py` and `basic.py`) and `resources_servers/audio_eval/_scoring/chime8_normalizer_data/` (`english.json` and `pre_english.json`, byte-identical to upstream), at commit `152882404f572d40769ef02bf91c5a9a9cfc9c78` | https://github.com/chimechallenge/chime-utils |
 | Harbor | Apache-2.0 (vendored unmodified) | `nemo_gym/data/tasks/harbor/harbor_compat.py` (`environment_content_hash` and `_CONTENT_HASH_IGNORE_NAMES` from `src/harbor/environments/definition.py`, `_sanitize_docker_image_name` from `src/harbor/environments/docker/docker.py`, at tag `v0.22.0`; bodies byte-for-byte, the private sanitiser exposed without its leading underscore) | https://github.com/harbor-framework/harbor |
 | VoiceBench evaluators | Apache-2.0 (original and NVIDIA modifications) | `resources_servers/voicebench/vendor/` (the MCQ, BBH, refusal and IFEval rule parsers and the instruction checks, from `src/evaluator/`) at commit `0842845a532af34396b173f92f304aa9e2b3c4ab` | https://github.com/MatthewCYM/VoiceBench |
 | qa-metrics PEDANT classifier | MIT (derived inference-only export of the classifier and vectorizer) | `resources_servers/voicebench/vendor/pedant/` (coefficients, intercept, classes, vocabulary and IDF vector), exported from `qa_metrics/classifier/` at commit `26623c6ca3313e7a58c48fd6ce2b8579eb0c742e` | https://github.com/zli12321/qa_metrics |
-| NeMo Skills `generic/math` prompt | Apache-2.0 (vendored unmodified) | `resources_servers/ns_tools/prompts/generic/math.yaml` (upstream `nemo_skills/prompt/config/generic/math.yaml`, byte-for-byte below a provenance header) | https://github.com/NVIDIA-NeMo/Skills |
+| LongFact prompt data | CC-BY-4.0 | `resources_servers/longfact/data/example.jsonl`, `benchmarks/longfact/data/hard200.jsonl` (selected source prompts with NeMo Gym fields, stable task IDs, source provenance and the original canary) | https://github.com/google-deepmind/long-form-factuality/tree/9d27158d198ced0a9d8271a80147cae580614601/longfact |
+| GPT-5 System Card prompts | CC-BY-4.0 (prompt text); Apache-2.0 (NVIDIA implementation) | `resources_servers/longfact/claim_prompts.py`, `resources_servers/longfact/card_fact_check.py` (Appendix 2 prompt adaptations) | https://arxiv.org/html/2601.03267v1 |
 | OpenCode max-steps prompt | MIT (vendored unmodified) | `nemo_gym/models/token_capture/harness_notes/opencode.py` (`OPENCODE_MAX_STEPS_PROMPT`, upstream `packages/core/src/session/runner/max-steps.ts`, verbatim) | https://github.com/anomalyco/opencode |
+| OpenCode default system prompt | MIT (original); Apache-2.0 (NVIDIA modifications) | `resources_servers/chartography/configs/chartography_opencode_training.yaml` (`system_prompt`, upstream `packages/opencode/src/session/prompt/default.txt`, with three sentences removed and two lines added) | https://github.com/anomalyco/opencode |
 | pycocotools (COCO API) | BSD-2-Clause (original); Apache-2.0 (NVIDIA modifications) | `resources_servers/molmo2_videotrack/app.py` (`rle_runs`, a Python port of `rleFrString`) and `benchmarks/molmo2_videotrack/tests/synthetic.py` (`rle_string`, a Python port of `rleToString`), both from upstream `common/maskApi.c` | https://github.com/cocodataset/cocoapi |
 | Molmo2 | Apache-2.0 (original and NVIDIA modifications) | `resources_servers/molmo2_videotrack/app.py` (`NATIVE_COORDS_PATTERN`, `NATIVE_ID_XY_PATTERN`, `NATIVE_FRAME_GROUP_PATTERN` and the frame-group branch of `_parse_native_markup`, from `coord_regex`, `points_regex`, `frame_regex` and `extract_multi_image_points` in upstream `olmo/preprocessing/point_formatter.py`) | https://github.com/allenai/molmo2 |
 | HLE with-tools blocklist | MIT (vendored unmodified) | `resources_servers/hle_web_tools/blocklist.json` (upstream `docs/blocklist.json` at revision `22ed3074b1e7b134bcbc09028d0ba320839b0655`, byte-for-byte; its SHA-256 is pinned in `app.py` and verified at server start) | https://github.com/centerforaisafety/hle |
 | BIRD-Interact ADK | MIT (original); Apache-2.0 (NVIDIA modifications) | `environment_servers/bird_interact/adk_prompts.py` (the user simulator's `v2` prompts from `user_simulator/prompts.py`; the c-Interact instruction from `system_agent/agent.py`; the tool descriptions, replies and messages from `system_agent/tools.py`, `system_agent/callbacks_cinteract.py`, `orchestrator/cinteract.py` and `db_environment/server.py`; the texts byte-for-byte, the f-strings as `str.format` templates) | https://github.com/bird-bench/BIRD-Interact |
 
+- VIALS: pinned at upstream revision `002a0d25031f02a760da5d14f2c29bbd26eb06e4`. Judge prompts, verdict parsing, and answer extraction are preserved in `benchmarks/vials/harbor/task-template/tests/upstream.py`. Gym's Harbor environment server runs the VIALS judge in a separate verifier container. The MIT license is reproduced in `benchmarks/vials/UPSTREAM_LICENSE`. Tasks are prepared from the separately licensed CC-BY-4.0 VIALS 2.0.0 dataset revision `e00888dd16e45c0b81ec073ba7aa2309848c99fb`, with individual image sources listed in `benchmarks/vials/attributions.csv`.
 - Upstream license: reproduced in full in the Apple MIT License section below
 - Subcomponent notices: `resources_servers/toolsandbox/tool_sandbox/ACKNOWLEDGEMENTS`
 - Provenance & list of NVIDIA modifications: `resources_servers/toolsandbox/tool_sandbox/VENDORING.md`
@@ -313,8 +404,11 @@ upstream copyright header and adds an NVIDIA modifications block.
 - VoiceBench: pinned at upstream commit `0842845a532af34396b173f92f304aa9e2b3c4ab`. Upstream is Apache-2.0, the same license as this repository; the license text is `resources_servers/voicebench/vendor/LICENSE` and the Google Research notices stay in the instruction-following files. Source-file hashes, NVIDIA modifications and answer-format extensions are listed in `resources_servers/voicebench/vendor/PROVENANCE.json` and `vendor/README.md`. The benchmark data is not vendored.
 - qa-metrics: the MIT notice (Zongxia Li, 2024) is reproduced in `resources_servers/voicebench/vendor/pedant/LICENSE`; source-file hashes are in `vendor/pedant/README.md`. The `qa-metrics` package itself is a pinned dependency (`resources_servers/voicebench/pyproject.toml`), not vendored.
 - ChemReason-Bench: pinned at upstream revision `c0b9ac2933708fcca47b1795492952cbf280e194`. Upstream is Apache-2.0, the same license as this repository, so no additional license text is required; its `LICENSE` leaves the copyright holder unfilled, so no upstream notice exists to reproduce. NVIDIA modifications are noted in-file and in `resources_servers/chemreason_bench/README.md`. Benchmark rows committed as test fixtures are CC BY 4.0 (upstream `DATA_LICENSE`), attributed in that README.
-- NeMo Skills `generic/math` prompt: vendored, unmodified, from upstream revision `da85a881d972e6fec847b90cf553a0bf9bf10638` (https://github.com/NVIDIA-NeMo/Skills/blob/da85a881d972e6fec847b90cf553a0bf9bf10638/nemo_skills/prompt/config/generic/math.yaml), the revision `resources_servers/ns_tools/requirements.txt` pins, because the pinned `nemo-skills-tools` package ships no prompt YAMLs. Upstream is Apache-2.0, the same license as this repository, so no additional license text is required. The file header records the same source, revision and license.
+- chime-utils: pinned at upstream commit `152882404f572d40769ef02bf91c5a9a9cfc9c78`; the normalizer files are unchanged since commit `503aa61d2b1a07c6e0f5e4b8f3d9b3ae45ec825a`. The upstream MIT notice (Samuele Cornell, 2024) and the OpenAI Whisper MIT notice (2022) that chime-utils carries for the same files are reproduced in `resources_servers/audio_eval/CHIME_UTILS_LICENSE`. NVIDIA modifications are listed in the header of `chime8_normalizer.py`. The `whisper-normalizer` package itself is a pinned PyPI dependency (`resources_servers/audio_eval/pyproject.toml`), not vendored.
+- LongFact prompt data: Copyright 2024 DeepMind Technologies Limited, licensed under [CC-BY-4.0](https://creativecommons.org/licenses/by/4.0/). The [upstream license statement](https://github.com/google-deepmind/long-form-factuality/blob/9d27158d198ced0a9d8271a80147cae580614601/README.md#license-and-disclaimer) applies to the prompt materials at revision `9d27158d198ced0a9d8271a80147cae580614601`. The subsets select and reorder prompts, normalize surrounding whitespace, and add NeMo Gym metadata; each row preserves its source file checksum, row index and canary. Full-suite preparation uses the same source and attribution.
+- GPT-5 System Card prompts: OpenAI, [GPT-5 System Card, section 3.7 and Appendix 2, arXiv:2601.03267v1](https://arxiv.org/html/2601.03267v1), licensed under [CC-BY-4.0](https://creativecommons.org/licenses/by/4.0/). Adaptations change output formatting, add validated claim IDs and optional browsing-off instructions, and replace iterative browsing with a single search-planning pass. Per-file source and license notices are retained; equivalence with the paper's reported scores has not been validated.
 - OpenCode max-steps prompt: copied verbatim from upstream revision `67aec2212010d67775c35e696d8b8b54902eb338` (OpenCode 1.17.11, https://github.com/anomalyco/opencode/blob/67aec2212010d67775c35e696d8b8b54902eb338/packages/core/src/session/runner/max-steps.ts), because token capture must recognize the exact text OpenCode sends at its step limit. Upstream is MIT; its license is reproduced in full in the OpenCode MIT License section below. The file header records the same source, revision and license.
+- OpenCode default system prompt: adapted from upstream revision `67aec2212010d67775c35e696d8b8b54902eb338` (OpenCode 1.17.11, https://github.com/anomalyco/opencode/blob/67aec2212010d67775c35e696d8b8b54902eb338/packages/opencode/src/session/prompt/default.txt), so that Chartography's training setting keeps the system prompt OpenCode sends by default without its answer-length cap. Upstream is MIT; its license is reproduced in full in the OpenCode MIT License section below. The config's header records the same source, revision and license, and the NVIDIA modifications.
 - pycocotools: adapted from upstream revision `8c9bcc3cf640524c4c20a9c40e89cb6a2f2fa0e9` (https://github.com/cocodataset/cocoapi/blob/8c9bcc3cf640524c4c20a9c40e89cb6a2f2fa0e9/common/maskApi.c#L204-L231), so that the verifier reads the dataset's compressed COCO masks without a compiled dependency. Upstream is BSD-2-Clause; its license is reproduced in full in the pycocotools BSD-2-Clause License section below. Both file headers record the same source, revision, license and copyright notice.
 - Molmo2: adapted from upstream revision `f3cb1085fbb97c4a4d7fdcadd77cf871bf37a88a` (https://github.com/allenai/molmo2/blob/f3cb1085fbb97c4a4d7fdcadd77cf871bf37a88a/olmo/preprocessing/point_formatter.py#L131-L179), so that answers in Molmo2's own point markup parse as that model's code parses them. Upstream is Apache-2.0, the same license as this repository, so no additional license text is required. NVIDIA modifications (whitespace after a frame delimiter, the `<tracks>` forms, overflow handling) are noted in-file. The file header records the same source, revision and license.
 - HLE with-tools blocklist: vendored, unmodified, from upstream revision `22ed3074b1e7b134bcbc09028d0ba320839b0655`. Upstream is MIT, Copyright (c) 2025 centerforaisafety. The JSON must stay byte-exact for its digest check, so it carries no notice itself; the upstream `LICENSE` at that revision is reproduced unchanged in `resources_servers/hle_web_tools/LICENSE-HLE`. The server that applies it (`resources_servers/hle_web_tools/app.py`) is NVIDIA code under Apache-2.0.
@@ -22631,7 +22725,8 @@ copyright notices and license terms - please see the file ACKNOWLEDGEMENTS.
 
 ## OpenCode MIT License (max-steps prompt)
 
-Applies to `OPENCODE_MAX_STEPS_PROMPT` in `nemo_gym/models/token_capture/harness_notes/opencode.py`.
+Applies to `OPENCODE_MAX_STEPS_PROMPT` in `nemo_gym/models/token_capture/harness_notes/opencode.py` and to the `system_prompt` of
+`resources_servers/chartography/configs/chartography_opencode_training.yaml`.
 
 ```text
 MIT License
@@ -22716,7 +22811,7 @@ record unknown dataset licensing where an applicable license has not been establ
 | --- | --- | --- | --- |
 | [VLMEvalKit matching utilities and prompts](https://github.com/open-compass/VLMEvalKit/tree/ebac2d9bda8fa28dc426a3b2ccc8f53c886dc0c5/vlmeval) | `ebac2d9bda8fa28dc426a3b2ccc8f53c886dc0c5` | `resources_servers/opencode_multimodal_benchmarks/mcq.py`, `reporting.py`; `benchmarks/opencode_multimodal_benchmarks/data.py` | Apache-2.0; original source-file URLs are in each header |
 | [VTC-Bench evaluator subtree](https://github.com/zhuzil/VTC-Bench/blob/5e0a5533f597b0c56dae7d9705771498202ab19b/eval/eval/VLMEvalKit/vlmeval/dataset/image_vqa.py) | `5e0a5533f597b0c56dae7d9705771498202ab19b` | `resources_servers/opencode_multimodal_benchmarks/vtcbench.py` | Apache-2.0 for the VLMEvalKit evaluator subtree; no assertion about dataset licensing |
-| [ZeroBench scoring example](https://github.com/jonathan-roberts1/zerobench/blob/0debbe43deddfe54f9965a6fdfd4f70a20d8ab62/README.md#code) | `0debbe43deddfe54f9965a6fdfd4f70a20d8ab62` | `resources_servers/opencode_multimodal_benchmarks/zerobench.py` | MIT |
+| [ZeroBench scoring example](https://github.com/jonathan-roberts1/zerobench/blob/0debbe43deddfe54f9965a6fdfd4f70a20d8ab62/README.md#code) | `0debbe43deddfe54f9965a6fdfd4f70a20d8ab62` | `resources_servers/opencode_multimodal_benchmarks/zerobench.py`, `resources_servers/zerobench/app.py`, `benchmarks/zerobench/prepare.py` | MIT |
 
 Full applicable notices for confirmed sources are retained in the component
 `third-party-notices.md` files. BabyVision is outside this integration; an attribution to a
