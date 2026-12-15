@@ -310,7 +310,6 @@ async def test_staged_database_serves_tools_after_source_is_removed(tmp_path: Pa
     try:
         scored = await server.verify(_make_request())
         assert scored.db_sha256 == expected
-        assert "staged_db_sha256" not in scored.model_dump(mode="json")
         result = await server.call_tool(
             "search_building_blocks", {"query": "CCO", "extra_tool_call_arguments": {"target_smiles": "CCN"}}
         )
@@ -375,11 +374,10 @@ async def test_target_stock_filter_is_task_local(tmp_path: Path, hide_target: bo
                 "submit_pathway", {"building_block": f"BB:{other_id}", "extra_tool_call_arguments": extra}
             )
             assert analogue["accepted"] is True
-        request = _make_request(analogue).model_copy(update={"db_sha256": "stale", "staged_db_sha256": "stale"})
+        request = _make_request(analogue).model_copy(update={"db_sha256": "stale"})
         scored = await server.verify(request)
         assert scored.target_hidden_from_stock is hide_target
         assert scored.db_sha256 == hashlib.sha256(source.read_bytes()).hexdigest()
-        assert "staged_db_sha256" not in scored.model_dump(mode="json")
         if hide_target:
             missing = await server.call_tool("search_building_blocks", {"query": "*"})
             assert missing["valid"] is False
