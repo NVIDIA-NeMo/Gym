@@ -41,6 +41,7 @@ from nemo_gym.core.failure_kinds import (
 )
 from nemo_gym.core.failure_records import FailureBoundary, FailureEvent
 from nemo_gym.core.outcome_policy import is_policy_counted_zero
+from nemo_gym.data.tasks.harbor.materialize import ENVIRONMENT_SERVER_IMPL as HARBOR_ENVIRONMENT_SERVER
 from nemo_gym.eval.recovery.decision import (
     FAILURE_CLASS,
     FAILURE_EVENTS,
@@ -1445,6 +1446,7 @@ def _verification_owner(row: Mapping[str, Any], servers: Mapping[str, Any]) -> s
     The environment owns a session's verification. An agent reference on a compatibility result must agree with
     a declared primary agent; without one, its explicit reference retains its existing attribution.
     An agent that grades its own rollouts names itself when neither configuration binds a resources server.
+    A Harbor environment server binds none and runs the task's own verifier itself, so it names itself.
     """
     environment_name = row.get("_ng_environment_server")
     environment = servers.get(environment_name) if isinstance(environment_name, str) else None
@@ -1469,6 +1471,8 @@ def _verification_owner(row: Mapping[str, Any], servers: Mapping[str, Any]) -> s
         return None
     owner = environment.get("resources_server")
     if owner is None:
+        if environment.get("implementation") == HARBOR_ENVIRONMENT_SERVER:
+            return environment_name
         if reference is None:
             return None
         owner = agent.get("resources_server")
@@ -1482,8 +1486,9 @@ def _verifier_recorded(verifier: Any, row: Mapping[str, Any], resources_server: 
     """Whether the row's verifier saved its own grading record for it, in place of a recorded grading operation.
 
     The shared verify path records it only for a verify execution that completed without asking any model. It must
-    name the row's resources server (or the agent, for an agent that verifies its own rollouts), carry the saved score with a ``scored`` verdict and bind the saved response and
-    score. A verifier that recorded a grading operation or owns a model call is judged by those, never by the record.
+    name the row's resources server (or the agent, for an agent that verifies its own rollouts, or the Harbor
+    environment server, which runs the task's own verifier), carry the saved score with a ``scored`` verdict and
+    bind the saved response and score. A verifier that recorded a grading operation or owns a model call is judged by those, never by the record.
     """
     record = verifier.get("grading_record") if isinstance(verifier, dict) else None
     binding, reward = row.get("_ng_collected_grading_binding"), row.get("reward")
