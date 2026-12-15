@@ -184,5 +184,6 @@ task IDs and captured decisions, including when the episode fails.
 Candidate swaps must support `resume_harness_session` and the requested observation
 capabilities. Judge swaps need a borrowed single-turn session and confirmed close.
 Change the inherited instances in a configuration overlay and remove unused base
-instances. Mid-episode crash recovery requires coordinated restoration of native
+instances; `hermes.yaml` is such an overlay, with `hermes_agent` as the candidate
+(`hermes_smoke.yaml` is its smoke variant). Mid-episode crash recovery requires coordinated restoration of native
 history, filesystem, simulator state and time; this environment currently restarts.

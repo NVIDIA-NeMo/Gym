@@ -77,3 +77,54 @@ async def test_recipe_routes_to_environment_and_aggregates_measurements(monkeypa
     assert benchmark is not None
     assert benchmark.environment_server == "swe_together"
     assert benchmark.num_repeats == (1 if smoke else 2)
+
+
+@pytest.mark.parametrize("smoke", [False, True])
+def test_hermes_recipe_swaps_only_the_candidate(monkeypatch, smoke):
+    """hermes.yaml keeps opencode.yaml's environment, judge and budgets, and makes Hermes the candidate."""
+    monkeypatch.chdir(Path(__file__).resolve().parents[3])
+    monkeypatch.delenv("SWE_TOGETHER_MODELS_CONFIG", raising=False)
+    for role in ("POLICY", "SIMULATOR", "JUDGE", "INTERACTION"):
+        monkeypatch.setenv(role + "_API_KEY", "unused")
+    for key, value in {
+        "POLICY_MODEL": "openai/gpt-5.5",
+        "OPENSANDBOX_API_KEY": "unused",
+        "OPENSANDBOX_SHARED_STORAGE_PATH": "/mnt/shared",
+        "SWE_TOGETHER_POLICY_EGRESS_TARGET": "10.0.0.1",
+        "SWE_TOGETHER_JUDGE_EGRESS_TARGET": "10.0.0.2",
+        "SWE_TOGETHER_DEPENDENCY_PROXY_URL": "http://10.0.0.3:3128",
+    }.items():
+        monkeypatch.setenv(key, value)
+
+    def parse(*paths):
+        initial = OmegaConf.create(
+            {"config_paths": [*paths, "benchmarks/swe_together/opensandbox.yaml"], "allow_unsupported_pairing": False}
+        )
+        return initial, GlobalConfigDictParser().parse(
+            GlobalConfigDictParserConfig(
+                initial_global_config_dict=initial, skip_load_from_cli=True, skip_load_from_dotenv=True, offline=True
+            )
+        )
+
+    suffix = "_smoke" if smoke else ""
+    reference_paths = ["benchmarks/swe_together/opencode.yaml"] + (
+        ["benchmarks/swe_together/smoke.yaml"] if smoke else []
+    )
+    _, reference = parse(*reference_paths)
+    initial, config = parse(f"benchmarks/swe_together/hermes{suffix}.yaml")
+
+    assert taskset_environment_server_name(config, "swe_together:full109") == "swe_together"
+    # Everything but the candidate is what the OpenCode recipe runs.
+    for block in ("swe_together", "swe_together_judge"):
+        assert config[block] == reference[block]
+    assert list(config["swe_together_candidate"]["responses_api_agents"]) == ["hermes_agent"]
+    candidate = config["swe_together_candidate"]["responses_api_agents"]["hermes_agent"]
+    environment = config["swe_together"]["environment_servers"]["swe_together"]
+    # One activation's ceiling is the environment's activation budget, and close outlasts the default 30 seconds.
+    assert candidate["sandbox_runner_timeout_seconds"] == environment["activation_timeout_seconds"]
+    assert candidate["session_close_timeout_seconds"] == 300
+    assert candidate["resources_server"] is None and candidate["report_agent_sandbox_oom"] is True
+    assert candidate["datasets"][0]["num_repeats"] == (1 if smoke else 2)
+    benchmark = BenchmarkConfig.from_initial_config_dict(Path(f"benchmarks/swe_together/hermes{suffix}.yaml"), initial)
+    assert benchmark is not None and benchmark.environment_server == "swe_together"
+    assert benchmark.num_repeats == (1 if smoke else 2)
