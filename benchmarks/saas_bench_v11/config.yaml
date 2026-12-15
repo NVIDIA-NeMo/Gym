@@ -1,0 +1,89 @@
+config_paths:
+- responses_api_models/vllm_model/configs/vllm_model.yaml
+saas_v11_purpose: evaluation
+saas_v11_token_profile: teammate
+saas_v11_context_tokens: 65536
+saas_v11_output_tokens: 4096
+saas_v11_bundle_root: ${oc.env:SAAS_BENCH_V11_RUNTIME,responses_api_agents/saas_bench_agent/data/runtime_v11}
+saas_v11_run_root: ${oc.env:SAAS_BENCH_RUN_ROOT,results/saas_bench_v11}
+policy_base_url: ${oc.env:SAAS_BENCH_POLICY_BASE_URL,http://127.0.0.1:8000/v1}
+policy_model_name: ${oc.env:SAAS_BENCH_POLICY_MODEL,policy}
+policy_api_key: ${oc.env:SAAS_BENCH_MODEL_API_KEY,EMPTY}
+observability_enabled: true
+num_samples_in_parallel: ${oc.select:saas_bench_concurrency,1}
+saas_bench_agent:
+  responses_api_agents:
+    saas_bench_agent:
+      entrypoint: v11_app.py
+      harness: opencode_browser_use_mcp
+      benchmark_version: v1.1
+      purpose: ${saas_v11_purpose}
+      token_profile: ${saas_v11_token_profile}
+      context_tokens: ${saas_v11_context_tokens}
+      output_tokens: ${saas_v11_output_tokens}
+      source_root: ${saas_v11_bundle_root}
+      tasks_dir: tasks
+      model_server:
+        type: responses_api_models
+        name: saas_v11_policy_model
+      model_name: ${policy_model_name}
+      output_root: ${saas_v11_run_root}/episodes
+      cache_root: ${oc.env:SAAS_BENCH_CACHE_ROOT,cache/saas_bench_v11}
+      worker_python: ${oc.env:SAAS_BENCH_WORKER_PYTHON,python3}
+      command: ${oc.env:SAAS_BENCH_OPENCODE,opencode}
+      opencode_version: 1.17.11
+      app_images_dir: ${oc.env:SAAS_BENCH_APP_IMAGES,data/saas_bench/images}
+      enroot_helper_dir: ${oc.env:SAAS_BENCH_ENROOT_HELPERS,data/saas_bench/enroot-helpers}
+      enroot_platform_root: ${oc.env:SAAS_BENCH_ENROOT_PLATFORM_ROOT,/raid/enroot}
+      browser_executable: ${oc.env:SAAS_BENCH_CHROMIUM,null}
+      browser_libs_dir: ${oc.env:SAAS_BENCH_BROWSER_LIBS,""}
+      playwright_browsers_path: ${oc.env:PLAYWRIGHT_BROWSERS_PATH,null}
+      concurrency: ${oc.select:saas_bench_concurrency,1}
+      slot_capacity: ${oc.select:saas_bench_slot_capacity,4}
+      max_steps: ${oc.select:saas_bench_max_steps,400}
+      viewport_width: 1280
+      viewport_height: 720
+      agent_timeout: ${oc.select:saas_bench_agent_timeout,12000}
+      episode_timeout: ${oc.select:saas_bench_episode_timeout,15600}
+      datasets:
+      - name: saas_bench_v11
+        type: benchmark
+        jsonl_fpath: ${oc.env:SAAS_BENCH_V11_DATASET,benchmarks/saas_bench_v11/data/saas_bench_v11_benchmark.jsonl}
+        license: CC-BY-4.0
+        prepare_script: benchmarks/saas_bench_v11/prepare.py
+        prompt_config: null
+        num_repeats: 1
+      resources_server:
+        type: resources_servers
+        name: saas_bench_resources
+saas_bench_environment_server:
+  environment_servers:
+    single_agent_turn_legacy:
+      entrypoint: app.py
+      agent_server:
+        type: responses_api_agents
+        name: saas_bench_agent
+      resources_server:
+        type: resources_servers
+        name: saas_bench_resources
+      default_episode_timeout_seconds: 15900
+      cleanup_timeout_seconds: 180
+model_call_capture_dir: ${saas_v11_run_root}/model-calls
+saas_v11_policy_model:
+  _copy: policy_model
+  responses_api_models:
+    vllm_model:
+      entrypoint: saas_v11.py
+      propagate_context_overflow_errors: true
+      sampling_overrides: null
+saas_bench_resources:
+  resources_servers:
+    saas_bench:
+      entrypoint: app.py
+      source_root: ${saas_v11_bundle_root}
+      purpose: ${saas_v11_purpose}
+      model_name: ${policy_model_name}
+      output_root: ${saas_v11_run_root}/episodes
+      domain: agent
+      verified: false
+      description: SaaS Bench v1.1 live-state verification and saved-evidence judging
