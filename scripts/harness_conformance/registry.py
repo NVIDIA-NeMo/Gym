@@ -440,7 +440,7 @@ HARNESSES = {
         agent="ClaudeCodeAgent",
         base_settings=lambda directory, timeout: {
             "harness_overrides": {
-                "claude_code_version": "2.1.108",
+                "claude_code_version": "2.1.312",
                 "timeout": int(timeout),
                 "max_turns": 6,
                 "allowed_tools": "Bash",
@@ -461,6 +461,7 @@ HARNESSES = {
                     },
                 },
                 "probe_overrides": {
+                    "summary_template": "<summary>{summary}</summary>",
                     "responses": [
                         *[
                             {"kind": "tool", "input_tokens": 500, "output_tokens": 8}
@@ -469,7 +470,7 @@ HARNESSES = {
                         {"kind": "tool", "input_tokens": 90000, "output_tokens": 8},
                         {"kind": "summary", "input_tokens": 500, "output_tokens": 11},
                         {"kind": "final", "input_tokens": 100, "output_tokens": 8},
-                    ]
+                    ],
                 },
             }
         },

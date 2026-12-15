@@ -580,7 +580,10 @@ def extract_claude_code_observations(
             if role == "assistant":
                 response_id = message.get("id")
                 model_call = None
-                if not isinstance(response_id, str) or not response_id:
+                if event.get("isApiErrorMessage") is True:
+                    # The CLI synthesized this message; its ID is not a provider response ID.
+                    pass
+                elif not isinstance(response_id, str) or not response_id:
                     add_gap("model_response_id_missing")
                 elif model_ref is not None and response_id not in seen_response_ids:
                     model_call = ModelCallRef(model_ref=model_ref, response_id=response_id)
@@ -813,6 +816,42 @@ def extract_claude_code_observations(
     )
 
 
+def associate_claude_code_error_calls(bundle: AgentObservationBundle, calls: list[ModelCallRecord]) -> None:
+    """Retain failed attempts under the invocation evidenced by a retry or the sole session."""
+    invocations = [record for record in bundle.records if isinstance(record, AgentInvocation)]
+    owners = {}
+    for call in calls:
+        owners[call.model_call_id] = [
+            invocation
+            for invocation in invocations
+            if any(
+                reference.model_call_id == call.model_call_id
+                if reference.model_call_id
+                else reference.model_ref == call.model_ref and reference.response_id == call.response_id
+                for reference in invocation.model_calls
+            )
+        ]
+    for call in calls:
+        if call.status_code is None or call.status_code < 400 or owners[call.model_call_id]:
+            continue
+        candidates = {
+            owner.invocation_id: owner
+            for retry in calls
+            if retry.request == call.request and retry.model_ref == call.model_ref
+            for owner in owners[retry.model_call_id]
+        }
+        if not candidates and len(invocations) == 1 and _request_session(call) == invocations[0].invocation_id:
+            candidates = {invocations[0].invocation_id: invocations[0]}
+        if len(candidates) != 1:
+            continue
+        owner = next(iter(candidates.values()))
+        owner.model_calls.append(
+            ModelCallRef(model_call_id=call.model_call_id, model_ref=call.model_ref, response_id=call.response_id)
+        )
+        if call.tokens_in is None or call.tokens_out is None:
+            bundle.gaps.append(_gap("model_call_usage_unavailable", invocation_id=owner.invocation_id))
+
+
 def associate_claude_code_compaction_calls(
     bundle: AgentObservationBundle,
     calls: list[ModelCallRecord],
@@ -1035,6 +1074,17 @@ def captured_claude_code_usage(
         for index, call in enumerate(calls)
     ):
         return None
+    # Rejected attempts remain owned with unknown per-call usage. The aggregate
+    # is the measured subtotal, accompanied by model_call_usage_unavailable.
+    resolved = {
+        index
+        for index in resolved
+        if not (
+            calls[index].status_code is not None
+            and calls[index].status_code >= 400
+            and all(getattr(calls[index], field) is None for field in ("tokens_in", "tokens_out", "tokens_total"))
+        )
+    }
     if not resolved or any(
         calls[index].tokens_in is None or calls[index].tokens_out is None or calls[index].tokens_total is None
         for index in resolved

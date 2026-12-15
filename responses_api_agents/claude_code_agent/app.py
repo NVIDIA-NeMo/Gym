@@ -91,6 +91,7 @@ from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from responses_api_agents.claude_code_agent.observability import (
     ClaudeCodeTranscripts,
     associate_claude_code_compaction_calls,
+    associate_claude_code_error_calls,
     captured_claude_code_usage,
     extract_claude_code_observations,
     read_transcripts,
@@ -1207,6 +1208,7 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
             )
             calls = [call for call in calls if call.model_ref == self.config.model_server]
             observations = associate_claude_code_compaction_calls(observations, calls)
+            associate_claude_code_error_calls(observations, calls)
             if response is not None:
                 usage = captured_claude_code_usage(observations, calls)
                 if usage is not None:

@@ -54,6 +54,7 @@ from nemo_gym.trajectory import (
 from responses_api_agents.claude_code_agent.app import ClaudeCodeAgent, ClaudeCodeAgentConfig
 from responses_api_agents.claude_code_agent.observability import (
     associate_claude_code_compaction_calls,
+    associate_claude_code_error_calls,
     captured_claude_code_usage,
     extract_claude_code_observations,
     read_transcripts,
@@ -1589,3 +1590,40 @@ def test_captured_usage_counts_owned_calls_once_including_cache(broken):
         assert (usage.input_tokens, usage.output_tokens, usage.total_tokens) == (45, 6, 51)
         assert usage.input_tokens_details.cached_tokens == 9
         assert usage.output_tokens_details.reasoning_tokens is None
+
+
+@pytest.mark.parametrize("mode", ["retry", "terminal", "other_session", "ambiguous"])
+def test_failed_calls_need_retry_or_single_session_ownership(mode):
+    good = ModelCallRecord.model_validate(_captured_call("good", "response") | {"call_index": 1})
+    good.request["metadata"] = {"user_id": json.dumps({"session_id": "root"})}
+    failed = good.model_copy(
+        deep=True,
+        update={
+            "model_call_id": "failed",
+            "response_id": None,
+            "status_code": 429,
+            "response": {"error": {"message": "retry"}},
+        },
+    )
+    root = AgentInvocation(
+        invocation_id="root", model_calls=([ModelCallRef(model_call_id="good")] if mode == "retry" else [])
+    )
+    bundle = AgentObservationBundle(source="claude_code", records=[root])
+    if mode == "other_session":
+        failed.request["metadata"]["user_id"] = json.dumps({"session_id": "elsewhere"})
+    if mode == "ambiguous":
+        bundle.records.append(AgentInvocation(invocation_id="child", parent_invocation_id="root"))
+    associate_claude_code_error_calls(bundle, [failed, good])
+    associate_claude_code_error_calls(bundle, [failed, good])
+    assert sum(ref.model_call_id == "failed" for ref in root.model_calls) == int(mode in {"retry", "terminal"})
+    assert failed.tokens_in is None and failed.tokens_out is None
+
+
+def test_synthetic_api_error_message_is_not_a_provider_response(tmp_path):
+    event = _assistant("root", "2026-01-01T00:00:00Z", "synthetic", {"type": "text", "text": "API Error: 400"})
+    event["isApiErrorMessage"] = True
+    _write(tmp_path / "projects" / "work" / "root.jsonl", event)
+    bundle = extract_claude_code_observations(tmp_path, model_ref=MODEL_REF, root_status="failed")
+    [invocation] = _records(bundle, AgentInvocation)
+    assert invocation.model_calls == []
+    assert "API Error: 400" in str(invocation.conversation)
