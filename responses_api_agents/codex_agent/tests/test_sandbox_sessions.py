@@ -3083,6 +3083,8 @@ async def local_session(setup, tmp_path):
             "-c",
             command,
             cwd=kwargs.get("cwd"),
+            # As a provider does: the exec's own variables over the sandbox's.
+            env={**os.environ, **(kwargs.get("env") or {})},
             start_new_session=True,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -3169,6 +3171,31 @@ async def test_adapter_uses_shared_supervisor_and_captures_real_events(local_ses
     await state.close(2)
     assert not Path(state.session.session_dir).exists()
     state.session.sandbox.stop.assert_not_awaited()
+
+
+@pytest.mark.skipif(sys.platform != "linux" or shutil.which("node") is None, reason="Linux sandbox contract, Node")
+async def test_launch_environment_reaches_the_harness_and_no_session_file(local_session):
+    """Through the real supervisor, runner and launcher: a value given with the launch (an MCP grant header) is in
+    the harness's environment, and in no file of the session directory, which the model's commands can read."""
+    state, _ = local_session
+    name, value = "NEMO_GYM_MCP_HEADER_TOKEN_0", "Bearer launch-value-1"
+    # The harness reports a digest, so its own output does not hold the value.
+    harness = f"import hashlib,json,os; print(json.dumps({{'digest': hashlib.sha256(os.environ.get('{name}', '').encode()).hexdigest()}}))"
+    payload = {
+        "directory": state.session.session_dir,
+        "cwd": state.request.sandbox_access.workdir,
+        "command": [sys.executable, "-c", harness],
+        "env": {},
+        "prompt": "real invocation",
+        "launch_env": [name],
+    }
+    raw = await state.execute(payload, timeout=3, close_timeout=2, launch_env={name: value})
+    _, event = json.loads(raw)
+    assert event == {"digest": hashlib.sha256(value.encode()).hexdigest()}
+    files = [path for path in Path(state.session.session_dir).rglob("*") if path.is_file()]
+    assert {"input.json", "params.sh", "events.jsonl"} <= {path.name for path in files}
+    assert not any(b"launch-value-1" in path.read_bytes() for path in files)
+    await state.close(2)
 
 
 @pytest.mark.skipif(sys.platform != "linux" or shutil.which("node") is None, reason="Linux sandbox contract, Node")
