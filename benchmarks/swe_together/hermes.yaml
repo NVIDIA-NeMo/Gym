@@ -77,6 +77,9 @@ swe_together_candidate:
       # The task sandbox has no network beyond the model route and the package proxy, as for OpenCode
       # (webfetch and websearch off in opencode.yaml).
       disabled_toolsets: [web, browser]
+      # The candidate's model route is role-scoped and may refuse request metadata other than the model's own.
+      # Hermes then sends no chat-template settings: the Model Server's defaults apply, as for OpenCode.
+      chat_template_kwargs_enabled: false
       # The environment scores provider-confirmed candidate sandbox OOM kills as zero.
       report_agent_sandbox_oom: true
       session_close_timeout_seconds: 300

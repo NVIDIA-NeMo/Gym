@@ -124,6 +124,8 @@ def test_hermes_recipe_swaps_only_the_candidate(monkeypatch, smoke):
     assert candidate["sandbox_runner_timeout_seconds"] == environment["activation_timeout_seconds"]
     assert candidate["session_close_timeout_seconds"] == 300
     assert candidate["resources_server"] is None and candidate["report_agent_sandbox_oom"] is True
+    # A role-scoped model route may refuse request metadata, where Hermes puts its chat-template settings.
+    assert candidate["chat_template_kwargs_enabled"] is False
     assert candidate["datasets"][0]["num_repeats"] == (1 if smoke else 2)
     benchmark = BenchmarkConfig.from_initial_config_dict(Path(f"benchmarks/swe_together/hermes{suffix}.yaml"), initial)
     assert benchmark is not None and benchmark.environment_server == "swe_together"
