@@ -84,6 +84,10 @@ class ResolvedJudge:
     # provider wire cap is used; otherwise that judge is excluded pre-dispatch.
     raster_dpi_tiers: tuple[int, ...] = ()
     max_serialized_request_bytes: Optional[int] = None
+    # USD per million tokens, for the estimated judge cost (see judge_usage).
+    input_usd_per_mtok: Optional[float] = None
+    cached_input_usd_per_mtok: Optional[float] = None
+    output_usd_per_mtok: Optional[float] = None
 
 
 class _HasWeight(Protocol):

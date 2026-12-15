@@ -47,6 +47,7 @@ from nemo_gym.agents import (
     AgentSessionState,
     BaseResponsesAPIAgentConfig,
     Body,
+    SandboxLogsDir,
     SandboxNetworkAccess,
     SandboxSession,
     SimpleResponsesAPIAgent,
@@ -56,6 +57,9 @@ from nemo_gym.agents import (
 from nemo_gym.client import get_response_json, raise_for_status
 from nemo_gym.config import ModelServerRef, ResourcesServerRef, get_global_config_dict
 from nemo_gym.core import (
+    AGENT_TIMEOUT,
+    MODEL_CONTEXT_LIMIT,
+    MODEL_OUTPUT_LIMIT,
     MODEL_REQUEST_ERROR,
     MODEL_TRANSPORT_ERROR,
     MediaFile,
@@ -277,6 +281,22 @@ fi
     return bootstrap + f"mkdir -p {paths}"
 
 
+def _compaction_usage(event: Mapping[str, Any]) -> dict[str, int]:
+    """The usage Pi reports for the summary call of a compaction that ran, as non-negative integers.
+
+    A compaction that an extension supplied, that failed, or that was aborted reports none, which counts as zero. A
+    summary call the backend served without cache details reports a zero ``cacheRead``, which leaves the cached
+    tokens of the run's other calls as they are.
+    """
+    result = event.get("result")
+    usage = result.get("usage") if isinstance(result, Mapping) else None
+    usage = usage if isinstance(usage, Mapping) else {}
+    return {
+        key: value if type(value := usage.get(key)) is int and value > 0 else 0
+        for key in ("input", "output", "cacheRead")
+    }
+
+
 def parse_pi_events(stdout: str | bytes) -> tuple[list[Any], dict[str, int | None]]:
     if isinstance(stdout, bytes):
         stdout = stdout.decode(errors="replace")
@@ -296,6 +316,14 @@ def parse_pi_events(stdout: str | bytes) -> tuple[list[Any], dict[str, int | Non
         except (json.JSONDecodeError, RecursionError):
             continue
         if not isinstance(event, dict):
+            continue
+        if event.get("type") == "compaction_end":
+            # Pi makes a compaction's summary call outside any assistant message and reports its usage here.
+            usage = _compaction_usage(event)
+            input_tokens += usage["input"] + usage["cacheRead"]
+            output_tokens += usage["output"]
+            if cache_measured and usage["cacheRead"]:
+                cached_tokens = (cached_tokens or 0) + usage["cacheRead"]
             continue
         if event.get("type") != "message_end":
             continue
@@ -767,7 +795,7 @@ class PiAgentConfig(BaseResponsesAPIAgentConfig):
     # events without the streaming deltas (pi.txt), its stderr (pi_stderr.txt) and, with log_requests,
     # every model request without its conversation (pi-requests.jsonl, the first one in full in
     # pi-requests.first.json). None keeps them in the private session directory, removed at close.
-    sandbox_logs_dir: Optional[str] = None
+    sandbox_logs_dir: SandboxLogsDir | None = None
     log_requests: bool = False
     # Sandbox sessions: raise the oom_score_adj of Pi and everything it starts to 1000 (0 when the
     # sandbox starts it below zero), so a memory-cgroup OOM kill picks agent work rather than the
@@ -800,16 +828,6 @@ class PiAgentConfig(BaseResponsesAPIAgentConfig):
             raise ValueError(f"sandbox_env cannot set {', '.join(managed)}")
         return value
 
-    @field_validator("sandbox_logs_dir")
-    @classmethod
-    def _absolute_logs_dir(cls, value: Optional[str]) -> Optional[str]:
-        if value is None:
-            return None
-        path = PurePosixPath(value)
-        if not path.is_absolute() or ".." in path.parts or path == PurePosixPath("/"):
-            raise ValueError("sandbox_logs_dir must be an absolute sandbox directory other than /")
-        return str(path)
-
     @model_validator(mode="after")
     def _request_log_needs_logs_dir(self) -> "PiAgentConfig":
         if self.log_requests and self.sandbox_logs_dir is None:
@@ -840,8 +858,25 @@ class PiAgent(SimpleResponsesAPIAgent):
     def classify_outcome(self, native_result: Mapping[str, Any]) -> AgentOutcome:
         """Read the pinned Pi's terminal assistant error, such as `400: {...}`, `HTTP 503: ...` or `Connection error.`.
 
+        A run that ended on a limit names the limit: the agent's own deadline (``timed_out``, which the caller adds,
+        since a run stopped at its deadline has no terminal assistant message), or a last reply the model stopped
+        at its token limit (``length``). Pi asks for fewer output tokens than ``max_output_tokens`` when the context
+        window leaves less room, and under ``remaining_context`` leaves the cap to the model server, so a reply cut
+        below ``max_output_tokens`` ran out of context window, and one cut at it reached the output cap.
+
         tests/test_outcome.py and the pinned-Pi tests in test_sandbox.py check these against the pinned Pi.
         """
+        if native_result.get("timed_out"):
+            return AgentOutcome(failure_kind=AGENT_TIMEOUT)
+        if native_result.get("stopReason") == "length":
+            usage = native_result.get("usage")
+            output = usage.get("output") if isinstance(usage, Mapping) else None
+            at_output_cap = (
+                self.config.output_token_policy == "fixed"
+                and type(output) is int
+                and output >= self.config.max_output_tokens
+            )
+            return AgentOutcome(failure_kind=MODEL_OUTPUT_LIMIT if at_output_cap else MODEL_CONTEXT_LIMIT)
         if native_result.get("stopReason") != "error":
             return AgentOutcome(failure_kind="unknown")
         message = str(native_result.get("errorMessage") or "")
@@ -1013,6 +1048,9 @@ class PiAgent(SimpleResponsesAPIAgent):
                 raise AgentSessionSetupError(state, error=error) from error
             raise
         return state
+
+    def _rollout_sandbox_session(self, state: AgentSessionState) -> SandboxSession | None:
+        return state.session if isinstance(state, PiSandboxSession) else None
 
     async def _close_agent_session_state(self, state: AgentSessionState) -> AgentCloseSessionResponse:
         """Stop Pi-owned work before verification, retaining the borrowed sandbox."""
@@ -1352,6 +1390,9 @@ class PiAgent(SimpleResponsesAPIAgent):
                 if compaction_started and event.get("reason") == "overflow" and isinstance(failure, str):
                     recovery_error = failure
                 compaction_started = False
+                # The summary call's cached input; parse_pi_events below counts its input and output.
+                if cached_tokens is not None:
+                    cached_tokens += _compaction_usage(event)["cacheRead"]
             message = event.get("message") or {}
             if event.get("type") == "message_end":
                 messages.append(message)
@@ -1484,8 +1525,13 @@ class PiAgent(SimpleResponsesAPIAgent):
                 "pi_version": self.config.pi_version,
                 AGENT_TIMEOUT_METADATA_KEY: str(timeout),
                 **({"graded_agent_error": graded_error[:500]} if graded_error is not None else {}),
-                # Stirrup's timeout report: the deadline stopped a run that had neither ended nor submitted.
-                **({"stop_reason": "wall_time"} if cleanup["timed_out"] and _was_still_working(events) else {}),
+                # Stirrup's timeout report: the deadline stopped a run that had neither ended nor submitted. A run
+                # a rollout stop ended (POST /rollouts/{rollout_id}/stop) says so in ng_rollout_stop instead.
+                **(
+                    {"stop_reason": "wall_time"}
+                    if cleanup["timed_out"] and not state.session.expired and _was_still_working(events)
+                    else {}
+                ),
             },
         )
         conversation_input = [NeMoGymEasyInputMessage(role="system", content=system)] if system else []
@@ -1530,7 +1576,16 @@ class PiAgent(SimpleResponsesAPIAgent):
             if reported_error:
                 return self.report_outcome(response, assistant)
             raise RuntimeError(f"Pi agent failed: {error}")
-        return response
+        if status == "incomplete" and graded_error is None:
+            # The limit that ended the run: the deadline while Pi was still working (not a rollout stop, which is no
+            # limit of the agent's), the context window, or the per-call output cap.
+            deadline = cleanup["timed_out"] and not state.session.expired and _was_still_working(events)
+            limit = self.classify_outcome({**assistant, "timed_out": deadline})
+            if model_limit or limit.failure_kind == MODEL_CONTEXT_LIMIT:
+                response = self.report_context_limit(response)
+            else:
+                response = self.report_outcome(response, {**assistant, "timed_out": deadline})
+        return self.report_rollout_stop(response, state.session)
 
     def model_post_init(self, __context: Any) -> None:
         self.sem = Semaphore(self.config.concurrency)

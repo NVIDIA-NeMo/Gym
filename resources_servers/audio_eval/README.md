@@ -19,6 +19,8 @@ scores, so scoring is corpus-level:
 - `aggregate_metrics` scores all unmasked rows per profile and publishes flat scalar metrics named
   `audio/<profile>/pass@1/<metric>` (and `audio/<profile>-<subset>/...` for each `subset_for_metrics` value).
   These are the benchmark results.
+- `no_answer` is the percentage of scored entries whose extracted answer is empty or `None`: two empty answers out of
+  four report `no_answer` 50.0.
 - A response is scored when it is `completed`, truncated at `max_output_tokens`, or `incomplete` because the model
   ended its turn without an answer (`metadata.ng_termination_reason` of `incomplete_reasoning` or `empty_output`: the
   hypothesis is empty, as in NeMo Skills). Only an infrastructure outcome (`failed`, `cancelled`, or `incomplete` for
@@ -43,7 +45,7 @@ profile, requires a judge model server with an endpoint.
 
 | Key | Meaning |
 |---|---|
-| `skills.EVAL_ARGS` | `++eval_type=<evaluator>` and `++eval_config.<key>=<value>` settings (for example `cleanup_generation_loops=true`, which collapses runaway repetition before scoring). These two forms are the only ones accepted; any other token raises when the profiles load. |
+| `skills.EVAL_ARGS` | `++eval_type=<evaluator>` and `++eval_config.<key>=<value>` settings (for example `report_loop_cleaned=true`, see [Loop-cleaned scores](#loop-cleaned-scores)). These two forms are the only ones accepted; any other token raises when the profiles load. |
 | `skills.METRICS_TYPE` | Metrics aggregator for the profile. |
 | `judge_prompt_template` | Optional `system`/`user` templates, filled from the source row and the generation, for a judged profile. |
 | `request`, `prompt_override` | Used by benchmark preparation, not by the server. |
@@ -126,8 +128,36 @@ gym eval run --benchmark <name> --model-type vllm_model --split benchmark --num-
 - Per-row rewards are placeholders (`0.0`); read the corpus metrics, published as `audio/<profile>/pass@1/<metric>` in
   `rollouts_aggregate_metrics.json`, and keep `num_repeats` at 1.
 - Unless a benchmark README says otherwise, requests use the `greedy` preset (temperature 0, seed 0, thinking
-  disabled, at most 256 output tokens) with the benchmark's fixed prompt, and `cleanup_generation_loops=true` collapses
-  repeated character runs and repeated blocks in the output before scoring.
+  disabled, at most 256 output tokens) with the benchmark's fixed prompt. Scores are of the original model output;
+  see [Loop-cleaned scores](#loop-cleaned-scores) for the optional second set after repetition cleanup.
+
+## Loop-cleaned scores
+
+A model that loops (`profit profit ... profit rose`) produces insertions, which WER-style metrics are meant to count:
+with the reference `profit rose` and the word `profit` repeated 20 times before `rose`, the original output scores
+19 insertions and 950% WER. Collapsing the repetition before scoring would report 0%. So profiles score the original
+output by default, and loop cleanup (`cleanup_generation_loops` in `_scoring/text.py`: repeated character runs and
+repeated blocks) is reported next to it, from the same model outputs and without a second model call:
+
+| `++eval_config.*` setting | Effect |
+|---|---|
+| none (default) | Primary scores of the original output only. |
+| `report_loop_cleaned=true` | Primary scores of the original output, unchanged, plus an auxiliary group scored from the loop-cleaned text by the same evaluator and metrics. |
+| `cleanup_generation_loops=true` | Only the loop-cleaned text is scored and published under the profile's usual name (the original stays in `generation_raw`). Kept for compatibility; prefer `report_loop_cleaned`. |
+
+Group names: the primary group keeps its keys (`audio/<profile>/pass@1/<metric>`, and
+`audio/<profile>-<subset>/...` for `subset_for_metrics` values). The auxiliary group is `<profile>.loop_cleaned` with
+the same metric keys (`audio/<profile>.loop_cleaned/pass@1/<metric>`, `audio/<profile>.loop_cleaned-<subset>/...`),
+and it counts the same rows (`num_entries`). `get_key_metrics` publishes both. In the rows `score_rows` returns, the
+primary text stays in `generation` and the cleaned text is added as `generation_loop_cleaned`.
+
+The settings are validated at startup, like every `++eval_config.*` key: each must be `true` or `false`; setting both
+raises; a misspelled name raises; a profile named `<profile>.loop_cleaned...` next to a profile that publishes that
+group raises.
+
+A judged profile (a `judge_prompt_template` or an evaluator with `JUDGE` hooks) cannot enable `report_loop_cleaned`:
+its grade is computed once in `verify`, and a second grade for the cleaned text would double the judge cost, so the
+server raises at startup. (`cleanup_generation_loops=true` on a judged profile still cleans the text the judge sees.)
 
 ## Judged profiles
 
@@ -154,7 +184,6 @@ the libraries the scorers of the benchmarks import, so that one environment serv
 The scorers match NeMo Skills at the pinned commit so that results are comparable. These behaviors of that code are kept
 as they are; an upstream issue should track them rather than this series changing them:
 
-- `no_answer` is halved: five empty answers out of five report `no_answer` 50.0.
 - `evaluate_pc_rate` can match several reference punctuation marks to one hypothesis mark, so punctuation F1 can exceed
   100%.
 - A blank hypothesis is replaced by `"empty"` before scoring.

@@ -8,18 +8,33 @@ Adds multiple SWE benchmarks to Gym. These are useable across agents/harnesses.
 - SWE Bench Multimodal (`benchmarks/swebench/multimodal/opencode.yaml`): the dev split of
   `SWE-bench/SWE-bench_Multimodal`, 100 JavaScript tasks. The prepare script downloads each
   issue's images and attaches them to the prompt, and stores the test patch's reference images
-  for the verifier, so it needs internet access; rollouts and verification do not. See
+  for the verifier, so it needs internet access. Verification does not. See
   [SWE Bench Multimodal grading](../../resources_servers/swebench/README.md#swe-bench-multimodal-grading).
-  The test split is not prepared, because the pinned SWE-bench harness (swebench 4.1.0) has no
-  environment specs for its repositories. `multimodal/hermes.yaml` runs the same tasks with Hermes.
+  `multimodal/hermes.yaml` runs the same tasks with Hermes, and `multimodal/pi.yaml` with Pi. As the recipes are,
+  OpenCode and Pi download their runtimes into the task sandbox when a session starts. Their rollouts need internet
+  access there (see [OpenCode](../../responses_api_agents/opencode_agent/README.md#environmentserver-sessions)
+  and [Pi](../../responses_api_agents/pi_agent/README.md#runtime-and-model-requirements)).
+- SWE Bench Multimodal test (`benchmarks/swebench/multimodal_test/opencode.yaml`): the test split of
+  `SWE-bench/SWE-bench_Multimodal` at a pinned revision, 480 JavaScript and TypeScript tasks from eleven
+  repositories, prepared like the dev split. The pinned SWE-bench harness (swebench 4.1.0) has no environment specs
+  for these repositories, so the Resources Server evaluates each row with the image, evaluation script, log parser
+  and evaluation type the row carries (`evaluation_spec_source: row`, SWE-bench's row format since swebench 5.0;
+  see [Rows that define their evaluation](../../resources_servers/swebench/README.md#rows-that-define-their-evaluation)).
+  `multimodal_test/hermes.yaml` runs the same tasks with Hermes. Run the dev and test recipes separately: each
+  recipe's `--split benchmark` covers its own split.
+  For 50 OpenLayers tasks, FAIL_TO_PASS lists only rendering cases (`./cases/<name>/main.js`), none of them a case
+  the test patch adds, and the unpatched code passes them too: with no patch, 42 of the 47 such tasks graded were
+  resolved. The recipes keep the dataset as published, so `mean/resolved` is the score on all 480 tasks.
+  `mean/resolved_without_openlayers_rendering_only` is the score on the other 430; report which one you quote.
 
 ## Harnesses
 
 Use the `opencode.yaml` recipe of Verified, Multilingual, Pro or Multimodal. It runs `opencode_agent` through
-`single_agent_turn`, as `verified/hermes.yaml` and `multimodal/hermes.yaml` run Hermes: the Resources Server starts
-the task sandbox, lends it to the agent session, and grades the captured patch after the agent closes. Rows reach it
-through the recipe's taskset (`swebench:verified`, `swebench:multilingual`, `swebench:pro` or `swebench:multimodal`).
-Both harnesses receive the Multimodal issue images as prompt images.
+`single_agent_turn`, as `verified/hermes.yaml` and `multimodal/hermes.yaml` run Hermes and `multimodal/pi.yaml` runs
+Pi: the Resources Server starts the task sandbox, lends it to the agent session, and grades the captured patch after
+the agent closes. Rows reach it through the recipe's taskset (`swebench:verified`, `swebench:multilingual`,
+`swebench:pro`, `swebench:multimodal` or `swebench:multimodal_test`).
+All three harnesses receive the Multimodal issue images as prompt images.
 
 The `opencode_legacy_agent.yaml` recipes of Verified, Multilingual, Pro and Multimodal are deprecated. They run
 `opencode_sandboxed_agent` through the `legacy_agent` relay, and that agent

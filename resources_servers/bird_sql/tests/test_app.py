@@ -279,6 +279,32 @@ class TestExecuteSqlite:
 
     def test_timeout_does_not_affect_fast_or_failing_queries(self, tiny_db):
         assert execute_sqlite(tiny_db, "SELECT x FROM t ORDER BY x", timeout_s=30) == [(1,), (2,), (3,)]
+
+    def test_reads_but_does_not_write(self, tiny_db, tmp_path):
+        untouched = tiny_db.read_bytes()
+        assert execute_sqlite(tiny_db, "SELECT x FROM t ORDER BY x") == [(1,), (2,), (3,)]
+        assert execute_sqlite(tiny_db, "DELETE FROM t") is None
+        assert execute_sqlite(tiny_db, "CREATE TABLE u (y INTEGER)") is None
+        assert tiny_db.read_bytes() == untouched
+        # Nor does it reach another file.
+        assert execute_sqlite(tiny_db, f"VACUUM INTO '{tmp_path / 'copy.sqlite'}'") is None
+        assert execute_sqlite(tiny_db, f"ATTACH DATABASE '{tmp_path / 'new.sqlite'}' AS other") is None
+        assert sorted(p.name for p in tmp_path.iterdir()) == [tiny_db.parent.name]
+        assert sorted(p.name for p in tiny_db.parent.iterdir()) == [tiny_db.name]
+        # A file that does not exist is an error, not a new empty database.
+        assert execute_sqlite(tmp_path / "missing.sqlite", "SELECT 1") is None
+        assert not (tmp_path / "missing.sqlite").exists()
+
+    @pytest.mark.parametrize("sql", ["BEGIN", "SAVEPOINT a", "PRAGMA cache_size = 10", "CREATE TEMP TABLE u (y)"])
+    def test_a_statement_without_a_result_set_is_an_error_not_an_empty_result(self, tiny_db, sql):
+        assert execute_sqlite(tiny_db, sql) is None
+        assert execute_sqlite(tiny_db, "SELECT x FROM t WHERE x > 99") == []  # a query without rows still is one
+
+    def test_takes_a_path_with_characters_special_in_a_uri(self, tiny_db, tmp_path):
+        odd = tmp_path / "a b?c#d%20" / "db.sqlite"
+        odd.parent.mkdir()
+        odd.write_bytes(tiny_db.read_bytes())
+        assert execute_sqlite(odd, "SELECT count(*) FROM t") == [(3,)]
         assert execute_sqlite(tiny_db, "SELEC BROKEN", timeout_s=30) is None
 
 
@@ -638,6 +664,20 @@ async def test_verify_broken_model_sql_against_real_database_stays_a_scored_zero
     body = _make_verify_request("```sql\nSELECT nope FROM t\n```", gt_sql="SELECT x FROM t")
     resp = await server_with_mocked_dbs.verify(body)
     _assert_scored(resp, 0.0, FailureCode.EXECUTION_ERROR)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "pred_sql",
+    ["DROP TABLE t", "DELETE FROM t", "UPDATE t SET x = 0", "CREATE TABLE u AS SELECT x FROM t", "BEGIN", "VACUUM"],
+)
+async def test_verify_model_sql_that_writes_scores_zero_and_changes_nothing(server_with_mocked_dbs, tiny_db, pred_sql):
+    # The gold returns no rows, and so would a statement that writes if it ran: it must fail instead.
+    untouched = tiny_db.read_bytes()
+    body = _make_verify_request(f"```sql\n{pred_sql}\n```", gt_sql="SELECT x FROM t WHERE x > 99")
+    resp = await server_with_mocked_dbs.verify(body)
+    _assert_scored(resp, 0.0, FailureCode.EXECUTION_ERROR)
+    assert tiny_db.read_bytes() == untouched
 
 
 @pytest.mark.asyncio
