@@ -1220,3 +1220,28 @@ def test_judge_failure_is_excluded_from_aggregate_reward() -> None:
     assert all_failed.group_level_metrics == []
     assert all_failed.agent_metrics["coverage/measured_rollouts"] == 0
     assert all_failed.agent_metrics["coverage/masked_rollouts"] == 1
+
+
+async def test_tavily_exclusions_select_tavily_even_with_serp_key(monkeypatch):
+    domains = ["excluded.example", "another.example"]
+    server = _server(serp_api_key="dummy-serp", tavily_api_key="dummy-tavily", tavily_exclude_domains=domains)
+    response = MagicMock(status=200)
+    response.json = AsyncMock(
+        return_value={"results": [{"title": "report", "url": "https://ok.example", "content": "Q1"}]}
+    )
+    post = AsyncMock(return_value=response)
+    monkeypatch.setattr("resources_servers.big_finance.app.gym_request", post)
+    result = json.loads(await server._tools["web_search"].run({"query": "earnings"}))
+    assert post.await_args.kwargs["json"]["exclude_domains"] == domains
+    assert result["backend"] == "tavily"
+    assert result["results"] == [{"title": "report", "url": "https://ok.example", "snippet": "Q1"}]
+
+
+def test_tavily_exclusions_do_not_enable_search_or_fall_back_to_serp(monkeypatch):
+    monkeypatch.delenv("TAVILY_API_KEY", raising=False)
+    options = {"serp_api_key": "dummy-serp", "tavily_exclude_domains": ["excluded.example"]}
+    assert _server(web_search=False, **options)._tools["web_search"] is None
+    with pytest.raises(ValueError, match="requires a Tavily API key"):
+        _server(**options)
+    with pytest.raises(ValueError, match="tavily_exclude_domains"):
+        _server(tavily_exclude_domains=[f"{i}.example" for i in range(151)])
