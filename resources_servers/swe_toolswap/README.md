@@ -26,9 +26,10 @@ to this server.
    undone with `git reset --soft`, so A's changes stay in the working tree the grade diffs.
 2. Tools: `POST /{tool_name}` runs the call with B's executor (`harness_tools.py`). A name B does not offer gets B's
    unknown-tool reply and runs nothing. A tool error carries the `X-NeMo-Gym-Tool-Error: true` header.
-3. Verify: the reward is the SWE server's grade. The rollout is masked (`failure_kind` `swe_toolswap:replay_mismatch`,
-   the cause in `failure_reason`, the grade kept) when a replayed call did not succeed or fail as A's recorded output
-   says, or when the row's tool-swap fields cannot be used. Neither fails the seed.
+3. Verify: the reward is the SWE server's grade. The rollout is masked (the cause in `failure_reason`, the grade
+   kept) with `failure_kind` `swe_toolswap:replay_mismatch` when a replayed call did not succeed or fail as A's
+   recorded output says, and `swe_toolswap:bad_row` when the row's tool-swap fields cannot be used. Neither fails the
+   seed.
 
 The verify response also counts the reply's tool calls. They are metrics; the reward does not use them, and any
 per-turn shaping of these calls is left to the trainer.
@@ -37,7 +38,7 @@ per-turn shaping of these calls is left to the trainer.
 | --- | --- |
 | `tool_calls_total` | all `function_call` items in `response.output` |
 | `unknown_tool_calls_total` | whose name matches no function tool of the row (exact match) |
-| `unknown_argument_calls_total` | to an offered tool, with an argument name its schema does not declare; a schema without properties, or with `additionalProperties` other than false, takes any name |
+| `unknown_argument_calls_total` | to an offered tool, with an argument name its schema does not declare; a schema without properties, or that sets `additionalProperties` to a value other than false, takes any name (no `additionalProperties` takes only the declared names) |
 
 ## Rows
 
@@ -58,7 +59,8 @@ A row is a row of the underlying dataset whose `responses_create_params` holds:
 | `mini_swe` | `bash` |
 | `hermes` | `terminal` |
 
-`scripts/validate_rows.py` checks rows before a run:
+`scripts/validate_rows.py` checks rows before a run (rows without `agent_ref`, such as collated ones, need
+`--dataset <dataset>`):
 
 ```bash
 python resources_servers/swe_toolswap/scripts/validate_rows.py resources_servers/swe_toolswap/data/example.jsonl
@@ -87,9 +89,12 @@ gym eval run --no-serve "+config_paths=[$CONFIGS]" \
 - After a replayed commit, B sees A's changes staged, not committed.
 - The profiles follow each harness's public source (revisions in the header of `harness_tools.py`). Claude Code's
   success and validation texts are not public, so they are this server's own wording.
-- Approximations: searches use `grep` and `find` (`.gitignore` is not honored, results sorted by name); OpenCode's and
-  Kilo Code's `edit` match exactly; Claude Code's `Grep` has no `multiline`; background processes are not available;
-  a file over 10 MiB is not read.
+- Approximations: Claude Code's `Grep` and OpenCode's `grep` run ripgrep when the sandbox has it; otherwise `grep -P`
+  (`grep -E` where `-P` is missing, without `\d`-style classes), which does not honor `.gitignore` and accepts
+  lookarounds and backreferences that ripgrep refuses. `Grep`'s `glob` and `type` together select files matching
+  either. Glob tools list files with GNU `find -regex` (`.gitignore` is not honored, results sorted by name).
+  OpenCode's and Kilo Code's `edit` match exactly; Claude Code's `Grep` has no `multiline`; background processes are
+  not available; a file over 10 MiB is not read.
 
 ## Tests
 

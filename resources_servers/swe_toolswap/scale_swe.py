@@ -46,10 +46,15 @@ class SweToolswapScaleSWEResourcesServer(SweToolswapCore, ScaleSWEResourcesServe
     async def _verify(
         self, session_id: str, body: ScaleSWEVerifyRequest, *, resources_session: bool
     ) -> ScaleSWEVerifyResponse:
-        session = self._toolswap_sessions.pop(session_id, None)  # the grade stops the task sandbox
-        return self._toolswap_mask(
+        session = self._toolswap_sessions.get(session_id)
+        result = self._toolswap_mask(
             session, await super()._verify(session_id, body, resources_session=resources_session)
         )
+        # Dropped only once the grade has stopped the task sandbox: a verify that fails before then keeps its mask for
+        # the retry.
+        if session_id not in self._session_id_to_sandbox:
+            self._toolswap_sessions.pop(session_id, None)
+        return result
 
     async def verify(self, request: Request, body: ScaleSWEVerifyRequest) -> SweToolswapScaleSWEVerifyResponse:
         result = await super().verify(request, body)

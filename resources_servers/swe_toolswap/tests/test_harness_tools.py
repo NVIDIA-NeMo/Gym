@@ -4,11 +4,21 @@
 
 import asyncio
 import json
+import os
+import shlex
 import shutil
+import subprocess
+from pathlib import Path
 
 import pytest
 
-from resources_servers.swe_toolswap.harness_tools import PROFILES, ExecOutcome, Workspace, undeclared_arguments
+from resources_servers.swe_toolswap.harness_tools import (
+    GLOB_LIMIT,
+    PROFILES,
+    ExecOutcome,
+    Workspace,
+    undeclared_arguments,
+)
 from resources_servers.swe_toolswap.tests.test_replay import LocalSandbox
 
 
@@ -109,7 +119,8 @@ def test_claude_code_grep_on_one_file_and_its_options(ws, tmp_path):
     assert run(ws, "claude_code", "Grep", {"pattern": "x", "type": "nope"})[0] == (
         "<tool_use_error>unrecognized file type: nope</tool_use_error>"
     )
-    assert "Unmatched" in run(ws, "claude_code", "Grep", {"pattern": "a(b"})[0]
+    bad = run(ws, "claude_code", "Grep", {"pattern": "a(b"})  # the words of grep -P, grep -E or ripgrep
+    assert bad[1] == "error" and any(w in bad[0] for w in ("missing closing parenthesis", "Unmatched", "regex parse"))
 
 
 def test_glob_star_stays_in_one_directory_except_ripgrep_globs(ws, tmp_path):
@@ -395,3 +406,108 @@ def test_offered_tool_without_an_executor(ws):
     assert run(ws, "claude_code", "Bash", {"command": "sleep 100", "run_in_background": True})[0] == (
         "<tool_use_error>run_in_background is not available in this environment</tool_use_error>"
     )
+
+
+@pytest.mark.parametrize("command", ["false \\", "cat > x.py <<'EOF'\nprint(1)\n  EOF", 'echo "abc', "cd src; exit 4"])
+def test_tracked_shell_keeps_what_bash_gives_the_command_alone(ws, tmp_path, command):
+    """The review's probes: a trailing backslash, a heredoc whose delimiter is indented (it runs to the end of the
+    text) and an unterminated quote cannot take in the lines that report the exit status and the directory."""
+    alone = tmp_path / "alone"
+    alone.mkdir()
+    (alone / "src").mkdir()
+    direct = subprocess.run(["bash", "-c", command], cwd=alone, capture_output=True)
+    out, _ = asyncio.run(ws.tracked_shell(command))
+    assert out.return_code == direct.returncode
+    if (alone / "x.py").exists():
+        assert (tmp_path / "x.py").read_text() == (alone / "x.py").read_text() == "print(1)\n  EOF\n"
+    assert asyncio.run(ws.tracked_shell("cd src"))[1] == f"{tmp_path}/src"
+
+
+def test_type_checking_harnesses_refuse_an_argument_type_the_schema_does_not_allow(ws, tmp_path):
+    """The review's probe: Claude Code's Edit with ``replace_all: null`` against the example row's boolean schema."""
+    row = json.loads((Path(__file__).parents[1] / "data" / "example.jsonl").read_text().splitlines()[0])
+    schemas = {tool["name"]: tool["parameters"] for tool in row["responses_create_params"]["tools"]}
+    edit = {"file_path": "src/calc.py", "old_string": "a - b", "new_string": "a + b", "replace_all": None}
+    text, status = asyncio.run(PROFILES["claude_code"].call(ws, "Edit", json.dumps(edit), ["Edit"], schemas))
+    assert text == "<tool_use_error>parameter 'replace_all' must be boolean, got null</tool_use_error>"
+    assert status == "error" and "a - b" in (tmp_path / "src" / "calc.py").read_text()
+
+    def call(profile: str, name: str, arguments: dict, properties: dict) -> tuple[str, str]:
+        schema = {name: {"type": "object", "properties": properties}}
+        return asyncio.run(PROFILES[profile].call(ws, name, json.dumps(arguments), [name], schema))
+
+    limit = {"filePath": {"type": "string"}, "limit": {"type": "integer"}}
+    assert call("opencode", "read", {"filePath": "src/calc.py", "limit": None}, limit)[0] == (
+        'The read tool was called with invalid arguments: SchemaError(Expected integer, got null\n  at ["limit"]).\n'
+        "Please rewrite the input so it satisfies the expected schema."
+    )
+    assert call("opencode", "read", {"filePath": "src/calc.py", "limit": 1.0}, limit)[1] == "ok"  # integral
+    nullable = {"filePath": {"type": "string"}, "limit": {"type": ["integer", "null"]}}
+    assert call("opencode", "read", {"filePath": "src/calc.py", "limit": None}, nullable)[1] == "ok"
+    # Codex reads null for an optional argument as absent (serde), so its executor takes the call
+    workdir = {"cmd": {"type": "string"}, "workdir": {"type": "string"}}
+    assert call("codex", "exec_command", {"cmd": "true", "workdir": None}, workdir)[1] == "ok"
+
+
+def test_codex_patch_refuses_a_file_that_is_not_utf8_and_changes_nothing(ws, tmp_path):
+    """Codex reads a file it updates as UTF-8 text and stops on other bytes; the Node harnesses read U+FFFD."""
+    data = b"x = 1\nname = '\xff'\n"
+    (tmp_path / "latin.py").write_bytes(data)
+    text, status = codex_patch(ws, "*** Update File: latin.py\n@@\n-x = 1\n+x = 2\n")
+    assert status == "error" and text == (
+        f"apply_patch verification failed: Failed to read file to update {tmp_path}/latin.py: invalid utf-8 sequence "
+        f"of 1 bytes from index {data.index(255)}"
+    )
+    assert (tmp_path / "latin.py").read_bytes() == data
+
+
+class NoRipgrep(LocalSandbox):
+    """A sandbox without ripgrep on its PATH: the grep fallback."""
+
+    async def run(self, command, *, cwd, timeout_s):
+        path = ":".join(d for d in os.environ["PATH"].split(":") if not os.path.exists(os.path.join(d, "rg")))
+        return await super().run(f"PATH={shlex.quote(path)}\n{command}", cwd=cwd, timeout_s=timeout_s)
+
+
+@pytest.mark.parametrize(
+    "sandbox",
+    [
+        NoRipgrep,
+        pytest.param(LocalSandbox, marks=pytest.mark.skipif(shutil.which("rg") is None, reason="needs ripgrep")),
+    ],
+)
+def test_grep_reads_ripgrep_classes_and_path_globs(tmp_path, sandbox):
+    """Grep and grep take ripgrep's patterns (``\\d``) and its globs, whose ``/`` matches the path from the search
+    directory, not the file name."""
+    (tmp_path / "src" / "deep").mkdir(parents=True)
+    (tmp_path / "src" / "deep" / "a.py").write_text("x1 = 2\n")
+    (tmp_path / "top.py").write_text("x2 = 3\n")
+    ws = Workspace(sandbox(), str(tmp_path), command_timeout_s=30)
+    assert run(ws, "claude_code", "Grep", {"pattern": "x\\d = \\d"})[0] == (
+        f"Found 2 files\n{tmp_path}/src/deep/a.py\n{tmp_path}/top.py"
+    )
+    path_glob = {"pattern": "x\\d", "glob": "src/**/*.py", "output_mode": "content"}
+    assert run(ws, "claude_code", "Grep", path_glob)[0] == f"{tmp_path}/src/deep/a.py:1:x1 = 2"
+    assert run(ws, "opencode", "grep", {"pattern": "x\\d", "include": "*.py", "path": "src"})[0] == (
+        f"Found 1 matches\n{tmp_path}/src/deep/a.py:\n  Line 1: x1 = 2\n"
+    )
+
+
+def test_glob_listing_is_cut_in_the_sandbox(tmp_path):
+    outputs = []
+
+    class Recording(LocalSandbox):
+        async def run(self, command, *, cwd, timeout_s):
+            out = await super().run(command, cwd=cwd, timeout_s=timeout_s)
+            outputs.append(out.stdout)
+            return out
+
+    for i in range(250):
+        (tmp_path / f"f{i:03}.py").write_text("")
+    ws = Workspace(Recording(), str(tmp_path), command_timeout_s=30)
+    text = run(ws, "claude_code", "Glob", {"pattern": "*.py"})[0].splitlines()
+    assert text[:2] == [f"{tmp_path}/f000.py", f"{tmp_path}/f001.py"] and text[100:] == ["[150 more files not shown]"]
+    assert run(ws, "opencode", "glob", {"pattern": "*.py"})[0].endswith(
+        "Consider using a more specific path or pattern.)"
+    )
+    assert max(len(out.splitlines()) for out in outputs) == GLOB_LIMIT + 2  # the first 101 paths and the count

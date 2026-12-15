@@ -4,6 +4,7 @@
 
 import asyncio
 import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -20,10 +21,11 @@ from resources_servers.swe_toolswap.replay import (
     _only,
     calls_from_items,
     replay,
+    shell_status,
 )
 
 
-pytestmark = pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+pytestmark = pytest.mark.skipif(shutil.which("bash") is None or shutil.which("git") is None, reason="needs bash, git")
 
 
 class LocalSandbox:
@@ -31,11 +33,17 @@ class LocalSandbox:
         self.commands: list[str] = []
 
     async def run(self, command, *, cwd, timeout_s):
+        """A command that runs past ``timeout_s`` is killed and reported as the sandbox does: no exit code."""
         self.commands.append(command)
         proc = await asyncio.create_subprocess_exec(
-            "bash", "-c", command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+            "bash", "-c", command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True
         )
-        out, err = await asyncio.wait_for(proc.communicate(), timeout_s)
+        try:
+            out, err = await asyncio.wait_for(proc.communicate(), timeout_s)
+        except TimeoutError:
+            os.killpg(proc.pid, 9)
+            await proc.wait()
+            return ExecOutcome("", "", None, "timeout")
         return ExecOutcome(out.decode(errors="replace"), err.decode(errors="replace"), proc.returncode)
 
     async def read_bytes(self, path):
@@ -151,6 +159,119 @@ def test_a_command_that_timed_out_for_a_is_a_mismatch_and_does_not_run(repo, pro
     report, sandbox = run([call(tool, {"command": "touch made.txt"}, recorded)], profile, repo)
     assert [m["kind"] for m in report.mismatches] == ["timeout"] and sandbox.commands == []
     assert not (repo / "made.txt").exists()
+
+
+class FailingSandbox(LocalSandbox):
+    async def run(self, command, *, cwd, timeout_s):
+        if "printf expected" in command:
+            raise RuntimeError("sandbox exec failed")
+        return await super().run(command, cwd=cwd, timeout_s=timeout_s)
+
+
+@pytest.mark.parametrize("sandbox", [LocalSandbox, FailingSandbox])
+def test_a_replayed_command_that_times_out_or_reports_no_status_is_a_mismatch(repo, sandbox):
+    """The review's probe: A's command failed (exit 2) after writing marker. Here it times out (or the sandbox
+    fails) before the write, which must not count as the same failure."""
+    calls = [call("Bash", {"command": "sleep 2; printf expected > marker; exit 2"}, "Exit code 2\n")]
+    report = asyncio.run(replay(sandbox(), "claude_code", calls, str(repo), timeout_s=0.5))
+    assert [m["kind"] for m in report.mismatches] == ["replay_error"] and not (repo / "marker").exists()
+
+
+@pytest.mark.parametrize(
+    ("profile", "tool", "recorded"),
+    [
+        ("claude_code", "Bash", "<tool_use_error>Error: permission to use Bash was denied</tool_use_error>"),
+        ("codex", "exec_command", 'exec_command failed: CreateProcess { message: "Codex(Sandbox(Denied))" }'),
+        ("codex", "exec_command", "failed to parse function arguments: missing field `cmd`"),
+        ("kilocode", "bash", "The bash tool was called with invalid arguments: SchemaError(...)"),
+        ("mini_swe", "bash", "Tool call error:\n\n<error>\nbad\n</error>"),
+        ("hermes", "terminal", json.dumps({"error": "workdir does not exist"})),
+    ],
+)
+def test_a_shell_call_a_harness_refused_is_not_run(repo, profile, tool, recorded):
+    """`rm -rf src && make` that A's harness refused ran nothing; running it here would delete src and still match
+    as a failure."""
+    arg = "cmd" if tool == "exec_command" else "command"
+    report, sandbox = run([call(tool, {arg: "rm -rf src && make"}, recorded)], profile, repo)
+    assert report.ok and sandbox.commands == [] and (repo / "src" / "calc.py").exists()
+
+
+@pytest.mark.parametrize("recorded", ["aborted", 'exec_command failed: SandboxDenied { message: "denied" }'])
+def test_a_codex_error_after_the_command_may_have_run_is_replayed(repo, recorded):
+    """The review's probe: the edit ran before Codex aborted the call (or denied a later step), so skipping it would
+    leave the sandbox without it."""
+    command = "sed -i 's/a - b/a + b/' src/calc.py && exit 3"
+    report, _ = run([call("exec_command", {"cmd": command}, recorded)], "codex", repo)
+    assert shell_status("codex", recorded) == "fail"
+    assert report.ok and "a + b" in (repo / "src" / "calc.py").read_text()
+
+
+def test_a_skipped_command_whose_cd_may_not_have_run_is_a_mismatch(repo):
+    """The review's probe: the condition is false, so A's shell stayed in the project and the write landed there."""
+    calls = [
+        call("Bash", {"command": "if test -d absent; then cd src; fi"}, ""),
+        call("Bash", {"command": "printf root > marker"}, ""),
+    ]
+    report, _ = run(calls, "claude_code", repo)
+    assert [m["kind"] for m in report.mismatches] == ["conditional_cd"] and not (repo / "src" / "marker").exists()
+    for command in ("test -d absent && cd src", "ls absent || cd src", "cd src | cat", "for d in src; do cd $d; done"):
+        assert _cd_command(command) == "", command
+    assert _cd_command("cd src && cd .. && rg x; cd src") == "cd src && cd .. && cd src"
+    assert _cd_command("echo cd") is None
+
+
+def test_codex_calls_while_an_earlier_command_still_runs_are_a_mismatch(repo):
+    """The review's probe: the first command was still running (it wrote last) when A's next call wrote the same
+    file; replay runs commands one after the other, so it cannot keep that order."""
+    frame = "Chunk ID: 1\nWall time: 0.1 seconds\nProcess {}\nOriginal token count: 1\nOutput:\n"
+    calls = [
+        call("exec_command", {"cmd": "sleep 0.3; printf early > f"}, frame.format("running with session ID 5")),
+        call("exec_command", {"cmd": "printf late > f"}, frame.format("exited with code 0")),
+        call("write_stdin", {"session_id": 5, "chars": ""}, frame.format("exited with code 0")),
+    ]
+    report, _ = run(calls, "codex", repo)
+    assert [m["kind"] for m in report.mismatches] == ["overlapping"]
+    # a read in between changes nothing: no mismatch
+    calls[1] = call("exec_command", {"cmd": "cat f"}, frame.format("exited with code 1"))
+    report, _ = run(calls, "codex", repo, checks=False)
+    assert report.ok, report.mismatches
+
+
+def test_an_exec_command_call_of_another_profile_is_unsupported_not_raised(repo):
+    report, sandbox = run([call("exec_command", {"cmd": "touch x"}, "done")], "pi", repo)
+    assert [m["kind"] for m in report.mismatches] == ["unsupported"] and not (repo / "x").exists()
+
+
+def test_a_sed_script_that_runs_a_command_is_replayed(repo):
+    """The review's probe: GNU sed's `e` command ran `touch marker` for A."""
+    (repo / "input").write_text("x\n")
+    report, _ = run([call("Bash", {"command": "sed 'e touch marker' input"}, "x\n")], "claude_code", repo)
+    assert report.ok and report.n_replayed == 1 and (repo / "marker").exists()
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "mvn -q spotless:apply test",
+        "./gradlew spotlessApply test",
+        "npx jest -u",
+        "npx jest --updateSnapshot src",
+        "pytest --snapshot-update tests",
+        "go test ./... -update",
+        "go test ./pkg -args -update",
+        "UPDATE_EXPECT=1 cargo test",
+        "INSTA_UPDATE=always cargo test",
+        "TRYBUILD=overwrite cargo test",
+        "cargo test -- --bless",
+        "pytest --inline-snapshot=fix",
+        "pytest --regen-all",
+    ],
+)
+def test_test_commands_that_rewrite_files_are_replayed(repo, command):
+    _, sandbox = run([call("Bash", {"command": command}, "")], "claude_code", repo, skip_tests=True)
+    assert command in sandbox.commands[0]
+    _, sandbox = run([call("Bash", {"command": "npx jest src"}, "")], "claude_code", repo, skip_tests=True)
+    assert sandbox.commands == []
 
 
 def test_codex_apply_patch_heredoc_workdir_and_unintercepted_patch(repo):
@@ -424,6 +545,22 @@ def test_tools_that_change_nothing_are_skipped_for_every_profile(repo):
         ("if [ -f x ]; then cat x; fi", True),
         ("(cd sub && cat x)", True),
         ("for f in $(ls); do cat $f; done", False),
+        ("sed 'e touch marker' input", False),
+        ("sed -n 's/a/b/e' f", False),
+        ("sed 's/a/b/gw out' f", False),
+        ("sed -f script.sed f", False),
+        ("sed -n '/def test_/,/^def /p' f", True),
+        ("diff <(rm -rf x) f", False),
+        ("rg --pre ./run.sh x", False),
+        ("# look\ncat foo.py\n# fix\nsed -i 's/a/b/' foo.py", False),
+        ("cat f # show\nrm -rf build", False),
+        ("cat f # rm -rf x", True),
+        ("echo a#b; grep -c '#' f", True),
+        ("cd /testbed && { sed -i 's/a/b/' f.py; }", False),
+        ("{ cat a; cat b; } | head", True),
+        ("echo $'it\\'s # x'; rm -rf src", False),
+        ("ls my\\ #dir; rm -rf src", False),
+        ("echo $'a\\'b' > f; echo 'c'", False),
     ],
 )
 def test_read_only_classifier(command, read_only):
@@ -444,6 +581,29 @@ def test_read_only_classifier(command, read_only):
 )
 def test_test_and_build_commands_are_recognised(command):
     assert TESTS.search(command) and _only(command, READ_ONLY, TESTS) is not _only(command, READ_ONLY)
+
+
+def test_the_cd_of_a_skipped_command_follows_the_shell(repo):
+    """The review's probes: a `(` in a comment or escaped, a list that ran in the background, and an all-`&&` list
+    that exited 0."""
+    assert _cd_command("cd src  # the package (relative paths below)\nls") == "cd src"
+    assert _cd_command("cd src && find . \\( -name '*.py' -o -name '*.pyx' \\)") == "cd src"
+    assert _cd_command("cd $(git rev-parse --show-toplevel)/src") == ""
+    assert _cd_command("(cd a && ls) && cd src") == ""
+    assert _cd_command("cd src && sleep 0.1 &") == "" and _cd_command("cd a && ls & cd b") == ""
+    assert _cd_command("ls & cd b") == "cd b"
+    assert _cd_command("pwd && cd src && ls", ok=True) == "cd src" and _cd_command("pwd && cd src && ls") == ""
+    assert _cd_command("grep -q x f && cd src; ls", ok=True) == ""  # exit 0 is the last list's
+    assert _cd_command("if grep -q cd Makefile; then echo yes; fi") is None
+    calls = [
+        call("Bash", {"command": "cd src  # the package (relative paths below)\nls"}, "calc.py\n"),
+        call("Bash", {"command": "printf 'y = 2\\n' > helper.py"}, ""),
+    ]
+    report, _ = run(calls, "claude_code", repo)
+    assert report.ok and (repo / "src" / "helper.py").exists() and not (repo / "helper.py").exists()
+    calls[0] = call("Bash", {"command": "cd src && sleep 0.1 &"}, "")
+    report, _ = run(calls, "claude_code", repo)
+    assert [m["kind"] for m in report.mismatches] == ["conditional_cd"]
 
 
 def test_the_cd_of_a_skipped_command_but_not_of_a_subshell():

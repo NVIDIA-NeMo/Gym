@@ -38,7 +38,6 @@ whose arguments do not fit the tool gets the harness's own error and runs nothin
 
 from __future__ import annotations
 
-import glob as globlib
 import json
 import logging
 import posixpath
@@ -179,11 +178,13 @@ class Workspace:
         self, command: str, *, cwd: str | None = None, timeout_s: float | None = None
     ) -> tuple[ExecOutcome, str | None]:
         """Run ``command`` from ``cwd`` (default the workdir); return its outcome and the directory its shell ended in
-        (None when unknown). A ``cwd`` that no longer exists runs nothing: error_type ``cwd_missing``."""
+        (None when unknown). A ``cwd`` that no longer exists runs nothing: error_type ``cwd_missing``. The command runs
+        through ``eval`` of one quoted word, as Claude Code runs it, so its text (a trailing backslash, an unterminated
+        heredoc or quote) cannot reach the lines that report the directory and the exit status."""
         mark = f"__TOOLSWAP_CWD_{uuid.uuid4().hex[:12]}__"
         start = shlex.quote(self.path(cwd) if cwd else self.workdir)
         wrapped = (
-            f"cd {start} 2>/dev/null || {{ printf '{mark}'; exit 1; }}\n{command}\n"
+            f"cd {start} 2>/dev/null || {{ printf '{mark}'; exit 1; }}\neval {shlex.quote(command)}\n"
             f"__toolswap_rc=$?\nprintf '\\n{mark}%s' \"$PWD\"\nexit $__toolswap_rc"
         )
         out = await self.shell(wrapped, timeout_s=timeout_s)
@@ -196,13 +197,16 @@ class Workspace:
         self.last_exec = out = ExecOutcome(stdout, out.stderr, out.return_code, out.error_type)
         return out, rest.strip() or None
 
-    async def read_text(self, path: str, missing: str | None = None, *, raw: bool = False) -> str:
+    async def read_text(
+        self, path: str, missing: str | None = None, *, raw: bool = False, strict: bool = False
+    ) -> str:
         """The file's text; ``missing`` (``{path}``: the absolute path) is the error for a file that is not there,
-        shown as is with ``raw``."""
+        shown as is with ``raw``. Bytes that are not UTF-8 become U+FFFD, as the Node harnesses read them; with
+        ``strict`` they raise UnicodeDecodeError."""
         data = await self.sandbox.read_bytes(self.path(path))
         if data is None:
             raise ToolError((missing or "File not found: {path}").replace("{path}", self.path(path)), raw=raw)
-        return data.decode(errors="replace")
+        return data.decode(errors="strict" if strict else "replace")
 
     async def write_text(self, path: str, text: str) -> None:
         await self.sandbox.write_bytes(self.path(path), text.encode())
@@ -213,24 +217,48 @@ class Workspace:
             raise ToolError(f"{what} did not finish ({out.error_type})")
         return out
 
-    async def files(self, root: str) -> list[str]:
+    async def matching_files(self, regex: str, root: str, *, limit: int) -> tuple[list[str], int]:
+        """The first ``limit`` files under ``root`` (sorted by name, ``.git`` left out) whose whole path matches the
+        POSIX extended ``regex``, and how many match. The sandbox cuts the listing, so at most ``limit`` paths come
+        back."""
         out = await self.checked(
-            f"find {shlex.quote(self.path(root))} -type f -not -path '*/.git/*' 2>/dev/null | head -n 50000",
+            f"find {shlex.quote(self.path(root))} -type f -regextype posix-extended -regex {shlex.quote(regex)} "
+            f"-not -path '*/.git/*' 2>/dev/null | LC_ALL=C sort | awk -v n={limit} 'NR <= n {{ print }} END {{ print NR }}'",
             "listing files",
         )
-        return [line for line in out.stdout.splitlines() if line]
+        lines = out.stdout.splitlines()
+        total = int(lines[-1]) if lines and lines[-1].isdigit() else 0
+        return [line for line in lines[:-1] if line], total
 
     async def is_file(self, path: str) -> bool:
         return (await self.checked(f"test -f {shlex.quote(self.path(path))}", "test")).return_code == 0
 
-    async def grep_lines(self, pattern: str, target: str, options: Sequence[str], *, max_lines: int) -> list[str]:
-        """grep's output lines (``-H``: always with the file name), with a bad pattern reported as grep words it."""
-        regex = shlex.quote(pattern)
+    async def grep_lines(
+        self, pattern: str, target: str, options: Sequence[str], *, max_lines: int, globs: Sequence[str] = ()
+    ) -> list[str]:
+        """The output lines of ripgrep when the sandbox has it, else of grep (``-P`` where it works, for ripgrep's
+        ``\\d``-style classes, else ``-E``): each with the file name, ``.git`` left out, hidden files searched. ``globs``
+        are ripgrep ``--glob`` patterns relative to ``target`` (see ``_glob_find_regex``); grep searches the files
+        ``find`` matches to them. A bad pattern is reported as the tool words it."""
+        regex, where = shlex.quote(pattern), shlex.quote(target)
         flags = " ".join(shlex.quote(option) for option in options)
+        if globs:
+            files = "|".join(_glob_find_regex(glob, target, anywhere=True) for glob in globs)
+            grep = (
+                f"find {where} -type f -regextype posix-extended -regex {shlex.quote(files)} -not -path '*/.git/*' "
+                f"-print0 | xargs -0 -r grep -HI $m {flags} -e {regex} --"
+            )
+        else:
+            grep = f"grep -rHI $m {flags} --exclude-dir=.git -e {regex} -- {where}"
+        rg = " ".join(f"--glob={shlex.quote(glob)}" for glob in globs)
         out = await self.checked(
-            f"err=$(grep -E -e {regex} /dev/null 2>&1 >/dev/null); [ $? -eq 2 ] && {{ printf '%s' \"$err\"; exit 2; }}; "
-            f"grep -rHIE {flags} --exclude-dir=.git -e {regex} -- {shlex.quote(target)} 2>/dev/null "
-            f"| head -n {max_lines}",
+            f"m=; if command -v rg >/dev/null 2>&1; then err=$(printf '' | rg -e {regex} 2>&1 >/dev/null); "
+            f"else m=-E; grep -qP '' /dev/null 2>/dev/null; [ $? -eq 1 ] && m=-P; "
+            f"err=$(grep $m -e {regex} /dev/null 2>&1 >/dev/null); fi; "
+            "[ $? -eq 2 ] && { printf '%s' \"$err\"; exit 2; }; "
+            # ripgrep reads a --glob relative to the directory it runs in
+            f'if [ -z "$m" ]; then cd {where} 2>/dev/null; rg -H --hidden --no-messages {flags} {rg} '
+            f"--glob='!**/.git/**' -e {regex} -- {where}; else {grep}; fi 2>/dev/null | head -n {max_lines}",
             "grep",
         )
         if out.return_code == 2:
@@ -239,9 +267,8 @@ class Workspace:
 
     async def grep(self, pattern: str, target: str, include: str | None = None) -> list[tuple[str, int, str]]:
         """(file, line number, text) of the first 501 matches under ``target`` (a directory or one file)."""
-        options = ["-n"] + [f"--include={glob}" for glob in (_braces(include) if include else [])]
         hits = []
-        for line in await self.grep_lines(pattern, target, options, max_lines=501):
+        for line in await self.grep_lines(pattern, target, ["-n"], max_lines=501, globs=[include] if include else []):
             match = re.match(r"(.*?):(\d+):(.*)", line, re.S)
             if match:
                 hits.append((match.group(1), int(match.group(2)), match.group(3)))
@@ -265,9 +292,19 @@ class Workspace:
                 continue
             missing = "Failed to read file to update {path}" if hunk.kind == "update" else "Failed to read {path}"
             try:
-                text = await self.read_text(target, missing + ": No such file or directory (os error 2)")
+                text = await self.read_text(
+                    target, missing + ": No such file or directory (os error 2)", strict=hunk.kind == "update"
+                )
             except ToolError as error:
                 raise _patch_error(str(error)) from None
+            except UnicodeDecodeError as error:  # Codex reads a file it updates as UTF-8 text, or stops
+                at = f"from index {error.start}"
+                reason = (
+                    f"incomplete utf-8 byte sequence {at}"
+                    if error.reason == "unexpected end of data"
+                    else f"invalid utf-8 sequence of {error.end - error.start} bytes {at}"
+                )
+                raise _patch_error(f"{missing.replace('{path}', target)}: {reason}") from None
             changes.append((hunk, target, _codex_update(text, hunk.chunks, target) if hunk.kind == "update" else None))
         summary: dict[str, list[str]] = {"A": [], "M": [], "D": []}
         for hunk, target, text in changes:
@@ -512,29 +549,62 @@ def _braces(pattern: str) -> list[str]:
     ]
 
 
-def _glob_regex(pattern: str) -> re.Pattern[str]:
-    """``*`` and ``?`` stay within one path segment, ``**`` crosses any number of them."""
-    return re.compile(globlib.translate(pattern, recursive=True, include_hidden=True))
+def _ere(text: str) -> str:
+    """``text`` as literal characters of a POSIX extended regular expression."""
+    return re.sub(r"([.^$|()\[{*+?\\])", r"\\\1", text)
 
 
-async def _glob(ws: Workspace, pattern: str, root: str, *, anywhere: bool) -> list[str]:
-    """Files under ``root`` that ``pattern`` matches: relative to ``root``, or the absolute path for an absolute
-    pattern. ``anywhere`` (ripgrep's ``--glob``): a pattern without ``/`` matches a file name at any depth, and a
-    leading ``/`` anchors the pattern at ``root``."""
-    tests = []
-    for option in _braces(pattern):
-        if anywhere:
-            subject = "name" if "/" not in option.strip("/") else "relative"
-            option = option.lstrip("/")
+def _glob_ere(pattern: str) -> str:
+    """A glob as a POSIX extended regular expression over a whole path, as ``glob.translate(recursive=True,
+    include_hidden=True)`` reads it: ``*`` and ``?`` stay within one path segment, ``**`` crosses any number of them."""
+    parts, out = pattern.split("/"), []
+    for k, part in enumerate(parts):
+        last = k == len(parts) - 1
+        if part == "**":
+            out.append(".*" if last else "" if parts[k + 1] == "**" else "(.+/)?")
+            continue
+        out.append("[^/]+" if part == "*" else _segment_ere(part))
+        out.append("" if last else "/")
+    return "".join(out)
+
+
+def _segment_ere(part: str) -> str:
+    """One path segment of a glob: ``*``, ``?``, ``[...]`` (``[!...]`` negates, a leading ``]`` is a member)."""
+    out, i = [], 0
+    while i < len(part):
+        char, i = part[i], i + 1
+        start = i + (part[i : i + 1] == "!")
+        end = part.find("]", start + (part[start : start + 1] == "]"))
+        if char == "[" and end >= 0:
+            members, negate, i = part[start:end], start > i, end + 1
+            if members.startswith("^") and not negate:  # a literal ^ may not come first in a POSIX class
+                members = members[1:] + "^"
+            out.append(f"[{'^' if negate else ''}{members}]" if members != "^" or negate else "\\^")
         else:
-            subject = "absolute" if posixpath.isabs(option) else "relative"
-        tests.append((_glob_regex(option), subject))
-    found = []
-    for file in await ws.files(root):
-        names = {"absolute": file, "relative": posixpath.relpath(file, root), "name": posixpath.basename(file)}
-        if any(regex.fullmatch(names[subject]) for regex, subject in tests):
-            found.append(file)
-    return sorted(found)
+            out.append("[^/]*" if char == "*" else "[^/]" if char == "?" else _ere(char))
+    return "".join(out)
+
+
+def _glob_find_regex(pattern: str, root: str, *, anywhere: bool) -> str:
+    """A POSIX extended regular expression (``find -regex``) for the paths under ``root`` that ``pattern`` matches:
+    relative to ``root``, or the absolute path for an absolute pattern. ``anywhere`` (ripgrep's ``--glob``): a pattern
+    without ``/`` matches a file name at any depth, and a leading ``/`` anchors the pattern at ``root``."""
+    under = _ere(root.rstrip("/")) + "/"
+    options = []
+    for option in _braces(pattern):
+        if anywhere and "/" not in option.strip("/"):  # the file name (find lists only paths under root)
+            options.append("(.*/)?" + _glob_ere(option.lstrip("/")))
+        elif anywhere or not posixpath.isabs(option):
+            options.append(under + _glob_ere(option.lstrip("/") if anywhere else option))
+        else:
+            options.append(_glob_ere(option))
+    return "(" + "|".join(options) + ")"
+
+
+async def _glob(ws: Workspace, pattern: str, root: str, *, anywhere: bool) -> tuple[list[str], int]:
+    """The first ``GLOB_LIMIT + 1`` files under ``root`` that ``pattern`` matches (see ``_glob_find_regex``), sorted by
+    name, and how many match."""
+    return await ws.matching_files(_glob_find_regex(pattern, root, anywhere=anywhere), root, limit=GLOB_LIMIT + 1)
 
 
 def _combined(out: ExecOutcome) -> str:
@@ -569,6 +639,7 @@ class HarnessProfile:
     tool_error: Callable[[str, str], str]  # (tool name, message) -> model-visible output
     argument_error: Callable[[str, str], str] | None = None  # (tool name, message); default tool_error
     case_repair: bool = False  # OpenCode lowercases an unknown tool name when that name is offered
+    checks_types: bool = False  # the harness refuses an argument whose JSON type the schema does not allow
 
     async def call(
         self,
@@ -584,7 +655,8 @@ class HarnessProfile:
 
         ``schemas`` (name -> JSON schema of the offered tools) rejects, before running anything, a call that misses a
         required parameter or, where the schema sets ``additionalProperties: false``, passes one it does not declare,
-        as harnesses with strict input validation (Claude Code) do."""
+        as harnesses with strict input validation (Claude Code) do. With ``checks_types`` it also rejects a declared
+        top-level argument whose JSON type the schema's ``type`` does not allow (null only where it allows null)."""
         if name not in offered:
             if self.case_repair and name.lower() in offered and name.lower() != name:
                 name = name.lower()
@@ -595,7 +667,7 @@ class HarnessProfile:
             return self.tool_error(name, f"tool '{name}' is not available in this environment"), "unsupported"
         try:
             args = _args_object(arguments)
-            _check_schema(args, (schemas or {}).get(name))
+            _check_schema(args, (schemas or {}).get(name), types=self.checks_types)
             return await handler(workspace, args), "ok"
         except json.JSONDecodeError as error:
             return self._error(name, ArgumentError(f"invalid JSON arguments: {error}")), "error"
@@ -612,7 +684,7 @@ class HarnessProfile:
         return wrap(name, str(error))
 
 
-def _check_schema(args: dict[str, Any], schema: dict[str, Any] | None) -> None:
+def _check_schema(args: dict[str, Any], schema: dict[str, Any] | None, *, types: bool = False) -> None:
     if not isinstance(schema, dict):
         return
     missing = [key for key in schema.get("required") or [] if key not in args]
@@ -621,6 +693,22 @@ def _check_schema(args: dict[str, Any], schema: dict[str, Any] | None) -> None:
     extra = undeclared_arguments(args, schema)
     if extra and schema.get("additionalProperties") is False:
         raise ArgumentError(f"unexpected parameter '{extra[0]}'")
+    properties = schema.get("properties") if types and isinstance(schema.get("properties"), dict) else {}
+    for key, value in args.items():
+        declared = properties.get(key, {}).get("type") if isinstance(properties.get(key), dict) else None
+        kinds = [declared] if isinstance(declared, str) else declared if isinstance(declared, list) else []
+        if kinds and all(isinstance(kind, str) for kind in kinds) and not any(_is_json(value, k) for k in kinds):
+            raise ArgumentError(f"parameter '{key}' must be {' or '.join(kinds)}, got {_json_type(value)}")
+
+
+def _is_json(value: Any, kind: str) -> bool:
+    """Whether ``value`` is of the JSON schema type ``kind`` (an integral number is an integer; unknown kinds pass)."""
+    got = _json_type(value)
+    if kind == "number":
+        return got in ("integer", "number")
+    if kind == "integer":
+        return got == "integer" or (got == "number" and value.is_integer())
+    return got == kind or kind not in ("string", "boolean", "array", "object", "null")
 
 
 # ---- Claude Code: Bash / Read / Edit / Write / Glob / Grep ---------------------------------------------------------
@@ -689,10 +777,10 @@ async def _cc_write(ws: Workspace, a: dict[str, Any]) -> str:
 
 async def _cc_glob(ws: Workspace, a: dict[str, Any]) -> str:
     pattern, root = _require(a, "pattern"), ws.path(_optional(a, "path", str) or ".")
-    found = await _glob(ws, pattern, root, anywhere=False)
+    found, total = await _glob(ws, pattern, root, anywhere=False)
     if not found:
         return "No files found"
-    more = f"\n[{len(found) - GLOB_LIMIT} more files not shown]" if len(found) > GLOB_LIMIT else ""
+    more = f"\n[{total - GLOB_LIMIT} more files not shown]" if total > GLOB_LIMIT else ""
     return "\n".join(found[:GLOB_LIMIT]) + more
 
 
@@ -707,7 +795,7 @@ _RG_TYPES = {
 
 
 async def _cc_grep(ws: Workspace, a: dict[str, Any]) -> str:
-    """ripgrep's options as Claude Code's Grep declares them, run with grep: ``glob``, ``type``, ``-i``,
+    """ripgrep's options as Claude Code's Grep declares them (``Workspace.grep_lines``): ``glob``, ``type``, ``-i``,
     ``-n`` / ``-A`` / ``-B`` / ``-C`` (content mode), ``head_limit``, and the three output modes."""
     pattern, target = _require(a, "pattern"), ws.path(_optional(a, "path", str) or ".")
     mode = _optional(a, "output_mode", str) or "files_with_matches"
@@ -715,22 +803,22 @@ async def _cc_grep(ws: Workspace, a: dict[str, Any]) -> str:
         raise ArgumentError(f"parameter 'output_mode' must be one of content, files_with_matches, count, got {mode}")
     if _optional(a, "multiline", bool):
         raise ToolError("multiline is not available in this environment")
-    globs = _braces(_optional(a, "glob", str) or "") if a.get("glob") else []
+    globs = [_optional(a, "glob", str)] if a.get("glob") else []
     kind = _optional(a, "type", str)
     if kind is not None and kind not in _RG_TYPES:
         raise ToolError(f"unrecognized file type: {kind}")
-    options = [f"--include={g}" for g in globs + (_RG_TYPES[kind] if kind else [])]
-    options += ["-i"] if _optional(a, "-i", bool) else []
+    globs += _RG_TYPES[kind] if kind else []
+    options = ["-i"] if _optional(a, "-i", bool) else []
     head_limit = _optional(a, "head_limit", int)
     limit = head_limit if head_limit and head_limit > 0 else None
     if mode == "files_with_matches":
-        files = sorted(await ws.grep_lines(pattern, target, options + ["-l"], max_lines=50_000))
+        files = sorted(await ws.grep_lines(pattern, target, options + ["-l"], max_lines=50_000, globs=globs))
         shown = files[:limit] if limit else files
         return f"Found {len(shown)} files\n" + "\n".join(shown) if shown else "No files found"
     if mode == "count":
         counts = [
             (file, int(n))
-            for line in await ws.grep_lines(pattern, target, options + ["-c"], max_lines=50_000)
+            for line in await ws.grep_lines(pattern, target, options + ["-c"], max_lines=50_000, globs=globs)
             for file, _, n in [line.rpartition(":")]
             if n.isdigit() and int(n) > 0
         ]
@@ -741,7 +829,7 @@ async def _cc_grep(ws: Workspace, a: dict[str, Any]) -> str:
     ]
     numbers = _optional(a, "-n", bool, True)
     lines = await ws.grep_lines(
-        pattern, target, options + context + (["-n"] if numbers else []), max_lines=limit or 5000
+        pattern, target, options + context + (["-n"] if numbers else []), max_lines=limit or 5000, globs=globs
     )
     return _truncate("\n".join(lines)) or "No matches found"
 
@@ -758,6 +846,7 @@ CLAUDE_CODE = HarnessProfile(
     },
     unknown_tool=lambda name, offered: f"<tool_use_error>Error: No such tool available: {name}</tool_use_error>",
     tool_error=lambda name, message: f"<tool_use_error>{message}</tool_use_error>",
+    checks_types=True,
 )
 
 
@@ -917,14 +1006,14 @@ async def _oc_glob(ws: Workspace, a: dict[str, Any]) -> str:
     pattern, root = _require(a, "pattern"), ws.path(_optional(a, "path", str) or ".")
     if await ws.is_file(root):
         raise ToolError(f"glob path must be a directory: {root}")
-    found = await _glob(ws, pattern, root, anywhere=True)
+    found, total = await _glob(ws, pattern, root, anywhere=True)
     if not found:
         return "No files found"
     note = (
         f"\n\n(Results are truncated: showing first {GLOB_LIMIT} results. Consider using a more specific path or "
         "pattern.)"
     )
-    return "\n".join(found[:GLOB_LIMIT]) + (note if len(found) >= GLOB_LIMIT else "")
+    return "\n".join(found[:GLOB_LIMIT]) + (note if total >= GLOB_LIMIT else "")
 
 
 async def _oc_grep(ws: Workspace, a: dict[str, Any]) -> str:
@@ -975,6 +1064,7 @@ OPENCODE = HarnessProfile(
     tool_error=lambda name, message: message,
     argument_error=_oc_argument_error,
     case_repair=True,
+    checks_types=True,
 )
 
 

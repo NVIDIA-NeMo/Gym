@@ -4,8 +4,9 @@
 """Check swe_toolswap rows before a run. Prints a JSON report (no row text) and exits 1 when a check fails.
 
 Checks per row, each counted pass / fail with the first failing row ids:
-  parse          simple_agent's run request accepts the row, and so does the dataset's task model (the dataset comes
-                 from ``agent_ref.name``, ``swe_toolswap_<dataset>_simple_agent``; ``--dataset`` sets it instead)
+  dataset        the row's dataset is known: from ``agent_ref.name`` (``swe_toolswap_<dataset>_simple_agent``) or
+                 ``--dataset``; without one the task checks cannot run, so pass ``--dataset``
+  parse          simple_agent's run request accepts the row, and so does the dataset's task model
   history        the input ends on a function_call_output; call ids are unique; every function_call has exactly one
                  output with its call_id and every output one call
   toolswap       metadata.toolswap is a JSON object naming a known profile_b, and a known profile_a when it sets replay
@@ -131,6 +132,9 @@ def main() -> int:
             first[name].append(row_id)
 
     plans = [_plan(row) or {} for row in rows]
+    for plan in plans:  # a profile that is not a string (a list, a number) names no profile
+        for key in ("profile_a", "profile_b"):
+            plan[key] = plan[key] if isinstance(plan.get(key), str) else None
     row_ids = collections.Counter(p.get("row_id") for p in plans if p.get("row_id"))
     pair_ids = collections.Counter(p.get("pair_id") for p in plans if p.get("pair_id"))
     for n, (row, plan) in enumerate(zip(rows, plans)):
@@ -138,6 +142,7 @@ def main() -> int:
         agent = (row.get("agent_ref") or {}).get("name", "")
         dataset = args.dataset or agent.removeprefix("swe_toolswap_").removesuffix("_simple_agent")
         params = row.get("responses_create_params") or {}
+        check("dataset", dataset in TASK_MODELS, row_id)
         try:
             SimpleAgentRunRequest.model_validate(row)
             if dataset in TASK_MODELS:
@@ -168,6 +173,8 @@ def main() -> int:
         "by_profile_b": dict(collections.Counter(p.get("profile_b") for p in plans)),
         "replay_rows": sum(bool(p.get("replay")) for p in plans),
     }
+    if failed["dataset"]:
+        report["hint"] = f"rows whose agent_ref names no dataset need --dataset ({', '.join(sorted(TASK_MODELS))})"
     print(json.dumps(report, indent=1))
     return 1 if failed else 0
 

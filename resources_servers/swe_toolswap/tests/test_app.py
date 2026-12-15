@@ -3,6 +3,8 @@
 import asyncio
 import json
 import re
+import shutil
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -11,7 +13,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from nemo_gym.client import SESSION_ID_KEY, ServerClient
-from nemo_gym.server_runtime import TOOL_ERROR_HEADER, ResourcesSessionLostError
+from nemo_gym.server_runtime import TOOL_ERROR_HEADER, ResourcesSeedRejectedError, ResourcesSessionLostError
 from resources_servers.r2e_gym import app as r2e_gym_app
 from resources_servers.scale_swe import app as scale_swe_app
 from resources_servers.swe_rebench import app as swe_rebench_app
@@ -23,10 +25,12 @@ from resources_servers.swe_toolswap import swemer_oml as toolswap_swemer_oml
 from resources_servers.swe_toolswap import swemer_v1 as toolswap_swemer_v1
 from resources_servers.swe_toolswap import swemer_v2 as toolswap_swemer_v2
 from resources_servers.swe_toolswap.app import (
+    BAD_ROW,
     REPLAY_MISMATCH,
     AsyncSandboxOps,
     SweToolswapConfigFields,
     SweToolswapMixin,
+    ToolswapSession,
     count_tool_calls,
     takes_any_argument,
 )
@@ -145,10 +149,17 @@ def test_seed_keeps_b_tools_and_replays_nothing_for_a_read_only_history():
         ({"toolswap": "{not json"}, "metadata.toolswap is not a JSON object"),
         ({"toolswap": "[1, 2]"}, "metadata.toolswap is not a JSON object"),
         ({}, "metadata.toolswap.profile_b None is unknown"),
+        (toolswap(profile_b=[]), "metadata.toolswap.profile_b [] is unknown"),
+        (toolswap(profile_b={}), "metadata.toolswap.profile_b {} is unknown"),
+        (toolswap(profile_b=7), "metadata.toolswap.profile_b 7 is unknown"),
+        (toolswap(profile_a=[], profile_b="claude_code", replay=True), "metadata.toolswap.profile_a [] is unknown"),
+        (toolswap(profile_a={}, profile_b="claude_code", replay=True), "metadata.toolswap.profile_a {} is unknown"),
+        (toolswap(profile_a=7, profile_b="claude_code", replay=True), "metadata.toolswap.profile_a 7 is unknown"),
     ],
 )
 def test_seed_masks_a_row_whose_toolswap_fields_cannot_be_used(metadata, reason):
-    """Bad row data never fails the seed (that would fail the /run and the trainer's batch): the rollout is masked."""
+    """Bad row data never fails the seed (that would fail the /run and the trainer's batch): the rollout is masked as
+    a bad row. A profile that is not a string (a list, an object, a number) is bad row data too."""
     server = seeded(Server(reward=1.0), ROW | {"metadata": metadata})
     session = server._toolswap_sessions["s1"]
     assert session.mask_reason == reason and server._session_id_to_sandbox["s1"].commands == []
@@ -157,15 +168,16 @@ def test_seed_masks_a_row_whose_toolswap_fields_cannot_be_used(metadata, reason)
         assert reply.headers[TOOL_ERROR_HEADER] == "true" and server._session_id_to_sandbox["s1"].commands == []
     result = verify(server, ["Bash"])
     assert (result.reward, result.mask_sample, result.failure_kind, result.failure_reason) == (
-        1.0, True, REPLAY_MISMATCH, reason,
+        1.0, True, BAD_ROW, reason,
     )  # fmt: skip
 
 
 def test_seed_without_the_row_refuses_before_starting_a_sandbox():
+    """An episode seed brings only the task, not the row: it is refused as a client error (HTTP 422), not a 500."""
     server = Server()
-    with pytest.raises(ValueError, match="responses_create_params"):
+    with pytest.raises(ResourcesSeedRejectedError, match="responses_create_params") as refused:
         asyncio.run(server._start_task_sandbox("s1", SimpleNamespace()))
-    assert server._session_id_to_sandbox == {}
+    assert refused.value.status_code == 422 and server._session_id_to_sandbox == {}
 
 
 def history_row(arguments: str, recorded: str = "") -> dict:
@@ -438,7 +450,7 @@ class ModeSandbox:
 
     async def exec(self, command, *, cwd=None, timeout_s=None):
         self.commands.append(command)
-        mode, size = re.search(r"stat -c %a ([^\s;]+)", command), re.search(r"stat -c %s ([^\s;]+)", command)
+        mode, size = re.search(r"stat -L -c %a ([^\s;]+)", command), re.search(r"stat -L -c %s ([^\s;]+)", command)
         if mode:
             out = self.modes.get(mode.group(1), "")
         else:
@@ -497,3 +509,64 @@ def test_read_refuses_a_large_file_before_downloading_it_and_reports_sandbox_fai
         asyncio.run(ops.read_bytes("/repo/small.txt"))
     with pytest.raises(ToolError, match="cannot write /repo/small.txt: timeout"):
         asyncio.run(ops.write_bytes("/repo/small.txt", b"y"))
+
+
+class LocalFiles:
+    """A sandbox on the local file system: bash for commands, file copies for uploads and downloads."""
+
+    async def exec(self, command, *, cwd=None, timeout_s=None):
+        done = subprocess.run(["bash", "-c", command], cwd=cwd, capture_output=True, text=True)
+        return SimpleNamespace(stdout=done.stdout, stderr=done.stderr, return_code=done.returncode, error_type=None)
+
+    async def upload(self, local, remote):
+        shutil.copyfile(local, remote)
+
+    async def download(self, remote, local):
+        shutil.copyfile(remote, local)
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+def test_a_symlink_keeps_its_targets_mode_and_its_targets_size_is_checked(tmp_path):
+    """chmod follows a link, so the mode kept is the target's (not the link's 0777); the size read is the target's."""
+    target, link = tmp_path / "run.sh", tmp_path / "link.sh"
+    target.write_text("echo\n")
+    target.chmod(0o755)
+    link.symlink_to(target)
+    ops = AsyncSandboxOps(LocalFiles())
+    asyncio.run(ops.write_bytes(str(link), b"echo hi\n"))
+    assert target.read_text() == "echo hi\n" and target.stat().st_mode & 0o777 == 0o755
+    big, big_link = tmp_path / "big.bin", tmp_path / "big_link"
+    with open(big, "wb") as file:
+        file.truncate(MAX_FILE_BYTES + 1)
+    big_link.symlink_to(big)
+    with pytest.raises(ToolError, match="over the"):
+        asyncio.run(ops.read_bytes(str(big_link)))
+
+
+def test_scale_swe_keeps_the_mask_for_a_verify_retried_before_the_sandbox_stopped(monkeypatch):
+    """A verify that fails while the task sandbox still runs keeps the session, so its retry is masked too; once the
+    grade stopped the sandbox the session is dropped."""
+    monkeypatch.setattr(scale_swe_app, "get_global_config_dict", dict)
+    config = toolswap_scale_swe.SweToolswapScaleSWEConfig(
+        host="0.0.0.0", port=8080, entrypoint="", name="swe_toolswap", sandbox_provider="docker", sandbox_config={}
+    )
+    server = toolswap_scale_swe.SweToolswapScaleSWEResourcesServer(
+        config=config, server_client=MagicMock(spec=ServerClient)
+    )
+    server._session_id_to_sandbox["s1"] = MagicMock()
+    server._toolswap_sessions["s1"] = ToolswapSession("claude_code", MagicMock(), [], {}, mask_reason="replay failed")
+    outcomes = iter([ConnectionError("provider"), "graded"])
+
+    async def grade(self, session_id, body, *, resources_session):
+        outcome = next(outcomes)
+        if isinstance(outcome, Exception):
+            raise outcome
+        self._session_id_to_sandbox.pop(session_id)  # the grade stops the task sandbox
+        return SimpleNamespace(reward=1.0, mask_sample=False, failure_kind=None, failure_reason=None)
+
+    monkeypatch.setattr(scale_swe_app.ScaleSWEResourcesServer, "_verify", grade)
+    with pytest.raises(ConnectionError):
+        asyncio.run(server._verify("s1", SimpleNamespace(), resources_session=False))
+    result = asyncio.run(server._verify("s1", SimpleNamespace(), resources_session=False))
+    assert (result.mask_sample, result.failure_kind, result.failure_reason) == (True, REPLAY_MISMATCH, "replay failed")
+    assert server._toolswap_sessions == {}

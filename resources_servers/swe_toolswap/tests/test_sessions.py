@@ -204,6 +204,24 @@ def test_close_stops_the_sandbox_and_forgets_the_session(monkeypatch: MonkeyPatc
     assert server._toolswap_sessions == {} and server._session_id_to_sandbox == {}
 
 
+def test_a_tool_call_named_close_session_is_answered_as_a_tool_and_closes_nothing(monkeypatch: MonkeyPatch) -> None:
+    """simple_agent posts the model's `close_session` call with `{}` to /close_session, where it would be the cookie
+    close: it gets B's unknown-tool reply instead, the sandbox keeps running, and the agent's own close still works."""
+    server, sandboxes = _server(monkeypatch)
+    with TestClient(server.setup_webserver(), raise_server_exceptions=False) as client:
+        assert client.post("/seed_session", json=_row("claude_code")).status_code == 200
+        (session_id,) = server._toolswap_sessions
+        reply = client.post("/close_session", json={})
+        assert (reply.status_code, reply.headers[TOOL_ERROR_HEADER]) == (409, "true")
+        assert reply.text == "<tool_use_error>Error: No such tool available: close_session</tool_use_error>"
+        assert client.post("/Bash", json={"command": "ls"}).text == "ran\n"
+        sandboxes[0].stop.assert_not_awaited()
+        close = {"resources_session_id": session_id, "episode_id": {"rollout_id": "rollout"}}
+        assert client.post("/close_session", json=close).status_code == 200
+    sandboxes[0].stop.assert_awaited_once()
+    assert server._toolswap_sessions == {}
+
+
 def test_two_sessions_keep_their_own_sandbox_and_profile(monkeypatch: MonkeyPatch) -> None:
     server, sandboxes = _server(monkeypatch)
     app = server.setup_webserver()

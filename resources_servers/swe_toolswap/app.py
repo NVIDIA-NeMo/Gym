@@ -21,16 +21,12 @@ A row holds harness A's history (calls of A's tools and their outputs) under har
 from __future__ import annotations
 
 import ast
-import asyncio
 import json
 import logging
 import posixpath
 import shlex
-import shutil
-import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
-from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, Request
@@ -38,11 +34,13 @@ from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel
 
 from nemo_gym.client import SESSION_ID_KEY
-from nemo_gym.sandbox import AsyncSandbox
+from nemo_gym.sandbox import AsyncSandbox, download_bytes, upload_bytes
 from nemo_gym.server_runtime import (
     TOOL_ERROR_HEADER,
     BaseVerifyRequest,
     BaseVerifyResponse,
+    ResourcesCloseSessionRequest,
+    ResourcesSeedRejectedError,
     ResourcesSessionLostError,
 )
 from resources_servers.swe_toolswap.harness_tools import (
@@ -53,11 +51,13 @@ from resources_servers.swe_toolswap.harness_tools import (
     Workspace,
 )
 from resources_servers.swe_toolswap.replay import replay
+from resources_servers.swebench.sandbox_sessions import AgentRunCloseSessionRequest
 
 
 LOG = logging.getLogger(__name__)
 
 REPLAY_MISMATCH = "swe_toolswap:replay_mismatch"
+BAD_ROW = "swe_toolswap:bad_row"  # the row's tool-swap fields cannot be used
 
 
 class SweToolswapConfigFields(BaseModel):
@@ -105,8 +105,9 @@ def count_tool_calls(output: Sequence[Mapping[str, Any]], tools: Sequence[Mappin
 
 
 def takes_any_argument(parameters: Mapping[str, Any]) -> bool:
-    """Whether a tool schema takes any argument name: it declares no properties, or its ``additionalProperties`` is not
-    false. As in a trainer that reads the tool list from the chat template's text, a text value is parsed first."""
+    """Whether a tool schema takes any argument name: it declares no properties, or it sets ``additionalProperties`` to
+    a value other than false. A schema with properties and no ``additionalProperties`` takes only the declared names.
+    As in a trainer that reads the tool list from the chat template's text, a text value is parsed first."""
     properties = parameters.get("properties")
     if not isinstance(properties, Mapping) or not properties:
         return True
@@ -126,8 +127,8 @@ def takes_any_argument(parameters: Mapping[str, Any]) -> bool:
 class AsyncSandboxOps:
     """``harness_tools.SandboxOps`` over an ``AsyncSandbox``: file text goes through upload/download, not shell text.
 
-    A file over ``MAX_FILE_BYTES`` is refused before it is downloaded; local temporary files are handled off the event
-    loop. A sandbox command that fails raises ``ToolError``, which the tool answers as its error."""
+    A file over ``MAX_FILE_BYTES`` is refused before it is downloaded. A sandbox command that fails raises ``ToolError``,
+    which the tool answers as its error."""
 
     def __init__(self, sandbox: AsyncSandbox) -> None:
         self.sandbox = sandbox
@@ -149,31 +150,24 @@ class AsyncSandboxOps:
 
     async def read_bytes(self, path: str) -> bytes | None:
         quoted = shlex.quote(path)
-        size = (await self._checked(f"if [ -f {quoted} ]; then stat -c %s {quoted}; fi", f"cannot read {path}")).stdout
+        size = (
+            await self._checked(f"if [ -f {quoted} ]; then stat -L -c %s {quoted}; fi", f"cannot read {path}")
+        ).stdout
         if not size.strip():
             return None  # not a file
         if not size.strip().isdigit() or int(size) > MAX_FILE_BYTES:
             raise ToolError(f"{path} is {size.strip()} bytes, over the {MAX_FILE_BYTES}-byte limit for reading a file")
-        tmp = Path(await asyncio.to_thread(tempfile.mkdtemp))
-        try:
-            await self.sandbox.download(path, tmp / "file")
-            return await asyncio.to_thread((tmp / "file").read_bytes)
-        finally:
-            await asyncio.to_thread(shutil.rmtree, tmp, True)
+        return await download_bytes(self.sandbox, path=path)
 
     async def write_bytes(self, path: str, data: bytes) -> None:
-        # An upload lands as 0755: keep the file's mode (a new file gets 0644), or the patch carries a mode change.
+        # An upload lands as 0755: keep the file's mode (a new file gets 0644), or the patch carries a mode change. For a
+        # symlink that is its target's mode: chmod follows the link.
         quoted = shlex.quote(path)
         folder = shlex.quote(posixpath.dirname(path) or ".")
         mode = await self._checked(
-            f"mkdir -p {folder} && {{ stat -c %a {quoted} 2>/dev/null || true; }}", f"cannot write {path}"
+            f"mkdir -p {folder} && {{ stat -L -c %a {quoted} 2>/dev/null || true; }}", f"cannot write {path}"
         )
-        tmp = Path(await asyncio.to_thread(tempfile.mkdtemp))
-        try:
-            await asyncio.to_thread((tmp / "file").write_bytes, data)
-            await self.sandbox.upload(tmp / "file", path)
-        finally:
-            await asyncio.to_thread(shutil.rmtree, tmp, True)
+        await upload_bytes(self.sandbox, path=path, data=data)
         await self._checked(f"chmod {mode.stdout.strip() or '644'} {quoted}", f"cannot set the mode of {path}")
 
 
@@ -184,6 +178,7 @@ class ToolswapSession:
     offered: list[str]
     schemas: dict[str, dict[str, Any]]
     mask_reason: str | None = None  # why the rollout is masked at verify: a replay mismatch or an unusable row
+    mask_kind: str = REPLAY_MISMATCH  # the mask's failure_kind: BAD_ROW for an unusable row
 
 
 @dataclass(frozen=True)
@@ -213,19 +208,27 @@ def _toolswap_row(params: Mapping[str, Any]) -> _ToolswapRow:
         plan = None
     if not isinstance(plan, dict):
         return _ToolswapRow(None, offered, schemas, history, problem="metadata.toolswap is not a JSON object")
-    profile_b = plan.get("profile_b") if plan.get("profile_b") in PROFILES else None
-    row = _ToolswapRow(profile_b, offered, schemas, history, plan.get("profile_a"), bool(plan.get("replay")))
+    profile_b, profile_a = _profile(plan.get("profile_b")), _profile(plan.get("profile_a"))
+    row = _ToolswapRow(profile_b, offered, schemas, history, profile_a, bool(plan.get("replay")))
     for key in ("profile_b", "profile_a") if row.replay else ("profile_b",):
-        if plan.get(key) not in PROFILES:
+        if _profile(plan.get(key)) is None:
             return replace(row, problem=f"metadata.toolswap.{key} {plan.get(key)!r} is unknown")
     return row
 
 
+def _profile(value: Any) -> str | None:
+    """``value`` when it names a profile this server has; None for anything else, such as a list or a number."""
+    return value if isinstance(value, str) and value in PROFILES else None
+
+
 def toolswap_row_params(body: BaseModel) -> Mapping[str, Any]:
-    """The row's ``responses_create_params`` from a seed request; ValueError when the seed did not come from a /run."""
+    """The row's ``responses_create_params`` from a seed request; ``ResourcesSeedRejectedError`` (HTTP 422) when the
+    seed did not come from a /run."""
     params = getattr(body, "responses_create_params", None)
     if not isinstance(params, Mapping):
-        raise ValueError("swe_toolswap seeds through an agent's /run only, with the row's responses_create_params")
+        raise ResourcesSeedRejectedError(
+            "swe_toolswap seeds through an agent's /run only, with the row's responses_create_params"
+        )
     return params
 
 
@@ -259,6 +262,7 @@ class SweToolswapCore:
             offered=row.offered,
             schemas=row.schemas,
             mask_reason=row.problem,
+            mask_kind=BAD_ROW if row.problem else REPLAY_MISMATCH,
         )
         if row.replay and row.problem is None:  # A's history ends after edits: run A's calls in the fresh sandbox
             session.mask_reason = await self._replay_history(session_id, sandbox, row, workdir)
@@ -313,10 +317,25 @@ class SweToolswapCore:
         # simple_agent records a tool result with this header as failed.
         return PlainTextResponse(text, headers={TOOL_ERROR_HEADER: "true"} if status != "ok" else None)
 
+    async def close_resources_session(
+        self, request: Request, body: ResourcesCloseSessionRequest | AgentRunCloseSessionRequest
+    ) -> Any:
+        """simple_agent posts every tool call to ``/<name>``, so a call named ``close_session`` with ``{}`` lands here
+        as a cookie close and would stop the episode's sandbox. While the cookie's tool-swap session is open (until its
+        task sandbox stops), that body is answered as the tool call; simple_agent's own close names the resources
+        session and closes as before. Returns the close response or the tool's reply (FastAPI builds no response model
+        of that union, hence ``Any``)."""
+        session_id = request.session.get(SESSION_ID_KEY)
+        if isinstance(body, AgentRunCloseSessionRequest) and session_id in self._toolswap_sessions:
+            reply = await self.run_tool("close_session", request)
+            reply.status_code = 409  # not 2xx: the session layers must not count this tool call as the session's end
+            return reply
+        return await super().close_resources_session(request, body)
+
     def _toolswap_mask(self, session: ToolswapSession | None, result: BaseVerifyResponse) -> BaseVerifyResponse:
         if session is not None and session.mask_reason and not result.mask_sample:
             # The sandbox did not match A's history (or the row could not be set up), so the grade is not evidence.
-            result.mask_sample, result.failure_kind = True, REPLAY_MISMATCH
+            result.mask_sample, result.failure_kind = True, session.mask_kind
             result.failure_reason = session.mask_reason
         return result
 
