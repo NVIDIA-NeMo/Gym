@@ -303,9 +303,10 @@ ADK's scores with these differences in mind:
 ## Not supported yet
 
 - The data and catalog checks that `gym env test` runs for a Resources Server.
-- Training runs that send sampling values with each rollout (`_ng_model_sampling`, as NeMo RL does). The server
-  does not apply them (`BaseEnvironmentServer.applies_model_sampling`), so it refuses such an episode at admission, for
-  good. It runs evaluation.
+- Episodes that carry sampling values (`_ng_model_sampling`). The server does not apply them
+  (`BaseEnvironmentServer.applies_model_sampling`), so it refuses such an episode at admission, as terminal. NeMo RL
+  sends them with every rollout, training and validation alike, so the server refuses all NeMo RL rollouts.
+  `gym eval run` adds no sampling values, so evaluation works.
 
 ## Running
 
