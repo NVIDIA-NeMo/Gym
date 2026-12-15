@@ -1,0 +1,12 @@
+<!doctype html><html><head><meta charset="utf-8">
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+     SPDX-License-Identifier: Apache-2.0 -->
+<!-- Reference renderer for an image target (paintings): src.jpg stretched to the window. With ?probe the page writes
+     the natural size into #status instead. -->
+<style>html,body{margin:0;padding:0;background:#fff;overflow:hidden}img{position:absolute;left:0;top:0;width:100vw;height:100vh}</style>
+</head><body><div id="status">PENDING</div><img id="im" src="src.jpg">
+<script>
+const im = document.getElementById("im");
+const done = () => { document.getElementById("status").textContent = im.naturalWidth ? `SIZE ${im.naturalWidth} ${im.naturalHeight}` : "ERR no image"; };
+im.complete ? done() : (im.onload = done, im.onerror = done);
+</script></body></html>

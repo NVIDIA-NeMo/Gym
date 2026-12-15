@@ -1,0 +1,51 @@
+<!doctype html><html><head><meta charset="utf-8">
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+     SPDX-License-Identifier: Apache-2.0 -->
+<!-- Excalidraw scene renderer (also dumps the visible text elements into #txt): @excalidraw/utils 0.1.2 (MIT) exportToCanvas, drawn to fit the window with a 20 px margin.
+     Fonts Virgil and Cascadia from the @excalidraw/utils 0.1.8 package assets (OFL). scene.js sets window.SCENE. -->
+<style>html,body{margin:0;padding:0;background:#fff;overflow:hidden}#out{position:absolute;left:0;top:0}#status{position:absolute;left:0;top:0}</style>
+<script src="fonts.js"></script><script src="excalidraw-utils.min.js"></script><script src="scene.js"></script></head>
+<body><div id="status">PENDING</div><pre id="png" hidden></pre><pre id="txt" hidden></pre><canvas id="out"></canvas>
+<script>
+(async () => {
+  const status = document.getElementById("status");
+  try {
+    for (const [family, url] of Object.entries(window.EX_FONTS)) {
+      const face = new FontFace(family, `url(${url})`);
+      await face.load();
+      document.fonts.add(face);
+    }
+    const s = window.SCENE;
+    const bg = (s.appState && s.appState.viewBackgroundColor) || "#ffffff";
+    const src = await ExcalidrawUtils.exportToCanvas({
+      elements: s.elements, files: s.files || null,
+      appState: { ...(s.appState || {}), exportBackground: true, viewBackgroundColor: bg },
+    });
+    const W = window.innerWidth, H = window.innerHeight, c = document.getElementById("out");
+    c.width = W; c.height = H;
+    const g = c.getContext("2d");
+    g.fillStyle = bg; g.fillRect(0, 0, W, H);
+    const k = Math.min((W - 40) / src.width, (H - 40) / src.height);
+    const w = src.width * k, h = src.height * k;
+    g.drawImage(src, (W - w) / 2, (H - h) / 2, w, h);
+    // Visible text (reward text term): text elements not deleted, opacity >= 10, drawn font >= 6 px after the fit
+    // scale, stroke colour not transparent and not within 24 per channel of the background.
+    const hex = (v) => { const m = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(v || ""); if (!m) return null;
+      const h = m[1].length === 3 ? m[1].replace(/./g, "$&$&") : m[1]; return [0, 2, 4].map((i) => parseInt(h.substr(i, 2), 16)); };
+    const bgc = hex(bg) || [255, 255, 255], words = [];
+    for (const e of s.elements) {
+      if (!e || e.type !== "text" || e.isDeleted || (e.opacity ?? 100) < 10 || (e.fontSize || 20) * k < 6) continue;
+      if (!e.strokeColor || e.strokeColor === "transparent") continue;
+      const fc = hex(e.strokeColor);
+      if (fc && Math.max(...fc.map((v, i) => Math.abs(v - bgc[i]))) < 24) continue;
+      words.push(String(e.text || ""));
+    }
+    document.getElementById("txt").textContent = btoa(unescape(encodeURIComponent(JSON.stringify(words))));
+    // The image travels in the dumped DOM, so status and pixels come from one browser run (no second-run race).
+    document.getElementById("png").textContent = c.toDataURL("image/png");
+    status.textContent = "OK";
+  } catch (e) {
+    status.textContent = "ERR " + (e && e.stack ? e.stack : String(e));
+  }
+})();
+</script></body></html>
