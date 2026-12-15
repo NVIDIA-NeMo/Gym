@@ -14,6 +14,8 @@ finance_agent_v2_resources_server:
     finance_agent_v2:
       allowed_agents: [finance_agent]
       entrypoint: app.py
+      # Optional worker-readable JSON opt-out registry. Unset preserves benchmark behavior.
+      tdm_registry_path: ${oc.select:tdm_registry_path,${oc.env:NEMO_GYM_TDM_REGISTRY_PATH,null}}
       domain: agent
       verified: false
       description: Vals finance-agent-v2 tools (web/EDGAR/price/calculator) for financial research questions

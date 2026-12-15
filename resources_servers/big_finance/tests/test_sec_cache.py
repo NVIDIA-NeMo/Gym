@@ -355,3 +355,19 @@ async def test_cache_preserves_character_encoding_without_double_decompression(
     assert await _fetch_tool(tmp_path).run({"url": url}) == expected
     assert await _fetch_tool(tmp_path).run({"url": url}) == expected
     assert transport.await_count == 1
+
+
+async def test_tdm_rechecks_redirects_from_a_warm_sec_cache(tmp_path, monkeypatch):
+    from resources_servers.sec_local_index.tdm import TdmPolicy
+
+    old = _response(_DOCUMENT_URL)
+    old.history = [_response("https://sub.blocked.test/redirect")]
+    monkeypatch.setattr(FetchUrlTool, "_fetch", AsyncMock(return_value=old))
+    assert "Annual revenue" in await _fetch_tool(tmp_path).run({"url": _DOCUMENT_URL})
+    policy = TdmPolicy(
+        b'{"format_version":"1.0","notices":[{"properties":[{"type":"domain","value":"blocked.test"}]}]}'
+    )
+    cache = SecHttpCache(cache_dir=str(tmp_path), use_cache=True, tdm=policy)
+    tool = CachedFetchUrlTool(cache=cache, sec_user_agent=_USER_AGENT)
+    with pytest.raises(ToolError, match="unavailable"):
+        await tool.run({"url": _DOCUMENT_URL})

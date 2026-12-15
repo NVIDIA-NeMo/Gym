@@ -7,6 +7,8 @@ finance_sec_search_resources_server:
     finance_sec_search:
       allowed_agents: [finance_agent]
       entrypoint: app.py
+      # Optional worker-readable JSON opt-out registry. Unset preserves benchmark behavior.
+      tdm_registry_path: ${oc.select:tdm_registry_path,${oc.env:NEMO_GYM_TDM_REGISTRY_PATH,null}}
       domain: agent
       verified: false
       description: SEC EDGAR filing search for financial analysis questions

@@ -1220,3 +1220,27 @@ def test_judge_failure_is_excluded_from_aggregate_reward() -> None:
     assert all_failed.group_level_metrics == []
     assert all_failed.agent_metrics["coverage/measured_rollouts"] == 0
     assert all_failed.agent_metrics["coverage/masked_rollouts"] == 1
+
+
+async def test_tdm_search_and_fetch(tmp_path, monkeypatch):
+    registry = tmp_path / "registry.json"
+    registry.write_text(
+        '{"format_version":"1.0","notices":[{"properties":[{"type":"domain","value":"blocked.test"}]}]}'
+    )
+    server = _server(tdm_registry_path=str(registry), tavily_api_key="dummy", serp_api_key=None)
+    response = MagicMock(status=200)
+    response.json = AsyncMock(
+        return_value={
+            "results": [
+                {"url": "https://blocked.test", "content": "private"},
+                {"url": "https://ok.test", "title": "ok", "content": "public"},
+            ]
+        }
+    )
+    call = AsyncMock(return_value=response)
+    monkeypatch.setattr("resources_servers.big_finance.tdm_search.request", call)
+    result = json.loads(await server._tools["web_search"].run({"query": "earnings"}))
+    assert result["results"] == [{"url": "https://ok.test", "title": "ok", "snippet": "public"}]
+    assert call.await_args.kwargs["json"]["exclude_domains"] == ["blocked.test"]
+    with pytest.raises(ToolError, match="unavailable"):
+        await server._tools["fetch_url"].run({"url": "https://sub.blocked.test/report"})

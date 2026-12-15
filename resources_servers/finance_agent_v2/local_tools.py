@@ -38,6 +38,7 @@ from resources_servers.sec_local_index.cache import ToolCache
 from resources_servers.sec_local_index.edgar_search_service import EdgarSearchService
 from resources_servers.sec_local_index.html_text import html_to_text
 from resources_servers.sec_local_index.local_edgar_search import LocalEdgarSearch, canonical_url_key
+from resources_servers.sec_local_index.tdm import TdmPolicy
 
 
 logger = logging.getLogger(__name__)
@@ -86,8 +87,15 @@ class LocalParseHtmlPage(CachedParseHtmlPage):
     # Reads are frequent, so the tally is logged periodically rather than per call.
     LOG_EVERY = 100
 
-    def __init__(self, engine: LocalEdgarSearch, corpus_root: str | Path, cache: Optional[ToolCache] = None):
-        super().__init__(cache if cache is not None else ToolCache(None, use_cache=False))
+    def __init__(
+        self,
+        engine: LocalEdgarSearch,
+        corpus_root: str | Path,
+        cache: Optional[ToolCache] = None,
+        *,
+        tdm: TdmPolicy | None = None,
+    ):
+        super().__init__(cache if cache is not None else ToolCache(None, use_cache=False), tdm=tdm)
         self._engine = engine
         self._corpus_root = Path(corpus_root)
 
@@ -102,6 +110,8 @@ class LocalParseHtmlPage(CachedParseHtmlPage):
         return candidate if candidate.is_file() else None
 
     async def _parse_html_page(self, url: str) -> str:
+        if self._tdm:
+            self._tdm.check(url)
         cache_path = self._doc_path(url) if self._cache.enabled else None
         if cache_path is not None:
             cached = self._cache.read_text(cache_path)

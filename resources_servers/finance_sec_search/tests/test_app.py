@@ -2328,3 +2328,22 @@ class TestRubricReward:
             "coverage/measured_tasks": 0,
             "coverage/fully_masked_tasks": 1,
         }
+
+
+async def test_tdm_filters_search_and_refuses_page_before_storage(server_config, tmp_path):
+    from resources_servers.finance_sec_search.app import ParseHtmlPageRequest
+
+    registry = tmp_path / "registry.json"
+    registry.write_text(
+        '{"format_version":"1.0","notices":[{"properties":[{"type":"domain","value":"blocked.test"}]}]}'
+    )
+    server_config.tdm_registry_path = str(registry)
+    server = FinanceAgentResourcesServer(config=server_config, server_client=MagicMock(spec=ServerClient))
+    server._tavily = MagicMock()
+    server._tavily.search.return_value = {"results": [{"url": "https://blocked.test", "content": "private"}]}
+    result = await server.web_search(_mock_request(), WebSearchRequest(search_query="earnings"))
+    assert json.loads(result.results) == []
+    assert server._tavily.search.call_args.kwargs["exclude_domains"] == ["blocked.test"]
+    page = await server.parse_html_page(_mock_request(), ParseHtmlPageRequest(key="doc", url="https://blocked.test"))
+    assert "unavailable" in page.results
+    assert not server._get_session_storage(_TEST_SESSION_ID)

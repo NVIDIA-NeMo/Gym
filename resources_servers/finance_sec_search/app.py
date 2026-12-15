@@ -68,6 +68,7 @@ from resources_servers.sec_local_index.local_edgar_search import (
     canonical_url_key,
 )
 from resources_servers.sec_local_index.sec_urls import parse_sec_archives_url
+from resources_servers.sec_local_index.tdm import SourceBlocked, TdmPolicy
 
 
 logger = logging.getLogger(__name__)
@@ -200,6 +201,7 @@ class FinanceAgentResourcesServerConfig(BaseResourcesServerConfig):
         default="Gym-SEC-Search/1.0 (research@nvidia.com)", description="User-Agent header for SEC.gov requests"
     )
     requests_per_second: int = Field(default=10, description="Rate limit for SEC.gov requests")
+    tdm_registry_path: Optional[str] = None
     tavily_api_key: Optional[str] = Field(default=None, description="Tavily API key for web search")
     retrieval_model_server: Optional[ModelServerRef] = Field(
         default=None, description="Model server for retrieve_information LLM calls"
@@ -661,6 +663,7 @@ class FinanceAgentResourcesServer(SimpleResourcesServer):
         """Initialize after Pydantic model creation."""
         # Refuse an unsupported worker count before building the per-worker rate limiter.
         refuse_unsupported_num_workers(self)
+        self._tdm = TdmPolicy.load(self.config.tdm_registry_path)
         if not self.config.cache_dir:
             default = Path.home() / ".cache" / "nemo_gym" / "finance_sec_search"
             logger.warning(
@@ -677,6 +680,9 @@ class FinanceAgentResourcesServer(SimpleResourcesServer):
                 logger.info("Resolved relative cache_dir to %s", self._cache_dir)
         self._filings_metadata_dir = self._cache_dir / "filings_metadata"
         self._filings_dir = self._cache_dir / "filings"
+        if self._tdm:
+            # Parsed filings have no redirect history. Isolate them by policy.
+            self._filings_dir /= self._tdm.digest
         self._tickers_file = self._cache_dir / "tickers.json"
         # Only materialize the on-disk cache when caching is enabled. With
         # use_cache=False every request fetches live and no dirs are created.
@@ -945,13 +951,17 @@ class FinanceAgentResourcesServer(SimpleResourcesServer):
 
     async def _fetch_with_retry(self, url: str) -> Optional[str]:
         """Fetch URL with rate limiting, retries, and per-request timeout."""
-        session = await self._get_session()
-        req_timeout = aiohttp.ClientTimeout(total=self.config.request_timeout)
-
         for attempt in range(self.config.max_retries):
             await self._rate_limiter.acquire()
             try:
-                async with session.get(url, timeout=req_timeout) as response:
+                if self._tdm:
+                    fetch = await self._tdm.get(
+                        url, headers={"User-Agent": self.config.user_agent}, timeout=self.config.request_timeout
+                    )
+                else:
+                    session = await self._get_session()
+                    fetch = session.get(url, timeout=aiohttp.ClientTimeout(total=self.config.request_timeout))
+                async with fetch as response:
                     if response.status == 200:
                         raw = await response.read()
                         encoding = response.charset or "utf-8"
@@ -1502,11 +1512,15 @@ class FinanceAgentResourcesServer(SimpleResourcesServer):
         storage = self._get_session_storage(request.session[SESSION_ID_KEY])
 
         try:
+            if self._tdm:
+                self._tdm.check(url)
             if self._parse_sec_url(url):
                 text_output = await self._fetch_sec_filing_text(url)
             else:
                 text_output = await self._parse_html_page(url)
             result_msg = await self._save_tool_output(text_output, key, storage)
+        except SourceBlocked as exc:
+            return ParseHtmlPageResponse(results=str(exc))
         except Exception as e:
             error_msg = str(e)
             logger.warning("parse_html_page failed for %s: %s", url, error_msg)
@@ -1703,6 +1717,8 @@ class FinanceAgentResourcesServer(SimpleResourcesServer):
                 return WebSearchResponse(results=json.dumps({"error": str(e)}))
             kwargs["start_date"] = start_date
 
+        if self._tdm:
+            kwargs["exclude_domains"] = self._tdm.exclude_domains
         num_results = min(body.number_of_results or 10, 20)
 
         max_retries = 3
@@ -1720,6 +1736,8 @@ class FinanceAgentResourcesServer(SimpleResourcesServer):
                     ),
                 )
                 results = raw.get("results", [])
+                if self._tdm:
+                    results = self._tdm.filter_results(results)
                 return WebSearchResponse(results=json.dumps(results, default=str))
             except Exception as e:
                 if attempt < max_retries - 1:

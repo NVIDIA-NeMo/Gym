@@ -85,6 +85,7 @@ from nemo_gym.server_runtime import (
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from nemo_gym.verification import JudgeError
+from resources_servers.finance_agent_v2.cached_tools import FilteredTavilyClient
 from resources_servers.finance_agent_v2.frontier_finance_grading import (
     FrontierFinanceGrader,
     FrontierFinanceGraderConfig,
@@ -97,6 +98,7 @@ from resources_servers.finance_agent_v2.local_tools import LocalEDGARSearch, Loc
 from resources_servers.finance_agent_v2.task_data import AsOfDateField, FrontierFinanceTaskFields
 from resources_servers.sec_local_index.cache import ToolCache
 from resources_servers.sec_local_index.local_edgar_search import LocalEdgarSearch, default_sidecar_path
+from resources_servers.sec_local_index.tdm import TdmPolicy
 
 
 # Support both package import (tests: resources_servers.finance_agent_v2.app) and flat
@@ -221,6 +223,7 @@ class FinanceAgentV2ResourcesServerConfig(BaseResourcesServerConfig):
     REVERIFY_MODE: ClassVar[ReverifyMode] = ReverifyMode.STATELESS
 
     # --- Tool API keys (external services the upstream tools call) -----------
+    tdm_registry_path: Optional[str] = None
     tavily_api_key: Optional[str] = Field(default=None, description="Tavily API key for the web_search tool.")
     sec_api_key: Optional[str] = Field(default=None, description="sec-api.io API key for the edgar_search tool.")
 
@@ -590,6 +593,7 @@ class FinanceAgentV2ResourcesServer(SimpleResourcesServer):
         )
 
         # Shared disk cache for pricing / edgar / SEC docs (disabled when use_cache is False).
+        self._tdm = TdmPolicy.load(self.config.tdm_registry_path)
         self._cache = ToolCache(self.config.cache_dir, use_cache=self.config.use_cache, app_name="finance_agent_v2")
         if self._cache.enabled:
             logger.info("Tool response cache enabled at %s", self._cache.root)
@@ -669,15 +673,22 @@ class FinanceAgentV2ResourcesServer(SimpleResourcesServer):
         tools["submit_final_result"] = SubmitFinalResult()
 
         if self._local_edgar is not None and self.config.sec_dump_path:
-            tools["parse_html_page"] = LocalParseHtmlPage(self._local_edgar, self.config.sec_dump_path, cache=cache)
+            tools["parse_html_page"] = LocalParseHtmlPage(
+                self._local_edgar, self.config.sec_dump_path, cache=cache, tdm=self._tdm
+            )
         else:
-            tools["parse_html_page"] = CachedParseHtmlPage(cache) if cache.enabled else ParseHtmlPage()
+            tools["parse_html_page"] = (
+                CachedParseHtmlPage(cache, tdm=self._tdm) if cache.enabled or self._tdm else ParseHtmlPage()
+            )
 
         # Gated on the configured key so availability is deterministic: upstream
         # TavilyWebSearch otherwise falls back to os.getenv and becomes env-dependent.
         # The key still reaches it from the shell via the config's oc.env resolver.
         if self.config.tavily_api_key:
             tools["web_search"] = self._try_build("web_search", lambda: TavilyWebSearch(self.config.tavily_api_key))
+            if self._tdm and tools["web_search"] is not None:
+                search = tools["web_search"]
+                search.client = FilteredTavilyClient(search.client, self._tdm)
         else:
             logger.info("No tavily_api_key configured — web_search will be unavailable")
             tools["web_search"] = None

@@ -14,7 +14,7 @@
 # limitations under the License.
 """Cache-friendly wrappers around the upstream Vals finance-agent-v2 tools.
 
-No tool logic is reimplemented. Each ``Cached*`` class subclasses the upstream tool
+With source filtering disabled, each ``Cached*`` class subclasses the upstream tool
 and overrides only its network method, storing the raw upstream response and letting
 the untouched upstream serializer render it. A hit is therefore byte-identical to a
 live call, and the cache survives an upstream formatting bump without a refetch.
@@ -35,6 +35,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Optional
 
+from finance_agent.exceptions import get_retry_policy, retry_with_policy
 from finance_agent.tools import (
     MAX_END_DATE,
     EDGARSearch,
@@ -44,7 +45,9 @@ from finance_agent.tools import (
 )
 
 from resources_servers.sec_local_index.cache import ToolCache
+from resources_servers.sec_local_index.html_text import html_to_text
 from resources_servers.sec_local_index.sec_urls import parse_sec_archives_url
+from resources_servers.sec_local_index.tdm import TdmPolicy
 
 
 logger = logging.getLogger(__name__)
@@ -221,6 +224,18 @@ class CachedEDGARSearch(EDGARSearch):
         return slug[:max_len].rstrip("-") or "query"
 
 
+class FilteredTavilyClient:
+    """Keep the upstream tool's date limits, retries, usage accounting and output format."""
+
+    def __init__(self, client, tdm: TdmPolicy):
+        self.client = client
+        self.tdm = tdm
+
+    async def search(self, **kwargs):
+        response = await self.client.search(**kwargs, exclude_domains=self.tdm.exclude_domains)
+        return {**response, "results": self.tdm.filter_results(response.get("results", []))}
+
+
 # ============================================================================
 # parse_html_page (SEC documents only)
 # ============================================================================
@@ -229,16 +244,17 @@ class CachedEDGARSearch(EDGARSearch):
 class CachedParseHtmlPage(ParseHtmlPage):
     """ParseHtmlPage that caches parsed text for sec.gov filing URLs.
 
-    Only SEC EDGAR Archives document URLs are cached (immutable per accession);
-    every other URL falls through to the untouched upstream fetch+parse. The
+    Only SEC EDGAR Archives document URLs are cached (immutable per accession).
+    Other URLs go through the live fetch path. The
     on-disk layout is shared with the finance_sec_search server:
         filings/<cik_padded>/<accession_nodash>/<percent-encoded-document>.txt
     """
 
     _NAMESPACE = "filings"
 
-    def __init__(self, cache: ToolCache) -> None:
+    def __init__(self, cache: ToolCache, *, tdm: TdmPolicy | None = None) -> None:
         super().__init__()
+        self._tdm = tdm
         self._cache = cache
         self.read_sources: Counter[str] = Counter()
 
@@ -249,15 +265,33 @@ class CachedParseHtmlPage(ParseHtmlPage):
         parsed = parse_sec_archives_url(url)
         if parsed is None or not parsed.cache_filename:
             return None
-        return self._cache.path(self._NAMESPACE, parsed.padded_cik, parsed.accession, f"{parsed.cache_filename}.txt")
+        # As in finance_sec_search, never reuse text from an unchecked redirect.
+        namespace = (self._NAMESPACE, self._tdm.digest) if self._tdm else (self._NAMESPACE,)
+        return self._cache.path(*namespace, parsed.padded_cik, parsed.accession, f"{parsed.cache_filename}.txt")
+
+    async def _live_page(self, url: str) -> str:
+        if not self._tdm:
+            return await super()._parse_html_page(url)
+
+        @retry_with_policy(get_retry_policy(url))
+        async def fetch():
+            async with await self._tdm.get(
+                url, headers={"User-Agent": "Gym-SEC-Search/1.0 (research@nvidia.com)"}, timeout=60
+            ) as response:
+                response.raise_for_status()
+                return await response.text()
+
+        return html_to_text(await fetch())
 
     async def _parse_html_page(self, url: str) -> str:
+        if self._tdm:
+            self._tdm.check(url)
         cache = self._cache
         path = self._doc_path(url) if cache.enabled else None
         if path is None:
-            # Non-SEC URL (or cache disabled): identical to upstream, uncached.
+            # Non-SEC URL or cache disabled.
             self._record_read("live")
-            return await super()._parse_html_page(url)
+            return await self._live_page(url)
 
         cached = cache.read_text(path)
         if cached is not None:
@@ -265,7 +299,7 @@ class CachedParseHtmlPage(ParseHtmlPage):
             return cached
 
         self._record_read("live")
-        text = await super()._parse_html_page(url)
+        text = await self._live_page(url)
         if text:
             cache.write_text(path, text)
         return text

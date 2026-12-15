@@ -21,16 +21,19 @@ import base64
 import logging
 from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 from urllib.parse import urlsplit
 from weakref import WeakValueDictionary
 
+import aiohttp
 import httpx
 from big_finance_harness.tools import EdgarSearchTool, FetchUrlTool, ToolError
 from big_finance_harness.tools.blocked_urls import is_blocked_url
+from big_finance_harness.tools.fetch_url import _check_url_safe
 from pydantic import BaseModel, Field, ValidationError
 
 from resources_servers.sec_local_index.cache import ToolCache
+from resources_servers.sec_local_index.tdm import SourceBlocked, TdmPolicy
 
 
 logger = logging.getLogger(__name__)
@@ -59,9 +62,16 @@ class SecHttpCache:
     Per-URL locks coalesce concurrent misses within this server process.
     """
 
-    def __init__(self, *, cache_dir: str | None, use_cache: bool) -> None:
+    def __init__(self, *, cache_dir: str | None, use_cache: bool, tdm: TdmPolicy | None = None) -> None:
+        self.tdm = tdm
         self._store = ToolCache(cache_dir, use_cache, app_name="big_finance")
         self._locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+
+    def check_url(self, url: str) -> None:
+        if is_blocked_url(url):
+            raise ToolError(f"fetch_url refuses blocked URL {url!r}")
+        if self.tdm:
+            self.tdm.check(url)
 
     def _read(self, path: Path, url: str) -> httpx.Response | None:
         try:
@@ -86,8 +96,7 @@ class SecHttpCache:
         # Re-evaluate the current leakage denylist, including redirect targets
         # from an older download. The upstream run() still checks the input URL.
         for target in (url, saved.url, *saved.redirect_urls):
-            if is_blocked_url(target):
-                raise ToolError(f"fetch_url refuses blocked URL {target!r}")
+            self.check_url(target)
         return response
 
     async def get(
@@ -98,6 +107,8 @@ class SecHttpCache:
         expect_json: bool = False,
     ) -> httpx.Response:
         """Read or download a response; cache failures never replace a successful download."""
+        if self.tdm:
+            self.check_url(url)
         if not self._store.enabled or not _is_sec_url(url):
             return await download()
         key = ToolCache.hash_key(url)
@@ -123,8 +134,7 @@ class SecHttpCache:
             if not response.is_success:
                 return response
             for target in (str(response.url), *(str(item.url) for item in response.history)):
-                if is_blocked_url(target):
-                    raise ToolError(f"fetch_url refuses blocked URL {target!r}")
+                self.check_url(target)
             if expect_json:
                 try:
                     if not isinstance(response.json(), dict):
@@ -166,8 +176,45 @@ class CachedFetchUrlTool(FetchUrlTool):
         super().__init__(timeout_s=timeout_s, sec_user_agent=sec_user_agent)
         self._cache = cache
 
+    async def run(self, args: dict[str, Any]) -> str:
+        try:
+            if self._cache.tdm:
+                self._cache.tdm.check(args.get("url"))
+            return await super().run(args)
+        except SourceBlocked as exc:
+            raise ToolError(str(exc)) from exc
+
+    async def _download(self, url: str) -> httpx.Response:
+        policy = self._cache.tdm
+        if not policy:
+            return await super()._fetch(url)
+
+        # The harness follows redirects internally. Check each hop here and adapt
+        # the final bytes back to its PDF/HTML parser and the SEC cache format.
+        history = []
+
+        def check_redirect(previous: aiohttp.ClientResponse, target: str) -> None:
+            self._cache.check_url(target)
+            _check_url_safe(target)
+            history.append(httpx.Response(previous.status, request=httpx.Request("GET", str(previous.url))))
+
+        headers = {"User-Agent": self.sec_user_agent} if self.sec_user_agent and _is_sec_url(url) else {}
+        async with await policy.get(
+            url, headers=headers, timeout=self.timeout_s, check_redirect=check_redirect
+        ) as response:
+            response.raise_for_status()
+            return httpx.Response(
+                response.status,
+                request=httpx.Request("GET", str(response.url)),
+                history=history,
+                headers={"Content-Type": response.headers.get("Content-Type", "")},
+                content=await response.read(),
+            )
+
     async def _fetch(self, url: str) -> httpx.Response:
         # Preserve upstream's missing-SEC-User-Agent error even with a warm cache.
         if not self.sec_user_agent:
-            return await super()._fetch(url)
-        return await self._cache.get(url, lambda: super(CachedFetchUrlTool, self)._fetch(url))
+            if self._cache.tdm and _is_sec_url(url):
+                raise ToolError("SEC URL requested but SEC_EDGAR_USER_AGENT is unset")
+            return await self._download(url)
+        return await self._cache.get(url, lambda: self._download(url))

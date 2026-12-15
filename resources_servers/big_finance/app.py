@@ -67,6 +67,8 @@ from nemo_gym.verification import JUDGE_FAILURES, JudgeError, reraise_judge_erro
 from resources_servers.big_finance.as_of_tools import AsOfEdgarSearchTool, AsOfFetchUrlTool, parse_as_of
 from resources_servers.big_finance.local_corpus import LocalSecCorpus
 from resources_servers.big_finance.sec_cache import CachedEdgarSearchTool, CachedFetchUrlTool, SecHttpCache
+from resources_servers.big_finance.tdm_search import FilteredWebSearchTool
+from resources_servers.sec_local_index.tdm import TdmPolicy
 
 
 logger = logging.getLogger(__name__)
@@ -142,6 +144,7 @@ class BigFinanceResourcesServerConfig(BaseResourcesServerConfig):
     # then come from `prepare.py --no-web-search`, which removes the tool and its mentions.
     web_search: bool = True
     serp_api_key: Optional[str] = None
+    tdm_registry_path: Optional[str] = None
     tavily_api_key: Optional[str] = None
     sec_edgar_user_agent: Optional[str] = None
     use_cache: bool = False
@@ -502,8 +505,12 @@ class BigFinanceResourcesServer(SimpleResourcesServer):
     _tools: dict[str, Any]
 
     def model_post_init(self, context: Any) -> None:
-        cache = SecHttpCache(cache_dir=self.config.cache_dir, use_cache=self.config.use_cache)
-        web_search = WebSearchTool(timeout_s=self.config.web_search_timeout_s) if self.config.web_search else None
+        tdm = TdmPolicy.load(self.config.tdm_registry_path)
+        cache = SecHttpCache(cache_dir=self.config.cache_dir, use_cache=self.config.use_cache, tdm=tdm)
+        web_search = None
+        if self.config.web_search:
+            timeout = self.config.web_search_timeout_s
+            web_search = FilteredWebSearchTool(tdm, timeout) if tdm else WebSearchTool(timeout_s=timeout)
         if web_search is not None and (self.config.serp_api_key or self.config.tavily_api_key):
             configured_keys = {
                 "SERP_API_KEY": self.config.serp_api_key,

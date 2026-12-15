@@ -4,6 +4,8 @@ big_finance_resources_server:
     big_finance:
       allowed_agents: [finance_agent]
       entrypoint: app.py
+      # Optional worker-readable JSON opt-out registry. Unset preserves benchmark behavior.
+      tdm_registry_path: ${oc.select:tdm_registry_path,${oc.env:NEMO_GYM_TDM_REGISTRY_PATH,null}}
       domain: agent
       verified: false
       description: Pinned BigFinanceBench web, EDGAR, fetch, Python, and final-answer tools

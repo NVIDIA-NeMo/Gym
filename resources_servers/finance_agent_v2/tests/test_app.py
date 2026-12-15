@@ -1599,3 +1599,40 @@ class TestAggregateMetrics:
         # Dealbreakers explain most of the gap between weighted and gated scores.
         assert key["rubric/dealbreakers_failed"] == 4
         assert "rubric/parse_failures" not in key
+
+
+@pytest.mark.parametrize("use_cache", [True, False])
+async def test_tdm_filters_search_and_refuses_page_before_storage(tmp_path, use_cache):
+    registry = tmp_path / "registry.json"
+    registry.write_text(
+        '{"format_version":"1.0","notices":[{"properties":[{"type":"domain","value":"blocked.test"}]}]}'
+    )
+    server = _make_server(tdm_registry_path=str(registry), cache_dir=str(tmp_path), use_cache=use_cache)
+    client = server._tools["web_search"].client.client
+    client.search = AsyncMock(return_value={"results": [{"url": "https://blocked.test", "content": "private"}]})
+    result = await server._run_tool("web_search", "session", {"search_query": "earnings"})
+    assert json.loads(result["results"]) == []
+    assert client.search.await_args.kwargs["exclude_domains"] == ["blocked.test"]
+    page = await server._run_tool("parse_html_page", "session", {"key": "doc", "url": "https://blocked.test"})
+    assert "unavailable" in page["results"]
+    assert not server._get_session_storage("session")
+
+
+async def test_tdm_isolates_unchecked_page_cache_and_reuses_checked_page(tmp_path, monkeypatch):
+    registry = tmp_path / "registry.json"
+    registry.write_text(
+        '{"format_version":"1.0","notices":[{"properties":[{"type":"domain","value":"blocked.test"}]}]}'
+    )
+    url = "https://www.sec.gov/Archives/edgar/data/1234/000000123425000001/annual.htm"
+    old = _make_server(cache_dir=str(tmp_path), use_cache=True)._tools["parse_html_page"]
+    old._cache.write_text(old._doc_path(url), "old unchecked text")
+    response = MagicMock(status=200)
+    response.__aenter__.return_value = response
+    response.text = AsyncMock(return_value="<p>allowed filing</p>")
+    download = AsyncMock(return_value=response)
+    monkeypatch.setattr("resources_servers.sec_local_index.tdm.request", download)
+    server = _make_server(tdm_registry_path=str(registry), cache_dir=str(tmp_path), use_cache=True)
+    for key in ("first", "second"):
+        await server._run_tool("parse_html_page", "session", {"key": key, "url": url})
+        assert server._get_session_storage("session")[key] == "allowed filing"
+    download.assert_awaited_once()
