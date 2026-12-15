@@ -120,6 +120,9 @@ class SandboxCommand:
     argv: list[str]
     # Linux Python interpreter used to adopt and reap even descendants in their own process groups.
     subreaper_python: str | None = None
+    # Variables for the harness's process environment, such as credentials: the launch passes them as the
+    # environment of the provider's exec and writes them to no file, script or command line.
+    env: Mapping[str, str] | None = None
 
 
 def shell_assignments(values: Mapping[str, str | Sequence[str] | Mapping[str, str]]) -> str:
@@ -502,11 +505,15 @@ class SandboxSession[Artifacts]:
                 pause_mode=self.pause_mode,
             )
             self.launch_started = True
-            return asyncio.create_task(self._exec_launch(command_line, provider_timeout=provider_timeout))
+            return asyncio.create_task(
+                self._exec_launch(command_line, provider_timeout=provider_timeout, env=command.env)
+            )
 
         return await self._run_launch(launch, close_timeout=close_timeout)
 
-    async def _exec_launch(self, command_line: str, *, provider_timeout: float) -> SandboxExecResult:
+    async def _exec_launch(
+        self, command_line: str, *, provider_timeout: float, env: Mapping[str, str] | None = None
+    ) -> SandboxExecResult:
         """Run the supervised launch; if its connection is lost after the supervisor started, wait for its receipt.
 
         The supervisor runs on in the sandbox whatever happens to the command that started it, and writes the cleanup
@@ -515,7 +522,9 @@ class SandboxSession[Artifacts]:
         """
         launched_at = monotonic()
         try:
-            return await self.sandbox.exec(command_line, cwd=self.workdir, timeout_s=provider_timeout)
+            return await self.sandbox.exec(
+                command_line, cwd=self.workdir, timeout_s=provider_timeout, **({"env": dict(env)} if env else {})
+            )
         except Exception as error:
             # A provider-confirmed OOM kill took the whole sandbox: nothing is left there to ask or to wait for.
             # The start check raises a kill that the provider confirms only then, in place of the lost connection.

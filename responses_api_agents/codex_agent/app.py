@@ -289,6 +289,12 @@ done
     return bootstrap + f"{check_paths} && mkdir -p {shlex.quote(directory + '/home/.codex')}"
 
 
+# A granted MCP server's header values reach Codex only in its process environment, under these names, which
+# config.toml refers to (``env_http_headers``). TOKEN is in the name so that the excludes Codex applies by default
+# to its tool commands' environment drop the variables as well as the explicit one the adapter adds.
+_MCP_HEADER_ENV_PREFIX = "NEMO_GYM_MCP_HEADER_TOKEN_"
+
+
 def _redact(text: str, values: list[str]) -> str:
     """Replace each copy of each value in ``text``, as written or JSON-escaped, including cut copies.
 
@@ -1224,11 +1230,15 @@ class CodexAgent(SimpleResponsesAPIAgent):
         system: str,
         media: Sequence[MediaFile] = (),
     ) -> NeMoGymResponse:
-        mcp_servers, skipped_grants = self._granted_mcp_servers(state.request)
+        mcp_servers, mcp_header_env, skipped_grants = self._granted_mcp_servers(state.request)
         invocation_id = state.request.episode_id.capture_key
         base_url = self._resolve_call_base_url(invocation_id)
         config = self._build_config(base_url, developer_instructions=system, mcp_servers=mcp_servers or None)
         config["model_providers"]["gym"]["http_headers"] = {"x-session-id": invocation_id}
+        if mcp_header_env:
+            # The model's tool commands do not inherit the header variables.
+            policy = config.setdefault("shell_environment_policy", {})
+            policy["exclude"] = [*policy.get("exclude", []), f"{_MCP_HEADER_ENV_PREFIX}*"]
         timeout = resolve_agent_timeout(body.metadata, ceiling=self.config.timeout)
         if self.config.tool_pid_namespace:
             config = _deep_merge(config, codex_config_overrides())
@@ -1260,13 +1270,15 @@ class CodexAgent(SimpleResponsesAPIAgent):
             },
             "inherit_env": self.config.inherit_sandbox_environment,
             "raise_oom_score_adj": self.config.raise_oom_score_adj,
+            # Only the names: the launcher hands Codex these variables from the launch's own environment.
+            **({"launch_env": list(mcp_header_env)} if mcp_header_env else {}),
         }
         raw = ""
         failure = None
         try:
             async with self.sem:
-                # The configuration can carry the MCP grant headers. Staging it inside the session's execute lets
-                # close cancel the upload before it releases the sandbox.
+                # Staging the configuration inside the session's execute lets close cancel the upload before it
+                # releases the sandbox. It names the MCP grant header variables; their values go with the launch.
                 raw = await state.execute(
                     payload,
                     timeout=timeout,
@@ -1274,13 +1286,18 @@ class CodexAgent(SimpleResponsesAPIAgent):
                     files={
                         "home/.codex/config.toml": toml_dumps(config),
                         **(
-                            {"home/.codex/environments.toml": environments_toml(state.session.session_dir)}
+                            {
+                                "home/.codex/environments.toml": environments_toml(
+                                    state.session.session_dir, unset_env=list(mcp_header_env)
+                                )
+                            }
                             if self.config.tool_pid_namespace
                             else {}
                         ),
                     },
                     media=media,
                     deadline=monotonic() + timeout,
+                    launch_env=mcp_header_env,
                 )
         except BaseException as exc:
             failure = exc
@@ -2014,15 +2031,23 @@ class CodexAgent(SimpleResponsesAPIAgent):
         url = f"{self._resources_server_base_url().rstrip('/')}/{url_path.lstrip('/')}"
         return {server_name: self._mcp_server_entry(url, headers)}
 
-    def _granted_mcp_servers(self, request: AgentSeedSessionRequest) -> tuple[dict[str, Any], list[str]]:
-        """``mcp_servers`` config.toml entries for a session's MCP tool grants, and the optional grants left out.
+    def _granted_mcp_servers(
+        self, request: AgentSeedSessionRequest
+    ) -> tuple[dict[str, Any], dict[str, str], list[str]]:
+        """``mcp_servers`` config.toml entries for a session's MCP tool grants, the environment that holds their
+        header values, and the optional grants left out.
 
         Codex connects when the activation starts. A required server that does not connect fails the
         activation before the first model call; an optional one is left out of the tool list.
         Codex runs no other tool while an MCP call is in flight, and a call that times out keeps running on the
         server, so ``mcp_tool_timeout_seconds`` should exceed the slowest call the server can make.
+
+        A grant's headers can be credentials, and config.toml is a file in the task sandbox that the model's
+        commands can read. So an entry names one environment variable per header (``env_http_headers``), and the
+        values are returned apart, for the environment Codex is launched with.
         """
         servers = {}
+        header_env: dict[str, str] = {}
         skipped = []
         for access in self.effective_tool_accesses(request):
             if not isinstance(access, MCPToolAccess):
@@ -2031,10 +2056,15 @@ class CodexAgent(SimpleResponsesAPIAgent):
                 # Seeding rejects such a name when the grant is required.
                 skipped.append(access.name)
                 continue
-            servers[access.name] = self._mcp_server_entry(
-                str(access.connection.url), access.connection.headers, required=access.required
-            )
-        return servers, skipped
+            entry = self._mcp_server_entry(str(access.connection.url), None, required=access.required)
+            variables = {}
+            for header, value in access.connection.headers.items():
+                variables[str(header)] = f"{_MCP_HEADER_ENV_PREFIX}{len(header_env)}"
+                header_env[variables[str(header)]] = str(value)
+            if variables:
+                entry["env_http_headers"] = variables
+            servers[access.name] = entry
+        return servers, header_env, skipped
 
     def _mcp_server_entry(
         self, url: str, headers: Optional[Mapping[str, Any]], *, required: bool = False

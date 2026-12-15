@@ -5,6 +5,7 @@
 import base64
 import gzip
 import json
+import os
 import shutil
 import socket
 import subprocess
@@ -305,6 +306,35 @@ def test_launcher_starts_codex_behind_the_forwarder(tmp_path, gzip_enabled):
         200,
     ]
     assert json.loads(launched.stdout) == {"type": "turn.completed", "result": "done"}
+
+
+def test_launcher_hands_codex_only_the_launch_variables_the_input_names(tmp_path):
+    """MCP header values are in no file: the launch carries them in its environment and ``launch_env`` names them.
+    A variable the input does not name stays with the launcher, as the rest of the task's environment does."""
+    launcher = shutil.copyfile(LAUNCHER, tmp_path / LAUNCHER.name)
+    fake = tmp_path / "fake_codex.mjs"
+    fake.write_text(
+        "const { NEMO_GYM_MCP_HEADER_TOKEN_0: named = null, UNNAMED = null, FROM_INPUT = null } = process.env;\n"
+        "console.log(JSON.stringify({ named, UNNAMED, FROM_INPUT }));\n"
+    )
+    params = {
+        "directory": str(tmp_path),
+        "cwd": str(tmp_path),
+        "env": {"FROM_INPUT": "input"},
+        "launch_env": ["NEMO_GYM_MCP_HEADER_TOKEN_0"],
+        "command": [shutil.which("node"), str(fake)],
+        "timeout": 5,
+    }
+    (tmp_path / "input.json").write_text(json.dumps(params))
+    launched = subprocess.run(
+        ["node", str(launcher), str(tmp_path / "input.json")],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        env={**os.environ, "NEMO_GYM_MCP_HEADER_TOKEN_0": "Bearer launch-value", "UNNAMED": "stays"},
+    )
+    assert launched.returncode == 0, launched.stderr
+    assert json.loads(launched.stdout) == {"named": "Bearer launch-value", "UNNAMED": None, "FROM_INPUT": "input"}
 
 
 @pytest.mark.parametrize("fault", ["timeout", "truncated_chunk", "truncated_length"])

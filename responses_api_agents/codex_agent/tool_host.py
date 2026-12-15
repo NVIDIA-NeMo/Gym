@@ -20,6 +20,7 @@ CAP_SETFCAP (Linux >= 5.12); see the bwrap provider's ``allow_nested_userns``.
 
 import json
 import shlex
+from collections.abc import Sequence
 
 
 TOOL_HOST_ENVIRONMENT_ID = "nemo-gym-tools"
@@ -52,14 +53,19 @@ def tool_namespace_args() -> list[str]:
     ]
 
 
-def tool_host_argv(session_dir: str) -> list[str]:
+def tool_host_argv(session_dir: str, *, unset_env: Sequence[str] = ()) -> list[str]:
     bwrap, tool_host = tool_host_paths(session_dir)
-    return [bwrap, *tool_namespace_args(), "--", tool_host, "exec-server", "--listen", "stdio"]
+    unset = [arg for name in unset_env for arg in ("--unsetenv", name)]
+    return [bwrap, *tool_namespace_args(), *unset, "--", tool_host, "exec-server", "--listen", "stdio"]
 
 
-def environments_toml(session_dir: str) -> str:
-    """``$CODEX_HOME/environments.toml``: one stdio exec-server environment, no local one."""
-    program, *args = tool_host_argv(session_dir)
+def environments_toml(session_dir: str, *, unset_env: Sequence[str] = ()) -> str:
+    """``$CODEX_HOME/environments.toml``: one stdio exec-server environment, no local one.
+
+    The tool host starts without the ``unset_env`` variables (Codex's own credentials, such as MCP header values),
+    so no process in the tool namespace holds them.
+    """
+    program, *args = tool_host_argv(session_dir, unset_env=unset_env)
     return (
         f"default = {json.dumps(TOOL_HOST_ENVIRONMENT_ID)}\n"
         "include_local = false\n\n"

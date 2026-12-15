@@ -7,7 +7,7 @@ import json
 import logging
 import shlex
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
@@ -166,14 +166,16 @@ class CodexSandboxSession(AgentSessionState):
         files: dict[str, str] | None = None,
         media: Sequence[MediaFile] = (),
         deadline: float | None = None,
+        launch_env: Mapping[str, str] | None = None,
     ) -> str:
         """Run through the common lifecycle; the adapter validates terminal events.
 
         ``files`` and prompt ``media`` are staged with the invocation; the deadline bounds both staging and execution.
+        ``launch_env`` is set in the environment of the launch only (see :meth:`stage_activation`).
         """
         self.capture_budget_s = close_timeout
         return await self.session.execute(
-            stage_activation=lambda: self.stage_activation(payload, files=files, media=media),
+            stage_activation=lambda: self.stage_activation(payload, files=files, media=media, launch_env=launch_env),
             collect=self.collect_artifacts,
             timeout=timeout,
             close_timeout=close_timeout,
@@ -186,12 +188,15 @@ class CodexSandboxSession(AgentSessionState):
         *,
         files: dict[str, str] | None = None,
         media: Sequence[MediaFile] = (),
+        launch_env: Mapping[str, str] | None = None,
     ) -> SandboxCommand:
         """Stage the invocation and return the runner command that starts the Codex launcher.
 
         ``files`` maps paths under the session directory to text, kept out of ``input.json``. They are uploaded here,
         inside the session's execute, so that close cancels and waits for the uploads before it releases the
-        sandbox.
+        sandbox. ``launch_env`` holds values no sandbox file may hold (MCP grant headers): it is not staged, and
+        reaches the launcher as the environment of the launch command, where ``payload["launch_env"]`` names the
+        variables to pass on to Codex.
         """
         directory = self.session.session_dir
         if payload.get("gzip_requests_enabled"):
@@ -218,7 +223,9 @@ class CodexSandboxSession(AgentSessionState):
             # The runner's stderr is the supervisor's output.log, which records the change.
             params["setup"] = RAISE_OOM_SCORE_ADJ
         await self.upload_text("params.sh", shell_assignments(params))
-        return SandboxCommand(argv=["bash", f"{directory}/{HARNESS_RUNNER_FILE}", f"{directory}/params.sh"])
+        return SandboxCommand(
+            argv=["bash", f"{directory}/{HARNESS_RUNNER_FILE}", f"{directory}/params.sh"], env=launch_env or None
+        )
 
     async def _read_tail(self, name: str, max_bytes: int) -> str:
         """The last ``max_bytes`` of a session file, trimmed inside the sandbox before the download, so a huge log

@@ -601,22 +601,32 @@ def test_mcp_grants_reach_the_sandbox_codex_config(setup):
             "finish",
         ]
         config = tomllib.loads(sandbox.files[f"{sandbox.directory}/home/.codex/config.toml"])
+        # The configuration, a file the model's commands can read, names a variable for each header.
         assert config["mcp_servers"] == {
             "search-tools": {
                 "url": "http://search.example:7100/mcp",
-                "http_headers": {"X-NeMo-Gym-Session-Token": "token-search-tools"},
+                "env_http_headers": {"X-NeMo-Gym-Session-Token": "NEMO_GYM_MCP_HEADER_TOKEN_0"},
                 "tool_timeout_sec": 300.0,
             },
             "gdpval_resources_server": {
                 "url": "http://resources.example:7000/mcp",
-                "http_headers": {"X-NeMo-Gym-Session-Token": "token-gdpval_resources_server"},
+                "env_http_headers": {"X-NeMo-Gym-Session-Token": "NEMO_GYM_MCP_HEADER_TOKEN_1"},
                 "required": True,
                 "tool_timeout_sec": 300.0,
             },
         }
+        # Codex keeps the variables out of the environment of the model's tool commands.
+        assert config["shell_environment_policy"] == {"exclude": ["NEMO_GYM_MCP_HEADER_TOKEN_*"]}
         payload = json.loads(sandbox.files[f"{sandbox.directory}/input.json"])
-        # The token reaches Codex only through its config, never the command line.
-        assert "token-gdpval_resources_server" not in json.dumps(payload)
+        assert payload["launch_env"] == ["NEMO_GYM_MCP_HEADER_TOKEN_0", "NEMO_GYM_MCP_HEADER_TOKEN_1"]
+        # The values reach Codex only in the environment of the launch: no uploaded file and no command holds one.
+        assert sandbox.launch.await_args.kwargs["env"] == {
+            "NEMO_GYM_MCP_HEADER_TOKEN_0": "token-search-tools",
+            "NEMO_GYM_MCP_HEADER_TOKEN_1": "token-gdpval_resources_server",
+        }
+        staged = [str(text) for text in sandbox.files.values()]
+        staged += [str(call.args) + str(call.kwargs.get("command")) for call in sandbox.exec.await_args_list]
+        assert staged and not any("token-" in text for text in staged)
         closed = client.post("/v1/agent_sessions/close", json=close_body(body["agent_session_id"]))
         assert closed.status_code == 200, closed.text
     tools = {
