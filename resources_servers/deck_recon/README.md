@@ -12,8 +12,11 @@ nothing it does in its own process (an early exit, files it writes, programs it 
 2. The policy replies with the script in a fenced `python` block. With `max_script_runs > 0` it may first call the
    `run_script` tool (see below).
 3. Build step: the server uploads the deck archive (`deck_archive`) into a plain Python sandbox, installs the
-   `python-pptx` and `numpy` wheels offline and runs the script with a time limit. It downloads `output.pptx` (at most
-   `max_deck_bytes`).
+   `python-pptx` and `numpy` wheels offline and runs the script with a time limit. The script runs as the unprivileged
+   user `nobody` (`setpriv --no-new-privs`) in a working directory only it can write, so it cannot change the
+   root-owned tools the server uses next, and `timeout` sends SIGKILL 10 seconds after SIGTERM, so a script that
+   ignores SIGTERM still ends inside the step. Root then copies `output.pptx`, only if it is a regular file and at most
+   `max_deck_bytes` + 1 bytes of it, into a folder the script cannot reach, and the server downloads that copy.
 4. Convert step: a second, fresh sandbox gets only `output.pptx` and the archive, installs LibreOffice Impress, poppler
    and the fonts from their `.deb` files, converts the deck with headless LibreOffice and renders each page at 960x540.
 5. Each slide scores `0.5 * colour + 0.5 * structure` at 320x180 (CIELAB difference on a 32-pixel-wide thumbnail and
@@ -23,7 +26,7 @@ nothing it does in its own process (an early exit, files it writes, programs it 
    deck converted to, so a missing or extra slide scores 0.
 
 Every exit code of either step is the candidate's outcome and scores 0 with a `failure_kind`: `deck_recon:no_script`,
-`script_error` (the script exited non-zero, for any reason), `no_output` (it exited 0 without saving `output.pptx`),
+`script_error` (the script exited non-zero, for any reason), `no_output` (it exited 0 without saving `output.pptx` as a regular file),
 `deck_too_large`, `convert_error` (LibreOffice or poppler failed on the deck) and `timeout`. Only a sandbox or provider
 failure before a measurement is retried (`inconclusive_verification_retries`) and then masked (`mask_sample: true`,
 `verifier_error`). A failed sandbox stop keeps the measurement and is retried at shutdown.

@@ -14,11 +14,20 @@ no judge model.
    and height:
    - `html`: one page load with scripts on, driven over the DevTools pipe by `box/render_html.py`. After 5 s of
      virtual time the page is paused, captured, and read once by `box/vistext.js` in an isolated world, so page
-     scripts cannot change what the reader sees or what it reports. A text node counts only if at least half of its
-     box is inside the viewport and every clipping ancestor, its font is at least 6 px, it is not hidden or nearly
-     transparent, and its colour differs from the background behind it.
-   - `excalidraw`: the scene drawn by `@excalidraw/utils` `exportToCanvas`, fit to the canvas with a 20 px margin. The
-     visible text is the scene's text elements.
+     scripts cannot change what the reader sees or what it reports. A word is a candidate if its font is at least
+     6 px, it is not hidden, and at least half of its text node's box is inside the viewport and every clipping
+     ancestor.
+   - `excalidraw`: the scene drawn by `@excalidraw/utils` `exportToCanvas`, fit to the canvas with a 20 px margin. A
+     text element that lacks its measured `width`, `height` or `baseline` gets the value Excalidraw would store
+     (without a baseline, 0.1.2 draws no text). A text element is a candidate if it is not deleted, its opacity is at
+     least 10, and its font is at least 6 px after the fit.
+   - A candidate counts as visible text only if its glyphs show (`box/inkvis.js`). The page (its own scripts now
+     disabled) or the scene is drawn twice more, changing only the candidates: once with them hidden and once with each in its
+     own colour. A pixel shows a candidate's glyphs where the second drawing departs from the first towards that
+     candidate's colour, and where the real render differs from the first, so the real glyphs stand out from what is
+     behind them. An HTML word needs such pixels on at least 2 percent of its box. An Excalidraw text element needs
+     at least half of the pixels it draws when drawn alone. Text under other content (including other text), text in
+     its background's colour, and transparent text do not count.
 4. The score:
    - `visual`: the mean edge F0.5 between Sobel edge maps (1 px tolerance) at widths 640, 320 and 160, times a colour
      score (1 minus the mean CIELAB distance on a 32 px grid over 40). A blank, flat or blurred render scores about 0.
@@ -26,7 +35,8 @@ no judge model.
      the render and of the reference. A reference with fewer than `min_reference_words` words is scored on `visual`
      alone.
    - Paintings score `visual` alone (`painting_visual: edge`, the default), or with `painting_visual: flat_baseline`
-     0.5 colour plus 0.5 luma SSIM at three scales, each normalised so the painting's own flat mean colour scores 0.
+     0.5 colour plus 0.5 luma SSIM at three scales, each normalised so the painting's own flat mean colour scores 0
+     (a painting that is one flat colour keeps the raw scores, so an exact match scores 1).
 
 Measured failures score 0 with a `failure_kind`: `web_recon:no_answer` (no fenced block, or the generation ran out of
 budget), `answer_error` (the scene is not a JSON object with an `elements` list, or the Excalidraw export failed),

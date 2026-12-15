@@ -4,7 +4,10 @@
 protocol on a pipe (standard library only): the page's scripts run for 5 s of virtual time, then virtual time stops
 and the screenshot and the visible text are both read from that same page state. The text is measured by vistext.js
 in an isolated JavaScript world, so nothing the page defines or replaces (btoa, JSON, prototypes, globals) reaches the
-measurement or its serialization.
+measurement or its serialization. A candidate word counts only if its glyphs show: with the page's scripts disabled,
+the page is captured twice more, once with the candidate text hidden and once with each candidate element's text in
+its own colour, and a separate blank page counts, per word box, the pixels that change towards that colour
+(inkvis.js). Text under other content, including other text, has no such pixels.
   python3 -I render_html.py <headless_shell> <W> <H> <page.html> <out.png>
 Prints "TEXT <base64 of a JSON list of strings>". Exit codes: 0 rendered, 5 the browser gave no image."""
 
@@ -23,8 +26,11 @@ ARGS = [
     "--run-all-compositor-stages-before-draw", "--no-first-run", "--mute-audio", "--disable-background-networking",
     "--disable-extensions", "--remote-debugging-pipe",
 ]  # fmt: skip
+BOX = Path(__file__).parent
 VIRTUAL_TIME_MS = 5000
 DEADLINE_S = 60
+# A word shows if its own ink covers at least this share of its box (and at least 2 pixels).
+MIN_INK_SHARE = 0.02
 
 
 class DevTools:
@@ -68,6 +74,19 @@ class DevTools:
             self.events.append(self._receive())
 
 
+def evaluate(cdp: DevTools, session: str, expression: str, **params) -> object:
+    reply = cdp.send("Runtime.evaluate", {"expression": expression, "returnByValue": True, **params}, session)
+    if "exceptionDetails" in reply:
+        raise RuntimeError(f"measure failed: {reply['exceptionDetails'].get('text')}")
+    return reply.get("result", {}).get("value")
+
+
+def call(cdp: DevTools, session: str, name: str, *args: object) -> object:
+    """Await globalThis[name](*args) in the analysis page, arguments passed as JSON."""
+    expression = f"{name}({', '.join(json.dumps(a) for a in args)})"
+    return evaluate(cdp, session, expression, awaitPromise=True)
+
+
 def render(shell: str, width: int, height: int, page: Path, out: Path) -> list[str]:
     to_browser_r, to_browser_w = os.pipe()
     from_browser_r, from_browser_w = os.pipe()
@@ -93,13 +112,27 @@ def render(shell: str, width: int, height: int, page: Path, out: Path) -> list[s
         cdp.send("Emulation.setVirtualTimePolicy", budget, session)
         cdp.wait_for("Emulation.virtualTimeBudgetExpired")
         cdp.send("Emulation.setVirtualTimePolicy", {"policy": "pause"}, session)
-        shot = cdp.send("Page.captureScreenshot", {"format": "png"}, session)
-        out.write_bytes(base64.b64decode(shot["data"]))
+        real = cdp.send("Page.captureScreenshot", {"format": "png"}, session)["data"]
+        out.write_bytes(base64.b64decode(real))
         frame = cdp.send("Page.getFrameTree", {}, session)["frameTree"]["frame"]["id"]
         world = cdp.send("Page.createIsolatedWorld", {"frameId": frame, "worldName": "vistext"}, session)
-        expression = (Path(__file__).parent / "vistext.js").read_text()
-        params = {"expression": expression, "contextId": world["executionContextId"], "returnByValue": True}
-        value = cdp.send("Runtime.evaluate", params, session).get("result", {}).get("value")
+        context = {"contextId": world["executionContextId"]}
+        items = evaluate(cdp, session, (BOX / "vistext.js").read_text(), **context)
+        if not isinstance(items, list) or not items:
+            return []
+        # From here on no page script runs, so the page cannot react to the two captures below. The analysis runs in a
+        # fresh blank page that holds nothing of the candidate's.
+        cdp.send("Emulation.setScriptExecutionDisabled", {"value": True}, session)
+        target = cdp.send("Target.createTarget", {"url": "about:blank"})["targetId"]
+        page = cdp.send("Target.attachToTarget", {"targetId": target, "flatten": True})["sessionId"]
+        for name in ("inkvis.js", "htmlink.js"):
+            evaluate(cdp, page, (BOX / name).read_text())
+        evaluate(cdp, session, "__vt.paint(null)", **context)
+        bg = cdp.send("Page.captureScreenshot", {"format": "png"}, session)["data"]
+        colours = call(cdp, page, "pickColours", items, bg)
+        evaluate(cdp, session, f"__vt.paint({json.dumps(colours)})", **context)
+        ink = cdp.send("Page.captureScreenshot", {"format": "png"}, session)["data"]
+        value = call(cdp, page, "shownWords", items, colours, real, bg, ink, MIN_INK_SHARE)
         return [str(x) for x in value] if isinstance(value, list) else []
     finally:
         browser.kill()

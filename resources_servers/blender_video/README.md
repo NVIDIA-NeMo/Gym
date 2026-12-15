@@ -11,7 +11,11 @@ judge model.
 2. The policy replies with the script in a fenced `python` block. With `max_script_runs > 0` it may first call the
    `run_script` tool (see below).
 3. Build step, in a fresh sandbox: Blender runs headless `box/box_pre.py` (empty factory scene, 24 fps, frames 1-48),
-   then the candidate script, then `box/box_save.py`, which saves the scene.
+   then the candidate script, then `box/box_save.py`, which saves the scene. Blender runs as the unprivileged user
+   `nobody` (`setpriv --no-new-privs`), so the script cannot change the root-owned tools the server uses next, and
+   `timeout` sends SIGKILL 10 seconds after SIGTERM, so a script that ignores SIGTERM still ends inside the step. Root
+   then copies the saved scene, only if it is a regular file and at most `max_scene_bytes` + 1 bytes of it, into a
+   folder the script cannot reach, and the server downloads that copy.
 4. Render step, in a second fresh sandbox that never holds the candidate's code: Blender opens the saved scene with
    Python auto-execution disabled and runs `box/box_render.py`. It fixes every setting the reward depends on (Cycles
    on CPU, samples from the config, seed 0, Standard view transform, no motion blur, compositor or sequencer), deletes
@@ -24,7 +28,7 @@ judge model.
    (a flat reference), the part is scored unnormalised, so an exact match still scores 1.
 
 Every exit code of either step is a measured failure that scores 0 with a `failure_kind`: `blender_video:no_script`,
-`script_error` (the script raised or exited non-zero), `no_scene` (it exited 0 before the scene was saved),
+`script_error` (the script raised or exited non-zero), `no_scene` (no regular scene file was saved),
 `scene_too_large` (over `max_scene_bytes`), `no_camera`, `render_error` and `timeout`. Only a sandbox or provider
 failure before a measurement (an exec with no exit code) is retried (`inconclusive_verification_retries`) and then
 masked (`mask_sample: true`, `verifier_error`). A failed sandbox stop keeps the measurement and is retried at

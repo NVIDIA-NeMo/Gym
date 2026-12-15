@@ -4,6 +4,7 @@ import asyncio
 import base64
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -73,6 +74,20 @@ def test_task_data_validates_rows():
         TaskData.model_validate({"task": {**task, "mode": "svg"}})
 
 
+def test_example_instructions_describe_the_default_reward():
+    """Each example instruction states the reward the default config computes: the edge and colour visual score for
+    every domain, times the visible-word F1 for websites and diagrams only."""
+    assert wr.WebReconConfig.model_fields["painting_visual"].default == "edge"
+    lines = (Path(wr.__file__).parent / "data" / "example.jsonl").read_text().splitlines()
+    for row in map(json.loads, lines):
+        task = row["task"]
+        parts = [p for m in row["responses_create_params"]["input"] for p in m["content"] if p["type"] == "input_text"]
+        text = "".join(p["text"] for p in parts)
+        assert all(term in text for term in ("Sobel edge maps", "F0.5", "CIELAB")) and "SSIM" not in text
+        assert ("word F1" in text) == (task["domain"] != "painting"), task["task_id"]
+        assert text.endswith(f"size: {task['width']}x{task['height']}")
+
+
 def test_task_rejects_a_reference_outside_the_root():
     with pytest.raises(ValueError):
         wr.WebTask(task_id="t", source_split="example", domain="website", mode="html", width=W, height=H,
@@ -91,6 +106,14 @@ def test_reward_orders_exact_above_near_above_blank():
     assert 0.0 < text_f1(words(["Spring sale"]), ref_words) < 1.0
     assert text_f1(words(["lorem ipsum"]), ref_words) == 0.0
     assert text_f1(words([]), ref_words) == 0.0
+
+
+def test_flat_painting_reference_matched_exactly_scores_one():
+    for colour in ((1.0, 1.0, 1.0), (0.2, 0.4, 0.6)):
+        flat = np.broadcast_to(np.array(colour), (H, W, 3)).copy()
+        assert slide_reward(flat, flat) == pytest.approx(1.0)
+    flat = np.ones((H, W, 3))
+    assert slide_reward(flat, np.zeros((H, W, 3))) < 0.5
 
 
 class FakeSandbox:
@@ -285,8 +308,136 @@ def test_renderer_reads_text_from_the_screenshot_state_in_an_isolated_world(tmp_
         capture_output=True, text=True, timeout=180,
     )  # fmt: skip
     assert run.returncode == 0, run.stderr
-    assert wr.parse_text_line(run.stdout) == ["Visible words"]
+    assert wr.parse_text_line(run.stdout) == ["Visible", "words"]
     assert Image.open(tmp_path / "out.png").size == (320, 200)
+
+
+# Each covered word sits under something opaque drawn over it: a box, a canvas the page paints, a box that ignores the
+# pointer, glyphs of other text in the background's colour, and a box the page removes as soon as the text's style
+# changes. Text in its background's colour or fully transparent is not visible either. The visible words are drawn
+# plainly, through a transparent link layered over them, inside a dark translucent scrim, as gradient-clipped text, as
+# SVG text, and with only a text shadow.
+COVERED_PAGE = """<body style="margin:0;font:16px sans-serif">
+<p style="position:absolute;top:0;left:8px">boxcovered</p>
+<div style="position:absolute;top:0;left:0;width:300px;height:40px;background:#fff"></div>
+<p style="position:absolute;top:40px;left:8px">canvascovered</p><canvas id="c" width="300" height="40"
+ style="position:absolute;top:40px;left:0"></canvas>
+<p style="position:absolute;top:80px;left:8px">pointercovered</p>
+<div style="position:absolute;top:80px;left:0;width:300px;height:40px;background:#fff;pointer-events:none"></div>
+<p style="position:absolute;top:120px;left:8px">glyphcovered</p>
+<div style="position:absolute;top:110px;left:0;font-size:60px;line-height:1;color:#fff">&#9608;&#9608;&#9608;&#9608;&#9608;</div>
+<p id="t" style="position:absolute;top:180px;left:8px">scriptcovered</p>
+<div id="cover" style="position:absolute;top:180px;left:0;width:300px;height:40px;background:#fff"></div>
+<p style="position:absolute;top:220px;left:8px;color:#fff">samecolour</p>
+<p style="position:absolute;top:220px;left:150px;color:transparent">transparent</p>
+<p style="position:absolute;top:260px;left:8px">plainword</p>
+<p style="position:absolute;top:260px;left:150px">underglass</p>
+<a href="#" style="position:absolute;top:250px;left:0;width:300px;height:40px"></a>
+<div style="position:absolute;top:300px;left:0;width:300px;height:40px;background:rgba(0,0,0,0.6)">
+<p style="color:#fff;margin:8px">inscrim</p></div>
+<p style="position:absolute;top:340px;left:8px;background:linear-gradient(90deg,red,blue);
+ -webkit-background-clip:text;color:transparent;font-weight:bold">gradient</p>
+<svg style="position:absolute;top:340px;left:150px" width="150" height="40"><text x="0" y="30" fill="green">svgword</text></svg>
+<p style="position:absolute;top:380px;left:8px;color:transparent;text-shadow:0 0 0 #000">shadowonly</p>
+<script>
+const g = document.getElementById("c").getContext("2d"); g.fillStyle = "#fff"; g.fillRect(0, 0, 300, 40);
+const t = document.getElementById("t"), cover = document.getElementById("cover");
+const check = () => { if (getComputedStyle(t).webkitTextFillColor !== "rgb(0, 0, 0)") cover.remove(); };
+new MutationObserver(check).observe(document, {subtree: true, attributes: true});
+(function loop() { check(); requestAnimationFrame(loop); })();
+</script></body>"""
+
+
+@pytest.mark.skipif(not image_present(), reason="needs docker and the pinned Playwright image")
+def test_renderer_counts_only_words_whose_glyphs_show(tmp_path):
+    (tmp_path / "page.html").write_text(COVERED_PAGE)
+    box = Path(wr.__file__).with_name("box")
+    run = subprocess.run(
+        ["docker", "run", "--rm", "--network", "none", "-v", f"{box}:/opt/webbox:ro", "-v", f"{tmp_path}:/w", IMAGE,
+         "python3", "-I", "/opt/webbox/render_html.py", HEADLESS_SHELL, "320", "430", "/w/page.html", "/w/out.png"],
+        capture_output=True, text=True, timeout=180,
+    )  # fmt: skip
+    assert run.returncode == 0, run.stderr
+    shown = ["plainword", "underglass", "inscrim", "gradient", "svgword", "shadowonly"]
+    assert wr.parse_text_line(run.stdout) == shown
+
+
+def test_ink_count_attributes_pixels_to_the_glyphs_drawn_on_top():
+    """inkvis.js on synthetic captures: a word's pixels count where its ID colour shows over the background and its
+    real glyphs differ from that background. Nothing counts under a cover, under another text's glyphs, or where
+    the real text has the background's colour."""
+    if shutil.which("node") is None:
+        pytest.skip("needs node")
+    script = (
+        Path(wr.__file__).with_name("box").joinpath("inkvis.js").read_text()
+        + """
+const px = (rgb) => { const d = new Uint8ClampedArray(4 * 10 * 10); for (let i = 0; i < 100; i++) d.set([...rgb, 255], 4 * i); return d; };
+const white = px([255, 255, 255]), black = px([0, 0, 0]), own = [40, 200, 90], other = [200, 30, 220];
+const box = [0, 0, 10, 10];
+console.log(JSON.stringify({
+  shown: inkCount(white, px(own), black, 10, own, [], box),
+  covered: inkCount(white, white, white, 10, own, [], box),
+  underOtherText: inkCount(white, px(other), black, 10, own, [other], box),
+  backgroundColour: inkCount(white, px(own), white, 10, own, [], box),
+  colourFarFromWhite: idColour([255, 255, 255]).reduce((s, v) => s + (255 - v) ** 2, 0) >= 160 * 160,
+}));
+"""
+    )
+    done = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout) == {
+        "shown": 100, "covered": 0, "underOtherText": 0, "backgroundColour": 0, "colourFarFromWhite": True
+    }  # fmt: skip
+
+
+def built_archive() -> Path | None:
+    archive = os.environ.get("WEB_RECON_ARCHIVE")
+    return Path(archive) if archive and Path(archive).is_file() and image_present() else None
+
+
+def text_element(text: str, x: int, y: int, size: int = 28, colour: str = "#1e1e1e") -> dict:
+    return {
+        "type": "text", "id": f"t{x}_{y}", "x": x, "y": y, "width": round(size * 0.55 * len(text)),
+        "height": round(size * 1.25), "angle": 0, "strokeColor": colour, "backgroundColor": "transparent",
+        "fillStyle": "solid", "strokeWidth": 1, "strokeStyle": "solid", "roughness": 1, "opacity": 100,
+        "groupIds": [], "strokeSharpness": "sharp", "seed": 7 + x + y, "version": 1, "versionNonce": 1,
+        "isDeleted": False, "boundElements": None, "updated": 1, "link": None, "text": text, "originalText": text,
+        "fontSize": size, "fontFamily": 1, "textAlign": "left", "verticalAlign": "top", "baseline": round(size * 0.9),
+        "containerId": None,
+    }  # fmt: skip
+
+
+@pytest.mark.skipif(built_archive() is None, reason="needs docker, the Playwright image and a built web box archive")
+def test_excalidraw_counts_only_text_elements_whose_glyphs_show(tmp_path):
+    """A text element under an opaque rectangle, under background-coloured glyphs of another text element, or drawn
+    in the background's colour does not count. Text inside a filled shape does, and so does a text element without
+    its measured width, height and baseline, which the renderer measures as Excalidraw does."""
+    cover = {**text_element("x", 0, 0), "type": "rectangle", "id": "cover", "x": -10, "y": -10, "width": 220,
+             "height": 60, "strokeColor": "#ffffff", "backgroundColor": "#ffffff"}  # fmt: skip
+    shape = {**cover, "id": "shape", "y": 290, "strokeColor": "#1e1e1e", "backgroundColor": "#a5d8ff"}
+    elements = [
+        text_element("boxcovered", 0, 0), cover,
+        text_element("glyphcovered", 0, 100), text_element("\u2588\u2588\u2588\u2588\u2588", -20, 70, 80, "#ffffff"),
+        text_element("samecolour", 0, 200, colour="#ffffff"),
+        shape, text_element("inshape", 0, 300),
+        text_element("plain", 0, 400),
+        {k: v for k, v in text_element("unmeasured", 0, 480).items() if k not in ("width", "height", "baseline")},
+    ]  # fmt: skip
+    (tmp_path / "scene.json").write_text(
+        json.dumps({"elements": elements, "appState": {"viewBackgroundColor": "#ffffff"}})
+    )
+    subprocess.run(["tar", "-xzf", str(built_archive()), "-C", str(tmp_path)], check=True)
+    box = Path(wr.__file__).with_name("box")
+    for name in ("render.sh", "exwrap.html", "inkvis.js"):  # this tree's measure, the archive's bundle and fonts
+        shutil.copy(box / name, tmp_path / "webbox" / name)
+    run = subprocess.run(
+        ["docker", "run", "--rm", "--network", "none", "-v", f"{tmp_path / 'webbox'}:/opt/webbox:ro",
+         "-v", f"{tmp_path}:/w", "--entrypoint", "bash", IMAGE, "/opt/webbox/render.sh", "excalidraw", "512", "512",
+         "/w/scene.json", "/tmp/out.png"],
+        capture_output=True, text=True, timeout=300,
+    )  # fmt: skip
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert wr.parse_text_line(run.stdout) == ["inshape", "plain", "unmeasured"]
 
 
 def test_a_failed_stop_keeps_the_grade_and_is_retried_at_shutdown(monkeypatch, tmp_path):

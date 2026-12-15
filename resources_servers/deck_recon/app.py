@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any, ClassVar, Literal, NamedTuple
 
 from fastapi import FastAPI, Request
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 
 from nemo_gym.client import SESSION_ID_KEY
 from nemo_gym.config import get_global_config_dict
@@ -54,24 +54,45 @@ from resources_servers.deck_recon.task_data import DeckTask
 
 logger = logging.getLogger(__name__)
 # Every exit code of either box step measures the candidate and scores 0: the build step runs the candidate's own
-# script (124 when the in-box timeout fires, anything else a script_error), and the convert step runs LibreOffice and
-# poppler on the candidate's deck (124 timeout, anything else a convert_error). Only an exec that reports no exit
-# code, or a sandbox or provider error, is inconclusive.
-TIMEOUT_EXIT = 124
+# script (a timeout exit, anything else a script_error), and the convert step runs LibreOffice and poppler on the
+# candidate's deck (a timeout exit, anything else a convert_error). Only an exec that reports no exit code, or a
+# sandbox or provider error, is inconclusive.
+TIMEOUT_EXIT, KILLED_EXIT = 124, 137
+# `timeout` sends SIGTERM at the time limit and SIGKILL this many seconds later, so a script that ignores SIGTERM still
+# ends inside the exec and is measured, not lost to the provider's timeout.
+KILL_GRACE_S = 10
 CONVERT_TIMEOUT_S = 180
+# The candidate's script runs as nobody, with no way to gain privileges, in a working directory only it can write, so
+# it cannot change the root-owned tools and folder the deck copy uses. Setup also checks that the box can switch users.
+CANDIDATE = ["setpriv", "--reuid=65534", "--regid=65534", "--clear-groups", "--no-new-privs", "env", "HOME=/tmp"]
 LOG_TAIL_CHARS = 1500
 FENCE = re.compile(r"```(?:python|py)[^\S\n]*\n([\s\S]*?)\n[^\S\n]*```")
 UNPACK = "tar -xzf /workspace/deckbox.tgz -C /opt && rm /workspace/deckbox.tgz"
 # The build box gets the wheels candidate scripts import, the convert box LibreOffice, poppler and the fonts.
 BUILD_SETUP = (
     f"{UNPACK} && pip install -q --no-index --find-links /opt/deckbox/wheels python-pptx numpy >/tmp/pip.log 2>&1"
+    " && mkdir -p -m 700 /workspace/handoff && mkdir -p /workspace/out && chown 65534:65534 /workspace/out"
+    f" && {shlex.join(CANDIDATE)} true"
 )
 CONVERT_SETUP = f"{UNPACK} && dpkg -i /opt/deckbox/debs/*.deb >/tmp/dpkg.log 2>&1"
 CONVERT = (
-    f"mkdir -p r && timeout {CONVERT_TIMEOUT_S} sh -c 'soffice -env:UserInstallation=file:///tmp/lo --headless"
+    f"mkdir -p r && timeout -k {KILL_GRACE_S} {CONVERT_TIMEOUT_S} sh -c 'soffice -env:UserInstallation=file:///tmp/lo --headless"
     " --convert-to pdf --outdir r output.pptx >/dev/null 2>&1 && pdftoppm -png -scale-to-x 960 -scale-to-y 540"
     " r/output.pdf r/slide' && ls r"
 )
+
+
+def timed_out(return_code: int, seconds: float, limit: int) -> bool:
+    """Whether `timeout -k` ended the step: 124 after SIGTERM, 137 after the SIGKILL that follows the grace."""
+    return return_code == TIMEOUT_EXIT or (return_code == KILLED_EXIT and seconds >= limit)
+
+
+def copy_out(source: str, target: str, max_bytes: int) -> str:
+    """The root shell line that copies the candidate's artifact `source` to `target` in a root-only folder. It copies at
+    most `max_bytes` + 1 bytes, so a file over the limit is seen to be over it without being read in full, and exits
+    non-zero when `source` is not a regular file (missing, a directory, a link, a FIFO)."""
+    s, t = shlex.quote(source), shlex.quote(target)
+    return f"[ -f {s} ] && [ ! -L {s} ] && timeout 30 head -c {max_bytes + 1} {s} > {t}"
 
 
 def last_tool_script(output: list) -> str | None:
@@ -119,6 +140,12 @@ class DeckReconConfig(BaseResourcesServerConfig):
     verification_concurrency: int = Field(default=16, ge=1)
     # run_script tool calls allowed per episode (0: single-answer task, the tool only answers no_tries_left).
     max_script_runs: int = Field(default=0, ge=0, le=10)
+
+    @model_validator(mode="after")
+    def _exec_outlasts_the_steps(self) -> "DeckReconConfig":
+        if self.execution_timeout_s <= max(self.script_timeout_s, CONVERT_TIMEOUT_S) + KILL_GRACE_S:
+            raise ValueError("execution_timeout_s must exceed the script and convert time limits plus the kill grace")
+        return self
 
 
 class RunScriptRequest(BaseModel):
@@ -306,9 +333,11 @@ class DeckReconServer(SimpleResourcesServer):
                 logger.error("Sandbox stop failed again at shutdown: %r", error)
         await super().aclose_sandboxes()
 
-    async def _exec(self, sandbox: AsyncSandbox, command: str, step: str, timings: dict[str, float]):
+    async def _exec(
+        self, sandbox: AsyncSandbox, command: str, step: str, timings: dict[str, float], cwd: str = "/workspace"
+    ):
         t = time.monotonic()
-        result = await sandbox.exec(command, cwd="/workspace", timeout_s=self.config.execution_timeout_s)
+        result = await sandbox.exec(command, cwd=cwd, timeout_s=self.config.execution_timeout_s)
         timings[step] = round(time.monotonic() - t, 2)
         if result.error_type is not None or result.return_code is None:
             raise InconclusiveRender(f"The {step} step had no exit code ({result.error_type})")
@@ -318,26 +347,32 @@ class DeckReconServer(SimpleResourcesServer):
         """Run the script in one sandbox, then convert its saved deck in a second, fresh sandbox, downloading the first
         `keep` slide images into `out` and filling `timings` (seconds per box step). Raises InconclusiveRender."""
         async with self._box("build", {"/workspace/candidate.py": script}, BUILD_SETUP, timings) as box:
-            argv = ["timeout", str(self.config.script_timeout_s), "python", "/workspace/candidate.py"]
-            result = await self._exec(box, shlex.join(argv), "build", timings)
+            limit = self.config.script_timeout_s
+            argv = ["timeout", "-k", str(KILL_GRACE_S), str(limit), *CANDIDATE, "python", "/workspace/candidate.py"]
+            result = await self._exec(box, shlex.join(argv), "build", timings, cwd="/workspace/out")
             if result.return_code != 0:
                 tail = ((result.stderr or "") + (result.stdout or ""))[-LOG_TAIL_CHARS:]
-                if result.return_code == TIMEOUT_EXIT:
-                    return DeckOutcome("timeout", TIMEOUT_EXIT, "", 0, [])
+                if timed_out(result.return_code, timings["build"], limit):
+                    return DeckOutcome("timeout", result.return_code, "", 0, [])
                 return DeckOutcome("script_error", result.return_code, tail, 0, [])
-            size = await box.exec("stat -c %s /workspace/output.pptx", timeout_s=30)
-            if size.error_type is not None or size.return_code is None:
-                raise InconclusiveRender(f"Deck size check had no exit code ({size.error_type})")
-            if size.return_code != 0:
+            line = copy_out("/workspace/out/output.pptx", "/workspace/handoff/output.pptx", self.config.max_deck_bytes)
+            copy = await box.exec(line, timeout_s=60)
+            if copy.error_type is not None or copy.return_code is None:
+                raise InconclusiveRender(f"Deck copy had no exit code ({copy.error_type})")
+            if copy.return_code != 0:  # no regular output.pptx in the working directory
                 return DeckOutcome("no_output", 0, "", 0, [])
-            if int((size.stdout or "").strip()) > self.config.max_deck_bytes:
+            await box.download("/workspace/handoff/output.pptx", out / "output.pptx")
+            if (out / "output.pptx").stat().st_size > self.config.max_deck_bytes:
                 return DeckOutcome("deck_too_large", 0, "", 0, [])
-            await box.download("/workspace/output.pptx", out / "output.pptx")
         files = {"/workspace/output.pptx": (out / "output.pptx").read_bytes()}
         async with self._box("convert", files, CONVERT_SETUP, timings) as box:
             result = await self._exec(box, CONVERT, "convert", timings)
             if result.return_code != 0:
-                kind = "timeout" if result.return_code == TIMEOUT_EXIT else "convert_error"
+                kind = (
+                    "timeout"
+                    if timed_out(result.return_code, timings["convert"], CONVERT_TIMEOUT_S)
+                    else "convert_error"
+                )
                 return DeckOutcome(kind, result.return_code, "", 0, [])
             names = sorted(
                 (x for x in (result.stdout or "").split() if re.fullmatch(r"slide-\d+\.png", x)),

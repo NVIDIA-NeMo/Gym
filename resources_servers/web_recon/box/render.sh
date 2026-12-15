@@ -31,7 +31,7 @@ case $MODE in
     timeout 90 python3 -I $BOX/render_html.py "$HS" "$W" "$H" "$R/index.html" "$OUT" || exit 5
     exit 0 ;;
   excalidraw)
-    cp $BOX/exwrap.html $BOX/fonts.js $BOX/excalidraw-utils.min.js "$R/"
+    cp $BOX/exwrap.html $BOX/fonts.js $BOX/excalidraw-utils.min.js $BOX/inkvis.js "$R/"
     python3 -I -c 'import json, sys
 s = json.load(open(sys.argv[1]))
 assert isinstance(s, dict) and isinstance(s.get("elements"), list), "top-level object with an elements list required"

@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 import asyncio
 import hashlib
+import os
 import shutil
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -109,6 +111,8 @@ class FakeSandbox:
 
     plan: list = []
     scene_saved = True
+    scene = b"BLENDER-v405"
+    setup_code = 0
     boxes: list = []
     started = stopped = failed_stops = 0
 
@@ -121,10 +125,11 @@ class FakeSandbox:
         await asyncio.sleep(0)  # yield, as a real start does, so overlapping requests interleave
 
     async def exec(self, command, cwd=None, timeout_s=None):
-        self.commands.append(command)
-        if command.startswith("stat "):
-            ok = FakeSandbox.scene_saved
-            return SimpleNamespace(return_code=0 if ok else 1, error_type=None, stdout="4096\n" if ok else "")
+        self.commands.append((command, cwd))
+        if command == bv.BOX_SETUP:
+            return SimpleNamespace(return_code=FakeSandbox.setup_code, error_type=None, stdout="", stderr="")
+        if command.startswith("[ -f "):  # the root copy of the saved scene
+            return SimpleNamespace(return_code=0 if FakeSandbox.scene_saved else 1, error_type=None)
         if not command.startswith("timeout "):
             return SimpleNamespace(return_code=0, error_type=None, stdout="", stderr="")
         code, err = FakeSandbox.plan.pop(0)
@@ -138,7 +143,7 @@ class FakeSandbox:
         if name == "receipt.json":
             Path(local).write_text('{"objects": 3}')
         elif name == "scene.blend":
-            Path(local).write_bytes(b"BLENDER-v405")
+            Path(local).write_bytes(FakeSandbox.scene)
         else:
             shutil.copy(FIX / f"f{int(name[6:10]):04d}.png", local)
 
@@ -163,6 +168,7 @@ def make_server(monkeypatch, tmp_path):
     monkeypatch.setattr(bv, "resolve_provider_config", lambda p, g: {"opensandbox": {}})
     monkeypatch.setattr(bv, "create_provider", lambda config: FakeProvider())
     FakeSandbox.boxes, FakeSandbox.scene_saved, FakeSandbox.failed_stops = [], True, 0
+    FakeSandbox.scene, FakeSandbox.setup_code = b"BLENDER-v405", 0
     monkeypatch.setattr(bv, "resolve_provider_metadata", lambda p, g: {})
     root = tmp_path / "refs"
     (root / "clip").mkdir(parents=True)
@@ -284,6 +290,67 @@ def test_candidate_controlled_exits_are_measured_failures(monkeypatch, tmp_path,
     assert len(FakeSandbox.boxes) == 1 and FakeSandbox.plan == []  # nothing was rendered, nothing retried
 
 
+def test_candidate_code_runs_as_nobody_and_ends_within_the_exec(monkeypatch, tmp_path):
+    """The build step runs the candidate as an unprivileged user, so it cannot change the root tools and folder the scene
+    copy uses, and SIGKILLs it after the grace, so a script that ignores SIGTERM still ends before the exec does."""
+    server, task = make_server(monkeypatch, tmp_path)
+    FakeSandbox.plan = [(0, None), (0, None)]
+    assert run(server, body(task, "```python\nimport bpy\n```")).reward == pytest.approx(1.0)
+    build, render = FakeSandbox.boxes
+    (setup, _), (blender, cwd), (copy, _) = build.commands
+    assert setup == bv.BOX_SETUP and "chown 65534:65534 /workspace/out" in setup and "--no-new-privs" in setup
+    assert blender.startswith(
+        "timeout -k 10 180 setpriv --reuid=65534 --regid=65534 --clear-groups --no-new-privs env HOME=/tmp "
+        "/opt/blender/blender -b"
+    )
+    assert cwd == "/workspace/out" and copy.endswith("> /workspace/handoff/scene.blend")
+    assert render.commands[1][0].startswith("timeout -k 10 180 /opt/blender/blender -b")
+    assert server.config.execution_timeout_s > server.config.script_timeout_s + bv.KILL_GRACE_S
+    with pytest.raises(ValueError, match="kill grace"):
+        bv.BlenderVideoConfig(
+            name="b", host="127.0.0.1", port=1, entrypoint="app.py", reference_root=tmp_path, sandbox_provider="docker",
+            sandbox_image="img",
+            script_timeout_s=180, execution_timeout_s=185,
+        )  # fmt: skip
+
+
+def test_timeout_exits_after_sigterm_or_the_forced_kill():
+    assert bv.timed_out(124, 3.0, 180) and bv.timed_out(137, 190.2, 180)
+    assert not bv.timed_out(137, 2.0, 180) and not bv.timed_out(3, 500.0, 180)  # a SIGKILL before the limit
+
+
+def test_a_box_that_cannot_switch_users_is_inconclusive(monkeypatch, tmp_path):
+    server, task = make_server(monkeypatch, tmp_path)
+    FakeSandbox.setup_code, FakeSandbox.plan = 1, [(0, None), (0, None)]
+    r = run(server, body(task, "```python\nimport bpy\n```"))
+    assert r.mask_sample and r.reward == 0.0 and len(FakeSandbox.plan) == 2  # the script never ran
+
+
+@pytest.mark.parametrize("scene", ["dir", "link", "fifo", "missing"])
+def test_only_a_regular_scene_file_is_copied(tmp_path, scene):
+    """The real copy line: a directory, a link (even to a real file), a FIFO or nothing at the scene path exits
+    non-zero, which the server scores as no_scene, instead of failing the download or blocking."""
+    src, dst = tmp_path / "scene.blend", tmp_path / "copy.blend"
+    (tmp_path / "real.blend").write_bytes(b"BLENDER")
+    {"dir": src.mkdir, "link": lambda: src.symlink_to(tmp_path / "real.blend"), "fifo": lambda: os.mkfifo(src)}.get(
+        scene, lambda: None
+    )()
+    done = subprocess.run(["sh", "-c", bv.copy_out(str(src), str(dst), 1024)], timeout=20)
+    assert done.returncode != 0
+
+
+def test_the_scene_copy_is_bounded_and_an_oversized_scene_is_measured(monkeypatch, tmp_path):
+    src, dst = tmp_path / "scene.blend", tmp_path / "copy.blend"
+    src.write_bytes(b"B" * 5000)
+    assert subprocess.run(["sh", "-c", bv.copy_out(str(src), str(dst), 1024)]).returncode == 0
+    assert dst.read_bytes() == b"B" * 1025  # one byte over the limit is enough to see it, the rest is never read
+    server, task = make_server(monkeypatch, tmp_path)
+    FakeSandbox.plan, FakeSandbox.scene = [(0, None)], b"B" * ((1 << 20) + 1)
+    r = run(server, body(task, "```python\nimport bpy\n```"))
+    assert (r.failure_kind, r.reward, r.mask_sample) == ("blender_video:scene_too_large", 0.0, False)
+    assert len(FakeSandbox.boxes) == 1  # never rendered
+
+
 def test_frames_come_only_from_a_fresh_render_sandbox(monkeypatch, tmp_path):
     """A candidate that writes frame PNGs and exits cannot reach the graded frames: they are downloaded only from the
     second sandbox, which holds the saved scene and the trusted render script and never the candidate's code."""
@@ -297,7 +364,7 @@ def test_frames_come_only_from_a_fresh_render_sandbox(monkeypatch, tmp_path):
     assert build.downloads == ["scene.blend"] and render.downloads == ["receipt.json"] + [
         f"frame_{f:04d}.png" for f in FRAMES
     ]
-    blender = [c for c in render.commands if c.startswith("timeout ")]
+    blender = [c for c, _ in render.commands if c.startswith("timeout ")]
     assert len(blender) == 1 and "--disable-autoexec /workspace/scene.blend" in blender[0]
     assert "candidate.py" not in blender[0]
     for box in (build, render):

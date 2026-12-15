@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 import asyncio
 import hashlib
+import os
 import shutil
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -94,6 +96,8 @@ class FakeSandbox:
     plan: list = []
     pages: list = []
     deck_saved = True
+    deck = b"PK-deck"
+    setup_code = 0
     boxes: list = []
     started = stopped = failed_stops = 0
 
@@ -109,12 +113,12 @@ class FakeSandbox:
         pass
 
     async def exec(self, command, cwd=None, timeout_s=None):
-        self.commands.append(command)
-        if command.startswith("stat "):
-            ok = FakeSandbox.deck_saved
-            return SimpleNamespace(return_code=0 if ok else 1, error_type=None, stdout="4096\n" if ok else "")
+        self.commands.append((command, cwd))
+        if command.startswith("[ -f "):  # the root copy of the saved deck
+            return SimpleNamespace(return_code=0 if FakeSandbox.deck_saved else 1, error_type=None)
         if "candidate.py" not in command and "soffice" not in command:  # archive setup
-            return SimpleNamespace(return_code=0, error_type=None, stdout="", stderr="")
+            code = FakeSandbox.setup_code if command == dr.BUILD_SETUP else 0
+            return SimpleNamespace(return_code=code, error_type=None, stdout="", stderr="")
         code, err = FakeSandbox.plan.pop(0)
         stdout = "\n".join(FakeSandbox.pages) if "soffice" in command and code == 0 else ""
         stderr = "Traceback (most recent call last):\nKeyError: 'layout'\n" if "candidate.py" in command else ""
@@ -124,7 +128,7 @@ class FakeSandbox:
         name = Path(remote).name
         self.downloads.append(name)
         if name == "output.pptx":
-            Path(local).write_bytes(b"PK-deck")
+            Path(local).write_bytes(FakeSandbox.deck)
         else:
             shutil.copy(FIX / f"slide-{min(int(name[6:-4]), 2)}.png", local)
 
@@ -148,9 +152,9 @@ def make_server(monkeypatch, tmp_path):
     monkeypatch.setattr(dr, "resolve_provider_metadata", lambda p, g: {})
     monkeypatch.setattr(dr, "observe_programmatic_grading", lambda f: f())
     monkeypatch.setattr(dr, "DeckReconResponse", FakeResponse)
-    FakeSandbox.boxes, FakeSandbox.deck_saved, FakeSandbox.failed_stops = [], True, 0
+    FakeSandbox.boxes, FakeSandbox.deck_saved, FakeSandbox.failed_stops, FakeSandbox.deck = [], True, 0, b"PK-deck"
     FakeSandbox.pages = ["slide-2.png", "slide-1.png"]
-    FakeSandbox.started = FakeSandbox.stopped = 0
+    FakeSandbox.started = FakeSandbox.stopped = FakeSandbox.setup_code = 0
     root = tmp_path / "refs"
     (root / "deck").mkdir(parents=True)
     for i in (1, 2):
@@ -233,6 +237,65 @@ def test_candidate_controlled_exits_are_measured_failures(monkeypatch, tmp_path,
     assert len(FakeSandbox.boxes) == 1 and FakeSandbox.plan == []  # nothing was converted, nothing retried
 
 
+def test_candidate_code_runs_as_nobody_and_ends_within_the_exec(monkeypatch, tmp_path):
+    """The build step runs the script as an unprivileged user in a folder only it can write, so it cannot change the
+    root tools and folder the deck copy uses, and both steps SIGKILL after the grace, so a process that ignores
+    SIGTERM still ends before the exec does."""
+    server, task = make_server(monkeypatch, tmp_path)
+    FakeSandbox.plan = [(0, None), (0, None)]
+    assert run(server, body(task, CODE)).reward == pytest.approx(1.0)
+    build, convert = FakeSandbox.boxes
+    (setup, _), (script, cwd), (copy, _) = build.commands
+    assert setup == dr.BUILD_SETUP and "chown 65534:65534 /workspace/out" in setup and "--no-new-privs" in setup
+    assert script == (
+        "timeout -k 10 120 setpriv --reuid=65534 --regid=65534 --clear-groups --no-new-privs env HOME=/tmp "
+        "python /workspace/candidate.py"
+    )
+    assert cwd == "/workspace/out" and copy.endswith("> /workspace/handoff/output.pptx")
+    assert "timeout -k 10 180 sh -c 'soffice" in convert.commands[1][0]
+    with pytest.raises(ValueError, match="kill grace"):
+        dr.DeckReconConfig(
+            name="d", host="127.0.0.1", port=1, entrypoint="app.py", reference_root=tmp_path, sandbox_provider="docker",
+            sandbox_image="img", deck_archive=tmp_path, script_timeout_s=120, execution_timeout_s=190,
+        )  # fmt: skip
+
+
+def test_timeout_exits_after_sigterm_or_the_forced_kill():
+    assert dr.timed_out(124, 3.0, 120) and dr.timed_out(137, 130.2, 120)
+    assert not dr.timed_out(137, 2.0, 120) and not dr.timed_out(1, 500.0, 120)  # a SIGKILL before the limit
+
+
+def test_a_box_that_cannot_switch_users_is_inconclusive(monkeypatch, tmp_path):
+    server, task = make_server(monkeypatch, tmp_path)
+    FakeSandbox.setup_code, FakeSandbox.plan = 1, [(0, None), (0, None)]
+    r = run(server, body(task, CODE))
+    assert r.mask_sample and r.reward == 0.0 and len(FakeSandbox.plan) == 2  # the script never ran
+
+
+@pytest.mark.parametrize("deck", ["dir", "link", "fifo", "missing"])
+def test_only_a_regular_deck_file_is_copied(tmp_path, deck):
+    """The real copy line: a directory, a link (even to a real file), a FIFO or nothing at the deck path exits
+    non-zero, which the server scores as no_output, instead of failing the download or blocking."""
+    src, dst = tmp_path / "output.pptx", tmp_path / "copy.pptx"
+    (tmp_path / "real.pptx").write_bytes(b"PK")
+    {"dir": src.mkdir, "link": lambda: src.symlink_to(tmp_path / "real.pptx"), "fifo": lambda: os.mkfifo(src)}.get(
+        deck, lambda: None
+    )()
+    assert subprocess.run(["sh", "-c", dr.copy_out(str(src), str(dst), 1024)], timeout=20).returncode != 0
+
+
+def test_the_deck_copy_is_bounded_and_an_oversized_deck_is_measured(monkeypatch, tmp_path):
+    src, dst = tmp_path / "output.pptx", tmp_path / "copy.pptx"
+    src.write_bytes(b"P" * 5000)
+    assert subprocess.run(["sh", "-c", dr.copy_out(str(src), str(dst), 1024)]).returncode == 0
+    assert dst.read_bytes() == b"P" * 1025  # one byte over the limit is enough to see it, the rest is never read
+    server, task = make_server(monkeypatch, tmp_path)
+    FakeSandbox.plan, FakeSandbox.deck = [(0, None)], b"P" * ((1 << 20) + 1)
+    r = run(server, body(task, CODE))
+    assert (r.failure_kind, r.reward, r.mask_sample) == ("deck_recon:deck_too_large", 0.0, False)
+    assert len(FakeSandbox.boxes) == 1  # never converted
+
+
 def test_slides_come_only_from_a_fresh_convert_sandbox(monkeypatch, tmp_path):
     """A script that replaces soffice or pdftoppm, or writes slide images itself, cannot reach the graded slides: they
     come only from the second sandbox, which holds the saved deck and never the candidate's code."""
@@ -244,8 +307,8 @@ def test_slides_come_only_from_a_fresh_convert_sandbox(monkeypatch, tmp_path):
     assert "/workspace/candidate.py" in build.spec.files and "/workspace/candidate.py" not in convert.spec.files
     assert convert.spec.files == {"/workspace/output.pptx": b"PK-deck"}
     assert build.downloads == ["output.pptx"] and convert.downloads == ["slide-1.png", "slide-2.png"]
-    assert not any("candidate.py" in c for c in convert.commands)
-    assert any("dpkg -i" in c for c in convert.commands) and not any("dpkg -i" in c for c in build.commands)
+    assert not any("candidate.py" in c for c, _ in convert.commands)
+    assert any("dpkg -i" in c for c, _ in convert.commands) and not any("dpkg -i" in c for c, _ in build.commands)
     for box in (build, convert):
         assert box.spec.provider_options == {"network_policy": {"rule": "no_network", "hosts": []}}
 

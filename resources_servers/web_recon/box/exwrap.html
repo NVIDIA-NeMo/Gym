@@ -4,9 +4,11 @@
 <!-- Excalidraw scene renderer (also dumps the visible text elements into #txt): @excalidraw/utils 0.1.2 (MIT) exportToCanvas, drawn to fit the window with a 20 px margin.
      Fonts Virgil and Cascadia from the @excalidraw/utils 0.1.8 package assets (OFL). scene.js sets window.SCENE. -->
 <style>html,body{margin:0;padding:0;background:#fff;overflow:hidden}#out{position:absolute;left:0;top:0}#status{position:absolute;left:0;top:0}</style>
-<script src="fonts.js"></script><script src="excalidraw-utils.min.js"></script><script src="scene.js"></script></head>
+<script src="fonts.js"></script><script src="excalidraw-utils.min.js"></script><script src="inkvis.js"></script><script src="scene.js"></script></head>
 <body><div id="status">PENDING</div><pre id="png" hidden></pre><pre id="txt" hidden></pre><canvas id="out"></canvas>
 <script>
+// Text elements measured for the text term, at most this many; the rest do not count.
+const MAX_TEXT = 150;
 (async () => {
   const status = document.getElementById("status");
   try {
@@ -16,11 +18,28 @@
       document.fonts.add(face);
     }
     const s = window.SCENE;
+    // @excalidraw/utils 0.1.2 draws a text element from its measured width, height and baseline and does not fill
+    // them in: a text element without a baseline draws nothing. A missing one gets the value Excalidraw's editor
+    // would store, measured the same way (a 1 px inline block after the text marks the baseline).
+    const FAMILY = { 1: "Virgil", 2: "Helvetica", 3: "Cascadia" };
+    for (const e of s.elements) {
+      if (!e || e.type !== "text" || ["width", "height", "baseline"].every((f) => Number.isFinite(e[f]))) continue;
+      const line = document.createElement("div"), mark = document.createElement("span");
+      line.style.cssText = `position:absolute;white-space:pre;font:${e.fontSize}px ${FAMILY[e.fontFamily]}, Segoe UI Emoji`;
+      line.innerText = String(e.text ?? "").split("\n").map((t) => t || " ").join("\n");
+      mark.style.cssText = "display:inline-block;overflow:hidden;width:1px;height:1px";
+      line.appendChild(mark);
+      document.body.appendChild(line);
+      const measured = { width: line.offsetWidth, height: line.offsetHeight, baseline: mark.offsetTop + mark.offsetHeight };
+      line.remove();
+      for (const f in measured) if (!Number.isFinite(e[f])) e[f] = measured[f];
+    }
     const bg = (s.appState && s.appState.viewBackgroundColor) || "#ffffff";
-    const src = await ExcalidrawUtils.exportToCanvas({
-      elements: s.elements, files: s.files || null,
+    const draw = (elements) => ExcalidrawUtils.exportToCanvas({
+      elements, files: s.files || null,
       appState: { ...(s.appState || {}), exportBackground: true, viewBackgroundColor: bg },
     });
+    const src = await draw(s.elements);
     const W = window.innerWidth, H = window.innerHeight, c = document.getElementById("out");
     c.width = W; c.height = H;
     const g = c.getContext("2d");
@@ -28,17 +47,52 @@
     const k = Math.min((W - 40) / src.width, (H - 40) / src.height);
     const w = src.width * k, h = src.height * k;
     g.drawImage(src, (W - w) / 2, (H - h) / 2, w, h);
-    // Visible text (reward text term): text elements not deleted, opacity >= 10, drawn font >= 6 px after the fit
-    // scale, stroke colour not transparent and not within 24 per channel of the background.
+    // Visible text (reward text term): text elements not deleted, opacity >= 10 and drawn font >= 6 px after the fit
+    // scale, whose glyphs show (inkvis.js). The scene is drawn again with those elements hidden (bg), each alone in a
+    // contrasting colour (its own ink), and all in their own ID colours (ink). An element counts if at least half of
+    // the ink it draws alone shows in the scene and differs there from what is behind it, so text under other
+    // elements or in its background's colour does not count. All drawings share the scene bounds, so pixels line up.
+    const pixels = (canvas) => canvas.getContext("2d").getImageData(0, 0, canvas.width, canvas.height).data;
+    const rgb = (v) => `rgb(${v.join(",")})`;
     const hex = (v) => { const m = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(v || ""); if (!m) return null;
-      const h = m[1].length === 3 ? m[1].replace(/./g, "$&$&") : m[1]; return [0, 2, 4].map((i) => parseInt(h.substr(i, 2), 16)); };
-    const bgc = hex(bg) || [255, 255, 255], words = [];
-    for (const e of s.elements) {
-      if (!e || e.type !== "text" || e.isDeleted || (e.opacity ?? 100) < 10 || (e.fontSize || 20) * k < 6) continue;
-      if (!e.strokeColor || e.strokeColor === "transparent") continue;
-      const fc = hex(e.strokeColor);
-      if (fc && Math.max(...fc.map((v, i) => Math.abs(v - bgc[i]))) < 24) continue;
-      words.push(String(e.text || ""));
+      const x = m[1].length === 3 ? m[1].replace(/./g, "$&$&") : m[1]; return [0, 2, 4].map((i) => parseInt(x.substr(i, 2), 16)); };
+    const texts = [];
+    s.elements.forEach((e, i) => {
+      if (e && e.type === "text" && !e.isDeleted && (e.opacity ?? 100) >= 10 && (e.fontSize || 20) * k >= 6) texts.push(i);
+    });
+    texts.splice(MAX_TEXT);
+    const measured = new Set(texts), words = [];
+    if (texts.length) {
+      const X = src.width, Y = src.height, real = pixels(src);
+      const back = pixels(await draw(s.elements.map((e, i) => (measured.has(i) ? { ...e, opacity: 0 } : e))));
+      const blank = pixels(await draw(s.elements.map((e) => ({ ...e, opacity: 0 }))));
+      const soloColour = idColour(hex(bg));
+      const solo = [], boxes = [], colours = [];
+      for (const j of texts) {
+        const alone = pixels(await draw(s.elements.map((e, i) =>
+          (i === j ? { ...e, opacity: 100, strokeColor: rgb(soloColour) } : { ...e, opacity: 0 }))));
+        solo.push(inkCount(blank, alone, alone, X, soloColour, [], [0, 0, X, Y]));
+        const box = [X, Y, 0, 0], mean = [0, 0, 0];
+        let n = 0;
+        for (let y = 0, p = 0; y < Y; y++) {
+          for (let x = 0; x < X; x++, p += 4) {
+            if (Math.abs(alone[p] - blank[p]) + Math.abs(alone[p + 1] - blank[p + 1]) + Math.abs(alone[p + 2] - blank[p + 2]) < 24) continue;
+            box[0] = Math.min(box[0], x); box[1] = Math.min(box[1], y); box[2] = Math.max(box[2], x + 1); box[3] = Math.max(box[3], y + 1);
+            mean[0] += back[p]; mean[1] += back[p + 1]; mean[2] += back[p + 2]; n++;
+          }
+        }
+        boxes.push(box);
+        colours.push(idColour(n ? mean.map((v) => v / n) : hex(bg)));
+      }
+      const order = new Map(texts.map((j, m) => [j, m]));
+      const ink = pixels(await draw(s.elements.map((e, i) =>
+        (measured.has(i) ? { ...e, opacity: 100, strokeColor: rgb(colours[order.get(i)]) } : e))));
+      const hits = (u, v) => u[0] < v[2] && v[0] < u[2] && u[1] < v[3] && v[1] < u[3];
+      texts.forEach((j, m) => {
+        if (solo[m] < 2) return;
+        const others = colours.filter((_, o) => o !== m && hits(boxes[o], boxes[m]));
+        if (inkCount(back, ink, real, X, colours[m], others, boxes[m]) >= 0.5 * solo[m]) words.push(String(s.elements[j].text || ""));
+      });
     }
     document.getElementById("txt").textContent = btoa(unescape(encodeURIComponent(JSON.stringify(words))));
     // The image travels in the dumped DOM, so status and pixels come from one browser run (no second-run race).

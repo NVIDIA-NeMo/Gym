@@ -1,31 +1,15 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 // Visible-text measure for the web render box, evaluated by render_html.py in an isolated world on the paused page the
-// screenshot was taken from. Counts a text node only if a viewer can see it in the W x H screenshot: at least half of
-// its box inside the viewport and inside every clipping ancestor, font >= 6 px, not hidden, opacity >= 0.1, text
-// colour alpha >= 0.1 and not within 24 per channel of the nearest opaque background colour (a background image counts
-// as unknown, so the text counts). The expression's value is the list of visible text node strings.
+// screenshot was taken from. A text node is a candidate if it is not hidden, its font is at least 6 px, and at least
+// half of its box is inside the viewport and inside every clipping ancestor. Its words then count only if their glyphs
+// show in the screenshot and differ from what is behind them (htmlink.js, inkvis.js), so text under other content,
+// transparent text and text in its background's colour do not count. The expression's value is the candidates grouped
+// by element: [{words: [{w: word, rects: [[x0, y0, x1, y1], ...]}]}]. It also keeps globalThis.__vt.paint(colours),
+// which hides the candidates' glyphs (null) or fills each element's with its colour ([[r, g, b], ...]).
 (function () {
-  function rgba(c) {
-    const m = /rgba?\(([^)]+)\)/.exec(c || "");
-    if (!m) return null;
-    const p = m[1].split(",").map(parseFloat);
-    return [p[0], p[1], p[2], p.length > 3 ? p[3] : 1];
-  }
-  function background(el) {
-    for (let e = el; e; e = e.parentElement) {
-      const cs = getComputedStyle(e);
-      if (cs.backgroundImage && cs.backgroundImage !== "none") return null;
-      const c = rgba(cs.backgroundColor);
-      if (c && c[3] > 0.5) return c;
-    }
-    return [255, 255, 255, 1];
-  }
-  function opacity(el) {
-    let o = 1;
-    for (let e = el; e; e = e.parentElement) o *= parseFloat(getComputedStyle(e).opacity || "1");
-    return o;
-  }
+  const MAX_WORDS = 5000;
+  const SVG = "http://www.w3.org/2000/svg";
   function visibleArea(el, r, W, H) {
     let x0 = Math.max(r.left, 0), y0 = Math.max(r.top, 0), x1 = Math.min(r.right, W), y1 = Math.min(r.bottom, H);
     for (let e = el; e && e !== document.documentElement; e = e.parentElement) {
@@ -37,31 +21,68 @@
     }
     return Math.max(0, x1 - x0) * Math.max(0, y1 - y0);
   }
-  function dump() {
-    const W = window.innerWidth, H = window.innerHeight, out = [];
-    const root = document.body || document.documentElement;
-    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-    let n;
-    while ((n = walker.nextNode())) {
-      const t = n.nodeValue;
-      const el = n.parentElement;
-      if (!t || !t.trim() || !el || /^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE|TITLE)$/.test(el.tagName)) continue;
-      const cs = getComputedStyle(el);
-      if (cs.visibility !== "visible" || parseFloat(cs.fontSize) < 6 || opacity(el) < 0.1) continue;
-      const fill = rgba(cs.webkitTextFillColor) || rgba(cs.color);
-      const clipText = /text/.test(cs.webkitBackgroundClip || cs.backgroundClip || "");
-      if (!fill || (fill[3] < 0.1 && !clipText)) continue;
-      const bg = background(el);
-      if (bg && !clipText && Math.max(Math.abs(fill[0] - bg[0]), Math.abs(fill[1] - bg[1]), Math.abs(fill[2] - bg[2])) < 24) continue;
+  function wordRects(node, W, H) {  // each whitespace-separated word of the node with its boxes, clipped to the window
+    const out = [], re = /\S+/g, t = node.nodeValue;
+    let m;
+    while ((m = re.exec(t))) {
       const range = document.createRange();
-      range.selectNodeContents(n);
-      const rects = Array.from(range.getClientRects()).filter((r) => r.width > 0 && r.height > 0);
-      if (!rects.length) continue;
-      const area = rects.reduce((s, r) => s + r.width * r.height, 0);
-      if (rects.reduce((s, r) => s + visibleArea(el, r, W, H), 0) < 0.5 * area) continue;
-      out.push(t);
+      range.setStart(node, m.index);
+      range.setEnd(node, m.index + m[0].length);
+      const rects = Array.from(range.getClientRects())
+        .map((q) => [Math.max(0, Math.floor(q.left)), Math.max(0, Math.floor(q.top)),
+                     Math.min(W, Math.ceil(q.right)), Math.min(H, Math.ceil(q.bottom))])
+        .filter((q) => q[2] > q[0] && q[3] > q[1]);
+      if (rects.length) out.push({ w: m[0], rects });
     }
     return out;
   }
-  return dump();
+  const W = window.innerWidth, H = window.innerHeight, items = new Map();
+  const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT);
+  let n, count = 0;
+  while ((n = walker.nextNode()) && count < MAX_WORDS) {
+    const t = n.nodeValue;
+    const el = n.parentElement;
+    if (!t || !t.trim() || !el || /^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE|TITLE)$/.test(el.tagName)) continue;
+    const cs = getComputedStyle(el);
+    if (cs.visibility !== "visible" || parseFloat(cs.fontSize) < 6) continue;
+    const range = document.createRange();
+    range.selectNodeContents(n);
+    const rects = Array.from(range.getClientRects()).filter((r) => r.width > 0 && r.height > 0);
+    if (!rects.length) continue;
+    const area = rects.reduce((s, r) => s + r.width * r.height, 0);
+    if (rects.reduce((s, r) => s + visibleArea(el, r, W, H), 0) < 0.5 * area) continue;
+    const words = wordRects(n, W, H).slice(0, MAX_WORDS - count);
+    count += words.length;
+    if (!items.has(el)) items.set(el, { clip: /text/.test(cs.webkitBackgroundClip || cs.backgroundClip || ""), words: [] });
+    items.get(el).words.push(...words);
+  }
+  // Only the fill of the candidates' glyphs differs between paints. Their shadows, strokes, decorations and
+  // glyph-clipped backgrounds are off in every paint, and every other element inside a candidate keeps its own computed
+  // fill instead of inheriting the candidate's.
+  const pins = [];
+  for (const el of items.keys()) {
+    for (const d of el.querySelectorAll("*")) {
+      if (!items.has(d)) pins.push([d, getComputedStyle(d).webkitTextFillColor, getComputedStyle(d).fill]);
+    }
+  }
+  const set = (el, name, value) => el.style.setProperty(name, value, "important");
+  globalThis.__vt = {
+    paint(colours) {
+      for (const [d, fill, svgFill] of pins) {
+        set(d, "-webkit-text-fill-color", fill);
+        if (d.namespaceURI === SVG) set(d, "fill", svgFill);
+      }
+      let j = 0;
+      for (const [el, item] of items) {
+        const c = colours ? `rgb(${colours[j].join(",")})` : "transparent";
+        j++;
+        set(el, "text-shadow", "none");
+        for (const p of ["-webkit-text-stroke-color", "text-decoration-color", "text-emphasis-color"]) set(el, p, "transparent");
+        set(el, "-webkit-text-fill-color", c);
+        if (el.namespaceURI === SVG) { set(el, "fill", c); set(el, "stroke", "transparent"); }
+        if (item.clip) { set(el, "background-image", "none"); set(el, "background-color", "transparent"); }
+      }
+    },
+  };
+  return Array.from(items.values(), (item) => ({ words: item.words }));
 })();

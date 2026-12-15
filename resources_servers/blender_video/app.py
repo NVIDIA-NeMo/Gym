@@ -23,7 +23,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, ClassVar, Literal, NamedTuple
 
 from fastapi import FastAPI, Request
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 
 from nemo_gym.client import SESSION_ID_KEY
 from nemo_gym.config import get_global_config_dict
@@ -54,15 +54,37 @@ from resources_servers.blender_video.task_data import ShotTask
 logger = logging.getLogger(__name__)
 BOX = Path(__file__).with_name("box")
 # Every exit code of either box step measures the candidate and scores 0: the build step runs the candidate's own code
-# (exit 3 when the script raises, 124 when the in-box timeout fires, anything else the script chose), and the render
-# step runs on the candidate's scene (4 no camera, 124 timeout, anything else a failed render). Only an exec that
-# reports no exit code, or a sandbox or provider error, is inconclusive.
-TIMEOUT_EXIT = 124
-RENDER_FAILURES = {4: "no_camera", TIMEOUT_EXIT: "timeout"}
+# (exit 3 when the script raises, a timeout exit, anything else the script chose), and the render step runs on the
+# candidate's scene (4 no camera, a timeout exit, anything else a failed render). Only an exec that reports no exit
+# code, or a sandbox or provider error, is inconclusive.
+TIMEOUT_EXIT, KILLED_EXIT = 124, 137
+# `timeout` sends SIGTERM at the time limit and SIGKILL this many seconds later, so a script that ignores SIGTERM still
+# ends inside the exec and is measured, not lost to the provider's timeout.
+KILL_GRACE_S = 10
+# The candidate's code runs as nobody, with no way to gain privileges, so it cannot change the root-owned tools and
+# folders the steps after it use. The setup line also checks that this box can switch users at all.
+CANDIDATE = ["setpriv", "--reuid=65534", "--regid=65534", "--clear-groups", "--no-new-privs", "env", "HOME=/tmp"]
+BOX_SETUP = (
+    "mkdir -p -m 700 /workspace/handoff && mkdir -p /workspace/out && chown 65534:65534 /workspace/out"
+    f" && {shlex.join(CANDIDATE)} true"
+)
 LOG_TAIL_CHARS = 1500  # end of the Blender output kept on a measured failure (the Python traceback)
 FENCE = re.compile(r"```(?:python|py)[^\S\n]*\n([\s\S]*?)\n[^\S\n]*```")
 # run_script check render: frame 1 (the first matched frame of every shot) at a small size with 1 sample.
 TOOL_FRAMES, TOOL_WIDTH, TOOL_HEIGHT, TOOL_SAMPLES = [1], 128, 72, 1
+
+
+def timed_out(return_code: int, seconds: float, limit: int) -> bool:
+    """Whether `timeout -k` ended the step: 124 after SIGTERM, 137 after the SIGKILL that follows the grace."""
+    return return_code == TIMEOUT_EXIT or (return_code == KILLED_EXIT and seconds >= limit)
+
+
+def copy_out(source: str, target: str, max_bytes: int) -> str:
+    """The root shell line that copies the candidate's artifact `source` to `target` in a root-only folder. It copies at
+    most `max_bytes` + 1 bytes, so a file over the limit is seen to be over it without being read in full, and exits
+    non-zero when `source` is not a regular file (missing, a directory, a link, a FIFO)."""
+    s, t = shlex.quote(source), shlex.quote(target)
+    return f"[ -f {s} ] && [ ! -L {s} ] && timeout 30 head -c {max_bytes + 1} {s} > {t}"
 
 
 def last_tool_script(output: list) -> str | None:
@@ -115,6 +137,12 @@ class BlenderVideoConfig(BaseResourcesServerConfig):
     verification_concurrency: int = Field(default=16, ge=1)
     # run_script tool calls allowed per episode (0: single-answer task, the tool only answers no_tries_left).
     max_script_runs: int = Field(default=0, ge=0, le=10)
+
+    @model_validator(mode="after")
+    def _exec_outlasts_the_script(self) -> "BlenderVideoConfig":
+        if self.execution_timeout_s <= self.script_timeout_s + KILL_GRACE_S:
+            raise ValueError("execution_timeout_s must exceed script_timeout_s plus the kill grace")
+        return self
 
 
 class RunScriptRequest(BaseModel):
@@ -281,7 +309,9 @@ class BlenderVideoServer(SimpleResourcesServer):
                 timings[f"{step}_blender"] = round(time.monotonic() - t, 2)
                 if unpack.error_type is not None or unpack.return_code != 0:
                     raise InconclusiveRender("Blender archive did not unpack in the sandbox")
-            await sandbox.exec("mkdir -p /workspace/out", timeout_s=30)
+            setup = await sandbox.exec(BOX_SETUP, timeout_s=30)
+            if setup.error_type is not None or setup.return_code != 0:
+                raise InconclusiveRender("The sandbox cannot run the script as an unprivileged user")
             yield sandbox
         except InconclusiveRender:
             raise
@@ -307,9 +337,11 @@ class BlenderVideoServer(SimpleResourcesServer):
                 logger.error("Sandbox stop failed again at shutdown: %r", error)
         await super().aclose_sandboxes()
 
-    async def _exec(self, sandbox: AsyncSandbox, argv: list[str], step: str, timings: dict[str, float]):
+    async def _exec(
+        self, sandbox: AsyncSandbox, argv: list[str], step: str, timings: dict[str, float], cwd: str = "/workspace"
+    ):
         t = time.monotonic()
-        result = await sandbox.exec(shlex.join(argv), cwd="/workspace", timeout_s=self.config.execution_timeout_s)
+        result = await sandbox.exec(shlex.join(argv), cwd=cwd, timeout_s=self.config.execution_timeout_s)
         timings[step] = round(time.monotonic() - t, 2)
         if result.error_type is not None or result.return_code is None:
             raise InconclusiveRender(f"The {step} step had no exit code ({result.error_type})")
@@ -327,31 +359,35 @@ class BlenderVideoServer(SimpleResourcesServer):
     ) -> BoxOutcome:
         """Build the candidate's scene in one sandbox, then render the saved scene in a second, fresh sandbox into
         `out`, filling `timings` (seconds per box step). Raises InconclusiveRender."""
-        blender, limit = self.config.blender_path, str(self.config.script_timeout_s)
+        blender, limit = self.config.blender_path, self.config.script_timeout_s
+        timeout = ["timeout", "-k", str(KILL_GRACE_S), str(limit)]
         build_files = {f"/workspace/{n}": (BOX / n).read_text() for n in ("box_pre.py", "box_save.py")}
         async with self._box("build", build_files | {"/workspace/candidate.py": script}, timings) as box:
             argv = [
-                "timeout", limit, blender, "-b", "--factory-startup", "--python-exit-code", "3",
+                *timeout, *CANDIDATE, blender, "-b", "--factory-startup", "--python-exit-code", "3",
                 "-P", "/workspace/box_pre.py", "-P", "/workspace/candidate.py", "-P", "/workspace/box_save.py",
             ]  # fmt: skip
-            result = await self._exec(box, argv, "build", timings)
+            result = await self._exec(box, argv, "build", timings, cwd="/workspace/out")
             if result.return_code != 0:
                 tail = ((result.stderr or "") + (result.stdout or ""))[-LOG_TAIL_CHARS:]
-                kind = "timeout" if result.return_code == TIMEOUT_EXIT else "script_error"
+                kind = "timeout" if timed_out(result.return_code, timings["build"], limit) else "script_error"
                 return BoxOutcome(kind, result.return_code, tail if kind == "script_error" else "", None)
-            size = await box.exec("stat -c %s /workspace/out/scene.blend", timeout_s=30)
-            if size.error_type is not None or size.return_code is None:
-                raise InconclusiveRender(f"Scene size check had no exit code ({size.error_type})")
-            if size.return_code != 0:  # the script ended its own process before box_save.py ran
+            line = copy_out(
+                "/workspace/out/scene.blend", "/workspace/handoff/scene.blend", self.config.max_scene_bytes
+            )
+            copy = await box.exec(line, timeout_s=60)
+            if copy.error_type is not None or copy.return_code is None:
+                raise InconclusiveRender(f"Scene copy had no exit code ({copy.error_type})")
+            if copy.return_code != 0:  # no regular file: the script ended its own process before box_save.py ran
                 return BoxOutcome("no_scene", 0, "", None)
-            if int((size.stdout or "").strip()) > self.config.max_scene_bytes:
+            await box.download("/workspace/handoff/scene.blend", out / "scene.blend")
+            if (out / "scene.blend").stat().st_size > self.config.max_scene_bytes:
                 return BoxOutcome("scene_too_large", 0, "", None)
-            await box.download("/workspace/out/scene.blend", out / "scene.blend")
         render_files = {"/workspace/box_render.py": (BOX / "box_render.py").read_text()}
         render_files["/workspace/scene.blend"] = (out / "scene.blend").read_bytes()
         async with self._box("render", render_files, timings) as box:
             argv = [
-                "timeout", limit, blender, "-b", "--factory-startup", "--disable-autoexec", "/workspace/scene.blend",
+                *timeout, blender, "-b", "--factory-startup", "--disable-autoexec", "/workspace/scene.blend",
                 "--python-exit-code", "5", "-P", "/workspace/box_render.py", "--",
                 "--frames", ",".join(map(str, frames)), "--width", str(width), "--height", str(height),
                 "--samples", str(samples), "--out", "/workspace/out",
@@ -364,9 +400,8 @@ class BlenderVideoServer(SimpleResourcesServer):
             except (OSError, ValueError, RuntimeError, NgFailureEvent):
                 receipt = None  # informational only: a render that fails early writes none
             if result.return_code != 0:
-                return BoxOutcome(
-                    RENDER_FAILURES.get(result.return_code, "render_error"), result.return_code, "", receipt
-                )
+                kind = "timeout" if timed_out(result.return_code, timings["render"], limit) else "render_error"
+                return BoxOutcome("no_camera" if result.return_code == 4 else kind, result.return_code, "", receipt)
             for f in frames:
                 await box.download(f"/workspace/out/frame_{f:04d}.png", out / f"frame_{f:04d}.png")
         return BoxOutcome(None, 0, "", receipt)
