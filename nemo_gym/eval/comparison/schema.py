@@ -315,3 +315,7 @@ class ComparisonResult(BaseModel):
     comparisons: List[AgentComparison] = Field(default_factory=list)
     skipped_agents: Dict[str, List[str]] = Field(default_factory=dict)
     warnings: List[str] = Field(default_factory=list)
+    notes: list[str] = Field(
+        default_factory=list,
+        description="Run-level observations that are not warnings, such as a check that could not run.",
+    )

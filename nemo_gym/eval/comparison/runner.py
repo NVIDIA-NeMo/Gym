@@ -34,6 +34,12 @@ from nemo_gym.eval.comparison.loading import (
 from nemo_gym.eval.comparison.pooling import pool_loaded_runs
 from nemo_gym.eval.comparison.report import write_reports
 from nemo_gym.eval.comparison.schema import ComparisonConfig, ComparisonResult
+from nemo_gym.eval.comparison.task_digests import (
+    TaskPairCheck,
+    check_task_pairs,
+    read_task_digests,
+    task_pair_messages,
+)
 from nemo_gym.package_info import __version__
 
 
@@ -128,6 +134,26 @@ def build_comparison_result(config: ComparisonConfig, command: str) -> Compariso
         if candidate_pooled
         else candidate_files
     )
+    # A task the comparison pairs by task index that is not one task on both sides compares different tasks; say so,
+    # never refuse. Each side's tasks are those its selected agents' aggregate entries record.
+    baseline_digests = [read_task_digests(baseline_files, selection.baseline_agents) for selection in selections]
+    notes: list[str] = []
+    positions = list(range(len(candidate_files)))
+    candidate_sides = [positions] if candidate_pooled else [[position] for position in positions]
+    for side, summary in zip(candidate_sides, candidate_summaries, strict=True):
+        check = TaskPairCheck()
+        for selection, baseline in zip(selections, baseline_digests, strict=True):
+            candidate = read_task_digests(
+                [candidate_files[position] for position in side],
+                [selection.candidate_agents[position] for position in side],
+            )
+            check |= check_task_pairs(baseline, candidate)
+        task_warnings, note = task_pair_messages(
+            check, baseline_label=baseline_summary.label, candidate_label=summary.label
+        )
+        warnings.extend(task_warnings)
+        if note is not None:
+            notes.append(note)
     return ComparisonResult(
         generated_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
         nemo_gym_version=__version__,
@@ -137,9 +163,10 @@ def build_comparison_result(config: ComparisonConfig, command: str) -> Compariso
         candidates=candidate_summaries,
         comparisons=comparisons,
         skipped_agents=skipped,
-        # Run-level warnings only. Per-comparison observations stay on their `AgentComparison.notes`
+        # Run-level warnings and notes only. Per-comparison observations stay on their `AgentComparison.notes`
         # so the report renders each one once, under the agent it applies to.
         warnings=warnings,
+        notes=notes,
     )
 
 

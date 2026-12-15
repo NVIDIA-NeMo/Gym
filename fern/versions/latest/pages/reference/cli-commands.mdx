@@ -1333,9 +1333,11 @@ The report contains a table of point-estimate metrics (the change, plus each sid
 
 See [Compare Results](/main/evaluation/compare-results) for the evaluation workflow and interpretation of the confidence interval.
 
+The command also checks that each task it pairs by task index is one task on both sides, from the task IDs and content digests (`_ng_task_id`, `_ng_digest`) each run's aggregate metrics record for the tasks the compared agents' metrics score. It warns when one task ID has more than one digest across the two sides, as when a task changed between the runs or a pooled side mixes runs of different dataset versions, and when a pair's task IDs and digests both differ; it notes pairs whose task IDs differ with one digest (renamed tasks). The **Warnings** and **Notes** sections of `compare_report.md` and the `warnings` and `notes` fields of `compare_report.json` count them and name up to three. It never refuses the comparison for them, and it skips tasks without a digest on either side.
+
 | Option | Description |
 | --- | --- |
-| `--baseline PATH` | Baseline run's rollouts JSONL. Its `*_aggregate_metrics.json` sibling is what gets read. |
+| `--baseline PATH` | Baseline run's rollouts JSONL. Its `*_aggregate_metrics.json` sibling is what gets read for the metrics. |
 | `--candidates PATH[,PATH...]` | Candidate run's rollouts JSONL. Comma-separated; one candidate is supported today. |
 | `--baseline-runs PATH[,PATH...]` | Pool independent baseline runs into one repeat sample. Use instead of `--baseline`. |
 | `--candidate-runs PATH[,PATH...]` | Pool independent candidate runs into one repeat sample. Use instead of `--candidates`. |

@@ -63,7 +63,7 @@ def _entry(values: list[float], *, agent: str = "agent") -> dict:
 def _write_run(tmp_path: Path, name: str, entries: list[dict]) -> str:
     path = tmp_path / name / "rollouts.jsonl"
     path.parent.mkdir(parents=True, exist_ok=True)
-    # The aggregation artifacts are sufficient; compare must never read this file.
+    # The aggregation artifacts are sufficient for the metrics; compare reads this file only for task digests.
     path.write_text("not JSONL", encoding="utf-8")
     aggregate_metrics_path_for(path).write_bytes(orjson.dumps(entries))
     return str(path)

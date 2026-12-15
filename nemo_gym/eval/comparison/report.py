@@ -354,6 +354,8 @@ def render_markdown(result: ComparisonResult) -> str:
 
     if result.warnings:
         lines += ["## Warnings", "", *(f"- {warning}" for warning in result.warnings), ""]
+    if result.notes:
+        lines += ["## Notes", "", *(f"- {note}" for note in result.notes), ""]
 
     lines += [
         "---",

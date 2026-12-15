@@ -524,6 +524,16 @@ TASKSET_STAMP_KEY_NAME = "_ng_taskset"
 # Collation stamps it on each flat row of a dataset that declares a taskset, and rollout collection copies it onto
 # the row's record, so every reader names the task by the ID collation gave it.
 TASK_ID_STAMP_KEY_NAME = "_ng_task_id"
+# The SHA-256 of a task's content, in hex: a version check beside the task ID, not an identity. Collation stamps it
+# on each flat row of a dataset that declares a taskset, one it turns into an episode request included, from the row's
+# task fields before a prompt template fills in the prompt (`nemo_gym.data.task_materialization.task_digest`). A row
+# supplied as an episode request keeps the digest it carries: a Harbor task carries its folder's digest under the same
+# key in its task_data. Rollout collection copies it onto the row's record.
+TASK_DIGEST_KEY_NAME = "_ng_digest"
+# The aggregate-metrics entry's record of the tasks its scored results ran: one
+# `{_ng_task_index, _ng_task_id, _ng_digest}` per task index and task version. `gym eval compare` checks the tasks it
+# pairs by task index against it.
+TASK_DIGESTS_KEY_NAME = "task_digests"
 SKILLS_REF_KEY_NAME = "skills_ref"
 REWARD_KEY_NAME = "reward"
 

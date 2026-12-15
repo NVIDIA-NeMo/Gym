@@ -62,9 +62,24 @@ def canonical_json(value: JsonValue) -> bytes:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
 
 
+def _digest(value: JsonValue) -> str:
+    return hashlib.sha256(canonical_json(value)).hexdigest()
+
+
 def _task_input(row: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
     """A flat row's task fields: everything but routing and Gym's ``_ng_*`` bookkeeping."""
     return {key: value for key, value in row.items() if key not in ROUTING_FIELDS and not key.startswith("_ng_")}
+
+
+def task_digest(row: Mapping[str, JsonValue]) -> str:
+    """The SHA-256, in hex, of a flat row's task fields as canonical JSON (sorted keys, no whitespace, UTF-8).
+
+    Every task field counts, the answer key and other verifier fields included, so the digest changes whenever the
+    task does; routing fields and Gym's ``_ng_*`` bookkeeping do not. It checks a task's version and does not name
+    the task. Collation takes it before a prompt template fills in the prompt, so one task keeps its digest under
+    another template.
+    """
+    return _digest(_task_input(row))
 
 
 def _is_position(value: object) -> bool:
@@ -142,12 +157,18 @@ class TaskIdCheck:
     """
 
     # (taskset, task ID) -> digest of the task's fields and the (source, line) of its first row.
-    _first_rows: dict[tuple[str, str], tuple[bytes, tuple[str, int]]] = field(default_factory=dict)
+    _first_rows: dict[tuple[str, str], tuple[str, tuple[str, int]]] = field(default_factory=dict)
     conflicts: list[str] = field(default_factory=list)
     missing: list[str] = field(default_factory=list)
 
-    def add(self, row: Mapping[str, JsonValue], *, taskset: str, source: str, line: int) -> None:
-        """Record one row of ``taskset``, read from line ``line`` (1-based) of ``source``."""
+    def add(
+        self, row: Mapping[str, JsonValue], *, taskset: str, source: str, line: int, digest: str | None = None
+    ) -> None:
+        """Record one row of ``taskset``, read from line ``line`` (1-based) of ``source``.
+
+        ``digest`` is the row's ``task_digest`` when the caller took it from the task fields the row has now, so they
+        are not hashed again. Without it, the row's task fields are hashed here.
+        """
         if is_materialized_task_row(row):
             task_id, task = row["task_id"].get("task_id"), row["task_input"]
         else:
@@ -155,7 +176,8 @@ class TaskIdCheck:
         if not isinstance(task_id, str) or not task_id:
             self.missing.append(f"taskset {taskset!r}: {source} line {line} has no task ID")
             return
-        digest = hashlib.sha256(canonical_json(task)).digest()
+        if digest is None:
+            digest = _digest(task)
         first_digest, (first_source, first_line) = self._first_rows.setdefault(
             (taskset, task_id), (digest, (source, line))
         )
