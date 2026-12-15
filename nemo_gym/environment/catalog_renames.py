@@ -80,7 +80,8 @@ RENAMED_CATALOG_NAMES: dict[str, str] = {
     "widesearch/configs/widesearch_prime_agent": "widesearch/long_run",
     "widesearch/configs/widesearch_simple_strands": "widesearch/long_run",
     # A catalog name says what its entry measures, not where its config file sits: a `config_` prefix, a `configs/`
-    # folder or a last segment named after `config.yaml` is left out. Only the manifest moved; its config did not.
+    # or `benchmark_configs/` folder, or a last segment named after `config.yaml` is left out. Only the manifest
+    # moved; its config did not.
     "aalcr/config_v1_1": "aalcr/v1_1",
     "apex25/config_with_system": "apex25/with_system",
     "arxivmath_0426/config_with_system": "arxivmath_0426/with_system",
@@ -108,6 +109,7 @@ RENAMED_CATALOG_NAMES: dict[str, str] = {
     "longcodebench/config_n3_1m": "longcodebench/n3_1m",
     "mrcr/config_n3_128k": "mrcr/n3_128k",
     "mrcr/config_n3_1m": "mrcr/n3_1m",
+    "nemotron_3.5_super/benchmark_configs/hle_no_tools": "nemotron_3.5_super/hle_no_tools",
     "rolemrc/config_judge": "rolemrc/judge",
     "ruler/config_pretrain": "ruler/pretrain",
     "speed-bench/config_qualitative": "speed-bench/qualitative",
