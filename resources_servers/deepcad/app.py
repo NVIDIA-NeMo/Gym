@@ -141,6 +141,11 @@ def assistant_text(body: BaseVerifyRequest) -> str:
 
 
 class DeepCADResourcesServer(SimpleResourcesServer):
+    # Each verification runs the response's code in its own sandbox and scores the solid against the request's
+    # reference: there is no session state to export, and a cancelled verification kills its geometry worker and stops
+    # its sandbox, so a checkpoint can re-run it after a crash instead of waiting for it.
+    checkpoint_mode = "stateless"
+    checkpoint_verify = "replay"
     config: DeepCADResourcesServerConfig
     _semaphore: asyncio.Semaphore = PrivateAttr()
 
