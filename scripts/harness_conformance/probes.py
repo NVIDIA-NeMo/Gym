@@ -78,6 +78,7 @@ class Probe:
     compaction_summary: str = field(
         default_factory=lambda: f"COMPACTION_SUMMARY_{uuid4().hex}: continue the shell checks."
     )
+    summary_template: str = "{summary}"
     compaction_response_ids: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
@@ -299,7 +300,13 @@ class Probe:
                             "id": f"msg_{uuid4().hex}",
                             "role": "assistant",
                             "status": "completed",
-                            "content": [{"type": "output_text", "text": self.compaction_summary, "annotations": []}],
+                            "content": [
+                                {
+                                    "type": "output_text",
+                                    "text": self.summary_template.format(summary=self.compaction_summary),
+                                    "annotations": [],
+                                }
+                            ],
                         }
                     ]
                 elif reply["kind"] == "tool":
