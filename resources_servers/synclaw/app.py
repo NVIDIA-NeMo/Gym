@@ -95,7 +95,7 @@ class SynClawVerifier:
         reward = 1.0 if is_exact else alpha * similarity * accepted
 
         return SynClawVerifyResponse(
-            **(body.model_dump(exclude={"db_sha256", "staged_db_sha256"}) | {"evaluation_completed": True}),
+            **(body.model_dump(exclude={"db_sha256"}) | {"evaluation_completed": True}),
             db_sha256=self._db_sha256,
             reward=reward,
             submitted=submitted,
