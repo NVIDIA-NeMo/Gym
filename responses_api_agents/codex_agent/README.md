@@ -120,6 +120,12 @@ The Gym model provider takes its address from the generated `config.toml` and it
 `gym` from `NEMO_GYM_CODEX_API_KEY`. A task's own `OPENAI_API_KEY` and `OPENAI_BASE_URL` (from the
 sandbox environment with `inherit_sandbox_environment: true`) therefore reach those commands
 unchanged and never change where Codex sends its model calls.
+Codex sends those calls to the loopback forwarder that `sandbox_launcher.mjs` runs on `127.0.0.1`.
+When Codex's environment holds a proxy variable (`HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY`, in
+either case), the launcher adds `127.0.0.1` to both `NO_PROXY` and `no_proxy`, so a task's proxy
+carries its commands' traffic and not Codex's model calls. Each of the two keeps its own entries,
+or takes the other one's when it has none, and a `no_proxy` whose whole value is `*` stays
+unchanged.
 Installation errors retain the command, exit status, stdout, and stderr. Runtime compatibility
 must still be checked on actual task images; a mocked installer test is not image validation.
 
