@@ -390,8 +390,12 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
 
 
 def _mcp_result_text(item: dict[str, Any]) -> str:
-    if item.get("error"):
-        return f"error: {item['error']}"
+    error = item.get("error")
+    if error:
+        # The CLI reports a failed call's error as an object with a message (McpToolCallItemError in Codex 0.144.4,
+        # 0.154.0 and 0.155.1). An error of any other shape is shown as it is.
+        message = error.get("message") if isinstance(error, dict) else None
+        return f"error: {message if isinstance(message, str) else error}"
     result = item.get("result")
     if isinstance(result, dict):
         content = result.get("content")

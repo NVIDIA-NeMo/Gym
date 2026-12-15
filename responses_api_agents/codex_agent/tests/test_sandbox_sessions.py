@@ -4392,6 +4392,28 @@ def test_a_stopped_run_keeps_the_cli_result_of_an_mcp_call_the_session_record_ha
     assert "Codex tool results are kept as the CLI events show them" in caplog.text
 
 
+def test_a_stopped_run_keeps_the_error_message_of_a_failed_mcp_call_the_session_record_has_not_written(setup):
+    agent, sandbox = setup
+    events, record = stopped_mcp_batch(
+        server="gym-docs", cli_arguments={"limit": 2, "query": "pdf report"}, calls=[MCP_CALL]
+    )
+    # The MCP call failed: the CLI reports no result, and the error as an object that holds the message.
+    events[-1]["item"] |= {"result": None, "error": {"message": "tool call timed out"}, "status": "failed"}
+    sandbox.result.update(timed_out=True, return_code=128 + signal.SIGTERM)
+    publish_session_record(sandbox, record)
+    result, closed, _ = run_codex_transcript(agent, sandbox, events)
+    assert result.status_code == 200, result.text
+    output = result.json()["output"]
+    assert [(item["type"], item.get("call_id")) for item in output] == [
+        ("function_call", "call_slow"),
+        ("function_call", "call_mcp"),
+        ("function_call_output", "call_mcp"),
+    ]
+    assert output[2]["output"] == "error: tool call timed out"
+    gaps = {gap["code"]: gap.get("detail") for gap in closed["agent_observations"]["gaps"]}
+    assert gaps["tool_results_from_cli_events"] == "the session record has no result for call_mcp"
+
+
 @pytest.mark.parametrize(
     ("server", "cli_arguments", "calls"),
     [
