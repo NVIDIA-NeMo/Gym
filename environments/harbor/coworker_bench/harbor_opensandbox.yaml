@@ -1,0 +1,22 @@
+# Deployment overlay for CoworkerBench on OpenSandbox, the sandbox provider that runs Compose tasks. Pass it after
+# `--sandbox opensandbox`, to `gym dataset validate` and `gym eval run` alike:
+#
+#   gym eval run coworker_bench --agent <harness> --sandbox opensandbox \
+#     --config environments/harbor/coworker_bench/harbor_opensandbox.yaml ...
+#
+# Every task runs two services: `main`, the agent's sandbox, and `world`, the simulated company the agent reaches at
+# http://world:8080/mcp/. They talk over the sandbox network and share the `world_logs` named volume, where the world
+# writes the final snapshot the verifier grades, so the group needs networking and shared storage.
+sandbox:
+  opensandbox:
+    networking:
+      enabled: true
+    shared_storage:
+      host_path: ${oc.env:OPENSANDBOX_SHARED_STORAGE_PATH}
+
+harbor_environment_server:
+  environment_servers:
+    harbor:
+      # The world service's setup can take 1500 s, and its healthcheck allows 1800 s (the tasks' build_timeout_sec),
+      # longer than the 900 s default.
+      sandbox_ready_timeout_s: 1800
