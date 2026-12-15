@@ -72,6 +72,7 @@ from environment_servers.bird_interact.simulator import (
     segment_sql,
 )
 from environment_servers.bird_interact.task_input import BirdInteractTask
+from nemo_gym.agents import AGENT_OUTCOME_METADATA_KEY, AgentOutcome
 from nemo_gym.client import ServerClient
 from nemo_gym.config import AgentServerRef, AggregateMetricsRequest, BaseServerConfig, ModelServerRef
 from nemo_gym.core import EpisodeId, MaterializedTask, NeMoGymResponse, TaskId
@@ -191,7 +192,8 @@ class _Tools:
                     yield session
 
 
-Turn = str | Callable[[_Tools], Awaitable[str]]
+# A turn's text, a callable that uses the tools first, or a whole agent reply.
+Turn = str | dict | Callable[[_Tools], Awaitable[str]]
 
 
 def _submit(sql: str, replies: list | None = None) -> Turn:
@@ -263,6 +265,8 @@ class _Client(ServerClient):
         self.agent_inputs.append(body)
         self.agent_calls.append({"path": url_path, "headers": kwargs.get("headers"), "cookies": kwargs.get("cookies")})
         turn = self.agent_turns.pop(0)
+        if isinstance(turn, dict):
+            return _HTTPResponse(turn)
         text = turn if isinstance(turn, str) else await turn(_Tools(self.app, self.seeds[-1]["tool_accesses"]))
         return _HTTPResponse(_message(text))
 
@@ -1399,6 +1403,28 @@ class TestCInteract:
 
 
 class TestAInteract:
+    @pytest.mark.parametrize(("status", "code"), [(422, "budget_exceeded"), (429, "insufficient_quota")])
+    async def test_a_spent_model_key_fails_the_episode_with_the_quota_kind_not_a_graded_zero(
+        self, status: int, code: str
+    ) -> None:
+        """The default policy grades a failed 422 and retries a 429; a spent key is neither, so the collector gets
+        the typed quota failure it stops the evaluation on."""
+        outcome = AgentOutcome(failure_kind="model_request_error", status_code=status)
+        spent = _message("") | {
+            "status": "failed",
+            "output": [],
+            "error": {"code": "server_error", "message": f'Model HTTP {status}: {{"error": {{"code": "{code}"}}}}'},
+            "metadata": {AGENT_OUTCOME_METADATA_KEY: outcome.model_dump_json(exclude_none=True)},
+        }
+        server, client = _server("a_interact", turns=[spent])
+
+        response = await _run(server)
+
+        assert response.result is None
+        assert (response.failure.stage, response.failure.terminal) == ("agent", False)
+        assert response.failure.failure_kind == "provider_quota_exhausted"
+        assert code in response.failure.failure_reason and client.closes == 1
+
     async def test_the_agent_calls_the_tools_over_its_grant_and_each_call_is_charged(self) -> None:
         seen: dict[str, Any] = {}
 
