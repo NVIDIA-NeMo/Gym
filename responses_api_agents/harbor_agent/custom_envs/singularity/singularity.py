@@ -929,6 +929,16 @@ class SingularityEnvironment(BaseEnvironment):
             "# in /app (e.g. no directories but output/), and some tasks ask it to clean up /tmp.\n"
             'export TMUX_TMPDIR="/.tmux-sockets"\n'
             'mkdir -p "$TMUX_TMPDIR"\n'
+            "# [CUSTOM] The tasks' tests were written for pandas 2, where text columns are `object`. The\n"
+            "# images have pandas 3, where they are `str`, so `assert df[c].dtype == object` fails on a\n"
+            "# correct answer. This pandas 3 option restores the old type, for the agent and the tests.\n"
+            'export PANDAS_FUTURE_INFER_STRING="0"\n'
+            "# [CUSTOM] The images have python3 but no `python`, which some tests run. A link last in\n"
+            "# PATH, so that a `python` the agent installs (e.g. in a venv) comes first.\n"
+            "if ! command -v python >/dev/null && command -v python3 >/dev/null; then\n"
+            '    mkdir -p /.harbor-bin && ln -sf "$(command -v python3)" /.harbor-bin/python\n'
+            '    export PATH="$PATH:/.harbor-bin"\n'
+            "fi\n"
             "\n"
             "# [CUSTOM] Fixed shell prompt (user@sandbox) instead of the host user and node: see\n"
             "# _shell_rc. $HOME is the container's fresh scratch, so nothing of the host is touched.\n"
