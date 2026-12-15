@@ -29,8 +29,7 @@ gdpval_nooa_agent:
       resources_server:
         type: resources_servers
         name: gdpval_resources_server
-      nooa:
-        execution_mode: sandboxed
+      execution_mode: sandboxed
 
 gdpval_environment_server:
   environment_servers:
