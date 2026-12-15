@@ -17,7 +17,7 @@ import re
 import sys
 import textwrap
 import threading
-from argparse import ArgumentParser
+from argparse import ArgumentParser, Namespace
 from collections import Counter, defaultdict
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
@@ -32,8 +32,9 @@ from os import environ, getenv
 from pathlib import Path
 from platform import python_version
 from random import randint
-from socket import gethostbyname, gethostname, socket
-from typing import Any, ClassVar, Dict, Iterable, List, Mapping, Optional, Set, Tuple, Type
+from socket import AF_INET, SOCK_DGRAM, gethostbyname, gethostname, socket
+from typing import Any, ClassVar, Dict, Iterable, List, Literal, Mapping, Optional, Set, Tuple, Type, get_args
+from urllib.parse import urlsplit
 
 import hydra
 import rich
@@ -49,6 +50,7 @@ from nemo_gym.config.config_types import (
     AgentWithoutEnvironmentServerError,
     AlmostServerError,
     AmbiguousAgentRenameError,
+    AmbiguousEnvironmentServerError,
     AmbiguousResourcesRenameError,
     BaseServerConfig,
     ConfigError,
@@ -159,6 +161,14 @@ OBSERVABILITY_ENABLED_KEY_NAME = "observability_enabled"
 # Agents add the /ng-rollout/<id> prefix to model calls without capturing them, so model servers know the rollout.
 ROLLOUT_CORRELATION_KEY_NAME = "rollout_correlation"
 MODEL_CALL_CAPTURE_DIR_KEY_NAME = "model_call_capture_dir"
+TOKEN_IDS_IN_ALL_TRAJECTORY_FIELDS_KEY_NAME = "token_ids_in_all_trajectory_fields"
+# How capture files store each call (``full`` or ``delta``) and where rollout rows keep requests
+# (``inline``, ``reference`` or ``none``). See ``nemo_gym/models/model_call_capture.py``.
+MODEL_CALL_CAPTURE_FORMAT_KEY_NAME = "model_call_capture_format"
+MODEL_CALL_PAYLOADS_KEY_NAME = "model_call_payloads"
+# Whether written rollout rows keep large ``data:`` URLs inline (``inline``) or store each once and reference it
+# (``reference``). See ``nemo_gym/trajectory/row_media.py``.
+ROW_MEDIA_KEY_NAME = "row_media"
 # Run-wide training-token capture settings.
 # See ``nemo_gym/models/token_capture/config.py``.
 TOKEN_CAPTURE_BLOCK = "token_id_capture"
@@ -173,11 +183,25 @@ ALLOW_UNSUPPORTED_PAIRING_ENV_VAR_NAME = "NEMO_GYM_ALLOW_UNSUPPORTED_PAIRING"
 ENVIRONMENT_SERVER_NAME_KEY_NAME = "environment_server_name"
 ENVIRONMENT_SERVER_ROUTES_KEY_NAME = "environment_server_routes"
 ENVIRONMENT_ROUTING_MODE_KEY_NAME = "environment_routing_mode"
+# How rollout collection routes a flat row (see environment_server_for_row).
+EnvironmentRoutingMode = Literal["agent", "legacy", "taskset"]
+ENVIRONMENT_ROUTING_MODES: Tuple[str, ...] = get_args(EnvironmentRoutingMode)
 # When set, an agent without an environment server fails config validation.
 # When unset, Gym generates a legacy_agent relay for the agent and logs a deprecation warning.
 ERROR_ON_AGENT_WITHOUT_ENVIRONMENT_SERVER_KEY_NAME = "error_on_agent_without_environment_server"
+# When set, `openai_model` returns an upstream HTTP 400 that names invalid run settings (an output limit above the
+# model's cap, a parameter the model does not accept) with its status and body, instead of HTTP 500, and an agent's
+# `report_outcome` reports such a 400 as `model_request_rejected`, which is not graded. Only a task-folder run sets
+# it, for a harness that reports such a refusal; every other run keeps the graded `model_request_error`.
+FORWARD_CONFIGURATION_REFUSALS_KEY_NAME = "forward_configuration_refusals"
+# When set with `use_absolute_ip` and `absolute_ip_server_types`, a hostname that does not resolve or resolves to
+# loopback advertises the address of the default route's interface instead of failing (laptops: a macOS `*.local`
+# name, Debian and Ubuntu's 127.0.1.1). Only a task-folder run sets it; every other config names its address itself.
+ABSOLUTE_IP_ROUTE_FALLBACK_KEY_NAME = "absolute_ip_route_fallback"
 NEMO_GYM_RESERVED_TOP_LEVEL_KEYS = [
     CONFIG_PATHS_KEY_NAME,
+    FORWARD_CONFIGURATION_REFUSALS_KEY_NAME,
+    ABSOLUTE_IP_ROUTE_FALLBACK_KEY_NAME,
     ENTRYPOINT_KEY_NAME,
     DEFAULT_HOST_KEY_NAME,
     HEAD_SERVER_KEY_NAME,
@@ -215,6 +239,10 @@ NEMO_GYM_RESERVED_TOP_LEVEL_KEYS = [
     OBSERVABILITY_ENABLED_KEY_NAME,
     ROLLOUT_CORRELATION_KEY_NAME,
     MODEL_CALL_CAPTURE_DIR_KEY_NAME,
+    TOKEN_IDS_IN_ALL_TRAJECTORY_FIELDS_KEY_NAME,
+    MODEL_CALL_CAPTURE_FORMAT_KEY_NAME,
+    MODEL_CALL_PAYLOADS_KEY_NAME,
+    ROW_MEDIA_KEY_NAME,
     TOKEN_CAPTURE_BLOCK,
     MODEL_CALL_SAMPLING_BLOCK,
     COMPONENT_NAME_KEY_NAME,
@@ -235,7 +263,8 @@ AGENT_SERVER_REF_KEY_NAME = "agent_server"
 ENVIRONMENT_SERVER_TYPE_KEY_NAME = "environment_servers"
 # Agent types whose servers implement agent sessions (`_seed_agent_session_state`), so an environment server
 # such as `single_agent_turn_legacy` can drive them. Config composition cannot import agent apps to ask,
-# so this list is the source of truth; a unit test keeps it in step with the agent apps.
+# so this list is the source of truth; a unit test keeps it in step with the agent apps. An agent that inherits
+# sessions from a listed agent (a subclass) may be listed too, so its swaps keep agent sessions.
 AGENT_SESSION_AGENT_TYPES = frozenset(
     {
         "agentic_mme_agent",
@@ -264,11 +293,13 @@ AGENT_SESSION_AGENT_TYPES = frozenset(
         "openhands_agent",
         "pi_agent",
         "pool_agent",
+        "prefix_pass_k_agent",
         "prime_agent",
         "qwen_code_agent",
         "simple_agent",
         "simple_strands_agent",
         "stirrup_agent",
+        "synclaw_agent",
         "terminus_2_agent",
         "terminus_2_sandboxed_agent",
         "wildclawbench_agent",
@@ -377,6 +408,38 @@ def model_call_sampling_config(global_config_dict: Optional[Mapping[str, Any]]) 
     return config
 
 
+def resolve_server_dir(rel_path: Path) -> Path:
+    """Resolve a relative server dir (e.g. ``resources_servers/<name>``) to an absolute path.
+
+    Searches NEMO_GYM_EXTRA_ROOTS, the current working directory (a user's local server), then the Gym
+    install root (``PARENT_DIR``) where built-in servers live in both editable and wheel installs. A
+    directory counts as a server only if it ships an install marker for one of our two venv setups. This
+    lets ``gym env test`` find and run built-in (and plugin) servers from any cwd, not just a repo checkout.
+
+    A directory at a higher-priority root that holds a server entrypoint (``app.py``) but no install marker is
+    refused rather than skipped, so a local server is never silently replaced by an installed server of the same
+    name. A directory without an entrypoint, such as a local copy of a server's data with its helper scripts, is
+    still skipped.
+    """
+
+    def has_install_marker(d: Path) -> bool:
+        return any((d / name).is_file() for name in ("pyproject.toml", "requirements.txt"))
+
+    resolved = _resolve_under_cwd_or_install(rel_path, validator=has_install_marker)
+    if not rel_path.is_absolute():
+        for root in component_search_roots():
+            candidate = root / rel_path
+            if candidate == resolved:
+                break
+            if (candidate / "app.py").is_file():
+                raise ConfigError(
+                    f"Server directory {candidate} contains server code but no requirements.txt or pyproject.toml, "
+                    f"so Gym would use {resolved} instead. Add a requirements.txt or pyproject.toml listing the "
+                    f"server's dependencies to {candidate}, or move it aside to use {resolved}."
+                )
+    return resolved
+
+
 def environment_server_agent_refs(server: DictConfig) -> list[DictConfig]:
     """Return the agent references in one environment server's config.
 
@@ -452,6 +515,10 @@ ENVIRONMENT_SERVER_STAMP_KEY_NAME = "_ng_environment_server"
 # itself for self-contained environments). Stamped into derived artifacts at collate/load time;
 # resolved to an agent at dispatch time. See the dataset-decoupling RFC.
 TASK_SOURCE_KEY_NAME = "task_source"
+# The taskset a flat row's dataset declares. Collation stamps it on each flat row of a dataset whose taskset has no
+# `environment_server_routes` entry, and rollout collection copies the taskset onto every record, so each result names
+# its taskset whether it ran as a flat row or as an episode request (which carries it in `task_id.taskset`).
+TASKSET_STAMP_KEY_NAME = "_ng_taskset"
 SKILLS_REF_KEY_NAME = "skills_ref"
 REWARD_KEY_NAME = "reward"
 
@@ -477,6 +544,21 @@ def get_hf_token() -> Optional[str]:  # pragma: no cover
 # OmegaConf new resolvers
 OmegaConf.register_new_resolver("inherit_from", lambda a: f"${{inherit_from:{a}}}")
 OmegaConf.register_new_resolver("copy", lambda a: f"${{copy:{a}}}")
+
+
+def url_host(url: str | None) -> str:
+    """The host name of an endpoint URL, so a config that names the URL need not repeat its host.
+
+    A value that is not a URL, such as a placeholder filled in later, is returned unchanged. A null or empty URL gives
+    an empty host: a model URL is often filled in only when the model is served, after the config is planned. Whoever
+    uses the host refuses an empty one.
+    """
+    if not url:
+        return ""
+    return urlsplit(url).hostname or url
+
+
+OmegaConf.register_new_resolver("url_host", url_host)
 
 
 def rollout_run_key(row: Mapping[str, Any]) -> Optional[str]:
@@ -633,6 +715,32 @@ def _openai_version_matches_nemo_gym_constraint(version: str) -> bool:
         return True
 
 
+def _advertisable(address: str) -> bool:
+    """Whether ``address`` can name this host to a sandbox: not loopback, not unspecified."""
+    parsed = ip_address(address)
+    return not (parsed.is_loopback or parsed.is_unspecified)
+
+
+def _default_route_address() -> Optional[str]:
+    """This host's address on the interface its default route uses, or ``None`` without one.
+
+    Connecting a UDP socket sends nothing; it only selects the route and the local address the kernel would use.
+    The target is a documentation address (TEST-NET-1), so no real host is named.
+    """
+    try:
+        with socket(AF_INET, SOCK_DGRAM) as probe:
+            probe.connect(("192.0.2.1", 9))
+            address = probe.getsockname()[0]
+    except OSError:
+        return None
+    return address if _advertisable(address) else None
+
+
+# Applied after the command-line overrides so Hydra writes no copy of the config or the overrides: no
+# outputs/<date>/<time>/.hydra/ folder, and no multirun/<date>/<time>/multirun.yaml.
+_HYDRA_NO_SAVED_CONFIG_OVERRIDES = ("hydra.output_subdir=null", "hydra.mode=RUN")
+
+
 class GlobalConfigDictParser(BaseModel):
     def parse_global_config_dict_from_cli(self) -> DictConfig:
         # We need to monkeypatch hydra here so that it doesn't use Hydra help so that we can use our own help down the line
@@ -663,6 +771,21 @@ class GlobalConfigDictParser(BaseModel):
             parser.conflict_handler = "error"
             for action_group in parser._action_groups:
                 action_group.conflict_handler = "error"
+
+            # Hydra would save copies of the composed config and the command-line overrides. Gym never reads them
+            # (`gym eval run` saves its own resolved config beside its rollouts), so they are not written. The
+            # overrides go last because Hydra applies the last value of a repeated override. Gym parses one config,
+            # so a multirun has no use here, and the --multirun flag, which Hydra applies after every override, is
+            # cleared too.
+            original_parse = parser.parse_intermixed_args
+
+            def parse_without_saved_hydra_config(*args: Any, **kwargs: Any) -> Namespace:
+                namespace = original_parse(*args, **kwargs)
+                namespace.overrides = [*namespace.overrides, *_HYDRA_NO_SAVED_CONFIG_OVERRIDES]
+                namespace.multirun = False
+                return namespace
+
+            parser.parse_intermixed_args = parse_without_saved_hydra_config
 
             return parser
 
@@ -1190,6 +1313,11 @@ Duplicate config paths:
             agent_name = (server.get(AGENT_SERVER_REF_KEY_NAME) or {}).get("name")
             if agent_name not in agent_names:
                 continue
+            if server.get("sandbox_provider") is not None or server.get("sandbox_config") is not None:
+                raise ConfigError(
+                    f"Environment server '{instance_name}' configures an attempt sandbox, but the legacy_agent relay "
+                    f"for '{agent_name}' cannot lend it. Choose a session agent that accepts the sandbox."
+                )
             logger.info(
                 f"Environment server '{instance_name}' runs '{agent_name}' through a legacy_agent relay: "
                 f"that agent type has no agent sessions, or its swap template runs on the host through /run."
@@ -1707,7 +1835,8 @@ For example, on the command line:
                 # Iterate without resolving so a missing ('???') element doesn't raise mid-swap (it's
                 # a scalar, so it's skipped here and reported later by raise_on_missing_values).
                 for i in range(len(v)):
-                    if isinstance(v, ListConfig) and OmegaConf.is_missing(v, i):
+                    # An interpolated item is not resolved here: it may need a value the planning process lacks.
+                    if isinstance(v, ListConfig) and (OmegaConf.is_missing(v, i) or OmegaConf.is_interpolation(v, i)):
                         continue
                     inner_v = v[i]
                     if isinstance(inner_v, (DictConfig, dict)):
@@ -1966,17 +2095,45 @@ Found global config dict yaml:
                 "Set +default_host=<host address reachable from the sandbox>, or set +use_absolute_ip=false "
                 "only when the caller shares the servers' network namespace."
             )
+            # Only a task-folder run falls back to the default route's address, and only scoped to the servers a
+            # sandbox must reach: unscoped, that address would reach every server, the head server's config endpoint
+            # included. Every other config fails here as it always has and names its address itself.
+            route_fallback = bool(global_config_dict.get(ABSOLUTE_IP_ROUTE_FALLBACK_KEY_NAME)) and (
+                global_config_dict.get(ABSOLUTE_IP_SERVER_TYPES_KEY_NAME) is not None
+            )
             try:
-                default_host = gethostbyname(hostname)
+                resolved = gethostbyname(hostname)
             except OSError as exc:
+                if not route_fallback:
+                    raise ConfigError(
+                        f"Cannot resolve host {hostname!r} for use_absolute_ip=true. {address_hint}"
+                    ) from exc
+                resolved = None
+            if resolved is not None and _advertisable(resolved):
+                default_host = resolved
+            elif not route_fallback:
                 raise ConfigError(
-                    f"Cannot resolve host {hostname!r} for use_absolute_ip=true. {address_hint}"
-                ) from exc
-            address = ip_address(default_host)
-            if address.is_loopback or address.is_unspecified:
-                raise ConfigError(
-                    f"Host {hostname!r} resolves to {default_host}, which cannot advertise this host to a sandbox. "
+                    f"Host {hostname!r} resolves to {resolved}, which cannot advertise this host to a sandbox. "
                     f"{address_hint}"
+                )
+            else:
+                # Laptops and desktops: a macOS `*.local` name often has no DNS entry, and Debian/Ubuntu map the
+                # hostname to 127.0.1.1. The address of the interface the default route leaves through is what a
+                # local container (Docker's bridge) or another machine reaches this host on. Only the server
+                # types `absolute_ip_server_types` names move to it (a task-folder run names the model server).
+                found = "does not resolve" if resolved is None else f"resolves to {resolved}"
+                default_host = _default_route_address()
+                if default_host is None:
+                    raise ConfigError(
+                        f"Host {hostname!r} {found}, and no non-loopback address was found on the default route, "
+                        f"so use_absolute_ip=true cannot advertise this host to a sandbox. {address_hint}"
+                    )
+                logger.warning(
+                    "Host %r %s; advertising %s, the address of the default route's interface, to sandboxes. "
+                    "Set +default_host=<address> if they reach this host on another address.",
+                    hostname,
+                    found,
+                    default_host,
                 )
         # `absolute_ip_server_types` scopes the resolved address to the servers a sandbox must reach (a Harbor run
         # names the model server): the head server, whose unauthenticated config endpoint returns the merged
@@ -2531,6 +2688,85 @@ def dataset_agent_pins(global_config_dict: DictConfig, instance_name: str) -> Li
     return pins
 
 
+def environment_servers_by_agent(global_config_dict: DictConfig) -> dict[str, list[str]]:
+    """Map each agent name to the environment servers that front it."""
+    servers_by_agent: dict[str, list[str]] = {}
+    for name, instance in global_config_dict.items():
+        if not isinstance(instance, DictConfig):
+            continue
+        servers = instance.get(ENVIRONMENT_SERVER_TYPE_KEY_NAME)
+        if not isinstance(servers, DictConfig):
+            continue
+        for server in servers.values():
+            if not isinstance(server, DictConfig):
+                continue
+            for agent_name in environment_server_agent_names(server):
+                servers_by_agent.setdefault(agent_name, []).append(str(name))
+    return servers_by_agent
+
+
+def environment_server_for_agent(agent_name: str, servers_by_agent: Mapping[str, list[str]]) -> str:
+    """Return the one environment server that fronts an agent.
+
+    A row routed by its agent cannot choose between several environment servers.
+    Several servers may still front one agent when every row names its server directly.
+    Materialized tasksets name their environment server through ``environment_server_routes``.
+    """
+    servers = servers_by_agent.get(agent_name, [])
+    if len(servers) == 1:
+        return servers[0]
+    if not servers:
+        raise AgentWithoutEnvironmentServerError(
+            f"Agent '{agent_name}' has no environment server, so collection cannot reach it. "
+            "Config validation should have caught this before any server started."
+        )
+    raise AmbiguousEnvironmentServerError(
+        f"Agent '{agent_name}' is fronted by several environment servers: {sorted(servers)}. "
+        "Rows that route by agent cannot choose between them. "
+        "Set environment_routing_mode=legacy with environment_server_name, or route these rows by taskset."
+    )
+
+
+def environment_server_for_row(
+    taskset: str | None,
+    *,
+    routing_mode: str,
+    environment_server_name: str | None,
+    routes: Mapping[str, str],
+) -> str | None:
+    """The environment server instance a row is dispatched to, or None when it routes by its agent.
+
+    ``taskset`` is a task row's ``task_id.taskset``, or None for a flat row.
+    A task row always routes by its taskset's ``environment_server_routes`` entry.
+    It is already an episode request, and no agent ``/run`` accepts it.
+    A flat row follows ``routing_mode``.
+    ``agent`` routes it by its agent (``environment_server_for_agent``), and the function returns None.
+    ``legacy`` sends every flat row to ``environment_server_name``.
+    ``taskset`` refuses flat rows, so a run of task rows cannot silently pick up flat input.
+    Rollout collection routes with this function; it passes None for a taskset that is missing, empty or not a string.
+    Raises ``ValueError`` for a row that cannot be routed, or for a ``legacy`` or unknown ``routing_mode`` it cannot apply.
+    """
+    if taskset is not None:
+        try:
+            return routes[taskset]
+        except KeyError as error:
+            raise ValueError(f"No environment server route is configured for taskset {taskset!r}") from error
+    if routing_mode not in ENVIRONMENT_ROUTING_MODES:
+        raise ValueError(
+            f"Unknown environment_routing_mode {routing_mode!r}; expected one of {', '.join(ENVIRONMENT_ROUTING_MODES)}"
+        )
+    if routing_mode == "agent":
+        return None
+    if routing_mode == "legacy":
+        if environment_server_name is None:
+            raise ValueError("environment_server_name is required when environment_routing_mode=legacy")
+        return environment_server_name
+    raise ValueError(
+        "taskset routing requires rows containing task_id.taskset and task_input; "
+        "use environment_routing_mode=agent to mix materialized and flat rows in one batch"
+    )
+
+
 def taskset_environment_server_name(global_config_dict: DictConfig, taskset: Optional[str]) -> Optional[str]:
     """The Environment Server ``environment_server_routes`` names for a taskset, or None without one."""
     routes = global_config_dict.get(ENVIRONMENT_SERVER_ROUTES_KEY_NAME)
@@ -2548,14 +2784,15 @@ def resolve_dataset_agent(
     """Resolve the agent that runs a dataset declared by ``declaring_instance_name``.
 
     Shared by benchmark discovery, preparation, manifest validation, and flat-row dispatch.
-    A declared ``taskset`` routes to the Environment Server named by ``environment_server_routes``, not
+    A declared ``taskset`` that ``environment_server_routes`` lists routes to that Environment Server, not
     to an agent, so its dataset cannot pin one. Resolution checks the route: every agent the server
     references (``environment_server_agent_refs``) must exist, a declaring agent must be one of them,
     and a declaring resources server must be the one the server binds. It returns the declaring agent,
     or the server's attributed agent (``environment_server_attributed_agent``), or None when the server
     fronts several agents, such as a user and an assistant, without an ``agent_server``. It does not
     require an agent -> resources edge.
-    Otherwise, first hit wins:
+    A taskset without a route only names the dataset's tasks: its rows stay flat, and the dataset resolves like
+    one that declares no taskset. Otherwise, first hit wins:
 
     1. ``pin`` (the dataset's ``agent:`` key) — validated: it must name the declaring agent
        itself, or an agent referencing the declaring resources server. Anything else is a hard
@@ -2566,11 +2803,23 @@ def resolve_dataset_agent(
     block = global_config_dict.get(declaring_instance_name)
     is_agent = isinstance(block, DictConfig) and "responses_api_agents" in block
 
-    if taskset is not None:
-        routes = global_config_dict.get(ENVIRONMENT_SERVER_ROUTES_KEY_NAME)
-        environment_name = routes.get(taskset) if isinstance(routes, DictConfig) else None
+    routes = global_config_dict.get(ENVIRONMENT_SERVER_ROUTES_KEY_NAME)
+    if (
+        taskset is not None
+        and ENVIRONMENT_SERVER_ROUTES_KEY_NAME in global_config_dict
+        and not isinstance(routes, DictConfig)
+    ):
+        # Only an absent key means no routes: collation and `gym eval run` refuse anything but a mapping, so a
+        # list, a string or null here must not fall back to flat rows.
+        raise ConfigError(
+            f"environment_server_routes must map each taskset to an Environment Server, not {type(routes).__name__}."
+        )
+    if taskset is not None and isinstance(routes, DictConfig) and taskset in routes:
+        environment_name = routes.get(taskset)
         if not isinstance(environment_name, str) or not environment_name:
-            raise ConfigError(f"No Environment Server route for taskset {taskset!r}; set environment_server_routes.")
+            raise ConfigError(
+                f"The environment_server_routes entry for taskset {taskset!r} must name an Environment Server."
+            )
         environment = global_config_dict.get(environment_name)
         servers = environment.get(ENVIRONMENT_SERVER_TYPE_KEY_NAME) if isinstance(environment, DictConfig) else None
         if not isinstance(servers, DictConfig) or len(servers) != 1:

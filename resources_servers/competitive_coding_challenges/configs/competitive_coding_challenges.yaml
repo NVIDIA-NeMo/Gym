@@ -6,21 +6,19 @@ competitive_coding_challenges_resources_server:
       description: Execution of competitive programming competition questions
       value: Improve competitive coding capabilities on contest-style problems
       test_file: ${oc.env:CCC_TEST_FILE,data/test_metadata.jsonl}
-      test_batch_size: 32
+      # Tests of one submission run at once in its sandbox; at most sandbox_config.resources.cpu.
+      test_batch_size: 4
       num_parallel_requests: 16
       time_scale: 2.0
-      shared_dir: ${oc.env:CCC_SHARED_TEMP_DIR,${oc.env:SHARED_TEMP_DIR,/tmp}}
-      local_compile_dir: ${oc.env:CCC_LOCAL_COMPILE_DIR,${oc.env:LOCAL_COMPILE_DIR,/tmp/nemo-gym-compile}}
       reward_mode: binary
       # Benchmarks set both to grade every subtask with partial credit, as IOI and NeMo Skills do.
       grade_all_subtasks: false
       partial_credit: false
-      # Set to `sandbox` (with a provider config such as
-      # nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml) to compile and run each
-      # submission in a fresh sandbox instead of the NeMo Skills sandbox. num_parallel_requests then
-      # caps concurrent sandboxes, and test_batch_size must not exceed sandbox_config.resources.cpu.
-      # See the README ("Running in a provider sandbox") for a complete example config.
-      sandbox_provider: null
+      # Each submission compiles and runs in a fresh sandbox. Add a provider config such as
+      # nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml, which defines the `sandbox`
+      # block named here, and set CCC_SANDBOX_IMAGE. num_parallel_requests caps concurrent sandboxes.
+      # See the README ("Sandbox setup") for a complete example config.
+      sandbox_provider: sandbox
       sandbox_config:
         image: ${oc.env:CCC_SANDBOX_IMAGE,null}
         # Read-only problem data from split_problem_metadata.py, mounted or baked into the image.

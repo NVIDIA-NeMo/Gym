@@ -125,6 +125,12 @@ def create_provider(config: Mapping[str, Any]) -> SandboxProvider:
     return provider_class(**dict(provider_kwargs))
 
 
+def builtin_provider_name(provider: SandboxProvider) -> str | None:
+    """Return the shipped provider's name when its actual implementation matches the registry's built-in class."""
+    loader = _BUILTIN_PROVIDER_LOADERS.get(provider.name)
+    return provider.name if loader is not None and type(provider) is loader() else None
+
+
 def provider_service_option_fields(name: str) -> frozenset[str]:
     """The Compose service options (``tmpfs``, ``ulimits``, ``sysctls``, ``security_opt``) provider ``name`` can apply.
 

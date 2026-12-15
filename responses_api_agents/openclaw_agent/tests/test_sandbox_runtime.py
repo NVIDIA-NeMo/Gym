@@ -23,7 +23,9 @@ from nemo_gym.agents import AgentSeedRejectedError, SandboxPlatform
 from nemo_gym.sandbox import AsyncSandbox, LocalProvider, SandboxSpec
 from responses_api_agents.openclaw_agent import sandbox_runtime
 from responses_api_agents.openclaw_agent.sandbox_runtime import (
+    EXEC_TOOL_UNAVAILABLE,
     SANDBOX_NODE_VERSION,
+    ExecToolUnavailableError,
     sandbox_node_build,
     upload_openclaw_runtime,
     uploaded_runtime_dir,
@@ -57,6 +59,11 @@ elif args[0].endswith("npm-cli.js") and args[1] == "install":
         del manifest["engines"]
     (package / "package.json").write_text(json.dumps(manifest))
     (package / "openclaw.mjs").write_text("")
+    if os.environ.get("FAKE_NPM_SHIPS_HELPER"):
+        # A release whose exec tool runs commands through the compiled process helper.
+        helper = package.parent / "@openclaw/proc-safe"
+        helper.mkdir(parents=True)
+        (helper / "package.json").write_text("{}")
     if os.environ.get("FAKE_NPM_PID_FILE"):
         Path(os.environ["FAKE_NPM_PID_FILE"]).write_text(str(os.getpid()))
     time.sleep(float(os.environ.get("FAKE_NPM_SLEEP", "0")))
@@ -72,6 +79,10 @@ elif args[0] == "-e" and "renameSync" in args[1]:
     except OSError as error:
         if error.errno not in (errno.ENOTEMPTY, errno.EEXIST):
             raise
+elif args[0] == "-e" and "proc-safe" in args[1]:
+    # The exec tool's process helper loads once patchelf has pointed this node at the newer glibc.
+    loads = os.environ.get("FAKE_HELPER_LOADS") or Path(sys.argv[0]).with_name("node.patched").exists()
+    sys.exit(0 if loads else 4)
 elif args[0] == "-e":
     declared = json.loads(Path(args[2]).read_text())["version"]
     if declared != args[3]:
@@ -105,6 +116,38 @@ def _calls(log: Path) -> list[dict]:
 
 def _npm(log: Path, command: str) -> list[dict]:
     return [call for call in _calls(log) if call["argv"][0].endswith("npm-cli.js") and call["argv"][1] == command]
+
+
+LOADER = "ld-linux-x86-64.so.2"
+# Stands in for the newer glibc's loader, which starts a program with that glibc.
+_FAKE_LOADER = '#!/bin/sh\n[ "$1" = --library-path ] && shift 2\nexec "$@"\n'
+# Stands in for patchelf: it logs the change and marks the file it was given as patched.
+_FAKE_PATCHELF = '#!/bin/sh\necho "$*" >> "$FAKE_PATCHELF_LOG"\nfor file; do :; done\n: > "$file.patched"\n'
+
+
+def _newer_glibc(path: Path, *, patchelf: str = _FAKE_PATCHELF) -> Path:
+    """Write the archive a host builds for a sandbox with an old glibc: ``glibc/`` and ``patchelf``."""
+    with tarfile.open(path, "w:gz") as tar:
+        _add(tar, f"glibc/{LOADER}", _FAKE_LOADER, mode=0o755)
+        _add(tar, "glibc/libc.so.6", "newer libc")
+        _add(tar, "patchelf", patchelf, mode=0o755)
+    return path
+
+
+def _debian_package(path: Path, files: dict[str, str]) -> str:
+    """Write a Debian package, an ``ar`` archive whose ``data.tar.xz`` holds ``files``, and return its SHA-256."""
+    data = io.BytesIO()
+    with tarfile.open(fileobj=data, mode="w:xz") as tar:
+        for name, text in files.items():
+            _add(tar, name, text)
+    members = {"debian-binary": b"2.0\n", "control.tar.xz": b"control", "data.tar.xz": data.getvalue()}
+    content = b"!<arch>\n"
+    for name, body in members.items():
+        content += (
+            f"{name:<16}{0:<12}{0:<6}{0:<6}{'100644':<8}{len(body):<10}`\n".encode() + body + b"\n" * (len(body) % 2)
+        )
+    path.write_bytes(content)
+    return hashlib.sha256(content).hexdigest()
 
 
 @pytest.mark.parametrize(
@@ -466,6 +509,58 @@ async def test_a_host_no_pinned_node_runs_on_fails_instead_of_building(host, mon
     assert not any(path.name.startswith(("openclaw-", ".")) for path in host.cache.iterdir())
 
 
+def _pin_newer_glibc(host, monkeypatch, package_files: dict[str, str] | None = None) -> None:
+    """Put a stand-in glibc package and patchelf archive in the host cache and pin their checksums."""
+    package = host.cache / f"libc6_{sandbox_runtime._GLIBC_VERSION}_amd64.deb"
+    if package_files is None:
+        package.write_bytes(b"not a package")
+        package_sha256 = hashlib.sha256(b"not a package").hexdigest()
+    else:
+        package_sha256 = _debian_package(package, package_files)
+    patchelf = host.cache / f"patchelf-{sandbox_runtime._PATCHELF_VERSION}-x86_64.tar.gz"
+    with tarfile.open(patchelf, "w:gz") as tar:
+        _add(tar, "./bin/patchelf", _FAKE_PATCHELF, mode=0o755)
+        _add(tar, "./share/doc/patchelf/README.md", "docs")
+    patchelf_sha256 = hashlib.sha256(patchelf.read_bytes()).hexdigest()
+    pins = {"x64": ("amd64", "x86_64-linux-gnu", "x86_64", package_sha256, patchelf_sha256)}
+    monkeypatch.setattr(sandbox_runtime, "_NEWER_GLIBC", pins)
+
+
+async def test_the_newer_glibc_archive_holds_the_package_libraries_and_patchelf(host, monkeypatch) -> None:
+    libraries = "./lib/x86_64-linux-gnu"
+    _pin_newer_glibc(
+        host,
+        monkeypatch,
+        {
+            f"{libraries}/{LOADER}": "loader",
+            f"{libraries}/libc.so.6": "libc",
+            # Only the shared libraries of the library directory itself are taken.
+            f"{libraries}/gconv/UTF-16.so": "charset module",
+            "./usr/share/doc/libc6/copyright": "copyright",
+            "./etc/ld.so.conf.d/x86_64-linux-gnu.conf": "configuration",
+        },
+    )
+
+    archive = await sandbox_runtime._newer_glibc_archive(SandboxPlatform("x86_64", "gnu", 31))
+
+    assert archive == host.cache / (
+        f"glibc-{sandbox_runtime._GLIBC_VERSION}-patchelf-{sandbox_runtime._PATCHELF_VERSION}-amd64.tar.gz"
+    )
+    with tarfile.open(archive) as tar:
+        assert sorted(tar.getnames()) == [f"glibc/{LOADER}", "glibc/libc.so.6", "patchelf"]
+        assert tar.extractfile("glibc/libc.so.6").read() == b"libc"
+        assert tar.getmember("patchelf").mode & 0o111
+
+
+async def test_a_download_that_is_not_a_debian_package_builds_no_archive(host, monkeypatch) -> None:
+    _pin_newer_glibc(host, monkeypatch)
+
+    with pytest.raises(RuntimeError, match="is not a Debian package"):
+        await sandbox_runtime._newer_glibc_archive(SandboxPlatform("x86_64", "gnu", 31))
+
+    assert not [path.name for path in host.cache.iterdir() if "glibc-" in path.name]
+
+
 @pytest.fixture
 def image(host, tmp_path):
     """A task's working directory and HOME, and the runtime directory a seed publishes to."""
@@ -528,6 +623,91 @@ async def test_seeding_publishes_the_runtime_and_leaves_the_task_untouched(task)
     assert re.fullmatch(rf"{re.escape(str(task.runtime))}\.setup-[0-9a-f]{{32}}/runtime/openclaw", prefix)
     assert "--offline" in rebuild["argv"]
     assert rebuild["home"] == prefix.removesuffix("/runtime/openclaw") + "/home"
+
+
+@pytest.mark.sandbox
+@pytest.mark.parametrize("glibc_minor", [31, 36, None])
+async def test_only_a_sandbox_with_an_older_glibc_is_sent_the_newer_one(task, monkeypatch, glibc_minor) -> None:
+    """The exec tool's process helper needs glibc 2.34; its Node.js alone gets the newer glibc."""
+    monkeypatch.setenv("FAKE_NPM_SHIPS_HELPER", "1")
+    platform = SandboxPlatform("x86_64", "gnu", glibc_minor)
+    monkeypatch.setattr(sandbox_runtime, "probe_sandbox_platform", AsyncMock(return_value=platform))
+    built = AsyncMock(return_value=_newer_glibc(task.root / "newer-glibc.tar.gz"))
+    monkeypatch.setattr(sandbox_runtime, "_newer_glibc_archive", built)
+    patched = task.root / "patchelf.log"
+    monkeypatch.setenv("FAKE_PATCHELF_LOG", str(patched))
+
+    await _upload(task)
+
+    node = task.runtime / "node/bin/node"
+    if glibc_minor != 31:
+        built.assert_not_awaited()
+        assert sorted(os.listdir(task.runtime)) == ["node", "openclaw"]
+        assert not patched.exists()
+        return
+    built.assert_awaited_once_with(platform)
+    assert sorted(os.listdir(task.runtime)) == ["glibc", "node", "openclaw"]
+    assert sorted(os.listdir(task.runtime / "glibc")) == [LOADER, "libc.so.6"]
+    # The published Node.js names the glibc where the runtime is published, although it was patched before that.
+    changes = [line.split() for line in patched.read_text().splitlines()]
+    assert [change[:2] for change in changes] == [
+        ["--set-rpath", str(task.runtime / "glibc")],
+        ["--set-interpreter", str(task.runtime / "glibc" / LOADER)],
+    ]
+    assert {Path(change[2]).name for change in changes} == {"node"}
+    assert os.access(node, os.X_OK)
+    assert _leftovers(task) == []
+    assert _tree(task.workdir) == [] and _tree(task.home) == []
+
+
+@pytest.mark.sandbox
+async def test_a_release_without_the_helper_needs_no_newer_glibc_on_an_older_one(task, monkeypatch) -> None:
+    """A host cache prepared ahead serves such a release with no network: nothing more is downloaded."""
+    platform = SandboxPlatform("x86_64", "gnu", 31)
+    monkeypatch.setattr(sandbox_runtime, "probe_sandbox_platform", AsyncMock(return_value=platform))
+    offline = AsyncMock(side_effect=AssertionError("the newer glibc is not downloaded"))
+    monkeypatch.setattr(sandbox_runtime, "_newer_glibc_archive", offline)
+
+    await _upload(task)
+
+    offline.assert_not_awaited()
+    assert sorted(os.listdir(task.runtime)) == ["node", "openclaw"]
+    assert _leftovers(task) == []
+
+
+@pytest.mark.sandbox
+async def test_a_failed_download_of_a_needed_newer_glibc_fails_the_seed_and_the_next_one_retries(
+    task, monkeypatch
+) -> None:
+    monkeypatch.setenv("FAKE_NPM_SHIPS_HELPER", "1")
+    monkeypatch.setenv("FAKE_PATCHELF_LOG", str(task.root / "patchelf.log"))
+    platform = SandboxPlatform("x86_64", "gnu", 31)
+    monkeypatch.setattr(sandbox_runtime, "probe_sandbox_platform", AsyncMock(return_value=platform))
+    built = AsyncMock(side_effect=[RuntimeError("download failed"), _newer_glibc(task.root / "newer-glibc.tar.gz")])
+    monkeypatch.setattr(sandbox_runtime, "_newer_glibc_archive", built)
+
+    with pytest.raises(RuntimeError, match="download failed"):
+        await _upload(task)
+    assert not task.runtime.exists() and _leftovers(task) == []
+
+    await _upload(task)
+    assert sorted(os.listdir(task.runtime)) == ["glibc", "node", "openclaw"]
+
+
+@pytest.mark.sandbox
+async def test_an_image_whose_helper_does_not_load_with_the_newer_glibc_either_is_named(task, monkeypatch) -> None:
+    """The installer's verdict on the image is raised apart from a failed installation, which may pass later."""
+    monkeypatch.setenv("FAKE_NPM_SHIPS_HELPER", "1")
+    platform = SandboxPlatform("x86_64", "gnu", 31)
+    monkeypatch.setattr(sandbox_runtime, "probe_sandbox_platform", AsyncMock(return_value=platform))
+    # This patchelf changes nothing, so the helper does not load under the newer glibc either.
+    unchanged = _newer_glibc(task.root / "newer-glibc.tar.gz", patchelf="#!/bin/sh\nexit 0\n")
+    monkeypatch.setattr(sandbox_runtime, "_newer_glibc_archive", AsyncMock(return_value=unchanged))
+
+    with pytest.raises(ExecToolUnavailableError, match=f"OpenClaw {VERSION} {EXEC_TOOL_UNAVAILABLE}"):
+        await _upload(task)
+
+    assert not task.runtime.exists() and _leftovers(task) == []
 
 
 @pytest.mark.sandbox
@@ -735,6 +915,33 @@ def test_the_installer_publishes_a_checked_runtime_in_one_rename(image, node_arc
     assert sorted(os.listdir(image.runtime)) == ["node", "openclaw"]
     assert not setup.exists()
     assert _tree(image.home) == []
+
+
+def test_the_installer_leaves_a_node_whose_exec_helper_loads_as_it_was_unpacked(image) -> None:
+    setup = _setup(image, _fake_node(image))
+    _newer_glibc(setup / "glibc.tar.gz")
+    log = image.root / "patchelf.log"
+
+    done = _install(image, setup, {"FAKE_HELPER_LOADS": "1", "FAKE_PATCHELF_LOG": str(log)})
+
+    assert done.returncode == 0, done.stderr
+    assert sorted(os.listdir(image.runtime)) == ["node", "openclaw"]
+    assert not log.exists()
+
+
+def test_the_installer_reports_a_patched_node_that_does_not_start_as_a_failed_step(image) -> None:
+    setup = _setup(image, _fake_node(image))
+    # This patchelf leaves a Node.js that cannot be started at all.
+    _newer_glibc(
+        setup / "glibc.tar.gz",
+        patchelf='#!/bin/sh\nfor file; do :; done\nprintf "#!/bin/sh\\nexit 126\\n" > "$file"\n',
+    )
+
+    done = _install(image, setup)
+
+    assert done.returncode == 126, done.stderr
+    assert EXEC_TOOL_UNAVAILABLE not in done.stderr
+    assert not image.runtime.exists()
 
 
 def test_the_installer_keeps_openclaw_out_of_directories_the_task_names(image) -> None:
