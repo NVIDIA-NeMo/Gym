@@ -1245,3 +1245,44 @@ def test_tavily_exclusions_do_not_enable_search_or_fall_back_to_serp(monkeypatch
         _server(**options)
     with pytest.raises(ValueError, match="tavily_exclude_domains"):
         _server(tavily_exclude_domains=[f"{i}.example" for i in range(151)])
+
+
+@pytest.mark.parametrize("status", [429, 503])
+async def test_tavily_exclusions_retry_http_errors_without_losing_domains(monkeypatch, status):
+    domains = ["excluded.example"]
+    server = _server(tavily_api_key="dummy-tavily", tavily_exclude_domains=domains)
+    failure = MagicMock(status=status)
+    success = MagicMock(status=200)
+    success.json = AsyncMock(return_value={"results": [{"url": "https://ok.example", "content": "Q1"}]})
+    post = AsyncMock(side_effect=[failure, success])
+    sleep = AsyncMock()
+    monkeypatch.setattr("resources_servers.big_finance.app.gym_request", post)
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+
+    response = await server._handler("web_search")({"query": "earnings"})
+
+    assert response.headers["x-nemo-gym-tool-error"] == "false"
+    assert json.loads(response.body)["results"][0]["snippet"] == "Q1"
+    assert post.await_count == 2
+    assert all(c.kwargs["json"]["exclude_domains"] == domains for c in post.await_args_list)
+    sleep.assert_awaited_once_with(1)
+    failure.__aexit__.assert_awaited_once()
+
+
+async def test_tavily_exclusions_share_one_retry_budget_for_mixed_failures(monkeypatch):
+    server = _server(tavily_api_key="dummy-tavily", tavily_exclude_domains=["excluded.example"])
+    stalled = MagicMock(status=200)
+    stalled.json = AsyncMock(side_effect=TimeoutError())
+    post = AsyncMock(side_effect=[stalled, MagicMock(status=429), MagicMock(status=503)])
+    sleep = AsyncMock()
+    monkeypatch.setattr("resources_servers.big_finance.app.gym_request", post)
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+
+    response = await server._handler("web_search")({"query": "earnings"})
+
+    assert post.await_count == 3
+    assert all(c.kwargs["_max_num_tries"] == 1 for c in post.await_args_list)
+    assert sleep.await_args_list == [call(1), call(2)]
+    assert response.headers["x-nemo-gym-tool-error"] == "true"
+    assert response.body.startswith(b"web_search failed: Server error '503")
+    assert b"dummy-tavily" not in response.body

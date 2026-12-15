@@ -34,6 +34,7 @@ import tempfile
 from typing import Any, ClassVar, Literal, Optional
 
 import aiohttp
+import httpx
 from big_finance_harness.tools import (
     FinalAnswerTool,
     PythonExecTool,
@@ -46,6 +47,7 @@ from fastapi import Body, FastAPI
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field
 from starlette.requests import Request
+from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 
 from nemo_gym.client import SESSION_ID_KEY, get_response_json, raise_for_status
 from nemo_gym.client import request as gym_request
@@ -85,28 +87,40 @@ class _TavilyBackend:
         self.timeout_s = timeout_s
         self.exclude_domains = exclude_domains
 
+    # Match the harness's three attempts (1s, then 2s). Use one budget for
+    # status, connection and body-read failures, including mixed failures.
+    @retry(
+        retry=retry_if_exception_type(httpx.HTTPError),
+        wait=wait_exponential(),
+        stop=stop_after_attempt(3),
+        reraise=True,
+    )
     async def search(self, query: str, max_results: int) -> list[dict[str, str]]:
-        response = await gym_request(
-            method="POST",
-            url=TAVILY_ENDPOINT,
-            headers={"Authorization": f"Bearer {self.api_key}"},
-            json={
-                "query": query,
-                "max_results": max_results,
-                "search_depth": "basic",
-                "include_answer": False,
-                "include_raw_content": False,
-                "exclude_domains": self.exclude_domains,
-            },
-            timeout=aiohttp.ClientTimeout(total=self.timeout_s),
-            allow_redirects=False,
-            _max_num_tries=3,
-            _max_connection_retries=2,
-        )
-        async with response:
-            if response.status != 200:
-                raise ToolError(f"Tavily search failed with HTTP {response.status}")
-            hits = (await response.json()).get("results") or []
+        try:
+            response = await gym_request(
+                method="POST",
+                url=TAVILY_ENDPOINT,
+                headers={"Authorization": f"Bearer {self.api_key}"},
+                json={
+                    "query": query,
+                    "max_results": max_results,
+                    "search_depth": "basic",
+                    "include_answer": False,
+                    "include_raw_content": False,
+                    "exclude_domains": self.exclude_domains,
+                },
+                timeout=aiohttp.ClientTimeout(total=self.timeout_s),
+                allow_redirects=False,
+                _max_num_tries=1,
+            )
+            async with response:
+                # Only use HTTPX to reproduce the harness's status errors, never
+                # for network I/O. WebSearchTool renders the last HTTPError.
+                if not 200 <= response.status < 300:
+                    httpx.Response(response.status, request=httpx.Request("POST", TAVILY_ENDPOINT)).raise_for_status()
+                hits = (await response.json(content_type=None)).get("results") or []
+        except (aiohttp.ClientError, TimeoutError) as exc:
+            raise httpx.TransportError(f"Tavily request failed ({type(exc).__name__})") from exc
         return [
             {"title": hit.get("title") or "", "url": hit.get("url") or "", "snippet": hit.get("content") or ""}
             for hit in hits[:max_results]
