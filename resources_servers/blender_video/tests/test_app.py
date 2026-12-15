@@ -4,7 +4,9 @@ import asyncio
 import hashlib
 import os
 import shutil
+import signal
 import subprocess
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -133,9 +135,7 @@ class FakeSandbox:
         if not command.startswith("timeout "):
             return SimpleNamespace(return_code=0, error_type=None, stdout="", stderr="")
         code, err = FakeSandbox.plan.pop(0)
-        return SimpleNamespace(
-            return_code=code, error_type=err, stdout="Blender quit", stderr="KeyError: 'Specular'\n"
-        )
+        return SimpleNamespace(return_code=code, error_type=err, stdout="KeyError: 'Specular'\nquit", stderr="")
 
     async def download(self, remote, local):
         name = Path(remote).name
@@ -303,6 +303,7 @@ def test_candidate_code_runs_as_nobody_and_ends_within_the_exec(monkeypatch, tmp
         "timeout -k 10 180 setpriv --reuid=65534 --regid=65534 --clear-groups --no-new-privs env HOME=/tmp "
         "/opt/blender/blender -b"
     )
+    assert " > /workspace/handoff/log 2>&1; rc=$?; " in blender and blender.endswith("handoff/log; exit $rc")
     assert cwd == "/workspace/out" and copy.endswith("> /workspace/handoff/scene.blend")
     assert render.commands[1][0].startswith("timeout -k 10 180 /opt/blender/blender -b")
     assert server.config.execution_timeout_s > server.config.script_timeout_s + bv.KILL_GRACE_S
@@ -312,6 +313,23 @@ def test_candidate_code_runs_as_nobody_and_ends_within_the_exec(monkeypatch, tmp
             sandbox_image="img",
             script_timeout_s=180, execution_timeout_s=185,
         )  # fmt: skip
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="as root the line also kills every uid 65534 process")
+def test_a_detached_child_does_not_hold_the_build_step_open(tmp_path):
+    """The real build line: a child the script starts in its own session keeps the script's output open, yet the line
+    returns with the script's exit code and output tail as soon as the script ends."""
+    script = f"setsid sleep 60 & echo $! > {tmp_path}/pid; echo traceback; exit 3"
+    t = time.monotonic()
+    try:
+        done = subprocess.run(
+            ["sh", "-c", bv.run_candidate(["sh", "-c", script], str(tmp_path / "log"))],
+            capture_output=True,
+            timeout=30,
+        )
+    finally:
+        os.kill(int((tmp_path / "pid").read_text()), signal.SIGKILL)
+    assert (done.returncode, done.stdout) == (3, b"traceback\n") and time.monotonic() - t < 10
 
 
 def test_timeout_exits_after_sigterm_or_the_forced_kill():

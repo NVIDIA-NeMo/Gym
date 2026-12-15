@@ -1,8 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
-// The HTML side of the glyph visibility measure (inkvis.js), evaluated by render_html.py in a fresh blank page that
-// holds nothing of the candidate's. Captures arrive as base64 PNG. `items` are vistext.js candidates:
-// [{words: [{w, rects: [[x0, y0, x1, y1], ...]}]}].
+// The HTML side of inkvis.js, run by render_html.py in a blank page. Captures arrive as base64 PNG, `items` are the
+// vistext.js candidates.
 globalThis.decodePng = async function (b64) {
   const blob = await (await fetch("data:image/png;base64," + b64)).blob();
   const bmp = await createImageBitmap(blob, { colorSpaceConversion: "none", premultiplyAlpha: "none" });

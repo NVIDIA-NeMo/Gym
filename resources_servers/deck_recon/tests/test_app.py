@@ -4,7 +4,9 @@ import asyncio
 import hashlib
 import os
 import shutil
+import signal
 import subprocess
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -121,8 +123,9 @@ class FakeSandbox:
             return SimpleNamespace(return_code=code, error_type=None, stdout="", stderr="")
         code, err = FakeSandbox.plan.pop(0)
         stdout = "\n".join(FakeSandbox.pages) if "soffice" in command and code == 0 else ""
-        stderr = "Traceback (most recent call last):\nKeyError: 'layout'\n" if "candidate.py" in command else ""
-        return SimpleNamespace(return_code=code, error_type=err, stdout=stdout, stderr=stderr)
+        if "candidate.py" in command:
+            stdout = "Traceback (most recent call last):\nKeyError: 'layout'\n"
+        return SimpleNamespace(return_code=code, error_type=err, stdout=stdout, stderr="")
 
     async def download(self, remote, local):
         name = Path(remote).name
@@ -247,10 +250,11 @@ def test_candidate_code_runs_as_nobody_and_ends_within_the_exec(monkeypatch, tmp
     build, convert = FakeSandbox.boxes
     (setup, _), (script, cwd), (copy, _) = build.commands
     assert setup == dr.BUILD_SETUP and "chown 65534:65534 /workspace/out" in setup and "--no-new-privs" in setup
-    assert script == (
+    assert script.startswith(
         "timeout -k 10 120 setpriv --reuid=65534 --regid=65534 --clear-groups --no-new-privs env HOME=/tmp "
-        "python /workspace/candidate.py"
+        "python /workspace/candidate.py > /workspace/handoff/log 2>&1; rc=$?; "
     )
+    assert script.endswith("/workspace/handoff/log; exit $rc")
     assert cwd == "/workspace/out" and copy.endswith("> /workspace/handoff/output.pptx")
     assert "timeout -k 10 180 sh -c 'soffice" in convert.commands[1][0]
     with pytest.raises(ValueError, match="kill grace"):
@@ -258,6 +262,23 @@ def test_candidate_code_runs_as_nobody_and_ends_within_the_exec(monkeypatch, tmp
             name="d", host="127.0.0.1", port=1, entrypoint="app.py", reference_root=tmp_path, sandbox_provider="docker",
             sandbox_image="img", deck_archive=tmp_path, script_timeout_s=120, execution_timeout_s=190,
         )  # fmt: skip
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="as root the line also kills every uid 65534 process")
+def test_a_detached_child_does_not_hold_the_build_step_open(tmp_path):
+    """The real build line: a child the script starts in its own session keeps the script's output open, yet the line
+    returns with the script's exit code and output tail as soon as the script ends."""
+    script = f"setsid sleep 60 & echo $! > {tmp_path}/pid; echo traceback; exit 3"
+    t = time.monotonic()
+    try:
+        done = subprocess.run(
+            ["sh", "-c", dr.run_candidate(["sh", "-c", script], str(tmp_path / "log"))],
+            capture_output=True,
+            timeout=30,
+        )
+    finally:
+        os.kill(int((tmp_path / "pid").read_text()), signal.SIGKILL)
+    assert (done.returncode, done.stdout) == (3, b"traceback\n") and time.monotonic() - t < 10
 
 
 def test_timeout_exits_after_sigterm_or_the_forced_kill():

@@ -1,16 +1,11 @@
 #!/bin/bash
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-# Web render box (mcr.microsoft.com/playwright/python image, Chromium headless shell, the box has no network).
-#   render.sh html <W> <H> <page.html> <out.png>        one page load at W x H (scripts run, 5 s virtual time): the
-#                                                       screenshot, and "TEXT <base64 JSON>" of the visible text read
-#                                                       from the same page state in an isolated world (render_html.py)
-#   render.sh excalidraw <W> <H> <scene.json> <out.png> Excalidraw scene drawn to fit W x H by @excalidraw/utils 0.1.2,
-#                                                       prints "TEXT <base64 JSON>" of the visible text elements
-#   render.sh image <W> <H> <src.jpg> <out.png>         image stretched to W x H (references)
-#   render.sh imagesize 0 0 <src.jpg> -                 prints SIZE <w> <h>
+# Web render box (Chromium headless shell, no network). html and excalidraw also print "TEXT <base64 JSON>" of the
+# visible text.
+#   render.sh html|excalidraw|image <W> <H> <input> <out.png>
+#   render.sh imagesize 0 0 <src.jpg> -   prints SIZE <w> <h>
 # Exit codes: 3 candidate error (message on stdout), 4 empty candidate, 5 browser gave no image, 124 timeout.
-# Every exit code is the candidate's outcome: nothing the candidate wrote runs as a process of its own here.
 set -u
 MODE=$1 W=$2 H=$3 IN=$4 OUT=$5
 HS=$(ls -d /ms-playwright/chromium_headless_shell-*/chrome-linux/headless_shell | head -1)

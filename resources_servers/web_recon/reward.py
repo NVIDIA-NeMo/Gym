@@ -1,16 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""web_recon rewards (numpy, scipy, Pillow).
-
-visual (websites, diagrams, and paintings with painting_visual: edge): edge F0.5 between Sobel edge maps (1 px
-tolerance) at widths 640, 320 and 160, times a colour score (1 - mean CIELAB distance on a 32 px grid / 40). A flat,
-blank or blurred candidate has no matching edges and scores about 0.
-flat_baseline (paintings with painting_visual: flat_baseline): 0.5 colour + 0.5 luma SSIM at three scales, each
-normalised so the reference's own flat mean colour scores 0 (a flat reference keeps the raw scores, so an exact match
-scores 1).
-text: word-bag F1 between the text a viewer can see in the candidate and in the reference (both read in the render
-box). Websites and diagrams score visual x text F1.
-"""
+"""web_recon rewards. visual: edge F0.5 between Sobel edge maps at three widths times a CIELAB colour score.
+flat_baseline: colour plus luma SSIM normalised against the reference's flat mean colour. text: word-bag F1 of the
+visible text. Websites and diagrams score visual x text F1."""
 
 import re
 from collections import Counter
@@ -63,8 +55,8 @@ def srgb_to_lab(a):
 
 
 def _norm(s, s0):
-    """`s` rescaled so the flat baseline's score `s0` maps to 0 and an exact match to 1. A reference that is one flat
-    colour is its own baseline (`s0` is 1), so there is no range to rescale and `s` is kept as it is."""
+    """`s` rescaled so the flat baseline's score `s0` maps to 0 and an exact match to 1, or `s` itself for a flat
+    reference."""
     if s0 >= 1.0 - 1e-6:
         return float(np.clip(s, 0, 1))
     return float(np.clip((s - s0) / (1 - s0), 0, 1))

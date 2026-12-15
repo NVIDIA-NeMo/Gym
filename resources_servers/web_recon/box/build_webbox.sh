@@ -1,10 +1,8 @@
 #!/bin/bash
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-# Build the web box archive (config web_archive): render.sh, render_html.py, the visible text scripts and the page wrappers from this
-# directory, the @excalidraw/utils 0.1.2 browser bundle (MIT), and the Virgil and Cascadia fonts from the
-# @excalidraw/utils 0.1.8 package assets (OFL), both fetched from the npm registry and checked against their SHA256.
-# The server unpacks the archive under /opt in each sandbox.
+# Build the web box archive (config web_archive): the scripts in this directory, the @excalidraw/utils 0.1.2 bundle
+# (MIT) and the Virgil and Cascadia fonts from @excalidraw/utils 0.1.8 (OFL), fetched from npm and checked by SHA256.
 #   bash build_webbox.sh <out .tgz>
 set -euo pipefail
 OUT=$(realpath "$1")

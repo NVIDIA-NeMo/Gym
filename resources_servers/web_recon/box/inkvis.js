@@ -1,13 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
-// Glyph visibility for the web render box, shared by render_html.py (HTML) and exwrap.html (Excalidraw). Each draws
-// the page twice more, changing only the measured text: once with it hidden (`bg`) and once with each measured piece
-// filled with its own ID colour (`ink`). Everything else, including whatever is drawn over the text, is the same in
-// both, so a pixel shows a piece's glyphs where `ink` departs from `bg` towards that piece's colour more than towards
-// the colour of any other piece drawn there. The pixel also has to differ from `bg` in the real render (`real`), so
-// text drawn in its background's colour, or too faint to see, does not count.
-// inkCount(bg, ink, real, width, colour, others, [x0, y0, x1, y1]) counts those pixels in the box (RGBA data, `width`
-// pixels wide; `others` are the ID colours of the other pieces drawn in the box).
+// Glyph visibility, shared by the HTML and Excalidraw paths. The page is drawn with the measured text hidden (`bg`) and
+// with each piece in its own ID colour (`ink`), everything else unchanged. inkCount counts the pixels in `box` where
+// `ink` moves from `bg` towards `c` more than towards any of `others`, and where the real render differs from `bg`.
 globalThis.inkCount = function (bg, ink, real, width, c, others, box) {
   const cosine = (d, dd, e0, e1, e2) => {
     const ee = e0 * e0 + e1 * e1 + e2 * e2;

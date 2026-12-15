@@ -1,13 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Video-to-Blender recreation: the policy writes a Blender Python script for a short film shot, the script builds its
-scene in a fresh sandbox with no network, a second fresh sandbox renders the saved scene with fixed settings, and the
-verifier scores the matched frames against the reference frames with a programmatic pixel-match reward (no judge
-model). The candidate never runs where the frames are rendered, so nothing it does in its own process (an early exit,
-files it writes, processes it leaves behind) reaches the frames or the outcome of the render.
-With max_script_runs > 0 the policy may call the run_script tool that many times per episode: it runs a script the
-same way, renders one small check frame and returns the real execution result (status, the exit code of the step that
-ended it, the script's error output tail)."""
+"""Video-to-Blender recreation: the policy's Blender Python script builds a scene in one sandbox, a second sandbox
+renders the saved scene with fixed settings, and the frames are scored against the reference frames. The candidate
+never runs where the frames are rendered."""
 
 import asyncio
 import contextlib
@@ -53,22 +48,18 @@ from resources_servers.blender_video.task_data import ShotTask
 
 logger = logging.getLogger(__name__)
 BOX = Path(__file__).with_name("box")
-# Every exit code of either box step measures the candidate and scores 0: the build step runs the candidate's own code
-# (exit 3 when the script raises, a timeout exit, anything else the script chose), and the render step runs on the
-# candidate's scene (4 no camera, a timeout exit, anything else a failed render). Only an exec that reports no exit
-# code, or a sandbox or provider error, is inconclusive.
+# Every exit code of either step is the candidate's outcome and scores 0. Only an exec with no exit code, or a sandbox
+# or provider error, is inconclusive.
 TIMEOUT_EXIT, KILLED_EXIT = 124, 137
-# `timeout` sends SIGTERM at the time limit and SIGKILL this many seconds later, so a script that ignores SIGTERM still
-# ends inside the exec and is measured, not lost to the provider's timeout.
+# SIGKILL this long after SIGTERM, so a script that ignores SIGTERM still ends inside the exec.
 KILL_GRACE_S = 10
-# The candidate's code runs as nobody, with no way to gain privileges, so it cannot change the root-owned tools and
-# folders the steps after it use. The setup line also checks that this box can switch users at all.
+# The candidate runs as nobody, so it cannot change the root-owned tools and folders the later steps use.
 CANDIDATE = ["setpriv", "--reuid=65534", "--regid=65534", "--clear-groups", "--no-new-privs", "env", "HOME=/tmp"]
 BOX_SETUP = (
     "mkdir -p -m 700 /workspace/handoff && mkdir -p /workspace/out && chown 65534:65534 /workspace/out"
     f" && {shlex.join(CANDIDATE)} true"
 )
-LOG_TAIL_CHARS = 1500  # end of the Blender output kept on a measured failure (the Python traceback)
+LOG_TAIL_BYTES = 1500  # end of the Blender output kept on a measured failure (the Python traceback)
 FENCE = re.compile(r"```(?:python|py)[^\S\n]*\n([\s\S]*?)\n[^\S\n]*```")
 # run_script check render: frame 1 (the first matched frame of every shot) at a small size with 1 sample.
 TOOL_FRAMES, TOOL_WIDTH, TOOL_HEIGHT, TOOL_SAMPLES = [1], 128, 72, 1
@@ -79,10 +70,17 @@ def timed_out(return_code: int, seconds: float, limit: int) -> bool:
     return return_code == TIMEOUT_EXIT or (return_code == KILLED_EXIT and seconds >= limit)
 
 
+def run_candidate(argv: list[str], log: str = "/workspace/handoff/log") -> str:
+    """Root shell line that runs `argv` with its output in a root-only file, so a child the script detaches cannot hold
+    the exec open. It then kills every process left running as nobody and prints the end of the output."""
+    nobody = "grep -ls '^Uid:[[:space:]]*65534[[:space:]]' /proc/[0-9]*/status | cut -d/ -f3"
+    reap = f"for p in $({nobody}); do kill -9 $p; done"
+    return f"{shlex.join(argv)} > {log} 2>&1; rc=$?; {reap} 2>/dev/null; tail -c {LOG_TAIL_BYTES} {log}; exit $rc"
+
+
 def copy_out(source: str, target: str, max_bytes: int) -> str:
-    """The root shell line that copies the candidate's artifact `source` to `target` in a root-only folder. It copies at
-    most `max_bytes` + 1 bytes, so a file over the limit is seen to be over it without being read in full, and exits
-    non-zero when `source` is not a regular file (missing, a directory, a link, a FIFO)."""
+    """Root shell line that copies at most `max_bytes` + 1 bytes of `source` to the root-only `target`, and exits
+    non-zero unless `source` is a regular file."""
     s, t = shlex.quote(source), shlex.quote(target)
     return f"[ -f {s} ] && [ ! -L {s} ] && timeout 30 head -c {max_bytes + 1} {s} > {t}"
 
@@ -338,10 +336,10 @@ class BlenderVideoServer(SimpleResourcesServer):
         await super().aclose_sandboxes()
 
     async def _exec(
-        self, sandbox: AsyncSandbox, argv: list[str], step: str, timings: dict[str, float], cwd: str = "/workspace"
+        self, sandbox: AsyncSandbox, command: str, step: str, timings: dict[str, float], cwd: str = "/workspace"
     ):
         t = time.monotonic()
-        result = await sandbox.exec(shlex.join(argv), cwd=cwd, timeout_s=self.config.execution_timeout_s)
+        result = await sandbox.exec(command, cwd=cwd, timeout_s=self.config.execution_timeout_s)
         timings[step] = round(time.monotonic() - t, 2)
         if result.error_type is not None or result.return_code is None:
             raise InconclusiveRender(f"The {step} step had no exit code ({result.error_type})")
@@ -367,9 +365,9 @@ class BlenderVideoServer(SimpleResourcesServer):
                 *timeout, *CANDIDATE, blender, "-b", "--factory-startup", "--python-exit-code", "3",
                 "-P", "/workspace/box_pre.py", "-P", "/workspace/candidate.py", "-P", "/workspace/box_save.py",
             ]  # fmt: skip
-            result = await self._exec(box, argv, "build", timings, cwd="/workspace/out")
+            result = await self._exec(box, run_candidate(argv), "build", timings, cwd="/workspace/out")
             if result.return_code != 0:
-                tail = ((result.stderr or "") + (result.stdout or ""))[-LOG_TAIL_CHARS:]
+                tail = result.stdout or ""
                 kind = "timeout" if timed_out(result.return_code, timings["build"], limit) else "script_error"
                 return BoxOutcome(kind, result.return_code, tail if kind == "script_error" else "", None)
             line = copy_out(
@@ -392,7 +390,7 @@ class BlenderVideoServer(SimpleResourcesServer):
                 "--frames", ",".join(map(str, frames)), "--width", str(width), "--height", str(height),
                 "--samples", str(samples), "--out", "/workspace/out",
             ]  # fmt: skip
-            result = await self._exec(box, argv, "render", timings)
+            result = await self._exec(box, shlex.join(argv), "render", timings)
             receipt = None
             try:
                 await box.download("/workspace/out/receipt.json", out / "receipt.json")

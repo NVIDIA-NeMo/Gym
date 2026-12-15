@@ -1,9 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Deck reward: per slide 0.5 colour + 0.5 structure, each normalised so the slide's own flat mean colour earns 0 and an
-exact match earns 1. A slide that is one flat colour is its own flat baseline, so its terms are the raw scores: an
-exact match still earns 1. The deck score is the mean over max(n_ref, n_rendered) slides, so a missing or extra slide
-scores 0."""
+"""Deck reward: per slide 0.5 colour + 0.5 structure, each normalised so the slide's flat mean colour earns 0 and an
+exact match earns 1, averaged over max(n_ref, n_rendered) slides so a missing or extra slide scores 0."""
 
 import numpy as np
 from PIL import Image
@@ -68,8 +66,8 @@ def slide_reward(ref: np.ndarray, cand: np.ndarray) -> float:
 
 
 def deck_reward(ref_pngs: list, cand_pngs: list, *, slides_rendered: int | None = None) -> tuple[float, list[float]]:
-    """Mean slide reward over the larger of the reference and rendered slide counts. `slides_rendered` counts every
-    page the candidate's deck converted to, also those past `cand_pngs`, which holds only the first pages."""
+    """Mean slide reward over the larger of the reference and rendered slide counts (`cand_pngs` holds only the first
+    `slides_rendered` pages)."""
     per = [slide_reward(load_rgb(r, SCORE), load_rgb(c, SCORE)) for r, c in zip(ref_pngs, cand_pngs)]
     rendered = len(cand_pngs) if slides_rendered is None else slides_rendered
     n = max(len(ref_pngs), rendered, 1)

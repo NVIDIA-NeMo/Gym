@@ -1,12 +1,9 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
-// Visible-text measure for the web render box, evaluated by render_html.py in an isolated world on the paused page the
-// screenshot was taken from. A text node is a candidate if it is not hidden, its font is at least 6 px, and at least
-// half of its box is inside the viewport and inside every clipping ancestor. Its words then count only if their glyphs
-// show in the screenshot and differ from what is behind them (htmlink.js, inkvis.js), so text under other content,
-// transparent text and text in its background's colour do not count. The expression's value is the candidates grouped
-// by element: [{words: [{w: word, rects: [[x0, y0, x1, y1], ...]}]}]. It also keeps globalThis.__vt.paint(colours),
-// which hides the candidates' glyphs (null) or fills each element's with its colour ([[r, g, b], ...]).
+// Visible-text candidates of the paused page, evaluated by render_html.py in an isolated world: text nodes that are not
+// hidden, at least 6 px, and at least half inside the viewport and every clipping ancestor. Returns
+// [{words: [{w, rects: [[x0, y0, x1, y1], ...]}]}] per element, and keeps __vt.paint(colours), which hides the
+// candidates' glyphs (null) or fills each element's glyphs with its colour.
 (function () {
   const MAX_WORDS = 5000;
   const SVG = "http://www.w3.org/2000/svg";
@@ -56,32 +53,41 @@
     if (!items.has(el)) items.set(el, { clip: /text/.test(cs.webkitBackgroundClip || cs.backgroundClip || ""), words: [] });
     items.get(el).words.push(...words);
   }
-  // Only the fill of the candidates' glyphs differs between paints. Their shadows, strokes, decorations and
-  // glyph-clipped backgrounds are off in every paint, and every other element inside a candidate keeps its own computed
-  // fill instead of inheriting the candidate's.
+  // Only the candidates' glyph fill differs between paints, and descendants keep their own fill. The paints go through
+  // a constructed style sheet with structural selectors, so no node or attribute changes and the page's own selectors
+  // match the same in every capture.
+  const path = (el) => {
+    let s = "";
+    for (let e = el; e.parentElement; e = e.parentElement) {
+      s = `>:nth-child(${Array.prototype.indexOf.call(e.parentElement.children, e) + 1})${s}`;
+    }
+    return ":root" + s;
+  };
+  const rule = (el, decls) =>
+    `${path(el)}{${Object.entries(decls).map(([k, v]) => `${k}:${v}!important`).join(";")}}`;
   const pins = [];
   for (const el of items.keys()) {
     for (const d of el.querySelectorAll("*")) {
-      if (!items.has(d)) pins.push([d, getComputedStyle(d).webkitTextFillColor, getComputedStyle(d).fill]);
+      if (items.has(d)) continue;
+      const cs = getComputedStyle(d), decls = { "-webkit-text-fill-color": cs.webkitTextFillColor };
+      if (d.namespaceURI === SVG) decls.fill = cs.fill;
+      pins.push(rule(d, decls));
     }
   }
-  const set = (el, name, value) => el.style.setProperty(name, value, "important");
+  const sheet = new CSSStyleSheet();
   globalThis.__vt = {
     paint(colours) {
-      for (const [d, fill, svgFill] of pins) {
-        set(d, "-webkit-text-fill-color", fill);
-        if (d.namespaceURI === SVG) set(d, "fill", svgFill);
-      }
-      let j = 0;
-      for (const [el, item] of items) {
+      const rules = Array.from(items, ([el, item], j) => {
         const c = colours ? `rgb(${colours[j].join(",")})` : "transparent";
-        j++;
-        set(el, "text-shadow", "none");
-        for (const p of ["-webkit-text-stroke-color", "text-decoration-color", "text-emphasis-color"]) set(el, p, "transparent");
-        set(el, "-webkit-text-fill-color", c);
-        if (el.namespaceURI === SVG) { set(el, "fill", c); set(el, "stroke", "transparent"); }
-        if (item.clip) { set(el, "background-image", "none"); set(el, "background-color", "transparent"); }
-      }
+        const decls = { "text-shadow": "none", "-webkit-text-stroke-color": "transparent",
+                        "text-decoration-color": "transparent", "text-emphasis-color": "transparent",
+                        "-webkit-text-fill-color": c };
+        if (el.namespaceURI === SVG) Object.assign(decls, { fill: c, stroke: "transparent" });
+        if (item.clip) Object.assign(decls, { "background-image": "none", "background-color": "transparent" });
+        return rule(el, decls);
+      });
+      sheet.replaceSync(pins.concat(rules).join("\n"));
+      if (!document.adoptedStyleSheets.includes(sheet)) document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
     },
   };
   return Array.from(items.values(), (item) => ({ words: item.words }));

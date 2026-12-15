@@ -1,13 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Renders an HTML answer in the web box with one page load in the Chromium headless shell, driven over the DevTools
-protocol on a pipe (standard library only): the page's scripts run for 5 s of virtual time, then virtual time stops
-and the screenshot and the visible text are both read from that same page state. The text is measured by vistext.js
-in an isolated JavaScript world, so nothing the page defines or replaces (btoa, JSON, prototypes, globals) reaches the
-measurement or its serialization. A candidate word counts only if its glyphs show: with the page's scripts disabled,
-the page is captured twice more, once with the candidate text hidden and once with each candidate element's text in
-its own colour, and a separate blank page counts, per word box, the pixels that change towards that colour
-(inkvis.js). Text under other content, including other text, has no such pixels.
+"""Renders an HTML answer with one page load in the Chromium headless shell over the DevTools pipe: the page runs for
+5 s of virtual time, then the screenshot and the visible text (vistext.js, in an isolated world) are read from that
+same paused state. A word counts only if its glyphs show in two more captures (inkvis.js).
   python3 -I render_html.py <headless_shell> <W> <H> <page.html> <out.png>
 Prints "TEXT <base64 of a JSON list of strings>". Exit codes: 0 rendered, 5 the browser gave no image."""
 
@@ -120,8 +115,7 @@ def render(shell: str, width: int, height: int, page: Path, out: Path) -> list[s
         items = evaluate(cdp, session, (BOX / "vistext.js").read_text(), **context)
         if not isinstance(items, list) or not items:
             return []
-        # From here on no page script runs, so the page cannot react to the two captures below. The analysis runs in a
-        # fresh blank page that holds nothing of the candidate's.
+        # No page script runs from here on, and the analysis runs in a blank page that holds nothing of the candidate's.
         cdp.send("Emulation.setScriptExecutionDisabled", {"value": True}, session)
         target = cdp.send("Target.createTarget", {"url": "about:blank"})["targetId"]
         page = cdp.send("Target.attachToTarget", {"targetId": target, "flatten": True})["sessionId"]

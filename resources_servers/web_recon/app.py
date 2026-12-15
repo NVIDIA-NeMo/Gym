@@ -1,10 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Web render reconstruction: the policy sees one image (a web page, a painting, or an Excalidraw diagram) and writes
-either an HTML page (mode html) or an Excalidraw scene as JSON (mode excalidraw). The answer is rendered by headless
-Chromium in a fresh sandbox with no network, the same way the reference was made, and scored by a programmatic
-reward (reward.py): websites and diagrams by edge_visual x the word F1 of the visible text, read in the same box,
-paintings by painting_visual alone. No judge model."""
+"""Web render reconstruction: the policy writes an HTML page or an Excalidraw scene for one image, headless Chromium
+renders it in a sandbox, and reward.py scores the render against the reference."""
 
 import asyncio
 import base64
@@ -46,8 +43,8 @@ from resources_servers.web_recon.task_data import WebTask
 
 
 logger = logging.getLogger(__name__)
-# Every render.sh exit code measures the candidate and scores 0 (codes not listed here are render_error). Only an exec
-# that reports no exit code, or a sandbox or provider error, is inconclusive.
+# Every render.sh exit code is the candidate's outcome and scores 0 (unlisted codes are render_error). Only an exec with
+# no exit code, or a sandbox or provider error, is inconclusive.
 MEASURED_FAILURES = {3: "answer_error", 4: "no_output", 5: "render_error", 124: "timeout"}
 LOG_TAIL_CHARS = 1500
 FENCES = {

@@ -312,11 +312,10 @@ def test_renderer_reads_text_from_the_screenshot_state_in_an_isolated_world(tmp_
     assert Image.open(tmp_path / "out.png").size == (320, 200)
 
 
-# Each covered word sits under something opaque drawn over it: a box, a canvas the page paints, a box that ignores the
-# pointer, glyphs of other text in the background's colour, and a box the page removes as soon as the text's style
-# changes. Text in its background's colour or fully transparent is not visible either. The visible words are drawn
-# plainly, through a transparent link layered over them, inside a dark translucent scrim, as gradient-clipped text, as
-# SVG text, and with only a text shadow.
+# Covered words sit under a box, a painted canvas, a pointer-transparent box, background-coloured glyphs, a box a script
+# removes once the text's style changes, and a box a style rule hides once the text has a style attribute. Same-colour
+# and transparent text are not visible either. The visible words are plain, under a transparent link, in a scrim,
+# gradient-clipped, SVG text, and shadow only.
 COVERED_PAGE = """<body style="margin:0;font:16px sans-serif">
 <p style="position:absolute;top:0;left:8px">boxcovered</p>
 <div style="position:absolute;top:0;left:0;width:300px;height:40px;background:#fff"></div>
@@ -339,6 +338,9 @@ COVERED_PAGE = """<body style="margin:0;font:16px sans-serif">
  -webkit-background-clip:text;color:transparent;font-weight:bold">gradient</p>
 <svg style="position:absolute;top:340px;left:150px" width="150" height="40"><text x="0" y="30" fill="green">svgword</text></svg>
 <p style="position:absolute;top:380px;left:8px;color:transparent;text-shadow:0 0 0 #000">shadowonly</p>
+<style>#css { position:absolute;top:420px;left:8px } #css[style] ~ #csscover { display:none }</style>
+<p id="css">csscovered</p>
+<div id="csscover" style="position:absolute;top:420px;left:0;width:300px;height:40px;background:red"></div>
 <script>
 const g = document.getElementById("c").getContext("2d"); g.fillStyle = "#fff"; g.fillRect(0, 0, 300, 40);
 const t = document.getElementById("t"), cover = document.getElementById("cover");
@@ -354,7 +356,7 @@ def test_renderer_counts_only_words_whose_glyphs_show(tmp_path):
     box = Path(wr.__file__).with_name("box")
     run = subprocess.run(
         ["docker", "run", "--rm", "--network", "none", "-v", f"{box}:/opt/webbox:ro", "-v", f"{tmp_path}:/w", IMAGE,
-         "python3", "-I", "/opt/webbox/render_html.py", HEADLESS_SHELL, "320", "430", "/w/page.html", "/w/out.png"],
+         "python3", "-I", "/opt/webbox/render_html.py", HEADLESS_SHELL, "320", "470", "/w/page.html", "/w/out.png"],
         capture_output=True, text=True, timeout=180,
     )  # fmt: skip
     assert run.returncode == 0, run.stderr

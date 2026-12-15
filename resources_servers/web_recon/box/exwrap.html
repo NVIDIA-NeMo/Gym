@@ -18,9 +18,8 @@ const MAX_TEXT = 150;
       document.fonts.add(face);
     }
     const s = window.SCENE;
-    // @excalidraw/utils 0.1.2 draws a text element from its measured width, height and baseline and does not fill
-    // them in: a text element without a baseline draws nothing. A missing one gets the value Excalidraw's editor
-    // would store, measured the same way (a 1 px inline block after the text marks the baseline).
+    // @excalidraw/utils 0.1.2 draws no text without a measured baseline, so a missing width, height or baseline gets
+    // the value Excalidraw's editor would store.
     const FAMILY = { 1: "Virgil", 2: "Helvetica", 3: "Cascadia" };
     for (const e of s.elements) {
       if (!e || e.type !== "text" || ["width", "height", "baseline"].every((f) => Number.isFinite(e[f]))) continue;
@@ -47,11 +46,8 @@ const MAX_TEXT = 150;
     const k = Math.min((W - 40) / src.width, (H - 40) / src.height);
     const w = src.width * k, h = src.height * k;
     g.drawImage(src, (W - w) / 2, (H - h) / 2, w, h);
-    // Visible text (reward text term): text elements not deleted, opacity >= 10 and drawn font >= 6 px after the fit
-    // scale, whose glyphs show (inkvis.js). The scene is drawn again with those elements hidden (bg), each alone in a
-    // contrasting colour (its own ink), and all in their own ID colours (ink). An element counts if at least half of
-    // the ink it draws alone shows in the scene and differs there from what is behind it, so text under other
-    // elements or in its background's colour does not count. All drawings share the scene bounds, so pixels line up.
+    // Visible text: text elements not deleted, opacity >= 10 and font >= 6 px after the fit, of which at least half
+    // the ink drawn alone shows in the scene (inkvis.js). All drawings share the scene bounds, so pixels line up.
     const pixels = (canvas) => canvas.getContext("2d").getImageData(0, 0, canvas.width, canvas.height).data;
     const rgb = (v) => `rgb(${v.join(",")})`;
     const hex = (v) => { const m = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(v || ""); if (!m) return null;

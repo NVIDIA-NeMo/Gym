@@ -1,10 +1,9 @@
 #!/bin/bash
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-# Build the Blender archive the server uploads into each sandbox when the sandbox image has no Blender (config
-# blender_archive). For a plain image such as python:3.12-slim (Debian bookworm, no X libraries): trims what a CPU
-# Cycles render never loads, and adds the X and GL libraries Blender links against under xlib/, copied from an image
-# built from sandbox_image/Dockerfile (same Debian release). The server puts xlib/ on LD_LIBRARY_PATH.
+# Build the Blender archive (config blender_archive) for a sandbox image without Blender, such as python:3.12-slim:
+# trims what a CPU Cycles render never loads and adds the X and GL libraries under xlib/, copied from an image built
+# from sandbox_image/Dockerfile.
 #   bash make_blender_archive.sh <unpacked blender-X.Y.Z-linux-x64 dir> <image built from sandbox_image/> <out .tar.gz>
 set -euo pipefail
 SRC=$1 IMAGE=$2 OUT=$3

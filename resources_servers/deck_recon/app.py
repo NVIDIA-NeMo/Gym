@@ -1,13 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Slide deck reconstruction: the policy sees images of a deck's slides and writes a python-pptx script that saves
-output.pptx. The script runs in a fresh sandbox with no network, a second fresh sandbox converts the saved deck with
-LibreOffice to slide images the same way the references were made, and a programmatic pixel-match reward scores each
-slide (no judge model). The candidate never runs where its deck is converted, so nothing it does in its own process
-(an early exit, files it writes, programs it replaces) reaches the slide images or the outcome of the conversion.
-With max_script_runs > 0 the policy may call the run_script tool that many times per episode: it runs a script the
-same way and returns the real execution result (status, the exit code of the step that ended it, the script's error
-output tail, slide count)."""
+"""Slide deck reconstruction: the policy's python-pptx script saves output.pptx in one sandbox, a second sandbox
+converts the deck to slide images with LibreOffice, and each slide is scored against its reference. The candidate
+never runs where its deck is converted."""
 
 import asyncio
 import contextlib
@@ -53,19 +48,15 @@ from resources_servers.deck_recon.task_data import DeckTask
 
 
 logger = logging.getLogger(__name__)
-# Every exit code of either box step measures the candidate and scores 0: the build step runs the candidate's own
-# script (a timeout exit, anything else a script_error), and the convert step runs LibreOffice and poppler on the
-# candidate's deck (a timeout exit, anything else a convert_error). Only an exec that reports no exit code, or a
-# sandbox or provider error, is inconclusive.
+# Every exit code of either step is the candidate's outcome and scores 0. Only an exec with no exit code, or a sandbox
+# or provider error, is inconclusive.
 TIMEOUT_EXIT, KILLED_EXIT = 124, 137
-# `timeout` sends SIGTERM at the time limit and SIGKILL this many seconds later, so a script that ignores SIGTERM still
-# ends inside the exec and is measured, not lost to the provider's timeout.
+# SIGKILL this long after SIGTERM, so a script that ignores SIGTERM still ends inside the exec.
 KILL_GRACE_S = 10
 CONVERT_TIMEOUT_S = 180
-# The candidate's script runs as nobody, with no way to gain privileges, in a working directory only it can write, so
-# it cannot change the root-owned tools and folder the deck copy uses. Setup also checks that the box can switch users.
+# The candidate runs as nobody, so it cannot change the root-owned tools and folders the later steps use.
 CANDIDATE = ["setpriv", "--reuid=65534", "--regid=65534", "--clear-groups", "--no-new-privs", "env", "HOME=/tmp"]
-LOG_TAIL_CHARS = 1500
+LOG_TAIL_BYTES = 1500
 FENCE = re.compile(r"```(?:python|py)[^\S\n]*\n([\s\S]*?)\n[^\S\n]*```")
 UNPACK = "tar -xzf /workspace/deckbox.tgz -C /opt && rm /workspace/deckbox.tgz"
 # The build box gets the wheels candidate scripts import, the convert box LibreOffice, poppler and the fonts.
@@ -87,10 +78,17 @@ def timed_out(return_code: int, seconds: float, limit: int) -> bool:
     return return_code == TIMEOUT_EXIT or (return_code == KILLED_EXIT and seconds >= limit)
 
 
+def run_candidate(argv: list[str], log: str = "/workspace/handoff/log") -> str:
+    """Root shell line that runs `argv` with its output in a root-only file, so a child the script detaches cannot hold
+    the exec open. It then kills every process left running as nobody and prints the end of the output."""
+    nobody = "grep -ls '^Uid:[[:space:]]*65534[[:space:]]' /proc/[0-9]*/status | cut -d/ -f3"
+    reap = f"for p in $({nobody}); do kill -9 $p; done"
+    return f"{shlex.join(argv)} > {log} 2>&1; rc=$?; {reap} 2>/dev/null; tail -c {LOG_TAIL_BYTES} {log}; exit $rc"
+
+
 def copy_out(source: str, target: str, max_bytes: int) -> str:
-    """The root shell line that copies the candidate's artifact `source` to `target` in a root-only folder. It copies at
-    most `max_bytes` + 1 bytes, so a file over the limit is seen to be over it without being read in full, and exits
-    non-zero when `source` is not a regular file (missing, a directory, a link, a FIFO)."""
+    """Root shell line that copies at most `max_bytes` + 1 bytes of `source` to the root-only `target`, and exits
+    non-zero unless `source` is a regular file."""
     s, t = shlex.quote(source), shlex.quote(target)
     return f"[ -f {s} ] && [ ! -L {s} ] && timeout 30 head -c {max_bytes + 1} {s} > {t}"
 
@@ -349,9 +347,9 @@ class DeckReconServer(SimpleResourcesServer):
         async with self._box("build", {"/workspace/candidate.py": script}, BUILD_SETUP, timings) as box:
             limit = self.config.script_timeout_s
             argv = ["timeout", "-k", str(KILL_GRACE_S), str(limit), *CANDIDATE, "python", "/workspace/candidate.py"]
-            result = await self._exec(box, shlex.join(argv), "build", timings, cwd="/workspace/out")
+            result = await self._exec(box, run_candidate(argv), "build", timings, cwd="/workspace/out")
             if result.return_code != 0:
-                tail = ((result.stderr or "") + (result.stdout or ""))[-LOG_TAIL_CHARS:]
+                tail = result.stdout or ""
                 if timed_out(result.return_code, timings["build"], limit):
                     return DeckOutcome("timeout", result.return_code, "", 0, [])
                 return DeckOutcome("script_error", result.return_code, tail, 0, [])
