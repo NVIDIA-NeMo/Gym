@@ -7,15 +7,14 @@
 # to profile a run that was killed, or to re-profile after a merge.
 #
 # USAGE
-#   MODEL=<ckpt> CONTAINER=<eval sqsh> SANDBOX_CONTAINER=<sandbox sqsh> \
-#     SWEEP_DIR=<out>/<nickname> bash $R/scripts/03_run_single.sh
+#   MODEL=<ckpt> CONTAINER=<eval sqsh> SWEEP_DIR=<out>/<nickname> bash $R/scripts/03_run_single.sh
 #
 # REQUIRED
 #   SWEEP_DIR         the OUT_DIR/<nickname> directory 01 wrote
 #   MODEL             served checkpoint path, also used as policy_model_name
 #   CONTAINER         reward-profiling sqsh (../../build_eval_container.sh with SKIP_PREPARE=1)
-#                     may come from the manifest's srun block instead, as may SANDBOX_CONTAINER
-#                     and MOUNTS; SBATCH_* may come from its sbatch block. An env var set here wins
+#                     may come from the manifest's srun block instead, as may MOUNTS; SBATCH_*
+#                     may come from its sbatch block. An env var set here wins
 #
 # Does not resubmit itself. For retries on a single job use 03_run_sharded.sh with NUM_SHARDS=1.
 #
@@ -26,14 +25,6 @@
 #                                          manifest's sbatch block sets these; setting one here
 #                                          overrides it. Falls back to nemotron_n4_post / gpu:4 /
 #                                          interactive when neither names them
-#
-# OPTIONAL - sandbox lane (ns_tools, math_formal_lean)
-#   SANDBOX_CONTAINER  a nemo-skills sandbox sqsh. Without one those entries read
-#                      NEMO_SKILLS_SANDBOX_HOST/PORT, fall back to 127.0.0.1:6000 where nothing
-#                      listens, and fail with a bare 500 per rollout rather than at startup
-#   SANDBOX_PORT / SANDBOX_WORKERS         6000 / 64 (workers is per node)
-#   SANDBOX_NODES                          every node in the job
-#   SANDBOX_LB_PORT                        6001; unused when SANDBOX_NODES is 1
 #
 # OPTIONAL - throughput
 #   NUM_SAMPLES_IN_PARALLEL   512 x decode_nodes, or the manifest's value if it sets one
@@ -63,11 +54,6 @@
 #   ROUTER_CIRCUIT_BREAKER                 0 (off)
 #   ROUTER_LOG_LEVEL                       info
 #
-# Sandbox capacity is SANDBOX_NODES x SANDBOX_WORKERS concurrent executions. Each sandbox is nginx
-# over N single-process uWSGI workers, consistent-hashing X-Session-ID so a stateful IPython
-# session pins to one worker; the image forces one process per worker, so the worker count *is*
-# the concurrency. With SANDBOX_NODES > 1 the launcher fronts them with an nginx balancer that
-# hashes the same header the same way, so session -> node -> worker stays deterministic.
 set -euo pipefail
 
 RP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -124,32 +110,6 @@ MOUNTS=${MOUNTS:-/lustre:/lustre}
 LOG_DIR=${LOG_DIR:-$SWEEP_DIR/slurm-logs}
 mkdir -p "$LOG_DIR"
 
-# Empty disables the sandbox sidecar, which is correct for the no-judge and judge lanes.
-SANDBOX_CONTAINER=${SANDBOX_CONTAINER:-}
-SANDBOX_PORT=${SANDBOX_PORT:-6000}
-# Workers per sandbox node, and the real concurrency number. The image sets STATEFUL_SANDBOX=1,
-# which pins UWSGI_PROCESSES to 1 so each worker serves exactly one execution at a time -- passing
-# UWSGI_PROCESSES is a no-op, NUM_WORKERS is the knob. 32 on one node meant 32 concurrent
-# executions against a driver concurrency of 4,096 in job 6706202, which is where the 1,168
-# session timeouts came from.
-SANDBOX_WORKERS=${SANDBOX_WORKERS:-64}
-# How many of the job's nodes run a sandbox. Sandboxes ride along on the vLLM nodes with --overlap
-# and --gpus=0: they are CPU work, and a GB200 node has 144 cores that the engines do not use.
-# Total sandbox concurrency is SANDBOX_NODES x SANDBOX_WORKERS. Defaults to every node in the job.
-SANDBOX_NODES=${SANDBOX_NODES:-$((NUM_PREFILL_NODES + NUM_DECODE_NODES))}
-# Port the balancer listens on. Only used when SANDBOX_NODES > 1; with a single sandbox the driver
-# talks to it directly and there is no balancer process.
-SANDBOX_LB_PORT=${SANDBOX_LB_PORT:-6001}
-if [[ -n "$SANDBOX_CONTAINER" && ! -f "$SANDBOX_CONTAINER" ]]; then
-    echo "ERROR: SANDBOX_CONTAINER=$SANDBOX_CONTAINER does not exist." >&2
-    exit 2
-fi
-if (( SANDBOX_NODES > NUM_PREFILL_NODES + NUM_DECODE_NODES )); then
-    echo "ERROR: SANDBOX_NODES=$SANDBOX_NODES exceeds the job's $((NUM_PREFILL_NODES + NUM_DECODE_NODES)) nodes." >&2
-    echo "       Sandboxes ride along on the vLLM nodes; they do not add any." >&2
-    exit 2
-fi
-
 # Secrets reach Gym through env.yaml, which it auto-loads from its working directory. The judge
 # lane needs it: the judge config_overlay interpolates ${nv_inference_api_key}, which env.yaml resolves
 # from the shell. Without the mount the config fails to parse rather than failing at judge time.
@@ -188,8 +148,7 @@ fi
 #
 # The ceilings that could actually bind, in order of likelihood:
 #   1. the driver's single asyncio event loop, which is unmeasured
-#   2. the sandbox tier, SANDBOX_NODES x SANDBOX_WORKERS concurrent executions
-#   3. engine capacity, max_num_seqs x decode_nodes = 8,192 at P2D8
+#   2. engine capacity, max_num_seqs x decode_nodes = 8,192 at P2D8
 # (Two earlier versions of this comment were wrong: one claimed a 16k default, the next claimed
 # the 1024 was a global cap. Neither is true.)
 MAX_NUM_SEQS_PER_DECODE_ENGINE=${MAX_NUM_SEQS_PER_DECODE_ENGINE:-512}
@@ -447,7 +406,7 @@ gym eval run --no-serve --resume \\
     $RUN_OVERRIDES
 
 # Split back out to one directory per manifest entry, then profile each separately. agent_ref
-# cannot do this -- the three ns_tools entries share ns_tools_simple_agent -- so the split keys on
+# cannot do this -- comp_coding and comp_coding_nemotronx share code_gen_simple_agent -- so the split keys on
 # _ng_task_index against the task_index_range materialize recorded per entry.
 PYTHONPATH="$RP_DIR${PYTHONPATH:+:$PYTHONPATH}" python -m infra split $SWEEP_DIR
 
@@ -608,135 +567,6 @@ trap cleanup_server EXIT INT TERM
         EVAL_NODE=\${nodes[1]}
     else
         EVAL_NODE=\${nodes[0]}
-    fi
-
-    # Sandbox tier. One sandbox per node for the first SANDBOX_NODES nodes, fronted by an nginx
-    # balancer when there is more than one. Started before the driver and waited on: if the driver
-    # starts first it burns rollouts against a dead port.
-    #
-    # Each sandbox is nginx over NUM_WORKERS single-process uWSGI workers, consistent-hashing
-    # X-Session-ID so a stateful IPython session pins to one worker. The balancer hashes the same
-    # header the same way, so the two tiers compose: session -> node -> worker, deterministically.
-    # Round-robin here would break sessions, which is why this is not a plain proxy.
-    if [[ -n "$SANDBOX_CONTAINER" ]]; then
-        sandbox_nodes=()
-        for (( i = 0; i < $SANDBOX_NODES; i++ )); do
-            sandbox_nodes+=("\${nodes[i]}")
-        done
-        echo "starting $SANDBOX_NODES sandbox(es), ${SANDBOX_WORKERS} workers each, on \${sandbox_nodes[*]}"
-
-        sandbox_steps=()
-        for _sb_node in "\${sandbox_nodes[@]}"; do
-            srun --overlap --nodes=1 --ntasks=1 --nodelist="\$_sb_node" --gpus=0 \
-                --cpus-per-task=${SANDBOX_WORKERS} \
-                --container-image=$SANDBOX_CONTAINER \
-                --container-mounts=$MOUNTS \
-                --no-container-mount-home \
-                bash -lc 'export NUM_WORKERS=${SANDBOX_WORKERS} \
-                          LISTEN_PORT=${SANDBOX_PORT} NGINX_PORT=${SANDBOX_PORT}; exec /start-with-nginx.sh' \
-                > "$LOG_DIR/\${SLURM_JOB_ID}-sandbox-\${_sb_node}.log" 2>&1 &
-            sandbox_steps+=(\$!)
-        done
-
-        # Wait for every sandbox. A missing one is fatal rather than degraded: the balancer hashes
-        # over a fixed server list, so a dead member silently black-holes its share of sessions.
-        for _idx in "\${!sandbox_nodes[@]}"; do
-            _sb_node="\${sandbox_nodes[_idx]}"
-            _sb_pid="\${sandbox_steps[_idx]}"
-            _sb_ip=\$(getent hosts "\$_sb_node" | awk 'NR==1 {print \$1}')
-            echo "waiting for sandbox at \$_sb_ip:${SANDBOX_PORT}/health ..."
-            for _i in \$(seq 1 60); do
-                if curl -sf -m 3 "http://\$_sb_ip:${SANDBOX_PORT}/health" >/dev/null 2>&1; then
-                    echo "sandbox on \$_sb_node healthy after \${_i}0s"; break
-                fi
-                if ! kill -0 "\$_sb_pid" 2>/dev/null; then
-                    echo "ERROR: sandbox on \$_sb_node exited during startup; see $LOG_DIR/\${SLURM_JOB_ID}-sandbox-\${_sb_node}.log" >&2
-                    exit 1
-                fi
-                sleep 10
-            done
-            if ! curl -sf -m 3 "http://\$_sb_ip:${SANDBOX_PORT}/health" >/dev/null 2>&1; then
-                echo "ERROR: sandbox on \$_sb_node never became healthy; see $LOG_DIR/\${SLURM_JOB_ID}-sandbox-\${_sb_node}.log" >&2
-                exit 1
-            fi
-        done
-
-        EVAL_NODE_IP=\$(getent hosts "\$EVAL_NODE" | awk 'NR==1 {print \$1}')
-        if (( $SANDBOX_NODES == 1 )); then
-            # Single sandbox: talk to it directly, no balancer hop.
-            SANDBOX_ENDPOINT_IP=\$(getent hosts "\${sandbox_nodes[0]}" | awk 'NR==1 {print \$1}')
-            SANDBOX_ENDPOINT_PORT=${SANDBOX_PORT}
-        else
-            # Balancer on the eval node, so the driver reaches it over loopback.
-            _lb_conf="$SWEEP_DIR/sandbox-lb.conf"
-            {
-                echo "events { worker_connections 16384; }"
-                echo "http {"
-                # Log the upstream, not just the client: without it every line shows the eval
-                # node and there is no way to tell whether the hash is actually spreading load.
-                echo "    log_format lb '\\\$remote_addr \\\$status upstream: \\\$upstream_addr session: \\\$http_x_session_id';"
-                echo "    access_log /dev/stdout lb;"
-                # Empty header means no session -- fall back to the per-request id so those
-                # requests spread rather than all piling onto one node.
-                echo "    map \\\$http_x_session_id \\\$hash_key { \"\"  \\\$request_id; default \\\$http_x_session_id; }"
-                echo "    upstream sandbox_nodes {"
-                echo "        hash \\\$hash_key consistent;"
-                for _sb_node in "\${sandbox_nodes[@]}"; do
-                    _sb_ip=\$(getent hosts "\$_sb_node" | awk 'NR==1 {print \$1}')
-                    echo "        server \$_sb_ip:${SANDBOX_PORT} max_fails=0;"
-                done
-                echo "    }"
-                echo "    server {"
-                echo "        listen ${SANDBOX_LB_PORT};"
-                echo "        client_max_body_size 10M;"
-                echo "        location / {"
-                echo "            proxy_pass http://sandbox_nodes;"
-                echo "            proxy_set_header X-Session-ID \\\$http_x_session_id;"
-                # Match the per-node nginx: long code executions, no buffering, and never retry
-                # elsewhere -- a retry on another node would land on a different IPython session.
-                echo "            proxy_connect_timeout 1200s;"
-                echo "            proxy_send_timeout 1200s;"
-                echo "            proxy_read_timeout 1200s;"
-                echo "            proxy_buffering off;"
-                echo "            proxy_next_upstream off;"
-                echo "        }"
-                echo "    }"
-                echo "}"
-            } > "\$_lb_conf"
-
-            echo "starting sandbox balancer on \$EVAL_NODE:${SANDBOX_LB_PORT} over $SANDBOX_NODES nodes"
-            srun --overlap --nodes=1 --ntasks=1 --nodelist="\$EVAL_NODE" --gpus=0 \
-                --container-image=$SANDBOX_CONTAINER \
-                --container-mounts=$MOUNTS \
-                --no-container-mount-home \
-                bash -lc "exec nginx -c '\$_lb_conf' -g 'daemon off;'" \
-                > "$LOG_DIR/\${SLURM_JOB_ID}-sandbox-lb.log" 2>&1 &
-            sandbox_lb_step=\$!
-
-            echo "waiting for sandbox balancer at \$EVAL_NODE_IP:${SANDBOX_LB_PORT}/health ..."
-            for _i in \$(seq 1 30); do
-                if curl -sf -m 3 "http://\$EVAL_NODE_IP:${SANDBOX_LB_PORT}/health" >/dev/null 2>&1; then
-                    echo "sandbox balancer healthy after \${_i}0s"; break
-                fi
-                if ! kill -0 "\$sandbox_lb_step" 2>/dev/null; then
-                    echo "ERROR: sandbox balancer exited during startup; see $LOG_DIR/\${SLURM_JOB_ID}-sandbox-lb.log" >&2
-                    exit 1
-                fi
-                sleep 10
-            done
-            if ! curl -sf -m 3 "http://\$EVAL_NODE_IP:${SANDBOX_LB_PORT}/health" >/dev/null 2>&1; then
-                echo "ERROR: sandbox balancer never became healthy; see $LOG_DIR/\${SLURM_JOB_ID}-sandbox-lb.log" >&2
-                exit 1
-            fi
-            SANDBOX_ENDPOINT_IP="\$EVAL_NODE_IP"
-            SANDBOX_ENDPOINT_PORT=${SANDBOX_LB_PORT}
-        fi
-
-        # Exported, not prefixed onto srun: bash decides which words are assignments at parse
-        # time, so an expanded "VAR=value" would become the command name instead. srun propagates
-        # the environment into the container, which is how ROUTER_NODE already reaches it.
-        export NEMO_SKILLS_SANDBOX_HOST="\$SANDBOX_ENDPOINT_IP"
-        export NEMO_SKILLS_SANDBOX_PORT="\$SANDBOX_ENDPOINT_PORT"
     fi
 
     # @bxyu-nvidia: We need --cpus-per-task=SLURM_CPUS_ON_NODE, otherwise we run into a lot of ServerDisconnectedError and ConnectionResetByPeer errors from Gym servers and vLLM. Not sure what the correlation is

@@ -195,6 +195,7 @@ ENV NVIDIA_BUILD_ID=${NVIDIA_BUILD_ID:-<unknown>}
 ENV NVIDIA_BUILD_REF=${NVIDIA_BUILD_REF:-<unknown>}
 LABEL com.nvidia.build.id="${NVIDIA_BUILD_ID}"
 LABEL com.nvidia.build.ref="${NVIDIA_BUILD_REF}"
+LABEL org.opencontainers.image.description="NeMo Gym is an open-source library for evaluating and improving AI agents: run agents on tasks, score every attempt, and use the results to optimize the agent or train the model."
 
 # Copy full source while the package build introspects the preserved Git
 # checkout. Exclude pyproject.toml and uv.lock since they are already present
@@ -212,6 +213,8 @@ COPY --from=nemo-gym --chown=${RUNTIME_UID}:${RUNTIME_GID} \
 # Install the nemo-gym project itself along with the vllm and telemetry extras. The
 # worktree was created for the runtime UID in the base stage, so restore build ownership
 # before setuptools invokes Git.
+# pyproject.toml selects editable_mode=compat for nemo-gym in both this environment
+# and the seed below, so a checkout earlier on sys.path takes precedence.
 RUN chown root:root /opt/nemo-gym && \
     UV_LINK_MODE=symlink uv sync --locked --extra vllm --extra telemetry --extra dev --extra ray
 
@@ -330,6 +333,7 @@ RUN export HOME=/home/nemo-runtime \
         /opt/nemo-gym/results/.nonroot-write-probe \
         "${venv_site_packages}/.nonroot-write-probe" && \
     gym --help >/dev/null && \
+    python docker/check_import_precedence.py && \
     uv venv /opt/nemo-gym/cache/container-smoke && \
     /opt/nemo-gym/cache/container-smoke/bin/python -c \
         "import sys; assert sys.version_info[:2] == (3, 13)" && \

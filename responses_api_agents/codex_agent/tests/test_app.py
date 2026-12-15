@@ -962,6 +962,33 @@ class TestParseExecJsonl:
         items, _ = parse_exec_jsonl(line)
         assert items[1].output == "error: boom"
 
+    @pytest.mark.parametrize(
+        ("error", "text"),
+        [
+            # What Codex's CLI sends: McpToolCallItemError, an object with the message.
+            ({"message": "tool call timed out"}, "error: tool call timed out"),
+            # An error of another shape has no message to take, so it is shown whole.
+            ({"message": {"detail": "nested"}}, "error: {'message': {'detail': 'nested'}}"),
+            ({"code": -32000}, "error: {'code': -32000}"),
+        ],
+        ids=["object-with-message", "message-not-text", "object-without-message"],
+    )
+    def test_mcp_tool_call_error_object_shows_its_message(self, error: dict, text: str) -> None:
+        line = _item_completed(
+            {
+                "id": "item_1",
+                "type": "mcp_tool_call",
+                "server": "s",
+                "tool": "t",
+                "arguments": {},
+                "result": None,
+                "error": error,
+                "status": "failed",
+            }
+        )
+        items, _ = parse_exec_jsonl(line)
+        assert items[1].output == text
+
     def test_message_then_command(self) -> None:
         lines = "\n".join(
             [

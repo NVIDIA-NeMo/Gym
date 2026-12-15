@@ -16,18 +16,17 @@
 
 The IHEval resources server ships ``resources_servers/iheval/prepare_iheval.py``,
 which builds ``data/test.jsonl`` (the whole dataset, all tasks/settings) in
-**Chat-Completions** shape (forwarded verbatim to ``/chat/completions``).
+**Responses API** shape: ``function_call`` / ``function_call_output`` items
+paired by ``call_id`` and tools in the flat ``FunctionToolParam`` form.
 
-The gym-native agent path is different: ``simple_agent`` POSTs to ``/v1/responses``
-and speaks the **Responses API** (``function_call`` / ``function_call_output``
-items, top-level function tools). So this benchmark re-shapes the tool-use rows
-(``get-webpage``, ``slack-user``) from Chat to Responses; every other row is
-plain ``{role, content}`` messages that are valid in both shapes and pass
-through untouched.
+``simple_agent`` POSTs those rows to ``/v1/responses``, so ``responses_create_params``
+is already in the shape this benchmark needs and passes through untouched. Only
+the benchmark-local fields are normalized: ``agent_ref`` is retagged to the
+benchmark agent and ``id`` is coerced to ``str``.
 
 The gold/routing fields (``task``, ``domain``, ``setting``, ``instruction``,
 ``answer``) and the JSON-encoded ``answer`` are left exactly as the resources
-server's ``verify()`` expects — only ``responses_create_params`` is converted.
+server's ``verify()`` expects.
 
 Running the whole gym-native eval against this dataset scores each row with the
 same rule-based checkers and then aggregates via the resources server's
@@ -39,7 +38,7 @@ same rule-based checkers and then aggregates via the resources server's
 import importlib.util
 import json
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict
 
 
 BENCHMARK_DIR = Path(__file__).resolve().parent
@@ -56,70 +55,12 @@ _SRC_TEST = GYM_ROOT / "resources_servers" / "iheval" / "data" / "test.jsonl"
 _BENCHMARK_AGENT = "iheval_benchmark_simple_agent"
 
 
-def _chat_tools_to_responses(tools: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Chat ``[{type,function:{name,description,parameters}}]`` -> Responses
-    ``[{type:function, name, description, parameters}]`` (fields lifted up)."""
-    out: List[Dict[str, Any]] = []
-    for tool in tools:
-        fn = tool["function"]
-        out.append(
-            {
-                "type": "function",
-                "name": fn["name"],
-                "description": fn.get("description", ""),
-                "parameters": fn.get("parameters", {}),
-                # Responses ``FunctionToolParam`` requires ``strict`` as a key
-                # (Optional[bool] — may be null). Chat tools don't carry it.
-                "strict": fn.get("strict"),
-            }
-        )
-    return out
-
-
-def _chat_input_to_responses(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Convert a Chat ``messages`` list to Responses ``input`` items.
-
-    * ``assistant`` with ``tool_calls`` -> one ``function_call`` item per call.
-    * ``role: "tool"`` -> a ``function_call_output`` item.
-    * everything else (system / user / plain assistant) passes through as a
-      ``{role, content}`` message.
-    """
-    out: List[Dict[str, Any]] = []
-    for msg in messages:
-        role = msg.get("role")
-        if role == "assistant" and msg.get("tool_calls"):
-            for call in msg["tool_calls"]:
-                fn = call["function"]
-                out.append(
-                    {
-                        "type": "function_call",
-                        "call_id": call["id"],
-                        "name": fn["name"],
-                        "arguments": fn["arguments"],
-                    }
-                )
-        elif role == "tool":
-            out.append(
-                {
-                    "type": "function_call_output",
-                    "call_id": msg["tool_call_id"],
-                    "output": msg["content"],
-                }
-            )
-        else:
-            out.append({"role": role, "content": msg["content"]})
-    return out
-
-
 def convert_row(row: Dict[str, Any]) -> Dict[str, Any]:
-    """Return *row* with ``responses_create_params`` re-shaped Chat -> Responses."""
-    rcp = row["responses_create_params"]
-    new_rcp: Dict[str, Any] = {"input": _chat_input_to_responses(rcp["input"])}
-    if "tools" in rcp:
-        new_rcp["tools"] = _chat_tools_to_responses(rcp["tools"])
+    """Return *row* with the benchmark-local fields normalized.
 
+    ``responses_create_params`` is already Responses-shaped and is not touched.
+    """
     converted = dict(row)
-    converted["responses_create_params"] = new_rcp
     if "agent_ref" in converted:
         converted["agent_ref"] = {"type": "responses_api_agents", "name": _BENCHMARK_AGENT}
     # Upstream IHEval uses int ``id`` for some tasks and str for others. Gym's
@@ -132,7 +73,7 @@ def convert_row(row: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _ensure_source() -> None:
-    """Build the whole Chat-shaped ``test.jsonl`` if it is not already present.
+    """Build the whole ``test.jsonl`` if it is not already present.
 
     ``prepare_iheval.main`` downloads ``github.com/ytyz1307zzh/IHEval`` (or reads
     ``IHEVAL_REPO_DIR``) and writes the full dataset.
@@ -158,7 +99,7 @@ def prepare() -> Path:
             fout.write(json.dumps(convert_row(json.loads(line)), ensure_ascii=False) + "\n")
             n += 1
 
-    print(f"IHEval: wrote {n} Responses-shaped rows -> {OUTPUT_FPATH}")
+    print(f"IHEval: wrote {n} rows -> {OUTPUT_FPATH}")
     return OUTPUT_FPATH
 
 
