@@ -32,7 +32,7 @@ from sandbox_execution import (
 )
 
 from nemo_gym.core import VERIFIER_ERROR
-from nemo_gym.sandbox import SandboxExecResult, SandboxHandle
+from nemo_gym.sandbox import AsyncSandbox, SandboxExecResult, SandboxHandle, SandboxSpec
 from nemo_gym.verification import SandboxVerificationConfig, SandboxVerificationError
 
 
@@ -165,6 +165,34 @@ class TestSandboxLifecycle:
             await _grade(provider)
         assert info.value.failure_kind == VERIFIER_ERROR
         assert provider.closed == 1
+
+
+class TestHeldSandbox:
+    """Grading in a sandbox the caller holds, such as the one lent to /verify."""
+
+    async def test_held_runner_uses_the_configured_interpreter_and_environment(self, tmp_path: Path) -> None:
+        config = SandboxVerificationConfig(
+            python=sys.executable, resources={"cpu": 2}, env={"OPENBLAS_NUM_THREADS": "4", "CODE_GEN_FLAG": "set"}
+        )
+        # Read the settings from inside the submission, including an explicit override of a CPU-derived default.
+        code = (
+            "import os, sys\n"
+            "print(sys.executable, os.environ['MKL_NUM_THREADS'], os.environ['OPENBLAS_NUM_THREADS'], "
+            "os.environ['CODE_GEN_FLAG'])"
+        )
+        sample = {"input_output": json.dumps({"inputs": [""], "outputs": [f"{sys.executable} 2 4 set"]})}
+        async with AsyncSandbox({"local": {}}) as sandbox:
+            await sandbox.start(SandboxSpec())
+            result, metadata = await check_correctness_in_sandbox(
+                sample, code, 3, False, num_tests=1, sandbox=sandbox, config=config, work_dir=str(tmp_path)
+            )
+        assert result == [True], metadata
+
+    @pytest.mark.parametrize("both", [False, True], ids=["neither", "both"])
+    async def test_exactly_one_of_sandbox_and_provider(self, both: bool) -> None:
+        sandbox = AsyncSandbox(_FakeProvider()) if both else None
+        with pytest.raises(ValueError, match="exactly one"):
+            await _grade({"local": {}} if both else None, sandbox=sandbox)
 
 
 class TestLocalProvider:

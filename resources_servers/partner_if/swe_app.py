@@ -136,13 +136,17 @@ async def _run(sandbox: AsyncSandbox, command: str, step: str) -> str:
 class SWEIFResourcesServer(PartnerIFGradingMixin, PartnerIFMetricsMixin, ScaleSWEResourcesServer):
     # Actor sandboxes live in worker memory, so the server runs one worker (see model_post_init) and no Ray.
     ray_enabled = False
+    # Its sessions are its own, not Scale-SWE's checkpointed ones, so its episodes start over after a crash. Its verify
+    # grades with a judge and is not safe to run again, so it does not inherit Scale-SWE's `replay`.
+    checkpoint_mode = "restart_only"
+    checkpoint_verify = "wait"
 
     config: SWEIFConfig
     _seeds: dict[str, tuple[ResourcesSeedSessionRequest, SandboxAccess]] = PrivateAttr(default_factory=dict)
     # Seed, verify, close and retire hold the session's lock. A sandbox start awaits, and a close or a repeated seed
     # that ran meanwhile would leak its sandbox or start a second one.
     _session_locks: dict[str, asyncio.Lock] = PrivateAttr(default_factory=dict)
-    # Separate from the inherited Scale-SWE `_fences`, whose records always name an episode.
+    # Separate from the inherited Scale-SWE `_task_session_fences`, whose records always name an episode.
     _adapter_fences: ResourcesSessionFences[EpisodeId | None] = PrivateAttr()
 
     def model_post_init(self, context: object) -> None:
@@ -207,7 +211,13 @@ class SWEIFResourcesServer(PartnerIFGradingMixin, PartnerIFMetricsMixin, ScaleSW
                 await _run(sandbox, f"cd {workdir} && {pre}", "The task's pre_commands")
             await self._ensure_git_repo(sandbox, instance.workdir)
             if self.config.apply_anti_cheating:
-                await apply_anti_cheat_setup(sandbox, instance.workdir, instance.instance_id, "scale_swe")
+                await apply_anti_cheat_setup(
+                    sandbox,
+                    instance.workdir,
+                    instance.instance_id,
+                    "scale_swe",
+                    required=self.config.anti_cheat_required,
+                )
             # The anti-cheat scrub leaves no committer identity, so the agent's `git commit` would fail.
             await prepare_git_for_commits(sandbox, instance.workdir, "scale_swe")
             base_commit = (await _run(sandbox, f"git -C {workdir} rev-parse HEAD", "Reading the base commit")).strip()
