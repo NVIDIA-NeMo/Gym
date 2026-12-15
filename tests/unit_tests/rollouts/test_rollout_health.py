@@ -48,6 +48,11 @@ RUNNER_CHECKS = {"check_execution_error", "record_unreadable"}
 NO_CANONICAL_CALL_CHECKS = MODEL_CALL_CHECKS | {"rollout_ended_on_failed_model_call"}
 
 
+@pytest.fixture(autouse=True)
+def known_commit(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(health, "installed_gym_commit", lambda: "checker")
+
+
 def _record(
     task: int,
     rollout: int,
@@ -3882,6 +3887,7 @@ def test_a_disabled_check_is_recorded_as_disabled_not_as_a_healthy_run(tmp_path:
     health._health_check_collected_rollouts(rollout_path, config, disabled=True)
 
     run = json.loads((tmp_path / "quality_summary.json").read_text())["run"]
+    assert "health_check" not in run.get("provenance", {})
     assert run["artifacts"]["state"] == "disabled"
     assert run["artifacts"]["state_reason"] == "disable_health_check is set"
     assert run["artifacts"]["healthy"] is None
@@ -4058,7 +4064,9 @@ def test_a_provisional_summary_without_a_reason_leaves_healthy_unknown(tmp_path:
 
     summary_path = health.write_provisional_summary(rollout_path, {(0, 0), (1, 0)})
 
-    artifacts = json.loads(summary_path.read_text())["run"]["artifacts"]
+    run = json.loads(summary_path.read_text())["run"]
+    assert "health_check" not in run.get("provenance", {})
+    artifacts = run["artifacts"]
     assert (artifacts["partial"], artifacts["expected"], artifacts["missing"], artifacts["healthy"]) == (
         True,
         2,
@@ -4634,6 +4642,30 @@ def test_an_unverified_selected_call_leaves_the_response_population_unknown(tmp_
     assert json.loads(result.summary_path.read_text())["run"]["stats"]["responses"]["unknown"] == 1
 
 
+def test_recheck_records_the_checker_and_preserves_collection_provenance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rollout_path = _write_fixture(tmp_path, [(_record(0, 0), [_call()])])
+    collection = tmp_path / "rollouts_provenance.json"
+    collection.write_text('{"gym_commit": "collector"}')
+    result = run_health_checks(rollout_path, workers=1)
+    first = json.loads(result.summary_path.read_bytes())["run"]["provenance"]["health_check"]
+    assert first == {"version": health.HEALTH_CHECK_VERSION, "gym_commit": "checker"}
+    verdicts = result.verdicts_path.read_bytes()
+
+    def unreadable_commit() -> str:
+        raise OSError("Git unavailable")
+
+    monkeypatch.setattr(health, "HEALTH_CHECK_VERSION", first["version"] + 1)
+    monkeypatch.setattr(health, "installed_gym_commit", unreadable_commit)
+    health.health_check_run_dir(tmp_path, workers=1)
+
+    rechecked = json.loads(result.summary_path.read_bytes())["run"]["provenance"]["health_check"]
+    assert rechecked == {"version": first["version"] + 1, "gym_commit": None}
+    assert json.loads(collection.read_bytes()) == {"gym_commit": "collector"}
+    assert result.verdicts_path.read_bytes() == verdicts
+
+
 def _assert_report_input_digests(summary: dict, rollout_path: Path) -> None:
     import hashlib
 
@@ -4642,6 +4674,10 @@ def _assert_report_input_digests(summary: dict, rollout_path: Path) -> None:
         "failures_jsonl_fpath": rollout_path.with_name("rollouts_failures.jsonl"),
         "materialized_inputs_jsonl_fpath": rollout_path.with_name("rollouts_materialized_inputs.jsonl"),
         "resolved_config_yaml_fpath": rollout_path.with_name("rollouts_resolved_config.yaml"),
+    }
+    assert summary["run"]["provenance"].pop("health_check") == {
+        "version": health.HEALTH_CHECK_VERSION,
+        "gym_commit": "checker",
     }
     assert summary["run"]["provenance"].pop("rollout_artifact_digests") == [
         {key: hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None for key, path in files.items()}

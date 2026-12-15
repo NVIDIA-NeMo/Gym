@@ -84,6 +84,7 @@ from nemo_gym.rollouts.health.types import (
 from nemo_gym.rollouts.rollout_records import RUN_ID_KEY, resolve_rollout_path
 from nemo_gym.rollouts.rollout_recovery import is_answered_agent_deadline, manifest_path_for
 from nemo_gym.rollouts.rollout_store import RolloutStore, logical_rollout_id
+from nemo_gym.utils.gym_commit import installed_gym_commit
 from nemo_gym.utils.path_utils import (
     aggregation_sources_path_for,
     failures_path_for,
@@ -95,12 +96,17 @@ from nemo_gym.utils.path_utils import (
 logger = logging.getLogger(__name__)
 
 
+# Bump when the same evidence and settings can yield different findings, verdicts, coverage or statistics.
+# 1: First versioned suite, including agent outcome counts.
+HEALTH_CHECK_VERSION = 1
+
 _PROCESS_POOL_CHUNKS_PER_WORKER = 4
 _PROCESS_POOL_MAX_CHUNKSIZE = 128
 
 
 __all__ = [
     "CHECK_REGISTRY",
+    "HEALTH_CHECK_VERSION",
     "CheckInput",
     "CheckScope",
     "CheckSpec",
@@ -1331,6 +1337,13 @@ def run_health_checks(
     summary["run"]["issues"][_RUN_FAILURES_CHECK] = len(run_findings)
     summary["run"]["findings"] = [finding.model_dump(mode="json", exclude={"subject"}) for finding in run_findings]
     summary["run"]["provenance"] = run_provenance(paths[0])
+    try:
+        commit = installed_gym_commit()
+    except (OSError, ValueError) as error:
+        # A Git or install metadata error must not discard the completed checks.
+        logger.warning("Health check commit unavailable (%s).", type(error).__name__)
+        commit = None
+    summary["run"]["provenance"]["health_check"] = {"version": HEALTH_CHECK_VERSION, "gym_commit": commit}
     if source_digests == _health_artifact_digests(paths):
         summary["run"]["provenance"]["rollout_artifact_digests"] = source_digests
     report_dir = output_dir or paths[0].parent
