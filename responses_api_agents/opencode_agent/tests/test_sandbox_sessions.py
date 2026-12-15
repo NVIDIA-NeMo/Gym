@@ -158,8 +158,6 @@ class Sandbox:
         }
         self.runtime_info = {"hostname": "task-container", "pid": 123}
         self.task_environment_receipt = "ready\n"
-        # The text stable_date.mjs leaves in stable-date-receipt.json; None leaves no receipt.
-        self.stable_date_receipt = None
         self.events = events()
         self.blocked = False
         self.started = asyncio.Event()
@@ -249,8 +247,6 @@ class Sandbox:
         self.files[f"{self.directory}/runtime.json"] = json.dumps(self.runtime_info)
         if self.task_environment_receipt is not None:
             self.files[f"{self.directory}/task-environment.ready"] = self.task_environment_receipt
-        if self.stable_date_receipt is not None:
-            self.files[f"{self.directory}/stable-date-receipt.json"] = self.stable_date_receipt
         self.files[f"{self.directory}/export.json"] = self.events
         return 0
 
@@ -1504,7 +1500,6 @@ def test_token_capture_routes_every_opencode_model_call_to_the_rollout(setup):
             "token_id_capture": {"enabled": True, "all_agents": True},
         }
     )
-    sandbox.stable_date_receipt = json.dumps({"ses_root": STABLE_DATE})
     with TestClient(agent.setup_webserver()) as client:
         client.post("/v1/agent_sessions", json=seed().model_dump(mode="json")).raise_for_status()
         # An Environment Server activates a captured rollout on the tagged path; without the tag it would not capture.
@@ -1521,113 +1516,6 @@ def test_token_capture_routes_every_opencode_model_call_to_the_rollout(setup):
         config["provider"]["nemo_gym"]["options"]["baseURL"]
         == "http://model.example:9000/ng-rollout/opencode-smoke-a2/training-token-capture/v1"
     )
-
-
-STABLE_DATE = "Today's date: Mon Nov 23 2026"
-DATE_UNCONFIRMED = "OpenCode did not confirm the stable system prompt date"
-
-
-def configure_token_capture(agent):
-    agent.server_client.global_config_dict = OmegaConf.create(
-        {
-            "policy": {"responses_api_models": {"openai_model": {"host": "model.example", "port": 9000}}},
-            "token_id_capture": {"enabled": True, "all_agents": True},
-        }
-    )
-
-
-@pytest.mark.parametrize("capture", [True, False])
-def test_token_capture_loads_the_stable_date_plugin_before_owner_plugins(setup, capture):
-    agent, sandbox = setup
-    if capture:
-        configure_token_capture(agent)
-    agent.config.output_token_policy = "remaining_context"
-    agent.config.plugins = ["/opt/owner/plugin.mjs"]
-    sandbox.stable_date_receipt = json.dumps({"ses_root": STABLE_DATE})
-    with TestClient(agent.setup_webserver()) as client:
-        created = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json"))
-        assert created.status_code == 200, created.text
-        result = client.post(
-            "/ng-rollout/opencode-smoke-a2/training-token-capture/v1/responses", json={"input": "task"}
-        )
-        assert result.status_code == 200, result.text
-        closed = client.post("/v1/agent_sessions/close", json=close_body(created.json()["agent_session_id"]))
-        assert closed.status_code == 200, closed.text
-    # A one-activation session launches in its session root.
-    directory = sandbox.directory
-    env = sandbox.params()["env"]
-    config = json.loads(env["OPENCODE_CONFIG_CONTENT"])
-    plugin = f"{directory}/stable_date.mjs"
-    remaining_context = Path(f"{directory}/remaining_context.mjs").as_uri()
-    if capture:
-        assert sandbox.files[plugin] == (Path(__file__).parents[1] / "stable_date.mjs").read_text()
-        assert config["plugin"][-3:] == [remaining_context, Path(plugin).as_uri(), "file:///opt/owner/plugin.mjs"]
-        assert env["NEMO_GYM_OPENCODE_STABLE_DATES"] == f"{directory}/stable-dates.json"
-        assert env["NEMO_GYM_OPENCODE_STABLE_DATE_RECEIPT"] == f"{directory}/stable-date-receipt.json"
-    else:
-        assert plugin not in sandbox.files
-        assert config["plugin"][-2:] == [remaining_context, "file:///opt/owner/plugin.mjs"]
-        assert not any(name.startswith("NEMO_GYM_OPENCODE_STABLE_DATE") for name in env)
-
-
-@pytest.mark.parametrize(
-    ("receipt", "confirmed"),
-    [
-        ({"ses_root": STABLE_DATE, "ses_child": STABLE_DATE}, True),
-        # OpenCode sent a prompt without a date line: nothing to keep stable, and the plugin ran.
-        ({"ses_root": None}, True),
-        # The plugin loaded; the receipt does not show which sessions' prompts it saw.
-        ({}, True),
-        (None, False),
-        ("{not json", False),
-        ([STABLE_DATE], False),
-    ],
-)
-def test_a_captured_model_call_needs_the_stable_date_receipt(setup, receipt, confirmed):
-    agent, sandbox = setup
-    configure_token_capture(agent)
-    if receipt is not None:
-        sandbox.stable_date_receipt = receipt if isinstance(receipt, str) else json.dumps(receipt)
-    with TestClient(agent.setup_webserver()) as client:
-        created = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json"))
-        assert created.status_code == 200, created.text
-        result = client.post(
-            "/ng-rollout/opencode-smoke-a2/training-token-capture/v1/responses", json={"input": "task"}
-        )
-        if confirmed:
-            assert result.status_code == 200, result.text
-            assert result.json()["status"] == "completed"
-        else:
-            assert result.status_code == 502
-            assert result.json()["detail"].startswith(DATE_UNCONFIRMED)
-        closed = client.post("/v1/agent_sessions/close", json=close_body(created.json()["agent_session_id"]))
-        assert closed.status_code == 200, closed.text
-
-
-def test_a_run_without_a_model_call_needs_no_stable_date_receipt(setup):
-    """Killed while OpenCode was still starting: the run keeps its own outcome."""
-    agent, sandbox = setup
-    configure_token_capture(agent)
-    export = json.loads(sandbox.events)
-    assistant = {
-        key: value for key, value in export["messages"][-1]["info"].items() if key not in ("finish", "tokens")
-    }
-    export["messages"] = [export["messages"][0], {"info": assistant | {"time": {"created": 100}}, "parts": []}]
-    sandbox.events = json.dumps(export)
-    sandbox.result["timed_out"] = True
-    sandbox.result["return_code"] = -9
-    with TestClient(agent.setup_webserver()) as client:
-        created = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json"))
-        assert created.status_code == 200, created.text
-        result = client.post(
-            "/ng-rollout/opencode-smoke-a2/training-token-capture/v1/responses", json={"input": "task"}
-        )
-        assert result.status_code == 200, result.text
-        assert result.json()["status"] == "incomplete"
-        closed = client.post("/v1/agent_sessions/close", json=close_body(created.json()["agent_session_id"]))
-        assert closed.status_code == 200, closed.text
-    # The plugin was loaded; it wrote no receipt because OpenCode never built a prompt.
-    assert "NEMO_GYM_OPENCODE_STABLE_DATE_RECEIPT" in sandbox.params()["env"]
 
 
 def test_with_token_capture_a_seed_accepts_build_steps(setup):
@@ -2066,8 +1954,10 @@ def test_partial_output_survives_model_failure_and_timeout(setup, kind, tmp_path
                 {"reason": "max_output_tokens"} if kind == "length" else None
             )
             assert result.json()["output"][-1]["content"][0]["text"] == "Fixed"
-            # Only a context overflow states a cause in an incomplete reply.
-            assert "ng_agent_outcome" not in result.json()["metadata"]
+            # An incomplete reply names the limit that ended it.
+            assert json.loads(result.json()["metadata"]["ng_agent_outcome"]) == {
+                "failure_kind": "model_output_limit" if kind == "length" else "agent_timeout"
+            }
         closed = client.post("/v1/agent_sessions/close", json=close_body(session_id))
         assert closed.status_code == 200
         invocation = next(
@@ -2080,6 +1970,24 @@ def test_partial_output_survives_model_failure_and_timeout(setup, kind, tmp_path
         assert retry.json() == closed.json()
         assert client.post("/ng-rollout/opencode-smoke-a2/v1/responses", json={"input": "task"}).status_code == 409
     sandbox.disconnect.assert_awaited_once()
+
+
+def test_an_expired_checkpoint_pause_is_incomplete_without_an_agent_timeout(setup, tmp_path):
+    """The supervisor ends a run whose checkpoint pause expired as at its time limit (``timed_out`` and
+    ``pause_expired``), but the run did not spend its time budget: the reply names no limit."""
+    agent, sandbox = setup
+    sandbox.result["timed_out"] = True
+    sandbox.result["pause_expired"] = True
+    sandbox.result["return_code"] = -9
+    capture_observations(sandbox, tmp_path)
+    with TestClient(agent.setup_webserver()) as client:
+        created = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json"))
+        result = client.post("/ng-rollout/opencode-smoke-a2/v1/responses", json={"input": "task"})
+        assert result.json()["status"] == "incomplete"
+        assert result.json()["output"][-1]["content"][0]["text"] == "Fixed"
+        assert "ng_agent_outcome" not in (result.json()["metadata"] or {})
+        closed = client.post("/v1/agent_sessions/close", json=close_body(created.json()["agent_session_id"]))
+        assert closed.status_code == 200
 
 
 @pytest.mark.parametrize("case", ["initial", "later", "partial", "auxiliary", "usage", "unknown-usage"])
@@ -2236,6 +2144,11 @@ def test_completed_model_turn_is_not_always_terminal(setup, tmp_path, finish, ex
             assert result.json()["status"] == expected
             assert result.json()["incomplete_details"] == (None if reason is None else {"reason": reason})
             assert result.json()["output"][-1]["content"][0]["text"] == "Fixed"
+            # Only the reply that stopped at its output-token limit names a limit on the incomplete response.
+            outcome = result.json()["metadata"].get("ng_agent_outcome")
+            assert (json.loads(outcome) if outcome else None) == (
+                {"failure_kind": "model_output_limit"} if finish == "length" else None
+            )
         closed = client.post("/v1/agent_sessions/close", json=close_body(created.json()["agent_session_id"]))
         assert closed.status_code == 200
         invocation = next(
@@ -2267,6 +2180,7 @@ def test_timeout_preserves_completed_children_and_marks_unfinished_children(setu
         created = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json"))
         result = client.post("/ng-rollout/opencode-smoke-a2/v1/responses", json={"input": "task"})
         assert result.json()["status"] == "incomplete"
+        assert json.loads(result.json()["metadata"]["ng_agent_outcome"]) == {"failure_kind": "agent_timeout"}
         closed = client.post("/v1/agent_sessions/close", json=close_body(created.json()["agent_session_id"]))
         invocations = {
             record["invocation_id"]: record["status"]

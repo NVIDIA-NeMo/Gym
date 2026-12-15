@@ -30,18 +30,6 @@ itself does not.
 
 Training token-ID capture is off by default. Enable the agent's `token_id_capture`
 only when explicitly collecting training data; evaluation observability remains independent.
-With token capture configured, OpenCode 1 sandbox sessions load `stable_date.mjs`. OpenCode writes today's
-date into the system prompt of every model call (`  Today's date: ` and `Date.toDateString()` on a line of its
-own; the same words elsewhere, such as in task instructions, are left alone); the plugin keeps each OpenCode
-session's first date line
-(a subagent's session has its own) for all of that session's calls, across activations and relaunches, so
-a session that runs past midnight keeps one prompt prefix. The dates are kept in `stable-dates.json` in the
-agent session directory. When it loads with readable stored dates, the plugin writes a `stable-date-receipt.json`
-receipt for the launch and adds each session it handles, with `null` while its prompts had no date line.
-The receipt shows that the plugin loaded, not that OpenCode called its hook; that rests on the pinned
-OpenCode version. A run that made a model call without the receipt fails with `OpenCode did not confirm the
-stable system prompt date` and is not graded. Local calls (`/run` and unseeded requests) do not load the
-plugin.
 
 The main config loads `configs/permissions/default.yaml` through `config_paths`.
 It preserves the existing command restrictions; run configs can override individual
@@ -411,6 +399,22 @@ sessions refuse `reasoning_effort`, `interleaved_reasoning_field`, `output_token
   cause (`ng_agent_outcome`) for the Environment Server's outcome policy. Anything else stays an execution
   error and the episode is retried.
 
+## Prompt date
+
+OpenCode 1 writes `Today's date: <date>` into the `<env>` block of its system prompt on every model call. When a
+session runs past midnight, that line changes near the start of the prompt, so the model endpoint can no longer
+reuse its cached prompt prefix (the attention state it computed for the tokens before the change) and recomputes
+the whole conversation. Every session that crosses midnight does so at the same moment.
+
+`cache_prompt_date: true` (sandbox sessions; off by default) stages `cached_date.mjs`, which rewrites that line to
+the first date the session rendered, for every model call of the session, subagents included. Nothing else in the
+system prompt changes, and the date keeps OpenCode's format and the sandbox's time zone, so after midnight the model
+sees that first date. Each activation runs its own OpenCode process, so the plugin saves the date beside itself in
+the session root (`cached-date.txt`), where later activations of a multi-turn session and a relaunch after a
+checkpoint restore read it. A new session, including one that imports an exported session, renders its own date. If
+the date cannot be saved, the process still keeps it for its own calls. OpenCode 2 has no hook that rewrites its
+system prompt, so OpenCode 2 sessions refuse the setting. Local calls ignore it.
+
 ## Configuration compatibility
 
 The shipped YAML now uses `model: ${policy_model_name}`, `thinking: true` (the class
@@ -534,9 +538,7 @@ fields the generated configuration is unchanged. Non-finite values return 422.
 
 `plugins` lists absolute sandbox paths of OpenCode plugin files staged by the sandbox
 owner. They load after Gym's own plugins (the observability header plugin when model-call
-capture is on, then `task_environment.mjs`; with token capture configured, OpenCode 1 loads
-`stable_date.mjs` last of them, after `required_mcp.mjs` and `remaining_context.mjs` when those
-load), in the given order, in every activation.
+capture is on, then `task_environment.mjs`), in the given order, in every activation.
 Seed checks that each path is a regular file and returns 422 otherwise. Their correctness
 is the owner's responsibility: OpenCode logs a plugin that fails to load and continues,
 so a plugin that matters must fail closed through its own receipt, as
@@ -743,8 +745,6 @@ What OpenCode 2 does differently, and a recipe may notice:
   writes the summary in extra model calls and holds it in its process until compaction is due. Each run of a session
   is a separate process, so the adapter sets `compaction.background: false` (2.2.7 ignores it), and OpenCode 2
   compacts as 2.2.7 does.
-- Under token capture, the system prompt date is not kept stable: `stable_date.mjs` is an OpenCode 1 plugin,
-  so a session that runs past midnight sends the new date.
 
 Local calls (unseeded requests and `/run`) download the pinned Linux release into `.opencode_runtime/<version>`
 of this directory; on another host, set `command` to an OpenCode 2 binary. A download that waits 60 s for data or

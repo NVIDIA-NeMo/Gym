@@ -54,7 +54,9 @@ from nemo_gym.config import ModelServerRef, ResourcesServerRef, get_global_confi
 from nemo_gym.core import (
     AGENT_INVALID_OUTPUT,
     AGENT_LIMIT,
+    AGENT_TIMEOUT,
     MODEL_CONTEXT_LIMIT,
+    MODEL_OUTPUT_LIMIT,
     MODEL_REQUEST_ERROR,
     MODEL_TRANSPORT_ERROR,
     MediaFile,
@@ -433,7 +435,18 @@ class HermesAgent(SimpleResponsesAPIAgent):
         error = str(native_result.get("error") or "")
         if _is_context_overflow(native_result):
             return AgentOutcome(failure_kind=MODEL_CONTEXT_LIMIT)
+        # The time limit comes before the output-token limit, as in the other adapters: a run stopped at its
+        # deadline names the deadline, whatever its last reply looked like.
+        if native_result.get("stop_reason") == "wall_time":
+            return AgentOutcome(failure_kind=AGENT_TIMEOUT)
+        if (
+            native_result.get("failure_reason") == _OUTPUT_TRUNCATED_REASON
+            or error == _TRUNCATION_ERROR
+            or (bool(native_result.get("partial")) and error in _OUTPUT_LIMIT_ERRORS)
+        ):
+            return AgentOutcome(failure_kind=MODEL_OUTPUT_LIMIT)
         if _is_limit_result(native_result):
+            # The step limit, or a request the endpoint refused as too large.
             return AgentOutcome(failure_kind=AGENT_LIMIT)
         if native_result.get("failed"):
             match = _HTTP_STATUS.search(error)
@@ -873,7 +886,9 @@ class HermesAgent(SimpleResponsesAPIAgent):
             retain_provider_failure=True,
         )
         response = self.report_outcome(response, result)
-        if self.classify_outcome(result).failure_kind == MODEL_CONTEXT_LIMIT:
+        # A run that its context window or its time limit ended is incomplete, not failed, also when Hermes
+        # recorded an error while it was stopping: the work it kept is graded. ``hermes_error`` keeps the text.
+        if self.classify_outcome(result).failure_kind in (MODEL_CONTEXT_LIMIT, AGENT_TIMEOUT):
             response = response.model_copy(update={"status": "incomplete", "error": None})
         # Verifiers see Gym's MCP naming; the model's own names stay in the captured model calls.
         server_names = [access.name for access in mcp_accesses]
