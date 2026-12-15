@@ -483,7 +483,11 @@ The profiler writes `*_reward_profiling.jsonl` and `*_agent_metrics.json` next
 to the rollouts file.
 
 The agent writes per-instance mini-swe-agent configs and result artifacts under
-`results/<subset>/<policy_model_name>/`.
+`results/<subset>/<policy_model_name>/`. Setting `mini_swe_version` adds a
+`mini-swe-agent-<version>/` subdirectory. To resume an interrupted batch, keep
+the same model, subset and version and set `skip_if_exists: true`. Completed
+instances reuse their saved scores and the remaining instances run. The default
+is `skip_if_exists: false`.
 
 Use the agent's `step_timeout` and `eval_timeout` config values or CLI overrides
 to bound tool and verification execution. If you launch from a custom

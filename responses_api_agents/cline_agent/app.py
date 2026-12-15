@@ -82,7 +82,7 @@ from nemo_gym.server_runtime import BaseRunRequest, BaseVerifyResponse
 from nemo_gym.trajectory import AgentInvocation, AgentObservationBundle, ObservationGap, SandboxObservation
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from responses_api_agents.cline_agent.observability import build_cline_observations
-from responses_api_agents.cline_agent.sandbox import CLINE_RUNTIME_SHA512, ClineArtifacts, ClineSandboxSession
+from responses_api_agents.cline_agent.sandbox import ClineArtifacts, ClineSandboxSession
 from responses_api_agents.cline_agent.setup_cline import ensure_cline
 
 
@@ -897,10 +897,6 @@ class ClineAgent(SimpleResponsesAPIAgent):
         version = self.config.cline_version
         if not version or not re.fullmatch(r"\d+\.\d+\.\d+", version):
             raise AgentSeedRejectedError("Cline sandbox sessions require an exact cline_version, for example 3.0.55")
-        if version not in CLINE_RUNTIME_SHA512:
-            raise AgentSeedRejectedError(
-                f"Cline {version} has no pinned runtime checksums; supported: {', '.join(sorted(CLINE_RUNTIME_SHA512))}"
-            )
         if self.config.model_server is None or not self.config.model:
             raise AgentSeedRejectedError("Cline sandbox sessions require a Gym model_server and its model name")
         host_only = [

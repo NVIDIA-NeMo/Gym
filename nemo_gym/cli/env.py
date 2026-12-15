@@ -55,13 +55,16 @@ from nemo_gym.config.global_config import (
     COMPONENT_NAME_KEY_NAME,
     ENVIRONMENT_SERVER_TYPE_KEY_NAME,
     JSON_OUTPUT_KEY_NAME,
-    NEMO_GYM_RESERVED_TOP_LEVEL_KEYS,
     QUERY_KEY_NAME,
     SERVER_TYPE_KEYS,
     GlobalConfigDictParser,
     GlobalConfigDictParserConfig,
     get_global_config_dict,
 )
+from nemo_gym.config.global_config import (
+    NEMO_GYM_RESERVED_TOP_LEVEL_KEYS as NEMO_GYM_RESERVED_TOP_LEVEL_KEYS,
+)
+from nemo_gym.config.harness_version import PYTHON_PACKAGES, SOURCE_REPOSITORIES
 from nemo_gym.environment.manifest import EnvironmentKind, IntegrationProfile
 from nemo_gym.environment.onboarding import (
     EnvironmentOnboardingError,
@@ -85,6 +88,7 @@ from nemo_gym.environment.validation import (
 )
 from nemo_gym.server_runtime.entrypoint_flags import entrypoint_server_class_names
 from nemo_gym.server_runtime.server_status import StatusCommand
+from nemo_gym.server_runtime.supervisor.harness_version import resolve_harness_version
 from nemo_gym.server_runtime.supervisor.server_supervisor import (
     ServerSupervisor,
     _configured_servers,
@@ -178,40 +182,25 @@ def prefetch(
     global_config_dict = get_global_config_dict(global_config_dict_parser_config=global_config_dict_parser_config)
     GlobalConfigDictParser().raise_on_no_server_instances(global_config_dict)
 
-    top_level_paths = [k for k in global_config_dict.keys() if k not in NEMO_GYM_RESERVED_TOP_LEVEL_KEYS]
-
-    seen_dirs: set = set()
-    for top_level_path in top_level_paths:
-        server_config_dict = global_config_dict[top_level_path]
-        if not isinstance(server_config_dict, DictConfig):
+    seen_venvs: set[Path] = set()
+    for server in _configured_servers(global_config_dict):
+        if server.server_type == "responses_api_agents" and (
+            server.name in PYTHON_PACKAGES or server.name in SOURCE_REPOSITORIES
+        ):
+            resolve_harness_version(server.name, server.config)
+        setup_config = server.setup_config(global_config_dict)
+        venv = get_venv_path(server.dir_path, setup_config)
+        if venv in seen_venvs:
+            print(f"Skipping duplicate: {venv}")
             continue
+        seen_venvs.add(venv)
+        print(f"Pre-warming venv for: {venv}")
 
-        first_key = list(server_config_dict)[0]
-        server_config_dict = server_config_dict[first_key]
-        if not isinstance(server_config_dict, DictConfig):
-            continue
-        second_key = list(server_config_dict)[0]
-        server_config_dict = server_config_dict[second_key]
-        if not isinstance(server_config_dict, DictConfig):
-            continue
-
-        if "entrypoint" not in server_config_dict:
-            continue
-
-        dir_path = _resolve_server_dir(Path(first_key, second_key))
-        if dir_path in seen_dirs:
-            print(f"Skipping duplicate: {dir_path}")
-            continue
-        seen_dirs.add(dir_path)
-        print(f"Pre-warming venv for: {dir_path}")
-
-        # Run only the setup (venv creation + dep install) — no server start.
-        # Serial execution reduces uv cache size (same reasoning as dry_run in ServerSupervisor.start).
-        setup_cmd = setup_env_command(dir_path, global_config_dict, top_level_path)
-        process = run_command(setup_cmd, dir_path, server_name=top_level_path)
+        setup_cmd = setup_env_command(server.dir_path, setup_config, server.top_level_path)
+        process = run_command(setup_cmd, server.dir_path, server_name=server.top_level_path)
         returncode = process.wait()
         if returncode != 0:
-            print(f"ERROR: prefetch failed for {dir_path} (exit {returncode})")
+            print(f"ERROR: prefetch failed for {server.dir_path} (exit {returncode})")
             raise SystemExit(returncode)
 
     print("Prefetch complete.")

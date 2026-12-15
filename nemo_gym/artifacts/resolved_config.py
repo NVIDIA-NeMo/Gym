@@ -20,7 +20,7 @@ from typing import Any
 from omegaconf import DictConfig, OmegaConf
 
 from nemo_gym.config.global_config import AGENT_SERVER_TYPE_KEY_NAME, GlobalConfigDictParser
-from nemo_gym.config.harness_version import harness_version_location
+from nemo_gym.config.harness_version import SOURCE_REPOSITORIES, harness_version_field, harness_version_location
 from nemo_gym.config.secret_utils import hide_secrets_in_container
 from nemo_gym.utils.path_utils import resolved_config_path_for
 
@@ -53,6 +53,12 @@ def write_resolved_config(global_config_dict: Mapping[str, Any], output_fpath: P
     return path
 
 
+def _fabric_adapter(config: DictConfig, block: str | None) -> tuple[str | None, str | None]:
+    # Search and task wrappers select a default adapter by name and can override it in agent_kwargs.
+    settings = (config.get(block) or {}) if block else config
+    return config.get("agent") if block else None, settings.get("adapter_id")
+
+
 def record_deployed_harness_versions(
     requested_config: DictConfig, deployed_config: DictConfig, output_fpath: Path
 ) -> None:
@@ -66,12 +72,17 @@ def record_deployed_harness_versions(
         local_location = harness_version_location(local.agent_type, local.server_config) if local else None
         if location is None and local_location is None:
             continue
-        if local is None or local.agent_type != instance.agent_type or local_location != location:
+        same_adapter = local is not None and local.agent_type == instance.agent_type and local_location == location
+        if same_adapter and location and location[0] == "nemo_fabric_agent":
+            same_adapter = _fabric_adapter(local.server_config, location[1]) == _fabric_adapter(
+                instance.server_config, location[1]
+            )
+        if not same_adapter:
             # Different adapters can require different launch settings. Copy the one actually deployed.
             snapshot[instance.name] = OmegaConf.to_container(deployed_config[instance.name], resolve=False)
         if location is None:
             continue
-        name, block = location
+        agent, block = location
         deployed = instance.server_config
         saved = snapshot[instance.name][AGENT_SERVER_TYPE_KEY_NAME][instance.agent_type]
         if block is not None:
@@ -79,7 +90,16 @@ def record_deployed_harness_versions(
             if not deployed and block not in saved:
                 continue
             saved = saved.setdefault(block, {})
-        for field in (f"{name}_version", "hermes_repo") if name == "hermes" else (f"{name}_version",):
+        version_field = harness_version_field(agent)
+        assert version_field is not None
+        fields = [version_field]
+        if version_field == "hermes_version":
+            fields.append("hermes_repo")
+        elif agent in SOURCE_REPOSITORIES:
+            fields.append("harness_repo")
+        elif agent == "qwen_code_agent":
+            fields.append("qwen_version")  # Older configurations use this alias.
+        for field in fields:
             if field in deployed:
                 saved[field] = deployed[field]
             else:

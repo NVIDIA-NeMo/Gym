@@ -73,16 +73,16 @@ def _tasks_a_server_reads(env: dict[str, str], python: Path | str = sys.executab
 
 
 def _server(
-    tmp_path: Path, reused_venv_gym: str | None = None, name: str = "sample"
+    tmp_path: Path, reused_venv_gym: str | None = None, name: str = "sample", *, server_type: str = "resources_servers"
 ) -> tuple[server_supervisor._ConfiguredServer, dict]:
     """A configured server and its global config.
 
     Without `reused_venv_gym` the server's venv is set up in the run. With it, `skip_venv_if_present` reuses a
     complete venv whose Gym is this checkout's ("reads the file") or an earlier one ("reads the variable only").
     """
-    server_dir = tmp_path / "resources_servers" / name
+    server_dir = tmp_path / server_type / name
     server_dir.mkdir(parents=True)
-    server = server_supervisor._ConfiguredServer(name, "resources_servers", name, {}, Path("app.py"), server_dir)
+    server = server_supervisor._ConfiguredServer(name, server_type, name, {}, Path("app.py"), server_dir)
     config = _TestGlobalConfig._default_global_config_dict_values.fget(None) | {
         UV_VENV_DIR_KEY_NAME: str(tmp_path / "venvs"),
         SKIP_VENV_IF_PRESENT_KEY_NAME: reused_venv_gym is not None,
@@ -193,6 +193,22 @@ def test_a_long_config_stays_in_the_variable_for_a_reused_venv_whose_gym_reads_n
     # server's directory, like a server: from this checkout `python -c` would import the checkout's Gym.
     assert sorted(venv.rglob("*")) == venv_files
     assert _tasks_a_server_reads(env, python=venv / "bin" / "python", cwd=server.dir_path) == count
+
+
+def test_a_pinned_agent_can_read_a_long_config_even_when_its_default_venv_is_old(tmp_path: Path) -> None:
+    supervisor = _supervisor()
+    server, global_config = _server(
+        tmp_path, reused_venv_gym="reads the variable only", name="langgraph_agent", server_type="responses_api_agents"
+    )
+    server = server._replace(config=OmegaConf.create({"langgraph_version": "1.2.17"}))
+    config, count = _config_with_tasks(MAX_CONFIG_DICT_ENV_BYTES)
+
+    try:
+        env = supervisor._config_dict_env(config, [server], OmegaConf.create(global_config))
+        assert env[NEMO_GYM_CONFIG_DICT_FILE_ENV_VAR_NAME]
+        assert _tasks_a_server_reads(env) == count
+    finally:
+        supervisor.shutdown()
 
 
 def test_one_reused_venv_whose_gym_reads_no_file_keeps_the_variable_for_every_server(tmp_path: Path) -> None:

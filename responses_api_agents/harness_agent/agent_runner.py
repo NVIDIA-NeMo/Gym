@@ -60,6 +60,10 @@ def main() -> None:
     module = importlib.import_module(rc["agent_module"])
     agent_class = getattr(module, rc["agent_class"])
     config_class = getattr(module, rc["agent_config_class"])
+    if rc.get("version_field"):
+        from nemo_gym.config.harness_version import activate_wrapped_version
+
+        activate_wrapped_version(rc["agent_module"], cfg_data, config_class.model_fields)
     if hermes_source and "hermes_version" not in config_class.model_fields:
         raise ValueError("The Gym adapter installed in this sandbox does not support hermes_version")
 

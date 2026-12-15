@@ -6,6 +6,7 @@
 import math
 import os
 import time
+from collections.abc import Mapping
 from threading import Lock
 
 import requests
@@ -28,26 +29,24 @@ _github_retry_at = 0.0
 _github_retry_token: str | None = None
 
 
-def get_release_metadata(url: str) -> requests.Response:
-    """Fetch release metadata, respecting the GitHub API quota shared by sessions in this process."""
-    if not url.startswith("https://api.github.com/"):
-        return requests.get(url, timeout=20)
-
+def github_metadata_token() -> str | None:
+    """Return the token for a GitHub API request, or raise during its rate-limit window."""
     token = os.environ.get("GITHUB_TOKEN") or None
-    headers = {"Authorization": f"Bearer {token}"} if token else {}
-    global _github_retry_at, _github_retry_token
     with _github_lock:
         remaining = math.ceil(_github_retry_at - time.monotonic())
         if token == _github_retry_token and remaining > 0:
             raise GitHubMetadataUnavailable(remaining)
-    response = requests.get(url, headers=headers, timeout=20)
-    if response.status_code not in (403, 429):
-        return response
-    retry_after = response.headers.get("Retry-After", "")
-    exhausted = response.headers.get("X-RateLimit-Remaining") == "0"
-    if response.status_code == 403 and not (exhausted or retry_after or "rate limit" in response.text.lower()):
+    return token
+
+
+def raise_github_metadata_limit(token: str | None, status: int, headers: Mapping[str, str], body: str) -> None:
+    """Handle a GitHub 403 or 429 and share its retry window with both HTTP clients."""
+    global _github_retry_at, _github_retry_token
+    retry_after = headers.get("Retry-After", "")
+    exhausted = headers.get("X-RateLimit-Remaining") == "0"
+    if status == 403 and not (exhausted or retry_after or "rate limit" in body.lower()):
         raise GitHubMetadataUnavailable()
-    reset = response.headers.get("X-RateLimit-Reset", "")
+    reset = headers.get("X-RateLimit-Reset", "")
     delay = max(1, int(retry_after)) if retry_after.isdigit() else 0
     if exhausted and reset.isdigit():
         delay = max(delay, 1, math.ceil(int(reset) - time.time()))
@@ -59,3 +58,15 @@ def get_release_metadata(url: str) -> requests.Response:
         _github_retry_at = time.monotonic() + delay
         _github_retry_token = token
     raise GitHubMetadataUnavailable(delay)
+
+
+def get_release_metadata(url: str) -> requests.Response:
+    """Fetch release metadata, respecting the GitHub API quota shared by sessions in this process."""
+    if not url.startswith("https://api.github.com/"):
+        return requests.get(url, timeout=20)
+    token = github_metadata_token()
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    response = requests.get(url, headers=headers, timeout=20)
+    if response.status_code in (403, 429):
+        raise_github_metadata_limit(token, response.status_code, response.headers, response.text)
+    return response

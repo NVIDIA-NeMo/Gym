@@ -11,10 +11,12 @@ import zipfile
 from pathlib import Path
 
 import pytest
+from omegaconf import OmegaConf
 
 from nemo_gym import NEMO_GYM_EXTRA_ROOTS_ENV_VAR_NAME
 from nemo_gym.cli import _locked_env
 from nemo_gym.cli.env import _resolve_server_dir
+from nemo_gym.server_runtime.supervisor.harness_version import python_harness_setup
 
 
 @pytest.mark.parametrize("manifest", ["requirements.txt", "pyproject.toml"])
@@ -26,11 +28,14 @@ def test_custom_component_discovery_keeps_existing_manifest(tmp_path, monkeypatc
     assert _resolve_server_dir(Path("resources_servers/custom")) == server
 
 
-def _wheel(directory: Path, name: str, version: str, requires: tuple[str, ...] = ()) -> Path:
+def _wheel(
+    directory: Path, name: str, version: str, requires: tuple[str, ...] = (), *, extras: tuple[str, ...] = ()
+) -> Path:
     stem = name.replace("-", "_")
     info = f"{stem}-{version}.dist-info"
     path = directory / f"{stem}-{version}-py3-none-any.whl"
     metadata = f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n"
+    metadata += "".join(f"Provides-Extra: {value}\n" for value in extras)
     metadata += "".join(f"Requires-Dist: {value}\n" for value in requires)
     with zipfile.ZipFile(path, "w") as wheel:
         wheel.writestr(f"{stem}.py", f"VERSION = {version!r}\n")
@@ -38,6 +43,17 @@ def _wheel(directory: Path, name: str, version: str, requires: tuple[str, ...] =
         wheel.writestr(f"{info}/WHEEL", "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n")
         wheel.writestr(f"{info}/RECORD", "")
     return path
+
+
+def _packaging_wheel(wheels: Path) -> None:
+    # The checker runs inside the component interpreter; include its real
+    # packaging dependency without a registry or a mock checker implementation.
+    packaging = importlib.metadata.distribution("packaging")
+    packaging_wheel = wheels / f"packaging-{packaging.version}-py3-none-any.whl"
+    with zipfile.ZipFile(packaging_wheel, "w") as archive:
+        for file in packaging.files:
+            if str(file).startswith(("packaging/", f"packaging-{packaging.version}.dist-info/")):
+                archive.write(packaging.locate_file(file), str(file))
 
 
 @pytest.mark.parametrize("ray_dependency", [False, True])
@@ -51,14 +67,7 @@ def test_parent_only_provider_and_differing_pins_are_installed_without_lock_muta
     wheels.mkdir()
     for name, version in [("openai", "2.43.0"), ("openai", "2.44.0"), ("ray", "2.50.0"), ("ray", "2.51.2")]:
         _wheel(wheels, name, version)
-    # The checker runs inside the component interpreter; include its real
-    # packaging dependency without a registry or a mock checker implementation.
-    packaging = importlib.metadata.distribution("packaging")
-    packaging_wheel = wheels / f"packaging-{packaging.version}-py3-none-any.whl"
-    with zipfile.ZipFile(packaging_wheel, "w") as archive:
-        for file in packaging.files:
-            if str(file).startswith(("packaging/", f"packaging-{packaging.version}.dist-info/")):
-                archive.write(packaging.locate_file(file), str(file))
+    _packaging_wheel(wheels)
     _wheel(wheels, "provider-helper", "1.0")
     provider = _wheel(wheels, "custom-provider", "1.0", ("provider-helper==1.0",))
     monkeypatch.setenv("UV_CACHE_DIR", str(tmp_path / "cache"))
@@ -123,6 +132,60 @@ print(json.dumps(result))
         "ray": "2.50.0" if ray_dependency else None,
     }
     assert {name: (project / name).read_bytes() for name in original} == original
+
+
+@pytest.mark.skipif(shutil.which("uv") is None, reason="uv is required for the component installer")
+def test_index_pin_replaces_a_same_version_direct_url_in_the_lock(tmp_path, monkeypatch):
+    wheels = tmp_path / "wheels"
+    fork = tmp_path / "fork"
+    project = tmp_path / "component"
+    wheels.mkdir()
+    fork.mkdir()
+    project.mkdir()
+    _packaging_wheel(wheels)
+    _wheel(wheels, "driver", "1.0")
+    _wheel(wheels, "driver", "2.0")
+    _wheel(wheels, "nemo-fabric", "1.0", ("driver==2.0; extra == 'tools'",), extras=("tools",))
+    locked_wheel = _wheel(fork, "nemo-fabric", "1.0", ("driver==1.0; extra == 'tools'",), extras=("tools",))
+    dependencies = [f"nemo-fabric[tools] @ {locked_wheel.as_uri()}", "packaging"]
+    (project / "pyproject.toml").write_text(
+        '[project]\nname="sample"\nversion="0"\ndependencies='
+        + json.dumps(dependencies)
+        + "\n[tool.uv]\npackage=false\n"
+    )
+    for name in _locked_env.INDEX_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("UV_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("UV_NO_INDEX", "true")
+    monkeypatch.setenv("UV_FIND_LINKS", str(wheels))
+    monkeypatch.setenv("UV_OFFLINE", "true")
+    monkeypatch.setenv("UV_PYTHON_DOWNLOADS", "never")
+    subprocess.run(["uv", "lock", "--project", str(project), "--python", sys.executable], check=True)
+    lock = (project / "uv.lock").read_bytes()
+    venv = tmp_path / "venv"
+    setup = python_harness_setup(
+        "nemo_fabric_agent",
+        OmegaConf.create({"nemo_fabric_version": "1.0"}),
+        OmegaConf.create({"uv_venv_dir": str(tmp_path)}),
+    )
+    _locked_env.sync_environment(
+        project,
+        venv,
+        sys.executable,
+        list(setup.head_server_deps),
+        list(setup.head_server_constraints),
+        index_packages=tuple(setup.harness_index_packages),
+    )
+    subprocess.run(
+        [
+            str(venv / "bin/python"),
+            "-c",
+            "import importlib.metadata as m; d = m.distribution('nemo-fabric'); "
+            "assert d.version == '1.0' and d.read_text('direct_url.json') is None; assert m.version('driver') == '2.0'",
+        ],
+        check=True,
+    )
+    assert (project / "uv.lock").read_bytes() == lock
 
 
 def test_parent_checker_crash_does_not_enable_compatibility(tmp_path, monkeypatch):

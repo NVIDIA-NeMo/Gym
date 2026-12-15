@@ -36,7 +36,7 @@ deepsearchqa_agent:
         reasoning_effort: null
         codex_version: 0.144.4
       image: nikolaik/python-nodejs:python3.13-nodejs22-slim
-      setup_command: python3 -m pip install -q https://github.com/NVIDIA-NeMo/Gym/archive/621ecac6906f332c54ba4a588e3ce7b7005bbe98.zip
+      setup_command: python3 -m pip install -q https://github.com/NVIDIA-NeMo/Gym/archive/67cc8cead2d6feb0a3bb64d5f440577315e9cdb4.zip
       sandbox_provider: sandbox
       sandbox_spec:
         ttl_s: 9000

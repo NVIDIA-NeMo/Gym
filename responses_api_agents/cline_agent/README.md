@@ -56,14 +56,14 @@ forwards as both `reasoning` and `reasoning_content` by default; an endpoint tha
 **Seed.** The agent connects to the borrowed sandbox (only `direct` connections) and installs the
 pinned Cline inside it with [`install_cline_runtime.sh`](install_cline_runtime.sh). Cline 3.0.55 ships a
 self-contained glibc binary per platform in `@cline/cli-linux-{x64,arm64}`, so the sandbox needs no
-Node. The installer downloads that npm tarball, checks it against the SHA-512 the adapter pins for
-the release (`CLINE_RUNTIME_SHA512` in [`sandbox.py`](sandbox.py)), and publishes only the binary
+Node. The installer downloads that npm tarball, checks it against the platform package’s npm SHA-512
+(the default release’s digests are bundled), and publishes only the binary
 in `/tmp/nemo-gym-cline-runtime-<version>` with one rename; a later session in the same sandbox
 reuses it. Requirements: Linux x86_64 or aarch64 with glibc, Bash, and HTTPS access to
 `registry.npmjs.org`. When `curl`, `tar`, `gzip`, `sha512sum` or CA certificates are missing, a root
 sandbox installs them with `apt-get`, `dnf` or `yum`; otherwise the seed fails with the missing
 names. musl images are refused. The seed is also refused (HTTP 422) without an exact
-`cline_version` that has pinned checksums, without `model_server` and `model`, for a required tool
+published `cline_version` with a SHA-512 for its platform, without `model_server` and `model`, for a required tool
 grant, and for the host-only settings `command`, `env`, `extra_args`, `repo_dir`,
 `openai_api_key` and `openai_base_url`.
 

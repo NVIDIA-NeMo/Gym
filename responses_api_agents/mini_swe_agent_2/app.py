@@ -30,6 +30,7 @@ import ray
 import yaml
 from fastapi import Body, FastAPI
 from minisweagent.config import builtin_config_dir, get_config_path
+from packaging.version import Version
 from pydantic import ConfigDict
 
 from nemo_gym.agents import (
@@ -74,6 +75,7 @@ _E2B_HEADER_ENV_BY_CONNECTION_FIELD = {
 
 
 class MiniSWEAgentConfig(BaseResponsesAPIAgentConfig):
+    mini_swe_version: str | None = None
     model_server: ModelServerRef
     env: Literal["sandbox"]
     concurrency: int
@@ -855,6 +857,8 @@ class MiniSWEAgent(SimpleResponsesAPIAgent):
                 config.setdefault("model", {}).setdefault("model_kwargs", {}).update(model_kwargs)
 
             output_file_dir = f"{Path.cwd()}/results/{subset}/{policy_model_name}"
+            if self.config.mini_swe_version is not None:
+                output_file_dir += f"/mini-swe-agent-{Version(self.config.mini_swe_version)}"
             config_path = mini_swe_config_path
             should_write_config = bool(model_kwargs)
             if self.config.sandbox_provider is None:

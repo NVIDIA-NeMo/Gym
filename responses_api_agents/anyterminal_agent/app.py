@@ -36,7 +36,7 @@ from nemo_gym import PARENT_DIR
 from nemo_gym.agents import BaseResponsesAPIAgentConfig, Body, SimpleResponsesAPIAgent
 from nemo_gym.client import apply_rollout_prefix
 from nemo_gym.config import ModelServerRef, get_first_server_config_dict
-from nemo_gym.config.harness_version import agent_bundle_pin, agent_launch_settings
+from nemo_gym.config.harness_version import agent_bundle_pin, agent_launch_settings, wrapped_version_field
 from nemo_gym.core import (
     AGENT_TIMEOUT,
     PROVIDER_UNAVAILABLE,
@@ -248,6 +248,10 @@ except ModuleNotFoundError as exc:
     from nemo_gym.config_types import ModelServerRef, ResourcesServerRef  # path before nemo_gym 0.8.0
     from nemo_gym.server_utils import ServerClient  # path before nemo_gym 0.8.0
 from {agent_module} import {agent_class}, {agent_cfg_class}
+if os.environ.get("NGTB_VERSION_FIELD"):
+    from nemo_gym.config.harness_version import activate_wrapped_version
+
+    activate_wrapped_version("{agent_module}", AGENT_KWARGS, {agent_cfg_class}.model_fields, runtime_dir="/agent_deps_mount")
 if AGENT_KWARGS.get("hermes_version") is not None and "hermes_version" not in {agent_cfg_class}.model_fields:
     raise ValueError("The Gym adapter installed in this sandbox does not support hermes_version")
 
@@ -675,6 +679,8 @@ class RunTerminalAgent(BaseModel):
             "NGTB_AGENT_KWARGS": json.dumps(kwargs),
             "NGTB_SAMPLING": json.dumps(sampling),
         }
+        if field := wrapped_version_field(cfg.agent_server_module, kwargs):
+            env["NGTB_VERSION_FIELD"] = field
         if cfg.model_server_url:
             env["NGTB_MODEL_URL"] = cfg.model_server_url
         return env

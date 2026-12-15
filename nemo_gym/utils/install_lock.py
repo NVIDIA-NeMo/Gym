@@ -21,6 +21,10 @@ import asyncio
 import json
 import logging
 import os
+import re
+import shutil
+import subprocess
+from collections.abc import Callable
 from contextlib import asynccontextmanager, contextmanager, suppress
 from pathlib import Path
 from typing import IO, AsyncIterator, Iterator, Optional
@@ -133,4 +137,70 @@ def adopt_recorded_install(marker: Path, executable: str, *, version: Optional[s
     if not isinstance(bin_dir, str) or not bin_dir or not (Path(bin_dir) / executable).is_file():
         return False
     os.environ["PATH"] = bin_dir + os.pathsep + os.environ.get("PATH", "")
+    return True
+
+
+def _installed_cli_version(executable: str) -> str | None:
+    result = subprocess.run(
+        [executable, "--version"],
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=30,
+        env=os.environ
+        | {"DISABLE_AUTOUPDATER": "1", "OPENCODE_DISABLE_AUTOUPDATE": "true", "PI_SKIP_VERSION_CHECK": "1"},
+    )
+    lines = (result.stdout.strip() or result.stderr.strip()).splitlines()
+    if result.returncode or not lines:
+        return None
+    return lines[-1].strip().removeprefix("codex-cli ").removesuffix(" (Claude Code)")
+
+
+def ensure_selected_npm_cli(
+    package: str,
+    command: str,
+    version: str | None,
+    *,
+    install_node: Callable[[], Path],
+    node_lock: Path,
+    installed_version: Callable[[str], str | None] = _installed_cli_version,
+    npm_install_args: tuple[str, ...] = (),
+) -> bool:
+    """Use a matching CLI on PATH, or select a private npm prefix for this release."""
+    if os.environ.get("NEMO_GYM_SELECTED_NPM_CLI") != command or not version:
+        return False
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?", version):
+        raise ValueError(f"Expected an exact {command} release, got {version!r}")
+    if existing := shutil.which(command):
+        with suppress(OSError, subprocess.TimeoutExpired):
+            if installed_version(existing) == version:
+                return True
+    prefix = Path.home() / ".cache" / "nemo_gym" / "npm" / command / version
+    binary_dir = prefix / "node_modules/.bin"
+    binary = binary_dir / command
+    manifest = prefix / "node_modules" / package / "package.json"
+    if not shutil.which("npm"):
+        with install_lock(node_lock):
+            os.environ["PATH"] = str(install_node()) + os.pathsep + os.environ.get("PATH", "")
+    ready = prefix / ".gym-install-complete"
+    with install_lock(prefix.parent / f"{version}.lock"):
+        if not ready.is_file() or not binary.is_file():
+            ready.unlink(missing_ok=True)
+            subprocess.run(
+                [
+                    "npm",
+                    "install",
+                    "--prefix",
+                    str(prefix),
+                    "--no-audit",
+                    "--no-fund",
+                    *npm_install_args,
+                    f"{package}@{version}",
+                ],
+                check=True,
+            )
+            if not binary.is_file() or json.loads(manifest.read_text()).get("version") != version:
+                raise RuntimeError(f"npm did not install {package}@{version} at {prefix}")
+            ready.touch()
+    os.environ["PATH"] = str(binary_dir) + os.pathsep + os.environ.get("PATH", "")
     return True

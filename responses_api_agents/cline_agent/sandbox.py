@@ -3,6 +3,7 @@
 """Cline runtime, input staging and artifacts over the shared task-sandbox lifecycle."""
 
 import asyncio
+import base64
 import hashlib
 import json
 import logging
@@ -15,6 +16,7 @@ from tempfile import TemporaryDirectory
 from time import perf_counter
 from typing import TypeVar
 
+from aiohttp import ClientTimeout
 from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError
 
 from nemo_gym.agents import (
@@ -38,7 +40,7 @@ STDERR_TAIL_BYTES = 16000
 _T = TypeVar("_T")
 
 # SHA-512 (hex) of the npm tarballs @cline/cli-linux-{x64,arm64}, which carry Cline's self-contained binary.
-# They are npm's own `dist.integrity` for each release; add a release here before pinning it in cline_version.
+# The shipped pin can also be installed offline. Other pins use the target package's npm dist.integrity.
 CLINE_RUNTIME_SHA512: dict[str, dict[str, str]] = {
     "3.0.55": {
         "x64": "bd5aaa113eb4b42e4a7c87dd1f02d3c9833846e9a62384b8c59bfeb1c68ec177"  # pragma: allowlist secret
@@ -114,9 +116,37 @@ def _extract_cline_binary(archive_path: Path, destination: Path) -> str:
     return binary_digest.hexdigest()
 
 
-async def download_cline_binary(*, version: str, architecture: str, destination: Path) -> str:
+async def cline_package_sha512(version: str, architecture: str) -> str:
+    """Read the publisher's integrity for the exact Cline binary package on this architecture."""
+    if digest := CLINE_RUNTIME_SHA512.get(version, {}).get(architecture):
+        return digest
+    package = f"@cline/cli-linux-{architecture}"
+    url = f"https://registry.npmjs.org/{package}/{version}"
+    async with await request("GET", url, timeout=ClientTimeout(total=30), _max_num_tries=3) as response:
+        if response.status == 404:
+            raise AgentSeedRejectedError(f"Cline package {package}@{version} is unavailable")
+        response.raise_for_status()
+        metadata = await response.json(content_type=None)
+    if not isinstance(metadata, dict) or metadata.get("name") != package or metadata.get("version") != version:
+        raise AgentSeedRejectedError(f"Unexpected npm package metadata for {package}@{version}")
+    dist = metadata.get("dist")
+    integrity = dist.get("integrity") if isinstance(dist, dict) else None
+    if isinstance(integrity, str) and integrity.startswith("sha512-"):
+        try:
+            digest = base64.b64decode(integrity.removeprefix("sha512-"), validate=True)
+        except ValueError:
+            pass
+        else:
+            if len(digest) == 64:
+                return digest.hex()
+    raise AgentSeedRejectedError(f"No valid published SHA-512 for {package}@{version}")
+
+
+async def download_cline_binary(
+    *, version: str, architecture: str, destination: Path, expected: str | None = None
+) -> str:
     """Fetch and verify the pinned npm archive on the Agent Server; never execute its binary there."""
-    expected = CLINE_RUNTIME_SHA512[version][architecture]
+    expected = expected or await cline_package_sha512(version, architecture)
     archive_path = destination.with_suffix(".tgz")
     response = await request(
         "GET",
@@ -225,10 +255,10 @@ class ClineSandboxSession(AgentSessionState):
     async def install_runtime(self, *, version: str, timeout: float, download_on_host: bool = False) -> None:
         """Install or reuse the pinned Cline binary, then stage the shared harness runner."""
         directory, sandbox = self.session.session_dir, self.session.sandbox
-        digests = CLINE_RUNTIME_SHA512[version]
+        digests = CLINE_RUNTIME_SHA512.get(version, {})
         await sandbox.upload(Path(__file__).with_name(INSTALLER), f"{directory}/{INSTALLER}")
         extra = []
-        if download_on_host:
+        if download_on_host or not digests:
             probe = await sandbox.exec(
                 "set -eu\n"
                 '[ "$(uname -s)" = Linux ] && getconf GNU_LIBC_VERSION >/dev/null 2>&1 || '
@@ -241,10 +271,8 @@ class ClineSandboxSession(AgentSessionState):
                 timeout_s=timeout,
             )
             if probe.return_code != 0 and not probe.error_type:
-                raise AgentSeedRejectedError(
-                    f"Cline restricted runtime is unsupported: {probe.stderr or probe.stdout}"
-                )
-            check_sandbox_setup(probe, "Cline restricted runtime probe")
+                raise AgentSeedRejectedError(f"Cline runtime is unsupported: {probe.stderr or probe.stdout}")
+            check_sandbox_setup(probe, "Cline runtime probe")
             platform = (probe.stdout or "").strip()
             if platform == "ready":
                 await sandbox.upload(HARNESS_RUNNER_SCRIPT, f"{directory}/{HARNESS_RUNNER_FILE}")
@@ -252,9 +280,14 @@ class ClineSandboxSession(AgentSessionState):
             architecture = {"x86_64": "x64", "aarch64": "arm64"}.get(platform)
             if architecture is None:
                 raise AgentSeedRejectedError(f"Cline supports Linux x86_64/aarch64 sandboxes only, got {platform!r}")
+            if not digests:
+                digests = {architecture: await cline_package_sha512(version, architecture)}
+        if download_on_host:
             with TemporaryDirectory(prefix="nemo-gym-cline-download-") as temporary:
                 binary = Path(temporary) / "cline"
-                digest = await download_cline_binary(version=version, architecture=architecture, destination=binary)
+                digest = await download_cline_binary(
+                    version=version, architecture=architecture, destination=binary, expected=digests[architecture]
+                )
                 uploaded = f"{directory}/cline.upload"
                 await sandbox.upload(binary, uploaded)
             extra = [uploaded, digest]
@@ -266,8 +299,8 @@ class ClineSandboxSession(AgentSessionState):
                     f"{directory}/{INSTALLER}",
                     self.runtime,
                     version,
-                    digests["x64"],
-                    digests["arm64"],
+                    digests.get("x64", ""),
+                    digests.get("arm64", ""),
                     *extra,
                 )
             ),

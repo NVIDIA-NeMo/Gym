@@ -10,10 +10,6 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 mkdir -p "$DEPS_DIR"
 exec 9>"$DEPS_DIR/.prepare.lock"
 flock 9
-source "$SCRIPT_DIR/../anyswe_agent/setup_scripts/_portable_python.sh"
-# uv's --python-version controls resolution, but --prefix uses the host
-# interpreter's directory layout. Select the matching host Python explicitly.
-export UV_PYTHON="$PYTHON_VERSION"
 mkdir -p "$DEPS_DIR/bin"
 install -m 755 "$SCRIPT_DIR/runtime_python.sh" "$DEPS_DIR/bin/hermes-python"
 HERMES_VERSION="${HERMES_VERSION:-2237be355906fbe6065ce1815711eee52b2d646e}"
@@ -26,6 +22,15 @@ else
 fi
 git -C "$DEPS_DIR/hermes-src" fetch --depth=1 origin "$HERMES_VERSION"
 HERMES_COMMIT="$(git -C "$DEPS_DIR/hermes-src" rev-parse 'FETCH_HEAD^{commit}')"
+# Recent Hermes releases only declare their runtime dependencies on Python 3.14.
+# Older releases use the portable helper's default. Honor an explicit build interpreter.
+if [[ -z "${PYTHON_VERSION:-}" && "$(git -C "$DEPS_DIR/hermes-src" show "$HERMES_COMMIT:.python-version" 2>/dev/null || true)" == "3.14" ]]; then
+    PYTHON_VERSION=3.14.7
+fi
+source "$SCRIPT_DIR/../anyswe_agent/setup_scripts/_portable_python.sh"
+# uv's --python-version controls resolution, but --prefix uses the host
+# interpreter's directory layout. Select the matching host Python explicitly.
+export UV_PYTHON="$PYTHON_VERSION"
 # Hermes's grep fallback requires GNU options absent from Alpine's BusyBox.
 # Keep this static binary separate from Python so task tools retain their interpreter.
 if [[ ! -x "$DEPS_DIR/tools/bin/rg" ]]; then
@@ -73,12 +78,24 @@ then
         exit 0
     fi
 fi
+if [[ -x "$DEPS_DIR/bin/python3" && ! -d "$DEPS_DIR/lib/python${PYTHON_VERSION%.*}" ]]; then
+    echo "Choose a fresh DEPS_DIR for Python $PYTHON_VERSION; this runtime contains another interpreter." >&2
+    exit 1
+fi
 install_portable_python
 git -C "$DEPS_DIR/hermes-src" checkout --detach "$HERMES_COMMIT"
 # This release intentionally rejects wheels; retain its source assets and use
 # setuptools' simple .pth editable mode, then make that path relocatable.
 # Reinstall dependencies too: older runtimes can contain uv-cache symlinks.
-install_python_packages --force-reinstall -e "$DEPS_DIR/hermes-src" --config-settings editable_mode=compat
+if [[ -f "$DEPS_DIR/hermes-src/uv.lock" ]]; then
+    # Upstream resolves dependency overrides in its lock, including incompatible transitive pins.
+    uv export --project "$DEPS_DIR/hermes-src" --frozen --no-dev --no-emit-project \
+        --output-file "$DEPS_DIR/hermes-requirements.txt" --quiet
+    install_python_packages --force-reinstall --no-deps -r "$DEPS_DIR/hermes-requirements.txt"
+    install_python_packages --force-reinstall --no-deps -e "$DEPS_DIR/hermes-src" --config-settings editable_mode=compat
+else
+    install_python_packages --force-reinstall -e "$DEPS_DIR/hermes-src" --config-settings editable_mode=compat
+fi
 python3 -I - "$DEPS_DIR" "${PYTHON_VERSION%.*}" <<'PY'
 import os
 import pathlib

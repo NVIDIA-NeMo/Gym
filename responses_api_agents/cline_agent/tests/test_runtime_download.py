@@ -3,6 +3,7 @@
 """Pinned host-side delivery for sandboxes whose network permits only the model."""
 
 import asyncio
+import base64
 import hashlib
 import io
 import platform
@@ -131,3 +132,39 @@ async def test_cancelled_download_joins_file_io_before_temporary_files_can_be_re
         with pytest.raises(asyncio.CancelledError):
             await task
     assert destination.read_bytes() == BINARY
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status,integrity,expected", [(404, None, "unavailable"), (200, "sha512-eA==", "SHA-512")])
+async def test_unusable_release_metadata_rejects_the_requested_platform(monkeypatch, status, integrity, expected):
+    response = MagicMock(status=status)
+    response.__aenter__ = AsyncMock(return_value=response)
+    response.json = AsyncMock(
+        return_value={"name": "@cline/cli-linux-arm64", "version": "3.0.76", "dist": {"integrity": integrity}}
+    )
+    fetch = AsyncMock(return_value=response)
+    monkeypatch.setattr(adapter, "request", fetch)
+    with pytest.raises(adapter.AgentSeedRejectedError, match=expected):
+        await adapter.cline_package_sha512("3.0.76", "arm64")
+    assert fetch.await_args.args == ("GET", "https://registry.npmjs.org/@cline/cli-linux-arm64/3.0.76")
+
+
+@pytest.mark.asyncio
+async def test_alternate_release_installs_with_checksum_for_the_sandbox_architecture(monkeypatch, tmp_path):
+    state, _, _ = local_state(tmp_path)
+    sandbox = SimpleNamespace(exec=AsyncMock(side_effect=[result("aarch64"), result("")]), upload=AsyncMock())
+    state.session.sandbox = sandbox
+    expected = hashlib.sha512(b"published archive").digest()
+    response = MagicMock(status=200)
+    response.__aenter__ = AsyncMock(return_value=response)
+    response.json = AsyncMock(
+        return_value={
+            "name": "@cline/cli-linux-arm64",
+            "version": "3.0.76",
+            "dist": {"integrity": "sha512-" + base64.b64encode(expected).decode()},
+        }
+    )
+    monkeypatch.setattr(adapter, "request", AsyncMock(return_value=response))
+    await state.install_runtime(version="3.0.76", timeout=30)
+    command = sandbox.exec.await_args_list[-1].args[0]
+    assert f"3.0.76 '' {expected.hex()}" in command

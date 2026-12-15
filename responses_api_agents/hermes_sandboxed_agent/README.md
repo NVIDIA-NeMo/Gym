@@ -30,7 +30,7 @@ Hermes have conflicting OpenAI SDK pins, so keep their Python installations
 separate. The runtime contains the exact source checkout, its Python interpreter,
 resolved dependency versions and a commit manifest. Preparation resolves the requested version;
 task startup records it without downloading or installing Hermes. The default `hermes-python`
-launcher selects the interpreter for each task image.
+launcher selects the interpreter for each task image. Releases that specify Python 3.14 use the portable 3.14.7 build by default. When the checkout contains a `uv.lock`, preparation uses `uv export --frozen` to install its pinned dependencies. Use a separate `DEPS_DIR` for each interpreter version.
 
 Preparing outside the task keeps installs off the rollout path and supports
 network-restricted, mixed glibc/musl images with an isolated Python environment.

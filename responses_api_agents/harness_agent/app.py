@@ -39,7 +39,7 @@ from nemo_gym.agents import (
 )
 from nemo_gym.client import get_response_json, raise_for_status, trace_context_path_segment
 from nemo_gym.config import ModelServerRef, ResourcesServerRef, get_first_server_config_dict
-from nemo_gym.config.harness_version import hermes_source_spec
+from nemo_gym.config.harness_version import hermes_source_spec, wrapped_version_field
 from nemo_gym.core import (
     EpisodeId,
     FailureBoundary,
@@ -339,6 +339,8 @@ class HarnessAgent(SimpleResponsesAPIAgent):
             "agent_config_class": agent_config_class,
             "token_id_capture": self._token_id_capture_enabled(),
         }
+        if field := wrapped_version_field(agent_module, self.config.agent_kwargs):
+            runner_config["version_field"] = field
         if self.config.agent == "hermes" and (source := hermes_source_spec(self.config.agent_kwargs)):
             runner_config["hermes_source"] = source
         return script, runner_config, f"{self.config.sandbox_python} runner.py"

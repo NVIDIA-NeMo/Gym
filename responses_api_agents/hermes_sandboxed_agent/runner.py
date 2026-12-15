@@ -115,9 +115,11 @@ def validate_runtime(root: Path) -> dict[str, object]:
 
 
 def run(params):
-    import yaml
-
     runtime_manifest = validate_runtime(Path(sys.prefix))
+    if params.get("hermes_version") and params["hermes_version"] != runtime_manifest["hermes_commit"]:
+        raise ValueError(
+            f"Prepared Hermes checkout differs from requested {params['hermes_version']}; rebuild the runtime"
+        )
     source = Path(sys.prefix) / "hermes-src"
 
     home = Path(params["run_dir"]) / "home"
@@ -167,7 +169,8 @@ def run(params):
         },
         "checkpoints": {"enabled": False},
     }
-    (hermes_home / "config.yaml").write_text(yaml.safe_dump(config))
+    # JSON is valid YAML for both the PyYAML and ruamel.yaml Hermes releases.
+    (hermes_home / "config.yaml").write_text(json.dumps(config))
 
     from hermes_state import SessionDB
     from run_agent import AIAgent

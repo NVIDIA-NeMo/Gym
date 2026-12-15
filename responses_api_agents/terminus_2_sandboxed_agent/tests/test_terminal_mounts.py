@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from responses_api_agents.terminus_2_sandboxed_agent.app import NeMoGymLLM, NeMoGymTerminus2
-from responses_api_agents.terminus_2_sandboxed_agent.terminal import TerminusTmuxSession
+from responses_api_agents.terminus_2_sandboxed_agent.terminal import TerminusTmuxSession, TerminusXMLParser
 from responses_api_agents.terminus_2_sandboxed_agent.terminal_mounts import private_terminal_bootstrap
 
 
@@ -42,6 +42,27 @@ async def test_default_setup_starts_tmux_session_without_mount_bootstrap(
 
     start.assert_awaited_once()
     environment.exec.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_grouped_harbor_options_control_parser_and_recording(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agent = make_agent(tmp_path)
+    terminal_options = dict(parser_name="xml", record_terminal_session=True, tmux_pane_width=93, tmux_pane_height=37)
+    monkeypatch.setattr(agent, "options", SimpleNamespace(**terminal_options), raising=False)
+    for name in terminal_options:
+        monkeypatch.delattr(agent, f"_{name}", raising=False)
+    session = MagicMock()
+    session.return_value.start = AsyncMock()
+    monkeypatch.setattr("responses_api_agents.terminus_2_sandboxed_agent.app.TerminusTmuxSession", session)
+
+    assert isinstance(agent._get_parser(), TerminusXMLParser)
+    await agent.setup(make_environment(tmp_path, AsyncMock()))
+
+    assert session.call_args.kwargs["pane_width"] == 93
+    assert session.call_args.kwargs["pane_height"] == 37
+    assert session.call_args.kwargs["local_asciinema_recording_path"] == tmp_path / "recording.cast"
 
 
 @pytest.mark.asyncio
