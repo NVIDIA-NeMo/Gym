@@ -17,7 +17,7 @@ gdpval_resources_server:
           type: benchmark
           jsonl_fpath: benchmarks/gdpval/data/gdpval_benchmark.jsonl
           # harness-neutral.yaml plus one sentence: NOOA's own task instruction ends with return_result, which
-          # submits no files, so the prompt says to call self.finish first.
+          # submits no files, so the prompt says to call self.task_tools.finish first.
           prompt_config: benchmarks/gdpval/prompts/nooa.yaml
           prepare_script: benchmarks/gdpval/prepare.py
           num_repeats: 1

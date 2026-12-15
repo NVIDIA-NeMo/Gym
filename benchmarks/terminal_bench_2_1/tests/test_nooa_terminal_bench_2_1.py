@@ -193,17 +193,16 @@ def test_nooa_sandboxed_profile_can_be_bound_to_harbor(tmp_path: Path) -> None:
     assert bound_agent in config
     agent = config[bound_agent].responses_api_agents.nooa_agent
     assert agent.entrypoint == "app.py"
-    assert agent.nooa.execution_mode == "sandboxed"
+    assert agent.execution_mode == "sandboxed"
     assert agent.model_server.name == "policy_model"
-    assert agent.sandbox_runner_timeout_seconds == 21600
-    assert agent.session_close_timeout_seconds == 30
+    assert agent.timeout == 21600
     assert config[environment_server_instance(taskset)].environment_servers.harbor.agent_server.name == bound_agent
     assert selection.instance_name not in config
 
 
 def test_nooa_sandboxed_profile_preserves_runtime_limits() -> None:
     pytest.importorskip("nooa")
-    from responses_api_agents.nooa_agent.config import NOOAAgentConfig
+    from responses_api_agents.nooa_agent.app import NOOAAgentConfig
 
     config = _load_config()
     agent = NOOAAgentConfig(
@@ -213,9 +212,8 @@ def test_nooa_sandboxed_profile_preserves_runtime_limits() -> None:
         **OmegaConf.to_container(config.agent.responses_api_agents.nooa_agent, resolve=True),
     )
     assert agent.resources_server is None
-    assert agent.nooa.execution_mode == "sandboxed"
-    assert agent.sandbox_runner_timeout_seconds == 21600
-    assert agent.session_close_timeout_seconds == 30
+    assert agent.execution_mode == "sandboxed"
+    assert agent.timeout == 21600
     assert agent.max_policy_calls is None
 
 
