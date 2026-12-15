@@ -566,21 +566,26 @@ def test_a_suite_holds_the_datasets_it_includes_to_their_own_entries() -> None:
     assert _owning_catalog_names(suite) == frozenset({"litmus-bench"})
 
 
-# The taskset each config runs, its catalog part only (labels such as `:example` are left out). A variant gets its own
-# taskset when its benchmark's README or upstream reports it as a separate number; it shares one when only the
-# harness, the tools within one protocol or the judge differs, which the run's resolved config and provenance record.
+# The taskset each config runs, its catalog part only (labels such as `:example` are left out). A taskset fixes the
+# tasks, the tools the task gives the model, the limits and the scoring method; the policy model, the harness and the
+# judge and user simulator's models are run settings that the run's resolved config and provenance record.
 TASKSET_IDENTITIES = {
-    # Reported separately: with and without the expert background.
+    # The tasks change: the problems without the expert background.
     "benchmarks/scicode_verified/config.yaml": {"scicode_verified"},
     "benchmarks/scicode_verified/configs/no_background.yaml": {"scicode_verified/no_background"},
-    # Reported separately: the raw-PDF tool protocol against the single-turn one.
+    # The tools change: the model reads raw PDFs with tools instead of rendered pages in one turn.
     "benchmarks/gdp_pdf/config.yaml": {"gdp_pdf"},
     "benchmarks/gdp_pdf/opencode.yaml": {"gdp_pdf/raw_pdf"},
-    # Reported separately: OpenCode's own sandbox tools. Serving the 14 image tools over MCP keeps the protocol.
+    # The tools change: OpenCode's sandbox replaces the 14 image tools. Serving those 14 tools over MCP does not.
     "benchmarks/agentic_mme/config.yaml": {"agentic_mme"},
     "benchmarks/agentic_mme/opencode_server_tools.yaml": {"agentic_mme"},
     "benchmarks/agentic_mme/opencode.yaml": {"agentic_mme/code_execution"},
-    # Shared: each subset's judge variants differ only in the judge.
+    # The tools change on the full set: none, running code, Tavily search, upstream's web tools.
+    "benchmarks/hle_diamond/config.yaml": {"hle_diamond"},
+    "benchmarks/hle_diamond/opencode_full.yaml": {"hle_diamond/code_execution"},
+    "benchmarks/hle_diamond/opencode_search_full.yaml": {"hle_diamond/tavily_search"},
+    "benchmarks/hle_diamond/opencode_hle_tools_full.yaml": {"hle_diamond/with_tools"},
+    # Shared: each subset's variants differ only in the judge model, a run setting.
     "benchmarks/lmarena_v3/config_nano35_gemini38flash_judge.yaml": {"lmarena_v3/nano35"},
     "benchmarks/lmarena_v3/config_nano35_glm53_judge.yaml": {"lmarena_v3/nano35"},
     "benchmarks/lmarena_v3/config_super35_gemini38flash_judge.yaml": {"lmarena_v3/super35"},
@@ -589,7 +594,7 @@ TASKSET_IDENTITIES = {
 
 
 @pytest.mark.parametrize("config_path, tasksets", TASKSET_IDENTITIES.items())
-def test_a_variant_reported_separately_keeps_its_own_taskset(config_path: str, tasksets: set[str]) -> None:
+def test_a_variant_shares_a_taskset_only_when_it_changes_a_run_setting(config_path: str, tasksets: set[str]) -> None:
     # What the config runs, its includes merged: a preset that includes another entry's config runs that entry's set.
     declared = {name.partition(":")[0] for name in _dataset_tasksets(_composed(REPO_ROOT / config_path))}
     assert declared == tasksets

@@ -467,16 +467,18 @@ LISTED_BENCHMARKS = {
         "benchmarks/hle_diamond/prompts/opencode.yaml",
     ),
     "hle_diamond/opencode_full": ("hle_diamond_opencode_full", "hle_diamond_opencode_full_agent", None),
+    # It restates opencode_full's dataset with its own taskset, so it is listed too.
+    "hle_diamond/opencode_search_full": ("hle_diamond_opencode_full", "hle_diamond_opencode_full_agent", None),
     "hle_diamond/opencode_hle_tools_full": (
         "hle_diamond_opencode_full",
         "hle_diamond_opencode_reference_agent",
         None,
     ),
 }
+# The full set's dataset entry; each preset over it names its own taskset.
 FULL_OPENCODE_DATASET = {
     "name": "hle_diamond_opencode_full",
     "type": "benchmark",
-    "taskset": "hle_diamond/with_tools",
     "jsonl_fpath": "benchmarks/hle_diamond/data/hle_diamond_benchmark_opencode_full.jsonl",
     "prompt_config": None,
     "prepare_script": "benchmarks/hle_diamond/prepare_opencode_legacy.py",
@@ -689,17 +691,21 @@ class TestConfigs:
         assert OmegaConf.to_container(reference["judge_responses_create_params"]) == {"input": []}
 
     @pytest.mark.parametrize(
-        ("config_file", "with_search"),
-        [("opencode_full.yaml", False), ("opencode_search_full.yaml", True)],
+        ("config_file", "with_search", "taskset"),
+        [
+            ("opencode_full.yaml", False, "hle_diamond/code_execution"),
+            ("opencode_search_full.yaml", True, "hle_diamond/tavily_search"),
+        ],
     )
-    def test_full_presets_swap_only_the_dataset_of_the_opencode_agent(self, config_file, with_search):
+    def test_full_presets_swap_only_the_dataset_of_the_opencode_agent(self, config_file, with_search, taskset):
         """The deprecated 1000-row variants keep opencode_sandboxed_agent (the session preset over the full set is
         opencode_hle_tools_full, below) with the relay presets' effort, tools and network policy over the
-        OpenCode-prompted full set with no rollout-time prompt; only opencode_full declares the dataset."""
+        OpenCode-prompted full set with no rollout-time prompt; opencode_search_full restates opencode_full's dataset
+        with its own taskset, because it gives the model search."""
         resolved = _resolve(config_file)
         agent = get_first_server_config_dict(resolved, FULL_AGENT)
 
-        assert [dict(dataset) for dataset in agent["datasets"]] == [FULL_OPENCODE_DATASET]
+        assert [dict(dataset) for dataset in agent["datasets"]] == [{**FULL_OPENCODE_DATASET, "taskset": taskset}]
         assert agent["opencode_config"]["provider"]["nemo_gym"]["models"]["dummy_model"]["options"] == {
             "reasoningEffort": "high"
         }
@@ -746,7 +752,9 @@ class TestConfigs:
         monkeypatch.delenv("OPENCODE_REFERENCE_SANDBOX_IMAGE", raising=False)
         resolved, base = _resolve("opencode_hle_tools_full.yaml"), _resolve("opencode_hle_tools.yaml")
         agent = get_first_server_config_dict(resolved, REFERENCE_AGENT)
-        assert [dict(dataset) for dataset in agent["datasets"]] == [FULL_OPENCODE_DATASET]
+        assert [dict(dataset) for dataset in agent["datasets"]] == [
+            {**FULL_OPENCODE_DATASET, "taskset": "hle_diamond/with_tools"}
+        ]
 
         def settings(server):  # host and port are assigned per resolve
             return {key: value for key, value in OmegaConf.to_container(server).items() if key not in ("host", "port")}
@@ -883,6 +891,8 @@ class TestConfigs:
         [
             "manifest.yaml",
             "text/manifest.yaml",
+            "code_execution/manifest.yaml",
+            "tavily_search/manifest.yaml",
             "with_tools/manifest.yaml",
             "text/with_tools/manifest.yaml",
             "text/tavily_search/manifest.yaml",
@@ -902,8 +912,8 @@ class TestConfigs:
         assert "1000" in loaded.description and "LLM-as-a-judge" in loaded.description
 
     # The taskset of every preset. A deprecated `*_legacy_agent` copy takes the taskset of the session preset it
-    # copies. `opencode_full` and `opencode_search_full` run the full set with tools, so they file under
-    # `hle_diamond/with_tools` with `opencode_hle_tools_full`: only the tools within that protocol differ.
+    # copies. The full set splits by tools as the text subset does: `opencode_full` runs code only,
+    # `opencode_search_full` adds Tavily search and `opencode_hle_tools_full` adds upstream's web tools.
     TASKSETS = {
         "config.yaml": "hle_diamond",
         "text.yaml": "hle_diamond/text",
@@ -914,8 +924,8 @@ class TestConfigs:
         "opencode_reference.yaml": "hle_diamond/text/tavily_search",
         "opencode_hle_tools.yaml": "hle_diamond/text/with_tools",
         "opencode_hle_tools_full.yaml": "hle_diamond/with_tools",
-        "opencode_full.yaml": "hle_diamond/with_tools",
-        "opencode_search_full.yaml": "hle_diamond/with_tools",
+        "opencode_full.yaml": "hle_diamond/code_execution",
+        "opencode_search_full.yaml": "hle_diamond/tavily_search",
         "opencode_legacy_agent.yaml": "hle_diamond/text/code_execution",
         "pi_legacy_agent.yaml": "hle_diamond/text/code_execution",
         "opencode_search_legacy_agent.yaml": "hle_diamond/text/tavily_search",
@@ -924,10 +934,9 @@ class TestConfigs:
     }
 
     def test_presets_that_share_a_taskset_run_the_same_rows_and_protocol(self):
-        """Results filed under one taskset are compared as one measurement. A variant gets its own taskset when the
-        README or upstream reports it as a separate number: the full set and the 728-question text subset, and with
-        tools against without. Presets that share a taskset run the same rows; the harness, the tools within the
-        with-tools protocol and the judge may differ, and the run's resolved config and provenance record them."""
+        """Results filed under one taskset are compared as one measurement: the same rows and the same tools for the
+        model. Only the harness may differ, with its built-in tools (OpenCode's and Pi's); the judge model is a run
+        setting the run's provenance records."""
         rows: dict[str, set[str]] = {}
         tools: dict[str, set[frozenset[str]]] = {}
         harnesses: dict[str, set[str]] = {}
@@ -952,15 +961,16 @@ class TestConfigs:
             "hle_diamond/text/code_execution": {frozenset()},
             "hle_diamond/text/tavily_search": {frozenset({"tavily_search"})},
             "hle_diamond/text/with_tools": {frozenset({"hle_web_tools"})},
-            # The full set with tools: upstream's web tools, the sandbox alone, and the sandbox with Tavily search.
-            "hle_diamond/with_tools": {frozenset({"hle_web_tools"}), frozenset(), frozenset({"tavily_search"})},
+            "hle_diamond/code_execution": {frozenset()},
+            "hle_diamond/tavily_search": {frozenset({"tavily_search"})},
+            "hle_diamond/with_tools": {frozenset({"hle_web_tools"})},
         }
         # HLE-Diamond gives the model no tools, so its no-tools tasksets run only the simple agent; every with-tools
         # preset runs a harness with a sandbox, so a no-tools and a with-tools run never share a taskset.
         assert all(harnesses[taskset] <= NO_TOOL_HARNESSES for taskset in ("hle_diamond", "hle_diamond/text")), (
             harnesses
         )
-        assert harnesses["hle_diamond/with_tools"] == {"opencode_agent", "opencode_sandboxed_agent"}
+        assert harnesses["hle_diamond/with_tools"] == {"opencode_agent"}
         assert harnesses["hle_diamond/text/code_execution"] == {
             "opencode_agent",
             "pi_agent",
@@ -1424,6 +1434,7 @@ class TestLocalDockerOverride:
             "pi_search_legacy_agent.yaml",
             "opencode_reference_legacy_agent.yaml",
             "opencode_full.yaml",
+            "opencode_search_full.yaml",
             "opencode_hle_tools_full.yaml",
             "pi_hle_tools.yaml",
             "hermes_hle_tools.yaml",

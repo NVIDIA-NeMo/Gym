@@ -122,9 +122,10 @@ Apply the checks for the areas the diff touches.
   applies, which is a claim to check, not a default. New or modified metadata must not leave scaffold
   `TODO` values. For an existing manifest, review the affected declarations
   without requiring unrelated metadata backfilling. Whatever the benchmark's
-  own config sets (tasks, scoring and judge, tools including none, limits) is
+  own config sets (tasks, scoring method, tools including none, limits) is
   part of the taskset; whatever it leaves open (the harness's own system
-  prompt, built-in tools and budget) goes with the harness. A config that only
+  prompt, built-in tools and budget) goes with the harness, and the judge and
+  user simulator's models are run settings that the run's provenance records. A config that only
   changes what the benchmark leaves open is a run preset and gets no
   manifest; one that changes something the benchmark sets gets its own
   (`hle/code_execution`, `deepsearchqa/long_run`). A `*_legacy_agent` config
