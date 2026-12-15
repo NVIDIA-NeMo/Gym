@@ -25,8 +25,8 @@ import uvicorn
 from nemo_gym.agents import STOP_REQUEST_FILE, SUPERVISOR_SCRIPT
 from nemo_gym.client import ServerClient
 from nemo_gym.core import (
-    AGENT_LIMIT,
     MODEL_CONTEXT_LIMIT,
+    MODEL_OUTPUT_LIMIT,
     NeMoGymChatCompletionCreateParamsNonStreaming,
     NeMoGymResponseCreateParamsNonStreaming,
 )
@@ -925,7 +925,7 @@ def test_continuation_ceiling_keeps_every_sampled_fragment_for_training(tmp_path
 
     assert len(model.requests) == 4
     assert result["error"] == "Response remained truncated after 4 continuation attempts"
-    assert _hermes().classify_outcome(result).failure_kind == AGENT_LIMIT
+    assert _hermes().classify_outcome(result).failure_kind == MODEL_OUTPUT_LIMIT
     messages = [item for item in response.output if item.type == "message"]
     assert [item.generation_token_ids for item in messages] == [[200], [201], [202], [203]]
     assert [item.content[0].text for item in messages] == [f"part-{i}" for i in range(4)]
@@ -940,7 +940,7 @@ def test_truncation_retries_stay_within_configured_max_tokens(tmp_path) -> None:
     assert [request["max_tokens"] for request in model.requests] == [64] * 4
 
 
-def test_truncated_tool_call_limit_is_an_agent_limit(tmp_path) -> None:
+def test_truncated_tool_call_limit_is_a_model_output_limit(tmp_path) -> None:
     """Hermes retries a length-cut tool call four times, then ends with `failure_reason: truncated`."""
     call = {"id": "call", "type": "function", "function": {"name": "terminal", "arguments": '{"command": "ec'}}
     with _ModelServer([_length_cut(i, content=None, tool_calls=[call]) for i in range(6)]) as model:
@@ -948,7 +948,7 @@ def test_truncated_tool_call_limit_is_an_agent_limit(tmp_path) -> None:
 
     assert len(model.requests) == 5
     assert result["failure_reason"] == "truncated"
-    assert _hermes().classify_outcome(result).failure_kind == AGENT_LIMIT
+    assert _hermes().classify_outcome(result).failure_kind == MODEL_OUTPUT_LIMIT
 
 
 def test_configured_context_length_reaches_the_pinned_worker(tmp_path) -> None:

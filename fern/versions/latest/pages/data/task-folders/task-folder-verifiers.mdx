@@ -22,9 +22,11 @@ In the default shared mode, the server does this in the agent's sandbox:
    [ATIF v1.7](/main/reference/atif-export), the format Harbor's verifiers read. A harness that reports the
    conversation its model received, such as `codex_agent`, gets the file from that conversation, as Harbor's own
    agents write it from their session records: each tool result is the text the model read (for Codex, with its
-   `Process exited with code N` header). Other harnesses get it from their response output. The rest of
-   `/logs/agent` is the harness's: `codex_agent` leaves `codex.txt` and `sessions/` there, as Harbor's Codex agent
-   does.
+   `Process exited with code N` header). Other harnesses get it from their response output. The oracle gets one too,
+   though Harbor's oracle writes none, so a verifier that reads it works when the oracle validates the task; beside
+   it, the oracle leaves `oracle.txt`, the output of `solve.sh`, and, when `solve.sh` exits non-zero,
+   `exit-code.txt` with the exit code. The rest of `/logs/agent` is the harness's: `codex_agent` leaves `codex.txt`
+   and `sessions/` there, as Harbor's Codex agent does.
 5. Runs `bash /tests/test.sh` from the working directory under `timeout`, with its output in
    `/logs/verifier/test-stdout.txt`.
 
@@ -189,10 +191,15 @@ A separate-mode task with none of these is refused. When Gym has the verifier im
 prebuilt verifier image, only a `pull_policy` other than `build`.
 
 `[verifier].network_mode` (`no-network`, or `allowlist` with `allowed_hosts`) restricts the separate verifier's
-sandbox; a restriction on any other table is refused at load. The episode fails at seed without OpenSandbox, or
-for an allowlist under a deny-by-default `sandbox_provider_options.network_policy`. Under shared verification the
-task is refused at load. The server option `separate_verifier_for_artifacts: true` verifies every task that
-declares `artifacts` separately; see [Configure the server](/main/agent-interactions/harbor#configure-the-server).
+sandbox. Without one, a restriction on a single-step task's `[verifier.environment]` (such as `allow_internet = false`)
+is the verifier's, as in Harbor; a restriction on any other table is refused at load. Harbor starts a separate
+verifier under its `[verifier.environment]` policy and switches to `[verifier]`'s only around grading, while Gym
+applies one policy for the verifier sandbox's whole lifetime. So a task whose `[verifier].network_mode` differs from a
+restricted `[verifier.environment]` (`allowed_hosts` included) is refused at load. The episode fails at seed
+without OpenSandbox, or for an allowlist under a deny-by-default `sandbox_provider_options.network_policy`. Under
+shared verification the task is refused at load. The server option `separate_verifier_for_artifacts: true` verifies
+every task that declares `artifacts` separately; see
+[Configure the server](/main/agent-interactions/harbor#configure-the-server).
 
 ## Environment variables and secrets
 

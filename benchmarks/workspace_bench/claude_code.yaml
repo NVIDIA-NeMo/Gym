@@ -18,7 +18,6 @@ workspace_bench_claude_code_agent:
         type: responses_api_models
         name: policy_model
       model: ${policy_model_name}
-      anthropic_api_key: ${policy_api_key}
       max_turns: 100
       timeout: 7200
       # Not bare, so Claude Code discovers the Workspace-Bench office skills linked at /workspace/.claude/skills.

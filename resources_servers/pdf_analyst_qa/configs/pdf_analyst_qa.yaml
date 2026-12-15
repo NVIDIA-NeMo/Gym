@@ -2,7 +2,7 @@ pdf_analyst_qa_resources_server:
   resources_servers:
     pdf_analyst_qa:
       entrypoint: app.py
-      allowed_agents: [opencode_agent]
+      allowed_agents: [opencode_agent, pi_agent]
       domain: agent
       verified: false
       description: Synthetic document QA with selected read-only PDF workspaces

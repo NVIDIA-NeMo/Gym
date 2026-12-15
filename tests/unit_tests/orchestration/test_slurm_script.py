@@ -2971,7 +2971,7 @@ def _traced_script(tmp_path, services, pools, policy="policy"):
     return build_sbatch_script(config, "b", config.driver.benchmarks["b"], config.compute["hsg"], tmp_path / "b")
 
 
-_TRACES_FLAG = "--otlp-traces-endpoint http://localhost:4318/v1/traces"
+_TRACES_FLAG = "--otlp-traces-endpoint http://localhost:${GYM_OTEL_HTTP_PORT}/v1/traces"
 _UNPINNED_JUDGE = {"type": "vllm", "container": "img", "model": "/j", "port": 9000}
 
 
@@ -3008,7 +3008,8 @@ def test_vllm_traces_skip_multi_node_ray_serve_but_trace_single_node_ray_serve(t
     assert _TRACES_FLAG not in _step(
         _traced_script(tmp_path, {"policy": {**serve, "number_of_instances": 2}}, two_nodes), "policy"
     )
-    assert _TRACES_FLAG in _step(_traced_script(tmp_path, {"policy": serve}, one_node), "policy")
+    # The gateway's command is double-quoted with its variables escaped; the gateway expands the port itself.
+    assert _TRACES_FLAG.replace("$", "\\$") in _step(_traced_script(tmp_path, {"policy": serve}, one_node), "policy")
 
 
 def test_a_pinned_service_on_a_later_pool_is_probed_where_it_runs(tmp_path):
@@ -3025,7 +3026,7 @@ def test_a_ray_head_is_probed_beside_a_non_zero_driver_node(tmp_path):
 
 def test_the_collector_is_probed_beside_a_non_zero_driver_node(tmp_path):
     script = _driver_on_aux(tmp_path, {})
-    assert "Waiting for otel_collector at http://${gym_nodes[1]}:4319" in script
+    assert "Waiting for otel_collector at http://${gym_nodes[1]}:${GYM_OTEL_HEALTH_PORT}" in script
 
 
 def test_the_collector_is_stopped_on_its_own_node_beside_a_non_zero_driver_node(tmp_path):
@@ -3442,7 +3443,11 @@ def test_one_task_exiting_ends_its_service_step_and_the_driver_step_is_unchanged
     script = _driver_on_aux(tmp_path, {"ray": _RAY_WITH_PROBE})
     steps = [line for line in script.splitlines() if "srun --overlap" in line]
     driver_steps = [line for line in steps if "logs/driver-" in line]
-    collector_steps = [line for line in steps if "logs/otel_collector-" in line or " pkill -TERM " in line]
+    collector_steps = [
+        line
+        for line in steps
+        if "logs/otel_collector-" in line or " pkill -TERM " in line or line.lstrip().startswith("GYM_OTEL_PORT_BASE=")
+    ]
     service_steps = [line for line in steps if line not in driver_steps and line not in collector_steps]
 
     assert service_steps and driver_steps
@@ -3645,7 +3650,8 @@ def test_a_task_target_leads_the_run_and_prepare_runs_as_configured(tmp_path):
         "opensandbox",
     ]
     assert run[9] == f"+harbor_output_root={root}"
-    assert run[10].startswith("+output_jsonl_fpath=")
+    assert run[10:12] == ["++absolute_ip_route_fallback=false", "++forward_configuration_refusals=false"]
+    assert run[12].startswith("+output_jsonl_fpath=")
     assert "+num_samples_in_parallel=8" in run
 
 
@@ -3679,8 +3685,64 @@ def test_a_task_target_is_shell_quoted():
         "--agent",
         "opencode_agent",
         "'+harbor_output_root=/jobs/a b'",
+        "++absolute_ip_route_fallback=false",
+        "++forward_configuration_refusals=false",
     ]
     assert render_target_args(None, agent=None, sandbox=None, output_root="/jobs") == []
+
+
+def test_a_submitted_task_run_keeps_the_laptop_run_settings_off():
+    """`build_run` turns these on for `gym eval run <task folder>`; a submitted run overrides them on its command
+    line, which Hydra merges after the run config, so it behaves as main's submitted runs."""
+    from nemo_gym.config.global_config import (
+        ABSOLUTE_IP_ROUTE_FALLBACK_KEY_NAME,
+        FORWARD_CONFIGURATION_REFUSALS_KEY_NAME,
+    )
+    from nemo_gym.orchestration.executors.utils import render_target_args
+
+    args = render_target_args("/data/t", agent="opencode_agent", sandbox="docker", output_root="/jobs")
+    assert f"++{ABSOLUTE_IP_ROUTE_FALLBACK_KEY_NAME}=false" in args
+    assert f"++{FORWARD_CONFIGURATION_REFUSALS_KEY_NAME}=false" in args
+
+
+@pytest.mark.parametrize(
+    ("value", "forwarded"),
+    [
+        (True, True),
+        # A mapping renders no `+key=...` token, so the default stays and the setting stays off.
+        ({}, False),
+    ],
+)
+def test_a_laptop_run_setting_the_benchmarks_run_block_names_is_left_to_it(tmp_path, monkeypatch, value, forwarded):
+    """A `run:` key renders as `+key=value`, which Hydra refuses after a `++key=false` for the same key: the job
+    would exit before any rollout. The default is left out for it, and the command parses as `run_target` parses it."""
+    from nemo_gym.data.tasks.harbor.build_options import _merged_cli_config
+    from nemo_gym.orchestration.executors.utils import flatten_run_args, render_target_args
+
+    monkeypatch.chdir(tmp_path)
+    run = {"forward_configuration_refusals": value}
+    tokens = render_target_args(
+        "/data/t", agent="opencode_agent", sandbox=None, output_root="/jobs", run=run
+    ) + flatten_run_args(run)
+    # The run config build_run writes turns the setting on, so it is off only where the command line says so.
+    assert ("++forward_configuration_refusals=false" in tokens) is not forwarded
+    config = _merged_cli_config([shlex.split(token)[0] for token in tokens[3:]])
+    assert bool(config.get("forward_configuration_refusals")) is forwarded
+    assert config.absolute_ip_route_fallback is False
+
+
+def test_a_submitted_slurm_run_leaves_a_laptop_setting_to_its_run_block(tmp_path):
+    script = _render_target(
+        tmp_path,
+        target="/data/bmb",
+        agent="opencode_agent",
+        sandbox="opensandbox",
+        run={"forward_configuration_refusals": True},
+    )
+    run = _gym_cmd(script)
+    assert "+forward_configuration_refusals=True" in run
+    assert "++forward_configuration_refusals=false" not in run
+    assert "++absolute_ip_route_fallback=false" in run
 
 
 @pytest.mark.parametrize(
