@@ -407,6 +407,14 @@ class TestParsePiEvents:
         # The summary call's zero cacheRead leaves the cached tokens of the other calls as they are.
         assert usage == {"input_tokens": 130, "output_tokens": 22, "cached_tokens": 10}
 
+    def test_compaction_summary_call_prompt_includes_its_cache_writes(self) -> None:
+        """The summary call's usage is split like any call's, so its prompt tokens are all three counts."""
+        usage = {"input": 4, "output": 20, "cacheRead": 60, "cacheWrite": 36, "totalTokens": 120}
+        end = {"type": "compaction_end", "reason": "threshold", "result": {"summary": "s", "usage": usage}}
+        _, parsed = parse_pi_events(json.dumps(end))
+        assert parsed == {"input_tokens": 100, "output_tokens": 20, "cached_tokens": 60}
+        assert parsed["input_tokens"] + parsed["output_tokens"] == usage["totalTokens"]
+
     def test_user_messages_ignored(self) -> None:
         line = _msg_end("user", [{"type": "text", "text": "hi"}])
         assert parse_pi_events(line)[0] == []
