@@ -64,6 +64,7 @@ from nemo_gym.core import (
     NgFailureEvent,
     failure_kinds,
 )
+from nemo_gym.data import flat_row_task_id
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from responses_api_agents.simple_agent.app import (
     SimpleAgent,
@@ -548,7 +549,11 @@ class GdpPdfAgent(SimpleAgent):
 
         meta = row.get("verifier_metadata") or {}
         manifest_relpath = meta.get("document_manifest")
-        task_id = str(row.get("_ng_task_index", "unknown"))
+        # The task ID collation recorded on the row, the one rollout collection records.
+        try:
+            task_id = flat_row_task_id(row)
+        except ValueError:
+            task_id = "unknown"
         rollout_id = self.rollout_id_from_run(body) or "unscoped"
         model_url_path = self.url_path_for_run("/v1/responses", body)
         collect_trajectory = self._model_call_capture_enabled()

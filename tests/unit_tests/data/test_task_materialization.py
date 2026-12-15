@@ -2,17 +2,24 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+import re
+import warnings
 from copy import deepcopy
 
 import pytest
 from omegaconf import OmegaConf
 from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationError
 
-from nemo_gym.config.global_config import TASKSET_STAMP_KEY_NAME, GlobalConfigDictParser
+from nemo_gym.config.global_config import TASK_ID_STAMP_KEY_NAME, TASKSET_STAMP_KEY_NAME, GlobalConfigDictParser
 from nemo_gym.core.episode_types import EpisodeId
-from nemo_gym.data.dataset_preparation import TrainDataProcessor
+from nemo_gym.data.dataset_preparation import TrainDataProcessor, TrainDataProcessorConfig
 from nemo_gym.data.task_data import TaskDataValidator
-from nemo_gym.data.task_materialization import flat_row_task_id, materialize_task, require_row_in_taskset
+from nemo_gym.data.task_materialization import (
+    TaskIdCheck,
+    flat_row_task_id,
+    materialize_task,
+    require_row_in_taskset,
+)
 from nemo_gym.rollouts.rollout_collection import (
     RolloutCollectionConfig,
     RolloutCollectionHelper,
@@ -30,6 +37,8 @@ from nemo_gym.server_runtime.single_agent_turn_types import SingleAgentTurnReque
         ({"problem_id": None, "instance_id": "instance"}, "instance"),
         ({"_ng_task_index": 0}, "0"),
         ({}, "5"),
+        # The ID collation recorded on the row comes first, so every later reader names the task the same way.
+        ({TASK_ID_STAMP_KEY_NAME: {"taskset": "test", "task_id": "3"}, "_ng_task_index": 0}, "3"),
     ],
 )
 def test_identity_precedence_and_prompt_edit_stability(identity: dict[str, JsonValue], expected: str) -> None:
@@ -41,6 +50,237 @@ def test_identity_precedence_and_prompt_edit_stability(identity: dict[str, JsonV
     assert materialize_task(row, taskset="test", task_index=5)["task_id"] == task["task_id"]
     # Rollout collection names a flat row's task with the same rule, so both paths give one task the same ID.
     assert flat_row_task_id(row, task_index=5) == expected
+
+
+def _collate(tmp_path, datasets, *, routed_tasksets=()):
+    configs = GlobalConfigDictParser().filter_for_server_instance_configs(
+        OmegaConf.create(_resources_server("resources", datasets))
+    )
+    paths = TrainDataProcessor()._collate_samples_single_type(
+        "example",
+        configs,
+        task_data_validation="off",
+        output_dir=tmp_path / "prepared",
+        routed_tasksets=routed_tasksets,
+    )
+    return [[json.loads(line) for line in path.read_text().splitlines()] for path in paths]
+
+
+def _source(path, rows):
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    return str(path)
+
+
+def test_a_taskset_row_without_an_id_is_numbered_by_its_line_in_its_own_file(tmp_path) -> None:
+    """Each file counts its own lines from 0, so a dataset keeps its IDs whatever other datasets the run collates
+    before it, whether its rows stay flat or become episode requests. A row's own ID comes first."""
+    first = _source(tmp_path / "first.jsonl", [{"responses_create_params": {"input": f"q{i}"}} for i in range(3)])
+    second = _source(
+        tmp_path / "second.jsonl",
+        [{"responses_create_params": {"input": "r0"}}, {"task_id": "own", "responses_create_params": {"input": "r1"}}],
+    )
+    routed = _source(tmp_path / "routed.jsonl", [{"responses_create_params": {"input": f"s{i}"}} for i in range(2)])
+    datasets = [
+        {"name": "first", "type": "example", "jsonl_fpath": first, "taskset": "first"},
+        {"name": "second", "type": "example", "jsonl_fpath": second, "taskset": "second"},
+        {"name": "routed", "type": "example", "jsonl_fpath": routed, "taskset": "routed"},
+    ]
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        first_rows, second_rows, routed_rows = _collate(tmp_path, datasets, routed_tasksets={"routed"})
+
+    assert [row[TASK_ID_STAMP_KEY_NAME] for row in first_rows] == [
+        {"taskset": "first", "task_id": str(i)} for i in range(3)
+    ]
+    assert [row[TASK_ID_STAMP_KEY_NAME] for row in second_rows] == [
+        {"taskset": "second", "task_id": "0"},
+        {"taskset": "second", "task_id": "own"},
+    ]
+    assert [row["task_id"] for row in routed_rows] == [{"taskset": "routed", "task_id": str(i)} for i in range(2)]
+    # The recorded ID is what rollout collection and the trajectory read back.
+    assert flat_row_task_id(second_rows[0] | {"_ng_task_index": 3}) == "0"
+
+
+def test_copies_of_one_row_share_the_first_copys_line(tmp_path) -> None:
+    """Rollout collection gives identical collated rows one _ng_task_index; their task ID is one too. A dataset's
+    repeats and a later row that collates the same (here once its legacy agent_ref is stripped) are both copies. The
+    row after a copy keeps its own line."""
+    row = {"responses_create_params": {"input": "What is 2+2?"}, "verifier_metadata": {"answer": "4"}}
+    other = {"responses_create_params": {"input": "What is 3+3?"}, "verifier_metadata": {"answer": "6"}}
+    source = _source(tmp_path / "source.jsonl", [row, row | {"agent_ref": {"name": "old-agent"}}, other])
+    dataset = {"name": "tasks", "type": "example", "jsonl_fpath": source, "taskset": "aime24", "num_repeats": 2}
+
+    with pytest.warns(DeprecationWarning, match="stripped legacy agent_ref") as caught:
+        (prepared,) = _collate(tmp_path, [dataset])
+
+    assert not [warning for warning in caught if issubclass(warning.category, UserWarning)]
+    assert [r[TASK_ID_STAMP_KEY_NAME]["task_id"] for r in prepared] == ["0", "0", "0", "0", "2", "2"]
+    collated = tmp_path / "collated.jsonl"
+    collated.write_text("".join(json.dumps(r) + "\n" for r in prepared))
+    loaded = RolloutCollectionHelper()._preprocess_rows_from_config(
+        RolloutCollectionConfig(input_jsonl_fpath=str(collated), output_jsonl_fpath="unused")
+    )
+    assert sorted({(r["_ng_task_index"], r[TASK_ID_STAMP_KEY_NAME]["task_id"]) for r in loaded}) == [
+        (0, "0"),
+        (1, "2"),
+    ]
+
+
+def test_flat_rows_and_episode_requests_name_the_same_rows_alike(tmp_path) -> None:
+    """The same source rows get the same task IDs whether they stay flat or become episode requests, copies
+    included, so a comparison of a flat run with an episode run pairs each task with itself."""
+    row = {"responses_create_params": {"input": "What is 2+2?"}}
+    other = {"responses_create_params": {"input": "What is 3+3?"}}
+    dataset = {
+        "name": "tasks",
+        "type": "example",
+        "jsonl_fpath": _source(tmp_path / "source.jsonl", [row, row, other]),
+        "taskset": "aime24",
+    }
+
+    (flat,) = _collate(tmp_path, [dataset])
+    (episodes,) = _collate(tmp_path, [dataset], routed_tasksets={"aime24"})
+
+    assert [r[TASK_ID_STAMP_KEY_NAME]["task_id"] for r in flat] == ["0", "0", "2"]
+    assert [r["task_id"]["task_id"] for r in episodes] == ["0", "0", "2"]
+
+
+@pytest.mark.parametrize("routed", [False, True])
+@pytest.mark.parametrize("index", [None, -1, True, "bad"])
+def test_a_row_with_an_invalid_task_index_is_rejected(tmp_path, index, routed) -> None:
+    """Rollout collection keeps a row's own `_ng_task_index`, so a row with an invalid one is malformed, not a row
+    without an ID: numbering it by its line would give two tasks one collector index."""
+    rows = [{"responses_create_params": {"input": f"q{n}"}, "_ng_task_index": index} for n in range(2)]
+    dataset = {"name": "tasks", "type": "example", "jsonl_fpath": _source(tmp_path / "s.jsonl", rows), "taskset": "t"}
+
+    with pytest.raises(ValueError, match="_ng_task_index must be a non-negative integer"):
+        _collate(tmp_path, [dataset], routed_tasksets={"t"} if routed else ())
+
+
+@pytest.mark.parametrize("routed", [False, True])
+def test_a_valid_task_index_from_upstream_names_the_task(tmp_path, routed) -> None:
+    rows = [{"responses_create_params": {"input": f"q{n}"}, "_ng_task_index": 7 + n} for n in range(2)]
+    dataset = {"name": "tasks", "type": "example", "jsonl_fpath": _source(tmp_path / "s.jsonl", rows), "taskset": "t"}
+
+    (prepared,) = _collate(tmp_path, [dataset], routed_tasksets={"t"} if routed else ())
+
+    task_ids = [r["task_id"] if routed else r[TASK_ID_STAMP_KEY_NAME] for r in prepared]
+    assert task_ids == [{"taskset": "t", "task_id": "7"}, {"taskset": "t", "task_id": "8"}]
+
+
+def test_task_id_check_reports_different_rows_that_share_an_id() -> None:
+    """Copies of one row share their ID; two different rows with one ID are reported, with the file and line of
+    each."""
+    check = TaskIdCheck()
+    question = {"task_id": "q1", "responses_create_params": {"input": "What is 2+2?"}}
+    check.add(question | {"answer": "4", "task_source": "a"}, taskset="math", source="math.jsonl", line=1)
+    # A copy of the first row, routed by another instance: still the same task.
+    check.add(question | {"answer": "4", "task_source": "b"}, taskset="math", source="math.jsonl", line=2)
+    # The same ID in another taskset is another task.
+    check.add(question | {"answer": "5"}, taskset="other", source="other.jsonl", line=1)
+    assert check.report() is None
+
+    check.add(question | {"answer": "5"}, taskset="math", source="more.jsonl", line=3)
+
+    assert check.conflicts == [
+        "taskset 'math': task ID 'q1' names different rows, math.jsonl line 1 and more.jsonl line 3"
+    ]
+    report = check.report()
+    assert report is not None and "give the rows a task_id" in report and check.conflicts[0] in report
+
+
+def test_task_id_check_compares_materialized_rows_by_their_task_input() -> None:
+    check = TaskIdCheck()
+    task = materialize_task({"task_id": "t", "responses_create_params": {"input": "x"}}, taskset="s")
+    check.add(task | {"_ng_task_index": 0}, taskset="s", source="s.jsonl", line=1)
+    check.add(task | {"_ng_task_index": 1}, taskset="s", source="s.jsonl", line=2)
+    assert check.report() is None
+    other = materialize_task({"task_id": "t", "responses_create_params": {"input": "y"}}, taskset="s")
+    check.add(other, taskset="s", source="s.jsonl", line=3)
+    assert check.conflicts == ["taskset 's': task ID 't' names different rows, s.jsonl line 1 and s.jsonl line 3"]
+    check.add({"task_id": {"taskset": "s"}, "task_input": {}}, taskset="s", source="s.jsonl", line=4)
+    assert check.missing == ["taskset 's': s.jsonl line 4 has no task ID"]
+    # The report lists both kinds, each case under its count, and at most `limit` cases of each.
+    report = check.report()
+    assert report is not None
+    assert "1 task ID(s) name more than one task" in report and f"  {check.conflicts[0]}" in report
+    assert report.endswith(f"1 row(s) have no task ID.\n  {check.missing[0]}")
+    assert check.report(limit=0).splitlines()[-1] == "1 row(s) have no task ID."
+
+
+@pytest.mark.parametrize(("mode", "dataset_type"), [("example_validation", "example"), ("train_preparation", "train")])
+def test_collation_warns_when_two_files_of_a_taskset_share_line_numbers(tmp_path, mode, dataset_type) -> None:
+    """Two files of one taskset without IDs of their own both number their rows from 0. The PR gate and preparing
+    data for a run alike warn, naming each file and line, and collate every row all the same."""
+    files = [
+        _source(tmp_path / f"{name}.jsonl", [{"responses_create_params": {"input": f"{name} {i}"}} for i in range(2)])
+        for name in ("algebra", "geometry")
+    ]
+    datasets = [
+        {
+            "name": f"tasks{i}",
+            "type": dataset_type,
+            "jsonl_fpath": path,
+            "taskset": "math",
+            "license": "Apache 2.0",  # a train dataset needs one
+        }
+        for i, path in enumerate(files)
+    ]
+    configs = GlobalConfigDictParser().filter_for_server_instance_configs(
+        OmegaConf.create(_resources_server("resources", datasets))
+    )
+    config = TrainDataProcessorConfig(
+        output_dirpath=str(tmp_path / "collated"), mode=mode, should_download=False, task_data_validation="off"
+    )
+    processor = TrainDataProcessor()
+    metrics = processor.validate_samples_and_aggregate_metrics(configs, config.overwrite_metrics_conflicts)
+
+    expected = f"task ID '1' names different rows, {files[0]} line 2 and {files[1]} line 2"
+    with pytest.warns(UserWarning, match=re.escape(expected)):
+        processor.collate_samples(config, configs, metrics)
+    collated = (tmp_path / "collated" / f"{dataset_type}.jsonl").read_text().splitlines()
+    assert [json.loads(line)[TASK_ID_STAMP_KEY_NAME]["task_id"] for line in collated] == ["0", "1", "0", "1"]
+
+
+@pytest.mark.parametrize("copy_first", [True, False])
+def test_copies_of_a_row_in_two_files_that_get_different_ids_are_reported(tmp_path, copy_first) -> None:
+    """A row without an ID in two files of one taskset is numbered by its line in each, so its copies can get two IDs
+    and count as two tasks. Collation warns, naming both lines and IDs; giving the copies one ID ends the warning and
+    makes them one task again."""
+    copy = {"responses_create_params": {"input": "A"}}
+    other = {"task_id": "B", "responses_create_params": {"input": "B"}}
+
+    def collate(copy_row):
+        first, second = [copy_row], [other, copy_row]
+        files = [
+            _source(tmp_path / f"{name}.jsonl", rows)
+            for name, rows in zip(("one", "two"), (first, second) if copy_first else (second, first), strict=True)
+        ]
+        datasets = [
+            {"name": f"tasks{i}", "type": "example", "jsonl_fpath": path, "taskset": "letters"}
+            for i, path in enumerate(files)
+        ]
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            rows = [row for prepared in _collate(tmp_path, datasets) for row in prepared]
+        return files, rows, [str(warning.message) for warning in caught]
+
+    files, rows, messages = collate(copy)
+    one, two = ("0", "1") if copy_first else ("1", "0")
+    expected = f"{files[0]} line {int(one) + 1} is task ID {one!r} and its copy at {files[1]} line {int(two) + 1}"
+    assert any(
+        "copies of a row received different task IDs" in message and expected in message for message in messages
+    )
+    copies = [row for row in rows if row["responses_create_params"] == copy["responses_create_params"]]
+    assert sorted(row[TASK_ID_STAMP_KEY_NAME]["task_id"] for row in copies) == ["0", "1"]
+
+    files, rows, messages = collate({"task_id": "A", **copy})
+    assert not any("task ID" in message for message in messages)
+    copies = [json.dumps(row) for row in rows if row["responses_create_params"] == copy["responses_create_params"]]
+    # Identical collated rows: rollout collection gives them one task index, so they are one task again.
+    assert len(copies) == 2 and copies[0] == copies[1]
+    assert {row[TASK_ID_STAMP_KEY_NAME]["task_id"] for row in rows} == {"A", "B"}
 
 
 def test_conversion_preserves_model_and_verifier_fields_without_mutating_source() -> None:
@@ -71,7 +311,7 @@ def test_conversion_preserves_model_and_verifier_fields_without_mutating_source(
 
 @pytest.mark.parametrize("index", [None, -1, True, "5"])
 def test_missing_identity_requires_valid_source_index(index: JsonValue) -> None:
-    with pytest.raises(ValueError, match="non-negative task_index"):
+    with pytest.raises(ValueError, match="_ng_task_index must be a non-negative integer"):
         materialize_task({"_ng_task_index": index, "responses_create_params": {"input": "task"}}, taskset="test")
 
 
@@ -414,7 +654,7 @@ def test_collation_rejects_misplaced_fields_before_materialization(tmp_path, tas
 @pytest.mark.parametrize("dataset_type", ["example", "benchmark"])
 def test_a_taskset_without_a_route_only_names_the_tasks(tmp_path, dataset_type):
     # Without an environment_server_routes entry, declaring a taskset changes no row's shape or route: the rows stay
-    # flat, as if no taskset were declared, and each carries the taskset name for its result.
+    # flat, as if no taskset were declared, and each carries the taskset name and its task ID for its result.
     rows = [
         {"instance_id": "a", "responses_create_params": {"input": "first"}},
         {"responses_create_params": {"input": "2"}},
@@ -433,7 +673,15 @@ def test_a_taskset_without_a_route_only_names_the_tasks(tmp_path, dataset_type):
     )
 
     collated = [json.loads(line) for line in path.read_text().splitlines()]
-    assert collated == [row | {"task_source": "resources", TASKSET_STAMP_KEY_NAME: "aime24"} for row in rows]
+    assert collated == [
+        row
+        | {
+            "task_source": "resources",
+            TASKSET_STAMP_KEY_NAME: "aime24",
+            TASK_ID_STAMP_KEY_NAME: {"taskset": "aime24", "task_id": task_id},
+        }
+        for row, task_id in zip(rows, ("a", "1"))
+    ]
     routing = RolloutCollectionConfig(input_jsonl_fpath=str(path), output_jsonl_fpath="unused")
     assert [_environment_server_for_config_row(row, routing) for row in collated] == [None, None]
 
