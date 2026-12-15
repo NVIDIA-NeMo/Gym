@@ -37,7 +37,14 @@ from yarl import URL
 from benchmarks.frontier_finance import prepare as frontier_finance_prepare
 from nemo_gym.client import SESSION_ID_KEY, ServerClient
 from nemo_gym.config import ModelServerRef
-from nemo_gym.core import JUDGE_FAILED, VERIFIER_ERROR, NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming
+from nemo_gym.core import (
+    JUDGE_FAILED,
+    PROVIDER_QUOTA_EXHAUSTED,
+    VERIFIER_ERROR,
+    NeMoGymResponse,
+    NeMoGymResponseCreateParamsNonStreaming,
+)
+from nemo_gym.verification import judge_provider_stopped
 from resources_servers.finance_agent_v2.app import (
     FinanceAgentV2ResourcesServer,
     FinanceAgentV2ResourcesServerConfig,
@@ -168,14 +175,14 @@ async def _no_sleep(_seconds: float) -> None:
     return None
 
 
-def _http_error_response(status: int):
+def _http_error_response(status: int, body: bytes = b""):
     url = URL("http://judge/v1/responses")
     error = ClientResponseError(
         RequestInfo(url, "POST", CIMultiDict(), url), (), status=status, message="error", headers=CIMultiDict()
     )
 
     async def read() -> bytes:
-        return b""
+        return body
 
     class _Response:
         ok = False
@@ -214,6 +221,10 @@ def _by_text(true_texts: set) -> Callable[[str, int], str]:
 
 def _raise(user: str, _call: int) -> str:
     raise RuntimeError("judge down")
+
+
+def _spent_key(user: str, _call: int) -> str:
+    raise judge_provider_stopped("judge key spent", failure_kind=PROVIDER_QUOTA_EXHAUSTED, operation="judge.request")
 
 
 @pytest.fixture
@@ -483,6 +494,37 @@ class TestVerify:
         assert result.failure_kind == JUDGE_FAILED
         assert result.grading_failure == "judge_error"
         assert result.failed_checks_by_judge == {"claude": 2, "gemini": 2, "gpt": 2}
+
+    def test_a_fully_spent_panel_sends_one_request_per_judge_and_masks_a_quota_stop(self) -> None:
+        server = _make_server()
+        posts: List[str] = []
+
+        async def post(**kwargs):
+            posts.append(kwargs["server_name"])
+            return _http_error_response(429, b'{"error": {"code": "insufficient_quota"}}')
+
+        server.server_client.post = post
+        row = _verify_request(_rubrics(35)).model_dump(mode="json")
+        with TestClient(server.setup_webserver()) as client:
+            reply = client.post("/verify", json=row)
+
+        assert reply.status_code == 200
+        body = reply.json()
+        assert (body["mask_sample"], body["failure_kind"], body["reward"]) == (True, PROVIDER_QUOTA_EXHAUSTED, 0.0)
+        assert sorted(posts) == sorted(_JUDGES)
+
+    async def test_a_spent_judge_key_leaves_the_vote_to_the_judges_that_graded(self, judges) -> None:
+        fake = judges(claude=_spent_key, gemini=_all(False), gpt=_all(True))
+        result = await _make_server().verify(_request(), _verify_request(_rubrics(2)))
+        assert result.rubric_labels == [False, False]
+        assert result.judge_labels["claude"] is None
+        assert not result.mask_sample
+        assert len(fake.prompts["claude"]) == 1
+
+    async def test_a_spent_key_with_other_judge_failures_masks_a_judge_failure(self, judges) -> None:
+        judges(claude=_spent_key, gemini=_raise, gpt=_raise)
+        result = await _make_server(judge_max_retries=0).verify(_request(), _verify_request(_rubrics(2)))
+        assert (result.mask_sample, result.failure_kind) == (True, JUDGE_FAILED)
 
     async def test_batches_of_max_rubrics_per_call(self, judges) -> None:
         fake = judges(claude=_all(True), gemini=_all(True), gpt=_all(True))
