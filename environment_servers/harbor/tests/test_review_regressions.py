@@ -9,6 +9,9 @@ import threading
 from pathlib import Path
 
 import pytest
+import uvicorn
+from aiohttp import ClientSession
+from omegaconf import OmegaConf
 from pydantic import ValidationError
 
 from environment_servers.harbor.app import HarborEnvironmentServer
@@ -25,7 +28,10 @@ from environment_servers.harbor.tests.conftest import (
     make_server,
     run_episode,
 )
+from nemo_gym.client import ServerClient
+from nemo_gym.config import BaseServerConfig
 from nemo_gym.data.tasks.harbor import DIGEST_KEY, HarborTaskError, load_task, materialize_task
+from nemo_gym.rollouts import RolloutCollectionHelper, RolloutFailureRecord
 from nemo_gym.sandbox import SandboxTransferError, cpu_cap_env
 
 
@@ -229,6 +235,57 @@ async def test_cancelled_agent_turn_closes_the_agent_session_and_stops_the_sandb
     assert paths.index("/ng-rollout/r1/v1/responses") < paths.index("/v1/agent_sessions/close")
     assert sandbox.stopped and not server._sandboxes and not server._sessions and server._active == set()
     await server.shutdown()
+
+
+async def test_cancel_groups_on_a_materialized_row_ends_its_episode_over_http(tmp_path, monkeypatch):
+    """run_outcomes sends a materialized row here over HTTP; cancel_groups closes the connection and the episode ends."""
+    server, task, sandbox, _ = make_server(tmp_path, monkeypatch)
+    entered = asyncio.Event()
+
+    async def hold():
+        entered.set()
+        await asyncio.Future()
+
+    during_turn(server, hold)
+    app = server.setup_webserver()
+    server.setup_cancellation_middleware(app)  # The server's launch installs it; setup_webserver alone does not.
+    web = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning"))
+    serving = asyncio.create_task(web.serve())
+    outcomes = None
+    try:
+        async with asyncio.timeout(30), ClientSession() as session:
+            while not web.started:
+                await asyncio.sleep(0.01)
+            address = {"host": "127.0.0.1", "port": web.servers[0].sockets[0].getsockname()[1]}
+            client = ServerClient(
+                head_server_config=BaseServerConfig(**address),
+                global_config_dict=OmegaConf.create({"environment": {"environment_servers": {"harbor": address}}}),
+            )
+            monkeypatch.setattr(RolloutCollectionHelper, "setup_server_client", lambda *args: client)
+            monkeypatch.setattr("nemo_gym.client.http_client._GLOBAL_AIOHTTP_CLIENT", session)
+            row = materialize_task(task, "ds").model_dump(mode="json") | {
+                "_ng_rollout_id": "r1",
+                "_ng_environment_server": "environment",
+                "_ng_group_id": "A",
+            }
+            outcomes = RolloutCollectionHelper().run_outcomes([row])
+            waiter = asyncio.ensure_future(next(outcomes))
+            # The episode request forbids unknown keys, so the turn starts only if the group ID stayed out of it.
+            await entered.wait()
+            outcomes.cancel_groups(["A"])
+            _, record = await waiter
+            assert isinstance(record, RolloutFailureRecord) and record.failure.terminal
+            assert (record.failure.failure_kind, record.delivery) == ("cancelled", "possibly_delivered")
+            # The record does not wait for the server, which cleans up once it sees the closed connection.
+            while not sandbox.stopped or server._sandboxes or server._sessions or server._active:
+                await asyncio.sleep(0.01)
+        paths = server.server_client.paths()
+        assert paths.index("/ng-rollout/r1/v1/responses") < paths.index("/v1/agent_sessions/close")
+    finally:
+        if outcomes is not None:
+            await outcomes.aclose()
+        web.should_exit = True
+        await asyncio.wait_for(serving, 10)
 
 
 @pytest.mark.parametrize("retry", ["final cleanup", "shutdown"])
