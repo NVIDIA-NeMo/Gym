@@ -7,14 +7,17 @@ from __future__ import annotations
 import asyncio
 import json
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
 from nooa_bench.gym import CompactionRecord, GymEpisode, ModelCallRecord, ToolCallRecord
+from pydantic import ValidationError
 
-from nemo_gym.agents import AgentSeedSessionRequest, AgentSessionSetupError
+from nemo_gym.agents import AGENT_OUTCOME_METADATA_KEY, AgentSeedSessionRequest, AgentSessionSetupError
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
+from nemo_gym.server_runtime import DirectHTTPToolAccess
 from responses_api_agents.nooa_agent import app as app_module
 from responses_api_agents.nooa_agent.app import (
     NOOAAgent,
@@ -1010,3 +1013,512 @@ def test_the_payload_names_its_version():
     state = NOOASession(request=_seed_request(), sandbox=_Sandbox(), workdir="/app")
     payload = agent._payload(state, "task", "http://model/v1", _params(input="task"))
     assert payload["payload_version"] == PAYLOAD_VERSION == 1
+
+
+# -- what the response says -----------------------------------------------------------------------
+
+
+def _rejected(status_code: int, answer: dict | None) -> GymEpisode:
+    """An episode that ended on a model request the upstream server refused."""
+    episode = _episode(stop_reason="error", error="ModelRequestError: the request failed")
+    episode.model_calls[-1].status_code, episode.model_calls[-1].response = status_code, answer
+    return episode
+
+
+@pytest.mark.parametrize("status_code", [400, 429, 503])
+def test_a_refused_model_request_is_a_failed_response_that_names_the_upstream_status(status_code):
+    """The environment server classifies the failure from this outcome, not from the agent's HTTP 200."""
+    episode = _rejected(status_code, {"error": {"message": "the prompt is longer than the context window"}})
+    response = _agent()._response(episode, _body(), "r-0")
+    assert response.status == "failed"
+    assert response.error.message == "the prompt is longer than the context window"
+    assert json.loads(response.metadata[AGENT_OUTCOME_METADATA_KEY]) == {
+        "failure_kind": "model_request_error",
+        "status_code": status_code,
+    }
+
+
+def test_a_refused_model_request_without_an_upstream_message_keeps_the_episodes_error():
+    response = _agent()._response(_rejected(502, None), _body(), "r-0")
+    assert response.status == "failed" and response.error.message == "ModelRequestError: the request failed"
+    assert json.loads(response.metadata[AGENT_OUTCOME_METADATA_KEY])["status_code"] == 502
+
+
+@pytest.mark.parametrize("stop_reason", ["completed", "error", "timeout_exceeded"])
+def test_a_run_whose_model_calls_all_succeeded_reports_no_model_request_error(stop_reason):
+    response = _agent()._response(_episode(stop_reason=stop_reason, error="boom"), _body(), "r-0")
+    assert AGENT_OUTCOME_METADATA_KEY not in response.metadata
+
+
+def test_the_response_model_is_the_requests_or_a_fixed_name():
+    assert _agent()._response(_episode(), _body(), "r-0").model == "nooa"
+    assert _agent()._response(_episode(), _params(input="task", model="served-policy"), "r-0").model == "served-policy"
+
+
+def test_the_response_echoes_the_requests_tools_and_tool_settings():
+    body = _params(input="task", tools=[_TOOL], tool_choice="required", parallel_tool_calls=False)
+    response = _agent()._response(_episode(), body, "r-0")
+    assert [(tool.type, tool.name) for tool in response.tools] == [("function", "lookup")]
+    assert response.tool_choice == "required" and response.parallel_tool_calls is False
+    assert _agent()._response(_episode(), _body(), "r-0").tools == []
+
+
+def test_the_response_metadata_says_how_the_harness_ran_and_what_the_worker_reported():
+    episode = _episode()
+    episode.runtime = {"python": "/runtime/python3", "payload_version": "1"}
+    assert _agent()._response(episode, _body(), "r-0").metadata == {
+        "harness_execution": "sandboxed",
+        "harness_python": "/runtime/python3",
+        "harness_payload_version": "1",
+    }
+
+
+def test_a_run_that_ended_on_a_tool_output_gets_its_return_value_as_the_final_message():
+    """A verifier that grades the last assistant text needs one, also when the policy's last item was a tool's."""
+    episode = _episode()
+    episode.output_items = episode.output_items[:2]
+    output = _agent()._response(episode, _body(), "r-0").output
+    assert [item.type for item in output] == ["function_call", "function_call_output", "message"]
+    assert output[-1].id == "nooa_fallback" and output[-1].content[0].text == "DONE"
+    # A run that ended on the policy's own message, or returned nothing, gets no second one.
+    assert [item.id for item in _agent()._response(_episode(), _body(), "r-0").output if item.type == "message"] == [
+        "m"
+    ]
+    episode.return_value = None
+    assert [item.type for item in _agent()._response(episode, _body(), "r-0").output][-1] == "function_call_output"
+
+
+# -- evidence details -----------------------------------------------------------------------------
+
+
+def test_an_errored_run_records_its_stop_reason_as_the_gap_and_fails_its_invocations():
+    state = NOOASession(request=_seed_request())
+    state.episode = _episode(stop_reason="error", error="AgentError: the agent raised")
+    bundle = _agent()._evidence(state)
+    assert [(gap.code, gap.detail) for gap in bundle.gaps] == [("error", "AgentError: the agent raised")]
+    invocations = [record for record in bundle.records if record.kind == "agent_invocation"]
+    assert [(i.status, i.stop_reason, i.error_type) for i in invocations] == [("failed", "error", None)]
+
+
+def test_a_tool_call_that_neither_completed_nor_failed_is_recorded_as_incomplete():
+    state = NOOASession(request=_seed_request())
+    state.episode = _episode()
+    state.episode.tool_calls = [
+        ToolCallRecord("inv", "c1", "shell", {}, "ok", 1.0, 1.5, "completed"),
+        ToolCallRecord("inv", "c2", "shell", {}, "no", 2.0, 2.25, "failed"),
+        ToolCallRecord("inv", "c3", "shell", {}, None, 3.0, 0.0, "running"),
+    ]
+    tools = [record for record in _agent()._evidence(state).records if record.kind == "tool_call"]
+    assert [(t.tool_call_id, t.status) for t in tools] == [("c1", "completed"), ("c2", "failed"), ("c3", "incomplete")]
+    # The duration is the harness's own clock: end minus start, and unknown for a call that never ended.
+    assert [(t.duration_ms, t.completed_at, t.timing_source) for t in tools] == [
+        (500.0, 1.5, "harness"),
+        (250.0, 2.25, "harness"),
+        (None, None, "harness"),
+    ]
+
+
+# -- config ranges --------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("setting", "value"),
+    [
+        ("context_window", 0),
+        ("max_output_tokens", 0),
+        ("top_p", 0),
+        ("top_p", 1.5),
+        ("temperature", -0.1),
+        ("reasoning_effort", "extreme"),
+        ("max_policy_calls", 0),
+        ("timeout", 0),
+        ("close_timeout", 0),
+        ("shell_timeout_seconds", 0),
+    ],
+)
+def test_a_setting_outside_its_range_is_refused(setting, value):
+    with pytest.raises(ValidationError) as refused:
+        NOOAAgentConfig(**{**POLICY_MODEL, **_SERVER, setting: value})
+    assert [error["loc"] for error in refused.value.errors()] == [(setting,)]
+
+
+# -- seed refusals and owned sandboxes ------------------------------------------------------------
+
+
+def _direct_access(name: str = "tools", cookies: dict[str, str] | None = None) -> DirectHTTPToolAccess:
+    return DirectHTTPToolAccess(
+        name=name, required=True, base_url="http://tools.internal:8000", headers={"X-Key": "k"}, cookies=cookies or {}
+    )
+
+
+async def _python(*args, **kwargs) -> str:
+    return "/runtime/python3"
+
+
+def test_seed_refuses_a_request_that_brings_no_sandbox_when_none_is_configured():
+    with pytest.raises(HTTPException) as info:
+        asyncio.run(_agent()._seed_agent_session_state(_seed_request(borrowed=False)))
+    assert info.value.status_code == 422 and "sandbox_provider" in info.value.detail
+
+
+def test_seed_refuses_two_direct_http_grants_before_touching_the_sandbox(seeding):
+    agent, provider, sandbox, _, monkeypatch = seeding
+    grants = [_direct_access("tools"), _direct_access("more-tools")]
+    monkeypatch.setattr(NOOAAgent, "effective_tool_accesses", lambda self, body: grants)
+    monkeypatch.setattr(app_module, "create_provider", lambda cfg: pytest.fail("a provider was created"))
+    with pytest.raises(HTTPException) as info:
+        asyncio.run(agent._seed_agent_session_state(_seed_request()))
+    assert info.value.status_code == 422 and "at most one direct HTTP tool grant" in info.value.detail
+    assert sandbox.commands == [] and not sandbox.disconnected
+
+
+def test_seed_closes_the_provider_when_a_lent_sandbox_cannot_be_reached(seeding):
+    agent, provider, sandbox, _, monkeypatch = seeding
+
+    async def connect(descriptor, *, provider):
+        raise ConnectionError("sandbox sb-1 is gone")
+
+    monkeypatch.setattr(app_module.AsyncSandbox, "connect", connect)
+    with pytest.raises(ConnectionError, match="sb-1 is gone"):
+        asyncio.run(agent._seed_agent_session_state(_seed_request()))
+    assert provider.closed and not sandbox.disconnected and not sandbox.stopped
+
+
+@pytest.mark.parametrize(
+    ("sandbox_config", "workdir"),
+    [({"image": "python:3.13-slim"}, "/app"), ({"image": "python:3.13-slim", "workdir": "/work"}, "/work")],
+)
+def test_a_sandbox_the_agent_creates_takes_sandbox_config_and_works_in_app_by_default(
+    seeding, sandbox_config, workdir
+):
+    agent, provider, sandbox, _, monkeypatch = seeding
+    agent.config.sandbox_config = sandbox_config
+    specs = []
+    start = app_module.AsyncSandbox.start
+
+    async def recording_start(self, spec, *, take_ownership=None):
+        specs.append(spec)
+        return await start(self, spec, take_ownership=take_ownership)
+
+    monkeypatch.setattr(app_module.AsyncSandbox, "start", recording_start)
+    monkeypatch.setattr(app_module, "stage_runtime", _python)
+    state = asyncio.run(agent._seed_agent_session_state(_seed_request(borrowed=False)))
+    assert [(spec.image, spec.workdir) for spec in specs] == [("python:3.13-slim", workdir)]
+    assert state.owns_sandbox and state.workdir == workdir and state.session.owns_sandbox
+    assert sandbox.commands[0] == f"mkdir -p -- {workdir}"  # an image need not have the folder
+
+
+def test_closing_stops_a_sandbox_the_agent_created(seeding):
+    agent, provider, sandbox, _, monkeypatch = seeding
+    agent.config.execution_mode = "embedded"
+    state = asyncio.run(agent._seed_agent_session_state(_seed_request(borrowed=False)))
+    assert state.sandbox is sandbox and state.session is None
+    asyncio.run(agent._close_agent_session_state(state))
+    assert sandbox.stopped and not sandbox.disconnected
+
+
+# -- close receipts -------------------------------------------------------------------------------
+
+
+def test_the_close_receipt_carries_the_episodes_resource_cookies_or_else_the_grants():
+    def close(*, grant: bool, episode: GymEpisode | None):
+        state = NOOASession(request=_seed_request(), sandbox=_Sandbox(), workdir="/app")
+        state.tool_access = _direct_access(cookies={"sid": "granted"}) if grant else None
+        state.episode = episode
+        return asyncio.run(_agent()._close_agent_session_state(state)).resources_cookies
+
+    ran = _episode()
+    ran.resource_cookies = {"sid": "after-the-run"}
+    assert close(grant=True, episode=ran) == {"sid": "after-the-run"}
+    assert close(grant=True, episode=None) == {"sid": "granted"}
+    # Without a grant the agent called no resources server: there are no cookies to hand back.
+    assert close(grant=False, episode=ran) is None
+
+
+async def test_close_during_a_live_activation_cancels_it_and_reports_what_the_session_kept():
+    """The episode was never returned to this server; the session's own copy is the evidence."""
+    kept = _episode(stop_reason="timeout_exceeded", calls=1, error="the agent was stopped before it finished")
+    session = _Session(_Sandbox(), artifacts=kept)
+    state = _sandboxed_state(session)
+    state.execution = asyncio.create_task(asyncio.sleep(3600))
+    receipt = await _agent()._close_agent_session_state(state)
+    assert state.execution.cancelled() and session.closed and state.closing
+    assert state.episode is kept
+    assert [gap.code for gap in receipt.agent_observations.gaps] == ["timeout_exceeded"]
+    assert [record.kind for record in receipt.agent_observations.records] == ["agent_invocation", "tool_call"]
+
+
+# -- activation: refusals and retries -------------------------------------------------------------
+
+
+@pytest.fixture
+def activating(monkeypatch):
+    """An agent with one seeded session; `calls` counts how often `_execute` ran."""
+    state = _sandboxed_state(_Session(_Sandbox()))
+    box = SimpleNamespace(
+        agent=_agent(),
+        state=state,
+        session_id="s",
+        request=SimpleNamespace(path_params={"rollout_id": "r-0"}),
+        calls=0,
+        release=asyncio.Event(),
+        result=object(),
+        error=None,
+    )
+
+    async def execute(self, state, task, body, route):
+        box.calls += 1
+        await box.release.wait()
+        if box.error is not None:
+            raise box.error
+        return box.result
+
+    monkeypatch.setattr(NOOAAgent, "_agent_session_id_from_request", lambda self, request: box.session_id)
+    monkeypatch.setattr(NOOAAgent, "_require_agent_session", lambda self, session_id: state)
+    monkeypatch.setattr(NOOAAgent, "url_path_for_request", lambda self, path, request: "/ng-rollout/r-0/v1/responses")
+    monkeypatch.setattr(NOOAAgent, "_execute", execute)
+    return box
+
+
+_TOOL = {"type": "function", "name": "lookup", "description": "Look a word up.", "parameters": {}, "strict": False}
+
+
+async def test_a_request_without_an_agent_session_is_refused(activating):
+    activating.session_id = None
+    with pytest.raises(HTTPException) as info:
+        await activating.agent.responses(activating.request, _body())
+    assert info.value.status_code == 409 and "requires an agent session" in info.value.detail
+    assert activating.calls == 0 and activating.state.execution is None
+
+
+async def test_a_request_on_another_rollouts_route_is_refused(activating):
+    activating.request.path_params["rollout_id"] = "r-1"
+    with pytest.raises(HTTPException) as info:
+        await activating.agent.responses(activating.request, _body())
+    assert info.value.status_code == 409 and "does not match the rollout route" in info.value.detail
+    assert activating.calls == 0 and activating.state.execution is None
+
+
+async def test_a_request_with_tools_is_refused_without_a_direct_http_grant(activating):
+    with pytest.raises(HTTPException) as info:
+        await activating.agent.responses(activating.request, _params(input="task", tools=[_TOOL]))
+    assert info.value.status_code == 422 and "direct HTTP grant" in info.value.detail
+    assert activating.calls == 0 and activating.state.execution is None
+    # With the grant the same request starts the activation.
+    activating.state.tool_access = _direct_access()
+    activating.release.set()
+    assert await activating.agent.responses(activating.request, _params(input="task", tools=[_TOOL])) is not None
+    assert activating.calls == 1
+
+
+async def test_a_retry_of_the_same_request_joins_the_one_execution(activating):
+    first = asyncio.create_task(activating.agent.responses(activating.request, _body()))
+    second = asyncio.create_task(activating.agent.responses(activating.request, _body()))
+    await asyncio.sleep(0.01)
+    assert not first.done() and not second.done()
+    activating.release.set()
+    assert await first is activating.result and await second is activating.result
+    # A retry after the answer gets the same answer; the agent does not run again.
+    assert await activating.agent.responses(activating.request, _body()) is activating.result
+    assert activating.calls == 1
+
+
+async def test_a_waiter_that_gives_up_leaves_the_execution_running_for_the_retry(activating):
+    """A client that times out and retries must find the run it started, not a cancelled one."""
+    first = asyncio.create_task(activating.agent.responses(activating.request, _body()))
+    second = asyncio.create_task(activating.agent.responses(activating.request, _body()))
+    await asyncio.sleep(0.01)
+    first.cancel()
+    await asyncio.gather(first, return_exceptions=True)
+    assert first.cancelled() and not activating.state.execution.done()
+    activating.release.set()
+    assert await second is activating.result and activating.calls == 1
+
+
+async def test_a_failed_execution_fails_the_retry_the_same_way_without_running_again(activating):
+    activating.error = RuntimeError("NOOA worker exited without a result")
+    activating.release.set()
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="exited without a result"):
+            await activating.agent.responses(activating.request, _body())
+    assert activating.calls == 1
+
+
+# -- the worker's budget, payload and result ------------------------------------------------------
+
+
+@dataclass
+class _BudgetSession(_Session):
+    """A session that keeps the time each execution was given."""
+
+    budgets: list[float] = field(default_factory=list)
+
+    async def execute(self, *, stage_activation, collect, timeout, close_timeout):
+        self.budgets.append(timeout)
+        return await super().execute(
+            stage_activation=stage_activation, collect=collect, timeout=timeout, close_timeout=close_timeout
+        )
+
+
+@pytest.fixture
+def worker(monkeypatch):
+    """A worker that leaves `result` behind; `payloads` are the inputs it was sent."""
+    box = SimpleNamespace(result=_episode().to_json(), payloads=[])
+
+    async def upload_text(sandbox, *, path, text):
+        box.payloads.append(json.loads(text))
+
+    async def read_text(sandbox, *, path):
+        return box.result
+
+    monkeypatch.setattr(app_module, "upload_text", upload_text)
+    monkeypatch.setattr(app_module, "read_text", read_text)
+    monkeypatch.setattr(
+        NOOAAgent, "resolve_model_base_url", lambda self, name, rollout_id=None, **kwargs: "http://h:1/v1"
+    )
+    return box
+
+
+@pytest.mark.parametrize(
+    ("metadata", "budget"),
+    [(None, 21420.0), ({"agent_timeout_sec": "900"}, 900.0), ({"agent_timeout_sec": "99999"}, 21420.0)],
+    ids=["no-task-timeout", "shorter-task-timeout", "longer-task-timeout"],
+)
+def test_a_tasks_own_timeout_can_shorten_the_workers_budget_but_not_extend_it(worker, metadata, budget):
+    session = _BudgetSession(_Sandbox())
+    body = _params(input="task", metadata=metadata)
+    asyncio.run(_agent()._execute(_sandboxed_state(session), "task", body, "/ng-rollout/r-0/v1/responses"))
+    assert session.budgets == [budget]
+
+
+def test_the_worker_is_sent_the_model_the_limits_and_the_tools_of_the_run(worker):
+    agent = _agent()
+    agent.config.max_policy_calls = 40
+    agent.config.agent_kwargs = {"turn_method": "handle_batch"}
+    state = _sandboxed_state(_Session(_Sandbox()))
+    state.workdir = "/work"
+    state.tool_access = _direct_access(cookies={"sid": "granted"})
+    state.mcp_servers = {"docs": {"url": "http://docs.internal/mcp", "transport": "streamable-http"}}
+    body = _params(input="task", tools=[_TOOL], temperature=0.2)
+    asyncio.run(agent._execute(state, "the task", body, "/ng-rollout/r-0/v1/responses"))
+    (payload,) = worker.payloads
+    sent = {key: payload[key] for key in payload if key not in {"payload_version", "cookies", "task_media"}}
+    assert sent == {
+        "task": "the task",
+        "agent": "nooa_bench.gym:BenchAgentHarness",
+        "omit_requests": True,
+        "agent_kwargs": {"turn_method": "handle_batch"},
+        "context_window": 262144,
+        "replay_reasoning": False,
+        "media_inputs": [],
+        "sampling": {"temperature": 0.2, "top_p": 1.0, "max_output_tokens": 8192},
+        "model_url": "http://h:1/ng-rollout/r-0/v1",
+        "max_policy_calls": 40,
+        "shell_timeout_seconds": 180,
+        "workdir": "/work",
+        "tools": [_TOOL],
+        "tool_access": {
+            "base_url": "http://tools.internal:8000/",
+            "headers": {"X-Key": "k"},
+            "cookies": {"sid": "granted"},
+        },
+        "mcp_servers": {"docs": {"url": "http://docs.internal/mcp", "transport": "streamable-http"}},
+        # The worker's own trace goes where this server copies it from.
+        "artifacts_dir": "/tmp/nemo-gym-nooa/x/artifacts",
+        "trace_jsonl": True,
+        "atif": False,
+    }
+
+
+def test_a_run_without_grants_sends_the_worker_no_tool_access_and_no_mcp_servers():
+    state = NOOASession(request=_seed_request(), sandbox=_Sandbox(), workdir="/app")
+    payload = _agent()._payload(state, "task", "http://model/v1", _body())
+    assert (payload["tool_access"], payload["mcp_servers"], payload["tools"]) == (None, None, [])
+    assert payload["max_policy_calls"] is None
+
+
+def test_a_result_of_another_payload_version_fails_the_run_and_says_which(worker):
+    episode = _episode()
+    episode.runtime["payload_version"] = "2"
+    worker.result = episode.to_json()
+    state = _sandboxed_state(_Session(_Sandbox()))
+    with pytest.raises(RuntimeError, match="wrote result version 2, but this agent reads version 1"):
+        asyncio.run(_agent()._execute(state, "task", _body(), "/ng-rollout/r-0/v1/responses"))
+    assert state.episode is None and state.failure.startswith("RuntimeError: NOOA's worker wrote result version 2")
+    assert _agent()._evidence(state).gaps[0].detail == state.failure
+
+
+def test_a_checkpoint_the_supervisor_did_not_stop_at_the_budget_is_a_failed_run_that_keeps_its_records(worker):
+    """The worker was killed without warning: nothing vouches for the sandbox, but the calls it made happened."""
+    worker.result = _episode(stop_reason="checkpoint", calls=2).to_json()
+    agent = _agent()
+    agent.config.artifacts_dir = None
+    state = _sandboxed_state(_Session(_Sandbox(), timed_out=False))
+    response = asyncio.run(agent._execute(state, "task", _body(), "/ng-rollout/r-0/v1/responses"))
+    assert response.status == "failed"
+    assert (
+        response.error.message == "the worker ended without a final result; its last checkpoint holds 2 model call(s)"
+    )
+    assert len(state.episode.model_calls) == 2 and response.usage.total_tokens == 24
+    assert [item.type for item in response.output] == ["function_call", "function_call_output", "message"]
+    evidence = agent._evidence(state)
+    assert [gap.code for gap in evidence.gaps] == ["error"]
+    assert [(r.kind, r.status) for r in evidence.records] == [
+        ("agent_invocation", "failed"),
+        ("tool_call", "completed"),
+    ]
+
+
+# -- embedded mode --------------------------------------------------------------------------------
+
+
+def test_an_embedded_run_past_its_time_budget_is_a_504(monkeypatch):
+    async def never(self, state, task, model_url, body):
+        await asyncio.sleep(30)
+
+    monkeypatch.setattr(NOOAAgent, "_run_embedded", never)
+    monkeypatch.setattr(
+        NOOAAgent, "resolve_model_base_url", lambda self, name, rollout_id=None, **kwargs: "http://h:1/v1"
+    )
+    agent = _agent()
+    agent.config.timeout = 0.05
+    state = NOOASession(request=_seed_request(), sandbox=_Sandbox(), workdir="/app")
+    with pytest.raises(HTTPException) as info:
+        asyncio.run(agent._execute(state, "task", _body(), "/ng-rollout/r-0/v1/responses"))
+    assert info.value.status_code == 504 and "time budget" in info.value.detail
+    assert state.failure == "timeout_exceeded" and state.episode is None
+
+
+def test_an_embedded_shell_command_runs_in_the_workdir_and_a_failing_one_raises_with_its_output(monkeypatch):
+    """NOOA's shell tool gets the output and the exit code either way: returned on success, raised on failure."""
+    results = {
+        "ls": SimpleNamespace(return_code=0, stdout="a.txt\n", stderr="", error_type=None),
+        "make": SimpleNamespace(return_code=2, stdout="cc main.c", stderr="main.c:1: error", error_type=None),
+        "sleep 999": SimpleNamespace(return_code=None, stdout=None, stderr=None, error_type="timeout"),
+    }
+    calls = []
+
+    class Sandbox(_Sandbox):
+        async def exec(self, command, *, cwd=None, timeout_s=None):
+            calls.append((command, cwd, timeout_s))
+            return results[command]
+
+    outcomes = {}
+
+    async def run_payload(payload, result, *, run_command, handle_sigterm, allow_local_shell):
+        for command in results:
+            try:
+                outcomes[command] = await run_command(command)
+            except RuntimeError as error:
+                outcomes[command] = error
+        return _episode()
+
+    monkeypatch.setattr(app_module, "run_payload", run_payload)
+    state = NOOASession(request=_seed_request(), sandbox=Sandbox(), workdir="/work")
+    asyncio.run(_agent()._run_embedded(state, "task", "http://model/v1", _body()))
+    assert calls == [("ls", "/work", 180), ("make", "/work", 180), ("sleep 999", "/work", 180)]
+    assert outcomes["ls"] == "a.txt\n[exit 0]"
+    assert isinstance(outcomes["make"], RuntimeError)
+    assert str(outcomes["make"]) == "cc main.c\nmain.c:1: error\n[exit 2]"
+    # A command the sandbox could not report an exit code for (a timeout) is a failure too.
+    assert isinstance(outcomes["sleep 999"], RuntimeError)
