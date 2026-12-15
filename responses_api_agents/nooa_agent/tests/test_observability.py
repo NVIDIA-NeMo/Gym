@@ -892,7 +892,9 @@ def test_compaction_requires_an_applied_summary_and_excludes_helper_from_policy_
         state.calls.append(duplicate)
     agent = Agent(llm=make_llm(model_response())[0])
     if applied:
-        agent.event_manager.add(Summary(summary_tag="1..2", replaced_range=(1, 2), summary_text="Keep this."))
+        agent.event_manager.add(
+            Summary(summary_tag="1..2", replaced_range=(1, 2), summary_text="Keep this.", source_call_ids=[])
+        )
     trace.on_messages_built(agent=agent, messages=[])
     trace.on_messages_built(agent=agent, messages=[])
     episode, trajectory = trace.project(create_params=params, state=state, task_id="t", rollout_id="r")
