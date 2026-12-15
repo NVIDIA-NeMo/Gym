@@ -17,7 +17,7 @@ import re
 import sys
 import textwrap
 import threading
-from argparse import ArgumentParser
+from argparse import ArgumentParser, Namespace
 from collections import Counter, defaultdict
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
@@ -33,7 +33,8 @@ from pathlib import Path
 from platform import python_version
 from random import randint
 from socket import AF_INET, SOCK_DGRAM, gethostbyname, gethostname, socket
-from typing import Any, ClassVar, Dict, Iterable, List, Mapping, Optional, Set, Tuple, Type
+from typing import Any, ClassVar, Dict, Iterable, List, Literal, Mapping, Optional, Set, Tuple, Type, get_args
+from urllib.parse import urlsplit
 
 import hydra
 import rich
@@ -49,6 +50,7 @@ from nemo_gym.config.config_types import (
     AgentWithoutEnvironmentServerError,
     AlmostServerError,
     AmbiguousAgentRenameError,
+    AmbiguousEnvironmentServerError,
     AmbiguousResourcesRenameError,
     BaseServerConfig,
     ConfigError,
@@ -159,6 +161,14 @@ OBSERVABILITY_ENABLED_KEY_NAME = "observability_enabled"
 # Agents add the /ng-rollout/<id> prefix to model calls without capturing them, so model servers know the rollout.
 ROLLOUT_CORRELATION_KEY_NAME = "rollout_correlation"
 MODEL_CALL_CAPTURE_DIR_KEY_NAME = "model_call_capture_dir"
+TOKEN_IDS_IN_ALL_TRAJECTORY_FIELDS_KEY_NAME = "token_ids_in_all_trajectory_fields"
+# How capture files store each call (``full`` or ``delta``) and where rollout rows keep requests
+# (``inline``, ``reference`` or ``none``). See ``nemo_gym/models/model_call_capture.py``.
+MODEL_CALL_CAPTURE_FORMAT_KEY_NAME = "model_call_capture_format"
+MODEL_CALL_PAYLOADS_KEY_NAME = "model_call_payloads"
+# Whether written rollout rows keep large ``data:`` URLs inline (``inline``) or store each once and reference it
+# (``reference``). See ``nemo_gym/trajectory/row_media.py``.
+ROW_MEDIA_KEY_NAME = "row_media"
 # Run-wide training-token capture settings.
 # See ``nemo_gym/models/token_capture/config.py``.
 TOKEN_CAPTURE_BLOCK = "token_id_capture"
@@ -173,6 +183,9 @@ ALLOW_UNSUPPORTED_PAIRING_ENV_VAR_NAME = "NEMO_GYM_ALLOW_UNSUPPORTED_PAIRING"
 ENVIRONMENT_SERVER_NAME_KEY_NAME = "environment_server_name"
 ENVIRONMENT_SERVER_ROUTES_KEY_NAME = "environment_server_routes"
 ENVIRONMENT_ROUTING_MODE_KEY_NAME = "environment_routing_mode"
+# How rollout collection routes a flat row (see environment_server_for_row).
+EnvironmentRoutingMode = Literal["agent", "legacy", "taskset"]
+ENVIRONMENT_ROUTING_MODES: Tuple[str, ...] = get_args(EnvironmentRoutingMode)
 # When set, an agent without an environment server fails config validation.
 # When unset, Gym generates a legacy_agent relay for the agent and logs a deprecation warning.
 ERROR_ON_AGENT_WITHOUT_ENVIRONMENT_SERVER_KEY_NAME = "error_on_agent_without_environment_server"
@@ -226,6 +239,10 @@ NEMO_GYM_RESERVED_TOP_LEVEL_KEYS = [
     OBSERVABILITY_ENABLED_KEY_NAME,
     ROLLOUT_CORRELATION_KEY_NAME,
     MODEL_CALL_CAPTURE_DIR_KEY_NAME,
+    TOKEN_IDS_IN_ALL_TRAJECTORY_FIELDS_KEY_NAME,
+    MODEL_CALL_CAPTURE_FORMAT_KEY_NAME,
+    MODEL_CALL_PAYLOADS_KEY_NAME,
+    ROW_MEDIA_KEY_NAME,
     TOKEN_CAPTURE_BLOCK,
     MODEL_CALL_SAMPLING_BLOCK,
     COMPONENT_NAME_KEY_NAME,
@@ -246,7 +263,8 @@ AGENT_SERVER_REF_KEY_NAME = "agent_server"
 ENVIRONMENT_SERVER_TYPE_KEY_NAME = "environment_servers"
 # Agent types whose servers implement agent sessions (`_seed_agent_session_state`), so an environment server
 # such as `single_agent_turn_legacy` can drive them. Config composition cannot import agent apps to ask,
-# so this list is the source of truth; a unit test keeps it in step with the agent apps.
+# so this list is the source of truth; a unit test keeps it in step with the agent apps. An agent that inherits
+# sessions from a listed agent (a subclass) may be listed too, so its swaps keep agent sessions.
 AGENT_SESSION_AGENT_TYPES = frozenset(
     {
         "agentic_mme_agent",
@@ -275,11 +293,13 @@ AGENT_SESSION_AGENT_TYPES = frozenset(
         "openhands_agent",
         "pi_agent",
         "pool_agent",
+        "prefix_pass_k_agent",
         "prime_agent",
         "qwen_code_agent",
         "simple_agent",
         "simple_strands_agent",
         "stirrup_agent",
+        "synclaw_agent",
         "terminus_2_agent",
         "terminus_2_sandboxed_agent",
         "wildclawbench_agent",
@@ -388,6 +408,38 @@ def model_call_sampling_config(global_config_dict: Optional[Mapping[str, Any]]) 
     return config
 
 
+def resolve_server_dir(rel_path: Path) -> Path:
+    """Resolve a relative server dir (e.g. ``resources_servers/<name>``) to an absolute path.
+
+    Searches NEMO_GYM_EXTRA_ROOTS, the current working directory (a user's local server), then the Gym
+    install root (``PARENT_DIR``) where built-in servers live in both editable and wheel installs. A
+    directory counts as a server only if it ships an install marker for one of our two venv setups. This
+    lets ``gym env test`` find and run built-in (and plugin) servers from any cwd, not just a repo checkout.
+
+    A directory at a higher-priority root that holds a server entrypoint (``app.py``) but no install marker is
+    refused rather than skipped, so a local server is never silently replaced by an installed server of the same
+    name. A directory without an entrypoint, such as a local copy of a server's data with its helper scripts, is
+    still skipped.
+    """
+
+    def has_install_marker(d: Path) -> bool:
+        return any((d / name).is_file() for name in ("pyproject.toml", "requirements.txt"))
+
+    resolved = _resolve_under_cwd_or_install(rel_path, validator=has_install_marker)
+    if not rel_path.is_absolute():
+        for root in component_search_roots():
+            candidate = root / rel_path
+            if candidate == resolved:
+                break
+            if (candidate / "app.py").is_file():
+                raise ConfigError(
+                    f"Server directory {candidate} contains server code but no requirements.txt or pyproject.toml, "
+                    f"so Gym would use {resolved} instead. Add a requirements.txt or pyproject.toml listing the "
+                    f"server's dependencies to {candidate}, or move it aside to use {resolved}."
+                )
+    return resolved
+
+
 def environment_server_agent_refs(server: DictConfig) -> list[DictConfig]:
     """Return the agent references in one environment server's config.
 
@@ -492,6 +544,21 @@ def get_hf_token() -> Optional[str]:  # pragma: no cover
 # OmegaConf new resolvers
 OmegaConf.register_new_resolver("inherit_from", lambda a: f"${{inherit_from:{a}}}")
 OmegaConf.register_new_resolver("copy", lambda a: f"${{copy:{a}}}")
+
+
+def url_host(url: str | None) -> str:
+    """The host name of an endpoint URL, so a config that names the URL need not repeat its host.
+
+    A value that is not a URL, such as a placeholder filled in later, is returned unchanged. A null or empty URL gives
+    an empty host: a model URL is often filled in only when the model is served, after the config is planned. Whoever
+    uses the host refuses an empty one.
+    """
+    if not url:
+        return ""
+    return urlsplit(url).hostname or url
+
+
+OmegaConf.register_new_resolver("url_host", url_host)
 
 
 def rollout_run_key(row: Mapping[str, Any]) -> Optional[str]:
@@ -669,6 +736,11 @@ def _default_route_address() -> Optional[str]:
     return address if _advertisable(address) else None
 
 
+# Applied after the command-line overrides so Hydra writes no copy of the config or the overrides: no
+# outputs/<date>/<time>/.hydra/ folder, and no multirun/<date>/<time>/multirun.yaml.
+_HYDRA_NO_SAVED_CONFIG_OVERRIDES = ("hydra.output_subdir=null", "hydra.mode=RUN")
+
+
 class GlobalConfigDictParser(BaseModel):
     def parse_global_config_dict_from_cli(self) -> DictConfig:
         # We need to monkeypatch hydra here so that it doesn't use Hydra help so that we can use our own help down the line
@@ -699,6 +771,21 @@ class GlobalConfigDictParser(BaseModel):
             parser.conflict_handler = "error"
             for action_group in parser._action_groups:
                 action_group.conflict_handler = "error"
+
+            # Hydra would save copies of the composed config and the command-line overrides. Gym never reads them
+            # (`gym eval run` saves its own resolved config beside its rollouts), so they are not written. The
+            # overrides go last because Hydra applies the last value of a repeated override. Gym parses one config,
+            # so a multirun has no use here, and the --multirun flag, which Hydra applies after every override, is
+            # cleared too.
+            original_parse = parser.parse_intermixed_args
+
+            def parse_without_saved_hydra_config(*args: Any, **kwargs: Any) -> Namespace:
+                namespace = original_parse(*args, **kwargs)
+                namespace.overrides = [*namespace.overrides, *_HYDRA_NO_SAVED_CONFIG_OVERRIDES]
+                namespace.multirun = False
+                return namespace
+
+            parser.parse_intermixed_args = parse_without_saved_hydra_config
 
             return parser
 
@@ -1748,7 +1835,8 @@ For example, on the command line:
                 # Iterate without resolving so a missing ('???') element doesn't raise mid-swap (it's
                 # a scalar, so it's skipped here and reported later by raise_on_missing_values).
                 for i in range(len(v)):
-                    if isinstance(v, ListConfig) and OmegaConf.is_missing(v, i):
+                    # An interpolated item is not resolved here: it may need a value the planning process lacks.
+                    if isinstance(v, ListConfig) and (OmegaConf.is_missing(v, i) or OmegaConf.is_interpolation(v, i)):
                         continue
                     inner_v = v[i]
                     if isinstance(inner_v, (DictConfig, dict)):
@@ -2598,6 +2686,85 @@ def dataset_agent_pins(global_config_dict: DictConfig, instance_name: str) -> Li
         if isinstance(pin, str) and pin not in pins:
             pins.append(pin)
     return pins
+
+
+def environment_servers_by_agent(global_config_dict: DictConfig) -> dict[str, list[str]]:
+    """Map each agent name to the environment servers that front it."""
+    servers_by_agent: dict[str, list[str]] = {}
+    for name, instance in global_config_dict.items():
+        if not isinstance(instance, DictConfig):
+            continue
+        servers = instance.get(ENVIRONMENT_SERVER_TYPE_KEY_NAME)
+        if not isinstance(servers, DictConfig):
+            continue
+        for server in servers.values():
+            if not isinstance(server, DictConfig):
+                continue
+            for agent_name in environment_server_agent_names(server):
+                servers_by_agent.setdefault(agent_name, []).append(str(name))
+    return servers_by_agent
+
+
+def environment_server_for_agent(agent_name: str, servers_by_agent: Mapping[str, list[str]]) -> str:
+    """Return the one environment server that fronts an agent.
+
+    A row routed by its agent cannot choose between several environment servers.
+    Several servers may still front one agent when every row names its server directly.
+    Materialized tasksets name their environment server through ``environment_server_routes``.
+    """
+    servers = servers_by_agent.get(agent_name, [])
+    if len(servers) == 1:
+        return servers[0]
+    if not servers:
+        raise AgentWithoutEnvironmentServerError(
+            f"Agent '{agent_name}' has no environment server, so collection cannot reach it. "
+            "Config validation should have caught this before any server started."
+        )
+    raise AmbiguousEnvironmentServerError(
+        f"Agent '{agent_name}' is fronted by several environment servers: {sorted(servers)}. "
+        "Rows that route by agent cannot choose between them. "
+        "Set environment_routing_mode=legacy with environment_server_name, or route these rows by taskset."
+    )
+
+
+def environment_server_for_row(
+    taskset: str | None,
+    *,
+    routing_mode: str,
+    environment_server_name: str | None,
+    routes: Mapping[str, str],
+) -> str | None:
+    """The environment server instance a row is dispatched to, or None when it routes by its agent.
+
+    ``taskset`` is a task row's ``task_id.taskset``, or None for a flat row.
+    A task row always routes by its taskset's ``environment_server_routes`` entry.
+    It is already an episode request, and no agent ``/run`` accepts it.
+    A flat row follows ``routing_mode``.
+    ``agent`` routes it by its agent (``environment_server_for_agent``), and the function returns None.
+    ``legacy`` sends every flat row to ``environment_server_name``.
+    ``taskset`` refuses flat rows, so a run of task rows cannot silently pick up flat input.
+    Rollout collection routes with this function; it passes None for a taskset that is missing, empty or not a string.
+    Raises ``ValueError`` for a row that cannot be routed, or for a ``legacy`` or unknown ``routing_mode`` it cannot apply.
+    """
+    if taskset is not None:
+        try:
+            return routes[taskset]
+        except KeyError as error:
+            raise ValueError(f"No environment server route is configured for taskset {taskset!r}") from error
+    if routing_mode not in ENVIRONMENT_ROUTING_MODES:
+        raise ValueError(
+            f"Unknown environment_routing_mode {routing_mode!r}; expected one of {', '.join(ENVIRONMENT_ROUTING_MODES)}"
+        )
+    if routing_mode == "agent":
+        return None
+    if routing_mode == "legacy":
+        if environment_server_name is None:
+            raise ValueError("environment_server_name is required when environment_routing_mode=legacy")
+        return environment_server_name
+    raise ValueError(
+        "taskset routing requires rows containing task_id.taskset and task_input; "
+        "use environment_routing_mode=agent to mix materialized and flat rows in one batch"
+    )
 
 
 def taskset_environment_server_name(global_config_dict: DictConfig, taskset: Optional[str]) -> Optional[str]:

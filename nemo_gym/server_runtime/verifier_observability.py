@@ -103,8 +103,8 @@ async def observe_llm_judge_grading(calculate: Callable[[], Awaitable[T]]) -> T:
 
     The judge replies parsed by ``call_judge`` during ``calculate`` become the operation's dependencies. It completes
     only when every judge reply was identified and accounted for, at least one accepted verdict was parsed, and
-    the result binds. Rejected, retried replies remain dependencies but cannot substitute for accepted verdicts.
-    Errors propagate unchanged.
+    the result binds. Rejected, retried replies remain dependencies, listed in ``rejected_dependencies``, but cannot
+    substitute for accepted verdicts. Errors propagate unchanged.
     """
     invocation = _active_verifier.get()
     operation = GradingOperationObservation(operation_id=f"grade-{uuid4().hex}", kind="llm_judge", dependencies=[])
@@ -122,6 +122,9 @@ async def observe_llm_judge_grading(calculate: Callable[[], Awaitable[T]]) -> T:
     finally:
         _judge_grading.reset(token)
         operation.dependencies = list(grading.dependencies)
+        # A reply without an id is no dependency, so a mark made after it lands on the reply before it.
+        if not grading.unidentified_calls:
+            operation.rejected_dependencies = sorted(grading.rejected_dependencies) or None
     if invocation is None:
         return result  # No invocation records this operation, so its result is not hashed.
     try:

@@ -2686,12 +2686,13 @@ def test_discovery_keeps_file_errors_inside_task_boundary(tmp_path, monkeypatch,
     assert isinstance(skipped["bad"], HarborTaskError)
 
 
-@pytest.mark.parametrize("section", ["environment", "agent", "verifier", "verifier.environment"])
+@pytest.mark.parametrize("section", ["environment", "agent", "verifier"])
 @pytest.mark.parametrize(
     "policy", ['network_mode = "no-network"', 'network_mode = "allowlist"', 'allowed_hosts = ["example.org"]']
 )
 def test_loader_rejects_unenforced_network_policies(tmp_path, section, policy):
-    # A shared-mode task: every phase's restriction is refused, the verifier's for a reason that names the fix.
+    # A shared-mode task: every phase's restriction is refused, the verifier's for a reason that names the fix. (A
+    # `[verifier.environment]` makes verification separate; its restriction is covered with the separate verifier.)
     with pytest.raises(HarborTaskError, match="network.*not supported") as excinfo:
         load_task(write_task(tmp_path / "t", toml=f"[{section}]\n{policy}\n"))
     if section == "verifier":
@@ -2735,6 +2736,106 @@ def test_loader_refuses_verifier_allowed_hosts_without_an_allowlist(tmp_path, po
     )
     with pytest.raises(HarborTaskError, match="allowed_hosts is only valid when network_mode='allowlist'"):
         load_task(write_task(tmp_path / "t", toml=toml))
+
+
+VERIFIER_IMAGE_TABLE = '\n[verifier.environment]\ndocker_image = "org/verifier:1"\n'
+
+
+@pytest.mark.parametrize(
+    ("restriction", "network"),
+    [
+        ("allow_internet = false", ("no-network", None)),
+        ('network_mode = "no-network"', ("no-network", None)),
+        ('network_mode = "allowlist"\nallowed_hosts = ["pypi.org"]', ("allowlist", ["pypi.org"])),
+    ],
+)
+def test_a_verifier_environments_restriction_is_the_separate_verifiers_network(tmp_path, restriction, network):
+    """A separate verifier with no `[verifier]` policy runs under its `[verifier.environment]` baseline, as Harbor
+    resolves it, so a restriction there (`allow_internet = false` in upstream tasks) is the verifier's network rather
+    than a refusal: the loader moves it to `[verifier]`, which the server applies to the verifier's sandbox alone, and
+    leaves the environment public. No dataset override is involved, so any task name loads this way."""
+    toml = SEPARATE_VERIFIER_TOML + VERIFIER_IMAGE_TABLE + restriction + "\n"
+    task = load_task(write_task(tmp_path / "any-task", toml=toml))
+    verifier = task.config.verifier
+    assert not task.config.is_shared_verifier
+    assert (verifier.network_mode, verifier.allowed_hosts) == network
+    assert (verifier.environment.network_mode, verifier.environment.allowed_hosts) == ("public", None)
+    assert verifier.environment.docker_image == "org/verifier:1"
+    # The agent's environment is untouched.
+    assert (task.config.environment.network_mode, task.config.environment.allowed_hosts) == ("public", None)
+
+
+PYPI_ALLOWLIST = 'network_mode = "allowlist"\nallowed_hosts = ["pypi.org"]'
+
+
+@pytest.mark.parametrize(
+    ("explicit", "restriction", "network"),
+    [
+        # The environment's own policy: Harbor makes no switch around grading, so one policy for the sandbox is Harbor's.
+        ('network_mode = "no-network"', "allow_internet = false", ("no-network", None)),
+        ('network_mode = "no-network"', 'network_mode = "no-network"', ("no-network", None)),
+        (PYPI_ALLOWLIST, PYPI_ALLOWLIST, ("allowlist", ["pypi.org"])),
+        # Any other: Harbor would start the verifier under the environment's policy and switch only to grade.
+        ('network_mode = "public"', "allow_internet = false", None),
+        ('network_mode = "no-network"', PYPI_ALLOWLIST, None),
+        (PYPI_ALLOWLIST, "allow_internet = false", None),
+        (PYPI_ALLOWLIST, 'network_mode = "allowlist"\nallowed_hosts = ["example.org"]', None),
+    ],
+)
+def test_an_explicit_verifier_policy_must_be_its_restricted_environments(tmp_path, explicit, restriction, network):
+    """Harbor starts a separate verifier under its `[verifier.environment]` policy and switches to an explicit
+    `[verifier]` one only around grading (`Trial._phase_network_policy`). Gym applies one policy for the verifier
+    sandbox's whole lifetime, image startup and health checks included, so next to a restricted environment an explicit
+    `[verifier]` policy loads only when it is the environment's (no switch in Harbor either). One that would need the
+    switch is refused rather than applied from the sandbox's creation."""
+    toml = SEPARATE_VERIFIER_TOML.replace(
+        'environment_mode = "separate"', f'environment_mode = "separate"\n{explicit}'
+    )
+    folder = write_task(tmp_path / "any-task", toml=toml + VERIFIER_IMAGE_TABLE + restriction + "\n")
+    if network is None:
+        with pytest.raises(HarborTaskError, match=r"differs from the restricted \[verifier\.environment\] one"):
+            load_task(folder)
+        return
+    verifier = load_task(folder).config.verifier
+    assert (verifier.network_mode, verifier.allowed_hosts) == network
+    assert (verifier.environment.network_mode, verifier.environment.allowed_hosts) == ("public", None)
+
+
+@pytest.mark.parametrize(
+    ("hosts", "restriction", "table"),
+    [
+        # `[verifier]` hosts with no mode of their own, which the inherited policy used to overwrite.
+        ('allowed_hosts = ["example.org"]', "allow_internet = false", "verifier"),
+        ('allowed_hosts = ["example.org"]', PYPI_ALLOWLIST, "verifier"),
+        # Hosts on a restricted environment that is not an allowlist.
+        ("", 'network_mode = "no-network"\nallowed_hosts = ["example.org"]', "verifier.environment"),
+    ],
+)
+def test_each_tables_allowed_hosts_are_checked_against_its_own_mode_before_inheriting(
+    tmp_path, hosts, restriction, table
+):
+    """`allowed_hosts` is only valid next to `network_mode = "allowlist"` in the same table, as in Harbor. Each table is
+    checked as written before `[verifier]` inherits the environment's restriction, so a `[verifier]` with hosts and no
+    mode is refused as it is without a `[verifier.environment]`, not overwritten by the inherited policy."""
+    toml = SEPARATE_VERIFIER_TOML.replace('environment_mode = "separate"', f'environment_mode = "separate"\n{hosts}')
+    folder = write_task(tmp_path / "any-task", toml=toml + VERIFIER_IMAGE_TABLE + restriction + "\n")
+    message = f"[{table}] allowed_hosts is only valid when network_mode='allowlist'"
+    with pytest.raises(HarborTaskError, match=re.escape(message)):
+        load_task(folder)
+
+
+def test_a_verifier_environments_restriction_with_steps_or_stray_hosts_is_still_refused(tmp_path):
+    """A multi-step task's steps resolve their own verifier environments, so its task-level `[verifier.environment]`
+    restriction is not moved to `[verifier]` and stays refused, as the steps' own are; so are `allowed_hosts` there
+    without an allowlist."""
+    restricted = SEPARATE_VERIFIER_TOML + VERIFIER_IMAGE_TABLE + "allow_internet = false\n"
+    steps = _with_steps(write_task(tmp_path / "steps", toml=restricted + '\n[[steps]]\nname = "plan"\n'), ["plan"])
+    hosts = write_task(
+        tmp_path / "hosts", toml=SEPARATE_VERIFIER_TOML + VERIFIER_IMAGE_TABLE + 'allowed_hosts = ["example.org"]\n'
+    )
+    for folder in (steps, hosts):
+        with pytest.raises(HarborTaskError, match="verifier.environment network restrictions are not supported yet"):
+            load_task(folder)
 
 
 def test_declared_sidecar_inputs_come_from_dataset_toml_and_are_plain_file_names(tmp_path):
@@ -4121,7 +4222,13 @@ class TestComposeVolumeSourcesAtPrepare:
             "  volume_sources:\n    pgdata: datasets/pgdata\n"
         )
         monkeypatch.setattr(harbor_cli, "resolve_sandbox_config", lambda name: provider)
+        monkeypatch.setattr(
+            "nemo_gym.data.tasks.harbor.prepare_settings.resolve_sandbox_config", lambda name: provider
+        )
         monkeypatch.setattr(cli_eval, "resolve_sandbox_config", lambda name: provider)
+        monkeypatch.setattr(
+            "nemo_gym.data.tasks.harbor.prepare_settings.resolve_sandbox_config", lambda name: provider
+        )
         monkeypatch.delenv("M22_UNSET_KEY", raising=False)
         return dotenv, provider
 
@@ -4259,6 +4366,9 @@ class TestComposeVolumeSourcesAtPrepare:
             "          password: ${gitlab_registry_password}\n"
         )
         monkeypatch.setattr(cli_eval, "resolve_sandbox_config", lambda name: provider)
+        monkeypatch.setattr(
+            "nemo_gym.data.tasks.harbor.prepare_settings.resolve_sandbox_config", lambda name: provider
+        )
 
         from nemo_gym.cli.eval import registry_credentials_from_overrides
 
@@ -4582,6 +4692,7 @@ class TestTrainingMetadata:
         [
             {"defaults": {"num_repeats": 4}},
             {"domain": "coding"},
+            {"name": "ds_v2"},
             {"verified": True},
             {"allowed_agents": ["hermes_agent"]},
             {"license": "MIT"},
@@ -4603,6 +4714,80 @@ class TestTrainingMetadata:
         )
         assert shaping.shapes_tasks and task_digest("f" * 64, shaping, "a") != "f" * 64
         assert task_digest("f" * 64, with_repeats, "a") == task_digest("f" * 64, shaping, "a")
+
+    def test_explicit_dataset_identity_preserves_task_routing(self, tmp_path):
+        from nemo_gym.data.tasks.harbor.dataset_config import GymDatasetConfig
+
+        folder = tmp_path / "ds"
+        write_task(folder / "a")
+        (folder / "dataset.toml").write_text('[gym]\nname = "ds_v2"\n')
+        for target in (folder, folder / "a"):
+            prepared = prepare_target(str(target), output_root=tmp_path / "out" / target.name)
+            assert prepared.taskset == target.name
+            assert prepared.task_source == "ds_v2"
+            row = json.loads(prepared.rows_path.read_text().splitlines()[0])
+            assert row[TASK_SOURCE_KEY] == "ds_v2"
+            assert row["task_id"] == {"taskset": target.name, "task_id": "a"}
+            entry = dataset_entry(prepared.taskset, prepared.rows_path, prepared.dataset)
+            assert entry["name"] == "ds_v2"
+        assert dataset_entry("ds", tmp_path / "rows.jsonl", GymDatasetConfig())["name"] == "ds"
+
+    @pytest.mark.parametrize("dataset_name", ["ds", "ds_v2"])
+    @pytest.mark.parametrize("consumer", ["collation", "pairing"])
+    def test_dataset_identity_preserves_schema_and_agent_restrictions(self, tmp_path, dataset_name, consumer):
+        from omegaconf import OmegaConf
+
+        from nemo_gym.config.global_config import GlobalConfigDictParser
+        from nemo_gym.data.dataset_preparation import TrainDataProcessor, TrainDataProcessorConfig
+        from nemo_gym.data.tasks.harbor.dataset_config import GymDatasetConfig
+        from nemo_gym.rollouts.rollout_collection import RolloutCollectionHelper
+
+        folder = tmp_path / "ds"
+        task_path = write_task(folder / "a")
+        (folder / "task_data.py").write_text(
+            "from pydantic import BaseModel\nclass TaskData(BaseModel):\n    question: str\n    answer: str\n"
+        )
+        (task_path / "task_data.json").write_text(json.dumps({"question": "q", "answer": "a"}))
+        tasks = [load_task(task_path)]
+        rows_path = tmp_path / "rows.jsonl"
+        rows = write_rows(tasks, "ds", rows_path, task_source=dataset_name)
+        config = run_config(
+            taskset="ds",
+            folder=folder,
+            tasks=tasks,
+            rows_path=rows_path,
+            agent_instance_name="hermes_agent",
+            agent_impl="hermes_agent",
+            dataset=GymDatasetConfig(name=dataset_name, license="MIT", allowed_agents=["hermes_agent"]),
+        )
+        for name, kind, impl in (
+            ("harbor_ds_agent", "responses_api_agents", "hermes_agent"),
+            ("harbor_ds_environment", "environment_servers", "harbor"),
+        ):
+            config[name].pop("_inherit_from")
+            config[name][kind][impl]["entrypoint"] = "app.py"
+        config = GlobalConfigDictParser().parse_no_environment(OmegaConf.create(config))
+
+        if consumer == "collation":
+            processor = TrainDataProcessor()
+            settings = TrainDataProcessorConfig(output_dirpath=str(tmp_path / "out"), mode="train_preparation")
+            instances = processor.load_and_validate_server_instance_configs(settings, config)
+            paths = processor._collate_samples_single_type(
+                "validation", instances, task_data_validation="error", output_dir=tmp_path / "prepared"
+            )
+            assert len(paths) == 1
+            row = json.loads(paths[0].read_text())
+            assert row["task_source"] == dataset_name
+            assert row["task_id"] == {"taskset": "ds", "task_id": "a"}
+            assert row["task_input"]["task_data"]["question"] == "q"
+            assert row["task_input"]["task_data"]["answer"] == "a"
+        else:
+            paired = [rows[0] | {"agent_ref": {"name": "harbor_ds_agent"}}]
+            RolloutCollectionHelper._validate_agent_pairings(paired, config)
+            config["other_agent"] = {"responses_api_agents": {"codex_agent": {}}}
+            paired[0]["agent_ref"]["name"] = "other_agent"
+            with pytest.raises(ValueError, match=f"dataset '{dataset_name}' admits only: hermes_agent"):
+                RolloutCollectionHelper._validate_agent_pairings(paired, config)
 
     def test_prepare_refuses_a_harness_the_dataset_does_not_admit(self, tmp_path):
         folder = tmp_path / "ds"

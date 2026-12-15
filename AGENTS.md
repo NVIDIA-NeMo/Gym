@@ -29,13 +29,13 @@ error messages, test names, docs, commit messages, and PR text.
 - `fern/versions/latest/pages/about/concepts/key-terminology.mdx` is the source of truth. Use its terms in every
   section, not only Sessions, and never use a term its **Not** column rejects. Its "Other features" list names the few
   features that keep a word in their own sense.
-- When a change introduces a concept, add it to the glossary in the same PR: the term, a one-sentence definition, and
-  any synonyms to reject. Before naming it, grep `nemo_gym/` and the docs for an existing term for the same concept,
-  and reuse it.
+- Before naming a concept, grep `nemo_gym/` and the docs for an existing term for the same concept, and reuse it.
+  Keep the glossary selective: add an entry only when the PR author or a maintainer asks for one, not for every new
+  concept.
 - Do not reuse an existing name for different behavior. Two operations share a name only when they behave the same;
   for example, token capture's retire, delete, and fence mean the same thing in every store that offers them.
 - Renaming a public name is an API change: keep the old name working with a deprecation warning
-  (`nemo_gym/_moved_paths.py` for modules and names), and update the glossary.
+  (`nemo_gym/_moved_paths.py` for modules and names), and update the glossary if it lists the name.
 - Spell out Gym components: resources server, agent server, model server, environment server. Never "resource server",
   "env server", or invented abbreviations such as "RS". Established names (HTTP, JSON, MCP, GPU) and abbreviations the
   glossary lists are fine. Code identifiers and command names stay verbatim.
@@ -220,7 +220,9 @@ Servers and agent harnesses run tasks in remote sandboxes through `nemo_gym.sand
   means the sandbox did not report a process exit code. Treat `stdout`/`stderr` as optional (`result.stdout or ""`).
 - **Separate infrastructure failures from task failures.** When verification is inconclusive (sandbox start, exec,
   or provider error), retry on a fresh sandbox a bounded, configurable number of times
-  (`inconclusive_verification_retries`), and report `evaluation_completed=False` instead of a silent reward of 0.
+  (`inconclusive_verification_retries`). When no grade is possible, report a typed ungraded failure, or return a
+  verification result with `mask_sample: true` and a `failure_kind`. Only `mask_sample` excludes a result from the
+  score. A row with `evaluation_completed: false` alone still counts. Keep genuine wrong answers as unmasked zeros.
 
 ## Common Commands for Building & Testing Environments
 

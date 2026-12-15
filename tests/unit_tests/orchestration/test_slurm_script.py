@@ -2971,7 +2971,7 @@ def _traced_script(tmp_path, services, pools, policy="policy"):
     return build_sbatch_script(config, "b", config.driver.benchmarks["b"], config.compute["hsg"], tmp_path / "b")
 
 
-_TRACES_FLAG = "--otlp-traces-endpoint http://localhost:4318/v1/traces"
+_TRACES_FLAG = "--otlp-traces-endpoint http://localhost:${GYM_OTEL_HTTP_PORT}/v1/traces"
 _UNPINNED_JUDGE = {"type": "vllm", "container": "img", "model": "/j", "port": 9000}
 
 
@@ -3008,7 +3008,8 @@ def test_vllm_traces_skip_multi_node_ray_serve_but_trace_single_node_ray_serve(t
     assert _TRACES_FLAG not in _step(
         _traced_script(tmp_path, {"policy": {**serve, "number_of_instances": 2}}, two_nodes), "policy"
     )
-    assert _TRACES_FLAG in _step(_traced_script(tmp_path, {"policy": serve}, one_node), "policy")
+    # The gateway's command is double-quoted with its variables escaped; the gateway expands the port itself.
+    assert _TRACES_FLAG.replace("$", "\\$") in _step(_traced_script(tmp_path, {"policy": serve}, one_node), "policy")
 
 
 def test_a_pinned_service_on_a_later_pool_is_probed_where_it_runs(tmp_path):
@@ -3025,7 +3026,7 @@ def test_a_ray_head_is_probed_beside_a_non_zero_driver_node(tmp_path):
 
 def test_the_collector_is_probed_beside_a_non_zero_driver_node(tmp_path):
     script = _driver_on_aux(tmp_path, {})
-    assert "Waiting for otel_collector at http://${gym_nodes[1]}:4319" in script
+    assert "Waiting for otel_collector at http://${gym_nodes[1]}:${GYM_OTEL_HEALTH_PORT}" in script
 
 
 def test_the_collector_is_stopped_on_its_own_node_beside_a_non_zero_driver_node(tmp_path):
@@ -3442,7 +3443,11 @@ def test_one_task_exiting_ends_its_service_step_and_the_driver_step_is_unchanged
     script = _driver_on_aux(tmp_path, {"ray": _RAY_WITH_PROBE})
     steps = [line for line in script.splitlines() if "srun --overlap" in line]
     driver_steps = [line for line in steps if "logs/driver-" in line]
-    collector_steps = [line for line in steps if "logs/otel_collector-" in line or " pkill -TERM " in line]
+    collector_steps = [
+        line
+        for line in steps
+        if "logs/otel_collector-" in line or " pkill -TERM " in line or line.lstrip().startswith("GYM_OTEL_PORT_BASE=")
+    ]
     service_steps = [line for line in steps if line not in driver_steps and line not in collector_steps]
 
     assert service_steps and driver_steps

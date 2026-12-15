@@ -27,10 +27,11 @@ from multidict import CIMultiDict, CIMultiDictProxy
 from yarl import URL
 
 import nemo_gym
-from nemo_gym.agents import SandboxCommand, SandboxPythonRuntime, SandboxSession
+from nemo_gym.agents import AgentSeedRejectedError, SandboxCommand, SandboxPythonRuntime, SandboxSession
 from nemo_gym.core import FailureHeader, RequestFailureLog, rebuild_failure
 from nemo_gym.sandbox import read_text, upload_bytes, upload_text
 from nemo_gym.server_runtime import BorrowedSandbox
+from responses_api_agents.simple_agent.python_tool import PythonToolConfig, PythonToolSpec
 
 
 # The loop's import closure: these distributions and their dependencies, at this server's versions. A unit test
@@ -57,7 +58,48 @@ RUNTIME = SandboxPythonRuntime(
     import_check="import aiohttp, fastapi, hydra, omegaconf, openai, pydantic, uvicorn",
 )
 # The Simple Agent files the runner imports; the rest of nemo_gym comes from this server's own package.
-_AGENT_FILES = ("__init__.py", "app.py", "sandbox.py", "sandbox_runner.py")
+_AGENT_FILES = (
+    "__init__.py",
+    "app.py",
+    "python_tool.py",
+    "python_tool_client.py",
+    "python_tool_worker.py",
+    "sandbox.py",
+    "sandbox_runner.py",
+)
+
+
+def python_tool_runtime(config: PythonToolConfig) -> SandboxPythonRuntime | None:
+    """A Python tool's own runtime in the sandbox, or None for a tool without requirements, which runs on the loop's.
+
+    The requirements carry their own pins; the tool does not take this server's versions, which may differ.
+    """
+    if not config.requirements:
+        return None
+    return SandboxPythonRuntime(
+        harness="simple_agent_python_tool",
+        requirements=tuple(config.requirements),
+        import_check="import sys",
+        constraints=(),
+    )
+
+
+# EX_CONFIG distinguishes an import error from a killed or unavailable interpreter.
+_PRELOAD_CONFIG_ERROR = 78
+
+
+def _import_check(config: PythonToolConfig) -> str:
+    return (
+        "import builtins, importlib, sys\n"
+        f"for name in {config.builtins or []!r}:\n"
+        "    if not hasattr(builtins, name):\n"
+        "        print(f'missing builtin {name!r}', file=sys.stderr)\n"
+        f"        sys.exit({_PRELOAD_CONFIG_ERROR})\n"
+        "try:\n"
+        f"    for module in {sorted(set(config.preload.values()))!r}:\n        importlib.import_module(module)\n"
+        "except ImportError as error:\n    print(error, file=sys.stderr)\n"
+        f"    sys.exit({_PRELOAD_CONFIG_ERROR})"
+    )
 
 
 @functools.cache
@@ -165,6 +207,36 @@ class SandboxLoop:
         )
         _check(checked, "import the agent loop")
 
+    async def install_python_tools(
+        self, tools: dict[str, PythonToolConfig], *, timeout: float
+    ) -> dict[str, PythonToolSpec]:
+        """Install each Python tool's runtime unless the sandbox has it, check that it imports the tool's preloaded
+        modules, and return where each tool's files are. Call it after ``install``, which unpacks the worker."""
+        specs: dict[str, PythonToolSpec] = {}
+        sandbox = self.session.sandbox
+        for name, config in tools.items():
+            runtime = python_tool_runtime(config)
+            if runtime is not None and not await runtime.is_installed(sandbox):
+                await runtime.install(sandbox, timeout_s=timeout)
+            python = runtime.python if runtime is not None else RUNTIME.python
+            checked = await sandbox.exec(
+                f"{quote(python)} -I -c {quote(_import_check(config))}", cwd="/", timeout_s=min(timeout, 300)
+            )
+            if checked.error_type is None and checked.return_code == _PRELOAD_CONFIG_ERROR:
+                # Missing builtins or modules make the tool unusable on every attempt.
+                detail = (checked.stderr or checked.stdout or "").strip()[-2000:]
+                raise AgentSeedRejectedError(
+                    f"Python tool {name!r} cannot load its configuration in the sandbox: {detail}"
+                )
+            _check(checked, f"check the configuration of Python tool {name!r}")
+            specs[name] = PythonToolSpec(
+                config=config,
+                python=python,
+                worker=str(Path(self.runner_path).with_name("python_tool_worker.py")),
+                workdir=self.session.workdir,
+            )
+        return specs
+
     async def run(self, payload: dict[str, Any], *, timeout: float, close_timeout: float) -> dict[str, Any]:
         """Run the agent loop once with ``payload`` and return what it wrote; raise what the loop raised."""
         # begin_activation resets the preceding supervisor. Let that activation collect its output first.
@@ -187,7 +259,10 @@ class SandboxLoop:
             prepared = await self.session.sandbox.exec(f"mkdir -p {quote(session_dir)}", cwd="/", timeout_s=30)
             _check(prepared, "prepare the activation directory")
             await upload_text(self.session.sandbox, path=input_path, text=json.dumps(payload))
-            return SandboxCommand(argv=[RUNTIME.python, "-E", "-s", self.runner_path, input_path, output_path])
+            return SandboxCommand(
+                argv=[RUNTIME.python, "-E", "-s", self.runner_path, input_path, output_path],
+                subreaper_python=RUNTIME.python if payload.get("python_tools") else None,
+            )
 
         async def collect() -> dict[str, Any]:
             try:

@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import asyncio
+import json
 import sys
 import types
 from pathlib import Path
@@ -51,10 +52,22 @@ from resources_servers.competitive_coding_challenges.app import (
     CompetitiveCodingChallengesResourcesServerConfig,
     CompetitiveCodingChallengesVerifyRequest,
 )
-from resources_servers.competitive_coding_challenges.ccc_eval import GRADED_ANSWER_KEY
+from resources_servers.competitive_coding_challenges.ccc_eval import GRADED_ANSWER_KEY, CCCEvaluator
+from resources_servers.competitive_coding_challenges.sandbox_evaluator import evaluate_in_sandbox
+from resources_servers.competitive_coding_challenges.split_problem_metadata import split_problem_metadata
+from resources_servers.competitive_coding_challenges.tests.test_sandbox_evaluator import (
+    _TOY_COMPILE,
+    _TOY_RUN,
+    _toy_metadata,
+)
+
+
+SANDBOX_TARGET = ({"docker": {}}, {"nemo_gym_server": "competitive_coding_challenges"})
 
 
 def _make_server(**config_overrides) -> CompetitiveCodingChallengesResourcesServer:
+    config_overrides.setdefault("sandbox_provider", "sandbox")
+    config_overrides.setdefault("sandbox_config", {"image": "ccc-verifier:test", "resources": {"cpu": 8}})
     config = CompetitiveCodingChallengesResourcesServerConfig(
         host="0.0.0.0",
         port=8080,
@@ -62,10 +75,13 @@ def _make_server(**config_overrides) -> CompetitiveCodingChallengesResourcesServ
         name="competitive_coding_challenges",
         **config_overrides,
     )
-    return CompetitiveCodingChallengesResourcesServer(
+    server = CompetitiveCodingChallengesResourcesServer(
         config=config,
         server_client=MagicMock(spec=ServerClient),
     )
+    # Skip global-config resolution of the `sandbox` block.
+    server._sandbox_target = SANDBOX_TARGET
+    return server
 
 
 def _make_verify_request(
@@ -118,7 +134,6 @@ def server() -> CompetitiveCodingChallengesResourcesServer:
 
 def test_sanity(server: CompetitiveCodingChallengesResourcesServer) -> None:
     assert server.config.name == "competitive_coding_challenges"
-    assert server.config.local_compile_dir == "/tmp/nemo-gym-compile"
 
 
 def test_setup_webserver_initializes_evaluator(server: CompetitiveCodingChallengesResourcesServer) -> None:
@@ -130,8 +145,6 @@ def test_setup_webserver_initializes_evaluator(server: CompetitiveCodingChalleng
             "test_file": server.config.test_file,
             "test_batch_size": server.config.test_batch_size,
             "time_scale": server.config.time_scale,
-            "shared_dir": server.config.shared_dir,
-            "local_compile_dir": server.config.local_compile_dir,
             "run_all_tests": False,
             "grade_all_subtasks": False,
             "partial_credit": False,
@@ -140,19 +153,6 @@ def test_setup_webserver_initializes_evaluator(server: CompetitiveCodingChalleng
     )
     assert app is not None
     assert server._evaluator is evaluator_cls.return_value
-
-
-def test_setup_webserver_warns_when_shared_dir_is_tmp(
-    server: CompetitiveCodingChallengesResourcesServer, caplog: pytest.LogCaptureFixture
-) -> None:
-    with (
-        caplog.at_level("WARNING", logger="resources_servers.competitive_coding_challenges.app"),
-        patch("resources_servers.competitive_coding_challenges.app.CCCEvaluator"),
-    ):
-        server.setup_webserver()
-
-    assert "CCC shared_dir is /tmp" in caplog.text
-    assert "Set CCC_SHARED_TEMP_DIR to a path mounted into both containers" in caplog.text
 
 
 def test_setup_webserver_resolves_a_benchmark_test_file_from_the_gym_root(
@@ -181,21 +181,13 @@ def test_setup_webserver_keeps_a_test_file_found_from_the_server_dir(
     assert evaluator_cls.call_args.kwargs["config"]["test_file"] == "data/test_metadata.jsonl"
 
 
-def test_setup_webserver_allows_disabling_local_compile_staging() -> None:
-    server = _make_server(local_compile_dir=None)
-    with patch("resources_servers.competitive_coding_challenges.app.CCCEvaluator") as evaluator_cls:
-        server.setup_webserver()
-
-    assert evaluator_cls.call_args.kwargs["config"]["local_compile_dir"] is None
-
-
 @pytest.mark.asyncio
 async def test_verify_passes_competition_context_and_defaults_name(
     server: CompetitiveCodingChallengesResourcesServer,
 ) -> None:
     request = _make_verify_request()
     evaluator = MagicMock()
-    evaluator.eval_single = AsyncMock(
+    server._evaluate_in_sandbox = AsyncMock(
         return_value={
             "test_case_results": {
                 "samples": {
@@ -223,7 +215,7 @@ async def test_verify_passes_competition_context_and_defaults_name(
 
     assert response.reward == 1.0
     assert response.name == "prob-1"
-    evaluator.eval_single.assert_awaited_once_with(
+    server._evaluate_in_sandbox.assert_awaited_once_with(
         {
             "competition_id": "comp-1",
             "name": "prob-1",
@@ -240,7 +232,7 @@ async def test_verify_partial_subtask_score_returns_zero_reward() -> None:
     server = _make_server()
     request = _make_verify_request(subtask="sub1")
     evaluator = MagicMock()
-    evaluator.eval_single = AsyncMock(
+    server._evaluate_in_sandbox = AsyncMock(
         return_value={
             "test_case_results": {
                 "sub1": {
@@ -274,7 +266,7 @@ async def test_verify_full_problem_reward_requires_all_subtasks() -> None:
     server = _make_server()
     request = _make_verify_request(subtask=None)
     evaluator = MagicMock()
-    evaluator.eval_single = AsyncMock(
+    server._evaluate_in_sandbox = AsyncMock(
         return_value={
             "test_case_results": {
                 "sub1": {
@@ -325,7 +317,7 @@ async def test_verify_fraction_reward_counts_unique_passed_tests() -> None:
     server = _make_server(reward_mode="fraction")
     request = _make_verify_request(subtask=None)
     evaluator = MagicMock()
-    evaluator.eval_single = AsyncMock(
+    server._evaluate_in_sandbox = AsyncMock(
         return_value={
             "test_case_results": {
                 "sub1": {
@@ -357,7 +349,7 @@ async def test_verify_returns_error_details_when_evaluator_fails(
 ) -> None:
     request = _make_verify_request()
     evaluator = MagicMock()
-    evaluator.eval_single = AsyncMock(side_effect=RuntimeError("boom"))
+    server._evaluate_in_sandbox = AsyncMock(side_effect=RuntimeError("boom"))
     server._evaluator = evaluator
 
     response = await server.verify(request)
@@ -374,7 +366,7 @@ async def test_verify_emits_the_extracted_code_that_aggregation_reads() -> None:
     # compute_metrics counts a missing `extracted_code` as no_answer, so verify must emit it for submitted code.
     server = _make_server()
     evaluator = MagicMock()
-    evaluator.eval_single = AsyncMock(return_value={"test_case_results": {}})
+    server._evaluate_in_sandbox = AsyncMock(return_value={"test_case_results": {}})
     server._evaluator = evaluator
 
     response = await server.verify(_make_verify_request())
@@ -389,7 +381,7 @@ async def test_verify_overwrites_extracted_code_already_on_the_request() -> None
     # The request model allows extra fields; one carrying `extracted_code` must not collide with the computed value.
     server = _make_server()
     evaluator = MagicMock()
-    evaluator.eval_single = AsyncMock(return_value={"test_case_results": {}})
+    server._evaluate_in_sandbox = AsyncMock(return_value={"test_case_results": {}})
     server._evaluator = evaluator
     request = CompetitiveCodingChallengesVerifyRequest.model_validate(
         {**_make_verify_request().model_dump(), "extracted_code": "stale"}
@@ -404,7 +396,7 @@ async def test_verify_overwrites_extracted_code_already_on_the_request() -> None
 async def test_verify_reports_an_empty_answer_as_no_answer() -> None:
     server = _make_server()
     evaluator = MagicMock()
-    evaluator.eval_single = AsyncMock(return_value={"test_case_results": {}})
+    server._evaluate_in_sandbox = AsyncMock(return_value={"test_case_results": {}})
     server._evaluator = evaluator
 
     response = await server.verify(_make_verify_request(text=""))
@@ -417,7 +409,7 @@ async def test_verify_reports_an_empty_answer_as_no_answer() -> None:
 async def test_verify_reports_an_empty_code_block_as_no_answer() -> None:
     server = _make_server()
     evaluator = MagicMock()
-    evaluator.eval_single = AsyncMock(return_value={"test_case_results": {}})
+    server._evaluate_in_sandbox = AsyncMock(return_value={"test_case_results": {}})
     server._evaluator = evaluator
 
     response = await server.verify(_make_verify_request(text="Here it is:\n```cpp\n  \n```"))
@@ -432,7 +424,7 @@ async def test_verify_votes_on_the_answer_the_evaluator_graded() -> None:
     # identical answers wrapped in different explanations (review on #5336).
     server = _make_server()
     evaluator = MagicMock()
-    evaluator.eval_single = AsyncMock(
+    server._evaluate_in_sandbox = AsyncMock(
         side_effect=lambda _entry: {"test_case_results": {}, GRADED_ANSWER_KEY: "MOVE\n"}
     )
     server._evaluator = evaluator
@@ -444,43 +436,76 @@ async def test_verify_votes_on_the_answer_the_evaluator_graded() -> None:
     assert all(GRADED_ANSWER_KEY not in r["details"] for r in responses)
 
 
-@pytest.mark.asyncio
-async def test_verify_scores_generated_text_that_cannot_be_encoded() -> None:
-    # A lone surrogate in the model's code comes from the model, so masking it would remove its penalty.
-    server = _make_server()
-    evaluator = MagicMock()
-    evaluator.eval_single = AsyncMock(side_effect=lambda _entry: "\ud800".encode("utf-8"))
-    server._evaluator = evaluator
+def _make_local_server(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[CompetitiveCodingChallengesResourcesServer, AsyncMock]:
+    """A server that grades the toy problem with the real runner and evaluator in the unisolated `local` provider.
 
-    response = await server.verify(_make_verify_request())
+    Also returns the sandbox dispatch, which records each verification that started a sandbox.
+    """
+    test_file = tmp_path / "metadata.json"
+    test_file.write_text(json.dumps(_toy_metadata(_TOY_COMPILE, _TOY_RUN)))
+    split_problem_metadata(str(test_file), tmp_path / "problems")
+    server = _make_server(
+        sandbox_config={
+            "image": "ccc-verifier:test",
+            "resources": {"cpu": 8},
+            "python": sys.executable,
+            "problem_data_dir": str(tmp_path / "problems"),
+        }
+    )
+    server._sandbox_target = ({"local": {}}, {})
+    server._evaluator = CCCEvaluator(
+        config={
+            "test_file": str(test_file),
+            "test_batch_size": 2,
+            "time_scale": 1.0,
+            "run_all_tests": False,
+            "grade_all_subtasks": False,
+            "partial_credit": False,
+        }
+    )
+
+    async def _grade_in_tmp_path(entry: dict, **kwargs) -> dict:
+        return await evaluate_in_sandbox(entry, **kwargs, work_dir=str(tmp_path / "work"))
+
+    dispatch = AsyncMock(side_effect=_grade_in_tmp_path)
+    monkeypatch.setattr(ccc_app, "evaluate_in_sandbox", dispatch)
+    return server, dispatch
+
+
+def _make_toy_request(text: str) -> CompetitiveCodingChallengesVerifyRequest:
+    return _make_verify_request(text=text, competition_id="comp", problem_id="toy", subtask="01-a", subtask_score=5.0)
+
+
+@pytest.mark.asyncio
+async def test_verify_scores_code_that_cannot_be_encoded_as_zero(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A lone surrogate in the model's code comes from the model, so masking it would remove its penalty.
+    server, dispatch = _make_local_server(tmp_path, monkeypatch)
+
+    response = await server.verify(_make_toy_request("```cpp\n// answer=5 answer=30 \ud800\n```"))
 
     assert response.reward == 0.0
     assert response.mask_sample is False
     assert response.failure_kind is None
     assert "surrogates not allowed" in response.details["error"]
+    dispatch.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_verify_masks_a_sandbox_infra_error() -> None:
-    server = _make_server()
-    evaluator = MagicMock()
-    evaluator.eval_single = AsyncMock(
-        return_value={
-            "test_case_results": {"samples": {"score": 0.0, "outputs": [{"compile_success": False, "score": 0.0}]}},
-            "infra_error": "sandbox cannot see the shared work dir",
-        }
-    )
-    evaluator.get_problem_metadata.return_value = {
-        "subtasks": {"samples": {"score": 1.0, "aggregation": "min", "test_names": ["t1"]}}
-    }
-    server._evaluator = evaluator
+async def test_verify_grades_the_code_when_only_text_outside_it_cannot_be_encoded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server, dispatch = _make_local_server(tmp_path, monkeypatch)
 
-    response = await server.verify(_make_verify_request())
+    response = await server.verify(_make_toy_request("Pl\ud800an:\n```cpp\n// answer=5 answer=30\n```"))
 
-    assert response.reward == 0.0
-    assert response.mask_sample is True
-    assert response.failure_kind == "provider_unavailable"
-    assert response.failure_reason == "sandbox cannot see the shared work dir"
+    assert response.reward == 1.0
+    assert response.mask_sample is False
+    assert response.details["test_case_results"]["01-a"]["score"] == 5.0
+    dispatch.assert_awaited_once()
 
 
 # ---------------------------------------------------------------------------
@@ -676,7 +701,7 @@ class TestGetKeyMetrics:
 
 
 class TestSandboxPath:
-    """verify() wiring for sandbox_provider; the sandbox path itself is covered in test_sandbox_evaluator.py."""
+    """verify() wiring for the provider sandbox; the sandbox path itself is covered in test_sandbox_evaluator.py."""
 
     _EVALUATOR_CONFIG = {
         "test_batch_size": 4,
@@ -687,43 +712,42 @@ class TestSandboxPath:
     }
 
     def _sandbox_server(self) -> CompetitiveCodingChallengesResourcesServer:
-        server = _make_server(
-            sandbox_provider="sandbox",
-            sandbox_config={"image": "ccc-verifier:test", "resources": {"cpu": 8}},
-            test_batch_size=4,
-        )
-        # Skip global-config resolution; evaluate_in_sandbox is replaced in these tests.
-        server._sandbox_target = ({"local": {}}, {"nemo_gym_server": "competitive_coding_challenges"})
+        server = _make_server()
         evaluator = MagicMock()
         evaluator.load_metadata = AsyncMock()
         evaluator.config = {**self._EVALUATOR_CONFIG, "test_file": "metadata.json"}
         server._evaluator = evaluator
         return server
 
+    def test_sandbox_provider_is_required(self) -> None:
+        with pytest.raises(ValueError, match="sandbox_provider"):
+            CompetitiveCodingChallengesResourcesServerConfig(
+                host="0.0.0.0",
+                port=8080,
+                entrypoint="",
+                name="competitive_coding_challenges",
+                sandbox_config={"image": "x", "resources": {"cpu": 8}},
+            )
+
     def test_sandbox_provider_requires_image(self) -> None:
         with pytest.raises(ValueError, match="sandbox_config.image is required"):
-            _make_server(sandbox_provider="sandbox")
+            _make_server(sandbox_config={"resources": {"cpu": 8}})
 
     def test_sandbox_provider_requires_cpu(self) -> None:
         with pytest.raises(ValueError, match="sandbox_config.resources.cpu is required"):
-            _make_server(sandbox_provider="sandbox", sandbox_config={"image": "x"}, test_batch_size=4)
+            _make_server(sandbox_config={"image": "x"})
 
     def test_setup_fails_for_an_unknown_sandbox_provider(self, monkeypatch) -> None:
         # verify() would otherwise score every sample 0.0 unmasked: the error is not a SandboxVerificationError.
         monkeypatch.setattr(ccc_app, "get_global_config_dict", lambda: {})
-        server = _make_server(
-            sandbox_provider={"opensandboxx": {}},
-            sandbox_config={"image": "x", "resources": {"cpu": 8}},
-            test_batch_size=4,
-        )
+        server = _make_server(sandbox_provider={"opensandboxx": {}})
+        server._sandbox_target = None
         with pytest.raises(ValueError, match="Unknown sandbox provider"):
             server.setup_webserver()
 
     def test_test_batch_size_must_fit_the_sandbox_cpus(self) -> None:
         with pytest.raises(ValueError, match="must not exceed sandbox_config.resources.cpu"):
-            _make_server(
-                sandbox_provider="sandbox", sandbox_config={"image": "x", "resources": {"cpu": 4}}, test_batch_size=32
-            )
+            _make_server(sandbox_config={"image": "x", "resources": {"cpu": 4}}, test_batch_size=32)
 
     async def test_sandbox_results_are_scored(self, monkeypatch) -> None:
         calls = []

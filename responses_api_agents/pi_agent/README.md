@@ -306,9 +306,15 @@ benchmarks that grade such a harness:
   events without the streaming deltas (`pi.txt`, written when the run is collected), its stderr
   (`pi_stderr.txt`) and, with `log_requests`,
   every model request without its conversation (`pi-requests.jsonl`; the first in full in
-  `pi-requests.first.json`)
+  `pi-requests.first.json`). For the directories that the setting accepts, see
+  [Keep harness records in a sandbox log directory](../../fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx#keep-harness-records-in-a-sandbox-log-directory).
 - `raise_oom_score_adj`: make Pi and its tools the memory-cgroup OOM killer's preferred victims
   (`oom_score_adj` 1000, or 0 when the sandbox starts below zero)
+- `report_agent_sandbox_oom`: return a `failed` response of the failure kind `provider_oom_killed` for a
+  run whose whole sandbox the provider reports killed at its memory limit while Pi ran, so that the
+  Environment Server's `agent_outcome_policy` decides the episode. By default the provider's failure is
+  raised as the run's error, and the episode is not verified. See
+  [Report a sandbox killed at its memory limit](../../fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx#report-a-sandbox-killed-at-its-memory-limit).
 - `verify_after_agent_error`: return a failed run (nonzero or signalled exit, a terminal error, no terminal
   assistant result) as a gradable `failed` response (`incomplete` at the deadline; the error is in
   `metadata.graded_agent_error`), as Harbor grades after any agent exit, when cleanup is confirmed, the
@@ -326,7 +332,12 @@ the adapter copies back (`events_exclude`). Pi's raw stdout in the session direc
 ## Results and limits
 
 Responses retain thinking text, tool calls/results, and Pi-reported usage, including cached
-input tokens. Model limits and timeouts preserve gradable partial work after successful agent close.
+input tokens and the summary call of each compaction, which Pi reports when the compaction ends. Model limits and
+timeouts preserve gradable partial work after successful agent close. Such a run is returned `incomplete` with the
+limit as its cause in `metadata.ng_agent_outcome`: `agent_timeout` when `timeout` stopped a run that was still
+working, `model_context_limit` when the context window ended it (a model request above the window, or a last reply
+cut below `max_output_tokens`, since Pi asks for fewer output tokens when the window leaves less room), and
+`model_output_limit` when the last reply stopped at `max_output_tokens`.
 Reported provider errors retain partial output and a classified cause for the Environment Server to decide grading and episode retries; independent runtime failures remain execution errors;
 they must not be reported as incorrect solutions. When Pi's overflow recovery, including its recovery of a `length`
 reply cut below the output cap, fails on its compaction call, the run is reported as a provider error with an

@@ -33,7 +33,8 @@ from resources_servers.swebench.testing.checkpoint_conformance import (
 
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 SESSION_ID = "rs-1"
-SEED_HEAD = "5eed5eed"
+# A full object name: scale_swe refuses a seed whose HEAD names anything else.
+SEED_HEAD = "5eed5eed5eed5eed5eed5eed5eed5eed5eed5eed"  # pragma: allowlist secret
 AGENT_SECTION = "diff --git a/src.py b/src.py\n--- a/src.py\n+++ b/src.py\n@@ -1 +1 @@\n-bug\n+fix\n"
 PRISTINE_SECTION = (
     "diff --git a/notes.txt b/notes.txt\nnew file mode 100644\n--- /dev/null\n+++ b/notes.txt\n@@ -0,0 +1 @@\n+x\n"
@@ -120,8 +121,10 @@ async def check_repo_task_checkpoints(
     monkeypatch.setattr(app, "resolve_provider_metadata", lambda *_: {})
     # The timings in a verify reply are the only part two gradings of one patch do not share.
     monkeypatch.setattr(app, "time", lambda: 0.0)
+    # With the start marker where a server has one: scale_swe takes a run that never printed it for no verdict.
+    test_output = f"{getattr(verification, 'TEST_OUTPUT_BEGIN', '')}\nok"
     passing = verification.VerificationResult(
-        completed=True, resolved=True, patch_applied=True, test_results={}, test_output="ok", error=None
+        completed=True, resolved=True, patch_applied=True, test_results={}, test_output=test_output, error=None
     )
     grade = AsyncMock(return_value=passing)
     monkeypatch.setattr(app, "run_verification", grade)
