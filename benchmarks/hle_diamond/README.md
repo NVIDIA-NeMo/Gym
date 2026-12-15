@@ -67,12 +67,14 @@ under `hle_diamond/<preset>`.
 agents declare the dataset; `opencode2_hle_tools` extends `opencode_hle_tools` without redeclaring it and is not.
 
 **Catalog entries and tasksets.** Rollout collection stamps a preset's taskset on every result, and results
-under one taskset are compared as one measurement: the same rows, the same tools and the same judge. Only the
-harness may differ: the agent and the prompt layout it takes. HLE-Diamond gives the model no tools, so a preset
-whose harness lets the model run code in its sandbox (OpenCode or Pi) measures something else, and so does one
-that grants other tools. Each runs another catalog entry, nested under the one it extends; within an entry,
-OpenCode and Pi share the taskset although their built-in tools differ. A budget HLE-Diamond does not set, such
-as the sandboxed presets' 14,400 s, goes with the harness and never splits a taskset on its own:
+under one taskset are compared as one measurement. A variant gets its own taskset when HLE-Diamond reports it as a
+separate number: the full set against the 728-question text subset, and runs with tools against the published
+no-tools setting. Presets that share a taskset run the same rows; the harness, the tools within the with-tools
+protocol and the judge may differ, and the run's resolved config and provenance record them. A preset whose harness
+lets the model run code in its sandbox (OpenCode or Pi) gives the model tools HLE-Diamond does not, so it runs a
+with-tools entry nested under the one it extends. The text subset's with-tools runs are still split by tools into
+three entries. A budget HLE-Diamond does not set, such as the sandboxed presets' 14,400 s, goes with the harness and
+never splits a taskset on its own:
 
 | Catalog entry (taskset) | Rows | Tools the model gets | Presets |
 | --- | --- | --- | --- |
@@ -81,14 +83,14 @@ as the sandboxed presets' 14,400 s, goes with the harness and never splits a tas
 | `hle_diamond/text/code_execution` | 728 | the harness's offline sandbox, where it can run code | `opencode` (the entry's config), `pi` |
 | `hle_diamond/text/tavily_search` | 728 | the sandbox and Tavily search and page tools | `opencode_search` (the entry's config), `pi_search`, `opencode_reference` |
 | `hle_diamond/text/with_tools` | 728 | the sandbox and upstream's `web_search` and `web_fetch` (`hle_web_tools`) | `opencode_hle_tools` |
-| `hle_diamond/with_tools` | 1000 | the sandbox and upstream's `web_search` and `web_fetch` (`hle_web_tools`) | `opencode_hle_tools_full` |
+| `hle_diamond/with_tools` | 1000 | the sandbox with upstream's `web_search` and `web_fetch` (`hle_web_tools`), the sandbox alone, or the sandbox with Tavily search | `opencode_hle_tools_full` (the entry's config), `opencode_full`, `opencode_search_full` |
 
 Each deprecated `*_legacy_agent` preset takes the taskset of the session preset it copies: `opencode` and `pi`'s
 copies run `hle_diamond/text/code_execution`, and the `opencode_search`, `pi_search` and `opencode_reference`
-copies run `hle_diamond/text/tavily_search`. `opencode_full` and `opencode_search_full` copy no session preset
-(none runs the full set with only the sandbox, or with Tavily search), so they keep `hle_diamond`, although each
-lets the model run code in a sandbox and `opencode_search_full` grants Tavily search. Do not pool those two
-presets' results with `config.yaml`'s.
+copies run `hle_diamond/text/tavily_search`. `opencode_full` and `opencode_search_full` run the full set with
+tools, the sandbox alone and the sandbox with Tavily search, so they take `hle_diamond/with_tools` with
+`opencode_hle_tools_full`: within the with-tools protocol only the tools differ, and the run's resolved config
+records which.
 
 **Deprecated relay presets.** A preset named `*_legacy_agent` runs a deprecated sandboxed agent
 (`opencode_sandboxed_agent` or `pi_sandboxed_agent`) behind the `legacy_agent` relay and goes away

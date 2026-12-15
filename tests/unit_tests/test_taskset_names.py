@@ -57,16 +57,10 @@ UNNAMED_MANIFESTS = {
 # Run presets held to the entry their place gives, not to the entry that declares their dataset, and why. A dataset
 # file names rows, not the tools an entry grants, so the check cannot tell these presets from that entry's own runs.
 # This list only shrinks: an entry that is no longer needed fails the check.
-_FULL_SET_RELAY = (
-    "a deprecated relay preset, removed with the relay; it runs the full set that `hle_diamond/with_tools` declares "
-    "without that entry's tools"
-)
 NOT_HELD_TO_THEIR_DATASET = {
     "benchmarks/browsecomp/configs/browsecomp_opencode_legacy_agent.yaml": (
         "runs builtin_search's questions from prepare.py's rows file, for the deprecated relay agent"
     ),
-    "benchmarks/hle_diamond/opencode_full.yaml": _FULL_SET_RELAY,
-    "benchmarks/hle_diamond/opencode_search_full.yaml": _FULL_SET_RELAY,
 }
 # Configs in a catalog folder that run a measurement no manifest declares yet, so no catalog name fits their tasksets,
 # and why. Their place alone would hold them to a neighbouring entry they do not measure. This list only shrinks: an
