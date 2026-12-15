@@ -189,6 +189,63 @@ def test_partial_evidence_preserves_known_turns_and_gates_content_checks(tmp_pat
     assert not {"agent_turn_hollow", "rollout_missing_agent_turns"} & {f["check"] for f in verdict["findings"]}
 
 
+_OPEN_STEP = {"role": "assistant", "time": {"created": 3000}}
+
+
+@pytest.mark.parametrize(
+    "parts,turns",
+    [([], 1), ([{"type": "step-start"}], 1), ([{"type": "step-start"}, {"type": "text", "text": "partial"}], 2)],
+    ids=["no-parts", "started", "partial-answer"],
+)
+def test_the_step_a_time_limit_cut_is_not_a_gap(tmp_path, parse, parts, turns):
+    db = _session_db(tmp_path, [_policy({"type": "text", "text": "known"}), (_OPEN_STEP, parts)])
+    trajectory, observations = _trajectory(partial(parse, ended_at_time_limit=True), db)
+    assert len(trajectory.turns) == turns
+    assert not trajectory.gaps
+    _, _, verdict = _health(tmp_path, trajectory, observations)
+    assert not {"agent_turn_hollow", "rollout_missing_agent_turns"} & set(verdict["unobserved"])
+    # The same open step is missing evidence when no time limit ended the run.
+    trajectory, _ = _trajectory(parse, db)
+    assert [gap.code for gap in trajectory.gaps] == ["turns_unavailable"]
+
+
+@pytest.mark.parametrize(
+    "messages",
+    [
+        # An open step that is not the session's last assistant message.
+        [(_OPEN_STEP, []), _policy({"type": "text", "text": "known"})],
+        # A last message that OpenCode failed or completed without a step.
+        [_policy({"type": "text", "text": "known"}), (_OPEN_STEP | {"error": {"name": "Aborted"}}, [])],
+        [
+            _policy({"type": "text", "text": "known"}),
+            (_OPEN_STEP | {"time": {"created": 3000, "completed": 4000}}, []),
+        ],
+        # Evidence the cut does not explain.
+        [_policy({"type": "text", "text": "known"}), (_OPEN_STEP, [{"type": "step-start"}, {"type": "file"}])],
+    ],
+    ids=["earlier-open-step", "failed", "completed", "unknown-part"],
+)
+def test_a_time_limit_excuses_only_the_step_it_cut(tmp_path, parse, messages):
+    trajectory, _ = _trajectory(partial(parse, ended_at_time_limit=True), _session_db(tmp_path, messages))
+    assert [gap.code for gap in trajectory.gaps] == ["turns_unavailable"]
+
+
+def test_a_time_limit_cuts_one_step_in_each_session(tmp_path, parse):
+    waiting = {"type": "tool", "tool": "task", "callID": "task", "state": {"status": "running", "input": {}}}
+    db = _session_db(
+        tmp_path,
+        [
+            ("root", "user", [{"type": "text", "text": "go"}]),
+            ("root", _OPEN_STEP, [{"type": "step-start"}, waiting]),
+            ("child", _OPEN_STEP, []),
+        ],
+        sessions=[("root", None), ("child", "root")],
+    )
+    trajectory, _ = _trajectory(partial(parse, ended_at_time_limit=True), db)
+    assert [turn.source_message_id for turn in trajectory.turns] == ["m1"]
+    assert not trajectory.gaps
+
+
 @pytest.mark.parametrize("bad_part", [None, [], {"type": []}, {"type": "text", "text": 4}, {"type": "file"}])
 def test_malformed_parts_do_not_discard_other_turns(tmp_path, parse, bad_part):
     db = _session_db(tmp_path, [_policy({"type": "text", "text": "known"}, bad_part)])
