@@ -11,7 +11,8 @@ several manifests declare that dataset, as entries that run the same rows with d
 any of them that is its place's entry or nested under it, or any of them when none is. The optional label is run-local,
 such as a split (`:train`), a harness route (`:opencode`) or a smoke run (`:smoke`). A config in a catalog folder that
 no manifest owns yet names nothing, and configs outside the catalog trees, such as a resources server's example config,
-name no catalog entry, so only the renamed names are refused there.
+name no catalog entry, so only the renamed names are refused there. A suite's config, one that includes the configs of
+other entries, holds the datasets it takes from them to those entries.
 """
 
 import re
@@ -39,11 +40,13 @@ ROUTES_KEY = "environment_server_routes"
 LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 _INCLUDED = "its config includes the dataset from a resources server config, outside the catalog trees"
 _TASK_FOLDERS = "a task-folder benchmark: `gym eval run` writes its dataset and route from `harbor_target`"
+_SUITE = "a suite: its config only combines other entries' configs, whose datasets name those entries"
 # Manifests whose config declares no dataset that names them, and why. This list only shrinks: an entry that is no
 # longer needed fails the check.
 UNNAMED_MANIFESTS = {
     "agentic_if_realworld": _INCLUDED,
     "example_single_tool_call": _INCLUDED,
+    "litmus-bench": _SUITE,
     "mm_coding_single": _INCLUDED,
     "rna_design": _INCLUDED,
     "terminal_bench_2_1": _TASK_FOLDERS,
@@ -83,7 +86,12 @@ _AWAITING_TRAINING_OWNERS = (
     "training set from #6317: adding `taskset:` changes what its rows carry, so it waits for the training owners' OK "
     "(follow-up)"
 )
+_TRAINING_CONFIG_IN_A_BENCHMARK = (
+    "training config main added beside a benchmark; adding `taskset:` changes what its rows carry, so it waits for "
+    "the training owners' OK, as the training sets from #6317 do (follow-up)"
+)
 TRAINING_SETS_WITHOUT_A_TASKSET = {
+    "benchmarks/litmus-bench/config_train.yaml": _TRAINING_CONFIG_IN_A_BENCHMARK,
     "environments/abstention/config.yaml": _AWAITING_TRAINING_OWNERS,
     "environments/arc_agi/config.yaml": _AWAITING_TRAINING_OWNERS,
     "environments/blackjack/config.yaml": _AWAITING_TRAINING_OWNERS,
@@ -245,7 +253,27 @@ def _declared_names(config_path: Path) -> set[tuple[str, str]]:
         composed = _composed(config_path)
     except ConfigPathNotFoundError:
         composed = own  # a config that includes a missing file still declares its own datasets
-    return named | {("taskset", taskset) for taskset in _dataset_tasksets(composed)}
+    tasksets = _dataset_tasksets(composed) - _member_tasksets(config_path)
+    return named | {("taskset", taskset) for taskset in tasksets}
+
+
+def _member_tasksets(config_path: Path) -> set[str]:
+    """The tasksets a suite takes from the configs of other catalog entries that it includes.
+
+    `litmus-bench`'s config only combines the configs of `litmus-bench/config_direct` and
+    `litmus-bench/config_tier7`, whose datasets name those entries; each is held to its own entry, not to the suite's.
+    """
+    own = _load(config_path)
+    members: set[str] = set()
+    for included in (own.get("config_paths") or ()) if isinstance(own, dict) else ():
+        member_path = (REPO_ROOT / str(included)).resolve()
+        member = _catalog_names_by_config().get(member_path)
+        if member is None or member_path == config_path.resolve():
+            continue
+        members |= {
+            taskset for taskset in _dataset_tasksets(_composed(member_path)) if not taskset_problem(taskset, member)
+        }
+    return members
 
 
 def _dataset_owners(config_path: Path) -> frozenset[str]:
@@ -533,3 +561,12 @@ def test_a_taskset_under_a_renamed_catalog_name_is_refused() -> None:
         "names `bird_interact`, which was renamed to `bird_interact/lite/c_interact`"
     )
     assert renamed_problem("bird_interact/lite/c_interact") is None
+
+
+def test_a_suite_holds_the_datasets_it_includes_to_their_own_entries() -> None:
+    # `litmus-bench` runs the direct and Tier 7 sets by including their entries' configs; their tasksets name those
+    # entries, so they are not the suite's own.
+    suite = REPO_ROOT / "benchmarks/litmus-bench/config.yaml"
+    assert _member_tasksets(suite) == {"litmus-bench/config_direct", "litmus-bench/config_tier7"}
+    assert {name for kind, name in _declared_names(suite) if kind == "taskset"} == set()
+    assert _owning_catalog_names(suite) == frozenset({"litmus-bench"})
