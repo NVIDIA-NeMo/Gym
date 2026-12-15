@@ -1,0 +1,83 @@
+# Web Recon
+
+The policy sees one image, a web page, a painting or an Excalidraw diagram, and writes either an HTML page (mode
+`html`) or an Excalidraw scene as JSON (mode `excalidraw`). The answer is rendered by headless Chromium in a fresh
+sandbox with egress denied, the same way the reference was made, and a programmatic reward scores the render. There is
+no judge model.
+
+## Episode
+
+1. The row's input holds the target image and the canvas size.
+2. The policy replies with the answer in a fenced `html` block (mode `html`) or `json` block (mode `excalidraw`). The
+   last block of that language in the final reply is graded, and inline reasoning, if any, must be closed.
+3. The server uploads the web box archive (`web_archive`) into the sandbox and runs `render.sh` at the task's width
+   and height:
+   - `html`: a screenshot after 5 s of virtual time with scripts on, then a second load that reads the text a viewer
+     can see (`box/vistext.js`): a text node counts only if at least half of its box is inside the viewport and every
+     clipping ancestor, its font is at least 6 px, it is not hidden or nearly transparent, and its colour differs from
+     the background behind it.
+   - `excalidraw`: the scene drawn by `@excalidraw/utils` `exportToCanvas`, fit to the canvas with a 20 px margin. The
+     visible text is the scene's text elements.
+4. The score:
+   - `visual`: the mean edge F0.5 between Sobel edge maps (1 px tolerance) at widths 640, 320 and 160, times a colour
+     score (1 minus the mean CIELAB distance on a 32 px grid over 40). A blank, flat or blurred render scores about 0.
+   - Websites and diagrams score `visual * text_f1`, where `text_f1` is the word-bag F1 between the visible text of
+     the render and of the reference. A reference with fewer than `min_reference_words` words is scored on `visual`
+     alone.
+   - Paintings score `visual` alone (`painting_visual: edge`, the default), or with `painting_visual: flat_baseline`
+     0.5 colour plus 0.5 luma SSIM at three scales, each normalised so the painting's own flat mean colour scores 0.
+
+Measured failures score 0 with a `failure_kind`: `web_recon:no_answer` (no fenced block, or the generation ran out of
+budget), `answer_error` (the scene is not a JSON object with an `elements` list, or the Excalidraw export failed),
+`no_output`, `render_error` (the browser gave no image) and `timeout`. A sandbox or provider failure before a
+measurement is retried (`inconclusive_verification_retries`) and then masked (`mask_sample: true`, `verifier_error`).
+
+## Data
+
+No dataset ships with this server. Each row holds `responses_create_params` (the instruction and the target image) and
+a `task`:
+
+```json
+{"task_id": "web_0001", "source_split": "train", "domain": "website", "mode": "html", "width": 1024,
+ "height": 768, "reference_image": "web_0001/ref.png", "reference_sha256": "...",
+ "license": "...", "attribution": "...", "source_url": "..."}
+```
+
+Reference images stay on the server host under `reference_root` and are checked against their SHA256 before scoring.
+For websites and diagrams, `ref_text.json` in the same directory holds the reference's visible text as a JSON list of
+strings. Make both with `render.sh` in the same box: `html` for a source page, `excalidraw` for a source scene (each
+prints a `TEXT` line with the visible text as base64 JSON), and `image` for a painting, which stretches the source image
+to the canvas. Only use sources whose license allows it, and record it per row.
+
+## Sandbox
+
+Build the archive with `box/build_webbox.sh <out.tgz>`. It fetches `@excalidraw/utils` 0.1.2 (the browser bundle) and
+0.1.8 (the Virgil and Cascadia fonts) from the npm registry, checks both against pinned SHA256 values, and packs them
+with `render.sh` and the page wrappers. The sandbox image needs the Playwright Chromium headless shell under
+`/ms-playwright` and `python3`, for example `mcr.microsoft.com/playwright/python` pinned by digest. Candidate answers
+only render in a sandbox (a `local` provider is refused), and every box is created with a deny-all egress policy.
+
+`render.sh` also takes `PROBE=<kind>` in mode `html`, which injects `box/probe.js`: it replaces the page's words and
+hides the originals off-screen, in the background colour or in a 1 px font. It is only for checking that the visible
+text reader ignores hidden text.
+
+```bash
+export WEB_RECON_REFERENCE_ROOT=/path/to/refs WEB_RECON_DATASET=/path/to/rows.jsonl \
+  WEB_RECON_SANDBOX_IMAGE=<playwright image by digest> WEB_RECON_ARCHIVE=/path/to/webbox.tgz
+gym eval run --config resources_servers/web_recon/configs/web_recon.yaml --model-type vllm_model \
+  --config nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml --split validation \
+  --output results/web_recon.jsonl
+```
+
+## Licensing information
+
+Code: Apache 2.0
+Data: none included. Rows record the license of their source image.
+
+Dependencies
+- nemo_gym: Apache 2.0
+- numpy, scipy: BSD 3-Clause
+- Pillow: MIT-CMU
+- @excalidraw/utils (fetched by `box/build_webbox.sh`, inside the sandbox only): MIT
+- Virgil and Cascadia Code fonts (fetched by `box/build_webbox.sh`, inside the sandbox only): SIL Open Font License 1.1
+- Chromium headless shell (in the sandbox image only): BSD 3-Clause
