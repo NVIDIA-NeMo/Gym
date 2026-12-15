@@ -38,6 +38,7 @@ from nemo_gym.trajectory import (
     AgentEpisode,
     AgentInvocation,
     AgentObservationBundle,
+    ContextCompactionObservation,
     ModelCallRef,
     ObservationGap,
     ToolCallObservation,
@@ -93,6 +94,7 @@ class GymTraceHooks:
         self._captured_python_outputs: dict[tuple[str, str], str] = {}
         self._python_output_gaps: set[tuple[str, str]] = set()
         self._on_progress = on_progress
+        self._compactions: dict[str, ContextCompactionObservation] = {}
 
     def current_invocation(self) -> str:
         """The NOOA agent call ID of the running invocation (``"root"`` outside any agent call)."""
@@ -244,7 +246,32 @@ class GymTraceHooks:
         """Join typed Python results to the exact feedback NOOA rendered for the model."""
         from nooa.context_blocks.models import BlockMetadata, ResolvedBlock
         from nooa.context_blocks.renderer import render_context
-        from nooa.events import PythonOutput
+        from nooa.events import PythonOutput, Summary
+
+        # Observe applied summaries, not merely successful background requests:
+        # a fork can finish without its replacement ever becoming model-visible.
+        for event in agent.events.query(type="Summary"):
+            if not isinstance(event, Summary) or not event.summary_text or event.id in self._compactions:
+                continue
+            helpers = [
+                call
+                for call in self._events
+                if isinstance(call, GymModelCall)
+                and call.auxiliary
+                and call.invocation_id == self._current.get()
+                and call.response is not None
+                and call.response.output_text == event.summary_text
+            ]
+            if len(helpers) == 1:
+                call = helpers[0]
+                self._compactions[event.id] = ContextCompactionObservation(
+                    invocation_id=call.invocation_id,
+                    observed_at=time(),
+                    trigger="automatic",
+                    outcome="completed",
+                    summary=event.summary_text,
+                    model_calls=[ModelCallRef(model_ref=call.model_ref, response_id=call.response.id)],
+                )
 
         owned_tools = {
             (event.observation.invocation_id, event.observation.tool_call_id)
@@ -377,6 +404,8 @@ class GymTraceHooks:
                 response = event.response
                 reference = ModelCallRef(model_ref=event.model_ref, response_id=response.id)
                 invocation.model_calls.append(reference)
+                if event.auxiliary:
+                    continue
                 invocation.conversation.extend(response.output)
                 output.extend(response.output)
                 turn_no = turn_counts.get(invocation.invocation_id, 0) + 1
@@ -479,6 +508,7 @@ class GymTraceHooks:
             source="nooa",
             records=[
                 *invocations.values(),
+                *self._compactions.values(),
                 *(ToolCallObservation.model_validate(tool.model_dump(exclude={"output"})) for tool in tools),
             ],
             gaps=gaps,

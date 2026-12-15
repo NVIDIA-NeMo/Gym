@@ -733,12 +733,15 @@ class NOOAProbe(Probe):
             for item in body.get("input", [])
             if isinstance(item, dict) and item.get("type") == "function_call"
         }
-        self.native_tool_calls = []
+        retained = {call["id"]: call for call in self.native_tool_calls}
         for execution in executions:
             if execution["id"] in scripted_ids:
                 continue
             request = calls.get(execution["id"], {})
-            self.native_tool_calls.append({**execution, "name": request.get("name"), "outputs": []})
+            call = retained.setdefault(execution["id"], {**execution, "name": None, "outputs": []})
+            if request:
+                call["name"] = request.get("name")
+        self.native_tool_calls = list(retained.values())
         for call in self.tool_calls + self.native_tool_calls:
             outputs = [
                 item["content"]

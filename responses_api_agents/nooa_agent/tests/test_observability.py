@@ -850,3 +850,45 @@ def test_final_root_outcome_preserves_child_and_checkpoint_outcomes(invalid_outp
     # Projection never revisits the shared, now mutated exception or its frames.
     _, unchanged = trace.project(**projection)
     assert [invocation.status for invocation in unchanged.invocations] == ["incomplete", "incomplete", "completed"]
+
+
+@pytest.mark.parametrize("applied", [False, True])
+def test_compaction_requires_an_applied_summary_and_excludes_helper_from_policy_turns(applied):
+    from nooa.events import Summary
+
+    from nemo_gym.trajectory import ContextCompactionObservation
+
+    trace = GymTraceHooks()
+    params = NeMoGymResponseCreateParamsNonStreaming(input=[])
+    response = NeMoGymResponse.model_validate(
+        model_response(
+            {
+                "type": "message",
+                "role": "assistant",
+                "id": "summary",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": "Keep this.", "annotations": []}],
+            }
+        )
+    )
+    call = GymModelCall(
+        model_ref=ModelServerRef(type="responses_api_models", name="policy"),
+        request=params,
+        response=response,
+        auxiliary=True,
+    )
+    trace.on_model_call(call)
+    state = RolloutLLMState(max_policy_calls=None)
+    state.calls.append(call)
+    agent = Agent(llm=make_llm(model_response())[0])
+    if applied:
+        agent.event_manager.add(Summary(summary_tag="1..2", replaced_range=(1, 2), summary_text="Keep this."))
+    trace.on_messages_built(agent=agent, messages=[])
+    trace.on_messages_built(agent=agent, messages=[])
+    episode, trajectory = trace.project(create_params=params, state=state, task_id="t", rollout_id="r")
+    events = [r for r in episode.observations.records if isinstance(r, ContextCompactionObservation)]
+    assert len(events) == int(applied)
+    assert trajectory.turns == []
+    if applied:
+        assert events[0].model_calls[0].response_id == response.id
+        assert events[0].trigger == "automatic"

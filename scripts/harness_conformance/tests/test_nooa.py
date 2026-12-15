@@ -230,3 +230,6 @@ def test_native_witness_requires_execution_observation_separate_from_model_histo
     probe.save()
     (observed,) = json.loads((tmp_path / "witness.json").read_text())["native_tool_calls"]
     assert observed == {**execution, "name": "python_cell", "outputs": [content], "result_seen": True}
+    # Compaction removes old history from later requests, not from already witnessed evidence.
+    probe._observe_tool_results({"input": [{"role": "user", "content": "compacted summary"}]})
+    assert probe.native_tool_calls == [observed]
