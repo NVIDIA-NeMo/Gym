@@ -71,16 +71,24 @@ driver:
           qos: cpu-normal
           walltime: "08:00:00"
           cpus: 1
-          memory: 8G
+          memory: 32G  # required; example only, size for the workload and driver runtime
           # account: optional-account-override
           # constraint: optional-cpu-node-constraint
 ```
+
+`memory` is required whenever `cpu_admission` is enabled; there is no default memory request. It is the total
+memory requested for the one CPU node (`--mem`), including the driver installation and evidence readers. Size it
+from a representative peak with headroom; the example is not a guarantee for every workload. `cpus` defaults to
+one, and requesting more cores does not by itself parallelize history parsing. Unset `cpu_admission` to retain
+the existing path without requiring a CPU partition or memory configuration.
 
 The dependency order is the previous job failing, the CPU admission job succeeding, then the GPU successor
 becoming eligible. CPU admission uses the driver's image, mounts and Gym installation, without starting model,
 agent or resources servers. It parses and selects the authoritative saved evidence under the rollout writer
 lock. Its private evidence file binds the selection to the predecessor, run directory, reader runtime and full
-source hashes. The GPU admission still verifies the full source bytes and refreshes accounting before making
+source hashes. The directory binding uses the canonical path and inode across clients, not client-local device
+numbers; each reader still checks local device/inode stability while it runs. Earlier prepared-evidence formats
+are rejected. The GPU admission still verifies the full source bytes and refreshes accounting before making
 the existing recovery decision; it does not parse the rollout history or read the Store again. Full hash reads
 still incur I/O in the GPU allocation. This option removes parsing and Store selection there, not every startup
 read, and does not change scores or acceptance criteria.

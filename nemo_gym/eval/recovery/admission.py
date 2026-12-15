@@ -78,9 +78,9 @@ class PreparedAdmission(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    version: int = 1
+    version: int = 2
     previous_job_id: str
-    job_identity: tuple[str, int, int]
+    job_identity: tuple[str, int]
     runtime_digest: str
     source_digests: dict[str, str | None]
     collected: CollectedEvidence
@@ -105,9 +105,17 @@ def _runtime_digest() -> str:
     return digest.hexdigest()
 
 
-def _job_identity(job: Path) -> tuple[str, int, int]:
+def _job_identity(job: Path) -> tuple[str, int]:
+    # Shared-filesystem clients can assign different st_dev values to the same server directory.
+    # Persist its canonical path and inode; the manifest and every source remain bound by full byte hashes.
     stat = job.stat()
-    return str(job.resolve()), stat.st_dev, stat.st_ino
+    return str(job.resolve()), stat.st_ino
+
+
+def _local_job_identity(job: Path) -> tuple[int, int]:
+    """Device/inode identity is meaningful within one reader, never across CPU and GPU clients."""
+    stat = job.stat()
+    return stat.st_dev, stat.st_ino
 
 
 def _file_identity(path: Path) -> tuple[int, int, int, int, int] | None:
@@ -143,6 +151,7 @@ def prepare_continuation(job_dir: str, previous_job_id: str) -> None:
     _check_available(job, previous_job_id)
     with run_lock(job / "artifacts" / "rollouts.jsonl"):
         identity = _job_identity(job)
+        local_identity = _local_job_identity(job)
         if (job / ".gym_job_chain").read_text().splitlines()[-1:] != [previous_job_id]:
             raise ValueError("CPU admission predecessor is not the last allocation of this run")
         before = {
@@ -167,7 +176,7 @@ def prepare_continuation(job_dir: str, previous_job_id: str) -> None:
         if any(_file_identity(job / name) != prior for name, prior in before.items()):
             raise ValueError("saved sources changed during CPU admission")
         _check_available(job, previous_job_id)
-        if _job_identity(job) != identity:
+        if _job_identity(job) != identity or _local_job_identity(job) != local_identity:
             raise ValueError("job directory changed during CPU admission")
         prepared = PreparedAdmission(
             previous_job_id=previous_job_id,
@@ -196,9 +205,10 @@ def read_prepared_continuation(job: Path, previous_job_id: str) -> tuple[Collect
     _check_available(job, previous_job_id)
     target = job / f"{PREPARED_EVIDENCE_PREFIX}{previous_job_id}.json"
     with run_lock(job / "artifacts" / "rollouts.jsonl"):
+        local_identity = _local_job_identity(job)
         prepared = PreparedAdmission.model_validate_json(target.read_text())
         if (
-            prepared.version != 1
+            prepared.version != 2
             or prepared.previous_job_id != previous_job_id
             or prepared.job_identity != _job_identity(job)
             or prepared.runtime_digest != _runtime_digest()
@@ -231,6 +241,8 @@ def read_prepared_continuation(job: Path, previous_job_id: str) -> tuple[Collect
                 raise ValueError(f"CPU admission source changed during accounting: {name}")
         if any(_file_identity(job / name) != identity for name, identity in identities.items()):
             raise ValueError("CPU admission sources changed during accounting")
+        if _job_identity(job) != prepared.job_identity or _local_job_identity(job) != local_identity:
+            raise ValueError("job directory changed during GPU admission")
         # The outcome read was verified above; small-source hashes come from the fresh accounting collector.
         sources = dict(fresh.source_digests)
         for name, digest in prepared.source_digests.items():

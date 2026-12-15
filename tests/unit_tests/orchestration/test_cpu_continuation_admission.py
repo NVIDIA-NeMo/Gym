@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -102,6 +103,94 @@ def test_wrong_predecessor_directory_runtime_and_operator_lock_are_rejected(tmp_
         admission.read_prepared_continuation(tmp_path, "100")
 
 
+@pytest.mark.parametrize(
+    "case,state,expected,budget,value",
+    [
+        ("missing", "TIMEOUT", "segment", ".gym_accumulated_walltime", "86400"),
+        ("infra", "FAILED", "retry", ".gym_accumulated_walltime", "86400"),
+        ("infra", "FAILED", "retry", ".gym_infra_retries", "3"),
+    ],
+)
+def test_another_client_device_number_keeps_verified_work_and_fresh_budgets(
+    tmp_path, monkeypatch, case, state, expected, budget, value
+):
+    _saved_run(tmp_path, monkeypatch, case)
+    admission.prepare_continuation(str(tmp_path), "100")
+    original_stat = Path.stat
+
+    def other_client_stat(path, *args, **kwargs):
+        info = original_stat(path, *args, **kwargs)
+        if path == tmp_path:
+            fields = {name: getattr(info, name) for name in dir(info) if name.startswith("st_")}
+            fields["st_dev"] += 1000
+            return SimpleNamespace(**fields)
+        return info
+
+    monkeypatch.setattr(Path, "stat", other_client_stat)
+    assert continuation_admission(str(tmp_path), 3, 86400, "1:0", "100", state, prepared_evidence=True) == expected
+    (tmp_path / budget).write_text(value)
+    assert continuation_admission(str(tmp_path), 3, 86400, "1:0", "100", state, prepared_evidence=True) == "stop"
+
+
+def test_replacing_the_run_directory_at_the_same_path_cannot_reuse_evidence(tmp_path, monkeypatch):
+    _saved_run(tmp_path, monkeypatch)
+    admission.prepare_continuation(str(tmp_path), "100")
+    moved = tmp_path.with_name(tmp_path.name + "-original")
+    tmp_path.rename(moved)
+    shutil.copytree(moved, tmp_path)
+    with pytest.raises(ValueError, match="directory or installed runtime"):
+        admission.read_prepared_continuation(tmp_path, "100")
+
+
+def test_cpu_memory_must_be_selected_explicitly():
+    with pytest.raises(ValueError, match="memory"):
+        ResumeConfig.model_validate({"cpu_admission": {"partition": "cpu", "qos": "cpu-normal"}})
+
+
+@pytest.mark.parametrize("memory", [None, "", "0", "0G", "UNLIMITED"])
+def test_cpu_memory_rejects_unspecified_or_unbounded_requests(memory):
+    with pytest.raises(ValueError, match="memory"):
+        CpuAdmissionConfig(partition="cpu", qos="cpu-normal", memory=memory)
+
+
+def test_local_directory_change_during_gpu_admission_is_still_rejected(tmp_path, monkeypatch):
+    _saved_run(tmp_path, monkeypatch)
+    admission.prepare_continuation(str(tmp_path), "100")
+    original_collect, original_stat = admission._collect, Path.stat
+    changed = False
+
+    def after_collect(*args, **kwargs):
+        nonlocal changed
+        fresh = original_collect(*args, **kwargs)
+        changed = True
+        return fresh
+
+    def changed_directory_stat(path, *args, **kwargs):
+        info = original_stat(path, *args, **kwargs)
+        if path == tmp_path and changed:
+            fields = {name: getattr(info, name) for name in dir(info) if name.startswith("st_")}
+            fields["st_dev"] += 1000
+            return SimpleNamespace(**fields)
+        return info
+
+    monkeypatch.setattr(admission, "_collect", after_collect)
+    monkeypatch.setattr(Path, "stat", changed_directory_stat)
+    with pytest.raises(ValueError, match="directory changed during GPU admission"):
+        admission.read_prepared_continuation(tmp_path, "100")
+
+
+def test_old_client_local_identity_format_is_not_reused(tmp_path, monkeypatch):
+    _saved_run(tmp_path, monkeypatch)
+    admission.prepare_continuation(str(tmp_path), "100")
+    target = tmp_path / ".gym_continuation_evidence.100.json"
+    saved = json.loads(target.read_text())
+    info = tmp_path.stat()
+    saved.update(version=1, job_identity=[str(tmp_path.resolve()), info.st_dev, info.st_ino])
+    target.write_text(json.dumps(saved))
+    monkeypatch.setattr(admission, "_collect", lambda *a, **k: pytest.fail("incompatible evidence triggered a scan"))
+    assert continuation_admission(str(tmp_path), 3, 86400, "1:0", "100", prepared_evidence=True) == "stop"
+
+
 def test_missing_preparation_stops_without_gpu_full_scan(tmp_path, monkeypatch):
     _saved_run(tmp_path, monkeypatch)
     monkeypatch.setattr(admission, "_collect", lambda *a, **k: pytest.fail("missing handoff fell back to full read"))
@@ -121,7 +210,10 @@ def test_second_cpu_job_does_not_overwrite_prepared_evidence(tmp_path, monkeypat
 
 def test_cpu_preparation_waits_outside_gpu_chain(tmp_path):
     cpu = cpu_admission_prologue(
-        CpuAdmissionConfig(partition="cpu", qos="cpu-normal"), account="test", job_dir=tmp_path, command="true"
+        CpuAdmissionConfig(partition="cpu", qos="cpu-normal", memory="32G"),
+        account="test",
+        job_dir=tmp_path,
+        command="true",
     )
     result = _run_prologue(
         tmp_path, ResumeConfig(), None, cpu_admission=cpu, admission_command="false", sentinel_id="1001"
@@ -148,7 +240,7 @@ def test_unconfigured_resume_retains_saved_config_shape():
 @pytest.mark.parametrize("walltime", ["UNLIMITED", "00:00:00", "0-00:00:00"])
 def test_cpu_preparation_requires_a_finite_positive_time_limit(walltime):
     with pytest.raises(ValueError):
-        CpuAdmissionConfig(partition="cpu", qos="cpu-normal", walltime=walltime)
+        CpuAdmissionConfig(partition="cpu", qos="cpu-normal", memory="32G", walltime=walltime)
 
 
 def test_config_change_during_cpu_collection_refuses_preparation(tmp_path, monkeypatch):
@@ -253,7 +345,10 @@ def test_incomplete_source_binding_cannot_authorize_work(tmp_path, monkeypatch):
 
 def test_no_eligible_work_cancels_cpu_successor_and_sentinel(tmp_path):
     cpu = cpu_admission_prologue(
-        CpuAdmissionConfig(partition="cpu", qos="cpu-normal"), account="test", job_dir=tmp_path, command="true"
+        CpuAdmissionConfig(partition="cpu", qos="cpu-normal", memory="32G"),
+        account="test",
+        job_dir=tmp_path,
+        command="true",
     )
     result = _run_prologue(tmp_path, ResumeConfig(), None, cpu_admission=cpu, driver="(exit 76)", sentinel_id="998")
     assert result.returncode == 76, result.stdout + result.stderr
@@ -263,7 +358,10 @@ def test_no_eligible_work_cancels_cpu_successor_and_sentinel(tmp_path):
 @pytest.mark.parametrize("lost_reply", [False, True])
 def test_cpu_submission_failure_never_queues_gpu_and_preserves_unknown_claim(tmp_path, lost_reply):
     cpu = cpu_admission_prologue(
-        CpuAdmissionConfig(partition="cpu", qos="cpu-normal"), account="test", job_dir=tmp_path, command="true"
+        CpuAdmissionConfig(partition="cpu", qos="cpu-normal", memory="32G"),
+        account="test",
+        job_dir=tmp_path,
+        command="true",
     )
     result = _run_prologue(
         tmp_path,
@@ -287,7 +385,10 @@ def test_cpu_submission_failure_never_queues_gpu_and_preserves_unknown_claim(tmp
 
 def test_nested_submission_discards_allocation_overrides_only(tmp_path):
     cpu = cpu_admission_prologue(
-        CpuAdmissionConfig(partition="cpu", qos="cpu-normal"), account="test", job_dir=tmp_path, command="true"
+        CpuAdmissionConfig(partition="cpu", qos="cpu-normal", memory="32G"),
+        account="test",
+        job_dir=tmp_path,
+        command="true",
     )
     script = tmp_path / "check.sh"
     script.write_text(
@@ -312,7 +413,10 @@ def test_nested_submission_discards_allocation_overrides_only(tmp_path):
 
 def test_gpu_submission_refusal_does_not_duplicate_the_claimed_cpu_job(tmp_path):
     cpu = cpu_admission_prologue(
-        CpuAdmissionConfig(partition="cpu", qos="cpu-normal"), account="test", job_dir=tmp_path, command="true"
+        CpuAdmissionConfig(partition="cpu", qos="cpu-normal", memory="32G"),
+        account="test",
+        job_dir=tmp_path,
+        command="true",
     )
     script = 'OUTPUT_DIR="$PWD"; SLURM_JOB_ID=200; _this_script="$PWD/job.sh"\n' + cpu
     script += """
@@ -342,7 +446,12 @@ def test_generated_cpu_and_gpu_commands_execute_same_installed_reader(tmp_path, 
                 "benchmarks": {
                     "task": {
                         "resumable": {
-                            "cpu_admission": {"partition": "cpu", "qos": "cpu-normal", "account": "read-account"}
+                            "cpu_admission": {
+                                "partition": "cpu",
+                                "qos": "cpu-normal",
+                                "account": "read-account",
+                                "memory": "32G",
+                            }
                         }
                     }
                 },

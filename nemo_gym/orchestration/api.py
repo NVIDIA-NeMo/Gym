@@ -500,7 +500,7 @@ class CpuAdmissionConfig(_StrictModel):
     account: str | None = None
     walltime: str = Field(default="08:00:00", pattern=r"^(?:[0-9]+-)?[0-9]+:[0-5][0-9]:[0-5][0-9]$")
     cpus: int = Field(default=1, ge=1)
-    memory: str = Field(default="8G", pattern=r"^[1-9][0-9]*[KMGT]?$", description="Slurm --mem for this CPU job")
+    memory: str = Field(pattern=r"^[1-9][0-9]*[KMGT]?$", description="Required Slurm --mem for this CPU job")
     constraint: str | None = None
 
     @field_validator("walltime")
