@@ -75,8 +75,11 @@ from environment_servers.harbor.sandboxes import (
     HarborSandboxMixin,
 )
 from environment_servers.harbor.session import (
+    HEADER_SECRETS,
     HarborSession,
     HarborSessionMixin,
+    redact_secrets,
+    redact_text,
     resolve_env_templates,
     resolve_mcp_headers,
 )
@@ -870,6 +873,22 @@ class HarborEnvironmentServer(
 
     # -- the episode -----------------------------------------------------------------------
 
+    async def run_request(self, request: HarborEpisodeRequest) -> HarborEpisodeResponse:
+        """Run the episode, then redact the credentials of the MCP headers it granted from all it returns.
+
+        A grant hands the harness resolved header values. Whatever the harness did with them, none is in the
+        result or the failure this returns (the response, the trajectory, the observations, the failure reason),
+        nor in the transcript exported for the verifier (:meth:`_verified_outcome`). An episode that granted no
+        credential is returned as it is.
+        """
+        secrets: set[str] = set()
+        token = HEADER_SECRETS.set(secrets)
+        try:
+            response = await super().run_request(request)
+        finally:
+            HEADER_SECRETS.reset(token)
+        return redact_secrets(response, secrets) if secrets else response
+
     async def run(self, request: HarborEpisodeRequest, cleanup: CleanupContext) -> HarborEpisodeResponse:
         episode_key = request.episode_id.capture_key
         task_input = request.task.task_input
@@ -1085,6 +1104,10 @@ class HarborEnvironmentServer(
         except AtifExportError as error:
             LOGGER.error(f"{task.task_id}: could not export the agent transcript to ATIF: {error}")
             return self._masked(TRAJECTORY_EXPORT_KIND, f"Could not export the agent transcript to ATIF: {error}")
+        secrets = HEADER_SECRETS.get()
+        if secrets:
+            # The transcript is saved with the verifier's logs: no granted MCP credential goes with it.
+            trajectory = redact_text(trajectory.decode(), secrets).encode()
         if turn is None:
             return await self._run_verifier(session, trajectory, response=agent_response)
         step = turn[0]

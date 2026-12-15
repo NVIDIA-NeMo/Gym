@@ -1400,6 +1400,83 @@ class TestAgentStage:
         assert "'SEARCH_TOKEN' is not set" in failure.failure_reason
         assert created == [] and not server.server_client.seed_bodies()
 
+    async def test_a_granted_credential_the_harness_repeats_is_redacted_from_all_the_episode_returns(
+        self, tmp_path, monkeypatch
+    ):
+        """The last line of defense: a harness that prints or logs a header value it was granted (whole, or only
+        the credential) does not get it into the result, the observations or the transcript saved for the verifier."""
+        monkeypatch.setenv("SEARCH_TOKEN", "t0ken-CANARY-1")
+        headers = 'headers = { Authorization = "Bearer ${SEARCH_TOKEN}", X-Region = "eu" }\n'
+        server, task, sandbox, _ = make_server(
+            tmp_path, monkeypatch, toml=TASK_TOML + GRANTABLE_MCP_SERVER + headers, task_mcp_grants="required"
+        )
+        said = agent_response()
+        said.output[0].content[0].text = 'header "Bearer t0ken-CANARY-1" in eu, token t0ken-CANARY-1'
+        server.server_client.turn_response = said.model_dump(mode="json")
+        gap = {"code": "agent_startup_failed", "detail": "HTTP 401 from user-server: invalid token t0ken-CANARY-1"}
+        server.server_client.observations = {"source": "harness", "records": [], "gaps": [gap]}
+
+        response = await run_episode(server, task)
+
+        assert response.failure is None, response.failure
+        # The harness got the credential; nothing the episode returns or saves holds it.
+        (seed,) = server.server_client.seed_bodies()
+        assert seed["tool_accesses"][0]["connection"]["headers"]["Authorization"] == "Bearer t0ken-CANARY-1"
+        (trajectory,) = uploaded_file(sandbox, "trajectory.json")
+        saved = (Path(response.result.verifier_logs_dir) / "trajectory.json").read_bytes()
+        for text in (response.model_dump_json(), trajectory.decode(), saved.decode()):
+            assert "CANARY" not in text
+        # What is not a credential stays, the region header's value included.
+        assert response.result.response.output[0].content[0].text == 'header "[REDACTED]" in eu, token [REDACTED]'
+        assert response.result.ng_agent_observations.gaps[0].detail == (
+            "HTTP 401 from user-server: invalid token [REDACTED]"
+        )
+        assert json.loads(trajectory)["steps"][1]["message"] == 'header "[REDACTED]" in eu, token [REDACTED]'
+
+    async def test_a_granted_credential_in_a_failure_is_redacted_from_its_reason_and_partial_response(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setenv("SEARCH_TOKEN", "t0ken-CANARY-1")
+        headers = 'headers = { Authorization = "Bearer ${SEARCH_TOKEN}" }\n'
+        server, task, _, _ = make_server(
+            tmp_path, monkeypatch, toml=TASK_TOML + GRANTABLE_MCP_SERVER + headers, task_mcp_grants="required"
+        )
+        said = agent_response()
+        said.output[0].content[0].text = "I read t0ken-CANARY-1"
+        server.server_client.turn_response = said.model_dump(mode="json")
+        server.server_client.fail_with["/v1/agent_sessions/close"] = http_error_with_body(
+            500, b'{"detail":"Codex execution failed: HTTP 401: invalid token t0ken-CANARY-1"}'
+        )
+
+        response = await run_episode(server, task)
+
+        failure = response.failure
+        assert failure.stage == "cleanup" and "CANARY" not in response.model_dump_json()
+        assert "Codex execution failed: HTTP 401: invalid token [REDACTED]" in failure.failure_reason
+        assert failure.partial_response.output[0].content[0].text == "I read [REDACTED]"
+
+    async def test_an_episode_that_granted_no_credential_is_returned_as_it_is(self, tmp_path, monkeypatch):
+        """Only a granted credential is looked for: without one the response is the one the episode built, even
+        when the harness says a word that is a credential elsewhere."""
+        monkeypatch.setenv("SEARCH_TOKEN", "t0ken-CANARY-1")
+        server, task, _, _ = make_server(
+            tmp_path, monkeypatch, toml=TASK_TOML + GRANTABLE_MCP_SERVER, task_mcp_grants="required"
+        )
+        said = agent_response()
+        said.output[0].content[0].text = "token t0ken-CANARY-1"
+        server.server_client.turn_response = said.model_dump(mode="json")
+
+        def redact(*_):
+            raise AssertionError("nothing to redact")
+
+        monkeypatch.setattr("environment_servers.harbor.app.redact_secrets", redact)
+        monkeypatch.setattr("environment_servers.harbor.app.redact_text", redact)
+
+        response = await run_episode(server, task)
+
+        assert response.failure is None, response.failure
+        assert response.result.response.output[0].content[0].text == "token t0ken-CANARY-1"
+
     async def test_headers_no_grant_carries_are_warned_about_once_per_task(self, tmp_path, monkeypatch, caplog):
         """`task_mcp_grants` is off by default, so the warning would otherwise print at every episode of the task."""
         headers = 'headers = { Authorization = "Bearer ${SEARCH_TOKEN}" }\n'

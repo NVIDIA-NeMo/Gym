@@ -151,6 +151,30 @@ class HarborMCPServer(HarborSettings):
                 raise ValueError(f"{where} must not contain newlines")
         return resolved
 
+    def header_secrets(self, env: Mapping[str, str]) -> set[str]:
+        """The credentials among the values :meth:`resolve_headers` returns, for whoever must keep them out of what
+        an episode saves, as Harbor 0.25.0 collects them to scrub its trial output.
+
+        For a credential header: its value, the credential after an auth scheme (``Bearer <credential>``) and the
+        value of each variable it reads. For any other header: the value of each variable named as a credential.
+        """
+        secrets: set[str] = set()
+        for name, value in self.resolve_headers(env).items():
+            credential_header = _is_credential_header(name)
+            for variable, default in _header_templates(self.headers[name]):
+                if credential_header or _CREDENTIAL_NAME.search(variable):
+                    secrets.add(env.get(variable, default or ""))
+            if not credential_header:
+                continue
+            scheme, separator, credential = value.lstrip().partition(" ")
+            if not (separator and scheme.isalpha()):
+                secrets.add(value.strip())
+            elif credential.strip(" :-"):
+                # The scheme is no secret, so neither is a value that holds nothing else.
+                secrets |= {value.strip(), credential.strip()}
+        # The separators that empty variables leave behind are no secret either.
+        return {secret for secret in secrets if secret.strip(" :-")}
+
     @model_validator(mode="before")
     @classmethod
     def normalize_transport(cls, data: Any) -> Any:

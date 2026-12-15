@@ -287,6 +287,33 @@ interval_sec = 5.0
         with pytest.raises(ValueError, match="newlines"):
             search.resolve_headers({"SEARCH_TOKEN": "a\nb"})
 
+    def test_mcp_server_header_secrets_are_the_credentials_and_nothing_else(self):
+        """What an episode's saved output must not hold: a credential header's value, the credential after its auth
+        scheme, and the variables that supply credentials. A plain header's value is no secret."""
+        server = HarborTaskConfig.model_validate(
+            {
+                "environment": {
+                    "mcp_servers": [
+                        {
+                            "name": "search",
+                            "transport": "streamable-http",
+                            "url": "http://mcp.example/mcp",
+                            "headers": {
+                                "Authorization": "Bearer ${SEARCH_PAT}",
+                                "X-Api-Key": "${USER_ID}:${PASS}",
+                                "X-Region": "eu-${REGION:-west}",
+                                "X-Trace": "trace-${TRACE_TOKEN}",
+                            },
+                        }
+                    ]
+                }
+            }
+        ).environment.mcp_servers[0]
+        env = {"SEARCH_PAT": "pat-1", "USER_ID": "alice", "PASS": "pw-2", "TRACE_TOKEN": "tr-3"}
+        assert server.header_secrets(env) == {"Bearer pat-1", "pat-1", "alice:pw-2", "alice", "pw-2", "tr-3"}
+        # A scheme with an empty credential, or separators alone, holds no secret.
+        assert server.header_secrets({"SEARCH_PAT": "", "USER_ID": "", "PASS": "", "TRACE_TOKEN": ""}) == set()
+
     def test_mcp_server_headers_are_refused_on_stdio(self):
         server = {"name": "t", "transport": "stdio", "command": "srv", "headers": {"X-Region": "eu"}}
         with pytest.raises(ValueError, match="only supported for HTTP transports"):
