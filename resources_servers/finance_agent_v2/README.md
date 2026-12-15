@@ -374,8 +374,10 @@ the agent passed to `submit_final_result`. Per criterion the judge returns a bin
 verdict as JSON; calls repeat until `judge_required_successes` (default 3) replies
 parse, capped at `judge_max_attempts` (default 10). Errors and unparseable replies
 consume an attempt and are retried; only a reply that ran out of output budget
-escalates that budget. The criterion's score is the majority of those verdicts, so
-an odd count cannot tie.
+escalates that budget. A reply that names a spent key (`insufficient_quota`,
+`budget_exceeded`) is not retried: the sample is masked as
+`provider_quota_exhausted`, and the run stops until quota is restored. The
+criterion's score is the majority of those verdicts, so an odd count cannot tie.
 
 Reward is **Partial Credit**: the severity-weighted pass fraction, forced to `0.0`
 if any `must_pass` dealbreaker failed. Weights come from each criterion's
