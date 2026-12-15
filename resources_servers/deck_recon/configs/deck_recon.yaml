@@ -14,11 +14,13 @@ deck_recon:
       verified: false
       description: Recreate a slide deck from images of its slides as a python-pptx script, with up to 3 run_script tool calls, scored by a pixel-match reward on LibreOffice renders.
       value: Train visual-to-document coding with a programmatic reward and no judge model.
-      reference_root: ${oc.env:DECK_RECON_REFERENCE_ROOT}
+      reference_root: ${oc.env:DECK_RECON_REFERENCE_ROOT,resources_servers/deck_recon/data/refs}
       sandbox_provider: sandbox
-      sandbox_image: ${oc.env:DECK_RECON_SANDBOX_IMAGE}
-      # LibreOffice, poppler and fonts as .debs plus python-pptx wheels (box/make_archive.sh), installed offline in each box.
-      deck_archive: ${oc.env:DECK_RECON_ARCHIVE}
+      # The plain image box/make_archive.sh was run in, by digest.
+      sandbox_image: ${oc.env:DECK_RECON_SANDBOX_IMAGE,"python:3.12-slim@sha256:aa943ce411423c7582288f18707ff66eddcbaeb510502d747a72aeb34f30d159"}
+      # LibreOffice, poppler and fonts as .debs plus python-pptx wheels (box/make_archive.sh), installed offline in
+      # each box: python-pptx in the box that runs the script, LibreOffice in the box that converts its deck.
+      deck_archive: ${oc.env:DECK_RECON_ARCHIVE,resources_servers/deck_recon/deck-box-archive.tar.gz}
       render_save_dir: ${oc.env:DECK_RECON_RENDER_SAVE_DIR,null}
       max_script_runs: 3
 deck_recon_simple_agent:
@@ -33,11 +35,14 @@ deck_recon_simple_agent:
         name: policy_model
       max_steps: 4
       datasets:
+      - name: example
+        type: example
+        jsonl_fpath: resources_servers/deck_recon/data/example.jsonl
       - name: deck_recon
         type: validation
         # Each row records the license, attribution and source URL of its deck.
         license: TBD
-        jsonl_fpath: ${oc.env:DECK_RECON_DATASET}
+        jsonl_fpath: ${oc.env:DECK_RECON_DATASET,resources_servers/deck_recon/data/validation.jsonl}
 deck_recon_single_agent_turn:
   _inherit_from: single_agent_turn_legacy
   environment_servers:

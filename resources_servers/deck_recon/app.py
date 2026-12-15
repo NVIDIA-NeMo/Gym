@@ -1,52 +1,77 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Slide deck reconstruction: the policy sees images of a deck's slides and writes a python-pptx script that saves
-output.pptx. The script runs in a fresh sandbox with egress denied, LibreOffice renders the deck to slide images the same
-way the references were made, and a programmatic pixel-match reward scores each slide (no judge model).
-With max_script_runs > 0 the policy may call the run_script tool that many times per episode: it runs a script in the
-same box and returns the real execution result (status, the script's exit code, its error output tail, slide count)."""
+output.pptx. The script runs in a fresh sandbox with no network, a second fresh sandbox converts the saved deck with
+LibreOffice to slide images the same way the references were made, and a programmatic pixel-match reward scores each
+slide (no judge model). The candidate never runs where its deck is converted, so nothing it does in its own process
+(an early exit, files it writes, programs it replaces) reaches the slide images or the outcome of the conversion.
+With max_script_runs > 0 the policy may call the run_script tool that many times per episode: it runs a script the
+same way and returns the real execution result (status, the exit code of the step that ended it, the script's error
+output tail, slide count)."""
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import logging
 import re
+import shlex
 import shutil
 import tempfile
 import time
-from pathlib import Path, PurePosixPath
-from typing import Any, ClassVar, Literal
+from collections.abc import AsyncIterator
+from pathlib import Path
+from typing import Any, ClassVar, Literal, NamedTuple
 
 from fastapi import FastAPI, Request
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
 from nemo_gym.client import SESSION_ID_KEY
 from nemo_gym.config import get_global_config_dict
 from nemo_gym.core import VERIFIER_ERROR, NgFailureEvent
-from nemo_gym.sandbox import AsyncSandbox, SandboxSpec, resolve_provider_config, resolve_provider_metadata
+from nemo_gym.sandbox import (
+    AsyncSandbox,
+    SandboxSpec,
+    create_provider,
+    get_provider_class,
+    provider_capabilities,
+    resolve_provider_config,
+    resolve_provider_metadata,
+)
 from nemo_gym.server_runtime import (
     BaseResourcesServerConfig,
     BaseVerifyRequest,
     BaseVerifyResponse,
+    CheckpointMode,
     ReverifyMode,
     SimpleResourcesServer,
     observe_programmatic_grading,
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from resources_servers.deck_recon.reward import deck_reward
+from resources_servers.deck_recon.task_data import DeckTask
 
 
 logger = logging.getLogger(__name__)
-# In-box exit codes that measure the candidate (all score 0): 3 script raised, 4 no output.pptx, 5 LibreOffice or
-# pdftoppm failed on it, 124 the in-box timeout fired. Anything else, or no exit code, is inconclusive.
-MEASURED_FAILURES = {3: "script_error", 4: "no_output", 5: "convert_error", 124: "timeout"}
+# Every exit code of either box step measures the candidate and scores 0: the build step runs the candidate's own
+# script (124 when the in-box timeout fires, anything else a script_error), and the convert step runs LibreOffice and
+# poppler on the candidate's deck (124 timeout, anything else a convert_error). Only an exec that reports no exit
+# code, or a sandbox or provider error, is inconclusive.
+TIMEOUT_EXIT = 124
+CONVERT_TIMEOUT_S = 180
 LOG_TAIL_CHARS = 1500
 FENCE = re.compile(r"```(?:python|py)[^\S\n]*\n([\s\S]*?)\n[^\S\n]*```")
-DENY_ALL = {"defaultAction": "deny", "egress": []}
-INSTALL = (
-    "tar -xzf /workspace/deckbox.tgz -C /opt && rm /workspace/deckbox.tgz && dpkg -i /opt/deckbox/debs/*.deb >/tmp/dpkg.log 2>&1"
-    " && pip install -q --no-index --find-links /opt/deckbox/wheels python-pptx numpy >/tmp/pip.log 2>&1"
-)  # numpy for candidate scripts
+UNPACK = "tar -xzf /workspace/deckbox.tgz -C /opt && rm /workspace/deckbox.tgz"
+# The build box gets the wheels candidate scripts import, the convert box LibreOffice, poppler and the fonts.
+BUILD_SETUP = (
+    f"{UNPACK} && pip install -q --no-index --find-links /opt/deckbox/wheels python-pptx numpy >/tmp/pip.log 2>&1"
+)
+CONVERT_SETUP = f"{UNPACK} && dpkg -i /opt/deckbox/debs/*.deb >/tmp/dpkg.log 2>&1"
+CONVERT = (
+    f"mkdir -p r && timeout {CONVERT_TIMEOUT_S} sh -c 'soffice -env:UserInstallation=file:///tmp/lo --headless"
+    " --convert-to pdf --outdir r output.pptx >/dev/null 2>&1 && pdftoppm -png -scale-to-x 960 -scale-to-y 540"
+    " r/output.pdf r/slide' && ls r"
+)
 
 
 def last_tool_script(output: list) -> str | None:
@@ -73,32 +98,6 @@ def extract_script(text: str) -> str:
     return blocks[-1]
 
 
-class DeckTask(BaseModel):
-    """One deck. Only the slide images in the prompt are model-visible. Reference slides stay on the verifier host."""
-
-    model_config = ConfigDict(extra="forbid")
-    task_id: str = Field(min_length=1, max_length=256)
-    source_split: Literal["train", "validation", "example"]
-    slides: int = Field(ge=1, le=40)
-    width_in: float = Field(gt=0, le=60)
-    height_in: float = Field(gt=0, le=60)
-    reference_slides: list[str]
-    reference_sha256: list[str]
-    license: str
-    attribution: str
-    source_url: str
-
-    @model_validator(mode="after")
-    def check_references(self) -> "DeckTask":
-        if not (self.slides == len(self.reference_slides) == len(self.reference_sha256)):
-            raise ValueError("slides, reference_slides and reference_sha256 must agree")
-        for p in self.reference_slides:
-            path = PurePosixPath(p)
-            if path.is_absolute() or ".." in path.parts:
-                raise ValueError("Reference slides must be relative paths below reference_root")
-        return self
-
-
 class DeckReconConfig(BaseResourcesServerConfig):
     REVERIFY_MODE: ClassVar[ReverifyMode] = ReverifyMode.STATELESS
     reference_root: Path
@@ -114,6 +113,8 @@ class DeckReconConfig(BaseResourcesServerConfig):
     script_timeout_s: int = Field(default=120, ge=10)
     execution_timeout_s: float = Field(default=420, gt=0)
     max_source_bytes: int = Field(default=64 * 1024, ge=1)
+    # Largest saved deck the convert step accepts (a larger one is the candidate's deck_too_large failure).
+    max_deck_bytes: int = Field(default=32 * 1024 * 1024, ge=1024)
     inconclusive_verification_retries: int = Field(default=1, ge=0, le=2)
     verification_concurrency: int = Field(default=16, ge=1)
     # run_script tool calls allowed per episode (0: single-answer task, the tool only answers no_tries_left).
@@ -125,11 +126,19 @@ class RunScriptRequest(BaseModel):
 
 
 class RunScriptResponse(BaseModel):
-    """Real execution result of a run_script call. returncode is the script's own exit code (124 on timeout)."""
+    """Real execution result of a run_script call. returncode is the exit code of the box step that ended the run (124
+    on timeout)."""
 
     returncode: int | None = None
     status: Literal[
-        "rendered", "script_error", "no_output", "convert_error", "timeout", "no_tries_left", "sandbox_error"
+        "rendered",
+        "script_error",
+        "no_output",
+        "deck_too_large",
+        "convert_error",
+        "timeout",
+        "no_tries_left",
+        "sandbox_error",
     ]
     output: str = ""
     slides_rendered: int = 0
@@ -157,12 +166,26 @@ class InconclusiveRender(RuntimeError):
     """The sandbox or provider failed before the candidate's own outcome was measured."""
 
 
+class DeckOutcome(NamedTuple):
+    failure: str | None  # the measured failure kind, None when the deck converted
+    returncode: int | None  # exit code of the box step that ended the run
+    tail: str  # end of the script's output when it failed, else empty
+    slides: int  # pages the converted deck has, all of them counted by the reward
+    pngs: list[Path]  # the first pages as images, as many as were asked for
+
+
 class DeckReconServer(SimpleResourcesServer):
     checkpoint_mode = "stateless"
     checkpoint_verify = "replay"
     config: DeckReconConfig
     _slots: asyncio.Semaphore = PrivateAttr()
     _runs: dict[str, int] = PrivateAttr(default_factory=dict)
+    # Sandboxes whose stop failed, stopped again at shutdown (their ttl_s reclaims any that still fail).
+    _unstopped: list[AsyncSandbox] = PrivateAttr(default_factory=list)
+
+    def checkpoint_mode_in_effect(self) -> CheckpointMode:
+        # The run_script budget is per-episode state that a checkpoint does not carry, so tool episodes restart.
+        return "restart_only" if self.config.max_script_runs else "stateless"
 
     def model_post_init(self, context: Any, /) -> None:
         super().model_post_init(context)
@@ -170,7 +193,10 @@ class DeckReconServer(SimpleResourcesServer):
         if not root.is_absolute():
             root = Path(__file__).resolve().parents[2] / root
         self.config.reference_root = root.resolve()
-        self.config.deck_archive = self.config.deck_archive.resolve()
+        archive = self.config.deck_archive
+        if not archive.is_absolute():
+            archive = Path(__file__).resolve().parents[2] / archive
+        self.config.deck_archive = archive.resolve()
         self._slots = asyncio.Semaphore(self.config.verification_concurrency)
 
     def setup_webserver(self) -> FastAPI:
@@ -183,17 +209,22 @@ class DeckReconServer(SimpleResourcesServer):
         used = self._runs.get(session_id, 0)
         if used >= self.config.max_script_runs:
             return RunScriptResponse(status="no_tries_left")
+        self._runs[session_id] = used + 1  # taken before the first await, so overlapping calls cannot exceed it
         async with self._slots:
             with tempfile.TemporaryDirectory(prefix="deck-run-") as d:
                 try:
-                    failure, tail, pngs, rc = await self._render(body.code, Path(d), {})
+                    outcome = await self._render(body.code, Path(d), {}, keep=0)
                 except InconclusiveRender as error:
                     logger.warning("Inconclusive run_script: %s", error)
-                    return RunScriptResponse(status="sandbox_error")  # not counted against the tries
-        self._runs[session_id] = used + 1
-        if failure is not None:  # output carries only the script's own output (empty unless it raised)
-            return RunScriptResponse(returncode=rc, status=failure, output=tail if failure == "script_error" else "")
-        return RunScriptResponse(returncode=0, status="rendered", slides_rendered=len(pngs))
+                    if session_id in self._runs:
+                        self._runs[session_id] -= 1  # a sandbox failure does not use a try
+                    return RunScriptResponse(status="sandbox_error")
+        return RunScriptResponse(
+            returncode=outcome.returncode,
+            status=outcome.failure or "rendered",
+            output=outcome.tail,
+            slides_rendered=outcome.slides,
+        )
 
     def _references(self, task: DeckTask) -> list[Path]:
         paths = []
@@ -206,80 +237,117 @@ class DeckReconServer(SimpleResourcesServer):
             paths.append(path)
         return paths
 
-    def _spec(self, script: str) -> tuple[dict, SandboxSpec]:
+    def _sandbox(self, files: dict[str, str | bytes]) -> AsyncSandbox:
+        """A sandbox with no network that holds `files`. Raises ValueError for a provider that cannot start one."""
         global_config = get_global_config_dict()
-        provider = resolve_provider_config(self.config.sandbox_provider, global_config)
-        if "local" in provider:
+        provider_config = resolve_provider_config(self.config.sandbox_provider, global_config)
+        if "local" in provider_config:
             raise ValueError("Candidate scripts run in an isolated sandbox, never on the verifier host")
-        metadata = {
-            **resolve_provider_metadata(self.config.sandbox_provider, global_config),
-            "nemo_gym_server": self.config.name[:63],
-        }
+        (name,) = provider_config
+        provider_class = get_provider_class(name)
+        rules = provider_capabilities(provider_class, config=provider_config[name] or {}).network_rules
+        if not hasattr(provider_class, "network_options") or "no_network" not in rules:
+            raise ValueError(f"Sandbox provider {name!r} cannot start a sandbox with no network")
+        provider = create_provider(provider_config)
         spec = SandboxSpec(
             image=self.config.sandbox_image,
             ttl_s=self.config.sandbox_ttl_s,
             ready_timeout_s=self.config.sandbox_ready_timeout_s,
             workdir="/workspace",
             resources={"cpu": self.config.sandbox_cpus, "memory_mib": self.config.sandbox_memory_mib},
-            metadata=metadata,
-            files={"/workspace/candidate.py": script},
-            provider_options={"network_policy": DENY_ALL},
+            metadata={
+                **resolve_provider_metadata(self.config.sandbox_provider, global_config),
+                "nemo_gym_server": self.config.name[:63],
+            },
+            files=files,
+            provider_options=provider.network_options("no_network", [], {}),
         )
-        return provider, spec
+        return AsyncSandbox(provider, spec)
 
-    async def _render(
-        self, script: str, out: Path, timings: dict[str, float]
-    ) -> tuple[str | None, str, list[Path], int | None]:
-        """Run the script and render its deck into `out`. Returns (measured failure kind or None, output tail, slide
-        PNGs in order, the script's exit code when it failed). Raises InconclusiveRender."""
-        provider, spec = self._spec(script)
-        sandbox = AsyncSandbox(provider, spec)
+    @contextlib.asynccontextmanager
+    async def _box(
+        self, step: str, files: dict[str, str | bytes], setup: str, timings: dict[str, float]
+    ) -> AsyncIterator[AsyncSandbox]:
+        """A started sandbox with the deck archive set up by `setup`, stopped on exit. Sandbox and provider errors
+        become InconclusiveRender."""
+        sandbox = self._sandbox(files)
         try:
             t = time.monotonic()
             await sandbox.start()
-            timings["start"] = round(time.monotonic() - t, 2)
+            timings[f"{step}_start"] = round(time.monotonic() - t, 2)
             t = time.monotonic()
             await sandbox.upload(self.config.deck_archive, "/workspace/deckbox.tgz")
-            install = await sandbox.exec(INSTALL, timeout_s=600)
-            timings["install"] = round(time.monotonic() - t, 2)
+            install = await sandbox.exec(setup, timeout_s=600)
+            timings[f"{step}_install"] = round(time.monotonic() - t, 2)
             if install.error_type is not None or install.return_code != 0:
                 raise InconclusiveRender("Deck box archive did not install in the sandbox")
-            cmd = (
-                f"timeout {self.config.script_timeout_s} python candidate.py > run.log 2>&1; rc=$?; "
-                "[ $rc -eq 124 ] && exit 124; [ $rc -ne 0 ] && { tail -c 1500 run.log; echo; echo __rc=$rc; exit 3; }; "
-                "[ -s output.pptx ] || exit 4; mkdir -p r && timeout 180 soffice -env:UserInstallation=file:///tmp/lo "
-                "--headless --convert-to pdf --outdir r output.pptx >/dev/null 2>&1 || exit 5; "
-                "pdftoppm -png -scale-to-x 960 -scale-to-y 540 r/output.pdf r/slide || exit 5; ls r"
-            )
-            t = time.monotonic()
-            result = await sandbox.exec(cmd, cwd="/workspace", timeout_s=self.config.execution_timeout_s)
-            timings["run_render"] = round(time.monotonic() - t, 2)
-            if result.error_type is not None or result.return_code is None:
-                raise InconclusiveRender(f"Exec had no exit code ({result.error_type})")
-            stdout, script_rc = result.stdout or "", {124: 124}.get(result.return_code)
-            if result.return_code == 3 and (m := re.search(r"\n__rc=(\d+)\s*$", stdout)):
-                stdout, script_rc = stdout[: m.start()], int(m.group(1))
-            # Exit 3: stdout is the tail of the script's own output. Otherwise keep the provider's messages for the log.
-            tail = (stdout if result.return_code == 3 else (result.stderr or "") + stdout)[-LOG_TAIL_CHARS:]
-            if result.return_code in MEASURED_FAILURES:
-                return MEASURED_FAILURES[result.return_code], tail, [], script_rc
-            if result.return_code != 0:
-                raise InconclusiveRender(f"Exec exited {result.return_code} (signal or unknown cause)")
-            names = sorted(
-                (x for x in (result.stdout or "").split() if re.fullmatch(r"slide-\d+\.png", x)),
-                key=lambda x: int(x[6:-4]),
-            )
-            pngs = []
-            for i, name in enumerate(names[:40], 1):
-                await sandbox.download(f"/workspace/r/{name}", out / f"slide-{i}.png")
-                pngs.append(out / f"slide-{i}.png")
-            return None, "", pngs, None
+            yield sandbox
         except InconclusiveRender:
             raise
         except (OSError, ValueError, RuntimeError, asyncio.TimeoutError, NgFailureEvent) as error:
             raise InconclusiveRender("Sandbox failed before a measurement") from error
         finally:
+            await self._stop(sandbox)
+
+    async def _stop(self, sandbox: AsyncSandbox) -> None:
+        """Stop a sandbox. A failed stop keeps the sandbox for the shutdown sweep and never replaces the outcome."""
+        try:
             await sandbox.stop()
+        except Exception as error:  # cleanup boundary: logged, retried at shutdown, the measurement stands
+            logger.warning("Sandbox stop failed, retried at shutdown: %r", error)
+            self._unstopped.append(sandbox)
+
+    async def aclose_sandboxes(self) -> None:
+        for sandbox in list(self._unstopped):
+            try:
+                await sandbox.stop()
+                self._unstopped.remove(sandbox)
+            except Exception as error:  # shutdown boundary: the sandbox's ttl_s reclaims it
+                logger.error("Sandbox stop failed again at shutdown: %r", error)
+        await super().aclose_sandboxes()
+
+    async def _exec(self, sandbox: AsyncSandbox, command: str, step: str, timings: dict[str, float]):
+        t = time.monotonic()
+        result = await sandbox.exec(command, cwd="/workspace", timeout_s=self.config.execution_timeout_s)
+        timings[step] = round(time.monotonic() - t, 2)
+        if result.error_type is not None or result.return_code is None:
+            raise InconclusiveRender(f"The {step} step had no exit code ({result.error_type})")
+        return result
+
+    async def _render(self, script: str, out: Path, timings: dict[str, float], *, keep: int) -> DeckOutcome:
+        """Run the script in one sandbox, then convert its saved deck in a second, fresh sandbox, downloading the first
+        `keep` slide images into `out` and filling `timings` (seconds per box step). Raises InconclusiveRender."""
+        async with self._box("build", {"/workspace/candidate.py": script}, BUILD_SETUP, timings) as box:
+            argv = ["timeout", str(self.config.script_timeout_s), "python", "/workspace/candidate.py"]
+            result = await self._exec(box, shlex.join(argv), "build", timings)
+            if result.return_code != 0:
+                tail = ((result.stderr or "") + (result.stdout or ""))[-LOG_TAIL_CHARS:]
+                if result.return_code == TIMEOUT_EXIT:
+                    return DeckOutcome("timeout", TIMEOUT_EXIT, "", 0, [])
+                return DeckOutcome("script_error", result.return_code, tail, 0, [])
+            size = await box.exec("stat -c %s /workspace/output.pptx", timeout_s=30)
+            if size.error_type is not None or size.return_code is None:
+                raise InconclusiveRender(f"Deck size check had no exit code ({size.error_type})")
+            if size.return_code != 0:
+                return DeckOutcome("no_output", 0, "", 0, [])
+            if int((size.stdout or "").strip()) > self.config.max_deck_bytes:
+                return DeckOutcome("deck_too_large", 0, "", 0, [])
+            await box.download("/workspace/output.pptx", out / "output.pptx")
+        files = {"/workspace/output.pptx": (out / "output.pptx").read_bytes()}
+        async with self._box("convert", files, CONVERT_SETUP, timings) as box:
+            result = await self._exec(box, CONVERT, "convert", timings)
+            if result.return_code != 0:
+                kind = "timeout" if result.return_code == TIMEOUT_EXIT else "convert_error"
+                return DeckOutcome(kind, result.return_code, "", 0, [])
+            names = sorted(
+                (x for x in (result.stdout or "").split() if re.fullmatch(r"slide-\d+\.png", x)),
+                key=lambda x: int(x[6:-4]),
+            )
+            pngs = []
+            for i, name in enumerate(names[:keep], 1):
+                await box.download(f"/workspace/r/{name}", out / f"slide-{i}.png")
+                pngs.append(out / f"slide-{i}.png")
+        return DeckOutcome(None, 0, "", len(names), pngs)
 
     async def verify(self, request: Request, body: DeckReconRequest) -> DeckReconResponse:
         task = body.task
@@ -316,7 +384,7 @@ class DeckReconServer(SimpleResourcesServer):
                 for attempt in range(self.config.inconclusive_verification_retries + 1):
                     try:
                         result.box_timings_s = {}
-                        failure, tail, cands, _ = await self._render(script, out, result.box_timings_s)
+                        outcome = await self._render(script, out, result.box_timings_s, keep=len(refs))
                         break
                     except InconclusiveRender as error:
                         logger.warning("Inconclusive render (attempt %d): %s", attempt + 1, error)
@@ -324,18 +392,19 @@ class DeckReconServer(SimpleResourcesServer):
                             result.mask_sample, result.failure_kind = True, VERIFIER_ERROR
                             result.failure_reason = "Sandbox or provider failed, no measurement"
                             return result
-                if failure is not None:
-                    result.failure_kind, result.failure_reason = f"deck_recon:{failure}", tail
+                if outcome.failure is not None:
+                    result.failure_kind = f"deck_recon:{outcome.failure}"
+                    result.failure_reason = outcome.tail or f"exit code {outcome.returncode}"
                     result.evaluation_completed = True
                     return observe_programmatic_grading(lambda: result)
                 if self.config.render_save_dir is not None:
                     keep = self.config.render_save_dir / task.task_id / result.script_sha256[:16]
                     keep.mkdir(parents=True, exist_ok=True)
-                    for p in cands:
+                    for p in outcome.pngs:
                         shutil.copy(p, keep / p.name)
-                result.slides_rendered = len(cands)
-                result.render_pngs_sha256 = [hashlib.sha256(p.read_bytes()).hexdigest() for p in cands]
-                reward, per = deck_reward(refs, cands)
+                result.slides_rendered = outcome.slides
+                result.render_pngs_sha256 = [hashlib.sha256(p.read_bytes()).hexdigest() for p in outcome.pngs]
+                reward, per = deck_reward(refs, outcome.pngs, slides_rendered=outcome.slides)
 
                 def grade() -> DeckReconResponse:
                     result.reward = reward
