@@ -510,6 +510,22 @@ Sessions use the same entries for each MCP tool grant. To pass one, set `expose_
 
 Set `mcp_tool_timeout_seconds` above the slowest call the Resources Server can make. Codex runs no other tool, its shell included, while an MCP call is in flight. A call that times out keeps running on the server, and Codex does not send the next call to that server until the earlier one returns, so a later call (such as a benchmark's `finish`) can time out behind it. Codex's 30-second limit for connecting to an MCP server is not configurable here.
 
+## A task's own MCP servers and skills
+
+In a sandbox the Environment Server lends, seed reads the MCP servers and skills directory the task itself declares
+(`/tmp/.nemo-gym/task.json`, which a Harbor environment server writes), so the agent takes a Harbor task with
+`[[environment.mcp_servers]]` or `skills_dir`. Each server becomes a `mcp_servers` entry of the generated
+config.toml beside the session's MCP tool grants: a `stdio` server with its command and arguments, which Codex
+starts in the sandbox, and a streamable HTTP server with its URL. Codex 0.144.4 has no SSE client, so a server with
+a URL and any other transport (SSE is the transport of a Harbor declaration that names none) is started as
+`mcp_sse_bridge.mjs`, a stdio relay to that URL that seed uploads to the session directory and that runs on the
+runtime's own Node.js. Every entry is `required = true` and takes `mcp_tool_timeout_seconds`: when a server does not
+connect, Codex stops before its first model call and the activation fails, so a run without the task's tools is not
+graded. The skills directory is copied to the session's `CODEX_HOME/skills`, where Codex discovers skills; the
+task's own directory stays as the task left it. Seed refuses with HTTP 422 a declaration Codex cannot be given: a
+server name Codex cannot start, a repeated name, the name of one of the session's MCP tool grants, a `stdio` server
+without a command, a URL server without a URL, and a skills directory the sandbox user cannot list.
+
 ## Skills evaluation
 
 Skills are evaluated as a run-level variable, not a dataset field — point `skills.path` at a directory of [Agent Skills standard](https://agentskills.io/specification) skill directories on `gym eval run`, and the agent stages them into each request's `CODEX_HOME/skills/`, where Codex's built-in skill discovery picks them up:

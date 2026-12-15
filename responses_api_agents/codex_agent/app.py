@@ -65,7 +65,9 @@ from nemo_gym.config import (
     get_global_config_dict,
 )
 from nemo_gym.core import (
+    AGENT_TIMEOUT,
     MODEL_CONTEXT_LIMIT,
+    MODEL_OUTPUT_LIMIT,
     MODEL_REQUEST_ERROR,
     MODEL_TRANSPORT_ERROR,
     MediaFile,
@@ -105,6 +107,14 @@ from responses_api_agents.codex_agent.observability import (
 )
 from responses_api_agents.codex_agent.sandbox import LAUNCHER_FILE, CodexSandboxSession, harness_kill_evidence
 from responses_api_agents.codex_agent.setup_codex import ensure_codex
+from responses_api_agents.codex_agent.task_context import (
+    SSE_BRIDGE_FILE,
+    copy_task_skills,
+    needs_sse_bridge,
+    read_task_context,
+    task_mcp_servers,
+    task_skills_dir,
+)
 from responses_api_agents.codex_agent.tool_host import (
     codex_config_overrides,
     environments_toml,
@@ -827,6 +837,10 @@ class CodexAgentVerifyResponse(BaseVerifyResponse):
 
 
 class CodexAgent(SimpleResponsesAPIAgent):
+    def supports_task_tool_context(self) -> bool:
+        """Codex gets the task's own MCP servers in its config.toml and its skills as a copy in ``CODEX_HOME``."""
+        return True
+
     def classify_outcome(self, native_result: Mapping[str, Any]) -> AgentOutcome:
         """Read Codex 0.144.4's turn.failed error; tested on that pinned version.
 
@@ -834,9 +848,18 @@ class CodexAgent(SimpleResponsesAPIAgent):
         their own message (``_CONTEXT_LIMIT_ERROR``). For a refusal with the HTTP status 400, Codex 0.144.4 reports
         the refusal's body instead, whose error code names it. This check runs before the forwarder's record is read.
 
+        A run that ended on a limit names the limit. The caller adds both marks, since neither is in Codex's
+        events as a failure of the run: ``output_limited`` for a reply the model stopped at its output-token limit
+        (every error of the run is one of ``_OUTPUT_LIMIT_ERRORS``), and ``timed_out`` for a run the agent's own
+        deadline stopped. A rollout stop is no limit of the agent's and carries neither.
+
         For every other error, prefer the sandbox forwarder's retained status and body-read failures.
         Without them, errors remain unknown; a provider's arbitrary error.code is not an HTTP status.
         """
+        if native_result.get("output_limited"):
+            return AgentOutcome(failure_kind=MODEL_OUTPUT_LIMIT)
+        if native_result.get("timed_out"):
+            return AgentOutcome(failure_kind=AGENT_TIMEOUT)
         if native_result.get("type") != "turn.failed":
             return AgentOutcome(failure_kind="unknown")
         message = str((native_result.get("error") or {}).get("message") or "")
@@ -1075,6 +1098,22 @@ class CodexAgent(SimpleResponsesAPIAgent):
             await sandbox.upload(Path(__file__).with_name(LAUNCHER_FILE), f"{directory}/{LAUNCHER_FILE}")
             if tool_bwrap is not None:
                 await self._prepare_tool_host(sandbox, directory=directory, runtime=runtime, bwrap=tool_bwrap)
+            if not owns_sandbox:
+                # A borrowed sandbox is a task's: read what the task itself declares for its agent.
+                task_context = await read_task_context(sandbox)
+                sse_bridge = [f"{runtime}/node/bin/node", f"{directory}/{SSE_BRIDGE_FILE}"]
+                state.task_mcp_servers = task_mcp_servers(
+                    task_context,
+                    accepts_name=_codex_mcp_server_name,
+                    sse_bridge_command=sse_bridge,
+                    tool_timeout_seconds=self.config.mcp_tool_timeout_seconds,
+                    grant_names=[access.name for access in tool_accesses if isinstance(access, MCPToolAccess)],
+                )
+                if needs_sse_bridge(state.task_mcp_servers, sse_bridge):
+                    await sandbox.upload(Path(__file__).with_name(SSE_BRIDGE_FILE), sse_bridge[1])
+                skills_dir = task_skills_dir(task_context)
+                if skills_dir is not None:
+                    await copy_task_skills(sandbox, skills_dir, f"{directory}/home/.codex/skills")
         except BaseException as error:
             try:
                 await state.close(self.config.session_close_timeout_seconds)
@@ -1225,6 +1264,8 @@ class CodexAgent(SimpleResponsesAPIAgent):
         media: Sequence[MediaFile] = (),
     ) -> NeMoGymResponse:
         mcp_servers, skipped_grants = self._granted_mcp_servers(state.request)
+        # The task's own servers; the seed refused one with the name of a grant.
+        mcp_servers = {**mcp_servers, **state.task_mcp_servers}
         invocation_id = state.request.episode_id.capture_key
         base_url = self._resolve_call_base_url(invocation_id)
         config = self._build_config(base_url, developer_instructions=system, mcp_servers=mcp_servers or None)
@@ -1689,7 +1730,13 @@ class CodexAgent(SimpleResponsesAPIAgent):
             return response
         if context_limited:
             return self.report_context_limit(response)
-        return self.report_outcome(response, terminal)
+        # The limit that ended an incomplete run: the output cap, or the run's own deadline. A rollout stop also
+        # ends the run through the supervisor's deadline, and says so in ng_rollout_stop instead.
+        limit = {
+            "output_limited": output_limited,
+            "timed_out": bool(cleanup and cleanup["timed_out"]) and not state.session.expired,
+        }
+        return self.report_outcome(response, {**terminal, **limit})
 
     async def _startup_stderr_tail(self, state: CodexSandboxSession) -> str:
         """The end of Codex's stderr, with the session's MCP grant headers redacted; empty if unreadable.

@@ -4259,7 +4259,10 @@ def test_budget_stop_after_model_work_reports_unknown_usage(setup, budget, sessi
     assert (body["status"], body["error"]) == ("incomplete", None)
     assert body["incomplete_details"] == ({"reason": "max_output_tokens"} if budget == "output-limit" else None)
     assert "graded_agent_error" not in body["metadata"]
-    assert "ng_agent_outcome" not in body["metadata"]
+    # The limit that ended the run, where a reader of the results finds it for every harness.
+    assert json.loads(body["metadata"]["ng_agent_outcome"]) == {
+        "failure_kind": "model_output_limit" if budget == "output-limit" else "agent_timeout"
+    }
     if budget == "wall-time-during-429-retry":
         assert body["output"] == []
     else:
