@@ -51,8 +51,9 @@ comparison below. No new policy generation or hosted judging was required:
 this revision changes aggregation plumbing, coverage reporting, names, and
 metadata while preserving generation and verification behavior.
 
-Commands run from the repository root (set `SOURCE_DIR`, `HINDI_RUN`,
-`REFERENCE_HI`, and `EVIDENCE_DIR` to the corresponding local artifacts):
+To reproduce these checks with the current test paths, run the commands below
+from the repository root. Set `SOURCE_DIR`, `HINDI_RUN`, `REFERENCE_HI`, and
+`EVIDENCE_DIR` to the corresponding local artifacts.
 
 ```bash
 export PYTHONPATH="$PWD" NEMO_GYM_EXTRA_ROOTS="$PWD"
@@ -61,8 +62,8 @@ export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 RAY_TMPDIR=/tmp
 .venv/bin/python -m pytest -o addopts= --no-cov --cpu -q \
   tests/unit_tests/benchmarks/test_indic_arena_proxy_v1.py \
   tests/unit_tests/benchmarks/test_indic_arena_proxy_v1_config.py \
-  tests/unit_tests/benchmarks/test_indic_arena_proxy_v1_generation.py \
-  tests/unit_tests/benchmarks/test_indic_arena_proxy_v1_metrics.py \
+  resources_servers/arena_judge/tests/test_indic_arena_proxy_v1_generation.py \
+  resources_servers/arena_judge/tests/test_indic_arena_proxy_v1_metrics.py \
   resources_servers/arena_judge/tests/test_app.py \
   tests/unit_tests/data/test_gitlab_utils.py
 .venv/bin/python -m pytest -o addopts= --no-cov -q \

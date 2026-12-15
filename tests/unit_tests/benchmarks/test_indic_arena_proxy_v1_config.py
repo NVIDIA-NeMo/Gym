@@ -2,22 +2,16 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
-from copy import deepcopy
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from omegaconf import DictConfig, OmegaConf
-from starlette.requests import Request
 
-import nemo_gym.client.server_client
-from benchmarks.indic.arena_proxy_v1.generation_model import ArenaProxyGenerationConfig, ArenaProxyGenerationModel
-from nemo_gym.client.server_client import SESSION_ID_KEY, ServerClient
+from benchmarks.indic.arena_proxy_v1.generation_preflight import validate_preflight
 from nemo_gym.config.config_types import ConfigMissingValuesError
 from nemo_gym.config.global_config import GlobalConfigDictParser, GlobalConfigDictParserConfig
 from nemo_gym.config.secret_utils import MASKED_VALUE, hide_secrets_in_container
-from nemo_gym.core.responses_api_types import NeMoGymResponseCreateParamsNonStreaming
-from nemo_gym.rollouts.rollout_collection import RolloutCollectionConfig, RolloutCollectionHelper
+from nemo_gym.server_runtime.supervisor.server_supervisor import _configured_servers
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -169,82 +163,25 @@ def test_private_dotenv_configures_and_masks_judge_credentials(tmp_path: Path) -
     assert canary not in json.dumps(masked)
 
 
-@pytest.mark.parametrize("temperature", [1.0, 0.6])
-@pytest.mark.parametrize("prompt_tokens,budget", [(100, 120000), (14000, 117008)])
-async def test_composed_sampling_reaches_the_reference_generation_payload(
-    monkeypatch: pytest.MonkeyPatch,
-    model_profile: Path,
-    tmp_path: Path,
-    temperature: float,
-    prompt_tokens: int,
-    budget: int,
-) -> None:
-    input_path = tmp_path / "inputs.jsonl"
-    messages = [
-        {"role": "user", "content": "पहला प्रश्न?\nKeep spacing. "},
-        {"role": "assistant", "content": "<think>Earlier reasoning</think>Earlier answer."},
-        {"role": "user", "content": "क्यों?"},
-    ]
-    row = {
-        "agent_ref": {"type": "responses_api_agents", "name": "indic_arena_proxy_v1_agent"},
-        "responses_create_params": {"input": deepcopy(messages)},
-        "uid": "hi:config-parity",
-    }
-    original_input = json.dumps(row) + "\n"
-    input_path.write_text(original_input)
-    overrides = {"input_jsonl": str(input_path)}
-    if temperature != 1.0:
-        overrides["responses_create_params"] = {"temperature": temperature}
-    config = _parse([BENCHMARK / "config.yaml", BENCHMARK / "generation.yaml", model_profile], overrides=overrides)
-    sampling = OmegaConf.to_container(config.responses_create_params, resolve=True)
-    collection = RolloutCollectionConfig(
-        input_jsonl_fpath=str(input_path),
-        output_jsonl_fpath=str(tmp_path / "rollouts.jsonl"),
-        responses_create_params=sampling,
-        num_repeats=1,
-        num_repeats_add_seed=False,
+def test_gym_resolves_benchmark_entrypoint_inside_vllm_component() -> None:
+    config = _parse(
+        [BENCHMARK / "generation.yaml"],
+        overrides={"policy_model": {"responses_api_models": {"vllm_model": {"context_length": 131072}}}},
     )
-    [prepared] = RolloutCollectionHelper()._preprocess_rows_from_config(collection)
-    assert prepared["responses_create_params"] == {"input": messages, **sampling}
-    assert input_path.read_text() == original_input
-    monkeypatch.setattr(nemo_gym.client.server_client, "get_global_config_dict", lambda: {})
-    model_config = OmegaConf.to_container(config.policy_model.responses_api_models.vllm_model, resolve=True)
-    model_config["name"] = "policy_model"
-    model = ArenaProxyGenerationModel(
-        config=ArenaProxyGenerationConfig.model_validate(model_config),
-        server_client=MagicMock(spec=ServerClient, global_config_dict={}),
-    )
-    endpoint = MagicMock(base_url="http://127.0.0.1:8000/v1")
-    endpoint.create_tokenize = AsyncMock(return_value={"count": prompt_tokens})
-    endpoint.create_chat_completion = AsyncMock(
-        return_value={
-            "id": "chatcmpl-config-parity",
-            "object": "chat.completion",
-            "created": 0,
-            "model": "candidate",
-            "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "Answer."}}],
-            "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": 10, "total_tokens": prompt_tokens + 10},
-        }
-    )
-    model._clients = [endpoint]
-    response = await model.responses(
-        Request({"type": "http", "headers": [], "session": {SESSION_ID_KEY: "config-parity"}}),
-        NeMoGymResponseCreateParamsNonStreaming(**prepared["responses_create_params"]),
-    )
-    endpoint.create_tokenize.assert_awaited_once_with(
-        model="candidate",
-        messages=messages,
-        add_generation_prompt=True,
-        chat_template_kwargs={"enable_thinking": True},
-    )
-    endpoint.create_chat_completion.assert_awaited_once_with(
-        model="candidate",
-        messages=messages,
-        temperature=temperature,
-        top_p=0.95,
-        top_k=64,
-        seed=42,
-        max_tokens=budget,
-        chat_template_kwargs={"enable_thinking": True},
-    )
-    assert response.output[-1].content[0].text == "Answer."
+    server = next(_configured_servers(config))
+    assert server.dir_path == ROOT / "responses_api_models/vllm_model"
+    assert (server.dir_path / server.entrypoint_fpath).resolve() == BENCHMARK / "generation_model.py"
+    assert server.config.request_timeout_seconds is None
+
+
+@pytest.mark.parametrize(
+    "content,reasoning",
+    [("", "Thinking"), ("Answer", ""), ("<think>Leaked</think>Answer", "Thinking"), ("Answer</think>", "Thinking")],
+)
+def test_preflight_rejects_parser_misconfiguration(content: str, reasoning: str) -> None:
+    with pytest.raises(ValueError, match="Thinking preflight failed"):
+        validate_preflight(content=content, reasoning=reasoning)
+
+
+def test_preflight_accepts_separated_reasoning() -> None:
+    validate_preflight(content="नई दिल्ली।", reasoning="Thinking separately.")
