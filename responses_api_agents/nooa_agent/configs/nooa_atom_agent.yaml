@@ -1,0 +1,13 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# nooa_agent running Atom, NOOA's general-purpose agent.
+nooa_atom_agent:
+  _inherit_from: nooa_agent
+  responses_api_agents:
+    nooa_agent:
+      agent: nooa_atom.gym:AtomHarness
+      # The root session's turn method: handle_batch runs one agent unattended (default);
+      # handle_orchestrate lets the root delegate to child agents, each a model-calling session.
+      agent_kwargs:
+        turn_method: handle_batch

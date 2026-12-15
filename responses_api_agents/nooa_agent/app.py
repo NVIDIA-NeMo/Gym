@@ -40,7 +40,7 @@ from uuid import uuid4
 from fastapi import Body, HTTPException, Request
 from nooa_bench.gym import CompactionRecord, GymEpisode, ModelCallRecord, ToolCallRecord
 from nooa_bench.gym_worker import run_payload
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from nemo_gym.agents import (
     AGENT_OUTCOME_METADATA_KEY,
@@ -60,7 +60,13 @@ from nemo_gym.agents import (
     resolve_agent_timeout,
 )
 from nemo_gym.client import trace_context_path_segment
-from nemo_gym.config import ModelServerRef, ResourcesServerRef, get_global_config_dict
+from nemo_gym.config import (
+    BenchmarkDatasetConfig,
+    DatasetConfig,
+    ModelServerRef,
+    ResourcesServerRef,
+    get_global_config_dict,
+)
 from nemo_gym.core import (
     MODEL_REQUEST_ERROR,
     MediaFile,
@@ -129,10 +135,30 @@ class AgentSource(BaseModel):
         return self
 
 
+# Settings this agent took before it ran NOOA's own worker, and what replaces each. A config that still sets
+# one is refused with this text: ignoring it would run another agent, or another limit, than the one asked for.
+_REPLACED_SETTINGS = {
+    "nooa": (
+        "set `agent` (was nooa.agent_class), `agent_kwargs` (was nooa.init_kwargs) and `execution_mode` "
+        "(was nooa.execution_mode); nooa.invocation_adapter has no replacement, the agent's `solve` is called"
+    ),
+    "sandbox_runner_timeout_seconds": "set `timeout`",
+    "runtime_wheelhouse": "remove it: the runtime is built on this host and copied into the sandbox",
+    "runtime_wheelhouse_musl": "remove it: the runtime is built on this host and copied into the sandbox",
+    "runtime_wheelhouse_required": "remove it: the runtime is built on this host and copied into the sandbox",
+    "network_access": "remove it: a sandbox this agent creates takes the sandbox provider's network rule",
+}
+
+
 class NOOAAgentConfig(BaseResponsesAPIAgentConfig):
+    model_config = ConfigDict(extra="forbid")
+
     resources_server: ResourcesServerRef | None = None
     model_server: ModelServerRef
-    agent: str = "nooa_bench.gym:ShellAgent"
+    # Rows rollout collection reads for this agent, such as a Harbor taskset's; this server does not.
+    datasets: list[DatasetConfig | BenchmarkDatasetConfig] | None = None
+    # The NOOA agent to run, as module:Class with a `solve(task)` method. The default is NOOA's BenchAgent.
+    agent: str = "nooa_bench.gym:BenchAgentHarness"
     # Extra constructor arguments for the agent class (for AtomHarness: turn_method).
     agent_kwargs: dict[str, Any] = Field(default_factory=dict)
     # The policy model as NOOA must know it. All six are required and have no default: a run evaluates a
@@ -173,19 +199,29 @@ class NOOAAgentConfig(BaseResponsesAPIAgentConfig):
     runtime_constraints: tuple[str, ...] | None = None
     # Host directory for NOOA's own trace of each sandboxed rollout, as <artifacts_dir>/<rollout_id>/.
     # None collects nothing. Gym's model-call capture is the record either way; this is for debugging.
-    artifacts_dir: Path | None = None
+    artifacts_dir: Path | None = Path("nooa-artifacts")
     artifact_trace_jsonl: bool = True
     artifact_atif: bool = False
     # Keep the agent's own session records with the artifacts, as <artifacts_dir>/<rollout_id>/sessions/.
     # For an agent whose constructor takes `sessions_dir` (Atom's harness): without it Atom keeps its
     # session database in a temporary folder of the sandbox and removes it when the task ends.
     artifact_sessions: bool = False
-    timeout: float = Field(default=900, gt=0)
+    # The agent's time for one task, in seconds; a task's own `agent_timeout_sec` can shorten it.
+    timeout: float = Field(default=21420, gt=0)
     close_timeout: float = Field(default=30, gt=0)
     max_policy_calls: int | None = Field(default=None, gt=0)
     shell_timeout_seconds: int = Field(default=180, gt=0)
     sandbox_provider: str | None = None
     sandbox_config: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _replaced_settings_are_refused_by_name(cls, values: Any) -> Any:
+        if isinstance(values, dict):
+            replaced = [f"`{name}`: {advice}" for name, advice in _REPLACED_SETTINGS.items() if name in values]
+            if replaced:
+                raise ValueError("nooa_agent no longer takes these settings. " + "; ".join(replaced))
+        return values
 
     @model_validator(mode="after")
     def _session_records_need_somewhere_to_go(self) -> "NOOAAgentConfig":
@@ -346,10 +382,20 @@ def _task(body: NeMoGymResponseCreateParamsNonStreaming) -> tuple[str, list[Medi
     return "\n\n".join(section for section in [*sections, *users] if section), media
 
 
-# Stops that leave a gradable sandbox: the policy ran out of budget, or the supervisor stopped
-# the worker at the agent's time budget and it checkpointed its episode. Gym grades these as
-# incomplete; every other non-completed stop is an error.
-_INCOMPLETE_STOP_REASONS = frozenset({"policy_budget_exceeded", "max_output_tokens_exceeded", "timeout_exceeded"})
+# Stops that leave a gradable sandbox. NOOA's worker names five stops of the policy itself: it ran out of
+# model calls or of output tokens, reached the agent's iteration limit, was caught repeating itself, or used
+# up its retries. The sixth is the supervisor stopping the worker at the agent's time budget after it
+# checkpointed its episode. Gym grades these as incomplete; every other non-completed stop is an error.
+_INCOMPLETE_STOP_REASONS = frozenset(
+    {
+        "policy_budget_exceeded",
+        "max_output_tokens_exceeded",
+        "max_iterations_exceeded",
+        "loop_detected",
+        "retry_limit_exceeded",
+        "timeout_exceeded",
+    }
+)
 
 
 # The version of the payload this agent writes for NOOA's worker, and of the result it reads back.

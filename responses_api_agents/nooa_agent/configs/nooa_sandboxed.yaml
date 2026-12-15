@@ -1,0 +1,17 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# nooa_agent for a benchmark whose environment server lends the task sandbox: NOOA runs inside it.
+config_paths:
+  - responses_api_agents/nooa_agent/configs/nooa_agent.yaml
+
+nooa_environment_server: null
+
+agent:
+  _inherit_from: nooa_agent
+  responses_api_agents:
+    nooa_agent:
+      resources_server: null
+      execution_mode: sandboxed
+      timeout: 21600
+      max_policy_calls: null
