@@ -303,7 +303,7 @@ def _named_beside(config_path: Path) -> str | None:
     """The one entry, of several whose configs sit beside a config, that the config's tasksets and routes name.
 
     `terminal_bench_science/miniswe_legacy_agent.yaml` sits beside the configs of `terminal_bench_science`
-    (`miniswe.yaml`) and `terminal_bench_science/resources_server` (`codex.yaml`), and runs rows that no manifest
+    (`miniswe.yaml`) and `terminal_bench_science/all_tasks` (`codex.yaml`), and runs rows that no manifest
     declares.
     """
     beside = {name for config, name in _catalog_names_by_config().items() if config.parent == config_path.parent}

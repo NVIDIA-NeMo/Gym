@@ -1,4 +1,4 @@
-name: terminal_bench_science/resources_server
+name: terminal_bench_science/all_tasks
 version: 0.1.0
 experimental: true
 kind: benchmark

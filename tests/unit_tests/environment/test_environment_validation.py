@@ -33,7 +33,7 @@ from nemo_gym.environment.validation import (
     [
         "terminal_bench_4",
         "terminal_bench_science",
-        "terminal_bench_science/resources_server",
+        "terminal_bench_science/all_tasks",
         "deepsearchqa",
         "deepsearchqa/long_run",
         "widesearch",

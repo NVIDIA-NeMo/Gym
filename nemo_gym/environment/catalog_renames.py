@@ -63,11 +63,13 @@ RENAMED_CATALOG_NAMES: dict[str, str] = {
     "terminal_bench_4/miniswe": "terminal_bench_4",
     "terminal_bench_4/miniswe_legacy_agent": "terminal_bench_4",
     "terminal_bench_4/openclaw": "terminal_bench_4",
-    # Terminal-Bench-Science's resources-server route covers more tasks and scores a verifier timeout differently from
-    # its Harbor route, so each route has its own catalog name.
-    "terminal_bench_science/codex": "terminal_bench_science/resources_server",
+    # Terminal-Bench-Science's resources-server route covers all 70 tasks and scores a verifier timeout differently
+    # from its Harbor route, so each route has its own catalog name. The route's name says what it covers, not the
+    # server that runs it.
+    "terminal_bench_science/codex": "terminal_bench_science/all_tasks",
     "terminal_bench_science/miniswe": "terminal_bench_science",
-    "terminal_bench_science/miniswe_legacy_agent": "terminal_bench_science/resources_server",
+    "terminal_bench_science/miniswe_legacy_agent": "terminal_bench_science/all_tasks",
+    "terminal_bench_science/resources_server": "terminal_bench_science/all_tasks",
     "widesearch/configs/widesearch_claude_code": "widesearch/long_run",
     "widesearch/configs/widesearch_cline": "widesearch/long_run",
     "widesearch/configs/widesearch_codex": "widesearch/long_run",
