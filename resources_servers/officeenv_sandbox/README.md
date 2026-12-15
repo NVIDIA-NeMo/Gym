@@ -103,7 +103,10 @@ with no MCP tools. Each episode also:
    harness, refuses its later tool and file API calls, so they cannot change the grade). `/verify` first closes the episode's tools and file API and stops its sandbox, then
    grades the world as for any row: a process the harness left running in the background can act
    until verification starts, but not while the world is graded. A failed stop is logged and
-   grading goes on; `/close_session` stops the sandbox then.
+   grading goes on; `/close_session` stops the sandbox then;
+5. makes at most 100 model calls with Pi, Codex or OpenCode (their agent's `max_turns`): the call
+   past the cap is refused before it is sent, and the run answers `incomplete`, with the turns it
+   made and `metadata.stop_reason: max_turns`, as Stirrup's runs stop at its `agent_max_turns`.
 
 The server lends its sandboxes through Gym's `LentSandboxes`: the harness gets an `operate`
 descriptor, which lets it use the sandbox but not destroy it, and only this server stops it. When

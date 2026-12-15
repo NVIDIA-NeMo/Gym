@@ -42,6 +42,9 @@ from responses_api_agents.opencode_agent.opencode2.store import message_labels, 
 from responses_api_agents.opencode_agent.runtime import (
     REQUIRED_MCP_PLUGIN_FILE,
     REQUIRED_MCP_PLUGIN_SOURCE,
+    RUN_LIMITS_PLUGIN_FILE,
+    RUN_LIMITS_PLUGIN_SOURCE,
+    RUN_STOP_RECORD_FILE,
     TASK_ENVIRONMENT_PLUGIN_FILE,
     TASK_ENVIRONMENT_PLUGIN_SOURCE,
 )
@@ -546,6 +549,15 @@ class OpenCodeSandboxSession(AgentSessionState):
             )
             # null until the plugin checks the grants before the first model call of this activation.
             await upload_text(self.session.sandbox, path=f"{directory}/mcp-status.json", text=json.dumps(None))
+        if payload.get("max_turns") is not None:
+            await self.session.sandbox.upload(RUN_LIMITS_PLUGIN_SOURCE, f"{directory}/{RUN_LIMITS_PLUGIN_FILE}")
+            await upload_text(
+                self.session.sandbox,
+                path=f"{directory}/run-limits.json",
+                text=json.dumps({"max_turns": payload["max_turns"]}),
+            )
+            # null until the plugin loads and records the run (run_limits.mjs).
+            await upload_text(self.session.sandbox, path=f"{directory}/{RUN_STOP_RECORD_FILE}", text=json.dumps(None))
         await upload_text(self.session.sandbox, path=f"{directory}/prompt.txt", text=payload["prompt"])
         command = list(payload["command"])
         # OpenCode shows each attached file's path to the model, so stage_media names files by content:
