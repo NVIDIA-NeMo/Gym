@@ -244,3 +244,158 @@ def test_client_run_by_another_python_reruns_under_its_venv():
             daemon.terminate()
             daemon.wait(10)
         assert cli("list").returncode != 0
+
+
+@pytest.mark.parametrize("failure", [None, "install", "upload", "start", "cancel"])
+async def test_harness_mcp_credentials_use_private_ephemeral_staging(tmp_path, monkeypatch, caplog, failure):
+    from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
+    from nemo_gym.sandbox import SandboxExecResult
+    from responses_api_agents.miniswe_sandboxed_agent import harness as harness_module
+
+    credential = "dummy-harness-private-credential"
+    servers = [
+        {
+            "name": "search",
+            "transport": "streamable-http",
+            "url": "http://mcp.example/mcp",
+            "headers": {"Authorization": "Bearer " + credential},
+        }
+    ]
+    staging, delivered, commands = [], [], []
+
+    async def exec_(command, **kwargs):
+        commands.append(command)
+        if failure == "install" and "pip install" in command:
+            raise RuntimeError("MCP install failed")
+        if failure == "start" and "client.py serve" in command:
+            raise RuntimeError("MCP start failed")
+        return SandboxExecResult("{}", "", 0)
+
+    async def upload(local, remote):
+        if remote.endswith("/servers.json"):
+            path = Path(local)
+            staging.append(path)
+            delivered.append(json.loads(path.read_text()))
+            assert not path.is_relative_to(tmp_path / "artifacts")
+            assert path.stat().st_mode & 0o077 == 0 or path.parent.stat().st_mode & 0o077 == 0
+            if failure == "upload":
+                raise RuntimeError("MCP upload failed")
+            if failure == "cancel":
+                raise asyncio.CancelledError
+
+    sandbox = SimpleNamespace(exec=exec_, upload=upload)
+    harness = harness_module.MiniSWEHarness(
+        sandbox=sandbox,
+        context=harness_module.HarnessContext(session_id="test", instruction="test", mcp_servers=servers),
+        config=harness_module.MiniSWEConfig(),
+        params=NeMoGymResponseCreateParamsNonStreaming(input=[]),
+        model_base_url="http://model/v1",
+        model_name="test",
+        directory=tmp_path / "artifacts",
+    )
+    monkeypatch.setattr(harness, "_install_miniswe", AsyncMock())
+    try:
+        if failure:
+            with pytest.raises(asyncio.CancelledError if failure == "cancel" else RuntimeError):
+                await harness.setup()
+        else:
+            await harness.setup()
+    finally:
+        await harness.close()
+    if failure != "install":
+        assert delivered == [servers]
+        assert all(not path.exists() for path in staging)
+    artifacts = b"".join(p.read_bytes() for p in harness.directory.rglob("*") if p.is_file())
+    assert credential.encode() not in artifacts
+    assert credential not in caplog.text + repr(commands)
+
+
+@pytest.mark.parametrize("transport", ["sse", "streamable-http"])
+async def test_real_http_mcp_authentication_preserves_headers_and_state(transport, monkeypatch, caplog):
+    import socket
+
+    import uvicorn
+    from fastapi import HTTPException
+    from mcp.server.fastmcp import FastMCP
+    from starlette.responses import Response
+
+    from environment_servers.harbor.session import resolve_mcp_server_headers
+    from nemo_gym.data.tasks.harbor import HarborMCPServer
+
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+    monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
+    credential = "dummy-real-http-mcp-credential"
+    count = 0
+    authenticated = 0
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+        mcp = FastMCP("authenticated-counter", port=port, stateless_http=True)
+
+        @mcp.tool()
+        def increment() -> int:
+            nonlocal count
+            count += 1
+            return count
+
+        app = mcp.sse_app() if transport == "sse" else mcp.streamable_http_app()
+
+        async def require_auth(scope, receive, send):
+            nonlocal authenticated
+            if scope["type"] == "http":
+                if dict(scope["headers"]).get(b"authorization") != ("Bearer " + credential).encode():
+                    await Response(status_code=401)(scope, receive, send)
+                    return
+                authenticated += 1
+            await app(scope, receive, send)
+
+        server = uvicorn.Server(uvicorn.Config(require_auth, log_level="error", lifespan="on"))
+        serving = asyncio.create_task(server.serve(sockets=[listener]))
+        try:
+            async with asyncio.timeout(15):
+                while not server.started:
+                    if serving.done():
+                        await serving
+                    await asyncio.sleep(0.01)
+                endpoint = "/sse" if transport == "sse" else "/mcp"
+                declaration = {
+                    "name": "counter",
+                    "transport": transport,
+                    "url": f"http://127.0.0.1:{port}{endpoint}",
+                    "headers": {"Authorization": "Bearer " + credential},
+                }
+                template = HarborMCPServer.model_validate(
+                    {
+                        **declaration,
+                        "headers": {"Authorization": "Bearer ${SEARCH_TOKEN}"},
+                    }
+                )
+                policy = {declaration["url"]: ["SEARCH_TOKEN"]}
+                # A virtual-host override must fail before the HTTP client can send the approved credential.
+                for host_header in ("Host", "host", "hOsT"):
+                    redirected = template.model_copy(
+                        update={"headers": {**template.headers, host_header: "unapproved.example"}}
+                    )
+                    with pytest.raises(HTTPException) as exc:
+                        headers = resolve_mcp_server_headers(
+                            redirected, approved_env=policy, env={"SEARCH_TOKEN": credential}
+                        )
+                        async with module.http_client(headers=headers) as http:
+                            await http.get(declaration["url"])
+                    assert exc.value.status_code == 422
+                assert authenticated == 0
+                declaration["headers"] = resolve_mcp_server_headers(
+                    template, approved_env=policy, env={"SEARCH_TOKEN": credential}
+                )
+                async with AsyncExitStack() as stack:
+                    client = await module.connect(declaration, stack)
+                    assert (await client.list_tools()).tools[0].name == "increment"
+                    for expected in (1, 2):
+                        result = await client.call_tool("increment", {})
+                        assert not result.isError and result.content[0].text == str(expected)
+                assert authenticated >= 4
+        finally:
+            server.should_exit = True
+            await asyncio.wait_for(serving, 10)
+    assert credential not in caplog.text

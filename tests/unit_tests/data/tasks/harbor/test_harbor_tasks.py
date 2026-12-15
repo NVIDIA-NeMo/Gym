@@ -5340,3 +5340,45 @@ class TestMCPServerHeaders:
             server.resolved_headers(
                 {"SEARCH_TOKEN": "tok\nInjected: yes", "USER": "a", "PASS": "b", "SESSION_COOKIE": "s=1"}
             )
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {"Authorization": "Bearer dummy-rejected-credential"},
+        {"dummy-rejected-credential bad": "value"},
+        {"X-Test": "${dummy-rejected-credential}"},
+        {"X-Test": ["dummy-rejected-credential"]},
+    ],
+)
+def test_mcp_validation_diagnostics_and_skipped_records_hide_inputs(tmp_path, caplog, headers):
+    from pydantic import ValidationError
+
+    from nemo_gym.data.tasks.harbor.compose_overlay import HarborComposeOverlay
+
+    declaration = {"name": "search", "url": "http://mcp.example/mcp", "headers": headers}
+    diagnostics = []
+    for model, data in [
+        (HarborTaskConfig, {"environment": {"mcp_servers": [declaration]}}),
+        (HarborComposeOverlay, {"mcp_servers": [declaration]}),
+    ]:
+        with pytest.raises(ValidationError) as exc:
+            model.model_validate(data)
+        diagnostics.extend([str(exc.value), exc.value.json(), repr(exc.value.errors())])
+        assert "headers" in str(exc.value)
+    folder = tmp_path / "ds"
+    write_task(folder / "good")
+    # JSON strings are valid TOML basic strings for these fixtures.
+    encoded_headers = ", ".join(f"{json.dumps(k)} = {json.dumps(v)}" for k, v in headers.items())
+    write_task(
+        folder / "bad",
+        toml=HELLO_TOML.replace("mcp_servers = []", "") + "\n[[environment.mcp_servers]]\n"
+        'name = "search"\nurl = "http://mcp.example/mcp"\nheaders = { ' + encoded_headers + " }\n",
+    )
+    with pytest.raises(HarborTaskError) as exc:
+        load_task(folder / "bad")
+    diagnostics.append(str(exc.value))
+    prepared = prepare_target(str(folder), output_root=tmp_path / "out")
+    diagnostics.extend([(prepared.output_dir / "skipped.json").read_text(), caplog.text])
+    assert "bad" in prepared.skipped
+    assert all("dummy-rejected-credential" not in text for text in diagnostics)

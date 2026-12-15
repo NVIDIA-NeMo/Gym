@@ -43,6 +43,7 @@ from nemo_gym.sandbox import (
     SandboxAccess,
     exec_as_root,
     upload_dir,
+    upload_text,
 )
 
 
@@ -168,16 +169,31 @@ def resolve_env_templates(env: dict[str, str], secrets: Mapping[str, str] | None
     return resolved
 
 
-def resolve_mcp_server_headers(server: HarborMCPServer, env: Mapping[str, str] | None = None) -> dict[str, str]:
-    """Resolve ``${VAR}`` / ``${VAR:-default}`` templates in ``server.headers`` against the host environment.
+def resolve_mcp_server_headers(
+    server: HarborMCPServer,
+    *,
+    approved_env: Mapping[str, list[str]],
+    env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Resolve only host variables approved by the operator for this exact MCP destination.
 
-    Uses ``os.environ`` (never the verifier's ``secrets`` block) and turns missing variables or newline-bearing
-    values into HTTP 422 before seeding the agent.
+    Check every reference before reading any host values, including references with defaults. Verifier secrets
+    are never a source. An absent policy denies all host-variable access.
     """
+    variables = server.header_env_vars()
+    if not variables:
+        return server.resolved_headers({})
+    approved = set(approved_env.get(server.url, ())) if server.url else set()
+    if variables - approved:
+        raise HTTPException(422, "MCP headers: destination or environment variable is not approved")
+    if any(name.lower() == "host" for name in server.headers):
+        raise HTTPException(422, "MCP headers.Host: overriding the approved destination is not permitted")
+    source = os.environ if env is None else env
+    allowed = {name: source[name] for name in variables if name in source}
     try:
-        return server.resolved_headers(env)
+        return server.resolved_headers(allowed)
     except ValueError as exc:
-        raise HTTPException(422, str(exc)) from exc
+        raise HTTPException(422, str(exc)) from None
 
 
 def _skills_path(skills_dir: str, workdir: str) -> str | None:
@@ -374,7 +390,9 @@ class HarborSessionMixin:
         """
         environment = task.config.environment
         servers = [
-            server.model_copy(update={"headers": resolve_mcp_server_headers(server)}).model_dump(mode="json")
+            server.model_copy(
+                update={"headers": resolve_mcp_server_headers(server, approved_env=self.config.mcp_header_env)}
+            ).model_dump(mode="json")
             for server in self._task_mcp_servers(task)
         ]
         if not servers and not environment.skills_dir:
@@ -384,17 +402,20 @@ class HarborSessionMixin:
             "skills_dir": environment.skills_dir
             and (_skills_path(environment.skills_dir, workdir) or environment.skills_dir),
         }
-        payload = shlex.quote(json.dumps(context))
+        # File transfer keeps resolved credentials out of exec arguments and provider timeout diagnostics.
+        mkdir_result = await exec_as_root(sandbox, f"mkdir -p {TASK_CONTEXT_DIR}", timeout_s=60)
+        if mkdir_result.error_type is not None or mkdir_result.return_code:
+            raise RuntimeError(f"Could not create {TASK_CONTEXT_DIR}")
+        await upload_text(sandbox, path=TASK_CONTEXT_FILE, text=json.dumps(context))
         # Root first, falling back to the default user on sandboxes that cannot switch identities; /tmp
         # is writable either way, and the modes only need the agent's own user to read the file.
         result = await exec_as_root(
             sandbox,
-            f"mkdir -p {TASK_CONTEXT_DIR} && printf %s {payload} > {TASK_CONTEXT_FILE} "
-            f"&& (chmod 755 {TASK_CONTEXT_DIR} && chmod 644 {TASK_CONTEXT_FILE} || true)",
+            f"(chmod 755 {TASK_CONTEXT_DIR} && chmod 644 {TASK_CONTEXT_FILE} || true)",
             timeout_s=60,
         )
-        if result.return_code:
-            raise RuntimeError(f"Could not write {TASK_CONTEXT_FILE}: {result.stderr or result.stdout}")
+        if result.error_type is not None or result.return_code:
+            raise RuntimeError(f"Could not set permissions on {TASK_CONTEXT_FILE}")
 
     def _agent_implementation(self) -> str | None:
         """The implementation behind the configured agent instance: the one key under its ``responses_api_agents``.

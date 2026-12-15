@@ -3627,7 +3627,8 @@ class TestComposeAndRouting:
         assert main.probes == 3
         context_write = next(c for c in main.execs if "/tmp/.nemo-gym/task.json" in c["command"])
         assert context_write["user"] == "root"
-        assert "playwright" in context_write["command"] and "/app/.skills" in context_write["command"]
+        assert main.task_contexts[-1]["mcp_servers"][0]["name"] == "playwright"
+        assert main.task_contexts[-1]["skills_dir"] == "/app/.skills"
         # Everything above happened before the harness got its session.
         seed = server.server_client.seed_bodies()[0]
         assert seed["sandbox_access"]["connection"]["provider_config_ref"] == "sandbox"
@@ -4363,6 +4364,7 @@ def test_server_config_holds_only_deployment_settings():
         "image_pull_retries",
         "separate_verifier_for_artifacts",
         "task_mcp_grants",
+        "mcp_header_env",
         "turn_sessions",
         "request_sampling_to_model_calls",
         "compose_variables",
@@ -4439,8 +4441,7 @@ class TestTaskSkills:
         assert response.failure is None, response.failure
         assert len(self.skills_uploads(sandbox, "/app/.skills")) == 1
         # The harness reads the path the skills went to, absolute as Harbor asks for it.
-        context_write = next(c for c in sandbox.execs if "/tmp/.nemo-gym/task.json" in c["command"])
-        assert '"skills_dir": "/app/.skills"' in context_write["command"]
+        assert sandbox.task_contexts[-1]["skills_dir"] == "/app/.skills"
 
     @pytest.mark.parametrize(
         "probe,uploaded,opened",

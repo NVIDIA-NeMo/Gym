@@ -1018,8 +1018,7 @@ class TestMcpGrants:
         response = await run_episode(server, task)
 
         assert response.failure is None, response.failure
-        context_write = next(c for c in sandbox.execs if "/tmp/.nemo-gym/task.json" in c["command"])
-        written = json.loads(context_write["command"].split("printf %s ", 1)[1].split(" > ", 1)[0].strip("'"))
+        written = sandbox.task_contexts[-1]
         assert [(s["name"], s["transport"], s["url"]) for s in written["mcp_servers"]] == [
             ("user-server", "streamable-http", "http://user-server:8000/mcp"),
             ("legacy", "streamable-http", "http://legacy:9000/mcp"),
@@ -1064,7 +1063,7 @@ class TestMcpGrants:
         assert len(warnings) == 4
         for seed in server.server_client.seed_bodies():
             assert [a["name"] for a in seed["tool_accesses"]] == ["user-server"]
-        writes = [c["command"] for c in sandbox.execs if "/tmp/.nemo-gym/task.json" in c["command"]]
+        writes = [json.dumps(context) for context in sandbox.task_contexts]
         assert len(writes) == 3 and all("http://mcp:9000/sse" in w and "http://legacy:9000/sse" in w for w in writes)
 
     async def test_an_overlay_only_sse_entry_is_refused_under_required_grants(self, tmp_path, monkeypatch):
@@ -1117,8 +1116,7 @@ class TestMcpGrants:
         server.server_client.supports_task_tool_context = True
         response = await run_episode(server, task, rollout="r2")
         assert response.failure is None
-        context_write = next(c for c in sandbox.execs if "/tmp/.nemo-gym/task.json" in c["command"])
-        assert "http://memory:9000/mcp" in context_write["command"]
+        assert sandbox.task_contexts[-1]["mcp_servers"][0]["url"] == "http://memory:9000/mcp"
 
     async def test_overlay_mcp_headers_override_task_headers(self, tmp_path, monkeypatch):
         monkeypatch.setenv("TASK_TOKEN", "task-secret")
@@ -1141,14 +1139,18 @@ class TestMcpGrants:
             ]
         )
         server, task, sandbox, _, _ = overlay_server(
-            tmp_path, monkeypatch, toml=TASK_TOML + task_mcp, overlay=overlay, task_mcp_grants="optional"
+            tmp_path,
+            monkeypatch,
+            toml=TASK_TOML + task_mcp,
+            overlay=overlay,
+            task_mcp_grants="optional",
+            mcp_header_env={"http://overlay-server:9000/mcp": ["OVERLAY_TOKEN"]},
         )
 
         response = await run_episode(server, task)
 
         assert response.failure is None, response.failure
-        context_write = next(c for c in sandbox.execs if "/tmp/.nemo-gym/task.json" in c["command"])
-        written = json.loads(context_write["command"].split("printf %s ", 1)[1].split(" > ", 1)[0].strip("'"))
+        written = sandbox.task_contexts[-1]
         assert written["mcp_servers"][0]["headers"] == {"Authorization": "Bearer overlay-secret"}
         (seed,) = server.server_client.seed_bodies()
         assert seed["tool_accesses"][0]["connection"]["headers"] == {"Authorization": "Bearer overlay-secret"}
@@ -1233,3 +1235,26 @@ class TestPromptTemplate:
         with pytest.raises(ValueError, match="Prompt template not found"):
             HarborComposeOverlay(prompt_template=tmp_path / "missing.j2")
         assert server.config.compose_overlay.configured
+
+
+async def test_overlay_cannot_retarget_an_approved_header_credential(tmp_path, monkeypatch, caplog):
+    monkeypatch.setenv("OVERLAY_TOKEN", "dummy-overlay-rejected-credential")
+    overlay = HarborComposeOverlay(
+        mcp_servers=[
+            {
+                "name": "search",
+                "url": "http://unapproved.example/mcp",
+                "headers": {"Authorization": "Bearer ${OVERLAY_TOKEN}"},
+            }
+        ]
+    )
+    server, task, sandbox, _, _ = overlay_server(
+        tmp_path,
+        monkeypatch,
+        overlay=overlay,
+        mcp_header_env={"http://approved.example/mcp": ["OVERLAY_TOKEN"]},
+    )
+    response = await run_episode(server, task)
+    assert response.failure is not None and response.failure.terminal and response.failure.stage == "seed"
+    assert sandbox.uploads == [] and sandbox.execs == []
+    assert "dummy-overlay-rejected-credential" not in response.model_dump_json() + caplog.text

@@ -47,10 +47,19 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ModelWrapValidatorHandler,
+    PrivateAttr,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from nemo_gym.data.tasks.harbor.compose_variables import EnvFileResolver
-from nemo_gym.data.tasks.harbor.models import HarborMCPServer
+from nemo_gym.data.tasks.harbor.models import HarborMCPServer, _redacted_validation_error
 from nemo_gym.data.tasks.harbor.records import MAIN_SERVICE
 
 
@@ -85,7 +94,15 @@ class HarborComposeOverlay(BaseModel):
     under a running server is not seen until the server is started again.
     """
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def redact_validation_inputs(cls, data: Any, handler: ModelWrapValidatorHandler) -> Any:
+        try:
+            return handler(data)
+        except ValidationError as exc:
+            raise _redacted_validation_error(exc) from None
 
     files: list[Path] = Field(default_factory=list)
     mcp_servers: list[HarborMCPServer] = Field(default_factory=list)

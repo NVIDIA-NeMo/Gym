@@ -15,11 +15,40 @@ from collections.abc import Mapping
 from pathlib import PurePosixPath
 from typing import Any, ClassVar, Literal, get_args
 
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ModelWrapValidatorHandler,
+    PrivateAttr,
+    ValidationError,
+    model_validator,
+)
+from pydantic_core import InitErrorDetails, PydanticCustomError
+
+
+def _redacted_validation_error(error: ValidationError) -> ValidationError:
+    """Keep field locations and reasons, without rejected inputs or exception contexts."""
+    errors: list[InitErrorDetails] = []
+    for item in error.errors(include_input=False, include_context=False, include_url=False):
+        location = item["loc"]
+        if "headers" in location:
+            # A rejected mapping key can itself contain a credential.
+            location = location[: location.index("headers") + 1]
+        errors.append({"type": PydanticCustomError(item["type"], item["msg"]), "loc": location, "input": None})
+    return ValidationError.from_exception_data(error.title, errors, hide_input=True)
 
 
 class HarborSettings(BaseModel):
-    model_config = ConfigDict(extra="ignore", allow_inf_nan=False)
+    model_config = ConfigDict(extra="ignore", allow_inf_nan=False, hide_input_in_errors=True)
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def redact_validation_inputs(cls, data: Any, handler: ModelWrapValidatorHandler) -> Any:
+        try:
+            return handler(data)
+        except ValidationError as exc:
+            raise _redacted_validation_error(exc) from None
 
     # Keys a `before` validator reads and renames; they are accepted, not unknown.
     deprecated_keys: ClassVar[frozenset[str]] = frozenset()
@@ -92,7 +121,7 @@ def _parse_header_templates(value: str) -> list[tuple[int, int, str, str | None]
             raise ValueError("nested '${' environment variable references are not supported")
         var_name, has_default, default = inner.partition(":-")
         if not _ENV_VAR_NAME_RE.fullmatch(var_name):
-            raise ValueError(f"invalid environment variable name {var_name!r}")
+            raise ValueError("invalid environment variable name")
         spans.append((start, end + 1, var_name, default if has_default else None))
         pos = end + 1
     return spans
@@ -123,16 +152,16 @@ def _validate_mcp_headers(headers: Mapping[str, str]) -> None:
     """Validate MCP HTTP header names, line-break safety, template syntax, and credential placeholders."""
     for header_name, value in headers.items():
         if not _HTTP_HEADER_NAME_RE.fullmatch(header_name):
-            raise ValueError(f"Invalid MCP HTTP header name: {header_name!r}")
+            raise ValueError("headers: Invalid MCP HTTP header name")
         if "\r" in value or "\n" in value or "\0" in value:
-            raise ValueError(f"MCP HTTP header {header_name!r} must not contain newlines")
+            raise ValueError("headers: MCP HTTP header must not contain newlines")
         try:
             spans = _parse_header_templates(value)
         except ValueError as exc:
-            raise ValueError(f"MCP HTTP header {header_name!r}: {exc}") from exc
+            raise ValueError(f"headers: MCP HTTP header: {exc}") from None
         if _has_literal_credential(header_name, value, spans):
             raise ValueError(
-                f"MCP HTTP header {header_name!r} must reference credentials as ${{VAR}} without a literal "
+                "headers: MCP HTTP header must reference credentials as ${VAR} without a literal "
                 "default, such as 'Bearer ${TOKEN}'"
             )
 
@@ -155,13 +184,15 @@ class HarborMCPServer(HarborSettings):
     @model_validator(mode="after")
     def require_endpoint(self) -> "HarborMCPServer":
         if not (self.command if self.transport == "stdio" else self.url):
-            raise ValueError(f"MCP server {self.name!r}: stdio needs `command`, other transports need `url`")
+            raise ValueError("MCP server: stdio needs `command`, other transports need `url`")
         if self.transport == "stdio" and self.headers:
-            raise ValueError(
-                f"MCP server {self.name!r}: `headers` is only supported for HTTP transports (`sse`, `streamable-http`)"
-            )
+            raise ValueError("`headers` is only supported for HTTP transports (`sse`, `streamable-http`)")
         _validate_mcp_headers(self.headers)
         return self
+
+    def header_env_vars(self) -> set[str]:
+        """Host variable names referenced by HTTP headers, including references with defaults."""
+        return {name for value in self.headers.values() for _, _, name, _ in _parse_header_templates(value)}
 
     def resolved_headers(self, env: Mapping[str, str] | None = None) -> dict[str, str]:
         """Return HTTP headers with embedded ``${VAR}`` and ``${VAR:-default}`` references resolved."""
@@ -180,14 +211,12 @@ class HarborMCPServer(HarborSettings):
                 elif default is not None:
                     parts.append(default)
                 else:
-                    raise ValueError(
-                        f"Environment variable {var_name!r} is required by MCP server {self.name!r} header {header_name!r}"
-                    )
+                    raise ValueError(f"headers: Environment variable {var_name!r} is required by MCP server")
                 pos = end
             parts.append(raw_value[pos:])
             value = "".join(parts)
             if "\r" in value or "\n" in value or "\0" in value:
-                raise ValueError(f"MCP HTTP header {header_name!r} must not contain newlines")
+                raise ValueError("headers: MCP HTTP header must not contain newlines")
             resolved[header_name] = value
         return resolved
 
