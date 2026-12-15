@@ -14,8 +14,8 @@ from resources_servers.r2e_gym.app import (
 from resources_servers.swe_toolswap.app import (
     SweToolswapConfigFields,
     SweToolswapMixin,
-    UnofferedToolCallFields,
-    unoffered_tool_call_fields,
+    ToolCallCountFields,
+    tool_call_count_fields,
 )
 
 
@@ -23,7 +23,7 @@ class SweToolswapR2EGymConfig(SweToolswapConfigFields, R2EGymResourcesServerConf
     pass
 
 
-class SweToolswapR2EGymVerifyResponse(UnofferedToolCallFields, R2EGymVerifyResponse):
+class SweToolswapR2EGymVerifyResponse(ToolCallCountFields, R2EGymVerifyResponse):
     pass
 
 
@@ -32,7 +32,7 @@ class SweToolswapR2EGymResourcesServer(SweToolswapMixin, R2EGymResourcesServer):
 
     async def verify(self, request: Request, body: R2EGymVerifyRequest) -> SweToolswapR2EGymVerifyResponse:
         result = await super().verify(request, body)
-        return SweToolswapR2EGymVerifyResponse.model_validate(result.model_dump() | unoffered_tool_call_fields(body))
+        return SweToolswapR2EGymVerifyResponse.model_validate(result.model_dump() | tool_call_count_fields(body))
 
 
 if __name__ == "__main__":

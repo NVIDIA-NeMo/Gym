@@ -378,7 +378,7 @@ def test_model_timeouts_are_clamped_to_the_tool_ceiling(tmp_path):
     assert run(ws, "opencode", "bash", {"command": "ls", "timeout": -1})[0].startswith("Invalid timeout value: -1.")
 
 
-def test_undeclared_arguments_match_between_report_and_executor(ws):
+def test_executor_refuses_an_undeclared_argument_under_additional_properties_false(ws):
     no_properties = {"type": "object", "properties": {}, "additionalProperties": False}
     assert undeclared_arguments({"x": 1}, no_properties) == ["x"] and undeclared_arguments({"x": 1}, {}) == []
     text, status = asyncio.run(

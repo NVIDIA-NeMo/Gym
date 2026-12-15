@@ -142,15 +142,14 @@ def test_agent_run_episode_runs_b_tools_keeps_the_grade_and_stops_the_sandbox(mo
         ran = client.post("/Bash", json={"command": "echo hi"})
         assert ran.status_code == 200 and ran.text == "ran\n" and "echo hi" in _commands(sandboxes[0])[-1]
         assert TOOL_ERROR_HEADER.lower() not in ran.headers
-        unoffered = client.post("/exec_command", json={"cmd": "ls"})
-        assert unoffered.text == "<tool_use_error>Error: No such tool available: exec_command</tool_use_error>"
-        assert unoffered.headers[TOOL_ERROR_HEADER] == "true"
+        unknown = client.post("/exec_command", json={"cmd": "ls"})
+        assert unknown.text == "<tool_use_error>Error: No such tool available: exec_command</tool_use_error>"
+        assert unknown.headers[TOOL_ERROR_HEADER] == "true"
         verified = client.post("/verify", json=_verify_body(row, ["Bash", "exec_command", "Bash"]))
         assert verified.status_code == 200, verified.text
         result = verified.json()
         assert (result["reward"], result["resolved"], result["mask_sample"]) == (1.0, True, False)
-        assert (result["tool_call_count"], result["tool_not_offered_count"]) == (3, 1)
-        assert [(c["output_index"], c["call_id"]) for c in result["unoffered_tool_calls"]] == [(1, "c1")]
+        assert (result["tool_calls_total"], result["unknown_tool_calls_total"]) == (3, 1)
         sandboxes[0].stop.assert_awaited_once()
         assert client.post("/Bash", json={"command": "ls"}).status_code == 404  # the session ended at verify
     assert server._toolswap_sessions == {} and server._session_id_to_sandbox == {}
@@ -163,7 +162,7 @@ def test_a_masked_grade_stays_masked_and_still_reports_the_calls(monkeypatch: Mo
         assert client.post("/seed_session", json=row).status_code == 200
         result = client.post("/verify", json=_verify_body(row, ["exec_command"])).json()
     assert (result["reward"], result["mask_sample"], result["failure_kind"]) == (0.0, True, "verifier_error")
-    assert result["tool_not_offered_count"] == 1
+    assert result["unknown_tool_calls_total"] == 1
 
 
 def test_a_seed_that_fails_after_the_sandbox_started_stops_it(monkeypatch: MonkeyPatch) -> None:
@@ -390,7 +389,7 @@ def test_a_commit_in_a_history_stays_in_the_graded_patch(monkeypatch: MonkeyPatc
         assert client.post("/Bash", json={"command": "pwd"}).text.startswith(str(checkout))
         result = client.post("/verify", json=_verify_body(row, ["Bash", "exec_command"])).json()
     assert (result["reward"], result["resolved"], result["mask_sample"]) == (1.0, True, False), result
-    assert (result["tool_call_count"], result["tool_not_offered_count"]) == (2, 1)
+    assert (result["tool_calls_total"], result["unknown_tool_calls_total"]) == (2, 1)
     assert len(graded) == 1 and "-    return a - b\n+    return a + b" in graded[0]
     assert server._toolswap_sessions == {}
 

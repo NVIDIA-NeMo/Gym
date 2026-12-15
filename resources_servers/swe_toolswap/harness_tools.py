@@ -32,8 +32,8 @@ the harness (a command that did not finish), the wording is this module's own. T
 model is offered come from the dataset row, not from here; a profile only says how to execute and what to answer.
 
 A call whose name is not offered gets the harness's unknown-tool error and runs nothing (except the OpenCode case
-repair, which the OpenCode CLI applies too); the verify response reports it as an unoffered tool call either way. A
-call whose arguments do not fit the tool gets the harness's own error and runs nothing.
+repair, which the OpenCode CLI applies too); the verify response counts it as an unknown tool either way. A call
+whose arguments do not fit the tool gets the harness's own error and runs nothing.
 """
 
 from __future__ import annotations

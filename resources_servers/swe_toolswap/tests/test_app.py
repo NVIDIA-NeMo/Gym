@@ -27,7 +27,8 @@ from resources_servers.swe_toolswap.app import (
     AsyncSandboxOps,
     SweToolswapConfigFields,
     SweToolswapMixin,
-    unoffered_tool_calls,
+    count_tool_calls,
+    takes_any_argument,
 )
 from resources_servers.swe_toolswap.harness_tools import MAX_FILE_BYTES, ToolError
 from resources_servers.swemer_oml import app as swemer_oml_app
@@ -207,11 +208,11 @@ def test_seed_replays_a_shell_write_and_records_a_mismatch():
     )
 
 
-def test_tool_route_answers_an_unoffered_name_with_b_error_and_runs_an_offered_one():
+def test_tool_route_answers_an_unknown_name_with_b_error_and_runs_an_offered_one():
     server = seeded(Server())
-    unoffered = asyncio.run(server.run_tool("exec_command", FakeRequest("s1", {"cmd": "ls"})))
-    assert unoffered.body.decode() == "<tool_use_error>Error: No such tool available: exec_command</tool_use_error>"
-    assert unoffered.headers[TOOL_ERROR_HEADER] == "true"
+    unknown = asyncio.run(server.run_tool("exec_command", FakeRequest("s1", {"cmd": "ls"})))
+    assert unknown.body.decode() == "<tool_use_error>Error: No such tool available: exec_command</tool_use_error>"
+    assert unknown.headers[TOOL_ERROR_HEADER] == "true"
     assert server._session_id_to_sandbox["s1"].commands == []
     extra = asyncio.run(server.run_tool("Bash", FakeRequest("s1", {"command": "ls", "workdir": "/x"})))
     assert extra.body.decode() == "<tool_use_error>unexpected parameter 'workdir'</tool_use_error>"
@@ -245,7 +246,7 @@ def verify(server: Server, names: list[str]):
     return asyncio.run(server._verify(FakeRequest("s1"), body))
 
 
-def test_verify_keeps_the_task_reward_when_calls_are_unoffered():
+def test_verify_keeps_the_task_reward_when_calls_are_unknown():
     for names in (["Bash", "Read"], ["Bash", "exec_command"], ["read"]):
         result = verify(seeded(Server(reward=1.0)), names)
         assert (result.reward, result.mask_sample, result.failure_kind) == (1.0, False, None)
@@ -267,69 +268,85 @@ OUTPUT = [
     {"type": "reasoning", "id": "rs_0", "summary": []},
     function_call("c1", "Bash", '{"command": "ls"}'),
     function_call("c2", "exec_command", '{"cmd": "ls"}'),  # harness A's tool
-    function_call("c3", "read", '{"file_path": "a.py"}'),  # case-only difference: not offered
+    function_call("c3", "read", '{"file_path": "a.py"}'),  # case-only difference: an unknown tool
     function_call("c4", "Bash", '{"command": "ls", "workdir": "/x", "cwd": "/y"}'),
-    function_call("c5", "Read", "not json"),  # malformed: the tool's own error, not reported
+    function_call("c5", "Read", "not json"),  # malformed: the tool's own error, not counted
     function_call("c6", "Glob", '{"anything": 1}'),  # declares no properties: any argument is accepted
     {"type": "message", "id": "msg_7", "role": "assistant", "status": "completed",
      "content": [{"type": "output_text", "text": "Done.", "annotations": []}]},
 ]  # fmt: skip
 
 
-def test_unoffered_tool_calls_name_each_call_with_its_output_index_and_reason():
-    fields = unoffered_tool_calls(OUTPUT, CLAUDE_TOOLS)
-    assert (fields.tool_call_count, fields.tool_not_offered_count, fields.argument_not_offered_count) == (6, 2, 1)
-    assert [(c.output_index, c.call_id, c.name, c.reason, c.arguments) for c in fields.unoffered_tool_calls] == [
-        (2, "c2", "exec_command", "tool_not_offered", []),
-        (3, "c3", "read", "tool_not_offered", []),
-        (4, "c4", "Bash", "argument_not_offered", ["cwd", "workdir"]),
-    ]
-    assert unoffered_tool_calls(OUTPUT, []).tool_not_offered_count == 6
+def counts(output, tools) -> tuple[int, int, int]:
+    fields = count_tool_calls(output, tools)
+    return fields.tool_calls_total, fields.unknown_tool_calls_total, fields.unknown_argument_calls_total
 
 
-def test_unoffered_tool_calls_index_every_output_item_across_turns():
-    """Indices count every item of response.output, tool outputs and reasoning included, over several turns."""
+def test_count_tool_calls_counts_calls_unknown_tools_and_unknown_arguments():
+    # c2, c3: unknown tools; c4: two unknown arguments, one call; c5: malformed JSON; c6: Glob takes any argument
+    assert counts(OUTPUT, CLAUDE_TOOLS) == (6, 2, 1)
+    assert counts(OUTPUT, []) == (6, 6, 0)
+
+
+def test_count_tool_calls_over_several_turns():
     output = [
         {"type": "reasoning", "id": "rs_0", "summary": []},
         function_call("c1", "Bash", '{"command": "ls"}'),
         {"type": "function_call_output", "call_id": "c1", "output": "a.py"},
-        {"type": "reasoning", "id": "rs_3", "summary": []},
-        function_call("c2", "exec_command", '{"cmd": "ls"}'),  # two calls in one turn: one unoffered
+        function_call("c2", "exec_command", '{"cmd": "ls"}'),  # two calls in one turn: one unknown
         function_call("c3", "Bash", '{"command": "ls"}'),
         {"type": "function_call_output", "call_id": "c2", "output": "error"},
         {"type": "function_call_output", "call_id": "c3", "output": "a.py"},
-        function_call("c4", "Read", '{"file_path": "a.py", "offset": 1}'),
+        function_call("c4", "Read", '{"file_path": "a.py", "offset": 1}'),  # Read declares only file_path
     ]
-    fields = unoffered_tool_calls(output, CLAUDE_TOOLS)
-    assert [(c.output_index, c.call_id, c.reason, c.arguments) for c in fields.unoffered_tool_calls] == [
-        (4, "c2", "tool_not_offered", []),
-        (8, "c4", "argument_not_offered", ["offset"]),
-    ]
-    assert (fields.tool_call_count, fields.tool_not_offered_count, fields.argument_not_offered_count) == (4, 1, 1)
+    assert counts(output, CLAUDE_TOOLS) == (4, 1, 1)
 
 
-def test_unoffered_tool_calls_match_names_case_sensitively():
+def test_count_tool_calls_matches_names_case_sensitively():
     lower = [tool("bash", {"command": {"type": "string"}})]
     calls = [function_call("c1", "Bash", '{"command": "ls"}'), function_call("c2", "bash", '{"command": "ls"}')]
-    assert [(c.call_id, c.reason) for c in unoffered_tool_calls(calls, lower).unoffered_tool_calls] == [
-        ("c1", "tool_not_offered")
-    ]
-    assert [c.call_id for c in unoffered_tool_calls(calls, CLAUDE_TOOLS).unoffered_tool_calls] == ["c2"]
+    assert counts(calls, lower) == (2, 1, 0)
+    assert counts(calls, CLAUDE_TOOLS) == (2, 1, 0)
 
 
-def test_unoffered_tool_calls_of_a_text_only_reply_and_of_a_row_without_tools():
-    text_only = unoffered_tool_calls([OUTPUT[0], OUTPUT[-1]], CLAUDE_TOOLS)
-    assert text_only.model_dump() == {
-        "tool_call_count": 0,
-        "tool_not_offered_count": 0,
-        "argument_not_offered_count": 0,
-        "unoffered_tool_calls": [],
+def test_count_tool_calls_of_a_text_only_reply():
+    assert count_tool_calls([OUTPUT[0], OUTPUT[-1]], CLAUDE_TOOLS).model_dump() == {
+        "tool_calls_total": 0,
+        "unknown_tool_calls_total": 0,
+        "unknown_argument_calls_total": 0,
     }
-    assert unoffered_tool_calls([], []).tool_call_count == 0
-    no_tools = unoffered_tool_calls(OUTPUT, [])
-    assert [(c.output_index, c.reason) for c in no_tools.unoffered_tool_calls] == [
-        (index, "tool_not_offered") for index in range(1, 7)
-    ]
+    assert counts([], []) == (0, 0, 0)
+
+
+PROPERTIES = {"path": {"type": "string"}}
+
+
+@pytest.mark.parametrize(
+    ("parameters", "counted"),
+    [
+        pytest.param({"type": "object", "properties": PROPERTIES}, True, id="properties"),
+        pytest.param({"properties": PROPERTIES, "additionalProperties": False}, True, id="additional_false"),
+        pytest.param({"properties": PROPERTIES, "additionalProperties": True}, False, id="additional_true"),
+        pytest.param({"properties": PROPERTIES, "additionalProperties": {"type": "string"}}, False, id="additional_schema"),
+        pytest.param({"properties": PROPERTIES, "additionalProperties": None}, False, id="additional_null"),
+        pytest.param({"properties": PROPERTIES, "additionalProperties": 0}, True, id="additional_zero"),
+        pytest.param({"properties": PROPERTIES, "additionalProperties": "false"}, True, id="additional_text_false"),
+        pytest.param({"properties": PROPERTIES, "additionalProperties": " False "}, True, id="additional_text_python_false"),
+        pytest.param({"properties": PROPERTIES, "additionalProperties": "no"}, False, id="additional_text_other"),
+        pytest.param({"properties": {}, "additionalProperties": False}, False, id="empty_properties_additional_false"),
+        pytest.param({"type": "object", "properties": {}}, False, id="empty_properties"),
+        pytest.param({"type": "object"}, False, id="no_properties"),
+        pytest.param({"properties": [], "additionalProperties": False}, False, id="properties_not_an_object"),
+        pytest.param(None, False, id="no_parameters"),
+    ],
+)  # fmt: skip
+def test_unknown_arguments_count_only_for_a_closed_schema(parameters, counted):
+    """A tool takes any argument name when its schema declares no properties or its additionalProperties is not false
+    (read as the chat template prints it), as the trainer-side tool-call check reads the rendered tool list."""
+    tools = [{"type": "function", "name": "read", "parameters": parameters}]
+    calls = [function_call("c1", "read", '{"path": "a.py", "limit": 5}'), function_call("c2", "read", '{"path": "b"}')]
+    assert counts(calls, tools) == (2, 0, int(counted))
+    assert takes_any_argument(parameters or {}) is not counted
 
 
 UNKNOWN_TOOL_REPLIES = {
@@ -379,7 +396,7 @@ ENTRIES = {  # entry: (base module, base server, its verify response, entry modu
 
 
 @pytest.mark.parametrize(("entry", "resolved"), [(entry, n % 2 == 0) for n, entry in enumerate(ENTRIES)])
-def test_entry_verify_route_returns_the_grade_and_the_unoffered_tool_calls(monkeypatch, entry, resolved):
+def test_entry_verify_route_returns_the_grade_and_the_tool_call_counts(monkeypatch, entry, resolved):
     """Through the server's own app: /verify still reaches verify, not the tool route, and its response keeps the
     grade (resolved or not) next to the new fields."""
     base_module, base_name, entry_module, entry_name, task = ENTRIES[entry]
@@ -409,16 +426,8 @@ def test_entry_verify_route_returns_the_grade_and_the_unoffered_tool_calls(monke
     assert reply.status_code == 200, reply.text
     result = reply.json()
     assert (result["reward"], result["resolved"], result["mask_sample"]) == (float(resolved), resolved, False)
-    assert (result["tool_call_count"], result["tool_not_offered_count"], result["argument_not_offered_count"]) == (
-        6,
-        2,
-        1,
-    )
-    assert [(c["output_index"], c["call_id"], c["reason"]) for c in result["unoffered_tool_calls"]] == [
-        (2, "c2", "tool_not_offered"),
-        (3, "c3", "tool_not_offered"),
-        (4, "c4", "argument_not_offered"),
-    ]
+    counted = ("tool_calls_total", "unknown_tool_calls_total", "unknown_argument_calls_total")
+    assert tuple(result[key] for key in counted) == (6, 2, 1)
 
 
 class ModeSandbox:

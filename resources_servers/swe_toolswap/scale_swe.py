@@ -20,9 +20,9 @@ from resources_servers.scale_swe.app import (
 from resources_servers.swe_toolswap.app import (
     SweToolswapConfigFields,
     SweToolswapCore,
-    UnofferedToolCallFields,
+    ToolCallCountFields,
+    tool_call_count_fields,
     toolswap_row_params,
-    unoffered_tool_call_fields,
 )
 
 
@@ -30,7 +30,7 @@ class SweToolswapScaleSWEConfig(SweToolswapConfigFields, ScaleSWEResourcesServer
     pass
 
 
-class SweToolswapScaleSWEVerifyResponse(UnofferedToolCallFields, ScaleSWEVerifyResponse):
+class SweToolswapScaleSWEVerifyResponse(ToolCallCountFields, ScaleSWEVerifyResponse):
     pass
 
 
@@ -53,7 +53,7 @@ class SweToolswapScaleSWEResourcesServer(SweToolswapCore, ScaleSWEResourcesServe
 
     async def verify(self, request: Request, body: ScaleSWEVerifyRequest) -> SweToolswapScaleSWEVerifyResponse:
         result = await super().verify(request, body)
-        return SweToolswapScaleSWEVerifyResponse.model_validate(result.model_dump() | unoffered_tool_call_fields(body))
+        return SweToolswapScaleSWEVerifyResponse.model_validate(result.model_dump() | tool_call_count_fields(body))
 
 
 if __name__ == "__main__":

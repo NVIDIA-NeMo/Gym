@@ -8,8 +8,8 @@ from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from resources_servers.swe_toolswap.app import (
     SweToolswapConfigFields,
     SweToolswapMixin,
-    UnofferedToolCallFields,
-    unoffered_tool_call_fields,
+    ToolCallCountFields,
+    tool_call_count_fields,
 )
 from resources_servers.swemer_v2.app import (
     SwemerV2ResourcesServer,
@@ -23,7 +23,7 @@ class SweToolswapSwemerV2Config(SweToolswapConfigFields, SwemerV2ResourcesServer
     pass
 
 
-class SweToolswapSwemerV2VerifyResponse(UnofferedToolCallFields, SwemerV2VerifyResponse):
+class SweToolswapSwemerV2VerifyResponse(ToolCallCountFields, SwemerV2VerifyResponse):
     pass
 
 
@@ -32,7 +32,7 @@ class SweToolswapSwemerV2ResourcesServer(SweToolswapMixin, SwemerV2ResourcesServ
 
     async def verify(self, request: Request, body: SwemerV2VerifyRequest) -> SweToolswapSwemerV2VerifyResponse:
         result = await super().verify(request, body)
-        return SweToolswapSwemerV2VerifyResponse.model_validate(result.model_dump() | unoffered_tool_call_fields(body))
+        return SweToolswapSwemerV2VerifyResponse.model_validate(result.model_dump() | tool_call_count_fields(body))
 
 
 if __name__ == "__main__":

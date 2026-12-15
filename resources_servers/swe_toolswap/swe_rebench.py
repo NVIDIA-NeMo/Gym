@@ -14,8 +14,8 @@ from resources_servers.swe_rebench.app import (
 from resources_servers.swe_toolswap.app import (
     SweToolswapConfigFields,
     SweToolswapMixin,
-    UnofferedToolCallFields,
-    unoffered_tool_call_fields,
+    ToolCallCountFields,
+    tool_call_count_fields,
 )
 
 
@@ -23,7 +23,7 @@ class SweToolswapSweRebenchConfig(SweToolswapConfigFields, SWERebenchResourcesSe
     pass
 
 
-class SweToolswapSweRebenchVerifyResponse(UnofferedToolCallFields, SWERebenchVerifyResponse):
+class SweToolswapSweRebenchVerifyResponse(ToolCallCountFields, SWERebenchVerifyResponse):
     pass
 
 
@@ -32,9 +32,7 @@ class SweToolswapSweRebenchResourcesServer(SweToolswapMixin, SWERebenchResources
 
     async def verify(self, request: Request, body: SWERebenchVerifyRequest) -> SweToolswapSweRebenchVerifyResponse:
         result = await super().verify(request, body)
-        return SweToolswapSweRebenchVerifyResponse.model_validate(
-            result.model_dump() | unoffered_tool_call_fields(body)
-        )
+        return SweToolswapSweRebenchVerifyResponse.model_validate(result.model_dump() | tool_call_count_fields(body))
 
 
 if __name__ == "__main__":

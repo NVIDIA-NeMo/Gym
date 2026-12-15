@@ -14,13 +14,13 @@ A row holds harness A's history (calls of A's tools and their outputs) under har
 - ``POST /{tool_name}``: runs the call with B's executor (``harness_tools.py``) in the session's sandbox. A name B does
   not offer gets B's own error text and runs nothing.
 - verify: the SWE server's grade is the reward. A replay that did not reproduce A's recorded results, or a row whose
-  tool-swap fields cannot be used, masks the rollout; neither fails the seed. The verify response also lists the
-  reply's unoffered tool calls (``unoffered_tool_call_fields``), so a trainer can shape the advantage of the turns that
-  made them; the reward does not depend on them.
+  tool-swap fields cannot be used, masks the rollout; neither fails the seed. The response also counts the reply's
+  tool calls (``ToolCallCountFields``) as metrics.
 """
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import json
 import logging
@@ -31,11 +31,11 @@ import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 from fastapi import FastAPI, Request
 from fastapi.responses import PlainTextResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
 from nemo_gym.client import SESSION_ID_KEY
 from nemo_gym.sandbox import AsyncSandbox
@@ -51,7 +51,6 @@ from resources_servers.swe_toolswap.harness_tools import (
     ExecOutcome,
     ToolError,
     Workspace,
-    undeclared_arguments,
 )
 from resources_servers.swe_toolswap.replay import replay
 
@@ -66,66 +65,62 @@ class SweToolswapConfigFields(BaseModel):
     replay_timeout_s: float = 300.0
 
 
-class UnofferedToolCall(BaseModel):
-    """A function call in the reply that the row's ``tools`` do not offer as made.
+class ToolCallCountFields(BaseModel):
+    """Counts of the reply's tool calls: metrics only, the reward does not use them."""
 
-    ``tool_not_offered``: no offered function has this name (exact match). ``argument_not_offered``: the function is
-    offered, but the call passes argument names its ``parameters.properties`` do not declare (``arguments``).
-    """
-
-    output_index: int  # position of the call in response.output
-    call_id: str
-    name: str
-    reason: Literal["tool_not_offered", "argument_not_offered"]
-    arguments: list[str] = Field(default_factory=list)
+    tool_calls_total: int = 0
+    unknown_tool_calls_total: int = 0  # no function tool of the row has this name (exact match)
+    unknown_argument_calls_total: int = 0  # an argument name the offered tool's schema does not take
 
 
-class UnofferedToolCallFields(BaseModel):
-    """Verify response fields that report the reply's unoffered tool calls. They do not change the reward."""
-
-    tool_call_count: int = 0
-    tool_not_offered_count: int = 0
-    argument_not_offered_count: int = 0
-    unoffered_tool_calls: list[UnofferedToolCall] = Field(default_factory=list)
-
-
-def unoffered_tool_call_fields(body: BaseVerifyRequest) -> dict[str, Any]:
-    """The ``UnofferedToolCallFields`` of a verify request, from its ``response.output`` and the row's ``tools``."""
+def tool_call_count_fields(body: BaseVerifyRequest) -> dict[str, Any]:
+    """The ``ToolCallCountFields`` of a verify request, from its ``response.output`` and the row's ``tools``."""
     output = [item.model_dump() if isinstance(item, BaseModel) else item for item in body.response.output]
-    return unoffered_tool_calls(output, body.responses_create_params.tools).model_dump()
+    return count_tool_calls(output, body.responses_create_params.tools).model_dump()
 
 
-def unoffered_tool_calls(
-    output: Sequence[Mapping[str, Any]], tools: Sequence[Mapping[str, Any]]
-) -> UnofferedToolCallFields:
-    """Count the ``function_call`` items of ``output`` and list those ``tools`` (Responses API tools) do not offer."""
+def count_tool_calls(output: Sequence[Mapping[str, Any]], tools: Sequence[Mapping[str, Any]]) -> ToolCallCountFields:
+    """Count the ``function_call`` items of ``output`` against ``tools`` (Responses API tools)."""
     offered = {tool["name"]: tool.get("parameters") or {} for tool in tools if tool.get("type") == "function"}
-    fields = UnofferedToolCallFields()
-    for index, item in enumerate(output):
+    counts = ToolCallCountFields()
+    for item in output:
         if item.get("type") != "function_call":
             continue
-        fields.tool_call_count += 1
-        name, call_id = item.get("name") or "", item.get("call_id") or ""
-        if name not in offered:
-            fields.unoffered_tool_calls.append(
-                UnofferedToolCall(output_index=index, call_id=call_id, name=name, reason="tool_not_offered")
-            )
+        counts.tool_calls_total += 1
+        parameters = offered.get(item.get("name") or "")
+        if parameters is None:
+            counts.unknown_tool_calls_total += 1
             continue
         try:
             arguments = json.loads(item.get("arguments") or "{}")
         except json.JSONDecodeError:
-            continue  # malformed arguments are the agent's or the tool's own error, not an unoffered call
-        undeclared = undeclared_arguments(arguments, offered[name]) if isinstance(arguments, dict) else []
-        if undeclared:
-            fields.unoffered_tool_calls.append(
-                UnofferedToolCall(
-                    output_index=index, call_id=call_id, name=name, reason="argument_not_offered", arguments=undeclared
-                )
-            )
-    reasons = [call.reason for call in fields.unoffered_tool_calls]
-    fields.tool_not_offered_count = reasons.count("tool_not_offered")
-    fields.argument_not_offered_count = reasons.count("argument_not_offered")
-    return fields
+            continue  # simple_agent answers malformed arguments itself
+        if (
+            isinstance(arguments, dict)
+            and not takes_any_argument(parameters)
+            and set(arguments) - set(parameters["properties"])
+        ):
+            counts.unknown_argument_calls_total += 1
+    return counts
+
+
+def takes_any_argument(parameters: Mapping[str, Any]) -> bool:
+    """Whether a tool schema takes any argument name: it declares no properties, or its ``additionalProperties`` is not
+    false. As in a trainer that reads the tool list from the chat template's text, a text value is parsed first."""
+    properties = parameters.get("properties")
+    if not isinstance(properties, Mapping) or not properties:
+        return True
+    if "additionalProperties" not in parameters:
+        return False
+    value = parameters["additionalProperties"]
+    if isinstance(value, str):
+        for parse in (json.loads, ast.literal_eval):
+            try:
+                value = parse(value.strip())
+                break
+            except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+                continue
+    return value not in (False, "false")
 
 
 class AsyncSandboxOps:
@@ -331,8 +326,8 @@ class SweToolswapMixin(SweToolswapCore):
     it in ``_forget_task_sandbox_state`` and grades in ``_verify(request, body)``.
 
     Seeds only through an agent's ``/run`` (``legacy_agent`` + ``simple_agent``), whose seed request carries the row's
-    ``responses_create_params``. An entry file also overrides ``verify`` to return the SWE server's verify response
-    with ``UnofferedToolCallFields``.
+    ``responses_create_params``. An entry file also overrides ``verify`` to add ``ToolCallCountFields`` to the SWE
+    server's verify response.
     """
 
     async def _start_task_sandbox(self, session_id: str, body: BaseModel) -> str:
