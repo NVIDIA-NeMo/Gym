@@ -60,6 +60,10 @@ _PREFIX_PASS_K = "prefix-conditioned pass@K, a scoring method over SWE tasks, no
 UNCATALOGUED_CONFIGS: dict[str, str] = {
     "benchmarks/nemotron_3.5_super/batch_configs/core.yaml": _SUITE,
     "benchmarks/nemotron_3.5_super/eval_container_config_with_staged.yaml": _SUITE,
+    "benchmarks/litmus-bench/config_train.yaml": (
+        "a training config main added beside the benchmark (#7524); its taskset waits for the training owners' OK, "
+        "so it names no entry yet (`TRAINING_SETS_WITHOUT_A_TASKSET` in test_taskset_names.py)"
+    ),
     "benchmarks/prefix_pass_k/deepswe.yaml": _PREFIX_PASS_K,
     "benchmarks/prefix_pass_k/pro.yaml": _PREFIX_PASS_K,
     "benchmarks/prefix_pass_k/verified.yaml": _PREFIX_PASS_K,
