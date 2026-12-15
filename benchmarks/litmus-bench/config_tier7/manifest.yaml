@@ -11,8 +11,10 @@ modality:
 licensing: CC-BY-SA-4.0
 authors:
 - Dane Corneil
+- Olivia Viessmann
 maintainers:
 - danecor
+- OliviaViessmann
 capabilities:
 - planning_and_autonomy/task_planning
 - tool_and_computer_use/tool_calling

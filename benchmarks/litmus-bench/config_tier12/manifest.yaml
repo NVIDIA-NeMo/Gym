@@ -10,8 +10,10 @@ modality:
 - text
 licensing: CC-BY-SA-4.0
 authors:
+- Dane Corneil
 - Olivia Viessmann
 maintainers:
+- danecor
 - OliviaViessmann
 capabilities:
 - instruction_and_format_following
