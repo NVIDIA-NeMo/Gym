@@ -148,6 +148,20 @@ is retained in `resources_servers/visgym/vendor_licenses/gymnasium-v1.1.1-LICENS
 for the inherited Gymnasium code. The source pin and installation checks prevent
 confusing the fork with the similarly named stock Gymnasium distribution.
 
+## Synthetic Hospital summarization
+
+`benchmarks/synthetic_hospital_summarization/` and `resources_servers/synthetic_hospital_summarization/` adapt the
+whole-patient summarization task of [sparkcpark/synthetic_hospital](https://github.com/sparkcpark/synthetic_hospital),
+revision `911f34c4ac65a508543c4b3b90c373a0cd16534d`, under MIT (Copyright (c) 2026 sparkcpark); the license text is in
+[SOURCE_LICENSE](resources_servers/synthetic_hospital_summarization/SOURCE_LICENSE).
+`prompt.yaml` copies `SUMMARIZATION_SYSTEM` and `SUMMARIZATION_STRUCTURED` of `eval/prompts.py` without change.
+`matcher.py` is `eval/semantic_match.py` without its pairwise similarity functions. `verification.py` adapts the
+whole-patient metrics of `eval/scoring.py`, `parse_output` of `eval/tasks/summarization.py` and `_strip_markdown` of
+`eval/tasks/diagnosis.py`. `task_data.py` adapts `_finding_names` of `eval/scoring.py`. `prepare.py` adapts the
+loader and the hint block (`eval/tasks/summarization.py`, `eval/tasks/diagnosis.py`, `eval/hints.py`) to the released
+SQLite database. Each file names its source and its changes. The database itself is downloaded at preparation time
+and is not included in this repository.
+
 ## Python Package Dependencies
 
 | Component | Version | License | URL |
@@ -356,6 +370,7 @@ upstream copyright header and adds an NVIDIA modifications block.
 | Vision2Code | Apache-2.0 | `resources_servers/vision2code/` (adapted scoring, prompts, and image metrics; see [NOTICE](resources_servers/vision2code/NOTICE)) | https://github.com/image2code/vision2code |
 | ToolSandbox | Apple MIT License (original); Apache-2.0 (NVIDIA modifications) | `resources_servers/toolsandbox/tool_sandbox/` | https://github.com/apple/ToolSandbox |
 | Harvey Legal Agent Benchmark (LAB) | MIT (original); Apache-2.0 (NVIDIA modifications) | `resources_servers/legal_agent_bench/` (runtime adaptation; license and attribution under `vendor/harvey_labs/`) | https://github.com/harveyai/harvey-labs |
+| Synthetic Hospital | MIT (original); Apache-2.0 (NVIDIA modifications) | `resources_servers/synthetic_hospital_summarization/` (`matcher.py`, `verification.py`, `task_data.py`; license in `SOURCE_LICENSE`) and `benchmarks/synthetic_hospital_summarization/` (`prepare.py`, `prompt.yaml`) | https://github.com/sparkcpark/synthetic_hospital |
 | tau2-bench | MIT (original); Apache-2.0 (NVIDIA modifications) | `resources_servers/indian_banking/core/` (`action_compare.py`, `state_normalize.py`; adapted judge prompt shape in `judge.py`, edited user-simulator guidelines in `prompts/user-sim-guidelines.md`) | https://github.com/sierra-research/tau2-bench |
 | AssayBench reference harness | MIT (original); Apache-2.0 (NVIDIA modifications) | `resources_servers/assaybench/gene_parsing.py` (`parse_genes_from_output`, `extract_genes_from_raw_response` from `benchmarking/predictions_generation/collect_llm_predictions.py`; formatting and type hints only) | https://github.com/Genentech/AssayBench |
 | Open ASR Leaderboard English normalizer | Apache-2.0 (original and NVIDIA modifications) | `resources_servers/asr_with_pc/open_asr_normalizer.py` (replacements, name, spelling and compound tables and acronym rule from `normalizer/normalizer.py` and `normalizer/english_abbreviations.py`), at commit `8d338ca0115a18f90d74e67b29efb480210bbd96` | https://github.com/huggingface/open_asr_leaderboard |
@@ -375,7 +390,7 @@ upstream copyright header and adds an NVIDIA modifications block.
 | HLE with-tools blocklist | MIT (vendored unmodified) | `resources_servers/hle_web_tools/blocklist.json` (upstream `docs/blocklist.json` at revision `22ed3074b1e7b134bcbc09028d0ba320839b0655`, byte-for-byte; its SHA-256 is pinned in `app.py` and verified at server start) | https://github.com/centerforaisafety/hle |
 | BIRD-Interact ADK | MIT (original); Apache-2.0 (NVIDIA modifications) | `environment_servers/bird_interact/adk_prompts.py` (the user simulator's `v2` prompts from `user_simulator/prompts.py`; the c-Interact instruction from `system_agent/agent.py`; the tool descriptions, replies and messages from `system_agent/tools.py`, `system_agent/callbacks_cinteract.py`, `orchestrator/cinteract.py` and `db_environment/server.py`; the texts byte-for-byte, the f-strings as `str.format` templates) | https://github.com/bird-bench/BIRD-Interact |
 
-- VIALS: pinned at upstream revision `002a0d25031f02a760da5d14f2c29bbd26eb06e4`. Judge prompts, verdict parsing, and answer extraction are preserved in `benchmarks/vials/harbor/task-template/tests/upstream.py`. Gym's Harbor environment server runs the VIALS judge in a separate verifier container. The MIT license is reproduced in `benchmarks/vials/UPSTREAM_LICENSE`. Tasks are prepared from the separately licensed CC-BY-4.0 dataset revision `9657bf84c6f6e470e1c31123afe3f9152c3655bd`, with individual image sources listed in `benchmarks/vials/attributions.csv`.
+- VIALS: pinned at upstream revision `002a0d25031f02a760da5d14f2c29bbd26eb06e4`. Judge prompts, verdict parsing, and answer extraction are preserved in `benchmarks/vials/harbor/task-template/tests/upstream.py`. Gym's Harbor environment server runs the VIALS judge in a separate verifier container. The MIT license is reproduced in `benchmarks/vials/UPSTREAM_LICENSE`. Tasks are prepared from the separately licensed CC-BY-4.0 VIALS 2.0.0 dataset revision `e00888dd16e45c0b81ec073ba7aa2309848c99fb`, with individual image sources listed in `benchmarks/vials/attributions.csv`.
 - Upstream license: reproduced in full in the Apple MIT License section below
 - Subcomponent notices: `resources_servers/toolsandbox/tool_sandbox/ACKNOWLEDGEMENTS`
 - Provenance & list of NVIDIA modifications: `resources_servers/toolsandbox/tool_sandbox/VENDORING.md`
@@ -22792,7 +22807,7 @@ record unknown dataset licensing where an applicable license has not been establ
 | --- | --- | --- | --- |
 | [VLMEvalKit matching utilities and prompts](https://github.com/open-compass/VLMEvalKit/tree/ebac2d9bda8fa28dc426a3b2ccc8f53c886dc0c5/vlmeval) | `ebac2d9bda8fa28dc426a3b2ccc8f53c886dc0c5` | `resources_servers/opencode_multimodal_benchmarks/mcq.py`, `reporting.py`; `benchmarks/opencode_multimodal_benchmarks/data.py` | Apache-2.0; original source-file URLs are in each header |
 | [VTC-Bench evaluator subtree](https://github.com/zhuzil/VTC-Bench/blob/5e0a5533f597b0c56dae7d9705771498202ab19b/eval/eval/VLMEvalKit/vlmeval/dataset/image_vqa.py) | `5e0a5533f597b0c56dae7d9705771498202ab19b` | `resources_servers/opencode_multimodal_benchmarks/vtcbench.py` | Apache-2.0 for the VLMEvalKit evaluator subtree; no assertion about dataset licensing |
-| [ZeroBench scoring example](https://github.com/jonathan-roberts1/zerobench/blob/0debbe43deddfe54f9965a6fdfd4f70a20d8ab62/README.md#code) | `0debbe43deddfe54f9965a6fdfd4f70a20d8ab62` | `resources_servers/opencode_multimodal_benchmarks/zerobench.py` | MIT |
+| [ZeroBench scoring example](https://github.com/jonathan-roberts1/zerobench/blob/0debbe43deddfe54f9965a6fdfd4f70a20d8ab62/README.md#code) | `0debbe43deddfe54f9965a6fdfd4f70a20d8ab62` | `resources_servers/opencode_multimodal_benchmarks/zerobench.py`, `resources_servers/zerobench/app.py`, `benchmarks/zerobench/prepare.py` | MIT |
 
 Full applicable notices for confirmed sources are retained in the component
 `third-party-notices.md` files. BabyVision is outside this integration; an attribution to a

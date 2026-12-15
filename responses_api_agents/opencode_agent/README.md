@@ -194,10 +194,13 @@ Use absolute paths for OpenCode file tools and shell `workdir`; CLI-side tilde r
 its private HOME. The adapter requires a fresh successful-initialization receipt from
 the task environment hook before accepting a gradable result. A missing or invalid
 receipt fails the activation even if the CLI ignored a plugin-loading error.
-`SandboxAccess.env` is forwarded over the sandbox's values, except `OPENCODE_*`,
-`OPENAI_*` and `NEMO_GYM_*` variables and `PWD`, which stays the task workdir. A `HOME`
-or XDG directory in it is the task's, which tool shells get. `SandboxAccess.user` is
-not applied: OpenCode runs as the sandbox's default user.
+`SandboxAccess.env` is forwarded over the sandbox's values, except `PWD`, which stays the
+task workdir. A seed is rejected with HTTP 422, before the agent connects to the sandbox,
+when an entry's name begins with `OPENCODE_`, `OPENAI_` or `NEMO_GYM_` or is not a shell
+variable name, or when its value holds a NUL character: see
+[Check the environment variables of a borrowed sandbox](../../fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx#check-the-environment-variables-of-a-borrowed-sandbox).
+A `HOME` or XDG directory in `SandboxAccess.env` is the task's, which tool shells get.
+`SandboxAccess.user` is not applied: OpenCode runs as the sandbox's default user.
 
 The session path accepts one user task, optional system/developer text and
 `instructions`. The user task may include images as base64 data-URI `input_image` parts,
@@ -389,6 +392,22 @@ sessions refuse `reasoning_effort`, `interleaved_reasoning_field`, `output_token
   inside its reply, or context overflow on a completed turn) is not graded here: it keeps its classified
   cause (`ng_agent_outcome`) for the Environment Server's outcome policy. Anything else stays an execution
   error and the episode is retried.
+
+## Prompt date
+
+OpenCode 1 writes `Today's date: <date>` into the `<env>` block of its system prompt on every model call. When a
+session runs past midnight, that line changes near the start of the prompt, so the model endpoint can no longer
+reuse its cached prompt prefix (the attention state it computed for the tokens before the change) and recomputes
+the whole conversation. Every session that crosses midnight does so at the same moment.
+
+`cache_prompt_date: true` (sandbox sessions; off by default) stages `cached_date.mjs`, which rewrites that line to
+the first date the session rendered, for every model call of the session, subagents included. Nothing else in the
+system prompt changes, and the date keeps OpenCode's format and the sandbox's time zone, so after midnight the model
+sees that first date. Each activation runs its own OpenCode process, so the plugin saves the date beside itself in
+the session root (`cached-date.txt`), where later activations of a multi-turn session and a relaunch after a
+checkpoint restore read it. A new session, including one that imports an exported session, renders its own date. If
+the date cannot be saved, the process still keeps it for its own calls. OpenCode 2 has no hook that rewrites its
+system prompt, so OpenCode 2 sessions refuse the setting. Local calls ignore it.
 
 ## Configuration compatibility
 

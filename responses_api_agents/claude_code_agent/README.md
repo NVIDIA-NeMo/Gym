@@ -356,13 +356,14 @@ through the same command builder used locally. This fallback is sandbox-only:
 local `/run` uses only its explicit `skills_ref`, and unseeded `/v1/responses` does
 not pick up configured skills. The collector's
 run-level skills option remains unsupported for materialized task rows.
-`SandboxAccess.env` is forwarded to Claude Code, except `ANTHROPIC_*`,
-`CLAUDE_CODE_*` and `NEMO_GYM_*` variables, the variables that the agent sets
-itself, and `PWD`, which stays the task workdir. A forwarded entry replaces a
-variable of the same name of the sandbox. The seed is rejected with HTTP 422,
-before the agent connects to the sandbox, when an entry without one of the three
-prefixes has a name that is not a shell variable name or a value that holds a
-NUL character. Client settings belong in `extra_env`.
+`SandboxAccess.env` is forwarded to Claude Code, except the variables that the
+agent sets itself and `PWD`, which stays the task workdir. A forwarded entry
+replaces a variable of the same name of the sandbox. The seed is rejected with
+HTTP 422, before the agent connects to the sandbox, when an entry's name begins
+with `ANTHROPIC_`, `CLAUDE_CODE_` or `NEMO_GYM_` or is not a shell variable
+name, or when its value holds a NUL character: see
+[Check the environment variables of a borrowed sandbox](../../fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx#check-the-environment-variables-of-a-borrowed-sandbox).
+Client settings belong in `extra_env`.
 
 Sandbox requests accept one user text prompt (a string or a single user message),
 optionally preceded by one system message. Assistant/developer messages, multiple
@@ -406,7 +407,12 @@ A turn that Claude Code ended because the model's replies stopped at the per-cal
 request. Its `result` event states `api_error: "max_output_tokens"` and no status, although every request got a
 response. Claude Code 2.1.312 wrote that event after four replies with the stop reason `max_tokens`: the first
 reply and three that answered its request to resume. The activation is returned `incomplete` with
-`incomplete_details.reason` `max_output_tokens`. It states no cause, and the Environment Server verifies it.
+`incomplete_details.reason` `max_output_tokens` and the cause `model_output_limit` in `metadata.ng_agent_outcome`,
+and the Environment Server verifies it.
+
+An activation that ended on a limit of the agent's is returned `incomplete` with that limit as its cause, and the
+Environment Server verifies it: `agent_timeout` when `timeout` stopped Claude Code, and `agent_limit` when Claude
+Code ended the turn at `max_turns`. A run that `POST /rollouts/{rollout_id}/stop` ended states no cause.
 
 A turn that ended on a request above the model's context window is returned `incomplete`, without an error, with the
 cause `model_context_limit` in `metadata.ng_agent_outcome`. `SimpleResponsesAPIAgent.report_context_limit` writes that
