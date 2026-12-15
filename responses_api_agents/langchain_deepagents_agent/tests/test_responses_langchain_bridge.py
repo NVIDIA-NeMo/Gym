@@ -159,6 +159,30 @@ def test_to_responses_preserves_full_tool_call_trace_not_just_final_text():
 # --- to_gym_input / to_langchain_ai_message ---------------------------------------------------------
 
 
+def test_a_tool_result_with_text_and_a_picture_keeps_both_when_images_are_on():
+    message = ToolMessage(
+        content=[{"type": "text", "text": "page 1"}, {"type": "image", "base64": "QUJD", "mime_type": "image/jpeg"}],
+        tool_call_id="call_1",
+    )
+
+    [with_image] = to_gym_input([message], image_input=True)
+    assert with_image["output"] == [
+        {"type": "input_text", "text": "page 1"},
+        {"type": "input_image", "image_url": "data:image/jpeg;base64,QUJD", "detail": "auto"},
+    ]
+    [text_only] = to_gym_input([message])
+    assert text_only["output"] == "page 1[image/jpeg content omitted from tool output]"
+
+
+def test_a_tool_result_that_is_neither_text_nor_a_picture_is_named_in_text():
+    message = ToolMessage(
+        content=[{"type": "file", "base64": "QUJD", "mime_type": "application/pdf"}], tool_call_id="call_1"
+    )
+
+    [item] = to_gym_input([message], image_input=True)
+    assert item["output"] == "[application/pdf content omitted from tool output]"
+
+
 def test_to_gym_input_covers_all_message_kinds():
     messages = [
         SystemMessage(content="sys"),

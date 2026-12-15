@@ -152,6 +152,14 @@ class DeepAgentsAgentConfig(SimpleAgentConfig):
     max_input_tokens: int = Field(
         gt=0, description="The model's context window, which sets when deepagents summarizes"
     )
+    image_input: bool = Field(
+        default=False,
+        description=(
+            "builtin profile: send the model the pictures its tools return (deepagents' read_file on an image) as "
+            "images. Needs a model that reads images and a Model Server that takes an image in a tool result "
+            "(vllm_model: inline_tool_output_images). Off, a picture reaches the model as a line of text."
+        ),
+    )
     system_prompt: Optional[str] = Field(default=None, description="Added to deepagents' own system prompt")
     shell_timeout_seconds: int = Field(
         default=120, gt=0, description="Default time limit of one `execute` command; the model may pass its own"
@@ -621,6 +629,7 @@ class DeepAgentsAgent(SimpleAgent):
                 **({"reasoning": body.reasoning} if body.reasoning is not None else {}),
             },
             "max_input_tokens": self.config.max_input_tokens,
+            "image_input": self.config.image_input,
             "system_prompt": self.config.system_prompt,
             "shell_timeout_seconds": self.config.shell_timeout_seconds,
             "workdir": state.session.workdir,

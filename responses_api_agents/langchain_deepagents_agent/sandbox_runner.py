@@ -234,7 +234,10 @@ async def run(payload: dict[str, Any], scratch: Path) -> dict[str, Any]:
         timeout=timeout, cookie_jar=aiohttp.CookieJar(unsafe=True), headers=owner
     ) as http:
         model = SandboxResponsesChatModel(
-            http=http, url=payload["model_url"], request_defaults=payload["request_defaults"]
+            http=http,
+            url=payload["model_url"],
+            request_defaults=payload["request_defaults"],
+            image_input=bool(payload.get("image_input")),
         )
         # deepagents reads the summarization threshold from the model's profile.
         model.profile = {"max_input_tokens": payload["max_input_tokens"]}

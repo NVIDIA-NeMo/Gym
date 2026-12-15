@@ -3,6 +3,7 @@
 """The in-sandbox runner against a stub Model Server, in a temporary working directory."""
 
 import asyncio
+import base64
 import json
 import os
 import signal
@@ -506,3 +507,32 @@ async def test_a_reply_cut_at_the_output_limit_ends_the_run_as_an_output_limit_s
     # The cut call is counted with its usage and named by its response ID; the reply itself is not kept.
     assert (output["model_calls"], len(output["usages"]), output["model_response_ids"][-1]) == (2, 2, "resp_cut")
     assert list(_tool_outputs(output)) == ["c1"]
+
+
+# The smallest PNG: one transparent pixel.
+PNG = bytes.fromhex(
+    "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
+    "0000000d49444154789c6300010000000500010d0a2db40000000049454e44ae426082"
+)
+
+
+@pytest.mark.parametrize("image_input", [True, False])
+async def test_a_picture_a_file_tool_returns_reaches_the_model_as_an_image_only_when_asked(workdir, image_input):
+    (workdir / "chart.png").write_bytes(PNG)
+    model = ModelServer([[call("read_file", {"file_path": str(workdir / "chart.png")}, "c1")], [text("done")]])
+    try:
+        output = await sandbox_runner.run(
+            _payload(model, workdir, image_input=image_input), workdir.parent / "session"
+        )
+    finally:
+        model.close()
+
+    assert (output["status"], output["stop_reason"]) == ("completed", None)
+    [result] = [item for item in model.requests[1]["input"] if item["type"] == "function_call_output"]
+    if image_input:
+        [part] = result["output"]
+        assert (part["type"], part["image_url"][:22]) == ("input_image", "data:image/png;base64,")
+        assert base64.b64decode(part["image_url"][22:]) == PNG
+    else:
+        # A line of text that names what was left out, not an empty result.
+        assert result["output"] == "[image/png content omitted from tool output]"
