@@ -14,8 +14,26 @@ or run-level `token_id_capture.all_agents: true` route those calls through captu
 store and a model backend that returns token IDs (see
 [Training on External Agent Harnesses](https://docs.nvidia.com/nemo/gym/main/tutorials/training-tutorials/external-agent-harnesses)).
 Token IDs and generation log probabilities reach the Gym capture store when the backend returns them. This was
-checked for one single-turn call without tools; multi-turn tool episodes and compaction calls are not yet validated.
+checked for one single-turn call without tools. Multi-turn tool episodes can change sampled output before replay:
+OpenClaw drops whitespace-only text and rewrites `bash` to `exec`. Capturing the original sample does not prove
+that the returned transcript can select it for training. Exact returned-history selection can fail, and changed
+model-visible history must not reuse the original token prefix.
+
+Evaluation can use a bound model with `return_token_id_information: true` while Gym token capture is off.
+OpenClaw returns the final answer and tool history, but its transcript does not export the inline generation
+token IDs and log probabilities that NeMo-RL needs for training. Enable Gym token capture for training.
+
+With fingerprint capture, an unmatched rewrite can mask the whole rollout for training. To train across such
+rewrites with NeMo-RL, enable `token_capture.enabled` and `token_capture.forest.enabled`. RL configures Gym
+to use `source_history`. The default `token_capture.forest.selection_policy: returned_history` can reject
+rewritten output. In a local probe with `all_captured`, all four sampled calls became separate roots. That
+policy can include usable discarded attempts. The probe used synthetic tokens and log probabilities.
 Configs that call their own provider instead of `model_server`, such as `environments/openclaw_math`, do not capture.
+
+For a completed reply, the adapter preserves the provider response ID of the retained final model message. The sandbox verifies the returned text and reasoning; the local CLI adapter verifies its text projection after a successful exit with an identified session transcript. A CLI-only mirror, changed fallback,
+failed message, conflicting response ID, later user turn, or ambiguous transcript branch cannot declare that identity.
+This lets capture distinguish separate roots that produce identical final text without changing OpenClaw's replay.
+The provider runtime and actual tool execution remain unchanged.
 
 ## Quick start
 
@@ -46,7 +64,8 @@ when `model_server` is unset.
 To let the model see its earlier reasoning after a tool call, add
 `--config responses_api_agents/openclaw_agent/configs/profiles/replay_reasoning.yaml` after your
 OpenClaw and vLLM model configs. This preset keeps OpenClaw’s `thinking` set to `off` and uses the
-reasoning effort configured on the model server. Omit the preset to keep the default behavior.
+reasoning effort configured on the model server. Sandbox sessions enable OpenClaw’s reasoning replay by
+default. Set `model_compat.requiresReasoningContentOnAssistantMessages: false` to disable it explicitly.
 If your model’s chat template discards historical reasoning, enable history in the template as well
 (for example, `chat_template_kwargs.truncate_history_thinking: false` for templates supporting that option).
 
@@ -298,11 +317,12 @@ Per-session OpenClaw state/config, prompt, transcript, and supervisor output are
 `/tmp/nemo-gym-openclaw-sessions/`. OpenClaw reads the generated config directly without onboarding
 or creating bootstrap files in the task repository. Task HOME, XDG directories, PATH and
 dependencies are preserved for tools and verification.
-The sandbox adapter enables `read`, `write`, `edit`, `exec`, and `process`; subagent/channel/plugin
+The sandbox adapter enables `read`, `write`, `edit`, `exec`, and `process`; subagent/channel and user-plugin
 execution and required direct-HTTP tool grants are unsupported. MCP tool grants become streamable-HTTP
 `mcp.servers` entries, and the model sees their tools as `<grant>__<tool>`: the adapter turns off OpenClaw's tool
 search, which 2026.11.5 enables by default to hide them behind `tool_search`. `mcp_tool_timeout_seconds` sets
-their per-request timeout. Before the agent runs, the adapter connects to each grant with
+their per-request timeout, written as `requestTimeoutMs` (OpenClaw's default is 60 s). Before the agent runs, the
+adapter connects to each grant with
 `openclaw mcp probe <grant> --json`: a required grant that does not connect fails the activation, and an optional
 one is left out and reported as an `mcp_server_skipped` gap. `probe --json` exits 0 when a connection fails on
 2026.6.11 and 1 on 2026.11.5, so a grant counts as connected only when the probe exits 0 and its JSON lists the
@@ -312,9 +332,9 @@ the task context file a Harbor environment server writes (`/tmp/.nemo-gym/task.j
 task declares becomes an `mcp.servers` entry beside the grants (a URL over streamable HTTP, or over SSE when the task
 says so; a `stdio` server is started by OpenClaw in the sandbox), and is probed like a required grant: a task server
 that does not connect fails the activation before any model call. A server the environment server also grants
-(Harbor's `task_mcp_grants`), under the same name and for the same streamable HTTP endpoint, is configured once: the
-grant's entry, with its headers and timeout, and it must connect whether or not the grant is required. The task's
-skills directory is loaded through
+(Harbor grants a task's streamable HTTP servers), under the same name and for the same streamable HTTP endpoint, is
+configured once: the grant's entry, with its headers and timeout, and it must connect whether or not the grant is
+required. The task's skills directory is loaded through
 `skills.load.extraDirs`, and the session's skill allow list names the skills in it, so none of OpenClaw's bundled
 skills reach the model. A declaration OpenClaw cannot be given (no name, no URL or command, the name of a grant
 for another endpoint, a relative skills path, a skills directory that is missing from the sandbox or cannot be
@@ -332,6 +352,32 @@ selects a harness failure of kind `agent_route_failed` at stage `agent`, with th
 a server that failed its probe and `openclaw.mcp_startup` for one that failed when the agent started; a failure of
 the sandbox provider below a probe is linked as its cause. OpenClaw's internal `gateway`
 exec host refers to the embedded CLI process inside the borrowed sandbox.
+
+In sandbox sessions, a bundled `nemo-gym` provider plugin preserves tool-call IDs and reasoning
+when replaying Gym model responses and keeps OpenClaw's openai-completions turn repairs; the
+local `/run` path does not load it. OpenClaw's generic custom-provider policy otherwise strips
+punctuation from IDs, breaking tool-result identity. The adapter requires the plugin's per-session
+readiness receipt before accepting a response. This detects a missing hook after execution;
+it does not prevent earlier model or tool calls. Missing readiness retains transcript evidence
+and fails activation before verification with a typed harness failure (`agent_route_failed`, operation
+`openclaw.replay_policy`); like any agent 5xx, the Environment Server reruns the episode under its attempt
+cap without grading it. The failure reason keeps the worker's own error,
+such as a startup crash. A supervisor timeout before any model/tool activity
+remains an incomplete response eligible for verification, even if startup ended before the
+receipt was written; the missing receipt is still recorded as an observation gap.
+
+The plugin also exposes an executable bare-name alias for each uniquely named, provider-safe tool in
+the session's granted MCP catalog. For example, `bash_command` and the original
+`browsecomp_advanced_harness_re__bash_command` call the same tool. OpenClaw can replay the exact
+name the model emitted. A name shared by multiple tools or already used by a native tool remains
+available through its qualified MCP names.
+
+OpenClaw 2026.11.5 drops whitespace-only assistant text before tool calls and executes and replays
+the model's `bash` call as `exec`. The adapter preserves this behavior in subsequent model requests.
+The model server's captured response retains the original sample; the harness transcript and later
+captured requests describe what OpenClaw retained and replayed. These are separate evidence and must
+not be treated as an unchanged token prefix or made equal by altering model requests. The pinned-CLI
+regression checks the replayed tool calls, their command results, and the final provider response ID.
 
 Sandbox request support is deliberately explicit:
 
@@ -381,6 +427,11 @@ output, usage, and `ng_agent_outcome`. HTTP errors retain their upstream status 
 to verify, retry, or fail using its outcome policy. Runtime, cancellation, and cleanup failures
 still raise errors, with transcript evidence retained by close.
 
+A CLI precheck or provider refusal reported as `context_overflow` returns a failed response with
+`model_context_limit`, its original message, partial output and usage. The Environment Server defaults
+to failing this outcome. Set `agent_outcome_policy.by_failure_kind.model_context_limit` to `verify`
+to grade the partial work or `retry` to run the episode again. Cleanup failures still fail the activation.
+
 Sandbox sessions report these endings of OpenClaw 2026.11.5 with a cause:
 
 | Ending | Reported cause |
@@ -393,6 +444,7 @@ Sandbox sessions report these endings of OpenClaw 2026.11.5 with a cause:
 A turn stopped on a call that kept failing inside its tool stays `unknown`, because the failure can be the tool's.
 A run OpenClaw's reply watchdog stops ("Reply operation stalled") stays a runtime failure: the stop does not say
 whether the model or a tool made no progress.
+
 Usage sums observed assistant model calls, including cache reads/writes and failed final calls.
 Transcript rewrites retaining the same response ID and message count once; synthetic CLI summary
 messages carrying cumulative usage do not count again or override the model's terminal status.
@@ -490,3 +542,38 @@ overrides it with `model_and_tools`. A restricted sandbox cannot download OpenCl
 HLE, HLE Diamond, GPQA and APEX Shortlist need no Environment Server setting: their judges serve no tools, so their
 Environment Servers grant the agent none. This agent rejects a required `direct_http` grant with a 422, so a
 benchmark whose Resources server serves its tools over direct HTTP does not pair with it.
+
+## Conformance checks
+
+Run adapter tests in their own environment, including compatibility `/run`, concurrent signed-cookie
+isolation, borrowed-sandbox ownership, timeout/cancellation cleanup, close replay, and rollout/token
+capture routing:
+
+```bash
+gym env test +entrypoint=responses_api_agents/openclaw_agent +should_validate_data=true
+```
+
+On Linux, run the pinned CLI against the scripted conformance scenarios:
+
+```bash
+python -m scripts.harness_conformance.ci install --harness openclaw
+python -m scripts.run_harness_conformance --harness openclaw --output results/openclaw-conformance
+```
+
+Use a fresh output directory. Session setup installs OpenClaw 2026.11.5 and Node 24.22.3 in
+its local sandbox; no model credentials or host OpenClaw installation are required.
+The registry also selects OpenClaw in the shared conformance CI matrix.
+See the [runner guide](../../scripts/harness_conformance/README.md) for reports and rerun flags.
+These probes use an agent-owned local sandbox and retained-output verification; borrowed sandbox
+and real process cleanup are covered separately by the adapter tests. To enable the optional
+real CLI termination test after the probe installer has run:
+
+```bash
+export GYM_TEST_OPENCLAW_ENTRYPOINT=/tmp/nemo-gym-openclaw-node-24.22.3-2026.11.5/openclaw/node_modules/openclaw/openclaw.mjs
+export GYM_TEST_OPENCLAW_NODE=/tmp/nemo-gym-openclaw-node-24.22.3-2026.11.5/node/bin/node
+gym env test +entrypoint=responses_api_agents/openclaw_agent +should_validate_data=true
+```
+
+A passing token-capture routing test proves the generated URL includes the capture route;
+it does not establish training token-ID/logprob fidelity. Validate each real model/sandbox
+pairing separately and inspect its agent response, verifier result, health, and cleanup evidence.

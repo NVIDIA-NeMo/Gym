@@ -8,18 +8,24 @@ import pytest
 
 from nemo_gym.core import (
     HARNESS_TERMINATION_UNCONFIRMED,
+    PROVIDER_OOM_KILLED,
+    PROVIDER_UNAVAILABLE,
     FailureBoundary,
     FailureReportRow,
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
     NgFailureEvent,
+    is_policy_counted_zero,
     report_for_current_request,
 )
+from nemo_gym.sandbox import SandboxHandle, create_provider
 from resources_servers.terminal_bench_4 import lifecycle
 from resources_servers.terminal_bench_4.app import TerminalBench4ResourcesServer
 from resources_servers.terminal_bench_4.models import AgentTermination, SandboxedVerifyRequest, SandboxedVerifyResponse
 from resources_servers.terminal_bench_4.tests.test_resource_limits import (
     CONTAINER_EXIT_CLEANUP,
+    LIFECYCLE_OOM_REPORT,
+    MEMORY_LIMIT_CLEANUP,
     STORAGE_EVICTION_CLEANUP,
 )
 
@@ -94,29 +100,95 @@ def test_a_verifier_outcome_terminal_bench_never_retries_scores_zero(tmp_path, e
         diagnostics,
     )
 
-    assert (verified["reward"], verified["evaluation_completed"], verified["mask_sample"]) == (0.0, False, False)
-    assert (verified["failure_kind"], verified["failure_reason"]) == ("verifier_error", exception_type)
+    timed_out = exception_type == "VerifierTimeoutError"
+    assert (
+        verified["reward"],
+        verified["partial_credit"],
+        verified["evaluation_completed"],
+        verified["mask_sample"],
+    ) == (0.0, 0.0, timed_out, False)
+    assert (verified["failure_kind"], verified["failure_reason"]) == (
+        (None, None) if timed_out else ("verifier_error", exception_type)
+    )
+    assert is_policy_counted_zero(verified) is timed_out
+    assert verified["verifier_diagnostics"] == diagnostics
     assert verified["infrastructure_error"] is None
     assert "_ng_failure_class" not in verified and "_ng_failure_type" not in verified
 
 
+@pytest.mark.parametrize("legacy", [False, True])
 @pytest.mark.parametrize(
     "exception_type",
     ["VerifierTimeoutError", "RewardFileNotFoundError", "RewardFileEmptyError", "VerifierOutputParseError"],
 )
-def test_an_agent_infrastructure_failure_stays_one_whatever_its_verifier_did(tmp_path, exception_type):
+def test_an_agent_infrastructure_failure_stays_one_whatever_its_verifier_did(tmp_path, exception_type, legacy):
     """Harbor decides a retry from the trial's first exception, here the agent's infrastructure failure."""
     verified = _verified(
         tmp_path,
         {"exception_info": {"exception_type": "AgentInfrastructureError"}},
         AgentTermination(reason="infrastructure_error", detail="model provider unavailable"),
         [_diagnostic(None, "AgentInfrastructureError"), _diagnostic("verifier_execution", exception_type)],
+        legacy=legacy,
     )
 
-    assert verified["_ng_failure_class"] == "infrastructure_error"
-    assert verified["_ng_failure_type"] == "AgentInfrastructureError"
+    assert verified["evaluation_completed"] is False
+    assert verified["mask_sample"] is not legacy
+    if legacy:
+        assert verified["_ng_failure_class"] == "infrastructure_error"
+        assert verified["_ng_failure_type"] == "AgentInfrastructureError"
     assert verified["infrastructure_error"] == "AgentInfrastructureError"
     assert verified["failure_kind"] == "infrastructure_error"
+
+
+@pytest.mark.parametrize("subphase", ["verifier_setup", "quiesce", None])
+def test_a_timeout_outside_verifier_execution_is_not_a_completed_zero(tmp_path, subphase):
+    verified = _verified(
+        tmp_path,
+        {"exception_info": {"exception_type": "VerifierTimeoutError"}},
+        AgentTermination(reason="completed"),
+        [_diagnostic(subphase, "VerifierTimeoutError")],
+        legacy=False,
+    )
+    assert verified["evaluation_completed"] is False
+    assert verified["mask_sample"] is True
+    assert verified["failure_kind"] == "verifier_error"
+
+
+def test_a_native_verifier_timeout_keeps_diagnostics_without_selecting_a_failure(tmp_path):
+    diagnostics = [_diagnostic("verifier_execution", "VerifierTimeoutError")]
+    metadata = _cleanup_failure_metadata("cleanup observation after a task timeout")
+    metadata.pop(FailureReportRow.FAILURE_ID)
+    verified = _verified(
+        tmp_path, {}, AgentTermination(reason="completed"), diagnostics, legacy=False, harness_metadata=metadata
+    )
+    assert verified["evaluation_completed"] is True
+    assert verified["mask_sample"] is False
+    assert verified["failure_kind"] is None
+    assert verified["failure_reason"] is None
+    assert FailureReportRow.FAILURE_ID not in verified
+    assert verified[FailureReportRow.EVENTS] == metadata[FailureReportRow.EVENTS]
+    assert verified["verifier_diagnostics"] == diagnostics
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_a_selected_harness_failure_survives_an_overwritten_agent_timeout(tmp_path, legacy):
+    metadata = _cleanup_failure_metadata("process cleanup failed")
+    verified = _verified(
+        tmp_path,
+        {"exception_info": {"exception_type": "AgentTimeoutError"}},
+        AgentTermination(reason="timeout", detail="process cleanup failed"),
+        [_diagnostic("verifier_execution", "VerifierTimeoutError")],
+        legacy=legacy,
+        harness_metadata=metadata,
+    )
+    assert verified["evaluation_completed"] is False
+    assert verified["failure_kind"] == HARNESS_TERMINATION_UNCONFIRMED
+    assert verified["failure_reason"] == "process cleanup failed"
+    assert verified[FailureReportRow.FAILURE_ID] == metadata[FailureReportRow.FAILURE_ID]
+    assert verified[FailureReportRow.EVENTS] == metadata[FailureReportRow.EVENTS]
+    assert verified["mask_sample"] is not legacy
+    if legacy:
+        assert verified["_ng_failure_class"] == "infrastructure_error"
 
 
 def test_a_sidecar_setup_failure_has_a_kind_recovery_can_retry(tmp_path):
@@ -330,11 +402,15 @@ def _cleanup_failure_metadata(error):
     return {"harness_version": "test", **FailureReportRow.fields(report_for_current_request(failure))}
 
 
-@pytest.mark.parametrize("detail", [STORAGE_EVICTION_CLEANUP, CONTAINER_EXIT_CLEANUP], ids=["storage", "exit_143"])
-async def test_a_storage_eviction_found_by_process_cleanup_scores_zero_without_its_verifier(
+@pytest.mark.parametrize(
+    "detail",
+    [STORAGE_EVICTION_CLEANUP, MEMORY_LIMIT_CLEANUP, CONTAINER_EXIT_CLEANUP],
+    ids=["storage", "memory", "exit_143"],
+)
+async def test_a_resource_limit_found_by_process_cleanup_scores_zero_without_its_verifier(
     tmp_path, monkeypatch, detail
 ):
-    """The agent's failed cleanup reports the sandbox's eviction for its own storage limit: a graded zero, with the
+    """The agent's failed cleanup reports the sandbox's own resource limit: a graded zero, with the
     cleanup kept as an unselected observation. Without that limit evidence (exit 143) it stays the row's failure."""
     for step in ("download_dir", "collect", "run_verifier", "cleanup"):
         monkeypatch.setattr(lifecycle, step, AsyncMock())
@@ -375,12 +451,73 @@ async def test_a_storage_eviction_found_by_process_cleanup_scores_zero_without_i
         return
     environment.quiesce_agent.assert_not_awaited()
     assert session.result["verifier_result"] == {"rewards": {"reward": 0.0}, "source": "sandbox_resource_limit"}
-    assert verified["sandbox_resource_limit"] == {"resource": "storage", "detail": detail}
+    assert verified["sandbox_resource_limit"] == {
+        "resource": "memory" if detail == MEMORY_LIMIT_CLEANUP else "storage",
+        "detail": detail,
+    }
     assert (verified["reward"], verified["partial_credit"], verified["evaluation_completed"]) == (0.0, 0.0, True)
     assert verified["infrastructure_error"] is None and verified["failure_reason"] is None
     assert verified["failure_kind"] is None and verified["mask_sample"] is False
     assert "_ng_failure_class" not in verified and FailureReportRow.FAILURE_ID not in verified
     assert verified["num_tests_total"] is None
+
+
+@pytest.mark.parametrize("case", ["current", "historical", "init", "sidecar", "wrong-id"])
+async def test_cleanup_grading_preserves_provider_oom_confirmation(tmp_path, monkeypatch, case):
+    """Only the provider's confirmed current-container OOM can turn failed cleanup into a grade."""
+    report = LIFECYCLE_OOM_REPORT
+    if case == "historical":
+        report = "Last termination: " + report
+    elif case == "init":
+        report = report.replace("container sandbox", "init container sandbox")
+    elif case == "sidecar":
+        report = report.replace("container sandbox", "container egress")
+    info = SimpleNamespace(
+        id="another-sandbox" if case == "wrong-id" else "sandbox",
+        status=SimpleNamespace(state="Failed", reason="FAILED", message=report),
+    )
+    raw = SimpleNamespace(
+        commands=SimpleNamespace(run=AsyncMock(side_effect=ConnectionError("exec daemon unavailable"))),
+        get_info=AsyncMock(return_value=info),
+    )
+    provider = create_provider({"opensandbox": {"operations": {"background_exec": False, "retries": 0}}})
+    with pytest.raises(NgFailureEvent) as caught:
+        await provider.exec(SandboxHandle("sandbox", "opensandbox", raw), "stop agent", timeout_s=30)
+    confirmed = case == "current"
+    assert caught.value.failure_kind == (PROVIDER_OOM_KILLED if confirmed else PROVIDER_UNAVAILABLE)
+    raw.commands.run.assert_awaited_once()
+    raw.get_info.assert_awaited_once()
+
+    for step in ("download_dir", "collect", "run_verifier", "cleanup"):
+        monkeypatch.setattr(lifecycle, step, AsyncMock())
+    detail = f"Process cleanup failed: {caught.value}"
+    termination = AgentTermination(reason="infrastructure_error", detail=detail)
+    session = SimpleNamespace(
+        termination=termination,
+        environment=SimpleNamespace(
+            main=object(), closed=False, quiesce_agent=AsyncMock(side_effect=caught.value), stop=AsyncMock()
+        ),
+        result={},
+        diagnostics=[],
+        phase="verifying",
+        subphase=None,
+        persist=lambda: None,
+        session_id="session-1",
+    )
+    metadata = _cleanup_failure_metadata(detail)
+    await lifecycle.finalize_session(session, grade=True)
+    verified = _verified(
+        tmp_path, session.result, termination, session.diagnostics, legacy=False, harness_metadata=metadata
+    )
+    assert verified["reward"] == 0.0
+    assert verified["evaluation_completed"] is confirmed
+    assert verified["mask_sample"] is not confirmed
+    assert verified["failure_kind"] == (None if confirmed else HARNESS_TERMINATION_UNCONFIRMED)
+    assert (FailureReportRow.FAILURE_ID not in verified) is confirmed
+    assert verified[FailureReportRow.EVENTS] == metadata[FailureReportRow.EVENTS]
+    assert (verified["sandbox_resource_limit"] is not None) is confirmed
+    lifecycle.run_verifier.assert_not_awaited()
+    lifecycle.cleanup.assert_awaited_once_with(session)
 
 
 @pytest.mark.parametrize("status", [401, 403])

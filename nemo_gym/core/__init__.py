@@ -41,6 +41,7 @@ if TYPE_CHECKING:
         TaskId,
         is_materialized_task_row,
     )
+    from nemo_gym.core.evaluation_exclusion import EvaluationExclusion, accepted_evaluation_exclusion
     from nemo_gym.core.failure_kinds import (
         AGENT_COMMAND_NOT_ALLOWED,
         AGENT_INVALID_OUTPUT,
@@ -50,6 +51,7 @@ if TYPE_CHECKING:
         AGENT_RUNTIME_UNSUPPORTED,
         AGENT_TIMEOUT,
         ENVIRONMENT_SERVER_FAILED,
+        ENVIRONMENT_SERVER_TIMEOUT,
         EPISODE_FAILED,
         GIT_WORKTREE_COMMIT_REJECTED,
         HARNESS_TERMINATION_UNCONFIRMED,
@@ -57,6 +59,7 @@ if TYPE_CHECKING:
         JUDGE_NO_VERDICT,
         JUDGE_UNPARSEABLE,
         MODEL_CONTEXT_LIMIT,
+        MODEL_OUTPUT_LIMIT,
         MODEL_POLICY_RESPONSE_TIMEOUT,
         MODEL_REQUEST_ERROR,
         MODEL_REQUEST_REJECTED,
@@ -127,6 +130,7 @@ if TYPE_CHECKING:
         choose_action,
         choose_stage_outcome,
         environment_fault_policy,
+        is_policy_counted_zero,
         require_retry_or_fail,
     )
     from nemo_gym.core.responses_api_types import (
@@ -192,6 +196,8 @@ if TYPE_CHECKING:
 # What code outside the library, such as servers, imports from this package. Each name's submodule loads
 # on first use. Code inside nemo_gym imports the submodules directly.
 _PUBLIC_API = {
+    "EvaluationExclusion": "evaluation_exclusion",
+    "accepted_evaluation_exclusion": "evaluation_exclusion",
     "AGENT_COMMAND_NOT_ALLOWED": "failure_kinds",
     "MediaFile": "media",
     "UnsupportedContentError": "media",
@@ -208,6 +214,7 @@ _PUBLIC_API = {
     "BaseEpisodeResponse": "episode_types",
     "CHAT_REQUEST_PROVIDER_EXTENSION_FIELDS": "responses_api_types",
     "ENVIRONMENT_SERVER_FAILED": "failure_kinds",
+    "ENVIRONMENT_SERVER_TIMEOUT": "failure_kinds",
     "EPISODE_FAILED": "failure_kinds",
     "GIT_WORKTREE_COMMIT_REJECTED": "failure_kinds",
     "EpisodeFailure": "failure_records",
@@ -236,6 +243,7 @@ _PUBLIC_API = {
     "JUDGE_NO_VERDICT": "failure_kinds",
     "JUDGE_UNPARSEABLE": "failure_kinds",
     "MODEL_CONTEXT_LIMIT": "failure_kinds",
+    "MODEL_OUTPUT_LIMIT": "failure_kinds",
     "MODEL_POLICY_RESPONSE_TIMEOUT": "failure_kinds",
     "MODEL_SERVER_QUEUE_TIMEOUT": "failure_kinds",
     "MODEL_REQUEST_ERROR": "failure_kinds",
@@ -291,6 +299,7 @@ _PUBLIC_API = {
     "NeMoGymResponseUsage": "responses_api_types",
     "NeMoGymSummary": "responses_api_types",
     "NgFailureEvent": "typed_exceptions",
+    "is_policy_counted_zero": "outcome_policy",
     "OutcomeAction": "outcome_policy",
     "OutcomePolicyConfig": "outcome_policy",
     "PROVIDER_IO_TIMEOUT": "failure_kinds",

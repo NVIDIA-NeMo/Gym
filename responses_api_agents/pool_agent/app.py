@@ -28,6 +28,7 @@ from nemo_gym.agents import (
     Body,
     SandboxSession,
     SimpleResponsesAPIAgent,
+    check_sandbox_access_env,
     resolve_agent_timeout,
 )
 from nemo_gym.config import ModelServerRef, get_global_config_dict
@@ -44,6 +45,7 @@ from nemo_gym.trajectory import AgentInvocation, AgentObservationBundle, Observa
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from responses_api_agents.pool_agent.configuration import pool_config
 from responses_api_agents.pool_agent.sandbox import PoolSession
+from responses_api_agents.pool_agent.sandbox_runner import RESERVED_ENV_NAMES, RESERVED_ENV_PREFIXES
 from responses_api_agents.pool_agent.trajectory import parse_trajectory
 
 
@@ -170,6 +172,12 @@ class PoolAgent(SimpleResponsesAPIAgent):
             else:
                 if not isinstance(body.sandbox_access.connection, DirectSandboxConnection):
                     raise HTTPException(422, "Pool requires direct SandboxAccess")
+                check_sandbox_access_env(
+                    body.sandbox_access,
+                    harness="Pool",
+                    reserved_prefixes=RESERVED_ENV_PREFIXES,
+                    reserved_names=RESERVED_ENV_NAMES,
+                )
                 provider_ref = body.sandbox_access.connection.provider_config_ref
                 workdir = body.sandbox_access.workdir
             root = "/tmp/nemo-gym-pool-sessions"
