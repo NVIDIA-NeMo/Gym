@@ -38,7 +38,7 @@ come from `task.toml`: 7500 s for the agent, 1125 s for the snapshot and 16200 s
 ## Models for the coworkers and the judge
 
 The coworkers (in the `world` service) and the judge (in the verifier) call their models through LiteLLM. The task
-files read these variables from the environment of the command that runs prepare and the server:
+files read these variables from the environment of the `gym dataset validate` or `gym eval run` command:
 
 | Variable | Used by | Default |
 | --- | --- | --- |
@@ -64,9 +64,10 @@ environment that exports only the variables above.
 - **OpenSandbox.** Compose tasks run only there, with networking and shared storage on
   ([`harbor_opensandbox.yaml`](harbor_opensandbox.yaml), which reads the storage root from
   `OPENSANDBOX_SHARED_STORAGE_PATH`).
-- **A build registry.** The `world` and verifier images are built per task at prepare, so prepare needs buildah,
-  podman or docker and a repository to push to (`builds.repository` or `NEMO_GYM_BUILD_REPOSITORY`) that the
-  sandboxes can pull from. See [Harbor image builds](../../../fern/versions/latest/pages/reference/configuration.mdx).
+- **A build registry.** `gym dataset validate` and `gym eval run` build every task's `world` and verifier images
+  before the first rollout, so they need buildah, podman or docker and a repository to push to (`builds.repository`
+  or `NEMO_GYM_BUILD_REPOSITORY`) that the sandboxes can pull from.
+  See [Harbor image builds](../../../fern/versions/latest/pages/reference/configuration.mdx).
 - **A harness that takes required MCP tool grants**, since the `world` tool server is the only way to do the work.
 
 ## Known limits
