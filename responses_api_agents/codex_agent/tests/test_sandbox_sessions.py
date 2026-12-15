@@ -445,9 +445,12 @@ def test_recovered_stream_error_keeps_success_and_available_usage_with_coverage_
 
 def test_sandbox_custom_model_context_budget_reaches_sandbox_config(setup) -> None:
     agent, sandbox = setup
-    agent.config = CodexAgentConfig(
-        **(agent.config.model_dump() | {"model_context_window": 40960, "model_auto_compact_token_limit": 32768})
-    )
+    settings = {
+        "model_context_window": 40960,
+        "model_auto_compact_token_limit": 32768,
+        "tool_output_token_limit": 8192,
+    }
+    agent.config = CodexAgentConfig(**(agent.config.model_dump() | settings))
     with TestClient(agent.setup_webserver()) as client:
         session_id = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json")).json()["agent_session_id"]
         result = client.post("/ng-rollout/codex-smoke-a2/v1/responses", json={"input": "Fix multiply"})
@@ -455,6 +458,7 @@ def test_sandbox_custom_model_context_budget_reaches_sandbox_config(setup) -> No
         config = tomllib.loads(sandbox.files[f"{sandbox.directory}/home/.codex/config.toml"])
         assert config["model_context_window"] == 40960
         assert config["model_auto_compact_token_limit"] == 32768
+        assert config["tool_output_token_limit"] == 8192
         assert config["model"] == "test-model"
         assert config["model_providers"]["gym"]["base_url"] == "http://model.example:9000/ng-rollout/codex-smoke-a2/v1"
         assert config["features"] == {"multi_agent": False, "code_mode": False}
