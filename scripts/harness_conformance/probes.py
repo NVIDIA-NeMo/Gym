@@ -27,7 +27,6 @@ from nemo_gym.models import (
     synthesize_chat_completion_sse,
     synthesize_responses_sse,
 )
-from nemo_gym.sandbox import AsyncSandbox, SandboxSpec, register_provider
 from nemo_gym.server_runtime import (
     ResourcesCloseSessionRequest,
     ResourcesSeedSessionRequest,

@@ -178,9 +178,7 @@ def _nooa_settings(timeout: float) -> dict:
     """Base settings for the NOOA agent; two environment variables choose the agent and the mode."""
     from omegaconf import OmegaConf
 
-    agent = {"atom": _NOOA_ATOM, "atom_tools": _NOOA_ATOM_TOOLS}.get(
-        os.environ.get("NOOA_CONFORMANCE_AGENT", ""), {}
-    )
+    agent = {"atom": _NOOA_ATOM, "atom_tools": _NOOA_ATOM_TOOLS}.get(os.environ.get("NOOA_CONFORMANCE_AGENT", ""), {})
     # NOOA_CONFORMANCE_MODE=sandboxed runs NOOA's worker in the task sandbox, under Gym's supervisor.
     mode = os.environ.get("NOOA_CONFORMANCE_MODE", "embedded")
     # The agent requires the policy model to be declared; the scripted model server accepts any values.
