@@ -78,6 +78,7 @@ from nemo_gym.core import (
     FailureBoundary,
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
+    NeMoGymResponseUsage,
     NgFailureEvent,
     observe_failure,
     observe_scored_despite_failure,
@@ -149,6 +150,8 @@ class MiniSWEAgentConfig(BaseResponsesAPIAgentConfig):
     # Seconds a bash command may run, and the most model calls in one run (0: no limit); both paths.
     step_timeout: int = 600
     step_limit: int = 250
+    # Retries at the session client boundary, after a transient Model Server failure.
+    model_max_retries: int = Field(default=2, ge=0)
     # /run only: the SWE-Gym pipeline of the NVIDIA mini-swe-agent fork.
     env: Optional[Literal["docker", "singularity"]] = None
     cache_dir_template: Optional[str] = None
@@ -552,6 +555,7 @@ class MiniSWEAgent(SimpleResponsesAPIAgent):
         environment_variables = dict(state.request.sandbox_access.env) if state.request.sandbox_access else {}
         return {
             "task": _instruction(body),
+            "model_max_retries": self.config.model_max_retries,
             "skills_dir": context.get("skills_dir"),
             "config": {
                 "agent": {"step_limit": self.config.step_limit, "cost_limit": 0},
@@ -725,13 +729,23 @@ class MiniSWEAgent(SimpleResponsesAPIAgent):
         else:
             raise RuntimeError(f"mini-SWE stopped with {exit_status}: {error[:2000]}")
 
+        usage = projection.usage
+        if (
+            failed
+            and not projection.responses
+            and projection.model_calls == 1
+            and self.classify_outcome(native_result).failure_kind == MODEL_REQUEST_ERROR
+            and native_result.get("status_code") is not None
+        ):
+            # The runner witnessed the first request being rejected. No policy response finished.
+            usage = NeMoGymResponseUsage.sum_from_list([])
         response = NeMoGymResponse(
             id=f"resp_{uuid4().hex}",
             created_at=int(time()),
             model=self._model_name(),
             object="response",
             output=projection.output(),
-            usage=projection.usage,
+            usage=usage,
             status=status,
             error={"code": "server_error", "message": f"{exit_status}: {error[:2000]}"} if failed else None,
             tool_choice=body.tool_choice,
@@ -755,7 +769,7 @@ class MiniSWEAgent(SimpleResponsesAPIAgent):
         state.observations = self._observations(
             state, artifacts, stopped=stopped, status="failed" if failed else status
         )
-        if projection.usage is None and (projection.responses or projection.model_calls):
+        if response.usage is None and (projection.responses or projection.model_calls):
             state.observations.gaps.append(ObservationGap(code="usage_unavailable"))
         response = self.report_rollout_stop(response, state.session)
         # A rollout stop is not a limit: its response carries the stop's marker and no failure kind, whatever the
