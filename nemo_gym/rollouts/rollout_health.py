@@ -31,6 +31,7 @@ from nemo_gym.artifacts.run_files import (
     QUALITY_SUMMARY_SOURCES_KEY,
     ROLLOUT_VERDICTS_FILENAME,
 )
+from nemo_gym.core.failure_kinds import AGENT_LIMIT, AGENT_TIMEOUT, MODEL_CONTEXT_LIMIT, MODEL_OUTPUT_LIMIT
 from nemo_gym.rollouts.health.checks import (
     _INCOMPLETE_MODEL_CALL_GAPS,
     _LENGTH_LIMIT_FINISH_REASONS,
@@ -40,6 +41,7 @@ from nemo_gym.rollouts.health.checks import (
     CHECK_REGISTRY,
     REFERENCED_CONVERSATION_HEADS,
     PayloadUnavailable,
+    _agent_outcome_kind,
     _bind_policy_call_views,
     _canonical_trajectory,
     _ended_on_failed_call,
@@ -353,7 +355,7 @@ def _evaluate_record(
     transcript_prompt, transcript_completion, _ = _transcript_tokens(record)
     # Counted only where `rollout_ended_on_failed_model_call` could judge: a model whose conversations cannot be
     # compared leaves that check unobserved, and the count leaves it out (`_ended_on_failed_call`).
-    ended_on_error = model_calls_observed and _ended_on_failed_call(calls)
+    ended_on_error = model_calls_observed and _ended_on_failed_call(record, calls)
 
     return RolloutDigest(
         task_index=task_index,
@@ -384,6 +386,7 @@ def _evaluate_record(
         errors_by_status=dict(errors_by_status),
         ended_on_error=ended_on_error,
         context_window_exceeded=_context_window_exceeded(record),
+        agent_outcome_kind=_agent_outcome_kind(record),
         verification_skipped=(
             record.get("verification_skipped") if isinstance(record.get("verification_skipped"), bool) else None
         ),
@@ -631,6 +634,30 @@ def _response_population(scope_complete: bool, bindings: Any) -> dict[str, list[
     return {"selected": sorted(selected), "faulted": sorted(faulted)}
 
 
+# The agent outcomes that name the limit which ended a run: the run's time limit, the harness's own cap on steps, a
+# model reply that stopped at its output-token limit, and a full context window. Each is the model's own result: the
+# shared failure classification, which recovery applies, puts every one of them in the `model` class.
+_LIMIT_OUTCOME_KINDS = (AGENT_TIMEOUT, AGENT_LIMIT, MODEL_OUTPUT_LIMIT, MODEL_CONTEXT_LIMIT)
+
+
+def _agent_outcome_stats(digests: list[RolloutDigest]) -> dict[str, Any]:
+    """``run.stats.agent_outcomes``: the rollouts by the failure kind in their agent outcome.
+
+    The agent outcome is the only evidence read: the response's status never counts. Each reported rollout is
+    counted once, under its kind. ``ended_on_limit`` holds the rollouts a limit ended: their total, and one count
+    for each kind that names a limit, zero included, so the section itself says which kinds the total is made of.
+    ``other_failure_kinds`` holds every other kind that a rollout reported.
+    """
+    by_kind = Counter(digest.agent_outcome_kind for digest in digests if digest.agent_outcome_kind is not None)
+    limits = {kind: by_kind[kind] for kind in sorted(_LIMIT_OUTCOME_KINDS)}
+    return {
+        "rollouts": len(digests),
+        "reported": by_kind.total(),
+        "ended_on_limit": {"total": sum(limits.values()), **limits},
+        "other_failure_kinds": {kind: count for kind, count in sorted(by_kind.items()) if kind not in limits},
+    }
+
+
 def _reduce(digests: list[RolloutDigest], ignored_checks: frozenset[str]) -> dict[str, Any]:
     records_by_task: dict[int | str, list[RolloutDigest]] = defaultdict(list)
     for digest in digests:
@@ -718,6 +745,7 @@ def _reduce(digests: list[RolloutDigest], ignored_checks: frozenset[str]) -> dic
                     # and any tokens the server spent on them are counted nowhere else.
                     "usage_unknown": sum(digest.model_call_errors_usage_unknown for digest in digests),
                 },
+                "agent_outcomes": _agent_outcome_stats(digests),
                 # Counted by call id across the whole run, so a response selected twice is a duplicate, never two.
                 "responses": {
                     "rollouts": len(digests),
