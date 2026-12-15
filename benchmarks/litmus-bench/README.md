@@ -103,10 +103,8 @@ context. Keep the vLLM overflow flag above so a context refusal ends the
 rollout with its best route. See [endpoint setup](../../environments/synclaw/README.md#hosted-model-endpoint)
 and [replica routing](../../environments/synclaw/README.md#vllm-replicas-recommended-for-throughput).
 
-Each scored Tier 7 rollout records the configured SQLite file’s SHA-256 in
-`db_sha256`. When staging is enabled, `staged_db_sha256` identifies the local
-copy used by the tools. SQLite backups can change header bytes, so compare
-`db_sha256` across runs.
+Each scored Tier 7 rollout records the SHA-256 of the configured SQLite file
+in `db_sha256`, computed once at server startup before any node-local staging.
 
 Report the fraction of rows with `exact_reconstruction=true` alongside mean
 reward. The [verifier](../../environments/synclaw/README.md#verification-logic)

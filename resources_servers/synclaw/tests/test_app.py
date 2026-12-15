@@ -306,12 +306,11 @@ async def test_staged_database_serves_tools_after_source_is_removed(tmp_path: Pa
         server_client=MagicMock(spec=ServerClient),
     )
     expected = hashlib.sha256(source.read_bytes()).hexdigest()
-    staged = hashlib.sha256(server._db_path.read_bytes()).hexdigest()
     source.unlink()
     try:
         scored = await server.verify(_make_request())
         assert scored.db_sha256 == expected
-        assert scored.staged_db_sha256 == staged
+        assert "staged_db_sha256" not in scored.model_dump(mode="json")
         result = await server.call_tool(
             "search_building_blocks", {"query": "CCO", "extra_tool_call_arguments": {"target_smiles": "CCN"}}
         )
