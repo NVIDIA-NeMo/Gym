@@ -23,6 +23,7 @@ on:
 
 permissions:
   contents: read
+  pull-requests: read
 
 jobs:
   lint-check:
@@ -35,8 +36,17 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          # Include the parent of the tested merge for the health version comparison.
+          fetch-depth: 2
           submodules: 'recursive'
           persist-credentials: false
+
+      - name: Check rollout health version
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci/check_health_version.py
 
       - name: Check lint
         run: ./scripts/ci/lint.sh

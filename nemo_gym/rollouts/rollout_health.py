@@ -96,9 +96,9 @@ from nemo_gym.utils.path_utils import (
 logger = logging.getLogger(__name__)
 
 
-# Bump when the same evidence and settings can yield different findings, verdicts, coverage or statistics.
-# 1: First versioned suite, including agent outcome counts.
-HEALTH_CHECK_VERSION = 1
+# Bump the minor version for fixes and additions, the major for incompatible changes to health results.
+# 1.0: First versioned suite, including agent outcome counts.
+HEALTH_CHECK_VERSION = "1.0"
 
 _PROCESS_POOL_CHUNKS_PER_WORKER = 4
 _PROCESS_POOL_MAX_CHUNKSIZE = 128

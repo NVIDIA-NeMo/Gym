@@ -4648,20 +4648,21 @@ def test_recheck_records_the_checker_and_preserves_collection_provenance(
     rollout_path = _write_fixture(tmp_path, [(_record(0, 0), [_call()])])
     collection = tmp_path / "rollouts_provenance.json"
     collection.write_text('{"gym_commit": "collector"}')
+    monkeypatch.setattr(health, "HEALTH_CHECK_VERSION", "1.9")
     result = run_health_checks(rollout_path, workers=1)
     first = json.loads(result.summary_path.read_bytes())["run"]["provenance"]["health_check"]
-    assert first == {"version": health.HEALTH_CHECK_VERSION, "gym_commit": "checker"}
+    assert first == {"version": "1.9", "gym_commit": "checker"}
     verdicts = result.verdicts_path.read_bytes()
 
     def unreadable_commit() -> str:
         raise OSError("Git unavailable")
 
-    monkeypatch.setattr(health, "HEALTH_CHECK_VERSION", first["version"] + 1)
+    monkeypatch.setattr(health, "HEALTH_CHECK_VERSION", "1.10")
     monkeypatch.setattr(health, "installed_gym_commit", unreadable_commit)
     health.health_check_run_dir(tmp_path, workers=1)
 
     rechecked = json.loads(result.summary_path.read_bytes())["run"]["provenance"]["health_check"]
-    assert rechecked == {"version": first["version"] + 1, "gym_commit": None}
+    assert rechecked == {"version": "1.10", "gym_commit": None}
     assert json.loads(collection.read_bytes()) == {"gym_commit": "collector"}
     assert result.verdicts_path.read_bytes() == verdicts
 
