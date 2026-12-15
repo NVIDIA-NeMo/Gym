@@ -3,12 +3,17 @@
 
 """Keep actual CodeAct limits gradable without hiding outer failures."""
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from unittest.mock import AsyncMock
 
 import pytest
 from nooa import Agent, CodeActStrategy, strategy
 from nooa.config import CodeActConfig, PredictConfig
 from nooa.errors import GenerationError, IterationLimitExceeded
+from nooa.runtime.execution_namespace import ExecutionNamespace
+from nooa.strategies import codeact
+from nooa.strategies.current_call import CurrentCall
 from nooa.strategies.predict import PredictStrategy
 
 from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming, NeMoGymResponseFunctionToolCall
@@ -54,6 +59,24 @@ def _limit_runner(scenario: str):
         response.update(status="incomplete", incomplete_details={"reason": "max_output_tokens"})
     runner._server_client.post = AsyncMock(return_value=FakeHTTPResponse(response))
     return runner
+
+
+def fail_codeact_cleanup(monkeypatch: pytest.MonkeyPatch, failure: Exception) -> list[CurrentCall]:
+    """Fail CodeAct's per-call cleanup, which is leaving the call's namespace; return the calls cleaned up."""
+    cleaned: list[CurrentCall] = []
+    enter_call_namespace = codeact.enter_call_namespace
+
+    @contextmanager
+    def enter(agent: Agent, call: CurrentCall) -> Iterator[ExecutionNamespace]:
+        with enter_call_namespace(agent, call) as namespace:
+            try:
+                yield namespace
+            finally:
+                cleaned.append(call)
+                raise failure
+
+    monkeypatch.setattr(codeact, "enter_call_namespace", enter)
+    return cleaned
 
 
 def _request() -> NOOARunRequest:
@@ -135,13 +158,12 @@ async def test_codeact_cleanup_failure_preserves_outer_error_after_a_limit(
 ) -> None:
     runner = _limit_runner(scenario)
     cleanup_failure = ConnectionError("sandbox cleanup connection lost")
-    cleanup = AsyncMock(side_effect=cleanup_failure)
-    monkeypatch.setattr(CodeActStrategy, "_close_sandbox", cleanup)
+    cleaned = fail_codeact_cleanup(monkeypatch, cleanup_failure)
 
     with pytest.raises(NOOARunFailure) as caught:
         await runner.run(_request())
 
-    cleanup.assert_awaited_once()
+    assert len(cleaned) == 1
     assert isinstance(cleanup_failure.__context__, GenerationError)
     assert caught.value.__cause__ is cleanup_failure
     assert caught.value.result.termination_reason is None
