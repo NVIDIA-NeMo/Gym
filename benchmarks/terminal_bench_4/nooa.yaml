@@ -7,6 +7,9 @@ harbor_target: terminal_bench_4
 config_paths:
 - responses_api_agents/nooa_agent/configs/nooa_agent.yaml
 
+# This benchmark binds its own environment server, not the one nooa_agent.yaml ships for a resources server.
+nooa_environment_server: null
+
 nooa_agent:
   responses_api_agents:
     nooa_agent:

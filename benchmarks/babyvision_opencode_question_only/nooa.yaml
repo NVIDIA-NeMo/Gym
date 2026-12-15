@@ -19,6 +19,9 @@ config_paths:
   - resources_servers/visual_coding_opencode/configs/visual_coding_opencode.yaml
   - responses_api_agents/nooa_agent/configs/nooa_agent.yaml
 
+# This benchmark binds its own environment server, not the one nooa_agent.yaml ships for a resources server.
+nooa_environment_server: null
+
 visual_coding_opencode_agent: null
 
 visual_coding_opencode:
