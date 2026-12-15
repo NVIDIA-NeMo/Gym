@@ -304,26 +304,24 @@ def _evaluate_record(
             if not has_required_bindings:
                 unobserved.append(spec.id)
                 continue
-        if (
-            spec.id == "rollout_token_count_mismatch"
-            and not _transcript_tokens(record)[2]
-            and _agent_outcome_kind(record) in _LIMIT_OUTCOME_KINDS
-        ):
-            # A limit can end a run inside a step whose usage was never stored, so the agent states no usage total.
-            # The check has no total to compare, and the rollout is not left unobserved for it.
-            continue
-        if spec.id == "rollout_token_count_mismatch" and (
-            not turn_call_scope_complete
-            or not bindings.complete
-            or not bindings.matched_calls
-            or not _transcript_tokens(record)[2]
-            or any(
-                not _is_failed_attempt(call) and (call.get("tokens_in") is None or call.get("tokens_out") is None)
-                for call in bindings.matched_calls
-            )
-        ):
-            unobserved.append(spec.id)
-            continue
+        if spec.id == "rollout_token_count_mismatch":
+            _, _, states_usage_total = _transcript_tokens(record)
+            if not states_usage_total and _agent_outcome_kind(record) in _LIMIT_OUTCOME_KINDS:
+                # A limit can end a run inside a step whose usage was never stored, so the agent states no usage
+                # total. The check has no total to compare, and the rollout is not left unobserved for it.
+                continue
+            if (
+                not turn_call_scope_complete
+                or not bindings.complete
+                or not bindings.matched_calls
+                or not states_usage_total
+                or any(
+                    not _is_failed_attempt(call) and (call.get("tokens_in") is None or call.get("tokens_out") is None)
+                    for call in bindings.matched_calls
+                )
+            ):
+                unobserved.append(spec.id)
+                continue
         if spec.id == "model_call_runaway_generation" and any(
             not _is_length_refusal(call)
             and call.get("finish_reason") in _LENGTH_LIMIT_FINISH_REASONS
