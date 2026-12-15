@@ -2075,6 +2075,48 @@ async def test_a_model_endpoint_with_a_spent_key_stops_the_evaluation(
         assert stop is not None and stop.failure_kind == PROVIDER_QUOTA_EXHAUSTED
 
 
+async def test_a_spent_key_stops_the_evaluation_when_the_agent_close_fails_once() -> None:
+    """The quota stop does not depend on the agent close: a failed close is retried by the final unwind."""
+    from nemo_gym.core import PROVIDER_QUOTA_EXHAUSTED
+    from nemo_gym.rollouts.rollout_collection import _quota_exhausted_stop
+
+    environment, client = _environment_server()
+    response = _agent_response().model_dump(mode="json")
+    response.update(
+        status="failed",
+        error={"code": "server_error", "message": f"Model HTTP 422: {_BUDGET_EXCEEDED}"},
+        metadata={
+            AGENT_OUTCOME_METADATA_KEY: AgentOutcome(
+                failure_kind="model_request_error", status_code=422
+            ).model_dump_json()
+        },
+    )
+    close_failure = ClientResponseError(
+        request_info=SimpleNamespace(real_url="http://agent:8001/v1/agent_sessions/close"), history=(), status=500
+    )
+    seed, agent_seed, _, close, _, resources_close = client.responses
+    client.responses = [seed, agent_seed, _Response(response), close_failure, close, resources_close]
+
+    result = await environment.run_request(_request())
+
+    assert result.result is None
+    assert (result.failure.stage, result.failure.terminal) == ("agent", False)
+    assert result.failure.failure_kind == PROVIDER_QUOTA_EXHAUSTED
+    assert result.failure.partial_response.model_dump(mode="json") == response
+    stop = _quota_exhausted_stop([{"failure_kind": result.failure.failure_kind}])
+    assert stop is not None and stop.failure_kind == PROVIDER_QUOTA_EXHAUSTED
+    # Nothing was verified. The final unwind retried the failed close, then closed the resources session.
+    assert [path for _, path, _ in client.calls] == [
+        "/seed_session",
+        "/v1/agent_sessions",
+        "/ng-rollout/rollout-a2/v1/responses",
+        "/v1/agent_sessions/close",
+        "/v1/agent_sessions/close",
+        "/close_session",
+    ]
+    assert not client.responses
+
+
 @pytest.mark.parametrize("status", ["completed", "incomplete", None])
 async def test_nonfailed_outcomes_still_reach_verification(status: str | None) -> None:
     environment, client = _environment_server()
