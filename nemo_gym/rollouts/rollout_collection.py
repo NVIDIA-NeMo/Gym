@@ -87,6 +87,7 @@ from nemo_gym.config.global_config import (
     ROLLOUT_ID_KEY_NAME,
     ROLLOUT_INDEX_KEY_NAME,
     SKILLS_REF_KEY_NAME,
+    TASK_ID_STAMP_KEY_NAME,
     TASK_INDEX_KEY_NAME,
     TASK_SOURCE_KEY_NAME,
     TASKSET_STAMP_KEY_NAME,
@@ -387,7 +388,7 @@ ENVIRONMENT_SERVER_FAILURE_CLASS = ENVIRONMENT_SERVER_FAILED
 NG_ENVIRONMENT_SERVER_KEY = ENVIRONMENT_SERVER_STAMP_KEY_NAME
 # Implementation name under `environment_servers:`, so readers know which result type a record holds.
 NG_RESULT_TYPE_KEY = "_ng_result_type"
-NG_TASK_ID_KEY = "_ng_task_id"
+NG_TASK_ID_KEY = TASK_ID_STAMP_KEY_NAME
 # Provenance stamps preparation writes into a materialized row's task_data (the same strings as
 # nemo_gym.data.tasks.harbor.digest's DIGEST_KEY and DATASET_DIGEST_KEY, which this module does not import).
 # The collector copies only these from a row onto its record: task_data is dataset-controlled, and any

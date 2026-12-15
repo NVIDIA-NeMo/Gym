@@ -12,6 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import hashlib
 import json
 import warnings
 from abc import abstractmethod
@@ -46,6 +47,7 @@ from nemo_gym.config.global_config import (
     ROLLOUT_ID_KEY_NAME,
     ROLLOUT_INDEX_KEY_NAME,
     SKIP_TOKEN_CAPTURE_KEY_NAME,
+    TASK_ID_STAMP_KEY_NAME,
     TASK_INDEX_KEY_NAME,
     TASK_SOURCE_KEY_NAME,
     TASKSET_STAMP_KEY_NAME,
@@ -73,7 +75,13 @@ from nemo_gym.data.task_data import (
     find_server_dir,
     load_task_data_schema,
 )
-from nemo_gym.data.task_materialization import materialize_task, require_row_in_taskset
+from nemo_gym.data.task_materialization import (
+    TaskIdCheck,
+    carried_task_id,
+    flat_row_task_id,
+    materialize_task,
+    require_row_in_taskset,
+)
 from nemo_gym.server_runtime.base_resources_server import BaseRunRequest
 
 
@@ -1311,9 +1319,16 @@ This could be due to a change in how metrics are calculated, leading to outdated
         output_dir: Path,
         routed_tasksets: Collection[str] = (),
     ) -> List[Path]:
+        """Prepare each dataset of ``type`` for collation and return the prepared files, in order.
+
+        Every row of a dataset that declares a taskset gets its task ID here: its own, else its line in its own file,
+        counted before repeats. A flat row records it as ``_ng_task_id`` and an episode request in ``task_id``, and
+        every later reader takes it from there. A task ID that names more than one task in its taskset
+        (``TaskIdCheck``) is reported as a warning; the datasets are collated all the same.
+        """
         paths_to_collate = []
         used_prepare_paths: set[Path] = set()
-        source_task_index = -1
+        task_ids = TaskIdCheck()
         for c in server_instance_configs:
             for d in c.datasets:
                 if d.type != type:
@@ -1349,6 +1364,9 @@ This could be due to a change in how metrics are calculated, leading to outdated
                 # for this dataset comes from the declaration, and passing the stale field
                 # through would leak the old coupling into the clean format.
                 legacy_agent_ref_rows = 0
+                # Rows that collate to the same line are copies of one task and share the first copy's line, as
+                # rollout collection gives identical rows one _ng_task_index.
+                first_copy_lines: dict[bytes, int] = {}
                 validator = None
                 if task_data_validation != "off":
                     validator = self._task_data_validator_for(
@@ -1363,6 +1381,7 @@ This could be due to a change in how metrics are calculated, leading to outdated
                         if num_repeats is not None and row_index % d.num_repeats:
                             continue
                         row = json.loads(line)
+                        source_line = row_index // d.num_repeats
 
                         if prompt_cfg:
                             validate_prompt_compatibility([row], prompt_cfg)
@@ -1375,12 +1394,20 @@ This could be due to a change in how metrics are calculated, leading to outdated
                         # never resolves to an instance. Every other row is stamped with the declaring instance.
                         if not (is_materialized_task_row(row) and _own_task_source(row)):
                             row[TASK_SOURCE_KEY_NAME] = c.name
-                        if row_index % d.num_repeats == 0:
-                            source_task_index += 1
                         # Validate flat rows before conversion, which would hide misplaced fields.
                         # Count each source row once, using its original JSONL line index.
                         if validator is not None and row_index % d.num_repeats == 0:
-                            validator.validate_row(row_index // d.num_repeats, row)
+                            validator.validate_row(source_line, row)
+                        # A taskset's row without an ID of its own is numbered by its line in this file alone, so its
+                        # ID does not depend on the other datasets of the run.
+                        task_index = None
+                        if (
+                            d.taskset is not None
+                            and not is_materialized_task_row(row)
+                            and carried_task_id(row) is None
+                        ):
+                            copy = hashlib.blake2b(json.dumps(row).encode(), digest_size=16).digest()
+                            task_index = first_copy_lines.setdefault(copy, source_line)
                         if d.taskset is not None and is_materialized_task_row(row):
                             # A prepared task row already names its taskset; it must be this dataset's, or a name
                             # this dataset's taskset replaced, which the row then takes.
@@ -1403,12 +1430,18 @@ This could be due to a change in how metrics are calculated, leading to outdated
                                 )
                                 if key in row
                             }
-                            row = materialize_task(row, taskset=d.taskset, task_index=source_task_index)
+                            row = materialize_task(row, taskset=d.taskset, task_index=task_index)
                             row.update(identity)
                         elif d.taskset is not None:
                             # Without a route the taskset only names the tasks: the row stays flat and runs as one,
-                            # and rollout collection copies this stamp onto its result.
+                            # and rollout collection copies these stamps onto its result.
                             row[TASKSET_STAMP_KEY_NAME] = d.taskset
+                            row[TASK_ID_STAMP_KEY_NAME] = {
+                                "taskset": d.taskset,
+                                "task_id": flat_row_task_id(row, task_index=task_index),
+                            }
+                        if d.taskset is not None and row_index % d.num_repeats == 0:
+                            task_ids.add(row, taskset=d.taskset, source=str(d.jsonl_fpath), line=source_line + 1)
                         target.write(f"{json.dumps(row)}\n")
 
                 if validator is not None and (not validator.report.clean or validator.report.unknown_keys):
@@ -1426,6 +1459,9 @@ This could be due to a change in how metrics are calculated, leading to outdated
                     )
                 paths_to_collate.append(prepare_path)
 
+        report = task_ids.report()
+        if report is not None:
+            warnings.warn(f"[task IDs] {type} datasets:\n{report}", stacklevel=2)
         return paths_to_collate
 
     def collate_samples(

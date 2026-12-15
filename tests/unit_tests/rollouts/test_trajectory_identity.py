@@ -9,6 +9,7 @@ from nemo_gym.config.global_config import (
     ATTEMPT_INDEX_KEY_NAME,
     ROLLOUT_ID_KEY_NAME,
     ROLLOUT_INDEX_KEY_NAME,
+    TASK_ID_STAMP_KEY_NAME,
     TASK_INDEX_KEY_NAME,
 )
 from nemo_gym.data.task_materialization import materialize_task
@@ -82,6 +83,19 @@ def test_legacy_identity_keeps_field_precedence_and_index_fallback(fields: dict,
     assert _trajectory_identity(row) == (expected, "7-2-a1")
 
 
+def test_a_row_names_the_task_id_collation_recorded_on_it() -> None:
+    """A trajectory names a flat row's task as its record's `_ng_task_id` does: by the ID collation recorded on the
+    row (for a row without an ID of its own, its line in its own file), not by the collector's task index."""
+    row = {
+        "responses_create_params": {"input": "Solve this level."},
+        TASK_INDEX_KEY_NAME: 7,
+        ROLLOUT_INDEX_KEY_NAME: 2,
+    }
+    assert _trajectory_identity(row) == ("7", "7-2")
+    recorded = row | {TASK_ID_STAMP_KEY_NAME: {"taskset": "levels", "task_id": "4"}}
+    assert _trajectory_identity(recorded) == ("4", "7-2")
+
+
 @pytest.mark.parametrize("task_input", [None, [], "malformed"])
 def test_materialized_identity_does_not_validate_task_input(task_input: object) -> None:
     assert _trajectory_identity(_materialized_row() | {"task_input": task_input}) == ("task-7", "7-2")
@@ -110,5 +124,5 @@ def test_explicit_semantic_identity_does_not_require_indices() -> None:
 
 
 def test_capture_id_without_task_identity_still_requires_task_index() -> None:
-    with pytest.raises(KeyError, match=TASK_INDEX_KEY_NAME):
+    with pytest.raises(ValueError, match="task_index"):
         _trajectory_identity({ROLLOUT_ID_KEY_NAME: "capture-id"})
