@@ -795,6 +795,9 @@ def test_failed_or_partial_pi_output_is_preserved(setup, reason, expected):
         assert result.status_code == 200
         assert result.json()["status"] == expected
         assert result.json()["output"][-1]["content"][0]["text"] == "Fixed"
+        # A reply the model stopped below the output cap ran out of context window; an abort is no limit.
+        outcome = result.json()["metadata"].get(AGENT_OUTCOME_METADATA_KEY)
+        assert outcome == ('{"failure_kind":"model_context_limit"}' if reason == "length" else None)
         assert client.post("/v1/agent_sessions/close", json=close_body(session_id)).status_code == 200
 
 
@@ -1186,6 +1189,11 @@ async def test_timeout_reports_wall_time_for_a_run_that_was_still_working(setup,
     request, session_id, task = await activate(agent, sandbox, seed_with_tools(mcp_grant("resources")))
     response = await task
     assert (response.status, response.metadata.get("stop_reason")) == ("incomplete", stop_reason)
+    # The deadline is the limit that ended a run that was still working. A run that had already ended names the limit
+    # its last reply stopped at, if any: here a reply cut below the output cap, which ran out of context window.
+    limit = "agent_timeout" if stop_reason else "model_context_limit" if case == "ended-at-output-limit" else None
+    outcome = response.metadata.get(AGENT_OUTCOME_METADATA_KEY)
+    assert outcome == (json.dumps({"failure_kind": limit}, separators=(",", ":")) if limit else None)
     await agent.close_agent_session(request, AgentCloseSessionRequest(**close_body(session_id)))
 
 

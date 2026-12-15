@@ -68,7 +68,7 @@ config_path: ../miniswe_legacy_agent.yaml
 resources_server: terminal_bench_4
 agent_server: miniswe_sandboxed_agent
 datasets:
-- name: terminal_bench_4
+- name: terminal_bench_4_1
   type: benchmark
   jsonl_fpath: benchmarks/terminal_bench_4/data/benchmark.jsonl
   prepare_script: benchmarks/terminal_bench_4/prepare.py

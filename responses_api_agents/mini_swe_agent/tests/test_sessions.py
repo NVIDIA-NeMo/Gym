@@ -642,8 +642,15 @@ async def test_a_submitted_run_is_completed_with_usage_and_observations(agent) -
     assert (sandbox_record.outcome, sandbox_record.exit_code, sandbox_record.error_type) == ("completed", 0, None)
 
 
-@pytest.mark.parametrize("exit_status", ["LimitsExceeded", "ContextWindowExceededError"])
-async def test_a_limit_stop_is_incomplete_and_verifiable(agent, exit_status) -> None:
+@pytest.mark.parametrize(
+    ("exit_status", "failure_kind"),
+    [
+        ("LimitsExceeded", "agent_limit"),
+        ("TimeExceeded", "agent_timeout"),
+        ("ContextWindowExceededError", "model_context_limit"),
+    ],
+)
+async def test_a_limit_stop_is_incomplete_and_verifiable(agent, exit_status, failure_kind) -> None:
     trajectory = native_trajectory()
     trajectory["info"]["exit_status"] = exit_status
     state = state_for(agent)
@@ -653,6 +660,7 @@ async def test_a_limit_stop_is_incomplete_and_verifiable(agent, exit_status) -> 
 
     assert response.status == "incomplete"
     assert response.metadata["mini_swe_termination"] == exit_status
+    assert json.loads(response.metadata[AGENT_OUTCOME_METADATA_KEY]) == {"failure_kind": failure_kind}
 
 
 async def test_a_deadline_stop_is_incomplete_with_partial_work(agent) -> None:
@@ -666,11 +674,35 @@ async def test_a_deadline_stop_is_incomplete_with_partial_work(agent) -> None:
 
     assert response.status == "incomplete"
     assert response.metadata["stop_reason"] == "wall_time"
+    assert json.loads(response.metadata[AGENT_OUTCOME_METADATA_KEY]) == {"failure_kind": "agent_timeout"}
     assert [item.type for item in response.output][-1] == "function_call"
     invocation = state.observations.records[0]
     assert invocation.stop_reason == "wall_time"
     assert "native_trajectory_partial" in [gap.code for gap in state.observations.gaps]
     assert state.observations.records[-1].outcome == "timeout"
+
+
+@pytest.mark.parametrize("exit_status", ["TimeExceeded", "LimitsExceeded", "ContextWindowExceededError"])
+async def test_a_rollout_stop_after_a_saved_limit_states_no_failure_kind(agent, exit_status) -> None:
+    trajectory = native_trajectory()
+    trajectory["info"]["exit_status"] = exit_status
+    state = state_for(agent)
+    execute = finish_run(state, trajectory=trajectory, return_code=143, timed_out=True)
+    inner = execute.side_effect
+
+    async def expired(**kwargs):
+        artifacts = await inner(**kwargs)
+        # What SandboxSession.expire leaves behind when POST /rollouts/<key>/stop ended the run.
+        state.session._expire_requested, state.session.expire_reason = True, "operator"
+        return artifacts
+
+    execute.side_effect = expired
+
+    response = await asyncio.wait_for(agent._activate(state, body()), timeout=5)
+
+    assert response.status == "incomplete"
+    assert json.loads(response.metadata[ROLLOUT_STOP_METADATA_KEY]) == {"reason": "operator"}
+    assert AGENT_OUTCOME_METADATA_KEY not in response.metadata
 
 
 @pytest.mark.parametrize(
@@ -1158,7 +1190,7 @@ async def test_the_vllm_context_window_reply_ends_the_run_incomplete(agent) -> N
 
     assert response.status == "incomplete"
     assert response.metadata["mini_swe_termination"] == "ContextWindowExceededError"
-    assert AGENT_OUTCOME_METADATA_KEY not in response.metadata
+    assert json.loads(response.metadata[AGENT_OUTCOME_METADATA_KEY]) == {"failure_kind": "model_context_limit"}
 
 
 @pytest.mark.parametrize("tool_choice", [{"type": "function", "name": "get_weather"}, "none"])
