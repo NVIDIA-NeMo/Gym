@@ -82,8 +82,9 @@ def _privileged_refusal_before_build(
     The decision is :func:`~nemo_gym.data.tasks.harbor.image_configs.privileged_refusal`, the one the loader-time
     check makes per service against the block it runs on. Which block that is (a task that declares GPUs and a
     sidecar that reserves them run on the GPU block) is settled once the task loads, so with a GPU block the screen
-    answers only when both blocks give the same reason. A value that is not a literal ``true`` after the merge (one
-    interpolation still resolves, or a malformed one) is left to that check as well.
+    answers only when neither block can start the service, with both reasons when they differ; when one block can,
+    the routing decides. A value that is not a literal ``true`` after the merge (one interpolation still resolves,
+    or a malformed one) is left to that check as well.
     """
     try:
         for extra_path in overlay_files(overlay):
@@ -102,10 +103,15 @@ def _privileged_refusal_before_build(
         except ComposeFieldError:
             continue  # not a literal true or false: read from the resolved document
         reason = privileged_refusal(name, provider, allow_privileged)
-        if gpu_provider is not None and privileged_refusal(name, gpu_provider, gpu_allow_privileged) != reason:
-            continue  # the block the service runs on decides, and the loaded task says which
-        if reason is not None:
+        if reason is None:
+            continue  # the sandbox block can start it (or is not known): the loaded task and the seed decide
+        if gpu_provider is None:
             return reason
+        gpu_reason = privileged_refusal(name, gpu_provider, gpu_allow_privileged)
+        if gpu_reason is None:
+            continue  # the GPU block can start it, and the loaded task says which block the service runs on
+        # Neither block can start it, whichever one the service runs on.
+        return reason if gpu_reason == reason else f"{reason}; on the GPU block, {gpu_reason}"
     return None
 
 

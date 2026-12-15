@@ -325,6 +325,7 @@ NOT_ALLOWED = (
     "service 'main' privileged: true needs `allow_privileged: true` in the docker sandbox provider config, which the "
     "operator sets to accept that a privileged container's root is root on the host"
 )
+NOT_SUPPORTED = "service 'main' privileged is not supported by the opensandbox sandbox provider"
 
 
 class TestPrivilegedServices:
@@ -792,6 +793,30 @@ class TestPrepareChecksTheFieldsBeforeBuilding:
         assert json.loads((tmp_path / "out" / "ds" / "skipped.json").read_text()) == expected
         assert asked == [] and not (folder / BUILT_IMAGES_FILE).exists()
 
+    def test_a_privileged_task_neither_block_can_start_is_left_out_before_a_builder_is_looked_for(
+        self, tmp_path, monkeypatch
+    ):
+        """Review (#6335): with a GPU block the screen answered only when both blocks refused in the same words, so
+        OpenSandbox beside a Docker GPU block without the opt-in still asked for a builder and stopped the pull-only
+        task. Neither block can start the service, so the task is left out with both reasons."""
+        folder = tmp_path / "ds"
+        folder.mkdir()
+        write_task(folder, "dind", compose=DIND, dockerfile=BUILD_DOCKERFILE)
+        write_task(folder, "good", compose=GOOD)
+        asked = self.no_builder(monkeypatch)
+
+        prepared = prepare_target(
+            str(folder),
+            output_root=tmp_path / "out",
+            sandbox_provider="opensandbox",
+            gpu_sandbox_provider="docker",
+            gpu_allow_privileged=False,
+        )
+
+        expected = {"dind": f"dind: environment/docker-compose.yaml: {NOT_SUPPORTED}; on the GPU block, {NOT_ALLOWED}"}
+        assert [task.task_id for task in prepared.tasks] == ["good"] and prepared.skipped == expected
+        assert asked == [] and not (folder / BUILT_IMAGES_FILE).exists()
+
     def test_a_privileged_task_the_deployment_can_start_still_asks_for_its_builder(self, tmp_path, monkeypatch):
         """The screen does not refuse more than the check: with the opt-in on Docker the task's Dockerfile is built,
         so a host without a builder stops the preparation naming the task, as for any task that needs a build."""
@@ -832,9 +857,15 @@ class TestPrepareChecksTheFieldsBeforeBuilding:
             screened(provider="docker", allow_privileged=False, gpu_provider="docker", gpu_allow_privileged=False)
             == refused
         )
-        # One block allows it, or the two give different reasons: the routing decides, after the load.
-        for gpu_block in ({"gpu_provider": "docker", "gpu_allow_privileged": True}, {"gpu_provider": "opensandbox"}):
-            assert screened(provider="docker", allow_privileged=False, **gpu_block) == {}
+        # Neither block can start it, each for its own reason: refused with both, whichever block it runs on.
+        assert screened(provider="docker", allow_privileged=False, gpu_provider="opensandbox") == {
+            "dind": f"dind: environment/docker-compose.yaml: {NOT_ALLOWED}; on the GPU block, {NOT_SUPPORTED}"
+        }
+        # One block can start it: the routing decides, after the load.
+        assert (
+            screened(provider="docker", allow_privileged=False, gpu_provider="docker", gpu_allow_privileged=True) == {}
+        )
+        assert screened(provider="docker", allow_privileged=True, gpu_provider="opensandbox") == {}
 
     @staticmethod
     def overlay(tmp_path, text: str):
