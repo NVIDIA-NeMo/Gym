@@ -220,10 +220,13 @@ def test_the_step_a_time_limit_cut_is_not_a_gap(tmp_path, parse, parts, turns):
             _policy({"type": "text", "text": "known"}),
             (_OPEN_STEP | {"time": {"created": 3000, "completed": 4000}}, []),
         ],
-        # Evidence the cut does not explain.
+        # Evidence the cut does not explain: a part the agent cannot read, with and without a step marker, and an
+        # answer without one.
         [_policy({"type": "text", "text": "known"}), (_OPEN_STEP, [{"type": "step-start"}, {"type": "file"}])],
+        [_policy({"type": "text", "text": "known"}), (_OPEN_STEP, [{"type": "file"}])],
+        [_policy({"type": "text", "text": "known"}), (_OPEN_STEP, [{"type": "text", "text": "no step"}])],
     ],
-    ids=["earlier-open-step", "failed", "completed", "unknown-part"],
+    ids=["earlier-open-step", "failed", "completed", "unknown-part", "unknown-part-no-step", "answer-no-step"],
 )
 def test_a_time_limit_excuses_only_the_step_it_cut(tmp_path, parse, messages):
     trajectory, _ = _trajectory(partial(parse, ended_at_time_limit=True), _session_db(tmp_path, messages))
