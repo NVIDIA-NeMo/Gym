@@ -1731,16 +1731,29 @@ def _cut_off(row: Mapping[str, Any]) -> bool:
     )
 
 
+def _environment_verified(row: Mapping[str, Any], collected: CollectedEvidence) -> bool:
+    """Whether the row's verification owner (``_verification_owner``) is its own environment server: a Harbor
+    environment server, whose verifier is the task's test script run against the sandbox the agent left. It grades
+    that state whatever the final answer says, so an empty answer cut at the agent's time limit is graded too."""
+    provenance = (collected.quality or {}).get("provenance")
+    servers = provenance.get("servers") if isinstance(provenance, dict) else None
+    environment = row.get("_ng_environment_server")
+    return (
+        isinstance(servers, dict) and isinstance(environment, str) and _verification_owner(row, servers) == environment
+    )
+
+
 def _recorded_grade(row: Mapping[str, Any], collected: CollectedEvidence | None) -> bool:
     """Whether the row's reward came from a recorded grade: completed grading operations, the verifier's own grading
     record, or a saved grading artifact (``GRADING_ARTIFACTS``). The model's own failed answer is not one."""
     return (
         _graded(row)
         # A shared record also covers an early zero returned for an empty answer; unlike an explicit grading
-        # operation, its completion alone does not show that an incomplete, text-free answer was judged.
+        # operation, its completion alone does not show that an incomplete, text-free answer was judged. A record of
+        # the environment server's own verifier does (``_environment_verified``): it grades the sandbox, not the text.
         or (
             collected is not None
-            and not (_incomplete_answer(row) and _empty_answer(row))
+            and (not (_incomplete_answer(row) and _empty_answer(row)) or _environment_verified(row, collected))
             and _recorded_by_verifier(row, collected)
         )
         or grading_artifact(row) is not None
