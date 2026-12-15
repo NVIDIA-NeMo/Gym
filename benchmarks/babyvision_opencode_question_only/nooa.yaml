@@ -32,7 +32,7 @@ babyvision_nooa_agent:
   responses_api_agents:
     nooa_agent:
       host: 127.0.0.1
-      # Atom under its benchmark policy, as in benchmarks/terminal_bench_2_1/nooa.yaml.
+      # Atom under its benchmark policy, as in benchmarks/terminal_bench_2_1/atom.yaml.
       agent: nooa_atom.gym:AtomHarness
       agent_kwargs:
         turn_method: handle_batch
