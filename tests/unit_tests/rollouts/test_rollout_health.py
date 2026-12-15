@@ -21,12 +21,13 @@ import nemo_gym.cli.main as cli_main
 import nemo_gym.rollouts.health.checks as health_checks
 import nemo_gym.rollouts.rollout_collection as rollout_collection
 import nemo_gym.rollouts.rollout_health as health
-from nemo_gym.core.failure_kinds import VERIFIER_ERROR
+from nemo_gym.core.failure_kinds import VERIFIER_ERROR, FailureClass, FailureClassificationConfig
 from nemo_gym.core.responses_api_types import NeMoGymChatCompletion, NeMoGymResponseCreateParamsNonStreaming
 from nemo_gym.metrics.reward_profile import compute_aggregate_metrics
 from nemo_gym.models.capture_format import opening_key
 from nemo_gym.models.chat_completions_converter import ChatCompletionsConverter
 from nemo_gym.rollouts import trajectory_builder
+from nemo_gym.rollouts.health.types import RolloutDigest
 from nemo_gym.rollouts.rollout_collection import RolloutCollectionConfig, RolloutCollectionHelper, _CompletedRollout
 from nemo_gym.rollouts.rollout_health import CHECK_REGISTRY, RolloutStore, run_health_checks
 from nemo_gym.rollouts.rollout_recovery import RunManifest
@@ -4728,6 +4729,94 @@ def test_rows_are_counted_by_their_own_context_window_step_status(tmp_path: Path
     result = run_health_checks(_write_fixture(tmp_path, rows), output_dir=tmp_path / "report", workers=1)
     stats = json.loads(result.summary_path.read_text())["run"]["stats"]["model_call_errors"]
     assert stats["context_window_exceeded"] == {"true": 1, "false": 1, "absent": 2}
+
+
+def test_rollouts_are_counted_by_the_failure_kind_in_their_agent_outcome(tmp_path: Path) -> None:
+    endings = [
+        {"status": "incomplete", "metadata": _agent_outcome("agent_timeout")},
+        {"status": "failed", "metadata": _agent_outcome("agent_timeout")},
+        {"status": "failed", "metadata": _agent_outcome("agent_limit")},
+        {"status": "incomplete", "metadata": _agent_outcome("model_context_limit")},
+        {"status": "failed", "metadata": _agent_outcome("model_output_limit")},
+        {"status": "failed", "metadata": _agent_outcome("model_request_error", status_code=500)},
+        {"status": "completed"},
+        # The response's status alone is no outcome: an incomplete response that names nothing is not counted.
+        {"status": "incomplete"},
+        {"status": "incomplete", "metadata": {"ng_agent_outcome": "{not json"}},
+        # Neither a malformed outcome nor an unregistered kind is counted as a kind.
+        {"status": "failed", "metadata": _agent_outcome("agent_timeout", status_code=500)},
+        {"status": "failed", "metadata": _agent_outcome("not_a_registered_kind")},
+        # An agent that cannot determine the cause states `unknown`, which is counted like a registered kind.
+        {"status": "failed", "metadata": _agent_outcome("unknown")},
+    ]
+    rows = [
+        (_ended(_record(t, 0, refs=[{"model_call_id": f"c{t}"}]), ending), [_call(model_call_id=f"c{t}")])
+        for t, ending in enumerate(endings)
+    ]
+
+    result = run_health_checks(_write_fixture(tmp_path, rows), output_dir=tmp_path / "report", workers=1)
+
+    assert json.loads(result.summary_path.read_text())["run"]["stats"]["agent_outcomes"] == {
+        "rollouts": 12,
+        "reported": 7,
+        "ended_on_limit": {
+            "total": 5,
+            "agent_limit": 1,
+            "agent_timeout": 2,
+            "model_context_limit": 1,
+            "model_output_limit": 1,
+        },
+        "other_failure_kinds": {"model_request_error": 1, "unknown": 1},
+    }
+
+
+def test_a_run_without_agent_outcomes_names_every_limit_kind_as_zero(tmp_path: Path) -> None:
+    rows = [(_record(0, 0), [_call()])]
+
+    result = run_health_checks(_write_fixture(tmp_path, rows), output_dir=tmp_path / "report", workers=1)
+
+    assert json.loads(result.summary_path.read_text())["run"]["stats"]["agent_outcomes"] == {
+        "rollouts": 1,
+        "reported": 0,
+        "ended_on_limit": {
+            "total": 0,
+            "agent_limit": 0,
+            "agent_timeout": 0,
+            "model_context_limit": 0,
+            "model_output_limit": 0,
+        },
+        "other_failure_kinds": {},
+    }
+
+
+def test_every_limit_kind_is_a_model_failure_in_the_shared_classification() -> None:
+    # Recovery classifies failures with this table, so health and recovery read these endings the same way.
+    classes = FailureClassificationConfig().by_failure_kind
+
+    assert {kind: classes[kind] for kind in health._LIMIT_OUTCOME_KINDS} == dict.fromkeys(
+        ("agent_timeout", "agent_limit", "model_output_limit", "model_context_limit"), FailureClass.MODEL
+    )
+
+
+@pytest.mark.parametrize(
+    ("kind", "accepted"),
+    [("agent_timeout", True), ("unknown", True), (None, True), ("not_a_registered_kind", False)],
+)
+def test_a_digest_keeps_only_a_registered_agent_outcome_kind(kind: str | None, accepted: bool) -> None:
+    fields = {
+        "task_index": 0,
+        "rollout_index": 0,
+        "rollout_id": "0-0",
+        "verdict": "healthy",
+        "findings": [],
+        "unobserved": [],
+        "capture_observed": False,
+    }
+    if accepted:
+        assert RolloutDigest(**fields, agent_outcome_kind=kind).agent_outcome_kind == kind
+    else:
+        with pytest.raises(ValueError, match="Unregistered failure kind"):
+            RolloutDigest(**fields, agent_outcome_kind=kind)
 
 
 @pytest.mark.parametrize(
