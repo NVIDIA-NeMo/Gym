@@ -304,6 +304,14 @@ def _evaluate_record(
             if not has_required_bindings:
                 unobserved.append(spec.id)
                 continue
+        if (
+            spec.id == "rollout_token_count_mismatch"
+            and not _transcript_tokens(record)[2]
+            and _agent_outcome_kind(record) in _LIMIT_OUTCOME_KINDS
+        ):
+            # A limit can end a run inside a step whose usage was never stored, so the agent states no usage total.
+            # The check has no total to compare, and the rollout is not left unobserved for it.
+            continue
         if spec.id == "rollout_token_count_mismatch" and (
             not turn_call_scope_complete
             or not bindings.complete
