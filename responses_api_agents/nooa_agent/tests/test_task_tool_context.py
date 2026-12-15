@@ -47,7 +47,10 @@ from responses_api_agents.nooa_agent.tests.test_sandbox_sessions import access, 
 
 # An MCP server that counts the calls one process has answered: a new session starts a new process at zero.
 COUNTER_SERVER = """
-from mcp.server import MCPServer
+try:
+    from mcp.server import MCPServer
+except ImportError:
+    from mcp.server.fastmcp import FastMCP as MCPServer
 
 server = MCPServer("counter")
 calls = 0
@@ -408,14 +411,12 @@ async def test_a_field_the_constructor_assigns_cannot_hide_a_task_server(tmp_pat
         assert calls
 
 
-@pytest.mark.parametrize("timed_out", [False, True])
-async def test_a_field_that_hides_a_task_server_refuses_the_request_under_either_receipt(
+async def test_a_field_that_hides_a_task_server_refuses_the_request(
     setup,  # noqa: F811
     tmp_path,
     monkeypatch,
-    timed_out,
 ):
-    """What the worker publishes for the collision reaches the caller as one refusal, deadline or not."""
+    """What the worker publishes for the collision reaches the caller as a refusal."""
     from responses_api_agents.nooa_agent.config import NOOAInvocationConfig
     from responses_api_agents.nooa_agent.tests import test_runner
 
@@ -446,8 +447,7 @@ async def test_a_field_that_hides_a_task_server_refuses_the_request_under_either
     await instance.seed_agent_session(request(), seed(sandbox_access=access()))
     runner = instance._require_agent_session("session").runner
     sandbox.files[runner.directory + "/result.json"] = published.model_dump_json()
-    # Closing can run into the deadline after the worker published the refusal.
-    sandbox.files[runner.directory + "/cleanup.json"] = json.dumps(cleanup_receipt(timed_out=timed_out))
+    sandbox.files[runner.directory + "/cleanup.json"] = json.dumps(cleanup_receipt())
     with pytest.raises(HTTPException) as refused:
         await instance.responses(request(session_id="session"), NeMoGymResponseCreateParamsNonStreaming(input="task"))
     # Not a 5xx the environment would repeat, and not a failed response its outcome policy could verify.

@@ -119,7 +119,7 @@ return ResourcesSeedSessionResponse(
 )
 ```
 
-The `single_agent_turn` Environment Server appends a nonempty observation
+By default, the `single_agent_turn` Environment Server appends a nonempty observation
 verbatim as one user message after a copy of the authored
 `responses_create_params.input`. A nonempty string input becomes the first user
 message; an empty string contributes no message. List inputs keep their items
@@ -129,16 +129,42 @@ an empty string leaves the agent request unchanged.
 When a server does not set `observation`, serialization omits the field to preserve
 existing seed responses. An explicitly supplied `null` or empty string remains in the response.
 
+Set `seed_observation: replace_input` on the Environment Server when the Resources
+Server builds the whole prompt at the seed. A nonempty observation then replaces
+the authored input in the agent request: the agent receives the observation as its
+one user message, and no item of the authored input, a system message included.
+The rest is as in the default mode, `append_to_input`. Model settings,
+`instructions` and tools stay as authored, `/verify` receives the original
+authored request, and without an observation the agent request is unchanged.
+A Resources Server whose observation is the whole prompt should therefore fail
+its seed when it cannot build that prompt.
+
+```yaml
+environment_servers:
+  single_agent_turn:
+    seed_observation: replace_input
+```
+
+In both modes the `responses_create_params` of a saved rollout is the authored
+request, as `/verify` returns it. The input the agent received starts the
+invocation's conversation in `ng_agent_observations`, for a harness that records
+it (see [Rollout Evidence](/main/observability/rollout-evidence)).
+
 The observation is retained with the episode's session handles, so restoring at
-agent invocation still supplies it once without seeding again. This consumption
+agent invocation still supplies it once without seeding again. An episode whose
+agent borrows a sandbox that the Resources seed lent is the exception: a restore
+seeds its sessions again and uses that reply's observation, so a Resources Server
+must return its observation on every seed of a session. This consumption
 behavior belongs to `single_agent_turn`; other Environment Servers and Agent
 Servers must define how they use a seed observation.
 
 <Note>
-When Resources supplies the prompt, leave the authored user input empty for an
-agent that accepts only one user message. For example, use
-`responses_create_params: {input: ""}`. Adding an authored user prompt as well
-would send two user messages.
+When Resources supplies the prompt and the agent accepts only one user message,
+set `seed_observation: replace_input`. The rows can then carry a nonempty
+authored input, which another tool that reads the dataset can require. In the
+default mode, leave the authored user input empty instead, for example
+`responses_create_params: {input: ""}`: an authored user prompt would reach the
+agent as a second user message.
 </Note>
 
 ### Direct HTTP Tool-Calling Protocol

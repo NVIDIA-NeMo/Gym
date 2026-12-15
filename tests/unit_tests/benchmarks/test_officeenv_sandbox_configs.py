@@ -16,8 +16,9 @@ from nemo_gym.config.global_config import (
     ROLLOUT_STOP_AGENT_TYPES,
     GlobalConfigDictParser,
     GlobalConfigDictParserConfig,
+    environment_server_for_agent,
+    environment_servers_by_agent,
 )
-from nemo_gym.rollouts.rollout_collection import _environment_server_for_agent, _environment_servers_by_agent
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -167,8 +168,8 @@ def test_the_harness_configs_compose_in_one_run_without_overriding_each_other() 
     check_no_shared_server(started, resolved)  # no idle episodes' server beside the six harnesses'
     assert not GENERIC & set(resolved)
     # A row that names a harness's agent reaches that harness's environment server, the one that fronts it
-    servers_by_agent = _environment_servers_by_agent(config)
-    routes = {agent: _environment_server_for_agent(agent, servers_by_agent) for agent in agents}
+    servers_by_agent = environment_servers_by_agent(config)
+    routes = {agent: environment_server_for_agent(agent, servers_by_agent) for agent in agents}
     assert routes == dict(zip(agents, environments))
 
 
@@ -285,6 +286,6 @@ def test_the_sandboxless_arm_copies_the_officeenv_servers_instances(harnesses: t
 
     # A flat row that names the copied agent (agent_ref) reaches the copied environment server, and one that names the
     # OfficeEnv server's agent its own.
-    servers_by_agent = _environment_servers_by_agent(config)
-    assert _environment_server_for_agent(copied_agent, servers_by_agent) == copied_environment
-    assert _environment_server_for_agent(agent, servers_by_agent) == environment
+    servers_by_agent = environment_servers_by_agent(config)
+    assert environment_server_for_agent(copied_agent, servers_by_agent) == copied_environment
+    assert environment_server_for_agent(agent, servers_by_agent) == environment

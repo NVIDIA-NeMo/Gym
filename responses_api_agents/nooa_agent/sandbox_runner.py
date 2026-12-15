@@ -5,6 +5,7 @@
 import asyncio
 import logging
 from dataclasses import replace
+from pathlib import Path
 from shlex import quote
 from time import time
 from uuid import uuid4
@@ -12,10 +13,11 @@ from uuid import uuid4
 from pydantic import ValidationError
 
 from nemo_gym.agents import SandboxCommand, SandboxSession, resolve_agent_timeout
-from nemo_gym.core import AGENT_LIMIT, AGENT_RUN_ERROR, FailureBoundary, NeMoGymResponse, NgFailureEvent
+from nemo_gym.core import AGENT_RUN_ERROR, AGENT_TIMEOUT, FailureBoundary, NeMoGymResponse, NgFailureEvent
 from nemo_gym.sandbox import AsyncSandbox, read_text, upload_text
 from nemo_gym.trajectory import AgentEpisode, AgentObservationBundle, ObservationGap
 from responses_api_agents.nooa_agent.config import NOOAInvocationConfig
+from responses_api_agents.nooa_agent.policy_settings import PolicySettings
 from responses_api_agents.nooa_agent.result import is_transient_infrastructure_error, set_response_lifecycle
 from responses_api_agents.nooa_agent.runner import NOOARunFailure, NOOARunRequest, NOOARunResult
 from responses_api_agents.nooa_agent.sandbox_entrypoint import SandboxCheckpoint, SandboxInput, SandboxResult
@@ -31,18 +33,17 @@ class NOOAWorkerFailure(RuntimeError):
 
     ``failure_kind`` is the cause the agent server reports with the failed response, so the environment's outcome
     policy decides whether the task is graded, run again or failed. ``ran`` says the worker certainly worked on
-    its task: it was stopped at its deadline or ended by a signal. Such a worker is reported even when it saved
-    no work; any other worker without saved work may never have started its task, and stays an error. ``result``
-    is the result the failed response is built from when the failure has one of its own. ``event`` is the failure
-    event of this failure, created here where the failure is detected; the agent server forwards that same event
-    with every reply that carries the failed response.
+    its task: it was ended by a signal. Such a worker is reported even when it saved no work; any other worker
+    without saved work may never have started its task, and stays an error. ``event`` is the failure event of
+    this failure, created here where the failure is detected; the agent server forwards that same event with
+    every reply that carries the failed response. A worker stopped at its deadline is not this failure: see
+    ``NOOAWorkerDeadlineExceeded``.
     """
 
     def __init__(self, message: str, *, failure_kind: str, ran: bool = False) -> None:
         super().__init__(message)
         self.failure_kind = failure_kind
         self.ran = ran
-        self.result: NOOARunResult | None = None
         self.event = NgFailureEvent(
             boundary=FailureBoundary.HARNESS,
             failure_kind=failure_kind,
@@ -63,6 +64,13 @@ def worker_failure(error: BaseException | None) -> NOOAWorkerFailure | None:
     return None
 
 
+class NOOAWorkerDeadlineExceeded(RuntimeError):
+    """The sandbox worker ran past its execution budget.
+
+    The rollout ends where its last checkpoint stands and is graded as a timeout; it is not an outage to retry.
+    """
+
+
 class SandboxNOOARunner:
     """Translate NOOA artifacts while the shared session owns process lifecycle."""
 
@@ -76,9 +84,11 @@ class SandboxNOOARunner:
         model_base_url: str,
         model_server_name: str,
         max_policy_calls: int | None,
-        context_window: int | None = None,
+        policy: PolicySettings | None = None,
         timeout: float = 21600,
         close_timeout: float = 30,
+        artifacts_dir: Path | None = None,
+        owns_sandbox: bool = False,
     ) -> None:
         self.sandbox = sandbox
         self.python = python
@@ -86,16 +96,19 @@ class SandboxNOOARunner:
         self.model_base_url = model_base_url
         self.model_server_name = model_server_name
         self.max_policy_calls = max_policy_calls
-        self.context_window = context_window
+        self.policy = policy
         self.timeout = timeout
         self.close_timeout = close_timeout
+        self.artifacts_dir = artifacts_dir
+        self.rollout_id: str | None = None
+        self.trace_file: Path | None = None
         # Construct before prepare so failed setup can release the borrowed client.
         self.session = SandboxSession[None](
             sandbox=sandbox,
             session_dir=f"/tmp/nemo-gym-nooa/{uuid4().hex}",
             workdir=workdir,
             harness="NOOA",
-            owns_sandbox=False,
+            owns_sandbox=owns_sandbox,
         )
         self.artifact: SandboxResult | None = None
         self.checkpoint: SandboxCheckpoint | None = None
@@ -114,13 +127,15 @@ class SandboxNOOARunner:
             raise RuntimeError("Could not prepare NOOA session directory")
 
     async def _stage_activation(self, request: NOOARunRequest) -> SandboxCommand:
+        self.rollout_id = request.rollout_id
         payload = SandboxInput(
             invocation=self.invocation,
             request=request,
             model_base_url=self.model_base_url,
             model_server_name=self.model_server_name,
             max_policy_calls=self.max_policy_calls,
-            context_window=self.context_window,
+            policy=self.policy,
+            trace_dir=f"{self.directory}/traces",
         )
         await upload_text(self.sandbox, path=f"{self.directory}/input.json", text=payload.model_dump_json())
         return SandboxCommand(
@@ -135,10 +150,7 @@ class SandboxNOOARunner:
         )
 
     async def run(self, request: NOOARunRequest) -> NOOARunResult:
-        """Execute once, preserving evidence without allowing it to override failure.
-
-        A worker the supervisor stopped at its deadline fails with the harness's limit as its cause, and the work it
-        saved is the response of that failure. A run that had already ended and published its result keeps it."""
+        """Execute once, preserving evidence without allowing it to override failure."""
         try:
             capture_failure: Exception | None = None
             try:
@@ -170,46 +182,8 @@ class SandboxNOOARunner:
             ):
                 await self._collect_diagnostics()
             if cleanup["timed_out"]:
-                deadline = "NOOA sandbox worker exceeded its execution deadline"
-                if capture_failure is not None:
-                    # Evidence that could not be read in full says nothing about the work the worker saved, so the
-                    # deadline stays an error without a cause for the outcome policy: nothing is graded.
-                    raise RuntimeError(deadline)
-                published = self.artifact
-                if (
-                    published is not None
-                    and published.error is None
-                    and published.response is not None
-                    and cleanup["error"] is None
-                ):
-                    # The worker publishes its result before it closes its clients. A result it published without
-                    # an error of its run is how that run ended: a finished answer, one of its own limits or a
-                    # model rejection. It is the run's outcome, whether or not closing then reached the deadline.
-                    # A worker the supervisor stopped publishes its work with a cancellation instead.
-                    request.model_cookies.update(published.model_cookies)
-                    request.resource_cookies.update(published.resource_cookies)
-                    return published.run_result()
-                if published is not None and published.error is not None and published.error.kind == "transient":
-                    # Likewise a dependency outage the worker published stays that outage.
-                    raise ConnectionError(published.error.message)
-                if published is not None and published.error is not None and published.error.kind == "setup":
-                    # And a task MCP server the worker refused before any model call stays that refusal.
-                    raise TaskToolSetupError(published.error.message)
-                evidence = published or self.checkpoint
-                # A worker stopped by the supervisor's SIGTERM publishes its work as a cancelled result. A fatal
-                # error in that result is the run's own failure.
-                stopped = evidence is not None and (evidence.error is None or evidence.error.kind == "cancelled")
-                own_error = evidence is not None and evidence.error is not None and evidence.error.kind == "fatal"
-                # The supervisor stopped the worker at its deadline: a time limit, not a retryable dependency
-                # outage. The run fails with the harness's own limit as its cause, or with its own error when the
-                # worker published one, and the environment's outcome policy decides whether it is graded.
-                failure = NOOAWorkerFailure(
-                    deadline, failure_kind=AGENT_RUN_ERROR if own_error else AGENT_LIMIT, ran=True
-                )
-                if cleanup["error"] is None and stopped and evidence.response is not None:
-                    # The work the worker saved is the response of the failed run.
-                    failure.result = self._deadline_result(request, evidence)
-                raise failure
+                # Exhausting the worker budget ends the rollout; it is not a retryable dependency outage.
+                raise NOOAWorkerDeadlineExceeded("NOOA sandbox worker exceeded its execution deadline")
             if cleanup["error"]:
                 raise RuntimeError(f"NOOA sandbox supervisor failed: {cleanup['error']}")
             if cleanup["return_code"] != 0:
@@ -239,19 +213,18 @@ class SandboxNOOARunner:
             return self.artifact.run_result()
         except (Exception, asyncio.CancelledError) as error:
             self._record_capture_error(error)
-            if isinstance(error, NOOAWorkerFailure) and error.result is not None:
-                raise NOOARunFailure(error, error.result) from error
             evidence = self.artifact or self.checkpoint
             if evidence is not None:
                 request.model_cookies.update(evidence.model_cookies)
                 request.resource_cookies.update(evidence.resource_cookies)
                 if evidence.response is not None:
                     result = evidence.run_result()
-                    reason = (
-                        NOOATerminationReason.CANCELLED
-                        if isinstance(error, asyncio.CancelledError)
-                        else NOOATerminationReason.INFRASTRUCTURE_ERROR
-                    )
+                    if isinstance(error, NOOAWorkerDeadlineExceeded):
+                        reason = NOOATerminationReason.TIMEOUT_EXCEEDED
+                    elif isinstance(error, asyncio.CancelledError):
+                        reason = NOOATerminationReason.CANCELLED
+                    else:
+                        reason = NOOATerminationReason.INFRASTRUCTURE_ERROR
                     detail = str(error) or "NOOA execution was cancelled"
                     result.termination_reason = reason
                     result.termination_error = detail
@@ -261,13 +234,26 @@ class SandboxNOOARunner:
                         observations=self.observations or result.episode.observations,
                     )
                     self.observations = result.episode.observations
+                    if reason is NOOATerminationReason.TIMEOUT_EXCEEDED:
+                        # The budget ran out with evidence in hand: the rollout is complete as a timeout and
+                        # is returned for grading, the way Gym's other sandboxed harnesses end a timed-out turn.
+                        return result
                     if isinstance(error, asyncio.CancelledError):
                         error.nooa_result = result
                     else:
                         raise NOOARunFailure(error, result) from error
+            if isinstance(error, NOOAWorkerDeadlineExceeded):
+                # No checkpoint to grade: record a terminal timeout, which Gym keeps without retrying.
+                raise NgFailureEvent(
+                    boundary="agent",
+                    failure_kind=AGENT_TIMEOUT,
+                    failure_reason=str(error),
+                    operation="sandbox_runner.run",
+                    stage="agent",
+                ) from error
             if isinstance(error, NOOAWorkerFailure) and error.ran:
-                # Stopped at its deadline or killed, the worker returns a failed response, with no output, even
-                # when it saved no work.
+                # Killed by a signal, the worker returns a failed response, with no output, even when it saved
+                # no work.
                 raise NOOARunFailure(error, self._unsaved_result(request, str(error))) from error
             raise
 
@@ -297,37 +283,6 @@ class SandboxNOOARunner:
             termination_error=detail,
         )
 
-    def _deadline_result(self, request: NOOARunRequest, evidence: SandboxResult) -> NOOARunResult:
-        """Return the work a worker saved before its deadline as the result of a run its time limit ended."""
-        detail = "NOOA sandbox worker exceeded its execution deadline; this is the work it saved."
-        request.model_cookies.update(evidence.model_cookies)
-        request.resource_cookies.update(evidence.resource_cookies)
-        result = evidence.run_result()
-        observations = (self.observations or result.episode.observations).model_copy(deep=True)
-        # The worker recorded its stop as a cancellation; the deadline is the reason reported instead.
-        observations.gaps = [gap for gap in observations.gaps if gap.code != NOOATerminationReason.CANCELLED]
-        if isinstance(evidence, SandboxCheckpoint):
-            # A checkpoint recovered after an unexplained exit is marked not gradable. At the deadline it is the
-            # worker's saved work, so say what it is instead.
-            note = ObservationGap(
-                code="partial_checkpoint",
-                detail="NOOA worker stopped at its deadline; this is its last saved checkpoint.",
-            )
-            observations.gaps = [*(gap for gap in observations.gaps if gap.code != note.code), note]
-            if result.trajectory is not None:
-                result.trajectory = result.trajectory.model_copy(
-                    update={"gaps": [*(gap for gap in result.trajectory.gaps if gap.code != note.code), note]}
-                )
-        result.termination_reason = NOOATerminationReason.TIMEOUT_EXCEEDED
-        result.termination_error = detail
-        result.episode = replace(
-            result.episode,
-            response=set_response_lifecycle(result.episode.response, NOOATerminationReason.TIMEOUT_EXCEEDED, detail),
-            observations=observations,
-        )
-        self.observations = observations
-        return result
-
     async def _collect_diagnostics(self) -> None:
         """Retain a bounded log tail only after the important evidence is captured."""
         try:
@@ -351,7 +306,42 @@ class SandboxNOOARunner:
             LOGGER.warning("Retrying NOOA %s capture after %s", name, type(error).__name__)
         return await read_text(self.sandbox, path=f"{self.directory}/{name}")
 
+    async def _collect_trace(self) -> ObservationGap | None:
+        """Copy the worker's trace (spans plus the message journal) to the host.
+
+        The trace is how a model call is reconstructed after the run, so every rollout keeps one. It never fails the
+        rollout: a missing or unreadable trace is returned as the gap the rollout's observations will carry.
+        """
+        if self.artifacts_dir is None or self.rollout_id is None:
+            return None
+        try:
+            text = await self._read_artifact("traces.jsonl")
+        except FileNotFoundError:
+            LOGGER.info("NOOA rollout %s left no trace file", self.rollout_id)
+            return ObservationGap(code="trace_unavailable", detail="NOOA worker left no traces.jsonl")
+        except Exception as error:  # noqa: BLE001 - a trace is never allowed to fail the rollout
+            LOGGER.warning("NOOA rollout %s trace capture failed", self.rollout_id, exc_info=True)
+            return ObservationGap(code="trace_unavailable", detail=f"trace capture failed ({type(error).__name__})")
+        target = self.artifacts_dir / self.rollout_id / "traces.jsonl"
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text, encoding="utf-8")
+        except OSError as error:
+            LOGGER.warning("NOOA rollout %s trace persistence failed", self.rollout_id, exc_info=True)
+            return ObservationGap(
+                code="trace_unavailable", detail=f"trace persistence failed ({type(error).__name__})"
+            )
+        self.trace_file = target
+        return None
+
     async def _collect_artifacts(self) -> None:
+        """Collect the trace and the result; a trace that could not be kept is a gap on the result's observations."""
+        trace_gap = await self._collect_trace()
+        await self._collect_result()
+        if trace_gap is not None and self.observations is not None:
+            self.observations = self.observations.model_copy(update={"gaps": [*self.observations.gaps, trace_gap]})
+
+    async def _collect_result(self) -> None:
         """Prefer terminal evidence; recovered checkpoints can never establish completion."""
         capture_error: Exception | None = None
         result_not_found = False

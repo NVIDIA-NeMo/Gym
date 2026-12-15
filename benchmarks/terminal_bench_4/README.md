@@ -4,6 +4,10 @@
 Terminal-Bench 4.1 keeps the 66 tasks of
 [Terminal-Bench 4.0](https://www.tbench.ai/news/terminal-bench-4-0) and replaces their verifiers.
 
+The directory and profile names retain `terminal_bench_4` for compatibility with existing commands and
+configuration paths. These profiles run TB4.1 and declare the dataset name `terminal_bench_4_1`; Harbor
+rollouts also emit `terminal_bench_4_1` as their `task_source`. The retained path does not select TB4.0.
+
 Terminal-Bench 4.1 scores and `partial_credit` are not comparable with 4.0: the new
 verifiers use harbor-rewardkit criteria, which changes the meaning of test counts.
 

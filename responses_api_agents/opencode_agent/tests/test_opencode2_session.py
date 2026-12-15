@@ -267,6 +267,8 @@ def test_mcp_grants_are_direct_servers_that_the_plugin_checks(opencode2):
         ({"reasoning_effort": "max"}, "reasoning_effort apply only to OpenCode 1"),
         ({"interleaved_reasoning_field": "reasoning"}, "interleaved_reasoning_field apply only to OpenCode 1"),
         ({"output_token_policy": "remaining_context"}, "output_token_policy apply only to OpenCode 1"),
+        # OpenCode 2 has no experimental.chat.system.transform hook for cached_date.mjs to rewrite the date with.
+        ({"cache_prompt_date": True}, "cache_prompt_date apply only to OpenCode 1"),
         ({"declare_model_limits": False}, "declare_model_limits apply only to OpenCode 1"),
         (
             {"argv_prompt_quoting": True, "reasoning_effort": "max"},
@@ -289,6 +291,21 @@ def test_settings_opencode_2_cannot_use_refuse_the_seed(opencode2, setting, mess
     assert refused.status_code == 422
     assert message in refused.text
     sandbox.exec.assert_not_awaited()
+
+
+def test_a_task_s_reasoning_effort_is_refused_in_an_opencode_2_session(opencode2):
+    """OpenCode 2 has no reasoningEffort provider option to override, as for the configured reasoning_effort."""
+    agent, sandbox = opencode2
+    body = seed()
+    request = {"input": "task", "metadata": {"chat_template_kwargs": json.dumps({"reasoning_effort": "low"})}}
+    with TestClient(agent.setup_webserver()) as client:
+        created = client.post("/v1/agent_sessions", json=body.model_dump(mode="json"))
+        assert created.status_code == 200, created.text
+        response = client.post("/ng-rollout/opencode-smoke-a2/v1/responses", json=request)
+        assert response.status_code == 422, response.text
+        assert "reasoning_effort only with OpenCode 1" in response.text
+        client.post("/v1/agent_sessions/close", json=close_body(body.agent_session_id))
+    sandbox.launch.assert_not_awaited()
 
 
 @pytest.mark.parametrize("enabled", [False, True])

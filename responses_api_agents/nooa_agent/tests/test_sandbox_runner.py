@@ -51,7 +51,7 @@ def runner() -> tuple[SandboxNOOARunner, MemorySandbox]:
         model_base_url=str(p.model_base_url),
         model_server_name=p.model_server_name,
         max_policy_calls=3,
-        context_window=p.context_window,
+        policy=p.policy,
     ), sandbox
 
 
@@ -100,7 +100,7 @@ async def test_launch_quotes_paths_runs_in_task_and_preserves_cookies(limit: int
     assert launch.max_policy_calls == limit
     assert launch.request.rollout_id == request.rollout_id
     assert launch.request.model_url_path == request.model_url_path
-    assert launch.context_window == 262144
+    assert launch.policy.context_window == 262144
     assert request.resource_cookies == result.resource_cookies == {"resource": "new"}
     assert request.model_cookies == {"model": "new"}
     assert r.session.cleanup == cleanup_receipt()
@@ -184,7 +184,8 @@ async def test_limit_result_survives_worker_boundary_and_cleanup(reason: NOOATer
     assert result.episode.response == response
     assert result.episode.response.status == "incomplete"
     assert result.episode.response.error is None
-    assert result.episode.response.output[-1].content[0].text == "answer"
+    assert result.episode.response.output == partial.episode.response.output
+    assert result.episode.response.id == partial.episode.response.id
     assert reason in {gap.code for gap in result.episode.observations.gaps}
     await r.close()
     s.disconnect.assert_awaited_once()
@@ -197,7 +198,6 @@ async def test_limit_result_survives_worker_boundary_and_cleanup(reason: NOOATer
     [
         cleanup_receipt(return_code=7),
         cleanup_receipt(return_code=None),
-        cleanup_receipt(timed_out=True, error="supervisor failed"),
         cleanup_receipt(error="supervisor failed"),
     ],
 )
@@ -866,65 +866,35 @@ async def test_retry_cannot_exceed_artifact_capture_budget() -> None:
     s.disconnect.assert_awaited_once()
 
 
-def stopped_artifact() -> SandboxResult:
-    """What the worker publishes when the supervisor's SIGTERM stops it: its work, marked cancelled."""
-    from nemo_gym.trajectory import ObservationGap
-    from responses_api_agents.nooa_agent.result import set_response_lifecycle
-
-    work = artifact()
-    return work.model_copy(
-        update={
-            "response": set_response_lifecycle(work.response, NOOATerminationReason.CANCELLED, None),
-            "observations": work.observations.model_copy(
-                update={"gaps": [*work.observations.gaps, ObservationGap(code="cancelled", detail="CancelledError: ")]}
-            ),
-            "termination_reason": NOOATerminationReason.CANCELLED,
-            "termination_error": "CancelledError: ",
-            "error": RunnerError(kind="cancelled", message="CancelledError: "),
-        }
-    )
+@pytest.mark.asyncio
+async def test_worker_deadline_grades_the_checkpoint_as_a_timeout() -> None:
+    r, s = runner()
+    s.files[r.directory + "/cleanup.json"] = json.dumps(cleanup_receipt(timed_out=True))
+    s.files[r.directory + "/checkpoint.json"] = checkpoint_artifact().model_dump_json()
+    result = await r.run(payload().request)
+    # The budget ran out with evidence in hand: the rollout ends as a timeout and is returned for grading.
+    assert result.termination_reason is NOOATerminationReason.TIMEOUT_EXCEEDED
+    assert result.termination_error == "NOOA sandbox worker exceeded its execution deadline"
+    assert result.episode.response.status == "incomplete"
+    assert result.episode.response.error is None
+    assert result.episode.response.output == checkpoint_artifact().response.output
+    assert "partial_checkpoint" in {gap.code for gap in r.observations.gaps}
+    response, observations = finalize_run_result(result)
+    assert response.status == "incomplete"
+    assert any("execution deadline" in (gap.detail or "") for gap in observations.gaps)
+    await r.close()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("saved", ["checkpoint", "stopped-result"])
-async def test_worker_deadline_fails_with_its_limit_and_returns_the_saved_work(saved: str) -> None:
+async def test_worker_deadline_with_a_published_result_is_graded_as_a_timeout() -> None:
     r, s = runner()
+    complete_files(r, s)
     s.files[r.directory + "/cleanup.json"] = json.dumps(cleanup_receipt(timed_out=True))
-    if saved == "checkpoint":
-        s.files[r.directory + "/checkpoint.json"] = checkpoint_artifact().model_dump_json()
-    else:
-        # The usual case: the supervisor's SIGTERM at the deadline makes the worker publish a cancelled result.
-        s.files[r.directory + "/result.json"] = stopped_artifact().model_dump_json()
-    request = payload().request
-    with pytest.raises(NOOARunFailure, match="exceeded its execution deadline") as caught:
-        await r.run(request)
-    # The harness's limit is the cause the environment's outcome policy acts on, with or without saved work.
-    failure = worker_failure(caught.value)
-    assert (failure.failure_kind, failure.ran) == ("agent_limit", True)
-    event = failure.event.event
-    assert (event.boundary, event.stage, event.failure_kind, event.operation) == (
-        "harness",
-        "agent",
-        "agent_limit",
-        "harness.run",
-    )
-    result = caught.value.result
+    result = await r.run(payload().request)
     assert result.termination_reason is NOOATerminationReason.TIMEOUT_EXCEEDED
-    assert "execution deadline" in result.termination_error
-    assert result.episode.response.status == "failed"
+    assert result.episode.response.status == "incomplete"
     assert result.episode.response.output == artifact().response.output
-    assert request.model_cookies == {"model": "new"}
-    assert request.resource_cookies == {"resource": "new"}
-    response, observations = finalize_run_result(result)
-    assert response.status == "failed"
-    gaps = {gap.code: gap.detail for gap in observations.gaps}
-    assert NOOATerminationReason.TIMEOUT_EXCEEDED in gaps
-    assert NOOATerminationReason.CANCELLED not in gaps
-    assert not any("not gradable" in detail or "not a terminal" in detail for detail in gaps.values())
-    if saved == "checkpoint":
-        assert "last saved checkpoint" in gaps["partial_checkpoint"]
     await r.close()
-    s.disconnect.assert_awaited_once()
 
 
 def report_absent_files_as_not_found(s: MemorySandbox) -> NgFailureEvent:
@@ -949,61 +919,33 @@ def report_absent_files_as_not_found(s: MemorySandbox) -> NgFailureEvent:
 
 @pytest.mark.asyncio
 async def test_worker_killed_at_its_deadline_returns_its_checkpoint_when_the_provider_finds_no_result() -> None:
-    """A worker the supervisor had to kill publishes no result; its last checkpoint is the saved work."""
+    """A worker the supervisor had to kill publishes no result; "not found" for it is not a failed capture."""
     r, s = runner()
     s.files[r.directory + "/cleanup.json"] = json.dumps(cleanup_receipt(timed_out=True))
     s.files[r.directory + "/checkpoint.json"] = checkpoint_artifact().model_dump_json()
     report_absent_files_as_not_found(s)
-    with pytest.raises(NOOARunFailure) as caught:
-        await r.run(payload().request)
-    assert worker_failure(caught.value).failure_kind == "agent_limit"
-    result = caught.value.result
+    result = await r.run(payload().request)
     assert result.termination_reason is NOOATerminationReason.TIMEOUT_EXCEEDED
-    assert result.episode.response.status == "failed"
-    assert result.episode.response.output == artifact().response.output
+    assert result.episode.response.status == "incomplete"
+    assert result.episode.response.output == checkpoint_artifact().response.output
     assert r.session.capture_error is None
-    gaps = {gap.code: gap.detail for gap in finalize_run_result(result)[1].gaps}
-    assert "sandbox_capture_failed" not in gaps
-    assert "last saved checkpoint" in gaps["partial_checkpoint"]
-    await r.close()
-    s.disconnect.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_worker_deadline_stays_a_failure_when_the_provider_finds_neither_result_nor_checkpoint() -> None:
-    """With no checkpoint to prove the directory is readable, "not found" may be a lost sandbox: nothing is graded."""
-    r, s = runner()
-    s.files[r.directory + "/cleanup.json"] = json.dumps(cleanup_receipt(timed_out=True))
-    not_found = report_absent_files_as_not_found(s)
-    with pytest.raises(RuntimeError, match="worker exceeded its execution deadline") as caught:
-        await r.run(payload().request)
-    assert worker_failure(caught.value) is None
-    assert r.session.capture_error is not_found
-    assert "sandbox_capture_failed" in {gap.code for gap in r.observations.gaps}
+    assert "sandbox_capture_failed" not in {gap.code for gap in finalize_run_result(result)[1].gaps}
     await r.close()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("saved", [None, "errored-result"])
-async def test_worker_deadline_without_a_saved_response_stays_a_non_retryable_failure(saved: str | None) -> None:
+async def test_worker_deadline_without_evidence_is_a_terminal_timeout_failure() -> None:
     from responses_api_agents.nooa_agent.result import is_transient_infrastructure_error
 
     r, s = runner()
     s.files[r.directory + "/cleanup.json"] = json.dumps(cleanup_receipt(timed_out=True))
-    if saved is not None:
-        errored = artifact(RunnerError(kind="fatal", message="adapter defect"))
-        s.files[r.directory + "/result.json"] = errored.model_dump_json()
-    with pytest.raises(RuntimeError, match="worker exceeded its execution deadline") as caught:
+    with pytest.raises(NgFailureEvent) as caught:
         await r.run(payload().request)
+    # Nothing to grade: Gym records the timeout as terminal instead of retrying it as an outage.
+    assert caught.value.failure_kind == "agent_timeout"
+    assert caught.value.boundary == "agent"
+    assert "execution deadline" in caught.value.failure_reason
     assert not is_transient_infrastructure_error(caught.value)
-    # Either way the run fails with a response and a cause for the environment's outcome policy: the worker's own
-    # error when it published one, otherwise the harness's limit, with no output when nothing was saved.
-    assert isinstance(caught.value, NOOARunFailure)
-    assert caught.value.result.termination_reason is NOOATerminationReason.INFRASTRUCTURE_ERROR
-    assert caught.value.result.episode.response.status == "failed"
-    assert worker_failure(caught.value).failure_kind == ("agent_limit" if saved is None else "agent_run_error")
-    if saved is None:
-        assert caught.value.result.episode.response.output == []
     await r.close()
 
 
@@ -1056,7 +998,6 @@ async def test_cancel_without_any_artifact_preserves_bare_cancellation() -> None
     "receipt,message",
     [
         (cleanup_receipt(return_code=137), "worker did not exit successfully (exit 137)"),
-        (cleanup_receipt(timed_out=True), "worker exceeded its execution deadline"),
         (cleanup_receipt(error="startup failed"), "supervisor failed: startup failed"),
     ],
 )
@@ -1109,6 +1050,46 @@ async def test_capture_error_does_not_hide_confirmed_worker_failure(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("capture_error_type", [RuntimeError, ConnectionError])
+@pytest.mark.parametrize("has_checkpoint", [False, True])
+async def test_capture_error_does_not_hide_a_worker_deadline(
+    capture_error_type: type[Exception], has_checkpoint: bool
+) -> None:
+    from responses_api_agents.nooa_agent.result import is_transient_infrastructure_error
+
+    r, s = runner()
+    s.files[r.directory + "/cleanup.json"] = json.dumps(cleanup_receipt(timed_out=True))
+    s.files[r.directory + "/output.log"] = "still transcribing frame 4000"
+    if has_checkpoint:
+        s.files[r.directory + "/checkpoint.json"] = checkpoint_artifact().model_dump_json()
+    download = s.download
+    capture_error = capture_error_type("docker cp download failed: artifact unavailable")
+
+    async def download_artifact(source: str, destination: Path) -> None:
+        if source.endswith("/result.json") or (not has_checkpoint and source.endswith("/checkpoint.json")):
+            raise capture_error
+        await download(source, destination)
+
+    s.download = download_artifact
+    if has_checkpoint:
+        # The deadline, not the capture error, decides the outcome: the checkpoint is graded as a timeout.
+        result = await r.run(payload().request)
+        assert result.termination_reason is NOOATerminationReason.TIMEOUT_EXCEEDED
+        assert result.episode.response.output == checkpoint_artifact().response.output
+    else:
+        with pytest.raises(NgFailureEvent) as caught:
+            await r.run(payload().request)
+        assert caught.value.failure_kind == "agent_timeout"
+        assert not is_transient_infrastructure_error(caught.value)
+    assert r.session.capture_error is capture_error
+    gaps = {gap.code: gap.detail for gap in r.observations.gaps}
+    assert gaps["sandbox_worker_diagnostics"] == "still transcribing frame 4000"
+    assert str(capture_error) in gaps["sandbox_capture_failed"]
+    await r.close()
+    s.disconnect.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_provider_execution_failure_is_not_replaced_by_a_capture_error() -> None:
     r, s = runner()
     s.files[r.directory + "/cleanup.json"] = json.dumps(cleanup_receipt(timed_out=True))
@@ -1136,123 +1117,52 @@ async def test_provider_execution_failure_is_not_replaced_by_a_capture_error() -
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("has_checkpoint", [False, True])
-async def test_capture_budget_spent_at_the_deadline_is_not_a_time_limit(has_checkpoint: bool) -> None:
+async def test_every_rollout_requests_and_keeps_its_trace(tmp_path: Path) -> None:
+    """The worker is always told where to write the trace (spans plus the message journal that reconstructs each
+    model call) and the joined file lands under <artifacts_dir>/<rollout_id>/traces.jsonl."""
     r, s = runner()
-    r.close_timeout = 0.02
-    s.files[r.directory + "/cleanup.json"] = json.dumps(cleanup_receipt(timed_out=True))
-    if has_checkpoint:
-        s.files[r.directory + "/checkpoint.json"] = checkpoint_artifact().model_dump_json()
-    download = s.download
-
-    async def stalled_result(source: str, destination: Path) -> None:
-        if source.endswith("/result.json"):
-            await asyncio.Event().wait()
-        await download(source, destination)
-
-    s.download = stalled_result
-    with pytest.raises(RuntimeError, match="worker exceeded its execution deadline") as caught:
-        await asyncio.wait_for(r.run(payload().request), timeout=0.5)
-    assert isinstance(r.session.capture_error, TimeoutError)
-    assert worker_failure(caught.value) is None
-    await r.close()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("has_response", [False, True])
-async def test_outage_the_worker_published_stays_an_outage_when_closing_reached_the_deadline(
-    has_response: bool,
-) -> None:
-    from responses_api_agents.nooa_agent.result import is_transient_infrastructure_error
-
-    r, s = runner()
-    s.files[r.directory + "/cleanup.json"] = json.dumps(cleanup_receipt(timed_out=True))
-    outage = artifact(RunnerError(kind="transient", message="ClientConnectionError: model server unreachable"))
-    if not has_response:
-        outage = outage.model_copy(update={"response": None})
-    s.files[r.directory + "/result.json"] = outage.model_dump_json()
+    r.artifacts_dir = tmp_path / "artifacts"
+    complete_files(r, s)
+    s.files[r.directory + "/traces.jsonl"] = '{"resourceSpans":[{"a":1}]}\n{"resourceSpans":[{"a":2}]}\n'
     request = payload().request
-    with pytest.raises((ConnectionError, NOOARunFailure), match="model server unreachable") as caught:
-        await r.run(request)
-    assert is_transient_infrastructure_error(caught.value)
-    assert worker_failure(caught.value) is None
-    assert request.model_cookies == {"model": "new"}
-    assert request.resource_cookies == {"resource": "new"}
-    if has_response:
-        assert caught.value.result.episode.response.output == artifact().response.output
-    await r.close()
-
-
-def rejected_artifact() -> SandboxResult:
-    """What the worker publishes when the model rejected its last request: a failed response and no runner error."""
-    from responses_api_agents.nooa_agent.result import set_response_lifecycle
-
-    work = artifact()
-    detail = "401, message='Unauthorized'"
-    return work.model_copy(
-        update={
-            "response": set_response_lifecycle(work.response, NOOATerminationReason.MODEL_REJECTED, detail),
-            "termination_reason": NOOATerminationReason.MODEL_REJECTED,
-            "termination_error": detail,
-            "model_status_code": 401,
-        }
-    )
+    await r.run(request)
+    launch = SandboxInput.model_validate_json(s.files[r.directory + "/input.json"])
+    assert launch.trace_dir == r.directory + "/traces"
+    copied = tmp_path / "artifacts" / request.rollout_id / "traces.jsonl"
+    assert r.trace_file == copied
+    assert copied.read_text().count("\n") == 2
+    assert not [gap for gap in r.observations.gaps if gap.code == "trace_unavailable"]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("timed_out", [False, True])
-async def test_model_rejection_the_worker_published_is_the_outcome_when_closing_reached_the_deadline(
-    timed_out: bool,
-) -> None:
+async def test_missing_trace_file_is_a_gap_not_a_failed_rollout(tmp_path: Path) -> None:
+    """A worker that died before flushing leaves no traces.jsonl; the result is still collected and graded, and
+    the rollout's observations say its model calls cannot be reconstructed from a trace."""
     r, s = runner()
-    s.files[r.directory + "/cleanup.json"] = json.dumps(cleanup_receipt(timed_out=timed_out))
-    s.files[r.directory + "/result.json"] = rejected_artifact().model_dump_json()
+    r.artifacts_dir = tmp_path / "artifacts"
+    complete_files(r, s)
     request = payload().request
     result = await r.run(request)
-    assert result.termination_reason is NOOATerminationReason.MODEL_REJECTED
-    assert result.model_status_code == 401
-    assert result.episode.response == rejected_artifact().response
-    assert request.model_cookies == {"model": "new"}
-    await r.close()
-
-
-def published_artifact(ending: str) -> SandboxResult:
-    """What the worker publishes when its run ended on its own: a response and no error of the run."""
-    from responses_api_agents.nooa_agent.result import set_response_lifecycle
-
-    if ending == "rejected":
-        return rejected_artifact()
-    reason = NOOATerminationReason.MAX_ITERATIONS_EXCEEDED if ending == "own-limit" else None
-    work = artifact()
-    return work.model_copy(
-        update={"response": set_response_lifecycle(work.response, reason, None), "termination_reason": reason}
-    )
+    assert result.episode.response is not None
+    assert r.trace_file is None
+    gaps = [gap for gap in r.observations.gaps if gap.code == "trace_unavailable"]
+    assert len(gaps) == 1
+    assert "no traces.jsonl" in gaps[0].detail
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("ending", ["completed", "own-limit", "rejected"])
-async def test_result_the_worker_published_is_the_same_outcome_when_closing_reached_the_deadline(ending: str) -> None:
-    """The worker publishes its result before it closes its clients, so the deadline can pass after the run ended."""
-    published = published_artifact(ending)
-    results = []
-    for timed_out in (False, True):
-        r, s = runner()
-        s.files[r.directory + "/cleanup.json"] = json.dumps(cleanup_receipt(timed_out=timed_out))
-        s.files[r.directory + "/result.json"] = published.model_dump_json()
-        request = payload().request
-        results.append(await r.run(request))
-        assert request.model_cookies == {"model": "new"}
-        assert request.resource_cookies == {"resource": "new"}
-        await r.close()
-    ordinary, at_deadline = results
-    assert at_deadline == ordinary
-    assert at_deadline.termination_reason is published.termination_reason
-    assert at_deadline.episode.response == published.response
-    assert (
-        at_deadline.episode.response.status
-        == {
-            "completed": "completed",
-            "own-limit": "incomplete",
-            "rejected": "failed",
-        }[ending]
-    )
+async def test_unwritable_trace_destination_is_a_gap_not_a_failed_rollout(tmp_path: Path) -> None:
+    r, s = runner()
+    r.artifacts_dir = tmp_path / "not-a-directory"
+    r.artifacts_dir.write_text("occupied")
+    complete_files(r, s)
+    s.files[r.directory + "/traces.jsonl"] = '{"resourceSpans":[]}\n'
+
+    result = await r.run(payload().request)
+
+    assert result.episode.response is not None
+    assert r.trace_file is None
+    gaps = [gap for gap in r.observations.gaps if gap.code == "trace_unavailable"]
+    assert len(gaps) == 1
+    assert "trace persistence failed (NotADirectoryError)" in gaps[0].detail
+    await r.close()

@@ -46,12 +46,13 @@ from nemo_gym.agents import (
     AgentSessionState,
     BaseResponsesAPIAgentConfig,
     Body,
+    SandboxLogsDir,
     SandboxNetworkAccess,
     SandboxSession,
     SimpleResponsesAPIAgent,
+    check_sandbox_access_env,
     resolve_agent_timeout,
     restrict_sandbox_network,
-    shell_assignments,
     stage_skills,
 )
 from nemo_gym.client import apply_rollout_prefix, get_response_json, raise_for_status
@@ -105,7 +106,6 @@ from responses_api_agents.claude_code_agent.sandbox import (
     ClaudeCodeSandboxSession,
     parse_artifact_observations,
     read_artifact_transcripts,
-    unreserved_access_env,
 )
 from responses_api_agents.claude_code_agent.setup_claude_code import ensure_claude_code
 from responses_api_agents.claude_code_agent.system_dependencies import system_dependencies_command
@@ -251,19 +251,7 @@ class ClaudeCodeAgentConfig(BaseResponsesAPIAgentConfig):
     # after Claude Code stops, before the session directory is removed. Point it at a directory the resources
     # server collects, such as /logs/agent for Harbor-format tasks. The sandbox image must provide timeout(1),
     # which ends the copy at its limit.
-    sandbox_logs_dir: str | None = None
-
-    @field_validator("sandbox_logs_dir")
-    @classmethod
-    def _absolute_logs_dir(cls, value: str | None) -> str | None:
-        """Accept an absolute sandbox directory other than ``/`` without a ``..`` part, and return it without a
-        trailing slash."""
-        if value is None:
-            return None
-        path = PurePosixPath(value)
-        if not path.is_absolute() or ".." in path.parts or path == PurePosixPath("/"):
-            raise ValueError("sandbox_logs_dir must be an absolute sandbox directory other than /")
-        return str(path)
+    sandbox_logs_dir: SandboxLogsDir | None = None
 
     @field_validator("extra_env", mode="before")
     @classmethod
@@ -820,20 +808,9 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
             raise AgentSeedRejectedError(
                 "Claude network_access applies only to a sandbox it creates, not a borrowed one"
             )
-        # The activation stages these entries as NAME=VALUE words for env(1). env(1) could take a name that is not a
-        # shell variable name for an option or for an assignment to another variable, and a bash word cannot hold a
-        # NUL character. Each entry is checked alone, so the refusal lists names only: a value can be a credential.
-        invalid = []
-        for name, value in unreserved_access_env(access).items():
-            try:
-                shell_assignments({"access_env": {name: value}})
-            except ValueError:
-                invalid.append(name)
-        if invalid:
-            raise AgentSeedRejectedError(
-                "Claude does not accept SandboxAccess.env entries whose name is not a shell variable name or whose "
-                f"value holds a NUL character: {sorted(invalid)}"
-            )
+        # ANTHROPIC_ and CLAUDE_CODE_ begin the names of Claude Code's own settings, among them the model endpoint and
+        # the credentials.
+        check_sandbox_access_env(access, harness="Claude Code", reserved_prefixes=("ANTHROPIC_", "CLAUDE_CODE_"))
         if owns_sandbox and not self.config.sandbox_provider:
             raise HTTPException(422, "Claude requires sandbox_access or a configured sandbox_provider")
         spec = SandboxSpec(**{"workdir": "/app", **self.config.sandbox_config}) if owns_sandbox else None

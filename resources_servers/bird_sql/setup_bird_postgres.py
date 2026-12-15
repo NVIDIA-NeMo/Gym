@@ -20,6 +20,8 @@ Requires ``psycopg`` and ``pandas``.
 import json
 import logging
 import math
+import re
+import subprocess
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -162,6 +164,25 @@ def check_bird_postgres(databases_dir: Path, reader_dsn: str) -> List[str]:
     return db_ids
 
 
+def check_postgres_loaded(reader_dsn: str) -> List[str]:
+    """Raise unless ``_bird_meta.loaded`` lists at least one db_id. Returns them.
+
+    For data loaded outside this module (a dataset with its own PostgreSQL dumps), where there are no
+    SQLite files to compare against.
+    """
+    with psycopg.connect(reader_dsn) as conn:
+        db_ids = [
+            db_id
+            for (db_id,) in conn.execute(
+                sql.SQL("SELECT db_id FROM {}.loaded ORDER BY db_id").format(sql.Identifier(_META_SCHEMA))
+            )
+        ]
+    if not db_ids:
+        raise RuntimeError("No db_ids recorded in _bird_meta.loaded; load the data first")
+    logger.info("PostgreSQL holds %d loaded db_ids", len(db_ids))
+    return db_ids
+
+
 def ensure_bird_postgres(databases_dir: Path, admin_dsn: str, reader_dsn: str) -> List[str]:
     """Load every ``<db_id>/<db_id>.sqlite`` under ``databases_dir`` into PostgreSQL (idempotent). Returns the db_ids.
 
@@ -191,3 +212,83 @@ def ensure_bird_postgres(databases_dir: Path, admin_dsn: str, reader_dsn: str) -
                 logger.warning("BIRD Postgres load: stored as text: %s", record)
         _ensure_reader_role(conn, reader_dsn, db_ids)
     return db_ids
+
+
+def ensure_meta(conn: psycopg.Connection) -> List[str]:
+    """Create ``_bird_meta.loaded`` if needed and return the recorded db_ids."""
+    meta = sql.Identifier(_META_SCHEMA)
+    conn.execute(sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(meta))
+    conn.execute(
+        sql.SQL(
+            "CREATE TABLE IF NOT EXISTS {}.loaded (db_id TEXT PRIMARY KEY, fallbacks JSONB, loaded_at TIMESTAMPTZ DEFAULT now())"
+        ).format(meta)
+    )
+    # Data loaded from its own dumps leaves the layout NULL: its names are the dump's DDL, not this module's.
+    conn.execute(sql.SQL("ALTER TABLE {}.loaded ADD COLUMN IF NOT EXISTS layout INT").format(meta))
+    return [db_id for (db_id,) in conn.execute(sql.SQL("SELECT db_id FROM {}.loaded ORDER BY db_id").format(meta))]
+
+
+_DUMP_SCHEMA = re.compile(r'^CREATE SCHEMA ("(?:[^"]|"")+"|\S+);$', re.MULTILINE)
+_COPY_START = re.compile(r"^COPY .* FROM stdin;$")
+# Ownership and privileges name the dump's own roles, which don't exist here; the reader role is granted afterwards.
+_OWNER_OR_PRIVILEGE = re.compile(r"^(ALTER .* OWNER TO .*|GRANT .*|REVOKE .*);$")
+_LEAVES_DATABASE = re.compile(r"^(\\c|\\connect|CREATE DATABASE)\b", re.MULTILINE | re.IGNORECASE)
+_HOLD_PUBLIC = "_bird_hold_public"
+
+
+def _unquote(name: str) -> str:
+    return name[1:-1].replace('""', '"') if name.startswith('"') else name
+
+
+def _without_owners_and_privileges(dump: str) -> str:
+    """Drop OWNER TO / GRANT / REVOKE statements, never touching COPY data lines."""
+    out, in_copy = [], False
+    for line in dump.splitlines(keepends=True):
+        text = line.rstrip("\n")
+        if in_copy:
+            in_copy = text != "\\."
+        elif _COPY_START.match(text):
+            in_copy = True
+        elif _OWNER_OR_PRIVILEGE.match(text):
+            continue
+        out.append(line)
+    return "".join(out)
+
+
+def load_pg_dump(conn: psycopg.Connection, psql: List[str], psql_dsn: str, db_id: str, dump: str) -> bool:
+    """Load a plain-format pg_dump into schema ``db_id`` with psql, in one transaction, and record it as loaded.
+
+    For a dataset that ships its own PostgreSQL dumps (see ``postgres_gold``). ``ensure_meta`` must have run. A
+    plain dump needs psql (meta-commands such as ``\\restrict``, ``COPY ... FROM stdin``) and names its own schema
+    with an emptied search_path. A dump that creates schema S is loaded as is and S renamed to ``db_id``; one that
+    writes into ``public`` gets a fresh ``public`` (the existing one is renamed aside and back), which is then
+    renamed. Returns False if psql fails. Its output isn't shown, since an error's context can quote rows.
+    """
+    if _LEAVES_DATABASE.search(dump):
+        raise ValueError(f"{db_id}: the dump switches to or creates a database, which this loader doesn't do")
+    schemas = [_unquote(s) for s in _DUMP_SCHEMA.findall(dump)]
+    if len(schemas) > 1:
+        raise ValueError(f"{db_id}: the dump creates {len(schemas)} schemas; expected at most one")
+    src = schemas[0] if schemas else "public"
+    q = lambda name: sql.Identifier(name).as_string(conn)  # noqa: E731
+    before = [f"DROP SCHEMA IF EXISTS {q(db_id)} CASCADE;"]
+    after = []
+    if src == "public":
+        before.append(f"ALTER SCHEMA public RENAME TO {q(_HOLD_PUBLIC)};")
+        if not schemas:
+            before.append("CREATE SCHEMA public;")
+        after += [f"ALTER SCHEMA public RENAME TO {q(db_id)};", f"ALTER SCHEMA {q(_HOLD_PUBLIC)} RENAME TO public;"]
+    elif src != db_id:
+        after.append(f"ALTER SCHEMA {q(src)} RENAME TO {q(db_id)};")
+    after.append(
+        f"INSERT INTO {q(_META_SCHEMA)}.loaded (db_id, fallbacks) VALUES ({sql.Literal(db_id).as_string(conn)}, '[]')"
+        " ON CONFLICT (db_id) DO UPDATE SET fallbacks = '[]', loaded_at = now();"
+    )
+    script = "\n".join(before) + "\n" + _without_owners_and_privileges(dump) + "\n" + "\n".join(after) + "\n"
+    result = subprocess.run(
+        [*psql, psql_dsn, "-X", "-q", "-v", "ON_ERROR_STOP=1", "--single-transaction", "-f", "-"],
+        input=script,
+        text=True,
+        capture_output=True,
+    )
+    return result.returncode == 0

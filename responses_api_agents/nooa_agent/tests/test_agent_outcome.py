@@ -233,7 +233,7 @@ async def test_reported_rejection_preserves_other_response_metadata(monkeypatch:
         (NOOATerminationReason.INVALID_POLICY_OUTPUT, None),
     ],
 )
-async def test_a_run_ended_by_a_limit_names_the_limit_on_its_response(
+async def test_a_run_ended_by_a_limit_names_the_limit_on_its_incomplete_response(
     monkeypatch: pytest.MonkeyPatch, reason: NOOATerminationReason, expected_kind: str | None
 ) -> None:
     instance, run = agent(monkeypatch)
@@ -242,8 +242,7 @@ async def test_a_run_ended_by_a_limit_names_the_limit_on_its_response(
 
     response = await instance.responses(request, NeMoGymResponseCreateParamsNonStreaming(input="task"))
 
-    # A run stopped at its time limit is a failed response; one that ended on another limit is incomplete.
-    assert response.status == ("failed" if reason is NOOATerminationReason.TIMEOUT_EXCEEDED else "incomplete")
+    assert response.status == "incomplete"
     outcome = (response.metadata or {}).get(AGENT_OUTCOME_METADATA_KEY)
     assert (orjson.loads(outcome) if outcome else None) == ({"failure_kind": expected_kind} if expected_kind else None)
     await close(instance)
