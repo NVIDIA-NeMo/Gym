@@ -210,13 +210,17 @@ def block_shared_storage(source: SettingsSource, block: str) -> bool | None:
     provider = block_provider_name(source, block)
     if provider is None:
         return None
+    if provider == "docker":
+        # Nothing to configure: the provider creates its shared volume on first use (`create.shared_volume`).
+        return True
     return bool(source.select(f"{block}.{provider}.shared_storage.host_path"))
 
 
 def shared_storage(source: SettingsSource) -> bool | None:
-    """Whether the `sandbox:` block's provider configures shared storage (OpenSandbox's `shared_storage.host_path`),
-    for checking Compose named volumes and shared logs binds at prepare. None when the block names no single
-    provider (the adapter then decides at seed)."""
+    """Whether the `sandbox:` block's provider has shared storage, for checking Compose named volumes and shared logs
+    binds at prepare: always on Docker, which keeps it on a named volume of its own, and on another provider whether
+    the block sets OpenSandbox's `shared_storage.host_path`. None when the block names no single provider (the
+    adapter then decides at seed)."""
     return block_shared_storage(source, SANDBOX_BLOCK_KEY)
 
 

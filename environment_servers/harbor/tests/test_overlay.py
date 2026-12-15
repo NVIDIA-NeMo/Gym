@@ -15,6 +15,7 @@ import subprocess
 import pytest
 
 from environment_servers.harbor.overlay import overlay_shell_command, overlay_workdir_command
+from environment_servers.harbor.sandboxes import HELD_CREATE_MARGIN_S, SEED_CREATE_GRACE_S
 from environment_servers.harbor.tests.conftest import (
     COMPOSE_YAML,
     HEALTHCHECK_TOML,
@@ -599,8 +600,9 @@ class TestOverlay:
         )
         server, task, _, _ = self.overlay_server(tmp_path, monkeypatch, toml=toml)
         assert not task.overlay and task.verifier_image is None
-        # No overlay, so no build budget anywhere; the separate verifier adds its own sandbox start.
-        separate_budget = budget - build + ready
+        # No overlay, so no build budget anywhere; the separate verifier adds its own sandbox start, with its create
+        # grace and unwind margin.
+        separate_budget = budget - build + ready + SEED_CREATE_GRACE_S + HELD_CREATE_MARGIN_S
         assert server._task_budget_s(task) == separate_budget
         assert server._sandbox_spec(task, "/app").ttl_s == separate_budget + cleanup + slack
         specs = []
