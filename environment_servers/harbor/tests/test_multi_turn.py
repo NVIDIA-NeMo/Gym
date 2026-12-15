@@ -731,6 +731,32 @@ async def test_a_classified_failure_of_a_continued_turn_ends_the_episode_with_th
     assert server.server_client.activation_headers() == ["1", "2"]
 
 
+async def test_a_spent_key_on_a_continued_turn_stops_the_evaluation_when_the_close_fails_once(tmp_path, monkeypatch):
+    """The close that collects a continued session's evidence does not replace the quota stop when it fails."""
+    server, task, sandbox, _ = multi_turn_server(
+        tmp_path, monkeypatch, THREE_STEPS, {"plan": "a", "build": "b", "check": "c"}, turn_sessions="continue"
+    )
+    server.server_client.continuation_capabilities = CONTINUES
+    budget_exceeded = '{"error":{"message":"Budget has been exceeded!","type":"budget_exceeded","code":"422"}}'
+    spent = agent_response().model_dump(mode="json")
+    spent.update(
+        status="failed",
+        error={"code": "server_error", "message": f"Model HTTP 422: {budget_exceeded}"},
+        metadata={AGENT_OUTCOME_METADATA_KEY: '{"failure_kind":"model_request_error","status_code":422}'},
+    )
+    server.server_client.turn_response = spent
+    server.server_client.fail_with["/v1/agent_sessions/close"] = _http_error(500, "harness close exploded")
+
+    response = await server.run_request(request_for(task))
+
+    failure = response.failure
+    assert (failure.stage, failure.terminal, failure.failure_kind) == ("agent", False, "provider_quota_exhausted")
+    # The failed close, then the final unwind's retry; no later step ran.
+    assert server.server_client.paths().count("/v1/agent_sessions/close") == 2
+    assert server.server_client.activation_headers() == ["1"]
+    assert sandbox.stopped and not server._sandboxes
+
+
 async def test_mean_averages_the_turns_that_produced_a_result(tmp_path, monkeypatch):
     steps = '[[steps]]\nname = "a"\n[[steps]]\nname = "b"\n'
     server, task, sandbox, _ = multi_turn_server(tmp_path, monkeypatch, steps, {"a": "A", "b": "B"})

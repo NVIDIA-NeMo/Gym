@@ -497,3 +497,68 @@ def test_a_strict_run_keeps_the_collections_quota_stop_after_the_saved_answer_pa
     assert raised.value.exit_code == 76 and raised.value.failure_kind == "provider_quota_exhausted"
     assert "quota is exhausted (provider_quota_exhausted)" in str(raised.value)
     assert marker.read_text() == "provider_quota_exhausted\n"
+
+
+def test_a_strict_resume_after_quota_is_restored_keeps_the_spent_attempts_stop(tmp_path, monkeypatch) -> None:
+    """Cap one: task 0 is refused for a spent model key. Once quota is restored, a strict resume scores tasks 1 and 2,
+    and the saved-answer pass keeps the collection's stop, which names the spent attempts and their remedy."""
+    import orjson
+
+    import nemo_gym.rollouts.rollout_collection as collection
+    from tests.unit_tests.rollouts.test_rollout_collection import AsyncMock, FakeResponse, install_fake_server_client
+
+    monkeypatch.setenv("NEMO_GYM_MAX_ROLLOUT_ATTEMPTS", "1")
+    monkeypatch.setattr(collection, "get_global_config_dict", lambda: {})
+    input_fpath = tmp_path / "input.jsonl"
+    input_fpath.write_text(
+        "".join(
+            orjson.dumps(
+                {"responses_create_params": {"input": []}, "agent_ref": {"name": "my_agent"}, "x": i}
+            ).decode()
+            + "\n"
+            for i in range(3)
+        )
+    )
+    output = tmp_path / "rollouts.jsonl"
+    run_config = {
+        "input_jsonl_fpath": str(input_fpath),
+        "output_jsonl_fpath": str(output),
+        "route_failures_to_sidecar": True,
+        "disable_health_check": True,
+        "disable_aggregation": True,
+        "require_complete": True,
+        "num_samples_in_parallel": 1,
+    }
+
+    def strict_run(**overrides) -> None:
+        config = run_config | overrides
+        eval_cli._collect_and_rejudge(
+            RolloutCollectionHelper(), collection.RolloutCollectionConfig(**config), config, output
+        )
+
+    refused = {
+        "_ng_failure_class": "provider_quota_exhausted",
+        "_ng_failure_kind": "provider_quota_exhausted",
+        "_ng_failure_stage": "agent",
+        "_ng_failure_message": "Model HTTP 429: insufficient_quota",
+    }
+    install_fake_server_client(monkeypatch, AsyncMock(return_value=FakeResponse(200, refused)))
+    with pytest.raises(IncompleteEvaluationError, match="quota is exhausted") as stopped:
+        strict_run()
+    assert stopped.value.exit_code == 76 and stopped.value.failure_kind == "provider_quota_exhausted"
+
+    dispatched = []
+
+    async def restored(**kwargs):
+        dispatched.append(kwargs["json"]["x"])
+        return FakeResponse(200, {"reward": 1.0, "response": {}})
+
+    install_fake_server_client(monkeypatch, AsyncMock(side_effect=restored))
+    with pytest.raises(IncompleteEvaluationError) as resumed:
+        strict_run(resume_from_cache=True)
+
+    assert sorted(dispatched) == [1, 2]
+    # Exit 76 without the quota kind: the chain stops, but does not read it as a quota stop.
+    assert resumed.value.exit_code == 76 and resumed.value.failure_kind is None
+    assert "1 rollout(s) the model provider refused" in str(resumed.value)
+    assert "gym eval resubmit --recover --extend-attempts 1" in str(resumed.value)

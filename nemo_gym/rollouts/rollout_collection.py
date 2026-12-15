@@ -2156,6 +2156,11 @@ def _quota_exhausted_stop(failures: Iterable[Mapping[str, Any]]) -> IncompleteEv
     )
 
 
+class _SpentAttemptsStop(IncompleteEvaluationError):
+    """The stop when only rollouts the model provider refused for a spent quota remain and each used every attempt.
+    It has no failure kind: restoring the quota alone does not continue the run."""
+
+
 def _saved_quota_stop(store: RolloutStore) -> IncompleteEvaluationError | None:
     """The quota stop of a run that got no quota refusal itself, read from the failures it resumed with.
 
@@ -2172,7 +2177,7 @@ def _saved_quota_stop(store: RolloutStore) -> IncompleteEvaluationError | None:
             remaining.append(row)
     if remaining or not spent:
         return _quota_exhausted_stop(remaining)
-    return IncompleteEvaluationError(
+    return _SpentAttemptsStop(
         f"EVAL STOPPED: {spent} rollout(s) the model provider refused for a spent quota ({PROVIDER_QUOTA_EXHAUSTED}) "
         f"used every attempt (max_rollout_attempts={store.attempt_cap}), so a resume runs nothing for them. "
         "Once quota is restored, continue with gym eval resubmit --recover --extend-attempts 1.",

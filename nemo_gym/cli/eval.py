@@ -922,9 +922,13 @@ def _settled_rejection(output: Path, rejected: BaseException) -> BaseException:
     continues with gym eval resubmit --recover.
     """
     from nemo_gym.rollouts import IncompleteEvaluationError, RolloutStore
+    from nemo_gym.rollouts.rollout_collection import _SpentAttemptsStop
     from nemo_gym.rollouts.rollout_recovery import unsettled_masked_note
 
     if getattr(rejected, "exit_code", None) == 76 and getattr(rejected, "failure_kind", None) in _PROVIDER_STOP_KINDS:
+        return rejected
+    # The spent-attempts stop has no failure kind on purpose: a job chain must not read it as a quota stop.
+    if isinstance(rejected, _SpentAttemptsStop):
         return rejected
     try:
         store = RolloutStore.read(output, import_legacy=False)

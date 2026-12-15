@@ -1344,7 +1344,7 @@ class HarborEnvironmentServer(
     ) -> None:
         """Close the session so the harness lets go of the sandbox; its observations and trajectory land on the
         handle. A close that times out is tolerated (the final unwind retries it); any other failure is a staged
-        cleanup failure."""
+        cleanup failure, unless ``partial_response`` reports a spent key, whose quota stop the caller raises."""
         try:
             await handle.cleanup.close()
         except TimeoutError as error:
@@ -1356,11 +1356,17 @@ class HarborEnvironmentServer(
             # The episode is done with the session: the final unwind, not a second close here, retries it.
             handle.closed = True
         except Exception as error:
-            raise dependency_failure(
-                error,
-                stage="cleanup",
-                partial_response=partial_response,
-            ) from error
+            if partial_response is None or not agent_outcome_quota_exhausted(partial_response):
+                raise dependency_failure(
+                    error,
+                    stage="cleanup",
+                    partial_response=partial_response,
+                ) from error
+            # The caller's routing of the reply raises the quota stop, as after a clean close.
+            # The final unwind retries the close.
+            LOGGER.warning(
+                f"{task.task_id}: agent session close failed; the episode still fails on its spent key: {error}"
+            )
 
     async def _close_before_failure(
         self,

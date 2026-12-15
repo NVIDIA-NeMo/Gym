@@ -7,6 +7,7 @@ import subprocess
 from copy import deepcopy
 
 import pytest
+from pydantic import ValidationError
 
 from nemo_gym.agents.agent_outcome import AGENT_OUTCOME_METADATA_KEY, AgentOutcome
 from nemo_gym.config.config_types import ConfigError
@@ -21,6 +22,16 @@ from nemo_gym.eval.recovery.planner import decide_from_collected
 from nemo_gym.rollouts.rollout_records import logical_rollout_id
 from nemo_gym.rollouts.rollout_recovery import RunManifest
 from nemo_gym.rollouts.rollout_store import RolloutStore
+
+
+# Saved error codes the run host's AgentOutcome rejects: none, a text value, three, a non-string one and free text.
+REJECTED_ERROR_CODES = {
+    "empty_error_codes": [],
+    "text_error_codes": "server_error",
+    "three_error_codes": ["server_error", "insufficient_quota", "budget_exceeded"],
+    "non_string_error_code": [503],
+    "free_text_error_code": ["Server error"],
+}
 
 
 def _failure(case):
@@ -94,6 +105,14 @@ def _failure(case):
         response["metadata"][AGENT_OUTCOME_METADATA_KEY] = AgentOutcome(
             failure_kind="model_request_error", status_code=503, error_codes=("server_error",)
         ).model_dump_json(exclude_none=True)
+    elif case == "two_error_codes":
+        response["metadata"][AGENT_OUTCOME_METADATA_KEY] = AgentOutcome(
+            failure_kind="model_request_error", status_code=503, error_codes=("server_error", "service_unavailable")
+        ).model_dump_json()
+    elif case in REJECTED_ERROR_CODES:
+        response["metadata"][AGENT_OUTCOME_METADATA_KEY] = json.dumps(
+            {"failure_kind": "model_request_error", "status_code": 503, "error_codes": REJECTED_ERROR_CODES[case]}
+        )
     elif case == "extra_metadata":
         response["metadata"][AGENT_OUTCOME_METADATA_KEY] = (
             '{"failure_kind":"model_request_error","status_code":503,"private":"must not leave host"}'
@@ -118,6 +137,7 @@ def _failure(case):
     [
         "503",
         "error_codes",
+        "two_error_codes",
         "exhausted",
         "timeout",
         "recovered_only",
@@ -134,6 +154,7 @@ def _failure(case):
         "wrong_status",
         "malformed",
         "extra_metadata",
+        *REJECTED_ERROR_CODES,
         "unknown_delivery",
         "cleanup",
         "invalid_selected",
@@ -171,10 +192,24 @@ def test_final_agent_outcome_through_store_and_stdlib_collector(tmp_path, case):
     before = {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in tmp_path.rglob("*") if p.is_file()}
     raw = subprocess.check_output(["/usr/bin/python3", "-I", "-S", "-c", COLLECT_SCRIPT, str(tmp_path)], text=True)
     assert "must stay on host" not in raw and "must not leave host" not in raw
+    if case in ("error_codes", "two_error_codes", *REJECTED_ERROR_CODES):
+        exported = json.loads(raw)["failures"][0]["_ng_failure_partial_response"]["metadata"]
+        if case in REJECTED_ERROR_CODES:
+            # The run host's AgentOutcome rejects these codes, so no outcome leaves the host for recovery to read.
+            saved = _failure(case)["_ng_failure_partial_response"]["metadata"][AGENT_OUTCOME_METADATA_KEY]
+            with pytest.raises(ValidationError):
+                AgentOutcome.model_validate_json(saved)
+            assert exported == {AGENT_OUTCOME_METADATA_KEY: None}
+        else:
+            # Valid codes stay on the host: recovery reads the classification alone.
+            assert json.loads(exported[AGENT_OUTCOME_METADATA_KEY]) == {
+                "failure_kind": "model_request_error",
+                "status_code": 503,
+            }
     collected = select_managed_evidence(CollectedEvidence.model_validate_json(raw), tmp_path)
     assert collected.managed_reader_error is None
     decision = decide_from_collected(collected, max_infra_retries=2, max_walltime_s=None, live_job=False)
-    retryable = case in ("503", "error_codes")  # the outcome's error codes do not change its classification
+    retryable = case in ("503", "error_codes", "two_error_codes")  # error codes do not change the classification
     assert decision.action.value == ("resubmit" if retryable else "stop")
     assert decision.evidence[0].attempts == (3 if case == "exhausted" else 0 if case == "terminal" else 1)
     assert decision.evidence[0].failure_id is None or case == "invalid_selected"
