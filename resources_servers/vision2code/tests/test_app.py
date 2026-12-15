@@ -937,3 +937,23 @@ async def test_sandbox_resources_reject_unknown_names(setup):
     renderer.return_value = RenderResult(status="code_error")
     await server.verify(body)
     assert renderer.call_args.kwargs["resources"] == app.SandboxResources(cpu=2, memory_mib=4096)
+
+
+@pytest.mark.parametrize(
+    "resources, field",
+    [({"cpu": [2]}, "cpu"), ({"memory_mib": {"size": 1}}, "memory_mib"), ({"gpu": "two"}, "gpu")],
+)
+def test_sandbox_resource_value_errors_name_the_field(setup, resources, field):
+    # The name check converts no values, so Pydantic reports a bad value with its field.
+    server, _, _, _ = setup
+    with pytest.raises(ValidationError, match=rf"sandbox_resources\.{field}\b"):
+        app.Vision2CodeConfig.model_validate({**server.config.model_dump(), "sandbox_resources": resources})
+
+
+def test_sandbox_resource_values_keep_pydantic_conversion(setup):
+    server, _, _, _ = setup
+    resources = {"cpu": "0.5", "memory_mib": "4096.0", "disk_gib": 8, "gpu": 1, "gpu_type": "any"}
+    config = app.Vision2CodeConfig.model_validate({**server.config.model_dump(), "sandbox_resources": resources})
+    assert config.sandbox_resources == app.SandboxResources(
+        cpu=0.5, memory_mib=4096, disk_gib=8, gpu=1, gpu_type="any"
+    )

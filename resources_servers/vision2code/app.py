@@ -103,8 +103,9 @@ class Vision2CodeConfig(BaseResourcesServerConfig):
     @classmethod
     def check_resource_names(cls, value: Any) -> Any:
         # Pydantic drops unknown keys of a dataclass, so a misspelled limit such as memory_mb is lost without this.
+        # Check the names only. Pydantic checks the values and names the field in its error.
         if isinstance(value, Mapping):
-            SandboxResources.from_mapping(value)
+            SandboxResources.from_mapping(dict.fromkeys(value))
         return value
 
     @model_validator(mode="after")

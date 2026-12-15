@@ -71,9 +71,9 @@ To render off the worker, the worker needs neither Enroot nor the `.sqsh` file. 
 [the OpenSandbox provider config](../../nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml)
 to `config_paths`, set `sandbox_provider: sandbox`, and set `sandbox_image` to the same
 image pushed to a registry that the sandbox service can pull (`linux/amd64` for most
-deployments). Each attempt then gets its own remote sandbox with `sandbox_resources`
-(`cpu: 1` and `memory_mib: 4096` by default, and other names are refused) and a deny-all
-egress policy.
+deployments). Each attempt then gets its own remote sandbox with a deny-all egress policy
+and the limits in `sandbox_resources`. It takes `cpu`, `memory_mib`, `disk_gib`, `gpu` and
+`gpu_type`, with `cpu: 1` and `memory_mib: 4096` by default, and it refuses unknown names.
 The program runs as `nobody` in a `/workspace` it owns. A root process then copies the
 output into a private directory, in one read, before it is checked and downloaded. Other
 providers are refused, because they cannot give the program the same isolation.
