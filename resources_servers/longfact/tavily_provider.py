@@ -18,7 +18,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
-from typing import Any, AsyncIterator, Callable, Literal
+from typing import Any, AsyncIterator, BinaryIO, Callable, Literal
 
 from resources_servers.tavily_search.app import TavilySearchAIOHTTPClient
 
@@ -463,19 +463,33 @@ class TavilyProvider:
 
     @asynccontextmanager
     async def _cache_lock(self, path: Path) -> AsyncIterator[None]:
-        lock_path = self._lock_path(path)
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-        stream = lock_path.open("a+b")
+        # Lock-file setup and release run in worker threads, so a stalled shared filesystem cannot block the loop.
+        # Setup hands its file back through `opened`, so a setup cancelled mid-open still closes the file.
+        opened: list[BinaryIO] = []
+        locked = False
         try:
+            await self._cache_io(self._open_lock_file, self._lock_path(path), opened)
             # Poll a non-blocking lock on the event loop: blocked waiters in executor threads could
             # take every thread and leave none for the holders' release.
             delay = 0.005
-            while not self._try_lock(stream.fileno()):
+            while not self._try_lock(opened[0].fileno()):
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, 0.2)
-            try:
-                yield
-            finally:
+            locked = True
+            yield
+        finally:
+            if opened:
+                await self._cache_io(self._release_lock_file, opened[0], locked=locked)
+
+    @staticmethod
+    def _open_lock_file(lock_path: Path, opened: list[BinaryIO]) -> None:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        opened.append(lock_path.open("a+b"))
+
+    @staticmethod
+    def _release_lock_file(stream: BinaryIO, *, locked: bool) -> None:
+        try:
+            if locked:
                 fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
         finally:
             stream.close()

@@ -297,7 +297,7 @@ async def test_identical_concurrent_requests_are_coalesced(tmp_path):
     assert provider.cache_stats["effective_hit_rate"] == pytest.approx(11 / 12)
 
 
-@pytest.mark.parametrize("filesystem_operation", ["read", "publish", "quarantine"])
+@pytest.mark.parametrize("filesystem_operation", ["read", "publish", "quarantine", "lock_setup", "lock_release"])
 @pytest.mark.asyncio
 async def test_slow_cache_filesystem_allows_event_loop_progress(tmp_path, monkeypatch, filesystem_operation):
     client = FakeTavilyClient()
@@ -305,7 +305,7 @@ async def test_slow_cache_filesystem_allows_event_loop_progress(tmp_path, monkey
     query = "slow filesystem"
     await writer.search(query)
     cache_path = next(tmp_path.glob("search-*.json"))
-    if filesystem_operation == "publish":
+    if filesystem_operation in ("publish", "lock_setup", "lock_release"):
         cache_path.unlink()
     elif filesystem_operation == "quarantine":
         cache_path.write_text("invalid json", encoding="utf-8")
@@ -335,7 +335,7 @@ async def test_slow_cache_filesystem_allows_event_loop_progress(tmp_path, monkey
             return original_fsync(fileno)
 
         monkeypatch.setattr(os, "fsync", fsync)
-    else:
+    elif filesystem_operation == "quarantine":
         original_replace = os.replace
 
         def replace(source, target):
@@ -344,6 +344,24 @@ async def test_slow_cache_filesystem_allows_event_loop_progress(tmp_path, monkey
             return original_replace(source, target)
 
         monkeypatch.setattr(os, "replace", replace)
+    elif filesystem_operation == "lock_setup":
+        original_open = Path.open
+
+        def open_lock(path, *args, **kwargs):
+            if path.parent.name == ".locks":
+                slow_filesystem()
+            return original_open(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "open", open_lock)
+    else:
+        original_flock = fcntl.flock
+
+        def flock(fileno, operation):
+            if operation == fcntl.LOCK_UN:
+                slow_filesystem()
+            return original_flock(fileno, operation)
+
+        monkeypatch.setattr(fcntl, "flock", flock)
 
     async def observe_progress():
         while not io_started.is_set():
@@ -782,10 +800,14 @@ async def test_read_write_refreshes_unchecksummed_version_one_entry(tmp_path):
 def test_cache_lock_waiters_do_not_use_executor_threads(tmp_path, monkeypatch):
     from resources_servers.longfact import tavily_provider
 
-    def no_threads(*_args, **_kwargs):
-        raise AssertionError("cache locks must not run in executor threads")
+    to_thread = tavily_provider.asyncio.to_thread
+    offloaded = []
 
-    monkeypatch.setattr(tavily_provider.asyncio, "to_thread", no_threads)
+    def record(function, /, *args, **kwargs):
+        offloaded.append(function.__name__)
+        return to_thread(function, *args, **kwargs)
+
+    monkeypatch.setattr(tavily_provider.asyncio, "to_thread", record)
     provider = TavilyProvider(
         api_key="unused",
         search_depth="basic",
@@ -811,6 +833,48 @@ def test_cache_lock_waiters_do_not_use_executor_threads(tmp_path, monkeypatch):
     asyncio.run(main())
 
     assert order in (["a-in", "a-out", "b-in", "b-out"], ["b-in", "b-out", "a-in", "a-out"])
+    # Only lock-file setup and release leave the event loop; waiting for the lock never does.
+    assert sorted(offloaded) == ["_open_lock_file"] * 2 + ["_release_lock_file"] * 2
+
+
+@pytest.mark.asyncio
+async def test_cancelled_cache_lock_setup_closes_the_lock_file(tmp_path, monkeypatch):
+    provider = _cache_provider(tmp_path / "cache")
+    opening = threading.Event()
+    finish_open = threading.Event()
+    streams = []
+    original_open = Path.open
+
+    def open_lock(path, *args, **kwargs):
+        stream = original_open(path, *args, **kwargs)
+        if path.parent.name == ".locks":
+            streams.append(stream)
+            opening.set()
+            finish_open.wait(timeout=5)
+        return stream
+
+    monkeypatch.setattr(Path, "open", open_lock)
+
+    async def hold():
+        async with provider._cache_lock(tmp_path / "cache" / "entry.json"):
+            raise AssertionError("a cancelled setup must not take the lock")
+
+    async def wait_for_open():
+        while not opening.is_set():
+            await asyncio.sleep(0.001)
+
+    task = asyncio.create_task(hold())
+    try:
+        await asyncio.wait_for(wait_for_open(), timeout=5)
+        task.cancel()
+        await asyncio.sleep(0)
+    finally:
+        finish_open.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=5)
+
+    assert len(streams) == 1
+    assert streams[0].closed
 
 
 def _cache_provider(cache_dir, mode="read_write"):
