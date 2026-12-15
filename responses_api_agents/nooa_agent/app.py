@@ -104,6 +104,8 @@ from nemo_gym.trajectory import (
 
 
 _COMMIT = r"^[0-9a-f]{40}$"
+# A distribution name as Python packaging defines it.
+_DISTRIBUTION_NAME = re.compile(r"[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?")
 NOOA_REPOSITORY = "https://github.com/NVIDIA-NeMo/labs-OO-Agents"
 
 
@@ -120,8 +122,10 @@ class AgentSource(BaseModel):
 
     repository: str
     commit: str = Field(pattern=_COMMIT)
-    # Folders of the repository that hold a Python package (a pyproject.toml) to install; "" is its root.
-    packages: tuple[str, ...] = ()
+    # Python packages of the repository to install, as distribution name -> the folder that holds its
+    # pyproject.toml; "" is the repository's root. The name is the one the package declares: a requirement
+    # that installs from a repository has to name what it installs.
+    packages: dict[str, str] = Field(default_factory=dict)
     # Folders of the repository that are put on the import path as they are; "" is its root.
     import_paths: tuple[str, ...] = ()
 
@@ -129,9 +133,12 @@ class AgentSource(BaseModel):
     def _names_something(self) -> "AgentSource":
         if not self.packages and not self.import_paths:
             raise ValueError("an agent source names `packages` to install, `import_paths` to import from, or both")
-        for folder in (*self.packages, *self.import_paths):
+        for folder in (*self.packages.values(), *self.import_paths):
             if folder.startswith("/") or ".." in Path(folder).parts:
                 raise ValueError(f"{folder!r} must be a folder inside the repository")
+        for name in self.packages:
+            if not _DISTRIBUTION_NAME.fullmatch(name):
+                raise ValueError(f"{name!r} is not a Python distribution name")
         return self
 
 
@@ -1179,7 +1186,10 @@ def source_requirements(nooa: NOOASource | None, agents: tuple[AgentSource, ...]
         ]
     for source in agents:
         base = f"git+{source.repository}@{source.commit}"
-        requirements += [base + (f"#subdirectory={folder}" if folder else "") for folder in source.packages]
+        requirements += [
+            f"{name} @ {base}" + (f"#subdirectory={folder}" if folder else "")
+            for name, folder in source.packages.items()
+        ]
     return tuple(requirements)
 
 

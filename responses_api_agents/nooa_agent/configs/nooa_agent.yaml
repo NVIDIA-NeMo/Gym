@@ -31,7 +31,7 @@ nooa_agent:
       runtime_python: null
       # Sandboxed mode: another NOOA commit, and other repositories that hold the agent (see the README).
       nooa_source: null           # {commit: <40 hex>} or {repository: <url>, commit: <40 hex>}
-      agent_sources: []           # [{repository: <url>, commit: <40 hex>, packages: [...], import_paths: [...]}]
+      agent_sources: []           # [{repository: <url>, commit: <40 hex>, packages: {<name>: <folder>}, import_paths: [...]}]
       runtime_constraints: null   # requirement lines that pin the sandbox environment of such a run
       timeout: 21420              # the agent's time for one task, in seconds
       close_timeout: 30

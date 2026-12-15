@@ -15,15 +15,17 @@ from types import SimpleNamespace
 import pytest
 from fastapi import HTTPException
 from nooa_bench.gym import GymEpisode
+from packaging.requirements import Requirement
 from pydantic import ValidationError
 
+from nemo_gym.agents.utils.sandbox_python import _source_built
 from nemo_gym.config import ModelServerRef
 from responses_api_agents.nooa_agent import app as app_module
 from responses_api_agents.nooa_agent.app import (
     AgentSource,
-    NOOASource,
     NOOAAgent,
     NOOAAgentConfig,
+    NOOASource,
     checkout,
     nooa_runtime,
     read_episode,
@@ -69,12 +71,19 @@ def test_a_nooa_commit_installs_every_nooa_package_from_that_commit():
 
 
 def test_an_agent_repository_is_installed_next_to_nooa_at_its_own_commit():
-    agents = (AgentSource(repository=AGENT_REPOSITORY, commit=OTHER_COMMIT, packages=("", "tools/extra")),)
+    agents = (
+        AgentSource(
+            repository=AGENT_REPOSITORY, commit=OTHER_COMMIT, packages={"my-agents": "", "extra-tools": "tools/extra"}
+        ),
+    )
     requirements = source_requirements(NOOASource(commit=NOOA_COMMIT), agents)
     assert requirements[-2:] == (
-        f"git+{AGENT_REPOSITORY}@{OTHER_COMMIT}",
-        f"git+{AGENT_REPOSITORY}@{OTHER_COMMIT}#subdirectory=tools/extra",
+        f"my-agents @ git+{AGENT_REPOSITORY}@{OTHER_COMMIT}",
+        f"extra-tools @ git+{AGENT_REPOSITORY}@{OTHER_COMMIT}#subdirectory=tools/extra",
     )
+    # The runtime builder reads every requirement as a named one; a bare Git reference is not one.
+    assert [Requirement(requirement).name for requirement in requirements[-2:]] == ["my-agents", "extra-tools"]
+    assert _source_built(requirements[-2:]) == ["my-agents", "extra-tools"]
     # Without a NOOA commit the NOOA packages are this server's own, and the agent's still follow.
     assert source_requirements(None, agents)[-2:] == requirements[-2:]
     assert not any(NOOA_COMMIT in requirement for requirement in source_requirements(None, agents))
@@ -112,8 +121,16 @@ def test_a_chosen_commit_gets_a_runtime_of_its_own_that_does_not_take_this_serve
             "inside the repository",
         ),
         (
-            {"agent_sources": [{"repository": AGENT_REPOSITORY, "commit": OTHER_COMMIT, "packages": ["/etc"]}]},
+            {"agent_sources": [{"repository": AGENT_REPOSITORY, "commit": OTHER_COMMIT, "packages": {"x": "/etc"}}]},
             "inside the repository",
+        ),
+        (
+            {
+                "agent_sources": [
+                    {"repository": AGENT_REPOSITORY, "commit": OTHER_COMMIT, "packages": {"not a name": ""}}
+                ]
+            },
+            "distribution name",
         ),
     ],
 )
@@ -188,7 +205,7 @@ class _LocalSandbox:
 async def test_import_paths_are_copied_into_the_sandbox_without_the_repositorys_history(agent_repository, tmp_path):
     repository, _, second = agent_repository
     sources = (
-        AgentSource(repository=str(repository), commit=second, packages=("",)),  # installed, nothing to copy
+        AgentSource(repository=str(repository), commit=second, packages={"loose-agent": ""}),  # installed, not copied
         AgentSource(repository=str(repository), commit=second, import_paths=("src", "")),
     )
     directory = tmp_path / "session" / "sources"
@@ -216,7 +233,9 @@ async def test_an_import_folder_that_links_outside_the_repository_is_refused(tmp
     (repository / "src").symlink_to(outside, target_is_directory=True)
     _git(repository, "add", "src")
     _git(repository, "commit", "-q", "-m", "a folder that is a link")
-    source = AgentSource(repository=str(repository), commit=_git(repository, "rev-parse", "HEAD"), import_paths=("src",))
+    source = AgentSource(
+        repository=str(repository), commit=_git(repository, "rev-parse", "HEAD"), import_paths=("src",)
+    )
     directory = tmp_path / "session" / "sources"
 
     with pytest.raises(HTTPException) as refused:

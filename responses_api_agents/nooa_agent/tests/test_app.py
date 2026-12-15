@@ -719,9 +719,7 @@ def test_responses_fences_closing_sessions_and_foreign_retries(monkeypatch):
     state = _sandboxed_state(_Session(_Sandbox()))
     monkeypatch.setattr(NOOAAgent, "_agent_session_id_from_request", lambda self, request: "s")
     monkeypatch.setattr(NOOAAgent, "_require_agent_session", lambda self, session_id: state)
-    monkeypatch.setattr(
-        NOOAAgent, "url_path_for_request", lambda self, path, request: "/ng-rollout/r-0/v1/responses"
-    )
+    monkeypatch.setattr(NOOAAgent, "url_path_for_request", lambda self, path, request: "/ng-rollout/r-0/v1/responses")
     request = type("Req", (), {"path_params": {"rollout_id": "r-0"}})()
 
     async def never(*args, **kwargs):
@@ -756,9 +754,7 @@ def test_media_inputs_config_is_validated():
     }
     base = {**base, **POLICY_MODEL}
     assert app_module.NOOAAgentConfig.model_validate(base).media_inputs == ()
-    assert app_module.NOOAAgentConfig.model_validate({**base, "media_inputs": ["image"]}).media_inputs == (
-        "image",
-    )
+    assert app_module.NOOAAgentConfig.model_validate({**base, "media_inputs": ["image"]}).media_inputs == ("image",)
     with pytest.raises(Exception, match="gif"):
         app_module.NOOAAgentConfig.model_validate({**base, "media_inputs": ["gif"]})
 

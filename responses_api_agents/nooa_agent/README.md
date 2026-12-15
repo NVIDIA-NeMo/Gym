@@ -45,7 +45,7 @@ nooa_source: {commit: 0123456789abcdef0123456789abcdef01234567}
 agent_sources:
   - repository: https://github.com/example/my-agents
     commit: 89abcdef0123456789abcdef0123456789abcdef
-    packages: [""]              # folders with a pyproject.toml to install; "" is the repository root
+    packages: {my-agents: ""}   # distribution name: folder with its pyproject.toml; "" is the repository root
     import_paths: [experiments]  # folders put on the import path as they are (loose files)
 agent: my_agents.solver:Solver
 ```
