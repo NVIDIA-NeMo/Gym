@@ -48,6 +48,7 @@ from nemo_gym.orchestration.executors.slurm.resume_script import (
     _walltime_to_seconds,
     render_resume_epilogue,
     render_resume_prologue,
+    sacct_with_restarts,
 )
 
 
@@ -128,22 +129,36 @@ def test_rendered_prologue_is_valid_bash(resume, tmp_path):
 # ---------------------------------------------------------------------------
 
 _FAKE_SACCT = """#!/bin/bash
+# FAKE_SACCT_NO_RESTARTS: a Slurm 23.02 sacct, which has no Restarts field and rejects any query that names it.
+if [[ "$1" == --helpformat ]]; then
+    echo "AllocNodes AllocTRES ElapsedRaw End ExitCode JobIDRaw NNodes NodeList"
+    if [[ -n "${FAKE_SACCT_NO_RESTARTS:-}" ]]; then echo "Start State"; else echo "Restarts Start State"; fi
+    exit 0
+fi
+if [[ -n "${FAKE_SACCT_NO_RESTARTS:-}" && "$*" == *Restarts* ]]; then
+    echo 'sacct: error: Invalid field requested: "Restarts"' >&2
+    exit 1
+fi
+# Without Restarts in the query, a record file's rows come without their last (Restarts) column.
+_records() {
+    if [[ "$*" == *Restarts* ]]; then cat "$1" 2>/dev/null; else sed 's/|[^|]*$//' "$1" 2>/dev/null; fi
+}
 # The allocation query reads the scheduler's allocation records from the allocations file, or fails.
 if [[ "$*" == *AllocTRES* ]]; then
     echo "${SLURM_TIME_FORMAT:-} $*" >> "$FAKE_LOG_DIR/allocation_calls"
     [[ -z "${FAKE_ALLOCATIONS_FAIL:-}" ]] || exit 1
     [[ -z "${FAKE_ALLOCATIONS_STALL:-}" ]] || exec /bin/sleep 60
-    cat "$FAKE_LOG_DIR/allocations" 2>/dev/null
+    _records "$FAKE_LOG_DIR/allocations" "$*"
     exit 0
 fi
 echo call >> "$FAKE_LOG_DIR/sacct_calls"
 # The node dies under the job: kill the job's shell, found by its script path (never the test runner).
 if [[ -n "${FAKE_SACCT_KILLS_JOB:-}" ]]; then pkill -KILL -f "$FAKE_LOG_DIR/job.sh"; exit 1; fi
 # A chain query (a sentinel waiting on a requeued chain) reads chain_accounting.<poll>, else chain_accounting.
-if [[ "$*" == *Restarts* ]]; then
+if [[ "$*" == *JobIDRaw,State,ElapsedRaw* ]]; then
     _poll=$(( $(cat "$FAKE_LOG_DIR/chain_polls" 2>/dev/null || echo 0) + 1 )); echo "$_poll" > "$FAKE_LOG_DIR/chain_polls"
-    if [[ -e "$FAKE_LOG_DIR/chain_accounting.$_poll" ]]; then cat "$FAKE_LOG_DIR/chain_accounting.$_poll"
-    else cat "$FAKE_LOG_DIR/chain_accounting" 2>/dev/null; fi
+    if [[ -e "$FAKE_LOG_DIR/chain_accounting.$_poll" ]]; then _records "$FAKE_LOG_DIR/chain_accounting.$_poll" "$*"
+    else _records "$FAKE_LOG_DIR/chain_accounting" "$*"; fi
     exit 0
 fi
 if [[ -n "${FAKE_FOLLOWUP:-}" && " $* " == *" -j ${FAKE_FOLLOWUP} "* ]]; then echo "${FAKE_FOLLOWUP_ELAPSED:-}"; exit 0; fi
@@ -2176,6 +2191,89 @@ def test_a_segment_records_each_ended_allocation_incarnation_once(tmp_path):
     again = _run_prologue(tmp_path, ResumeConfig(), "PREEMPTED")
     assert again.returncode == 0, again.stdout + again.stderr
     assert len(_allocations(tmp_path)) == 3
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not installed")
+def test_a_sacct_without_the_restarts_field_still_records_each_incarnation(tmp_path):
+    # Slurm 23.02's sacct rejects a query naming Restarts (NVBug 7246740): the allocations are read without it and
+    # each job's incarnations are numbered in the order sacct -D lists them, so the rows are the same as with it.
+    (tmp_path / ".gym_job_chain").write_text("100\n")
+    (tmp_path / ".gym_followup_queued.100").write_text("150\n")
+    (tmp_path / "allocations").write_text(
+        f"100|NODE_FAIL|1000|1300|300|2|node[01-02]|{_GPU_TRES}|0\n"
+        f"100|PREEMPTED|1400|1600|200|2|node[03-04]|{_GPU_TRES}|1\n"
+        "150|CANCELLED by 42|None|1650|0|1|None assigned||0\n"
+    )
+
+    result = _run_prologue(tmp_path, ResumeConfig(), "PREEMPTED", extra_env={"FAKE_SACCT_NO_RESTARTS": "1"})
+
+    assert result.returncode == 0 and "REACHED_WORK" in result.stdout, result.stdout + result.stderr
+    assert "is unavailable" not in result.stdout
+    [call] = (tmp_path / "allocation_calls").read_text().splitlines()
+    assert call == f"%s -D -X -P -n -j 100,150,200,999 --format={JOB_ALLOCATIONS_FORMAT.removesuffix(',Restarts')}"
+    rows = _allocations(tmp_path)
+    assert [(row["job_id"], row["restarts"], row["state"], row["ended"]) for row in rows] == [
+        ("100", 0, "NODE_FAIL", True),
+        ("100", 1, "PREEMPTED", True),
+        ("150", 0, "CANCELLED", True),
+    ]
+
+
+_SACCT_ROWS = "100|COMPLETED|30|0\n100|PREEMPTED|60|1\n101|RUNNING|5|0\n"
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not installed")
+@pytest.mark.parametrize("has_restarts", [True, False], ids=["sacct-with-restarts", "slurm-23.02"])
+def test_sacct_with_restarts_gives_the_same_rows_with_or_without_the_field(tmp_path, has_restarts):
+    (tmp_path / "rows").write_text(_SACCT_ROWS)
+    sacct = tmp_path / "sacct"
+    sacct.write_text(
+        "#!/bin/bash\n"
+        f'if [[ "$1" == --helpformat ]]; then echo "JobIDRaw State ElapsedRaw{" Restarts" if has_restarts else ""}"; exit 0; fi\n'
+        'echo "$*" >> "$(dirname "$0")/calls"\n'
+        'if [[ "$*" == *Restarts* ]]; then\n'
+        f'  {"cat" if has_restarts else "echo sacct: error: Invalid field requested: Restarts >&2; exit 1; #"} "$(dirname "$0")/rows"\n'
+        'else sed "s/|[^|]*$//" "$(dirname "$0")/rows"; fi\n'
+    )
+    sacct.chmod(0o755)
+
+    command = sacct_with_restarts("100,101", "JobIDRaw,State,ElapsedRaw,Restarts")
+    result = subprocess.run(
+        ["bash", "-c", command],
+        env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"},
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == _SACCT_ROWS
+    [call] = (tmp_path / "calls").read_text().splitlines()
+    assert call.endswith("ElapsedRaw,Restarts" if has_restarts else "ElapsedRaw")
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not installed")
+@pytest.mark.parametrize("helpformat", ["JobIDRaw State Restarts", "JobIDRaw State"])
+def test_sacct_with_restarts_fails_when_sacct_fails(tmp_path, helpformat):
+    sacct = tmp_path / "sacct"
+    sacct.write_text(f'#!/bin/bash\n[[ "$1" != --helpformat ]] || {{ echo "{helpformat}"; exit 0; }}\nexit 1\n')
+    sacct.chmod(0o755)
+
+    command = sacct_with_restarts("100", "JobIDRaw,State,Restarts")
+    result = subprocess.run(
+        ["bash", "-c", command],
+        env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"},
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+
+    assert result.returncode != 0
+
+
+def test_sacct_with_restarts_needs_fields_ending_in_restarts():
+    with pytest.raises(ValueError, match="do not end in Restarts"):
+        sacct_with_restarts("100", "JobIDRaw,State")
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash not installed")

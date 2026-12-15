@@ -38,6 +38,7 @@ from nemo_gym.orchestration.executors.otel import (
 from nemo_gym.orchestration.executors.slurm.resume_script import (
     RESUBMIT_LOCK_NAME,
     _walltime_to_seconds,
+    sacct_with_restarts,
 )
 
 
@@ -129,7 +130,7 @@ def _chain_live_check(chain: list[str], live_error: str) -> list[str]:
         f"if _gym_queue=$(squeue --all --noheader -j {ids} --format=%A 2>&1); then "
         "live=$(printf '%s\n' \"$_gym_queue\" | grep -E '^[0-9]' || true); "
         "elif printf '%s' \"$_gym_queue\" | grep -q 'Invalid job id specified'; then "
-        f"_gym_accounting=$(sacct -D -n -P -X -j {ids} --format=JobIDRaw,State,Restarts) || fail 'scheduler unknown'; "
+        f"_gym_accounting=$({sacct_with_restarts(ids, 'JobIDRaw,State,Restarts')}) || fail 'scheduler unknown'; "
         "live=$(printf '%s\n' \"$_gym_accounting\" | awk -F'|' "
         '\'NF >= 2 {split($2, s, " "); state = s[1]; sub(/[+]$/, "", state); '
         "if (!($1 in restarts) || $3 + 0 >= restarts[$1]) {restarts[$1] = $3 + 0; latest[$1] = state}} "
