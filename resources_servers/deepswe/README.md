@@ -307,7 +307,9 @@ The agent sandbox cannot download a harness runtime, so each config gets one in 
 `agent_runtime_path` is a file or directory on the resources server's host. The resources server copies it into
 every agent sandbox at `/tmp/nemo-gym-deepswe/runtime`, after ripgrep and before the agent session starts: a file as
 an executable, a directory's contents into that directory. It packs a directory once at startup and sends it as one
-gzip tar, which the sandbox's `tar` unpacks. A blank path (the Pi or Codex preset with its environment variable unset
+gzip tar, which the sandbox's `tar` unpacks. A file named `*.tar.gz` or `*.tgz` is such a directory packed ahead
+(`tar -czf codex-runtime.tar.gz --owner=0 --group=0 -C /path/to/codex-runtime .`) and is unpacked the same way; on a
+shared filesystem that is slow with many small files, give the archive rather than the directory. A blank path (the Pi or Codex preset with its environment variable unset
 or empty), a path that does not exist, a directory that holds the Gym checkout or the DeepSWE tasks, or a file or
 directory inside the tasks stops the server at startup. The harness then checks what it finds there against its
 pinned version and refuses the seed otherwise.

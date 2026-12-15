@@ -219,7 +219,8 @@ class DeepSWEResourcesServerConfig(BaseResourcesServerConfig):
     # opencode_agent checks the copy against its pinned digest.
     agent_ripgrep_path: Path | None = None
     # A harness runtime copied into every agent sandbox at AGENT_RUNTIME: a host file as an executable, a host
-    # directory's contents into that directory (sent as one gzip tar, packed once at startup). The agent sandbox has no
+    # directory's contents into that directory (sent as one gzip tar, packed once at startup), and a host `.tar.gz` or
+    # `.tgz` file as such a directory packed ahead, unpacked into that directory. The agent sandbox has no
     # network, so a harness that downloads its runtime (OpenCode, Pi, Codex) cannot install there; point its own
     # setting at the copy instead (`sandbox_executable_path`, `sandbox_runtime_dir`), and it checks the version it
     # finds. A relative path is under the Gym root.
@@ -500,7 +501,8 @@ class DeepSWEResourcesServer(SandboxSessionResourcesServer):
                     "own file or directory"
                 )
             if source.is_file():
-                self._agent_runtime = (source, False)
+                # A gzip tar is a runtime directory packed ahead: one file to read, where a tree of small files costs.
+                self._agent_runtime = (source, source.name.endswith((".tar.gz", ".tgz")))
             elif source.is_dir():
                 self._agent_runtime_archive_dir = tempfile.TemporaryDirectory(prefix="deepswe-agent-runtime-")
                 archive = Path(self._agent_runtime_archive_dir.name) / "runtime.tar.gz"
