@@ -85,13 +85,17 @@ stirrup_agent:
       code_exec: false  # optional: only the request's tools and view_image
 ```
 
-- The model names the file by its path in the working directory (`charts/q3.png`) or by an absolute path in the
-  sandbox. PNG, JPEG, GIF, WebP, BMP and TIFF files can be viewed.
+- The model names the file by its path in the working directory (`charts/q3.png`) or by an absolute path inside it.
+  A path that resolves outside the working directory (an absolute path elsewhere, `..`, a symbolic link out of it) is
+  refused with the same answer whether the file exists or not. PNG, JPEG, GIF, WebP, BMP and TIFF files can be viewed.
 - The tool answers in text (`Viewing image at path: <path>`), and Stirrup sends the image in a user message right
   after that answer, re-encoded as a PNG of at most one megapixel. `image_token_estimate` counts it toward the
   completion budget.
-- A file that cannot be shown (missing, a directory, unreadable, not an image, or an image whose data does not decode)
-  is a failed call with a one-sentence answer, and no image reaches the model. The episode goes on.
+- The file is read, checked and encoded in a worker thread, once: every later model request and the response reuse
+  that PNG. A file over 32 MiB, a FIFO or a device is refused before it is read.
+- A file that cannot be shown (outside the working directory, missing, a directory or another special file, too large,
+  unreadable, not an image, or an image whose data does not decode) is a failed call with a one-sentence answer, and no
+  image reaches the model. The episode goes on.
 - The response's output items keep each image the model was sent, viewed or in the task's input, as an `input_image`
   part with the data URL of the PNG the model got.
 

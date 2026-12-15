@@ -26,6 +26,7 @@ import re
 import uuid
 from typing import TYPE_CHECKING, Any, List, Optional, Tuple, cast
 
+from pydantic import PrivateAttr
 from stirrup.clients.utils import to_openai_messages
 from stirrup.core.models import (
     AssistantMessage,
@@ -44,6 +45,24 @@ if TYPE_CHECKING:
 
 
 LOGGER = logging.getLogger(__name__)
+
+
+class EncodedImage(ImageContentBlock):
+    """An image block that encodes its data URL once.
+
+    Stirrup serializes the whole conversation for every model request, and the response's output items are built from
+    it again, so an image kept in the conversation would be decoded and re-encoded as a PNG for each of them. This
+    block keeps the URL of its first encoding for each size limit, and every later call returns the same string.
+    """
+
+    _urls: dict[Any, str] = PrivateAttr(default_factory=dict)
+
+    def to_base64_url(self, *args: Any, **kwargs: Any) -> str:
+        key = (args, tuple(sorted(kwargs.items())))
+        if key not in self._urls:
+            self._urls[key] = super().to_base64_url(*args, **kwargs)
+        return self._urls[key]
+
 
 # A provider parser can occasionally leave an otherwise valid tool invocation in
 # assistant ``content`` instead of returning it through ``tool_calls``. Feeding
@@ -394,7 +413,7 @@ def _media_bytes(source: Any, part_type: str) -> bytes:
 
 def _stirrup_content(content: Any) -> Any:
     """Convert Responses message content into Stirrup ``Content``."""
-    from stirrup.core.models import ImageContentBlock, VideoContentBlock
+    from stirrup.core.models import VideoContentBlock
 
     if isinstance(content, str):
         return content
@@ -404,7 +423,7 @@ def _stirrup_content(content: Any) -> Any:
             case "input_text":
                 blocks.append(part["text"])
             case "input_image":
-                blocks.append(ImageContentBlock(data=_media_bytes(part.get("image_url"), "input_image")))
+                blocks.append(EncodedImage(data=_media_bytes(part.get("image_url"), "input_image")))
             case "input_video":
                 source = part.get("video_url", part.get("video"))
                 blocks.append(VideoContentBlock(data=_media_bytes(source, "input_video")))

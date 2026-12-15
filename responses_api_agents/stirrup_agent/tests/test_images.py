@@ -11,17 +11,21 @@ import asyncio
 import base64
 import io
 import json
+import os
 import struct
+import threading
 import zlib
 from pathlib import Path
 
 import pytest
 import stirrup.core.agent as stirrup_agent
 from PIL import Image
+from stirrup.core.models import ImageContentBlock
 
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import NeMoGymResponse
 from nemo_gym.trajectory import AtifExportError, transcript_to_atif
+from responses_api_agents.stirrup_agent import sandbox_runner
 from responses_api_agents.stirrup_agent.app import _observations
 from responses_api_agents.stirrup_agent.nemo_agent import NeMoAgent
 from responses_api_agents.stirrup_agent.sandbox_runner import Observer, run
@@ -273,6 +277,154 @@ def test_view_image_works_without_the_shell_tool(tmp_path, absolute):
     [(_, _, url)] = _sent_images(model.requests[1])
     assert _pixels(_decoded(url)) == _pixels(receipt)
     assert _kept_images(output["output_items"]) == [url]
+
+
+def _failed_view(output: dict) -> str:
+    """The answer of the run's one ``view_image`` call, checked to be a failed call the run went on from."""
+    calls = [(call["tool_name"], call["status"]) for call in output["observations"]["tool_calls"]]
+    assert calls == [("view_image", "failed"), ("finish", "completed")]
+    [result] = [item for item in output["output_items"] if item["type"] == "function_call_output"][:1]
+    return result["output"]
+
+
+@pytest.mark.parametrize("where", ["absolute", "parent", "symlink", "absolute-missing"])
+def test_a_path_outside_the_working_directory_is_refused_whether_or_not_the_file_exists(tmp_path, where):
+    """The model sees image files in the working directory only. A path that resolves outside it (absolute, through
+    ``..`` or a symbolic link) fails the call with one answer, the same for a file that exists and one that does not,
+    so the call tells nothing about the rest of the sandbox."""
+    root = tmp_path / "root"
+    root.mkdir()
+    (tmp_path / "outside").mkdir()
+    (tmp_path / "outside" / "chart.png").write_bytes(_png((10, 200, 10)))
+    (root / "link.png").symlink_to(tmp_path / "outside" / "chart.png")
+    path = {
+        "absolute": str(tmp_path / "outside" / "chart.png"),
+        "parent": "../outside/chart.png",
+        "symlink": "link.png",
+        "absolute-missing": str(tmp_path / "outside" / "nothing.png"),
+    }[where]
+
+    output, model = _run(tmp_path, "Check it.", [_call("view_image", json.dumps({"path": path})), FINISH])
+
+    assert all(_sent_images(request) == [] for request in model.requests)
+    assert f"Image `{path}` is outside the workspace." in _failed_view(output)
+
+
+def test_a_fifo_is_refused_at_once_and_never_read(tmp_path):
+    """A FIFO named like an image would hold a read until something writes to it, and the run with it. The call
+    refuses it from its type, without reading."""
+    root = tmp_path / "root"
+    root.mkdir()
+    os.mkfifo(root / "pipe.png")
+    # A writer that frees a reader blocked on the FIFO, so this test ends even where the call does read it: opening the
+    # write end without blocking succeeds only once a reader has it open.
+    stop = threading.Event()
+
+    def writer() -> None:
+        while not stop.wait(0.2):
+            try:
+                fd = os.open(root / "pipe.png", os.O_WRONLY | os.O_NONBLOCK)
+            except OSError:
+                continue
+            try:
+                os.write(fd, b"not a picture")
+            except OSError:
+                pass
+            finally:
+                os.close(fd)
+
+    thread = threading.Thread(target=writer, daemon=True)
+    thread.start()
+    try:
+        output, model = _run(tmp_path, "Check it.", [_call("view_image", json.dumps({"path": "pipe.png"})), FINISH])
+    finally:
+        stop.set()
+        thread.join()
+
+    assert all(_sent_images(request) == [] for request in model.requests)
+    assert "`pipe.png` is a special file, not an image file." in _failed_view(output)
+
+
+def test_a_file_over_the_size_limit_is_refused_before_it_is_read(tmp_path, monkeypatch):
+    monkeypatch.setattr(sandbox_runner, "_MAX_IMAGE_BYTES", 4096)
+    (tmp_path / "root").mkdir()
+    noise = io.BytesIO()
+    Image.frombytes("RGB", (64, 64), os.urandom(64 * 64 * 3)).save(noise, format="PNG")
+    assert len(noise.getvalue()) > 4096
+    (tmp_path / "root" / "scan.png").write_bytes(noise.getvalue())
+
+    output, model = _run(tmp_path, "Read it.", [_call("view_image", json.dumps({"path": "scan.png"})), FINISH])
+
+    assert all(_sent_images(request) == [] for request in model.requests)
+    assert "Image `scan.png` is too large to view" in _failed_view(output)
+
+
+def test_an_image_that_does_not_fit_in_memory_is_a_failed_call(tmp_path, monkeypatch):
+    """Running out of memory while decoding one image fails that call; the run goes on."""
+
+    def out_of_memory(self, *args, **kwargs):
+        raise MemoryError
+
+    monkeypatch.setattr(ImageContentBlock, "to_base64_url", out_of_memory)
+    (tmp_path / "root").mkdir()
+    (tmp_path / "root" / "scan.png").write_bytes(_png((240, 240, 230)))
+
+    output, model = _run(tmp_path, "Read it.", [_call("view_image", json.dumps({"path": "scan.png"})), FINISH])
+
+    assert all(_sent_images(request) == [] for request in model.requests)
+    assert "Image `scan.png` is too large to view." in _failed_view(output)
+
+
+def _counting_encodes(monkeypatch) -> list[bool]:
+    """Record each PNG encoding of an image block: whether it ran on the main thread, where the run's loop runs."""
+    encodes: list[bool] = []
+    encode = ImageContentBlock.to_base64_url
+
+    def counted(self, *args, **kwargs):
+        encodes.append(threading.current_thread() is threading.main_thread())
+        return encode(self, *args, **kwargs)
+
+    monkeypatch.setattr(ImageContentBlock, "to_base64_url", counted)
+    return encodes
+
+
+def test_a_viewed_image_is_encoded_once_off_the_event_loop_for_every_request_and_the_response(tmp_path, monkeypatch):
+    """The call reads and encodes the file in a worker thread, and the three requests that carry the image and the
+    response's output items reuse that one encoding."""
+    encodes = _counting_encodes(monkeypatch)
+    (tmp_path / "root").mkdir()
+    receipt = _png((30, 120, 200), size=(400, 300))
+    (tmp_path / "root" / "receipt.png").write_bytes(receipt)
+    answers = [
+        _call("view_image", json.dumps({"path": "receipt.png"})),
+        _call("view_image", json.dumps({"path": "missing-1.png"})),
+        _call("view_image", json.dumps({"path": "missing-2.png"})),
+        FINISH,
+    ]
+
+    output, model = _run(tmp_path, "Check the receipt.", answers)
+
+    urls = [url for request in model.requests[1:] for _, _, url in _sent_images(request)]
+    assert len(urls) == 3 and len(set(urls)) == 1
+    assert _pixels(_decoded(urls[0])) == _pixels(receipt)
+    assert _kept_images(output["output_items"]) == urls[:1]
+    assert encodes == [False]
+
+
+def test_an_image_in_the_task_input_is_encoded_once_for_every_request_and_the_response(tmp_path, monkeypatch):
+    encodes = _counting_encodes(monkeypatch)
+    content = [
+        {"type": "input_image", "image_url": _data_url(_png((200, 30, 30)))},
+        {"type": "input_text", "text": "What color is it?"},
+    ]
+    answers = [_call("view_image", json.dumps({"path": "missing.png"})), FINISH]
+
+    output, model = _run(tmp_path, content, answers)
+
+    urls = [url for request in model.requests for _, _, url in _sent_images(request)]
+    assert len(urls) == 2 and len(set(urls)) == 1
+    assert _kept_images(output["input_items"]) == urls[:1]
+    assert len(encodes) == 1
 
 
 def test_a_trajectory_with_images_is_a_valid_response_and_observation(tmp_path):
