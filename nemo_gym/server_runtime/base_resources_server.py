@@ -1069,7 +1069,9 @@ class SimpleResourcesServer(BaseResourcesServer, AggregateMetricsMixin, SimpleSe
     def run_token_routes(self) -> frozenset[str]:
         """The episode and run routes, which only the run's own servers and clients call (``SimpleServer``).
 
-        Tool routes are not among them: an agent may hand code in a sandbox a session's cookie to call them with.
+        The task state routes are among them, for a server that serves them: only an Environment Server reads a
+        session's task state and releases the call that ended its task. Tool routes are not: an agent may hand code
+        in a sandbox a session's cookie to call them with.
         """
         return super().run_token_routes() | {
             "/seed_session",
@@ -1078,6 +1080,8 @@ class SimpleResourcesServer(BaseResourcesServer, AggregateMetricsMixin, SimpleSe
             "/verify",
             "/aggregate_metrics",
             "/reverify_mode",
+            RESOURCES_TASK_STATE_PATH,
+            RESOURCES_TASK_STATE_RELEASE_PATH,
         }
 
     def register_protocol_routes(self, app: FastAPI) -> None:

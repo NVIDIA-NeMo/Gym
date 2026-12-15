@@ -35,6 +35,8 @@ from nemo_gym.server_runtime.base_environment_server import (
     CleanupContext,
 )
 from nemo_gym.server_runtime.base_resources_server import (
+    RESOURCES_TASK_STATE_PATH,
+    RESOURCES_TASK_STATE_RELEASE_PATH,
     BaseResourcesServerConfig,
     BaseVerifyRequest,
     BaseVerifyResponse,
@@ -132,6 +134,32 @@ def test_a_resources_server_that_prepares_sandboxes_answers_prepare_sandbox_only
     with TestClient(app) as client:
         assert client.post(PREPARE_SANDBOX_PATH, json={}).status_code == 401
         assert client.post(PREPARE_SANDBOX_PATH, json={}, headers={RUN_TOKEN_HEADER: TOKEN}).status_code == 422
+
+
+class Watched(Notes):
+    """A resources server whose task ends through its state, so it serves the task state routes an Environment Server
+    reads and posts to."""
+
+    def setup_webserver(self) -> FastAPI:
+        app = super().setup_webserver()
+        app.get(RESOURCES_TASK_STATE_PATH)(lambda: {"task_ended": False})
+        app.post(RESOURCES_TASK_STATE_RELEASE_PATH)(lambda: {"released": True})
+        return app
+
+
+def test_a_resources_server_answers_its_task_state_routes_only_with_the_token() -> None:
+    """A caller holding only a session's cookie, such as code in a sandbox, can neither read the task state nor release
+    a call that ended the task before the Environment Server has stopped the run."""
+    app, guarded = _started(_notes(Watched))
+
+    assert {RESOURCES_TASK_STATE_PATH, RESOURCES_TASK_STATE_RELEASE_PATH} <= set(guarded)
+    with TestClient(app) as client:
+        assert client.get(RESOURCES_TASK_STATE_PATH).json() == REFUSAL
+        assert client.post(RESOURCES_TASK_STATE_RELEASE_PATH).json() == REFUSAL
+        assert client.get(RESOURCES_TASK_STATE_PATH, headers={RUN_TOKEN_HEADER: TOKEN}).json() == {"task_ended": False}
+        assert client.post(RESOURCES_TASK_STATE_RELEASE_PATH, headers={RUN_TOKEN_HEADER: TOKEN}).json() == {
+            "released": True
+        }
 
 
 def test_a_run_that_does_not_require_the_token_checks_nothing() -> None:
