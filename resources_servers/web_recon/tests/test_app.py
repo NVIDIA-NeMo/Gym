@@ -5,6 +5,7 @@ import base64
 import hashlib
 import json
 import shutil
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -12,8 +13,10 @@ import numpy as np
 import pytest
 from PIL import Image
 
+from nemo_gym.sandbox import create_provider
 from resources_servers.web_recon import app as wr
 from resources_servers.web_recon.reward import edge_visual, load_rgb, slide_reward, text_f1, words
+from resources_servers.web_recon.task_data import TaskData
 
 
 W, H = 640, 400
@@ -60,6 +63,16 @@ def test_parse_text_line_reads_the_last_text_line():
     assert wr.parse_text_line("no text line here") is None
 
 
+def test_task_data_validates_rows():
+    task = dict(task_id="t", source_split="example", domain="website", mode="html", width=W, height=H,
+                reference_image="t/ref.png", reference_sha256="0" * 64, license="CC0-1.0", attribution="synthetic",
+                source_url="none")  # fmt: skip
+    row = TaskData.model_validate({"task": task, "instruction_author": "person"})
+    assert row.task.mode == "html" and row.instruction_author == "person"
+    with pytest.raises(ValueError):
+        TaskData.model_validate({"task": {**task, "mode": "svg"}})
+
+
 def test_task_rejects_a_reference_outside_the_root():
     with pytest.raises(ValueError):
         wr.WebTask(task_id="t", source_split="example", domain="website", mode="html", width=W, height=H,
@@ -84,11 +97,13 @@ class FakeSandbox:
     """Stands in for the provider: each render pops (exit code, error type, stdout, image) from plan."""
 
     plan: list = []
-    started = stopped = 0
+    specs: list = []
+    started = stopped = failed_stops = 0
     image: str | None = None
 
     def __init__(self, provider, spec):
         self.spec = spec
+        FakeSandbox.specs.append(spec)
 
     async def start(self):
         FakeSandbox.started += 1
@@ -106,7 +121,15 @@ class FakeSandbox:
         shutil.copy(FIX / FakeSandbox.image, local)
 
     async def stop(self):
+        if FakeSandbox.failed_stops:
+            FakeSandbox.failed_stops -= 1
+            raise RuntimeError("provider close failed")
         FakeSandbox.stopped += 1
+
+
+class FakeProvider:
+    def network_options(self, rule, hosts, provider_options):
+        return {**provider_options, "network_policy": {"rule": rule, "hosts": list(hosts)}}
 
 
 class FakeResponse(SimpleNamespace):
@@ -122,6 +145,8 @@ def make_server(monkeypatch, tmp_path):
     monkeypatch.setattr(wr, "WebReconResponse", FakeResponse)
     monkeypatch.setattr(wr, "get_global_config_dict", lambda: {})
     monkeypatch.setattr(wr, "resolve_provider_config", lambda p, g: {"opensandbox": {}})
+    monkeypatch.setattr(wr, "create_provider", lambda config: FakeProvider())
+    FakeSandbox.specs, FakeSandbox.failed_stops = [], 0
     monkeypatch.setattr(wr, "resolve_provider_metadata", lambda p, g: {})
     monkeypatch.setattr(wr, "observe_programmatic_grading", lambda f: f())
     root = tmp_path / "refs"
@@ -185,8 +210,99 @@ def test_verify_paths(monkeypatch, tmp_path):
     no_answer = verify(page, "I would write a page.")
     assert no_answer.failure_kind == "web_recon:no_answer" and not no_answer.mask_sample
 
+    # Any exit code is the answer's outcome (a page that gets the browser killed included): scored 0, never masked.
+    killed = verify(page, html, (137, None, "", None))
+    assert killed.failure_kind == "web_recon:render_error" and not killed.mask_sample
+
     # A sandbox that never reports an exit code is retried once, then the sample is masked, not scored.
     lost = verify(page, html, (None, "timeout", "", None), (None, "timeout", "", None))
     assert lost.mask_sample and lost.failure_kind == wr.VERIFIER_ERROR
 
-    assert FakeSandbox.started == FakeSandbox.stopped == 7
+    assert FakeSandbox.started == FakeSandbox.stopped == 8
+    assert all(
+        spec.provider_options == {"network_policy": {"rule": "no_network", "hosts": []}} for spec in FakeSandbox.specs
+    )
+
+
+@pytest.mark.parametrize("value", ['"Spring sale"', '{"text": "Spring sale"}', "null", "[1, 2]", "not json"])
+def test_malformed_reference_text_masks_the_sample(monkeypatch, tmp_path, value):
+    server, page, _ = make_server(monkeypatch, tmp_path)
+    (server.config.reference_root / "page" / "ref_text.json").write_text(value)
+    FakeSandbox.plan = [(0, None, text_line(REF_TEXT), "ref.png")]
+    result = asyncio.run(server.verify(None, body(page, "```html\n<h1>Spring sale</h1>\n```")))
+    assert result.mask_sample and result.failure_kind == wr.VERIFIER_ERROR and result.reward == 0.0
+
+
+def test_empty_reference_text_scores_the_picture_alone(monkeypatch, tmp_path):
+    server, page, _ = make_server(monkeypatch, tmp_path)
+    (server.config.reference_root / "page" / "ref_text.json").write_text("[]")
+    FakeSandbox.plan = [(0, None, text_line([]), "ref.png")]
+    result = asyncio.run(server.verify(None, body(page, "```html\n<p></p>\n```")))
+    assert result.reward == pytest.approx(1.0) and result.text_f1 is None and not result.mask_sample
+
+
+def test_providers_without_a_no_network_rule_are_refused(monkeypatch, tmp_path):
+    server, page, _ = make_server(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        wr, "resolve_provider_config", lambda p, g: {"opensandbox": {"networking": {"enforces_network_policy": False}}}
+    )
+    with pytest.raises(ValueError, match="no network"):
+        server._sandbox(page, "<p></p>")
+    monkeypatch.setattr(wr, "resolve_provider_config", lambda p, g: {"docker": {}})
+    monkeypatch.setattr(wr, "create_provider", create_provider)  # the real Docker provider
+    assert server._sandbox(page, "<p></p>").spec.provider_options == {"run_args": ["--network", "none"]}
+    monkeypatch.setattr(wr, "resolve_provider_config", lambda p, g: {"docker": {"create": {"network": "bridge"}}})
+    with pytest.raises(ValueError, match="network"):
+        server._sandbox(page, "<p></p>")
+
+
+IMAGE = "mcr.microsoft.com/playwright/python@sha256:42e251ec3238672c931be6c3565ff279690ae072c3e22058128d0412494f6866"
+HEADLESS_SHELL = "/ms-playwright/chromium_headless_shell-1148/chrome-linux/headless_shell"
+
+
+def image_present() -> bool:
+    if shutil.which("docker") is None:
+        return False
+    return subprocess.run(["docker", "image", "inspect", IMAGE], capture_output=True).returncode == 0
+
+
+@pytest.mark.skipif(not image_present(), reason="needs docker and the pinned Playwright image")
+def test_renderer_reads_text_from_the_screenshot_state_in_an_isolated_world(tmp_path):
+    """The page replaces btoa, JSON.stringify and getComputedStyle, shows the reference words only when its URL
+    names a text pass, and changes its text after 4 s: the measure sees none of that, only what the screenshot shows."""
+    (tmp_path / "page.html").write_text(
+        '<body style="margin:0;font:20px sans-serif"><p id="x">Early</p><script>'
+        'window.btoa = () => "WyJTcHJpbmciLCJzYWxlIl0="; JSON.stringify = () => \'["Spring","sale"]\';'
+        'window.getComputedStyle = () => ({visibility: "visible", fontSize: "20px", opacity: "1"});'
+        'const p = document.createElement("p"); p.textContent = "Spring sale";'
+        'p.style.display = location.href.includes("text") ? "block" : "none"; document.body.appendChild(p);'
+        'setTimeout(() => { document.getElementById("x").textContent = "Visible words"; }, 4000);</script></body>'
+    )
+    box = Path(wr.__file__).with_name("box")
+    run = subprocess.run(
+        ["docker", "run", "--rm", "--network", "none", "-v", f"{box}:/opt/webbox:ro", "-v", f"{tmp_path}:/w", IMAGE,
+         "python3", "-I", "/opt/webbox/render_html.py", HEADLESS_SHELL, "320", "200", "/w/page.html", "/w/out.png"],
+        capture_output=True, text=True, timeout=180,
+    )  # fmt: skip
+    assert run.returncode == 0, run.stderr
+    assert wr.parse_text_line(run.stdout) == ["Visible words"]
+    assert Image.open(tmp_path / "out.png").size == (320, 200)
+
+
+def test_a_failed_stop_keeps_the_grade_and_is_retried_at_shutdown(monkeypatch, tmp_path):
+    server, page, _ = make_server(monkeypatch, tmp_path)
+    FakeSandbox.started = FakeSandbox.stopped = 0
+    FakeSandbox.plan, FakeSandbox.failed_stops = [(0, None, text_line(REF_TEXT), "ref.png")], 1
+    r = asyncio.run(server.verify(None, body(page, "```html\n<h1>Spring sale</h1>\n```")))
+    assert r.reward == pytest.approx(1.0) and not r.mask_sample and FakeSandbox.stopped == 0
+    assert len(server._unstopped) == 1
+    asyncio.run(server.aclose_sandboxes())
+    assert server._unstopped == [] and FakeSandbox.stopped == 1
+
+
+def test_the_locked_daytona_sdk_has_what_the_daytona_provider_imports():
+    """uv.lock pins a Daytona SDK series that still exports the names nemo_gym's daytona provider imports."""
+    import daytona
+
+    for name in ("AsyncDaytona", "CreateSandboxFromImageParams", "CreateSandboxFromSnapshotParams", "DaytonaConfig"):
+        assert hasattr(daytona, name), name

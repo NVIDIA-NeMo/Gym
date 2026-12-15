@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Web render reconstruction: the policy sees one image (a web page, a painting, or an Excalidraw diagram) and writes
 either an HTML page (mode html) or an Excalidraw scene as JSON (mode excalidraw). The answer is rendered by headless
-Chromium in a fresh sandbox with egress denied, the same way the reference was made, and scored by a programmatic
+Chromium in a fresh sandbox with no network, the same way the reference was made, and scored by a programmatic
 reward (reward.py): websites and diagrams by edge_visual x the word F1 of the visible text, read in the same box,
 paintings by painting_visual alone. No judge model."""
 
@@ -15,15 +15,23 @@ import re
 import shutil
 import tempfile
 import time
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any, ClassVar, Literal
 
 from fastapi import Request
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
+from pydantic import ConfigDict, Field, PrivateAttr
 
 from nemo_gym.config import get_global_config_dict
 from nemo_gym.core import VERIFIER_ERROR, NgFailureEvent
-from nemo_gym.sandbox import AsyncSandbox, SandboxSpec, resolve_provider_config, resolve_provider_metadata
+from nemo_gym.sandbox import (
+    AsyncSandbox,
+    SandboxSpec,
+    create_provider,
+    get_provider_class,
+    provider_capabilities,
+    resolve_provider_config,
+    resolve_provider_metadata,
+)
 from nemo_gym.server_runtime import (
     BaseResourcesServerConfig,
     BaseVerifyRequest,
@@ -34,10 +42,12 @@ from nemo_gym.server_runtime import (
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from resources_servers.web_recon.reward import edge_visual, load_rgb, slide_reward, text_f1, words
+from resources_servers.web_recon.task_data import WebTask
 
 
 logger = logging.getLogger(__name__)
-# render.sh exit codes that measure the candidate (all score 0). Anything else, or no exit code, is inconclusive.
+# Every render.sh exit code measures the candidate and scores 0 (codes not listed here are render_error). Only an exec
+# that reports no exit code, or a sandbox or provider error, is inconclusive.
 MEASURED_FAILURES = {3: "answer_error", 4: "no_output", 5: "render_error", 124: "timeout"}
 LOG_TAIL_CHARS = 1500
 FENCES = {
@@ -45,7 +55,6 @@ FENCES = {
     "excalidraw": re.compile(r"```(?:json|excalidraw)[^\S\n]*\n([\s\S]*?)\n[^\S\n]*```"),
 }
 INPUT = {"html": "/workspace/in.html", "excalidraw": "/workspace/in.json"}
-DENY_ALL = {"defaultAction": "deny", "egress": []}
 INSTALL = "tar -xzf /workspace/webbox.tgz -C /opt && rm /workspace/webbox.tgz && chmod +x /opt/webbox/render.sh"
 
 
@@ -70,31 +79,6 @@ def parse_text_line(stdout: str) -> list[str] | None:
             value = json.loads(base64.b64decode(payload).decode("utf-8", errors="replace"))
             return [str(x) for x in value] if isinstance(value, list) else None
     return None
-
-
-class WebTask(BaseModel):
-    """One target image. Only the image in the prompt is model-visible. The reference stays on the verifier host."""
-
-    model_config = ConfigDict(extra="forbid")
-    task_id: str = Field(min_length=1, max_length=256)
-    source_split: Literal["train", "validation", "example"]
-    domain: Literal["website", "painting", "diagram"]
-    mode: Literal["html", "excalidraw"]
-    width: int = Field(ge=64, le=2048)
-    height: int = Field(ge=64, le=2048)
-    reference_image: str
-    reference_sha256: str
-    tier: int | None = None
-    license: str
-    attribution: str
-    source_url: str
-
-    @model_validator(mode="after")
-    def check_reference(self) -> "WebTask":
-        path = PurePosixPath(self.reference_image)
-        if path.is_absolute() or ".." in path.parts:
-            raise ValueError("The reference must be a relative path below reference_root")
-        return self
 
 
 class WebReconConfig(BaseResourcesServerConfig):
@@ -148,6 +132,8 @@ class WebReconServer(SimpleResourcesServer):
     checkpoint_verify = "replay"
     config: WebReconConfig
     _slots: asyncio.Semaphore = PrivateAttr()
+    # Sandboxes whose stop failed, stopped again at shutdown (their ttl_s reclaims any that still fail).
+    _unstopped: list[AsyncSandbox] = PrivateAttr(default_factory=list)
 
     def model_post_init(self, context: Any, /) -> None:
         super().model_post_init(context)
@@ -155,7 +141,10 @@ class WebReconServer(SimpleResourcesServer):
         if not root.is_absolute():
             root = Path(__file__).resolve().parents[2] / root
         self.config.reference_root = root.resolve()
-        self.config.web_archive = self.config.web_archive.resolve()
+        archive = self.config.web_archive
+        if not archive.is_absolute():
+            archive = Path(__file__).resolve().parents[2] / archive
+        self.config.web_archive = archive.resolve()
         self._slots = asyncio.Semaphore(self.config.verification_concurrency)
 
     def _reference(self, task: WebTask) -> Path:
@@ -166,34 +155,39 @@ class WebReconServer(SimpleResourcesServer):
             raise ValueError("Reference image differs from its SHA256")
         return path
 
-    def _spec(self, task: WebTask, answer: str) -> tuple[dict, SandboxSpec]:
+    def _sandbox(self, task: WebTask, answer: str) -> AsyncSandbox:
+        """A sandbox with no network that holds the answer. Raises ValueError for a provider that cannot start one."""
         global_config = get_global_config_dict()
-        provider = resolve_provider_config(self.config.sandbox_provider, global_config)
-        if "local" in provider:
+        provider_config = resolve_provider_config(self.config.sandbox_provider, global_config)
+        if "local" in provider_config:
             raise ValueError("Candidate answers render in an isolated sandbox, never on the verifier host")
-        metadata = {
-            **resolve_provider_metadata(self.config.sandbox_provider, global_config),
-            "nemo_gym_server": self.config.name[:63],
-        }
+        (name,) = provider_config
+        provider_class = get_provider_class(name)
+        rules = provider_capabilities(provider_class, config=provider_config[name] or {}).network_rules
+        if not hasattr(provider_class, "network_options") or "no_network" not in rules:
+            raise ValueError(f"Sandbox provider {name!r} cannot start a sandbox with no network")
+        provider = create_provider(provider_config)
         spec = SandboxSpec(
             image=self.config.sandbox_image,
             ttl_s=self.config.sandbox_ttl_s,
             ready_timeout_s=self.config.sandbox_ready_timeout_s,
             workdir="/workspace",
             resources={"cpu": self.config.sandbox_cpus, "memory_mib": self.config.sandbox_memory_mib},
-            metadata=metadata,
+            metadata={
+                **resolve_provider_metadata(self.config.sandbox_provider, global_config),
+                "nemo_gym_server": self.config.name[:63],
+            },
             files={INPUT[task.mode]: answer},
-            provider_options={"network_policy": DENY_ALL},
+            provider_options=provider.network_options("no_network", [], {}),
         )
-        return provider, spec
+        return AsyncSandbox(provider, spec)
 
     async def _render(
         self, task: WebTask, answer: str, out: Path, timings: dict[str, float]
     ) -> tuple[str | None, str]:
         """Render the answer to `out`. Returns (measured failure kind or None, render.sh output: the error tail on a
         measured failure, else the full output, which carries the TEXT line). Raises InconclusiveRender."""
-        provider, spec = self._spec(task, answer)
-        sandbox = AsyncSandbox(provider, spec)
+        sandbox = self._sandbox(task, answer)
         try:
             t = time.monotonic()
             await sandbox.start()
@@ -213,10 +207,9 @@ class WebReconServer(SimpleResourcesServer):
             timings["render"] = round(time.monotonic() - t, 2)
             if result.error_type is not None or result.return_code is None:
                 raise InconclusiveRender(f"Exec had no exit code ({result.error_type})")
-            if result.return_code in MEASURED_FAILURES:
-                return MEASURED_FAILURES[result.return_code], (result.stdout or "")[-LOG_TAIL_CHARS:]
             if result.return_code != 0:
-                raise InconclusiveRender(f"Exec exited {result.return_code} (signal or unknown cause)")
+                kind = MEASURED_FAILURES.get(result.return_code, "render_error")
+                return kind, (result.stdout or "")[-LOG_TAIL_CHARS:]
             await sandbox.download("/workspace/out.png", out)
             return None, result.stdout or ""
         except InconclusiveRender:
@@ -224,14 +217,35 @@ class WebReconServer(SimpleResourcesServer):
         except (OSError, ValueError, RuntimeError, asyncio.TimeoutError, NgFailureEvent) as error:
             raise InconclusiveRender("Sandbox failed before a measurement") from error
         finally:
+            await self._stop(sandbox)
+
+    async def _stop(self, sandbox: AsyncSandbox) -> None:
+        """Stop a sandbox. A failed stop keeps the sandbox for the shutdown sweep and never replaces the outcome."""
+        try:
             await sandbox.stop()
+        except Exception as error:  # cleanup boundary: logged, retried at shutdown, the measurement stands
+            logger.warning("Sandbox stop failed, retried at shutdown: %r", error)
+            self._unstopped.append(sandbox)
+
+    async def aclose_sandboxes(self) -> None:
+        for sandbox in list(self._unstopped):
+            try:
+                await sandbox.stop()
+                self._unstopped.remove(sandbox)
+            except Exception as error:  # shutdown boundary: the sandbox's ttl_s reclaims it
+                logger.error("Sandbox stop failed again at shutdown: %r", error)
+        await super().aclose_sandboxes()
 
     def _reference_text(self, ref: Path) -> list[str]:
+        """The reference's visible text: ref_text.json beside it, a JSON list of strings (an empty list is valid).
+        Raises OSError or ValueError for a missing or malformed file, which masks the sample."""
         path = ref.parent / "ref_text.json"
         if not path.is_file():
             raise FileNotFoundError("Reference text is missing (ref_text.json)")
         value = json.loads(path.read_text())
-        return [str(x) for x in value]
+        if not isinstance(value, list) or not all(isinstance(x, str) for x in value):
+            raise ValueError("Reference text (ref_text.json) must be a JSON list of strings")
+        return value
 
     async def verify(self, request: Request, body: WebReconRequest) -> WebReconResponse:
         task = body.task

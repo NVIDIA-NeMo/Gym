@@ -1,12 +1,11 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
-// Visible-text dump for the web render box. Counts a text node only if a viewer can see it in the W x H screenshot:
-// at least half of its box inside the viewport and inside every clipping ancestor, font >= 6 px, not hidden, opacity
-// >= 0.1, text colour alpha >= 0.1 and not within 24 per channel of the nearest opaque background colour (a background
-// image counts as unknown, so the text counts). Runs 3.5 s of virtual time after load (the screenshot is taken at 5 s).
-// Writes base64(JSON list of strings) into <pre id="__VT_ID__">.
+// Visible-text measure for the web render box, evaluated by render_html.py in an isolated world on the paused page the
+// screenshot was taken from. Counts a text node only if a viewer can see it in the W x H screenshot: at least half of
+// its box inside the viewport and inside every clipping ancestor, font >= 6 px, not hidden, opacity >= 0.1, text
+// colour alpha >= 0.1 and not within 24 per channel of the nearest opaque background colour (a background image counts
+// as unknown, so the text counts). The expression's value is the list of visible text node strings.
 (function () {
-  const ID = "__VT_ID__";
   function rgba(c) {
     const m = /rgba?\(([^)]+)\)/.exec(c || "");
     if (!m) return null;
@@ -46,7 +45,7 @@
     while ((n = walker.nextNode())) {
       const t = n.nodeValue;
       const el = n.parentElement;
-      if (!t || !t.trim() || !el || /^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE|TITLE)$/.test(el.tagName) || el.id === ID) continue;
+      if (!t || !t.trim() || !el || /^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE|TITLE)$/.test(el.tagName)) continue;
       const cs = getComputedStyle(el);
       if (cs.visibility !== "visible" || parseFloat(cs.fontSize) < 6 || opacity(el) < 0.1) continue;
       const fill = rgba(cs.webkitTextFillColor) || rgba(cs.color);
@@ -62,12 +61,7 @@
       if (rects.reduce((s, r) => s + visibleArea(el, r, W, H), 0) < 0.5 * area) continue;
       out.push(t);
     }
-    const pre = document.createElement("pre");
-    pre.id = ID;
-    pre.hidden = true;
-    pre.textContent = btoa(unescape(encodeURIComponent(JSON.stringify(out))));
-    document.documentElement.appendChild(pre);
+    return out;
   }
-  const start = () => setTimeout(dump, 3500);
-  if (document.readyState === "complete") start(); else window.addEventListener("load", start);
+  return dump();
 })();

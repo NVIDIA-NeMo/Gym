@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 # web_recon through the single-agent-turn Environment Server: one image in, one fenced answer out (HTML or Excalidraw
-# JSON), rendered by headless Chromium in a sandbox with egress denied and scored with no judge model.
+# JSON), rendered by headless Chromium in a sandbox with no network and scored with no judge model.
 config_paths:
   - environment_servers/single_agent_turn_legacy/configs/single_agent_turn_legacy.yaml
 
@@ -13,13 +13,14 @@ web_recon:
       verified: false
       description: Recreate a web page, painting or Excalidraw diagram from one image as HTML or Excalidraw JSON, scored by an edge and colour match on a headless Chromium render times the word F1 of the visible text.
       value: Train visual-to-code generation for web pages and diagrams with a programmatic reward and no judge model.
-      reference_root: ${oc.env:WEB_RECON_REFERENCE_ROOT}
+      # The example rows' references ship in data/refs. Point this at the references of your own rows.
+      reference_root: ${oc.env:WEB_RECON_REFERENCE_ROOT,resources_servers/web_recon/data/refs}
       sandbox_provider: sandbox
       # Any image with the Playwright Chromium headless shell under /ms-playwright and python3, for example
       # mcr.microsoft.com/playwright/python pinned by digest.
-      sandbox_image: ${oc.env:WEB_RECON_SANDBOX_IMAGE}
-      # box/build_webbox.sh output: render.sh, the page wrappers, @excalidraw/utils and its fonts.
-      web_archive: ${oc.env:WEB_RECON_ARCHIVE}
+      sandbox_image: ${oc.env:WEB_RECON_SANDBOX_IMAGE,"mcr.microsoft.com/playwright/python@sha256:42e251ec3238672c931be6c3565ff279690ae072c3e22058128d0412494f6866"}
+      # box/build_webbox.sh output: render.sh, render_html.py, the page wrappers, @excalidraw/utils and its fonts.
+      web_archive: ${oc.env:WEB_RECON_ARCHIVE,resources_servers/web_recon/webbox.tgz}
       render_save_dir: ${oc.env:WEB_RECON_RENDER_SAVE_DIR,null}
 web_recon_simple_agent:
   responses_api_agents:
@@ -33,11 +34,15 @@ web_recon_simple_agent:
         name: policy_model
       max_steps: 1
       datasets:
+      - name: example
+        type: example
+        jsonl_fpath: resources_servers/web_recon/data/example.jsonl
+        num_repeats: 1
       - name: web_recon
         type: validation
         # Each row records the license, attribution and source URL of its target image.
         license: TBD
-        jsonl_fpath: ${oc.env:WEB_RECON_DATASET}
+        jsonl_fpath: ${oc.env:WEB_RECON_DATASET,resources_servers/web_recon/data/validation.jsonl}
 web_recon_single_agent_turn:
   _inherit_from: single_agent_turn_legacy
   environment_servers:

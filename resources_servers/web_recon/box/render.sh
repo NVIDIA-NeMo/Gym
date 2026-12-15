@@ -1,15 +1,16 @@
 #!/bin/bash
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-# Web render box (mcr.microsoft.com/playwright/python image, Chromium headless shell, egress denied by the box network policy).
-#   render.sh html <W> <H> <page.html> <out.png>        screenshot of the page at W x H (scripts run, 5 s virtual time),
-#                                                       then a second run prints "TEXT <base64 JSON>" of the visible text
-#                                                       (vistext.js). PROBE=<kind> injects probe.js (reward tests only).
+# Web render box (mcr.microsoft.com/playwright/python image, Chromium headless shell, the box has no network).
+#   render.sh html <W> <H> <page.html> <out.png>        one page load at W x H (scripts run, 5 s virtual time): the
+#                                                       screenshot, and "TEXT <base64 JSON>" of the visible text read
+#                                                       from the same page state in an isolated world (render_html.py)
 #   render.sh excalidraw <W> <H> <scene.json> <out.png> Excalidraw scene drawn to fit W x H by @excalidraw/utils 0.1.2,
 #                                                       prints "TEXT <base64 JSON>" of the visible text elements
 #   render.sh image <W> <H> <src.jpg> <out.png>         image stretched to W x H (references)
 #   render.sh imagesize 0 0 <src.jpg> -                 prints SIZE <w> <h>
 # Exit codes: 3 candidate error (message on stdout), 4 empty candidate, 5 browser gave no image, 124 timeout.
+# Every exit code is the candidate's outcome: nothing the candidate wrote runs as a process of its own here.
 set -u
 MODE=$1 W=$2 H=$3 IN=$4 OUT=$5
 HS=$(ls -d /ms-playwright/chromium_headless_shell-*/chrome-linux/headless_shell | head -1)
@@ -27,15 +28,7 @@ R=$(mktemp -d /tmp/r.XXXX)
 case $MODE in
   html)
     cp "$IN" "$R/index.html"
-    if [ -n "${PROBE:-}" ]; then sed "s/__PROBE__/$PROBE/" $BOX/probe.js > "$R/probe.js"; printf '\n<script src="probe.js"></script>\n' >> "$R/index.html"; fi
-    run --screenshot="$OUT" "file://$R/index.html" >/dev/null
-    [ -s "$OUT" ] || exit 5
-    NONCE=vt$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
-    sed "s/__VT_ID__/$NONCE/" $BOX/vistext.js > "$R/$NONCE.js"
-    cp "$R/index.html" "$R/text.html"; printf '\n<script src="%s.js"></script>\n' "$NONCE" >> "$R/text.html"
-    run --dump-dom "file://$R/text.html" > "$R/text_dom.html"
-    T=$(grep -o "<pre id=\"$NONCE\" hidden=\"\">[A-Za-z0-9+/=]*" "$R/text_dom.html" | head -1 | sed 's/.*">//')
-    echo "TEXT ${T:-none}"
+    timeout 90 python3 -I $BOX/render_html.py "$HS" "$W" "$H" "$R/index.html" "$OUT" || exit 5
     exit 0 ;;
   excalidraw)
     cp $BOX/exwrap.html $BOX/fonts.js $BOX/excalidraw-utils.min.js "$R/"
