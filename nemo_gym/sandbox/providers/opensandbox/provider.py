@@ -15,6 +15,7 @@
 """OpenSandbox provider implementation."""
 
 import asyncio
+import copy
 import functools
 import hashlib
 import importlib.metadata
@@ -80,9 +81,11 @@ from nemo_gym.sandbox.providers.base import (
     SandboxExecArgvUnsupportedError,
     SandboxExecResult,
     SandboxHandle,
+    SandboxProviderOptionTypeError,
     SandboxPtySession,
     SandboxPtySpec,
     SandboxResources,
+    SandboxSidecarSpec,
     SandboxSnapshotError,
     SandboxSnapshotFailedError,
     SandboxSnapshotInfo,
@@ -101,7 +104,7 @@ from nemo_gym.telemetry.gym_metrics import record_sandbox_create_retry
 from nemo_gym.telemetry.setup import is_metrics_exporter_active
 from nemo_gym.telemetry.span_groups import GymSpanGroup
 from nemo_gym.utils.exception_inspection import error_to_http_status, explicit_causes
-from nemo_gym.utils.network_policy import allowlist_policy
+from nemo_gym.utils.network_policy import allowlist_policy, check_default_network, default_network_hosts
 
 
 LOGGER = logging.getLogger(__name__)
@@ -287,6 +290,7 @@ DELETED_OUTPUT_NOTE = (
     "by a command that cleaned the temporary directory. The command's exit status is kept."
 )
 DEFAULT_IMAGE_PULL_POLICY = "IfNotPresent"
+DEFAULT_NETWORK_POLICY: dict[str, Any] = {"defaultAction": "deny", "egress": []}
 IMAGE_PULL_POLICY_EXTENSION_KEY = "imagePullPolicy"
 IMAGE_PULL_POLICY_ANNOTATION_EXTENSION_KEY = "opensandbox.extensions.image-pull-policy"
 VALID_IMAGE_PULL_POLICIES = {"Always", "IfNotPresent", "Never"}
@@ -947,6 +951,11 @@ class OpenSandboxCreateConfig:
     # Per-call budget of one renewal: a hung renew must not use up the TTL it extends.
     # Unset, the connection's request timeout applies (60 s without one).
     renew_timeout_s: float | None = None
+    # The egress rule (see ``NetworkRule``) of a sandbox whose provider_options names no network_policy.
+    # ``model_only``, the default, denies all egress but the hosts of the run's model servers and ``allowed_hosts``;
+    # ``no_network`` and ``hosts_only`` allow only ``allowed_hosts``; ``inherit`` sends no policy.
+    network_rule: NetworkRule = field(default="model_only", kw_only=True)
+    allowed_hosts: tuple[str, ...] = field(default=(), kw_only=True)
 
     def __post_init__(self) -> None:
         if not isinstance(self.outcome_policy, OpenSandboxCreateOutcomePolicy):
@@ -955,6 +964,9 @@ class OpenSandboxCreateConfig:
             )
         if self.image_pull_policy is not None:
             validate_image_pull_policy(self.image_pull_policy)
+        object.__setattr__(
+            self, "allowed_hosts", check_default_network("create", self.network_rule, self.allowed_hosts)
+        )
         if self.timeout_s is not None and self.timeout_s <= 0:
             raise ValueError("create.timeout_s must be > 0")
         if self.renew_interval_s is not None and (
@@ -1137,7 +1149,7 @@ class OpenSandboxProviderOptions:
         if options is None:
             return cls()
         if not isinstance(options, Mapping):
-            raise TypeError("OpenSandbox provider_options must be a mapping")
+            raise SandboxProviderOptionTypeError("OpenSandbox provider_options must be a mapping")
 
         allowed = set(cls.__dataclass_fields__)
         unknown = set(options) - allowed
@@ -1149,32 +1161,34 @@ class OpenSandboxProviderOptions:
 
         platform = options.get("platform")
         if platform is not None and not isinstance(platform, Mapping):
-            raise TypeError("OpenSandbox provider option 'platform' must be a mapping")
+            raise SandboxProviderOptionTypeError("OpenSandbox provider option 'platform' must be a mapping")
         image_auth = options.get("image_auth")
         if image_auth is not None and not isinstance(image_auth, Mapping):
-            raise TypeError("OpenSandbox provider option 'image_auth' must be a mapping")
+            raise SandboxProviderOptionTypeError("OpenSandbox provider option 'image_auth' must be a mapping")
         network_policy = options.get("network_policy")
         if network_policy is not None and not isinstance(network_policy, Mapping):
-            raise TypeError("OpenSandbox provider option 'network_policy' must be a mapping")
+            raise SandboxProviderOptionTypeError("OpenSandbox provider option 'network_policy' must be a mapping")
         snapshot_id = options.get("snapshot_id")
         if snapshot_id is not None and not isinstance(snapshot_id, str):
-            raise TypeError("OpenSandbox provider option 'snapshot_id' must be a string")
+            raise SandboxProviderOptionTypeError("OpenSandbox provider option 'snapshot_id' must be a string")
         volumes = options.get("volumes") or ()
         if not isinstance(volumes, (list, tuple)) or not all(isinstance(volume, Mapping) for volume in volumes):
-            raise TypeError("OpenSandbox provider option 'volumes' must be a list of mappings")
+            raise SandboxProviderOptionTypeError("OpenSandbox provider option 'volumes' must be a list of mappings")
         skip_health_check = options.get("skip_health_check")
         if skip_health_check is not None and not isinstance(skip_health_check, bool):
-            raise TypeError("OpenSandbox provider option 'skip_health_check' must be a bool")
+            raise SandboxProviderOptionTypeError("OpenSandbox provider option 'skip_health_check' must be a bool")
         extensions = options.get("extensions", {})
         if not isinstance(extensions, Mapping):
-            raise TypeError("OpenSandbox provider option 'extensions' must be a mapping")
+            raise SandboxProviderOptionTypeError("OpenSandbox provider option 'extensions' must be a mapping")
         resource_requests = options.get("resource_requests")
         if (
             resource_requests is not None
             and resource_requests != "limits"
             and not isinstance(resource_requests, Mapping)
         ):
-            raise TypeError("OpenSandbox provider option 'resource_requests' must be a mapping or 'limits'")
+            raise SandboxProviderOptionTypeError(
+                "OpenSandbox provider option 'resource_requests' must be a mapping or 'limits'"
+            )
 
         return cls(
             image_auth=dict(image_auth) if image_auth is not None else None,
@@ -1203,7 +1217,7 @@ class OpenSandboxNetworkingConfig:
     loopback_forwarding: bool = False
     python_executable: str = "python3"
     setup_command: str | None = None
-    enforces_network_policy: bool = False
+    enforces_network_policy: bool = True
 
 
 @dataclass
@@ -1263,15 +1277,17 @@ class OpenSandboxProvider:
 
     name = "opensandbox"
     # A snapshot is a filesystem image: a sandbox created from it starts its processes anew.
-    capabilities: SandboxCapabilities = SandboxCapabilities(snapshot_keeps=frozenset({"files"}))
+    capabilities: SandboxCapabilities = SandboxCapabilities(
+        snapshot_keeps=frozenset({"files"}), network_rules=NETWORK_RULES
+    )
 
     @classmethod
     def capabilities_for_config(cls, config: Mapping[str, Any]) -> SandboxCapabilities:
-        """Advertise restricted rules only for deployments that enforce their allowlists at the packet level."""
+        """Advertise restricted rules unless the deployment says it does not enforce allowlists at the packet level."""
         networking = _coerce_config(config.get("networking"), OpenSandboxNetworkingConfig)
         if networking.enforces_network_policy is not True:
-            return cls.capabilities
-        return replace(cls.capabilities, network_rules=NETWORK_RULES)
+            return replace(cls.capabilities, network_rules=frozenset({"inherit"}))
+        return cls.capabilities
 
     def network_options(
         self, rule: NetworkRule, hosts: Sequence[str], provider_options: Mapping[str, Any]
@@ -1557,6 +1573,17 @@ class OpenSandboxProvider:
         resolved.setdefault(IMAGE_PULL_POLICY_EXTENSION_KEY, image_pull_policy)
         resolved.setdefault(IMAGE_PULL_POLICY_ANNOTATION_EXTENSION_KEY, image_pull_policy)
         return resolved
+
+    def _resolve_network_policy(self, policy: Mapping[str, Any] | None) -> dict[str, Any] | None:
+        """Return the effective egress policy: the sandbox's own when set, else the one ``create.network_rule`` gives.
+
+        ``inherit`` gives none. The default rule needs no declared enforcement: it is sent to every deployment.
+        """
+        if policy is not None:
+            return copy.deepcopy(dict(policy))
+        if self._create.network_rule == "inherit":
+            return None
+        return allowlist_policy(default_network_hosts(self._create.network_rule, self._create.allowed_hosts))
 
     def _connection_config(
         self,
@@ -2840,8 +2867,9 @@ class OpenSandboxProvider:
             kwargs["entrypoint"] = list(DEFAULT_KEEPALIVE_ENTRYPOINT)
         if options.platform is not None:
             kwargs["platform"] = _to_platform_spec(options.platform)
-        if options.network_policy is not None:
-            kwargs["network_policy"] = _to_network_policy(options.network_policy)
+        network_policy = options.network_policy if sidecar else self._resolve_network_policy(options.network_policy)
+        if network_policy is not None:
+            kwargs["network_policy"] = _to_network_policy(network_policy)
         if options.volumes:
             kwargs["volumes"] = _to_volumes(list(options.volumes))
         if self._create.skip_health_check:
@@ -3140,6 +3168,35 @@ class OpenSandboxProvider:
 
         raise RuntimeError("OpenSandbox create retry loop did not run")
 
+    def validate_sidecar(self, sidecar: SandboxSidecarSpec, *, main_has_network_policy: bool) -> None:
+        """Check a group member and its exposed ports before allocating any containers."""
+        OpenSandboxProviderOptions.from_mapping(sidecar.provider_options)
+        # The name is the sidecar's label value, and its hostname in the main sandbox.
+        _check_hostname(sidecar.name)
+        if len(sidecar.name) > 63:
+            raise ValueError(f"Sandbox sidecar name {sidecar.name!r} is longer than 63 characters")
+        if not sidecar.ports:
+            return
+        if not self._networking.enabled:
+            raise ValueError(
+                f"Sidecar {sidecar.name!r} names ports the sandbox may reach, which needs networking.enabled=true"
+            )
+        if control := sorted(CONTROL_PORTS.intersection(sidecar.ports)):
+            raise ValueError(f"Sidecar {sidecar.name!r} cannot offer the sandbox control ports {control}")
+        if main_has_network_policy and not self._networking.rule_ports_enforced:
+            raise ValueError(
+                f"Sidecar {sidecar.name!r} names ports a sandbox with a network policy may reach. An allow rule "
+                "limited to those ports needs an egress layer that applies a rule's ports; set "
+                "networking.rule_ports_enforced=true where the deployment does. Without it the rule would open "
+                "every port of the sidecar, its exec daemon included."
+            )
+        if main_has_network_policy and not _sdk_keeps_rule_ports():
+            raise ValueError(
+                f"Sidecar {sidecar.name!r} names ports a sandbox with a network policy may reach, but the "
+                "installed opensandbox SDK drops a network rule's ports, so the rule would open every port of "
+                "the sidecar; upgrade the SDK."
+            )
+
     async def create(self, spec: SandboxSpec) -> SandboxHandle:
         """Create one sandbox through the configured OpenSandbox path.
 
@@ -3154,35 +3211,10 @@ class OpenSandboxProvider:
         # (mounts, a snapshot).
         group = spec.metadata.get(PLACEMENT_GROUP_KEY) or f"sidecars-{uuid.uuid4().hex}"
         spec = replace(spec, metadata={**spec.metadata, PLACEMENT_GROUP_KEY: group})
-        policy = spec.provider_options.get("network_policy")
-        # A sidecar that cannot be created as asked stops the create before any sandbox starts.
+        main_options = OpenSandboxProviderOptions.from_mapping(spec.provider_options)
+        policy = self._resolve_network_policy(main_options.network_policy)
         for sidecar in spec.sidecars:
-            OpenSandboxProviderOptions.from_mapping(sidecar.provider_options)
-            # The name is the sidecar's label value, and its hostname in the main sandbox.
-            _check_hostname(sidecar.name)
-            if len(sidecar.name) > 63:
-                raise ValueError(f"Sandbox sidecar name {sidecar.name!r} is longer than 63 characters")
-            if not sidecar.ports:
-                continue
-            if not self._networking.enabled:
-                raise ValueError(
-                    f"Sidecar {sidecar.name!r} names ports the sandbox may reach, which needs networking.enabled=true"
-                )
-            if control := sorted(CONTROL_PORTS.intersection(sidecar.ports)):
-                raise ValueError(f"Sidecar {sidecar.name!r} cannot offer the sandbox control ports {control}")
-            if policy is not None and not self._networking.rule_ports_enforced:
-                raise ValueError(
-                    f"Sidecar {sidecar.name!r} names ports a sandbox with a network policy may reach. An allow rule "
-                    "limited to those ports needs an egress layer that applies a rule's ports; set "
-                    "networking.rule_ports_enforced=true where the deployment does. Without it the rule would open "
-                    "every port of the sidecar, its exec daemon included."
-                )
-            if policy is not None and not _sdk_keeps_rule_ports():
-                raise ValueError(
-                    f"Sidecar {sidecar.name!r} names ports a sandbox with a network policy may reach, but the "
-                    "installed opensandbox SDK drops a network rule's ports, so the rule would open every port of "
-                    "the sidecar; upgrade the SDK."
-                )
+            self.validate_sidecar(sidecar, main_has_network_policy=policy is not None)
         # A sidecar is no task sandbox: it carries the labels that attribute and place it, not what grants the main
         # sandbox shared storage, and one that names it.
         sidecar_metadata = {
@@ -3196,7 +3228,7 @@ class OpenSandboxProvider:
                 if options.get("network_policy") is None and policy is not None:
                     # Each container reaches only what it was granted: the main sandbox's grants are not the
                     # sidecar's, so a sidecar that names no policy reaches nothing.
-                    options["network_policy"] = {"defaultAction": "deny", "egress": []}
+                    options["network_policy"] = copy.deepcopy(DEFAULT_NETWORK_POLICY)
                 sidecar_spec = SandboxSpec(
                     image=sidecar.image,
                     env=sidecar.env,
@@ -4464,6 +4496,12 @@ class OpenSandboxProvider:
     ) -> None:
         """Download one file from the sidecar's sandbox."""
         await self.download_file(self._sidecar_handle(handle, sidecar), source_path, target_path)
+
+    async def upload_sidecar_file(
+        self, handle: SandboxHandle, sidecar: str, source_path: Path, target_path: str
+    ) -> None:
+        """Upload one local file into the sidecar's sandbox."""
+        await self.upload_file(self._sidecar_handle(handle, sidecar), source_path, target_path)
 
     def sidecar_host(self, handle: SandboxHandle, sidecar: str) -> str:
         """The sidecar's name, which the sandbox resolves through the hosts entry its create wrote."""

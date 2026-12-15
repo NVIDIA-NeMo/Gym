@@ -60,7 +60,9 @@ from nemo_gym.sandbox.providers import (
     SupportsSandboxRuntimeRequirements,
     SupportsSandboxSharedStorage,
     SupportsSandboxSidecars,
+    SupportsSandboxSidecarUpload,
     SupportsSandboxSnapshot,
+    SupportsSandboxToolSidecarAttestation,
     clamp_resource_requests,
     create_provider,
     get_provider_class,
@@ -112,8 +114,10 @@ __all__ = [
     "SupportsSandboxPortForwarding",
     "SupportsSandboxRuntimeRequirements",
     "SupportsSandboxSharedStorage",
+    "SupportsSandboxSidecarUpload",
     "SupportsSandboxSidecars",
     "SupportsSandboxSnapshot",
+    "SupportsSandboxToolSidecarAttestation",
     "NetworkRule",
     "SupportsSandboxNetworkRules",
     "SupportsSandboxPty",
@@ -155,6 +159,7 @@ if TYPE_CHECKING:
         PLACEMENT_GROUP_KEY,
         PRIVILEGED_SETTING,
         sandbox_credentials_rejected,
+        sandbox_request_rejected,
     )
     from nemo_gym.sandbox.providers.docker.provider import DockerCreateConfig, DockerProvider
     from nemo_gym.sandbox.providers.e2b.provider import E2BProvider
@@ -223,6 +228,7 @@ _PUBLIC_API = {
     "remote_kind": "transfer",
     "resolve_compose": "compose_config",
     "sandbox_credentials_rejected": "providers.base",
+    "sandbox_request_rejected": "providers.base",
     "sandbox_failure": "failures",
     "sandbox_platform": "compose_config",
     "service_gpus": "compose_fields",

@@ -14,6 +14,8 @@ from nemo_gym.agents import AGENT_OUTCOME_METADATA_KEY, AgentOutcome
 from nemo_gym.core import (
     AGENT_INVALID_OUTPUT,
     AGENT_LIMIT,
+    AGENT_TIMEOUT,
+    MODEL_OUTPUT_LIMIT,
     MODEL_REQUEST_ERROR,
     MODEL_TRANSPORT_ERROR,
     PROVIDER_UNAVAILABLE,
@@ -253,12 +255,22 @@ def test_an_incomplete_acknowledgement_is_not_a_completed_submission(field):
         _response(),
         _response([{"type": "message", "role": "assistant", "content": [{"type": "refusal", "refusal": "No"}]}]),
         _response(status="incomplete", metadata={"stop_reason": "max_turns"}),
+        _response(status="incomplete", metadata={"stop_reason": "wall_time"}),
         _response(status="incomplete", incomplete_details={"reason": "max_output_tokens"}),
         _response(status="failed", metadata={**_outcome(AGENT_LIMIT), "stop_reason": "max_turns"}),
+        _response(status="failed", metadata={**_outcome(AGENT_LIMIT), "stop_reason": "wall_time"}),
+        # A failed response that names the time limit and carries no error is the agent's own limit as well.
+        _response(status="failed", metadata={**_outcome(AGENT_TIMEOUT), "stop_reason": "wall_time"}),
+        _response(status="incomplete", metadata={**_outcome(AGENT_TIMEOUT), "stop_reason": "wall_time"}),
+        _response(
+            status="incomplete",
+            metadata=_outcome(MODEL_OUTPUT_LIMIT),
+            incomplete_details={"reason": "max_output_tokens"},
+        ),
         _failed_compaction(),
     ],
 )
-def test_completed_no_answers_and_explicit_response_budget_exhaustion_score_zero(response):
+def test_completed_no_answers_and_the_agents_own_limits_score_zero(response):
     assert extract_finish_source(response) == Submission(None, "candidate_no_answer", True)
 
 
@@ -286,10 +298,16 @@ def test_content_filter_does_not_override_explicit_failure_metadata(metadata):
     [
         _response(status="incomplete"),
         _response(status="incomplete", metadata={"stop_reason": "cancelled"}),
-        _response(status="incomplete", metadata={"stop_reason": "wall_time"}),
+        _response(status="incomplete", metadata={"stop_reason": "wall_time"}, error={"code": "server_error"}),
         _response(status="failed"),
         _response(status="failed", metadata=_outcome(AGENT_LIMIT)),
-        _response(status="failed", metadata={**_outcome(AGENT_LIMIT), "stop_reason": "wall_time"}),
+        # The time limit with an error, or without the stop reason, is not evidence of a no-answer.
+        _response(status="failed", metadata=_outcome(AGENT_TIMEOUT)),
+        _response(
+            status="failed",
+            metadata={**_outcome(AGENT_TIMEOUT), "stop_reason": "wall_time"},
+            error={"code": "server_error"},
+        ),
         _response(status="failed", metadata=_outcome(MODEL_TRANSPORT_ERROR)),
         _response(status="failed", metadata=_outcome(PROVIDER_UNAVAILABLE)),
         _response(status="failed", metadata=_outcome(MODEL_REQUEST_ERROR, status_code=400)),
@@ -300,7 +318,7 @@ def test_content_filter_does_not_override_explicit_failure_metadata(metadata):
         _response(metadata=_outcome(AGENT_INVALID_OUTPUT)),
     ],
 )
-def test_failures_and_unexplained_or_wall_time_incompletion_are_unscorable(response):
+def test_failures_cancellation_and_unexplained_incompletion_are_unscorable(response):
     assert extract_finish_source(response) == Submission(None, "response_incomplete", False)
 
 
@@ -315,15 +333,21 @@ def test_a_provider_failure_overrides_an_earlier_acknowledged_answer():
     assert extract_finish_source(response) == Submission(None, "response_incomplete", False)
 
 
-@pytest.mark.parametrize("stop_reason", ["cancelled", "wall_time"])
-def test_interruption_evidence_overrides_an_earlier_acknowledged_answer(stop_reason):
-    response = _response(_finish(), metadata={"stop_reason": stop_reason})
+def test_cancellation_evidence_overrides_an_earlier_acknowledged_answer():
+    response = _response(_finish(), metadata={"stop_reason": "cancelled"})
     assert extract_finish_source(response) == Submission(None, "response_incomplete", False)
 
 
-def test_a_limit_cannot_be_used_to_accept_a_contradictory_acknowledged_finish():
+def test_a_turn_limit_cannot_be_used_to_accept_a_contradictory_acknowledged_finish():
     response = _response(_finish(), status="incomplete", metadata={"stop_reason": "max_turns"})
     assert extract_finish_source(response) == Submission(None, "submission_invalid", False)
+
+
+def test_a_finish_accepted_before_the_wall_clock_stop_is_graded():
+    # The stop can land while sibling calls of the finishing response still run; the accepted answer stands.
+    stopped = _response(_finish(), status="incomplete", metadata={"stop_reason": "wall_time"})
+    assert extract_finish_source(stopped) == extract_finish_source(_response(_finish()))
+    assert extract_finish_source(stopped).category == "candidate_ready"
 
 
 def test_a_failed_compaction_cannot_be_used_to_accept_a_contradictory_acknowledged_finish():

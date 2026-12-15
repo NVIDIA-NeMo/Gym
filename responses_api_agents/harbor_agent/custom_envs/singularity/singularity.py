@@ -36,6 +36,16 @@ from harbor.models.task.config import EnvironmentConfig
 from harbor.models.trial.paths import EnvironmentPaths, TrialPaths
 
 
+def _is_host_root() -> bool:
+    """Whether this process is root in the host's user namespace, not root mapped inside another one."""
+    if os.geteuid() != 0:
+        return False
+    try:
+        return Path("/proc/self/uid_map").read_text().split()[:3] == ["0", "0", "4294967295"]
+    except OSError:
+        return False
+
+
 class MemoryLimitExceededError(Exception):
     """Raised when a container exceeds its memory limit."""
 
@@ -268,6 +278,9 @@ class SingularityEnvironment(BaseEnvironment):
         Uses port reservation with retry logic to handle race conditions where
         another process might grab the port between reservation and binding.
         """
+        # A cancelled earlier start() may have left its container running
+        await self._terminate_server_process()
+
         # Create staging directory for file transfers (done once, outside retry loop)
         self._staging_dir = Path(tempfile.mkdtemp(prefix="singularity_staging_"))
         self._staging_dir.chmod(0o755)
@@ -371,6 +384,12 @@ class SingularityEnvironment(BaseEnvironment):
                 "--workdir",
                 self._workdir,
             ]
+            # Host root skips --fakeroot (with --pid it can't mount /proc on privileged hosts). Its container root is
+            # host root, so isolate the hostname and drop clock, network, reboot and module-loading capabilities.
+            if _is_host_root():
+                privilege_args = ["--uts", "--drop-caps", "CAP_SYS_TIME,CAP_NET_ADMIN,CAP_SYS_BOOT,CAP_SYS_MODULE"]
+            else:
+                privilege_args = ["--fakeroot"]
             cmd = [
                 "singularity",
                 "exec",
@@ -378,7 +397,7 @@ class SingularityEnvironment(BaseEnvironment):
                 "--pwd",
                 self._workdir,
                 "--writable-tmpfs",
-                "--fakeroot",
+                *privilege_args,
                 "--containall",
                 "--pid",
                 *bind_mounts,
@@ -454,7 +473,8 @@ class SingularityEnvironment(BaseEnvironment):
             if server_ready:
                 return
 
-            # Clean up failed attempt before retry
+            # Clean up failed attempt before retry, including its container if it is still starting
+            await self._terminate_server_process()
             if self._http_client:
                 await self._http_client.aclose()
                 self._http_client = None
@@ -653,6 +673,18 @@ class SingularityEnvironment(BaseEnvironment):
             except asyncio.CancelledError:
                 pass
 
+        await self._terminate_server_process()
+
+        # Cleanup staging directory
+        if self._staging_dir and self._staging_dir.exists():
+            shutil.rmtree(self._staging_dir, ignore_errors=True)
+
+        # Note: We don't delete .sif files as they can be reused
+        if delete:
+            self.logger.debug(f"Singularity image preserved at {self._sif_path} for reuse")
+
+    async def _terminate_server_process(self) -> None:
+        """Terminate the server process and its children, and stop streaming its output."""
         # Terminate server process and its children
         # Singularity with --containall should propagate signals to internal processes
         if self._server_process and self._server_process.returncode is None:
@@ -686,14 +718,6 @@ class SingularityEnvironment(BaseEnvironment):
                 await self._stream_task
             except asyncio.CancelledError:
                 pass
-
-        # Cleanup staging directory
-        if self._staging_dir and self._staging_dir.exists():
-            shutil.rmtree(self._staging_dir, ignore_errors=True)
-
-        # Note: We don't delete .sif files as they can be reused
-        if delete:
-            self.logger.debug(f"Singularity image preserved at {self._sif_path} for reuse")
 
     async def exec(
         self,
