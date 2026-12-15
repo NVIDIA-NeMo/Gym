@@ -950,6 +950,21 @@ def test_sandbox_resource_value_errors_name_the_field(setup, resources, field):
         app.Vision2CodeConfig.model_validate({**server.config.model_dump(), "sandbox_resources": resources})
 
 
+@pytest.mark.parametrize(
+    "resources, expected",
+    [
+        ({}, app.SandboxResources(cpu=1, memory_mib=4096)),
+        ({"cpu": 2}, app.SandboxResources(cpu=2, memory_mib=4096)),
+        ({"memory_mib": 8192}, app.SandboxResources(cpu=1, memory_mib=8192)),
+    ],
+    ids=["empty", "cpu-only", "memory-only"],
+)
+def test_partial_sandbox_resources_keep_the_other_defaults(setup, resources, expected):
+    server, _, _, _ = setup
+    config = app.Vision2CodeConfig.model_validate({**server.config.model_dump(), "sandbox_resources": resources})
+    assert config.sandbox_resources == expected
+
+
 def test_sandbox_resource_values_keep_pydantic_conversion(setup):
     server, _, _, _ = setup
     resources = {"cpu": "0.5", "memory_mib": "4096.0", "disk_gib": 8, "gpu": 1, "gpu_type": "any"}

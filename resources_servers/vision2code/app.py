@@ -59,6 +59,9 @@ from resources_servers.vision2code.tests.verifier_fixture import VERIFIER_FIXTUR
 LOGGER = logging.getLogger(__name__)
 
 
+SANDBOX_RESOURCE_DEFAULTS = {"cpu": 1, "memory_mib": 4096}
+
+
 class Vision2CodeConfig(BaseResourcesServerConfig):
     judge_model_server: ModelServerRef
     judge_responses_create_params: NeMoGymResponseCreateParamsNonStreaming
@@ -74,7 +77,7 @@ class Vision2CodeConfig(BaseResourcesServerConfig):
         "inline or by the name of a top-level sandbox block.",
     )
     sandbox_resources: SandboxResources = Field(
-        default_factory=lambda: SandboxResources(cpu=1, memory_mib=4096),
+        default_factory=lambda: SandboxResources(**SANDBOX_RESOURCE_DEFAULTS),
         description="Resources of each render sandbox on a provider other than Enroot.",
     )
     execution_timeout: float = Field(default=60, gt=0)
@@ -106,6 +109,8 @@ class Vision2CodeConfig(BaseResourcesServerConfig):
         # Check the names only. Pydantic checks the values and names the field in its error.
         if isinstance(value, Mapping):
             SandboxResources.from_mapping(dict.fromkeys(value))
+            # A partial mapping keeps the default of each limit it does not name.
+            return {**SANDBOX_RESOURCE_DEFAULTS, **value}
         return value
 
     @model_validator(mode="after")

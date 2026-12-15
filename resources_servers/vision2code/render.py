@@ -21,6 +21,7 @@ from typing import TypeVar
 from PIL import Image
 from pydantic import BaseModel, Field, JsonValue
 
+from nemo_gym.core import PROVIDER_OOM_KILLED, NgFailureEvent, observe_failure
 from nemo_gym.sandbox import AsyncSandbox, SandboxResources, SandboxSpec
 
 
@@ -40,14 +41,18 @@ UNSHARE = "/usr/bin/unshare --user --map-current-user --net --pid --fork --kill-
 PROGRAM_USER = "nobody"
 NO_EGRESS = {"defaultAction": "deny", "egress": []}
 SNAPSHOT_OUTPUT = """
-import json, os, stat, sys, tempfile
+import errno, json, os, stat, sys, tempfile
 limit = int(sys.argv[1])
 info = {"exists": False, "regular": False, "readable": False, "bytes": 0, "path": None}
 try:
     fd = os.open("/workspace/output.png", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
 except FileNotFoundError:
     pass
-except OSError:
+except OSError as exc:
+    # The program can leave a symbolic link, a socket or a file that root cannot open: an invalid output. Any other
+    # error, such as EIO or ENFILE, fails the inspection, so that verification retries and then masks the sample.
+    if exc.errno not in {errno.EACCES, errno.EPERM, errno.ELOOP, errno.ENXIO}:
+        raise
     info["exists"] = True
 else:
     mode = os.fstat(fd).st_mode
@@ -313,7 +318,25 @@ async def render(
         # Finish the bounded exec on cancellation before stopping the container;
         # the provider's subprocess runner does not kill on CancelledError.
         program_user = {} if enroot else {"user": PROGRAM_USER}
-        executed = await finish_task(asyncio.create_task(sandbox.exec(command, timeout_s=timeout, **program_user)))
+        try:
+            executed = await finish_task(asyncio.create_task(sandbox.exec(command, timeout_s=timeout, **program_user)))
+        except NgFailureEvent as exc:
+            # A confirmed out-of-memory kill during the program is the program's failure, as in SciCode: one
+            # unmasked zero. Any other provider failure stays an infrastructure failure, retried and then masked.
+            if exc.failure_kind != PROVIDER_OOM_KILLED:
+                raise
+            observe_failure(exc)
+            result.timings["render_s"] = time.perf_counter() - render_start
+            result.diagnostics["execution"] = {
+                "stdout": "",
+                "stderr": "The program exceeded the sandbox memory limit",
+                "return_code": None,
+                "error_type": None,
+                "failure_kind": exc.failure_kind,
+                "failure_reason": exc.failure_reason,
+            }
+            result.status = "code_error"
+            return result
         result.timings["render_s"] = time.perf_counter() - render_start
         result.diagnostics["execution"] = asdict(executed)
         if executed.error_type == "sandbox":

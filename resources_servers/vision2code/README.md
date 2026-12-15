@@ -78,6 +78,11 @@ The program runs as `nobody` in a `/workspace` it owns. A root process then copi
 output into a private directory, in one read, before it is checked and downloaded. Other
 providers are refused, because they cannot give the program the same isolation.
 
+For an inline OpenSandbox configuration, set `operations.background_exec: true` under
+`opensandbox`. Without it, a timeout returns like a failed program, so the score stays zero
+but the revision feedback can tell the model that its code failed. The supplied OpenSandbox
+configuration already sets it.
+
 Programs receive `OUTPUT_PATH`, `TARGET_WIDTH`, and `TARGET_HEIGHT`. For Matplotlib,
 [launcher.py](launcher.py) redirects saves to the output path at target size and 100 DPI,
 overriding explicit cropping and padding. Global cropping settings and explicit output
