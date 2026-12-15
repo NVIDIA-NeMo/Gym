@@ -375,13 +375,20 @@ def test_pinned_cli_calls_a_granted_gym_mcp_tool(tmp_path: Path, setup) -> None:
         }
         agent, _ = setup
         request = AgentSeedSessionRequest(**(seed().model_dump(mode="json") | {"tool_accesses": [grant]}))
-        config = agent._build_config(
-            f"http://127.0.0.1:{model_server.server_port}/v1", mcp_servers=agent._granted_mcp_servers(request)[0]
-        )
+        mcp_servers, header_env, _ = agent._granted_mcp_servers(request)
+        config = agent._build_config(f"http://127.0.0.1:{model_server.server_port}/v1", mcp_servers=mcp_servers)
         (home / "config.toml").write_text(toml_dumps(config))
+        # The configuration names the variables that hold the grant's headers; Codex reads the values from them.
+        assert header_env and not any(value in (home / "config.toml").read_text() for value in header_env.values())
         result = subprocess.run(
             [binary, "exec", "--json", "--ephemeral", "--skip-git-repo-check", "--cd", str(tmp_path), "--", "Record."],
-            env={"PATH": os.environ["PATH"], "HOME": str(home), "CODEX_HOME": str(home), "OPENAI_API_KEY": "x"},
+            env={
+                "PATH": os.environ["PATH"],
+                "HOME": str(home),
+                "CODEX_HOME": str(home),
+                "OPENAI_API_KEY": "x",
+                **header_env,
+            },
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
@@ -403,6 +410,106 @@ def test_pinned_cli_calls_a_granted_gym_mcp_tool(tmp_path: Path, setup) -> None:
     assert list(resources.calls.values()) == [["hello"]]
     outputs = [item for item in requests[1]["input"] if item.get("type") == "function_call_output"]
     assert outputs and "recorded hello" in json.dumps(outputs)
+
+
+def test_pinned_cli_tool_commands_get_a_grants_header_variables_empty(tmp_path: Path, setup) -> None:
+    """Codex holds a grant's header values in its environment, which its tool commands inherit. The adapter's
+    configuration makes the pinned CLI hand them to ``exec_command`` empty.
+
+    This covers the command's own environment only: a command run as the harness's user in its pid namespace can
+    still read a harness process's environment in /proc.
+    """
+    binary = pinned_cli()
+    unused = socket.socket()
+    unused.bind(("127.0.0.1", 0))
+    port = unused.getsockname()[1]
+    unused.close()
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            requests.append(request)
+            _, ns_map = flatten_namespace_tools(request.get("tools"))
+            if len(requests) == 1:
+                item = {
+                    "id": "fc_1",
+                    "type": "function_call",
+                    "call_id": "call_1",
+                    "name": "exec_command",
+                    "arguments": json.dumps({"cmd": 'echo "header=[$NEMO_GYM_MCP_HEADER_TOKEN_0]"; env'}),
+                    "status": "completed",
+                }
+            else:
+                item = {
+                    "id": "msg_done",
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "Done.", "annotations": []}],
+                }
+            response = {
+                "id": f"resp_{len(requests)}",
+                "object": "response",
+                "created_at": 1,
+                "model": "gym-policy-model",
+                "status": "completed",
+                "output": [item],
+                "usage": {"input_tokens": 7, "output_tokens": 3, "total_tokens": 10},
+            }
+            wire = "".join(synthesize_responses_sse(response, ns_map)).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(wire)))
+            self.end_headers()
+            self.wfile.write(wire)
+
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+    model_server = HTTPServer(("127.0.0.1", 0), Handler)
+    model_thread = threading.Thread(target=model_server.serve_forever, daemon=True)
+    model_thread.start()
+    home = tmp_path / "home"
+    home.mkdir()
+    # An optional grant that does not connect is left out, and the run reaches the model.
+    grant = {
+        "kind": "mcp",
+        "name": "search",
+        "required": False,
+        "connection": {"url": f"http://127.0.0.1:{port}/mcp", "headers": {"Authorization": "Bearer header-value-1"}},
+    }
+    agent, _ = setup
+    request = AgentSeedSessionRequest(**(seed().model_dump(mode="json") | {"tool_accesses": [grant]}))
+    mcp_servers, header_env, _ = agent._granted_mcp_servers(request)
+    assert header_env == {"NEMO_GYM_MCP_HEADER_TOKEN_0": "Bearer header-value-1"}
+    config = agent._build_config(f"http://127.0.0.1:{model_server.server_port}/v1", mcp_servers=mcp_servers)
+    (home / "config.toml").write_text(toml_dumps(config))
+    try:
+        result = subprocess.run(
+            [binary, "exec", "--json", "--ephemeral", "--skip-git-repo-check", "--cd", str(tmp_path), "--", "Run."],
+            env={
+                "PATH": os.environ["PATH"],
+                "HOME": str(home),
+                "CODEX_HOME": str(home),
+                "OPENAI_API_KEY": "x",
+                **header_env,
+            },
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=120,
+        )
+    finally:
+        model_server.shutdown()
+        model_server.server_close()
+        model_thread.join(timeout=2)
+    assert result.returncode == 0, result.stdout + result.stderr
+    outputs = json.dumps([item for item in requests[1]["input"] if item.get("type") == "function_call_output"])
+    # The command ran with an environment (PATH), in which the variable is empty.
+    assert "header=[]" in outputs and "PATH=" in outputs
+    assert "header-value-1" not in outputs + result.stdout
 
 
 @pytest.mark.parametrize("required", [True, False])

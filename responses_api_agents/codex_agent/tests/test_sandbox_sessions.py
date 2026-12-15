@@ -615,8 +615,11 @@ def test_mcp_grants_reach_the_sandbox_codex_config(setup):
                 "tool_timeout_sec": 300.0,
             },
         }
-        # Codex keeps the variables out of the environment of the model's tool commands.
-        assert config["shell_environment_policy"] == {"exclude": ["NEMO_GYM_MCP_HEADER_TOKEN_*"]}
+        # The model's tool commands get the variables empty (see test_streaming_cli for the pinned CLI's behavior).
+        assert config["shell_environment_policy"] == {
+            "exclude": ["NEMO_GYM_MCP_HEADER_TOKEN_*"],
+            "set": {"NEMO_GYM_MCP_HEADER_TOKEN_0": "", "NEMO_GYM_MCP_HEADER_TOKEN_1": ""},
+        }
         payload = json.loads(sandbox.files[f"{sandbox.directory}/input.json"])
         assert payload["launch_env"] == ["NEMO_GYM_MCP_HEADER_TOKEN_0", "NEMO_GYM_MCP_HEADER_TOKEN_1"]
         # The values reach Codex only in the environment of the launch: no uploaded file and no command holds one.

@@ -290,8 +290,8 @@ done
 
 
 # A granted MCP server's header values reach Codex only in its process environment, under these names, which
-# config.toml refers to (``env_http_headers``). TOKEN is in the name so that the excludes Codex applies by default
-# to its tool commands' environment drop the variables as well as the explicit one the adapter adds.
+# config.toml refers to (``env_http_headers``). TOKEN is in the name for the tools that hide such variables by name
+# (a Codex that applies its default excludes, command loggers).
 _MCP_HEADER_ENV_PREFIX = "NEMO_GYM_MCP_HEADER_TOKEN_"
 # The first word of a header value that names an HTTP authentication scheme (RFC 9110), such as Bearer or Basic.
 _AUTH_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9-]*")
@@ -1256,10 +1256,6 @@ class CodexAgent(SimpleResponsesAPIAgent):
         base_url = self._resolve_call_base_url(invocation_id)
         config = self._build_config(base_url, developer_instructions=system, mcp_servers=mcp_servers or None)
         config["model_providers"]["gym"]["http_headers"] = {"x-session-id": invocation_id}
-        if mcp_header_env:
-            # The model's tool commands do not inherit the header variables.
-            policy = config.setdefault("shell_environment_policy", {})
-            policy["exclude"] = [*policy.get("exclude", []), f"{_MCP_HEADER_ENV_PREFIX}*"]
         timeout = resolve_agent_timeout(body.metadata, ceiling=self.config.timeout)
         if self.config.tool_pid_namespace:
             config = _deep_merge(config, codex_config_overrides())
@@ -1883,6 +1879,18 @@ class CodexAgent(SimpleResponsesAPIAgent):
             config = _deep_merge(config, deepcopy(self.config.extra_config))
         if mcp_servers:
             config["mcp_servers"] = {**config.get("mcp_servers", {}), **mcp_servers}
+            header_variables = [
+                variable for server in mcp_servers.values() for variable in server.get("env_http_headers", {}).values()
+            ]
+            if header_variables:
+                # Codex holds the header values in its own environment, which its tool commands inherit. Codex
+                # 0.144.4 applies only the policy's `set` to exec_command (not `exclude` or `inherit`), so each
+                # variable is set to an empty string for the model's commands; `exclude` covers a Codex that
+                # honors it. A command can still read the environment of a harness process in /proc unless the
+                # tools run in their own pid namespace (`tool_pid_namespace`).
+                policy = config.setdefault("shell_environment_policy", {})
+                policy["exclude"] = [*policy.get("exclude", []), f"{_MCP_HEADER_ENV_PREFIX}*"]
+                policy["set"] = {**policy.get("set", {}), **dict.fromkeys(header_variables, "")}
         return config
 
     def _setup_codex_home(self, config: dict[str, Any], skills_path: Optional[str] = None) -> Path:
