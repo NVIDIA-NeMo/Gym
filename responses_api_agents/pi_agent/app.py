@@ -77,7 +77,12 @@ from nemo_gym.core import (
     UnsupportedContentError,
     split_text_and_media,
 )
-from nemo_gym.models import ChatCompletionsConverter
+from nemo_gym.models import CaptureStore, ChatCompletionsConverter
+from nemo_gym.rollouts import (
+    await_model_call_capture_quiescence,
+    model_call_capture_dirs_from_config,
+    read_available_model_call_records,
+)
 from nemo_gym.sandbox import (
     AsyncSandbox,
     DirectSandboxConnection,
@@ -93,6 +98,7 @@ from nemo_gym.trajectory import (
     AgentInvocation,
     AgentObservationBundle,
     ContextCompactionObservation,
+    ModelCallRecord,
     ModelCallRef,
     ObservationGap,
     ToolCallObservation,
@@ -567,7 +573,9 @@ def _build_pi_observations(
             compaction = ContextCompactionObservation(
                 invocation_id=invocation_id,
                 observed_at=started_at,
-                trigger=reason if isinstance(reason, str) else started_reason,
+                trigger="automatic"
+                if (reason or started_reason) in {"overflow", "threshold"}
+                else reason or started_reason,
                 tokens_before=before if type(before) is int and before >= 0 else None,
                 tokens_after=after if type(after) is int and after >= 0 else None,
                 outcome=outcome,
@@ -700,6 +708,40 @@ class PiMCPServerConfig(BaseModel):
     headers: dict[str, str] = Field(default_factory=dict)
     enabled: bool = True
     timeout: int = Field(default=60000, gt=0)
+
+
+def _associate_pi_compaction_calls(bundle: AgentObservationBundle, calls: list[ModelCallRecord]) -> None:
+    """Join a persisted summary to its unique captured call in the same session."""
+    owners = {record.invocation_id for record in bundle.records if isinstance(record, AgentInvocation)}
+    calls = [call for call in calls if call.client_session_id in owners]
+    for event in bundle.records:
+        if not isinstance(event, ContextCompactionObservation) or event.outcome != "completed":
+            continue
+        matches = []
+        for call in calls:
+            choices = (call.response or {}).get("choices") or []
+            text = (choices[0].get("message") or {}).get("content") if len(choices) == 1 else None
+            if (
+                call.client_session_id == event.invocation_id
+                and call.status_code == 200
+                and not (call.request or {}).get("tools")
+                and isinstance(text, str)
+                and text.strip()
+                and event.summary
+                and (event.summary == text.strip() or event.summary.endswith("\n\n" + text.strip()))
+            ):
+                matches.append(call)
+        if len(matches) == 1:
+            call = matches[0]
+            event.model_calls = [
+                ModelCallRef(model_call_id=call.model_call_id, model_ref=call.model_ref, response_id=call.response_id)
+            ]
+        else:
+            bundle.gaps.append(
+                ObservationGap(code="compaction_model_call_reference_unavailable", invocation_id=event.invocation_id)
+            )
+    if any(call.tokens_in is None or call.tokens_out is None for call in calls):
+        bundle.gaps.append(ObservationGap(code="model_call_usage_unavailable"))
 
 
 class PiAgentConfig(BaseResponsesAPIAgentConfig):
@@ -1572,6 +1614,21 @@ class PiAgent(SimpleResponsesAPIAgent):
                     detail="Pi cache counters are absent, invalid, or defaulted to zero",
                 )
             )
+        if self.config.model_server is not None:
+            try:
+                capture_dirs = model_call_capture_dirs_from_config(self.server_client.global_config_dict)
+                if capture_dirs:
+                    rollout_id = state.request.episode_id.capture_key
+                    await await_model_call_capture_quiescence(rollout_id, capture_dirs)
+                    calls, _ = await asyncio.to_thread(
+                        read_available_model_call_records, CaptureStore(capture_dirs[0], create=False), rollout_id
+                    )
+                    _associate_pi_compaction_calls(
+                        state.observations, [call for call in calls if call.model_ref == self.config.model_server]
+                    )
+            except Exception:
+                LOG.warning("Could not reconcile Pi captured calls", exc_info=True)
+                state.observations.gaps.append(ObservationGap(code="model_call_reconciliation_failed"))
         if error:
             if reported_error:
                 return self.report_outcome(response, assistant)
