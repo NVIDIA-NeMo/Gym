@@ -49,6 +49,7 @@ from nemo_gym.server_runtime import (
     SimpleResourcesServer,
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
+from nemo_gym.verification import is_judge_provider_stop, judge_provider_stop_for
 
 
 # Environment-prefixed failure kinds for masked results; see nemo_gym.core.failure_kinds.
@@ -1390,6 +1391,8 @@ Return type in JSON Schema format: {return_type}
             except JudgeProviderRequestError as exc:
                 raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
             except Exception as exc:
+                if is_judge_provider_stop(exc):
+                    raise
                 judge_generation_error = f"{type(exc).__name__}: {exc}"
                 invalid_reasons = [TrajectoryInvalidReason.VERIFICATION_GENERATION_ERROR]
                 failure_labels = [VerificationFailureLabel.VERIFICATION_GENERATION_ERROR]
@@ -2126,6 +2129,9 @@ Return type in JSON Schema format: {return_type}
                 provider_error = self._find_judge_provider_error(exc)
                 if provider_error is None:
                     raise
+                if (stop := judge_provider_stop_for(provider_error)) is not None:
+                    # A spent key fails every later call too: judge_failsafe masks the row and the run stops.
+                    raise stop
                 if not self._is_retryable_judge_provider_error(provider_error):
                     status_code = provider_error.status if isinstance(provider_error, ClientResponseError) else 500
                     raise JudgeProviderRequestError(
