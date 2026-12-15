@@ -74,7 +74,12 @@ from environment_servers.harbor.sandboxes import (
     SEED_CREATE_GRACE_S,
     HarborSandboxMixin,
 )
-from environment_servers.harbor.session import HarborSession, HarborSessionMixin, resolve_env_templates
+from environment_servers.harbor.session import (
+    HarborSession,
+    HarborSessionMixin,
+    resolve_env_templates,
+    resolve_mcp_server_headers,
+)
 from environment_servers.harbor.steps import HarborStepsMixin, StepPrepareError
 from environment_servers.harbor.users import HarborUsersMixin
 from environment_servers.harbor.verifier import (
@@ -402,6 +407,8 @@ class HarborEnvironmentServerConfig(BaseEnvironmentServerConfig):
     # them in /tmp/.nemo-gym/task.json only; "required" makes an agent that cannot connect fail its seed or its
     # first turn, so a harness without supports_task_tool_context can take a task whose MCP servers are all granted.
     task_mcp_grants: Literal["off", "optional", "required"] = "off"
+    # Host variables permitted in MCP headers, bound to exact destination URLs. Task data cannot extend this.
+    mcp_header_env: dict[str, list[str]] = Field(default_factory=dict)
     # How a multi-step task's turns reach the harness. "fresh": one agent session per step (Harbor's default,
     # `resume_trajectory = false`). "continue": one continuation session for the episode, each step an activation
     # of it, so the agent keeps its conversation across steps (Harbor's `--resume-trajectory`); refused before any
@@ -1784,7 +1791,10 @@ class HarborEnvironmentServer(
                 MCPToolAccess(
                     name=server.name,
                     required=self.config.task_mcp_grants == "required",
-                    connection=MCPStreamableHTTPConnection(url=server.url),
+                    connection=MCPStreamableHTTPConnection(
+                        url=server.url,
+                        headers=resolve_mcp_server_headers(server, approved_env=self.config.mcp_header_env),
+                    ),
                 )
             )
         return accesses
@@ -1895,6 +1905,8 @@ class HarborEnvironmentServer(
         # Fail before provisioning; retain templates in the snapshot and resolve at use time. Only the task.toml
         # layers are templates: a Dockerfile ENV in task.env is the literal docker build left (`_task_sandbox_env`).
         resolve_env_templates(task.config.environment.env)
+        for server in self._task_mcp_servers(task):
+            resolve_mcp_server_headers(server, approved_env=self.config.mcp_header_env)
         resolve_env_templates(task.config.verifier.env, self.config.secrets)
         if task.config.verifier.environment is not None:
             resolve_env_templates(task.config.verifier.environment.env)

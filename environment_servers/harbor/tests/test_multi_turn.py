@@ -1729,6 +1729,115 @@ async def test_task_mcp_servers_are_granted_on_request(tmp_path, monkeypatch, gr
         ]
 
 
+MCP_HEADER_TOML = """
+[[environment.mcp_servers]]
+name = "search"
+transport = "streamable-http"
+url = "http://mcp.example/mcp"
+headers = { Authorization = "Bearer ${SEARCH_TOKEN}" }
+
+[[environment.mcp_servers]]
+name = "events"
+transport = "sse"
+url = "http://events.example/sse"
+headers = { X-Api-Key = "${SSE_KEY}", X-Region = "${REGION:-eu}" }
+"""
+
+
+@pytest.mark.parametrize("grants", ["off", "optional", "required"])
+async def test_task_mcp_headers_reach_tool_accesses_and_task_json(tmp_path, monkeypatch, grants):
+    monkeypatch.setenv("SEARCH_TOKEN", "host-search-token")
+    monkeypatch.setenv("SSE_KEY", "host-sse-key")
+    monkeypatch.delenv("REGION", raising=False)
+    server, task, sandbox, _ = make_server(
+        tmp_path,
+        monkeypatch,
+        toml=TASK_TOML + MCP_HEADER_TOML,
+        task_mcp_grants=grants,
+        # Verifier secrets must never supply agent MCP headers: host env wins.
+        secrets={"SEARCH_TOKEN": "verifier-only-secret"},
+        mcp_header_env={
+            "http://mcp.example/mcp": ["SEARCH_TOKEN"],
+            "http://events.example/sse": ["SSE_KEY", "REGION"],
+        },
+    )
+
+    response = await server.run_request(request_for(task))
+
+    assert response.failure is None, response.failure
+    assert "host-search-token" not in response.model_dump_json()
+    assert "host-sse-key" not in response.model_dump_json()
+    assert "host-search-token" not in repr(sandbox.execs)
+    assert "host-sse-key" not in repr(sandbox.execs)
+    assert all(not path.exists() for path, remote in sandbox.uploads if remote == "/tmp/.nemo-gym/task.json")
+    # The stored task snapshot retains the raw template.
+    assert task.config.environment.mcp_servers[0].headers == {"Authorization": "Bearer ${SEARCH_TOKEN}"}
+
+    written = sandbox.task_contexts[-1]
+    assert written["mcp_servers"] == [
+        {
+            "name": "search",
+            "transport": "streamable-http",
+            "url": "http://mcp.example/mcp",
+            "command": None,
+            "args": [],
+            "headers": {"Authorization": "Bearer host-search-token"},
+        },
+        {
+            "name": "events",
+            "transport": "sse",
+            "url": "http://events.example/sse",
+            "command": None,
+            "args": [],
+            "headers": {"X-Api-Key": "host-sse-key", "X-Region": "eu"},
+        },
+    ]
+
+    (seed,) = server.server_client.seed_bodies()
+    if grants == "off":
+        assert seed["tool_accesses"] == []
+    else:
+        assert seed["tool_accesses"] == [
+            {
+                "kind": "mcp",
+                "name": "search",
+                "required": grants == "required",
+                "connection": {
+                    "transport": "streamable_http",
+                    "url": "http://mcp.example/mcp",
+                    "headers": {"Authorization": "Bearer host-search-token"},
+                },
+            }
+        ]
+
+
+async def test_missing_or_newline_mcp_header_env_refuses_seed_before_sandbox(tmp_path, monkeypatch):
+    monkeypatch.delenv("SEARCH_TOKEN", raising=False)
+    monkeypatch.setenv("SSE_KEY", "host-sse-key")
+    server, task, _, created = make_server(
+        tmp_path,
+        monkeypatch,
+        toml=TASK_TOML + MCP_HEADER_TOML,
+        task_mcp_grants="off",
+        secrets={"SEARCH_TOKEN": "verifier-only-secret"},
+        mcp_header_env={
+            "http://mcp.example/mcp": ["SEARCH_TOKEN"],
+            "http://events.example/sse": ["SSE_KEY", "REGION"],
+        },
+    )
+
+    missing = await server.run_request(request_for(task))
+    assert missing.result is None and missing.failure.stage == "seed" and missing.failure.terminal
+    assert "SEARCH_TOKEN" in missing.failure.failure_reason
+    assert created == []
+
+    monkeypatch.setenv("SEARCH_TOKEN", "bad\r\nInjected: yes")
+    injected = await server.run_request(request_for(task, rollout="r2"))
+    assert injected.result is None and injected.failure.stage == "seed" and injected.failure.terminal
+    assert "newlines" in injected.failure.failure_reason
+    assert created == []
+
+
 def turn(
     name: str,
     rewards: dict[str, float] | None,
@@ -3318,3 +3427,136 @@ def test_the_budget_counts_a_verifier_sandbox_start_per_separate_turn(tmp_path, 
         {"plan": "P", "build": "B", "check": "C"},
     )
     assert server._post_seed_budget_s(task) == shared_only[0]._post_seed_budget_s(shared_only[1]) + 900
+
+
+@pytest.mark.parametrize("grants", ["off", "optional", "required"])
+@pytest.mark.parametrize(
+    "policy",
+    [
+        {},
+        {"http://mcp.example/mcp": ["OTHER_TOKEN"]},
+        {"http://elsewhere.example/mcp": ["SEARCH_TOKEN", "SSE_KEY", "REGION"]},
+    ],
+)
+async def test_mcp_unapproved_credentials_fail_before_provisioning(tmp_path, monkeypatch, caplog, grants, policy):
+    monkeypatch.setenv("SEARCH_TOKEN", "dummy-unapproved-search-credential")
+    monkeypatch.setenv("SSE_KEY", "dummy-unapproved-sse-credential")
+    server, task, sandbox, created = make_server(
+        tmp_path,
+        monkeypatch,
+        toml=TASK_TOML + MCP_HEADER_TOML,
+        task_mcp_grants=grants,
+    )
+    server.config.mcp_header_env = policy
+    response = await server.run_request(request_for(task))
+    assert response.failure is not None and response.failure.stage == "seed" and response.failure.terminal
+    assert "approved" in response.failure.failure_reason
+    assert created == [] and sandbox.uploads == []
+    for credential in ("dummy-unapproved-search-credential", "dummy-unapproved-sse-credential"):
+        assert credential not in response.model_dump_json() + caplog.text
+
+
+@pytest.mark.parametrize("failure", ["command", "upload"])
+async def test_mcp_context_transfer_failure_does_not_disclose_credentials(tmp_path, monkeypatch, caplog, failure):
+    credential = "dummy-transfer-only-credential"
+    monkeypatch.setenv("SEARCH_TOKEN", credential)
+    monkeypatch.setenv("SSE_KEY", "dummy-sse-credential")
+    server, task, sandbox, _ = make_server(tmp_path, monkeypatch, toml=TASK_TOML + MCP_HEADER_TOML)
+    server.config.mcp_header_env = {
+        "http://mcp.example/mcp": ["SEARCH_TOKEN"],
+        "http://events.example/sse": ["SSE_KEY", "REGION"],
+    }
+    original_exec, original_upload = sandbox.exec, sandbox.upload
+    staging = []
+
+    async def exec_(command, **kwargs):
+        if failure == "command" and "/tmp/.nemo-gym/task.json" in command:
+            raise TimeoutError(f"docker exec timed out: {command}")
+        return await original_exec(command, **kwargs)
+
+    async def upload(local, remote):
+        if remote == "/tmp/.nemo-gym/task.json":
+            staging.append(Path(local))
+            assert credential in Path(local).read_text()
+            assert Path(local).parent.stat().st_mode & 0o077 == 0
+            if failure == "upload":
+                raise TimeoutError(f"docker cp timed out: {local} -> {remote}")
+        return await original_upload(local, remote)
+
+    monkeypatch.setattr(sandbox, "exec", exec_)
+    monkeypatch.setattr(sandbox, "upload", upload)
+    response = await server.run_request(request_for(task))
+    assert response.failure is not None and response.failure.stage == "seed"
+    assert credential not in response.model_dump_json() + caplog.text + repr(sandbox.execs)
+    assert all(not path.exists() for path in staging)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://mcp.example/mcp",
+        "http://mcp.example/other",
+        "http://mcp.example:9000/mcp",
+        "http://mcp.example/mcp?forward=elsewhere",
+        "http://mcp.example@elsewhere.example/mcp",
+    ],
+)
+def test_mcp_approval_is_bound_to_exact_destination(url):
+    from environment_servers.harbor.session import resolve_mcp_server_headers
+    from nemo_gym.data.tasks.harbor import HarborMCPServer
+
+    server = HarborMCPServer(name="search", url=url, headers={"Authorization": "Bearer ${SEARCH_TOKEN}"})
+    with pytest.raises(HTTPException) as exc:
+        resolve_mcp_server_headers(
+            server,
+            approved_env={"http://mcp.example/mcp": ["SEARCH_TOKEN"]},
+            env={"SEARCH_TOKEN": "dummy-destination-credential"},
+        )
+    assert exc.value.status_code == 422
+    assert "dummy-destination-credential" not in str(exc.value)
+
+
+def test_mcp_checks_all_references_before_reading_host_values():
+    from environment_servers.harbor.session import resolve_mcp_server_headers
+    from nemo_gym.data.tasks.harbor import HarborMCPServer
+
+    class UnreadableEnvironment(dict):
+        def __contains__(self, key):
+            pytest.fail("host environment was read before approval")
+
+    server = HarborMCPServer(
+        name="search",
+        url="http://mcp.example/mcp",
+        headers={
+            "Authorization": "Bearer ${SEARCH_TOKEN}",
+            "X-Region": "${UNAPPROVED:-eu}",
+        },
+    )
+    with pytest.raises(HTTPException) as exc:
+        resolve_mcp_server_headers(server, approved_env={server.url: ["SEARCH_TOKEN"]}, env=UnreadableEnvironment())
+    assert exc.value.status_code == 422
+
+
+@pytest.mark.parametrize("host_header", ["Host", "host", "hOsT"])
+async def test_mcp_host_override_is_rejected_before_provisioning(tmp_path, monkeypatch, caplog, host_header):
+    credential = "dummy-host-routing-credential"
+    monkeypatch.setenv("SEARCH_TOKEN", credential)
+    monkeypatch.setenv("SSE_KEY", "dummy-sse-credential")
+    declarations = MCP_HEADER_TOML.replace(
+        'headers = { Authorization = "Bearer ${SEARCH_TOKEN}" }',
+        "headers = { " + host_header + ' = "unapproved.example", Authorization = "Bearer ${SEARCH_TOKEN}" }',
+    )
+    server, task, sandbox, created = make_server(
+        tmp_path,
+        monkeypatch,
+        toml=TASK_TOML + declarations,
+        mcp_header_env={
+            "http://mcp.example/mcp": ["SEARCH_TOKEN"],
+            "http://events.example/sse": ["SSE_KEY", "REGION"],
+        },
+    )
+    response = await server.run_request(request_for(task))
+    assert response.failure is not None and response.failure.terminal and response.failure.stage == "seed"
+    assert "Host" in response.failure.failure_reason
+    assert created == [] and sandbox.uploads == []
+    assert credential not in response.model_dump_json() + caplog.text

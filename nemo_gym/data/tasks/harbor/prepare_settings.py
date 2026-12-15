@@ -175,9 +175,7 @@ def compose_overlay(source: SettingsSource) -> HarborComposeOverlay | None:
     if block is None:
         return None
     if not isinstance(block, Mapping):
-        raise ValueError(
-            f"`{COMPOSE_OVERLAY_KEY}` must be a mapping (files, mcp_servers, prompt_template); got {block!r}"
-        )
+        raise ValueError(f"`{COMPOSE_OVERLAY_KEY}` must be a mapping (files, mcp_servers, prompt_template)")
     try:
         overlay = HarborComposeOverlay.model_validate(block)
     except ValidationError as exc:

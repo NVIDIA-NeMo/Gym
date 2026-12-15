@@ -1437,3 +1437,64 @@ class TestPrepare:
             compose_overlay_from_overrides([*tokens, f"++{COMPOSE_OVERLAY_KEY}.files=['{tmp_path}/missing.yaml']"])
         with pytest.raises(ValueError, match="must be a mapping"):
             compose_overlay_from_overrides([*tokens, f"++{COMPOSE_OVERLAY_KEY}=yes"])
+
+
+@pytest.mark.parametrize(
+    "mcp_servers",
+    [
+        "dummy-overlay-validation-credential",
+        [
+            {
+                "name": "search",
+                "url": "http://mcp.example/mcp",
+                "headers": {"Authorization": "Bearer dummy-overlay-validation-credential"},
+            },
+        ],
+    ],
+)
+def test_overlay_cli_and_server_validation_hide_rejected_credentials(tmp_path, mcp_servers):
+    from pydantic import ValidationError
+
+    from environment_servers.harbor.app import HarborEnvironmentServerConfig
+
+    overlay = {"mcp_servers": mcp_servers}
+    with pytest.raises(ValidationError) as exc:
+        HarborEnvironmentServerConfig.model_validate(
+            {
+                "host": "localhost",
+                "port": 1,
+                "name": "harbor",
+                "entrypoint": "app.py",
+                "agent_server": {"type": "responses_api_agents", "name": "agent"},
+                "compose_overlay": overlay,
+            }
+        )
+    assert "mcp_servers" in str(exc.value)
+    assert "dummy-overlay-validation-credential" not in str(exc.value) + exc.value.json()
+    config = tmp_path / "config.yaml"
+    config.write_text(
+        yaml.safe_dump(
+            {"harbor_environment_server": {"environment_servers": {"harbor": {"compose_overlay": overlay}}}}
+        )
+    )
+    override = f'+config_paths=["{config}"]'
+    with pytest.raises(ValueError) as exc:
+        compose_overlay_from_overrides([override])
+    assert "dummy-overlay-validation-credential" not in str(exc.value)
+
+
+def test_overlay_cli_nonmapping_error_hides_rejected_value(tmp_path):
+    config = tmp_path / "config.yaml"
+    config.write_text(
+        yaml.safe_dump(
+            {
+                "harbor_environment_server": {
+                    "environment_servers": {"harbor": {"compose_overlay": "dummy-nonmapping-credential"}}
+                }
+            }
+        )
+    )
+    with pytest.raises(ValueError) as exc:
+        compose_overlay_from_overrides([f'+config_paths=["{config}"]'])
+    assert "must be a mapping" in str(exc.value)
+    assert "dummy-nonmapping-credential" not in str(exc.value)

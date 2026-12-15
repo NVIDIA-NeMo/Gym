@@ -167,6 +167,7 @@ class FakeSandbox:
     execs: list[dict] = field(default_factory=list)
     uploads: list[tuple[Path, str]] = field(default_factory=list)
     uploaded_archives: list[bytes] = field(default_factory=list)
+    task_contexts: list[dict] = field(default_factory=list)
     stopped: bool = False
     spec_env: dict[str, str] = field(default_factory=dict)
     image_user: str = "root"
@@ -285,7 +286,11 @@ class FakeSandbox:
 
     async def upload(self, local_path, remote_path):
         self.uploads.append((Path(local_path), remote_path))
-        self.uploaded_archives.append(Path(local_path).read_bytes())
+        data = Path(local_path).read_bytes()
+        if remote_path == "/tmp/.nemo-gym/task.json":
+            self.task_contexts.append(json.loads(data))
+        else:
+            self.uploaded_archives.append(data)
 
     async def download(self, remote_path, local_path):
         Path(local_path).write_bytes(archive_of(self.verifier_files))

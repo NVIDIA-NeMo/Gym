@@ -32,7 +32,7 @@ from nemo_gym.core import (
     agent_route_failure,
     report_for_current_request,
 )
-from nemo_gym.sandbox import AsyncSandbox
+from nemo_gym.sandbox import AsyncSandbox, upload_text
 from nemo_gym.trajectory import (
     AgentInvocation,
     AgentObservationBundle,
@@ -199,7 +199,6 @@ class MiniSWEHarness:
                 f"\nTask skills are in {self.context.skills_dir}. Read the relevant SKILL.md files.\n"
             )
         if self.context.mcp_servers:
-            (self.directory / "mcp.json").write_text(json.dumps(self.context.mcp_servers))
             remote = f"/tmp/{self.context.session_id}-mcp"
             command = (
                 f"{self.remote_directory}/uv --no-config venv {remote} --python {self.remote_directory}/python/bin/python3 && "
@@ -211,7 +210,8 @@ class MiniSWEHarness:
             if result.return_code:
                 raise RuntimeError(f"Task MCP client setup failed: {result.stderr}")
             await self.sandbox.upload(Path(__file__).with_name("mcp_client.py"), remote + "/client.py")
-            await self.sandbox.upload(self.directory / "mcp.json", remote + "/servers.json")
+            # upload_text stages in a private temporary directory and removes it even on upload failure.
+            await upload_text(self.sandbox, path=remote + "/servers.json", text=json.dumps(self.context.mcp_servers))
             cli = f"{remote}/bin/python {remote}/client.py"
             daemon = (
                 f"echo $$ >> /tmp/{self.context.session_id}.pids; "
