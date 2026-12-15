@@ -75,7 +75,12 @@ from environment_servers.harbor.sandboxes import (
     SEED_CREATE_GRACE_S,
     HarborSandboxMixin,
 )
-from environment_servers.harbor.session import HarborSession, HarborSessionMixin, resolve_env_templates
+from environment_servers.harbor.session import (
+    HarborSession,
+    HarborSessionMixin,
+    has_env_templates,
+    resolve_env_templates,
+)
 from environment_servers.harbor.steps import HarborStepsMixin, StepPrepareError
 from environment_servers.harbor.users import HarborUsersMixin
 from environment_servers.harbor.verifier import (
@@ -179,6 +184,9 @@ from nemo_gym.trajectory import (
     AtifExportError,
     SandboxObservation,
     TrajectoryRecord,
+    VerifierGradingRecord,
+    VerifierInvocation,
+    grading_result_binding,
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 
@@ -986,8 +994,36 @@ class HarborEnvironmentServer(
             ng_agent_observations=agent_observations,
             ng_trajectory=agent_trajectory,
         )
+        result.ng_verifier_invocations = self._verifier_invocations(session.task, result)
         self._trace_score(session.task.task_id, episode_key, result)
         return HarborEpisodeResponse(episode_id=request.episode_id, task_id=request.task.task_id, result=result)
+
+    def _verifier_invocations(self, task: HarborTask, result: HarborEpisodeResult) -> list[VerifierInvocation]:
+        """The single-turn episode's verification as the shared verify path records a resources server's: one
+        completed verifier invocation whose grading record names this server, carries the score and binds the
+        graded response and score (``grading_result_binding``).
+
+        It is recorded only when ``test.sh`` ran and wrote a valid reward: none for a masked sample or one scored 0
+        with a ``failure_kind`` (no or an invalid reward file, a verifier timeout). A grading record says the
+        verifier asked no model, which this server cannot observe for a ``test.sh`` handed a host or secret value
+        (a judge's API key goes in through a ``${NAME}`` template in ``[verifier].env``), so such a task records
+        none either, as a resources server that may call an uninstrumented model does not.
+        """
+        if (
+            result.mask_sample
+            or result.failure_kind is not None
+            or not result.verifier_rewards
+            or result.verifier_return_code is None
+            or has_env_templates(task.config.verifier.env)
+        ):
+            return []
+        binding = grading_result_binding(result)
+        if binding is None:
+            return []
+        record = VerifierGradingRecord(
+            verifier=self.config.name, score=result.reward, verdict="scored", result_binding_sha256=binding
+        )
+        return [VerifierInvocation(invocation_id=f"verify-{uuid4().hex}", status="completed", grading_record=record)]
 
     @staticmethod
     def _trace_score(task_id: str, episode_key: str, result: HarborEpisodeResult) -> None:
