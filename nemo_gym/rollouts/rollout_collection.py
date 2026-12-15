@@ -242,6 +242,7 @@ from nemo_gym.utils.task_ids import (
     task_selection_record,
 )
 from nemo_gym.utils.tqdm import tqdm
+from nemo_gym.verification.judge import JUDGE_PROVIDER_STOP_KINDS
 
 
 if TYPE_CHECKING:
@@ -758,12 +759,14 @@ def _episode_record(response: Dict[str, Any]) -> Dict[str, Any]:
     if not isinstance(result, Mapping):
         raise ValueError(f"environment server reply for task {task_id!r} carries a non-object result: {result!r}")
     # judge_failsafe is a built-in producer of these legacy markers and of a diagnostic failure report.
-    # Accept them only on its declared failure form: the judge_failed class with a judge kind.
+    # Accept them only on its declared failure form: the judge_failed class with a judge kind or a judge provider stop.
     # Other collector-owned keys remain forbidden.
     kind = result.get("failure_kind")
     judge_markers = (
         {NG_FAILURE_CLASS_KEY, NG_FAILURE_JUDGE_ERROR_KEY, *NG_FAILURE_REPORT_KEYS}
-        if result.get(NG_FAILURE_CLASS_KEY) == JUDGE_FAILED and isinstance(kind, str) and kind.startswith("judge_")
+        if result.get(NG_FAILURE_CLASS_KEY) == JUDGE_FAILED
+        and isinstance(kind, str)
+        and (kind.startswith("judge_") or kind in JUDGE_PROVIDER_STOP_KINDS)
         else set()
     )
     # A producer that settles its rollout as a final zero marks it explicitly: a registered failure class, final,
