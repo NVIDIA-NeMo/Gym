@@ -416,12 +416,13 @@ def text_element(text: str, x: int, y: int, size: int = 28, colour: str = "#1e1e
 @pytest.mark.skipif(built_archive() is None, reason="needs docker, the Playwright image and a built web box archive")
 def test_excalidraw_counts_only_words_whose_glyphs_show(tmp_path):
     """A word under an opaque rectangle, under background-coloured glyphs of another text element, or drawn in the
-    background's colour does not count, also when other words of its element show. Text inside a filled shape does,
-    and so does a text element without its measured width, height and baseline, which the renderer measures as
-    Excalidraw does."""
+    background's colour does not count, also when other words of its element show, on mixed-script lines too. Text
+    inside a filled shape does, and so does a text element without its measured width, height and baseline, which the
+    renderer measures as Excalidraw does."""
     cover = {**text_element("x", 0, 0), "type": "rectangle", "id": "cover", "x": -10, "y": -10, "width": 220,
              "height": 60, "strokeColor": "#ffffff", "backgroundColor": "#ffffff"}  # fmt: skip
     shape = {**cover, "id": "shape", "y": 290, "strokeColor": "#1e1e1e", "backgroundColor": "#a5d8ff"}
+    hebrew_covered, hebrew_shown = "\u05de\u05d5\u05e1\u05ea\u05e8", "\u05d2\u05dc\u05d5\u05d9\u05d4"
     elements = [
         text_element("boxcovered", 0, 0), cover,
         text_element("glyphcovered", 0, 100), text_element("\u2588\u2588\u2588\u2588\u2588", -20, 70, 80, "#ffffff"),
@@ -434,6 +435,9 @@ def test_excalidraw_counts_only_words_whose_glyphs_show(tmp_path):
         {**cover, "id": "line", "y": 592, "width": 400},
         {**text_element("centredvisible        hid", 0, 680), "textAlign": "center"},
         {**cover, "id": "word", "x": 300, "y": 670, "width": 150},
+        # The Hebrew word ends a left-to-right line. On a right-to-left line the Latin word is drawn leftmost.
+        text_element(f"mixedshown {hebrew_covered}", 0, 780), {**cover, "id": "he", "x": 152, "y": 770, "width": 100},
+        text_element(f"{hebrew_shown} rtlhidden", 0, 880), {**cover, "id": "la", "y": 870, "width": 132},
     ]  # fmt: skip
     (tmp_path / "scene.json").write_text(
         json.dumps({"elements": elements, "appState": {"viewBackgroundColor": "#ffffff"}})
@@ -449,7 +453,9 @@ def test_excalidraw_counts_only_words_whose_glyphs_show(tmp_path):
         capture_output=True, text=True, timeout=300,
     )  # fmt: skip
     assert run.returncode == 0, run.stdout + run.stderr
-    assert wr.parse_text_line(run.stdout) == ["inshape", "plain", "unmeasured", "shownlinelonger", "centredvisible"]
+    assert wr.parse_text_line(run.stdout) == [
+        "inshape", "plain", "unmeasured", "shownlinelonger", "centredvisible", "mixedshown", hebrew_shown
+    ]  # fmt: skip
 
 
 def test_a_failed_stop_keeps_the_grade_and_is_retried_at_shutdown(monkeypatch, tmp_path):

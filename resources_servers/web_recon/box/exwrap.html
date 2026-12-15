@@ -49,30 +49,38 @@ const MAX_WORDS = 150;
     g.drawImage(src, (W - w) / 2, (H - h) / 2, w, h);
     // Visible words: a word of a text element (not deleted, opacity >= 10, font >= 6 px after the fit) counts when at
     // least half its ink drawn alone shows in the scene (inkvis.js). A word is drawn alone by a copy of its element
-    // that holds only that word, moved along its line to where the word sits. Right-to-left text, whose words are not
-    // laid out in reading order, is measured a line at a time.
+    // that holds only that word, moved along its line to where the browser lays the word out in that line, in the
+    // element's font and direction (so also on right-to-left and mixed-script lines).
     const pixels = (canvas) => canvas.getContext("2d").getImageData(0, 0, canvas.width, canvas.height).data;
     const rgb = (v) => `rgb(${v.join(",")})`;
     const hex = (v) => { const m = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(v || ""); if (!m) return null;
       const x = m[1].length === 3 ? m[1].replace(/./g, "$&$&") : m[1]; return [0, 2, 4].map((i) => parseInt(x.substr(i, 2), 16)); };
-    const pieces = [];
+    // Excalidraw draws an element right to left when its first letter with a direction is Hebrew or Arabic.
+    const LTR = "A-Za-z\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u02B8\u0300-\u0590\u0800-\u1FFF" +
+      "\u2C00-\uFB1C\uFDFE-\uFE6F\uFEFD-\uFFFF";
+    const RTL = new RegExp(`^[^${LTR}]*[\u0591-\u07FF\uFB1D-\uFDFD\uFE70-\uFEFC]`);
+    const pieces = [], row = document.createElement("div"), range = document.createRange();
+    document.body.appendChild(row);
     s.elements.forEach((e, j) => {
       if (!(e && e.type === "text" && !e.isDeleted && (e.opacity ?? 100) >= 10 && (e.fontSize || 20) * k >= 6)) return;
-      const ruler = document.createElement("canvas").getContext("2d");
-      ruler.font = font(e);
-      const advance = (t) => ruler.measureText(t).width;
       const lines = String(e.text ?? "").replace(/\r\n?/g, "\n").split("\n");
       const align = { center: 0.5, right: 1 }[e.textAlign] ?? 0, angle = e.angle || 0;
-      const rtl = /[\u0591-\u07FF\uFB1D-\uFDFD\uFE70-\uFEFC]/.test(lines.join(""));
+      row.dir = RTL.test(lines.join("\n")) ? "rtl" : "ltr";
+      row.style.cssText = `position:absolute;white-space:pre;font:${font(e)}`;
       lines.forEach((line, n) => {
-        for (const m of line.matchAll(rtl ? /.+/g : /\S+/g)) {
-          const shift = advance(line.slice(0, m.index)) + align * (advance(m[0]) - advance(line));
+        row.textContent = line;
+        const at = row.getBoundingClientRect();
+        for (const m of line.matchAll(/\S+/g)) {
+          range.setStart(row.firstChild, m.index);
+          range.setEnd(row.firstChild, m.index + m[0].length);
+          const word = range.getBoundingClientRect(), shift = word.left - at.left + align * (word.width - at.width);
           const text = lines.map((_, i) => (i === n ? m[0] : "")).join("\n");
           pieces.push({ j, word: m[0], copy: { ...e, id: `${e.id}~${pieces.length}`, text,
             x: (e.x ?? 0) + shift * Math.cos(angle), y: (e.y ?? 0) + shift * Math.sin(angle) } });
         }
       });
     });
+    row.remove();
     pieces.splice(MAX_WORDS);
     const words = [];
     if (pieces.length) {
