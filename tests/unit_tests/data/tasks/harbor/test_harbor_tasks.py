@@ -314,6 +314,23 @@ interval_sec = 5.0
         # A scheme with an empty credential, or separators alone, holds no secret.
         assert server.header_secrets({"SEARCH_PAT": "", "USER_ID": "", "PASS": "", "TRACE_TOKEN": ""}) == set()
 
+    def test_an_mcp_server_without_headers_dumps_as_before_the_key_existed(self):
+        # Agents build their MCP client settings from this dump (``task.json``): an empty ``headers`` entry would
+        # reach them as headers to send.
+        from nemo_gym.data.tasks.harbor.models import HarborMCPServer
+
+        plain = HarborMCPServer(name="tools", transport="streamable-http", url="http://tools:8000/mcp")
+        assert plain.model_dump(mode="json") == {
+            "name": "tools",
+            "transport": "streamable-http",
+            "url": "http://tools:8000/mcp",
+            "command": None,
+            "args": [],
+        }
+        declared = plain.model_copy(update={"headers": {"X-Region": "us"}})
+        assert declared.model_dump(mode="json")["headers"] == {"X-Region": "us"}
+        assert "headers" not in declared.model_dump(mode="json", exclude={"headers"})
+
     def test_mcp_server_headers_are_refused_on_stdio(self):
         server = {"name": "t", "transport": "stdio", "command": "srv", "headers": {"X-Region": "eu"}}
         with pytest.raises(ValueError, match="only supported for HTTP transports"):

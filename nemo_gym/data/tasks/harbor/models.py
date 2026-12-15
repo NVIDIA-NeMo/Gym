@@ -14,7 +14,16 @@ from collections.abc import Mapping
 from pathlib import PurePosixPath
 from typing import Any, ClassVar, Literal, get_args
 
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    SerializerFunctionWrapHandler,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 
 class HarborSettings(BaseModel):
@@ -106,6 +115,15 @@ class HarborMCPServer(HarborSettings):
     # Environment Server resolves when it grants the server (:meth:`resolve_headers`), so the task never holds a
     # credential, only the variable that supplies it.
     headers: dict[str, str] = Field(default_factory=dict)
+
+    @model_serializer(mode="wrap")
+    def _omit_empty_headers(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        # A server without headers dumps as it did before the key existed, so whatever is built from the dump
+        # (``task.json``, an agent's MCP client settings) is unchanged for every task that declares none.
+        data = handler(self)
+        if not data.get("headers"):
+            data.pop("headers", None)
+        return data
 
     @field_validator("headers")
     @classmethod
