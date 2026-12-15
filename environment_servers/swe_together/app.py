@@ -58,6 +58,7 @@ from nemo_gym.config import (
     get_first_server_config_dict,
 )
 from nemo_gym.core import (
+    AGENT_TIMEOUT,
     JUDGE_FAILED,
     PROVIDER_OOM_KILLED,
     EvaluationExclusion,
@@ -682,8 +683,12 @@ class SWETEnvironmentServer(BaseEnvironmentServer[SWETRequest, SWETResponse]):
             return UserTurn(activation_id=activation.activation_id, kind="stop", stop_reason="max_resumes")
         remaining = self._remaining_interaction_seconds(state)
         # A candidate that stopped at its time limit inside the reply reserve was given what was left of the budget.
+        # Its agent outcome names that limit; the invocation's stop reason can name another error of the same run.
+        outcome = reported_agent_outcome(activation.response)
         budget_ended_activation = (
-            activation.stop_reason == "timeout" and remaining <= self.config.activation_reply_reserve_seconds
+            outcome is not None
+            and outcome.failure_kind == AGENT_TIMEOUT
+            and remaining <= self.config.activation_reply_reserve_seconds
         )
         if remaining <= 0 or budget_ended_activation:
             return UserTurn(

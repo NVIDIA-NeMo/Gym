@@ -250,15 +250,14 @@ async def test_context_limit_stops_without_snapshot_or_simulator(tmp_path):
     llm.call.assert_not_awaited()
 
 
-def stopped_at_time_limit(turn):
+def stopped_at_time_limit(turn, **invocation):
     """The reply of a candidate that stopped an activation at its own time limit."""
+    record = {"kind": "agent_invocation", "status": "incomplete", "error_type": "timeout"} | invocation
     turn.response = turn.response.model_copy(
         update={
             "status": "incomplete",
             "metadata": {"ng_agent_outcome": json.dumps({"failure_kind": "agent_timeout"})},
-            "_ng_agent_observations": {
-                "records": [{"kind": "agent_invocation", "status": "incomplete", "error_type": "timeout"}]
-            },
+            "_ng_agent_observations": {"records": [record]},
         }
     )
     return turn
@@ -269,11 +268,13 @@ def stopped_at_time_limit(turn):
     ("timed_out", "remaining", "budget_stop"),
     [
         # The candidate stopped at its time limit inside the reply reserve: the budget gave it that limit.
-        (True, 5, True),
+        ({}, 5, True),
+        # The same stop, on a run whose invocation also names an error: the agent outcome decides.
+        ({"stop_reason": "server_error"}, 5, True),
         # It stopped at the activation timeout with budget to spare, so the user is consulted as before.
-        (True, 30, False),
+        ({}, 30, False),
         # A reply that is not a time-limit stop is never a budget stop while budget is left.
-        (False, 5, False),
+        (None, 5, False),
     ],
 )
 async def test_a_time_limit_stop_inside_the_reply_reserve_ends_on_the_budget(
@@ -281,7 +282,7 @@ async def test_a_time_limit_stop_inside_the_reply_reserve_ends_on_the_budget(
 ):
     value, llm = state(tmp_path, [("redirect", "Fix tests")])
     value.interaction_deadline = monotonic() + remaining
-    turn = stopped_at_time_limit(activation()) if timed_out else activation()
+    turn = activation() if timed_out is None else stopped_at_time_limit(activation(), **timed_out)
     result = await server(tmp_path, activation_reply_reserve_seconds=10)._next_user_turn(value, turn)
     if budget_stop:
         assert result.kind == "stop" and result.stop_reason == "session_budget_exhausted"
