@@ -54,8 +54,8 @@ The command prints key metrics and writes:
 
 | File | Contents |
 |---|---|
-| `compare_report.md` | Key metrics, other metrics, and task-level sample flips. |
-| `compare_report.json` | Metric values, delta interval endpoints, and task-level results for further analysis. |
+| `compare_report.md` | Key metrics, other metrics, task-level sample flips, and the run's warnings and notes. |
+| `compare_report.json` | Metric values, delta interval endpoints, task-level results for further analysis, and the run's `warnings` and `notes`. |
 
 The JSON report records the selected delta confidence level in the top-level `confidence_level` field, for example `0.90`.
 
@@ -193,7 +193,13 @@ Check that both runs completed the intended tasks before interpreting the interv
 
 Comparison checks each task it pairs for the selected agents, paired as the sample-flips table pairs them. It warns when one task ID has more than one digest across the two sides: a task was edited (a corrected answer counts), rows without an ID of their own were reordered, a file URL in a task changed, or a pooled side mixes runs of different dataset versions. An edited task is still matched by its task ID, so its flips show the effect of the edit. It also warns when both sides ran tasks that match no task ID or digest on the other side: the runs used different datasets or selected different tasks. When the tasks are paired by task index because a run records a task ID more than once, it warns about each pair whose task IDs and digests both differ. A pair whose task IDs differ but whose digest is one is a renamed task, which still compares one task; a note counts those. The **Warnings** and **Notes** sections of `compare_report.md`, and the `warnings` and `notes` fields of `compare_report.json`, count the tasks and name up to three. Comparison continues either way.
 
-The check covers what the digests cover. A digest covers a file's URL, not the file, so a file replaced at the same path keeps its digest. Tasks without a digest on either side are not checked: those of a run whose aggregate metrics were written before they recorded digests, and episode requests supplied without one. A comparison without a warning does not establish that the verifier configuration matches. Use [Rollout Health Checks](/main/evaluation/rollout-health) and the collection completion summary to inspect the evidence.
+The check covers what the digests cover. A digest covers a file's URL, not the file, so a file replaced at the same path keeps its digest. Tasks without a digest on either side are not checked: those of a run whose aggregate metrics were written before they recorded digests, and episode requests supplied without one.
+
+A judge or a user simulator is a setting of the run, not of its taskset, so comparison also warns when the runs used different models besides the policy model, naming each model server and its model on both sides, and when a pooled side mixes runs that used different ones. It reads them from each run's `<stem>_provenance.json`, that of the run a rollouts alias points to, and leaves out the policy model's settings: those of the model server the compared agent's results name as its policy (`ng_policy_model_server`, else `policy_model`), `policy_model_name`, the agent servers' own model settings, and any setting outside a model server that repeats the policy model's name in each run that sets it. The compared agent's own `judge_model_name`, the judge of an agent that grades its own answers, is compared whatever the agent is called in each run. A setting that repeats the policy model in one run only names a model of its own and is compared in both runs. A `judge_model_name`, at the top level or the compared agent's, is always compared, even when it repeats the policy model's name in every run: a judge that follows the policy model changes the grading with it, so changing the policy model warns, and the warning says the judge follows the policy model. When several agents are compared, a warning that applies to some of them names them.
+
+The check covers model identities recorded in each run's provenance. A judge or user simulator that was not recorded can change without a warning. Check the scoring configuration before attributing a score difference to the policy model. If a run's provenance file is missing, unreadable, or marked `unavailable`, or records no model server's settings, the report's Notes explain why its models could not be checked. A model the other side names is still reported when every run of this side could be checked.
+
+A comparison without a warning does not establish that the verifier configuration matches. Use [Rollout Health Checks](/main/evaluation/rollout-health) and the collection completion summary to inspect the evidence.
 </Warning>
 
 ## Interpretation of the Confidence Interval

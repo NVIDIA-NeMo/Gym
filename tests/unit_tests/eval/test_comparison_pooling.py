@@ -28,7 +28,8 @@ from nemo_gym.eval.comparison.report import render_markdown, summary_lines, writ
 from nemo_gym.eval.comparison.runner import build_comparison_result, resolve_output_dir
 from nemo_gym.eval.comparison.schema import ComparisonConfig
 from nemo_gym.metrics.reward_profile import compute_aggregate_metrics
-from nemo_gym.utils.path_utils import aggregate_metrics_path_for
+from nemo_gym.rollouts.provenance import RunProvenance
+from nemo_gym.utils.path_utils import aggregate_metrics_path_for, provenance_path_for
 
 
 METRIC = "mean/reward"
@@ -577,7 +578,7 @@ def test_producer_without_quality_repeat_estimates_never_hides_reward(tmp_path: 
         build_comparison_result(config, "gym eval compare")
 
 
-@pytest.mark.parametrize("collision", ["metrics_in_output_dir", "output_symlink"])
+@pytest.mark.parametrize("collision", ["metrics_in_output_dir", "output_symlink", "provenance_symlink"])
 def test_output_collision_with_later_source_is_rejected_before_any_write(tmp_path, collision):
     config = _config(tmp_path)
     output_dir = tmp_path / "reports"
@@ -592,9 +593,15 @@ def test_output_collision_with_later_source_is_rejected_before_any_write(tmp_pat
             str(destination),
         ]
         protected = destination
-    else:
+    elif collision == "output_symlink":
         destination.symlink_to(later_source)
         protected = later_source
+    else:
+        # The source's provenance file, which the check of its models besides the policy reads.
+        protected = provenance_path_for(Path(config.baseline_rollouts_jsonl_fpaths[1]))
+        protected.write_text(RunProvenance().model_dump_json())
+        original = protected.read_bytes()
+        destination.symlink_to(protected)
     result = build_comparison_result(config, "gym eval compare")
     with pytest.raises(ConfigError, match="would overwrite a comparison input"):
         write_reports(result, output_dir, "both")
