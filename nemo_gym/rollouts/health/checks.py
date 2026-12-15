@@ -10,7 +10,10 @@ from collections.abc import Callable, Sequence
 from contextvars import ContextVar
 from typing import Any
 
-from nemo_gym.core.failure_kinds import VERIFIER_ERROR
+from pydantic import ValidationError
+
+from nemo_gym.agents.agent_outcome import AGENT_OUTCOME_METADATA_KEY, AgentOutcome
+from nemo_gym.core.failure_kinds import AGENT_LIMIT, AGENT_TIMEOUT, VERIFIER_ERROR
 from nemo_gym.core.failure_transport import SCORED_DESPITE_FAILURE_OPERATION
 from nemo_gym.models.capture_format import opening_key
 from nemo_gym.rollouts.health.types import (
@@ -407,6 +410,42 @@ def _is_context_overflow_rejection(call: dict[str, Any]) -> bool:
     )
 
 
+# The agent outcomes that name a limit of the agent's own: its time limit, or its cap on steps or turns.
+_AGENT_LIMIT_OUTCOMES = frozenset({AGENT_TIMEOUT, AGENT_LIMIT})
+
+
+def _agent_outcome_kind(record: dict[str, Any]) -> str | None:
+    """The failure kind in the rollout's agent outcome, or None when the response states none or a malformed one.
+
+    An agent states its outcome as JSON under ``ng_agent_outcome`` in the response's metadata.
+    """
+    response = record.get("response")
+    metadata = response.get("metadata") if isinstance(response, dict) else None
+    raw_outcome = metadata.get(AGENT_OUTCOME_METADATA_KEY) if isinstance(metadata, dict) else None
+    if not isinstance(raw_outcome, str):
+        return None
+    try:
+        return AgentOutcome.model_validate_json(raw_outcome).failure_kind
+    except ValidationError:
+        return None
+
+
+def _ended_at_agent_limit(record: dict[str, Any]) -> bool:
+    """Whether the agent outcome says that a limit of the agent's own ended the run.
+
+    Only that outcome counts: neither the response's status nor how long the rollout took does.
+    """
+    return _agent_outcome_kind(record) in _AGENT_LIMIT_OUTCOMES
+
+
+def _is_cancelled(call: dict[str, Any]) -> bool:
+    """A call the client gave up before a finished response arrived. A timeout or an HTTP error is not one."""
+    return call.get("finish_reason") is None and "cancelled" in (
+        call.get("error_category"),
+        call.get("response_status"),
+    )
+
+
 def _is_failed_attempt(call: dict[str, Any]) -> bool:
     """A failed model call that returned no finished response, so it has no usage to account for.
 
@@ -659,14 +698,16 @@ def _rollout_missing_agent_turns(
 
 
 def _agent_turn_hollow(
-    trajectory: dict[str, Any], bindings: _CallBindings, subject: dict[str, int | str]
+    record: dict[str, Any], trajectory: dict[str, Any], bindings: _CallBindings, subject: dict[str, int | str]
 ) -> list[Finding]:
     # An empty turn that ended on its own model call being rejected for a full context is the model filling its
-    # context, when another check accounts for that overflow (`_turn_ended_on_context_overflow`). The exemption is not
-    # applied when an incomplete capture leaves those checks unobserved. The calls are optional evidence here: without
-    # captured calls, every empty turn is still flagged.
+    # context, when another check accounts for that overflow (`_turn_ended_on_context_overflow`). An empty turn whose
+    # own model call the agent's limit cut is the limit ending the run (`_turn_ended_on_limit_cut`). Neither exemption
+    # is applied when an incomplete capture leaves those checks unobserved. The calls are optional evidence here:
+    # without captured calls, every empty turn is still flagged.
     incomplete = _trajectory_has_any_gap(trajectory, _INCOMPLETE_MODEL_CALL_GAPS)
     chains = _model_chains(_normalized_trajectory_calls(trajectory))
+    limit_cut = _limit_cut_call(record, chains)
     findings = []
     unavailable: PayloadUnavailable | None = None
     for step, turn in zip(_agent_steps(trajectory), trajectory.get("turns") or [], strict=True):
@@ -674,7 +715,9 @@ def _agent_turn_hollow(
             continue
         if not incomplete:
             try:
-                if _turn_ended_on_context_overflow(turn, bindings, chains):
+                if _turn_ended_on_limit_cut(turn, bindings, limit_cut):
+                    continue
+                if _turn_ended_on_context_overflow(turn, bindings, chains, limit_cut=limit_cut):
                     continue
             except PayloadUnavailable as error:
                 # This turn cannot be judged; the others still are.
@@ -693,19 +736,11 @@ def _agent_turn_hollow(
     return findings
 
 
-def _turn_ended_on_context_overflow(
-    turn: dict[str, Any], bindings: _CallBindings, chains: dict[Any, list[dict[str, Any]]]
-) -> bool:
-    """Whether a turn's own model calls end on a context-overflow rejection that another check accounts for.
+def _turn_end_calls(turn: dict[str, Any], bindings: _CallBindings) -> list[dict[str, Any]]:
+    """The calls a turn's own model calls end on: the last in time, or every one when they cannot be ordered.
 
     Each of the turn's references must resolve to exactly one call: a call that another turn's reference
-    resolved says nothing about this turn. Of the turn's calls, the last in time decides, as in
-    `_chain_ended_on_failure`, so an overflow followed by an empty retry is still hollow. When the calls
-    cannot be ordered, every one must be an overflow.
-
-    Each such overflow must be accounted for: by a success of the same model in the same conversation, or by
-    `rollout_ended_on_failed_model_call` flagging that model's chain. An unordered chain that mixes in another
-    conversation's success is flagged by neither, so its empty turn stays hollow.
+    resolved says nothing about this turn. A turn with a reference that does not is given no end calls.
     """
     calls = []
     for raw_reference in turn.get("model_calls") or []:
@@ -713,22 +748,54 @@ def _turn_ended_on_context_overflow(
             continue
         matches = bindings.resolutions.get(_call_reference_signature(raw_reference), ())
         if len(matches) != 1:
-            return False
+            return []
         calls.append(matches[0])
-    if not calls:
-        return False
-    ends = calls
     if all(call.get("started_at") is not None for call in calls):
-        ends = sorted(calls, key=lambda call: (call.get("started_at") or 0.0, call.get("call_index") or 0))[-1:]
+        return sorted(calls, key=lambda call: (call.get("started_at") or 0.0, call.get("call_index") or 0))[-1:]
+    return calls
+
+
+def _turn_ended_on_context_overflow(
+    turn: dict[str, Any],
+    bindings: _CallBindings,
+    chains: dict[Any, list[dict[str, Any]]],
+    *,
+    limit_cut: dict[str, Any] | None,
+) -> bool:
+    """Whether a turn's own model calls end on a context-overflow rejection that another check accounts for.
+
+    Of the turn's calls (`_turn_end_calls`), the last in time decides, as in `_chain_ended_on_failure`, so an
+    overflow followed by an empty retry is still hollow. When the calls cannot be ordered, every one must be an
+    overflow.
+
+    Each such overflow must be accounted for: by a success of the same model in the same conversation, or by
+    `rollout_ended_on_failed_model_call` flagging that model's chain. An unordered chain that mixes in another
+    conversation's success is flagged by neither, so its empty turn stays hollow. Nor is a chain whose last call the
+    agent's limit cut (``limit_cut``, see `_chain_ended_on_failure`): that check does not flag it, so the empty
+    turn of an unanswered overflow earlier in it stays hollow.
+    """
+    ends = _turn_end_calls(turn, bindings)
+    if not ends:
+        return False
     for end in ends:
         if not _is_context_overflow_rejection(end):
             return False
         ref = end.get("model_ref")
         chain = chains.get((ref.get("type"), ref.get("name")) if isinstance(ref, dict) else None, [])
         answered = any(_is_successful(call) and _same_conversation(call, end) for call in chain)
-        if not answered and not _chain_ended_on_failure(chain):
+        if not answered and not _chain_ended_on_failure(chain, limit_cut=limit_cut):
             return False
     return True
+
+
+def _turn_ended_on_limit_cut(turn: dict[str, Any], bindings: _CallBindings, limit_cut: dict[str, Any] | None) -> bool:
+    """Whether a turn's own model calls end on the call that the agent's limit cut (`_limit_cut_call`).
+
+    The turn's last call in time must be that cut call, so the empty turn of a call cancelled earlier in the
+    rollout is still hollow.
+    """
+    ends = _turn_end_calls(turn, bindings)
+    return limit_cut is not None and len(ends) == 1 and _is_same_call(ends[0], limit_cut)
 
 
 def _model_call_zero_completion_tokens(bindings: _CallBindings, subject: dict[str, int | str]) -> list[Finding]:
@@ -856,7 +923,45 @@ def _same_conversation(call: dict[str, Any], other: dict[str, Any]) -> bool:
     return head is not None and head == _conversation_head(other) and len(sessions) <= 1
 
 
-def _chain_ended_on_failure(chain: Sequence[dict[str, Any]]) -> bool:
+def _call_order(call: dict[str, Any]) -> tuple[float, int]:
+    """Sort key that puts calls in time order."""
+    return (call.get("started_at") or 0.0, call.get("call_index") or 0)
+
+
+def _is_same_call(call: dict[str, Any], other: dict[str, Any]) -> bool:
+    # `call_index` is the call's position in the trajectory's list, the same in every normalized copy of it.
+    return call.get("call_index") == other.get("call_index")
+
+
+def _limit_cut_call(record: dict[str, Any], chains: dict[Any, list[dict[str, Any]]]) -> dict[str, Any] | None:
+    """The call in flight when the agent's limit ended the run, or None when the rollout has none.
+
+    Only a rollout whose agent says a limit of its own ended the run has one (`_ended_at_agent_limit`). The call
+    was cancelled, its model answered earlier in the rollout, and it is the last call of the run across every
+    model: no model called before it was called again after it. A call cancelled earlier in the rollout, whichever
+    model it went to, was therefore not cut by the limit, nor was a last call that failed any other way or the call
+    of a model that never answered. A model first called after the cut call, such as a judge that scores the
+    finished run, is not part of the run the limit ended, and its calls do not count. A rollout has at most one cut
+    call, the earliest that qualifies. Without timestamps the calls cannot be ordered, and no call is.
+    """
+    calls = [call for chain in chains.values() for call in chain]
+    if not _ended_at_agent_limit(record) or any(call.get("started_at") is None for call in calls):
+        return None
+    first_calls = [min(chain, key=_call_order) for chain in chains.values()]
+    for chain in sorted(chains.values(), key=lambda chain: _call_order(max(chain, key=_call_order))):
+        last = max(chain, key=_call_order)
+        if not _is_cancelled(last) or not any(_is_successful(call) for call in chain):
+            continue
+        # The models called before the cut call are the run's; none of them may have a call after it.
+        run_models = [
+            other for other, first in zip(chains.values(), first_calls) if _call_order(first) < _call_order(last)
+        ]
+        if all(_call_order(call) <= _call_order(last) for other in run_models for call in other):
+            return last
+    return None
+
+
+def _chain_ended_on_failure(chain: Sequence[dict[str, Any]], *, limit_cut: dict[str, Any] | None = None) -> bool:
     """Whether this model's own last call, in time, failed.
 
     Per model rather than across every captured call: a judge or auxiliary
@@ -876,6 +981,10 @@ def _chain_ended_on_failure(chain: Sequence[dict[str, Any]]) -> bool:
     prompt or output budget too large for it), which is a failure like any
     other. An unordered chain of only failures has no answer and ended on one of
     them, so it is flagged.
+
+    ``limit_cut`` is the call that the agent's own limit cut (`_limit_cut_call`), when the rollout has one. A
+    chain whose last call is that call ended with the run, not on a failed call: the rollout is scored on the work
+    done before the limit.
     """
     if not chain:
         return False
@@ -883,8 +992,10 @@ def _chain_ended_on_failure(chain: Sequence[dict[str, Any]]) -> bool:
     if not failed:
         return False
     if all(call.get("started_at") is not None for call in chain):
-        last = sorted(chain, key=lambda call: (call.get("started_at") or 0.0, call.get("call_index") or 0))[-1]
+        last = max(chain, key=_call_order)
         if not _is_failed(last):
+            return False
+        if limit_cut is not None and _is_same_call(last, limit_cut):
             return False
         if not _is_context_overflow_rejection(last):
             return True
@@ -893,22 +1004,26 @@ def _chain_ended_on_failure(chain: Sequence[dict[str, Any]]) -> bool:
     return len(failed) == len(chain)
 
 
-def _ended_on_failed_call(calls: Sequence[dict[str, Any]]) -> bool:
+def _ended_on_failed_call(record: dict[str, Any], calls: Sequence[dict[str, Any]]) -> bool:
     """Whether any model's own last call failed, as ``rollout_ended_on_failed_model_call`` would flag it.
 
     A model whose conversations cannot be compared (a request the row only references, with no capture to read it
     from) leaves that check unobserved, so it is left out here too.
     """
-    for chain in _model_chains(calls).values():
+    chains = _model_chains(calls)
+    limit_cut = _limit_cut_call(record, chains)
+    for chain in chains.values():
         try:
-            if _chain_ended_on_failure(chain):
+            if _chain_ended_on_failure(chain, limit_cut=limit_cut):
                 return True
         except PayloadUnavailable:
             continue
     return False
 
 
-def _rollout_ended_on_failed_model_call(trajectory: dict[str, Any], subject: dict[str, int | str]) -> list[Finding]:
+def _rollout_ended_on_failed_model_call(
+    record: dict[str, Any], trajectory: dict[str, Any], subject: dict[str, int | str]
+) -> list[Finding]:
     """Flag a model whose own last call in the rollout failed.
 
     The bound-call checks cannot see this: binding resolves a reference by
@@ -923,14 +1038,18 @@ def _rollout_ended_on_failed_model_call(trajectory: dict[str, Any], subject: dic
     what makes its reward indistinguishable from a genuine zero. A last call
     the upstream rejected as a context-length overflow is not flagged once the
     model has answered earlier in the same conversation: that zero is the
-    model's own result. A model whose conversations cannot be compared is not
-    judged; the other models still are.
+    model's own result. Nor is a last call that was cancelled when the agent's
+    own limit ended the run (`_limit_cut_call`): the rollout is scored on the
+    work done before the limit. A model whose conversations cannot be compared
+    is not judged; the other models still are.
     """
     findings = []
     unavailable: PayloadUnavailable | None = None
-    for key, chain in _model_chains(_normalized_trajectory_calls(trajectory)).items():
+    chains = _model_chains(_normalized_trajectory_calls(trajectory))
+    limit_cut = _limit_cut_call(record, chains)
+    for key, chain in chains.items():
         try:
-            if not _chain_ended_on_failure(chain):
+            if not _chain_ended_on_failure(chain, limit_cut=limit_cut):
                 continue
         except PayloadUnavailable as error:
             unavailable = error
@@ -1143,10 +1262,10 @@ _ROLLOUT_CHECKS: dict[
         record, trajectory, subject
     ),
     "rollout_ended_on_failed_model_call": lambda record, trajectory, bindings, subject: (
-        _rollout_ended_on_failed_model_call(trajectory, subject)
+        _rollout_ended_on_failed_model_call(record, trajectory, subject)
     ),
     "agent_turn_hollow": lambda record, trajectory, bindings, subject: _agent_turn_hollow(
-        trajectory, bindings, subject
+        record, trajectory, bindings, subject
     ),
     "model_call_zero_completion_tokens": lambda record, trajectory, bindings, subject: (
         _model_call_zero_completion_tokens(bindings, subject)
