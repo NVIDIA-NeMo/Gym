@@ -2270,6 +2270,42 @@ class TestApp:
         assert self._resolve_rollout(server, "task-7-0") is failed
         assert self._resolve_rollout(server, "task-8-0") is not failed
 
+    async def test_least_sessions_new_rollouts_probe_each_failed_endpoint_that_is_due(
+        self, monkeypatch: MonkeyPatch
+    ) -> None:
+        """One-call rollouts, each released before the next starts: the failed endpoint that stays down takes its
+        trial call, and the next new rollout probes the other failed endpoint, so the one that recovered serves."""
+        clock = [1000.0]
+        monkeypatch.setattr("responses_api_models.vllm_model.app.monotonic", lambda: clock[0])
+        server = self._setup_routing_server(
+            monkeypatch,
+            route_around=True,
+            endpoint_failure_threshold=1,
+            endpoint_retry_after_s=60.0,
+            endpoint_selection="least_sessions",
+        )
+        server._clients = server._clients[:3]
+        down, recovers, healthy = server._clients
+        server._note_endpoint_failure(down)
+        server._note_endpoint_failure(recovers)
+
+        async def one_call(capture_key: str) -> NeMoGymAsyncOpenAI:
+            client = self._resolve_rollout(server, capture_key)
+            # The endpoint that stays down fails the call; the others answer it.
+            (server._note_endpoint_failure if client is down else server._note_endpoint_success)(client)
+            assert await self._release(server, capture_key)
+            return client
+
+        assert [await one_call(f"task-{i}-0") for i in range(3)] == [healthy] * 3
+        clock[0] += 60.0
+        # Both failed endpoints are due. The first new rollout is the trial of the one listed first, which fails
+        # again; the second is the trial of the other, which has recovered and serves from then on.
+        assert await one_call("task-3-0") is down
+        assert await one_call("task-4-0") is recovers
+        assert server._endpoint_failed(down) and not server._endpoint_failed(recovers)
+        assert await one_call("task-5-0") is recovers
+        assert self._session_counts(server) == [0, 0, 0]
+
     async def test_least_sessions_rollouts_moved_off_a_failed_endpoint_probe_it_and_go_back(
         self, monkeypatch: MonkeyPatch
     ) -> None:
