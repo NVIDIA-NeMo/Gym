@@ -414,7 +414,7 @@ def test_a_tasks_servers_join_the_grants_in_the_workers_format():
         ],
         "skills_dir": "/app/skills",
     }
-    servers, skills_dir = task_tool_context(granted, context)
+    servers, skills_dir = task_tool_context(granted, context, transports=("streamable-http", "sse", "stdio"))
     assert servers == {
         "issue-tracker": {"url": "http://gym/mcp", "transport": "streamable-http", "headers": {}, "required": True},
         "docs": {"url": "http://docs:8000/sse", "transport": "sse", "required": True},
@@ -450,8 +450,43 @@ def test_a_tasks_servers_join_the_grants_in_the_workers_format():
 )
 def test_a_declaration_nooa_cannot_be_given_refuses_the_seed(context, message):
     with pytest.raises(HTTPException, match=message) as refused:
-        task_tool_context({}, context)
+        task_tool_context({}, context, transports=("streamable-http", "sse", "stdio"))
     assert refused.value.status_code == 422  # terminal for an environment server: not retried
+
+
+_TASK_SERVERS = {
+    "streamable-http": {"name": "search", "transport": "streamable-http", "url": "https://search.internal/mcp"},
+    "sse": {"name": "docs", "transport": "sse", "url": "http://docs:8000/sse"},
+    "stdio": {"name": "playwright", "transport": "stdio", "command": "npx", "args": ["@playwright/mcp"]},
+}
+
+
+@pytest.mark.parametrize("transport", ["sse", "stdio"])
+def test_a_transport_the_worker_is_not_declared_to_accept_refuses_the_seed(transport):
+    """By default only streamable-http: the pinned NOOA refuses the others before the first model request."""
+    assert NOOAAgentConfig.model_fields["task_mcp_transports"].default == ("streamable-http",)
+    with pytest.raises(HTTPException, match=f"uses the {transport} transport") as refused:
+        task_tool_context({}, {"mcp_servers": [_TASK_SERVERS[transport]]})
+    assert refused.value.status_code == 422
+    # A run that declares the transport is not refused here.
+    servers, _ = task_tool_context({}, {"mcp_servers": [_TASK_SERVERS[transport]]}, transports=(transport,))
+    assert list(servers) == [_TASK_SERVERS[transport]["name"]]
+
+
+@pytest.mark.parametrize("transport", ["streamable-http", "sse", "stdio"])
+def test_the_default_transports_are_the_ones_the_installed_worker_accepts(transport):
+    """What this agent hands the worker by default, the worker takes; what it refuses by default, the worker refuses.
+
+    The declarations go through the installed Atom harness's own check. If NOOA starts to accept another
+    transport, the second half fails, and the default (and this test) can follow.
+    """
+    atom = pytest.importorskip("nooa_atom.gym")
+    servers, _ = task_tool_context({}, {"mcp_servers": [_TASK_SERVERS[transport]]}, transports=(transport,))
+    if transport in NOOAAgentConfig.model_fields["task_mcp_transports"].default:
+        assert list(atom._parse_mcp_grants(servers)) == [_TASK_SERVERS[transport]["name"]]
+    else:
+        with pytest.raises(ValueError):
+            atom._parse_mcp_grants(servers)
 
 
 def test_the_task_text_names_the_tasks_skills_folder():

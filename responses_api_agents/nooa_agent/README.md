@@ -121,7 +121,11 @@ is the place the task may act in, as in the conformance suite, whose sandbox is 
 
 Both modes build the same payload and run the same NOOA code (`nooa_bench.gym_worker.run_payload`). Both need a
 sandbox for the task workspace: the one the environment server lends, or one the agent creates through
-`sandbox_provider` (with `sandbox_config`). A sandbox the agent creates takes the sandbox provider's network rule.
+`sandbox_provider` (with `sandbox_config`). A sandbox the agent creates takes the sandbox provider's network rule
+unless `network_access` restricts it: `model_only` allows the model server's host and nothing else,
+`model_and_tools` also the hosts of the tool grants. The agent copies its runtime into the sandbox, so a restricted
+sandbox needs no network to start. The rule is fixed when a sandbox is created: a seed that lends a sandbox is
+refused with HTTP 422 unless `network_access` is `inherit`, and so is a restriction the provider cannot enforce.
 For a run on one machine, configure Gym's local provider with the workspace as its working directory.
 
 The sampling settings (`temperature`, `top_p`, `max_output_tokens`, `reasoning_effort`) are agent settings, listed
@@ -184,15 +188,18 @@ them in `/tmp/.nemo-gym/task.json` in the sandbox. In sandboxed mode this agent 
 `supports_task_tool_context`, reads that file at seed, and hands the task's servers to NOOA's worker with the
 grants, under the same naming rules:
 
-- a server given by address (`sse` or `streamable-http`) is connected from inside the sandbox;
-- a `stdio` server is started by the worker as the task's command, inside the sandbox;
+- a `streamable-http` server is connected from inside the sandbox;
+- an `sse` or `stdio` server is refused at seed with HTTP 422 by default: the NOOA this agent pins takes
+  `streamable-http` only. A run on a NOOA that takes the others (`nooa_source`) lists them in
+  `task_mcp_transports`; a `stdio` server is then started by the worker as the task's command, inside the sandbox;
 - every task server is required: one that does not connect or start fails the rollout;
 - a server the environment server also granted keeps its grant;
 - `skills_dir` is named at the end of the task text ("Task skills are in ... Read the relevant SKILL.md files."),
   as `mini_swe_agent` does. NOOA has no loader for `SKILL.md` folders.
 
 A declaration NOOA cannot be given refuses the seed with HTTP 422: no name, a name that cannot be an attribute or
-that two servers would share, no address or command, an unknown transport, a `skills_dir` that is not an absolute
+that two servers would share, no address or command, an unknown transport or one that is not in
+`task_mcp_transports`, a `skills_dir` that is not an absolute
 path. A file that cannot be read fails the seed, rather than run the task without its tools. Embedded mode does
 not declare the capability: there NOOA runs in this server's process, and a task's command would run on this
 host.
@@ -227,6 +234,12 @@ with the worker's refusal.
   attempt, for the stops `policy_budget_exceeded`, `max_output_tokens_exceeded`, `max_iterations_exceeded`,
   `loop_detected`, `retry_limit_exceeded` and `timeout_exceeded`. `failed` for every other stop.
 - **Failures:** a run that ends on a refused model request reports `model_request_error` with the upstream status.
+  Every other failed run states the outcome `unknown`, so Gym does not grade it: an error the agent raised, a
+  result the benchmark policy refused, or a worker that ended without a final result (it was killed without
+  warning; its last checkpoint keeps the records). A worker stopped at its time budget is `incomplete` and graded.
+- **Closing:** a sandboxed session's close stops the worker's process group. An embedded activation is a task of
+  this server; while it has not ended `close_timeout` seconds after it was cancelled, the close answers HTTP 503,
+  keeps the session and the sandbox, and succeeds on a retry once the task has ended.
 - **NOOA's own trace, for debugging:** a sandboxed rollout's trace files are copied to
   `<artifacts_dir>/<rollout_id>/traces/` (OTLP JSONL, which `artifact_trace_jsonl: false` turns off; ATIF with
   `artifact_atif: true`). `artifacts_dir` is a directory on the agent server host and defaults to `nooa-artifacts`.
@@ -265,6 +278,8 @@ server starts.
 | `artifacts_dir` | `nooa-artifacts` | host directory for NOOA's own records |
 | `artifact_trace_jsonl`, `artifact_atif`, `artifact_sessions` | `true`, `false`, `false` | which records are kept there |
 | `sandbox_provider`, `sandbox_config` | none | the sandbox the agent creates when the environment server lends none |
+| `network_access` | `inherit` | outbound network of a sandbox the agent creates: `inherit`, `model_only` or `model_and_tools` |
+| `task_mcp_transports` | `[streamable-http]` | transports of a Harbor task's own MCP servers that the NOOA worker of this run accepts |
 
 ## Moving from the earlier nooa_agent settings
 
@@ -279,7 +294,6 @@ the replacement.
 | `nooa.invocation_adapter` | none: the agent class's `solve(task)` is called |
 | `sandbox_runner_timeout_seconds` | `timeout` |
 | `runtime_wheelhouse`, `runtime_wheelhouse_musl`, `runtime_wheelhouse_required` | remove: the agent server builds the runtime on its host and copies it into the sandbox |
-| `network_access` | remove: a sandbox the agent creates takes the sandbox provider's network rule |
 
 Other differences:
 

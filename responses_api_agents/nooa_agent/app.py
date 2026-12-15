@@ -53,11 +53,13 @@ from nemo_gym.agents import (
     AgentSessionState,
     BaseResponsesAPIAgentConfig,
     SandboxCommand,
+    SandboxNetworkAccess,
     SandboxPythonRuntime,
     SandboxSession,
     SimpleResponsesAPIAgent,
     assert_model_url_reachable_from_sandbox,
     resolve_agent_timeout,
+    restrict_sandbox_network,
 )
 from nemo_gym.client import trace_context_path_segment
 from nemo_gym.config import (
@@ -154,7 +156,6 @@ _REPLACED_SETTINGS = {
     "runtime_wheelhouse": "remove it: the runtime is built on this host and copied into the sandbox",
     "runtime_wheelhouse_musl": "remove it: the runtime is built on this host and copied into the sandbox",
     "runtime_wheelhouse_required": "remove it: the runtime is built on this host and copied into the sandbox",
-    "network_access": "remove it: a sandbox this agent creates takes the sandbox provider's network rule",
 }
 
 
@@ -219,8 +220,18 @@ class NOOAAgentConfig(BaseResponsesAPIAgentConfig):
     close_timeout: float = Field(default=30, gt=0)
     max_policy_calls: int | None = Field(default=None, gt=0)
     shell_timeout_seconds: int = Field(default=180, gt=0)
+    # The transports of a task's own MCP servers that the NOOA worker of this run accepts (a Harbor task
+    # declares them in its task.toml). The NOOA this agent pins takes streamable-http only, so a task that
+    # declares an `sse` or `stdio` server is refused at seed with HTTP 422. A run that names a NOOA which
+    # takes the others (`nooa_source`) lists them here.
+    task_mcp_transports: tuple[Literal["streamable-http", "sse", "stdio"], ...] = ("streamable-http",)
     sandbox_provider: str | None = None
     sandbox_config: dict[str, Any] = Field(default_factory=dict)
+    # Outbound network of a sandbox this agent creates. `inherit` keeps the sandbox provider's rule;
+    # `model_only` allows the model server's host and nothing else; `model_and_tools` also allows the hosts of
+    # the tool grants. The rule is fixed when a sandbox is created, so a sandbox an environment server lends
+    # keeps its owner's rule, and a seed that lends one is refused unless this is `inherit`.
+    network_access: SandboxNetworkAccess = "inherit"
 
     @model_validator(mode="before")
     @classmethod
@@ -474,15 +485,24 @@ async def read_task_context(sandbox: AsyncSandbox) -> dict[str, Any]:
     return context
 
 
+# The transports a task may declare for an MCP server of its own.
+_TASK_MCP_TRANSPORTS = ("streamable-http", "sse", "stdio")
+
+
 def task_tool_context(
-    granted: dict[str, dict[str, Any]], context: dict[str, Any]
+    granted: dict[str, dict[str, Any]],
+    context: dict[str, Any],
+    *,
+    transports: tuple[str, ...] = ("streamable-http",),
 ) -> tuple[dict[str, dict[str, Any]], str | None]:
     """The MCP servers the worker connects (the episode's grants, then the task's own) and the task's skills folder.
 
     A task server is required: the task declares it for its tools. One the environment server also granted
     keeps the grant, under the same name. A declaration NOOA cannot be given refuses the seed: no name, a name
-    that cannot be an attribute or that two servers would share, no address or command, or a skills folder
-    that is not an absolute path.
+    that cannot be an attribute or that two servers would share, no address or command, a transport that is not
+    one of ``transports`` (what the NOOA worker of this run accepts), or a skills folder that is not an absolute
+    path. The worker would otherwise refuse the declaration itself, after the sandbox is taken and before the
+    first model request, and the rollout would end as an agent failure instead of a refused task.
     """
     servers = dict(granted)
     attributes = {name.replace("-", "_"): name for name in servers}
@@ -505,6 +525,13 @@ def task_tool_context(
             )
         attributes[attribute] = name
         transport = server.get("transport", "sse")
+        if transport in _TASK_MCP_TRANSPORTS and transport not in transports:
+            raise AgentSeedRejectedError(
+                f"The task's MCP server {name!r} uses the {transport} transport, which the NOOA worker of this "
+                f"run is not declared to accept (task_mcp_transports: {', '.join(transports) or 'none'}). Run a "
+                "NOOA that accepts it and add the transport to `task_mcp_transports`, or grant the server over "
+                "streamable-http from the environment server."
+            )
         if transport == "stdio":
             command, arguments = server.get("command"), server.get("args") or []
             if not isinstance(command, str) or not command:
@@ -587,6 +614,8 @@ class NOOAAgent(SimpleResponsesAPIAgent):
         else:
             if not isinstance(body.sandbox_access.connection, DirectSandboxConnection):
                 raise HTTPException(422, "NOOA requires direct SandboxAccess")
+            if self.config.network_access != "inherit":
+                raise AgentSeedRejectedError("NOOA network_access applies only to a sandbox it creates")
             workdir, provider_ref = body.sandbox_access.workdir, body.sandbox_access.connection.provider_config_ref
         # Everything that can be refused without a sandbox is refused first: nothing to clean up.
         accesses = self.effective_tool_accesses(body)
@@ -606,6 +635,24 @@ class NOOAAgent(SimpleResponsesAPIAgent):
             except ValueError as error:
                 raise HTTPException(422, str(error)) from error
         provider = create_provider(provider_config)
+        if owns:
+            try:
+                tools = [str(access.base_url) for access in direct]
+                tools += [grant["url"] for grant in mcp_servers.values()]
+                required = [str(access.base_url) for access in direct if access.required]
+                required += [grant["url"] for grant in mcp_servers.values() if grant["required"]]
+                spec = restrict_sandbox_network(
+                    spec,
+                    network_access=self.config.network_access,
+                    provider=provider,
+                    # The worker's calls carry the rollout's own path; the host is what the rule allows.
+                    model_base_url=self.resolve_model_base_url(self.config.model_server.name, trace_context=False),
+                    tool_urls=tools,
+                    required_tool_urls=required,
+                )
+            except BaseException:
+                await provider.aclose()  # no sandbox owns the provider yet
+                raise
         state = NOOASession(
             request=body,
             owns_sandbox=owns,
@@ -674,16 +721,28 @@ class NOOAAgent(SimpleResponsesAPIAgent):
         if not state.owns_sandbox:
             # A sandbox an environment server seeded may hold the task's own tool declarations.
             state.mcp_servers, state.skills_dir = task_tool_context(
-                state.mcp_servers, await read_task_context(sandbox)
+                state.mcp_servers,
+                await read_task_context(sandbox),
+                transports=self.config.task_mcp_transports,
             )
 
     async def _release(self, state: NOOASession) -> None:
         """Stop the harness if one ran, then stop an owned sandbox or disconnect a borrowed one."""
         if state.execution is not None and not state.execution.done():
             state.execution.cancel()
-            # An embedded activation is this process's own task: one that does not end when cancelled must
-            # not hold the close. The sandbox is released below either way.
             await asyncio.wait({state.execution}, timeout=self.config.close_timeout)
+            if state.session is None and not state.execution.done():
+                # An embedded activation is this process's own task, and nothing but its own cooperation ends
+                # it. While it runs it may still act in the sandbox, so the sandbox is not released and the
+                # close does not report success: the caller retries, and this session stays as it is until a
+                # close finds the task ended. A sandboxed activation needs no such wait: closing its session
+                # below stops the worker's process group.
+                raise HTTPException(
+                    503,
+                    f"NOOA's embedded activation has not stopped {self.config.close_timeout:g} s after it was "
+                    "cancelled; the session is kept, retry the close",
+                    headers={"Retry-After": "1"},
+                )
         if state.session is not None:
             await state.session.close(timeout=self.config.close_timeout)
             if state.episode is None and isinstance(state.session.artifacts, GymEpisode):
@@ -1009,6 +1068,15 @@ class NOOAAgent(SimpleResponsesAPIAgent):
                 AGENT_OUTCOME_METADATA_KEY: AgentOutcome(
                     failure_kind=MODEL_REQUEST_ERROR, status_code=last_call.status_code
                 ).model_dump_json(exclude_none=True)
+            }
+        elif status == "failed":
+            # The agent or its worker broke: a worker that was killed without warning, an error the agent
+            # raised, a result the benchmark policy refused. What the sandbox holds is not the agent's answer
+            # to the task, so it must not be graded. A failed response that states no outcome is graded as it
+            # is, which scores such a rollout 0; stating the outcome makes the Environment Server apply its
+            # failure policy instead.
+            outcome = {
+                AGENT_OUTCOME_METADATA_KEY: AgentOutcome(failure_kind="unknown").model_dump_json(exclude_none=True)
             }
         return NeMoGymResponse.model_validate(
             {

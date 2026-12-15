@@ -8,6 +8,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 from omegaconf import OmegaConf
 
 from nemo_gym.config import GlobalConfigDictParser
@@ -43,7 +45,7 @@ ATOM_BENCHMARK_KWARGS = {
     "benchmark_allow_session_titles": False,
 }
 ATOM_CONFIGS = {
-    "responses_api_agents/nooa_agent/configs/nooa_atom_agent.yaml": {"turn_method": "handle_batch"},
+    "responses_api_agents/nooa_agent/configs/nooa_atom_agent.yaml": ATOM_BENCHMARK_KWARGS,
     "benchmarks/swebench/pro/atom.yaml": ATOM_BENCHMARK_KWARGS,
     "benchmarks/terminal_bench_2_1/atom.yaml": ATOM_BENCHMARK_KWARGS,
     "benchmarks/terminal_bench_4/nooa.yaml": ATOM_BENCHMARK_KWARGS,
@@ -111,3 +113,87 @@ def test_a_config_keeps_the_policy_settings_and_limits_it_sets_itself():
         ["resources_servers/example_session_state_mgmt/configs/example_session_state_mgmt_nooa.yaml"]
     ).values()
     assert (example["execution_mode"], example["embedded_local_shell"]) == ("embedded", True)
+
+
+def _scripted_model(log: list[dict]):
+    """A model server that answers every request with a short final message."""
+    app = FastAPI()
+
+    @app.post("/ng-rollout/{rollout_id}/v1/responses")
+    async def responses(rollout_id: str, request: Request):
+        log.append(await request.json())
+        return JSONResponse(
+            {
+                "id": f"resp_{len(log)}",
+                "object": "response",
+                "created_at": 1,
+                "status": "completed",
+                "error": None,
+                "incomplete_details": None,
+                "model": "gym-policy",
+                "output": [
+                    {
+                        "type": "message",
+                        "id": f"msg_{len(log)}",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [{"type": "output_text", "text": "Nothing to do.", "annotations": []}],
+                    }
+                ],
+                "usage": {
+                    "input_tokens": 1,
+                    "output_tokens": 1,
+                    "total_tokens": 2,
+                    "input_tokens_details": {"cached_tokens": 0},
+                    "output_tokens_details": {"reasoning_tokens": 0},
+                },
+            }
+        )
+
+    return app
+
+
+@pytest.mark.parametrize("path", list(ATOM_CONFIGS), ids=list(ATOM_CONFIGS))
+async def test_the_worker_starts_a_rollout_with_the_settings_an_atom_config_ships(path, tmp_path, monkeypatch):
+    """The config's own settings reach NOOA's worker, and the worker gets as far as the model.
+
+    Atom's harness refuses a rollout whose benchmark policy settings are missing, before the first model
+    request. A config that loads is therefore not yet a config that runs: this runs each one's settings
+    through the worker the agent ships, against a scripted model.
+    """
+    pytest.importorskip("nooa_atom")
+    from nooa_bench.gym_worker import run_payload
+
+    from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
+    from responses_api_agents.nooa_agent.app import NOOAAgent, NOOASession
+    from responses_api_agents.nooa_agent.tests.test_app import _seed_request
+    from responses_api_agents.nooa_agent.tests.test_budget_stop import QUIET_TRACING, _serve
+
+    paths = next(paths for paths in CONFIGS if paths[-1] == path)
+    (block,) = [block for block in _agent_blocks(paths).values() if block["agent"] == "nooa_atom.gym:AtomHarness"] or [
+        None
+    ]
+    assert block is not None, "the config declares no Atom agent"
+    for key, value in QUIET_TRACING.items():
+        monkeypatch.setenv(key, value)
+    config = NOOAAgentConfig(**{"name": "agent", "host": "localhost", "port": 8001, **block})
+    agent = NOOAAgent.model_construct(config=config)
+    log: list[dict] = []
+    server, task, port = await _serve(_scripted_model(log))
+    try:
+        state = NOOASession(request=_seed_request(), workdir=str(tmp_path))
+        payload = agent._payload(
+            state,
+            "Reply that there is nothing to do.",
+            f"http://127.0.0.1:{port}/ng-rollout/r1/v1",
+            NeMoGymResponseCreateParamsNonStreaming(input="task"),
+        )
+        # Two model calls are enough to show the rollout started; the scripted model never finishes a task.
+        payload["max_policy_calls"] = 2
+        episode = await run_payload(payload, tmp_path / "result.json", handle_sigterm=False, allow_local_shell=True)
+    finally:
+        server.should_exit = True
+        await task
+    violations = episode.runtime.get("benchmark_policy_violations") or ""
+    assert "configuration_invalid" not in violations, (episode.stop_reason, episode.error, violations)
+    assert log, f"the worker made no model request: {episode.stop_reason}: {episode.error}"

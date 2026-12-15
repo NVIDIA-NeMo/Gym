@@ -14,7 +14,13 @@ from fastapi import HTTPException
 from nooa_bench.gym import CompactionRecord, GymEpisode, ModelCallRecord, ToolCallRecord
 from pydantic import ValidationError
 
-from nemo_gym.agents import AGENT_OUTCOME_METADATA_KEY, AgentSeedSessionRequest, AgentSessionSetupError
+from nemo_gym.agents import (
+    AGENT_OUTCOME_METADATA_KEY,
+    AgentSeedSessionRequest,
+    AgentSessionSetupError,
+    OutcomeAction,
+    agent_outcome_policy,
+)
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
 from nemo_gym.server_runtime import DirectHTTPToolAccess
@@ -186,7 +192,6 @@ def test_the_defaults_are_benchagent_in_the_sandbox_with_traces_kept():
         ({"sandbox_runner_timeout_seconds": 600}, "set `timeout`"),
         ({"runtime_wheelhouse": "/wheels"}, "built on this host"),
         ({"runtime_wheelhouse_required": True}, "built on this host"),
-        ({"network_access": "model_only"}, "provider's network rule"),
     ],
 )
 def test_a_setting_this_agent_no_longer_takes_is_refused_with_its_replacement(setting, advice):
@@ -1045,10 +1050,22 @@ def test_a_refused_model_request_without_an_upstream_message_keeps_the_episodes_
     assert json.loads(response.metadata[AGENT_OUTCOME_METADATA_KEY])["status_code"] == 502
 
 
-@pytest.mark.parametrize("stop_reason", ["completed", "error", "timeout_exceeded"])
-def test_a_run_whose_model_calls_all_succeeded_reports_no_model_request_error(stop_reason):
+@pytest.mark.parametrize("stop_reason", ["completed", "timeout_exceeded", "max_iterations_exceeded"])
+def test_a_run_that_completed_or_stopped_at_a_limit_states_no_failure(stop_reason):
+    """Gym grades these: what the sandbox holds is the agent's work on the task."""
     response = _agent()._response(_episode(stop_reason=stop_reason, error="boom"), _body(), "r-0")
+    assert response.status in ("completed", "incomplete")
     assert AGENT_OUTCOME_METADATA_KEY not in response.metadata
+    assert agent_outcome_policy(response) is OutcomeAction.VERIFY
+
+
+@pytest.mark.parametrize("stop_reason", ["error", "checkpoint", "anything the worker may add"])
+def test_a_run_that_broke_is_not_graded(stop_reason):
+    """A failed response that states no outcome is graded as it is, which would score a crash 0."""
+    response = _agent()._response(_episode(stop_reason=stop_reason, error="boom"), _body(), "r-0")
+    assert response.status == "failed"
+    assert json.loads(response.metadata[AGENT_OUTCOME_METADATA_KEY]) == {"failure_kind": "unknown"}
+    assert agent_outcome_policy(response) is not OutcomeAction.VERIFY
 
 
 def test_the_response_model_is_the_requests_or_a_fixed_name():
@@ -1234,6 +1251,84 @@ def test_a_sandbox_the_agent_creates_has_the_providers_labels_and_a_time_to_live
     assert specs[-1].ttl_s == 90  # a time to live the config sets is kept
 
 
+@pytest.mark.parametrize("policy", ["model_only", "model_and_tools"])
+def test_a_sandbox_the_agent_creates_is_restricted_before_it_is_created(seeding, policy):
+    """`network_access` is applied to the spec the sandbox is started from, never afterwards."""
+    agent, provider, sandbox, _, monkeypatch = seeding
+    agent.config.network_access = policy
+    agent.config.sandbox_config = {"image": "python:3.13-slim"}
+    grant = DirectHTTPToolAccess.model_validate(
+        {"kind": "direct_http", "name": "tools", "required": False, "base_url": "http://tools.internal:8001"}
+    )
+    monkeypatch.setattr(NOOAAgent, "effective_tool_accesses", lambda self, body: [grant])
+    specs = []
+    start = app_module.AsyncSandbox.start
+
+    async def recording_start(self, spec, *, take_ownership=None):
+        specs.append(spec)
+        return await start(self, spec, take_ownership=take_ownership)
+
+    monkeypatch.setattr(app_module.AsyncSandbox, "start", recording_start)
+    monkeypatch.setattr(app_module, "stage_runtime", _python)
+    asyncio.run(agent._seed_agent_session_state(_seed_request(borrowed=False)))
+    (spec,) = specs
+    hosts = {rule["target"] for rule in spec.provider_options["network_policy"]["egress"]}
+    assert "10.1.2.3" in hosts  # the model server
+    assert ("tools.internal" in hosts) == (policy == "model_and_tools")
+
+
+def test_the_default_leaves_an_owned_sandbox_on_the_providers_network(seeding):
+    agent, provider, sandbox, _, monkeypatch = seeding
+    assert agent.config.network_access == "inherit"
+    agent.config.sandbox_config = {"image": "python:3.13-slim"}
+    specs = []
+    start = app_module.AsyncSandbox.start
+
+    async def recording_start(self, spec, *, take_ownership=None):
+        specs.append(spec)
+        return await start(self, spec, take_ownership=take_ownership)
+
+    monkeypatch.setattr(app_module.AsyncSandbox, "start", recording_start)
+    monkeypatch.setattr(app_module, "stage_runtime", _python)
+    asyncio.run(agent._seed_agent_session_state(_seed_request(borrowed=False)))
+    assert "network_policy" not in (specs[0].provider_options or {})
+
+
+@pytest.mark.parametrize("case", ["borrowed", "unsupported_provider", "explicit_policy", "required_tool"])
+def test_a_network_restriction_that_cannot_be_enforced_refuses_the_seed_before_any_sandbox(seeding, case):
+    """A restriction that silently did not apply would let a knowledge benchmark's agent look answers up."""
+    agent, provider, sandbox, _, monkeypatch = seeding
+    agent.config.network_access = "model_only"
+    agent.config.sandbox_config = {"image": "python:3.13-slim"}
+    if case == "unsupported_provider":
+        provider.name = "local"
+        monkeypatch.setattr(app_module, "resolve_provider_config", lambda ref, cfg: {"local": {}})
+        monkeypatch.setattr(app_module, "assert_model_url_reachable_from_sandbox", lambda *args, **kwargs: None)
+    if case == "explicit_policy":
+        agent.config.sandbox_config = {"image": "python:3.13-slim", "provider_options": {"network_policy": {}}}
+    if case == "required_tool":
+        grant = DirectHTTPToolAccess.model_validate(
+            {"kind": "direct_http", "name": "tools", "required": True, "base_url": "http://tools.internal:8001"}
+        )
+        monkeypatch.setattr(NOOAAgent, "effective_tool_accesses", lambda self, body: [grant])
+    started = []
+
+    async def refuse_start(self, spec, *, take_ownership=None):
+        started.append(spec)
+
+    async def refuse_connect(descriptor, *, provider):
+        started.append(descriptor)
+
+    monkeypatch.setattr(app_module.AsyncSandbox, "start", refuse_start)
+    monkeypatch.setattr(app_module.AsyncSandbox, "connect", refuse_connect)
+    with pytest.raises(HTTPException) as refused:
+        asyncio.run(agent._seed_agent_session_state(_seed_request(borrowed=case == "borrowed")))
+    assert refused.value.status_code == 422  # terminal: another attempt cannot fix the configuration
+    assert started == []
+    # A provider that was created for the refused seed is closed again.
+    assert provider.closed or case == "borrowed"
+
+
 def test_closing_stops_a_sandbox_the_agent_created(seeding):
     agent, provider, sandbox, _, monkeypatch = seeding
     agent.config.execution_mode = "embedded"
@@ -1259,6 +1354,59 @@ def test_the_close_receipt_carries_the_episodes_resource_cookies_or_else_the_gra
     assert close(grant=True, episode=None) == {"sid": "granted"}
     # Without a grant the agent called no resources server: there are no cookies to hand back.
     assert close(grant=False, episode=ran) is None
+
+
+async def test_close_does_not_succeed_while_an_embedded_activation_still_runs():
+    """A task that delays its cancellation may still act in the sandbox: no receipt, no released sandbox."""
+    agent = _agent()
+    agent.config.close_timeout = 0.05
+    release = asyncio.Event()
+
+    async def stubborn():
+        while True:
+            try:
+                await release.wait()
+                return
+            except asyncio.CancelledError:
+                continue  # keeps working past the cancellation, as a blocked call would
+
+    sandbox = _Sandbox()
+    state = NOOASession(request=_seed_request(), sandbox=sandbox, workdir="/app")
+    state.execution = asyncio.create_task(stubborn())
+    await asyncio.sleep(0)  # the task is running, as an activation is by the time a close arrives
+    with pytest.raises(HTTPException) as refused:
+        await agent._close_agent_session_state(state)
+    assert refused.value.status_code == 503 and "retry the close" in refused.value.detail
+    assert not sandbox.disconnected and not sandbox.stopped
+    assert not state.execution.done()
+    # Still pending: a second close is refused the same way and does not report success.
+    with pytest.raises(HTTPException):
+        await agent._close_agent_session_state(state)
+    assert not sandbox.disconnected
+    # Once the task ends, the close finishes the cleanup.
+    release.set()
+    await asyncio.sleep(0.01)
+    receipt = await agent._close_agent_session_state(state)
+    assert sandbox.disconnected and receipt.agent_session_id == "s"
+
+
+async def test_closing_a_sandboxed_session_does_not_wait_for_its_activation_task():
+    """Closing the session stops the worker's process group, whatever this server's own task does."""
+    agent = _agent()
+    agent.config.close_timeout = 0.05
+    session = _Session(_Sandbox())
+    state = _sandboxed_state(session)
+
+    async def stubborn():
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            await asyncio.sleep(0.5)
+
+    state.execution = asyncio.create_task(stubborn())
+    await agent._close_agent_session_state(state)
+    assert session.closed
+    state.execution.cancel()
 
 
 async def test_close_during_a_live_activation_cancels_it_and_reports_what_the_session_kept():
@@ -1487,6 +1635,8 @@ def test_a_checkpoint_the_supervisor_did_not_stop_at_the_budget_is_a_failed_run_
     )
     assert len(state.episode.model_calls) == 2 and response.usage.total_tokens == 24
     assert [item.type for item in response.output] == ["function_call", "function_call_output", "message"]
+    # The sandbox may hold half-done work: the rollout is not graded.
+    assert agent_outcome_policy(response) is not OutcomeAction.VERIFY
     evidence = agent._evidence(state)
     assert [gap.code for gap in evidence.gaps] == ["error"]
     assert [(r.kind, r.status) for r in evidence.records] == [
