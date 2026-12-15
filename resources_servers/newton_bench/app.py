@@ -48,7 +48,7 @@ from nemo_gym.server_runtime import (
     reject_partial_typed_seed,
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
-from nemo_gym.verification import JudgeError
+from nemo_gym.verification import JudgeError, is_judge_provider_stop, judge_provider_stop_for
 from resources_servers.newton_bench.newton_bench_utils.sandbox import (
     SessionHandle,
     validate_python_code,
@@ -128,6 +128,9 @@ def _evaluate_law(core: Any, **kwargs: Any) -> dict:
     # means it ran out of attempts, not that the laws differ.
     if attempts and attempts[-1] is not None:
         error = attempts[-1]
+        if (stop := judge_provider_stop_for(error)) is not None:
+            # A spent key fails every later call too: judge_failsafe masks the row and the run stops.
+            raise stop
         failed = sum(attempt is not None for attempt in attempts)
         raise JudgeError(
             f"NewtonBench symbolic judge ({JUDGE_MODEL_NAME}) gave no verdict: {failed} of {len(attempts)} API "
@@ -583,6 +586,8 @@ class NewtonBenchResourcesServer(SimpleResourcesServer):
             # An unreachable judge is not a wrong answer: judge_failsafe masks the sample instead of scoring it.
             raise
         except Exception as e:
+            if is_judge_provider_stop(e):
+                raise
             return NewtonBenchVerifyResponse(
                 **body.model_dump(),
                 difficulty=difficulty,

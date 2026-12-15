@@ -24,6 +24,8 @@ from contextlib import asynccontextmanager
 from copy import deepcopy
 from unittest.mock import MagicMock, patch
 
+import httpx
+import openai
 import requests
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
@@ -1413,6 +1415,23 @@ result
         assert row["mask_sample"] is True
         assert row["failure_kind"] == "judge_failed"
         assert "429" in row["failure_reason"]
+
+    @mark.asyncio
+    async def test_verify_stops_on_a_spent_judge_key(
+        self, server: NewtonBenchResourcesServer, mock_request: Request, judge_keys: dict, monkeypatch: MonkeyPatch
+    ) -> None:
+        """A spent judge key is masked as a provider stop, which stops the run, not as a judge failure."""
+        monkeypatch.setitem(judge_keys, "oa", "test-key")
+        error = {"type": "insufficient_quota", "code": "insufficient_quota", "message": "You exceeded your quota."}
+        reply = httpx.Response(429, request=httpx.Request("POST", "https://judge.invalid/v1"), json={"error": error})
+        client = MagicMock()
+        client.chat.completions.create.side_effect = openai.RateLimitError("Spent", response=reply, body=error)
+        monkeypatch.setattr(importlib.import_module("utils.call_llm_api"), "OpenAI", MagicMock(return_value=client))
+        response = await self._verify_exact_law(server, mock_request)
+        assert isinstance(response, JSONResponse)
+        row = json.loads(response.body)
+        assert row["mask_sample"] is True
+        assert row["failure_kind"] == "provider_quota_exhausted"
 
     @mark.asyncio
     async def test_verify_scores_judge_verdict_after_rate_limit(
