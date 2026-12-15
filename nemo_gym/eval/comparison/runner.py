@@ -37,6 +37,7 @@ from nemo_gym.eval.comparison.pooling import pool_loaded_runs
 from nemo_gym.eval.comparison.report import write_reports
 from nemo_gym.eval.comparison.schema import ComparisonConfig, ComparisonResult, RunFile
 from nemo_gym.eval.comparison.selection import load_checkpoints, select_checkpoint
+from nemo_gym.eval.comparison.task_digests import TaskPairCheck, check_task_pairs, task_pair_messages
 from nemo_gym.package_info import __version__
 
 
@@ -96,6 +97,10 @@ def build_comparison_result(config: ComparisonConfig, command: str) -> Compariso
         for index, fpath in enumerate(candidate_paths)
     ]
     comparisons = []
+    # A task the comparison pairs that is not one task on both sides compares different tasks; say so, never refuse.
+    # Each side's tasks are those its selected agents' aggregate entries record, paired as its flips pair them: one
+    # check for each candidate summary.
+    checks: list[TaskPairCheck] = []
     selection = None
     selection_unavailable_reason = None
     if config.candidate_groups is not None:
@@ -137,6 +142,7 @@ def build_comparison_result(config: ComparisonConfig, command: str) -> Compariso
                 comparison.candidate_index = index
             comparisons.append(comparison)
             candidate_summaries.append(summary.model_copy(update={"index": index}))
+            checks.append(check_task_pairs(baseline_run.task_records, checkpoint.run.task_records))
         baseline_agent_selections = [baseline_agents]
         warnings, skipped = [], {}
     else:
@@ -150,6 +156,7 @@ def build_comparison_result(config: ComparisonConfig, command: str) -> Compariso
             candidate_agent_names=config.candidate_agent_names,
             single_pair=confirming,
         )
+        checks = [TaskPairCheck() for _ in range(1 if candidate_pooled else len(candidate_files))]
         for agents in selections:
             if baseline_pooled or candidate_pooled or confirming:
                 validate_independent_sources(
@@ -165,12 +172,22 @@ def build_comparison_result(config: ComparisonConfig, command: str) -> Compariso
                     allow_no_common_metrics=confirming,
                 )
             )
+            for side, candidate_run in enumerate(candidate_runs):
+                checks[side] |= check_task_pairs(baseline_run.task_records, candidate_run.task_records)
         candidate_summaries = _summarize_runs(
             candidate_files, [agents.candidate_agents for agents in selections], pooled=candidate_pooled
         )
         baseline_agent_selections = [agents.baseline_agents for agents in selections]
 
     (baseline_summary,) = _summarize_runs(baseline_files, baseline_agent_selections, pooled=baseline_pooled)
+    notes: list[str] = []
+    for check, summary in zip(checks, candidate_summaries, strict=True):
+        task_warnings, note = task_pair_messages(
+            check, baseline_label=baseline_summary.label, candidate_label=summary.label
+        )
+        warnings.extend(task_warnings)
+        if note is not None:
+            notes.append(note)
     result = ComparisonResult(
         generated_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
         nemo_gym_version=__version__,
@@ -180,9 +197,10 @@ def build_comparison_result(config: ComparisonConfig, command: str) -> Compariso
         candidates=candidate_summaries,
         comparisons=comparisons,
         skipped_agents=skipped,
-        # Run-level warnings only. Per-comparison observations stay on their `AgentComparison.notes`
+        # Run-level warnings and notes only. Per-comparison observations stay on their `AgentComparison.notes`
         # so the report renders each one once, under the agent it applies to.
         warnings=warnings,
+        notes=notes,
         selection=selection,
         selection_unavailable_reason=selection_unavailable_reason,
         resolved_baseline_paths=baseline_targets if record_inputs else None,

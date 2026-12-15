@@ -18,6 +18,7 @@ The renderers are pure functions of the result object, so what the statistics la
 adds to the schema is the only thing that changes what they print.
 """
 
+import re
 from decimal import Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING, List, Optional, Sequence, Tuple
@@ -138,6 +139,13 @@ def _fmt_rewards(rewards: Optional[Sequence[float]]) -> str:
     if not rewards:
         return MISSING
     return ", ".join(f"{reward:g}" for reward in rewards)
+
+
+def _markdown_text(text: str) -> str:
+    """``text`` as literal Markdown text in a table cell: Markdown's punctuation, the cell separator and line breaks
+    escaped."""
+    escaped = re.sub(r"([\\`*_{}\[\]<>()#+\-.!|~])", r"\\\1", text)
+    return escaped.replace("\r", " ").replace("\n", " ")
 
 
 def _table(header: Sequence[str], alignments: Sequence[str], rows: Sequence[Sequence[str]]) -> List[str]:
@@ -392,13 +400,24 @@ def _flip_section(summary: FlipSummary, label: str) -> List[str]:
         ]
 
     shown = _select_shown_flips(summary)
+    by_task_id = summary.matched_by == "task_id"
     if shown:
         lines += _table(
-            ["Task", "Direction", "Baseline", "Candidate", "Δ", "Baseline per-repeat", "Candidate per-repeat"],
-            ["---:", "---", "---:", "---:", "---:", "---", "---"],
+            ["Task", *(["Task ID"] if by_task_id else []), "Direction", "Baseline", "Candidate", "Δ"]
+            + ["Baseline per-repeat", "Candidate per-repeat"],
+            ["---:", *(["---"] if by_task_id else []), "---", "---:", "---:", "---:", "---", "---"],
             [
                 [
                     str(flip.task_index),
+                    *(
+                        [
+                            _markdown_text(f"{flip.task_id.task_id} ({flip.task_id.taskset})")
+                            if flip.task_id
+                            else MISSING
+                        ]
+                        if by_task_id
+                        else []
+                    ),
                     flip.direction.replace("_to_", "→"),
                     _fmt(flip.baseline_score),
                     _fmt(flip.candidate_score),
@@ -414,12 +433,18 @@ def _flip_section(summary: FlipSummary, label: str) -> List[str]:
             lines += ["", f"… and {remaining} more (full list in `compare_report.json`)."]
         lines.append("")
 
-    lines += [
-        "Tasks are joined on `_ng_task_index`. `*_aggregate_metrics.json` carries no task identity, so flips "
-        "are reported by index only — this assumes both runs used the same dataset, split, `--limit` and "
-        "ordering.",
-        "",
-    ]
+    if by_task_id:
+        caveat = (
+            "Tasks are matched by task ID (`_ng_task_id`, shown with its taskset), so the runs may order them "
+            "differently; a task renamed between the runs is matched by its content digest (`_ng_digest`). **Task** "
+            "is the baseline's `_ng_task_index`."
+        )
+    else:
+        caveat = (
+            "Tasks are matched by `_ng_task_index`, because a run's aggregate metrics record no task IDs; this "
+            "assumes both runs used the same dataset, split, `--limit` and ordering."
+        )
+    lines += [caveat, ""]
     return lines
 
 
@@ -532,6 +557,8 @@ def render_markdown(result: ComparisonResult) -> str:
 
     if result.warnings:
         lines += ["## Warnings", "", *(f"- {warning}" for warning in result.warnings), ""]
+    if result.notes:
+        lines += ["## Notes", "", *(f"- {note}" for note in result.notes), ""]
 
     lines += [
         "---",

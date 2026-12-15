@@ -32,6 +32,7 @@ from nemo_gym.rollouts.rollout_records import (
     materialized_path_for,
     prepare_append,
     read_records,
+    task_digest_entries,
 )
 from nemo_gym.rollouts.rollout_recovery import RunManifest, manifest_path_for
 from nemo_gym.rollouts.rollout_store import RolloutStore
@@ -876,3 +877,26 @@ def test_resume_rejects_incompatible_saved_failure_contract(run, invalid, import
     with pytest.raises(ConfigError, match="Invalid saved failure record"):
         RolloutRecords.load(output, manifest, import_legacy=import_legacy)
     assert sidecar.read_bytes() == before
+
+
+def test_task_digest_entries_record_each_scored_task_once_by_task_index() -> None:
+    """Repeats of a task give one entry; a masked result and one that names no task index, task ID or digest give
+    none; a task index under two versions gives both."""
+    task = {"taskset": "math", "task_id": "q0"}
+    results = [
+        {"_ng_task_index": 1, "_ng_task_id": task, "_ng_digest": "a", "reward": 1.0},
+        {"_ng_task_index": 1, "_ng_task_id": task, "_ng_digest": "a", "reward": 0.0},
+        {"_ng_task_index": 1, "_ng_task_id": task, "_ng_digest": "b", "reward": 0.0},
+        {"_ng_task_index": 0, "_ng_task_id": {"taskset": "math", "task_id": "q9"}, "_ng_digest": "c"},
+        {"_ng_task_index": 2, "_ng_task_id": task, "_ng_digest": "d", "mask_sample": True},
+        {"_ng_task_index": 3, "_ng_task_id": task},
+        {"_ng_task_index": 4, "_ng_task_id": {"task_id": "q4"}, "_ng_digest": "e"},
+        {"_ng_task_index": None, "_ng_task_id": task, "_ng_digest": "f"},
+        {"_ng_task_index": True, "_ng_task_id": task, "_ng_digest": "g"},
+    ]
+
+    assert task_digest_entries(results) == [
+        {"_ng_task_index": 0, "_ng_task_id": {"taskset": "math", "task_id": "q9"}, "_ng_digest": "c"},
+        {"_ng_task_index": 1, "_ng_task_id": task, "_ng_digest": "a"},
+        {"_ng_task_index": 1, "_ng_task_id": task, "_ng_digest": "b"},
+    ]
