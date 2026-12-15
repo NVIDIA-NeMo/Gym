@@ -2324,6 +2324,30 @@ def test_all_candidates_cli_displays_each_delta_under_its_checkpoint(
         assert reason in terminal and reason in markdown
 
 
+@pytest.mark.parametrize("flags", [[], ["--all-candidates"]], ids=["default", "all-candidates"])
+def test_single_candidate_cli_preserves_literal_bracketed_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flags: list[str]
+) -> None:
+    from nemo_gym.cli.main import main
+
+    monkeypatch.chdir(tmp_path)
+    for name, score in (("base", 0.5), ("[a]", 0.6), ("a", 0.9)):
+        rollout = tmp_path / name
+        rollout.touch()
+        entry = _entry(agent_metrics={"mean/reward": score}, key_metrics={"mean/reward": score})
+        aggregate_metrics_path_for(rollout).write_bytes(orjson.dumps([entry]))
+    monkeypatch.setattr(
+        "sys.argv",
+        ["gym", "eval", "compare", "--baseline", "base", "--candidates", "[a]", "--output-dir", "report", *flags],
+    )
+    main()
+
+    report = orjson.loads((tmp_path / "report" / "compare_report.json").read_bytes())
+    assert report["candidates"][0]["rollouts_jsonl_fpath"] == str(tmp_path / "[a]")
+    reward = next(row for row in report["comparisons"][0]["metrics"] if row["metric"] == "mean/reward")
+    assert reward["candidates"][0]["value"] == 0.6
+
+
 @pytest.mark.parametrize("select", [False, True])
 def test_all_candidates_preserves_single_checkpoint_report(tmp_path: Path, select: bool) -> None:
     baseline = _write_run(tmp_path, "baseline", [_selection_entry(AGENT, (1.0, 3.0))])

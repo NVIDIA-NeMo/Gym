@@ -162,8 +162,12 @@ def _selection_lines(result: ComparisonResult, *, markdown: bool = False) -> lis
     value = next(row for row in comparison.metrics if row.metric == selection.metric).candidates[0]
     direction = "highest" if selection.direction == "maximize" else "lowest"
     winner = "Winner among supplied checkpoints" if selection.candidates_without_runs else "Winner"
+    winner_checkpoint = checkpoint(selection.winner_index)
+    (candidate_agent,) = comparison.candidate_agents
+    if candidate_agent != comparison.baseline_agent:
+        winner_checkpoint += f" (candidate agent {candidate_agent}, baseline agent {comparison.baseline_agent})"
     lines = [
-        f"{winner} for {direction} {selection.metric}: {checkpoint(selection.winner_index)}.",
+        f"{winner} for {direction} {selection.metric}: {winner_checkpoint}.",
         f"Checkpoints with scores: {selection.competed} of {len(selection.candidates)}.",
     ]
     scores = ", ".join(
@@ -577,6 +581,9 @@ def render_key_metrics_tables(result: ComparisonResult) -> List["Table"]:
 
 def summary_lines(result: ComparisonResult, written: Sequence[Path]) -> Tuple[str, ...]:
     """The short stdout recap printed after the files are written."""
+    agent_label = "Agents compared"
+    if result.selection is not None and any(c.candidate_agents != [c.baseline_agent] for c in result.comparisons):
+        agent_label = "Baseline agent"
     lines = [
         *(f"Baseline:  {source.aggregate_metrics_fpath}" for source in (result.baseline.sources or [result.baseline])),
         *(
@@ -584,7 +591,7 @@ def summary_lines(result: ComparisonResult, written: Sequence[Path]) -> Tuple[st
             for label, run in zip(_candidate_labels(result.candidates), result.candidates)
             for source in (run.sources or [run])
         ),
-        f"Agents compared: {', '.join(sorted({c.baseline_agent for c in result.comparisons}))}",
+        f"{agent_label}: {', '.join(sorted({c.baseline_agent for c in result.comparisons}))}",
         *_selection_lines(result),
     ]
     for comparison in result.comparisons:

@@ -195,7 +195,7 @@ def _compare_candidates_flag() -> Flag:
             or args.minimize is not None
             or args.candidates_without_runs is not None
             or "," in paths
-            or (paths.startswith("[") and (args.all_candidates or paths[1:].lstrip().startswith("[")))
+            or (paths.startswith("[") and paths[1:].lstrip().startswith("["))
         ):
             if paths.startswith("[") and paths.endswith("]"):
                 return [f"+candidate_rollouts_jsonl_fpaths={_hydra_quote(paths)}"]
