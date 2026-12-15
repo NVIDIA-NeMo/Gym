@@ -17,6 +17,8 @@ RENAMED_TASKSETS: dict[str, tuple[str, ...]] = {
     "bird_interact:c_interact_example": ("bird_interact_example:c_interact",),
     "mm-coding:opencode": ("mm_coding_opencode",),
     "model_identity:benchmark": ("model_identity", "model_identity:example"),
+    # #6744 named the examples `officeqa_pro:examples` before their label became the split's name.
+    "officeqa_pro:examples": ("officeqa_pro:example",),
     "officeqa_pro_examples": ("officeqa_pro:example",),
     "swebench:multilingual": ("swebench/multilingual",),
     "swebench:multimodal": ("swebench/multimodal",),
