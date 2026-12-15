@@ -248,15 +248,15 @@ with the worker's refusal.
 .venv-host/bin/python -m pytest responses_api_agents/nooa_agent/tests
 
 # conformance, from the repository root; use a new output directory each time
-.venv-host/bin/python -m scripts.run_harness_conformance --harness nooa_thin --gate-tier P1 --output <new dir>
-NOOA_THIN_CONFORMANCE_AGENT=atom        ...   # Atom
-NOOA_THIN_CONFORMANCE_AGENT=atom_tools  ...   # Atom with only the environment's HTTP tool
-NOOA_THIN_CONFORMANCE_MODE=sandboxed    ...   # NOOA's worker in the task sandbox, under Gym's supervisor
+.venv-host/bin/python -m scripts.run_harness_conformance --harness nooa --gate-tier P1 --output <new dir>
+NOOA_CONFORMANCE_AGENT=atom        ...   # Atom
+NOOA_CONFORMANCE_AGENT=atom_tools  ...   # Atom with only the environment's HTTP tool
+NOOA_CONFORMANCE_MODE=sandboxed    ...   # NOOA's worker in the task sandbox, under Gym's supervisor
 ```
 
 Each of the three agents passes all nine scenarios at gate P1 in both modes (690 checks per run). In the suite the
 sandbox is Gym's local provider, so sandboxed mode there uses the host's Python by default;
-`NOOA_THIN_CONFORMANCE_RUNTIME=staged` makes the agent build and install NOOA's runtime instead.
+`NOOA_CONFORMANCE_RUNTIME=staged` makes the agent build and install NOOA's runtime instead.
 
 ## Not done yet
 

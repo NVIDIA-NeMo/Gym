@@ -28,7 +28,7 @@ def main() -> None:
     scenario, out, agent = sys.argv[1], Path(sys.argv[2]).resolve(), (sys.argv[3:] or ["atom"])[0]
     out.mkdir(parents=True)
     if agent == "atom":
-        os.environ["NOOA_THIN_CONFORMANCE_AGENT"] = "atom"
+        os.environ["NOOA_CONFORMANCE_AGENT"] = "atom"
     probe = f"{_PROBES}:TokenAtomProbe" if agent == "atom" else f"{_PROBES}:TokenShellProbe"
     base_settings, base_config = episode._settings, episode._config
 
@@ -44,7 +44,7 @@ def main() -> None:
         return value
 
     episode._settings, episode._config = settings, config
-    asyncio.run(episode.run_episode(harness="nooa_thin", scenario_name=scenario, directory=out, timeout=120.0))
+    asyncio.run(episode.run_episode(harness="nooa", scenario_name=scenario, directory=out, timeout=120.0))
     rows = [json.loads(line) for line in (out / "rollouts.jsonl").read_text().splitlines() if line.strip()]
     for row in rows:
         capture = row.get("_ng_token_capture")

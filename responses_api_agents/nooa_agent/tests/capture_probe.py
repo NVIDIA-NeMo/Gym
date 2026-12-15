@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
-from scripts.harness_conformance.nooa_thin import AtomProbe
+from scripts.harness_conformance.nooa import AtomProbe
 from scripts.harness_conformance.probes import Probe
 
 
