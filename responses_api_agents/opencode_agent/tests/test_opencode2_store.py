@@ -9,8 +9,17 @@ message JSON in ``data``), trimmed to the columns the translator reads.
 import json
 import sqlite3
 from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
 
-from nemo_gym.core import MODEL_CONTEXT_LIMIT, MODEL_REQUEST_ERROR, MODEL_TRANSPORT_ERROR
+import pytest
+
+from nemo_gym.agents import agent_outcome_quota_exhausted
+from nemo_gym.core import (
+    MODEL_CONTEXT_LIMIT,
+    MODEL_REQUEST_ERROR,
+    MODEL_TRANSPORT_ERROR,
+    NeMoGymResponseCreateParamsNonStreaming,
+)
 from nemo_gym.trajectory import ContextCompactionObservation, ToolCallObservation, TrajectoryRecord
 from responses_api_agents.opencode_agent.app import OpenCodeAgent
 from responses_api_agents.opencode_agent.artifacts import _parse_opencode_session, parse_opencode_session
@@ -19,9 +28,12 @@ from responses_api_agents.opencode_agent.opencode2.store import (
     message_labels,
     reached_step_limit,
     tool_output_text,
+    translate_error,
     translate_store,
 )
+from responses_api_agents.opencode_agent.runtime import OPENCODE_V2_VERSION
 from responses_api_agents.opencode_agent.snapshot import snapshot
+from responses_api_agents.opencode_agent.tests.test_app import _make_agent
 
 
 ROOT = "ses_root"
@@ -232,6 +244,39 @@ def test_provider_errors_keep_their_status_and_classification(tmp_path):
     for status in (400, 500):
         outcome = outcomes[f"msg_reply_{status}"]
         assert (outcome.failure_kind, outcome.status_code) == (MODEL_REQUEST_ERROR, status)
+
+
+@pytest.mark.parametrize("repeats", [1, 200], ids=["short_body", "long_body"])
+async def test_a_spent_key_reaches_the_environment_however_long_the_error_body(tmp_path, repeats):
+    detail = "Budget has been exceeded! " * repeats
+    body = json.dumps({"error": {"message": detail, "type": "budget_exceeded", "code": "422"}})
+    error = {
+        "type": "provider.invalid-request",
+        "message": "Budget has been exceeded!",
+        "status": 422,
+        "response": {"body": body},
+    }
+    messages = [(ROOT, "msg_user", *user("go", 1)), (ROOT, "msg_a1", *assistant(2, [], finish="error", error=error))]
+    # The translated store keeps the provider's error body bounded.
+    assert len(translate_error(error)["data"]["responseBody"]) <= 4000
+
+    async def opencode_run(*args, env, **kwargs):
+        database = Path(env["XDG_DATA_HOME"]) / "opencode" / "opencode.db"
+        database.parent.mkdir(parents=True)
+        store(database, messages)
+        # `opencode run` exits 1 on an error it reported.
+        return MagicMock(returncode=1, communicate=AsyncMock(return_value=(b"", b"")))
+
+    agent = _make_agent(workspace_root=str(tmp_path / "work"), opencode_version=OPENCODE_V2_VERSION)
+    with patch("responses_api_agents.opencode_agent.app.asyncio.create_subprocess_exec", side_effect=opencode_run):
+        episode = await agent._create_episode(NeMoGymResponseCreateParamsNonStreaming(input="go"))
+    assert json.loads(episode.response.metadata["ng_agent_outcome"]) == {
+        "failure_kind": MODEL_REQUEST_ERROR,
+        "status_code": 422,
+        "error_codes": ["422", "budget_exceeded"],
+    }
+    # The Environment Server's check: a spent key stops the evaluation instead of grading the task.
+    assert agent_outcome_quota_exhausted(episode.response)
 
 
 def test_a_failed_or_aborted_tool_records_the_json_the_model_read(tmp_path):

@@ -41,6 +41,8 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any
 
+from nemo_gym.agents import error_body_codes
+
 
 # OpenCode 2 error types whose provider call may succeed when repeated; OpenCode 1 marked these ``isRetryable``.
 _RETRYABLE_PROVIDER_ERRORS = frozenset(
@@ -52,6 +54,8 @@ _CONTEXT_OVERFLOW = re.compile(
     r"context_length_exceeded|maximum context length|context window|prompt is too long|too many input tokens",
     re.IGNORECASE,
 )
+# The most of a provider's error body that a translated error keeps.
+_RESPONSE_BODY_CHARS = 4000
 _TOOL_STATUS = {"streaming": "pending", "running": "running", "completed": "completed", "error": "error"}
 # Message types that hold nothing the OpenCode 1 tables recorded.
 _SKIPPED_MESSAGES = frozenset({"system", "idle", "agent-switched"})
@@ -92,7 +96,11 @@ def translate_error(error: Any) -> dict[str, Any] | None:
             data["statusCode"] = status
         data["isRetryable"] = kind in _RETRYABLE_PROVIDER_ERRORS
         if body:
-            data["responseBody"] = body[:4000]
+            # A cut JSON body does not parse. A longer body that names error codes keeps only those.
+            codes = error_body_codes(body) if len(body) > _RESPONSE_BODY_CHARS else None
+            data["responseBody"] = (
+                _compact({"error": dict(zip(("code", "type"), codes))}) if codes else body[:_RESPONSE_BODY_CHARS]
+            )
         return {"name": "APIError", "data": data}
     if kind == "aborted":
         return {"name": "MessageAbortedError", "data": data}
