@@ -43,9 +43,18 @@ from nemo_gym.agents import (
     SimpleResponsesAPIAgent,
 )
 from nemo_gym.client import get_response_json, raise_for_status
-from nemo_gym.config import TASK_INDEX_KEY_NAME, ModelServerRef, ResourcesServerRef, get_first_server_config_dict
+from nemo_gym.config import (
+    TASK_INDEX_KEY_NAME,
+    AggregateMetrics,
+    AggregateMetricsRequest,
+    ModelServerRef,
+    ResourcesServerRef,
+    get_first_server_config_dict,
+)
 from nemo_gym.core import (
+    AGENT_LIMIT,
     AGENT_ROUTE_FAILED,
+    FailureBoundary,
     NeMoGymEasyInputMessage,
     NeMoGymFunctionCallOutput,
     NeMoGymResponse,
@@ -54,7 +63,9 @@ from nemo_gym.core import (
     NeMoGymResponseOutputMessage,
     NeMoGymResponseUsage,
     NgFailureEvent,
+    RequestFailureLog,
     accumulate_response_usage,
+    observe_scored_despite_failure,
 )
 from nemo_gym.data.task_materialization import TASK_ID_FIELDS
 from nemo_gym.sandbox import (
@@ -319,6 +330,18 @@ class CVDPAgent(SimpleResponsesAPIAgent):
             return await self._run_simple(request, body)
         return await self._run_agentic(request, body)
 
+    async def aggregate_metrics(self, body: AggregateMetricsRequest = Body()) -> AggregateMetrics:
+        """Proxy aggregate_metrics to the resources server, which owns the CVDP metrics."""
+        if self.config.skip_verification:
+            return await super().aggregate_metrics(body)
+        response = await self.server_client.post(
+            server_name=self.config.resources_server.name,
+            url_path="/aggregate_metrics",
+            json=body,
+        )
+        await raise_for_status(response)
+        return AggregateMetrics.model_validate(await get_response_json(response))
+
     async def responses(
         self,
         request: Request,
@@ -454,6 +477,14 @@ class CVDPAgent(SimpleResponsesAPIAgent):
             # Check if max steps is not None and if we have exhausted it.
             if self.config.max_steps and step >= self.config.max_steps:
                 stop_reason = "max_iterations"
+                # The reward and the response sent to verification are unchanged; the cap is recorded as a limit that
+                # ended the run, so the rollout is not mistaken for one that finished.
+                observe_scored_despite_failure(
+                    boundary=FailureBoundary.AGENT,
+                    failure_kind=AGENT_LIMIT,
+                    failure_reason=f"The run reached max_steps ({self.config.max_steps}) with tool calls still pending",
+                    stage="agent",
+                )
                 break
 
         # Propogate any extra cookies necessary for downstream verification
@@ -515,9 +546,12 @@ class CVDPAgent(SimpleResponsesAPIAgent):
         attempt_usages: list[Optional[NeMoGymResponseUsage]] = []
         invocation: Optional[AgentInvocation] = None
         attempt = 0
+        failure_log = RequestFailureLog.current()
         while True:
             attempt += 1
             replied = False
+            # What this attempt swallows is told apart from what earlier attempts left in the request's log.
+            known_events = set(failure_log.report.events) if failure_log is not None else set()
             try:
                 response = await self.server_client.post(
                     server_name=self.config.name,
@@ -559,6 +593,10 @@ class CVDPAgent(SimpleResponsesAPIAgent):
                 if getattr(result, "parse_failed", False) and retries_left > 0:
                     retries_left -= 1
                     print(f"[RETRY] parse_failed for task_id={task_id}, retries_left={retries_left}")
+                    # This attempt's result is discarded, so what it swallowed (a step limit) must not mark the
+                    # result of the attempt that is scored.
+                    if failure_log is not None:
+                        failure_log.discard_scored_despite_failures(known_events)
                     continue
 
                 # Accounted outside the retry handler, so recording evidence can never start another attempt.
@@ -574,6 +612,8 @@ class CVDPAgent(SimpleResponsesAPIAgent):
                 if retries_left > 0:
                     retries_left -= 1
                     print(f"[RETRY] exception for task_id={task_id}, retries_left={retries_left}, error={e}")
+                    if failure_log is not None:
+                        failure_log.discard_scored_despite_failures(known_events)
                     continue
                 raise
         return self._with_attempt_evidence(result, body, rollout_id, turns, gaps, attempt_usages, invocation)
@@ -1073,13 +1113,36 @@ class CVDPAgent(SimpleResponsesAPIAgent):
                 ).read_text()
 
             async with AsyncSandbox(self._sandbox_provider, spec) as box:
+                traj = self._traj_dir()
+                agent_deps_dir = self._agent_deps_dir()
+                agent_python = shlex.quote(f"{agent_deps_dir}/bin/python")
+
+                async def setup_runtime(sandbox: AsyncSandbox) -> None:
+                    if self.config.deps_provision == "archive":
+                        deps_archive_path = f"{traj}/agent-deps.tar.gz"
+                        directory = await sandbox.exec(f"mkdir -p {shlex.quote(agent_deps_dir)}", timeout_s=30)
+                        if directory.error_type or directory.return_code != 0:
+                            raise RuntimeError(f"agent runtime directory creation failed: {directory.stderr or ''}")
+                        await sandbox.upload(deps_archive, deps_archive_path)
+                        unpack = await sandbox.exec(
+                            f"tar -xzf {shlex.quote(deps_archive_path)} -C {shlex.quote(agent_deps_dir)}",
+                            timeout_s=600,
+                        )
+                        if unpack.error_type or unpack.return_code != 0:
+                            raise RuntimeError(f"agent runtime extraction failed: {(unpack.stderr or '')[-500:]}")
+                    elif self.config.deps_provision == "baked":
+                        runtime = await sandbox.exec(f"test -x {shlex.quote(agent_deps_dir)}/bin/python", timeout_s=30)
+                        if runtime.error_type or runtime.return_code != 0:
+                            raise RuntimeError(f"sandbox image does not contain {agent_deps_dir}/bin/python")
+
                 if repository_archive:
 
                     async def setup_repository(sandbox: AsyncSandbox) -> None:
-                        traj = self._traj_dir()
+                        # Repository helpers use the same portable runtime as the harness.
+                        await setup_runtime(sandbox)
                         await sandbox.upload(repository_archive, f"{traj}/repository.tar.gz")
                         command = (
-                            f"python {shlex.quote(traj + '/repository_workspace.py')} restore "
+                            f"{agent_python} {shlex.quote(traj + '/repository_workspace.py')} restore "
                             f"{shlex.quote(wd)} {shlex.quote(traj + '/before.json')} "
                             f"--archive {shlex.quote(traj + '/repository.tar.gz')}"
                         )
@@ -1092,22 +1155,7 @@ class CVDPAgent(SimpleResponsesAPIAgent):
                     await box.start_with_setup(None, setup_repository)
                 else:
                     await box.start()
-                traj = self._traj_dir()
-                agent_deps_dir = self._agent_deps_dir()
-                if self.config.deps_provision == "archive":
-                    deps_archive_path = f"{traj}/agent-deps.tar.gz"
-                    await box.exec(f"mkdir -p {shlex.quote(agent_deps_dir)}", timeout_s=30)
-                    await box.upload(deps_archive, deps_archive_path)
-                    unpack = await box.exec(
-                        f"tar -xzf {shlex.quote(deps_archive_path)} -C {shlex.quote(agent_deps_dir)}",
-                        timeout_s=600,
-                    )
-                    if unpack.return_code != 0:
-                        raise RuntimeError(f"agent runtime extraction failed: {(unpack.stderr or '')[-500:]}")
-                elif self.config.deps_provision == "baked":
-                    runtime = await box.exec(f"test -x {shlex.quote(agent_deps_dir)}/bin/python", timeout_s=30)
-                    if runtime.return_code != 0:
-                        raise RuntimeError(f"sandbox image does not contain {agent_deps_dir}/bin/python")
+                    await setup_runtime(box)
                 agent_result = await box.exec(
                     f"{shlex.quote(agent_deps_dir)}/bin/python {traj}/agent_runner.py",
                     cwd=wd,
@@ -1148,7 +1196,7 @@ class CVDPAgent(SimpleResponsesAPIAgent):
                     repository_changes = None
                     if repository_archive:
                         collect = await box.exec(
-                            f"python {shlex.quote(traj + '/repository_workspace.py')} collect "
+                            f"{agent_python} {shlex.quote(traj + '/repository_workspace.py')} collect "
                             f"{shlex.quote(wd)} {shlex.quote(traj + '/before.json')} "
                             f"--archive {shlex.quote(traj + '/changes.tar.gz')}",
                             timeout_s=600,

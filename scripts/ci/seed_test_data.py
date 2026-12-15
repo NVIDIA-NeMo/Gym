@@ -26,6 +26,9 @@ from scripts.ci.check_test_data import SACREBLEU_MODEL, check_sacrebleu_model, c
 from resources_servers.ifbench.setup_ifbench import IFBENCH_COMMIT, IFBENCH_REPO, NLTK_RESOURCES  # noqa: E402
 
 
+EXTRA_NLTK_RESOURCES = {"wordnet": "corpora/wordnet"}
+
+
 def main() -> None:
     """Seed source, language resources, and a checksum-verified local tokenizer."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -46,7 +49,7 @@ def main() -> None:
     data = root / "nltk_data"
     data.mkdir(exist_ok=True)
     nltk.data.path[:] = [str(data)]
-    for kind, resource in NLTK_RESOURCES.items():
+    for kind, resource in (NLTK_RESOURCES | EXTRA_NLTK_RESOURCES).items():
         nltk.download(kind, download_dir=str(data), quiet=True, raise_on_error=True)
         nltk.data.find(resource)
     model = root / SACREBLEU_MODEL

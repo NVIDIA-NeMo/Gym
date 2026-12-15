@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
+import gzip
 import json
 import os
 import signal
@@ -24,8 +25,8 @@ import uvicorn
 from nemo_gym.agents import STOP_REQUEST_FILE, SUPERVISOR_SCRIPT
 from nemo_gym.client import ServerClient
 from nemo_gym.core import (
-    AGENT_LIMIT,
     MODEL_CONTEXT_LIMIT,
+    MODEL_OUTPUT_LIMIT,
     NeMoGymChatCompletionCreateParamsNonStreaming,
     NeMoGymResponseCreateParamsNonStreaming,
 )
@@ -124,11 +125,13 @@ class _ModelServer:
 
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self) -> None:
-                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 if not self.path.endswith("/chat/completions"):
                     self.send_error(404)
                     return
-                server.requests.append(body)
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                if self.headers.get("Content-Encoding") == "gzip":
+                    body = gzip.decompress(body)
+                server.requests.append(json.loads(body))
                 server.request_headers.append(dict(self.headers))
                 answer = server.answers[min(len(server.requests), len(server.answers)) - 1]
                 payload = json.dumps(answer).encode()
@@ -922,7 +925,7 @@ def test_continuation_ceiling_keeps_every_sampled_fragment_for_training(tmp_path
 
     assert len(model.requests) == 4
     assert result["error"] == "Response remained truncated after 4 continuation attempts"
-    assert _hermes().classify_outcome(result).failure_kind == AGENT_LIMIT
+    assert _hermes().classify_outcome(result).failure_kind == MODEL_OUTPUT_LIMIT
     messages = [item for item in response.output if item.type == "message"]
     assert [item.generation_token_ids for item in messages] == [[200], [201], [202], [203]]
     assert [item.content[0].text for item in messages] == [f"part-{i}" for i in range(4)]
@@ -937,7 +940,7 @@ def test_truncation_retries_stay_within_configured_max_tokens(tmp_path) -> None:
     assert [request["max_tokens"] for request in model.requests] == [64] * 4
 
 
-def test_truncated_tool_call_limit_is_an_agent_limit(tmp_path) -> None:
+def test_truncated_tool_call_limit_is_a_model_output_limit(tmp_path) -> None:
     """Hermes retries a length-cut tool call four times, then ends with `failure_reason: truncated`."""
     call = {"id": "call", "type": "function", "function": {"name": "terminal", "arguments": '{"command": "ec'}}
     with _ModelServer([_length_cut(i, content=None, tool_calls=[call]) for i in range(6)]) as model:
@@ -945,7 +948,7 @@ def test_truncated_tool_call_limit_is_an_agent_limit(tmp_path) -> None:
 
     assert len(model.requests) == 5
     assert result["failure_reason"] == "truncated"
-    assert _hermes().classify_outcome(result).failure_kind == AGENT_LIMIT
+    assert _hermes().classify_outcome(result).failure_kind == MODEL_OUTPUT_LIMIT
 
 
 def test_configured_context_length_reaches_the_pinned_worker(tmp_path) -> None:
@@ -992,3 +995,38 @@ def test_delegated_child_records_the_delegate_task_call_that_spawned_it(tmp_path
         if invocation.get("parent_invocation_id") == "root"
     ]
     assert [child["spawned_by_tool_call_id"] for child in children] == ["call-delegate"]
+
+
+def test_worker_sends_gzip_to_model_server(tmp_path):
+    prompt = " ".join(["task"] * 1024)
+    with _ModelServer([_completion({"content": "done"})]) as server:
+        output = _run(
+            _payload(server.base_url, gzip_requests_enabled=True, max_turns=4, user_message=prompt), tmp_path
+        )
+
+    assert output["result"]["completed"]
+    assert len(server.requests) == 1
+    headers = {name.lower(): value for name, value in server.request_headers[0].items()}
+    assert headers.get("content-encoding") == "gzip"
+    assert [message["content"] for message in server.requests[0]["messages"] if message["role"] == "user"] == [prompt]
+
+
+def test_gzip_registers_a_shared_model_route_once(monkeypatch):
+    installed_urls = []
+    monkeypatch.setattr("responses_api_agents.hermes_agent.request_gzip.install_request_gzip", installed_urls.append)
+    model_url = "http://model:8000/ng-rollout/episode-a1/v1"
+
+    sandbox_runner._install_request_gzip(model_url, model_url)
+
+    assert installed_urls == [model_url]
+
+
+def test_gzip_registers_primary_and_auxiliary_model_routes(monkeypatch):
+    installed_urls = []
+    monkeypatch.setattr("responses_api_agents.hermes_agent.request_gzip.install_request_gzip", installed_urls.append)
+    model_url = "http://model:8000/ng-rollout/episode-a1/v1"
+    compression_url = "http://model:8000/ng-rollout/episode-a1/ng-sampling/null/v1"
+
+    sandbox_runner._install_request_gzip(model_url, compression_url)
+
+    assert installed_urls == [model_url, compression_url]

@@ -20,6 +20,7 @@ from nemo_gym.core.failure_kinds import MODEL_REQUEST_ERROR
 from nemo_gym.core.failure_records import FailureBoundary, FailureEvent, FailureReport
 from nemo_gym.core.failure_transport import FailureHeader, RequestFailureLog
 from nemo_gym.core.typed_exceptions import failure_report_for
+from nemo_gym.eval.recovery.trials import _row_recovered_attempts
 
 
 @pytest.mark.parametrize("error_type", [aiohttp.ServerDisconnectedError, aiohttp.ClientOSError])
@@ -296,7 +297,8 @@ def _reply(status: int, *, headers: dict | None = None, body: bytes = b"") -> Si
 
 @pytest.mark.parametrize("status", [400, 401, 403, 422])
 async def test_a_final_non_retryable_status_is_the_calls_observed_attempt(monkeypatch, status):
-    reply = _reply(status, body=b'{"error": {"code": "budget_exceeded"}}')
+    # A spent-key code would trip the client instead (see the permanent-trip tests).
+    reply = _reply(status, body=b'{"error": {"code": "invalid_request_error"}}')
     wire = SimpleNamespace(request=AsyncMock(return_value=reply))
     monkeypatch.setattr(http_client, "get_global_aiohttp_client", lambda: wire)
     monkeypatch.setattr(http_client, "is_span_group_enabled", lambda _: False)
@@ -343,6 +345,47 @@ async def test_a_successful_call_records_nothing(monkeypatch):
     assert not log.report.events
 
 
+@pytest.mark.parametrize("max_num_tries", [None, 1])
+async def test_a_call_answered_after_key_failover_reports_every_send_and_joins_its_recovery(
+    monkeypatch, max_num_tries
+):
+    replies = [
+        _reply(429, body=b'{"error": {"code": "budget_exceeded"}}'),
+        _reply(403, body=b'{"error": {"code": "invalid_api_key"}}'),
+        _reply(200),
+    ]
+    wire = SimpleNamespace(request=AsyncMock(side_effect=replies))
+    monkeypatch.setattr(http_client, "get_global_aiohttp_client", lambda: wire)
+    monkeypatch.setattr(http_client, "is_span_group_enabled", lambda _: False)
+    model = NeMoGymAsyncOpenAI(api_key=["k0", "k1", "k2"], base_url="http://model.test", max_num_tries=max_num_tries)
+
+    with RequestFailureLog.capture() as log:
+        assert await model._request(method="POST", url="http://model.test/responses") is replies[2]
+
+    assert wire.request.await_count == 3
+    [operation] = log.model_operations.values()
+    failures = sorted(log.report.events.values(), key=lambda event: event.attempt_id)
+    op = operation.operation_id
+    assert (operation.outcome, operation.http_attempts, operation.final_attempt_id) == ("completed", 3, f"{op}-3")
+    assert [(event.attempt_id, event.http_status) for event in failures] == [(f"{op}-1", 429), (f"{op}-2", 403)]
+    row = {
+        "ng_trial_observations": {
+            "model_calls": [
+                {
+                    "response_metadata": {
+                        "status_code": 200,
+                        "failure_report": {
+                            "events": {key: event.model_dump(mode="json") for key, event in log.report.events.items()}
+                        },
+                        "model_operations": [operation.model_dump(mode="json")],
+                    }
+                }
+            ]
+        }
+    }
+    assert [(op_id, len(owned)) for op_id, owned in _row_recovered_attempts(row)] == [(op, 2)]
+
+
 async def _scripted_model(monkeypatch, replies: list[tuple[int, bytes, dict]]):
     """A real local model endpoint that answers each POST /v1/responses with the next scripted reply."""
     script = list(replies)
@@ -369,9 +412,7 @@ async def _scripted_model(monkeypatch, replies: list[tuple[int, bytes, dict]]):
         pytest.param(400, b'{"error": {"message": "bad request"}}', id="400"),
         pytest.param(401, b'{"error": {"message": "denied for this request"}}', id="401-not-permanent"),
         pytest.param(403, b'{"error": {"message": "forbidden"}}', id="403-not-permanent"),
-        pytest.param(
-            422, b'{"error": {"type": "budget_exceeded", "message": "Budget has been exceeded"}}', id="422-budget-body"
-        ),
+        pytest.param(422, b'{"error": {"type": "invalid_request_error", "message": "unprocessable"}}', id="422"),
     ],
 )
 async def test_the_error_raised_for_a_final_non_retryable_status_names_that_attempt(monkeypatch, status, body):
@@ -387,8 +428,25 @@ async def test_the_error_raised_for_a_final_non_retryable_status_names_that_atte
 
     [attempt] = report.events.values()
     assert not script and caught.value.status == status
+    # The client reads the body to classify it, so the raised error must still carry it.
+    assert caught.value.response_content == body
     assert report.failure_id == attempt.event_id and attempt.http_status == status
     assert attempt.attempt_id == f"{attempt.operation_id}-1" and attempt.cause_id is None
+
+
+async def test_a_key_spent_with_a_422_fails_over_on_the_wire(monkeypatch):
+    budget = b'{"error": {"type": "budget_exceeded", "message": "Budget has been exceeded"}}'
+    _, script, server, session = await _scripted_model(monkeypatch, [(422, budget, {}), (200, b"{}", {})])
+    model = NeMoGymAsyncOpenAI(
+        api_key=["k0", "k1"], base_url=str(server.make_url("/v1")), max_rate_limit_wait_seconds=0
+    )
+    try:
+        assert await model.create_response(model="m", input="x") == {}
+    finally:
+        await session.close()
+        await server.close()
+
+    assert not script and model.current_api_key == "k1"
 
 
 @pytest.mark.parametrize(
@@ -417,6 +475,25 @@ async def test_a_permanent_trip_names_the_attempt_that_tripped_it_and_later_call
     assert report.failure_id == attempt.event_id and attempt.http_status == status
     # No request was sent for the later call, so it has no attempt and no cause.
     assert not script and later_report.failure_id is None and not later_report.events
+
+
+async def test_a_key_spent_with_a_422_is_stated_as_429_above_the_attempt(monkeypatch):
+    body = b'{"error": {"type": "budget_exceeded", "code": "422"}}'
+    model, script, server, session = await _scripted_model(monkeypatch, [(422, body, {})])
+    try:
+        with RequestFailureLog.capture() as log:
+            with pytest.raises(PermanentEndpointError) as tripped:
+                await model.create_response(model="m", input="x")
+            report = log.reply_report(tripped.value)
+    finally:
+        await session.close()
+        await server.close()
+
+    stated = report.events[report.failure_id]
+    attempt = report.events[stated.cause_id]
+    # A caller that checks the reply's status against its selected failure sees one status.
+    assert not script and tripped.value.status == stated.http_status == 429
+    assert attempt.http_status == 422 and attempt.attempt_id == f"{attempt.operation_id}-1"
 
 
 @pytest.mark.parametrize(
@@ -692,6 +769,9 @@ async def test_a_failed_error_body_read_selects_the_attempt_that_returned_it(mon
         assert list(report.events) == [remote.event_id], "no local attempt is added beside it"
     else:
         assert len(report.events) == 1
+        if status != 503:
+            # The client reads a 401/422 body itself, and a failed read still ends the call as failed.
+            assert [(op.outcome, op.http_attempts) for op in log.model_operations.values()] == [("failed", 1)]
 
 
 def _vllm_metrics(waiting: float, running: float) -> str:

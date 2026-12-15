@@ -27,6 +27,7 @@ def _supervise(
     timeout: str = "10",
     cleanup_timeout: str = "0.5",
     run_timeout: float = 20,
+    subreaper_python: str | None = None,
     **kwargs,
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
@@ -40,6 +41,7 @@ def _supervise(
             "--receipt",
             str(tmp_path / "cleanup.json"),
         ]
+        + (["--subreaper-python", subreaper_python] if subreaper_python else [])
         + ["--stop-file", str(tmp_path / "stop.request"), "--", *command],
         capture_output=True,
         text=True,
@@ -167,6 +169,30 @@ def _running(pid: int) -> bool:
         return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] not in "ZX"
     except FileNotFoundError:
         return False
+
+
+@linux_only
+@pytest.mark.parametrize("ending", ["normal", "SIGTERM", "SIGKILL"])
+def test_python_tool_supervisor_reaps_orphaned_workers(tmp_path: Path, ending: str) -> None:
+    # A Python tool is an independent process group. The activation may finish or be interrupted
+    # before its own finally block can close the tool.
+    command = (
+        "import os, signal, subprocess; from pathlib import Path; "
+        "worker = subprocess.Popen(['sleep', '30'], start_new_session=True); "
+        "Path('worker.pid').write_text(str(worker.pid))"
+    )
+    if ending != "normal":
+        command += f"; os.kill(os.getpid(), signal.{ending})"
+    try:
+        result = _supervise(tmp_path, sys.executable, "-c", command, subreaper_python=sys.executable, cwd=tmp_path)
+        assert result.returncode == 0, result.stderr
+        assert _receipt(tmp_path)["cleanup_confirmed"]
+        assert not _running(int((tmp_path / "worker.pid").read_text()))
+    finally:
+        if (tmp_path / "worker.pid").exists():
+            pid = int((tmp_path / "worker.pid").read_text())
+            if _running(pid):
+                os.kill(pid, signal.SIGKILL)
 
 
 @linux_only

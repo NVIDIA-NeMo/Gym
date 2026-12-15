@@ -1,0 +1,51 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# Chartography with Pi in place of OpenCode: the rows, resources server, judge and Environment Server of config.yaml,
+# with pi_agent in the sandbox the resources server lends. The Pi agent writes the chart into the sandbox and
+# attaches it, so the model can also open it with its tools.
+# See "Run another harness" in README.md for the sandbox image Pi needs.
+config_paths:
+  - benchmarks/chartography_opencode/config.yaml
+  - responses_api_agents/pi_agent/configs/pi_agent.yaml
+
+# Drop the OpenCode agent; the Environment Server below runs Pi instead.
+chartography_opencode_agent: null
+
+chartography_pi_agent:
+  _inherit_from: pi_agent
+  responses_api_agents:
+    pi_agent:
+      # Loopback, as every server of this setting but the policy model: the lent sandbox may reach that host.
+      host: 127.0.0.1
+      # Named beside the rows, as on the OpenCode agent: preparation checks them against this server's schema.
+      # Episodes still come through the Environment Server; this server refuses a seed from the agent's own /run.
+      resources_server:
+        type: resources_servers
+        name: chartography_opencode
+      # OpenCode's limits in this benchmark: as many runs at once as the Environment Server admits, 1800 s per
+      # task, the same context window and output cap, and no compaction.
+      concurrency: 64
+      timeout: 1800
+      context_window: 131072
+      max_output_tokens: 32768
+      auto_compaction: false
+      image_input: true
+      # The sandbox image's Pi runtime. Required: the lent sandbox cannot download one.
+      sandbox_runtime_dir: ???
+      datasets:
+      # num_repeats: 10 matches the published protocol (the all-pass rate over ten runs per task).
+      - name: chartography_opencode
+        type: benchmark
+        jsonl_fpath: benchmarks/chartography_opencode/data/chartography_opencode_benchmark.jsonl
+        prompt_config: null
+        prepare_script: benchmarks/chartography_opencode/prepare.py
+        num_repeats: 10
+        license: Creative Commons Attribution 4.0 International
+
+# Keep the benchmark's Environment Server and its routing name, with this harness as the agent.
+chartography_opencode_environment_server:
+  environment_servers:
+    single_agent_turn_legacy:
+      agent_server:
+        type: responses_api_agents
+        name: chartography_pi_agent

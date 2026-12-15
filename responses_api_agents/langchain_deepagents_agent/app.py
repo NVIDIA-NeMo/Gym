@@ -48,6 +48,7 @@ from nemo_gym.agents import (
     SandboxSession,
     SimpleResponsesAPIAgent,
     assert_model_url_reachable_from_sandbox,
+    check_sandbox_access_env,
     resolve_agent_timeout,
 )
 from nemo_gym.config import get_global_config_dict
@@ -336,6 +337,7 @@ class DeepAgentsAgent(SimpleAgent):
                 raise AgentSeedRejectedError("Sandboxed DeepAgents does not support a sandbox user override")
             if not PurePosixPath(access.workdir).is_absolute():
                 raise AgentSeedRejectedError("Sandboxed DeepAgents requires an absolute sandbox workdir")
+            check_sandbox_access_env(access, harness="Sandboxed DeepAgents")
             provider_ref, workdir = access.connection.provider_config_ref, access.workdir
         try:
             global_config = get_global_config_dict()

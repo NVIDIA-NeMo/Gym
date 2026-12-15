@@ -13,7 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from pathlib import Path
+from types import SimpleNamespace
 
+import pytest
 import yaml
 from omegaconf import OmegaConf
 
@@ -155,3 +157,85 @@ def test_no_serve_collection_saves_the_config_before_collecting(tmp_path: Path, 
     cli_eval.collect_rollouts()
     assert seen["yaml"]["attempt"] == 2
     assert sorted(p.name for p in tmp_path.iterdir()) == ["run_resolved_config.yaml"]
+
+
+@pytest.mark.parametrize("serve", [True, False])
+def test_cli_saves_versions_from_the_deployment(tmp_path: Path, monkeypatch, serve: bool) -> None:
+    import nemo_gym.cli.eval as cli
+    import nemo_gym.rollouts.rollout_collection as collection
+    from nemo_gym.telemetry import setup
+
+    output = tmp_path / "run.jsonl"
+    config = OmegaConf.create(
+        {
+            "output_jsonl_fpath": str(output),
+            "split": "train",
+            "reuse_existing_data_preparation": True,
+            "disable_aggregation": True,
+            "disable_health_check": True,
+            "first": {"responses_api_agents": {"opencode_agent": {"opencode_version": "latest"}}},
+        }
+    )
+    if not serve:
+        config.input_jsonl_fpath = str(tmp_path / "tasks.jsonl")
+        config.second = {"responses_api_agents": {"pi_agent": {"pi_version": "1.0.0"}}}
+        config.stock = {
+            "responses_api_agents": {
+                "harness_agent": {
+                    "agent": "hermes",
+                    "agent_kwargs": {"hermes_version": "latest", "hermes_repo": "https://github.com/old/fork"},
+                }
+            }
+        }
+    deployed = OmegaConf.create(
+        {
+            "stock": {"responses_api_agents": {"harness_agent": {"agent": "hermes", "agent_kwargs": {}}}},
+            "first": {"responses_api_agents": {"opencode_agent": {"opencode_version": "2.4.3"}}},
+            "second": {
+                "responses_api_agents": {
+                    "harness_agent": {
+                        "agent": "hermes",
+                        "agent_kwargs": {
+                            "hermes_repo": "https://github.com/example/hermes",
+                            "hermes_version": "a" * 40,
+                        },
+                    }
+                }
+            },
+        }
+    )
+    monkeypatch.setattr(cli, "get_global_config_dict", lambda: config)
+    monkeypatch.setattr(collection, "get_global_config_dict", lambda: config)
+    monkeypatch.setattr(cli, "_interrupt_on_sigterm", lambda: None)
+    monkeypatch.setattr(
+        collection.RolloutCollectionHelper,
+        "setup_server_client",
+        lambda *_: SimpleNamespace(global_config_dict=deployed),
+    )
+
+    # Stop at the first store operation, after the collector reads the head's actual deployment and before dispatch.
+    class Collected(Exception):
+        pass
+
+    def stop(*args, **kwargs):
+        raise Collected
+
+    monkeypatch.setattr(collection, "_start_or_resume_store", stop)
+    for name in ("configure_telemetry_env", "init_telemetry", "shutdown_telemetry"):
+        monkeypatch.setattr(setup, name, lambda *args, **kwargs: None)
+    if serve:
+        prepared = output.with_suffix("") / "preprocessed_datasets" / "train.jsonl"
+        prepared.parent.mkdir(parents=True)
+        prepared.write_text("{}\n")
+        monkeypatch.setattr(cli.GlobalConfigDictParser, "filter_for_server_instance_configs", lambda *args: [])
+        monkeypatch.setattr(cli, "_validate_split_datasets_declared", lambda *args: None)
+        # The real supervisor updates the global config in place before serving its YAML and starting its workers.
+        supervisor = SimpleNamespace(start=lambda _: config.merge_with(deployed), shutdown=lambda: None)
+        monkeypatch.setattr(cli, "ServerSupervisor", lambda: supervisor)
+    with pytest.raises(Collected):
+        (cli.e2e_rollout_collection if serve else cli.collect_rollouts)()
+    saved = yaml.safe_load(resolved_config_path_for(output).read_text())
+    assert saved["output_jsonl_fpath"] == str(output)
+    assert saved["first"] == OmegaConf.to_container(deployed.first)
+    assert saved["second"] == OmegaConf.to_container(deployed.second)
+    assert saved["stock"] == OmegaConf.to_container(deployed.stock)

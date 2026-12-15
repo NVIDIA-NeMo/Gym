@@ -123,7 +123,7 @@ async def test_session_composition_routes_collector_through_environment_and_resp
         TestClient(environment.setup_webserver()) as environment_http,
     ):
 
-        async def dispatch(*, server_name, url_path, json, cookies=None, headers=None):
+        async def dispatch(*, server_name, url_path, json, cookies=None, headers=None, _on_transport_failure=None):
             nonlocal seed_id, responses_body
             body = json.model_dump(mode="json") if isinstance(json, BaseModel) else json
             calls.append((server_name, url_path, body))
