@@ -586,6 +586,9 @@ class HarborEnvironmentServer(
         # Job-level `compose_overlay.mcp_servers` entries that cannot be granted (an `sse` entry), each warned about
         # once per run rather than once per turn of every episode.
         self._ungrantable_overlay_servers: set[str] = set()
+        # (task digest, MCP server name) of the servers whose `headers` reach no agent because `task_mcp_grants` is
+        # off, each warned about once per run rather than at every episode of the task.
+        self._ungranted_header_servers: set[tuple[str, str]] = set()
         self._pull_retry_gate = asyncio.Semaphore(PULL_RETRY_CONCURRENCY)
         self._shutting_down = False
         # Each taskset's dataset-level TaskData (task_data.py beside its task folders), imported once here: None
@@ -1763,7 +1766,8 @@ class HarborEnvironmentServer(
         be granted still reaches the harness in ``/tmp/.nemo-gym/task.json``; a task's own such entry is warned about
         at every seed (the task author's signal), the job-level overlay's once per run, by name (the operator's
         choice, the memory team's Redis stack being ``sse`` by design, which would otherwise print one line per turn
-        of every episode of the run).
+        of every episode of the run). The same warning says that the entry's ``headers`` are left out, since only a
+        grant carries them.
         """
         if self.config.task_mcp_grants == "off":
             return []
@@ -1772,17 +1776,18 @@ class HarborEnvironmentServer(
         accesses: list[ToolAccess] = []
         for server in mcp_servers:
             if server.transport != "streamable-http" or not server.url:
+                headers = "; the agent gets it without its headers" if server.headers else ""
                 if server.name not in job_entries:
                     LOGGER.warning(
                         f"{task.task_id}: MCP server {server.name!r} ({server.transport}) cannot be granted; "
-                        "only streamable-http URL entries can"
+                        f"only streamable-http URL entries can{headers}"
                     )
                 elif server.name not in self._ungrantable_overlay_servers:
                     self._ungrantable_overlay_servers.add(server.name)
                     LOGGER.warning(
                         f"compose_overlay: MCP server {server.name!r} ({server.transport}) cannot be granted; only "
-                        "streamable-http URL entries can; it reaches the harness in /tmp/.nemo-gym/task.json "
-                        "(said once per run)"
+                        f"streamable-http URL entries can{headers}; it reaches the harness in "
+                        "/tmp/.nemo-gym/task.json (said once per run)"
                     )
                 continue
             accesses.append(
@@ -1904,18 +1909,21 @@ class HarborEnvironmentServer(
         if task.config.verifier.environment is not None:
             resolve_env_templates(task.config.verifier.environment.env)
         # MCP headers reach the agent only in a grant (`_task_tool_accesses`), which resolves them; a variable one
-        # leaves unset refuses the task here, before provisioning, as Harbor fails the trial before setup.
+        # leaves unset refuses the task here, before provisioning, as Harbor fails the trial before setup. A server
+        # that cannot be granted gets one warning, where the grants are built, which covers its headers.
         for server in self._task_mcp_servers(task):
             if not server.headers:
                 continue
-            if self.config.task_mcp_grants != "off" and server.transport == "streamable-http":
+            if self.config.task_mcp_grants == "off":
+                if (task.digest, server.name) not in self._ungranted_header_servers:
+                    self._ungranted_header_servers.add((task.digest, server.name))
+                    LOGGER.warning(
+                        f"{task.task_id}: MCP server {server.name!r} ({server.transport}) declares headers, which "
+                        "reach the agent only when task_mcp_grants grants a streamable-http server; the agent gets "
+                        "it without them (said once per task)"
+                    )
+            elif server.transport == "streamable-http":
                 resolve_mcp_headers(server)
-            else:
-                LOGGER.warning(
-                    f"{task.task_id}: MCP server {server.name!r} ({server.transport}) declares headers, which reach "
-                    "the agent only when task_mcp_grants grants a streamable-http server; the agent gets it without "
-                    "them"
-                )
         # The separate verifier's user is as static as its image: a `name:group` the provider cannot run as fails
         # here, before the rollout it would otherwise follow (`_sandbox_spec` refuses the agent's own the same way).
         self._refuse_verifier_group(task)

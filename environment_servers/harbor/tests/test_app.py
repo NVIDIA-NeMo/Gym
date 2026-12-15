@@ -1400,6 +1400,44 @@ class TestAgentStage:
         assert "'SEARCH_TOKEN' is not set" in failure.failure_reason
         assert created == [] and not server.server_client.seed_bodies()
 
+    async def test_headers_no_grant_carries_are_warned_about_once_per_task(self, tmp_path, monkeypatch, caplog):
+        """`task_mcp_grants` is off by default, so the warning would otherwise print at every episode of the task."""
+        headers = 'headers = { Authorization = "Bearer ${SEARCH_TOKEN}" }\n'
+        server, task, _, _ = make_server(tmp_path, monkeypatch, toml=TASK_TOML + GRANTABLE_MCP_SERVER + headers)
+        caplog.set_level("WARNING", logger="environment_servers.harbor.app")
+
+        for rollout in ("r1", "r2", "r3"):
+            assert (await run_episode(server, task, rollout=rollout)).failure is None
+
+        warnings = [record.getMessage() for record in caplog.records if "'user-server'" in record.getMessage()]
+        assert warnings == [
+            "hello: MCP server 'user-server' (streamable-http) declares headers, which reach the agent only when "
+            "task_mcp_grants grants a streamable-http server; the agent gets it without them (said once per task)"
+        ]
+        assert not any(seed.get("tool_accesses") for seed in server.server_client.seed_bodies())
+
+    async def test_a_server_that_cannot_be_granted_gets_one_warning_that_covers_its_headers(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        """`transport` defaults to `sse`, which no grant carries: the episode says so once, headers included."""
+        monkeypatch.delenv("SEARCH_TOKEN", raising=False)
+        sse = (
+            '[[environment.mcp_servers]]\nname = "search"\nurl = "http://search:8000/sse"\n'
+            'headers = { Authorization = "Bearer ${SEARCH_TOKEN}" }\n'
+        )
+        server, task, _, _ = make_server(tmp_path, monkeypatch, toml=TASK_TOML + sse, task_mcp_grants="optional")
+        caplog.set_level("WARNING", logger="environment_servers.harbor.app")
+
+        response = await run_episode(server, task)
+
+        # The variable is not read for a server that is not granted, so an unset one does not fail the episode.
+        assert response.failure is None, response.failure
+        warnings = [record.getMessage() for record in caplog.records if "'search'" in record.getMessage()]
+        assert warnings == [
+            "hello: MCP server 'search' (sse) cannot be granted; only streamable-http URL entries can; the agent gets "
+            "it without its headers"
+        ]
+
     async def test_a_grant_the_tool_access_schema_rejects_is_a_staged_terminal_failure(self, tmp_path, monkeypatch):
         """The grant lookup runs inside the seed's try: a declaration the grant schema refuses (a name the session
         contract does not accept) fails the episode at stage agent, terminal, instead of escaping as a 500."""
