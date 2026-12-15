@@ -1,0 +1,28 @@
+config_paths:
+- resources_servers/kaggle_nooa_rl/configs/kaggle_nooa_rl.yaml
+- responses_api_models/vllm_model/configs/vllm_model.yaml
+- nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml
+
+# Deployment values, each read from an environment variable. The defaults let the config resolve without a task bank
+# (catalog validation); a run must set the variables.
+kaggle_nooa_rl:
+  resources_servers:
+    kaggle_nooa_rl:
+      public_root: ${oc.env:KAGGLE_NOOA_RL_PUBLIC_ROOT,/nonexistent/set-KAGGLE_NOOA_RL_PUBLIC_ROOT}
+      descriptions_root: ${oc.env:KAGGLE_NOOA_RL_DESCRIPTIONS_ROOT,/nonexistent/set-KAGGLE_NOOA_RL_DESCRIPTIONS_ROOT}
+      private_root: ${oc.env:KAGGLE_NOOA_RL_PRIVATE_ROOT,/nonexistent/set-KAGGLE_NOOA_RL_PRIVATE_ROOT}
+      sandbox_config:
+        image: ${oc.env:KAGGLE_NOOA_RL_IMAGE,set-KAGGLE_NOOA_RL_IMAGE}
+
+# The policy model as NOOA must know it (responses_api_agents/nooa_agent/README.md, "Policy model settings"). These
+# are example values for a text-only model with a 128k context; set them for the model under test.
+kaggle_nooa_rl_agent:
+  responses_api_agents:
+    nooa_agent:
+      context_window: 131072
+      max_output_tokens: 16384
+      temperature: 1.0
+      top_p: 1.0
+      reasoning_effort: none
+      media_inputs: []
+      runtime_wheelhouse: ${oc.env:KAGGLE_NOOA_RL_RUNTIME_WHEELHOUSE,/nonexistent/set-KAGGLE_NOOA_RL_RUNTIME_WHEELHOUSE}
