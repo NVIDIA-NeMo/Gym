@@ -50,6 +50,7 @@ from nemo_gym.core import (
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
     NgFailureEvent,
+    RequestFailureLog,
     TaskId,
     encode_model_sampling,
 )
@@ -1721,7 +1722,7 @@ async def test_verify_says_that_the_resources_session_is_closed_afterwards() -> 
     [verify_call] = [call for _, path, call in client.calls if path == "/verify"]
     paths = [path for _, path, _ in client.calls]
     # So the Resources Server keeps the session tracked until the close, which then runs its close handler.
-    assert verify_call["headers"] == {"x-ng-checkpoint-close-follows": "1"}
+    assert verify_call["headers"]["x-ng-checkpoint-close-follows"] == "1"
     assert paths.index("/close_session") > paths.index("/verify")
 
 
@@ -2269,10 +2270,98 @@ async def test_unvalidated_seed_observations_do_not_enter_session_handles(
     assert handles.observation is None
 
 
-@pytest.mark.parametrize("outcome", ["completed", "judge_failure", "exception", "timeout"])
+@pytest.mark.parametrize("action", ["retry", "fail", "count_as_zero"])
+async def test_environment_verifier_timeout_applies_to_any_resources_server(action):
+    environment, client = _environment_server()
+    environment.config = SingleAgentTurnEnvironmentServerConfig.model_validate(
+        environment.config.model_dump()
+        | {
+            "verifier_timeout_seconds": 0.01,
+            "verifier_retries": 2,
+            "outcome_policy": {"by_stage": {"verification": {"by_failure_kind": {"verifier_timeout": action}}}},
+        }
+    )
+    client.slow_path = "/verify"
+    with RequestFailureLog.capture() as log:
+        episode = await environment.run_request(_request())
+    [origin] = [e for e in log.report.events.values() if e.is_verifier_timeout]
+    assert origin.failure_kind == "verifier_timeout" and origin.boundary == "environment"
+    assert origin.details.configured_s == 0.01
+    assert sum(path == "/verify" for _, path, _ in client.calls) == 1  # seed did not promise replay
+    if action == "count_as_zero":
+        assert episode.result.reward == 0 and not episode.result.mask_sample
+        assert episode.failure_report.failure_id == origin.event_id
+    else:
+        assert episode.failure.failure_outcome_action == action
+        assert episode.failure.terminal is (action == "fail")
+        assert episode.failure.partial_response.id == "response"
+        assert origin.event_id in episode.failure_report.events
+
+
+@pytest.mark.parametrize(
+    "step,action,delegated",
+    [("wait", "retry", 3), ("replay", "retry", 0), ("wait", "fail", 0), ("wait", "count_as_zero", 0)],
+)
+async def test_verifier_timeout_retries_are_spent_at_one_boundary(step, action, delegated):
+    from nemo_gym.core import StageOutcomePolicyConfig
+    from nemo_gym.server_runtime import VERIFIER_TIMEOUT_RETRIES_HEADER
+
+    environment, client = _environment_server()
+    client.responses[0].headers["x-ng-checkpoint-verify"] = step
+    environment.config.verifier_retries = 3
+    environment.config.outcome_policy = StageOutcomePolicyConfig(
+        by_stage={"verification": {"by_failure_kind": {"verifier_timeout": action}}}
+    )
+    await environment.run_request(_request())
+    [verify] = [kwargs for _, path, kwargs in client.calls if path == "/verify"]
+    assert verify["headers"][VERIFIER_TIMEOUT_RETRIES_HEADER] == str(delegated)
+
+
+async def test_a_transport_timeout_before_the_verification_deadline_keeps_its_own_cause():
+    environment, client = _environment_server()
+    environment.config.verifier_timeout_seconds = 10
+    client.fail_path = "/verify"
+    episode = await environment.run_request(_request())
+    assert episode.failure.stage == "verification"
+    assert all(e.failure_kind != "verifier_timeout" for e in episode.failure_report.events.values())
+
+
+@pytest.mark.parametrize("action", ["count_as_zero", "fail"])
+async def test_settled_verifier_decision_skips_replay_even_when_retries_remain(action):
+    from nemo_gym.core import VERIFIER_TIMEOUT, failure_report_for
+
+    environment, client = _environment_server()
+    client.responses[0].headers["x-ng-checkpoint-verify"] = "replay"
+    cause = NgFailureEvent(
+        boundary="resources_server",
+        operation="verify",
+        stage="verification",
+        failure_kind=VERIFIER_TIMEOUT,
+        failure_reason="limit expired",
+    )
+    client.responses[4] = _Response(
+        json.loads(client.responses[4].body)
+        | {
+            "reward": 0,
+            "failure_kind": VERIFIER_TIMEOUT,
+            "failure_outcome_action": action,
+            "failure_outcome_attribution": "model",
+            "mask_sample": action == "fail",
+            "evaluation_completed": action == "count_as_zero",
+            "failure_report": failure_report_for(cause).model_dump(mode="json"),
+        }
+    )
+    episode = await environment.run_request(_request())
+    assert sum(path == "/verify" for _, path, _ in client.calls) == 1
+    outcome = episode.result if action == "count_as_zero" else episode.failure
+    assert outcome.failure_outcome_action == action and outcome.failure_outcome_attribution == "model"
+
+
+@pytest.mark.parametrize("outcome", ["completed", "judge_failure", "exception", "timeout", "verifier_timeout"])
 async def test_verifier_evidence_reaches_collector_through_result_or_failure(outcome, tmp_path):
     from fastapi.testclient import TestClient
 
+    from nemo_gym.core import VERIFIER_TIMEOUT, VerifierTimeoutDetails
     from nemo_gym.rollouts.rollout_collection import _episode_record
     from nemo_gym.rollouts.trajectory_builder import _attach_trajectory_record
     from nemo_gym.server_runtime import BaseResourcesServerConfig, BaseVerifyResponse, SimpleResourcesServer
@@ -2286,6 +2375,15 @@ async def test_verifier_evidence_reaches_collector_through_result_or_failure(out
                 raise RuntimeError("scoring broke")
             if outcome == "timeout":
                 raise TimeoutError("grading deadline")
+            if outcome == "verifier_timeout":
+                raise NgFailureEvent(
+                    boundary="resources_server",
+                    stage="verification",
+                    operation="verify",
+                    failure_kind=VERIFIER_TIMEOUT,
+                    failure_reason="verification exceeded its limit",
+                    details=VerifierTimeoutDetails(limit="grading_timeout", enforcer="resources", configured_s=3),
+                )
             return BaseVerifyResponse(**body.model_dump(), reward=0.0)
 
     environment, client = _environment_server()
@@ -2314,6 +2412,7 @@ async def test_verifier_evidence_reaches_collector_through_result_or_failure(out
                     request_info=SimpleNamespace(
                         url="http://resources/verify", real_url="http://resources/verify", method="POST", headers={}
                     ),
+                    headers=http_response.headers,
                     history=(),
                     status=self.status,
                     message="verification failed",
@@ -2321,7 +2420,7 @@ async def test_verifier_evidence_reaches_collector_through_result_or_failure(out
 
     client.responses[4] = VerifyResponse(http_response.json())
     episode = await environment.run_request(_request())
-    assert (episode.failure is not None) == (outcome in {"exception", "timeout"})
+    assert (episode.failure is not None) == (outcome in {"exception", "timeout", "verifier_timeout"})
     if episode.result is not None:
         assert episode.result.reward == 0.0
         assert episode.result.mask_sample == (outcome == "judge_failure")
@@ -2330,6 +2429,10 @@ async def test_verifier_evidence_reaches_collector_through_result_or_failure(out
         assert episode.failure.terminal is False  # HTTP 500 remains retryable.
 
     record = _episode_record(episode.model_dump(mode="json"))
+    if outcome == "verifier_timeout":
+        assert record["failure_outcome_action"] == "retry"
+        [origin] = [e for e in record["_ng_failure_events"].values() if e.get("operation") == "verify"]
+        assert origin["details"] == {"limit": "grading_timeout", "enforcer": "resources", "configured_s": 3.0}
     legacy_record = SingleAgentTurnLegacyEnvironmentServer(
         config=environment.config, server_client=client
     )._legacy_result(episode)
@@ -2341,6 +2444,7 @@ async def test_verifier_evidence_reaches_collector_through_result_or_failure(out
         "judge_failure": "failed",
         "exception": "failed",
         "timeout": "incomplete",
+        "verifier_timeout": "incomplete",
     }
     assert invocation["status"] == expected_status[outcome]
     expected_kind = {
@@ -2348,6 +2452,7 @@ async def test_verifier_evidence_reaches_collector_through_result_or_failure(out
         "judge_failure": "judge_failed",
         "exception": "verifier_error",
         "timeout": "transport_timeout",
+        "verifier_timeout": VERIFIER_TIMEOUT,
     }
     assert invocation["failure_kind"] == expected_kind[outcome]
     assert invocation["model_calls"] == []

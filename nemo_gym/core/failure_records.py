@@ -33,7 +33,7 @@ from pydantic import (
 )
 from typing_extensions import Self
 
-from nemo_gym.core.failure_kinds import FailureStage, require_failure_kind, validate_failure_kind
+from nemo_gym.core.failure_kinds import VERIFIER_TIMEOUT, FailureStage, require_failure_kind, validate_failure_kind
 
 
 class FailureBoundary(StrEnum):
@@ -101,7 +101,17 @@ class ModelFailureDetails(BaseModel):
     server_requests_running: int | None = Field(default=None, ge=0)
 
 
-FailureDetails = SandboxFailureDetails | ModelFailureDetails
+class VerifierTimeoutDetails(BaseModel):
+    """The verifier's name and the configured limit that fired."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    enforcer: str = Field(min_length=1)
+    limit: str = Field(min_length=1)
+    configured_s: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+
+
+FailureDetails = SandboxFailureDetails | ModelFailureDetails | VerifierTimeoutDetails
 
 
 class FailureEvent(BaseModel):
@@ -133,6 +143,16 @@ class FailureEvent(BaseModel):
     foreign_error: SdkErrorDetails | None = None
     cause_id: str | None = Field(default=None, max_length=128)
 
+    @property
+    def is_verifier_timeout(self) -> bool:
+        """A verifier's own timeout signal. An episode failure forwarding it is a separate event."""
+        return (
+            self.failure_kind == VERIFIER_TIMEOUT
+            and self.stage == "verification"
+            and self.operation == "verify"
+            and self.boundary in (FailureBoundary.ENVIRONMENT, FailureBoundary.RESOURCES_SERVER)
+        )
+
     @field_validator("details", mode="before")
     @classmethod
     def _validate_details(cls, value: object, info: ValidationInfo) -> FailureDetails | None:
@@ -143,10 +163,15 @@ class FailureEvent(BaseModel):
             FailureBoundary.SANDBOX: SandboxFailureDetails,
             FailureBoundary.MODEL: ModelFailureDetails,
         }.get(boundary)
+        if (
+            boundary in (FailureBoundary.ENVIRONMENT, FailureBoundary.RESOURCES_SERVER)
+            and info.data.get("failure_kind") == VERIFIER_TIMEOUT
+        ):
+            schema = VerifierTimeoutDetails
         if schema is None:
             raise ValueError(f"details are not supported for boundary {boundary!r}")
         # Select by boundary, including empty dictionaries; never guess a variant from its fields.
-        if isinstance(value, (SandboxFailureDetails, ModelFailureDetails)) and not isinstance(value, schema):
+        if isinstance(value, BaseModel) and not isinstance(value, schema):
             raise ValueError(f"details must be {schema.__name__} for boundary {boundary!r}")
         return schema.model_validate(value)
 

@@ -5,7 +5,7 @@
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-from environment_servers.single_agent_turn.app import SingleAgentTurnEnvironmentServer
+from environment_servers.single_agent_turn.app import SessionHandles
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming, NeMoGymResponseOutputMessage
 from nemo_gym.server_runtime import SingleAgentTurnResult
@@ -13,6 +13,7 @@ from responses_api_agents.nooa_agent.gym_llm import GymModelCall, RolloutLLMStat
 from responses_api_agents.nooa_agent.observability import GymTraceHooks
 from responses_api_agents.nooa_agent.tests.test_environment import _request, _Response
 from responses_api_agents.nooa_agent.tests.test_gym_llm import model_response
+from tests.helpers.single_agent_turn import _environment_server
 
 
 def projected_response(*, later_root_turn=False):
@@ -65,7 +66,7 @@ def test_later_root_turn_uses_stable_agent_identity_before_late_auxiliary_and_ch
     assert response.output[-1].id == "late-child-item"
 
 
-async def test_verifier_and_saved_result_keep_the_captured_response():
+async def test_verifier_and_saved_result_keep_the_captured_response(monkeypatch):
     from nemo_gym.trajectory import AgentEpisode, AgentObservationBundle
     from responses_api_agents.nooa_agent.result import finalize_run_result
     from responses_api_agents.nooa_agent.runner import NOOARunResult
@@ -88,21 +89,9 @@ async def test_verifier_and_saved_result_keep_the_captured_response():
         received.append(body["response"])
         return _Response(body | {"reward": 1.0})
 
-    environment = SimpleNamespace(
-        server_client=SimpleNamespace(post=AsyncMock(side_effect=verify)),
-        config=SimpleNamespace(resources_server=SimpleNamespace(name="resources"), forward_agent_evidence=False),
-        _verify_body=SingleAgentTurnEnvironmentServer._verify_body,
-        verifier_sandbox_access=AsyncMock(return_value=None),
-    )
-    result = await SingleAgentTurnEnvironmentServer._verify(
-        environment,
-        _request(),
-        SimpleNamespace(
-            resources_cookies={}, attempt_sandbox=None, tool_sidecar_url=None, collect_tool_sidecar_state=False
-        ),
-        response,
-        None,
-    )
+    environment, client = _environment_server()
+    monkeypatch.setattr(type(client), "post", AsyncMock(side_effect=verify))
+    result = await environment._verify(_request(), SessionHandles.new(), response, None)
     assert received == [response.model_dump(mode="json")]
     assert result.reward == 1.0 and result.response == response
     assert SingleAgentTurnResult.model_validate_json(result.model_dump_json()) == result

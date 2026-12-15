@@ -74,6 +74,7 @@ if TYPE_CHECKING:
         SESSION_EXPIRED,
         SESSION_LOST,
         VERIFIER_ERROR,
+        VERIFIER_TIMEOUT,
         FailureClass,
         FailureClassificationConfig,
         FailureStage,
@@ -94,6 +95,7 @@ if TYPE_CHECKING:
         ModelFailureDetails,
         SandboxFailureDetails,
         SdkErrorDetails,
+        VerifierTimeoutDetails,
     )
     from nemo_gym.core.failure_transport import (
         SAVED_FAILURE_REPORT_KEY,
@@ -321,6 +323,8 @@ _PUBLIC_API = {
     "TaskId": "episode_types",
     "ToolOutputImage": "tool_output_images",
     "VERIFIER_ERROR": "failure_kinds",
+    "VERIFIER_TIMEOUT": "failure_kinds",
+    "VerifierTimeoutDetails": "failure_records",
     "accumulate_response_usage": "responses_api_types",
     "agent_route_failure": "typed_exceptions",
     "choose_action": "outcome_policy",
