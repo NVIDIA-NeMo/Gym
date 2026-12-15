@@ -27,6 +27,7 @@ from nemo_gym.models._checkpoint import (
     ledger_removal_refusal,
     note_generation_backend,
 )
+from nemo_gym.models.anthropic_converter import ANTHROPIC_PING_SSE
 from nemo_gym.models.model_call_capture import _CaptureMiddleware
 from nemo_gym.models.responses_streaming import synthesize_responses_keepalive_sse
 from nemo_gym.models.token_capture.control_routes import install_rollout_control_routes
@@ -58,6 +59,7 @@ from nemo_gym.server_runtime._checkpoint.generation_cut import (
     GenerationCutReceipt,
 )
 from nemo_gym.server_runtime.request_handling.rollout_context import RolloutContextMiddleware
+from tests.unit_tests.models.test_streaming import KEEPALIVE_EVENTS
 from tests.unit_tests.models.test_token_capture_ledger import (
     ASSISTANT_1,
     ASSISTANT_2,
@@ -1472,6 +1474,10 @@ RESPONSES_LIFECYCLE_EVENTS = tuple(
 RESPONSE_COMPLETED_EVENT = (
     b'event: response.completed\ndata: {"type": "response.completed", "response": {"id": "resp_r"}}\n\n'
 )
+# What a Messages stream with ``stream_keepalive_s`` sends while generation still runs, and the first event of its
+# message.
+MESSAGES_PING_EVENT = ANTHROPIC_PING_SSE.encode()
+MESSAGE_START_EVENT = b'event: message_start\ndata: {"type": "message_start"}\n\n'
 
 
 def _staged_call(
@@ -1483,14 +1489,18 @@ def _staged_call(
     finalized: Optional[asyncio.Event] = None,
     answer: Optional[asyncio.Event] = None,
     lifecycle: Optional[asyncio.Event] = None,
+    liveness_events: tuple[bytes, ...] = RESPONSES_LIFECYCLE_EVENTS,
+    answer_event: bytes = RESPONSE_COMPLETED_EVENT,
+    route: str = "chat/completions",
 ) -> asyncio.Task:
     """A policy call of rollout r through the gate and the model server's capture middleware.
 
     Its worker staged the tokens, so the call finalizes its capture before it responds.
     It then sends headers and a keep-alive comment, and its answer once ``answer`` is set.
-    With ``lifecycle``, the call instead opens its stream with Responses lifecycle events, as
+    With ``lifecycle``, the call instead opens its stream with ``liveness_events``, as
     ``stream_keepalive_s`` does before generation finishes, and finalizes its capture and sends
-    its terminal event once ``lifecycle`` is set.
+    ``answer_event`` once ``lifecycle`` is set. The defaults are the lifecycle events and the terminal event of a
+    Responses stream. ``route`` is the generation route that the call requests.
     """
 
     async def app(scope, receive, send):
@@ -1523,7 +1533,7 @@ def _staged_call(
             await send(
                 {"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"text/event-stream")]}
             )
-            for event in RESPONSES_LIFECYCLE_EVENTS:
+            for event in liveness_events:
                 await send({"type": "http.response.body", "body": event, "more_body": True})
             await lifecycle.wait()
         handler = VLLMWorkerCaptureHandler()
@@ -1532,7 +1542,7 @@ def _staged_call(
         if finalized is not None:
             finalized.set()
         if lifecycle is not None:
-            await send({"type": "http.response.body", "body": RESPONSE_COMPLETED_EVENT, "more_body": False})
+            await send({"type": "http.response.body", "body": answer_event, "more_body": False})
             return
         await send(
             {"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"text/event-stream")]}
@@ -1559,7 +1569,7 @@ def _staged_call(
     scope = {
         "type": "http",
         "method": "POST",
-        "path": "/ng-rollout/r/training-token-capture/v1/chat/completions",
+        "path": f"/ng-rollout/r/training-token-capture/v1/{route}",
         "headers": [],
     }
     return asyncio.create_task(PolicyAdmissionMiddleware(capture, gate)(scope, receive, send))
@@ -1641,6 +1651,78 @@ async def test_responses_lifecycle_events_are_liveness_not_the_answer(tmp_path: 
     assert sent_at_publication == [1 + len(RESPONSES_LIFECYCLE_EVENTS)], "published before the terminal event"
     assert [row["model_call_id"] for row in ledger.export_rows("r")] == [contexts[0].model_call_id]
     assert contexts[0].committed
+
+
+async def test_messages_ping_events_are_liveness_not_the_answer(tmp_path: Path) -> None:
+    """``stream_keepalive_s`` opens a Messages stream with ``ping`` events long before generation finishes.
+
+    A ping starts no answer: a checkpoint holds the call instead of waiting for it, and the call's ledger row is
+    published before the first event of its message leaves.
+    """
+    ledger = FileLineageStore(tmp_path / "ledger")
+    participant = PolicyModelParticipant(ledger)
+    controller = ParticipantControlPlane(participant, instance_name="policy", lease_grace_seconds=60)
+    sent, contexts, generated = [], [], asyncio.Event()
+    delivering = watch_delivery(participant.gate)
+    published = []
+    publish = participant.gate.publish
+
+    async def recording_publish(ticket) -> None:
+        await publish(ticket)
+        # What the client has received and which rows the ledger holds once the gate has published the call.
+        published.append((len(sent), [row["model_call_id"] for row in ledger.export_rows("r")]))
+
+    participant.gate.publish = recording_publish
+    call = _staged_call(
+        participant.gate,
+        ledger,
+        sent,
+        contexts=contexts,
+        lifecycle=generated,
+        liveness_events=(MESSAGES_PING_EVENT,),
+        answer_event=MESSAGE_START_EVENT,
+        route="messages",
+    )
+    try:
+        await wait_until(lambda: len(sent) == 2)
+        assert not delivering.is_set()
+        prepared = await asyncio.wait_for(controller.prepare(CheckpointRequest(**control())), timeout=5)
+        assert prepared["phase"] == "prepared"
+        assert prepared["report"]["counts"]["held"] == 1
+        generated.set()
+        await asyncio.wait_for(delivering.wait(), timeout=5)
+        assert len(sent) == 2, "the message waits for resume"
+        assert ledger.export_rows("r") == [], "the ledger holds no row of a call that the checkpoint holds"
+        await controller.resume(CheckpointRequest(**control()))
+        await asyncio.wait_for(call, timeout=5)
+    finally:
+        await controller.resume(CheckpointRequest(**control()))
+        call.cancel()
+        await asyncio.gather(call, return_exceptions=True)
+
+    assert [message.get("body") for message in sent[1:]] == [MESSAGES_PING_EVENT, MESSAGE_START_EVENT]
+    assert published == [(2, [contexts[0].model_call_id])], "one row, published before the message leaves"
+    assert contexts[0].committed
+
+
+@pytest.mark.parametrize("chunk", KEEPALIVE_EVENTS.values(), ids=KEEPALIVE_EVENTS)
+async def test_a_response_that_is_no_event_stream_starts_its_answer_at_its_first_chunk(chunk: bytes) -> None:
+    """Only an event stream has keepalive events: the same bytes in another response are its answer."""
+    participant = PolicyModelParticipant()
+    delivering = watch_delivery(participant.gate)
+
+    async def app(scope, receive, send):
+        await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"application/json")]})
+        await send({"type": "http.response.body", "body": chunk, "more_body": False})
+
+    async def send(message):
+        pass
+
+    await PolicyAdmissionMiddleware(app, participant.gate)(
+        {"type": "http", "path": "/ng-rollout/r/v1/chat/completions"}, None, send
+    )
+
+    assert delivering.is_set()
 
 
 async def test_a_call_that_leaves_before_its_response_starts_leaves_no_row_and_is_not_poisoned(tmp_path: Path) -> None:

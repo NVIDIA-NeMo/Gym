@@ -1038,8 +1038,8 @@ def _opencode_exiting(tmp_path: Path, last_assistant: dict | str, return_code: i
             {"failure_kind": "unknown"},
             "server_error",
         ),
-        (_CONTEXT_OVERFLOW, 1, "incomplete", None, None, "context_limit"),
-        (_CONTEXT_OVERFLOW, 0, "incomplete", None, None, "context_limit"),
+        (_CONTEXT_OVERFLOW, 1, "incomplete", None, {"failure_kind": "model_context_limit"}, "context_limit"),
+        (_CONTEXT_OVERFLOW, 0, "incomplete", None, {"failure_kind": "model_context_limit"}, "context_limit"),
         ("assistant", 0, None, None, None, None),
     ],
     ids=[

@@ -222,9 +222,11 @@ gym dataset collate \
     --output-dir data
 ```
 
-This validates your data (each row is also checked against the owning server's `task_data.py` schema when it ships
-one) and stamps each row with `task_source`, the name of the server instance that declares the dataset; rollout
-collection resolves the agent from it at run time. A deprecated `agent_ref` in a source row is stripped.
+Collation checks each row against the owning server's `task_data.py` schema when it provides one.
+For flat rows, it writes the declaring instance into `task_source` and strips any deprecated
+`agent_ref`. The run configuration selects the agent. When the dataset declares a `taskset` that
+`environment_server_routes` does not list, each flat row also gets `_ng_taskset`, which rollout
+collection copies onto its result. See [Routing prepared rows](/main/data/jsonl#routing-prepared-rows).
 
 ---
 
@@ -272,13 +274,13 @@ gym dataset collate \
 
 | Issue | Symptom | Fix |
 |-------|---------|-----|
-| Missing `responses_create_params` | Sample silently skipped | Add field with valid `input` |
-| Invalid JSON | Sample skipped | Fix JSON syntax |
-| Invalid role | Sample skipped | Use `user`, `assistant`, `system`, or `developer` |
+| Missing `responses_create_params` | Excluded from prompt metrics for flat rows | Add field with valid `input` |
+| Invalid JSON | Collation stops at the malformed line | Fix JSON syntax |
+| Invalid role | The selected model or agent can reject the input | Use `user`, `assistant`, `system`, or `developer` |
 | Missing dataset file | `AssertionError` | Create file or pass `--download` |
 
 <Warning>
-Invalid samples are silently skipped. If metrics show fewer examples than expected, check your data format.
+A row can be written to the prepared file even when it was excluded from prompt metrics. Inspect both the prepared rows and the metrics when investigating a count mismatch.
 
 </Warning>
 
@@ -319,7 +321,7 @@ with open("your_data.jsonl") as f:
 2. **Check files** — Verify dataset files exist
 3. **Validate samples** — Parse each line, validate against schema
 4. **Compute metrics** — Aggregate statistics
-5. **Collate** — Combine samples into the output files, each row stamped with its `task_source`
+5. **Collate** — Combine prepared samples with their task sources in the output files
 
 ### Output Locations
 
