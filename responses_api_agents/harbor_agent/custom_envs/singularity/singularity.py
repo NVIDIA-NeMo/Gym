@@ -1574,6 +1574,21 @@ class SingularityEnvironment(BaseEnvironment):
 
         # Start the FastAPI server
         await self._start_server()
+        await self._check_pid_namespace()
+
+    async def _check_pid_namespace(self) -> None:
+        """[CUSTOM] Fail if the container shares the host's PID namespace.
+
+        The agent runs as the host user, so only --pid keeps its pkill or `kill -1` away from
+        the vLLM, Ray and Gym processes of the node. Singularity can be configured to ignore
+        --pid (`allow pid ns = no`).
+
+        Raises:
+            RuntimeError: if the namespace is the host's, or cannot be read.
+        """
+        namespace = ((await self.exec("readlink /proc/self/ns/pid")).stdout or "").strip()
+        if not namespace.startswith("pid:[") or namespace == os.readlink("/proc/self/ns/pid"):
+            raise RuntimeError(f"The container has no PID namespace of its own ({namespace or 'unreadable'})")
 
     async def stop(self, delete: bool) -> None:
         """Stop the Singularity environment and all child processes."""

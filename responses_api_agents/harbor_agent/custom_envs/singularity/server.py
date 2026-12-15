@@ -29,10 +29,10 @@ container's proxy traffic (see proxy_forwarder.py) in a thread of its own proces
 """
 
 import argparse
+import ctypes
 import inspect
 import logging
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -134,33 +134,6 @@ async def lifespan(app: FastAPI):
 app = FastAPI(lifespan=lifespan)
 
 
-_BLACKLISTED_COMMAND_PATTERNS = [
-    # Process-killing commands that could escape the container and kill vLLM workers
-    re.compile(r"\bkillall\b"),
-    re.compile(r"\bpkill\b"),
-    re.compile(r"\bkill\s+.*\$\("),  # kill $(...)
-    re.compile(r"\bkill\s+.*`"),  # kill `...`
-    re.compile(r"\bkill\s+(-\d+\s+|-[A-Z]+\s+|-SIG[A-Z]+\s+)*\$\w+"),  # kill $VAR
-    re.compile(r"\bkill\s+(-\d+\s+|-[A-Z]+\s+|-SIG[A-Z]+\s+)*-1\b"),  # kill -1 (all user procs)
-    re.compile(r"\bkill\s+(-\d+\s+|-[A-Z]+\s+|-SIG[A-Z]+\s+)*0\b"),  # kill 0 (process group)
-    # System shutdown / reboot
-    re.compile(r"\b(shutdown|reboot|poweroff|halt|init\s+[06])\b"),
-    # Destructive disk writes
-    re.compile(r"\bdd\s+.*of=\s*/dev/"),
-    # Filesystem destruction of critical paths
-    re.compile(r"\brm\s+(-\w+\s+)*(/\s*$|/\*)"),
-    re.compile(r"\brm\s+(-\w+\s+)*(/(bin|usr|etc|var|home|root|opt|lib|lib64|sbin|boot|dev|proc|sys))\b"),
-]
-
-
-def _is_blacklisted(command: str) -> Optional[str]:
-    """Return a reason string if the command matches a blacklisted pattern, else None."""
-    for pattern in _BLACKLISTED_COMMAND_PATTERNS:
-        if pattern.search(command):
-            return f"Command blocked by safety filter (matched: {pattern.pattern})"
-    return None
-
-
 @app.post("/exec", response_model=CommandResult)
 def exec_command(req: CommandRequest):
     """Execute a command in the container (using sync subprocess).
@@ -171,15 +144,6 @@ def exec_command(req: CommandRequest):
 
     Exceptions propagate to crash the trial (aligned with Docker/Daytona).
     """
-    blocked_reason = _is_blacklisted(req.command)
-    if blocked_reason:
-        logger.warning(f"Blocked command: {req.command[:200]} — {blocked_reason}")
-        return CommandResult(
-            stdout=blocked_reason,
-            stderr=None,
-            return_code=1,
-        )
-
     # Set up environment
     env = os.environ.copy()
     # Ensure PATH includes standard locations so apt-installed tools (e.g. tmux) are found.
@@ -490,6 +454,28 @@ def setup_singularity_environment(workdir: str) -> None:
     logger.debug("Singularity environment setup complete")
 
 
+def _hide_process_name(name: str = "sandbox-init") -> None:
+    """[CUSTOM] Keep the agent's `pkill python` or `pkill -f app` from matching this server.
+
+    This server runs inside the Apptainer/Singularity container, next to the agent's own
+    processes and as the same user, with the command line `python3 /staging/_hbexec.py ...
+    --workdir /app`. A `pkill python` meant for the agent's program would kill it too, and end
+    the trial. This overwrites the two texts that ps, pkill and killall read: the process name
+    (comm) and the command line. Nothing else about the process changes. `kill -9 -1` and
+    `pkill -u <user>` don't look at names, so they still end the server.
+    """
+    try:
+        ctypes.CDLL(None).prctl(15, name.encode()[:15], 0, 0, 0)  # PR_SET_NAME
+        # Fields 48 and 49 of /proc/self/stat: arg_start, arg_end (the name may hold spaces).
+        with open("/proc/self/stat") as f:
+            fields = f.read().rpartition(")")[2].split()
+        start, end = int(fields[45]), int(fields[46])
+        if 0 < start < end:
+            ctypes.memmove(start, name.encode()[: end - start - 1].ljust(end - start, b"\0"), end - start)
+    except Exception as e:
+        logger.warning(f"Could not hide the server's process name: {e}")
+
+
 # =============================================================================
 # Main Entry Point
 # =============================================================================
@@ -519,6 +505,7 @@ def main():
     logger.debug(f"Starting server on {listen_on}, workdir={args.workdir}")
 
     setup_singularity_environment(args.workdir)
+    _hide_process_name()
 
     # [CUSTOM] The proxy forwarder runs as a thread of this process: the agent cannot kill it
     # without killing the server, which ends the trial anyway. bootstrap.sh's temporary
