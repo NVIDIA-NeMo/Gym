@@ -701,8 +701,8 @@ def _with_cli_results(output: list[Any], events: list[tuple[float, dict[str, Any
     return [*output, *results], results
 
 
-# The kinds of work counted in both the CLI events and the session record (a command and an MCP call under the first
-# part of their :func:`_cli_result_key`), and what a gap calls each.
+# The kinds of work compared between the CLI events and the session record (a command and an MCP call under the
+# first part of their :func:`_cli_result_key`), and what a gap calls each.
 _COUNTED_WORK = {"exec_command": "finished command", "mcp": "finished MCP call", "message": "agent message"}
 # Codex's own tools whose calls the CLI shows as neither a command nor an MCP call (Codex 0.144.4, 0.154.0 and
 # 0.155.1): a poll is merged into its command's item, a plan is a to-do list, a patch a file change, a web search an
@@ -718,13 +718,19 @@ def _finished_work_missing_from_record(output: list[Any], events: list[tuple[flo
     CLI has already reported. Output built from such a record ends before the run did.
 
     The CLI and the record do not match item for item: the CLI merges a command's polls into its item, shows a plan
-    or a patch in its own form, and keeps no call ID. Three kinds do match, so they are counted. For the run's own
-    thread, Codex 0.144.4, 0.154.0 and 0.155.1 report at most one ``agent_message`` for each assistant message, one
-    shell-wrapped ``command_execution`` for each ``exec_command`` call and one ``mcp_tool_call`` for each MCP call,
-    so a complete record holds at least as many of each kind as the CLI shows finished. The kinds are counted, not
-    matched by :func:`_cli_result_key`, which does not pair every call with its CLI item. So a missing command goes
-    unnoticed when the record also holds an ``exec_command`` call that the CLI shows no finished command for (a
-    patch sent through ``exec_command``, a command still running).
+    or a patch in its own form, and keeps no call ID. Three kinds do match. For the run's own thread, Codex 0.144.4,
+    0.154.0 and 0.155.1 report at most one ``agent_message`` for each assistant message, one shell-wrapped
+    ``command_execution`` for each ``exec_command`` call, with the call's ``cmd`` as its command, and one
+    ``mcp_tool_call`` for each MCP call.
+
+    - A finished command is missing when the record has no ``exec_command`` call of its text left for it: each call
+      stands for one finished command of the same text. An ``exec_command`` call that the CLI shows as no command
+      (a patch sent through it) therefore hides no command of another text. The texts are compared only when at
+      least one finished command equals a call, which shows that this run's CLI gives a command the text of its
+      call; when none does, commands are counted like the other two kinds.
+    - Messages and MCP calls are counted: the record lacks one when the CLI shows more of the kind than it holds.
+      An MCP call is not matched by :func:`_cli_result_key`, since a call under a name Codex changed has no equal
+      key. So a missing MCP call goes unnoticed when the record also holds an MCP call the CLI shows as unfinished.
 
     A command or MCP call that had not ended is not counted; :func:`_with_cli_results` gives its call the output so
     far. Commands and MCP calls are not compared when the record has a call of a tool that is neither of those nor
@@ -740,24 +746,36 @@ def _finished_work_missing_from_record(output: list[Any], events: list[tuple[flo
             # Each display ID once; a finished item without an ID stands alone.
             finished.setdefault(item_id if isinstance(item_id, str) and item_id else index, item)
     shown: Counter[str] = Counter()
+    shown_commands: Counter[tuple[str, ...]] = Counter()
     for item in finished.values():
         key = _cli_result_key(item)
-        if key is not None:
+        if key is None:
+            shown["message"] += item.get("type") == "agent_message"
+        elif key[0] == "exec_command":
+            shown_commands[key] += 1
+        else:
             shown[key[0]] += 1
-        elif item.get("type") == "agent_message":
-            shown["message"] += 1
     held: Counter[str] = Counter()
+    held_commands: Counter[tuple[str, ...]] = Counter()
     for item in output:
         if item.type == "message":
             held["message"] += 1
         elif item.type in ("function_call", "custom_tool_call"):
             key = _call_key(item)
-            if key is not None:
+            if key is None:
+                if item.name not in _TOOLS_SHOWN_AS_NO_COMMAND or getattr(item, "namespace", None):
+                    # The CLI can show this call's work as commands or MCP calls, so neither kind can be compared.
+                    shown_commands.clear()
+                    del shown["mcp"]
+            elif key[0] == "exec_command":
+                held_commands[key] += 1
+            else:
                 held[key[0]] += 1
-            elif item.name not in _TOOLS_SHOWN_AS_NO_COMMAND or getattr(item, "namespace", None):
-                # The CLI can show this call's work as commands or MCP calls, so neither kind can be counted.
-                del shown["exec_command"], shown["mcp"]
     missing = shown - held
+    if shown_commands & held_commands:
+        missing["exec_command"] = (shown_commands - held_commands).total()
+    else:
+        missing["exec_command"] = max(0, shown_commands.total() - held_commands.total())
     return [
         f"{missing[kind]} {name}{'s' if missing[kind] > 1 else ''}"
         for kind, name in _COUNTED_WORK.items()
