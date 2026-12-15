@@ -568,8 +568,11 @@ collation keeps the rows flat, they route as they would without a taskset, and e
 row and its result record the name in `_ng_taskset`. Results of episode requests
 record it there too. With `taskset`, collation also
 accepts already materialized rows whose `task_id.taskset` matches the dataset's
-declaration and preserves their task input. A mismatched taskset is rejected
-rather than silently rerouted. Already materialized input may also be passed
+declaration and preserves their task input. Rows prepared under a taskset that was
+since renamed (`nemo_gym/data/taskset_renames.py`) are accepted when the dataset's
+taskset is one of the old name's new names: they run under the new name, with a
+warning that names the file, the old taskset and the new one. Any other mismatched
+taskset is rejected rather than silently rerouted. Already materialized input may also be passed
 directly with `--input` to bypass collation.
 
 For example, add these keys to a config whose `swebench_pro_hermes` Environment

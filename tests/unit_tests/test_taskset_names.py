@@ -23,7 +23,8 @@ from omegaconf import DictConfig, ListConfig, OmegaConf
 
 from nemo_gym.config.config_types import ConfigPathNotFoundError
 from nemo_gym.config.global_config import GlobalConfigDictParser
-from nemo_gym.environment.catalog_renames import RENAMED_CATALOG_NAMES, RENAMED_TASKSETS
+from nemo_gym.data.taskset_renames import RENAMED_TASKSETS
+from nemo_gym.environment.catalog_renames import RENAMED_CATALOG_NAMES
 from nemo_gym.environment.discovery import iter_server_configs
 from nemo_gym.environment.registry import discover_environment_catalog
 

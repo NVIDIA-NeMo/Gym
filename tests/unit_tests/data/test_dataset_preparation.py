@@ -2072,9 +2072,9 @@ class TestCollateTypedTaskRows:
         "task_input": {"responses_create_params": {"input": "x"}, "task_data": {"q": 1}},
     }
 
-    def _collate(self, tmp_path, monkeypatch, rows):
+    def _collate(self, tmp_path, monkeypatch, rows, taskset="env:opencode"):
         monkeypatch.chdir(tmp_path)
-        dataset = _dataset(tmp_path, "d", rows) | {"taskset": "env:opencode"}
+        dataset = _dataset(tmp_path, "d", rows) | {"taskset": taskset}
         rs = _instance(
             "env_rs", "resources_servers", {"entrypoint": "app.py", "domain": "math", "datasets": [dataset]}
         )
@@ -2091,3 +2091,13 @@ class TestCollateTypedTaskRows:
         other = self.TASK | {"task_id": {"taskset": "other", "task_id": "a:1"}}
         with raises(ValueError, match="differs from the dataset taskset"):
             self._collate(tmp_path, monkeypatch, [other])
+
+    def test_a_typed_row_prepared_under_a_renamed_taskset_collates_under_the_new_name(
+        self, tmp_path, monkeypatch, caplog
+    ) -> None:
+        """Rows prepared before `swebench:verified` became `swebench/verified` still run, under the new name."""
+        old = self.TASK | {"task_id": {"taskset": "swebench:verified", "task_id": "a:1"}}
+        rows = self._collate(tmp_path, monkeypatch, [old], taskset="swebench/verified")
+
+        assert [row["task_id"] for row in rows] == [{"taskset": "swebench/verified", "task_id": "a:1"}]
+        assert any("'swebench:verified'" in r.getMessage() and "d.jsonl" in r.getMessage() for r in caplog.records)
