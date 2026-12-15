@@ -25,12 +25,14 @@ import tempfile
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 import yaml
 
 from nemo_gym import __version__
+from nemo_gym.artifacts.run_files import ARTIFACTS_DIRNAME
 from nemo_gym.eval.recovery.evidence import (
     CollectedEvidence,
 )
@@ -86,8 +88,8 @@ from nemo_gym.orchestration.executors.slurm_status import (
     render_status_script,
 )
 from nemo_gym.orchestration.jobs import (
-    ARTIFACTS_DIRNAME,
     LOGS_DIRNAME,
+    MANIFEST_NAME,
     RESOLVED_CONFIG_NAME,
     BenchmarkJob,
     JobKey,
@@ -147,6 +149,21 @@ def _validate_mounts(config: SubmitConfig, conn: Connection) -> None:
         raise ValueError(f"Mount src paths do not exist:\n{details}")
 
 
+def _write_run_record(conn: Connection, remote: Path, content: str, **kwargs: bool) -> None:
+    """Write a run record, keeping the manifest readable by others whatever the submitter's umask is."""
+    conn.write_text(remote, content, readable=remote.name == MANIFEST_NAME, **kwargs)
+
+
+def _validate_env_file(compute: SlurmComputeConfig, conn: Connection) -> None:
+    # Each job reads the file when it starts and keeps its submitted values when it cannot, so a wrong path fails here.
+    if compute.env_file is None:
+        return
+    path = shlex.quote(compute.env_file)
+    check = f"test -f {path} && test -r {path} || echo __GYM_UNREADABLE_ENV_FILE"
+    if "__GYM_UNREADABLE_ENV_FILE" in conn.run([check]):
+        raise ValueError(f"compute env_file is not a readable file on the cluster: {compute.env_file!r}")
+
+
 class SlurmExecutor(ChainRecovery, JudgeJobs, BaseExecutor, Resubmittable, Terminable, LogReadable, Inspectable):
     """Slurm executor for Pyxis-enabled clusters (https://github.com/NVIDIA/pyxis).
 
@@ -187,6 +204,7 @@ class SlurmExecutor(ChainRecovery, JudgeJobs, BaseExecutor, Resubmittable, Termi
             staging = self._stage(config, compute, remote_run_dir, Path(staging_str))
             with get_connection(compute.hostname) as conn:
                 _validate_mounts(config, conn)
+                _validate_env_file(compute, conn)
                 ref_check.result()
                 conn.copy(staging, remote_run_dir)
                 token_export = [f"export {config.otel.token_env}={shlex.quote(token)}"] if token is not None else []
@@ -213,7 +231,7 @@ class SlurmExecutor(ChainRecovery, JudgeJobs, BaseExecutor, Resubmittable, Termi
                 # Inside the connection, because that is the transport persist()
                 # needs and reopening one would cost a second connection per
                 # submit. Ordering and failure handling live in the base class.
-                self.persist(record, config, conn.write_text)
+                self.persist(record, config, partial(_write_run_record, conn))
 
         return record
 
@@ -404,12 +422,16 @@ class SlurmExecutor(ChainRecovery, JudgeJobs, BaseExecutor, Resubmittable, Termi
             bench_dir.mkdir()
             (bench_dir / LOGS_DIRNAME).mkdir()
             (bench_dir / ARTIFACTS_DIRNAME).mkdir()
+            # The caller's umask may be 077; these folders must stay readable like the run dir.
+            for directory in (bench_dir, bench_dir / LOGS_DIRNAME, bench_dir / ARTIFACTS_DIRNAME):
+                directory.chmod(0o755)
             script = build_sbatch_script(config, name, benchmark, compute, remote_run_dir / name)
             job_script = bench_dir / "job.sh"
             job_script.write_text(script)
             job_script.chmod(0o600)
             if otel_active(config):
                 (bench_dir / COLLECTOR_DIR).mkdir()
+                (bench_dir / COLLECTOR_DIR).chmod(0o755)
                 (bench_dir / COLLECTOR_DIR / COLLECTOR_CONFIG_NAME).write_text(
                     render_collector_config(config, name, remote_run_dir / name)
                 )

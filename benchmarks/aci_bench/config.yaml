@@ -1,0 +1,57 @@
+config_paths:
+- resources_servers/aci_bench/configs/aci_bench.yaml
+
+# The jury's three judges, served by one OpenAI-compatible gateway (set JUDGE_BASE_URL and JUDGE_API_KEY). The
+# README lists the jury MedHELM used and how to select it.
+aci_bench_judge_gpt:
+  responses_api_models:
+    openai_model:
+      entrypoint: app.py
+      openai_base_url: ${oc.select:judge_base_url,${oc.env:JUDGE_BASE_URL,https://inference-api.nvidia.com/v1}}
+      openai_api_key: ${oc.select:judge_api_key,${oc.env:JUDGE_API_KEY,dummy}}
+      openai_model: ${oc.select:judge_gpt_model_name,azure/openai/gpt-4.1}
+      openai_default_headers: {}
+
+aci_bench_judge_llama:
+  responses_api_models:
+    openai_model:
+      entrypoint: app.py
+      openai_base_url: ${oc.select:judge_base_url,${oc.env:JUDGE_BASE_URL,https://inference-api.nvidia.com/v1}}
+      openai_api_key: ${oc.select:judge_api_key,${oc.env:JUDGE_API_KEY,dummy}}
+      openai_model: ${oc.select:judge_llama_model_name,nvidia/meta/llama-3.3-70b-instruct}
+      openai_default_headers: {}
+
+aci_bench_judge_claude:
+  responses_api_models:
+    openai_model:
+      entrypoint: app.py
+      openai_base_url: ${oc.select:judge_base_url,${oc.env:JUDGE_BASE_URL,https://inference-api.nvidia.com/v1}}
+      openai_api_key: ${oc.select:judge_api_key,${oc.env:JUDGE_API_KEY,dummy}}
+      openai_model: ${oc.select:judge_claude_model_name,azure/anthropic/claude-sonnet-4-6}
+      openai_default_headers: {}
+
+aci_bench_resources_server:
+  resources_servers:
+    aci_bench:
+      datasets:
+      - name: aci_bench
+        type: benchmark
+        jsonl_fpath: benchmarks/aci_bench/data/aci_bench_benchmark.jsonl
+        prepare_script: benchmarks/aci_bench/prepare.py
+        prompt_config: benchmarks/aci_bench/prompt.yaml
+        num_repeats: 1
+        license: CC-BY-4.0
+
+aci_bench_environment_server:
+  environment_servers:
+    legacy_agent:
+      entrypoint: app.py
+      agent_server:
+        type: responses_api_agents
+        name: aci_bench_agent
+
+# MedHELM's sampling settings for ACI-Bench. They are literal values so that the saved config shows them; for a model
+# that reasons before it answers, pass --max-output-tokens 4000, the limit MedHELM gave such models.
+responses_create_params:
+  temperature: 0.0
+  max_output_tokens: 768
