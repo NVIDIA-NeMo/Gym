@@ -35,7 +35,10 @@ from responses_api_agents.codex_agent.tests.test_sandbox_sessions import setup a
 def pinned_cli(versions: tuple[str, ...] = ("0.144.4",)) -> str:
     binary = os.environ.get("CODEX_TEST_BIN")
     if not binary or not Path(binary).is_file():
-        pytest.skip("Set CODEX_TEST_BIN to an existing Codex 0.144.4 executable; never auto-install for this test")
+        pytest.skip(
+            f"Set CODEX_TEST_BIN to an existing Codex {', '.join(versions)} executable; "
+            "never auto-install for this test"
+        )
     version = subprocess.run([binary, "--version"], capture_output=True, text=True, errors="replace", timeout=10)
     if version.returncode or version.stdout.strip() not in {f"codex-cli {pinned}" for pinned in versions}:
         pytest.skip(f"This boundary regression targets Codex {', '.join(versions)}")
@@ -475,10 +478,13 @@ def test_pinned_cli_with_an_unreachable_mcp_server(tmp_path: Path, setup, requir
     assert not requests, "the model must not be called without the required tools"
 
 
-def test_pinned_cli_keeps_gym_routing_when_the_task_sets_openai_variables(tmp_path: Path, setup, monkeypatch) -> None:
+@pytest.mark.parametrize("inherit", [True, False])
+def test_pinned_cli_keeps_gym_routing_when_the_task_sets_openai_variables(
+    tmp_path: Path, setup, monkeypatch, inherit: bool
+) -> None:
     """With the sandbox's whole environment, a task's OPENAI_API_KEY and OPENAI_BASE_URL reach Codex's shell commands
-    unchanged, and Codex's own model calls still reach the Gym provider with its key, through the real runner and
-    launcher."""
+    unchanged; by default the commands see neither. Either way Codex's own model calls reach the Gym provider with
+    its key, through the real runner and launcher."""
     # The Codex versions the README and the pinned configurations name.
     binary = pinned_cli(("0.144.4", "0.154.0", "0.155.1", "0.163.0", "0.168.0", "0.172.0"))
     if sys.platform != "linux" or shutil.which("node") is None:
@@ -545,7 +551,7 @@ def test_pinned_cli_keeps_gym_routing_when_the_task_sets_openai_variables(tmp_pa
     codex_home = home / ".codex"
     codex_home.mkdir(parents=True)
     agent, sandbox = setup
-    agent.config.inherit_sandbox_environment = True
+    agent.config.inherit_sandbox_environment = inherit
     try:
         # The configuration and environment the adapter stages for this task.
         with TestClient(agent.setup_webserver()) as client:
@@ -557,8 +563,8 @@ def test_pinned_cli_keeps_gym_routing_when_the_task_sets_openai_variables(tmp_pa
             payload = json.loads(sandbox.files[f"{sandbox.directory}/input.json"])
             client.post("/v1/agent_sessions/close", json=close_body(session_id))
         (codex_home / "config.toml").write_text(config)
-        # The sandbox's environment, which the launcher passes on whole. CODEX_API_KEY is what Codex 0.144.4 would
-        # send to a provider that names no key variable.
+        # The sandbox's environment, which the launcher passes on whole only with inherit_sandbox_environment.
+        # CODEX_API_KEY is what Codex 0.144.4 would send to a provider that names no key variable.
         for name, value in {
             "HOME": str(home),
             "OPENAI_API_KEY": "task-key",  # pragma: allowlist secret
@@ -566,7 +572,13 @@ def test_pinned_cli_keeps_gym_routing_when_the_task_sets_openai_variables(tmp_pa
             "CODEX_API_KEY": "task-codex-key",  # pragma: allowlist secret
         }.items():
             monkeypatch.setenv(name, value)
-        for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+        # Codex's startup plugin sync must not leave the host, so every proxy variable names a closed local port.
+        # They go in beside the adapter's variables, which reach Codex with either setting; the sandbox's own would
+        # reach it only with the whole environment. No NO_PROXY is set: the launcher sets it to 127.0.0.1, which
+        # alone keeps Codex's model calls off this proxy.
+        proxy_names = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
+        offline = dict.fromkeys(proxy_names, "http://127.0.0.1:9")
+        for name in ("NO_PROXY", "no_proxy"):
             monkeypatch.delenv(name, raising=False)
         work = tmp_path / "work"
         work.mkdir()
@@ -575,7 +587,7 @@ def test_pinned_cli_keeps_gym_routing_when_the_task_sets_openai_variables(tmp_pa
             [binary, "exec", "--json", "--skip-git-repo-check", "--cd", str(work), "--", "-"],
             model_base_url=f"http://127.0.0.1:{model.server_port}/v1",
             inherit_env=payload["inherit_env"],
-            env=payload["env"] | {"CODEX_HOME": str(codex_home)},
+            env=payload["env"] | offline | {"CODEX_HOME": str(codex_home)},
         )
         summary = run_result(tmp_path, process)
     finally:
@@ -583,8 +595,10 @@ def test_pinned_cli_keeps_gym_routing_when_the_task_sets_openai_variables(tmp_pa
             server.shutdown()
             server.server_close()
             thread.join(timeout=2)
-    assert summary["return_code"] == 0, (tmp_path / "stderr.log").read_text()
+    # Codex reports a failed turn, such as a missing key variable, in its events and not on stderr.
+    logs = [tmp_path / "stderr.log", tmp_path / "events.jsonl"]
+    assert summary["return_code"] == 0, "\n".join(path.read_text() for path in logs if path.exists())
     assert decoy_calls == []
     assert [(path, authorization) for path, authorization, _ in model_calls] == [("/v1/responses", "Bearer gym")] * 2
     outputs = [item for item in model_calls[1][2]["input"] if item.get("type") == "function_call_output"]
-    assert outputs and f"key=task-key url={decoy_url}" in json.dumps(outputs)
+    assert outputs and (f"key=task-key url={decoy_url}" if inherit else "key= url=") in json.dumps(outputs)

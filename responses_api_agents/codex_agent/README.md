@@ -109,7 +109,9 @@ By default Codex gets only `PATH`, `LANG`, `LC_ALL`, `HOME` and the XDG director
 sandbox. `inherit_sandbox_environment: true` instead passes the sandbox's whole environment,
 as a harness started in the task container sees it (task variables such as `VIRTUAL_ENV` or
 `OMP_NUM_THREADS`), keeping only `CODEX_HOME` and the Gym provider key private. Use it only with
-remote providers, where that environment is the task's own.
+remote providers, where that environment is the task's own. The local provider, and Apptainer
+without `--cleanenv` or `--containall`, pass the agent host's environment instead, so Codex's shell
+commands would also see the host's own `OPENAI_API_KEY`.
 In both cases `SandboxAccess.env` is forwarded over the sandbox's values. A seed is rejected
 with HTTP 422, before the agent connects to the sandbox, when an entry's name begins with
 `CODEX_`, `OPENAI_` or `NEMO_GYM_` or is not a shell variable name, or when its value holds a
