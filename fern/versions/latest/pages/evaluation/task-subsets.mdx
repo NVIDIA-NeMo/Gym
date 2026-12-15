@@ -1,0 +1,125 @@
+---
+title: "Run a Subset of a Benchmark's Tasks"
+description: "Choose the tasks a run evaluates by id, by seeded sample or by shard, preview them with gym eval plan, and run on prepared data from a link."
+position: 5
+---
+
+A subset run evaluates some of a benchmark's tasks, chosen by their task ids. It runs those tasks exactly as a run
+of every task would (same prepared rows, prompt, verifier and repeats), records which tasks it ran, and labels its
+score a subset score. Subsets are useful for:
+
+- a fixed, representative list that a team runs again and again;
+- a quick, reproducible sample while iterating on a model or serving setup;
+- splitting a large benchmark across jobs and merging the results.
+
+Subsets are lists passed at run time. Gym does not ship named subsets: a list lives with whoever curates it, as a
+file, a URL or an NGC resource.
+
+## Task ids
+
+Each task's id is the `task_id`, `problem_id` or `instance_id` field of its prepared row, the field the benchmark's
+prepare step writes. Ids are stable across preparations of the same data and do not depend on row order, so a list
+selects the same tasks wherever and whenever it is run. For example:
+
+| Benchmark | Example id | Origin |
+| --- | --- | --- |
+| SWE-bench | `astropy__astropy-12907` | `instance_id` |
+
+`gym eval plan --benchmark <name>` lists every task id of a benchmark. A benchmark whose rows carry none of the three
+fields cannot be run as a subset: `gym eval run` and `gym eval plan` refuse a selection on it. A run of every task
+works as before.
+
+## Choose the tasks
+
+| Option | Selects |
+| --- | --- |
+| `--task-ids ID[,ID...]` | These tasks. |
+| `--task-ids-file PATH` | The tasks listed in a file, one id per line (blank lines and `#` comments skipped). `PATH` is a path, an http(s) URL or an `ngc://<org>[/<team>]/<name>:<version>/<file>` reference. Pin a downloaded list with `+task_ids_fpath_sha256=<sha256>`. |
+| `--sample N [--sample-seed S]` | A seeded sample of `N` tasks. The same seed always gives the same tasks, whatever the row order, and a larger sample contains a smaller one. |
+| `--shard I/N` | Part `I` (from 1) of `N` contiguous, disjoint parts that together cover every task. |
+
+The options combine, applied in this order: the listed ids, then the sample, then the shard. So
+`--task-ids-file n10.txt --sample 50` is a quick check drawn from a curated list, and
+`--task-ids-file n10.txt --shard 2/4` is a quarter of it. None of them combine with `--limit`.
+
+A selected task keeps every copy the prepared data has of it, and `--num-repeats` applies to it as usual. Each task
+also keeps the task index a run of every task gives it (`_ng_task_index`), so shard runs merge with
+`gym eval aggregate`, and the rollouts of a subset line up with the same tasks' rollouts in a full run.
+
+```bash
+# A curated list from NGC, pinned
+gym eval run --benchmark chartography --model-type vllm_model ... \
+    --task-ids-file ngc://<org>/<team>/<resource>:<version>/chartography_n10.txt \
+    +task_ids_fpath_sha256=<sha256> --output results/sample-plan/rollouts.jsonl
+
+# A seeded sample of 200 tasks
+gym eval run --benchmark mmlu_pro --model-type vllm_model ... \
+    --sample 200 --sample-seed 1 --output results/mmlu-pro-s200/rollouts.jsonl
+
+# The second of four shards
+gym eval run --benchmark swebench/verified/opencode --model-type vllm_model ... \
+    --shard 2/4 --output results/swe-bench-2of4/rollouts.jsonl
+```
+
+## The selection record
+
+When a subset run starts it writes `<output>_task_selection.json` beside its output:
+
+```json
+{
+  "source": "ngc://<org>/<team>/<resource>:<version>/chartography_n10.txt",
+  "tasks": 500,
+  "rows": 500,
+  "task_ids_sha256": "bbeaf7d841f0afd557ce8f9f801e8e08594048af904cc9ac045c8d6750be9f68",
+  "task_ids": ["task:10028", "task:10382", "..."]
+}
+```
+
+A sample or shard adds `"sample": {"count": N, "seed": S}` or `"shard": {"index": I, "count": N}`, and names itself
+in `source` (for example `every task, shard 2/4`). `task_ids_sha256` is the digest of the sorted ids: two runs with
+the same digest ran the same tasks. Resume keeps the record, and the MLflow export
+(`gym_task_selection=subset`, `gym_task_ids_sha256`), `gym eval resubmit --recover --inspect` and
+`gym eval compare` label the score a subset score, so it is not mistaken for the benchmark's full score.
+
+## Preview a selection with `gym eval plan`
+
+`gym eval plan` takes the same selection options and lists the selected tasks with a digest of each prepared row,
+without starting a model:
+
+```bash
+gym eval plan --benchmark swebench/verified/opencode --task-ids-file 600n.txt --out plan.json
+gym eval plan --benchmark swebench/verified/opencode --shard 2/4 --out plan.json
+```
+
+`--rows-out PATH` also writes the selected tasks' prepared rows. That file is a prepared subset: host it and run it
+with `--benchmark-data` (below) on machines that should not prepare the whole benchmark, and its plan lists the same
+tasks and digests.
+
+```bash
+gym eval plan --benchmark chartography --task-ids-file n10.txt \
+    --out sample-plan-plan.json --rows-out chartography_n10.jsonl
+```
+
+## Run on prepared data from a link
+
+Preparing a benchmark can be slow or need sources a job cannot reach.
+A benchmark's prepare step always prepares every task, whatever the selection: a subset run of prepared-from-source data
+pays for the whole benchmark, and the selection is applied afterwards. To fetch only a subset, host its prepared rows
+(`gym eval plan --rows-out`) and an archive of only its media.
+`--benchmark-data` runs the benchmark on a prepared JSONL instead of the file its prepare step writes, and
+`--benchmark-media` supplies a tar of the files the rows reference by relative path:
+
+```bash
+gym eval run --benchmark chartography --model-type vllm_model ... \
+    --benchmark-data ngc://<org>/<team>/<resource>:<version>/chartography_n10.jsonl \
+    +benchmark_data.jsonl_sha256=<sha256> \
+    --benchmark-media ngc://<org>/<team>/<resource>:<version>/chartography_images.tar \
+    +benchmark_data.media_sha256=<sha256>
+```
+
+Each is a path, an http(s) URL or an `ngc://` reference (with an NGC API key in `NGC_API_KEY` or
+`NGC_CLI_API_KEY`), downloaded into `remote_inputs_dir` (default: `remote_inputs` beside the output). The media
+archive is extracted there and becomes the `vllm_model` `image_root`, so images are read
+from files and inlined at request time rather than stored base64 in every row. The data can be the full set or a
+prepared subset, and the selection options apply to it as to prepared data: `--benchmark-data <full set>
+--task-ids-file n10.txt` runs the same tasks as `--benchmark-data <n10 rows>`.

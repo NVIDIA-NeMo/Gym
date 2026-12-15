@@ -644,6 +644,9 @@ _COLLECTION_OPTIONS = frozenset(
         "allow_unsafe_resume",
         "output_jsonl_fpath",
         "input_jsonl_fpath",
+        # Where remote inputs are downloaded, and a pin of the id file whose ids are in the identity anyway.
+        "remote_inputs_dir",
+        "task_ids_fpath_sha256",
         "num_samples_in_parallel",
         "max_resident_rollout_tasks",
         "retain_results_in_memory",
@@ -1191,6 +1194,9 @@ _SEMANTIC_KEYS = frozenset(
         "datasets",
         "limit",
         "task_ids",
+        "task_sample",
+        "task_sample_seed",
+        "task_shard",
         "num_repeats",
         "num_repeats_add_seed",
         # agent and policy model identity, and its served window

@@ -1635,6 +1635,31 @@ COMMANDS = {
             _comma_list_flag(
                 "task-ids", "plan_task_ids", "Only plan these task ids (comma-separated).", metavar="ID[,ID...]"
             ),
+            _value_flag(
+                "task-ids-file",
+                "plan_task_ids_fpath",
+                "Only plan the task ids in this file: a path, http(s) URL or ngc:// reference.",
+                quote=True,
+            ),
+            _value_flag(
+                "sample", "plan_task_sample", "Plan a seeded sample of this many tasks, as `eval run --sample`."
+            ),
+            _value_flag("sample-seed", "plan_task_sample_seed", "Seed of --sample (default 0)."),
+            _value_flag(
+                "shard", "plan_task_shard", "Plan one of COUNT parts of the tasks, as INDEX/COUNT (e.g. 2/8)."
+            ),
+            _value_flag(
+                "benchmark-data",
+                "benchmark_data.jsonl",
+                "Plan this prepared JSONL instead of preparing the benchmark: a path, http(s) URL or ngc:// reference.",
+                quote=True,
+            ),
+            _value_flag(
+                "rows-out",
+                "plan_rows_output_fpath",
+                "Also write the planned tasks' prepared rows here, each with the task index a run of every task gives it.",
+                quote=True,
+            ),
             _bool_flag("schema", "print_plan_schema", "Print the plan file's JSON Schema and exit."),
         ),
     ),
@@ -1679,7 +1704,28 @@ COMMANDS = {
             _value_flag(
                 "task-ids-file",
                 "task_ids_fpath",
-                "File of task ids to run, one per line (# comments allowed).",
+                "File of task ids to run, one per line (# comments allowed): a path, http(s) URL or ngc:// reference.",
+                quote=True,
+            ),
+            _value_flag(
+                "sample",
+                "task_sample",
+                "Run a seeded sample of this many tasks (of --task-ids/--task-ids-file, if set).",
+            ),
+            _value_flag("sample-seed", "task_sample_seed", "Seed of --sample (default 0)."),
+            _value_flag(
+                "shard", "task_shard", "Run one of COUNT contiguous parts of the tasks, as INDEX/COUNT (e.g. 2/8)."
+            ),
+            _value_flag(
+                "benchmark-data",
+                "benchmark_data.jsonl",
+                "Prepared benchmark JSONL to run instead of the prepared file: a path, http(s) URL or ngc:// reference.",
+                quote=True,
+            ),
+            _value_flag(
+                "benchmark-media",
+                "benchmark_data.media",
+                "Tar archive of the files the benchmark's rows reference, used as the vllm_model media root.",
                 quote=True,
             ),
             _value_flag("num-repeats", "num_repeats", "Number of rollouts per task."),

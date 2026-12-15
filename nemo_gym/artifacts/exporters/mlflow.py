@@ -286,9 +286,10 @@ class MLflowExporter(BaseExporter):
         if not isinstance(container, dict):
             return {}
         task_ids, fpath = container.get("task_ids"), container.get("task_ids_fpath")
-        if task_ids is None and not fpath:
+        narrowed = container.get("task_sample") is not None or container.get("task_shard") is not None
+        if task_ids is None and not fpath and not narrowed:
             return {}
-        source, digest = (fpath or "task_ids"), None
+        source, digest = (fpath or ("task_ids" if task_ids is not None else "every task")), None
         if self._exported_artifacts is not None:
             record = read_task_selection_record(task_selection_path_for(self._exported_artifacts.rollouts_jsonl_fpath))
             if record is not None:
@@ -298,7 +299,8 @@ class MLflowExporter(BaseExporter):
                 selection = task_selection(task_ids, fpath)
             except (ConfigError, OSError, ValueError, TypeError):
                 selection = None
-            if selection is not None:
+            # A sample or shard is drawn from the input's rows, so its ids are known only once the run records them.
+            if selection is not None and not narrowed:
                 digest = task_ids_digest(selection.task_ids)
         return {
             self.TASK_SELECTION_TAG: "subset",

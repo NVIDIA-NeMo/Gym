@@ -251,3 +251,80 @@ def test_a_fresh_run_of_every_task_removes_a_record_an_earlier_run_left(tmp_path
 def test_one_selection_at_a_time(tmp_path: Path, selection: dict, message: str) -> None:
     with pytest.raises(ValidationError, match=message):
         run_config(tmp_path, **selection)
+
+
+# A sample or a shard of the tasks: ten tasks, two copies each.
+MANY_ROWS = [{"task_id": f"t{i}", "responses_create_params": {"input": f"q-{i}"}} for i in range(10) for _ in range(2)]
+
+
+def many_config(tmp_path: Path, **selection) -> RolloutCollectionConfig:
+    source = tmp_path / "many.jsonl"
+    source.write_text("".join(json.dumps(row) + "\n" for row in MANY_ROWS))
+    return RolloutCollectionConfig(
+        agent_name="my_agent",
+        input_jsonl_fpath=str(source),
+        output_jsonl_fpath=str(tmp_path / "results" / "rollouts.jsonl"),
+        num_repeats=1,
+        **selection,
+    )
+
+
+def preprocess(config: RolloutCollectionConfig) -> list[dict]:
+    return RolloutCollectionHelper._preprocess_rows_from_config(None, config)
+
+
+def test_selected_rows_keep_the_task_index_of_a_run_of_every_task(tmp_path: Path) -> None:
+    every = {row["task_id"]: row["_ng_task_index"] for row in preprocess(many_config(tmp_path))}
+
+    for selection in ({"task_ids": ["t7", "t2"]}, {"task_sample": 4, "task_sample_seed": 5}, {"task_shard": "3/3"}):
+        rows = preprocess(many_config(tmp_path, **selection))
+        assert rows and all(row["_ng_task_index"] == every[row["task_id"]] for row in rows), selection
+
+
+def test_a_sample_of_the_listed_tasks_keeps_every_copy(tmp_path: Path) -> None:
+    listed = [f"t{i}" for i in range(6)]
+
+    rows = preprocess(many_config(tmp_path, task_ids=listed, task_sample=3, task_sample_seed=1))
+
+    task_ids = [row["task_id"] for row in rows]
+    assert len(set(task_ids)) == 3 and set(task_ids) <= set(listed)
+    assert all(task_ids.count(task_id) == 2 for task_id in set(task_ids))
+
+
+def test_the_shards_of_a_run_split_its_tasks(tmp_path: Path) -> None:
+    shards = [{row["task_id"] for row in preprocess(many_config(tmp_path, task_shard=f"{i}/3"))} for i in (1, 2, 3)]
+
+    assert set().union(*shards) == {f"t{i}" for i in range(10)}
+    assert sum(len(shard) for shard in shards) == 10
+
+
+def test_a_sample_and_shard_run_records_the_tasks_it_ran(tmp_path: Path) -> None:
+    config = many_config(tmp_path, task_sample=6, task_sample_seed=2, task_shard="2/2")
+    ran = sorted({row["task_id"] for row in preprocess(config)})
+
+    start(tmp_path, config)
+
+    assert record(tmp_path) == {
+        "source": "every task, sample 6 (seed 2), shard 2/2",
+        "tasks": 3,
+        "rows": 6,
+        "task_ids_sha256": task_ids_digest(ran),
+        "task_ids": ran,
+        "sample": {"count": 6, "seed": 2},
+        "shard": {"index": 2, "count": 2},
+    }
+
+
+@pytest.mark.parametrize(
+    ("selection", "message"),
+    [
+        ({"task_sample": 3, "limit": 2}, "not both"),
+        ({"task_shard": "1/2", "limit": 2}, "not both"),
+        ({"task_shard": "2"}, "INDEX/COUNT"),
+        ({"task_shard": "3/2"}, "INDEX/COUNT"),
+        ({"task_sample": 0}, "greater than or equal to 1"),
+    ],
+)
+def test_a_sample_or_shard_is_checked(tmp_path: Path, selection: dict, message: str) -> None:
+    with pytest.raises(ValidationError, match=message):
+        many_config(tmp_path, **selection)
