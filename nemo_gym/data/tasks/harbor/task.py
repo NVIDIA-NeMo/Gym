@@ -30,7 +30,13 @@ from nemo_gym.data.tasks.harbor.dockerfile import (
     resolve_dockerfile,
 )
 from nemo_gym.data.tasks.harbor.errors import HarborTaskError
-from nemo_gym.data.tasks.harbor.models import HARBOR_STEP_VERIFIER_TIMEOUT_SEC, HarborTaskConfig, HarborTaskStep
+from nemo_gym.data.tasks.harbor.models import (
+    HARBOR_STEP_VERIFIER_TIMEOUT_SEC,
+    HarborPhaseSettings,
+    HarborTaskConfig,
+    HarborTaskStep,
+    PhaseNetwork,
+)
 from nemo_gym.data.tasks.harbor.python_verifier import VERIFIER_FILE, python_verifier_for
 from nemo_gym.data.tasks.harbor.records import (
     BUILT_IMAGES_FILE,
@@ -189,7 +195,8 @@ class HarborTask:
     ``docker_image`` (Harbor's prebuilt verifier). Every other separate-mode shape loads with a verifier image or not
     at all: a task whose effective verifier environment names no image and ships no ``tests/Dockerfile`` is refused as
     Harbor refuses it, and one whose ``tests/Dockerfile`` has no recorded build is refused like an unrecorded
-    ``environment/`` build (:func:`load_task`).
+    ``environment/`` build (:func:`load_task`). A multi-step task whose verifier environment names no image builds
+    its separate verifiers per step, onto its turns (:attr:`HarborTurn.verifier_image`), so this one is ``None`` for it.
 
     ``context_id`` is Harbor's environment id of ``environment/`` (:func:`~nemo_gym.data.tasks.harbor.digest.context_digest`,
     the key of ``built-images.json`` and the body of the ``hb__<hash>`` image names), computed once here for every
@@ -395,46 +402,77 @@ def read_instruction(path: Path) -> str:
     return "\n".join(lines)
 
 
-def _verifier_network_from_its_environment(path: Path, config: HarborTaskConfig) -> HarborTaskConfig:
-    """``config`` with a restriction on ``[verifier.environment]`` resolved into ``[verifier]``, as Harbor resolves it.
+def _check_network_phases(path: Path, config: HarborTaskConfig) -> None:
+    """Refuse the network settings the server cannot apply as Harbor would. Raises :class:`HarborTaskError`.
 
-    A ``[verifier.environment]`` makes verification separate. Harbor starts a separate verifier's sandbox under the
-    baseline of ``[verifier.environment]`` and switches to an explicit ``[verifier]`` policy only around grading
-    (``resolve_trial_network_plan``, ``Trial._phase_network_policy``); so ``allow_internet = false`` there alone leaves
-    the verifier without network throughout. Gym applies one policy for the verifier sandbox's whole lifetime, image
-    startup and health checks included: the ``[verifier]`` one, as the sandbox's egress policy at its creation (refused
-    at seed on a provider that cannot enforce one), reported as ``verifier_network``. So the environment's restriction
-    becomes the ``[verifier]`` policy when ``[verifier]`` names none, and the environment is left public. An explicit
-    ``[verifier]`` policy is kept only when it is the environment's (the same mode and ``allowed_hosts`` as written, so
-    Harbor makes no switch either); one Harbor would switch to around grading is refused rather than applied from the
-    sandbox's creation.
+    The agent works in one sandbox for the whole episode, created with the agent's network policy (``[environment]``,
+    or the ``[agent]`` and ``[steps.agent]`` policies over it) because an egress policy cannot change once a sandbox
+    runs. So every step's agent must resolve to one policy, and a verifier that runs in that sandbox (shared mode)
+    must ask for that policy too, as Harbor requires on a provider that cannot switch policies after start.
 
-    Each table's ``allowed_hosts`` is checked against its own ``network_mode`` first, so hosts on a ``[verifier]``
-    without an allowlist are refused rather than overwritten by the inherited policy. A multi-step task's steps resolve
-    their own verifier environments, so its ``[verifier.environment]`` is kept as written and a restriction there is
-    refused below.
+    A separate verifier's sandbox is created with the verifier's own policy
+    (:meth:`HarborTaskConfig.verifier_network`), for its whole life, image startup and health checks included. Harbor
+    starts that sandbox under the baseline of the environment the verifier declares (``[steps.verifier.environment]``,
+    else ``[verifier.environment]``) and switches to an explicit ``[steps.verifier]`` or ``[verifier]`` policy only
+    around grading (``resolve_trial_network_plan``, ``Trial._phase_network_policy``). So next to a restricted
+    environment of the verifier's own, an explicit policy loads only when it makes the same policy (Harbor makes no
+    switch either); one that needs the switch is refused rather than applied from the sandbox's creation.
     """
-    verifier = config.verifier
-    environment = verifier.environment
-    if config.steps or environment is None or environment.network_mode == "public":
-        return config
-    for name, table in (("verifier", verifier), ("verifier.environment", environment)):
-        if table.allowed_hosts and table.network_mode != "allowlist":
+    tables: dict[str, HarborPhaseSettings | None] = {
+        "environment": config.environment,
+        "agent": config.agent,
+        "verifier": config.verifier,
+        "verifier.environment": config.verifier.environment,
+    }
+    for step in config.steps:
+        tables[f"steps.{step.name}.agent"] = step.agent
+        tables[f"steps.{step.name}.verifier"] = step.verifier
+        tables[f"steps.{step.name}.verifier.environment"] = step.verifier.environment
+    for name, table in tables.items():
+        if table is not None and table.allowed_hosts and table.network_mode != "allowlist":
             raise HarborTaskError(f"{path}: [{name}] allowed_hosts is only valid when network_mode='allowlist'")
-    baseline = (environment.network_mode, list(environment.allowed_hosts or []))
-    explicit = (verifier.network_mode, list(verifier.allowed_hosts or []))
-    if verifier.network_mode is not None and explicit != baseline:
+    # A multi-step task's agents and graders are its steps' (the task-level verifier is never run by itself).
+    steps: list[HarborTaskStep | None] = list(config.steps) or [None]
+    agent_networks = {step.name if step else "": config.agent_network(step) for step in steps}
+    if len(set(agent_networks.values())) > 1:
+        described = ", ".join(f"{name}: {network}" for name, network in agent_networks.items())
         raise HarborTaskError(
-            f"{path}: the [verifier] network policy (network_mode={explicit[0]!r}, allowed_hosts={explicit[1]}) "
-            f"differs from the restricted [verifier.environment] one (network_mode={baseline[0]!r}, "
-            f"allowed_hosts={baseline[1]}). Harbor starts the separate verifier under [verifier.environment]'s policy "
-            "and switches to [verifier]'s only around grading; Gym applies one policy for the verifier sandbox's whole "
-            "lifetime, so a [verifier] policy that needs that switch is not supported (leave [verifier].network_mode "
-            "unset to inherit the environment's, or set the same policy)"
+            f"{path}: the steps' agents ask for different networks ({described}), but every step works in one "
+            "sandbox, whose network policy is fixed when it is created"
         )
-    inherited = {"network_mode": environment.network_mode, "allowed_hosts": environment.allowed_hosts}
-    public = environment.model_copy(update={"network_mode": "public", "allowed_hosts": None})
-    return config.model_copy(update={"verifier": verifier.model_copy(update={**inherited, "environment": public})})
+    agent_network = next(iter(agent_networks.values()))
+    for step in steps:
+        shared = step_verifier_mode(config, step) == "shared" if step is not None else config.is_shared_verifier
+        if shared:
+            verifier_network = config.verifier_network(step, separate=False)
+            if verifier_network != agent_network:
+                where = f"step {step.name!r}" if step is not None else "the task"
+                raise HarborTaskError(
+                    f"{path}: {where} verifies in the agent's sandbox (shared mode), whose network policy is the "
+                    f"agent's ({agent_network}) for its whole life, but its verifier asks for {verifier_network}; "
+                    "give [verifier] the agent's network_mode and allowed_hosts, or declare separate verification "
+                    '([verifier].environment_mode = "separate" or a [verifier.environment], on every step of a '
+                    "multi-step task too)"
+                )
+            continue
+        # The step's table over the task's, as Harbor resolves both the explicit policy and the verifier's environment.
+        verifiers = [("verifier", config.verifier)]
+        if step is not None:
+            verifiers.insert(0, (f"steps.{step.name}.verifier", step.verifier))
+        explicit = next(((name, table) for name, table in verifiers if table.network_mode is not None), None)
+        own = next(((name, table.environment) for name, table in verifiers if table.environment is not None), None)
+        if explicit is None or own is None or own[1].network_mode == "public":
+            continue
+        asked = PhaseNetwork.of(explicit[1].network_mode, explicit[1].allowed_hosts)
+        baseline = PhaseNetwork.of(own[1].network_mode, own[1].allowed_hosts)
+        if asked != baseline:
+            raise HarborTaskError(
+                f"{path}: the [{explicit[0]}] network policy ({asked}) differs from the restricted "
+                f"[{own[0]}.environment] one ({baseline}). Harbor starts the separate verifier under its environment's "
+                "policy and switches to the explicit one only around grading; Gym applies one policy for the "
+                f"verifier sandbox's whole lifetime, so a policy that needs that switch is not supported (leave "
+                f"[{explicit[0]}].network_mode unset to inherit the environment's, or set the same policy)"
+            )
 
 
 def load_task(path: Path, *, root: Path | None = None, image_configs: Mapping[str, Any] | None = None) -> HarborTask:
@@ -475,44 +513,7 @@ def load_task(path: Path, *, root: Path | None = None, image_configs: Mapping[st
         config = apply_dataset_config(config, path.name, dataset)
     except ValueError as exc:
         raise HarborTaskError(str(exc)) from exc
-    config = _verifier_network_from_its_environment(path, config)
-
-    phases = {"environment": config.environment, "agent": config.agent, "verifier": config.verifier}
-    if config.verifier.environment is not None:
-        phases["verifier.environment"] = config.verifier.environment
-    for step in config.steps:
-        phases[f"steps.{step.name}.agent"] = step.agent
-        phases[f"steps.{step.name}.verifier"] = step.verifier
-        if step.verifier.environment is not None:
-            # A step's own verifier environment carries the same restriction fields as the task's; the server creates
-            # the step's verifier sandbox from it with no egress policy, so a restriction there is refused like the
-            # task-level one rather than dropped.
-            phases[f"steps.{step.name}.verifier.environment"] = step.verifier.environment
-    for name, phase in phases.items():
-        if phase.network_mode in (None, "public") and not phase.allowed_hosts:
-            continue
-        if name != "verifier":
-            # The agent's sandbox is created public and a running sandbox's egress policy cannot be switched, so
-            # only the separate verifier's own sandbox can carry a phase policy (multi-step tasks verify in the
-            # agent's sandbox).
-            raise HarborTaskError(f"{path}: {name} network restrictions are not supported yet")
-        # The task-wide [verifier] restriction applies to every grader that runs: for a multi-step task those are the
-        # steps' verifiers in their resolved modes (the task-level default is never run by itself), for a task without
-        # steps the task's own verifier.
-        if config.steps:
-            shared_grader = any(step_verifier_mode(config, step) == "shared" for step in config.steps)
-        else:
-            shared_grader = config.is_shared_verifier
-        if shared_grader:
-            raise HarborTaskError(
-                f"{path}: [verifier] network restrictions are not supported in Harbor's shared verifier mode: a "
-                "running sandbox's network policy cannot be changed after the agent's turn, so the restricted "
-                "policy is applied to the separate verifier's sandbox when it is created (declare "
-                '[verifier].environment_mode = "separate" or a [verifier.environment], on every step of a '
-                "multi-step task too)"
-            )
-        if phase.allowed_hosts and phase.network_mode != "allowlist":
-            raise HarborTaskError(f"{path}: [verifier] allowed_hosts is only valid when network_mode='allowlist'")
+    _check_network_phases(path, config)
     environments = [("environment", config.environment), ("verifier.environment", config.verifier.environment)]
     environments += [(f"steps.{step.name}.verifier.environment", step.verifier.environment) for step in config.steps]
     for name, environment in environments:
@@ -698,11 +699,13 @@ def load_task(path: Path, *, root: Path | None = None, image_configs: Mapping[st
         recorded_builds()
 
     # The separate verifier's image, by Harbor's rules (effective_verifier_environment, verifier_build_context): a
-    # separate-mode task loads with an image for its verifier or not at all, as Harbor runs it or refuses it.
+    # separate-mode task loads with an image for its verifier or not at all, as Harbor runs it or refuses it. A
+    # multi-step task builds no verifier of its own: each separate step's image is built from the folder that step
+    # starts from and resolved below (_resolve_turn_verifiers), so only a declared image is read here for it.
     verifier_image: str | None = None
     verifier_image_config: BaseImageConfig | None = None
     verifier_environment = effective_verifier_environment(config)
-    if verifier_environment is not None:
+    if verifier_environment is not None and (not turns or verifier_environment.docker_image):
         # A file the two readers below cannot read as written (not YAML, not a mapping, or a top-level key other than
         # services, an include whose files Compose merges into Harbor's verifier project or a networks block that
         # reshapes its default network) is refused before they read the services mapping alone.
@@ -989,9 +992,9 @@ def _resolve_turn_verifiers(
     Harbor starts a step's separate verifier from ``steps/<name>/tests/`` when that folder exists, else from
     ``tests/`` (``_verifier_env_build_context``), with the step's effective environment
     (:func:`step_verifier_environment`): a declared ``docker_image`` is run as it is, otherwise the folder's
-    ``Dockerfile`` is built. Prepare builds ``tests/Dockerfile`` only, so a step whose verifier would be built from
-    its own ``steps/<name>/tests/`` is refused naming the image to declare; one built from ``tests/`` reads the
-    recorded build, as the task's does. The ``docker-compose.yaml`` of the folder the step starts from (the step's
+    ``Dockerfile`` is built. Prepare builds each such folder (:func:`verifier_build_contexts`) and records its image
+    under the folder's digest, which the step reads here; a folder without a ``Dockerfile`` and a build that was not
+    recorded are refused as the task's verifier is. The ``docker-compose.yaml`` of the folder the step starts from (the step's
     own ``tests/`` or the task's, which Harbor stacks on the step verifier's template, ``_docker_compose_paths``) is
     refused as the task's verifier's is: one that is not read as written (not valid YAML, not a mapping, or carrying a
     top-level key other than ``services``, ``name``, ``version`` and ``x-`` extensions, an ``include`` or a ``networks``
@@ -1038,20 +1041,15 @@ def _resolve_turn_verifiers(
             # with a docker_image runs the task's own image (verifier_image stays None), as for a single-step task.
             if turn.config.verifier.environment is not None or config.verifier.environment is not None:
                 verifier_image = environment.docker_image
-        elif context != path / TESTS_DOCKERFILE.parent:
-            raise HarborTaskError(
-                f"{where}: the step's separate verifier names no docker_image, so Harbor builds it from "
-                f"{context / TESTS_DOCKERFILE.name} (the step's own tests/ folder is its environment dir); this server "
-                "builds tests/Dockerfile only. Declare [steps.verifier.environment].docker_image (or "
-                "[verifier.environment].docker_image) with a prebuilt image"
-            )
         else:
-            if not (path / TESTS_DOCKERFILE).is_file():
-                raise _verifier_definition_required(path)
+            # The folder the step starts from, the step's own tests/ or the task's, is built (the two refusals name
+            # its Dockerfile: context is always a folder named tests/).
+            if not (context / TESTS_DOCKERFILE.name).is_file():
+                raise _verifier_definition_required(context.parent)
             verifier_record = read_built_images(root).get(context_digest(context))
             verifier_image = recorded_service_images(verifier_record).get(VERIFIER_SERVICE)
             if verifier_image is None:
-                raise _verifier_build_required(path, root)
+                raise _verifier_build_required(context.parent, root)
         verifier_image_config: BaseImageConfig | None = None
         if verifier_image is not None:
             if image_configs is None:

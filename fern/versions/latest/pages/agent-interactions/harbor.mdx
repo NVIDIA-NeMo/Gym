@@ -185,6 +185,7 @@ Pass the file with `--config <file>`, or set one key with
 | `queue_timeout_seconds` | none | How long an episode may wait for a slot. |
 | `separate_verifier_for_artifacts` | `false` | Verify tasks that declare `artifacts` in a fresh sandbox. See [Shared and separate verification](/main/data/task-folders/task-folder-verifiers#shared-and-separate-verification). |
 | `secrets` | `{}` | Secrets by variable name. They fill `${NAME}` in `[verifier].env` and `[steps.verifier].env` only. |
+| `verifier_env` | `{}` | The run's verifier variables, as Harbor's job-level `verifier.env`. They override the task's and the step's `[verifier].env` and reach `test.sh` only. See [Environment variables and secrets](/main/data/task-folders/task-folder-verifiers#environment-variables-and-secrets). |
 | `task_mcp_grants` | `off` | Grant the `streamable-http` MCP servers of the task and the `compose_overlay` to the agent: `optional` or `required`. With `required`, an agent that cannot connect fails. A harness that cannot start task tools can then take a task whose MCP servers are all granted, if the task has no `skills_dir`. Ungranted entries reach the harness only in `/tmp/.nemo-gym/task.json`. |
 | `turn_sessions` | `fresh` | Multi-step tasks: `fresh` opens a session per step, `continue` keeps one. See [Continue one harness session](/main/data/task-folders/multi-step-tasks#continue-one-harness-session). |
 | `request_sampling_to_model_calls` | `false` | Move a turn's `temperature`, `top_p` and `max_output_tokens` from the request the harness receives onto the turn's model calls, for a training framework that writes its sampling values into the row's request. An episode that carries sampling values keeps them. See [Send sampling values with each rollout](/main/training-tutorials/external-agent-harnesses#send-sampling-values-with-each-rollout). |
@@ -227,6 +228,46 @@ For example, `--sandbox opensandbox` loads
 `nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml`. It reads the server address from
 `OPENSANDBOX_DOMAIN` and its key from `OPENSANDBOX_API_KEY`; see
 [OpenSandbox](/main/infrastructure/sandbox/opensandbox) for setup instructions.
+
+## Network restrictions
+
+A task can restrict its agent's network with `network_mode`: `no-network`, or `allowlist` with `allowed_hosts`. As
+in Harbor, the agent's network is `[steps.agent]`'s, else `[agent]`'s, else the `[environment]` baseline's. Only
+the OpenSandbox provider enforces an egress policy, so on any other provider such an episode fails at seed.
+
+OpenSandbox cannot switch a running sandbox from public to restricted, so the server creates the agent's sandbox
+with the policy, and it holds for the sandbox's whole life. The seed (Dockerfile `RUN` lines, the image's
+`ENTRYPOINT`, the health check, a step's `setup.sh`), the harness's setup, every step and a shared verifier all run
+under it. Harbor, on a provider that can switch policies, applies `[agent]` around the agent's run alone. Every
+step of a multi-step task must therefore come out with the same network, and a shared verifier must ask for the
+agent's network (set the same `network_mode` and `allowed_hosts` in `[verifier]`, or verify separately); the loader
+refuses the task otherwise. Networks compare by the policy they make: the order of hosts, their case, one trailing
+dot and how an IP address is written do not matter, and an `allowlist` without hosts is `no-network`. A separate verifier gets a sandbox with its own network, each separate step of a multi-step task one of its own.
+
+The task cannot name what the harness needs in the sandbox, so the policy also allows these hosts, on every port:
+
+| Extra host | Why |
+| --- | --- |
+| The model endpoint the harness calls, usually the Model Server's address | The harness runs in the sandbox and calls the model from there. Harbor adds the inference host the same way. |
+| Where the harness's session setup downloads its runtime | `codex_agent`: `nodejs.org`, `unofficial-builds.nodejs.org`, `registry.npmjs.org` and `dl-cdn.alpinelinux.org`, none with `sandbox_runtime_dir`. `miniswe_sandboxed_agent`: `pypi.org` and `files.pythonhosted.org`, where `uv pip install` gets mini-SWE (uv and Python are uploaded from the Agent Server). `claude_code_agent` and `harbor_oracle_agent`: none (Claude Code's binary is uploaded from the Agent Server). |
+| The host of each task MCP server the harness connects to | A harness that reads `/tmp/.nemo-gym/task.json` (`supports_task_tool_context`, such as `miniswe_sandboxed_agent`) connects to every `url` entry there, `sse` included, whatever `task_mcp_grants` grants. Any other harness reaches only the `streamable-http` servers that `task_mcp_grants` grants. A `stdio` server runs in the sandbox and adds no host. |
+| The host of each tool server the harness's own configuration connects it to | `codex_agent`: the MCP servers of its configured `tool_accesses` (not a direct HTTP grant, nor a name Codex cannot use). `claude_code_agent`: the `http` and `sse` servers of its `mcp_config` (a `stdio` server adds none). |
+
+The agent can therefore reach more than the task asked for: these hosts, and any other Gym server that listens on the
+Model Server's address. Each harness declares its hosts in its session capabilities (`sandbox_egress`); a harness
+that declares none is refused for such a task rather than guessed at. Today `codex_agent`, `claude_code_agent`,
+`miniswe_sandboxed_agent` and `harbor_oracle_agent` declare them. A harness installer's fallback to `apt-get` or `apk` for a tool the image lacks
+reaches the image's package mirrors, which are not allowed: the image must already have it (for Codex `curl`, `tar`,
+`gzip`, `sha256sum`, `awk` and CA certificates; for Claude Code `bash`).
+
+The episode also fails at seed, without a retry, for a Compose task, for a host that names the sandbox itself (a
+loopback address) or that the policy cannot express (such as a tool server URL whose host cannot be read, like an
+unexpanded `${VAR}`), and for a deny-by-default `sandbox_provider_options.network_policy` that the policy would widen.
+It also fails there when the policy allows any host and the deployment's `network_policy` has deny rules: the agent's
+policy replaces the deployment's, so an allowed host could be one the deployment denies. A deny-all policy, such as
+the oracle's on a `no-network` task, keeps every denial and runs.
+The server logs each policy it creates at `INFO` (`<task>: the agent's sandbox egress policy is ...`). The policy is
+only as strong as the OpenSandbox egress mode; see [Network Policy](/main/infrastructure/sandbox/opensandbox#network-policy).
 
 ## What the server writes
 
