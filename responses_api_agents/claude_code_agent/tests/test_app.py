@@ -960,6 +960,11 @@ class TestParseStreamJson:
             ({"subtype": "error_max_turns", "is_error": True}, 0, ("incomplete", "error_max_turns")),
             ({"subtype": "error_during_execution", "is_error": True}, 0, ("failed", "error_during_execution")),
             ({"subtype": "success", "is_error": True}, 0, ("failed", "agent_error")),
+            (
+                {"subtype": "success", "is_error": True, "api_error": "max_output_tokens"},
+                1,
+                ("incomplete", "max_output_tokens"),
+            ),
             ({"is_error": True}, 0, ("failed", "agent_error")),
             ({"subtype": "error_max_turns", "is_error": True}, 7, ("incomplete", "error_max_turns")),
             ({}, 7, ("failed", "process_exit_7")),
@@ -1394,6 +1399,7 @@ class TestCapturedUsage:
                 workdir="/app",
                 artifacts=artifacts,
                 cleanup={"timed_out": killed, "return_code": 137 if killed else 0, "cleanup_confirmed": True},
+                expired=False,
             ),
         )
         monkeypatch.setattr(adapter.ClaudeCodeSandboxSession, "execute", AsyncMock(return_value=artifacts))
@@ -1424,6 +1430,7 @@ class TestCapturedUsage:
                 workdir="/app",
                 artifacts=artifacts,
                 cleanup={"timed_out": True, "return_code": 137, "cleanup_confirmed": True},
+                expired=False,
             ),
         )
         monkeypatch.setattr(adapter.ClaudeCodeSandboxSession, "execute", AsyncMock(return_value=artifacts))

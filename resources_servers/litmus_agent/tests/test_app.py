@@ -42,6 +42,7 @@ from nemo_gym.server_runtime import (
     check_resources_session_contract,
 )
 from nemo_gym.trajectory import grading_result_binding
+from resources_servers.litmus_agent import app as litmus_app
 from resources_servers.litmus_agent.app import (
     _ANSWER_FORMAT_REGEXES,
     _CODE_EXEC_DRIVER_PATH,
@@ -752,6 +753,14 @@ class TestCodeExecTool:
         assert "output truncated to 20 chars" in out
         assert len(out.splitlines()[0]) <= 20
 
+    async def test_named_sandbox_provider_resolves_from_the_global_config(self, monkeypatch):
+        shared = {"default_metadata": {"sandbox-api": "shared"}, _LocalFakeProvider.name: {}}
+        monkeypatch.setattr(litmus_app, "get_global_config_dict", lambda: {"sandbox": shared})
+        server = _make_sandbox_server(sandbox_provider="sandbox")
+        assert server._build_sandbox_spec().metadata["sandbox-api"] == "shared"
+        assert (await _run_code(server, "s1", "print(6 * 7)")).strip() == "42"
+        await server._shutdown_all_sessions()
+
     async def test_verify_cleans_up_session_sandbox(self):
         server = _make_sandbox_server()
         await _run_code(server, "s1", "print(1)")
@@ -1267,8 +1276,10 @@ class TestResourcesSessions:
             raise RuntimeError("driver upload failed")
 
         monkeypatch.setattr(_LocalFakeProvider, "upload_file", failed_upload)
-        with pytest.raises(RuntimeError, match="sandbox stop failed"):
+        # The start's own error is raised, with the failed rollback stop as its context.
+        with pytest.raises(RuntimeError, match="driver upload failed") as raised:
             await _run_code(server, "rs-1", "print(1)")
+        assert str(raised.value.__context__) == "sandbox stop failed"
         pending = server._sessions["rs-1"]
         assert not pending.ready
         provider = _LocalFakeProvider.instances[-1]
