@@ -167,6 +167,7 @@ async def test_judge_transport(server, monkeypatch, status, raw, expected):
     monkeypatch.setenv("OPENAI_API_KEY", "fake-test-key")
     response = MagicMock()
     response.status = status
+    response.read = AsyncMock(return_value=b"")
     response.json = AsyncMock(return_value={"choices": [{"message": {"content": raw}}]})
     response.__aenter__ = AsyncMock(return_value=response)
     response.__aexit__ = AsyncMock(return_value=None)
