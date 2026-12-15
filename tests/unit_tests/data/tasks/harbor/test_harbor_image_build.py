@@ -1570,3 +1570,47 @@ class TestSandboxProviderAtPrepare:
         # A command-line platform beside the same unresolved volume.
         override = f"++{SANDBOX_PROVIDER_OPTIONS_KEY}.platform.arch=x86_64"
         assert compose_platform_from_overrides([override]) == "linux/amd64"
+
+    def test_require_sandbox_provider_checks_block_keys_without_resolving_values(self, monkeypatch):
+        from omegaconf import OmegaConf
+
+        from nemo_gym.config.global_config import ConfigInterpolationError
+        from nemo_gym.data.tasks.harbor.prepare_settings import (
+            SettingsSource,
+            config_source,
+            require_sandbox_provider,
+            sandbox_provider,
+        )
+
+        monkeypatch.delenv("NEMO_GYM_REQ_SANDBOX_UNSET", raising=False)
+        valid = OmegaConf.create(
+            {
+                "sandbox": {
+                    "default_metadata": {"team": "t"},
+                    "opensandbox": {"connection": {"api_key": "${oc.env:NEMO_GYM_REQ_SANDBOX_UNSET}"}},
+                }
+            }
+        )
+        assert require_sandbox_provider(config_source(valid)) == "opensandbox"
+
+        swapped = OmegaConf.create({"sandbox": {"opensandbox": {}, "_delete_key": "opensandbox", "docker": {}}})
+        assert sandbox_provider(config_source(swapped)) == "docker"
+        assert require_sandbox_provider(config_source(swapped)) == "docker"
+
+        with pytest.raises(ValueError, match="No sandbox provider configured"):
+            require_sandbox_provider(config_source(OmegaConf.create({})))
+        with pytest.raises(ValueError, match="No sandbox provider configured"):
+            require_sandbox_provider(config_source(OmegaConf.create({"sandbox": {"default_metadata": {"a": 1}}})))
+        with pytest.raises(ValueError, match="must be a mapping"):
+            require_sandbox_provider(config_source(OmegaConf.create({"sandbox": "docker"})))
+        with pytest.raises(ValueError, match="multiple sandbox providers"):
+            require_sandbox_provider(config_source(OmegaConf.create({"sandbox": {"docker": {}, "opensandbox": {}}})))
+        with pytest.raises(ConfigInterpolationError):
+            require_sandbox_provider(config_source(OmegaConf.create({"sandbox": "${no_such_sandbox}"})))
+
+        # Two-argument SettingsSource fallback (select_block=None).
+        assert require_sandbox_provider(SettingsSource(lambda key: None, lambda key: ["docker"])) == "docker"
+        with pytest.raises(ValueError, match="No sandbox provider configured"):
+            require_sandbox_provider(SettingsSource(lambda key: None, lambda key: None))
+        with pytest.raises(ValueError, match="multiple sandbox providers"):
+            require_sandbox_provider(SettingsSource(lambda key: None, lambda key: ["docker", "opensandbox"]))
