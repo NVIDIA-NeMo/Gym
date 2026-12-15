@@ -258,6 +258,102 @@ interval_sec = 5.0
         )
         assert config.environment.mcp_servers[0].transport == "streamable-http"
 
+    def test_mcp_server_headers_load_and_resolve_as_harbor_resolves_them(self):
+        data = {
+            "environment": {
+                "mcp_servers": [
+                    {
+                        "name": "search",
+                        "transport": "streamable-http",
+                        "url": "http://mcp.example/mcp",
+                        "headers": {"Authorization": "Bearer ${SEARCH_TOKEN}", "X-Region": "eu-${REGION:-west}"},
+                    },
+                    {"name": "plain", "url": "http://x"},
+                ]
+            }
+        }
+        config = HarborTaskConfig.model_validate(data)
+        assert HarborTaskConfig.unknown_keys(data) == []
+        search, plain = config.environment.mcp_servers
+        # The task keeps the references; only the resolution sees a value.
+        assert search.headers["Authorization"] == "Bearer ${SEARCH_TOKEN}"
+        assert search.resolve_headers({"SEARCH_TOKEN": "t0k"}) == {
+            "Authorization": "Bearer t0k",
+            "X-Region": "eu-west",
+        }
+        assert plain.headers == {} and plain.resolve_headers({}) == {}
+        with pytest.raises(ValueError, match="'search' header 'Authorization': environment variable 'SEARCH_TOKEN'"):
+            search.resolve_headers({})
+        with pytest.raises(ValueError, match="newlines"):
+            search.resolve_headers({"SEARCH_TOKEN": "a\nb"})
+
+    def test_mcp_server_header_secrets_are_the_credentials_and_nothing_else(self):
+        """What an episode's saved output must not hold: a credential header's value, the credential after its auth
+        scheme, and the variables that supply credentials. A plain header's value is no secret."""
+        server = HarborTaskConfig.model_validate(
+            {
+                "environment": {
+                    "mcp_servers": [
+                        {
+                            "name": "search",
+                            "transport": "streamable-http",
+                            "url": "http://mcp.example/mcp",
+                            "headers": {
+                                "Authorization": "Bearer ${SEARCH_PAT}",
+                                "X-Api-Key": "${USER_ID}:${PASS}",
+                                "X-Region": "eu-${REGION:-west}",
+                                "X-Trace": "trace-${TRACE_TOKEN}",
+                            },
+                        }
+                    ]
+                }
+            }
+        ).environment.mcp_servers[0]
+        env = {"SEARCH_PAT": "pat-1", "USER_ID": "alice", "PASS": "pw-2", "TRACE_TOKEN": "tr-3"}
+        assert server.header_secrets(env) == {"Bearer pat-1", "pat-1", "alice:pw-2", "alice", "pw-2", "tr-3"}
+        # A scheme with an empty credential, or separators alone, holds no secret.
+        assert server.header_secrets({"SEARCH_PAT": "", "USER_ID": "", "PASS": "", "TRACE_TOKEN": ""}) == set()
+
+    def test_an_mcp_server_without_headers_dumps_as_before_the_key_existed(self):
+        # Agents build their MCP client settings from this dump (``task.json``): an empty ``headers`` entry would
+        # reach them as headers to send.
+        from nemo_gym.data.tasks.harbor.models import HarborMCPServer
+
+        plain = HarborMCPServer(name="tools", transport="streamable-http", url="http://tools:8000/mcp")
+        assert plain.model_dump(mode="json") == {
+            "name": "tools",
+            "transport": "streamable-http",
+            "url": "http://tools:8000/mcp",
+            "command": None,
+            "args": [],
+        }
+        declared = plain.model_copy(update={"headers": {"X-Region": "us"}})
+        assert declared.model_dump(mode="json")["headers"] == {"X-Region": "us"}
+        assert "headers" not in declared.model_dump(mode="json", exclude={"headers"})
+
+    def test_mcp_server_headers_are_refused_on_stdio(self):
+        server = {"name": "t", "transport": "stdio", "command": "srv", "headers": {"X-Region": "eu"}}
+        with pytest.raises(ValueError, match="only supported for HTTP transports"):
+            HarborTaskConfig.model_validate({"environment": {"mcp_servers": [server]}})
+
+    @pytest.mark.parametrize(
+        ("name", "value"),
+        [
+            ("Authorization", "Bearer abc123"),
+            ("X-Api-Key", "abc123"),
+            ("Cookie", "session=abc123"),
+            # A default is a literal credential too, in a credential header or on a credential variable.
+            ("Authorization", "Bearer ${TOKEN:-abc123}"),
+            ("X-Region", "${REGION_KEY:-abc123}"),
+            ("X-Region", "${UNCLOSED"),
+            ("Bad Name", "x"),
+        ],
+    )
+    def test_mcp_server_headers_refuse_literal_credentials_and_bad_syntax(self, name, value):
+        server = {"name": "t", "url": "http://x", "headers": {name: value}}
+        with pytest.raises(ValueError, match="MCP HTTP header"):
+            HarborTaskConfig.model_validate({"environment": {"mcp_servers": [server]}})
+
 
 class TestDockerfileDetection:
     def test_base_image_with_settings(self):
@@ -2177,6 +2273,39 @@ class TestCli:
         assert "step 'x'" in prepared.skipped["bad"]
         assert any("Skipping task bad" in r.getMessage() for r in caplog.records)
         assert len(prepared.rows_path.read_text().splitlines()) == 1
+
+    @pytest.mark.parametrize(
+        "headers",
+        [
+            '{ Authorization = "Bearer CANARY-abc123" }',
+            '{ Authorization = "Bearer ${TOKEN:-CANARY-abc123}" }',
+            # A refused sibling beside a valid credential reference.
+            '{ Authorization = "Bearer ${TOKEN}", "Bad Name" = "CANARY-abc123" }',
+            # A value of the wrong type is refused by its field too.
+            '{ Authorization = ["CANARY-abc123"] }',
+        ],
+    )
+    def test_a_refused_mcp_header_names_the_field_and_never_its_value(self, tmp_path, caplog, capsys, headers):
+        """A task that wrongly holds a credential in ``headers`` is refused by the field's path and the rule; the
+        value is in no error text, log line or ``skipped.json``, which are all shared more widely than the task."""
+        folder = tmp_path / "ds"
+        write_task(folder / "a")
+        server = f'[[environment.mcp_servers]]\nname = "search"\nurl = "http://mcp.example/mcp"\nheaders = {headers}\n'
+        write_task(folder / "bad", toml=HELLO_TOML.replace("mcp_servers = []\n", "") + server)
+
+        with pytest.raises(HarborTaskError, match=r"environment\.mcp_servers\.0\.headers") as error:
+            load_task(folder / "bad")
+        with caplog.at_level(logging.DEBUG):
+            prepared = prepare_target(str(folder), output_root=tmp_path / "out")
+
+        assert [t.task_id for t in prepared.tasks] == ["a"]
+        assert "environment.mcp_servers.0.headers" in prepared.skipped["bad"]
+        if "[" not in headers:
+            assert "MCP HTTP header" in str(error.value) and "MCP HTTP header" in prepared.skipped["bad"]
+        output = capsys.readouterr()
+        skipped_json = (prepared.output_dir / "skipped.json").read_text()
+        for text in (str(error.value), str(error.value.__cause__), caplog.text, output.out, output.err, skipped_json):
+            assert "CANARY" not in text
 
     def test_prepare_refuses_a_dataset_task_key_that_names_no_task(self, tmp_path):
         folder = tmp_path / "ds"

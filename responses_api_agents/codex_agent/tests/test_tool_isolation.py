@@ -56,6 +56,15 @@ def test_environments_toml_routes_every_tool_through_the_tool_host():
     }
 
 
+def test_the_tool_host_starts_without_the_variables_it_is_told_to_unset():
+    argv = tool_host_argv(SESSION, unset_env=["A_TOKEN", "B_TOKEN"])
+    separator = argv.index("--")
+    assert argv[separator - 4 : separator] == ["--unsetenv", "A_TOKEN", "--unsetenv", "B_TOKEN"]
+    assert argv[: separator - 4] + argv[separator:] == tool_host_argv(SESSION)
+    (environment,) = tomllib.loads(environments_toml(SESSION, unset_env=["A_TOKEN", "B_TOKEN"]))["environments"]
+    assert environment["args"] == argv[1:]
+
+
 def test_setup_command_probes_a_fresh_pid_namespace_before_the_episode():
     command = tool_host_setup_command(SESSION, "/tmp/runtime")
     assert "/tmp/runtime/codex/node_modules" in command
@@ -101,6 +110,26 @@ def _activate(agent, *, raise_server_exceptions=True):
         gaps = {gap.code: gap.detail for gap in state.observations.gaps} if state.observations else {}
         closed = client.post("/v1/agent_sessions/close", json=close_body(session_id))
     return result, gaps, closed
+
+
+def test_the_tool_namespace_does_not_hold_a_granted_mcp_servers_header_variables(setup, tmp_path):
+    """Codex starts the tool host from its own environment, which holds the MCP header values; the tool host is
+    pid 1 of the model's commands, which can read its environment in /proc."""
+    agent, sandbox = setup
+    _seed_with_tool_namespace(agent, sandbox, tmp_path)
+    grant = {
+        "kind": "mcp",
+        "name": "search",
+        "required": False,
+        "connection": {"url": "http://search.example/mcp", "headers": {"Authorization": "Bearer t0k"}},
+    }
+    agent.config = type(agent.config)(**(agent.config.model_dump() | {"tool_accesses": [grant]}))
+    result, _, _ = _activate(agent)
+    assert result.status_code == 200, result.text
+    directory = sandbox.directory
+    assert sandbox.files[f"{directory}/home/.codex/environments.toml"] == environments_toml(
+        directory, unset_env=["NEMO_GYM_MCP_HEADER_TOKEN_0"]
+    )
 
 
 def test_seed_prepares_the_tool_namespace_and_codex_uses_it(setup, tmp_path):

@@ -516,6 +516,11 @@ class TestMcpMerge:
             HarborComposeOverlay(mcp_servers=[{"name": "x", "transport": "stdio"}])
         overlay = HarborComposeOverlay(mcp_servers=[{"name": "x", "transport": "http", "url": "http://x/mcp"}])
         assert overlay.mcp_servers[0].transport == "streamable-http"
+        # A literal credential in a header is refused by its field, and the error does not repeat the value.
+        literal = {"name": "x", "url": "http://x/mcp", "headers": {"Authorization": "Bearer CANARY-abc123"}}
+        with pytest.raises(ValueError, match=r"mcp_servers\.0\.headers\n.*MCP HTTP header") as error:
+            HarborComposeOverlay(mcp_servers=[literal])
+        assert "CANARY" not in str(error.value)
         with pytest.raises(ValueError, match="Compose overlay file not found"):
             HarborComposeOverlay(files=[tmp_path / "missing.yaml"])
         assert not HarborComposeOverlay().configured and overlay.configured

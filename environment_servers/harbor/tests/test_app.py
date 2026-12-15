@@ -1364,6 +1364,157 @@ class TestAgentStage:
         assert [(access["name"], access["required"]) for access in seed["tool_accesses"]] == [("user-server", True)]
         assert any("test.sh" in call["command"] for call in sandbox.execs)
 
+    async def test_a_granted_servers_headers_reach_the_agent_resolved_and_never_task_json(self, tmp_path, monkeypatch):
+        """Harbor 0.25.0 headers: the grant carries them resolved from the server's environment; task.json, which
+        the agent can read, carries no header at all."""
+        monkeypatch.setenv("SEARCH_TOKEN", "s3cr3t")
+        monkeypatch.delenv("SEARCH_TENANT", raising=False)
+        headers = 'headers = { Authorization = "Bearer ${SEARCH_TOKEN}", X-Tenant = "${SEARCH_TENANT:-acme}" }\n'
+        server, task, sandbox, _ = make_server(
+            tmp_path, monkeypatch, toml=TASK_TOML + GRANTABLE_MCP_SERVER + headers, task_mcp_grants="required"
+        )
+
+        response = await run_episode(server, task)
+
+        assert response.failure is None, response.failure
+        (seed,) = server.server_client.seed_bodies()
+        assert seed["tool_accesses"][0]["connection"]["headers"] == {
+            "Authorization": "Bearer s3cr3t",
+            "X-Tenant": "acme",
+        }
+        context_write = next(c for c in sandbox.execs if "/tmp/.nemo-gym/task.json" in c["command"])
+        assert '"name": "user-server"' in context_write["command"]
+        assert "headers" not in context_write["command"] and "s3cr3t" not in context_write["command"]
+
+    async def test_a_header_variable_that_is_not_set_refuses_the_task_before_provisioning(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("SEARCH_TOKEN", raising=False)
+        headers = 'headers = { Authorization = "Bearer ${SEARCH_TOKEN}" }\n'
+        server, task, _, created = make_server(
+            tmp_path, monkeypatch, toml=TASK_TOML + GRANTABLE_MCP_SERVER + headers, task_mcp_grants="required"
+        )
+
+        response = await run_episode(server, task)
+
+        failure = response.failure
+        assert response.result is None and failure.stage == "seed" and failure.terminal
+        assert "'SEARCH_TOKEN' is not set" in failure.failure_reason
+        assert created == [] and not server.server_client.seed_bodies()
+
+    async def test_a_granted_credential_the_harness_repeats_is_redacted_from_all_the_episode_returns(
+        self, tmp_path, monkeypatch
+    ):
+        """The last line of defense: a harness that prints or logs a header value it was granted (whole, or only
+        the credential) does not get it into the result, the observations or the transcript saved for the verifier."""
+        monkeypatch.setenv("SEARCH_TOKEN", "t0ken-CANARY-1")
+        headers = 'headers = { Authorization = "Bearer ${SEARCH_TOKEN}", X-Region = "eu" }\n'
+        server, task, sandbox, _ = make_server(
+            tmp_path, monkeypatch, toml=TASK_TOML + GRANTABLE_MCP_SERVER + headers, task_mcp_grants="required"
+        )
+        said = agent_response()
+        said.output[0].content[0].text = 'header "Bearer t0ken-CANARY-1" in eu, token t0ken-CANARY-1'
+        server.server_client.turn_response = said.model_dump(mode="json")
+        gap = {"code": "agent_startup_failed", "detail": "HTTP 401 from user-server: invalid token t0ken-CANARY-1"}
+        server.server_client.observations = {"source": "harness", "records": [], "gaps": [gap]}
+
+        response = await run_episode(server, task)
+
+        assert response.failure is None, response.failure
+        # The harness got the credential; nothing the episode returns or saves holds it.
+        (seed,) = server.server_client.seed_bodies()
+        assert seed["tool_accesses"][0]["connection"]["headers"]["Authorization"] == "Bearer t0ken-CANARY-1"
+        (trajectory,) = uploaded_file(sandbox, "trajectory.json")
+        saved = (Path(response.result.verifier_logs_dir) / "trajectory.json").read_bytes()
+        for text in (response.model_dump_json(), trajectory.decode(), saved.decode()):
+            assert "CANARY" not in text
+        # What is not a credential stays, the region header's value included.
+        assert response.result.response.output[0].content[0].text == 'header "[REDACTED]" in eu, token [REDACTED]'
+        assert response.result.ng_agent_observations.gaps[0].detail == (
+            "HTTP 401 from user-server: invalid token [REDACTED]"
+        )
+        assert json.loads(trajectory)["steps"][1]["message"] == 'header "[REDACTED]" in eu, token [REDACTED]'
+
+    async def test_a_granted_credential_in_a_failure_is_redacted_from_its_reason_and_partial_response(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setenv("SEARCH_TOKEN", "t0ken-CANARY-1")
+        headers = 'headers = { Authorization = "Bearer ${SEARCH_TOKEN}" }\n'
+        server, task, _, _ = make_server(
+            tmp_path, monkeypatch, toml=TASK_TOML + GRANTABLE_MCP_SERVER + headers, task_mcp_grants="required"
+        )
+        said = agent_response()
+        said.output[0].content[0].text = "I read t0ken-CANARY-1"
+        server.server_client.turn_response = said.model_dump(mode="json")
+        server.server_client.fail_with["/v1/agent_sessions/close"] = http_error_with_body(
+            500, b'{"detail":"Codex execution failed: HTTP 401: invalid token t0ken-CANARY-1"}'
+        )
+
+        response = await run_episode(server, task)
+
+        failure = response.failure
+        assert failure.stage == "cleanup" and "CANARY" not in response.model_dump_json()
+        assert "Codex execution failed: HTTP 401: invalid token [REDACTED]" in failure.failure_reason
+        assert failure.partial_response.output[0].content[0].text == "I read [REDACTED]"
+
+    async def test_an_episode_that_granted_no_credential_is_returned_as_it_is(self, tmp_path, monkeypatch):
+        """Only a granted credential is looked for: without one the response is the one the episode built, even
+        when the harness says a word that is a credential elsewhere."""
+        monkeypatch.setenv("SEARCH_TOKEN", "t0ken-CANARY-1")
+        server, task, _, _ = make_server(
+            tmp_path, monkeypatch, toml=TASK_TOML + GRANTABLE_MCP_SERVER, task_mcp_grants="required"
+        )
+        said = agent_response()
+        said.output[0].content[0].text = "token t0ken-CANARY-1"
+        server.server_client.turn_response = said.model_dump(mode="json")
+
+        def redact(*_):
+            raise AssertionError("nothing to redact")
+
+        monkeypatch.setattr("environment_servers.harbor.app.redact_secrets", redact)
+        monkeypatch.setattr("environment_servers.harbor.app.redact_text", redact)
+
+        response = await run_episode(server, task)
+
+        assert response.failure is None, response.failure
+        assert response.result.response.output[0].content[0].text == "token t0ken-CANARY-1"
+
+    async def test_headers_no_grant_carries_are_warned_about_once_per_task(self, tmp_path, monkeypatch, caplog):
+        """`task_mcp_grants` is off by default, so the warning would otherwise print at every episode of the task."""
+        headers = 'headers = { Authorization = "Bearer ${SEARCH_TOKEN}" }\n'
+        server, task, _, _ = make_server(tmp_path, monkeypatch, toml=TASK_TOML + GRANTABLE_MCP_SERVER + headers)
+        caplog.set_level("WARNING", logger="environment_servers.harbor.app")
+
+        for rollout in ("r1", "r2", "r3"):
+            assert (await run_episode(server, task, rollout=rollout)).failure is None
+
+        warnings = [record.getMessage() for record in caplog.records if "'user-server'" in record.getMessage()]
+        assert warnings == [
+            "hello: MCP server 'user-server' (streamable-http) declares headers, which reach the agent only when "
+            "task_mcp_grants grants a streamable-http server; the agent gets it without them (said once per task)"
+        ]
+        assert not any(seed.get("tool_accesses") for seed in server.server_client.seed_bodies())
+
+    async def test_a_server_that_cannot_be_granted_gets_one_warning_that_covers_its_headers(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        """`transport` defaults to `sse`, which no grant carries: the episode says so once, headers included."""
+        monkeypatch.delenv("SEARCH_TOKEN", raising=False)
+        sse = (
+            '[[environment.mcp_servers]]\nname = "search"\nurl = "http://search:8000/sse"\n'
+            'headers = { Authorization = "Bearer ${SEARCH_TOKEN}" }\n'
+        )
+        server, task, _, _ = make_server(tmp_path, monkeypatch, toml=TASK_TOML + sse, task_mcp_grants="optional")
+        caplog.set_level("WARNING", logger="environment_servers.harbor.app")
+
+        response = await run_episode(server, task)
+
+        # The variable is not read for a server that is not granted, so an unset one does not fail the episode.
+        assert response.failure is None, response.failure
+        warnings = [record.getMessage() for record in caplog.records if "'search'" in record.getMessage()]
+        assert warnings == [
+            "hello: MCP server 'search' (sse) cannot be granted; only streamable-http URL entries can; the agent gets "
+            "it without its headers"
+        ]
+
     async def test_a_grant_the_tool_access_schema_rejects_is_a_staged_terminal_failure(self, tmp_path, monkeypatch):
         """The grant lookup runs inside the seed's try: a declaration the grant schema refuses (a name the session
         contract does not accept) fails the episode at stage agent, terminal, instead of escaping as a 500."""

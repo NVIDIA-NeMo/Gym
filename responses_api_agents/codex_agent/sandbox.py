@@ -7,7 +7,7 @@ import json
 import logging
 import shlex
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
@@ -166,14 +166,16 @@ class CodexSandboxSession(AgentSessionState):
         files: dict[str, str] | None = None,
         media: Sequence[MediaFile] = (),
         deadline: float | None = None,
+        launch_env: Mapping[str, str] | None = None,
     ) -> str:
         """Run through the common lifecycle; the adapter validates terminal events.
 
         ``files`` and prompt ``media`` are staged with the invocation; the deadline bounds both staging and execution.
+        ``launch_env`` is set in the environment of the launch only (see :meth:`stage_activation`).
         """
         self.capture_budget_s = close_timeout
         return await self.session.execute(
-            stage_activation=lambda: self.stage_activation(payload, files=files, media=media),
+            stage_activation=lambda: self.stage_activation(payload, files=files, media=media, launch_env=launch_env),
             collect=self.collect_artifacts,
             timeout=timeout,
             close_timeout=close_timeout,
@@ -186,12 +188,15 @@ class CodexSandboxSession(AgentSessionState):
         *,
         files: dict[str, str] | None = None,
         media: Sequence[MediaFile] = (),
+        launch_env: Mapping[str, str] | None = None,
     ) -> SandboxCommand:
         """Stage the invocation and return the runner command that starts the Codex launcher.
 
         ``files`` maps paths under the session directory to text, kept out of ``input.json``. They are uploaded here,
         inside the session's execute, so that close cancels and waits for the uploads before it releases the
-        sandbox.
+        sandbox. ``launch_env`` holds values no sandbox file may hold (MCP grant headers): it is not staged, and
+        reaches the launcher as the environment of the launch command, where ``payload["launch_env"]`` names the
+        variables to pass on to Codex.
         """
         directory = self.session.session_dir
         if payload.get("gzip_requests_enabled"):
@@ -218,7 +223,9 @@ class CodexSandboxSession(AgentSessionState):
             # The runner's stderr is the supervisor's output.log, which records the change.
             params["setup"] = RAISE_OOM_SCORE_ADJ
         await self.upload_text("params.sh", shell_assignments(params))
-        return SandboxCommand(argv=["bash", f"{directory}/{HARNESS_RUNNER_FILE}", f"{directory}/params.sh"])
+        return SandboxCommand(
+            argv=["bash", f"{directory}/{HARNESS_RUNNER_FILE}", f"{directory}/params.sh"], env=launch_env or None
+        )
 
     async def _read_tail(self, name: str, max_bytes: int) -> str:
         """The last ``max_bytes`` of a session file, trimmed inside the sandbox before the download, so a huge log
@@ -234,12 +241,16 @@ class CodexSandboxSession(AgentSessionState):
             raise FileNotFoundError(f"{name}: {(result.stderr or '').strip()[:200] or result.error_type}")
         return await self.read_text(tail)
 
-    async def preserve_failure_artifacts(self, root: str, detail: dict[str, JsonValue]) -> Path | None:
+    async def preserve_failure_artifacts(
+        self, root: str, detail: dict[str, JsonValue], *, redact: Callable[[str], str] | None = None
+    ) -> Path | None:
         """Copy the session's diagnostics to ``root/<episode>-<id>/`` before the sandbox is released.
 
         Best effort: a file that cannot be read is listed in failure.json, and an
-        error here never replaces the activation's own failure.
+        error here never replaces the activation's own failure. ``redact`` removes the session's credentials from
+        each file's text and from failure.json before they are written.
         """
+        redact = redact or (lambda text: text)
         try:
             key = "".join(c if c.isalnum() or c in "-_." else "_" for c in self.request.episode_id.capture_key)
             target = Path(root) / f"{key}-{uuid4().hex[:8]}"
@@ -250,7 +261,7 @@ class CodexSandboxSession(AgentSessionState):
                 except Exception as error:  # noqa: BLE001 - diagnostics only
                     unavailable[name] = f"{type(error).__name__}: {error}"[:300]
                     continue
-                data = text.encode()
+                data = redact(text).encode()
                 if len(data) > FAILURE_ARTIFACT_MAX_BYTES:
                     data = data[-FAILURE_ARTIFACT_MAX_BYTES:]
                 await asyncio.to_thread(_write_file, target / name, data)
@@ -262,7 +273,9 @@ class CodexSandboxSession(AgentSessionState):
                 "copied": copied,
                 "unavailable": unavailable,
             }
-            await asyncio.to_thread(_write_file, target / "failure.json", json.dumps(summary, indent=1).encode())
+            await asyncio.to_thread(
+                _write_file, target / "failure.json", redact(json.dumps(summary, indent=1)).encode()
+            )
             LOG.warning("Codex failure artifacts preserved in %s", target)
             return target
         except Exception:  # noqa: BLE001 - diagnostics only

@@ -289,6 +289,14 @@ done
     return bootstrap + f"{check_paths} && mkdir -p {shlex.quote(directory + '/home/.codex')}"
 
 
+# A granted MCP server's header values reach Codex only in its process environment, under these names, which
+# config.toml refers to (``env_http_headers``). TOKEN is in the name for the tools that hide such variables by name
+# (a Codex that applies its default excludes, command loggers).
+_MCP_HEADER_ENV_PREFIX = "NEMO_GYM_MCP_HEADER_TOKEN_"
+# The first word of a header value that names an HTTP authentication scheme (RFC 9110), such as Bearer or Basic.
+_AUTH_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9-]*")
+
+
 def _redact(text: str, values: list[str]) -> str:
     """Replace each copy of each value in ``text``, as written or JSON-escaped, including cut copies.
 
@@ -325,6 +333,17 @@ def _redact(text: str, values: list[str]) -> str:
         parts += [text[end:start], "[redacted]"]
         end = stop
     return "".join(parts) + text[end:]
+
+
+def _header_secrets(headers: Mapping[str, str]) -> list[str]:
+    """What an error may repeat of a granted MCP server's headers: each value and, after an auth scheme such as
+    ``Bearer``, the credential by itself (a server that refuses a token often names only the token)."""
+    secrets = []
+    for value in headers.values():
+        value = str(value).strip()
+        scheme, _, credential = value.partition(" ")
+        secrets += [value, credential.strip()] if _AUTH_SCHEME.fullmatch(scheme) else [value]
+    return [secret for secret in secrets if secret]
 
 
 def _codex_mcp_server_name(name: str) -> bool:
@@ -1097,10 +1116,18 @@ class CodexAgent(SimpleResponsesAPIAgent):
         return Path(path)
 
     async def _preserve_failure_artifacts(self, state: CodexSandboxSession, detail: dict[str, Any]) -> None:
-        """Keep a failed activation's logs, bounded by the close budget so a slow read never holds the failure."""
+        """Keep a failed activation's logs, bounded by the close budget so a slow read never holds the failure.
+
+        The logs are saved with the session's MCP grant headers redacted, as the startup error is.
+        """
+        secrets = self._mcp_header_secrets(state.request)
         try:
             async with asyncio.timeout(self.config.session_close_timeout_seconds):
-                await state.preserve_failure_artifacts(self.config.failure_artifacts_dir, detail)
+                await state.preserve_failure_artifacts(
+                    self.config.failure_artifacts_dir,
+                    detail,
+                    redact=(lambda text: _redact(text, secrets)) if secrets else None,
+                )
         except TimeoutError:
             LOG.warning("Codex failure artifacts not preserved within %s s", self.config.session_close_timeout_seconds)
 
@@ -1224,7 +1251,7 @@ class CodexAgent(SimpleResponsesAPIAgent):
         system: str,
         media: Sequence[MediaFile] = (),
     ) -> NeMoGymResponse:
-        mcp_servers, skipped_grants = self._granted_mcp_servers(state.request)
+        mcp_servers, mcp_header_env, skipped_grants = self._granted_mcp_servers(state.request)
         invocation_id = state.request.episode_id.capture_key
         base_url = self._resolve_call_base_url(invocation_id)
         config = self._build_config(base_url, developer_instructions=system, mcp_servers=mcp_servers or None)
@@ -1260,13 +1287,15 @@ class CodexAgent(SimpleResponsesAPIAgent):
             },
             "inherit_env": self.config.inherit_sandbox_environment,
             "raise_oom_score_adj": self.config.raise_oom_score_adj,
+            # Only the names: the launcher hands Codex these variables from the launch's own environment.
+            **({"launch_env": list(mcp_header_env)} if mcp_header_env else {}),
         }
         raw = ""
         failure = None
         try:
             async with self.sem:
-                # The configuration can carry the MCP grant headers. Staging it inside the session's execute lets
-                # close cancel the upload before it releases the sandbox.
+                # Staging the configuration inside the session's execute lets close cancel the upload before it
+                # releases the sandbox. It names the MCP grant header variables; their values go with the launch.
                 raw = await state.execute(
                     payload,
                     timeout=timeout,
@@ -1274,13 +1303,18 @@ class CodexAgent(SimpleResponsesAPIAgent):
                     files={
                         "home/.codex/config.toml": toml_dumps(config),
                         **(
-                            {"home/.codex/environments.toml": environments_toml(state.session.session_dir)}
+                            {
+                                "home/.codex/environments.toml": environments_toml(
+                                    state.session.session_dir, unset_env=list(mcp_header_env)
+                                )
+                            }
                             if self.config.tool_pid_namespace
                             else {}
                         ),
                     },
                     media=media,
                     deadline=monotonic() + timeout,
+                    launch_env=mcp_header_env,
                 )
         except BaseException as exc:
             failure = exc
@@ -1691,10 +1725,20 @@ class CodexAgent(SimpleResponsesAPIAgent):
             return self.report_context_limit(response)
         return self.report_outcome(response, terminal)
 
+    def _mcp_header_secrets(self, request: AgentSeedSessionRequest) -> list[str]:
+        """The header values of a session's MCP grants and their credentials, to redact from its diagnostics."""
+        return [
+            secret
+            for access in self.effective_tool_accesses(request)
+            if isinstance(access, MCPToolAccess)
+            for secret in _header_secrets(access.connection.headers)
+        ]
+
     async def _startup_stderr_tail(self, state: CodexSandboxSession) -> str:
         """The end of Codex's stderr, with the session's MCP grant headers redacted; empty if unreadable.
 
-        Codex can copy an MCP server's error body to stderr, and such a body may echo the request headers.
+        Codex can copy an MCP server's error body to stderr, and such a body may echo the request headers, or only
+        the credential in one (``invalid token <token>``).
         """
         try:
             stderr = await asyncio.wait_for(
@@ -1703,14 +1747,7 @@ class CodexAgent(SimpleResponsesAPIAgent):
         except Exception as exc:
             LOG.warning("Codex stderr unavailable for the startup failure: %s", type(exc).__name__)
             return ""
-        values = [
-            str(value)
-            for access in self.effective_tool_accesses(state.request)
-            if isinstance(access, MCPToolAccess)
-            for value in access.connection.headers.values()
-            if value
-        ]
-        stderr = _redact(stderr, values)
+        stderr = _redact(stderr, self._mcp_header_secrets(state.request))
         # Codex can repeat an error body of several kilobytes on one line; keep the start, which names the server.
         lines = [line if len(line) <= 500 else f"{line[:400]} ... {line[-100:]}" for line in stderr.splitlines()]
         return "\n".join(lines).strip()[-_STDERR_TAIL_CHARS:]
@@ -1842,6 +1879,18 @@ class CodexAgent(SimpleResponsesAPIAgent):
             config = _deep_merge(config, deepcopy(self.config.extra_config))
         if mcp_servers:
             config["mcp_servers"] = {**config.get("mcp_servers", {}), **mcp_servers}
+            header_variables = [
+                variable for server in mcp_servers.values() for variable in server.get("env_http_headers", {}).values()
+            ]
+            if header_variables:
+                # Codex holds the header values in its own environment, which its tool commands inherit. Codex
+                # 0.144.4 applies only the policy's `set` to exec_command (not `exclude` or `inherit`), so each
+                # variable is set to an empty string for the model's commands; `exclude` covers a Codex that
+                # honors it. A command can still read the environment of a harness process in /proc unless the
+                # tools run in their own pid namespace (`tool_pid_namespace`).
+                policy = config.setdefault("shell_environment_policy", {})
+                policy["exclude"] = [*policy.get("exclude", []), f"{_MCP_HEADER_ENV_PREFIX}*"]
+                policy["set"] = {**policy.get("set", {}), **dict.fromkeys(header_variables, "")}
         return config
 
     def _setup_codex_home(self, config: dict[str, Any], skills_path: Optional[str] = None) -> Path:
@@ -2014,15 +2063,23 @@ class CodexAgent(SimpleResponsesAPIAgent):
         url = f"{self._resources_server_base_url().rstrip('/')}/{url_path.lstrip('/')}"
         return {server_name: self._mcp_server_entry(url, headers)}
 
-    def _granted_mcp_servers(self, request: AgentSeedSessionRequest) -> tuple[dict[str, Any], list[str]]:
-        """``mcp_servers`` config.toml entries for a session's MCP tool grants, and the optional grants left out.
+    def _granted_mcp_servers(
+        self, request: AgentSeedSessionRequest
+    ) -> tuple[dict[str, Any], dict[str, str], list[str]]:
+        """``mcp_servers`` config.toml entries for a session's MCP tool grants, the environment that holds their
+        header values, and the optional grants left out.
 
         Codex connects when the activation starts. A required server that does not connect fails the
         activation before the first model call; an optional one is left out of the tool list.
         Codex runs no other tool while an MCP call is in flight, and a call that times out keeps running on the
         server, so ``mcp_tool_timeout_seconds`` should exceed the slowest call the server can make.
+
+        A grant's headers can be credentials, and config.toml is a file in the task sandbox that the model's
+        commands can read. So an entry names one environment variable per header (``env_http_headers``), and the
+        values are returned apart, for the environment Codex is launched with.
         """
         servers = {}
+        header_env: dict[str, str] = {}
         skipped = []
         for access in self.effective_tool_accesses(request):
             if not isinstance(access, MCPToolAccess):
@@ -2031,10 +2088,15 @@ class CodexAgent(SimpleResponsesAPIAgent):
                 # Seeding rejects such a name when the grant is required.
                 skipped.append(access.name)
                 continue
-            servers[access.name] = self._mcp_server_entry(
-                str(access.connection.url), access.connection.headers, required=access.required
-            )
-        return servers, skipped
+            entry = self._mcp_server_entry(str(access.connection.url), None, required=access.required)
+            variables = {}
+            for header, value in access.connection.headers.items():
+                variables[str(header)] = f"{_MCP_HEADER_ENV_PREFIX}{len(header_env)}"
+                header_env[variables[str(header)]] = str(value)
+            if variables:
+                entry["env_http_headers"] = variables
+            servers[access.name] = entry
+        return servers, header_env, skipped
 
     def _mcp_server_entry(
         self, url: str, headers: Optional[Mapping[str, Any]], *, required: bool = False

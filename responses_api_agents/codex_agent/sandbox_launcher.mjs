@@ -283,10 +283,11 @@ async function run(inputPath) {
         command.splice(2, 0, "-c", `model_providers.gym.base_url=${JSON.stringify(baseUrl)}`);
     }
     // By default Codex gets the sandbox's PATH, locale, HOME and XDG directories; inherit_env passes the task's
-    // whole environment, as a harness started in the container sees it.
+    // whole environment, as a harness started in the container sees it. launch_env names the variables that
+    // the launch itself carries for Codex (MCP header values), which no file holds.
     const env = params.inherit_env ? { ...process.env } : {};
     if (!params.inherit_env) {
-        for (const key of INHERITED) {
+        for (const key of [...INHERITED, ...(params.launch_env ?? [])]) {
             if (process.env[key] !== undefined) env[key] = process.env[key];
         }
     }

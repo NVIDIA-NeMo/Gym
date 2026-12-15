@@ -123,6 +123,7 @@ args = ["/opt/hello-tools/server.py"]
 | `transport` | `"sse"` | `stdio`, `sse` or `streamable-http`. |
 | `command`, `args` | none | How to start a `stdio` server in the sandbox. |
 | `url` | none | Required for `sse` and `streamable-http`. A Compose sidecar's URL names its service. |
+| `headers` | `{}` | HTTP headers, such as `{ Authorization = "Bearer ${SEARCH_TOKEN}" }`. They reach the agent only on a `streamable-http` server that is granted (see below); on an `sse` server they are left out. A value can embed `${NAME}` or `${NAME:-default}`. A credential header (a name with `key`, `secret`, `token`, `password`, `credential` or `auth`, or a cookie) must use `${NAME}` without a default. |
 
 The `harbor` Environment Server writes the list to `/tmp/.nemo-gym/task.json` in the agent's sandbox. A harness that
 starts task tool servers itself, such as `miniswe_sandboxed_agent`, reads it there. Any other harness is refused for
@@ -133,6 +134,31 @@ A harness that does not start servers itself can take a task whose MCP servers a
 and that has no `skills_dir`, when you set `task_mcp_grants: required` on the server (see
 [Configure the server](/main/agent-interactions/harbor#configure-the-server)). The server then grants the tools to the
 agent's session.
+
+`headers` reach the agent only in such a grant: on a `streamable-http` server, with `task_mcp_grants` set to
+`optional` or `required`. `transport` defaults to `sse`, as in Harbor, so a server with headers must set
+`transport = "streamable-http"`:
+
+```toml
+[[environment.mcp_servers]]
+name = "search"
+transport = "streamable-http"
+url = "http://search:8000/mcp"
+headers = { Authorization = "Bearer ${SEARCH_TOKEN}" }
+```
+
+The `harbor` Environment Server reads each `${NAME}` from its own environment when it grants the server. An unset
+`${NAME}` without a default fails the episode at seed, before any sandbox starts. The resolved values are not written
+to `/tmp/.nemo-gym/task.json`, which lists the servers without their headers. A server that is not granted reaches
+the agent without its headers, and the server's log says so in one warning (once per task when `task_mcp_grants` is
+`off`).
+
+A granted header value is a credential in the harness's hands, so grant only what the agent may use. `codex_agent`
+keeps it out of the sandbox's files, but a command the model runs can still read it from the harness's processes (see
+[its README](https://github.com/NVIDIA-NeMo/Gym/tree/main/responses_api_agents/codex_agent#gym-mcp-tools)). The
+`harbor` Environment Server replaces a credential header's value, the credential after its auth scheme
+(`Bearer`) and the value of each credential variable with `[REDACTED]` in everything the episode returns (the
+response, the trajectory, the observations, a failure's reason) and in the transcript saved for the verifier.
 
 To grade that the agent used the tool, not only what it saved, the example's server appends each `get_greeting` call
 to `/logs/agent/hello-tools-calls.jsonl`, and `tests/test.sh` requires a call for `NeMo Gym`. The log reaches

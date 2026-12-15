@@ -19,11 +19,14 @@ import os
 import posixpath
 import re
 import shlex
-from collections.abc import Iterator, Mapping
+from collections.abc import Collection, Iterator, Mapping
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
+from typing import Any
 
 from fastapi import HTTPException
+from pydantic import BaseModel
 
 from environment_servers.harbor.entrypoint import EntrypointLaunch, _cancel_entrypoint
 from environment_servers.harbor.users import _is_root
@@ -166,6 +169,56 @@ def resolve_env_templates(env: dict[str, str], secrets: Mapping[str, str] | None
         else:
             raise HTTPException(422, f"Environment variable {match.group(1)!r} is required by the task")
     return resolved
+
+
+# The credentials of the MCP headers granted in the running episode: `HarborEnvironmentServer.run_request` opens the
+# set and `resolve_mcp_headers` fills it. ``None`` outside an episode.
+HEADER_SECRETS: ContextVar[set[str] | None] = ContextVar("harbor_mcp_header_secrets", default=None)
+REDACTED = "[REDACTED]"
+
+
+def resolve_mcp_headers(server: HarborMCPServer) -> dict[str, str]:
+    """``server``'s headers with their ``${VAR}`` references read from the process environment, for its grant only:
+    the resolved values go nowhere else. A variable that is unset and has no default refuses the task.
+
+    The credentials among them are added to the running episode's :data:`HEADER_SECRETS`, which the server redacts
+    from what the episode returns and exports.
+    """
+    try:
+        headers = server.resolve_headers(os.environ)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    secrets = HEADER_SECRETS.get()
+    if secrets is not None and headers:
+        secrets |= server.header_secrets(os.environ)
+    return headers
+
+
+def redact_text(text: str, secrets: Collection[str]) -> str:
+    """``text`` with every copy of a secret, as written or as JSON spells it, replaced by ``[REDACTED]``."""
+    for secret in sorted(secrets, key=len, reverse=True):
+        for form in {secret, json.dumps(secret)[1:-1], json.dumps(secret, ensure_ascii=False)[1:-1]}:
+            text = text.replace(form, REDACTED)
+    return text
+
+
+def redact_secrets(value: Any, secrets: Collection[str]) -> Any:
+    """``value`` with the secrets redacted from every string it holds (:func:`redact_text`), dictionary keys
+    included. A Pydantic model is changed in place, so its unset fields stay unset; lists, tuples and dictionaries
+    are rebuilt. This is the last line of defense for an episode's result: a harness that printed or logged a
+    credential it was granted does not get it into the rollout."""
+    if isinstance(value, str):
+        return redact_text(value, secrets)
+    if isinstance(value, BaseModel):
+        for fields in (value.__dict__, value.__pydantic_extra__ or {}):
+            for name, item in fields.items():
+                fields[name] = redact_secrets(item, secrets)
+        return value
+    if isinstance(value, dict):
+        return {redact_secrets(key, secrets): redact_secrets(item, secrets) for key, item in value.items()}
+    if type(value) in (list, tuple):
+        return type(value)(redact_secrets(item, secrets) for item in value)
+    return value
 
 
 def _skills_path(skills_dir: str, workdir: str) -> str | None:
@@ -365,7 +418,8 @@ class HarborSessionMixin:
         if not servers and not environment.skills_dir:
             return
         context = {
-            "mcp_servers": [server.model_dump(mode="json") for server in servers],
+            # Headers reach the agent only in a grant, resolved there; this file never holds their values.
+            "mcp_servers": [server.model_dump(mode="json", exclude={"headers"}) for server in servers],
             "skills_dir": environment.skills_dir
             and (_skills_path(environment.skills_dir, workdir) or environment.skills_dir),
         }

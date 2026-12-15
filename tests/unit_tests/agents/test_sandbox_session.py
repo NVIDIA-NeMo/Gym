@@ -119,6 +119,19 @@ async def test_completed_execution_captures_once_before_release(session, owned):
         await execute(session)
 
 
+async def test_a_commands_environment_goes_to_the_launch_exec_and_nowhere_else(session):
+    """A harness's credentials go with the provider's exec of the launch: no upload and no command line holds one."""
+    command = SandboxCommand(argv=["worker"], env={"WORKER_TOKEN": "s3cr3t-value"})
+    assert await execute(session, stage_activation=AsyncMock(return_value=command)) == "transcript"
+    launch, *others = [
+        call for call in session.sandbox.exec.await_args_list if "process_supervisor.sh" in str(call.args)
+    ]
+    assert launch.kwargs["env"] == {"WORKER_TOKEN": "s3cr3t-value"}
+    assert "s3cr3t-value" not in str([call.args for call in session.sandbox.exec.await_args_list])
+    assert "s3cr3t-value" not in str(session.sandbox.upload.await_args_list)
+    assert all("env" not in call.kwargs for call in others)
+
+
 @pytest.mark.parametrize("owned", [False, True])
 async def test_release_receives_a_close_limit_longer_than_the_stop_default(session, owned):
     # A caller that allows longer than STOP_TIMEOUT_S gets that limit on either release, not the 120 s default.

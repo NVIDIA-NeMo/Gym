@@ -601,22 +601,35 @@ def test_mcp_grants_reach_the_sandbox_codex_config(setup):
             "finish",
         ]
         config = tomllib.loads(sandbox.files[f"{sandbox.directory}/home/.codex/config.toml"])
+        # The configuration, a file the model's commands can read, names a variable for each header.
         assert config["mcp_servers"] == {
             "search-tools": {
                 "url": "http://search.example:7100/mcp",
-                "http_headers": {"X-NeMo-Gym-Session-Token": "token-search-tools"},
+                "env_http_headers": {"X-NeMo-Gym-Session-Token": "NEMO_GYM_MCP_HEADER_TOKEN_0"},
                 "tool_timeout_sec": 300.0,
             },
             "gdpval_resources_server": {
                 "url": "http://resources.example:7000/mcp",
-                "http_headers": {"X-NeMo-Gym-Session-Token": "token-gdpval_resources_server"},
+                "env_http_headers": {"X-NeMo-Gym-Session-Token": "NEMO_GYM_MCP_HEADER_TOKEN_1"},
                 "required": True,
                 "tool_timeout_sec": 300.0,
             },
         }
+        # The model's tool commands get the variables empty (see test_streaming_cli for the pinned CLI's behavior).
+        assert config["shell_environment_policy"] == {
+            "exclude": ["NEMO_GYM_MCP_HEADER_TOKEN_*"],
+            "set": {"NEMO_GYM_MCP_HEADER_TOKEN_0": "", "NEMO_GYM_MCP_HEADER_TOKEN_1": ""},
+        }
         payload = json.loads(sandbox.files[f"{sandbox.directory}/input.json"])
-        # The token reaches Codex only through its config, never the command line.
-        assert "token-gdpval_resources_server" not in json.dumps(payload)
+        assert payload["launch_env"] == ["NEMO_GYM_MCP_HEADER_TOKEN_0", "NEMO_GYM_MCP_HEADER_TOKEN_1"]
+        # The values reach Codex only in the environment of the launch: no uploaded file and no command holds one.
+        assert sandbox.launch.await_args.kwargs["env"] == {
+            "NEMO_GYM_MCP_HEADER_TOKEN_0": "token-search-tools",
+            "NEMO_GYM_MCP_HEADER_TOKEN_1": "token-gdpval_resources_server",
+        }
+        staged = [str(text) for text in sandbox.files.values()]
+        staged += [str(call.args) + str(call.kwargs.get("command")) for call in sandbox.exec.await_args_list]
+        assert staged and not any("token-" in text for text in staged)
         closed = client.post("/v1/agent_sessions/close", json=close_body(body["agent_session_id"]))
         assert closed.status_code == 200, closed.text
     tools = {
@@ -768,6 +781,54 @@ def test_startup_failure_stderr_hides_the_grant_tokens(setup):
         assert "retry: [redacted]\n" in text
         assert 'HTTP 403: {"x-api-key": "[redacted]"}' in text
         assert "required MCP servers failed to initialize: gdpval_resources_server" in text
+
+
+@pytest.mark.parametrize(
+    "token, echo",
+    [
+        ("t0ken-CANARY-123456", "authorization: Bearer t0ken-CANARY-123456"),
+        ("t0ken-CANARY-123456", "invalid token t0ken-CANARY-123456"),
+        ("ABC123", "invalid token ABC123, expected another"),
+    ],
+    ids=["whole-header", "token-only", "short-token-only"],
+)
+def test_a_credential_an_mcp_error_repeats_is_in_no_error_observation_or_saved_log(setup, tmp_path, token, echo):
+    """A server that refuses a credential can repeat the whole header or only the credential after its scheme.
+    Neither reaches the activation error, the close observations or the failure artifacts; the rest stays."""
+    agent, sandbox = setup
+    agent.config.failure_artifacts_dir = str(tmp_path / "failures")
+    sandbox.result["return_code"] = 1
+    sandbox.events = json.dumps([0.0, {"type": "thread.started", "thread_id": "t"}])
+    publish = sandbox.publish
+
+    def publish_with_stderr():
+        publish()
+        sandbox.files[f"{sandbox.directory}/stderr.log"] = (
+            f"HTTP 401 from http://search.example:7100/mcp: {echo}\n"
+            "Error: required MCP servers failed to initialize: search"
+        )
+
+    sandbox.publish = publish_with_stderr
+    grant = mcp_grant("search", url="http://search.example:7100/mcp")
+    grant["connection"]["headers"] = {"Authorization": f"Bearer {token}"}
+    body = seed().model_dump(mode="json")
+    body["tool_accesses"] = [grant]
+    with TestClient(agent.setup_webserver()) as client:
+        assert client.post("/v1/agent_sessions", json=body).status_code == 200
+        result = client.post("/ng-rollout/codex-smoke-a2/v1/responses", json={"input": "task"})
+        closed = client.post("/v1/agent_sessions/close", json=close_body(body["agent_session_id"])).json()
+    assert result.status_code == 502
+    gap = {gap["code"]: gap["detail"] for gap in closed["agent_observations"]["gaps"]}["agent_startup_failed"]
+    (saved,) = (tmp_path / "failures").iterdir()
+    saved_files = {path.name: path.read_text() for path in saved.iterdir()}
+    assert {"stderr.log", "events.jsonl", "failure.json"} <= set(saved_files)
+    for text in (result.text, json.dumps(closed), *saved_files.values()):
+        assert token not in text
+    # The evidence stays: which server, which status, which error.
+    for text in (result.json()["detail"], gap, saved_files["stderr.log"], saved_files["failure.json"]):
+        assert "HTTP 401 from http://search.example:7100/mcp" in text and "[redacted]" in text
+        assert "required MCP servers failed to initialize: search" in text
+    assert json.loads(saved_files["failure.json"])["copied"]
 
 
 def test_unreadable_startup_stderr_does_not_hold_the_activation(setup):
@@ -3022,6 +3083,8 @@ async def local_session(setup, tmp_path):
             "-c",
             command,
             cwd=kwargs.get("cwd"),
+            # As a provider does: the exec's own variables over the sandbox's.
+            env={**os.environ, **(kwargs.get("env") or {})},
             start_new_session=True,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -3108,6 +3171,31 @@ async def test_adapter_uses_shared_supervisor_and_captures_real_events(local_ses
     await state.close(2)
     assert not Path(state.session.session_dir).exists()
     state.session.sandbox.stop.assert_not_awaited()
+
+
+@pytest.mark.skipif(sys.platform != "linux" or shutil.which("node") is None, reason="Linux sandbox contract, Node")
+async def test_launch_environment_reaches_the_harness_and_no_session_file(local_session):
+    """Through the real supervisor, runner and launcher: a value given with the launch (an MCP grant header) is in
+    the harness's environment, and in no file of the session directory, which the model's commands can read."""
+    state, _ = local_session
+    name, value = "NEMO_GYM_MCP_HEADER_TOKEN_0", "Bearer launch-value-1"
+    # The harness reports a digest, so its own output does not hold the value.
+    harness = f"import hashlib,json,os; print(json.dumps({{'digest': hashlib.sha256(os.environ.get('{name}', '').encode()).hexdigest()}}))"
+    payload = {
+        "directory": state.session.session_dir,
+        "cwd": state.request.sandbox_access.workdir,
+        "command": [sys.executable, "-c", harness],
+        "env": {},
+        "prompt": "real invocation",
+        "launch_env": [name],
+    }
+    raw = await state.execute(payload, timeout=3, close_timeout=2, launch_env={name: value})
+    _, event = json.loads(raw)
+    assert event == {"digest": hashlib.sha256(value.encode()).hexdigest()}
+    files = [path for path in Path(state.session.session_dir).rglob("*") if path.is_file()]
+    assert {"input.json", "params.sh", "events.jsonl"} <= {path.name for path in files}
+    assert not any(b"launch-value-1" in path.read_bytes() for path in files)
+    await state.close(2)
 
 
 @pytest.mark.skipif(sys.platform != "linux" or shutil.which("node") is None, reason="Linux sandbox contract, Node")
