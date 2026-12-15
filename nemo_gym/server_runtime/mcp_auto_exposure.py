@@ -35,7 +35,8 @@ the server signs its sessions with a secret made for the run (``SimpleServer.get
 since code that reads one token could otherwise sign another session's with the public default key;
 exposure refuses to start if an override of ``get_session_secret()`` returns that public key. A token carries the time
 its seed signed it: with ``mcp_token_max_age_seconds``, a request whose token is older than that is answered with HTTP
-401 (``invalid_token``) before the MCP SDK reads it.
+401 (``invalid_token``) before the MCP SDK reads it. Exposure refuses to start with that limit on a server that signs
+with the public key, with which a caller could sign itself a fresh token.
 
 Dispatch is direct: the route's handler runs exactly once per MCP call, invoked with a fabricated
 ``Request`` whose ``.session`` is materialized directly — no middleware, no routing, no second app
@@ -951,9 +952,16 @@ def install_auto_exposure(server: Any, app: FastAPI) -> dict[str, MCPTool]:
             f"middleware key: {type(server).__name__}.get_session_secret() must return a secret, as its default does "
             "with mcp_bearer_token."
         )
+    max_age_seconds = getattr(server.config, "mcp_token_max_age_seconds", None)
+    if max_age_seconds is not None and server.session_secret == server.get_session_middleware_key():
+        # With the public key a caller signs a fresh token whenever one expires, so the limit would bound nothing.
+        raise ValueError(
+            f"{server.config.name!r} sets mcp_token_max_age_seconds but signs its MCP session tokens with its public "
+            "session middleware key, with which anyone can sign a new token: set mcp_bearer_token, or "
+            f"signs_sessions_with_run_secret on {type(server).__name__}, to sign them with a secret made for the run."
+        )
 
     serializer = session_token_serializer(server)
-    max_age_seconds = getattr(server.config, "mcp_token_max_age_seconds", None)
     tools = harvest_tools(app, server)
 
     mint_metadata = functools.partial(_mint_session_metadata, server, serializer)

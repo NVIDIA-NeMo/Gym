@@ -226,7 +226,9 @@ class BaseResourcesServerConfig(BaseRunServerInstanceConfig):
         description="How long an MCP session token is accepted after the /seed_session that minted it, in seconds. "
         "A request to the MCP endpoint with an older token is answered with HTTP 401 (invalid_token), so set it "
         "longer than the longest episode. Null (the default) puts no limit on a token's age. Needs "
-        "expose_tools_over_mcp",
+        "expose_tools_over_mcp, and tokens signed with a secret (mcp_bearer_token, or a server class that sets "
+        "signs_sessions_with_run_secret): the server does not start with it otherwise, since anyone can sign a new "
+        "token with the public session key",
     )
     session_close_retry_window_seconds: float = Field(
         default=300,

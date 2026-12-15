@@ -832,10 +832,35 @@ def test_a_bearer_token_older_than_the_max_age_is_answered_with_401():
         assert served.status_code == 200 and _payload(served.json()["result"]) == {"values": ["x"]}
 
 
+class SecretSigned(SessionScoped):
+    """Signs its tokens with a secret, as a server with mcp_token_max_age_seconds must."""
+
+    def get_session_secret(self) -> str:
+        return _SECRET
+
+
+def test_a_max_age_needs_tokens_signed_with_a_secret():
+    """Anyone can compute the public session middleware key, so with it a caller whose token expired could sign itself
+    a fresh one, and the limit would bound nothing: a server that sets the limit without a secret does not start."""
+    public = _server(SessionScoped, mcp_token_max_age_seconds=60)
+    app = public.setup_webserver()
+    with pytest.raises(
+        ValueError,
+        match=r"^'store' sets mcp_token_max_age_seconds but signs .* with its public session middleware key",
+    ):
+        maybe_auto_expose(public, app)
+    assert "/mcp" not in {getattr(r, "path", None) for r in app.routes}
+
+    signed = _server(SecretSigned, mcp_token_max_age_seconds=60)
+    app = signed.setup_webserver()
+    maybe_auto_expose(signed, app)
+    assert "/mcp" in {getattr(r, "path", None) for r in app.routes}
+
+
 def test_a_gym_header_token_older_than_the_max_age_is_answered_with_401():
     """Gym's own header is no bearer scheme: the refusal carries no challenge, and names the header and the option.
     Requests without a token, which tools/list allows here, are served as before."""
-    server = _server(SessionScoped, mcp_token_max_age_seconds=60)
+    server = _server(SecretSigned, mcp_token_max_age_seconds=60)
     app = server.setup_webserver()
     maybe_auto_expose(server, app)
     with TestClient(app) as client:
