@@ -37,14 +37,28 @@ LAUNCHER_FILE = "sandbox_launcher.mjs"
 HARBOR_AGENT_LOGS_DIR = "/logs/agent"
 HARBOR_CODEX_OUTPUT_FILE = "codex.txt"
 # Puts a copy of the file $2 at $3 and of the directory $4 at $5, both in the directory $1, within $7 seconds, after
-# removing whatever was at $3 and $5. With $6 other than 1 it does so only when $1 exists already. A timeout(1) that
-# signals only the process that it runs ends no child of the shell, so each command that can take long runs under a
-# timeout of its own and the last copy replaces the shell (see nemo_gym.agents.utils.sandbox_logs).
+# removing whatever was at $3 and $5. With $6 other than 1 it does so only when $1 exists already. The script's limit
+# ends its shell and no command that the shell started: a timeout(1) that signals only the process that it runs ends
+# no child of the shell, and one that signals its process group misses a timeout(1) below it, which starts a group of
+# its own. So every command ends by one deadline, $7 seconds after the script starts. The removal starts with the
+# script, runs under $7 and needs no clock. Each later command runs under the whole seconds that are certainly left
+# (date counts whole seconds, so up to one more than it shows may have passed), or, with none left, does not start:
+# the script then ends with the status 124. The last copy replaces the shell, which the script's limit ends (see
+# nemo_gym.agents.utils.sandbox_logs).
 _AGENT_LOGS_SCRIPT = (
     '[ "$6" = 1 ] || [ -d "$1" ] || exit 0; '
-    'timeout -s KILL "$7" rm -rf -- "$3" "$5" || exit; '
-    '[ ! -f "$2" ] || { timeout -s KILL "$7" mkdir -p "$1" && timeout -s KILL "$7" cp "$2" "$3"; } || exit; '
-    '[ ! -d "$4" ] || { timeout -s KILL "$7" mkdir -p "$1" && exec cp -R "$4" "$5"; }'
+    "limit=$7; start=$(date +%s); "
+    "within() { "
+    "now=$(date +%s) || exit; "
+    "left=$((start + limit - now - 1)); "
+    '[ "$left" -ge 1 ] || { echo "no time left for $1" >&2; exit 124; }; '
+    'timeout -s KILL "$left" "$@"; '
+    "}; "
+    'timeout -s KILL "$limit" rm -rf -- "$3" "$5" || exit; '
+    '[ -f "$2" ] || [ -d "$4" ] || exit 0; '
+    'within mkdir -p "$1" || exit; '
+    '[ ! -f "$2" ] || within cp "$2" "$3" || exit; '
+    '[ ! -d "$4" ] || exec cp -R "$4" "$5"'
 )
 # Session files kept for a failed activation: supervisor + harness diagnostics first.
 FAILURE_ARTIFACT_FILES = (

@@ -2639,6 +2639,115 @@ async def test_harbors_directory_gets_the_logs_only_in_a_sandbox_that_has_it(tmp
     assert files_under(harbor) == ["codex.txt", f"sessions/2026/11/16/{ROLLOUT_JSONL.name}"]
 
 
+# A timeout(1) that signals only the process that it starts, as BusyBox's does, and uutils' with -s KILL.
+CHILD_ONLY_TIMEOUT = """#!/bin/sh
+[ "$1" = -s ] && { signal=$2; shift 2; }
+limit=$1; shift
+"$@" & child=$!
+(sleep "$limit"; kill -s "${signal:-TERM}" "$child") >/dev/null 2>&1 & watcher=$!
+wait "$child"; status=$?
+kill "$watcher" 2>/dev/null
+exit "$status"
+"""
+requires_busybox = pytest.mark.skipif(shutil.which("busybox") is None, reason="BusyBox is required")
+
+
+def put_timeout_first_on_path(tools: Path, implementation: str, monkeypatch) -> None:
+    """Give the copy's commands the timeout(1) of ``implementation``: the host's, the stand-in that signals only its
+    own child, or BusyBox's together with BusyBox's sh and date."""
+    tools.mkdir(exist_ok=True)
+    if implementation == "child_only":
+        (tools / "timeout").write_text(CHILD_ONLY_TIMEOUT)
+        (tools / "timeout").chmod(0o755)
+    elif implementation == "busybox":
+        busybox = shutil.which("busybox")
+        applets = subprocess.run([busybox, "--list"], capture_output=True, text=True, errors="replace").stdout.split()
+        if not {"timeout", "sh", "date"} <= set(applets):
+            pytest.skip("this BusyBox has no timeout, sh or date")
+        for applet in ("timeout", "sh", "date"):
+            (tools / applet).symlink_to(busybox)
+    monkeypatch.setenv("PATH", f"{tools}{os.pathsep}{os.environ['PATH']}")
+
+
+def copy_warnings(caplog) -> list[str]:
+    return [record.getMessage() for record in caplog.records if "not copied" in record.getMessage()]
+
+
+@requires_timeout
+@pytest.mark.parametrize("implementation", ["child_only", pytest.param("busybox", marks=requires_busybox)])
+async def test_codex_logs_replace_both_targets_under_a_timeout_that_ends_only_its_own_child(
+    tmp_path, monkeypatch, caplog, implementation
+):
+    write_codex_session(tmp_path / "session")
+    logs = tmp_path / "logs/agent"
+    (logs / "sessions").mkdir(parents=True)
+    (logs / "sessions/rollout-forged.jsonl").write_text("{}\n")
+    (logs / "codex.txt").write_text("forged\n")
+    put_timeout_first_on_path(tmp_path / "bin", implementation, monkeypatch)
+    await logs_state(tmp_path / "session", str(logs)).copy_agent_logs(time_left_s=10)
+    assert files_under(logs) == ["codex.txt", f"sessions/2026/11/16/{ROLLOUT_JSONL.name}"]
+    assert (logs / "codex.txt").read_bytes() == EXEC_JSONL.read_bytes()
+    assert not copy_warnings(caplog)
+
+
+async def test_each_command_of_the_copy_gets_what_is_left_of_one_deadline(tmp_path, monkeypatch, caplog):
+    """The removal starts with the script and gets the whole limit. Each later command gets the whole seconds that
+    are certainly left, one fewer than the clock shows, and the last copy runs in place of the shell."""
+    write_codex_session(tmp_path / "session")
+    logs, limits, clock = tmp_path / "logs/agent", tmp_path / "limits", tmp_path / "clock"
+    clock.write_text("1000\n")
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    # A clock that is one second later each time it is read, and a timeout that records its limit and its command.
+    (tools / "date").write_text(f'#!/bin/sh\nread -r now < "{clock}"\necho "$now"\necho $((now + 1)) > "{clock}"\n')
+    (tools / "timeout").write_text(f'#!/bin/sh\necho "$3 $4" >> "{limits}"\nshift 3\nexec "$@"\n')
+    for tool in ("date", "timeout"):
+        (tools / tool).chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tools}{os.pathsep}{os.environ['PATH']}")
+    # Seven seconds of capture leave the copy a limit of five.
+    await logs_state(tmp_path / "session", str(logs)).copy_agent_logs(time_left_s=7)
+    assert limits.read_text().splitlines() == ["5 sh", "5 rm", "3 mkdir", "2 cp"]
+    assert files_under(logs) == ["codex.txt", f"sessions/2026/11/16/{ROLLOUT_JSONL.name}"]
+    assert not copy_warnings(caplog)
+
+
+@requires_timeout
+@pytest.mark.parametrize("implementation", ["host", "child_only"])
+async def test_a_slow_removal_leaves_the_copies_only_the_rest_of_the_limit(
+    tmp_path, monkeypatch, caplog, implementation
+):
+    """Every command of the copy ends by one deadline. A timeout(1) ends the script's shell at the limit and none
+    of the commands that the shell started under a timeout of their own, so a copy that got the whole limit again
+    after a slow removal would write after the capture has returned, into a sandbox that is being cleaned up or is
+    already in its next turn."""
+    write_codex_session(tmp_path / "session")
+    logs = tmp_path / "logs/agent"
+    (logs / "sessions").mkdir(parents=True)
+    (logs / "sessions/rollout-forged.jsonl").write_text("{}\n")
+    # A removal that takes two of the limit's three seconds, and a cp that writes two seconds after it starts.
+    late, pid = tmp_path / "late", tmp_path / "pid"
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    (tools / "rm").write_text(f'#!/bin/sh\nsleep 2\nexec {shlex.quote(shutil.which("rm"))} "$@"\n')
+    (tools / "cp").write_text(f'#!/bin/sh\necho $$ > "{pid}"\nsleep 2\ntouch "{late}"\n')
+    for tool in ("rm", "cp"):
+        (tools / tool).chmod(0o755)
+    put_timeout_first_on_path(tools, implementation, monkeypatch)
+    # Five seconds of capture leave the copy a limit of three.
+    await logs_state(tmp_path / "session", str(logs)).copy_agent_logs(time_left_s=5)
+    # A cp that started all the same ends at its own limit, or, when nothing ended it, after its late write.
+    for _ in range(80):
+        try:
+            os.kill(int(pid.read_text()), 0)
+        except (FileNotFoundError, ProcessLookupError):
+            break
+        await asyncio.sleep(0.05)
+    assert not late.exists()
+    # The removal was in time, and no copy started in the second that was left at most.
+    assert files_under(logs) == []
+    assert copy_warnings(caplog) == ["Codex logs not copied (exit status 124): no time left for mkdir\n"]
+
+
 @pytest.mark.parametrize(
     ("configured", "logs_dir", "create_logs_dir"),
     [(None, "/logs/agent", False), ("/var/log/codex", "/var/log/codex", True)],

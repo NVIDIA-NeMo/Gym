@@ -69,9 +69,9 @@ async def run_sandbox_copy_script(
     For a copy that ``copy_sandbox_directory`` does not express, such as Codex's, which replaces a file and a
     directory. The script reads ``arguments`` as ``$1`` onwards and, after them, its limit in whole seconds. That
     limit ends the script's shell. A ``timeout`` that signals only the process that it runs ends no child of the
-    shell, so the script runs each command that can take long under ``timeout -s KILL`` with that limit, and replaces
-    the shell with the last one (``exec``). ``time_left_s``, ``name`` and what is logged are those of
-    ``copy_sandbox_directory``.
+    shell, so the script runs each command that can take long under ``timeout -s KILL`` with what is left of that
+    limit when the command starts, and replaces the shell with the last one (``exec``). ``time_left_s``, ``name``
+    and what is logged are those of ``copy_sandbox_directory``.
     """
     # timeout(1) ends the copy inside the sandbox, where a provider's command timeout may end only its client.
     # The limit is in whole seconds, which every timeout(1) accepts, and 0 would set no limit.
