@@ -67,6 +67,19 @@ verifiers use harbor-rewardkit criteria, which changes the meaning of test count
   task sandbox. A task's own MCP servers reach Claude Code through its MCP configuration, and its skills directory
   as a copy in the session's Claude Code configuration. Every tool is in each request (`ENABLE_TOOL_SEARCH` is
   off): the model server cannot answer a request that follows a call of Claude Code's tool search.
+- `terminal_bench_4/codex`: Codex in [`codex_agent`](../../responses_api_agents/codex_agent/README.md) agent
+  sessions, on the same task folders and Harbor environment server, with the episode bound and setup allowance of
+  `terminal_bench_4/miniswe` and Codex's run limit raised to the tasks' 8-hour agent budget. Codex installs Node.js
+  and its CLI in the task sandbox from the network. Codex has no step limit; it compacts the conversation at 90% of
+  a 262,144-token context window. A task's own MCP servers reach Codex through its `config.toml` (an SSE server
+  through a stdio relay the Agent Server uploads), and its skills directory as a copy in the session's `CODEX_HOME`.
+- `terminal_bench_4/deepagents`: deepagents in
+  [`langchain_deepagents_agent`](../../responses_api_agents/langchain_deepagents_agent/README.md) agent sessions
+  (the `builtin` tool profile), on the same task folders and Harbor environment server, with the episode bound and
+  setup allowance of `terminal_bench_4/miniswe` and the run limit raised to the tasks' 8-hour agent budget. The
+  Agent Server installs a private Python with deepagents in each task sandbox, so the sandbox needs no package
+  index. deepagents summarizes the conversation against a 262,144-token context window. A task's own MCP servers
+  reach the graph as tools named `<server>_<tool>`, and its skills directory as a deepagents skills source.
 - `terminal_bench_4/miniswe_legacy_agent` (deprecated): the same mini-SWE version in
   `miniswe_sandboxed_agent`, over the legacy `/run` relay of the TB4 resources server. It stays for comparison until that
   server is retired; "The `/run` profile" and its subsections describe this path.

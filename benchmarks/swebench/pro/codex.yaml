@@ -1,0 +1,60 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# SWE-bench Pro with Codex: the same episode as hermes.yaml and pi.yaml (Resources starts the task sandbox and
+# lends it to the harness through an agent session, then grades the exported patch in a fresh verifier sandbox),
+# with Codex as the harness. Codex installs Node.js and its CLI inside the task sandbox from the network, so the
+# sandbox needs network access (see the codex_agent README).
+config_paths:
+  - resources_servers/swebench_pro/configs/swebench_pro.yaml
+  - responses_api_agents/codex_agent/configs/codex_agent.yaml
+  - environment_servers/single_agent_turn_legacy/configs/single_agent_turn_legacy.yaml
+
+swebench_pro_codex_resources_server:
+  _inherit_from: swebench_pro_resources_server
+  resources_servers:
+    swebench_pro:
+      allowed_agents: [codex_agent]
+      sandbox_config:
+        # Outlive the episode (21600 below), patch extraction, and final cleanup.
+        ttl_s: 25200
+      datasets:
+        - name: swebench_pro
+          type: benchmark
+          jsonl_fpath: benchmarks/swebench/data/swebench_pro_benchmark.jsonl
+          prepare_script: benchmarks/swebench/pro/prepare.py
+          num_repeats: 3
+
+swebench_pro_codex_agent:
+  _inherit_from: codex_agent
+  responses_api_agents:
+    codex_agent:
+      resources_server:
+        type: resources_servers
+        name: swebench_pro_codex_resources_server
+      # Three hours for the agent, in place of the shipped 10 minutes. Codex waits as long for a model call that is
+      # open (stream_idle_timeout_ms follows this value).
+      timeout: 10800
+      # The served context length, and compaction at 90% of it, the highest share the agent takes.
+      model_context_window: 262144
+      model_auto_compact_token_limit: 235929
+      # Codex and its shell tools see the task image's environment (its PATH and toolchains), as in Harbor.
+      inherit_sandbox_environment: true
+      # An admitted episode already holds its task sandbox, so let it run at once.
+      concurrency: 1024
+
+swebench_pro_codex_environment_server:
+  _inherit_from: single_agent_turn_legacy
+  environment_servers:
+    single_agent_turn_legacy:
+      resources_server:
+        type: resources_servers
+        name: swebench_pro_codex_resources_server
+      agent_server:
+        type: responses_api_agents
+        name: swebench_pro_codex_agent
+      # Agent time plus sandbox start, harness install and patch extraction.
+      default_episode_timeout_seconds: 21600
+      # The task sandboxes a run holds at once; the rest wait here instead of timing out in the queue.
+      max_concurrent_episodes: 128
+      queue_timeout_seconds: 259200

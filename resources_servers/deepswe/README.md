@@ -273,7 +273,7 @@ window when you change it.
 [Run Pi rollouts](#run-pi-rollouts)), not through `agent_runtime_path`; what this section says about a runtime
 directory and `DEEPSWE_PI_RUNTIME` applies to `deepswe/codex`.
 
-`benchmarks/deepswe/{pi,codex}.yaml` are presets of the DeepSWE benchmark, as `openclaw.yaml` is (see
+`benchmarks/deepswe/{pi,codex,deepagents}.yaml` are presets of the DeepSWE benchmark, as `openclaw.yaml` is (see
 [Run OpenClaw rollouts](#run-openclaw-rollouts)): the same tasks, resources server and verifier, with another
 harness in place of OpenCode. A preset is not a benchmark of its own and
 has no manifest; the resources server's `allowed_agents` (`configs/deepswe.yaml`) lists every preset's harness. Each
@@ -302,6 +302,7 @@ The agent sandbox cannot download a harness runtime, so each config gets one in 
 | `deepswe/opencode` | The OpenCode binary (`sandbox_executable_path`) | A mounted copy, or `agent_runtime_path` (above) |
 | `deepswe/openclaw` | Node and OpenClaw, uploaded by the Agent Server host (`sandbox_runtime_upload`) | Nothing; the host needs HTTPS access until its cache is warm (above) |
 | `deepswe/pi`, `deepswe/codex` | Node and the harness package (`sandbox_runtime_dir`) | `DEEPSWE_PI_RUNTIME`, `DEEPSWE_CODEX_RUNTIME` |
+| `deepswe/deepagents` | A private Python with deepagents, installed by the Agent Server host (`SandboxPythonRuntime`) | Nothing; the host needs `uv` and access to the package index |
 
 `agent_runtime_path` is a file or directory on the resources server's host. The resources server copies it into
 every agent sandbox at `/tmp/nemo-gym-deepswe/runtime`, after ripgrep and before the agent session starts: a file as

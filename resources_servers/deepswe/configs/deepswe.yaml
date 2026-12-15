@@ -4,7 +4,14 @@ deepswe_resources_server:
       # Every harness the DeepSWE configs in benchmarks/deepswe/ run. The harness presets share the one DeepSWE
       # manifest (deepswe/opencode), and each narrows its own instance to its harness. A new preset adds its harness.
       allowed_agents:
-        [opencode_agent, openclaw_agent, pi_agent, codex_agent, hermes_agent, nooa_agent, claude_code_agent]
+        - opencode_agent
+        - openclaw_agent
+        - pi_agent
+        - codex_agent
+        - hermes_agent
+        - nooa_agent
+        - claude_code_agent
+        - langchain_deepagents_agent
       entrypoint: app.py
       domain: coding
       verified: false
