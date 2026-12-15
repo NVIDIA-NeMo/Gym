@@ -33,7 +33,7 @@
 
 export NEMO_GYM_TAU2_BENCH_DATA_REF="${NEMO_GYM_TAU2_BENCH_DATA_REF:-bxyu/nemo_gym_data}"
 
-BENCH=tau2/configs/banking_bm25_grep_artificial_analysis
+BENCH=tau2/banking_bm25_grep_artificial_analysis
 GYM_ROOT="${GYM_ROOT:-$PWD}"
 TAU2_VENV="${TAU2_VENV:-$GYM_ROOT/responses_api_agents/tau2/.venv}"
 

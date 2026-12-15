@@ -41,7 +41,7 @@ that judge's request, see Scoring > Dedicated judge) and
 see Quickstart).
 
 **Why the default inverts `hle`'s convention.** `benchmarks/hle` defaults to the text subset and
-exposes images as the `hle/config_vision` variant, because HLE's headline figures are text-only.
+exposes images as the `hle/vision` variant, because HLE's headline figures are text-only.
 HLE-Diamond's published numbers are over all 1000 questions, images included, so here the full set is
 the default and the text subset is the variant. A `hle_diamond/text` run covers 728/1000 questions
 (347 reasoning, 381 knowledge) and is not comparable with the published table; report that coverage.
