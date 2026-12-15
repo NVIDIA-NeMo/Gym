@@ -232,7 +232,9 @@ its conversation state stays on disk in the sandbox, until the session closes be
 | `continue` | The cumulative session | None |
 
 Under `continue`, the episode's `responses_create_params` and `response` hold only the last activation. Read
-`ng_trajectory`, or turn on [model-call capture](/main/model-server/model-call-capture).
+`ng_trajectory`, or turn on [model-call capture](/main/model-server/model-call-capture). The episode's token usage is
+the sum of its turns' `response.usage`, which is what
+[rollout health](/main/evaluation/rollout-health) compares with the captured calls.
 
 ## What is refused
 
