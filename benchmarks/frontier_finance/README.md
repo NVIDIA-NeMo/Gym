@@ -39,7 +39,7 @@ Set the tool keys and judge endpoints in `env.yaml` (see the resources server
 README), then:
 
 ```bash
-gym eval run --benchmark frontier_finance \
+gym eval run --benchmark frontier_finance --split benchmark \
   --config responses_api_models/openai_model/configs/openai_model.yaml \
   --output results/frontier_finance.jsonl --num-repeats 3 --concurrency 32
 ```

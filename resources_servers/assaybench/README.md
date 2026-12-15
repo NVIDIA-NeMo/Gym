@@ -206,7 +206,7 @@ the reply.
 
 ```bash
 gym eval prepare --benchmark assaybench                                        # test split
-gym eval run --benchmark assaybench --model-type vllm_model \
+gym eval run --benchmark assaybench --model-type vllm_model --split benchmark \
     --temperature 1.0 --max-output-tokens 16000 --output results/assaybench-test.jsonl
 gym eval prepare --benchmark assaybench +prepare_script_args.split=validation   # then run again
 gym eval prepare --benchmark assaybench +prepare_script_args.split=LaTest

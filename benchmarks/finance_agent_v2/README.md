@@ -76,7 +76,7 @@ source .venv/bin/activate
 gym eval prepare --benchmark finance_agent_v2
 
 # 2. Evaluate against it (auto-serves the resources server + agent).
-gym eval run --benchmark finance_agent_v2 \
+gym eval run --benchmark finance_agent_v2 --split benchmark \
   --config responses_api_models/openai_model/configs/openai_model.yaml \
   --output results/finance_agent_v2_27q.jsonl --concurrency 4
 ```
@@ -85,7 +85,7 @@ For a model comparison, name the model and take repeats — 27 questions is smal
 enough that a single pass cannot separate two models:
 
 ```bash
-gym eval run --benchmark finance_agent_v2 \
+gym eval run --benchmark finance_agent_v2 --split benchmark \
   --model-type openai_model -m gpt-5.5 \
   --output results/fabv2_27q_gpt55_repeat3.jsonl \
   --num-repeats 3 --concurrency 4

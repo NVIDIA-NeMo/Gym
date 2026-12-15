@@ -42,10 +42,19 @@ For example, select the OpenCode copy directly:
 ```bash
 gym eval run \
   --benchmark widesearch/configs/widesearch_opencode \
+  --split benchmark \
+  --output results/widesearch_opencode.jsonl \
+  --config nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml \
   --model-type <model-type> \
   --model <model> \
   --limit 1
 ```
+
+The configs name the sandbox provider `sandbox` but do not load one, so the
+command loads OpenSandbox's config (set `OPENSANDBOX_DOMAIN` and
+`OPENSANDBOX_API_KEY`). The other provider configs under
+`nemo_gym/sandbox/providers/<provider>/configs/` bind the same name, so another
+provider is a different `--config` path.
 
 Set `exa_api_key` in the selected config before running it. The available
 copies are Claude Code, Codex, OpenCode, Pi, Hermes, OpenClaw, Kilocode, Cline,

@@ -563,6 +563,8 @@ separate run, because the run id file shows only that the live run opened, not t
 ```bash
 gym eval run \
     --benchmark gpqa \
+    --split benchmark \
+    --output results/gpqa.jsonl \
     --model-type openai_model \
     +mlflow_tracking_uri=https://mlflow.example.com/ \
     +mlflow_experiment_name=my-experiment \
