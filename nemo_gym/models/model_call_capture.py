@@ -1120,12 +1120,17 @@ def _reconstruct_streamed_response(raw: bytes, dialect: str) -> Optional[dict[st
     return _reconstruct_chat_sse(events)
 
 
+# Item types that the chat conversion folds into an assistant message, besides assistant messages themselves.
+_ASSISTANT_ITEM_TYPES = frozenset({"function_call", "custom_tool_call", "reasoning"})
+
+
 def _drop_resent_token_metadata(request: dict[str, Any]) -> None:
     """Drop the copies of earlier answers' token metadata that a request's history re-sends.
 
     Otherwise each line repeats every earlier prompt's token IDs. The model server never reads the copies in
-    ``provider_specific_fields`` and reads at most the last top-level copy, as the next prompt's prefix, so that one
-    stays. Each answer's own line keeps its token metadata.
+    ``provider_specific_fields``. Of the copies on assistant items, it reads at most the last, as the next prompt's
+    prefix, so that one stays. Other items keep theirs: the chat conversion can carry one onto a later assistant
+    message. Each answer's own line keeps its token metadata.
     """
     history = request.get("messages", request.get("input"))
     items = [item for item in history if isinstance(item, dict)] if isinstance(history, list) else []
@@ -1134,7 +1139,12 @@ def _drop_resent_token_metadata(request: dict[str, Any]) -> None:
         if isinstance(fields, dict):
             for field in TOKEN_METADATA_FIELDS:
                 fields.pop(field, None)
-    copies = [item for item in items if any(item.get(field) is not None for field in TOKEN_METADATA_FIELDS)]
+    copies = [
+        item
+        for item in items
+        if (item.get("role") == "assistant" or item.get("type") in _ASSISTANT_ITEM_TYPES)
+        and not TOKEN_METADATA_FIELDS.isdisjoint(item)
+    ]
     for item in copies[:-1]:
         for field in TOKEN_METADATA_FIELDS:
             item.pop(field, None)
@@ -1177,7 +1187,9 @@ def _record(
         try:
             parsed_request = json.loads(request_bytes)
             if isinstance(parsed_request, dict):
-                _drop_resent_token_metadata(parsed_request)
+                # A request the server rejected as invalid stays as received, so a replay reproduces the error.
+                if status_code != 422:
+                    _drop_resent_token_metadata(parsed_request)
                 request_body = parsed_request
             else:
                 request_raw = request_bytes.decode("utf-8", errors="replace")
