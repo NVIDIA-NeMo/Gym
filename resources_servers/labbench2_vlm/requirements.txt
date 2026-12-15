@@ -2,4 +2,4 @@
 pymupdf
 datasets
 httpx
-orjson
+meteorjson[orjson]>=3.13.0,<4
