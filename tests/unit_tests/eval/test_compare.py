@@ -2180,7 +2180,9 @@ def test_selection_cli_reports_one_metric_for_the_winner(
     )
     assert "| Selection metric | Screening delta (candidate − baseline) | Worst-case expected bias |" in markdown
     assert f"| `score` | {expected_delta:+.4f} | {bias:+.4g} |" in markdown
+    winner_agent = "first collection, second collection" if flag == "--maximize" else "lowest"
     for rendered, heading in ((terminal, "Worst-case expected bias"), (markdown, "#### Worst-case expected bias")):
+        assert f"(candidate agent {winner_agent!r}, baseline agent 'baseline')" in rendered
         explanation = rendered.partition(f"\n{heading}\n")[2].lstrip()
         assert explanation.startswith(
             f"{bias:+.4g} is the estimated average error in the selected score "
@@ -2296,6 +2298,7 @@ def test_all_candidates_cli_displays_each_delta_under_its_checkpoint(
     report = orjson.loads((output / "compare_report.json").read_bytes())
     assert [pair["candidate_index"] for pair in report["comparisons"]] == [0, 1]
     assert [item["rollouts_jsonl_fpath"] for item in report["candidates"]] == [low, high]
+    assert "Baseline agent: baseline" in terminal.splitlines()
     first_title = "Candidate 1 (short) vs baseline"
     second_title = "Candidate 2 (long) vs baseline" + (" (selected)" if rank else "")
     first_table, second_table = terminal.split(f"{first_title} — Key metrics")[1].split(

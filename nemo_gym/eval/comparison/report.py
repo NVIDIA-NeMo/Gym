@@ -165,7 +165,7 @@ def _selection_lines(result: ComparisonResult, *, markdown: bool = False) -> lis
     winner_checkpoint = checkpoint(selection.winner_index)
     (candidate_agent,) = comparison.candidate_agents
     if candidate_agent != comparison.baseline_agent:
-        winner_checkpoint += f" (candidate agent {candidate_agent}, baseline agent {comparison.baseline_agent})"
+        winner_checkpoint += f" (candidate agent {candidate_agent!r}, baseline agent {comparison.baseline_agent!r})"
     lines = [
         f"{winner} for {direction} {selection.metric}: {winner_checkpoint}.",
         f"Checkpoints with scores: {selection.competed} of {len(selection.candidates)}.",
@@ -582,7 +582,9 @@ def render_key_metrics_tables(result: ComparisonResult) -> List["Table"]:
 def summary_lines(result: ComparisonResult, written: Sequence[Path]) -> Tuple[str, ...]:
     """The short stdout recap printed after the files are written."""
     agent_label = "Agents compared"
-    if result.selection is not None and any(c.candidate_agents != [c.baseline_agent] for c in result.comparisons):
+    if (result.selection is not None or result.selection_unavailable_reason) and any(
+        c.candidate_agents != [c.baseline_agent] for c in result.comparisons
+    ):
         agent_label = "Baseline agent"
     lines = [
         *(f"Baseline:  {source.aggregate_metrics_fpath}" for source in (result.baseline.sources or [result.baseline])),

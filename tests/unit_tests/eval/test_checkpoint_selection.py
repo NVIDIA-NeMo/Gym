@@ -99,13 +99,14 @@ def test_whole_run_standard_error_matches_the_selected_score(whole_run_se, repea
 
 
 @pytest.mark.parametrize("all_candidates", [False, True])
-def test_winner_recap_names_the_resolved_agents(tmp_path: Path, all_candidates: bool) -> None:
+@pytest.mark.parametrize("winner_agent", ["code_agent", "math_agent"])
+def test_winner_recap_names_the_resolved_agents(tmp_path: Path, all_candidates: bool, winner_agent: str) -> None:
     def entry(agent: str, score: float) -> dict:
         return {"agent_ref": {"name": agent}, "agent_metrics": {METRIC: score}, "repeat_level_metrics": []}
 
     baseline = _write_run(tmp_path, "baseline", [entry("math_agent", 0.4), entry("unused_agent", 0.8)])
     first = _write_run(tmp_path, "first", [entry("math_agent", 0.6)])
-    best = _write_run(tmp_path, "best", [entry("code_agent", 0.9)])
+    best = _write_run(tmp_path, "best", [entry(winner_agent, 0.9)])
     result = build_comparison_result(
         ComparisonConfig(
             baseline_rollouts_jsonl_fpath=baseline,
@@ -118,10 +119,14 @@ def test_winner_recap_names_the_resolved_agents(tmp_path: Path, all_candidates: 
 
     recap = summary_lines(result, [])
     winner_line = next(line for line in recap if line.startswith("Winner for highest"))
-    assert best in winner_line
-    assert "candidate agent code_agent" in winner_line
-    assert "baseline agent math_agent" in winner_line
-    assert "Agents compared: math_agent" not in recap
+    label = "candidate" if all_candidates else "checkpoint"
+    expected = f"Winner for highest {METRIC}: {label} 2 ({best})"
+    if winner_agent == "math_agent":
+        assert "Agents compared: math_agent" in recap
+        assert winner_line == f"{expected}."
+    else:
+        assert "Baseline agent: math_agent" in recap
+        assert winner_line == f"{expected} (candidate agent 'code_agent', baseline agent 'math_agent')."
 
 
 def test_pooled_candidate_uses_all_repeats_and_skips_incomplete_metrics(tmp_path):
