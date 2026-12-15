@@ -180,9 +180,11 @@ if [[ "${VERSION}" != "dev_20240627" ]]; then
 fi
 PREPARED_JSONL="benchmarks/birdbench/data/birdbench_${DIALECT}_${FILE_TAG}${FORMAT_SUFFIX}.jsonl"
 PROMPT_CONFIG="benchmarks/birdbench/prompts/${PROMPT_FORMAT}_${DIALECT}.yaml"
+# Train numbers its questions on its own, so it is a taskset of its own: a train question and the dev question of the
+# same number are not one task.
 case "${SPLIT}" in
-    dev) DATASET_NAME="birdbench" ;;
-    train) DATASET_NAME="birdbench_train" ;;
+    dev) DATASET_NAME="birdbench"; TASKSET="birdbench" ;;
+    train) DATASET_NAME="birdbench_train"; TASKSET="birdbench:train" ;;
     *)
         echo "Unsupported --split '${SPLIT}'; expected dev or train." >&2
         exit 1
@@ -216,7 +218,7 @@ if [[ "${DIALECT}" != "sqlite" || "${SPLIT}" != "dev" || "${VERSION}" != "dev_20
         "+prepare_script_args.prompt_format=${PROMPT_FORMAT}"
         "+birdbench_bird_sql_resources_server.resources_servers.bird_sql.dialect=${DIALECT}"
         "+birdbench_bird_sql_resources_server.resources_servers.bird_sql.split=${SPLIT}"
-        "++birdbench_bird_sql_simple_agent.responses_api_agents.simple_agent.datasets=[{name:${DATASET_NAME},type:benchmark,jsonl_fpath:${PREPARED_JSONL},prompt_config:${PROMPT_CONFIG},prepare_script:benchmarks/birdbench/prepare.py,prepare_project:benchmarks/birdbench,num_repeats:1}]"
+        "++birdbench_bird_sql_simple_agent.responses_api_agents.simple_agent.datasets=[{name:${DATASET_NAME},type:benchmark,jsonl_fpath:${PREPARED_JSONL},prompt_config:${PROMPT_CONFIG},prepare_script:benchmarks/birdbench/prepare.py,prepare_project:benchmarks/birdbench,num_repeats:1,taskset:'${TASKSET}'}]"
     )
     if [[ "${DIALECT}" == "postgres" ]]; then
         DIALECT_ARGS+=("+birdbench_bird_sql_resources_server.resources_servers.bird_sql.postgres_dsn='${BIRD_PG_DSN}'")

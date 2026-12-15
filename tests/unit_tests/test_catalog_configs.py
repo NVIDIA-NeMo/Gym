@@ -58,7 +58,6 @@ _PREFIX_PASS_K = "prefix-conditioned pass@K, a scoring method over SWE tasks, no
 # Configs that declare tasks but belong to no catalog entry, and why. This list only shrinks: a listed config that
 # now belongs to an entry, or no longer exists, fails the check until its line is removed.
 UNCATALOGUED_CONFIGS: dict[str, str] = {
-    "benchmarks/nemotron_3.5_super/batch_configs/core.yaml": _SUITE,
     "benchmarks/nemotron_3.5_super/eval_container_config_with_staged.yaml": _SUITE,
     "benchmarks/litmus-bench/config_train.yaml": (
         "a training config main added beside the benchmark (#7524); its taskset waits for the training owners' OK, "

@@ -26,6 +26,12 @@ boundaries. Other headers, custom configuration fields, and task parameters rema
 should not assume arbitrary credential names are automatically excluded. Gym resolves configuration
 for the materialized agents, their selected Environment Servers, and referenced servers; unused server configurations need not resolve in the collector.
 Changing a model, sampling settings, task data paths, prompts, tasks, or Environment Server orchestration does invalidate saved results.
+
+A run of a dataset that declares a `taskset`, prepared by a Gym version whose collation did not record a content
+digest (`_ng_digest`) on its rows, gets different materialized tasks when it is prepared again, and the resume check
+rejects them. To resume such a run after upgrading, keep its original prepared split: add
+`+reuse_existing_data_preparation=true` to the first `gym eval run --resume`, with the original settings and output
+path. If the split was overwritten, restore it from a backup or start a fresh run at a new path.
 Memory retention, resident-task limits, dispatch budgets, longest-first scheduling, explicit retry controls, and `environment_protocol_violation_stop_after` can change on resume without changing task identity.
 
 Keep the manifest, materialized inputs, rollout output, and failure sidecar together.

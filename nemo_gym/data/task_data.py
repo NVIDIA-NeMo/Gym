@@ -49,7 +49,7 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional
 
 from pydantic import BaseModel, TypeAdapter
 
-from nemo_gym.config.global_config import TASK_ID_STAMP_KEY_NAME, TASKSET_STAMP_KEY_NAME
+from nemo_gym.config.global_config import TASK_DIGEST_KEY_NAME, TASK_ID_STAMP_KEY_NAME, TASKSET_STAMP_KEY_NAME
 from nemo_gym.core.episode_types import is_materialized_task_row
 from nemo_gym.server_runtime.agent_context import AGENT_CONTEXT_KEY_NAME
 
@@ -267,6 +267,10 @@ class TaskDataValidator:
 
     def validate_row(self, row_index: int, row: Dict[str, Any]) -> None:
         self.report.rows += 1
+        # Collation records the digest of a row's task beside its task fields, so a prepared row is checked without
+        # it. A Harbor row's digest is a field of its task_data, which is lifted into the fields below and kept.
+        if TASK_DIGEST_KEY_NAME in row:
+            row = {key: value for key, value in row.items() if key != TASK_DIGEST_KEY_NAME}
         # New materialized tasks keep the flat source fields; historical single-agent
         # tasks use task_input.task_data. Normalize both through the existing schema path.
         task_input = row.get("task_input")

@@ -31,10 +31,15 @@ from nemo_gym.artifacts.rollout_rows import NG_DISPATCH_DRAINED_KEY
 from nemo_gym.config.config_types import ConfigError
 from nemo_gym.config.global_config import (
     AGENT_REF_KEY_NAME,
+    ENVIRONMENT_SERVER_STAMP_KEY_NAME,
     ROLLOUT_INDEX_KEY_NAME,
     SKILLS_REF_KEY_NAME,
+    TASK_DIGEST_KEY_NAME,
+    TASK_DIGESTS_KEY_NAME,
+    TASK_ID_STAMP_KEY_NAME,
     TASK_INDEX_KEY_NAME,
     TASK_SOURCE_KEY_NAME,
+    TASKSET_STAMP_KEY_NAME,
     rollout_run_key,
 )
 from nemo_gym.core.failure_records import FailureBoundary, FailureEvent, FailureReport
@@ -78,7 +83,7 @@ from nemo_gym.eval.rollout_reverification import (
     _yield_inputs_and_rollouts_paired,
     summarize_cache_usage,
 )
-from nemo_gym.rollouts.rollout_collection import NG_OMITTED_ROLLOUT_KEY, NG_TERMINAL_KEY
+from nemo_gym.rollouts.rollout_collection import NG_DATASET_DIGEST_KEY, NG_OMITTED_ROLLOUT_KEY, NG_TERMINAL_KEY
 from nemo_gym.server_runtime.base_resources_server import ReverifyMode
 from nemo_gym.trajectory.atif_reverification import AtifProjectionError
 from nemo_gym.utils.path_utils import aggregation_sources_path_for
@@ -3725,19 +3730,41 @@ class TestResumeOfOutputCachedWithoutIdentityStamps:
     def _write(self, path: Path, rows: list[dict]) -> None:
         path.write_bytes(b"".join(orjson.dumps(r) + b"\n" for r in rows))
 
-    def _fixture(self, tmp_path: Path, *, source_stamp: dict, cached_tasks: list[int], drop_source: int | None = None):
+    def _task(self, task: int) -> dict:
+        """The task stamps collection records on a result of a declared taskset."""
+        return {
+            TASKSET_STAMP_KEY_NAME: "math",
+            TASK_ID_STAMP_KEY_NAME: {"taskset": "math", "task_id": f"q{task}"},
+            TASK_DIGEST_KEY_NAME: str(task) * 64,
+        }
+
+    def _fixture(
+        self,
+        tmp_path: Path,
+        *,
+        source_stamp: dict,
+        cached_tasks: list[int],
+        drop_source: int | None = None,
+        task_stamps: bool = False,
+        cached_stamp: dict | None = None,
+    ):
         agent = {AGENT_REF_KEY_NAME: {"name": "agent_a"}}
         self._write(tmp_path / "inputs.jsonl", [self._key(t) | agent | {"question": f"q{t}"} for t in range(4)])
         self._write(
             tmp_path / "rollouts.jsonl",
             [
-                self._key(t) | agent | source_stamp | {"response": {"output": f"answer {t}"}, "reward": 0.0}
+                self._key(t)
+                | agent
+                | source_stamp
+                | (self._task(t) if task_stamps else {})
+                | {"response": {"output": f"answer {t}"}, "reward": 0.0}
                 for t in range(4)
                 if t != drop_source
             ],
         )
-        # As a reverification before the identity fix wrote them: agent_ref and keys, no identity stamps.
-        cached = [self._key(t) | agent | {"reward": 1.0} for t in cached_tasks]
+        # As a reverification that kept no task stamps wrote them: agent_ref and keys, and by default no identity
+        # stamps either.
+        cached = [self._key(t) | agent | (cached_stamp or {}) | {"reward": 1.0} for t in cached_tasks]
         if cached:
             self._write(tmp_path / "output.jsonl", cached)
         return cached
@@ -3783,10 +3810,118 @@ class TestResumeOfOutputCachedWithoutIdentityStamps:
             **overrides,
         )
 
-    async def test_cached_rows_take_their_source_stamps_and_group_with_the_new_rows(
+    async def test_a_rescored_result_keeps_its_task_out_of_verify_and_in_the_aggregate(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
-        cached = self._fixture(tmp_path, source_stamp=self._STAMP, cached_tasks=[0, 1])
+        """The task a collected result names, and the inputs it ran, stay on its re-scored result and never reach
+        /verify, whose reply here holds only the reward; the re-scored aggregate records the task, so a comparison
+        still checks it. A Harbor row also names its dataset's digest."""
+        task = {
+            TASKSET_STAMP_KEY_NAME: "math",
+            TASK_ID_STAMP_KEY_NAME: {"taskset": "math", "task_id": "q0"},
+            TASK_DIGEST_KEY_NAME: "a" * 64,
+            NG_DATASET_DIGEST_KEY: "d" * 64,
+        }
+        agent = {AGENT_REF_KEY_NAME: {"name": "agent_a"}}
+        # The flat row as collation wrote it, and the result collection recorded for it.
+        self._write(tmp_path / "inputs.jsonl", [self._key(0) | agent | {"question": "q0"} | task])
+        self._write(
+            tmp_path / "rollouts.jsonl",
+            [self._key(0) | agent | self._STAMP | task | {"response": {"output": "answer"}, "reward": 0.0}],
+        )
+        monkeypatch.setattr("nemo_gym.eval.rollout_reverification._resolve_under_cwd_or_install", lambda p: Path(p))
+        monkeypatch.setattr("nemo_gym.eval.rollout_reverification._guard_reverify_mode", AsyncMock(return_value=None))
+        monkeypatch.setattr("nemo_gym.eval.rollout_reverification.get_exporters", list)
+        verified: list[dict] = []
+
+        async def post(server_name, url_path, json, **options):  # noqa: ARG001
+            if url_path == "/verify":
+                verified.append(dict(json))
+                return {"reward": 1.0}
+            return {"agent_metrics": {}, "key_metrics": {}, "group_level_metrics": []}
+
+        client = MagicMock(global_config_dict={})
+        client.post = post
+        monkeypatch.setattr("nemo_gym.eval.rollout_reverification.setup_server_client", lambda: client)
+        monkeypatch.setattr(
+            "nemo_gym.eval.rollout_reverification._build_agent_to_resources_server_mapping",
+            lambda _: {"agent_a": "rs_a"},
+        )
+        monkeypatch.setattr("nemo_gym.eval.rollout_reverification.raise_for_status", AsyncMock())
+        monkeypatch.setattr(
+            "nemo_gym.eval.rollout_reverification.get_response_json", AsyncMock(side_effect=lambda reply: reply)
+        )
+
+        await RolloutReverificationHelper().run_from_config(self._config(tmp_path, resume=False))
+
+        [request] = verified
+        assert request["question"] == "q0" and not task.keys() & request.keys()
+        [rescored] = [orjson.loads(line) for line in (tmp_path / "output.jsonl").read_bytes().splitlines()]
+        assert rescored["reward"] == 1.0 and {key: rescored[key] for key in task} == task
+        [entry] = orjson.loads((tmp_path / "output_aggregate_metrics.json").read_bytes())
+        assert entry[TASK_DIGESTS_KEY_NAME] == [
+            {
+                TASK_INDEX_KEY_NAME: 0,
+                TASK_ID_STAMP_KEY_NAME: task[TASK_ID_STAMP_KEY_NAME],
+                TASK_DIGEST_KEY_NAME: "a" * 64,
+            }
+        ]
+
+    async def test_each_aggregate_entry_names_the_environment_server_its_results_ran_on(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """Two Environment Servers front one agent: each is its own entry, and names its server as collection's does,
+        so a reader of the rollouts can tell which records each entry holds."""
+        agent = {AGENT_REF_KEY_NAME: {"name": "shared"}}
+        rows = [
+            self._key(task) | agent | {ENVIRONMENT_SERVER_STAMP_KEY_NAME: server, "question": f"q{task}"}
+            for task, server in ((0, "env_a"), (1, "env_b"))
+        ]
+        self._write(tmp_path / "inputs.jsonl", rows)
+        self._write(
+            tmp_path / "rollouts.jsonl", [row | {"response": {"output": "answer"}, "reward": 0.0} for row in rows]
+        )
+        monkeypatch.setattr("nemo_gym.eval.rollout_reverification._resolve_under_cwd_or_install", lambda p: Path(p))
+        monkeypatch.setattr("nemo_gym.eval.rollout_reverification._guard_reverify_mode", AsyncMock(return_value=None))
+        monkeypatch.setattr("nemo_gym.eval.rollout_reverification.get_exporters", list)
+
+        async def post(server_name, url_path, json, **options):  # noqa: ARG001
+            if url_path == "/verify":
+                return {"reward": 1.0}
+            return {"agent_metrics": {}, "key_metrics": {}, "group_level_metrics": []}
+
+        client = MagicMock(global_config_dict={})
+        client.post = post
+        monkeypatch.setattr("nemo_gym.eval.rollout_reverification.setup_server_client", lambda: client)
+        monkeypatch.setattr(
+            "nemo_gym.eval.rollout_reverification._build_agent_to_resources_server_mapping",
+            lambda _: {"shared": "rs_a"},
+        )
+        monkeypatch.setattr("nemo_gym.eval.rollout_reverification.raise_for_status", AsyncMock())
+        monkeypatch.setattr(
+            "nemo_gym.eval.rollout_reverification.get_response_json", AsyncMock(side_effect=lambda reply: reply)
+        )
+
+        await RolloutReverificationHelper().run_from_config(self._config(tmp_path, resume=False))
+
+        entries = orjson.loads((tmp_path / "output_aggregate_metrics.json").read_bytes())
+        assert sorted(
+            (entry[AGENT_REF_KEY_NAME]["name"], entry[ENVIRONMENT_SERVER_STAMP_KEY_NAME]) for entry in entries
+        ) == [("env_a", "env_a"), ("env_b", "env_b")]
+
+    @pytest.mark.parametrize("cached_identity", [False, True], ids=["without_identity", "with_identity"])
+    async def test_cached_rows_take_their_source_stamps_and_group_with_the_new_rows(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, cached_identity: bool
+    ) -> None:
+        """A cached row takes its source rollout's task ID and digest too, also when it already carries the identity
+        stamps, so the aggregate records every scored task, cached or new, as a fresh reverification does."""
+        cached = self._fixture(
+            tmp_path,
+            source_stamp=self._STAMP,
+            cached_tasks=[0, 1],
+            task_stamps=True,
+            cached_stamp=self._STAMP if cached_identity else None,
+        )
         on_disk = (tmp_path / "output.jsonl").read_bytes()
         dispatched, posted = [], []
         self._patch(monkeypatch, dispatched, posted)
@@ -3800,6 +3935,12 @@ class TestResumeOfOutputCachedWithoutIdentityStamps:
         assert [r["reward"] for r in returned] == [1.0, 1.0, 0.5, 0.5]
         assert (tmp_path / "output.jsonl").read_bytes().startswith(on_disk)
         assert [orjson.loads(line) for line in on_disk.splitlines()] == cached
+        [entry] = orjson.loads((tmp_path / "output_aggregate_metrics.json").read_bytes())
+        assert entry[TASK_DIGESTS_KEY_NAME] == [
+            {TASK_INDEX_KEY_NAME: t}
+            | {key: self._task(t)[key] for key in (TASK_ID_STAMP_KEY_NAME, TASK_DIGEST_KEY_NAME)}
+            for t in range(4)
+        ]
 
     async def test_append_recovers_cached_identity_from_the_failures_sidecar(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path

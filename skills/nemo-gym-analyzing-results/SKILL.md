@@ -87,7 +87,7 @@ A score covers the measured rollouts and any failures counted as zeros. Count be
 
 Compare both sides on each item. A setting that the reference does not publish is unknown, not a match.
 
-- **Tasks.** Same task count, task indices and prompts in both `<stem>_materialized_inputs.jsonl` files, or the same `materialized_inputs_sha256` in both provenance files. `--limit`, a different data version or a different prompt template changes the task set even on the same code. `gym eval compare` matches tasks by `_ng_task_index` only and does not check that the datasets match.
+- **Tasks.** Same task count, task indices and prompts in both `<stem>_materialized_inputs.jsonl` files, or the same `materialized_inputs_sha256` in both provenance files. `--limit`, a different data version or a different prompt template changes the task set even on the same code. Check `matched_by` in the flip summary of `gym eval compare`. Stable task IDs allow reordering. For `task_index`, or older reports without this field, verify identical task ordering. Check `index_matching_reason` when present.
 - **Settings.** Diff the two runs' configs: temperature and other sampling, maximum output tokens, reasoning settings, system prompt, judge model, agent harness, tools, timeouts and step limits.
 - **Failure accounting.** `count_failure_classes_as_zero` adds failed rollouts to the score, as 0 unless the failure row carries its own `reward`, and `count_missing_rollouts_as_zero` scores missing rollouts as 0. They are not recorded in `<stem>_aggregate_metrics.json`; look for them in the resolved config or the log line `Counting N failure row(s) as scored zeros`. In `<stem>_coverage.json`, `failures_counted_as_zero` also counts failures that a benchmark's own policy scores as 0 (`final_zeros`, `counted_zeros_in_successful`), and `imputed` counts missing rollouts scored as 0. When failures sit on one side only, no accounting setting makes the runs comparable: counting them as zeros charges the model for infrastructure, and leaving them out drops whatever those tasks would have scored. Resume or rerun them.
 - **Metric and scale.** pass@1 averaged over repeats, pass@k and majority vote are different numbers. `mean/reward` keeps the benchmark's reward units: 0–1 for pass/fail rewards, but other benchmarks use other ranges, some negative. Gym's shared `pass@k` and `majority@k` keys and many published numbers are percentages, but a benchmark can rescale its own (BEAM's `overall` keys are on 0–1). Check the metric's definition and bounds before converting.
@@ -113,7 +113,7 @@ It prints the key metrics and writes `<output_dir>/compare_report.md` and `<outp
 - **"No worse than"** needs a largest acceptable loss chosen before looking at the result: the lower end of the interval must be above minus that margin.
 - Overlapping intervals of the two separate runs are not the test. Use the interval of the difference.
 - No interval (`—` in Markdown, `null` in JSON) means a side has fewer than 2 usable repeats, or the metric has no per-repeat values.
-- The report does not check the runs for you. A warning about uneven task coverage across a run's repeats goes only to the terminal, and nothing warns about different task sets or failures counted as zeros. The task counts per side and `baseline_only_task_count` / `candidate_only_task_count` in the JSON show a task-set difference. Do not trust an interval whose runs failed step 2 or 3.
+- The report does not check the runs for you. A warning about uneven task coverage across a run's repeats goes only to the terminal, and nothing flags failures counted as zeros. Read the report's warnings and notes for changed digests, unmatched tasks and renames. A quiet report does not establish that the datasets or verifier settings match. The task counts per side and `baseline_only_task_count` / `candidate_only_task_count` in the JSON show a task-set difference. Do not trust an interval whose runs failed step 2 or 3.
 
 Other cases:
 
@@ -194,6 +194,6 @@ Next step: resume the candidate to finish the 11 rollouts, then compare again. A
 ## Limitations
 
 - The interval from `gym eval compare` covers repeat-to-repeat noise on a fixed task set. It does not cover sampling different tasks, and it does not pair repeats by index.
-- `gym eval compare` trusts that both runs used the same tasks and settings; it matches tasks only by `_ng_task_index`.
+- `gym eval compare` trusts that both runs used the same settings. Check `matched_by` in the flip summary. Stable task IDs allow reordering. For `task_index`, or older reports without this field, verify identical task ordering. Check `index_matching_reason` when present.
 - Health checks look at whether the saved evidence is complete and consistent, not at whether an answer is correct.
 - A root-cause label is a judgment from the evidence available. Say what evidence is missing rather than filling the gap.
