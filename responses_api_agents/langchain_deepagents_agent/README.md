@@ -159,7 +159,9 @@ not list this agent yet, so start its servers with `--allow-unsupported-pairing`
   connection failure, is retried twice after the server's `Retry-After` or an exponential backoff, at most 30 s; any
   other 4xx is not retried. A call that still fails ends the run: the response is `failed` and reports the cause in `ng_agent_outcome`
   (`model_request_error` with the HTTP status, or `model_transport_error`), so the Environment Server's outcome
-  policy decides whether to verify or retry the episode.
+  policy decides whether to verify or retry the episode. A reply the model stopped at its output-token limit
+  (`incomplete`, `max_output_tokens`) ends the run as `incomplete` with the cause `model_output_limit`: such a reply
+  may end in the middle of a tool call, and deepagents would take one without a tool call for the final answer.
 - **Request fields.** `input`, `instructions` (as a system message), and `temperature`, `top_p` and `reasoning`
   apply to every model call. Request `max_output_tokens` is refused with HTTP 422 because no response-wide
   budget is enforced; configure a per-call limit on the Model Server instead. A request that declares `tools`
@@ -172,6 +174,17 @@ not list this agent yet, so start its servers with `--allow-unsupported-pairing`
   command times out, which kills its process group. deepagents' own files (offloaded conversation history, evicted
   large tool results) stay in graph state under `/.deepagents/`; the runtime and session files live under `/tmp`,
   outside `workdir`.
+- **A task's own tools.** In a lent sandbox, seed reads the MCP servers and skills directory the task declares
+  (`/tmp/.nemo-gym/task.json`, which a Harbor environment server writes). The runner connects to each MCP server
+  with the MCP SDK (a `stdio` server it starts in the task's environment, a URL over streamable HTTP when the task
+  says so and over SSE otherwise) and offers its tools to the graph as `<server>_<tool>`; one MCP session per
+  server lasts the whole run. `mcp_timeout_seconds` (300 s) bounds connecting to a server and each tool call; a
+  call past it, or one the server answers with an error, returns an error the model reads. A server that does not
+  start, or a tool whose name another tool already has, fails the run rather than letting it be graded without the
+  task's tools. Tool content that is not text is named in the result, not sent to the model. The skills directory
+  is a deepagents skills source, read where the task keeps it. Seed refuses with HTTP 422 a declaration the runner
+  cannot be given: a server name that is not 1 to 62 letters, digits, `-` and `_`, a repeated name, a `stdio`
+  server without a command, a URL server without a URL, and a skills directory the sandbox user cannot list.
 - **Time limit and stop.** The run's limit is `sandbox_runner_timeout_seconds`, or a task's shorter
   `metadata.agent_timeout_sec`. At the limit Gym's process supervisor stops the runner, which reports the messages
   finished so far: the response is `incomplete` with `metadata.stop_reason: wall_time`, and it is still verified. If

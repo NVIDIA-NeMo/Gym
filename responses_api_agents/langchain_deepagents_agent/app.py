@@ -32,7 +32,7 @@ from aiohttp import ClientResponseError
 from deepagents import create_deep_agent
 from fastapi import Body, HTTPException, Request, Response
 from langchain_core.language_models.chat_models import BaseChatModel
-from langchain_core.messages import SystemMessage, messages_from_dict, messages_to_dict
+from langchain_core.messages import AIMessage, SystemMessage, ToolMessage, messages_from_dict, messages_to_dict
 from langchain_core.runnables import RunnableConfig
 from langchain_tavily import TavilySearch
 from pydantic import Field, PrivateAttr, model_validator
@@ -53,8 +53,11 @@ from nemo_gym.agents import (
 )
 from nemo_gym.config import get_global_config_dict
 from nemo_gym.core import (
+    AGENT_LIMIT,
     AGENT_RUN_ERROR,
+    AGENT_TIMEOUT,
     MODEL_CONTEXT_LIMIT,
+    MODEL_OUTPUT_LIMIT,
     MODEL_REQUEST_ERROR,
     MODEL_TRANSPORT_ERROR,
     FailureHeader,
@@ -77,7 +80,14 @@ from nemo_gym.sandbox import (
     resolve_provider_metadata,
 )
 from nemo_gym.server_runtime import is_retryable_dependency_status
-from nemo_gym.trajectory import AgentObservationBundle, ObservationGap, SandboxObservation
+from nemo_gym.trajectory import (
+    AgentInvocation,
+    AgentObservationBundle,
+    ModelCallRef,
+    ObservationGap,
+    SandboxObservation,
+    ToolCallObservation,
+)
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from responses_api_agents.langchain_deepagents_agent.responses_chat_model import is_context_limit
 from responses_api_agents.langchain_deepagents_agent.responses_langchain_bridge import (
@@ -86,6 +96,11 @@ from responses_api_agents.langchain_deepagents_agent.responses_langchain_bridge 
     to_responses,
 )
 from responses_api_agents.langchain_deepagents_agent.sandbox import DeepAgentsSandboxSession
+from responses_api_agents.langchain_deepagents_agent.task_context import (
+    read_task_context,
+    task_mcp_servers,
+    task_skills_dir,
+)
 from responses_api_agents.simple_agent.app import (
     SimpleAgent,
     SimpleAgentConfig,
@@ -153,6 +168,12 @@ class DeepAgentsAgentConfig(SimpleAgentConfig):
         default_factory=dict, description="SandboxSpec fields for a sandbox started from sandbox_provider."
     )
     sandbox_install_timeout_seconds: float = Field(default=900, gt=0, allow_inf_nan=False)
+    mcp_timeout_seconds: float = Field(
+        default=300,
+        gt=0,
+        allow_inf_nan=False,
+        description="Deadline for connecting to one of a task's own MCP servers and for one call of its tools.",
+    )
     sandbox_runner_timeout_seconds: float = Field(
         default=12600,
         gt=0,
@@ -272,6 +293,26 @@ def _unreported_outcome(session: SandboxSession) -> str:
     if not session.launch_started:
         return "cancelled"
     return "oom" if session.execution_oom is not None else "unknown"
+
+
+def _tool_calls(messages: list[dict[str, Any]], invocation_id: str) -> list[ToolCallObservation]:
+    """The tool calls in the messages a run added, each with the status of its result, or unknown without one."""
+    statuses: dict[str, str] = {}
+    calls: list[tuple[str, str]] = []
+    for message in messages_from_dict(messages):
+        if isinstance(message, AIMessage):
+            calls.extend((call["id"], call["name"]) for call in message.tool_calls if call.get("id"))
+        elif isinstance(message, ToolMessage):
+            statuses[message.tool_call_id] = "failed" if message.status == "error" else "completed"
+    return [
+        ToolCallObservation(
+            invocation_id=invocation_id,
+            tool_call_id=call_id,
+            tool_name=name,
+            status=statuses.get(call_id, "unknown"),
+        )
+        for call_id, name in calls
+    ]
 
 
 def _model_error_type(output: Mapping[str, Any]) -> Optional[str]:
@@ -407,6 +448,10 @@ class DeepAgentsAgent(SimpleAgent):
                 await sandbox.start(spec)
                 state.sandbox_id = sandbox.sandbox_id
             await state.install_runtime(timeout=self.config.sandbox_install_timeout_seconds)
+            if access is not None:
+                task_context = await read_task_context(sandbox)
+                state.task_mcp_servers = task_mcp_servers(task_context)
+                state.task_skills_dir = await task_skills_dir(sandbox, task_context)
         except BaseException as error:
             try:
                 await state.close(self.config.session_close_timeout_seconds)
@@ -471,29 +516,62 @@ class DeepAgentsAgent(SimpleAgent):
     def _rollout_sandbox_session(self, state: AgentSessionState) -> SandboxSession | None:
         return state.session if isinstance(state, DeepAgentsSandboxSession) else None
 
-    @staticmethod
-    def _observations(state: DeepAgentsSandboxSession) -> AgentObservationBundle:
-        """The sandbox the graph ran in and how its run ended; the graph itself reports no invocation records."""
+    def _observations(self, state: DeepAgentsSandboxSession) -> AgentObservationBundle:
+        """The sandbox the graph ran in, how its run ended, and the model calls of the run.
+
+        The runner reports one invocation: the graph's run, named by the rollout's ID, which the runner also sends
+        as ``x-session-id`` with every model call. Its model calls are the responses that returned, a subagent's
+        among them: the graph does not say which of its agents made a call. Its tool calls are the main agent's,
+        read from the messages of the run, without timing; a subagent's own tool calls are not in those messages.
+        """
         output = state.session.artifacts or {}
         ending = output.get("stop_reason") or output.get("status")
-        record = SandboxObservation(
-            role="agent",
-            provider=state.sandbox_provider,
-            sandbox_id=state.sandbox_id,
-            outcome=_SANDBOX_OUTCOMES.get(ending, "unknown") if output else _unreported_outcome(state.session),
-            error_type=_model_error_type(output),
-        )
-        return AgentObservationBundle(
-            source=OBSERVATION_SOURCE,
-            records=[record],
-            gaps=[
-                ObservationGap(
-                    code="agent_transcript_unavailable",
-                    detail="the deepagents graph reports no invocation or tool-call records",
-                ),
-                ObservationGap(code="model_call_ownership_unavailable"),
-            ],
-        )
+        records: list[SandboxObservation | AgentInvocation] = [
+            SandboxObservation(
+                role="agent",
+                provider=state.sandbox_provider,
+                sandbox_id=state.sandbox_id,
+                outcome=_SANDBOX_OUTCOMES.get(ending, "unknown") if output else _unreported_outcome(state.session),
+                error_type=_model_error_type(output),
+            )
+        ]
+        gaps = [
+            ObservationGap(code="tool_timing_unavailable", detail="the deepagents graph does not time its tools"),
+            ObservationGap(
+                code="subagent_hierarchy_unavailable",
+                detail="a subagent's model calls belong to the run's invocation; its tool calls are not reported",
+            ),
+        ]
+        response_ids = output.get("model_response_ids")
+        if isinstance(response_ids, list):
+            status = output.get("status")
+            invocation_id = state.request.episode_id.capture_key
+            try:
+                records.extend(_tool_calls(output.get("messages") or [], invocation_id))
+            except Exception as error:
+                LOG.exception("failed to read the tool calls of a DeepAgents run")
+                gaps.append(ObservationGap(code="agent_transcript_unavailable", detail=type(error).__name__))
+            records.append(
+                AgentInvocation(
+                    invocation_id=invocation_id,
+                    status=status if status in ("completed", "failed", "incomplete") else "unknown",
+                    stop_reason=output.get("stop_reason"),
+                    # Every call goes to the configured Model Server, so a response ID identifies the call.
+                    model_calls=[
+                        ModelCallRef(model_ref=self.config.model_server, response_id=response_id)
+                        for response_id in response_ids
+                        if isinstance(response_id, str) and response_id
+                    ],
+                )
+            )
+        else:
+            # No report, or one without the calls of the run: the captured calls have no owner.
+            gaps.append(ObservationGap(code="model_call_ownership_unavailable"))
+        return AgentObservationBundle(source=OBSERVATION_SOURCE, records=records, gaps=gaps)
+
+    def supports_task_tool_context(self) -> bool:
+        """The builtin profile gives the graph the task's own MCP servers and skills directory from ``task.json``."""
+        return self.config.tool_profile == "builtin"
 
     def classify_outcome(self, native_result: Mapping[str, Any]) -> AgentOutcome:
         """What ended the run, as the runner reported it: the Model Server's HTTP status, a transport failure, or a
@@ -507,6 +585,16 @@ class DeepAgentsAgent(SimpleAgent):
             return AgentOutcome(failure_kind=MODEL_TRANSPORT_ERROR)
         if native_result.get("harness_terminated"):
             return AgentOutcome(failure_kind=AGENT_RUN_ERROR)
+        # A run that ended on a limit names the limit: the graph's step limit, a reply the model stopped at its
+        # output-token limit, or the run's own deadline. A rollout
+        # stop also ends the run as `wall_time` (``rollout_stopped``, which the caller adds); it is no limit of the
+        # agent's.
+        if native_result.get("stop_reason") == "max_iterations":
+            return AgentOutcome(failure_kind=AGENT_LIMIT)
+        if native_result.get("stop_reason") == "output_limit":
+            return AgentOutcome(failure_kind=MODEL_OUTPUT_LIMIT)
+        if native_result.get("stop_reason") == "wall_time" and not native_result.get("rollout_stopped"):
+            return AgentOutcome(failure_kind=AGENT_TIMEOUT)
         return super().classify_outcome(native_result)
 
     async def _run_in_sandbox(
@@ -537,6 +625,9 @@ class DeepAgentsAgent(SimpleAgent):
             "shell_timeout_seconds": self.config.shell_timeout_seconds,
             "workdir": state.session.workdir,
             "task_env": dict(access.env) if access is not None else {},
+            "task_mcp_servers": state.task_mcp_servers,
+            "task_skills_dir": state.task_skills_dir,
+            "mcp_timeout_seconds": self.config.mcp_timeout_seconds,
             "rollout_id": capture_key,
             "stop_request_path": state.session.stop_request_path,
         }
@@ -574,10 +665,13 @@ class DeepAgentsAgent(SimpleAgent):
             status=output["status"],
             usage=_usage(output),
             metadata={"stop_reason": output["stop_reason"]} if output["stop_reason"] else None,
+            incomplete_details={"reason": "max_output_tokens"} if output["stop_reason"] == "output_limit" else None,
             error={"code": "server_error", "message": error} if error else None,
         )
         response = self.report_rollout_stop(NeMoGymResponse.model_validate(response), state.session)
-        return self.report_outcome(response, output)
+        if output.get("model_context_limit"):
+            return self.report_context_limit(response)
+        return self.report_outcome(response, {**output, "rollout_stopped": state.session.expired})
 
     async def responses(
         self,

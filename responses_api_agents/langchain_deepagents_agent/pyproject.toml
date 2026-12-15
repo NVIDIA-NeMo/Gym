@@ -10,6 +10,8 @@ dependencies = [
     "deepagents<0.7.0",
     "langchain-core",
     "langchain-tavily>=0.2.18",
+    # The sandbox runner reaches a task's own MCP servers with the MCP SDK's 2.x client.
+    "mcp>=2,<3",
 ]
 
 [tool.uv]

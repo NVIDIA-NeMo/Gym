@@ -18,17 +18,16 @@ from nemo_gym.sandbox import read_text, upload_text
 # The sandbox runs the deepagents version installed with this server, with its dependencies at this server's versions.
 RUNTIME = SandboxPythonRuntime(
     harness="deepagents",
-    requirements=(
-        f"deepagents=={importlib.metadata.version('deepagents')}",
-        f"aiohttp=={importlib.metadata.version('aiohttp')}",
+    requirements=tuple(
+        f"{package}=={importlib.metadata.version(package)}" for package in ("deepagents", "aiohttp", "mcp")
     ),
-    import_check="import deepagents, aiohttp",
+    import_check="import deepagents, aiohttp, mcp",
 )
 # Outside the working directory, so the model's files stay its own.
 SANDBOX_PYTHON = RUNTIME.python
 _PACKAGE_DIR = f"{RUNTIME.directory}/harness/responses_api_agents/langchain_deepagents_agent"
-# The runner and the module it imports; the rest of this package needs Gym, which the sandbox lacks.
-HARNESS_FILES = ("responses_chat_model.py", "sandbox_runner.py")
+# The runner and the modules it imports; the rest of this package needs Gym, which the sandbox lacks.
+HARNESS_FILES = ("responses_chat_model.py", "sandbox_runner.py", "task_tools.py")
 # The tail of the runner's output log, or of its error, kept in a failure's message.
 _MAX_ERROR_CHARS = 4000
 
@@ -44,6 +43,9 @@ class DeepAgentsSandboxSession(AgentSessionState):
     provider_wait_failure: NgFailureEvent | None = None
     activation_request: NeMoGymResponseCreateParamsNonStreaming | None = None
     activation: asyncio.Task[NeMoGymResponse] | None = field(default=None)
+    # What the task itself declares for its agent, read at seed from a lent sandbox.
+    task_mcp_servers: list[dict[str, Any]] = field(default_factory=list)
+    task_skills_dir: str | None = None
 
     async def install_runtime(self, *, timeout: float) -> None:
         """Reuse or install the deepagents runtime and stage the harness files."""

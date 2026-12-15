@@ -1364,6 +1364,7 @@ dependencies = [
     { name = "deepagents" },
     { name = "langchain-core" },
     { name = "langchain-tavily" },
+    { name = "mcp" },
     { name = "nemo-gym", extra = ["dev", "sandbox"] },
 ]
 
@@ -1377,6 +1378,7 @@ requires-dist = [
     { name = "deepagents", specifier = "<0.7.0" },
     { name = "langchain-core" },
     { name = "langchain-tavily", specifier = ">=0.2.18" },
+    { name = "mcp", specifier = ">=2,<3" },
     { name = "nemo-gym", extras = ["dev", "sandbox"], editable = "../../" },
     { name = "nemo-gym", extras = ["telemetry"], marker = "extra == 'telemetry'", editable = "../../" },
 ]
