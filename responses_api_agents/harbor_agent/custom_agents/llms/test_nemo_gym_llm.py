@@ -21,6 +21,7 @@ from harbor.llms.base import (
     ContextLengthExceededError,
     OutputLengthExceededError,
 )
+from tenacity import wait_none
 
 from responses_api_agents.harbor_agent.custom_agents.llms.nemo_gym_llm import NemoGymLLM
 
@@ -244,6 +245,72 @@ async def test_output_length_exceeded():
     with pytest.raises(OutputLengthExceededError) as exc_info:
         await _call(llm, _mock_response(content="truncated", finish_reason="length"), prompt="hello")
     assert exc_info.value.truncated_response == "truncated"
+
+
+@pytest.mark.asyncio
+async def test_length_at_context_limit_is_context_exceeded():
+    """A response cut where prompt + completion reach max_input_tokens means the context is full."""
+    llm = _make_llm(model_info={"max_input_tokens": 1000})
+    response = _mock_response(
+        content="truncated", finish_reason="length", usage={"prompt_tokens": 990, "completion_tokens": 10}
+    )
+    with pytest.raises(ContextLengthExceededError, match="1000 tokens, limit 1000"):
+        await _call(llm, response, prompt="hello")
+    assert llm.context_length_exceeded
+
+
+@pytest.mark.asyncio
+async def test_length_below_context_limit_is_output_exceeded():
+    """A response cut before the context is full is still an output-length error."""
+    llm = _make_llm(model_info={"max_input_tokens": 1000})
+    response = _mock_response(
+        content="truncated", finish_reason="length", usage={"prompt_tokens": 500, "completion_tokens": 10}
+    )
+    with pytest.raises(OutputLengthExceededError):
+        await _call(llm, response, prompt="hello")
+    assert not llm.context_length_exceeded
+
+
+@pytest.mark.asyncio
+async def test_context_flag_cleared_when_retry_fits():
+    """A retry that fits after a full-context cut clears the flag: the episode went on."""
+    llm = _make_llm(model_info={"max_input_tokens": 1000})
+    full = _mock_response(
+        content="truncated", finish_reason="length", usage={"prompt_tokens": 990, "completion_tokens": 10}
+    )
+    with pytest.raises(ContextLengthExceededError):
+        await _call(llm, full, prompt="hello")
+    assert llm.context_length_exceeded
+
+    fits = _mock_response(content="done", usage={"prompt_tokens": 990, "completion_tokens": 5})
+    response, _ = await _call(llm, fits, prompt="hello")
+    assert response.content == "done"
+    assert not llm.context_length_exceeded
+
+
+@pytest.mark.asyncio
+async def test_context_flag_cleared_when_next_call_fails_otherwise():
+    """The flag reports the last call: a later output-length cut or transport error clears it."""
+    llm = _make_llm(model_info={"max_input_tokens": 1000})
+    full = _mock_response(
+        content="truncated", finish_reason="length", usage={"prompt_tokens": 990, "completion_tokens": 10}
+    )
+    short = _mock_response(
+        content="truncated", finish_reason="length", usage={"prompt_tokens": 500, "completion_tokens": 10}
+    )
+    with pytest.raises(ContextLengthExceededError):
+        await _call(llm, full, prompt="hello")
+    with pytest.raises(OutputLengthExceededError):
+        await _call(llm, short, prompt="hello")
+    assert not llm.context_length_exceeded
+
+    with pytest.raises(ContextLengthExceededError):
+        await _call(llm, full, prompt="hello")
+    failing = AsyncMock(side_effect=httpx.ConnectError("down"))
+    with patch.object(llm, "_post_chat_completions", failing), patch("asyncio.sleep", AsyncMock()):
+        with pytest.raises(httpx.ConnectError):
+            await llm.call.retry_with(wait=wait_none())(llm, prompt="hello")
+    assert not llm.context_length_exceeded
 
 
 # ---------------------------------------------------------------------------

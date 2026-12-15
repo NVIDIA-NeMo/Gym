@@ -62,8 +62,11 @@ harbor_agent:
           # Preserve raw JSON model response output.
           raw_content: true
         model_info:
-          max_input_tokens: 49152
-          max_output_tokens: 49152
+          # [CUSTOM-CONTEXT-FULL] The policy's context (vLLM max_model_len): nemo_gym_llm.py ends
+          # the episode when a response is cut at this length. A training config with another
+          # context overrides it with ${policy.max_total_sequence_length}.
+          max_input_tokens: 131072
+          max_output_tokens: 131072
           input_cost_per_token: 0.0
           output_cost_per_token: 0.0
 
@@ -82,6 +85,15 @@ harbor_agent:
         # server, and the only way out is the proxy (relayed through unix sockets). false
         # restores the shared host network. See the README, "Container network".
         singularity_network_isolation: true
+        # [CUSTOM] Each container's /tmp, $HOME and workdir (/app) live in a fresh directory
+        # under singularity_scratch_dir, removed when the container stops, instead of in the
+        # 64 MiB --writable-tmpfs overlay, which large task files or test-dependency installs
+        # fill (ENOSPC). On Lustre, not the default $TMPDIR, which on some nodes is a RAM tmpfs
+        # shared by every container of the node. The category images' /app is empty, so
+        # putting it on the scratch hides nothing. One subdirectory per SLURM job: a killed job
+        # never stops its containers, and its directories can then be removed by job id.
+        singularity_scratch_dir: "/leonardo_scratch/fast/BOOST_EUROPA/${oc.env:USER}/harbor_scratch/${oc.env:SLURM_JOB_ID,local}"
+        singularity_scratch_workdir: true
 
       # Model routing: points agent LLM calls at the NeMo Gym model server alias.
       model_server:

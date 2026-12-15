@@ -1,7 +1,8 @@
 -e nemo-gym[dev] @ ../../
 trafilatura==2.0.0
 # [CUSTOM-BROWSE-FIXES 2026-11-27] PDF text extraction in browse().
-pypdf==5.4.0
+# Same version as the training's brave venv.
+pypdf==7.2.0
 # [FIXED 2026-11-03] Used to pin mcp==1.12.3 directly, which became unsatisfiable once
 # upstream's own pyproject.toml added a direct "mcp>=1.27,<2" requirement (absent entirely in
 # our old 0.6.0 base) -- nemo-gym[dev] above already pulls in a compatible mcp version

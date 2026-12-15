@@ -14,21 +14,159 @@
 # limitations under the License.
 import asyncio
 import json
+import os
+import pwd
+import re
+import socket
 import time
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any, Literal
 
 from harbor.agents.terminus_2.terminus_2 import Terminus2
+from harbor.agents.terminus_2.tmux_session import TmuxSession
 from harbor.environments.base import BaseEnvironment
-from harbor.llms.base import BaseLLM
+from harbor.llms.base import BaseLLM, ContextLengthExceededError
 from harbor.models.agent.context import AgentContext
+from harbor.models.trial.paths import EnvironmentPaths
+from tenacity import RetryCallState
 
 from responses_api_agents.harbor_agent.custom_agents.llms.nemo_gym_llm import NemoGymLLM
-from responses_api_agents.harbor_agent.custom_envs.singularity.singularity import MemoryLimitExceededError
+from responses_api_agents.harbor_agent.custom_envs.singularity.singularity import (
+    _CONTAINER_HOSTNAME,
+    _CONTAINER_USER,
+    MemoryLimitExceededError,
+)
+
+
+def host_path_prefixes(mountinfo: str, users: Iterable[str | None]) -> dict[str, str]:
+    """[CUSTOM] Host path prefixes in a container's mount table that name a cluster user.
+
+    The container's /proc/self/mountinfo lists the host side of each bind (the path within its
+    filesystem, e.g. /fast/<project>/<user>/harbor_scratch/... for a Lustre bind), and findmnt
+    shows the same paths. For every path in the table with one of the user names as a
+    component, the prefix up to the first such component maps to the same prefix with
+    _CONTAINER_USER. The first component is never taken: with a user name like `app`, /app
+    would be rewritten.
+
+    Args:
+        mountinfo: The container's /proc/self/mountinfo.
+        users: The cluster user names to hide (None, root and _CONTAINER_USER are skipped).
+
+    Returns:
+        Prefix -> replacement.
+    """
+    names = {u for u in users if u and u not in ("root", _CONTAINER_USER)}
+    prefixes: dict[str, str] = {}
+    for field in mountinfo.split():
+        # mountinfo escapes spaces and the like as octal (\040); findmnt shows them decoded.
+        decoded = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), field)
+        for path in {field, decoded}:
+            parts = path.split("/")
+            i = next((i for i in range(2, len(parts)) if parts[i] in names), None)
+            if parts[0] == "" and i is not None:
+                prefixes["/".join(parts[: i + 1])] = "/".join([*parts[:i], _CONTAINER_USER])
+    return prefixes
+
+
+def redact_identity(text: str, host_prefixes: Mapping[str, str], hostname: str | None) -> str:
+    """[CUSTOM] Replace host paths naming the cluster user, and the node name, in terminal text.
+
+    The container shows `user` and `sandbox` (see singularity.py: _passwd_file, _identity_args),
+    but the mount table (/proc/self/mountinfo, findmnt) lists the host side of each bind, whose
+    path holds the cluster user name (e.g. /fast/<project>/<user>/harbor_scratch/...). Only
+    those exact prefixes are replaced (see host_path_prefixes), not the bare user name, which
+    can be a common word (`app`, `data`) and would rewrite paths and file contents. The host
+    paths are unreachable from the container, so renaming them breaks nothing the model could
+    use.
+
+    Args:
+        text: Terminal text (a captured pane).
+        host_prefixes: Host path prefix -> replacement (host_path_prefixes).
+        hostname: The node's host name, or None to leave host names alone.
+
+    Returns:
+        The text with each prefix (followed by `/` or the end of the path) and each whole-word
+        occurrence of the host name replaced.
+    """
+    if not text:
+        return text
+    # Longest first, so a longer prefix is replaced before one it contains.
+    for prefix in sorted(host_prefixes, key=len, reverse=True):
+        text = re.sub(rf"{re.escape(prefix)}(?![\w.-])", lambda _m, r=host_prefixes[prefix]: r, text)
+    hosts = set()
+    if hostname and hostname not in ("localhost", _CONTAINER_HOSTNAME):
+        hosts = {hostname, hostname.split(".")[0]}
+    for host in sorted(hosts, key=len, reverse=True):
+        text = re.sub(rf"(?<![\w-]){re.escape(host)}(?![\w-])", _CONTAINER_HOSTNAME, text)
+    return text
+
+
+def _owner(path: Path) -> str | None:
+    """[CUSTOM] The name of the user owning path, or None if it is missing or has no name."""
+    try:
+        return Path(path).owner()
+    except (OSError, KeyError):
+        return None
+
+
+class _RedactingTmuxSession(TmuxSession):
+    """[CUSTOM] TmuxSession whose captured panes go through redact_identity.
+
+    All terminal text Terminus2 shows the model comes from capture_pane. The containers run on
+    this node as this user, so this process's user and host names are the ones to hide, and
+    so is the owner of the task's directory (its files are bound at /staging/env_files from a
+    task store that can belong to a colleague). The host paths to hide are read once from the
+    container's own mount table, at the first capture (the container is running by then):
+    exactly what the model could see.
+    """
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._redact_user = pwd.getpwuid(os.getuid()).pw_name
+        self._redact_hostname = socket.gethostname()
+        self._redact_prefixes: dict[str, str] | None = None
+
+    async def _host_path_prefixes(self) -> dict[str, str]:
+        """The container's host path prefixes (host_path_prefixes), read on the first call.
+
+        If the mount table cannot be read, nothing is cached and the next capture tries again.
+        """
+        if self._redact_prefixes is None:
+            result = await self.environment.exec("cat /proc/self/mountinfo")
+            if result.return_code != 0:
+                return {}
+            users = (self._redact_user, _owner(self.environment.environment_dir))
+            self._redact_prefixes = host_path_prefixes(result.stdout or "", users)
+        return self._redact_prefixes
+
+    async def capture_pane(self, capture_entire: bool = False) -> str:
+        return redact_identity(
+            await super().capture_pane(capture_entire=capture_entire),
+            await self._host_path_prefixes(),
+            self._redact_hostname,
+        )
+
+
+def _retry_query_llm(retry_state: RetryCallState) -> bool:
+    """[CUSTOM-CONTEXT-FULL] Whether Terminus2NemoGym._query_llm retries a failed call.
+
+    As Terminus2's own retry (every Exception), except ContextLengthExceededError with
+    summarization off: _query_llm then re-raises it, and a retry would send the same prompt,
+    generating up to the rest of the context again for nothing.
+    """
+    error = retry_state.outcome.exception() if retry_state.outcome is not None else None
+    if not isinstance(error, Exception):
+        return False
+    agent = retry_state.args[0]
+    return not (isinstance(error, ContextLengthExceededError) and not agent._enable_summarize)
 
 
 class Terminus2NemoGym(Terminus2):
     """Terminus2 variant that uses a NeMo Gym model server-compatible BaseLLM."""
+
+    # [CUSTOM-CONTEXT-FULL] Terminus2._query_llm (harbor 9dddd797b) with _retry_query_llm.
+    _query_llm = Terminus2._query_llm.retry_with(retry=_retry_query_llm)
 
     @staticmethod
     def name() -> str:
@@ -107,6 +245,29 @@ class Terminus2NemoGym(Terminus2):
             *args,
             **kwargs,
         )
+
+    async def setup(self, environment: BaseEnvironment) -> None:
+        """[CUSTOM] Terminus2.setup (harbor 9dddd797b) with a _RedactingTmuxSession.
+
+        Same steps as the parent otherwise; a test fails if a harbor bump changes them.
+        """
+        if self._record_terminal_session:
+            local_recording_path = environment.trial_paths.agent_dir / "recording.cast"
+            remote_recording_path = EnvironmentPaths.agent_dir / "recording.cast"
+        else:
+            local_recording_path = None
+            remote_recording_path = None
+
+        self._session = _RedactingTmuxSession(
+            session_name=self.name(),
+            environment=environment,
+            logging_path=EnvironmentPaths.agent_dir / "terminus_2.pane",
+            local_asciinema_recording_path=local_recording_path,
+            remote_asciinema_recording_path=remote_recording_path,
+            pane_width=self._tmux_pane_width,
+            pane_height=self._tmux_pane_height,
+        )
+        await self._session.start()
 
     async def run(self, instruction: str, environment: BaseEnvironment, context: AgentContext) -> None:
         """Override run() to gracefully handle agent errors.
